@@ -10681,3 +10681,14 @@ breakText	Glyphs	Glyphen
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Original bearbeiten mit:
 file-filter	Applications	Anwendungen
+	Apply Parallel Line Style	Stil für parallele Linien anwenden
+	Add parallel line	Parallele Linie hinzufügen
+	Dash 4 / 2	Strich 4 / 2
+	Double	Doppelt
+	Inherit	Übernehmen
+	Inherit paint	Farbe übernehmen
+	Lane:	Spur:
+	Mixed parallel lanes	Gemischte parallele Spuren
+	Parallel style:	Paralleler Stil:
+	Road	Straße
+	Triple	Dreifach

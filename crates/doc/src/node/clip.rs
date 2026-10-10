@@ -86,7 +86,7 @@ impl Node {
         use crate::appearance::AppearanceItem;
         let item = |fill: bool, i: &AppearanceItem| match i {
             AppearanceItem::Fill(f) => fill && f.visible && !f.paint.is_none(),
-            AppearanceItem::Stroke(s) => !fill && s.visible && !s.paint.is_none() && s.width > 0.0,
+            AppearanceItem::Stroke(s) => !fill && s.paints_anything(),
         };
         if matches!(self.kind, NodeKind::Group { clip: false, .. }) && self.extras().clip_pieces {
             let part = |fill: bool| {

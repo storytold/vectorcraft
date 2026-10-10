@@ -27,7 +27,9 @@ use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
 use egui::{Rect, Ui, pos2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, ArrowAlign, Arrowhead, Dash, Document, LineCap, LineJoin, Node, StrokeAlign, StrokeLayer, Unit, WidthProfile};
+use vectorcraft_doc::{
+    Appearance, ArrowAlign, Arrowhead, Dash, Document, LineCap, LineJoin, MAX_SUB_LINES, Node, StrokeAlign, StrokeLayer, SubLine, Unit, WidthProfile,
+};
 use vectorcraft_engine::inspect::StrokeMixed;
 
 use super::{Live, character, current_stroke, live_run, stroke_mixed};
@@ -167,6 +169,13 @@ fn set(app: &mut VectorcraftApp, p: Value) {
         character::range_style(app, json!({ "strokeOptions": p }));
     } else {
         app.run("stroke.set", p).ok();
+    }
+}
+
+fn set_sub_lines(app: &mut VectorcraftApp, lines: &[SubLine]) {
+    // SubLine is an in-memory serde model; serialization to a command value is infallible for it.
+    if let Ok(value) = serde_json::to_value(lines) {
+        app.run("stroke.set", json!({"subLines": value})).ok();
     }
 }
 
@@ -392,6 +401,7 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.ui.stroke_panel.hide_options {
         return;
     }
+    parallel_rows(app, ui, st.as_ref(), &mixed);
     let style = style_of(st.as_ref());
     let editor = StrokeEditor::new(tl!("Stroke"), Bind::given(style.clone()))
         .sections(StrokeSections::PANEL | StrokeSections::DASH_ALIGN)
@@ -410,6 +420,96 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
             flip_buttons(app, ui, st.as_ref());
         });
     });
+}
+
+/// Controls for the additional lanes of a shape stroke.
+fn parallel_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, mixed: &StrokeMixed) {
+    if character::text_editing(app).is_some() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tl!("Parallel style:"));
+        for (preset, label) in [("double", tl!("Double")), ("triple", tl!("Triple")), ("road", tl!("Road")), ("none", tl!("None"))] {
+            if ui.small_button(label).clicked() {
+                app.run("stroke.parallelPreset", json!({"preset": preset})).ok();
+            }
+        }
+    });
+    let lines = st.map(|stroke| stroke.sub_lines.clone()).unwrap_or_default();
+    if mixed.sub_lines {
+        ui.label(tl!("Mixed parallel lanes"));
+        return;
+    }
+    for (i, line) in lines.iter().enumerate() {
+        ui.push_id(("parallel-lane", i), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tl!("Lane:"));
+                let mut next = lines.clone();
+                let mut changed = false;
+                let offset = NumberField::new(tl!("Offset:"), Bind::given(Some(line.offset)))
+                    .unit("pt")
+                    .range(-10_000.0..=10_000.0)
+                    .show(ui)
+                    .value()
+                    .copied()
+                    .flatten();
+                let width = NumberField::new(tl!("Width:"), Bind::given(Some(line.width.unwrap_or(st.map_or(1.0, |stroke| stroke.width)))))
+                    .unit("pt")
+                    .range(0.0..=1000.0)
+                    .show(ui)
+                    .value()
+                    .copied()
+                    .flatten();
+                let color = line.paint.as_ref().or_else(|| st.map(|stroke| &stroke.paint)).and_then(Paint::color).unwrap_or(Color::BLACK);
+                let [r, g, b, _] = color.to_rgba8(1.0);
+                let mut rgb = [r, g, b];
+                let paint_changed = ui.color_edit_button_srgb(&mut rgb).changed();
+                let inherit = ui.small_button(tl!("Inherit paint")).clicked();
+                ui.menu_button(tl!("Dash"), |ui| {
+                    for (label, dash) in [
+                        (tl!("Inherit"), None),
+                        (tl!("Solid"), Some(Dash::default())),
+                        (tl!("Dash 4 / 2"), Some(Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: false })),
+                        (tl!("Dots"), Some(Dash { pattern: vec![0.0, 4.0], offset: 0.0, align_corners: false })),
+                    ] {
+                        if ui.button(label).clicked() {
+                            if let Some(target) = next.get_mut(i) {
+                                target.dash = dash;
+                                changed = true;
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+                if let Some(target) = next.get_mut(i) {
+                    if let Some(value) = offset {
+                        target.offset = value;
+                        changed = true;
+                    }
+                    if let Some(value) = width {
+                        target.width = Some(value);
+                        changed = true;
+                    }
+                    if paint_changed || inherit {
+                        target.paint = if inherit { None } else { Some(Paint::solid(Color::rgb8(rgb[0], rgb[1], rgb[2]))) };
+                        changed = true;
+                    }
+                }
+                if ui.small_button(tl!("Remove")).clicked() {
+                    next = next.into_iter().enumerate().filter_map(|(index, lane)| (index != i).then_some(lane)).collect();
+                    changed = true;
+                }
+                if changed {
+                    set_sub_lines(app, &next);
+                }
+            });
+        });
+    }
+    if lines.len() < MAX_SUB_LINES && ui.small_button(tl!("Add parallel line")).clicked() {
+        let mut next = lines;
+        next.push(SubLine { offset: (next.len() as f64 + 1.0) * 3.0, ..Default::default() });
+        set_sub_lines(app, &next);
+    }
 }
 
 /// The arrowhead rows: the start and end heads with Swap, the two scales with their link, and the alignment.

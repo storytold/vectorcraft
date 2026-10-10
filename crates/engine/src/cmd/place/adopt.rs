@@ -59,7 +59,9 @@ fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
             match it {
                 AppearanceItem::Fill(fl) => paint_refs(&mut fl.paint, f),
                 AppearanceItem::Stroke(st) => {
-                    paint_refs(&mut st.paint, f);
+                    for paint in st.paints_mut() {
+                        paint_refs(paint, f);
+                    }
                     if let Some(brush) = &mut st.brush {
                         f(Ref::Brush(brush));
                     }

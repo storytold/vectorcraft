@@ -10777,3 +10777,14 @@ breakText	Glyphs	字形
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	元のファイルを編集するアプリ:
 file-filter	Applications	アプリケーション
+	Apply Parallel Line Style	平行線スタイルを適用
+	Add parallel line	平行線を追加
+	Dash 4 / 2	破線 4 / 2
+	Double	二重線
+	Inherit	継承
+	Inherit paint	塗りを継承
+	Lane:	レーン:
+	Mixed parallel lanes	平行線レーンが混在
+	Parallel style:	平行線スタイル:
+	Road	道路
+	Triple	三重線

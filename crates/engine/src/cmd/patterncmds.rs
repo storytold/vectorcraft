@@ -400,7 +400,7 @@ fn pattern_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 .find_map(|n| {
                     n.appearance.items.iter().find_map(|it| match it {
                         vectorcraft_doc::AppearanceItem::Fill(f) => pattern_name(&f.paint),
-                        vectorcraft_doc::AppearanceItem::Stroke(sk) => pattern_name(&sk.paint),
+                        vectorcraft_doc::AppearanceItem::Stroke(sk) => sk.paints().find_map(pattern_name),
                     })
                 })
                 .ok_or_else(|| bad(C, "give a pattern name or select an object painted with a pattern"))?
@@ -669,9 +669,11 @@ fn map_new_art_paints(s: &mut Session, f: &mut PaintFn) -> Result<()> {
     let start = super::colormgmt::new_art_colors_before(s)?;
     let old = s.paint.clone();
     let pd = &mut s.paint;
-    let template = pd.appearance.iter_mut().flat_map(|a| a.items.iter_mut()).map(|it| match it {
-        vectorcraft_doc::AppearanceItem::Fill(f) => &mut f.paint,
-        vectorcraft_doc::AppearanceItem::Stroke(s) => &mut s.paint,
+    let template = pd.appearance.iter_mut().flat_map(|a| a.items.iter_mut()).flat_map(|it| -> Box<dyn Iterator<Item = &mut Paint> + '_> {
+        match it {
+            vectorcraft_doc::AppearanceItem::Fill(f) => Box::new(std::iter::once(&mut f.paint)),
+            vectorcraft_doc::AppearanceItem::Stroke(s) => Box::new(s.paints_mut()),
+        }
     });
     for p in [&mut pd.fill, &mut pd.stroke].into_iter().chain(template) {
         if let Some(q) = f(p) {

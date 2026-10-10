@@ -189,12 +189,7 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
     while let Some(art) = next {
         art.walk(&mut |c| {
             shown.plugins |= crate::effects::has_plugin_effect(c);
-            let runs = match &c.kind {
-                NodeKind::Text(t) => t.runs.as_slice(),
-                _ => &[],
-            };
-            let paints = c.appearance.items.iter().map(|i| i.paint()).chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]));
-            for paint in paints {
+            for paint in vectorcraft_doc::swatches::node_paints(c) {
                 if let vectorcraft_color::Paint::Pattern { pattern, .. } = paint
                     && let Some(def) = doc.pattern(pattern)
                     && first_seen(&mut shown.seen, std::ptr::from_ref(def) as usize)

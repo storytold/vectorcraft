@@ -202,7 +202,8 @@ impl StrokeLayer {
     /// arrowheads, an alignment that depends on whether the path is closed, or butt caps, which
     /// stop at the ends of an open path? Else it reaches evenly round it.
     fn needs_shape(&self) -> bool {
-        self.join != LineJoin::Round
+        !self.sub_lines.is_empty()
+            || self.join != LineJoin::Round
             || self.cap != LineCap::Round
             || self.start_arrow.is_some()
             || self.end_arrow.is_some()
@@ -254,6 +255,16 @@ impl StrokeLayer {
         let els = bp.elements();
         let subs = subpaths(bp);
         let mut out = tips.map_or(bounds, |t| bounds.union(t));
+        // Each parallel lane paints along its own offset path.
+        for line in self.sub_lines.iter().take(crate::MAX_SUB_LINES).filter(|line| line.is_valid()) {
+            let sub = self.sub_line_stroke(line);
+            if !sub.paints_anything() {
+                continue;
+            }
+            if let Some(path) = vectorcraft_geom::parallel::parallel_path(bp, line.offset, 0.05, self.miter_limit) {
+                out = out.union(sub.bounds_on(&path, path.bounding_box()));
+            }
+        }
         let mut side_max: f64 = 0.0;
         // Dashes put a cap on every dash: projecting ones reach a corner's diagonal anywhere.
         let capped_dashes = self.cap == LineCap::Square && self.dash.as_ref().is_some_and(Dash::is_dashed);
@@ -355,6 +366,15 @@ impl StrokeLayer {
     /// path); a width profile counts at the width of every segment that can reach `p`, as the
     /// wider side of a farther one can paint past the nearest.
     pub fn hits(&self, bp: &BezPath, rule: FillRule, p: Point, tol: f64) -> bool {
+        for line in self.sub_lines.iter().take(crate::MAX_SUB_LINES).filter(|line| line.is_valid()) {
+            let sub = self.sub_line_stroke(line);
+            if sub.paints_anything()
+                && vectorcraft_geom::parallel::parallel_path(bp, line.offset, tol.max(0.05), self.miter_limit)
+                    .is_some_and(|path| sub.hits(&path, rule, p, tol))
+            {
+                return true;
+            }
+        }
         let reach = self.reach() + tol;
         if self.width.is_nan() || self.width <= 0.0 {
             return false;
@@ -653,6 +673,16 @@ mod tests {
 
     fn line() -> BezPath {
         shapes::line(Point::new(0.0, 0.0), Point::new(100.0, 0.0)).to_bezpath()
+    }
+
+    #[test]
+    fn parallel_lane_contributes_to_bounds_and_hit_testing() {
+        let mut s = stroke(1.0, |_| {});
+        s.sub_lines.push(crate::SubLine { offset: 10.0, width: Some(2.0), ..Default::default() });
+        let path = line();
+        let bounds = s.bounds_on(&path, path.bounding_box());
+        assert!(bounds.y0 <= -11.0);
+        assert!(s.hits(&path, FillRule::NonZero, Point::new(50.0, -10.0), 0.1));
     }
 
     /// A thin triangle whose 22.6° apex at (100, 20) miters about 5 times half the weight out.

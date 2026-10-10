@@ -11129,3 +11129,14 @@ shape	Open	Открытый
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Редактировать оригинал в:
 file-filter	Applications	Приложения
+	Apply Parallel Line Style	Применить стиль параллельных линий
+	Add parallel line	Добавить параллельную линию
+	Dash 4 / 2	Штрих 4 / 2
+	Double	Двойной
+	Inherit	Наследовать
+	Inherit paint	Наследовать цвет
+	Lane:	Линия:
+	Mixed parallel lanes	Смешанные параллельные линии
+	Parallel style:	Стиль параллельных линий:
+	Road	Дорога
+	Triple	Тройной

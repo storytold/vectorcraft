@@ -1408,7 +1408,7 @@ fn same_graphic_style(s: &mut Session, _: &Value) -> Result<Value> {
 // An appearance item takes up to 328 bytes and an effect 64; one search holds a single attribute.
 #[allow(clippy::large_enum_variant)]
 enum Attribute {
-    Item(vectorcraft_doc::AppearanceItem),
+    Item(Box<vectorcraft_doc::AppearanceItem>),
     Effect(vectorcraft_doc::Effect),
 }
 
@@ -1419,11 +1419,11 @@ fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
     let (refn, _) = same_reference(st, cmd)?;
     let ap = &refn.appearance;
     let attr = match (item.and_then(|i| ap.items.get(i)), ap.effects.first()) {
-        (Some(it), _) => Attribute::Item(it.clone()),
+        (Some(it), _) => Attribute::Item(Box::new(it.clone())),
         (None, Some(e)) => Attribute::Effect(e.clone()),
-        (None, None) => {
-            Attribute::Item(ap.items.iter().rev().find(|i| i.is_fill()).cloned().ok_or_else(|| bad(cmd, "the object has no fill, stroke or effect"))?)
-        }
+        (None, None) => Attribute::Item(Box::new(
+            ap.items.iter().rev().find(|i| i.is_fill()).cloned().ok_or_else(|| bad(cmd, "the object has no fill, stroke or effect"))?,
+        )),
     };
     select_where(s, cmd, p, |_, n, _| match &attr {
         Attribute::Item(it) => n.appearance.items.contains(it),

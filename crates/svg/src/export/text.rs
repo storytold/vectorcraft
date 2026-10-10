@@ -107,7 +107,10 @@ impl Writer<'_> {
         let db = vectorcraft_text::FontDb::global();
         let lay = vectorcraft_text::layout(db, t);
         let chars = |w: &mut Self, n: &Node| if outlined { w.text_outlines(n, t, &lay) } else { w.text(n, t, &lay) };
-        let painted = n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
+        let painted = n.appearance.items.iter().any(|item| match item {
+            AppearanceItem::Fill(fill) => fill.visible && !fill.paint.is_none(),
+            AppearanceItem::Stroke(stroke) => stroke.paints_anything(),
+        });
         // Live type with an inside or outside character stroke writes that stroke apart from the
         // text, in the group.
         let apart = !outlined && t.runs.iter().any(|r| aligned(&r.style));

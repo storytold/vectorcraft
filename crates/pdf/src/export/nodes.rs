@@ -620,11 +620,11 @@ impl Exporter<'_> {
                     });
                 }
                 AppearanceItem::Stroke(st) => {
-                    if !st.visible || st.paint.is_none() || st.width <= 0.0 {
+                    if !st.paints_anything() {
                         continue;
                     }
                     self.warn_raster(&st.effects, || "strokes".into());
-                    self.overprinting(s, st.overprint, &st.paint, |ex, s| ex.stroke(s, bp, &path, r, st, page, bounds));
+                    self.composite_stroke(s, bp, &path, r, st, page, bounds);
                 }
             }
         }
@@ -767,6 +767,30 @@ impl Exporter<'_> {
             s.pop();
         }
         true
+    }
+
+    /// Paint a stroke and its lanes, applying overprint separately for each lane's paint.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn composite_stroke(&mut self, s: &mut Surface, bp: &BezPath, path: &Path, r: FillRule, st: &StrokeLayer, page: Rect, bounds: Rect) {
+        if st.sub_lines.is_empty() {
+            self.overprinting(s, st.overprint, &st.paint, |ex, s| ex.stroke(s, bp, path, r, st, page, bounds));
+            return;
+        }
+        let mut base = st.clone();
+        base.sub_lines.clear();
+        if base.paints_anything() {
+            self.overprinting(s, base.overprint, &base.paint, |ex, s| ex.stroke(s, bp, path, r, &base, page, bounds));
+        }
+        for line in st.sub_lines.iter().take(vectorcraft_doc::MAX_SUB_LINES).filter(|line| line.is_valid()) {
+            let sub = st.sub_line_stroke(line);
+            if !sub.paints_anything() {
+                continue;
+            }
+            let Some(offset) = vectorcraft_geom::parallel::parallel_path(bp, line.offset, stroke::OUTLINE_TOL, st.miter_limit) else { continue };
+            let Some(offset_path) = to_path(s, &offset) else { continue };
+            let lane_bounds = bounds.inflate(line.offset.abs(), line.offset.abs());
+            self.overprinting(s, sub.overprint, &sub.paint, |ex, s| ex.stroke(s, &offset, &offset_path, r, &sub, page, lane_bounds));
+        }
     }
 
     /// Paint stroke `st` of the shape `bp` (`path`), whose geometric bounds `bounds` place its

@@ -1,7 +1,7 @@
 use super::apply::{opaque, plan, stroked};
 use super::options::FlattenOptions;
 use super::{
-    Appearance, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, isolated_doc,
+    Appearance, AppearanceItem, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, isolated_doc,
     json, roots_of, shape_node, str_param, targets,
 };
 
@@ -239,7 +239,12 @@ pub fn report(doc: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<Fl
             }
         }
     }
-    let pattern = |n: &Node| n.appearance.items.iter().any(|i| i.visible() && matches!(i.paint(), Paint::Pattern { .. }));
+    let pattern = |n: &Node| {
+        n.appearance.items.iter().any(|item| match item {
+            AppearanceItem::Fill(fill) => fill.visible && matches!(&fill.paint, Paint::Pattern { .. }),
+            AppearanceItem::Stroke(stroke) => stroke.visible && stroke.paints().any(|paint| matches!(paint, Paint::Pattern { .. })),
+        })
+    };
     for f in &plan.flat {
         r.affected.extend(&f.roots);
         r.vector += f.regions.len();

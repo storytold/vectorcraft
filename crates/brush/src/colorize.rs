@@ -285,7 +285,7 @@ fn recolor_solids(n: &mut Node, adjust: &dyn Fn(&Color) -> Option<Color>) {
     for it in &mut n.appearance.items {
         match it {
             AppearanceItem::Fill(f) => recolor_paint(&mut f.paint, adjust),
-            AppearanceItem::Stroke(s) => recolor_paint(&mut s.paint, adjust),
+            AppearanceItem::Stroke(s) => s.paints_mut().for_each(|p| recolor_paint(p, adjust)),
         }
     }
     if let NodeKind::Text(t) = &mut n.kind {
@@ -329,14 +329,18 @@ pub use vectorcraft_doc::symbol_overrides::{instance_art, stain, tint_node};
 /// than 0.
 pub fn art_colors<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> Vec<Color> {
     fn walk(n: &Node, seen: &mut std::collections::HashMap<String, (usize, usize, Color)>) {
-        for it in &n.appearance.items {
-            let (visible, paint) = match it {
-                AppearanceItem::Fill(f) => (f.visible, &f.paint),
-                AppearanceItem::Stroke(s) => (s.visible, &s.paint),
+        for item in &n.appearance.items {
+            let paints: Vec<&Paint> = match item {
+                AppearanceItem::Fill(fill) if fill.visible => vec![&fill.paint],
+                AppearanceItem::Fill(_) => vec![],
+                AppearanceItem::Stroke(stroke) if stroke.visible => stroke.paints().collect(),
+                AppearanceItem::Stroke(_) => vec![],
             };
-            if let (true, Some(c)) = (visible, paint.color()) {
-                let order = seen.len();
-                seen.entry(c.to_hex()).or_insert((0, order, c)).0 += 1;
+            for paint in paints {
+                if let Some(color) = paint.color() {
+                    let order = seen.len();
+                    seen.entry(color.to_hex()).or_insert((0, order, color)).0 += 1;
+                }
             }
         }
         if let NodeKind::Text(t) = &n.kind {

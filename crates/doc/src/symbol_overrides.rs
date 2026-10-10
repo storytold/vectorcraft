@@ -154,13 +154,15 @@ pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
 /// Mix every solid paint under `n` towards `color` by `amount` (0..1): the Symbol Stainer.
 pub fn tint_node(n: &mut Node, color: &Color, amount: f32) {
     let amount = amount.clamp(0.0, 1.0);
-    for it in &mut n.appearance.items {
-        let p = match it {
-            AppearanceItem::Fill(f) => &mut f.paint,
-            AppearanceItem::Stroke(s) => &mut s.paint,
+    for item in &mut n.appearance.items {
+        let paints: Vec<&mut Paint> = match item {
+            AppearanceItem::Fill(fill) => vec![&mut fill.paint],
+            AppearanceItem::Stroke(stroke) => stroke.paints_mut().collect(),
         };
-        if let Paint::Solid { color: c, .. } = p {
-            *p = Paint::solid(c.lerp(color, amount));
+        for paint in paints {
+            if let Paint::Solid { color: c, .. } = paint {
+                *paint = Paint::solid(c.lerp(color, amount));
+            }
         }
     }
     if let NodeKind::Text(t) = &mut n.kind {

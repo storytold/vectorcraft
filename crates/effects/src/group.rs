@@ -802,12 +802,10 @@ fn top_painting_fill(a: &Appearance) -> Option<&AppearanceItem> {
 
 /// Does `item` paint anything?
 pub fn paints(item: &AppearanceItem) -> bool {
-    item.visible()
-        && !item.paint().is_none()
-        && match item {
-            AppearanceItem::Stroke(s) => s.width > 0.0,
-            AppearanceItem::Fill(_) => true,
-        }
+    match item {
+        AppearanceItem::Stroke(stroke) => stroke.paints_anything(),
+        AppearanceItem::Fill(fill) => fill.visible && !fill.paint.is_none(),
+    }
 }
 
 /// Has `n` a visible fill that paints, as the Pathfinder panel's Remove Unpainted Artwork counts it?

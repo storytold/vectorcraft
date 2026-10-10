@@ -10691,3 +10691,14 @@ breakText	Glyphs	Гліфи
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Редагувати оригінал у:
 file-filter	Applications	Програми
+	Apply Parallel Line Style	Застосувати стиль паралельних ліній
+	Add parallel line	Додати паралельну лінію
+	Dash 4 / 2	Штрих 4 / 2
+	Double	Подвійний
+	Inherit	Успадкувати
+	Inherit paint	Успадкувати колір
+	Lane:	Лінія:
+	Mixed parallel lanes	Змішані паралельні лінії
+	Parallel style:	Стиль паралельних ліній:
+	Road	Дорога
+	Triple	Потрійний
