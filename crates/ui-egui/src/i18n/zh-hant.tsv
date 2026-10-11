@@ -10733,6 +10733,10 @@ breakText	Glyphs	字符
 file-filter	Applications	應用程式
 	Apply Parallel Line Style	套用平行線樣式
 	Add parallel line	新增平行線
+	Parallel Lines	平行線
+	Paint:	顏色：
+	Inherit the stroke's cap	繼承線段的端點
+	Expand Parallel Lines	展開平行線
 	Dash 4 / 2	虛線 4 / 2
 	Double	雙線
 	Inherit	繼承

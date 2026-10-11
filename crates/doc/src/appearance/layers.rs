@@ -69,6 +69,9 @@ pub struct SubLine {
     /// An absent value inherits the parent dash; an empty pattern means solid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dash: Option<Dash>,
+    /// An absent value inherits the parent cap; a lane of dots needs a round or projecting cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap: Option<LineCap>,
 }
 
 /// Maximum number of additional lanes attached to one parent stroke.
@@ -264,6 +267,9 @@ impl StrokeLayer {
         stroke.paint = line.paint.clone().unwrap_or_else(|| self.paint.clone());
         if let Some(dash) = &line.dash {
             stroke.dash = Some(dash.clone());
+        }
+        if let Some(cap) = line.cap {
+            stroke.cap = cap;
         }
         stroke
     }
