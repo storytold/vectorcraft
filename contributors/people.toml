@@ -231,3 +231,8 @@ display_name = "Terra854"
 
 [people.technokeys-ai]
 sync_github_name = true
+
+[people.sirj0k3r]
+real_name = "Pedro Ferreira"
+display_name = "sirj0k3r"
+sync_github_name = false
