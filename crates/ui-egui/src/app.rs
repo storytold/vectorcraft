@@ -461,6 +461,11 @@ impl VectorcraftApp {
         self.ticked_pass = Some(ctx.cumulative_pass_nr());
         let lang = self.ui_language();
         i18n::set_current(lang);
+        // Han ideographs follow the interface language: the scripts share the code points and differ
+        // only in the glyph forms, so the language - not the character - picks the face. Every pass,
+        // not only the first: changing the interface language must reach the database too. The setter
+        // is a no-op unless the language changed, and only a real change invalidates the render caches.
+        vectorcraft_text::FontDb::global().set_cjk_preference(vectorcraft_text::CjkPreference::for_language(lang.code()));
         // The engine gives new type the Japanese defaults while the UI is in Japanese.
         if self.session.ui_language.as_deref() != Some(lang.code()) {
             self.session.ui_language = Some(lang.code().to_string());
@@ -833,5 +838,25 @@ fn tone(level: Level) -> Tone {
         Level::Success => Tone::Good,
         Level::Warning => Tone::Warn,
         Level::Error => Tone::Bad,
+    }
+}
+
+/// The Han preference has to follow a language change made after the first frame, so it is set in
+/// `tick_frame` - the per-pass work - next to the interface language it comes from, never behind a
+/// one-shot "fonts installed" branch. (#1424 review)
+#[cfg(test)]
+mod preference_wiring_tests {
+    #[test]
+    fn the_han_preference_is_set_from_the_interface_language_every_pass() {
+        let source = include_str!("app.rs");
+        let tick = source.split("fn tick_frame").nth(1).expect("tick_frame exists");
+        let body = tick.split("\n    }\n").next().expect("tick_frame's body");
+        let language = body.find("i18n::set_current(lang)").expect("tick_frame resolves the language");
+        let call = body.find("set_cjk_preference").expect("tick_frame sets the Han preference");
+        assert!(language < call, "the preference must follow the resolved interface language");
+        assert!(
+            !body.contains("fonts_ready"),
+            "the preference must not sit behind the one-shot fonts_ready branch: a language changed after the first frame would keep the old face"
+        );
     }
 }
