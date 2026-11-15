@@ -336,7 +336,9 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 /// The crop of an export of objects `ids` of `doc` alone ([`isolated`]): the bounds the renderer
 /// measures for what it draws for them, their effects included ([`vectorcraft_render::effect_bounds`];
 /// symbol instances are measured by their art), with what the layers and groups that hold them
-/// apply (a clipping group or layer is measured by its clip), `None` when they have none.
+/// apply: a clipping group or layer that holds only some of its members is measured by its clip
+/// where those members draw ([`crop_of`]), so a small object in a large clip group is cropped to
+/// itself, and objects its clip hides add nothing. `None` when they have none.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
     isolated_art(doc, ids).1
 }
@@ -346,8 +348,42 @@ fn isolated_art(doc: &Document, ids: &[NodeId]) -> (Vec<Arc<Node>>, Option<craft
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let layers = enclosed(doc, &keep, true);
     let symbols = doc.symbol_boxes();
-    let bounds = layers.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));
+    let bounds = layers.iter().filter_map(|l| crop_of(&symbols, l, &keep, None)).reduce(|a, b| a.union(b));
     (layers, bounds)
+}
+
+/// The crop of `n`, a layer or object of [`enclosed`] made from `keep`, inside `within` (the
+/// clips around it, `None` for none): what [`vectorcraft_render::effect_bounds`] measures for it,
+/// except in a layer or group that holds only part of its members (not in `keep` itself) and has
+/// no effects or fills and strokes of its own. Such a container is measured by its members
+/// ([`crop_of`] of each); a clipping one by each member inside its clip, unless its clipping path
+/// is in `keep` or paints, which draws the clip's whole region. Each object is measured on its own
+/// against the clips around it, so objects a clip hides add nothing and two objects on either side
+/// of a clip don't span it. `None` when nothing of `n` shows inside `within`.
+fn crop_of(symbols: &SymbolBoxes, n: &Node, keep: &HashSet<NodeId>, within: Option<craft_geom::Rect>) -> Option<craft_geom::Rect> {
+    // `b` where it shows inside `within`.
+    let inside = |b: craft_geom::Rect| match within {
+        None => Some(b),
+        Some(w) => (b.x0 < w.x1 && w.x0 < b.x1 && b.y0 < w.y1 && w.y0 < b.y1).then(|| b.intersect(w)),
+    };
+    let plain = !keep.contains(&n.id)
+        && n.extras().shaper.is_none()
+        && n.appearance.effects.iter().all(|e| !e.visible)
+        && !vectorcraft_render::effects::has_container_appearance(n);
+    let Some(children) = n.children().filter(|_| plain && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })) else {
+        return inside(vectorcraft_render::effect_bounds(symbols, n)?);
+    };
+    let members = |m: &[Arc<Node>], within| m.iter().filter_map(|c| crop_of(symbols, c, keep, within)).reduce(|a, b| a.union(b));
+    if !n.clips() {
+        return members(children, within);
+    }
+    let (clip, clipped) = children.split_first()?;
+    let paint = clip.clip_paint();
+    let region = inside(vectorcraft_render::effect_bounds(symbols, n)?)?;
+    if keep.contains(&clip.id) || paint.fill.is_some() || paint.stroke.is_some() {
+        return Some(region);
+    }
+    members(clipped, Some(region))
 }
 
 /// Objects `ids` of `doc` alone, each in the layers and groups that hold it ([`enclosed`], made
