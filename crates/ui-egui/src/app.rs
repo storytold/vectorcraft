@@ -29,9 +29,9 @@ use super::i18n::LangExt;
 use super::services::{Services, browsable_url};
 use super::state::SYSTEM_CLIPBOARD_POLL;
 use super::{
-    Arc, AutomationRoots, ControlRequest, Receiver, Session, UiState, VectorcraftApp, View, ViewInfo, background, canvas, chrome, credits, dialogs,
-    edits, export_progress, file_access, file_asks, fileio, font_menu, i18n, io, menus, opening, palette, panel_docking, panels, place, placing,
-    plugin_runs, prefs_dialog, recovery, retype_runs, screen_color, shortcuts, theme, trace_runs, unsaved, updates_ui,
+    Arc, AutomationRoots, ControlRequest, Receiver, Session, UiState, VectorcraftApp, View, ViewInfo, background, canvas, chrome, cloud, credits,
+    dialogs, edits, export_progress, file_access, file_asks, fileio, font_menu, i18n, io, menus, opening, palette, panel_docking, panels, place,
+    placing, plugin_runs, prefs_dialog, recovery, retype_runs, screen_color, shortcuts, theme, trace_runs, unsaved, updates_ui,
 };
 
 mod commands;
@@ -195,6 +195,8 @@ impl VectorcraftApp {
             last_pathfinder: None,
             last_filters: Default::default(),
             character_focus: None,
+            cloud: cloud::CloudFiles::new(),
+            cloud_page: None,
             run_count: 0,
             channel: None,
             deferred_control: None,
@@ -367,6 +369,8 @@ impl VectorcraftApp {
         }
         background::poll(self);
         opening::poll(self);
+        // Answers from the cloud worker, if a backend is connected.
+        cloud::pump(self);
         plugin_runs::poll(self);
         trace_runs::poll(self);
         placing::poll(self);
@@ -714,6 +718,7 @@ impl VectorcraftApp {
         }
         panels::learn::locate::tidy(self, &ctx);
         crate::doc_windows::show(self, ui);
+        cloud::conflict_modal(self, &ctx);
         export_progress::show(self, ui);
         // After every window this pass may open, and before the palette's field takes the keyboard.
         panel_docking::close_overlays_for_modal(self, &ctx);
