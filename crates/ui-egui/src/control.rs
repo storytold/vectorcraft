@@ -32,6 +32,11 @@
 //!   the host; the document keeps its path. No path → `{dataBase64, format, bytes}` (as headless)
 //! - `wait: true` on `app.save` and `app.export`: the file is written before the reply, even with
 //!   Background Save or Background Export on. A `wait` other than true, false or null is refused
+//! - `cloud.status`, `cloud.open`, `cloud.browse {path?}`, `cloud.shared`, `cloud.link`,
+//!   `cloud.openFile {id?|name?}`, `cloud.save`, `cloud.saveAs {folder?, name?}`, `cloud.reload`:
+//!   Open and Save against cloud storage (`crate::cloud`). Every one is refused in a build with no
+//!   service configured. They answer as soon as the job is stated, never when it is done: the
+//!   transfer runs on a worker thread, and `cloud.status` reports what is in flight
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -219,6 +224,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         // for the person at the computer: what asked for it runs again when it answers.
         // PLAN: assumed `file_dialog_kind() -> Option<&'static str>` (files-01:77)
         "fileDialog": app.file_dialog_kind(),
+        // Cloud storage: the account, what is listed, where the open drawing came from and any
+        // transfer in flight. `null` in a build with no service configured.
+        "cloud": crate::cloud::available(app).then(|| crate::cloud::status(app)),
     })
 }
 
@@ -1611,6 +1619,10 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         // As the menu's Quit: `{"pending": "saveChanges"}` while a modified document is asked
         // about; otherwise null, and the host closes the window (#830).
         "app.quit" => wrap(app.run("app.quit", json!({}))),
+        // Cloud storage. Each one states a job and answers at once; the worker reports later, and
+        // `cloud.status` is where that shows up.
+        "cloud.status" | "cloud.open" | "cloud.shared" | "cloud.link" | "cloud.save" | "cloud.reload" => wrap(app.run(&req.method, json!({}))),
+        "cloud.browse" | "cloud.openFile" | "cloud.saveAs" => wrap(app.run(&req.method, if p.is_object() { p.clone() } else { json!({}) })),
         other => err(format!("unknown method `{other}`")),
     }
 }

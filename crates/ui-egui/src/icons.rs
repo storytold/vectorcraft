@@ -118,6 +118,22 @@ pub fn tool_icon(name: &str) -> &'static str {
     }
 }
 
+/// Paint icon `name` into `rect` tinted with `tint`, from a raw painter alone: a Cloud file row
+/// draws through [`egui::Painter`] (`CloudApp::paint_icon`), not a [`Ui`], and the framework's own
+/// icon primitive is resolved from an `Env` this call site does not have. A folder is a filled
+/// rounded rectangle; anything else (a file) is the same shape outlined, which keeps rows glyph-free
+/// but still readable at a glance. This is a placeholder until it draws through the app's own icon
+/// set the way every other icon in the app bar does.
+pub fn paint_with(painter: &egui::Painter, name: &str, rect: egui::Rect, tint: egui::Color32) {
+    let square = rect.shrink(rect.height() * 0.08);
+    let corner = square.height() * 0.15;
+    if name == "dc-folder" {
+        painter.rect_filled(square, corner, tint);
+    } else {
+        painter.rect_stroke(square, corner, egui::Stroke::new(1.5, tint), egui::StrokeKind::Outside);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use craft::ui::primitives::{has_icon, register_app_icons};

@@ -748,6 +748,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                     arrange
                 }),
                 sub("Workspace", crate::workspaces::menu_items(&listed.workspaces)),
+                c("Share…", "cloud.share"),
                 Sep,
                 c("Control", "window.control"),
                 c("Help Bar", "window.helpBar"),

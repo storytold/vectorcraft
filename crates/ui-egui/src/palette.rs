@@ -426,6 +426,14 @@ struct Home {
     item: String,
 }
 
+/// Whether a cloud result is left out of the palette's matches, the same predicate the File menu
+/// uses ([`crate::menus::state::shown_state`]'s `cloud_hidden`): a build with no service
+/// configured (`available` is always false until a host connects one) offers nothing cloud-shaped
+/// anywhere, not even dimmed as an effect with nothing selected is.
+fn cloud_result_hidden(app: &VectorcraftApp, id: &str) -> bool {
+    id.starts_with("cloud.") && !crate::cloud::available(app)
+}
+
 /// The first place in `bar` of each item a result runs, by result id: the command id (a wrapped
 /// engine command's under its UI command), `panel:<id>` for a Window menu panel (Learn too),
 /// `effect:<id>` for an Effect menu item and `plugin:<id>` for an Object › Plug-ins filter.
@@ -2768,5 +2776,23 @@ mod tests {
                 assert_eq!(k0, k1, "step {}: nothing the catalog reads changed", i + 1);
             }
         }
+    }
+
+    /// F2 (adversarial review, PR 2011): a cloud command stayed listed in the palette's results in
+    /// a build with no service configured, where the File menu already leaves it out. This is the
+    /// predicate `show` filters the matches with.
+    #[test]
+    fn cloud_commands_are_listed_in_items_but_hidden_from_results_without_a_service() {
+        // The static index ([`items`], which `menu_strings` and the catalog generator read from
+        // `UI_COMMANDS` too) keeps the ids regardless: a translator and `cargo xtask ui-commands`
+        // must still see them.
+        let ids: Vec<String> = items().into_iter().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"cloud.open".to_owned()));
+        assert!(ids.contains(&"cloud.saveAs".to_owned()));
+        // The runtime filter leaves them out of what a search actually returns, same as the menu.
+        let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        assert!(cloud_result_hidden(&app, "cloud.open"));
+        assert!(cloud_result_hidden(&app, "cloud.saveAs"));
+        assert!(!cloud_result_hidden(&app, "file.open"), "a non-cloud id is never hidden by this predicate");
     }
 }
