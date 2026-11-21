@@ -7411,7 +7411,6 @@ axis	Y Axis	Y-Achse
 	Up Arrow	Up Arrow
 	Down Arrow	Down Arrow
 	Bidirectional	Bidirectional
-	Chevron	Chevron
 	Nature Icons	Natur-Icons
 	Tree	Baum
 	Leaf	Blatt
@@ -7935,7 +7934,6 @@ arrowhead	Feather	Feder
 	Half Arrow (right)	Halber Pfeil (rechts)
 	Double Bar	Doppelbalken
 	Dot on Bar	Punkt auf Balken
-	Chevron	Winkel
 	Plus	Plus
 	Hexagon (open)	Sechseck (offen)
 	Tag	Etikett
@@ -7949,7 +7947,6 @@ arrowhead	Feather	Feder
 	Swallowtail	Schwalbenschwanz
 	Bracket	Klammer
 	Fork	Gabel
-	Leaf	Blatt
 	Kite	Drachen
 	Triangle to Bar	Dreieck zu Balken
 	Oval	Oval
