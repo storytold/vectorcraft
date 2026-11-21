@@ -1121,6 +1121,28 @@ fn tool_icons() -> SymbolLibrary {
     )
 }
 
+
+fn poly(coords: &[(f64, f64)]) -> PathData {
+    let points: Vec<Point> = coords.iter().map(|&(x, y)| Point::new(x, y)).collect();
+    PathData::single(SubPath::polyline(&points, true))
+}
+
+
+fn solid_icons<'a>(name: &str, icons: impl IntoIterator<Item = (&'a str, PathData, &'a str)>) -> SymbolLibrary {
+    let mut doc = Document::new(100.0, 100.0);
+    for (sym_name, path, hex) in icons {
+        let fill = Color::from_hex(hex).unwrap_or(Color::BLACK);
+        let edge = fill.lerp(&Color::BLACK, 0.35);
+        let id = doc.alloc_id();
+        let art = Node::path(id, path, Appearance::basic(Paint::solid(fill), Paint::solid(edge), 1.25));
+        let Ok((art, size, _)) = normalize(art) else { continue };
+        doc.symbols.push(Symbol { dynamic: false, name: sym_name.into(), art: Arc::new(art) });
+        set_natural_size(&mut doc, sym_name, Some(size));
+    }
+    doc.title = name.into();
+    SymbolLibrary { name: name.into(), doc }
+}
+
 fn builtin_info(b: &BuiltinSymbolLibrary) -> LibraryInfo {
     LibraryInfo { id: b.id.into(), name: b.name.into(), category: "builtIn" }
 }
