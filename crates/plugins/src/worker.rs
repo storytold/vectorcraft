@@ -139,6 +139,7 @@ fn limits_json(l: &Limits) -> Value {
         "heavyWallTimeMs": l.heavy_wall_time_ms,
         "exportFuel": l.export_fuel,
         "exportWallTimeMs": l.export_wall_time_ms,
+        "heavyExportFuel": l.heavy_export_fuel,
     })
 }
 
@@ -158,6 +159,7 @@ fn limits_from(v: &Value) -> Option<Limits> {
         heavy_wall_time_ms: n("heavyWallTimeMs")?,
         export_fuel: n("exportFuel")?,
         export_wall_time_ms: n("exportWallTimeMs")?,
+        heavy_export_fuel: n("heavyExportFuel")?,
     })
 }
 
