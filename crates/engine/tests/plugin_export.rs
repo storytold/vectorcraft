@@ -266,6 +266,28 @@ fn declines_and_bad_output_write_nothing_and_warnings_come_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An export a limit stops says which plug-in and which limit stopped it, and what this export had
+/// of that limit: here one that never returns, held to a small instruction budget, to a time
+/// budget that has passed at the first check between two slices, and to 1,500 ms, which reads in
+/// exact seconds. Nothing is written.
+#[test]
+fn an_export_past_a_limit_names_the_plug_in_and_the_limit() {
+    use vectorcraft_plugins::{Limits, Plugin, registry};
+    let cases = [
+        ("test.stop.fuel", Limits { export_fuel: 1_000_000, ..Limits::default() }, "instruction budget ("),
+        ("test.stop.time", Limits { export_fuel: 1_000_000_000, export_wall_time_ms: 0, ..Limits::default() }, "time budget ("),
+        ("test.stop.clock", Limits { export_fuel: 1_000_000_000_000, export_wall_time_ms: 1_500, ..Limits::default() }, "(1.5 s for this export)"),
+    ];
+    let mut s = session();
+    for (id, limits, why) in &cases {
+        let wasm = wat::parse_str(tpl::module(&tpl::exporter(id, r#"["tlm"]"#, "{}"), "(loop $l (br $l)) (i64.const 0)", "", 1)).unwrap();
+        registry::install(Plugin::load(&wasm, limits.clone()).unwrap()).unwrap();
+        let e = s.execute("document.export", &json!({"format": format!("plugin.{id}")})).unwrap_err().to_string();
+        registry::remove(id);
+        assert!(e.contains(&format!("“Test {id}”")) && e.contains(why) && e.contains("no file was written"), "{id}: {e}");
+    }
+}
+
 /// Background Export's Cancel stops an exporter between two slices of its budget: here one that
 /// never returns after it reports its first step, cancelled when that report arrives, so the cancel
 /// lands while it is running.
