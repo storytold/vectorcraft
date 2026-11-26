@@ -22,19 +22,20 @@ mod tests;
 const PIXELS_PER_INCH: f64 = 72.0;
 
 /// The units a right click on the rulers offers, in the order of the document's units.
-const UNITS: [UnitKind; 9] = [
+const UNITS: [UnitKind; Unit::ALL.len()] = [
     UnitKind::Points,
     UnitKind::Picas,
     UnitKind::Inches,
     UnitKind::Millimetres,
     UnitKind::Centimetres,
     UnitKind::Pixels,
-    UnitKind::Feet,
+    UnitKind::FeetInches,
     UnitKind::Metres,
     UnitKind::Yards,
+    UnitKind::Feet,
 ];
 
-/// The framework's unit kind of a document unit. Feet and Feet-Inches both count feet.
+/// The framework's unit kind of a document unit.
 pub(crate) fn unit_kind(unit: Unit) -> UnitKind {
     match unit {
         Unit::Points => UnitKind::Points,
@@ -43,7 +44,8 @@ pub(crate) fn unit_kind(unit: Unit) -> UnitKind {
         Unit::Millimeters => UnitKind::Millimetres,
         Unit::Centimeters => UnitKind::Centimetres,
         Unit::Pixels => UnitKind::Pixels,
-        Unit::FeetInches | Unit::Feet => UnitKind::Feet,
+        Unit::FeetInches => UnitKind::FeetInches,
+        Unit::Feet => UnitKind::Feet,
         Unit::Yards => UnitKind::Yards,
         Unit::Meters => UnitKind::Metres,
         Unit::Q => UnitKind::Q,
@@ -51,9 +53,9 @@ pub(crate) fn unit_kind(unit: Unit) -> UnitKind {
     }
 }
 
-/// The document unit a ruler menu row stands for. Searched from the end so Feet, not Feet-Inches, answers Feet.
+/// The document unit a ruler menu row stands for.
 fn unit_of(kind: UnitKind) -> Option<Unit> {
-    Unit::ALL.iter().rev().copied().find(|unit| unit_kind(*unit) == kind)
+    Unit::ALL.into_iter().find(|unit| unit_kind(*unit) == kind)
 }
 
 /// Length fields use [`Unit::decimals`] for document units and the framework's maximum for other values of `kind`.
