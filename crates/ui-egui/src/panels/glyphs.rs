@@ -15,6 +15,8 @@
 //! as one of its alternates in its word. A glyph no feature reaches whose name does not belong to
 //! another letter is applied as a glyph choice, which may not join. Other glyphs are drawn dimmed,
 //! and their notes say why they cannot be applied to the selection.
+//! A right-click on a character offers Insert Glyph. A right-click on a glyph without a
+//! character offers Apply Alternate. Both use the same text target as double-click or Enter.
 //! With Show East Asian Options, the panel menu sets the selected characters' East Asian glyph
 //! form ([`menu_rows`]).
 //! After the framework's categories, the Show menu lists the OpenType categories the browsed font
@@ -24,10 +26,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use craft::font_manager::glyphs::{CATEGORIES, CellInfo, GlyphCell, GlyphSource, GlyphsPanel, GlyphsWords};
+use craft::font_manager::glyphs::{CATEGORIES, CellInfo, GlyphCell, GlyphCellMenu, GlyphSource, GlyphsPanel, GlyphsWords};
 use craft::keymap::CommandRef;
-use craft::ui::contract::Bind;
-use craft::ui::menu::PanelRow;
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
 use egui::{Color32, ColorImage, Ui};
@@ -483,12 +485,37 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if out.font_changed {
         app.ui.glyphs_font = Some((family, style));
     }
-    if let Some(cell) = out.activated {
+    let menu_cell = out
+        .menu
+        .as_ref()
+        .filter(|menu| !out.font_changed && cell_menu(ui, &source, can_insert, menu))
+        .map(|menu| menu.cell);
+    if let Some(cell) = menu_cell.or(out.activated) {
         activate(app, cell);
     }
     if let Some(pick) = out.alternate {
         pick_alternate(app, pick.cell, pick.glyph);
     }
+}
+
+/// Offer the action for the clicked cell using the grid's face and text context for this pass.
+fn cell_menu(ui: &mut Ui, source: &VcGlyphs<'_>, can_insert: bool, menu: &GlyphCellMenu) -> bool {
+    let Some(face) = &source.face else { return false };
+    let (label, enabled) = match menu.cell {
+        GlyphCell::Char(c) => (tl!("Insert Glyph"), source.listing.is_none() && gid_of(face, c).is_some()),
+        GlyphCell::Glyph(gid) => {
+            let applies = match &source.listing {
+                Some(listing) => listing.variants.iter().any(|variant| variant.gid == gid),
+                None => source.fit.as_ref().is_some_and(|fit| fit.pick(face, gid).is_some()),
+            };
+            (tl!("Apply Alternate"), applies)
+        }
+        _ => return false,
+    };
+    Menu::context(label, &menu.opener)
+        .show(ui, |ui, _| MenuItem::new(label).enabled(can_insert && enabled).show(ui).ran)
+        .inner
+        .unwrap_or(false)
 }
 
 /// A double-click or Enter on `cell`: insert the character (its letter for an Arabic presentation
