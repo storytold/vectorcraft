@@ -1007,6 +1007,46 @@ fn color_and_features_preview_cancel_commit_and_new_style() {
     assert!(t.runs.iter().all(|r| r.style.style_name.as_deref() == Some("Body")));
 }
 
+/// Character Color's Fill and Stroke: a paint highlighted with the arrow keys changes no field and leaves the
+/// document as it was, Escape closes the list with the dialog open and nothing changed, and Enter sets the paint.
+#[test]
+fn a_highlighted_character_color_paint_applies_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    for (name, key) in [("Fill", "fill"), ("Stroke", "stroke")] {
+        let mut app = app();
+        styled(&mut app, json!({"size": 24.0}), "Text");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app(), "Body");
+        set::<Existing>(&panel.app(), "tab", json!("color"));
+        panel.frame();
+        panel.frame();
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            (fields::<Existing>(&app), app.session.doc().unwrap().doc.clone())
+        };
+        let before = state(&panel);
+        panel.click_role(name, Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "a highlighted {name} paint changes nothing");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open::<Existing>(&panel.app()), "Escape closes the {name} list, not the dialog");
+        assert_eq!(state(&panel), before, "Escape leaves {name} as it was");
+        panel.click_role(name, Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open::<Existing>(&panel.app()), "Enter in the {name} list keeps the dialog open");
+        assert_ne!(state(&panel).0[key], before.0[key], "Enter sets the {name} paint");
+    }
+}
+
 /// A size or leading below the minimum is refused by OK and runs no preview.
 #[test]
 fn size_and_leading_below_minimum_do_not_preview_or_commit() {

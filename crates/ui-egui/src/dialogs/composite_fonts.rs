@@ -604,7 +604,7 @@ impl CompositeFontsDialog {
                             }
                         })
                         .cell_field(STYLE, style, move |out| {
-                            if let Some(style) = out.value().cloned() {
+                            if let Some(style) = out.events.committed().cloned() {
                                 edits.borrow_mut().push((at, PartEdit::Style(style)));
                             }
                         });
