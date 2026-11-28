@@ -561,6 +561,14 @@ pub const FORMATS: &[Format] = &[
     // Layered raster `.pcraft` documents, read by `pcraftread` as one image: the full-size
     // composite, the layers combined, or the preview with a note. Exports don't write them.
     reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true),
+    // FreeHand templates share the drawing format. Never written.
+    reader(
+        "freehand",
+        "FreeHand",
+        &["fh", "fh3", "fh4", "fh5", "fh7", "fh8", "fh9", "fh10", "fh11", "ft8", "ft9", "ft10", "ft11"],
+        "application/x-freehand",
+        false,
+    ),
 ];
 
 /// Every extension `document.open` reads (the "All readable files" filter of open dialogs).
@@ -622,6 +630,19 @@ pub const OPEN_EXTS: &[&str] = &[
     "cdt",
     "cmx",
     "pcraft",
+    "fh",
+    "fh3",
+    "fh4",
+    "fh5",
+    "fh7",
+    "fh8",
+    "fh9",
+    "fh10",
+    "fh11",
+    "ft8",
+    "ft9",
+    "ft10",
+    "ft11",
 ];
 
 /// Extensions in [`OPEN_EXTS`] the packaging declares no type for: Photoshop documents belong to
@@ -724,6 +745,19 @@ pub const PLACE_EXTS: &[&str] = &[
     "cdt",
     "cmx",
     "pcraft",
+    "fh",
+    "fh3",
+    "fh4",
+    "fh5",
+    "fh7",
+    "fh8",
+    "fh9",
+    "fh10",
+    "fh11",
+    "ft8",
+    "ft9",
+    "ft10",
+    "ft11",
     "txt",
     "rtf",
     "docx",
