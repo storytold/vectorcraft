@@ -975,7 +975,7 @@ fn export_and_import_preferences_buttons_round_trip() {
 fn import_preferences_of_a_bad_file_changes_nothing() {
     let dir = temp_folder("prefs-bad-file");
     let path = dir.join("newer.json");
-    std::fs::write(&path, r#"{"format": "vectorcraft-preferences", "version": 2, "prefs": {"uiAccent": "pink"}}"#).unwrap();
+    std::fs::write(&path, r#"{"format": "vectorcraft-preferences", "version": 3, "prefs": {"uiAccent": "pink"}}"#).unwrap();
     let path = path.to_string_lossy().into_owned();
     let mut a = app_with_files();
     let before = a.session.prefs.to_json();
