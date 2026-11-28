@@ -1727,17 +1727,8 @@ impl RubyFields {
         let mut f = Self::default();
         if let Some(r) = span {
             f.reading.clone_from(&r.text);
-            f.position = match r.position {
-                RubyPosition::Above => "above",
-                RubyPosition::Below => "below",
-            }
-            .into();
-            f.align = match r.align {
-                RubyAlign::Center => "center",
-                RubyAlign::Start => "start",
-                RubyAlign::End => "end",
-            }
-            .into();
+            f.position = ruby_position_id(r.position).into();
+            f.align = ruby_align_id(r.align).into();
             f.size = r.safe_size_percent();
             f.overhang = r.overhang;
         }
@@ -1773,12 +1764,31 @@ fn ruby_in(t: &TextObject, a: usize, b: usize) -> Option<&RubySpan> {
     t.ruby_in(a, b).next()
 }
 
-/// Whether `a..b` is exactly one ruby span: an option edit can re-apply it in place, without
-/// dropping another reading under the selection or changing the span's range. Apply replaces the
-/// ruby over the selection when it is not.
-fn ruby_covers(t: &TextObject, a: usize, b: usize) -> bool {
-    let mut spans = t.ruby_in(a, b);
-    spans.next().is_some_and(|r| r.start == a && r.end == b) && spans.next().is_none()
+/// `position` as `type.ruby` takes it.
+fn ruby_position_id(position: RubyPosition) -> &'static str {
+    match position {
+        RubyPosition::Above => "above",
+        RubyPosition::Below => "below",
+    }
+}
+
+/// `align` as `type.ruby` takes it.
+fn ruby_align_id(align: RubyAlign) -> &'static str {
+    match align {
+        RubyAlign::Center => "center",
+        RubyAlign::Start => "start",
+        RubyAlign::End => "end",
+    }
+}
+
+/// One option the section changes on its own, without the reading: `type.ruby`'s `optionsOnly`
+/// sets it on every reading under the selection and leaves their readings and ranges alone.
+#[derive(Clone, Copy)]
+enum RubyOption {
+    Position(&'static str),
+    Align(&'static str),
+    Size(f64),
+    Overhang(bool),
 }
 
 /// The selection and ruby the section's fields were built from.
@@ -1802,22 +1812,39 @@ fn ruby_params(id: NodeId, a: usize, b: usize, f: &RubyFields, remove: bool) -> 
     p
 }
 
-/// Draw the Ruby section: the reading over the selected characters, its position, alignment,
-/// size and overhang, with Apply and Remove. Every action goes through `type.ruby` in one undo
-/// step; the fields follow the selection and the ruby it covers. An option edit re-applies the
-/// ruby only when it is the one span over exactly the selection; Apply replaces the ruby over
-/// the selection.
+/// The `type.ruby` params of an option edit: the one option changed and `optionsOnly`, so every
+/// reading under `a..b` takes it without a reading being replaced or merged into another.
+fn ruby_option_params(id: NodeId, a: usize, b: usize, option: RubyOption) -> Value {
+    let mut p = json!({"id": id.0, "start": a, "end": b, "optionsOnly": true});
+    match option {
+        RubyOption::Position(value) => p["position"] = json!(value),
+        RubyOption::Align(value) => p["align"] = json!(value),
+        RubyOption::Size(value) => p["size"] = json!(value),
+        RubyOption::Overhang(value) => p["overhang"] = json!(value),
+    }
+    p
+}
+
 /// A dim secondary label, as the section's field labels and the applied mark draw.
 fn dim_label(ui: &mut Ui, text: &str) {
     ui.label(egui::RichText::new(text).weak());
 }
 
+/// Draw the Ruby section: the reading over the selected characters, its position, alignment, size
+/// and overhang, with Apply and Remove. Every action goes through `type.ruby` in one undo step; the
+/// fields follow the selection and the first ruby under it. An option edit sets that option on
+/// every reading under the selection, each keeping its reading and its range (`optionsOnly`); Apply
+/// replaces the ruby over the selection with the reading and options shown.
 fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some((id, a, b)) = ruby_target(app) else { return };
-    let (span, auto_apply) = app.session.active().and_then(|st| st.doc.node(id)).map_or((None, false), |n| match &n.kind {
-        NodeKind::Text(t) => (ruby_in(t, a, b).cloned(), ruby_covers(t, a, b)),
-        _ => (None, false),
+    // The readings the selection touches, as they are before this frame's edit: their first one
+    // fills the fields, and an option edit goes to every one of them. Cloned, since the commands
+    // below take the app mutably.
+    let under: Vec<RubySpan> = app.session.active().and_then(|st| st.doc.node(id)).map_or_else(Vec::new, |n| match &n.kind {
+        NodeKind::Text(t) => t.ruby_in(a, b).cloned().collect(),
+        _ => Vec::new(),
     });
+    let span = under.first().cloned();
     let key = ruby_sync_key(id, a, b, span.as_ref());
     let mut f = pstate::<RubyFields>(ui.ctx(), "ruby-fields");
     if f.synced != key {
@@ -1832,6 +1859,7 @@ fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             dim_label(ui, tl!("applied"));
         }
     });
+    let mut option: Option<RubyOption> = None;
     let mut apply = false;
     ui.horizontal(|ui| {
         dim_label(ui, &format!("{}:", tl!("Reading")));
@@ -1846,7 +1874,11 @@ fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             let value = if text.as_str() == tl!("Below") { "below" } else { "above" };
             if f.position != value {
                 f.position = value.into();
-                apply = auto_apply;
+                // Every reading under the selection takes it; a selection without one takes it
+                // when Apply writes the reading.
+                if under.iter().any(|r| ruby_position_id(r.position) != value) {
+                    option = Some(RubyOption::Position(value));
+                }
             }
         }
         dim_label(ui, &format!("{}:", tl!("Align")));
@@ -1872,7 +1904,9 @@ fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             };
             if f.align != value {
                 f.align = value.into();
-                apply = auto_apply;
+                if under.iter().any(|r| ruby_align_id(r.align) != value) {
+                    option = Some(RubyOption::Align(value));
+                }
             }
         }
     });
@@ -1880,12 +1914,12 @@ fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         dim_label(ui, &format!("{}:", tl!("Size")));
         let size = ui.add(egui::DragValue::new(&mut f.size).range(1.0..=100.0).speed(1.0).suffix("%"));
         // Dragging sets the value as it goes and ends here; typed, it commits on Enter or focus
-        // loss. Apply then, unless it is already the ruby's size.
-        if (size.drag_stopped() || size.lost_focus()) && auto_apply && span.as_ref().is_some_and(|r| r.safe_size_percent() != f.size) {
-            apply = true;
+        // loss. The size then goes to every reading under the selection, unless they all have it.
+        if (size.drag_stopped() || size.lost_focus()) && under.iter().any(|r| r.safe_size_percent() != f.size) {
+            option = Some(RubyOption::Size(f.size));
         }
-        if ui.checkbox(&mut f.overhang, tl!("Overhang")).changed() && auto_apply {
-            apply = true;
+        if ui.checkbox(&mut f.overhang, tl!("Overhang")).changed() && under.iter().any(|r| r.overhang != f.overhang) {
+            option = Some(RubyOption::Overhang(f.overhang));
         }
     });
     let remove = ui
@@ -1900,13 +1934,28 @@ fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             remove
         })
         .inner;
-    if remove || apply {
+    // Apply replaces the ruby over the selection with the reading and options shown; Remove takes
+    // the ruby off it; an option edit sends only that option (`optionsOnly`), so the readings under
+    // the selection keep their readings and ranges instead of collapsing into one.
+    let params = if remove {
+        Some(ruby_params(id, a, b, &f, true))
+    } else if apply {
+        Some(ruby_params(id, a, b, &f, false))
+    } else {
+        option.map(|option| ruby_option_params(id, a, b, option))
+    };
+    if let Some(params) = params {
         // A typing session is its own undo step; the ruby command is the next one.
         end_typing(app);
-        if remove {
-            app.run("type.ruby", ruby_params(id, a, b, &f, true)).ok();
-        } else {
-            app.run("type.ruby", ruby_params(id, a, b, &f, false)).ok();
+        app.run("type.ruby", params).ok();
+        // An option edit changes no reading and no range, so the fields need no reload: the values
+        // they show are the ruby's now, and a reading typed but not applied yet stays in its field.
+        if option.is_some() && !apply && !remove {
+            let first = app.session.active().and_then(|st| st.doc.node(id)).and_then(|n| match &n.kind {
+                NodeKind::Text(t) => ruby_in(t, a, b).cloned(),
+                _ => None,
+            });
+            f.synced = ruby_sync_key(id, a, b, first.as_ref());
         }
     }
     set_pstate(ui.ctx(), "ruby-fields", f);
