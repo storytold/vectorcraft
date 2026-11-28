@@ -1,6 +1,8 @@
 //! Headless frames of panel rows that the framework lays out: controls side by side stay inside the panel's width.
 
-use super::tests_appearance::app_with_rect;
+use serde_json::json;
+
+use super::tests_appearance::{app_with_rect, run};
 use super::*;
 use crate::panel_docking::PANEL_MIN_WIDTH;
 use crate::tests::panel_harness::{Panel, Place, ROOM, floated};
@@ -112,6 +114,31 @@ fn the_appearance_swatches_and_labels_line_up() {
     for name in ["Stroke:", "Fill:"] {
         let at = panel.rect(name);
         assert!((at.left() - opacity.left()).abs() < 1.0, "Opacity: at {opacity:?} does not start where {name} at {at:?} does");
+    }
+}
+
+#[test]
+fn the_fill_swatch_lines_up_with_a_dashed_stroke_that_has_a_profile() {
+    let mut panel = Panel::new(app_with_rect(), appearance::show);
+    run(&mut panel.app(), "stroke.set", json!({"dash": [4, 2], "profile": "lens"}));
+    panel.frame();
+    assert!(panel.shows("Dashed"), "the stroke row shows no notes");
+    let (stroke, fill) = (panel.rect("Stroke swatch"), panel.rect("Fill swatch"));
+    assert!((stroke.left() - fill.left()).abs() < 1.0, "the stroke swatch at {stroke:?} and the fill swatch at {fill:?} are in different columns");
+}
+
+#[test]
+fn long_stroke_notes_stay_inside_a_narrow_appearance_panel() {
+    let mut panel = Panel::new(app_with_rect(), appearance::show);
+    let name = "A calligraphic brush with a very long name for the notes";
+    run(&mut panel.app(), "brush.new", json!({"type": "calligraphic", "name": name}));
+    run(&mut panel.app(), "brush.apply", json!({"name": name}));
+    run(&mut panel.app(), "stroke.set", json!({"dash": [4, 2]}));
+    panel.room(egui::vec2(PANEL_MIN_WIDTH, ROOM.y)).frame();
+    let (stroke, fill) = (panel.rect("Stroke swatch"), panel.rect("Fill swatch"));
+    assert!((stroke.left() - fill.left()).abs() < 1.0, "the stroke swatch at {stroke:?} and the fill swatch at {fill:?} are in different columns");
+    for at in [stroke, fill] {
+        assert!(at.right() <= PANEL_MIN_WIDTH, "the swatch at {at:?} runs past the {PANEL_MIN_WIDTH} pt panel");
     }
 }
 
