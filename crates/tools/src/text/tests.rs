@@ -703,6 +703,42 @@ fn split_caret_overlay_follows_the_active_run_and_the_object_transform() {
     }
 }
 
+/// A paired bidi caret does not change which logical neighbor Backspace or Delete removes.
+#[test]
+fn split_caret_keeps_backspace_and_delete_on_logical_neighbors() {
+    for (at, pressed, expected, caret) in [
+        (1, ToolKey::Backspace, "אבz", 0),
+        (1, ToolKey::Delete, "aבz", 1),
+        ("aאב".len(), ToolKey::Backspace, "aאz", "aא".len()),
+        ("aאב".len(), ToolKey::Delete, "aאב", "aאב".len()),
+    ] {
+        let (mut d, id, mut tool) = editing("aאבz");
+        tool.caret = at;
+        tool.anchor = at;
+        let (sel, p) = (Selection::default(), paint());
+        let overlays = tool.overlays(&cx(&d, &sel, &p));
+        let paired: Vec<_> = overlays
+            .iter()
+            .filter_map(|overlay| match overlay {
+                Overlay::SplitCaret { a, b, other_a, other_b, .. } => Some((*a, *b, *other_a, *other_b)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paired.len(), 1, "{pressed:?} at {at}: the paired caret must be present before the key");
+        assert!(
+            paired.iter().all(|(a, b, other_a, other_b)| a != b && other_a != other_b && (a, b) != (other_a, other_b)),
+            "{pressed:?} at {at}: both visible caret segments are nonempty and distinct"
+        );
+        assert!(!overlays.iter().any(|overlay| matches!(overlay, Overlay::Caret { .. })), "not a single-caret fallback");
+        assert_eq!(tool.sel(), (at, at), "the visible pair leaves one collapsed logical insertion point");
+        let snapshot = d.clone();
+        let actions = key(&mut tool, &d, pressed, Mods::default());
+        apply(&mut d, &snapshot, &actions);
+        assert_eq!(plain_of(&d, id), expected, "{pressed:?} at {at}: remove the logical neighbor, not the visually adjacent glyph");
+        assert_eq!(tool.sel(), (caret, caret), "{pressed:?} at {at}: keep the logical insertion point after deletion");
+    }
+}
+
 #[test]
 fn drag_selects_and_overlay_highlights() {
     let (d, id, mut tool) = editing("Select me please");
