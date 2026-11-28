@@ -511,7 +511,7 @@ impl StackDialog for FindFontDialog {
                 .map_or_else(String::new, |f| format!("{} {} ({})", f["family"].as_str().unwrap_or(""), f["style"].as_str().unwrap_or(""), f["runs"]))
         };
         let row_text = |at: usize| shown.get(at).and_then(|&i| rows.get(i)).map_or_else(String::new, |r| row_label(&r.family, &r.style));
-        let out = Dialog::new(tl!("Find Font").to_string()).buttons(buttons).show(ui, |ui, _| {
+        let out = Dialog::new(tl!("Find Font").to_string()).buttons(buttons).close_on_enter(true).show(ui, |ui, _| {
             Stack::new().show(ui, |ui, _| {
                 crate::panels::section(heading.clone()).show(ui, |ui, _| {
                     let docs = Lines { len: count, text: &doc_text };
@@ -529,7 +529,7 @@ impl StackDialog for FindFontDialog {
                 crate::panels::section(tl!("Replace With Font").to_string()).show(ui, |ui, _| {
                     Field::new(tl!("Replace With Font From").to_string()).show(ui, |ui, _| {
                         let edit = Select::new(tl!("Replace With Font From").to_string(), Bind::given(source), &source_entries).show(ui);
-                        new_source = edit.events.value().copied();
+                        new_source = edit.events.committed().copied();
                     });
                     let edit = TextField::search(tl!("Search").to_string(), Bind::given(self.search.clone())).show(ui);
                     new_search = edit.events.value().cloned();
@@ -544,7 +544,7 @@ impl StackDialog for FindFontDialog {
                 });
                 Field::new(tl!("Find In").to_string()).show(ui, |ui, _| {
                     let edit = Select::new(tl!("Find In").to_string(), Bind::given(find_in), &find_in_entries).show(ui);
-                    new_find_in = edit.events.value().copied();
+                    new_find_in = edit.events.committed().copied();
                 });
             });
         });
@@ -1013,6 +1013,48 @@ mod tests {
         // PLAN: files-w11 owns Missing Fonts' hosted type; its test asserts the search there
     }
 
+    /// Replace With Font From and Find In: an entry highlighted with the arrow keys changes no choice, Escape closes
+    /// the list with the dialog open and nothing changed, and Enter applies the entry.
+    #[test]
+    fn a_highlighted_source_or_find_in_applies_only_once_it_is_chosen() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        use crate::tests::panel_harness::Panel;
+
+        // Replace With Font From opens on System, its last entry, and Find In on Document, its first.
+        for (name, step) in [("Replace With Font From", Key::ArrowUp), ("Find In", Key::ArrowDown)] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+            app.session.execute("text.create", &json!({"x": 10, "y": 40, "text": "Hi", "font": "Inter"})).unwrap();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1280.0, 1100.0));
+            open(&mut panel.app());
+            panel.frame();
+            panel.frame();
+            let state = |panel: &Panel| {
+                let d = opened(&panel.app());
+                (d.replace_from, d.find_in)
+            };
+            let before = state(&panel);
+            assert_eq!(before, ("system".to_string(), "document".to_string()));
+            panel.click_role(name, Role::COMBO_BOX);
+            panel.key(step, Modifiers::NONE);
+            panel.frame();
+            assert_eq!(state(&panel), before, "a highlighted {name} entry changes no choice");
+            panel.key(Key::Escape, Modifiers::NONE);
+            panel.frame();
+            assert!(panel.app().dialogs().unwrap().with(|host| host.is_open::<FindFontDialog>()), "Escape closes the {name} list, not the dialog");
+            assert_eq!(state(&panel), before, "Escape leaves {name} as it was");
+            panel.click_role(name, Role::COMBO_BOX);
+            panel.key(step, Modifiers::NONE);
+            panel.key(Key::Enter, Modifiers::NONE);
+            panel.frame();
+            assert!(panel.app().dialogs().unwrap().with(|host| host.is_open::<FindFontDialog>()), "Enter in the {name} list keeps the dialog open");
+            assert_ne!(state(&panel), before, "Enter applies the {name} entry");
+        }
+    }
+
     /// `f`'s answer, read while the font menu held still: tests running alongside add fonts to
     /// the shared database and lend it composite fonts.
     fn while_fonts_hold<T>(mut f: impl FnMut() -> T) -> T {
@@ -1461,6 +1503,28 @@ mod tests {
         let (_, offered) = document_fonts(&mut app, true);
         assert_current(&mut app, true, offered, "the composite font taken out");
         assert_eq!(row(&app)["status"], "missing");
+    }
+
+    /// Enter in the field that has the focus is Done: the dialog closes, and no Find or Change runs.
+    #[test]
+    fn enter_is_done() {
+        let mut app = new_app();
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        app.session.execute("text.create", &json!({"x": 10, "y": 40, "text": "Hi", "font": "Inter"})).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let is_open = |app: &VectorcraftApp| app.dialogs().unwrap().with(|host| host.get::<FindFontDialog>().is_some());
+        open(&mut app);
+        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+        assert!(is_open(&app));
+        assert!(ctx.memory(|m| m.focused()).is_some(), "a field of the dialog has the focus");
+        let undo = app.session.active().unwrap().history.undo.len();
+        let key = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![key(true)]);
+        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![key(false)]);
+        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+        assert!(!is_open(&app), "Enter closes Find Font");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "Enter changes no font");
     }
 
     /// Another document in front, and pattern editing entered and canceled, each give the list of
