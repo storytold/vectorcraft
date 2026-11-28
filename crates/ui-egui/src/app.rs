@@ -140,7 +140,7 @@ impl VectorcraftApp {
                 momentary: None,
                 selection_box: None,
                 selection_bounds: None,
-                content_bounds: None,
+                content_bounds: Vec::new(),
                 variable_rows: None,
                 three_d_exportable: None,
                 pixel_aligned: None,
