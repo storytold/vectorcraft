@@ -1076,7 +1076,13 @@ fn tint6(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     x.c.skip(2)?;
     let _name = x.c.id()?;
     let rgb = rgb3(x.c)?;
-    x.c.skip(if x.version >= 10 { 28 } else { 26 })?;
+    if x.version == 11 {
+        x.c.skip(6)?;
+        let _base = x.c.id()?;
+        x.c.skip(20)?;
+    } else {
+        x.c.skip(if x.version >= 10 { 28 } else { 26 })?;
+    }
     Ok(Rec::Color(ColorRec::Rgb(rgb.0, rgb.1, rgb.2)))
 }
 
@@ -1477,6 +1483,18 @@ mod tests {
             assert_eq!(stops, 1, "{name}");
             assert_eq!(cursor.remaining(), 0, "{name}");
         }
+    }
+
+    #[test]
+    fn mx_tint_with_an_extended_color_id_leaves_the_next_record_aligned() {
+        let mut bytes = vec![0; 16];
+        bytes.extend_from_slice(&[0xff, 0xff, 0xf0, 0x00]);
+        bytes.extend_from_slice(&[0; 20]);
+        bytes.extend_from_slice(&[0, 0, 0, 7]);
+        let mut cursor = Cur::new(&bytes);
+        let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
+        assert!(matches!(read_one(&mut ctx, "TintColor6"), Ok(Rec::Color(ColorRec::Rgb(0.0, 0.0, 0.0)))));
+        assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })));
     }
 
     #[test]

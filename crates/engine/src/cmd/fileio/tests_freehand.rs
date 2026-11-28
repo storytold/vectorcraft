@@ -61,7 +61,10 @@ fn freehand_paragraphs_stay_in_one_editable_text_box() {
     walk(&doc.layers[0], &mut |n| {
         if let NodeKind::Text(text) = &n.kind {
             boxes += 1;
-            assert!(matches!(text.kind, TextKind::Area { .. }));
+            let TextKind::Area { frame } = &text.kind else { panic!("expected area text") };
+            let bounds = frame.bounds().unwrap();
+            assert_eq!(bounds.width(), 90.0);
+            assert_eq!(bounds.height(), 60.0);
             let content: String = text.runs.iter().map(|r| r.text.as_str()).collect();
             assert_eq!(content, "Two lines\nTwo lines");
         }
