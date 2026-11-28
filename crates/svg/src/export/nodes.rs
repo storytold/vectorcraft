@@ -423,7 +423,8 @@ impl Writer<'_> {
                     && let Some(slices) = stroke::written_slices(&offset, rule, &sub, outlines)
                 {
                     let lane_d = self.path_d(&offset_data, self.xf);
-                    let side = self.side_attr(written.side, &lane_d, rule, written.reach(&sub, vectorcraft_geom::kurbo::Shape::bounding_box(&offset)));
+                    let side =
+                        self.side_attr(written.side, &lane_d, rule, written.reach(&sub, vectorcraft_geom::kurbo::Shape::bounding_box(&offset)));
                     let mut props = Props::new();
                     if sub.opacity < 1.0 {
                         props.push(("opacity", fmt_num(sub.opacity as f64, 3)));

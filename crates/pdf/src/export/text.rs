@@ -169,9 +169,7 @@ impl Exporter<'_> {
                         }
                     }
                 }),
-                AppearanceItem::Stroke(st) if st.paints_anything() => {
-                    self.composite_stroke(s, bp, path, FillRule::NonZero, st, page, tb)
-                }
+                AppearanceItem::Stroke(st) if st.paints_anything() => self.composite_stroke(s, bp, path, FillRule::NonZero, st, page, tb),
                 _ => {}
             }
         }

@@ -1,7 +1,8 @@
 use super::cid::{CidText, FontInfo};
 use super::{
-    Affine, AppearanceItem, Arc, BezPath, BlendMode, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap, LineFacts,
-    LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs, TextLine, TypeStroke,
+    Affine, AppearanceItem, Arc, BezPath, BlendMode, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob,
+    LineCap, LineFacts, LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs,
+    TextLine, TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
 

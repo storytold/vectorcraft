@@ -412,7 +412,12 @@ pub fn node_paints(n: &Node) -> impl Iterator<Item = &Paint> {
         NodeKind::Text(t) => t.runs.as_slice(),
         _ => &[],
     };
-    n.appearance.items.iter().flat_map(item_paints).chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke])).chain(n.extras().colorize.as_deref())
+    n.appearance
+        .items
+        .iter()
+        .flat_map(item_paints)
+        .chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]))
+        .chain(n.extras().colorize.as_deref())
 }
 
 /// The paints a dynamic symbol instance keeps for objects of its art
@@ -463,7 +468,12 @@ pub fn node_paints_mut(n: &mut Node) -> impl Iterator<Item = &mut Paint> {
         _ => &mut [],
     };
     let colorize = n.extras.0.as_deref_mut().and_then(|e| e.colorize.as_deref_mut());
-    n.appearance.items.iter_mut().flat_map(item_paints_mut).chain(runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke])).chain(colorize)
+    n.appearance
+        .items
+        .iter_mut()
+        .flat_map(item_paints_mut)
+        .chain(runs.iter_mut().flat_map(|r| [&mut r.style.fill, &mut r.style.stroke]))
+        .chain(colorize)
 }
 
 /// `n` with `f` applied to its subtree's paints, or `None` when nothing changed (then nothing was

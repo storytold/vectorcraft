@@ -279,7 +279,7 @@ impl Appearance {
     /// The visible strokes that paint something.
     pub fn painted_strokes(&self) -> impl Iterator<Item = &StrokeLayer> {
         self.items.iter().filter_map(|i| match i {
-            AppearanceItem::Stroke(s) if s.paints_anything() => Some(s),
+            AppearanceItem::Stroke(s) if s.visible && (!s.paint.is_none() || s.paints_anything()) => Some(s),
             _ => None,
         })
     }
@@ -291,7 +291,7 @@ impl Appearance {
     /// Does any stroke draw: one that is shown, has paint, a weight above 0 and an opacity above
     /// 0, wherever it sits in the stack?
     pub fn has_drawn_stroke(&self) -> bool {
-        self.painted_strokes().any(|s| s.opacity > 0.0)
+        self.painted_strokes().any(|s| s.paints_anything() && s.opacity > 0.0)
     }
     /// Largest distance the painted area can extend beyond any geometry (see
     /// [`StrokeLayer::reach`]); paths measure their own with [`Self::stroked_bounds`].
@@ -446,7 +446,8 @@ impl Appearance {
                     }
                     for line in s.sub_lines.iter_mut().take(MAX_SUB_LINES) {
                         if let Some(Paint::Gradient(g)) = &mut line.paint {
-                            let lane_bounds = stroke_paint_bounds(bounds.inflate(line.offset.abs(), line.offset.abs()), line.width.unwrap_or(base_width));
+                            let lane_bounds =
+                                stroke_paint_bounds(bounds.inflate(line.offset.abs(), line.offset.abs()), line.width.unwrap_or(base_width));
                             g.pin(lane_bounds);
                         }
                     }
@@ -510,7 +511,8 @@ impl Appearance {
                     let base_width = stroke.width;
                     for line in stroke.sub_lines.iter_mut().take(MAX_SUB_LINES) {
                         if let Some(paint) = &mut line.paint {
-                            let lane_bounds = stroke_paint_bounds(bounds.inflate(line.offset.abs(), line.offset.abs()), line.width.unwrap_or(base_width));
+                            let lane_bounds =
+                                stroke_paint_bounds(bounds.inflate(line.offset.abs(), line.offset.abs()), line.width.unwrap_or(base_width));
                             warp(paint, lane_bounds);
                         }
                     }

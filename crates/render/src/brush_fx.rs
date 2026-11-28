@@ -43,7 +43,8 @@ fn shows_definitions(brush: &Brush, st: &StrokeLayer) -> bool {
         }
         BrushKind::Calligraphic(_) | BrushKind::Bristle(_) => vec![],
     };
-    st.paints().any(|paint| matches!(paint, vectorcraft_color::Paint::Pattern { .. })) || crate::fx::Reads::of_all(art.into_iter()).shows_definitions()
+    st.paints().any(|paint| matches!(paint, vectorcraft_color::Paint::Pattern { .. }))
+        || crate::fx::Reads::of_all(art.into_iter()).shows_definitions()
 }
 
 /// The names and art of `doc`'s patterns and symbols, in order.

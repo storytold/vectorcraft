@@ -477,7 +477,12 @@ fn parallel_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>
         }
         if on {
             let current = parallel_preset_of(&lines);
-            let label = match current { Some("double") => tl!("Double"), Some("triple") => tl!("Triple"), Some("road") => tl!("Road"), _ => tl!("Custom") };
+            let label = match current {
+                Some("double") => tl!("Double"),
+                Some("triple") => tl!("Triple"),
+                Some("road") => tl!("Road"),
+                _ => tl!("Custom"),
+            };
             egui::ComboBox::from_id_salt("parallel-preset").selected_text(label).show_ui(ui, |ui| {
                 for (preset, label) in [("double", tl!("Double")), ("triple", tl!("Triple")), ("road", tl!("Road"))] {
                     if ui.selectable_label(current == Some(preset), label).clicked() {
@@ -498,109 +503,119 @@ fn parallel_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>
     for (i, line) in lines.iter().enumerate() {
         ui.push_id(("parallel-lane", i), |ui| {
             egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("{} {}", tl!("Line"), i + 1));
-                let mut next = lines.clone();
-                let mut changed = false;
-                let offset = NumberField::new(tl!("Offset:"), Bind::given(Some(line.offset)))
-                    .unit("pt")
-                    .range(-10_000.0..=10_000.0)
-                    .show(ui)
-                    .value()
-                    .copied()
-                    .flatten();
-                let width = NumberField::new(tl!("Width:"), Bind::given(Some(line.width.unwrap_or(st.map_or(1.0, |stroke| stroke.width)))))
-                    .unit("pt")
-                    .range(0.0..=1000.0)
-                    .show(ui)
-                    .value()
-                    .copied()
-                    .flatten();
-                let color = line.paint.as_ref().or_else(|| st.map(|stroke| &stroke.paint)).and_then(Paint::color).unwrap_or(Color::BLACK);
-                let [r, g, b, _] = color.to_rgba8(1.0);
-                let mut rgb = [r, g, b];
-                let paint_changed = ui.color_edit_button_srgb(&mut rgb).changed();
-                let inherit = ui.small_button(tl!("Inherit paint")).clicked();
-                ui.label(tl!("Cap:"));
-                for (cap, label) in [(None, tl!("Inherit")), (Some(LineCap::Round), tl!("Round Cap")), (Some(LineCap::Square), tl!("Projecting Cap"))] {
-                    if ui.selectable_label(line.cap == cap, label).clicked()
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{} {}", tl!("Line"), i + 1));
+                    let mut next = lines.clone();
+                    let mut changed = false;
+                    let offset = NumberField::new(tl!("Offset:"), Bind::given(Some(line.offset)))
+                        .unit("pt")
+                        .range(-10_000.0..=10_000.0)
+                        .show(ui)
+                        .value()
+                        .copied()
+                        .flatten();
+                    let width = NumberField::new(tl!("Width:"), Bind::given(Some(line.width.unwrap_or(st.map_or(1.0, |stroke| stroke.width)))))
+                        .unit("pt")
+                        .range(0.0..=1000.0)
+                        .show(ui)
+                        .value()
+                        .copied()
+                        .flatten();
+                    let color = line.paint.as_ref().or_else(|| st.map(|stroke| &stroke.paint)).and_then(Paint::color).unwrap_or(Color::BLACK);
+                    let [r, g, b, _] = color.to_rgba8(1.0);
+                    let mut rgb = [r, g, b];
+                    let paint_changed = ui.color_edit_button_srgb(&mut rgb).changed();
+                    let inherit = ui.small_button(tl!("Inherit paint")).clicked();
+                    ui.label(tl!("Cap:"));
+                    for (cap, label) in
+                        [(None, tl!("Inherit")), (Some(LineCap::Round), tl!("Round Cap")), (Some(LineCap::Square), tl!("Projecting Cap"))]
+                    {
+                        if ui.selectable_label(line.cap == cap, label).clicked()
+                            && let Some(target) = next.get_mut(i)
+                        {
+                            target.cap = cap;
+                            changed = true;
+                        }
+                    }
+                    let mut dashed = line.dash.is_some();
+                    if ui.checkbox(&mut dashed, tl!("Dashed")).changed()
                         && let Some(target) = next.get_mut(i)
                     {
-                        target.cap = cap;
+                        target.dash = if dashed { Some(Dash { pattern: vec![12.0, 6.0], offset: 0.0, align_corners: true }) } else { None };
                         changed = true;
                     }
-                }
-                let mut dashed = line.dash.is_some();
-                if ui.checkbox(&mut dashed, tl!("Dashed")).changed() && let Some(target) = next.get_mut(i) {
-                    target.dash = if dashed { Some(Dash { pattern: vec![12.0, 6.0], offset: 0.0, align_corners: true }) } else { None };
-                    changed = true;
-                }
-                ui.menu_button(tl!("Dash"), |ui| {
-                    for (label, dash) in [
-                        (tl!("Inherit"), None),
-                        (tl!("Solid"), Some(Dash::default())),
-                        (tl!("Dash 4 / 2"), Some(Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: false })),
-                        (tl!("Dots"), Some(Dash { pattern: vec![0.0, 4.0], offset: 0.0, align_corners: false })),
-                    ] {
-                        if ui.button(label).clicked() {
-                            if let Some(target) = next.get_mut(i) {
-                                if label == tl!("Dots") {
-                                    target.cap = Some(LineCap::Round);
+                    ui.menu_button(tl!("Dash"), |ui| {
+                        for (label, dash) in [
+                            (tl!("Inherit"), None),
+                            (tl!("Solid"), Some(Dash::default())),
+                            (tl!("Dash 4 / 2"), Some(Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: false })),
+                            (tl!("Dots"), Some(Dash { pattern: vec![0.0, 4.0], offset: 0.0, align_corners: false })),
+                        ] {
+                            if ui.button(label).clicked() {
+                                if let Some(target) = next.get_mut(i) {
+                                    if label == tl!("Dots") {
+                                        target.cap = Some(LineCap::Round);
+                                    }
+                                    target.dash = dash;
+                                    changed = true;
                                 }
-                                target.dash = dash;
-                                changed = true;
+                                ui.close();
                             }
-                            ui.close();
                         }
+                    });
+                    if let Some(dash) = &line.dash {
+                        let mut aligned = dash.align_corners;
+                        if ui.checkbox(&mut aligned, tl!("Fit dashes to corners and ends")).changed()
+                            && let Some(target) = next.get_mut(i).and_then(|lane| lane.dash.as_mut())
+                        {
+                            target.align_corners = aligned;
+                            changed = true;
+                        }
+                        let mut fields: Vec<Option<f64>> = (0..6).map(|index| dash.pattern.get(index).copied()).collect();
+                        let mut edited = false;
+                        for index in 0..6 {
+                            let label = if index % 2 == 0 { tl!("dash") } else { tl!("gap") };
+                            if let Some(value) =
+                                NumberField::new(format!("{label} {}", index / 2 + 1), Bind::given(fields.get(index).copied().flatten()))
+                                    .id_salt(("lane-dash", index))
+                                    .unit("pt")
+                                    .range(0.0..=10_000.0)
+                                    .show(ui)
+                                    .value()
+                                    .copied()
+                                && let Some(field) = fields.get_mut(index)
+                            {
+                                *field = value;
+                                edited = true;
+                            }
+                        }
+                        if edited && let Some(target) = next.get_mut(i).and_then(|lane| lane.dash.as_mut()) {
+                            target.pattern = fields.into_iter().flatten().collect();
+                            changed = true;
+                        }
+                    }
+                    if let Some(target) = next.get_mut(i) {
+                        if let Some(value) = offset {
+                            target.offset = value;
+                            changed = true;
+                        }
+                        if let Some(value) = width {
+                            target.width = Some(value);
+                            changed = true;
+                        }
+                        if paint_changed || inherit {
+                            target.paint = if inherit { None } else { Some(Paint::solid(Color::rgb8(rgb[0], rgb[1], rgb[2]))) };
+                            changed = true;
+                        }
+                    }
+                    if ui.small_button(tl!("Remove")).clicked() {
+                        next = next.into_iter().enumerate().filter_map(|(index, lane)| (index != i).then_some(lane)).collect();
+                        changed = true;
+                    }
+                    if changed {
+                        set_sub_lines(app, &next);
                     }
                 });
-                if let Some(dash) = &line.dash {
-                    let mut aligned = dash.align_corners;
-                    if ui.checkbox(&mut aligned, tl!("Fit dashes to corners and ends")).changed()
-                        && let Some(target) = next.get_mut(i).and_then(|lane| lane.dash.as_mut())
-                    {
-                        target.align_corners = aligned;
-                        changed = true;
-                    }
-                    let mut fields: Vec<Option<f64>> = (0..6).map(|index| dash.pattern.get(index).copied()).collect();
-                    let mut edited = false;
-                    for index in 0..6 {
-                        let label = if index % 2 == 0 { tl!("dash") } else { tl!("gap") };
-                        if let Some(value) = NumberField::new(format!("{label} {}", index / 2 + 1), Bind::given(fields.get(index).copied().flatten()))
-                            .id_salt(("lane-dash", index)).unit("pt").range(0.0..=10_000.0).show(ui).value().copied()
-                            && let Some(field) = fields.get_mut(index)
-                        {
-                            *field = value;
-                            edited = true;
-                        }
-                    }
-                    if edited && let Some(target) = next.get_mut(i).and_then(|lane| lane.dash.as_mut()) {
-                        target.pattern = fields.into_iter().flatten().collect();
-                        changed = true;
-                    }
-                }
-                if let Some(target) = next.get_mut(i) {
-                    if let Some(value) = offset {
-                        target.offset = value;
-                        changed = true;
-                    }
-                    if let Some(value) = width {
-                        target.width = Some(value);
-                        changed = true;
-                    }
-                    if paint_changed || inherit {
-                        target.paint = if inherit { None } else { Some(Paint::solid(Color::rgb8(rgb[0], rgb[1], rgb[2]))) };
-                        changed = true;
-                    }
-                }
-                if ui.small_button(tl!("Remove")).clicked() {
-                    next = next.into_iter().enumerate().filter_map(|(index, lane)| (index != i).then_some(lane)).collect();
-                    changed = true;
-                }
-                if changed {
-                    set_sub_lines(app, &next);
-                }
-            });
             });
         });
     }

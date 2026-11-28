@@ -69,6 +69,7 @@ fn stroke_edits_of_selected_art_persist_to_the_next_object_drawn() {
     let next_node = node(&s, next);
     let st = stroke(&next_node, 1);
     assert_eq!(st.width, 8.0, "the preset's weight persists");
+    assert_eq!(st.paint, Paint::solid(Color::rgb8(48, 54, 61)), "the preset's paint persists");
     assert_eq!(st.cap, vectorcraft_doc::LineCap::Round);
     assert_eq!(st.dash.as_ref().unwrap().pattern, vec![0.0, 4.0]);
     assert_eq!(st.sub_lines.len(), 2);

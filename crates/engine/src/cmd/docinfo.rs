@@ -659,7 +659,7 @@ fn own_paints(
         if !item.visible() || item.opacity() <= 0.0 || matches!(item, vectorcraft_doc::AppearanceItem::Stroke(s) if !s.has_positive_width()) {
             continue;
         }
-        for name in item_paints(item).iter().flat_map(|p| label(p)) {
+        for name in item_paints(item).iter().flat_map(label) {
             if shaped.as_ref().is_none_or(|s| s.contains(&name)) && !out.contains(&name) {
                 out.push(name);
             }
