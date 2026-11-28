@@ -474,6 +474,27 @@ fn a_tool_card_shows_what_the_tool_does_and_what_its_keys_do() {
     assert!(!card::Cards::new(&app).has(&"selection".to_string()), "tool tips off: no card");
 }
 
+#[test]
+fn the_rail_builds_its_slots_only_when_its_tool_groups_change() {
+    let mut app = app_with(300, 300);
+    let ctx = reader();
+    settled(&mut app, &ctx, 0.0, 800.0);
+    let built = || SLOT_BUILDS.with(|n| n.get());
+    let before = built();
+    frame(&mut app, &ctx, 0.2, vec![], 800.0);
+    frame(&mut app, &ctx, 0.25, vec![], 800.0);
+    assert_eq!(built() - before, 0, "frames with the same tool groups build no slots");
+    let basic = rail_slots(&slots(&app)).len();
+    app.run("window.toolbarAdvanced", json!({"advanced": true})).unwrap();
+    let before = built();
+    frame(&mut app, &ctx, 0.3, vec![], 800.0);
+    let advanced = slots(&app).len();
+    assert_ne!(advanced, basic);
+    assert_eq!(built() - before, advanced, "the Advanced toolbar's slots are built once");
+    let kept = app.dock_rt.rail_models.get(&Owner::Tools.panel()).map(|model| model.slots.len());
+    assert_eq!(kept, Some(advanced), "the rail shows the Advanced toolbar's slots");
+}
+
 /// The real Tools dock column; distinguishes its footer Search from the app bar's Search.
 fn review_8758_panel(app: &VectorcraftApp, ctx: &egui::Context) -> egui::Rect {
     let report = crate::panel_docking::inspect(app, ctx);
