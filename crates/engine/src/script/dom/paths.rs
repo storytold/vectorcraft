@@ -63,13 +63,13 @@ use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{GraphicStyle, LineCap, LineJoin};
 use vectorcraft_geom::path::{Anchor, AnchorKind, FillRule, PathData, SubPath};
 use vectorcraft_geom::{Point, Rect};
-use vectorcraft_js::{Data, HostClass, HostError, HostItem, HostMember, Realm, RunError, host_ref};
+use vectorcraft_js::{Data, HostClass, HostError, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref};
 use vectorcraft_tools::params::gradient_params;
 
 use super::{
-    Answer, Coords, Doc, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, arg, boolean, class, colors, command, coordinate, doc_of, edit_item,
-    editable, find_doc, float, frame, get, given, handle_of, id_of, id_parts, item_of, item_rect, later, method, named, num, number, on_doc, pair,
-    point, point_get, point_method, point_property, property, this_doc, typename_of, whole, with_doc,
+    Answer, Coords, Described, Doc, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, arg, boolean, class, colors, command, coordinate, doc_of,
+    edit_item, editable, float, frame, get, given, handle_of, item_of, item_rect, later, method, named, node_handle, node_of, num, number, on_doc,
+    pair, point, point_get, point_method, point_property, property, returns, this_doc, typed, typename_of, whole, with_doc,
 };
 use crate::{DocState, NodeId, NodeKind};
 
@@ -117,11 +117,16 @@ fn this_path(h: &super::Host, a: &[Data]) -> std::result::Result<Item, HostError
     path_of(h, arg(a, 0))
 }
 
-/// The path of the run `run`, document `uid` and id parts `high` and `low`, as a handle gives them.
-fn path_at(h: &super::Host, run: f64, uid: f64, high: f64, low: f64) -> std::result::Result<Item, HostError> {
-    let doc = find_doc(h, run, uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
-    let id = id_of(high, low).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+/// The path a page item's handle (`node_handle`) names, as the first five numbers of a `PathPoints`
+/// or `PathPoint` handle give it.
+fn path_at(h: &super::Host, handle: &[f64]) -> std::result::Result<Item, HostError> {
+    let (doc, id) = node_of(h, handle).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
     path_of(h, &path_ref(h, Item { doc, id }))
+}
+
+/// The handle of the page item `item`, as `item_ref` gives it.
+fn item_handle(h: &super::Host, item: Item) -> [f64; 5] {
+    with_doc(h, item.doc, |_, st| node_handle(h, st, item.id))
 }
 
 /// Reads the path of `item` with `f`.
@@ -136,8 +141,7 @@ fn read_path<T>(h: &super::Host, item: Item, f: impl FnOnce(&DocState, &crate::d
 }
 
 fn path_ref(h: &super::Host, item: Item) -> Data {
-    let [high, low] = id_parts(item.id);
-    host_ref("PathItem", &[float(h.run), float(item.doc.uid), high, low])
+    host_ref("PathItem", &item_handle(h, item))
 }
 
 /// How many points a path with the subpaths `subs` has.
@@ -559,8 +563,7 @@ fn items_add(h: &super::Host, a: &[Data]) -> Answer {
 
 fn path_points(h: &super::Host, a: &[Data]) -> Answer {
     let item = this_path(h, a)?;
-    let [high, low] = id_parts(item.id);
-    Ok(host_ref("PathPoints", &[float(h.run), float(item.doc.uid), high, low]))
+    Ok(host_ref("PathPoints", &item_handle(h, item)))
 }
 
 fn path_closed(h: &super::Host, a: &[Data]) -> Answer {
@@ -1133,8 +1136,10 @@ fn path_resize(h: &super::Host, a: &[Data]) -> Answer {
 
 fn points_path(h: &super::Host, a: &[Data]) -> std::result::Result<Item, HostError> {
     let Some(handle) = handle_of(arg(a, 0), "PathPoints") else { return Err(HostError::Type("this is not a PathPoints".into())) };
-    let [run, uid, high, low] = handle.as_slice() else { return Err(HostError::Type("this is not a PathPoints".into())) };
-    path_at(h, *run, *uid, *high, *low)
+    if handle.len() != 5 {
+        return Err(HostError::Type("this is not a PathPoints".into()));
+    }
+    path_at(h, &handle)
 }
 
 fn points_length(h: &super::Host, a: &[Data]) -> Answer {
@@ -1148,8 +1153,8 @@ fn points_parent(h: &super::Host, a: &[Data]) -> Answer {
 }
 
 fn point_ref(h: &super::Host, item: Item, i: usize) -> Data {
-    let [high, low] = id_parts(item.id);
-    host_ref("PathPoint", &[float(h.run), float(item.doc.uid), high, low, float(i as u64), float(point_cuts(h, item))])
+    let [run, uid, high, low, reverts] = item_handle(h, item);
+    host_ref("PathPoint", &[run, uid, high, low, reverts, float(i as u64), float(point_cuts(h, item))])
 }
 
 /// How many times the points read of `item` have gone stale, after [`see_points`] notes a change
@@ -1309,8 +1314,8 @@ fn points_remove_all(h: &super::Host, a: &[Data]) -> Answer {
 /// point of the path removed or replaced since `this` was read.
 pub(super) fn this_point(h: &super::Host, a: &[Data]) -> std::result::Result<(Item, usize), HostError> {
     let Some(handle) = handle_of(arg(a, 0), "PathPoint") else { return Err(HostError::Type("this is not a PathPoint".into())) };
-    let [run, uid, high, low, i, cuts] = handle.as_slice() else { return Err(HostError::Type("this is not a PathPoint".into())) };
-    let item = path_at(h, *run, *uid, *high, *low)?;
+    let [run, uid, high, low, reverts, i, cuts] = handle.as_slice() else { return Err(HostError::Type("this is not a PathPoint".into())) };
+    let item = path_at(h, &[*run, *uid, *high, *low, *reverts])?;
     if whole(*cuts) != Some(point_cuts(h, item)) {
         return Err(HostError::Error(STALE_POINT.into()));
     }
@@ -1517,9 +1522,9 @@ fn path_selected_points(h: &super::Host, a: &[Data]) -> Answer {
         out
     })?;
     h.charge_call(picked.len() as u64)?;
-    let [high, low] = id_parts(item.id);
+    let [run, uid, high, low, reverts] = item_handle(h, item);
     let cuts = float(point_cuts(h, item));
-    let points = picked.into_iter().map(|i| host_ref("PathPoint", &[float(h.run), float(item.doc.uid), high, low, float(i as u64), cuts])).collect();
+    let points = picked.into_iter().map(|i| host_ref("PathPoint", &[run, uid, high, low, reverts, float(i as u64), cuts])).collect();
     Ok(Data::Array(points))
 }
 
@@ -1543,32 +1548,32 @@ fn pt_remove(h: &super::Host, a: &[Data]) -> Answer {
 // ---- Registration ----
 
 /// The members `PathItem` adds to `PageItem`'s.
-pub(super) fn path_item_members(l: &Link) -> Vec<(String, HostMember)> {
+pub(super) fn path_item_members(l: &Link) -> Vec<Described> {
     let mut m = named(vec![
-        ("pathPoints", point_get(l, path_points)),
-        ("closed", point_property(l, path_closed, path_set_closed)),
-        ("evenodd", property(l, path_evenodd, path_set_evenodd)),
-        ("area", get(l, path_area)),
-        ("length", get(l, path_length)),
-        ("guides", property(l, path_guides, path_set_guides)),
-        ("clipping", get(l, path_clipping)),
-        ("setEntirePath", point_method(l, path_set_entire)),
-        ("filled", property(l, path_filled, path_set_filled)),
-        ("fillColor", property(l, path_fill_color, path_set_fill_color)),
-        ("fillOverprint", property(l, path_fill_overprint, path_set_fill_overprint)),
-        ("stroked", property(l, path_stroked, path_set_stroked)),
-        ("strokeColor", property(l, path_stroke_color, path_set_stroke_color)),
-        ("strokeOverprint", property(l, path_stroke_overprint, path_set_stroke_overprint)),
-        ("strokeWidth", property(l, path_stroke_width, path_set_stroke_width)),
-        ("strokeCap", property(l, path_stroke_cap, path_set_stroke_cap)),
-        ("strokeJoin", property(l, path_stroke_join, path_set_stroke_join)),
-        ("strokeMiterLimit", property(l, path_miter, path_set_miter)),
-        ("strokeDashes", property(l, path_dashes, path_set_dashes)),
-        ("strokeDashOffset", property(l, path_dash_offset, path_set_dash_offset)),
-        ("translate", method(l, path_translate)),
-        ("rotate", method(l, path_rotate)),
-        ("resize", method(l, path_resize)),
-        ("selectedPathPoints", get(l, path_selected_points)),
+        ("pathPoints", point_get(l, path_points), MemberInfo { collection: true, ..typed("PathPoints") }),
+        ("closed", point_property(l, path_closed, path_set_closed), typed("boolean")),
+        ("evenodd", property(l, path_evenodd, path_set_evenodd), typed("boolean")),
+        ("area", get(l, path_area), typed("number")),
+        ("length", get(l, path_length), typed("number")),
+        ("guides", property(l, path_guides, path_set_guides), typed("boolean")),
+        ("clipping", get(l, path_clipping), typed("boolean")),
+        ("setEntirePath", point_method(l, path_set_entire), returns("undefined", &[("pathPoints", "Array")])),
+        ("filled", property(l, path_filled, path_set_filled), typed("boolean")),
+        ("fillColor", property(l, path_fill_color, path_set_fill_color), typed("Color")),
+        ("fillOverprint", property(l, path_fill_overprint, path_set_fill_overprint), typed("boolean")),
+        ("stroked", property(l, path_stroked, path_set_stroked), typed("boolean")),
+        ("strokeColor", property(l, path_stroke_color, path_set_stroke_color), typed("Color")),
+        ("strokeOverprint", property(l, path_stroke_overprint, path_set_stroke_overprint), typed("boolean")),
+        ("strokeWidth", property(l, path_stroke_width, path_set_stroke_width), typed("number")),
+        ("strokeCap", property(l, path_stroke_cap, path_set_stroke_cap), typed("StrokeCap")),
+        ("strokeJoin", property(l, path_stroke_join, path_set_stroke_join), typed("StrokeJoin")),
+        ("strokeMiterLimit", property(l, path_miter, path_set_miter), typed("number")),
+        ("strokeDashes", property(l, path_dashes, path_set_dashes), typed("Array")),
+        ("strokeDashOffset", property(l, path_dash_offset, path_set_dash_offset), typed("number")),
+        ("translate", method(l, path_translate), typed("undefined")),
+        ("rotate", method(l, path_rotate), typed("undefined")),
+        ("resize", method(l, path_resize), typed("undefined")),
+        ("selectedPathPoints", get(l, path_selected_points), MemberInfo { collection: true, ..typed("PathPoint") }),
     ]);
     m.extend(["polarity", "resolution"].into_iter().map(|n| later(l, "PathItem", n)));
     m
@@ -1581,18 +1586,18 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "PathItems",
             None,
             named(vec![
-                ("typename", typename_of("PathItems")),
-                ("length", get(l, items_length)),
-                ("parent", get(l, items_parent)),
-                ("index", method(l, items_index)),
-                ("getByName", method(l, items_by_name)),
-                ("removeAll", method(l, items_remove_all)),
-                ("add", method(l, items_add)),
-                ("rectangle", method(l, items_rectangle)),
-                ("roundedRectangle", method(l, items_rounded_rectangle)),
-                ("ellipse", method(l, items_ellipse)),
-                ("polygon", method(l, items_polygon)),
-                ("star", method(l, items_star)),
+                ("typename", typename_of("PathItems"), typed("string")),
+                ("length", get(l, items_length), typed("number")),
+                ("parent", get(l, items_parent), typed("*")),
+                ("index", method(l, items_index), returns("number", &[("itemKey", "PathItem")])),
+                ("getByName", method(l, items_by_name), returns("PathItem", &[("name", "string")])),
+                ("removeAll", method(l, items_remove_all), returns("undefined", &[])),
+                ("add", method(l, items_add), returns("PathItem", &[])),
+                ("rectangle", method(l, items_rectangle), typed("PathItem")),
+                ("roundedRectangle", method(l, items_rounded_rectangle), typed("PathItem")),
+                ("ellipse", method(l, items_ellipse), typed("PathItem")),
+                ("polygon", method(l, items_polygon), typed("PathItem")),
+                ("star", method(l, items_star), typed("PathItem")),
             ]),
             Some(super::function(l, items_at)),
         ),
@@ -1600,12 +1605,12 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "PathPoints",
             None,
             named(vec![
-                ("typename", typename_of("PathPoints")),
-                ("length", point_get(l, points_length)),
-                ("parent", point_get(l, points_parent)),
-                ("index", point_method(l, points_index)),
-                ("add", point_method(l, points_add)),
-                ("removeAll", point_method(l, points_remove_all)),
+                ("typename", typename_of("PathPoints"), typed("string")),
+                ("length", point_get(l, points_length), typed("number")),
+                ("parent", point_get(l, points_parent), typed("PathItem")),
+                ("index", point_method(l, points_index), returns("number", &[("itemKey", "PathPoint")])),
+                ("add", point_method(l, points_add), returns("PathPoint", &[])),
+                ("removeAll", point_method(l, points_remove_all), returns("undefined", &[])),
             ]),
             Some(super::point_function(l, points_at)),
         ),
@@ -1613,14 +1618,18 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "PathPoint",
             None,
             named(vec![
-                ("typename", typename_of("PathPoint")),
-                ("parent", point_get(l, pt_parent)),
-                ("anchor", point_property(l, pt_anchor, pt_set_anchor)),
-                ("leftDirection", point_property(l, pt_left, pt_set_left)),
-                ("rightDirection", point_property(l, pt_right, pt_set_right)),
-                ("pointType", point_property(l, pt_type, pt_set_type)),
-                ("selected", HostMember::Property { get: super::point_function(l, pt_selected), set: super::function(l, pt_set_selected) }),
-                ("remove", point_method(l, pt_remove)),
+                ("typename", typename_of("PathPoint"), typed("string")),
+                ("parent", point_get(l, pt_parent), typed("PathItem")),
+                ("anchor", point_property(l, pt_anchor, pt_set_anchor), typed("Array")),
+                ("leftDirection", point_property(l, pt_left, pt_set_left), typed("Array")),
+                ("rightDirection", point_property(l, pt_right, pt_set_right), typed("Array")),
+                ("pointType", point_property(l, pt_type, pt_set_type), typed("PointType")),
+                (
+                    "selected",
+                    HostMember::Property { get: super::point_function(l, pt_selected), set: super::function(l, pt_set_selected) },
+                    typed("PathPointSelection"),
+                ),
+                ("remove", point_method(l, pt_remove), returns("undefined", &[])),
             ]),
             None,
         ),
