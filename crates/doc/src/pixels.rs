@@ -176,6 +176,13 @@ pub struct GraySource {
     pub alpha: bool,
 }
 
+/// Whether coverage `cover` (one value a pixel, as [`ImageBlob::coverage`] gives) only covers or
+/// doesn't, as a 1-bit image mask's does: a black-and-white colorized image, whose pixels are
+/// kept hard rather than smoothed when drawn or exported.
+pub fn bilevel_coverage(cover: impl IntoIterator<Item = u8>) -> bool {
+    cover.into_iter().all(|v| v == 0 || v == 255)
+}
+
 impl ImageBlob {
     /// Whether the image's file stores grayscale or 1-bit pixels (the images a fill color
     /// colorizes), and how; `None` for color images and data that isn't an image. Reads only its

@@ -257,6 +257,9 @@ pub(crate) struct ImageStore {
     ///
     /// [`Undecoded::Unreadable`]: crate::paint::Undecoded::Unreadable
     undecodable: HashMap<Arc<str>, bool>,
+    /// Whether the full pixels of each image (keyed as decoded, before colorizing) are black and
+    /// white once colorized ([`bilevel`]), worked out once from them.
+    bilevel: HashMap<ImageKey, bool>,
 }
 
 fn pixmap_bytes(pm: &Pixmap) -> usize {
@@ -265,7 +268,16 @@ fn pixmap_bytes(pm: &Pixmap) -> usize {
 
 impl ImageStore {
     pub(crate) fn new(budget: usize) -> Self {
-        Self { entries: HashMap::new(), bytes: 0, budget, tick: 0, added: 0, ids: HashMap::new(), undecodable: HashMap::new() }
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            budget,
+            tick: 0,
+            added: 0,
+            ids: HashMap::new(),
+            undecodable: HashMap::new(),
+            bilevel: HashMap::new(),
+        }
     }
 
     /// How many entries and undecodable notes have been added to the store.
@@ -557,19 +569,50 @@ pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
     }
 }
 
-/// Pixels `pm` colorized with `rgb`: each pixel takes the color, as opaque as the pixel is dark
-/// (255 less its Rec. 709 luma) times its alpha, so white pixels are transparent.
+/// How much of a colorize paint premultiplied pixel `px` shows, 0 to 255: as opaque as the pixel
+/// is dark (255 less its Rec. 709 luma) times its alpha, so white pixels are transparent.
+fn coverage(px: &PremulRgba8) -> f32 {
+    // The luma of premultiplied components is the premultiplied luma: the alpha less it is the
+    // darkness times the alpha.
+    let luma = 0.2126 * px.r as f32 + 0.7152 * px.g as f32 + 0.0722 * px.b as f32;
+    (px.a as f32 - luma).clamp(0.0, 255.0)
+}
+
+/// Pixels `pm` colorized with `rgb`: each pixel takes the color, as opaque as its [`coverage`].
 pub(crate) fn colorized(pm: &Pixmap, [r, g, b]: [u8; 3]) -> Pixmap {
     let mut out = pm.clone();
     for px in out.data_mut() {
-        // The luma of premultiplied components is the premultiplied luma: the alpha less it is
-        // the darkness times the alpha.
-        let luma = 0.2126 * px.r as f32 + 0.7152 * px.g as f32 + 0.0722 * px.b as f32;
-        let a = (px.a as f32 - luma).clamp(0.0, 255.0);
+        let a = coverage(px);
         let mul = |c: u8| (c as f32 * a / 255.0).round() as u8;
         *px = PremulRgba8 { r: mul(r), g: mul(g), b: mul(b), a: a.round() as u8 };
     }
     out
+}
+
+/// Whether the full pixels kept as `key` (decoded, not colorized or shrunk) are black and white
+/// once colorized: every pixel's [`coverage`] covers or doesn't
+/// ([`vectorcraft_doc::bilevel_coverage`]), as a 1-bit image mask's does. Worked out once from
+/// the pixels the store holds, outside its lock, and kept; with `scan` false, or while the store
+/// doesn't hold the pixels, only a kept answer is given (else false). A grey pixel ends the scan,
+/// so a photo stops at its first.
+pub(crate) fn bilevel(key: &ImageKey, scan: bool) -> bool {
+    let pm = {
+        let s = store();
+        if let Some(b) = s.bilevel.get(key) {
+            return *b;
+        }
+        match s.peek(key) {
+            Some(pm) if scan => pm,
+            _ => return false,
+        }
+    };
+    let b = vectorcraft_doc::bilevel_coverage(pm.data().iter().map(|px| coverage(px).round() as u8));
+    let mut s = store();
+    if s.bilevel.len() >= 1024 {
+        s.bilevel.clear();
+    }
+    s.bilevel.insert(key.clone(), b);
+    b
 }
 
 /// How many times to halve an image drawn with `m` (image pixels → device pixels): while a pixel

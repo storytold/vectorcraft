@@ -638,3 +638,59 @@ fn separations_preview_keeps_an_images_pixels_per_plate_set() {
     assert_ne!(seen[1], seen[2], "each plate set filters the image anew");
     assert_eq!(seen[..4], seen[4..], "frames drawn from kept copies draw the same");
 }
+
+/// A gray PNG of `w` × `h` pixels.
+fn gray_png_of(w: u32, h: u32, pixels: Vec<u8>) -> Vec<u8> {
+    let mut png = vec![];
+    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, pixels).unwrap())
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    png
+}
+
+/// How many pixels along row 10 of `out` (the image of [`doc`] over its green band) are neither
+/// the blue ink nor the band: the in-between colors smoothing makes at the image's edge.
+fn blended(out: &Rendered) -> usize {
+    (0..40).filter(|x| !matches!(out.pixel(*x, 10), [0, 0, 255, 255] | [0, 255, 0, 255])).count()
+}
+
+/// A black-and-white image colorized by a fill (a 1-bit image mask) keeps hard pixels drawn
+/// larger than its pixels, as PDF export asks viewers to: smoothing would show grey edges a
+/// screen print can't hold. A colorized image with grey pixels, and an image that isn't
+/// colorized, are still smoothed.
+#[test]
+fn a_black_and_white_colorized_image_keeps_hard_pixels() {
+    let blue = Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    for (what, blob) in [("1-bit", ImageBlob::new("image/tiff", bilevel_tiff())), ("black and white gray", ImageBlob::new("image/png", gray_png()))] {
+        for image_mips in [false, true] {
+            let opts = RenderOptions { image_mips, ..Default::default() };
+            let mut r = Renderer::new();
+            let out = r.render(&doc(blob.clone(), blue.clone()), 40, 20, Affine::IDENTITY, &opts);
+            assert_eq!(blended(&out), 0, "{what}, mips {image_mips}: blue, then the band");
+            // The canvas's quick fill from the pixels kept by that frame draws them hard too.
+            let kept = RenderOptions { kept_images_only: true, ..opts };
+            let out = r.render(&doc(blob.clone(), blue.clone()), 40, 20, Affine::IDENTITY, &kept);
+            assert_eq!(blended(&out), 0, "{what}, mips {image_mips}, kept pixels: blue, then the band");
+        }
+    }
+    let gray = ImageBlob::new("image/png", gray_png_of(2, 1, vec![64, 255]));
+    let out = Renderer::new().render(&doc(gray, blue), 40, 20, Affine::IDENTITY, &RenderOptions::default());
+    assert!(blended(&out) >= 4, "a grey pixel: smoothed");
+    let out = Renderer::new().render(&doc(ImageBlob::new("image/png", gray_png()), None), 40, 20, Affine::IDENTITY, &RenderOptions::default());
+    assert!((0..40).filter(|x| (16..240).contains(&out.pixel(*x, 10)[0])).count() >= 4, "not colorized: smoothed");
+}
+
+/// Drawn far zoomed out with mips, a black-and-white colorized image is drawn from a mip, which
+/// averages its pixels, as other images are: a fine dither shows as the tone it makes, not as
+/// the few pixels a nearest sample would pick.
+#[test]
+fn a_black_and_white_colorized_image_reduced_draws_from_its_mip() {
+    let checker = (0..64 * 64).map(|i| if (i % 64 + i / 64) % 2 == 0 { 0 } else { 255 }).collect();
+    let blob = ImageBlob::new("image/png", gray_png_of(64, 64, checker));
+    let d = doc_of(blob, Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0))), (64, 64), 1.0);
+    let opts = RenderOptions { image_mips: true, ..Default::default() };
+    let out = Renderer::new().render(&d, 16, 16, Affine::scale(0.25), &opts);
+    // Below the band: the ink at about half opacity over nothing.
+    let px = out.pixel(8, 8);
+    assert!(px[2] > 100 && (100..160).contains(&px[3]), "the ink at about half, got {px:?}");
+}

@@ -230,3 +230,19 @@ fn uncolorized_and_color_image_controls_keep_original_paths() {
     assert!(!out.svg.contains("/original/gray.tiff") && !out.svg.contains("<image"));
     assert_eq!(out.warnings, ["an image couldn't be decoded and is missing from the picture"]);
 }
+
+/// A black-and-white colorized image (a 1-bit image mask) keeps hard pixels, as the renderer and
+/// PDF export draw it, without the Pixelated setting of its own; one with grey pixels doesn't.
+#[test]
+fn a_black_and_white_colorized_image_asks_for_hard_pixels() {
+    let gray = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
+    for (bytes, hard) in [(bilevel(), true), (gray, false)] {
+        let mut d = document(bytes, Some(Paint::solid(Color::rgb8(255, 0, 0))));
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().pixelated = false;
+        for profile in [Profile::Svg11, Profile::Tiny12] {
+            let svg = export_full(&d, &ExportOptions { profile, artboard: Some(0), ..Default::default() }, None).svg;
+            assert_eq!(svg.contains("image-rendering=\"pixelated\""), hard, "{profile:?}, hard {hard}: {svg}");
+        }
+    }
+}
