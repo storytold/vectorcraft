@@ -219,8 +219,13 @@ fn name_of(key: &SwatchKey) -> &str {
 /// The swatches and colour groups selected in the panel, in click order, without names that no longer exist
 /// (deleted, renamed or undone).
 pub(crate) fn selected(app: &VectorcraftApp) -> Vec<String> {
+    selected_in(app, &app.ui.swatches_panel)
+}
+
+/// The swatches and colour groups selected in `model`, as [`selected`] reads them from the app's panel.
+fn selected_in(app: &VectorcraftApp, model: &Model) -> Vec<String> {
     let Some(st) = app.session.active() else { return vec![] };
-    let mut names = app.ui.swatches_panel.names();
+    let mut names = model.names();
     names.retain(|n| n == REGISTRATION || st.doc.swatch_name_taken(n));
     names
 }
@@ -407,7 +412,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     let doc = Arc::clone(&st.doc);
     let document = st.uid;
     let reverts = st.reverts;
-    let foot = Footer::of(app);
+    let foot = Footer::of(app, &model);
     let shown_app: &VectorcraftApp = app;
     let search = model.show_find;
     let state = &mut model.state;
@@ -789,14 +794,14 @@ struct Footer {
 }
 
 impl Footer {
-    /// The footer's state, read before the swatch browser borrows the app.
-    fn of(app: &VectorcraftApp) -> Self {
-        let sel = selected(app);
+    /// The footer's state for the panel `model`, which is out of the app while the swatch browser borrows it.
+    fn of(app: &VectorcraftApp, model: &Model) -> Self {
+        let sel = selected_in(app, model);
         let del = actions::deletable(app, &sel);
         let opts = actions::editable(app, &sel);
         let group = actions::selected_group(app, &sel).filter(|_| opts.is_none());
         Footer {
-            kind: app.ui.swatches_panel.kind,
+            kind: model.kind,
             libraries_open: library_panel::any_open::<SwatchLibraries>(&app.ui),
             document: app.session.active().map(|state| state.uid),
             sel,
