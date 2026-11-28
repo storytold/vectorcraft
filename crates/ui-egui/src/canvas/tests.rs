@@ -6701,6 +6701,45 @@ fn a_move_stops_snapping_to_guides_hidden_during_it() {
     }
 }
 
+/// The canvas measures the art and the artboards once per document revision, not in every pass: frames that change
+/// nothing measure nothing, an edit measures once, and two open documents keep a measure each.
+#[test]
+fn the_canvas_measures_the_document_once_per_revision() {
+    let measures = || crate::app::view::CONTENT_MEASURES.with(std::cell::Cell::get);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for i in 0..20 {
+        let x = f64::from(i) * 15.0;
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 10, "height": 10})).unwrap();
+    }
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let before = measures();
+    for _ in 0..10 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(measures() - before, 0, "frames that change nothing measure nothing");
+    app.session.execute("shape.rectangle", &json!({"x": 500, "y": 400, "width": 10, "height": 10})).unwrap();
+    for _ in 0..5 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(measures() - before, 1, "an edit measures once");
+    let win = crate::doc_windows::current(&app).unwrap();
+    let size = super::view_target(&mut app, win).document;
+    assert!(size.width >= 510.0 && size.height >= 410.0, "the new rectangle is in the size: {size:?}");
+
+    app.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let before = measures();
+    for _ in 0..5 {
+        for index in 0..2 {
+            let _ = super::view_target(&mut app, (index, 0));
+        }
+    }
+    assert_eq!(measures() - before, 1, "the new document is measured once, and the first keeps its measure");
+}
+
 /// While the wheel pans the view under a resting pointer, the canvas keeps the tool's last cursor instead of asking the
 /// tool for it in every frame, which hit-tests the art under the pointer each time (#2452). Once the view has been
 /// still for `HOVER_STILL_SECS`, the tool is asked again.

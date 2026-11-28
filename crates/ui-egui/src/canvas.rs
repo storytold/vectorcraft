@@ -429,13 +429,13 @@ fn scroll_bars(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Op
 }
 
 /// The size of the art and the artboards together, and the artboard Fit Artboard shows (the view's,
-/// the first when it has gone).
-pub(crate) fn view_target(app: &VectorcraftApp, win: Win) -> ViewTarget {
+/// the first when it has gone). The size is measured once per document revision ([`VectorcraftApp::content_bounds_of`]).
+pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win) -> ViewTarget {
+    let all = app.content_bounds_of(win.0);
     let (Some(st), Some(view)) = (app.session.documents().get(win.0), doc_windows::view(app, win)) else {
         return ViewTarget::new(Size::new(1.0, 1.0));
     };
-    let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
-    let target = ViewTarget::new(document_size(vectorcraft_geom::union_opt(st.doc.art_bounds(), boards)));
+    let target = ViewTarget::new(document_size(all));
     match st.doc.artboards.get(view.artboard).or(st.doc.artboards.first()) {
         Some(a) => target.artboard(a.rect),
         None => target,
