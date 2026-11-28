@@ -404,7 +404,7 @@ impl BulletsDialog {
         let entries = [Entry::new(0usize, tl!("Left")), Entry::new(1, tl!("Right"))];
         let current = self.fields.get("listAlign").and_then(Value::as_str).and_then(|a| ALIGNS.iter().position(|x| *x == a));
         let edit = Select::new(tl!("Alignment:"), Bind::given(current.map_or(Mixed::Mixed, Mixed::Same)), &entries).show(ui);
-        if let Some(&i) = edit.value()
+        if let Some(&i) = edit.events.committed()
             && let Some(a) = ALIGNS.get(i)
         {
             self.fields.insert("listAlign".into(), json!(a));
@@ -922,6 +922,48 @@ mod tests {
         assert!(!is_open(&app));
         app.run("select.set", json!({"ids": []})).unwrap();
         assert!(app.run("ui.bulletsAndNumbering", json!({})).is_err(), "no type selected");
+    }
+
+    /// Alignment: an entry highlighted with the arrow keys changes no field and leaves the type as it was, Escape
+    /// closes the list with the dialog open and nothing changed, and Enter applies the entry.
+    #[test]
+    fn a_highlighted_alignment_applies_only_once_it_is_chosen() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let id = app.run("text.create", json!({"x": 10, "y": 10, "text": "One\nTwo", "area": {"width": 200, "height": 100}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        panel.app().run("ui.bulletsAndNumbering", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            (fields(&app)["listAlign"].clone(), first(&app, id))
+        };
+        let before = state(&panel);
+        assert_eq!(before.0, "left");
+        panel.click_role("Alignment:", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "a highlighted alignment changes no field and leaves the type as it was");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "Escape closes the list, not the dialog");
+        assert_eq!(state(&panel), before, "Escape leaves the alignment as it was");
+        panel.click_role("Alignment:", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "Enter in the list keeps the dialog open");
+        assert_eq!(state(&panel).0, "right", "Enter applies the alignment");
     }
 
     /// Cancel puts back what the preview changed: the list, its alignment and the indents.

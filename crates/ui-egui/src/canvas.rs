@@ -395,13 +395,24 @@ fn compass(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<Can
         return None;
     }
     let mut turn = space.view.rotation;
-    let rect = RotateView::compass_rect(ui, space.view.rect);
+    let rect = RotateView::compass_rect(ui, clear_of_scroll_bars(app, ui, space.view.rect));
     RotateView::new(tl!("Rotate View"), Bind::bound(&mut turn), false).show_at(ui, rect);
     (turn != space.view.rotation).then(|| {
         let mut view = space.view;
         view.rotation = turn;
         view
     })
+}
+
+/// `rect` without the strip the vertical scroll bar takes along its right edge (the bar's thickness and its margin,
+/// the sizes `CanvasScrollbars` draws with), in the screen modes that show the scroll bars.
+fn clear_of_scroll_bars(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui::Rect {
+    if app.ui.screen_mode >= 2 {
+        return rect;
+    }
+    let env = Env::of(ui);
+    let strip = env.tokens.size.icon.md + env.tokens.space.gap.tight;
+    egui::Rect::from_min_max(rect.min, egui::pos2((rect.right() - strip).max(rect.left()), rect.bottom()))
 }
 
 /// The scroll bars along the right and bottom edges (Normal and Full Screen with Menu Bar): the view
@@ -418,13 +429,13 @@ fn scroll_bars(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Op
 }
 
 /// The size of the art and the artboards together, and the artboard Fit Artboard shows (the view's,
-/// the first when it has gone).
-pub(crate) fn view_target(app: &VectorcraftApp, win: Win) -> ViewTarget {
+/// the first when it has gone). The size is measured once per document revision ([`VectorcraftApp::content_bounds_of`]).
+pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win) -> ViewTarget {
+    let all = app.content_bounds_of(win.0);
     let (Some(st), Some(view)) = (app.session.documents().get(win.0), doc_windows::view(app, win)) else {
         return ViewTarget::new(Size::new(1.0, 1.0));
     };
-    let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
-    let target = ViewTarget::new(document_size(vectorcraft_geom::union_opt(st.doc.art_bounds(), boards)));
+    let target = ViewTarget::new(document_size(all));
     match st.doc.artboards.get(view.artboard).or(st.doc.artboards.first()) {
         Some(a) => target.artboard(a.rect),
         None => target,
