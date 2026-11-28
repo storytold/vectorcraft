@@ -643,8 +643,9 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A move by nothing changes only the kind of anchors that become corners: those with both
     // handles listed, or every listed one with `independent`.
+    // The other anchors are left out, so a live shape that only they lie on is not expanded.
     if d == Vec2::ZERO {
-        let corners = anchors.iter().any(|(&(id, si, ai), &(inn, out))| {
+        anchors.retain(|&(id, si, ai), &mut (inn, out)| {
             (independent || (inn && out))
                 && doc
                     .node(id)
@@ -652,7 +653,7 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
                     .and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai))
                     .is_some_and(|a| a.kind != AnchorKind::Corner)
         });
-        if !corners {
+        if anchors.is_empty() {
             return ok();
         }
     }
