@@ -42,11 +42,13 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
 ];
 
 /// The names the host adds that stay inside the document and the run, by the object that has them.
-/// Reading a file or a folder, a file dialog and a message to the person do not change anything
-/// outside it. The document model (`app`, its classes and the enumerations) acts on the open
-/// documents; `Document.saveAs` and `close` throw "not available yet".
+/// Reading a file or a folder, a file dialog, a message to the person and a ScriptUI dialog do not
+/// change anything outside it. The document model (`app`, its classes and the enumerations) acts on
+/// the open documents; `Document.saveAs` and `close` throw "not available yet".
 const INSIDE: &[(&str, &str)] = &[
-    ("", "$ File Folder UnitValue alert confirm localize prompt toSource"),
+    ("", "$ File Folder UnitValue Window alert confirm localize prompt toSource"),
+    ("Window.", "alert confirm length prompt prototype"),
+    ("Window.prototype.", "add addEventListener center close constructor findElement hide remove removeEventListener show"),
     ("Object.prototype.", "reflect toSource"),
     ("UnitValue.", "baseUnit baseUnit= length prototype"),
     ("UnitValue.prototype.", "as baseUnit baseUnit= constructor convert toString type type= value value="),
@@ -82,15 +84,15 @@ const INSIDE: &[(&str, &str)] = &[
         "activeDocument activeDocument= app Application Brush Brushes ColorModel CoordinateSystem Document DocumentArtboardLayout \
          DocumentColorSpace DocumentPreset DocumentPresetType DocumentPreviewMode DocumentRasterResolution \
          DocumentTransparencyGrid documents Documents ElementPlacement GraphicStyle GraphicStyles Layer PageItem PageItems \
-         PathItem PathItems PathPoint PathPointSelection PathPoints PointType PolarityValues RulerUnits selection selection= \
-         Spot SpotColorKind Spots StrokeCap StrokeJoin Swatch SwatchGroup SwatchGroups Swatches Symbol SymbolItem SymbolItems \
-         SymbolRegistrationPoint Symbols Tag Tags Transformation ZOrderMethod",
+         PathItem PathItems PathPoint PathPointSelection PathPoints PointType PolarityValues RulerUnits ScreenMode selection \
+         selection= Spot SpotColorKind Spots StrokeCap StrokeJoin Swatch SwatchGroup SwatchGroups Swatches Symbol SymbolItem \
+         SymbolItems SymbolRegistrationPoint Symbols Tag Tags Transformation View Views ZOrderMethod",
     ),
     ("Application.", "prototype"),
     (
         "Application.prototype.",
         "activeDocument activeDocument= beep beep= constructor coordinateSystem coordinateSystem= documents executeMenuCommand \
-         getIsFileOpen selection selection= toString typename",
+         getIsFileOpen redraw selection selection= toString typename",
     ),
     ("DocumentPreset.", "prototype"),
     (
@@ -108,8 +110,12 @@ const INSIDE: &[(&str, &str)] = &[
         "activeLayer activeLayer= artboards artboards= brushes close close= constructor convertCoordinate \
          documentColorSpace gradients gradients= graphicStyles groupItems groupItems= height layers layers= name pageItems \
          parent pathItems patterns patterns= rulerOrigin rulerOrigin= rulerUnits saveAs saveAs= selection selection= spots \
-         swatchGroups swatches symbolItems symbols tags textFrames textFrames= toString typename views views= width",
+         swatchGroups swatches symbolItems symbols tags textFrames textFrames= toString typename views width",
     ),
+    ("Views.", "prototype"),
+    ("Views.prototype.", "constructor index length parent toString typename"),
+    ("View.", "prototype"),
+    ("View.prototype.", "bounds centerPoint centerPoint= constructor parent screenMode screenMode= toString typename zoom zoom="),
     ("Layer.", "prototype"),
     ("Layer.prototype.", "constructor name toString typename"),
     ("PageItems.", "prototype"),
@@ -192,6 +198,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("PointType.", "CORNER SMOOTH"),
     ("PolarityValues.", "NEGATIVE POSITIVE"),
     ("RulerUnits.", "Centimeters Inches Millimeters Picas Pixels Points Qs Unknown"),
+    ("ScreenMode.", "DESKTOP FULLSCREEN MULTIWINDOW"),
     ("SpotColorKind.", "SPOTCMYK SPOTLAB SPOTRGB"),
     ("StrokeCap.", "BUTTENDCAP PROJECTINGENDCAP ROUNDENDCAP"),
     ("StrokeJoin.", "BEVELENDJOIN MITERENDJOIN ROUNDENDJOIN"),
