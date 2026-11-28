@@ -397,9 +397,17 @@ fn params(c: &CubicBez, most: usize, chord: f64, pin_start: bool, pin_end: bool)
 }
 
 /// How far the curve `c` lies from the chord between parameters `a` and `b`, at its parameter
-/// midway: the curve's point there minus the chord's middle.
+/// midway: the part across the chord of the curve's point there minus the chord's middle. A chord
+/// of no length keeps the whole difference.
 fn bulge(c: &CubicBez, a: f64, b: f64) -> Vec2 {
-    c.eval((a + b) / 2.0) - c.eval(a).midpoint(c.eval(b))
+    let (p, q) = (c.eval(a), c.eval(b));
+    let gap = c.eval((a + b) / 2.0) - p.midpoint(q);
+    let along = q - p;
+    let len2 = along.hypot2();
+    if !(len2 > 0.0 && len2.is_finite()) {
+        return gap;
+    }
+    gap - along * (gap.dot(along) / len2)
 }
 
 /// A curve of a subpath drawn as lines: the curve, its line ends' parameters, whether its first and

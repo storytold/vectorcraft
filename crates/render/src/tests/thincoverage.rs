@@ -91,6 +91,23 @@ fn thin_strokes_drawn_as_lines_keep_caps_joins_and_holes() {
     assert_eq!(o.winding(kurbo::Point::new(300.0, 300.0)), 0, "the hole");
 }
 
+/// A thin curve that runs out and back along almost the same line ends where the curve turns
+/// back. The curve goes from (0, 0) to x = 75 and back; its outline reaches no further than half
+/// the stroke's width past that.
+#[test]
+fn thin_strokes_drawn_as_lines_stop_where_a_curve_turns_back() {
+    let (w, tol, e) = (0.5, 0.25, 1e-9);
+    let mut path = BezPath::new();
+    path.move_to((0.0, 0.0));
+    path.curve_to((100.0, e / 3.0), (100.0, 2.0 * e / 3.0), (0.0, e));
+    let st = StrokeLayer::new(Paint::solid(Color::BLACK), w);
+    let o = raster_stroke_outline(&path, &st, w, tol);
+    let inside = |x: f64| o.winding(kurbo::Point::new(x, 0.0)) != 0;
+    assert!(inside(10.0) && inside(70.0), "the band");
+    let far = o.bounding_box().x1;
+    assert!(far <= 75.0 + w / 2.0 + 1e-6, "the outline reaches x = {far}");
+}
+
 /// Independently integrate coverage in radial/angle bins of an original notched ring. Checking
 /// only the outline geometry misses raster flattening that cancels its two nearby contours.
 #[test]
