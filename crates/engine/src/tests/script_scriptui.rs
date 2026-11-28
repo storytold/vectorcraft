@@ -81,6 +81,19 @@ fn a_run_with_nobody_to_ask_takes_the_steps_of_its_window_answer() {
 }
 
 #[test]
+fn a_dialog_from_a_resource_specification_takes_the_steps_of_its_window_answer() {
+    let mut s = one_doc();
+    let source = "var w = new Window(\"dialog { text: 'Settings', \
+        g: Group { label: StaticText { text: 'Name:' }, field: EditText { text: 'first', properties: {name: 'field'} } }, \
+        ok: Button { text: 'OK' } }\"); vc.log([w.show(), w.g.field.text]);";
+    let steps = json!([{"control": "field", "event": "change", "value": "typed"}, {"control": "OK", "event": "click"}]);
+    let r = headless(&mut s, source, window(steps)).unwrap();
+    assert_eq!(r["log"], json!([[1, "typed"]]), "{r}");
+    assert_eq!(r["dialogs"][0]["title"], "Settings");
+    assert_eq!(r["dialogs"][0]["controls"], 4);
+}
+
+#[test]
 fn a_dialog_a_handler_opens_is_listed_after_the_window_that_opened_it() {
     let mut s = one_doc();
     let source = format!("{FORM} bold.onClick = function () {{ alert('Bolded'); }}; vc.log(w.show());");
@@ -274,6 +287,23 @@ fn a_show_in_a_callback_throws_in_the_app() {
     assert!(r["log"][0].as_str().unwrap().contains("cannot open inside a callback"), "{r}");
 }
 
+/// A handler that `notify` runs while no dialog is showing may show one in a run with nobody to
+/// ask, which takes a window answer for it; in the app the same `show()` throws.
+#[test]
+fn a_show_in_a_handler_notify_runs_takes_a_window_answer_with_nobody_to_ask() {
+    let source = "var b = new Window('dialog').add('button', undefined, 'Go'); var r = ''; \
+        b.onClick = function () { var d = new Window('dialog'); d.add('button', undefined, 'OK'); r = d.show(); }; \
+        try { b.notify(); } catch (x) { r = x.message; } vc.log(r);";
+    let mut s = one_doc();
+    let r = headless(&mut s, source, window(json!([{"control": "OK", "event": "click"}]))).unwrap();
+    assert_eq!(r["log"], json!([1]), "{r}");
+    let mut s = one_doc();
+    s.script_frames = true;
+    assert_eq!(s.execute("script.run", &json!({"source": source, "name": "w.js"})).unwrap()["running"], true);
+    let r = pump(&mut s).expect("show does not wait in a handler notify runs").unwrap();
+    assert!(r["log"][0].as_str().unwrap().contains("cannot open inside a callback"), "{r}");
+}
+
 fn node(kind: &str, parent: f64) -> Data {
     Data::Object(vec![
         ("kind".into(), Data::String(kind.into())),
@@ -351,6 +381,22 @@ fn sizes_and_places_are_clamped_and_the_layout_follows_the_containers() {
     }
     let (w, h) = d.size();
     assert!(w <= MAX_EXTENT && h <= MAX_EXTENT);
+}
+
+#[test]
+fn characters_reserve_the_width_of_an_edit_field_or_a_static_text() {
+    let pair = |w: f64, h: f64| Data::Array(vec![Data::Number(w), Data::Number(h)]);
+    let text = |kind: &str, t: &str| with(node(kind, 0.0), "text", Data::String(t.into()));
+    let field = with(text("edittext", "Sample"), "characters", Data::Number(35.0));
+    let plain = text("edittext", "Sample");
+    let label = with(text("statictext", "Hi"), "characters", Data::Number(10.0));
+    let sized = with(with(text("edittext", "Sample"), "characters", Data::Number(35.0)), "size", pair(100.0, 20.0));
+    let dialog = with(node("dialog", -1.0), "orientation", Data::String("row".into()));
+    let d: ScriptUiDialog = scriptui::parse(&description(vec![dialog, field, plain, label, sized])).unwrap();
+    assert_eq!(d.nodes[1].rect.w, 35.0 * 7.0 + 12.0, "35 characters of room");
+    assert_eq!(d.nodes[2].rect.w, 80.0, "without characters, the text's own width and the 80 minimum");
+    assert_eq!(d.nodes[3].rect.w, 10.0 * 7.0 + 4.0);
+    assert_eq!(d.nodes[4].rect.w, 100.0, "a size set takes the place of the characters' width");
 }
 
 #[test]
