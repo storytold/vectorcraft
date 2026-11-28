@@ -103,17 +103,20 @@ fn then(m: Matrix, n: Matrix) -> Matrix {
     ]
 }
 
-/// `x·y + z·w + t`. When both products and their sum are finite, and a product below the range of
-/// normal numbers is the only term that is not 0, the sum is taken as numbers are. Otherwise the
-/// products are summed past the range of a number and rounded at the end, so a finite value is not
-/// lost to a product too large or too small for a number.
+/// `x·y + z·w + t`. When both products and the whole sum are finite, and a product at or below the
+/// smallest normal number is the only term that is not 0, the sum is taken as numbers are.
+/// Otherwise the products are summed past the range of a number and rounded at the end, so a
+/// finite value is not lost to a product too large or too small for a number, or to a sum that
+/// rounds twice. A product that rounds up to the smallest normal number can have dropped part of a
+/// step below it, so it counts as one too small.
 fn products_sum(x: f64, y: f64, z: f64, w: f64, t: f64) -> f64 {
     let (p, q) = (x * y, z * w);
-    let lost = |v: f64, a: f64, b: f64| a != 0.0 && b != 0.0 && v.abs() < f64::MIN_POSITIVE;
+    let lost = |v: f64, a: f64, b: f64| a != 0.0 && b != 0.0 && v.abs() <= f64::MIN_POSITIVE;
     let alone = |a: f64, b: f64| (a == 0.0 || b == 0.0) && t == 0.0;
     let plain = p + q;
-    if plain.is_finite() && (!lost(p, x, y) || alone(z, w)) && (!lost(q, z, w) || alone(x, y)) {
-        return plain + t;
+    let total = plain + t;
+    if total.is_finite() && (!lost(p, x, y) || alone(z, w)) && (!lost(q, z, w) || alone(x, y)) {
+        return total;
     }
     // Each product is split into its rounded value and the part that rounding drops, both exact.
     // The five parts are added one at a time into a list of values that do not overlap, smallest

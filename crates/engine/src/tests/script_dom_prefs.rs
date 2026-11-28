@@ -372,6 +372,25 @@ fn concatenation_applies_the_first_matrix_first() {
 }
 
 #[test]
+fn concatenation_rounds_once_at_the_smallest_normal_number_and_the_largest_number() {
+    let mut s = Session::new();
+    // N·(1 - 2^-53) is N - S/2, which rounds up to N; the exact A is -1.5·S, which rounds to -2·S.
+    // MAX - 2^969 + 2^970 rounds to MAX, while adding the rounded MAX - 2^969 and 2^970 overflows.
+    let out = log(
+        &mut s,
+        "function mat(v) { return {mValueA: v[0], mValueB: v[1], mValueC: v[2], mValueD: v[3], mValueTX: v[4], mValueTY: v[5]}; }\
+         var n = Math.pow(2, -1022), s = Number.MIN_VALUE;\
+         vc.log(app.concatenateMatrix(mat([n, n + s, 0, 1, 0, 0]), mat([1 - Math.pow(2, -53), 0, -1, 1, 0, 0])).mValueA === -2 * s);\
+         vc.log(app.concatenateMatrix(mat([n, 0, 0, 1, 0, 0]), mat([1, 0, 0, 1, 0, 0])).mValueA === n);\
+         var shift = mat([1, 0, -1, 1, Math.pow(2, 970), 0]);\
+         vc.log(app.concatenateMatrix(mat([1, 0, 0, 1, Number.MAX_VALUE, Math.pow(2, 969)]), shift).mValueTX === Number.MAX_VALUE);\
+         try { app.concatenateMatrix(mat([1, 0, 0, 1, Number.MAX_VALUE, 0]), shift); vc.log('finite'); }\
+         catch (e) { vc.log(e.name); }",
+    );
+    assert_eq!(out, vec![json!(true), json!(true), json!(true), json!("RangeError")]);
+}
+
+#[test]
 fn concatenation_keeps_a_finite_result_whose_products_leave_the_range_of_a_number() {
     let mut s = Session::new();
     let out = log(
