@@ -529,7 +529,7 @@ impl StackDialog for FindFontDialog {
                 crate::panels::section(tl!("Replace With Font").to_string()).show(ui, |ui, _| {
                     Field::new(tl!("Replace With Font From").to_string()).show(ui, |ui, _| {
                         let edit = Select::new(tl!("Replace With Font From").to_string(), Bind::given(source), &source_entries).show(ui);
-                        new_source = edit.events.value().copied();
+                        new_source = edit.events.committed().copied();
                     });
                     let edit = TextField::search(tl!("Search").to_string(), Bind::given(self.search.clone())).show(ui);
                     new_search = edit.events.value().cloned();
@@ -544,7 +544,7 @@ impl StackDialog for FindFontDialog {
                 });
                 Field::new(tl!("Find In").to_string()).show(ui, |ui, _| {
                     let edit = Select::new(tl!("Find In").to_string(), Bind::given(find_in), &find_in_entries).show(ui);
-                    new_find_in = edit.events.value().copied();
+                    new_find_in = edit.events.committed().copied();
                 });
             });
         });
@@ -1011,6 +1011,48 @@ mod tests {
         crate::tests::picks::poll(&mut app, &ctx);
         assert!(!app.dialogs().unwrap().with(|host| host.is_open::<FindFontDialog>()), "Find Font is gone");
         // PLAN: files-w11 owns Missing Fonts' hosted type; its test asserts the search there
+    }
+
+    /// Replace With Font From and Find In: an entry highlighted with the arrow keys changes no choice, Escape closes
+    /// the list with the dialog open and nothing changed, and Enter applies the entry.
+    #[test]
+    fn a_highlighted_source_or_find_in_applies_only_once_it_is_chosen() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        use crate::tests::panel_harness::Panel;
+
+        // Replace With Font From opens on System, its last entry, and Find In on Document, its first.
+        for (name, step) in [("Replace With Font From", Key::ArrowUp), ("Find In", Key::ArrowDown)] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+            app.session.execute("text.create", &json!({"x": 10, "y": 40, "text": "Hi", "font": "Inter"})).unwrap();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1280.0, 1100.0));
+            open(&mut panel.app());
+            panel.frame();
+            panel.frame();
+            let state = |panel: &Panel| {
+                let d = opened(&panel.app());
+                (d.replace_from, d.find_in)
+            };
+            let before = state(&panel);
+            assert_eq!(before, ("system".to_string(), "document".to_string()));
+            panel.click_role(name, Role::COMBO_BOX);
+            panel.key(step, Modifiers::NONE);
+            panel.frame();
+            assert_eq!(state(&panel), before, "a highlighted {name} entry changes no choice");
+            panel.key(Key::Escape, Modifiers::NONE);
+            panel.frame();
+            assert!(panel.app().dialogs().unwrap().with(|host| host.is_open::<FindFontDialog>()), "Escape closes the {name} list, not the dialog");
+            assert_eq!(state(&panel), before, "Escape leaves {name} as it was");
+            panel.click_role(name, Role::COMBO_BOX);
+            panel.key(step, Modifiers::NONE);
+            panel.key(Key::Enter, Modifiers::NONE);
+            panel.frame();
+            assert!(panel.app().dialogs().unwrap().with(|host| host.is_open::<FindFontDialog>()), "Enter in the {name} list keeps the dialog open");
+            assert_ne!(state(&panel), before, "Enter applies the {name} entry");
+        }
     }
 
     /// `f`'s answer, read while the font menu held still: tests running alongside add fonts to
