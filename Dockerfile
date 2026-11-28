@@ -6,10 +6,10 @@
 # (dtolnay/rust-toolchain@stable), not a pinned version. This default is the stable release CI
 # used when it was last bumped; raise it when CI's stable moves on. It must stay >= the
 # workspace `rust-version` in Cargo.toml.
-ARG RUST_VERSION=1.99
+ARG RUST_VERSION=1.100
 ARG NGINX_VERSION=1.28-alpine
 
-FROM rust:${RUST_VERSION}-slim-bookworm AS builder
+FROM rust:${RUST_VERSION}-slim-trixie AS builder
 # Must match `TRUNK_VERSION` in the `web` job of .github/workflows/release.yml.
 ARG TRUNK_VERSION=0.21.14
 RUN apt-get update \
@@ -48,7 +48,23 @@ WORKDIR /src/apps/vectorcraft-web
 # Trunk's `--release` selects Cargo's `release` profile. Set its actual LTO
 # override explicitly (the workspace release profile also defaults to thin LTO).
 ARG CARGO_PROFILE_RELEASE_LTO=thin
-ARG CARGO_BUILD_JOBS=1
+# One codegen unit matches the release CI build but compiles the final crate
+# serially, which can take a quarter of an hour on a large workspace. 16 is much
+# faster and only slightly larger and slower at run time, so it is the default
+# here; pass --build-arg CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 to match CI exactly.
+# For the fastest local build, also pass --build-arg CARGO_PROFILE_RELEASE_LTO=false.
+ARG CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+# Optimize for size and strip the wasm name section before wasm-bindgen runs. The
+# unoptimized module is hundreds of MB, and wasm-bindgen holds a multiple of that
+# in memory; this keeps the step within a typical Docker VM's RAM. wasm-opt -Oz
+# optimizes the final module for size anyway, and the symbol names only serve
+# stack traces. Set this to 3 and strip=none for a faster-running artifact.
+ARG CARGO_PROFILE_RELEASE_OPT_LEVEL=z
+ARG CARGO_PROFILE_RELEASE_STRIP=symbols
+# Parallel rustc jobs. Empty uses one per available CPU, which is fastest; set a
+# number on a memory-constrained Docker VM if the OOM killer stops the build, e.g.
+#   --build-arg CARGO_BUILD_JOBS=2
+ARG CARGO_BUILD_JOBS=
 # Optional build provenance shown in About and `--version` (crates/engine/src/build_info.rs).
 # .git is not in the build context, so pass it in, e.g.
 #   --build-arg VECTORCRAFT_BUILD_SHA=$(git rev-parse HEAD) --build-arg VECTORCRAFT_BUILD_DATE=$(date -u +%F)
@@ -56,10 +72,14 @@ ARG CARGO_BUILD_JOBS=1
 ARG VECTORCRAFT_BUILD_SHA=
 ARG VECTORCRAFT_BUILD_DATE=
 # index.html selects the wasm target and wasm-opt -Oz; Trunk's --release uses Cargo's release profile.
+# The cache mounts keep the downloaded crates, the git checkouts (the egui fork and craft-libs,
+# which Cargo would otherwise clone again) and compiled artifacts between builds.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
     --mount=type=cache,target=/root/.cache/trunk \
     set -eu; \
+    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(nproc)}"; \
     if [ "${CRAFT_FONTS}" = "true" ]; then \
         export CRAFT_FONTS_DIR=/craft-fonts; \
     fi; \

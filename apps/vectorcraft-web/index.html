@@ -16,7 +16,10 @@
   <link rel="icon" type="image/svg+xml" href="icons/ai.storyteller.vectorcraft.svg">
   <link rel="icon" type="image/png" sizes="32x32" href="icons/32/ai.storyteller.vectorcraft.png">
   <link rel="apple-touch-icon" href="icons/256/ai.storyteller.vectorcraft.png">
-  <link data-trunk rel="rust" data-bin="vectorcraft-web" data-wasm-opt="z" data-weak-refs />
+  <!-- wasm-opt 123 doesn't read the module's target_features section, so name the features the
+       wasm32 target enables (SIMD comes from .cargo/config.toml) or it rejects the input. -->
+  <link data-trunk rel="rust" data-bin="vectorcraft-web" data-wasm-opt="z" data-weak-refs
+        data-wasm-opt-params="--enable-simd --enable-bulk-memory --enable-bulk-memory-opt --enable-sign-ext --enable-nontrapping-float-to-int --enable-mutable-globals --enable-reference-types --enable-multivalue" />
   <style>
     /* iPad: no page scroll, bounce, pinch zoom, text selection or callout; the app takes the gestures. */
     html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #262626;

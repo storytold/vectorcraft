@@ -60,6 +60,39 @@ The first build downloads the Rust and WebAssembly toolchain and dependencies, s
 several minutes. Subsequent builds reuse Cargo caches. The builder supports Linux amd64 and arm64;
 the default Rust version is the stable release CI used when the `Dockerfile` was last updated.
 
+The build compiles with one rustc job per available CPU and keeps the crate registry, the Cargo git
+checkouts (the egui fork and craft-libs) and `target/` in BuildKit cache mounts, so rebuilding after
+a source change reuses both the downloads and the compiled dependencies. On a small or
+memory-constrained Docker VM, cap the parallelism to avoid the OOM killer:
+
+```sh
+docker build --load --build-arg CARGO_BUILD_JOBS=2 -t vectorcraft-web:local .
+```
+
+The build favors build time and a small image over the last few percent of runtime speed: 16
+codegen units, `opt-level=z`, stripped symbols and ThinLTO. That also keeps the unoptimized wasm
+small enough for `wasm-bindgen` to fit in a typical Docker VM's memory. For the fastest local
+rebuild, also disable ThinLTO:
+
+```sh
+docker build --load --build-arg CARGO_PROFILE_RELEASE_LTO=false -t vectorcraft-web:local .
+```
+
+For the highest runtime performance, trade build time and memory for the release profile's
+settings:
+
+```sh
+docker build --load \
+  --build-arg CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+  --build-arg CARGO_PROFILE_RELEASE_OPT_LEVEL=3 \
+  --build-arg CARGO_PROFILE_RELEASE_STRIP=none \
+  -t vectorcraft-web:local .
+```
+
+Cache mounts belong to the builder, so `docker builder prune` (or switching builders) makes the
+next build start from scratch. The image layer itself is still rebuilt from the cached
+dependencies.
+
 The runtime runs as the `nginx` user on port **8080**, with a `/healthz` endpoint and Docker
 health check. It serves precompressed gzip assets when available and dynamically compresses
 WebAssembly and JavaScript responses, along with immutable hashed assets and an HTML page that

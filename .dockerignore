@@ -4,3 +4,22 @@
 
 # Git metadata is not needed by the Docker build
 /.git/
+
+# Not read by the wasm build (the notices copied into the image are root files)
+/.github/
+/docs/
+/examples/
+/plan/
+
+# A local craft-fonts checkout for CRAFT_FONTS_DIR; the Docker build clones its own
+/craft-fonts/
+/corpus/
+/log/
+
+# Editor, OS and archive clutter
+.DS_Store
+**/.DS_Store
+**/node_modules/
+.claude/
+.cursor/
+*.zip

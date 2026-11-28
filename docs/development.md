@@ -44,8 +44,13 @@ docker build --load -t vectorcraft-web:local .
 docker run --rm -p 8080:8080 vectorcraft-web:local
 ```
 
-Open http://localhost:8080/. See [Docker hosting](../packaging/web/README.md#docker) for
-HTTPS/reverse-proxy deployment and browser limitations.
+Open http://localhost:8080/. The build uses every available CPU, caches the crate registry, git
+checkouts and `target/` between builds, and favors build time and size (16 codegen units,
+`opt-level=z`, stripped symbols) over the last few percent of runtime speed. Pass
+`--build-arg CARGO_BUILD_JOBS=2` on a small VM or
+`--build-arg CARGO_PROFILE_RELEASE_LTO=false` for the fastest rebuild. See
+[Docker hosting](../packaging/web/README.md#docker) for those options and the flags that trade
+build time for runtime speed, HTTPS/reverse-proxy deployment and browser limitations.
 
 How the web shell (`apps/vectorcraft-web/src/web.rs`) differs from desktop:
 
