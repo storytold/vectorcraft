@@ -91,6 +91,18 @@ fn rpc(address: &str, method: &str, params: Value, extra: &str) -> (u16, Value) 
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
+/// Each rejected method advertises the supported method for that route.
+#[test]
+fn method_rejection_advertises_the_route_method() {
+    let (address, _, worker) = fixture(2);
+    for (method, path, allow) in [("POST", "/health", "GET"), ("GET", "/mcp", "POST")] {
+        let (status, response) = raw(&address, method, path, &headers(""), "");
+        assert_eq!(status, 405, "{response}");
+        assert!(response.contains(&format!("\r\nAllow: {allow}\r\n")), "{response}");
+    }
+    worker.join().unwrap();
+}
+
 /// Verify that every local endpoint requires authentication before backend dispatch.
 #[test]
 fn authentication_is_required_for_every_request() {
@@ -227,6 +239,23 @@ fn public_bind_and_invalid_tokens_are_refused() {
     }
 }
 
+/// A FIFO without a writer must be rejected without blocking startup.
+#[cfg(unix)]
+#[test]
+fn fifo_token_path_is_rejected_without_waiting_for_a_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token");
+    assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let result = Options::from_file("127.0.0.1:0", &path);
+        tx.send(result.err()).unwrap();
+    });
+    let error = rx.recv_timeout(Duration::from_secs(3)).expect("FIFO open waited for a writer").unwrap();
+    assert!(error.contains("regular file"), "{error}");
+    reader.join().unwrap();
+}
+
 /// Verify discovery succeeds with a deferred backend while the editor is closed.
 #[test]
 fn deferred_remote_discovery_works_while_desktop_is_closed() {
@@ -236,7 +265,9 @@ fn deferred_remote_discovery_works_while_desktop_is_closed() {
     let unused = socket.local_addr().unwrap();
     drop(socket);
     let worker = std::thread::spawn(move || {
-        let mut server = Server::new(Box::new(crate::Remote::deferred(unused, TOKEN)));
+        let temp = tempfile::tempdir().unwrap();
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[temp.path()], &[temp.path()]).unwrap().unwrap();
+        let mut server = Server::new(Box::new(crate::Remote::deferred(unused, TOKEN, &roots).unwrap()));
         for _ in 0..2 {
             let (socket, peer) = endpoint.transport.accept().unwrap();
             endpoint.handle_socket(socket, peer, &mut server);

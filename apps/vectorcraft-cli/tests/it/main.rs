@@ -4,6 +4,8 @@
 
 mod cli;
 mod fileio;
+#[cfg(feature = "http")]
+mod http_options_wording;
 mod mcp_e2e;
 mod script;
 mod thumbnail;

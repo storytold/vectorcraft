@@ -176,7 +176,7 @@ USAGE:
 fn usage() -> String {
     use vectorcraft_engine::cmd::fileio::{OPEN_EXTS, export_extensions};
     let http = if cfg!(all(feature = "http", not(target_arch = "wasm32"))) {
-        "\nExperimental local HTTP:\n  vectorcraft-cli mcp --http 127.0.0.1:33981 --http-token-file PATH --connect 127.0.0.1:33982\n  Requires a private 64-hex-character bearer token file. No public binding or headless fallback.\n"
+        "\nExperimental local HTTP:\n  vectorcraft-cli mcp --http 127.0.0.1:33981 --http-token-file PATH --connect 127.0.0.1:33982\n  Requires a private 64-hex-character bearer token file. No public binding or headless fallback.\n  Set both --automation-read-root and --automation-write-root for HTTP mode.\n"
     } else {
         ""
     };
@@ -350,9 +350,14 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
     if http_address.is_some() || http_token_file.is_some() {
         let address = http_address.ok_or("--http-token-file requires --http")?;
         let token_file = http_token_file.ok_or("--http requires --http-token-file")?;
-        if headless || safe_mode || allow_grants || roots.is_some() {
-            return Err("the HTTP prototype requires a live desktop backend; set automation roots on the desktop app".into());
+        if headless || safe_mode || allow_grants {
+            return Err("the HTTP prototype requires a live desktop backend".into());
         }
+        let missing_roots = "HTTP MCP requires both --automation-read-root and --automation-write-root";
+        if read.is_empty() || write.is_empty() {
+            return Err(missing_roots.into());
+        }
+        let roots = roots.as_deref().ok_or(missing_roots)?;
         let desktop = connect.as_deref().unwrap_or(DEFAULT_ADDR);
         let desktop_address: std::net::SocketAddr = desktop.parse().map_err(|_| "HTTP --connect must be a loopback IP:port")?;
         if !desktop_address.ip().is_loopback() {
@@ -360,9 +365,10 @@ fn mcp(args: &[String], safe_mode: bool) -> Result<(), String> {
         }
         let options = vectorcraft_mcp::http::Options::from_file(&address, Path::new(&token_file))?;
         let control_token = vectorcraft_mcp::control_token()?;
+        let backend = Remote::deferred(desktop_address, &control_token, roots)?;
         let endpoint = vectorcraft_mcp::http::Endpoint::bind(options)?;
         eprintln!("vectorcraft-cli: experimental local HTTP at http://{}/mcp (bearer token required)", endpoint.address());
-        return endpoint.serve(Box::new(Remote::deferred(desktop_address, &control_token)));
+        return endpoint.serve(Box::new(backend));
     }
     if roots.is_some() && connect.is_some() {
         return Err("--automation-read-root and --automation-write-root confine the headless server; a running app enforces its own roots: start it with `vectorcraft --control <port> --automation-read-root <dir> --automation-write-root <dir>`"

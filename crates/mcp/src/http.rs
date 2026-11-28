@@ -35,7 +35,15 @@ impl Options {
         if !address.ip().is_loopback() {
             return Err("experimental HTTP must bind to a loopback address".into());
         }
-        let file = std::fs::File::open(path).map_err(|e| format!("cannot open HTTP token file: {e}"))?;
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A FIFO must open without a writer so the descriptor's type can be rejected below.
+            open.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = open.open(path).map_err(|e| format!("cannot open HTTP token file: {e}"))?;
         let metadata = file.metadata().map_err(|e| format!("cannot inspect HTTP token file: {e}"))?;
         if !metadata.is_file() {
             return Err("HTTP token path must be a regular file".into());
@@ -102,6 +110,24 @@ fn bounded_read(socket: &mut TcpStream, dest: &mut [u8], deadline: Instant) -> R
         }
         Err(_) => Err(Reply::error(400, "cannot read request")),
     }
+}
+
+/// Write the entire response within one deadline, even if writes make partial progress.
+fn write_response(socket: &mut TcpStream, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        socket.set_write_timeout(Some(remaining))?;
+        match socket.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => bytes = &bytes[written..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Read one HTTP request line and a bounded header section, without consuming its body.
@@ -264,7 +290,6 @@ impl Endpoint {
 
     fn handle_socket(&self, mut socket: TcpStream, peer: SocketAddr, server: &mut Server) {
         let deadline = Instant::now() + REQUEST_DEADLINE;
-        let _ = socket.set_write_timeout(Some(WRITE_TIMEOUT));
         let reply = match read_head(&mut socket, peer, deadline) {
             Ok(mut request) => match self.validate(&request) {
                 Err(reply) => reply,
@@ -277,7 +302,8 @@ impl Endpoint {
         };
         // All connections are close-after-response; rejected requests are *never*
         // synchronously drained. No edit is retried if the response is lost.
-        if let Err(e) = socket.write_all(&reply.wire()) {
+        let wire = reply.wire();
+        if let Err(e) = write_response(&mut socket, &wire, Instant::now() + WRITE_TIMEOUT) {
             log::debug!("HTTP client did not receive its response: {e}; request was not replayed");
         }
         // Close the sending half only: Windows may reset unread rejected bodies.
@@ -326,11 +352,11 @@ impl Endpoint {
                     "version":env!("CARGO_PKG_VERSION"), "scope":"loopback-only"}),
                 )
             } else {
-                Reply::error(405, "use GET for health")
+                Reply::method_not_allowed("GET", "use GET for health")
             };
         }
         if request.method != "POST" {
-            return Reply::error(405, "this stateless endpoint accepts POST; standalone SSE is not offered");
+            return Reply::method_not_allowed("POST", "this stateless endpoint accepts POST; standalone SSE is not offered");
         }
         let content_type = match header(request, "Content-Type") {
             Ok(Some(value)) => value,
@@ -414,20 +440,25 @@ fn header(request: &HttpRequest, name: &str) -> Result<Option<String>, Reply> {
 struct Reply {
     status: u16,
     body: String,
+    allow: Option<&'static str>,
 }
 
 impl Reply {
     /// Construct an HTTP reply with no response body, such as an accepted notification.
     fn empty(status: u16) -> Self {
-        Self { status, body: String::new() }
+        Self { status, body: String::new(), allow: None }
     }
     /// Encode a JSON response using the requested HTTP status.
     fn json(status: u16, body: Value) -> Self {
-        Self { status, body: body.to_string() }
+        Self { status, body: body.to_string(), allow: None }
     }
     /// Construct a transport error response rather than a successful tool result.
     fn error(status: u16, message: impl Into<String>) -> Self {
         Self::json(status, json!({"error":message.into()}))
+    }
+    /// Report the method supported by the rejected route.
+    fn method_not_allowed(allow: &'static str, message: &str) -> Self {
+        Self { allow: Some(allow), ..Self::error(405, message) }
     }
     /// Construct a JSON-RPC error with a null request ID for invalid incoming messages.
     fn rpc_error(status: u16, code: i64, message: &str) -> Self {
@@ -461,8 +492,10 @@ impl Reply {
         if self.status == 401 {
             head.push_str("WWW-Authenticate: Bearer realm=\"vectorcraft-local-prototype\"\r\n");
         }
-        if self.status == 405 {
-            head.push_str("Allow: POST\r\n");
+        if let Some(allow) = self.allow {
+            head.push_str("Allow: ");
+            head.push_str(allow);
+            head.push_str("\r\n");
         }
         head.push_str("\r\n");
         let mut bytes = head.into_bytes();

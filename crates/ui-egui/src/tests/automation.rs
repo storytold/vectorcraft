@@ -86,6 +86,37 @@ fn request(app: &mut VectorcraftApp, tx: &std::sync::mpsc::Sender<ControlRequest
     reply.try_recv().unwrap()
 }
 
+/// A desktop accepts the bridge's limits only when both of its actual roots fit within them.
+#[test]
+fn verified_desktop_enforces_automation_read_and_write_roots() {
+    let (mut app, tx, base) = confined("verified-http-roots");
+    let folder = crate::tests_folder::Folder::adopt(base.clone());
+    let canonical = folder.join("").canonicalize().unwrap();
+    let allowed = json!([[canonical], [canonical]]);
+    let read = folder.join("in").canonicalize().unwrap();
+    let write = folder.join("out").canonicalize().unwrap();
+    let (unconfined_tx, rx) = std::sync::mpsc::channel();
+    let mut unconfined = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+    assert_eq!(request(&mut unconfined, &unconfined_tx, "automation.verifyRoots", allowed.clone())["ok"], false);
+    for limits in [json!([[write], [write]]), json!([[read], [read]])] {
+        assert_eq!(request(&mut app, &tx, "automation.verifyRoots", limits)["ok"], false);
+    }
+    assert_eq!(request(&mut app, &tx, "automation.verifyRoots", allowed)["result"], true);
+
+    let opened = request(&mut app, &tx, "app.open", json!({"path": s(base.join("in/a.svg"))}));
+    assert_eq!(opened["ok"], true, "{opened}");
+    let denied = request(&mut app, &tx, "app.open", json!({"path": s(base.join("outside/b.svg"))}));
+    assert!(denied["error"].as_str().is_some_and(|e| e.contains("outside the read root")), "{denied}");
+    let denied_save = base.join("in/a.vectorcraft");
+    let denied = request(&mut app, &tx, "app.save", json!({"path": s(denied_save.clone()), "wait": true}));
+    assert!(denied["error"].as_str().is_some_and(|e| e.contains("outside the write root")), "{denied}");
+    assert!(!denied_save.exists());
+    let path = base.join("out/a.vectorcraft");
+    let saved = request(&mut app, &tx, "app.save", json!({"path": s(path.clone()), "wait": true}));
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert!(path.is_file());
+}
+
 #[test]
 fn control_requests_stay_inside_the_roots() {
     let (mut app, tx, base) = confined("control");

@@ -13,8 +13,14 @@ characters. Start a separate desktop profile with `--control 33982` and automati
 restricted to a disposable artwork folder. Then run:
 
 ```text
-vectorcraft-cli mcp --http 127.0.0.1:33981 --http-token-file PATH --connect 127.0.0.1:33982
+vectorcraft-cli mcp --http 127.0.0.1:33981 --http-token-file PATH --connect 127.0.0.1:33982 --automation-read-root READ_DIR --automation-write-root WRITE_DIR
 ```
+
+Both automation-root options are required. Start the desktop with both kinds of roots as well.
+The desktop may use the same folders or narrower ones, separately for reads and writes. The bridge
+verifies the desktop's enforced roots over the authenticated connection before forwarding an
+operation. Missing, broader or unverifiable desktop roots prevent the operation from being sent.
+The desktop must be built with support for this check. Discovery can still work while it is closed.
 
 Set the desktop control token for the CLI using `VECTORCRAFT_CONTROL_TOKEN` or
 `VECTORCRAFT_CONTROL_TOKEN_FILE`, matching the desktop app. This authenticates the
@@ -28,7 +34,7 @@ The listener and desktop destination must both be loopback IP addresses. Host an
 must match the literal listener address. The implementation does not trust forwarded headers or
 enable cross-origin browser access. POST requires JSON and Accept values for both JSON and SSE.
 Requests are capped at 12 MiB and HTTP headers at 16 KiB. One HTTP/1.1 request is handled per
-connection with an absolute 10-second header-and-body deadline and a bounded response-write wait.
+connection with an absolute 10-second header-and-body deadline and a separate five-second deadline for the entire response write.
 Requests require a Content-Length for POST; chunked/other Transfer-Encoding and Expect requests
 are explicitly rejected. Rejected requests are **not** drained before closing their connections.
 This local prototype does not support keep-alive or request pipelining. Duplicate security or
