@@ -905,6 +905,9 @@ fn power_overrides_bypass_saved_api_enumeration_without_disabling_recovery() {
     let saved_gl = Preference::Adapter(AdapterKey { backend: "gl".into(), name: "Saved GL".into(), ..Default::default() });
     assert_eq!(instance_backends(Backends::PRIMARY, true, &saved_gl, true, None, || false), Backends::DX12);
     assert_eq!(instance_backends(Backends::PRIMARY, true, &saved_gl, true, None, || true), Backends::DX12 | Backends::GL);
-    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, true, Some(Backends::VULKAN), || panic!("override needs no probe")), Backends::VULKAN);
+    assert_eq!(
+        instance_backends(Backends::PRIMARY, true, &saved, true, Some(Backends::VULKAN), || panic!("override needs no probe")),
+        Backends::VULKAN
+    );
     assert_eq!(instance_backends(Backends::METAL, false, &saved, false, None, || panic!("not Windows")), Backends::METAL);
 }

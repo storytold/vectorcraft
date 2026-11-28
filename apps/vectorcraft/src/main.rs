@@ -536,9 +536,7 @@ fn graphics_startup_status(
                 "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary} (Settings › Performance › Graphics Processor › Automatic uses the one that drives your display)"
             ));
         } else {
-            app.status(format!(
-                "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}"
-            ));
+            app.status(format!("The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}"));
         }
     } else if let Some(crash) = crash {
         app.status(match crash {
@@ -554,20 +552,16 @@ fn graphics_startup_status(
         let message = match notice {
             craft_gpu_device::Notice::AdapterMissing(key) if matches!(gpu_pref, craft_gpu_device::Preference::Adapter(saved) if saved == &key) => {
                 Some(
-                    vectorcraft_ui_egui::tl!(
-                        "The saved graphics adapter {adapter} is unavailable; VectorCraft is using its automatic choice."
-                    )
-                    .replace("{adapter}", &key.to_string()),
+                    vectorcraft_ui_egui::tl!("The saved graphics adapter {adapter} is unavailable; VectorCraft is using its automatic choice.")
+                        .replace("{adapter}", &key.to_string()),
                 )
             }
-            craft_gpu_device::Notice::NoSoftwareAdapter => Some(
-                vectorcraft_ui_egui::tl!("No software graphics adapter is available; VectorCraft is using its automatic choice.")
-                    .to_string(),
-            ),
-            craft_gpu_device::Notice::SoftwareOnly => Some(
-                vectorcraft_ui_egui::tl!("Graphics hardware is unavailable; VectorCraft is drawing with a software adapter.")
-                    .to_string(),
-            ),
+            craft_gpu_device::Notice::NoSoftwareAdapter => {
+                Some(vectorcraft_ui_egui::tl!("No software graphics adapter is available; VectorCraft is using its automatic choice.").to_string())
+            }
+            craft_gpu_device::Notice::SoftwareOnly => {
+                Some(vectorcraft_ui_egui::tl!("Graphics hardware is unavailable; VectorCraft is drawing with a software adapter.").to_string())
+            }
             _ => None,
         };
         if let Some(message) = message {
