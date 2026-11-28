@@ -68,6 +68,33 @@ pub fn preferred_compositor(preference: &Preference, env: Option<PowerPreference
     if automatic(preference, env) { crate::compositor_gpu::compositor_gpu() } else { None }
 }
 
+/// The app's safe backend mask. Shared adapter selection still decides which device draws.
+/// A power override bypasses a saved adapter; its backend must not be enumerated solely for it.
+pub fn instance_backends(
+    native: Backends,
+    windows: bool,
+    saved: &Preference,
+    power_override: bool,
+    backend_override: Option<Backends>,
+    opengl_recovery: impl FnOnce() -> bool,
+) -> Backends {
+    if let Some(backends) = backend_override {
+        return backends;
+    }
+    if !windows {
+        return native;
+    }
+    let mut backends = Backends::DX12;
+    if !power_override && matches!(saved, Preference::Adapter(key) if key.backend == "vulkan") {
+        backends |= Backends::VULKAN;
+    }
+    let saved_gl = !power_override && matches!(saved, Preference::Adapter(key) if key.backend == "gl");
+    if saved_gl || opengl_recovery() {
+        backends |= Backends::GL;
+    }
+    backends
+}
+
 /// Whether a Windows start lists OpenGL's adapters beside Direct3D 12's: only when it leaves an
 /// adapter out (an earlier start crashed on it, or a restart failed on it), when
 /// `WGPU_ADAPTER_NAME` names one (it may be an OpenGL adapter), or when DX12 lists no hardware

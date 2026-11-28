@@ -64,7 +64,7 @@ pub(crate) fn parse_gpu_preference(value: Value) -> Result<craft_gpu_device::Pre
 pub(crate) fn saved_gpu_preference(saved: Value) -> craft_gpu_device::Preference {
     use craft_gpu_device::Preference;
     match saved.as_str() {
-        Some("lowPower") => Preference::LowPower,
+        Some(value) if value.eq_ignore_ascii_case("lowPower") || value.eq_ignore_ascii_case("Power Saving (integrated)") => Preference::LowPower,
         Some("automatic" | "powerSaving" | "highPerformance") => Preference::Auto,
         _ => parse_gpu_preference(saved).unwrap_or_default(),
     }

@@ -69,10 +69,17 @@ fn gpu_backend_shared_preference_defaults_validates_and_round_trips_choices() {
         ("powerSaving", Preference::Auto),
         ("highPerformance", Preference::Auto),
         ("lowPower", Preference::LowPower),
+        ("LOWPOWER", Preference::LowPower),
+        ("lOwPoWeR", Preference::LowPower),
+        ("Power Saving (integrated)", Preference::LowPower),
+        ("pOwEr SaViNg (InTeGrAtEd)", Preference::LowPower),
     ] {
         let restored: Prefs = serde_json::from_value(json!({"gpuPreference":old,"keyboardIncrement":4})).unwrap();
         assert_eq!(restored.gpu_preference, expected);
         assert_eq!(restored.keyboard_increment, 4.0);
+        let before = session.prefs.to_json();
+        assert!(session.execute("prefs.set", &json!({"values":{"gpuPreference":old,"keyboardIncrement":7}})).is_err());
+        assert_eq!(session.prefs.to_json(), before, "legacy strings are accepted only by saved/imported migration");
     }
     for value in malformed_preferences() {
         // Saved legacy strings above have a migration; every other malformed value uses Auto.
@@ -109,6 +116,10 @@ fn gpu_backend_import_keeps_other_values_when_the_preference_is_invalid() {
         ("powerSaving", Preference::Auto),
         ("highPerformance", Preference::Auto),
         ("lowPower", Preference::LowPower),
+        ("LOWPOWER", Preference::LowPower),
+        ("lOwPoWeR", Preference::LowPower),
+        ("Power Saving (integrated)", Preference::LowPower),
+        ("pOwEr SaViNg (InTeGrAtEd)", Preference::LowPower),
     ] {
         let mut session = Session::new();
         session.execute("prefs.import", &imported_preferences(json!({"gpuPreference":old,"keyboardIncrement":6}))).unwrap();
@@ -141,6 +152,7 @@ fn gpu_backend_import_preserves_shared_choices_and_other_import_rules() {
         json!({"gpuPreference":{"kind":"future"}, "keyboardIncrement":true}),
         json!({"gpuPreference":false, "noSuchPreference":4}),
         json!({"gpuPreference":"lowPower", "unitsGeneral":"not a unit"}),
+        json!({"gpuPreference":"pOwEr SaViNg (InTeGrAtEd)", "keyboardIncrement":true}),
         json!({"gpuBackend":"future", "keyboardIncrement":true}),
     ] {
         let before = session.prefs.to_json();
@@ -149,8 +161,20 @@ fn gpu_backend_import_preserves_shared_choices_and_other_import_rules() {
     }
     let exported = session.execute("prefs.export", &json!({})).unwrap();
     let file: Value = serde_json::from_str(exported["data"].as_str().unwrap()).unwrap();
+    assert_eq!(file["version"], 2, "structured preferences use the new file version");
     assert_eq!(file["prefs"]["gpuPreference"], json!(saved));
     assert!(file["prefs"].get("gpuBackend").is_none());
+    let mut restored = Session::new();
+    restored.execute("prefs.import", &json!({"data": file.to_string()})).unwrap();
+    assert_eq!(restored.prefs.gpu_preference, saved, "version 2 retains a disconnected structured choice");
+    assert_eq!(restored.prefs.keyboard_increment, 6.0);
+    let before = restored.prefs.to_json();
+    let mut future = file;
+    future["version"] = json!(3);
+    future["prefs"]["keyboardIncrement"] = json!(9);
+    let error = restored.execute("prefs.import", &json!({"data": future.to_string()})).unwrap_err().to_string();
+    assert!(error.contains("newer version of VectorCraft (version 3)"), "{error}");
+    assert_eq!(restored.prefs.to_json(), before, "an unsupported version cannot apply valid sibling values");
 }
 
 /// Serde defaults alone do not make an AdapterKey meaningful. Hardware need not be present.

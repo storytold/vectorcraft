@@ -519,6 +519,67 @@ fn finish_pending_update(nightly: bool) {
     }
 }
 
+/// Present startup recovery and shared-selector notices without changing their order.
+#[cfg(feature = "wgpu")]
+fn graphics_startup_status(
+    app: &mut VectorcraftApp,
+    summary: &str,
+    chosen_gpu: bool,
+    crash: Option<&gpu::Crash>,
+    startup: &gpu::Startup,
+    gpu_pref: &craft_gpu_device::Preference,
+) {
+    if !gpu::skipped().is_empty() {
+        // A processor chosen in Settings can be the one that can't show the window.
+        if chosen_gpu {
+            app.status(format!(
+                "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary} (Settings › Performance › Graphics Processor › Automatic uses the one that drives your display)"
+            ));
+        } else {
+            app.status(format!(
+                "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}"
+            ));
+        }
+    } else if let Some(crash) = crash {
+        app.status(match crash {
+            gpu::Crash::Adapter { name, .. } => format!(
+                "The last start of VectorCraft ended on {name} before its window appeared, so it started on {summary}. To try that graphics processor again, change Preferences › Performance › Graphics Processor, or start with WGPU_BACKEND set"
+            ),
+            gpu::Crash::Listing => format!(
+                "The last start of VectorCraft ended while it listed the graphics processors, so it started on {summary} with OpenGL alone. To try the other graphics backends again, change Preferences › Performance › Graphics Processor, or start with WGPU_BACKEND set"
+            ),
+        });
+    }
+    for notice in startup.notices() {
+        let message = match notice {
+            craft_gpu_device::Notice::AdapterMissing(key) if matches!(gpu_pref, craft_gpu_device::Preference::Adapter(saved) if saved == &key) => {
+                Some(
+                    vectorcraft_ui_egui::tl!(
+                        "The saved graphics adapter {adapter} is unavailable; VectorCraft is using its automatic choice."
+                    )
+                    .replace("{adapter}", &key.to_string()),
+                )
+            }
+            craft_gpu_device::Notice::NoSoftwareAdapter => Some(
+                vectorcraft_ui_egui::tl!("No software graphics adapter is available; VectorCraft is using its automatic choice.")
+                    .to_string(),
+            ),
+            craft_gpu_device::Notice::SoftwareOnly => Some(
+                vectorcraft_ui_egui::tl!("Graphics hardware is unavailable; VectorCraft is drawing with a software adapter.")
+                    .to_string(),
+            ),
+            _ => None,
+        };
+        if let Some(message) = message {
+            if app.ui.status.is_empty() {
+                app.status(message);
+            } else {
+                app.status(format!("{}\n{message}", app.ui.status));
+            }
+        }
+    }
+}
+
 fn main() -> std::process::ExitCode {
     // The launch profile first: a nightly build without one is refused here, before the update
     // helper, the logger, fonts or any saved state, and `--version` is answered here too.
@@ -736,23 +797,18 @@ fn main() -> std::process::ExitCode {
             // Windows drivers can crash while Vulkan enumerates, before shared selection can
             // reject an unsafe adapter (#806). Keep ordinary starts on DX12; an explicit saved
             // Vulkan adapter opts in. Debug environment masks always take precedence.
-            let backend_env = eframe::wgpu::Backends::from_env();
-            if let Some(backends) = backend_env {
-                create.instance_descriptor.backends = backends;
-            } else if cfg!(windows) {
-                create.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
-                if matches!(&gpu_pref, craft_gpu_device::Preference::Adapter(key) if key.backend == "vulkan") {
-                    create.instance_descriptor.backends |= eframe::wgpu::Backends::VULKAN;
-                }
-            }
+            create.instance_descriptor.backends = gpu::instance_backends(
+                create.instance_descriptor.backends,
+                cfg!(windows),
+                &gpu_pref,
+                power_env.is_some(),
+                eframe::wgpu::Backends::from_env(),
+                || gpu::windows_opengl(&left_out),
+            );
             // Nothing draws or dispatches indirectly (#651). Keep the app's existing validation
             // and Windows recovery policy without duplicating the saved-adapter chooser.
             create.instance_descriptor.flags =
                 (eframe::wgpu::InstanceFlags::from_build_config() - eframe::wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL).with_env();
-            let saved_gl = matches!(&gpu_pref, craft_gpu_device::Preference::Adapter(key) if key.backend == "gl");
-            if cfg!(windows) && backend_env.is_none() && (saved_gl || gpu::windows_opengl(&left_out)) {
-                create.instance_descriptor.backends |= eframe::wgpu::Backends::GL;
-            }
             create.instance_descriptor.backends = left_out.backends(create.instance_descriptor.backends);
             // DX12 shaders compile with FXC, part of Windows: wgpu's default loads whichever
             // dxcompiler.dll the search path finds, and one without its dxil.dll fails every shader,
@@ -915,55 +971,7 @@ fn main() -> std::process::ExitCode {
                     let summary = adapter_summary(&rs.adapter.get_info());
                     log::info!("rendering with {summary} (power preference {power:?})");
                     created.created(&cc.egui_ctx);
-                    if !gpu::skipped().is_empty() {
-                        // A processor chosen in Settings can be the one that can't show the window.
-                        if chosen_gpu {
-                            app.status(format!(
-                                "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary} (Settings › Performance › Graphics Processor › Automatic uses the one that drives your display)"
-                            ));
-                        } else {
-                            app.status(format!(
-                                "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}"
-                            ));
-                        }
-                    } else if let Some(crash) = &crash {
-                        app.status(match crash {
-                            gpu::Crash::Adapter { name, .. } => format!(
-                                "The last start of VectorCraft ended on {name} before its window appeared, so it started on {summary}. To try that graphics processor again, change Preferences › Performance › Graphics Processor, or start with WGPU_BACKEND set"
-                            ),
-                            gpu::Crash::Listing => format!(
-                                "The last start of VectorCraft ended while it listed the graphics processors, so it started on {summary} with OpenGL alone. To try the other graphics backends again, change Preferences › Performance › Graphics Processor, or start with WGPU_BACKEND set"
-                            ),
-                        });
-                    }
-                    for notice in window_startup.notices() {
-                        let message = match notice {
-                            craft_gpu_device::Notice::AdapterMissing(key) if matches!(&gpu_pref, craft_gpu_device::Preference::Adapter(saved) if saved == &key) => {
-                                Some(
-                                    vectorcraft_ui_egui::tl!(
-                                        "The saved graphics adapter {adapter} is unavailable; VectorCraft is using its automatic choice."
-                                    )
-                                    .replace("{adapter}", &key.to_string()),
-                                )
-                            }
-                            craft_gpu_device::Notice::NoSoftwareAdapter => Some(
-                                vectorcraft_ui_egui::tl!("No software graphics adapter is available; VectorCraft is using its automatic choice.")
-                                    .to_string(),
-                            ),
-                            craft_gpu_device::Notice::SoftwareOnly => Some(
-                                vectorcraft_ui_egui::tl!("Graphics hardware is unavailable; VectorCraft is drawing with a software adapter.")
-                                    .to_string(),
-                            ),
-                            _ => None,
-                        };
-                        if let Some(message) = message {
-                            if app.ui.status.is_empty() {
-                                app.status(message);
-                            } else {
-                                app.status(format!("{}\n{message}", app.ui.status));
-                            }
-                        }
-                    }
+                    graphics_startup_status(&mut app, &summary, chosen_gpu, crash.as_ref(), &window_startup, &gpu_pref);
                     app.graphics_adapter = Some(summary);
                     let (loss, ctx) = (graphics_loss.clone(), cc.egui_ctx.clone());
                     rs.device.set_device_lost_callback(move |reason, msg| loss.report(&ctx, format!("{reason:?}: {msg}")));

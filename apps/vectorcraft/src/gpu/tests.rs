@@ -479,7 +479,7 @@ fn skipped_adapters_parse_from_a_comma_separated_list() {
     c[0].pci_bus_id = "0000:01:00.0".into();
     c[0].driver = "driver, with comma".into();
     let token = key(&c[0]);
-    assert_eq!(parse_skip(&encode_skip(&[token.clone()])), [token]);
+    assert_eq!(parse_skip(&encode_skip(std::slice::from_ref(&token))), [token]);
     let same = Candidate { pci_bus_id: "0000:02:00.0".into(), ..c[0].clone() };
     c.insert(1, same);
     assert!(!excluded(&c, 0, &[legacy_key(&c[0])]), "old ambiguous keys cannot poison two buses");
@@ -894,4 +894,17 @@ fn oversized_complete_identities_fit_and_roundtrip_the_recovery_record() {
     assert_eq!(StartRecord::parse(&migrated.to_json()), Some(migrated));
     let old_skip = serde_json::json!([small]).to_string();
     assert_eq!(parse_skip(&old_skip), [adapter_fingerprint(&small)], "old structured restart arrays retain their identity");
+}
+
+/// Recovery power overrides must not initialize a saved API that they will never select.
+#[test]
+fn power_overrides_bypass_saved_api_enumeration_without_disabling_recovery() {
+    let saved = Preference::Adapter(AdapterKey { backend: "vulkan".into(), name: "Saved GPU".into(), ..Default::default() });
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, false, None, || false), Backends::DX12 | Backends::VULKAN);
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, true, None, || false), Backends::DX12);
+    let saved_gl = Preference::Adapter(AdapterKey { backend: "gl".into(), name: "Saved GL".into(), ..Default::default() });
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved_gl, true, None, || false), Backends::DX12);
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved_gl, true, None, || true), Backends::DX12 | Backends::GL);
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, true, Some(Backends::VULKAN), || panic!("override needs no probe")), Backends::VULKAN);
+    assert_eq!(instance_backends(Backends::METAL, false, &saved, false, None, || panic!("not Windows")), Backends::METAL);
 }
