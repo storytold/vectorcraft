@@ -5674,9 +5674,26 @@ fn a_line_the_page_draws_as_one_piece_is_the_type_of_the_text_objects_along_it()
     assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
 }
 
+/// Type set in All Caps along such a line is its words as it shows them: "go" in All Caps where the
+/// page draws "GO" takes it, as "GO" would.
+#[test]
+fn all_caps_type_along_a_line_the_page_draws_as_one_piece_takes_its_words_in_capitals() {
+    // "24" where ten spaces after "GO" end (17.934 + 28); "go" is set in All Caps (key 12, 2).
+    let stories = [("go\r", 0, (8161.5, 8180.0), (0.0, 0.0), 0.0), ("24\r", 0, (8207.5, 8180.0), (0.0, 0.0), 0.0)];
+    let doc = sans_text_document(&stories).replacen("/1 14.0 /53", "/1 14.0 /12 2 /53", 1);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1))), &doc);
+    let page = format!("{SANS_PAGE} 20 61.5 moveto (GO          24) show");
+    let r = import(&eps(&page, &art)).unwrap();
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    let texts = text_of(&r.document.layers[0]);
+    assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["go", "24"], "{:?}", r.warnings);
+    assert!(texts[0].runs[0].style.all_caps);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
 /// Along a line the page draws as one piece, only the type the page draws there is its type: a
-/// text object in the gap, a copy stacked on a text object that already has the whole line, text
-/// objects in the other order, and words written another way (marks, case) take none of it. What
+/// text object in the gap, a copy stacked on a text object that already has the whole line, a copy
+/// stacked on one of two words spelled alike, text objects in the other order, and words written another way (marks, case) take none of it. What
 /// the page doesn't draw is weighed against it as before, and the page's words that nobody has keep
 /// the loss note or send the file to its page.
 #[test]
@@ -5700,6 +5717,10 @@ fn type_the_page_doesnt_draw_along_a_line_takes_none_of_the_piece() {
     let r = open(&[at("20          24\r", 8161.5), at("20\r", 8161.5)], "20          24");
     assert_eq!(texts(&r).len(), 1, "{:?}", r.warnings);
     assert!(noted(&r, unseen), "{:?}", r.warnings);
+    // Two "20"s stacked on the first of the page's two (five spaces apart, 13.916 + 14): the second
+    // finds that place taken, and the page's other "20" has no text object.
+    let r = open(&[at("20\r", 8161.5), at("20\r", 8161.5), at("24\r", 8217.5)], "20     20     24");
+    assert!(noted(&r, left_out), "{:?}", r.warnings);
     // "24" where the page draws "20" and the other way round.
     let r = open(&[at("24\r", 8161.5), at("20\r", 8203.5)], "20          24");
     assert!(noted(&r, left_out), "{:?}", r.warnings);
