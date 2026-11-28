@@ -826,7 +826,7 @@ fn paint_row(key: &'static str, label: &'static str, swatches: Vec<(String, Valu
             entries.push(Entry::new(selected.clone(), Label::from(shown)));
         }
         let out = Select::new(Label::from(label), Bind::given(selected), &entries).show(ui);
-        if let Some(id) = out.value().cloned() {
+        if let Some(id) = out.events.committed().cloned() {
             let paint = match id.as_str() {
                 "" => Some(Value::Null),
                 "none" => Some(json!({"type": "none"})),
