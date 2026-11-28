@@ -2752,7 +2752,10 @@ declarations scoped to their block, arrow functions, template literals and tagge
 parameters, spread in array literals, calls and `new`, `for`-`of` loops, array and object destructuring in `var`,
 `let` and `const` declarations, assignments, parameters and `catch` clauses (with defaults, holes and rest elements),
 shorthand and computed property names in object literals, and classes with `extends`, `static` members, accessors and
-computed method names, `super` calls and properties and `new.target` (https://262.ecma-international.org/11.0/). A
+computed method names, `super` calls and properties and `new.target` (https://262.ecma-international.org/11.0/).
+`new.target` in a string given to direct `eval` inside a function, or inside an arrow function within one, reads that
+function's `new.target`; at the top of a script, in an arrow function at the top of a script and through an indirect
+`eval` it is a `SyntaxError`. A
 class can extend a class, a function, `null` or the built-in constructors `Object`, `Function`, `Array`, `String`,
 `Number`, `Boolean`, `RegExp`, `Date` and the error types. A class can name another built-in constructor in
 `extends`, but `new` on that class throws a `TypeError` when it reaches the built-in constructor, a rule that is

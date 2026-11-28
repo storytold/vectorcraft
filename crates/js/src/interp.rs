@@ -3539,10 +3539,17 @@ impl Interp {
 
     /// [`Interp::compile_source`], with [`crate::bytecode::Source::strict_writes`] set to `writes`.
     pub(crate) fn compile_source_writes(&mut self, units: &[u16], strict: bool, writes: bool, kind: CodeKind) -> Result<Rc<Code>, CompileError> {
+        self.compile_units(units, strict, writes, kind, false)
+    }
+
+    /// [`Interp::compile_source_writes`]; `in_function` reads eval code run inside a function,
+    /// where `new.target` is allowed.
+    fn compile_units(&mut self, units: &[u16], strict: bool, writes: bool, kind: CodeKind, in_function: bool) -> Result<Rc<Code>, CompileError> {
         self.source_units = self.source_units.saturating_add(units.len());
         let remaining = self.options.max_source_units.saturating_sub(self.source_units.saturating_sub(units.len()));
         let options = Options { strict, max_source_units: remaining, ..self.options.clone() };
-        let program = crate::parse_utf16(units, &options).map_err(CompileError::Syntax)?;
+        let parse = if in_function { crate::parse_utf16_in_function } else { crate::parse_utf16 };
+        let program = parse(units, &options).map_err(CompileError::Syntax)?;
         let source = Rc::new(Source { lines: program.lines.clone(), text: units.into(), tag: self.source_tag, strict_writes: writes });
         compile_program(&program, &source, kind).map_err(|e| match e {
             CompileFail::Syntax(s) => CompileError::Syntax(s),
@@ -3569,7 +3576,10 @@ impl Interp {
         self.prepare_source(s.len())?;
         let units = self.flat_reserved(s)?;
         self.observe_code(&units);
-        let code = self.compile_source(&units, strict, CodeKind::Eval).map_err(|e| self.compile_error_to_abrupt(e))?;
+        // Inside a function the eval code reads the function's `new.target` (section 18.2.1.1).
+        let new_target = self.caller_new_target()?;
+        let writes = self.writes_mode();
+        let code = self.compile_units(&units, strict, writes, CodeKind::Eval, new_target.is_some()).map_err(|e| self.compile_error_to_abrupt(e))?;
         self.charge_code(&code, declaration_bytes(&code).saturating_add(ENV_BYTES))?;
         let frame = self.frame()?;
         let (caller_env, caller_var_env, this, this_in_env) = (frame.env, frame.var_env, frame.this.clone(), frame.this_in_env);
@@ -3584,7 +3594,9 @@ impl Interp {
         let env = self.instantiate_pending(&code, env, var_env, true)?;
         self.push_code_frame(code, env, var_env, this, false)?;
         // The eval code reads `this` the way the code that called it does (section 18.2.1.1).
-        self.frame_mut()?.this_in_env = this_in_env;
+        let frame = self.frame_mut()?;
+        frame.this_in_env = this_in_env;
+        frame.new_target = new_target.and_then(|v| v.as_object());
         Ok(())
     }
 
