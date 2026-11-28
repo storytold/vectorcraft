@@ -126,11 +126,26 @@ fn ui_color_wheel_keeps_a_key_given_as_null() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let set = json!({
         "view": "box", "channel": "red", "opacity": true, "hexField": true, "sliders": "oklch",
-        "gamut": true, "harmony": true, "harmonyRule": "triad", "vision": true, "documentColors": true
+        "gamut": true, "harmony": true, "harmonyRule": "triad", "contrast": true, "contrastFor": "normalText",
+        "contrastBackground": null, "vision": true, "documentColors": true
     });
     let all = app.run("ui.colorWheel", set.clone()).unwrap();
     assert_eq!(all, set);
-    for key in ["view", "channel", "opacity", "hexField", "sliders", "gamut", "harmony", "harmonyRule", "vision", "documentColors"] {
+    // `contrastBackground: null` unpins the background, so that key is left out here.
+    for key in [
+        "view",
+        "channel",
+        "opacity",
+        "hexField",
+        "sliders",
+        "gamut",
+        "harmony",
+        "harmonyRule",
+        "contrast",
+        "contrastFor",
+        "vision",
+        "documentColors",
+    ] {
         assert_eq!(app.run("ui.colorWheel", json!({ key: null })).unwrap(), all, "{key}: null");
     }
     let got = app.run("ui.colorWheel", json!({"view": null, "channel": "blue", "opacity": null, "hexField": false})).unwrap();
@@ -138,7 +153,8 @@ fn ui_color_wheel_keeps_a_key_given_as_null() {
         got,
         json!({
             "view": "box", "channel": "blue", "opacity": true, "hexField": false, "sliders": "oklch",
-            "gamut": true, "harmony": true, "harmonyRule": "triad", "vision": true, "documentColors": true
+            "gamut": true, "harmony": true, "harmonyRule": "triad", "contrast": true, "contrastFor": "normalText",
+            "contrastBackground": null, "vision": true, "documentColors": true
         })
     );
 }
