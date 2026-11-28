@@ -1084,6 +1084,37 @@ fn quick_actions_follow_the_selection() {
     }
 }
 
+/// The panel lists the Quick Actions once per change of what they depend on, not in every frame.
+#[test]
+fn quick_actions_are_listed_again_only_after_a_change() {
+    let mut app = new_app();
+    rect(&mut app, 10.0, 10.0, 40.0, 40.0);
+    rect(&mut app, 80.0, 10.0, 40.0, 40.0);
+    let ctx = crate::testing::ui_context();
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0)));
+    let mut time = 0.0;
+    let mut frame = |app: &mut VectorcraftApp| {
+        time += 0.05;
+        crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), screen_rect, ..Default::default() });
+    };
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    let lists = || QUICK_ACTION_LISTS.with(|n| n.get());
+    let shown = |app: &VectorcraftApp| app.ui.properties_panel.quick_actions.as_ref().map(|(_, a)| a.iter().map(|a| a.command).collect::<Vec<_>>());
+    assert!(shown(&app).is_some_and(|a| !a.contains(&"object.group")), "one object selected: no Group");
+    let before = lists();
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(lists() - before, 0, "frames with nothing changed list no Quick Actions");
+    app.run("select.all", json!({})).unwrap();
+    let before = lists();
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(lists() - before, 1, "a new selection lists them once");
+    assert!(shown(&app).is_some_and(|a| a.contains(&"object.group")), "two objects selected: Group");
+}
+
 /// A brushed stroke with a variable width: the Width Profile list lists only Uniform, which removes
 /// the profile.
 #[test]
