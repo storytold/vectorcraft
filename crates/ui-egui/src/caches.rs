@@ -83,7 +83,7 @@ pub struct CanvasCache {
     /// [`VectorcraftApp::selection_bounds`] for (document uid, revision).
     pub selection_bounds: Option<((u64, u64), Option<vectorcraft_geom::Rect>)>,
     /// The selection's outlines, anchors and dots the canvas drew last ([`canvas::selection::SelectionMarks`]).
-    pub selection_marks: Option<canvas::selection::SelectionMarks>,
+    pub(crate) selection_marks: Option<canvas::selection::SelectionMarks>,
     /// [`VectorcraftApp::content_bounds_of`] for (document uid, revision), one entry for each open document.
     pub content_bounds: Vec<((u64, u64), Option<vectorcraft_geom::Rect>)>,
     /// Whether the 3D and Materials panel's Export 3D Object button is available (a selected
