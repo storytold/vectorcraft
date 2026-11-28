@@ -25,6 +25,8 @@ pub struct PropertiesUi {
     /// The cache of `appearance_section::edited_strokes_profiled`, keyed by (document uid, revision,
     /// active Appearance row).
     pub edited_profiled: Option<(ProfiledKey, bool)>,
+    /// The Quick Actions last listed, with the [`quick_actions_key`] they were listed at.
+    quick_actions: Option<(u64, Vec<QuickAction>)>,
 }
 
 /// The key of [`PropertiesUi::edited_profiled`]: (document uid, revision, active Appearance row).
@@ -34,6 +36,7 @@ type ProfiledKey = (u64, u64, Option<usize>);
 const HALVES: [ColumnWidth; 2] = [ColumnWidth::fill(1.0); 2];
 
 /// One Quick Actions button: its label and the command it runs.
+#[derive(Clone, Debug)]
 pub(crate) struct QuickAction {
     /// The button's label.
     pub label: &'static str,
@@ -44,9 +47,12 @@ pub(crate) struct QuickAction {
 /// The panel for what is selected: the selection's kind as its heading, then its sections (Edit
 /// Artboards' with the Artboard tool, the document's with nothing selected).
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let inspector = Inspector::new(tl!("Properties")).title_strength(HeaderStrength::Quiet).empty(tl!("No document open"));
+    let inspector = Inspector::new(tl!("Properties")).title_strength(HeaderStrength::Quiet);
     let Some(key) = target_key(app) else {
-        inspector.show(ui, |_, _| {});
+        // The panel's own empty state, inside the roomy pad: the inspector's notice has no pad of its own.
+        inspector.target("no-document").show(ui, |ui, _| {
+            super::empty_state(ui, "settings", tl!("No document open"), tl!("Open a document to see its properties."));
+        });
         return;
     };
     let n_sel = app.session.active().map_or(0, |st| st.selection.len());
@@ -166,10 +172,40 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
             }
         }
-        for action in quick_actions(app) {
+        for action in shown_quick_actions(app) {
             Button::command(action.command).label(action.label).show(ui);
         }
     });
+}
+
+/// What the Quick Actions are listed from: the menus' state ([`crate::menus::model::state_key`]), which
+/// moves with every command run, the document and its revision, the tool and isolation mode.
+fn quick_actions_key(app: &VectorcraftApp) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    crate::menus::model::state_key(app, None).hash(&mut h);
+    app.session.tool_id().hash(&mut h);
+    app.session.active().map(|st| (st.uid, st.revision, st.isolation)).hash(&mut h);
+    h.finish()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has listed the Quick Actions.
+    pub(crate) static QUICK_ACTION_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`quick_actions`], listed again only when [`quick_actions_key`] changed.
+fn shown_quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
+    let key = quick_actions_key(app);
+    if let Some((kept, actions)) = &app.ui.properties_panel.quick_actions
+        && *kept == key
+    {
+        return actions.clone();
+    }
+    let actions = quick_actions(app);
+    app.ui.properties_panel.quick_actions = Some((key, actions.clone()));
+    actions
 }
 
 /// The ellipsis button that shows the panel `panel` for the section's further options.
@@ -180,6 +216,8 @@ fn more_options(ui: &mut Ui, panel: &str, tip: &'static str) {
 /// The Quick Actions the selection offers, in order. Lock and Isolate Group are left out while their commands are
 /// off (in isolation mode, while an opacity mask is edited).
 pub(crate) fn quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
+    #[cfg(test)]
+    QUICK_ACTION_LISTS.with(|n| n.set(n.get() + 1));
     let n_sel = super::selection_len(app);
     let first = first_selected(app);
     let kind = first.as_deref().map(|n| &n.kind);
