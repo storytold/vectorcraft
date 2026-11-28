@@ -5724,12 +5724,13 @@ fn type_the_page_doesnt_draw_along_a_line_takes_none_of_the_piece() {
     // "24" where the page draws "20" and the other way round.
     let r = open(&[at("24\r", 8161.5), at("20\r", 8203.5)], "20          24");
     assert!(noted(&r, left_out), "{:?}", r.warnings);
-    // "Go!" and "go" where the page draws "GO": the piece isn't theirs, so the page's words keep the
-    // loss note, or the file opens as its page.
-    for other in ["Go!\r", "go\r"] {
-        let r = open(&[at(other, 8161.5), at("24\r", 8207.5)], "GO          24");
-        assert!(noted(&r, left_out) || names(&r.document) != ["Art"], "{other}: {:?}", r.warnings);
-    }
+    // "Go!" and "go" where the page draws "GO": the piece isn't theirs. "Go!" keeps its layers and
+    // the page's words keep the loss note; "go" is far enough from the page that the file opens as
+    // its page.
+    let r = open(&[at("Go!\r", 8161.5), at("24\r", 8207.5)], "GO          24");
+    assert!(names(&r.document) == ["Art"] && noted(&r, left_out), "{:?}", r.warnings);
+    let r = open(&[at("go\r", 8161.5), at("24\r", 8207.5)], "GO          24");
+    assert_ne!(names(&r.document), ["Art"], "{:?}", r.warnings);
 }
 
 /// Where a text object's type isn't made, the page's line goes into its slot as the page draws it:
