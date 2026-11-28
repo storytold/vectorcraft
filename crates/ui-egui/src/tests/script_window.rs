@@ -876,10 +876,12 @@ fn controls_are_drawn_at_the_size_the_script_gave_them() {
             .unwrap_or_else(|| panic!("no {role:?} {label:?}"))
     };
     let w = app.session.script_window().unwrap();
+    // The field is the text input named for screen readers; the editor inside its padding is a text
+    // input too, and the update lists the two in no fixed order.
     let (wide, ok, field) = (
         bounds(egui::accesskit::Role::Button, Some("Wide")),
         bounds(egui::accesskit::Role::Button, Some("OK")),
-        bounds(egui::accesskit::Role::TextInput, None),
+        bounds(egui::accesskit::Role::TextInput, Some("Text")),
     );
     assert!(wide.width() > ok.width() && wide.height() > ok.height(), "the wide button is larger than OK: {wide:?} {ok:?}");
     assert!((wide.width() - f64::from(w.nodes[1].rect.w)).abs() < 1.0, "the wide button is as wide as its preferred size: {wide:?}");
