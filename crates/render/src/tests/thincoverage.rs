@@ -108,6 +108,31 @@ fn thin_strokes_drawn_as_lines_stop_where_a_curve_turns_back() {
     assert!(far <= 75.0 + w / 2.0 + 1e-6, "the outline reaches x = {far}");
 }
 
+/// A thin curve that turns back twice keeps both of its turns. The curve runs from (0, 0) out to
+/// x = 28.87, back past its start to x = -28.87, and back to (0, 0.001). Its outline covers every
+/// point of the curve more than a third of the stroke's width from a turn, reaches both turns to
+/// within that, and reaches no further than two thirds of the stroke's width past either turn.
+#[test]
+fn thin_strokes_drawn_as_lines_keep_both_turns_of_a_curve() {
+    let (w, tol, e) = (0.5, 0.25, 1e-3);
+    let c = kurbo::CubicBez::new((0.0, 0.0), (100.0, e / 3.0), (-100.0, 2.0 * e / 3.0), (0.0, e));
+    let mut path = BezPath::new();
+    path.move_to(c.p0);
+    path.curve_to(c.p1, c.p2, c.p3);
+    let st = StrokeLayer::new(Paint::solid(Color::BLACK), w);
+    let o = raster_stroke_outline(&path, &st, w, tol);
+    assert!(lines_only(&o), "lines only");
+    let turn = kurbo::ParamCurve::eval(&c, (3.0 - 3f64.sqrt()) / 6.0).x;
+    let near = w / 3.0;
+    for k in 1..200 {
+        let p = kurbo::ParamCurve::eval(&c, f64::from(k) / 200.0);
+        assert!(p.x.abs() > turn - near || o.winding(p) != 0, "the curve at {p:?}");
+    }
+    let (bounds, past) = (o.bounding_box(), w * 2.0 / 3.0);
+    assert!(bounds.x1 >= turn - near && bounds.x0 <= -turn + near, "the outline reaches both turns: {bounds:?}");
+    assert!(bounds.x1 <= turn + past && bounds.x0 >= -turn - past, "the outline spans {bounds:?}");
+}
+
 /// Independently integrate coverage in radial/angle bins of an original notched ring. Checking
 /// only the outline geometry misses raster flattening that cancels its two nearby contours.
 #[test]
