@@ -179,6 +179,30 @@ fn per_request_protocol_revisions_do_not_leak_between_clients() {
     worker.join().unwrap();
 }
 
+/// Distinguish per-connection errors, resource exhaustion and fatal listener errors.
+#[test]
+fn accept_retry_is_limited_to_known_recoverable_errors() {
+    for kind in [io::ErrorKind::Interrupted, io::ErrorKind::ConnectionAborted] {
+        assert_eq!(accept_retry(&io::Error::from(kind)), Some(Duration::ZERO));
+    }
+    assert_eq!(accept_retry(&io::Error::from(io::ErrorKind::Other)), None);
+    assert_eq!(accept_retry(&io::Error::from(io::ErrorKind::PermissionDenied)), None);
+
+    #[cfg(unix)]
+    for code in [libc::EMFILE, libc::ENFILE] {
+        assert_eq!(accept_retry(&io::Error::from_raw_os_error(code)), Some(ACCEPT_BACKOFF));
+    }
+    #[cfg(target_os = "linux")]
+    assert_eq!(accept_retry(&io::Error::from_raw_os_error(libc::EPROTO)), Some(Duration::ZERO));
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Networking::WinSock::{WSAECONNRESET, WSAEMFILE, WSAENETDOWN};
+        assert_eq!(accept_retry(&io::Error::from_raw_os_error(WSAECONNRESET)), Some(Duration::ZERO));
+        assert_eq!(accept_retry(&io::Error::from_raw_os_error(WSAEMFILE)), Some(ACCEPT_BACKOFF));
+        assert_eq!(accept_retry(&io::Error::from_raw_os_error(WSAENETDOWN)), None);
+    }
+}
+
 /// Verify loopback-only binding and strict token-file validation before startup.
 #[test]
 fn public_bind_and_invalid_tokens_are_refused() {
@@ -186,21 +210,21 @@ fn public_bind_and_invalid_tokens_are_refused() {
     let err = Options::from_file("0.0.0.0:7979", missing).err().unwrap();
     assert!(err.contains("loopback"));
     assert!(Options::from_file("127.0.0.1:0", missing).is_err());
-    let path = std::env::temp_dir().join(format!("vectorcraft-http-token-test-{}", std::process::id()));
-    for text in ["too-short", &"x".repeat(64), &"0".repeat(300)] {
-        std::fs::write(&path, text).unwrap();
-        assert!(Options::from_file("127.0.0.1:0", &path).is_err());
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("token");
     std::fs::write(&path, format!("{TOKEN}\n")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o600);
-        std::fs::set_permissions(&path, permissions).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Options::from_file("127.0.0.1:0", &path).err().unwrap().contains("group or other"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     assert!(Options::from_file("127.0.0.1:0", &path).is_ok());
-    std::fs::remove_file(path).unwrap();
+    for (text, message) in [("too-short", "64 random hexadecimal"), (&"x".repeat(64), "64 random hexadecimal"), (&"0".repeat(300), "too large")] {
+        std::fs::write(&path, text).unwrap();
+        assert!(Options::from_file("127.0.0.1:0", &path).err().unwrap().contains(message));
+    }
 }
 
 /// Verify discovery succeeds with a deferred backend while the editor is closed.
@@ -209,10 +233,10 @@ fn deferred_remote_discovery_works_while_desktop_is_closed() {
     let endpoint = Endpoint::bind(Options { address: "127.0.0.1:0".parse().unwrap(), token: TOKEN.into() }).unwrap();
     let address = endpoint.address().to_string();
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let unused = socket.local_addr().unwrap().to_string();
+    let unused = socket.local_addr().unwrap();
     drop(socket);
     let worker = std::thread::spawn(move || {
-        let mut server = Server::new(Box::new(crate::Remote::deferred(&unused)));
+        let mut server = Server::new(Box::new(crate::Remote::deferred(unused, TOKEN)));
         for _ in 0..2 {
             let (socket, peer) = endpoint.transport.accept().unwrap();
             endpoint.handle_socket(socket, peer, &mut server);

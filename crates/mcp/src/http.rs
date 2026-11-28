@@ -4,7 +4,7 @@
 //! 256-bit bearer token loaded from a private file. The existing `Server` handles MCP messages;
 //! this module only validates HTTP and frames its replies. No headless fallback is introduced.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ use crate::{Backend, Server};
 const MAX_BODY: usize = 12 * 1024 * 1024;
 const MAX_HEADERS: usize = 16 * 1024;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const VERSIONS: &[&str] = &["2025-03-26", "2025-06-18"];
 
@@ -187,6 +188,51 @@ fn read_body(socket: &mut TcpStream, request: &mut HttpRequest, deadline: Instan
     Ok(())
 }
 
+/// Retry interrupted or dropped connections immediately, and wait when descriptors run out.
+fn accept_retry(error: &io::Error) -> Option<Duration> {
+    if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) {
+        return Some(Duration::ZERO);
+    }
+
+    #[cfg(any(unix, windows))]
+    let code = error.raw_os_error();
+    #[cfg(unix)]
+    let exhausted = matches!(code, Some(libc::EMFILE | libc::ENFILE));
+    #[cfg(windows)]
+    let exhausted = code == Some(windows_sys::Win32::Networking::WinSock::WSAEMFILE);
+    #[cfg(not(any(unix, windows)))]
+    let exhausted = false;
+    if exhausted {
+        return Some(ACCEPT_BACKOFF);
+    }
+
+    // Linux accept(2) can surface pending errors belonging to the incoming socket.
+    #[cfg(target_os = "linux")]
+    if matches!(
+        code,
+        Some(
+            libc::ENETDOWN
+                | libc::EPROTO
+                | libc::ENOPROTOOPT
+                | libc::EHOSTDOWN
+                | libc::ENONET
+                | libc::EHOSTUNREACH
+                | libc::EOPNOTSUPP
+                | libc::ENETUNREACH
+        )
+    ) {
+        return Some(Duration::ZERO);
+    }
+
+    // Winsock reports an incoming connection dropped before accept as WSAECONNRESET.
+    #[cfg(windows)]
+    if code == Some(windows_sys::Win32::Networking::WinSock::WSAECONNRESET) {
+        return Some(Duration::ZERO);
+    }
+
+    None
+}
+
 impl Endpoint {
     /// Bind the validated local HTTP endpoint and retain its actual listening address.
     pub fn bind(options: Options) -> Result<Self, String> {
@@ -205,8 +251,14 @@ impl Endpoint {
     pub fn serve(self, backend: Box<dyn Backend>) -> Result<(), String> {
         let mut server = Server::new(backend);
         loop {
-            let (socket, peer) = self.transport.accept().map_err(|e| format!("HTTP accept failed: {e}"))?;
-            self.handle_socket(socket, peer, &mut server);
+            match self.transport.accept() {
+                Ok((socket, peer)) => self.handle_socket(socket, peer, &mut server),
+                Err(error) => match accept_retry(&error) {
+                    Some(delay) if delay.is_zero() => {}
+                    Some(delay) => std::thread::sleep(delay),
+                    None => return Err(format!("HTTP accept failed: {error}")),
+                },
+            }
         }
     }
 
@@ -296,7 +348,7 @@ impl Endpoint {
             return Reply::error(406, "Accept must include application/json and text/event-stream");
         }
         let bytes = &request.body;
-        let mut message: Value = match serde_json::from_slice(&bytes) {
+        let mut message: Value = match serde_json::from_slice(bytes) {
             Ok(value) => value,
             Err(_) => return Reply::rpc_error(400, -32700, "invalid JSON"),
         };

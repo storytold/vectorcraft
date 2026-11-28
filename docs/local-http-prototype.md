@@ -16,6 +16,10 @@ restricted to a disposable artwork folder. Then run:
 vectorcraft-cli mcp --http 127.0.0.1:33981 --http-token-file PATH --connect 127.0.0.1:33982
 ```
 
+Set the desktop control token for the CLI using `VECTORCRAFT_CONTROL_TOKEN` or
+`VECTORCRAFT_CONTROL_TOKEN_FILE`, matching the desktop app. This authenticates the
+CLI to the desktop control port separately from the HTTP bearer token.
+
 The endpoint is `http://127.0.0.1:33981/mcp`. Every request, including `/health`, requires
 `Authorization: Bearer TOKEN`. Tokens are loaded from a file rather than placed on the command
 line and are never printed by the server. Protect the token file with the current user's OS ACL.

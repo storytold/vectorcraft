@@ -1,5 +1,4 @@
-//! Regression: preserve the v0.14 user-facing local HTTP option labels and help text.
-//! These strings are part of our private VectorCraft's CLI compatibility contract.
+//! Regression coverage for experimental local HTTP options and diagnostics.
 #![cfg(feature = "http")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::process::Command;
@@ -8,7 +7,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_vectorcraft-cli");
 
 #[test]
 fn http_help_keeps_original_option_wording() {
-    let output = Command::new(BIN).arg("--help").output().unwrap();
+    let output = Command::new(BIN).args(["mcp", "--help"]).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let help = String::from_utf8(output.stdout).unwrap();
     const ORIGINAL: &str = "Experimental local HTTP:\n  vectorcraft-cli mcp --http 127.0.0.1:33981 --http-token-file PATH --connect 127.0.0.1:33982\n  Requires a private 64-hex-character bearer token file. No public binding or headless fallback.";
