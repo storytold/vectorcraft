@@ -230,6 +230,16 @@ fn curves_and_a_circle_crossed_by_a_line() {
     assert_eq!(edges.iter().filter(|e| e.key == 0).count(), 2, "two arcs");
 }
 
+/// Two copies of one circle are one filled face.
+#[test]
+fn two_copies_of_a_circle_are_one_filled_face() {
+    let mut a = circle(25.0, 65.0, 15.0, 0);
+    a.rule = FillRule::EvenOdd;
+    let (faces, _) = live_paint(&[a.clone(), a]);
+    let filled: f64 = faces.iter().filter(|f| !f.sources.is_empty()).map(area).sum();
+    assert!((filled - std::f64::consts::PI * 225.0).abs() < 1.0, "{filled}: {faces:?}");
+}
+
 /// Coincident curved boundaries retain the fill coverage of the regions they separate.
 #[test]
 fn coincident_curves_keep_their_source_faces() {
