@@ -918,6 +918,38 @@ fn native_composite_mapped_symbol_art_shares_only_matching_options() {
                     "originalArt": original_art, "seedArt": seeded_art, "importedArt": imported_art
                 })
             );
+            let layout_cache = |art: &Node| {
+                let NodeKind::Text(text) = &art.kind else {
+                    panic!("CONTROL: canonical symbol art is the one text object");
+                };
+                json!({
+                    "bounds": format!("{:?}", text.cached_bounds),
+                    "baselines": format!("{:?}", text.cached_baselines),
+                    "ink": format!("{:?}", text.cached_ink),
+                    "fileFontIds": text.runs.iter().map(|run| run.style.file_font_id).collect::<Vec<_>>()
+                })
+            };
+            let without_layout_cache = |art: &Node| {
+                let mut diagnostic_clone = art.clone();
+                let NodeKind::Text(text) = &mut diagnostic_clone.kind else {
+                    panic!("CONTROL: canonical symbol art is the one text object");
+                };
+                text.cached_bounds = None;
+                text.cached_baselines.clear();
+                text.cached_ink = None;
+                diagnostic_clone
+            };
+            eprintln!(
+                "MAPPED_OPTIONS_CACHE_DIAGNOSTIC {}",
+                json!({
+                    "originalCache": layout_cache(&original_art),
+                    "seedCache": layout_cache(&seeded_art),
+                    "importedCache": layout_cache(&imported_art),
+                    "originalEqualsSeedWithoutCache": without_layout_cache(&original_art) == without_layout_cache(&seeded_art),
+                    "seedEqualsImportedWithoutCache": without_layout_cache(&seeded_art) == without_layout_cache(&imported_art),
+                    "originalEqualsImportedWithoutCache": without_layout_cache(&original_art) == without_layout_cache(&imported_art)
+                })
+            );
             assert_eq!(imported, expected, "matching art must not capture different incoming symbol options");
             assert_eq!(symbol_font_family(document(&session), &imported), alias_family);
             let options = Clipboard::from_document(document(&session)).symbol_options;
