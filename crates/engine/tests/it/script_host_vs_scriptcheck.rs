@@ -109,9 +109,14 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "Document.prototype.",
         "activeLayer activeLayer= artboards artboards= brushes characterStyles close close= constructor convertCoordinate \
-         documentColorSpace gradients gradients= graphicStyles groupItems groupItems= height layers layers= name pageItems \
-         paragraphStyles parent pathItems patterns patterns= rulerOrigin rulerOrigin= rulerUnits saveAs saveAs= selection \
-         selection= spots stories swatchGroups swatches symbolItems symbols tags textFrames toString typename views width",
+         defaultFillColor defaultFillColor= defaultFillOverprint defaultFillOverprint= defaultFilled defaultFilled= \
+         defaultStrokeCap defaultStrokeCap= defaultStrokeColor defaultStrokeColor= defaultStrokeDashOffset \
+         defaultStrokeDashOffset= defaultStrokeDashes defaultStrokeDashes= defaultStrokeJoin defaultStrokeJoin= \
+         defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
+         defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace gradients gradients= \
+         graphicStyles groupItems groupItems= height layers layers= name pageItems paragraphStyles parent pathItems patterns \
+         patterns= rulerOrigin rulerOrigin= rulerUnits saveAs saveAs= scaleFactor selection selection= spots stories \
+         swatchGroups swatches symbolItems symbols tags textFrames toString typename views width",
     ),
     ("Views.", "prototype"),
     ("Views.prototype.", "constructor index length parent toString typename"),
@@ -137,8 +142,8 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "PathItem.prototype.",
         "area clipping closed closed= constructor evenodd evenodd= fillColor fillColor= fillOverprint fillOverprint= filled \
-         filled= guides length pathPoints polarity polarity= resize resolution resolution= rotate selectedPathPoints \
-         selectedPathPoints= setEntirePath strokeCap strokeCap= strokeColor strokeColor= strokeDashOffset strokeDashOffset= \
+         filled= guides guides= length pathPoints polarity polarity= resize resolution resolution= rotate selectedPathPoints \
+         setEntirePath strokeCap strokeCap= strokeColor strokeColor= strokeDashOffset strokeDashOffset= \
          strokeDashes strokeDashes= strokeJoin strokeJoin= strokeMiterLimit strokeMiterLimit= strokeOverprint strokeOverprint= \
          strokeWidth strokeWidth= stroked stroked= translate",
     ),
