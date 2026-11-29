@@ -6739,3 +6739,47 @@ fn the_canvas_measures_the_document_once_per_revision() {
     }
     assert_eq!(measures() - before, 1, "the new document is measured once, and the first keeps its measure");
 }
+
+/// While the wheel pans the view under a resting pointer, the canvas keeps the tool's last cursor instead of asking the
+/// tool for it in every frame, which hit-tests the art under the pointer each time (#2452). Once the view has been
+/// still for `HOVER_STILL_SECS`, the tool is asked again.
+#[test]
+fn a_wheel_pan_under_a_resting_pointer_keeps_the_tool_cursor() {
+    let asks = || super::tool_adapter::CURSOR_ASKS.with(std::cell::Cell::get);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for i in 0..20 {
+        let x = f64::from(i) * 15.0;
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 10, "height": 10})).unwrap();
+    }
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let at = app.canvas_view().unwrap().rect.center();
+    // The pointer comes in and rests, and the view is still: the tool gives its cursor.
+    for _ in 0..12 {
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    }
+    assert!(asks() > 0, "the tool gives the cursor over a still view");
+    let wheel = |dy: f32| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, dy),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::default(),
+        source: egui::MouseWheelSource::Unknown,
+    };
+    let before = (asks(), app.canvas_view().unwrap().center);
+    for i in 0..10 {
+        app_step(&mut app, &ctx, vec![wheel(if i % 2 == 0 { -2.0 } else { 3.0 })]);
+    }
+    assert_ne!(app.canvas_view().unwrap().center, before.1, "the wheel pans the view");
+    assert_eq!(asks() - before.0, 0, "no frame of the pan asks the tool for its cursor");
+    // Still for longer than HOVER_STILL_SECS (egui steps 1/60 s per frame here): the tool is asked again.
+    let before = asks();
+    for _ in 0..20 {
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    }
+    assert!(asks() > before, "once the view is still, the tool gives the cursor again");
+}
