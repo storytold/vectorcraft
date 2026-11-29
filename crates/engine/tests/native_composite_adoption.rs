@@ -1177,10 +1177,8 @@ fn one_inline_art(root: &Node) -> vectorcraft_doc::InlineArt {
 }
 
 fn assert_inline_native_roundtrip(source: &Document, path: &Path, incoming: &CompositeFont, linked: bool) {
-    use vectorcraft_engine::cmd::clipboard::Clipboard;
-
     let original = one_inline_art(&source.layers[0]);
-    let source_options = Clipboard::from_document(source).symbol_options.get(&original.symbol).unwrap().clone();
+    let source_size = source.unknown.get(vectorcraft_doc::SYMBOL_SIZES).and_then(|sizes| sizes.get(&original.symbol));
     let mut target = source.clone();
     target.composite_fonts.iter_mut().find(|font| CompositeFont::same_name(&font.name, &incoming.name)).unwrap().parts.roman.size = 125.0;
     let mut session = Session::new();
@@ -1194,7 +1192,12 @@ fn assert_inline_native_roundtrip(source: &Document, path: &Path, incoming: &Com
     assert!(!CompositeFont::same_name(&family, &incoming.name));
     let font = CompositeFont::named(&document(&session).composite_fonts, &family).unwrap();
     assert_eq!((&font.parts, &font.custom), (&incoming.parts, &incoming.custom));
-    assert_eq!(Clipboard::from_document(document(&session)).symbol_options.get(&imported.symbol), Some(&source_options));
+    let imported_doc = document(&session);
+    assert_eq!(imported_doc.unknown.get(vectorcraft_doc::SYMBOL_SIZES).and_then(|sizes| sizes.get(&imported.symbol)), source_size);
+    assert_eq!(imported_doc.symbol_registration(&imported.symbol), source.symbol_registration(&original.symbol));
+    assert_eq!(imported_doc.symbol_export_type(&imported.symbol), source.symbol_export_type(&original.symbol));
+    assert_eq!(imported_doc.symbol_nine_slice(&imported.symbol), source.symbol_nine_slice(&original.symbol));
+    assert_eq!(imported_doc.symbol_pixel_aligned(&imported.symbol), source.symbol_pixel_aligned(&original.symbol));
     assert_original_native_art(document(&session), &before);
     let resources = native_resource_counts(document(&session));
     let second = place(&mut session, path, linked);
