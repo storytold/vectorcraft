@@ -1583,12 +1583,55 @@ impl Targets {
     /// the nearest target or ruler guide ("align"), whatever the box's angle. A handle with one way
     /// to go (a side, or a proportional corner) slides along it until one of them is on a target.
     pub fn snap_scale(&self, bx: &OrientedBox, handle: Handle, a: Affine, proportional: bool, from_center: bool, tol: f64) -> (Affine, Vec<Overlay>) {
+        self.snap_scale_edges(bx, None, handle, a, proportional, from_center, tol)
+    }
+
+    /// [`Self::snap_scale`], with the edges of `edges` landing on the targets in place of the
+    /// edges of `bx`. `edges` is a box in `bx`'s frame, such as the selection's geometric bounds
+    /// inside the visual bounds that Use Preview Bounds shows. With its `true`, the margins between
+    /// the two boxes keep their size as `bx` scales, as `object.setBounds` keeps them; with `false`
+    /// they scale with it, as `object.transform` scales them. The scale stays one of `bx`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snap_scale_edges(
+        &self,
+        bx: &OrientedBox,
+        edges: Option<(Rect, bool)>,
+        handle: Handle,
+        a: Affine,
+        proportional: bool,
+        from_center: bool,
+        tol: f64,
+    ) -> (Affine, Vec<Overlay>) {
         type Hit = Option<(f64, Point)>;
         // Where a snap lands: in line with a target's x and/or y, or on an anchor or centre.
         type Snap = (Hit, Hit, Option<(Point, Kind)>);
         let r = bx.rect;
         let origin = if from_center { r.center() } else { handle.opposite().pos(r) };
         let (d0, [sx, _, _, sy, _, _]) = (handle.pos(r) - origin, a.as_coeffs());
+        // Margins that keep their size are only measured on a box that does not flip.
+        let edges = edges.filter(|(g, keep)| g.is_finite() && (!keep || (sx > 0.0 && sy > 0.0)));
+        // A point `h` of the box that may land on a target goes to `origin + scale·v + off` for
+        // its `(v, off)`.
+        let lands = |h: Handle| -> (Vec2, Vec2) {
+            match edges {
+                Some((g, true)) => (h.pos(r) - origin, h.pos(g) - h.pos(r)),
+                Some((g, false)) => (h.pos(g) - origin, Vec2::ZERO),
+                None => (h.pos(r) - origin, Vec2::ZERO),
+            }
+        };
+        let at = |nx: f64, ny: f64, h: Handle| {
+            let (v, off) = lands(h);
+            origin + Vec2::new(nx * v.x, ny * v.y) + off
+        };
+        // The box whose edges line up, on the page, after the scale `out`.
+        let landed = |out: Affine| match edges {
+            Some((g, true)) => {
+                let n = out.transform_rect_bbox(r);
+                bx.to_doc().transform_rect_bbox(Rect::new(n.x0 + g.x0 - r.x0, n.y0 + g.y0 - r.y0, n.x1 - (r.x1 - g.x1), n.y1 - (r.y1 - g.y1)))
+            }
+            Some((g, false)) => (bx.to_doc() * out).transform_rect_bbox(g),
+            None => (bx.to_doc() * out).transform_rect_bbox(r),
+        };
         let (to_doc, to_local) = (bx.to_doc(), bx.to_doc().inverse());
         // A scale that collapses or flips the box is no snap.
         let valid = |n: f64, s: f64| n.is_finite() && n * s > 0.0;
@@ -1610,7 +1653,8 @@ impl Targets {
         if handle.is_corner() && !proportional {
             // The corner goes anywhere: onto an anchor or centre, else it takes the target's x, its
             // y, or both.
-            let p = to_doc * (a * handle.pos(r));
+            let (v, off) = lands(handle);
+            let p = to_doc * at(sx, sy, handle);
             let (hx, hy) = (nearest(p, true), nearest(p, false));
             let on = self.nearest_point(p, tol).map(|(q, k)| (Some((q.x, q)), Some((q.y, q)), Some((q, k))));
             for (tx, ty, at) in on.into_iter().chain([(hx, hy, None), (hx, None, None), (None, hy, None)]) {
@@ -1618,7 +1662,7 @@ impl Targets {
                     continue;
                 }
                 let q = to_local * Point::new(tx.map_or(p.x, |h| h.0), ty.map_or(p.y, |h| h.0));
-                let (mut cx, mut cy) = ((q.x - origin.x) / d0.x, (q.y - origin.y) / d0.y);
+                let (mut cx, mut cy) = ((q.x - off.x - origin.x) / v.x, (q.y - off.y - origin.y) / v.y);
                 // Square to the page, the axis without a target stays exactly where it was.
                 if bx.angle == 0.0 {
                     (cx, cy) = (if tx.is_some() { cx } else { sx }, if ty.is_some() { cy } else { sy });
@@ -1654,8 +1698,8 @@ impl Targets {
                 }
             };
             for h in std::iter::once(handle).chain(ends.into_iter().flatten().copied()) {
-                let v = h.pos(r) - origin;
-                let base = to_doc * (origin + Vec2::new(c.0 * v.x, c.1 * v.y));
+                let (v, off) = lands(h);
+                let base = to_doc * (origin + Vec2::new(c.0 * v.x, c.1 * v.y) + off);
                 let dir = (to_doc * Point::new(e.0 * v.x, e.1 * v.y)).to_vec2();
                 let p = base + dir * s0;
                 // An anchor or centre beside its way: it stops at the nearest point of the way.
@@ -1683,7 +1727,7 @@ impl Targets {
             return (out, self.label(q, k.label()).into_iter().collect());
         }
         // The lines run from the target's own point across the resized box, on the page.
-        let mut nr = (to_doc * out).transform_rect_bbox(r);
+        let mut nr = landed(out);
         let mut ov = vec![];
         if let Some((x, from)) = hit_x {
             ov.extend(self.line(Point::new(x, from.y.min(nr.y0)), Point::new(x, from.y.max(nr.y1))));
@@ -1692,7 +1736,7 @@ impl Targets {
             ov.extend(self.line(Point::new(from.x.min(nr.x0), y), Point::new(from.x.max(nr.x1), y)));
         }
         if hit_x.is_some() || hit_y.is_some() {
-            ov.extend(self.label(to_doc * (out * handle.pos(r)), "align"));
+            ov.extend(self.label(to_doc * at(nx, ny, handle), "align"));
         }
         if !self.boxes.is_empty() && !from_center {
             let aligned = [hit_x.is_some(), hit_y.is_some()];
@@ -1705,8 +1749,18 @@ impl Targets {
                     let (lo, hi) = span(&nr, is_x);
                     let len = hi - lo;
                     let new_len = if moves_min { hi - (lo + shift) } else { hi + shift - lo };
-                    if len > 1e-9 && new_len > 1e-9 {
-                        let f = new_len / len;
+                    // The length the scale multiplies: the box's own, when the margins between it
+                    // and the edges keep their size.
+                    let scaled = match edges {
+                        Some((_, true)) => {
+                            let (lo, hi) = span(&(to_doc * out).transform_rect_bbox(r), is_x);
+                            hi - lo
+                        }
+                        _ => len,
+                    };
+                    let grown = scaled + new_len - len;
+                    if len > 1e-9 && new_len > 1e-9 && scaled > 1e-9 && grown > 1e-9 {
+                        let f = grown / scaled;
                         let (ax, ay) = handle.axes();
                         if is_x {
                             nx *= f;
@@ -1720,7 +1774,7 @@ impl Targets {
                             }
                         }
                         out = Affine::translate(origin.to_vec2()) * Affine::scale_non_uniform(nx, ny) * Affine::translate(-origin.to_vec2());
-                        nr = (to_doc * out).transform_rect_bbox(r);
+                        nr = landed(out);
                         ov.extend(gaps.into_iter().flat_map(|g| self.gap_marks(g, is_x, tol)));
                     }
                 }
