@@ -1316,6 +1316,31 @@ fn hairline_slivers_leave_art_on_a_locked_artboard_alone() {
     assert!(s.doc().unwrap().doc.node(sliver).is_some());
 }
 
+/// A sliver at 0 % opacity, and one in a group at 0 % opacity, paint nothing and are left alone.
+#[test]
+fn hairline_slivers_leave_art_at_zero_opacity_alone() {
+    let mut s = session();
+    let clear = filled(&mut s, "M10 10 L50 40 L10.001 10.0015 Z");
+    let member = filled(&mut s, "M100 10 L140 40 L100.001 10.0015 Z");
+    s.execute("select.set", &json!({"ids": [member.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let seen = filled(&mut s, "M200 10 L240 40 L200.001 10.0015 Z");
+    s.edit("t", |d, _| {
+        d.node_mut(clear).unwrap().opacity = 0.0;
+        d.node_mut(group).unwrap().opacity = 0.0;
+        d.node_mut(seen).unwrap().opacity = 0.5;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let only = json!({"strayPoints": false, "unpaintedObjects": false, "emptyTextPaths": false, "hairlineSlivers": true});
+    assert_eq!(s.execute("select.object.hairlineSlivers", &json!({})).unwrap()["count"], 1);
+    assert_eq!(s.execute("object.path.cleanUp", &only).unwrap()["removed"], 1);
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(clear).is_some() && d.node(member).is_some(), "a sliver at 0 % opacity went");
+    assert!(d.node(seen).is_none(), "a sliver at 50 % opacity stayed");
+}
+
 /// A shape too complex to measure is kept, and both commands say how many there were.
 #[test]
 fn hairline_slivers_keep_shapes_too_complex_to_measure_and_count_them() {

@@ -190,7 +190,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clean Up…",
             ["Object", "Path"],
             None,
-            "{strayPoints?: true, unpaintedObjects?: true, emptyTextPaths?: true, hairlineSlivers?: false (closed paths and compound paths outside template layers with a visible fill, no visible stroke and no effect, whose fill no circle `sliverWidth` across fits inside; a compound path counts as one object, and guides, the clipping paths of groups and layers and the members of live and generated art stay), sliverWidth?: pt 0.001..3 (0.03 mm, VectorCraft's own default)} remove them from the visible, unlocked objects (not those on a locked artboard), as one undo step, except the clipping paths of groups and layers and what a group or compound path used as one holds → {removed, warning?: how many shapes hairlineSlivers could not measure (too complex, or past the run's limit of work) and left as they are}",
+            "{strayPoints?: true, unpaintedObjects?: true, emptyTextPaths?: true, hairlineSlivers?: false (closed paths and compound paths outside template layers with a visible fill, no visible stroke and no effect, whose fill no circle `sliverWidth` across fits inside; a compound path counts as one object, and guides, the clipping paths of groups and layers, objects at 0% opacity and their members, and the members of live and generated art stay), sliverWidth?: pt 0.001..3 (0.03 mm, VectorCraft's own default)} remove them from the visible, unlocked objects (not those on a locked artboard), as one undo step, except the clipping paths of groups and layers and what a group or compound path used as one holds → {removed, warning?: how many shapes hairlineSlivers could not measure (too complex, or past the run's limit of work) and left as they are}",
             has_doc,
             clean_up
         ),
@@ -1804,8 +1804,9 @@ pub(crate) fn unmeasured_warning(count: usize) -> Option<String> {
 /// The hairline slivers ([`is_hairline_sliver`]) among the visible, unlocked objects of `d` (not
 /// those on a locked artboard or in a template layer) for which `within` holds, in the layers and
 /// groups of the whole document. A compound path counts as one object. The clipping paths of groups
-/// and layers (and all of a clipping group used as one), the members of live and generated art, and
-/// the members of groups and layers whose own stroke or effect paints them are left out.
+/// and layers (and all of a clipping group used as one), the members of live and generated art,
+/// objects at 0 % opacity and everything in a group or layer at 0 %, and the members of groups and
+/// layers whose own stroke or effect paints them are left out.
 pub(crate) fn hairline_slivers(d: &Document, width: f64, within: &dyn Fn(NodeId) -> bool) -> Slivers {
     struct Walk<'a> {
         width: f64,
@@ -1817,7 +1818,8 @@ pub(crate) fn hairline_slivers(d: &Document, width: f64, within: &dyn Fn(NodeId)
         out: Vec<(NodeId, Option<bool>)>,
     }
     fn visit(n: &Node, clip_path: bool, w: &mut Walk<'_>) {
-        if !n.visible || n.locked || n.is_template() || clip_path {
+        // An object at 0 % opacity, or anything in a group or layer at 0 %, paints nothing.
+        if !n.visible || n.locked || n.is_template() || clip_path || n.opacity <= 0.0 {
             return;
         }
         match &n.kind {

@@ -8220,8 +8220,9 @@ VectorCraft's own value, and `hairlineSlivers` is off by default. In the desktop
 Slivers checkbox and a Sliver Width field, shown in the stroke unit, or in points when that unit's field would round
 0.001 pt to 0. `select.object.hairlineSlivers {width?}` (Select › Object › Hairline Slivers…) selects the objects Clean
 Up would remove, only inside the isolated group while one is isolated, and replies `{count, warning?}`. Neither command
-takes hidden or locked objects, objects in template layers, art on locked artboards, guides, the clipping paths of
-groups and layers, shapes with an effect, or the members of Live Paint groups and other live or generated art. A shape
+takes hidden or locked objects, objects at 0% opacity or in a group or layer at 0% opacity, objects in template
+layers, art on locked artboards, guides, the clipping paths of groups and layers, what a group or compound path used as
+a clipping path holds, shapes with an effect, or the members of Live Paint groups and other live or generated art. A shape
 that holds a circle 15/16 of the width across is kept too. A shape too complex to measure is kept as well, and so is
 every shape still unmeasured when one run reaches its limit of work; the reply's `warning` says how many there were:
 
