@@ -6,6 +6,7 @@
 pub(super) const ALLOWED: &[&str] = &[
     "addon.arrange.grid",
     "addon.arrange.groupOverlapping",
+    "addon.arrange.match",
     "addon.arrange.randomizeOpacity",
     "addon.arrange.replace",
     "addon.arrange.size",
