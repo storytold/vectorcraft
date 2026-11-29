@@ -614,6 +614,9 @@ pub struct Program {
     pub(crate) lines: crate::LineTable,
     /// It was read with [`crate::Options::es2015`].
     pub(crate) es2015: bool,
+    /// What `super` and `new.target` may do at its top: nothing in a script, and in eval code
+    /// what they may do in the code that calls a direct `eval` (ECMA-262 2015 section 18.2.1.1).
+    pub(crate) supers: crate::parser::SuperRules,
 }
 
 impl Program {
