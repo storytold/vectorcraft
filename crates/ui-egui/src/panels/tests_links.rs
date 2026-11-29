@@ -203,6 +203,20 @@ fn opening_the_panel_on_the_selected_image_leaves_another_document_alone() {
     assert_eq!(h.state().ui.links.show, None, "the request is dropped");
 }
 
+/// A Show filter that hides every image titles the empty panel "No matching images", since the
+/// document still holds images; "No images" stays for a document with none.
+#[test]
+fn a_filter_that_hides_every_image_says_no_matching_images() {
+    let dir = Folder::new("empty-filter-title");
+    let (app, _, _) = app(&dir);
+    let mut h = rig(app);
+    command(&mut h, "ui.links.show", json!({"show": "missing"}));
+    assert!(shown(&h, "No matching images"), "Show Missing with nothing missing");
+    assert!(!shown(&h, "No images"), "the document holds two images");
+    command(&mut h, "ui.links.show", json!({"show": "all"}));
+    assert!(shown(&h, "linked.png") && !shown(&h, "No matching images"), "Show All lists the rows");
+}
+
 /// A frame that fetches nothing keeps the stored rows and Link Info as they are, without a copy; the
 /// two-second recheck, another first selected image and an edit each store a new cache.
 #[test]

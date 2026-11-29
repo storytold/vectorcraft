@@ -305,6 +305,7 @@ fn sweep_graph(inputs: &[(BezPath, usize)], eps: f64, precision: f64) -> Option<
         // Every edge at a vertex starts or ends exactly on it, so faces meeting there share its
         // coordinates: merging them (a union) then cancels their common edge, which it can't when
         // each face carries its own rounding of the corner (#893).
+        let pinned = [segs.first().map_or(kurbo::Vec2::ZERO, |s| p0 - s.c.p0), segs.last().map_or(kurbo::Vec2::ZERO, |s| p1 - s.c.p3)];
         pin_ends(&mut segs, p0, p1);
         if sources.is_empty() {
             sources = mid(&segs).map(|m| outlines.sources_at(m)).unwrap_or_default();
@@ -330,7 +331,7 @@ fn sweep_graph(inputs: &[(BezPath, usize)], eps: f64, precision: f64) -> Option<
             continue;
         }
         between.entry(key).or_default().push(edges.len());
-        edges.push(Edge { segs, ends, source, sources });
+        edges.push(Edge { segs, ends, source, sources, pinned });
     }
     Some((points, edges))
 }
