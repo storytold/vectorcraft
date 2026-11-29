@@ -93,9 +93,9 @@ const INSIDE: &[(&str, &str)] = &[
         "Application.prototype.",
         "activeDocument activeDocument= beep beep= constructor coordinateSystem coordinateSystem= deleteWorkspace \
          deleteWorkspace= documents doScript executeMenuCommand getIsFileOpen getPresetSettings loadAction loadAction= \
-         loadColorSettings loadColorSettings= redraw resetWorkspace resetWorkspace= saveWorkspace saveWorkspace= selection \
-         selection= showPresets showPresets= startupPresetsList switchWorkspace switchWorkspace= textFonts toString typename \
-         unloadAction unloadAction=",
+         loadColorSettings loadColorSettings= redo redraw resetWorkspace resetWorkspace= saveWorkspace saveWorkspace= \
+         selection selection= showPresets showPresets= startupPresetsList switchWorkspace switchWorkspace= textFonts \
+         toString typename undo unloadAction unloadAction=",
     ),
     ("DocumentPreset.", "prototype"),
     (
@@ -110,12 +110,12 @@ const INSIDE: &[(&str, &str)] = &[
     ("Document.", "prototype"),
     (
         "Document.prototype.",
-        "activeLayer activeLayer= artboards close close= compoundPathItems constructor convertCoordinate \
+        "activeLayer activeLayer= artboards characterStyles close close= compoundPathItems constructor convertCoordinate \
          documentColorSpace exportPerspectiveGridPreset exportPerspectiveGridPreset= getPerspectiveActivePlane groupItems \
-         height hidePerspectiveGrid importPerspectiveGridPreset importPerspectiveGridPreset= layers name pageItems parent \
-         pathItems pathItems= rulerOrigin rulerOrigin= rulerUnits saveAs saveAs= selectPerspectivePreset selection \
-         selection= setActivePlane showPerspectiveGrid stories swatches swatches= symbols symbols= tags textFrames toString \
-         typename views width",
+         height hidePerspectiveGrid importPerspectiveGridPreset importPerspectiveGridPreset= layers name pageItems \
+         paragraphStyles parent pathItems pathItems= rulerOrigin rulerOrigin= rulerUnits saveAs saveAs= \
+         selectPerspectivePreset selection selection= setActivePlane showPerspectiveGrid stories swatches swatches= symbols \
+         symbols= tags textFrames toString typename views width",
     ),
     ("Views.", "prototype"),
     ("Views.prototype.", "constructor index length parent toString typename"),
@@ -196,8 +196,9 @@ const INSIDE: &[(&str, &str)] = &[
     ("ZOrderMethod.", "BRINGFORWARD BRINGTOFRONT SENDBACKWARD SENDTOBACK"),
     (
         "",
-        "CharacterAttributes Characters Justification ParagraphAttributes Paragraphs TextFont TextFonts TextFrame TextFrames \
-         TextOrientation TextRange TextType Words",
+        "CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
+         ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextFont TextFonts TextFrame \
+         TextFrames TextOrientation TextRange TextType Words",
     ),
     ("TextFrames.", "prototype"),
     ("TextFrames.prototype.", "add areaText constructor getByName index length parent pathText pointText removeAll typename"),
@@ -215,11 +216,11 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "TextRange.prototype.",
         "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes characterOffset \
-         characterOffset= characterStyles characterStyles= characters constructor contents contents= deSelect deSelect= \
+         characterOffset= characterStyles characters constructor contents contents= deSelect deSelect= \
          duplicate duplicate= end end= firstLineIndent firstLineIndent= getLocalCharOverridesJSON getLocalCharOverridesJSON= \
          getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength horizontalScale \
          horizontalScale= insertionPoints insertionPoints= justification justification= kerning kerning= leading leading= \
-         leftIndent leftIndent= length length= lines lines= move move= paragraphAttributes paragraphStyles paragraphStyles= \
+         leftIndent leftIndent= length length= lines lines= move move= paragraphAttributes paragraphStyles \
          paragraphs parent remove rightIndent rightIndent= rotation rotation= select select= size size= spaceAfter spaceAfter= \
          spaceBefore spaceBefore= start start= story strikeThrough strikeThrough= textFont textFont= textRanges \
          textRanges= textSelection textSelection= tracking tracking= typename underline underline= verticalScale \
@@ -241,6 +242,30 @@ const INSIDE: &[(&str, &str)] = &[
     ("ParagraphAttributes.", "prototype"),
     (
         "ParagraphAttributes.prototype.",
+        "constructor firstLineIndent firstLineIndent= justification justification= leftIndent leftIndent= rightIndent \
+         rightIndent= spaceAfter spaceAfter= spaceBefore spaceBefore= typename",
+    ),
+    ("CharacterStyles.", "prototype"),
+    ("CharacterStyles.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("CharacterStyle.", "prototype"),
+    ("CharacterStyle.prototype.", "applyTo characterAttributes constructor name name= parent remove typename"),
+    ("CharacterStyleAttributes.", "prototype"),
+    (
+        "CharacterStyleAttributes.prototype.",
+        "autoLeading autoLeading= baselineShift baselineShift= constructor horizontalScale horizontalScale= leading leading= \
+         rotation rotation= size size= strikeThrough strikeThrough= textFont textFont= tracking tracking= typename underline \
+         underline= verticalScale verticalScale=",
+    ),
+    ("ParagraphStyles.", "prototype"),
+    ("ParagraphStyles.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("ParagraphStyle.", "prototype"),
+    (
+        "ParagraphStyle.prototype.",
+        "applyTo characterAttributes characterAttributes= constructor name name= paragraphAttributes parent remove typename",
+    ),
+    ("ParagraphStyleAttributes.", "prototype"),
+    (
+        "ParagraphStyleAttributes.prototype.",
         "constructor firstLineIndent firstLineIndent= justification justification= leftIndent leftIndent= rightIndent \
          rightIndent= spaceAfter spaceAfter= spaceBefore spaceBefore= typename",
     ),

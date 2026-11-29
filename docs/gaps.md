@@ -850,8 +850,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   and the `#engine` script directive (#1183 is open). Scripts have `app`, the open
   documents, new documents, each document's selection, its page items, layers, groups, compound paths and artboards,
   its text frames with their text ranges and
-  character and paragraph attributes, their links to each other and the stories they form, the installed fonts, and
-  each document's variables, data sets and variable libraries. File › Scripts › Other Script… and `script.run` run JavaScript files over the command registry, `#targetengine`
+  character and paragraph attributes, their links to each other and the stories they form, its character and
+  paragraph styles, the installed fonts, and each document's variables, data sets and variable libraries.
+  File › Scripts › Other Script… and `script.run` run JavaScript files over the command registry, `#targetengine`
   runs a script in a named engine whose globals last between runs,
   File › Scripts lists the scripts of the Scripts folder, and
   Window › Script Console shows their output, errors and run reports. Actions, Batch, Variables (text, visibility, image and graph), data set CSV import and
