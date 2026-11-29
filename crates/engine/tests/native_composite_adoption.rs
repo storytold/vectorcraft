@@ -858,15 +858,14 @@ fn native_composite_mapped_symbol_art_shares_only_matching_options() {
             let mut target = document(&seed).clone();
             let definition = target.symbols.iter_mut().find(|definition| definition.name == symbol).unwrap();
             // The original-name art now already uses the equivalent font selected by the import.
-            std::sync::Arc::make_mut(&mut definition.art).walk_mut(&mut |node| {
-                if let NodeKind::Text(text) = &mut node.kind {
-                    for run in &mut text.runs {
-                        if CompositeFont::same_name(&run.style.font_family, &incoming.name) {
-                            run.style.font_family = alias_family.clone();
-                        }
-                    }
+            let NodeKind::Text(text) = &mut std::sync::Arc::make_mut(&mut definition.art).kind else {
+                panic!("CONTROL: the one source lettering object stays text in its symbol");
+            };
+            for run in &mut text.runs {
+                if CompositeFont::same_name(&run.style.font_family, &incoming.name) {
+                    run.style.font_family = alias_family.clone();
                 }
-            });
+            }
             assert_eq!(symbol_font_family(&target, symbol), alias_family);
             if !matching_options {
                 // Public document storage keeps natural size separately from the symbol's art.
