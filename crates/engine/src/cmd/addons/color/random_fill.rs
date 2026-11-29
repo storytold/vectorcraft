@@ -108,20 +108,22 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let count = edit_if_changed(s, "Randomize Fill Colors", |before, d| {
         // A graph's series group stands for its marks, as for `paint.setFill`.
         let roots = paint_targets(before, &ids);
+        // Art on a locked artboard is left as it is, as for the other commands that take `ids`.
+        let locks = before.locked_artboards();
         let mut targets = vec![];
         for id in &roots {
             let id = before
                 .parent_of(*id)
                 .filter(|parent| before.node(*parent).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })))
                 .unwrap_or(*id);
-            if left_alone(before, id) {
+            if left_alone(before, id) || locks.holds_id(id) {
                 continue;
             }
             let Some(n) = before.node(id) else { continue };
             filled(n, &mut targets);
         }
         let mut seen = std::collections::HashSet::new();
-        targets.retain(|id| seen.insert(*id));
+        targets.retain(|id| seen.insert(*id) && !locks.holds_id(*id));
         let count = keeping_series_paint(d, &roots, |d| {
             let mut count = 0;
             for id in &targets {

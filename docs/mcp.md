@@ -17277,7 +17277,7 @@ groups, a top fill color of its own, picked at random and evenly, as one undo st
 `min` and `max` are 0 to 100 (0 and 100 when left out) and go with `tint` and `gray` only; `swatch` goes with `tint`
 only and is needed there (a tint swatch gives tints of its base). The same `seed` (a whole number, 0 when left out),
 objects and settings give the same colors. Paths and compound paths with no fill, clipping paths (a compound path that
-clips included), hidden and locked objects and the objects in hidden or locked groups and layers, type, images, symbol instances, blends and envelopes keep their fills; a gradient or pattern fill is replaced by
+clips included), hidden and locked objects and the objects in hidden or locked groups and layers or on a locked artboard (also when `ids` names them; new art made there while it is still selected takes a color), type, images, symbol instances, blends and envelopes keep their fills; a gradient or pattern fill is replaced by
 the color. On paths directly in a graph series whose fill changes, the graph stores the fill of the frontmost of them
 for its next redraw, so after the redraw every mark of the series has that one color. It returns the
 `count` of objects whose fill changed. An unknown scheme, `min` or `max` with `color`, `swatch` without `tint`, a

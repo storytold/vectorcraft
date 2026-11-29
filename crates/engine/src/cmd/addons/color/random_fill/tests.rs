@@ -259,3 +259,15 @@ fn bad_params_are_refused() {
     assert_eq!(steps(&s), n);
     assert!(*s.doc().unwrap().doc == *before, "the document is unchanged");
 }
+
+#[test]
+fn art_on_a_locked_artboard_given_by_id_keeps_its_fill() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0);
+    let before = fill(&s, a);
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let n = steps(&s);
+    assert_eq!(s.execute(C, &json!({"ids": [a.0], "seed": 3})).unwrap()["count"], json!(0));
+    assert_eq!(fill(&s, a), before);
+    assert_eq!(steps(&s), n);
+}
