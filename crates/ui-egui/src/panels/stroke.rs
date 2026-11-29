@@ -12,7 +12,7 @@ use craft::ui::buttons::IconButton;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, Entry, FieldLabelRole, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, TooltipSpec};
 use craft::ui::display::Divider;
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Grid, Row};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::PanelRow;
@@ -362,8 +362,13 @@ pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static 
 }
 
 /// The Stroke panel: the weight, the stroke editor (cap, corner, align, dashes), arrowheads, scale, align and the
-/// width profile.
+/// width profile. The panel's own rows share one label column, so their controls start at one x.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    FieldGroup::new(tl!("Stroke Options")).show(ui, |ui, _| rows(app, ui));
+}
+
+/// The rows of [`show`].
+fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
 
     let st = current_stroke(app);
