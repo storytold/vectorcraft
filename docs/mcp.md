@@ -5179,7 +5179,9 @@ already walks Image Trace. Short agent entry points:
   `brush.new` or `brush.options` without a `key` takes the color that the art's fills and strokes use most (on a tie,
   the one found first), or black when they use no solid color. `brush.options` changes only the fields of
   `colorization` and of an art brush's `scale` that `params` gives, so `{colorization: {method: "hueShift"}}` keeps a
-  Hue Shift brush's key. A scatter brush's `hue_jitter` (0 to 180 degrees, VectorCraft's own range; 0, the
+  Hue Shift brush's key. A `brush.options` whose `params` and `newName` leave the brush as it is, and a
+  `brush.apply` whose strokes already have the brush while it is already current, do not change the document or
+  its revision and record no undo step. A scatter brush's `hue_jitter` (0 to 180 degrees, VectorCraft's own range; 0, the
   default, leaves every copy's colors as the colorization gives them) turns the hue of each copy's solid fills and
   strokes, its type's characters included, by that copy's own amount between minus and plus that many degrees. The
   turn comes after the colorization: with None it turns the art's own colors, with Tints and Tints and Shades the

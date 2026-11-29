@@ -80,10 +80,11 @@ pub(super) fn brush_apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
     let stroke = stroke_paint(s);
-    s.edit("Apply Brush", |d, _| {
+    crate::cmd::colorcmds::edit_if_changed(s, "Apply Brush", |before, d| {
         d.unknown.insert(brush::CURRENT_KEY.into(), json!(name));
         apply_brush(d, &ids, &name, &stroke);
-        Ok(())
+        let changed = brush::current(before).as_deref() != Some(name.as_str()) || ids.iter().any(|id| before.node(*id) != d.node(*id));
+        Ok(((), changed))
     })?;
     Ok(json!({ "ids": ids_json(&ids) }))
 }
@@ -213,7 +214,12 @@ fn rename_brush_strokes(d: &mut Document, lib: &mut [Brush], from: &str, to: Opt
     }
 }
 
+/// Stores `lib` and applies `renames` as one undo step named `label`. A `lib` equal to the
+/// document's library, with no renames, leaves the document and its undo history as they are.
 fn save_library(s: &mut Session, label: &str, mut lib: Vec<Brush>, renames: &[(String, Option<String>)]) -> Result<()> {
+    if renames.is_empty() && lib == brush::library(&s.doc()?.doc) {
+        return Ok(());
+    }
     s.edit(label, |d, _| {
         for (from, to) in renames {
             rename_brush_strokes(d, &mut lib, from, to.as_deref());
