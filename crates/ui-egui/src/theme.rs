@@ -36,6 +36,10 @@ impl Brightness {
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|b| b.id().eq_ignore_ascii_case(s) || b.label().eq_ignore_ascii_case(s))
     }
+    /// Whether the brightness is one of the dark themes (Dark, Medium Dark).
+    pub fn is_dark(self) -> bool {
+        matches!(self, Brightness::Dark | Brightness::MediumDark)
+    }
 }
 
 /// User Interface › Accent Color: the one colour for what is on, chosen or focused. Coral, the
@@ -120,7 +124,7 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
     let brightness = Brightness::parse(&prefs.ui_brightness).unwrap_or_default();
     let accent = Accent::parse(&prefs.ui_accent).unwrap_or_default();
     let scheme = Scheme::parse(&prefs.ui_color_scheme).unwrap_or_default();
-    let dark = matches!(brightness, Brightness::Dark | Brightness::MediumDark);
+    let dark = brightness.is_dark();
     let mode = if dark { ModeChoice::Dark } else { ModeChoice::Light };
     match scheme {
         Scheme::Classic => {

@@ -149,6 +149,8 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     (app.outline_view(), s.guides_locked(), s.slices_hidden()).hash(&mut h);
     // The Align To choice: Object › Align's checks and the Distribute buttons with the Artboard tool.
     app.ui.align_to.hash(&mut h);
+    // A dark theme swaps the Selection and Direct Selection tools' icons in the catalog.
+    app.ui.brightness.is_dark().hash(&mut h);
     crate::panels::actions::menu::key(app).hash(&mut h);
     crate::panels::script_console::key(app).hash(&mut h);
     h.finish()
@@ -307,14 +309,14 @@ pub(crate) fn role(title: &str) -> MenuRole {
 }
 
 /// The hash of what the catalog's rows depend on, which moves its generation: `plays` are the
-/// actions' function keys, a row each, `type_keys` the chords the Type tool's commands take and `tools` the set the
-/// tool rows' icons come from. The rows the scripts and the fonts add are compared as rows ([`CatalogInputs`]) and
+/// actions' function keys, a row each, `type_keys` the chords the Type tool's commands take, `tools` the set the
+/// tool rows' icons come from and `dark` whether a dark theme is on, which picks the selection tools' icons. The rows the scripts and the fonts add are compared as rows ([`CatalogInputs`]) and
 /// hashed into the catalog's generation as rows ([`rows_generation`]), so a new listing or font scan that leaves them
 /// as they were keeps the catalog and the window's keymap.
-fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], type_keys: &[(&str, Vec<Binding>)], tools: ToolIcons) -> u64 {
+fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], type_keys: &[(&str, Vec<Binding>)], tools: ToolIcons, dark: bool) -> u64 {
     let mut h = DefaultHasher::new();
     (crate::i18n::current().code(), plugin_revision()).hash(&mut h);
-    (listed, plays, type_keys, tools).hash(&mut h);
+    (listed, plays, type_keys, tools, dark).hash(&mut h);
     h.finish()
 }
 
@@ -389,7 +391,8 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
         refs,
         overrides: app.shortcut_overrides.clone(),
         tools: ToolIcons::of(&app.session.prefs),
-        generation: generation(&listed, &[], &[], ToolIcons::of(&app.session.prefs)),
+        generation: generation(&listed, &[], &[], ToolIcons::of(&app.session.prefs), app.ui.brightness.is_dark()),
+        dark: app.ui.brightness.is_dark(),
     };
     let rows = match app.menus.rows.take().filter(|rows| rows.accepted && rows.inputs == inputs) {
         Some(rows) => rows,
@@ -426,13 +429,15 @@ struct CatalogInputs {
     overrides: std::sync::Arc<craft::keymap::Overrides>,
     tools: ToolIcons,
     generation: u64,
+    /// Whether a dark theme is on: the Selection and Direct Selection tools' icons trade places there.
+    dark: bool,
 }
 
 impl PartialEq for CatalogInputs {
     fn eq(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.snapshot, &other.snapshot)
             && std::sync::Arc::ptr_eq(&self.overrides, &other.overrides)
-            && (self.platform, self.tools, self.generation) == (other.platform, other.tools, other.generation)
+            && (self.platform, self.tools, self.generation, self.dark) == (other.platform, other.tools, other.generation, other.dark)
             && self.plays == other.plays
             && self.refs == other.refs
     }
@@ -469,7 +474,7 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
     let mut defs: Vec<CommandDef> = plays
         .chain(crate::keymap::catalog_defs(inputs.platform, &inputs.snapshot).into_iter().map(|d| {
             match crate::panels::command_icon(&d.command.id, inputs.tools) {
-                Some(icon) => d.with_icon(icon),
+                Some(icon) => d.with_icon(crate::icons::themed(icon, inputs.dark)),
                 None => d,
             }
         }))
@@ -502,7 +507,7 @@ fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft:
     // type selected and Zoom In otherwise. Both defaults live in the catalog (`keymap::default_aliases`), so Keyboard
     // Shortcuts shows them fixed.
     let (defs, linked_keys) = without_linked(defs);
-    let generation = rows_generation(generation(listed, plays, &type_keys, ToolIcons::of(&app.session.prefs)), &defs);
+    let generation = rows_generation(generation(listed, plays, &type_keys, ToolIcons::of(&app.session.prefs), app.ui.brightness.is_dark()), &defs);
     match AppCatalog::new(defs, generation) {
         Ok(catalog) => {
             // While a text field has the keys no shortcut runs, as in production; the text-editing chords still edit it,
@@ -815,15 +820,16 @@ mod tests {
             let catalog = app.menus.catalog.as_ref().expect("the menus' catalog");
             catalog.defs().iter().find(|d| d.command.id == format!("tool:{tool}")).and_then(|d| d.icon.as_deref().map(str::to_owned))
         };
+        let selection = crate::icons::themed(crate::icons::ARROW_SOLID, app.ui.brightness.is_dark());
         assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
         assert_eq!(icon(&app, "rectangle").as_deref(), Some("classic-square"), "Classic is the default");
-        assert_eq!(icon(&app, "selection").as_deref(), Some("dc-selection"), "a tool whose icon did not change keeps it");
+        assert_eq!(icon(&app, "selection").as_deref(), Some(selection), "a tool whose icon did not change keeps it");
         let classic = app.menus.catalog_generation();
         app.run("prefs.set", json!({"key": "uiToolIcons", "value": "current"})).unwrap();
         refresh(&mut app, &ctx);
         assert_eq!(icon(&app, "spiral").as_deref(), Some("dc-spiral"));
         assert_eq!(icon(&app, "rectangle").as_deref(), Some("dc-rect"));
-        assert_eq!(icon(&app, "selection").as_deref(), Some("dc-selection"));
+        assert_eq!(icon(&app, "selection").as_deref(), Some(selection));
         assert_ne!(app.menus.catalog_generation(), classic, "the catalog's generation moves with the set");
         app.run("prefs.set", json!({"key": "uiToolIcons", "value": "classic"})).unwrap();
         refresh(&mut app, &ctx);
