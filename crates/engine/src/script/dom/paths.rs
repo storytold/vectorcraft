@@ -54,7 +54,8 @@
 //!   are locked; assigning the value the path has runs no command.
 //! - The transforms take one setting for fill and stroke patterns, so `changeFillPatterns` and
 //!   `changeStrokePattern` given as different values throw an error; gradients move with the art,
-//!   so `changeFillGradients` false throws an error that says it is not available yet.
+//!   so `changeFillGradients` false throws an error that says it is not available yet, as does
+//!   `changeFillGradients` true with `changePositions` false.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -70,8 +71,8 @@ use vectorcraft_tools::params::gradient_params;
 
 use super::{
     Answer, Coords, Described, Doc, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, arg, boolean, class, colors, command, coordinate, doc_of,
-    edit_item, editable, find_doc, float, frame, get, given, handle_of, id_of, id_parts, item_of, item_rect, later, method, named, num, number,
-    on_doc, pair, point, point_get, point_method, point_property, property, returns, this_doc, typed, typename_of, whole, with_doc,
+    edit_item, editable, find_doc, float, frame, get, given, handle_of, id_of, item_of, item_rect, later, method, named, num, number, on_doc, pair,
+    point, point_get, point_method, point_property, property, returns, this_doc, typed, typename_of, whole, with_doc,
 };
 use crate::{DocState, NodeId, NodeKind};
 
@@ -142,9 +143,12 @@ fn this_path(h: &super::Host, a: &[Data]) -> std::result::Result<Item, HostError
     path_of(h, arg(a, 0))
 }
 
-/// The path of the run `run`, document `uid` and id parts `high` and `low`, as a handle gives them.
-fn path_at(h: &super::Host, run: f64, uid: f64, high: f64, low: f64) -> std::result::Result<Item, HostError> {
+/// The path of the run `run`, document `uid`, id parts `high` and `low` and revert count `reverts`, as a handle gives them.
+fn path_at(h: &super::Host, run: f64, uid: f64, high: f64, low: f64, reverts: f64) -> std::result::Result<Item, HostError> {
     let doc = find_doc(h, run, uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+    if with_doc(h, doc, |_, st| Some(st.reverts) != whole(reverts)) {
+        return Err(HostError::Error(STALE_ITEM.into()));
+    }
     let id = id_of(high, low).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
     path_of(h, &path_ref(h, Item { doc, id }))
 }
@@ -255,7 +259,27 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
     }
     let subpaths: Vec<Value> =
         subs.iter().map(|sp| json!({"anchors": sp.anchors.iter().map(anchor_json).collect::<Vec<_>>(), "closed": sp.closed})).collect();
-    edit_item(h, item, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}))?;
+    super::atomically(h, |h| {
+        if let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid) {
+            let selection = &mut st.selection;
+            if let Some(anchors) = selection.anchors.get_mut(&item.id) {
+                anchors.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.anchors.len()));
+            }
+            if let Some(segments) = selection.segments.get_mut(&item.id) {
+                segments.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.segment_count()));
+                if segments.is_empty() {
+                    selection.segments.remove(&item.id);
+                }
+            }
+            if selection.key_anchor.is_some_and(|(id, (s, i))| id == item.id && !subs.get(s).is_some_and(|sp| i < sp.anchors.len())) {
+                selection.key_anchor = None;
+            }
+            if selection.anchors.get(&item.id).is_some_and(|a| a.is_empty()) || point_count(&subs) == 0 {
+                selection.remove(item.id);
+            }
+        }
+        edit_item(h, item, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}))
+    })?;
     Ok(())
 }
 
@@ -293,8 +317,9 @@ fn edit_path(h: &super::Host, item: Item, id: &str, mut params: Value) -> std::r
         o.entry("ids").or_insert_with(|| json!([item.id.0]));
     }
     let result = keeping_paint(h, || edit_item(h, item, id, &params))?;
-    if matches!(id, "paint.setFill" | "paint.setStroke" | "stroke.set")
-        && matches!(&result, Data::Object(o) if o.iter().any(|(k, v)| k == "objects" && *v == Data::Number(0.0)))
+    let count = if id == "object.setOverprint" { "changed" } else { "objects" };
+    if matches!(id, "paint.setFill" | "paint.setStroke" | "stroke.set" | "object.setOverprint")
+        && matches!(&result, Data::Object(o) if o.iter().any(|(k, v)| k == count && *v == Data::Number(0.0)))
     {
         return Err(HostError::Error(format!("Cannot edit PathItem {}: {id} did not change the path", item.id.0)));
     }
@@ -603,8 +628,8 @@ fn items_add(h: &super::Host, a: &[Data]) -> Answer {
 
 fn path_points(h: &super::Host, a: &[Data]) -> Answer {
     let item = this_path(h, a)?;
-    let [high, low] = id_parts(item.id);
-    Ok(host_ref("PathPoints", &[float(h.run), float(item.doc.uid), high, low]))
+    let handle = with_doc(h, item.doc, |_, st| super::node_handle(h, st, item.id));
+    Ok(host_ref("PathPoints", &handle))
 }
 
 fn path_closed(h: &super::Host, a: &[Data]) -> Answer {
@@ -1091,6 +1116,9 @@ fn transform_options(a: &[Data], i: usize, params: &mut Value) -> std::result::R
     if flags[2] == Some(false) {
         return Err(HostError::Error(format!("{} false is not available yet: gradients move with the art", names[2])));
     }
+    if flags[0] == Some(false) && flags[2] == Some(true) {
+        return Err(HostError::Error(format!("{} true with {} false is not available yet", names[2], names[0])));
+    }
     if let (Some(f), Some(s)) = (flags[1], flags[3])
         && f != s
     {
@@ -1181,8 +1209,8 @@ fn path_resize(h: &super::Host, a: &[Data]) -> Answer {
 
 fn points_path(h: &super::Host, a: &[Data]) -> std::result::Result<Item, HostError> {
     let Some(handle) = handle_of(arg(a, 0), "PathPoints") else { return Err(HostError::Type("this is not a PathPoints".into())) };
-    let [run, uid, high, low] = handle.as_slice() else { return Err(HostError::Type("this is not a PathPoints".into())) };
-    path_at(h, *run, *uid, *high, *low)
+    let [run, uid, high, low, reverts] = handle.as_slice() else { return Err(HostError::Type("this is not a PathPoints".into())) };
+    path_at(h, *run, *uid, *high, *low, *reverts)
 }
 
 fn points_length(h: &super::Host, a: &[Data]) -> Answer {
@@ -1196,8 +1224,9 @@ fn points_parent(h: &super::Host, a: &[Data]) -> Answer {
 }
 
 fn point_ref(h: &super::Host, item: Item, i: usize) -> Data {
-    let [high, low] = id_parts(item.id);
-    host_ref("PathPoint", &[float(h.run), float(item.doc.uid), high, low, float(i as u64), float(point_cuts(h, item))])
+    let mut handle = with_doc(h, item.doc, |_, st| super::node_handle(h, st, item.id)).to_vec();
+    handle.extend([float(i as u64), float(point_cuts(h, item))]);
+    host_ref("PathPoint", &handle)
 }
 
 /// How many times the points read of `item` have gone stale, after [`see_points`] notes a change
@@ -1368,8 +1397,8 @@ fn points_remove_all(h: &super::Host, a: &[Data]) -> Answer {
 /// point of the path removed or replaced since `this` was read.
 pub(super) fn this_point(h: &super::Host, a: &[Data]) -> std::result::Result<(Item, usize), HostError> {
     let Some(handle) = handle_of(arg(a, 0), "PathPoint") else { return Err(HostError::Type("this is not a PathPoint".into())) };
-    let [run, uid, high, low, i, cuts] = handle.as_slice() else { return Err(HostError::Type("this is not a PathPoint".into())) };
-    let item = path_at(h, *run, *uid, *high, *low)?;
+    let [run, uid, high, low, reverts, i, cuts] = handle.as_slice() else { return Err(HostError::Type("this is not a PathPoint".into())) };
+    let item = path_at(h, *run, *uid, *high, *low, *reverts)?;
     if whole(*cuts) != Some(point_cuts(h, item)) {
         return Err(HostError::Error(STALE_POINT.into()));
     }
@@ -1576,9 +1605,7 @@ fn path_selected_points(h: &super::Host, a: &[Data]) -> Answer {
         out
     })?;
     h.charge_call(picked.len() as u64)?;
-    let [high, low] = id_parts(item.id);
-    let cuts = float(point_cuts(h, item));
-    let points = picked.into_iter().map(|i| host_ref("PathPoint", &[float(h.run), float(item.doc.uid), high, low, float(i as u64), cuts])).collect();
+    let points = picked.into_iter().map(|i| point_ref(h, item, i)).collect();
     Ok(Data::Array(points))
 }
 

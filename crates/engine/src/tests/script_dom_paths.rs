@@ -330,6 +330,56 @@ fn removing_a_point_remaps_selection_and_clears_deleted_geometry() {
 }
 
 #[test]
+fn opening_a_path_drops_deleted_segments_and_keeps_valid_selection() {
+    for flush in ["", "try { p.name; vc.log('flushed'); } catch (e) { vc.log(e.message); }"] {
+        for segments in [json!([[0, 3]]), json!([[0, 1], [0, 3]])] {
+            let (mut s, a, b) = doc();
+            s.execute("select.segments", &json!({"id": a.0, "segments": segments, "mode": "set"})).unwrap();
+            s.execute("select.add", &json!({"ids": [b.0]})).unwrap();
+            let anchors = selected_anchors(&s, a);
+            let steps = undo_steps(&s);
+            let out = log(&mut s, &format!("var p = app.activeDocument.pathItems[0]; p.closed = false; {flush}"));
+            assert_eq!(out, if flush.is_empty() { vec![] } else { vec![json!("flushed")] });
+            assert!(!node(&s, a).path_data().unwrap().subpaths[0].closed);
+            let selection = &s.active().unwrap().selection;
+            assert!(selection.contains(b));
+            assert_eq!(selected_anchors(&s, a), anchors);
+            let kept: Vec<_> = selection.segments.get(&a).into_iter().flatten().copied().collect();
+            assert_eq!(kept, if segments.as_array().unwrap().len() == 1 { vec![] } else { vec![(0, 1)] });
+            assert_eq!(undo_steps(&s), steps + 1);
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(node(&s, a).path_data().unwrap().subpaths[0].closed);
+        }
+    }
+}
+
+#[test]
+fn path_point_handles_are_stale_after_revert_even_when_geometry_is_unchanged() {
+    let (mut s, a, _) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let folder = vectorcraft_testkit::TempDir::new("script-dom-path-points-revert");
+    let path = folder.join("saved.vectorcraft");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    for operation in ["pp.length", "pp.parent", "pp[0].anchor = [1, 2]", "pp.add()", "q.anchor", "q.anchor = [1, 2]", "picked.anchor = [1, 2]"] {
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        let before = node(&s, a);
+        let out = log(
+            &mut s,
+            &format!(
+                "var p = app.activeDocument.pathItems[0], pp = p.pathPoints, q = pp[0], picked = p.selectedPathPoints[0];\
+                 p.name = 'changed'; vc.run('file.revert');\
+                 try {{ {operation}; vc.log('ran'); }} catch (e) {{ vc.log(e.message); }}\
+                 var fresh = app.activeDocument.pathItems[0]; vc.log(fresh.pathPoints.length);\
+                 fresh.pathPoints[0].anchor = [11, 279]; vc.log(fresh.pathPoints[0].anchor);"
+            ),
+        );
+        assert_eq!(out, vec![json!("Stale page item"), json!(4), json!([11, 279])], "{operation}");
+        assert_ne!(node(&s, a).path_data(), before.path_data());
+        s.execute("file.revert", &json!({})).unwrap();
+    }
+}
+
+#[test]
 fn removing_a_subpaths_last_point_remaps_other_subpaths_and_the_key_anchor() {
     let (mut s, a, _) = doc();
     s.execute(
@@ -454,6 +504,46 @@ fn paint_writes_refuse_generated_graph_design_paths() {
                 assert!(out[1].as_str().unwrap().contains("did not change the path"), "{kind} {edit}: {out:?}");
                 assert_eq!((art(&s), undo_steps(&s)), (before.clone(), steps), "{kind} {edit}");
             }
+        }
+    }
+}
+
+#[test]
+fn overprint_writes_refuse_generated_graph_design_paths() {
+    for (kind, command) in [("column", "graph.column"), ("line", "graph.marker")] {
+        let (mut s, a, _) = doc();
+        s.execute("paint.setFill", &json!({"ids": [a.0], "color": "#ff0000"})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [a.0], "color": "#000000"})).unwrap();
+        s.execute("graph.design", &json!({"new": "Square", "ids": [a.0]})).unwrap();
+        let graph = NodeId(
+            s.execute("graph.create", &json!({"type": kind, "x": 100, "y": 100, "width": 200, "height": 150, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"}))
+                .unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        s.execute(command, &json!({"id": graph.0, "seriesIndexes": [0], "design": "Square"})).unwrap();
+        let graph_node = node(&s, graph);
+        let series = graph_node.children().unwrap().iter().find(|n| n.extras().series_index == Some(0)).unwrap();
+        let design = series.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Group { .. })).unwrap();
+        let mut paths = Vec::new();
+        design.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                paths.push(n.id);
+            }
+        });
+        s.execute("object.setProps", &json!({"ids": [paths[0].0], "name": "generated"})).unwrap();
+        let before = (art(&s), undo_steps(&s));
+        for property in ["fillOverprint", "strokeOverprint"] {
+            let out = log(
+                &mut s,
+                &format!(
+                    "var p = app.activeDocument.pathItems.getByName('generated'), before = p.{property};\
+                     try {{ p.{property} = !before; }} catch (e) {{ vc.log(e.message); }} vc.log(p.{property} == before);"
+                ),
+            );
+            assert!(out[0].as_str().unwrap().contains("object.setOverprint did not change the path"), "{kind} {property}: {out:?}");
+            assert_eq!(out.get(1), Some(&json!(true)), "{kind} {property}");
+            assert_eq!((art(&s), undo_steps(&s)), before, "{kind} {property}");
         }
     }
 }
@@ -1085,6 +1175,29 @@ fn a_point_beyond_the_canvas_throws_when_it_is_assigned() {
     let after = node(&s, a).path_data().unwrap().subpaths.clone();
     assert_eq!(after[0].anchors[0], before[0].anchors[0], "the point assigned beyond the canvas stays");
     assert_ne!(after[0].anchors[1], before[0].anchors[1], "the earlier assignment is written");
+}
+
+#[test]
+fn transforms_refuse_moving_gradients_without_the_path() {
+    for transform in
+        ["translate(5, 10, false, false, true, false)", "rotate(30, false, false, true, false)", "resize(150, 125, false, false, true, false)"]
+    {
+        let (mut s, a, b) = doc();
+        s.execute(
+            "paint.setFill",
+            &json!({"ids": [a.0], "gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}}),
+        )
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+        let before = (art(&s), s.active().unwrap().selection.clone(), undo_steps(&s));
+        let out = log(&mut s, &format!("try {{ app.activeDocument.pathItems[0].{transform}; }} catch (e) {{ vc.log(e.name); vc.log(e.message); }}"));
+        assert_eq!(out.first(), Some(&json!("Error")), "{transform}: {out:?}");
+        assert!(
+            out[1].as_str().unwrap().contains("changeFillGradients true with changePositions false is not available yet"),
+            "{transform}: {out:?}"
+        );
+        assert_eq!((art(&s), s.active().unwrap().selection.clone(), undo_steps(&s)), before, "{transform}");
+    }
 }
 
 #[test]
