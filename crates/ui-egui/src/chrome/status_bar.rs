@@ -241,7 +241,7 @@ fn show_navigation(p: &mut Navigation<'_>, ui: &mut Ui) {
     let (view, document) = (p.view, p.document);
     let zoom = Field::new(tl!("Zoom"))
         .side(SideLabel::new().kind(LabelKind::Hidden))
-        .show(ui, |ui, _| ZoomField::new(tl!("Zoom"), view, document).scrub(true).show(ui));
+        .show(ui, |ui, _| ZoomField::new(tl!("Zoom"), view, document).scrub(true).status_bar().show(ui));
     // The field edits the canvas view, whose zoom is divided by UI Scaling; `view.setZoom` takes the view's zoom.
     if let Some(zoom) = zoom.inner {
         if let Some(view) = zoom.view.committed() {
@@ -498,6 +498,27 @@ mod tests {
                 assert!((set - pct).abs() < 1e-6, "{pct}% at {print:?} sets {set}%");
             }
         }
+    }
+
+    /// The Zoom field draws in the status bar's look: no outline while it does not have the focus.
+    #[test]
+    fn the_zoom_field_draws_in_the_status_bars_look() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let mut panel = Panel::new(app, status_bar);
+        panel.room(egui::vec2(1200.0, 300.0));
+        panel.frame();
+        let field = panel.rect("Zoom");
+        let (shapes, _) = panel.paint_at(1.0);
+        let outlines = shapes
+            .iter()
+            .filter(|shape| match shape {
+                egui::Shape::Rect(rect) => rect.stroke.width > 0.0 && rect.stroke.color.a() > 0 && rect.rect.intersects(field),
+                _ => false,
+            })
+            .count();
+        assert_eq!(outlines, 0, "the status bar's Zoom field draws no outline");
     }
 
     #[test]

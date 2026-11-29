@@ -1084,16 +1084,13 @@ mod tests {
     /// did; before, it showed the words, and Landscape, cut short, ran into Artboards.
     #[test]
     fn orientation_shows_two_page_icons_beside_artboards() {
-        fn texts(s: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect().center())),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-                _ => {}
-            }
-        }
         let mut app = app();
         open(&mut app);
         let out = laid_out(&mut app);
+        let drawn: Vec<(String, egui::Pos2)> = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), (transform * t.visual_bounding_rect()).center()))
+            .collect();
         let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
         let bounds = |label: &str, role: egui::accesskit::Role| {
             let (_, n) = nodes.iter().find(|(_, n)| n.label() == Some(label) && n.role() == role).unwrap_or_else(|| panic!("no {role:?} {label}"));
@@ -1104,8 +1101,6 @@ mod tests {
         // Artboards follows Landscape on its line, or wraps below it when the column has no room for it.
         assert!(landscape.x1 <= artboards.x0 || landscape.y1 <= artboards.y0, "Landscape {landscape:?} stays clear of Artboards {artboards:?}");
         let group = bounds("Orientation", egui::accesskit::Role::RadioGroup);
-        let mut drawn = Vec::new();
-        out.shapes.iter().for_each(|s| texts(&s.shape, &mut drawn));
         let inside: Vec<_> = drawn
             .iter()
             .filter(|(_, at)| (group.x0..=group.x1).contains(&f64::from(at.x)) && (group.y0..=group.y1).contains(&f64::from(at.y)))
