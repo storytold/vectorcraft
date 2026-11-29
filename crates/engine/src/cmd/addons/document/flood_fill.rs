@@ -4,7 +4,7 @@
 //! (`artboard.setProps {color}`), which is a property of the artboard.
 
 use serde_json::{Value, json};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, LiveShape, Node, NodeKind};
 use vectorcraft_geom::{Affine, FillRule};
 
@@ -41,7 +41,7 @@ pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> 
     // rectangles may have given their color to the new-art paints since.
     let current = st.interaction.as_ref().map_or(&s.paint.fill, |it| &it.paint.fill);
     let fill = match p.get("color") {
-        Some(v) => Paint::solid(color_value(v).ok_or_else(|| bad(COMMAND, format!("bad color {v}")))?),
+        Some(v) => Paint::solid(color_value(v).filter(finite).ok_or_else(|| bad(COMMAND, format!("bad color {v}")))?),
         None => match current {
             Paint::None => return Err(bad(COMMAND, "the current fill is None: pick a fill or give `color`")),
             paint => paint.clone(),
@@ -96,6 +96,15 @@ pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> 
         Ok((layer, created, ids))
     })?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "layer": layer.0, "created": created }))
+}
+
+/// Whether every component of `c` is finite: a component too large for `f32` reads as infinite.
+fn finite(c: &Color) -> bool {
+    match *c {
+        Color::Rgb { r, g, b } | Color::Lab { l: r, a: g, b } => [r, g, b].iter().all(|v| v.is_finite()),
+        Color::Cmyk { c, m, y, k } => [c, m, y, k].iter().all(|v| v.is_finite()),
+        Color::Gray { k } => k.is_finite(),
+    }
 }
 
 /// The index of the view's active artboard ([`crate::DocState::active_artboard`]): when the

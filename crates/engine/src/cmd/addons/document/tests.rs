@@ -303,6 +303,14 @@ fn flood_fill_refuses_bad_params_and_a_none_fill() {
         assert!(s.execute(FLOOD, &p).is_err(), "{p}");
         assert!(*s.doc().unwrap().doc == *before.0 && s.doc().unwrap().history.undo.len() == before.1, "{p} changed nothing");
     }
+    // Components too large for f32 become infinite once read.
+    for color in [json!({"c": 1e308, "m": 0, "y": 0, "k": 0}), json!([1e39, 0, 0]), json!({"gray": 1e41}), json!({"l": 1e39, "a": 0, "b": 0})] {
+        let p = json!({ "color": color });
+        let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let e = s.execute(FLOOD, &p).unwrap_err().to_string();
+        assert!(e.contains("bad color"), "{p}: {e}");
+        assert!(*s.doc().unwrap().doc == *before.0 && s.doc().unwrap().history.undo.len() == before.1, "{p} changed nothing");
+    }
     s.execute("paint.setFill", &json!({"none": true})).unwrap();
     let e = s.execute(FLOOD, &json!({})).unwrap_err().to_string();
     assert!(e.contains("the current fill is None"), "{e}");
@@ -324,6 +332,40 @@ fn flood_fill_previews_without_color_use_the_fill_the_interaction_began_with() {
     let id = NodeId(r["ids"][0].as_u64().unwrap());
     let fill = s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint();
     assert_eq!(fill, red, "the fill the interaction began with, not the previewed color");
+}
+
+/// With New Art Has Basic Appearance off and nothing selected, a canceled preview in a color puts
+/// back the new-art fill that its selected rectangles had given their color to.
+#[test]
+fn flood_fill_cancel_from_an_empty_selection_keeps_the_new_art_fill() {
+    let mut s = boards();
+    s.prefs.new_art_basic = false;
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.doc().unwrap().selection.is_empty());
+    let red = s.paint.fill.clone();
+    s.begin_interaction("Flood Fill Artboards").unwrap();
+    s.preview(FLOOD, &json!({"color": "#0000ff"})).unwrap();
+    assert_ne!(s.paint.fill, red, "the previewed rectangles gave their color to the new-art fill");
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint.fill, red, "the cancel puts the new-art fill back");
+    assert!(s.doc().unwrap().selection.is_empty());
+}
+
+#[test]
+fn flood_fill_cancel_after_a_rejected_preview_keeps_the_new_art_fill() {
+    let mut s = boards();
+    s.prefs.new_art_basic = false;
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.doc().unwrap().selection.is_empty());
+    let red = s.paint.fill.clone();
+    s.begin_interaction("Flood Fill Artboards").unwrap();
+    s.preview(FLOOD, &json!({"color": "#0000ff"})).unwrap();
+    assert_ne!(s.paint.fill, red);
+    assert!(s.preview(FLOOD, &json!({"color": [1e39, 0, 0]})).is_err());
+    assert_eq!(s.paint.fill, red);
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint.fill, red);
+    assert!(s.doc().unwrap().selection.is_empty());
 }
 
 /// #4920: Export All Open Documents writes an SVG of each open document; a folder that can't be

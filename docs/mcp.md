@@ -17514,7 +17514,7 @@ there is no step. → `{symbols: [name…], ids: [instance id…], skipped: [{la
 `addon.document.floodFillArtboards {artboards?, all?, color?, layer?}` adds an editable rectangle exactly the size of
 each artboard, painted with `color` and no stroke, as one undo step. `artboards` lists artboard indices (the active
 artboard by default), and `all: true` takes every artboard instead; the two can't be given together. `color` takes the
-colors the paint commands take (`#rrggbbaa` and `#rgba` are refused); without it the rectangles take the current fill
+colors the paint commands take (`#rrggbbaa` and `#rgba` are refused, as is a component too large to be finite); without it the rectangles take the current fill
 (in a preview, the fill the preview began with), and a current fill of None is an error. The rectangles go on top of the top-level layer named `layer` (`Flood Fill` by
 default, at most 255 characters), which is made at the bottom of the layers when the document has none. A layer that
 already exists keeps its lock and visibility. The rectangles are selected unless that layer is locked or hidden, and

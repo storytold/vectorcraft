@@ -66,21 +66,22 @@ fn flood_rows() -> Vec<Param> {
     ]
 }
 
-/// `#rrggbb` of an sRGB color with components from 0 to 1.
-fn hex([r, g, b]: [f32; 3]) -> String {
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b))
+/// The working-RGB components `[r, g, b]` of the dialog's display sRGB color, as the engine reads a
+/// color array.
+fn working_rgb(srgb: [f32; 3]) -> Value {
+    let [r, g, b] = vectorcraft_color::cms::active().srgb_to_rgb(srgb.map(|v| v.clamp(0.0, 1.0)));
+    json!([r, g, b])
 }
 
 /// Flood Fill Artboards' params from the dialog: every artboard or the one the dialog opened on (`board`, kept
-/// out of sight), the color only when Color is picked, and the layer named.
+/// out of sight), the color only when Color is picked (in the document's working RGB), and the layer named.
 fn flood_params(fields: &DialogFields) -> Value {
     let mut p = match fields.text("artboards") {
         Some("all") => json!({ "all": true }),
         _ => json!({ "artboards": [fields.int("board").unwrap_or(0)] }),
     };
     if fields.text("fill") == Some("color") {
-        p["color"] = json!(hex(fields.color("color").unwrap_or(GRAY)));
+        p["color"] = working_rgb(fields.color("color").unwrap_or(GRAY));
     }
     p["layer"] = json!(fields.text("layer").unwrap_or(FLOOD_LAYER));
     p
@@ -91,10 +92,7 @@ fn flood_params(fields: &DialogFields) -> Value {
 pub(crate) fn open_flood_fill(app: &mut VectorcraftApp) -> Result<Value, String> {
     let board = app.view().map_or(0, |v| v.artboard);
     let fill = &app.session.paint.fill;
-    let color = fill.color().map_or(GRAY, |c| {
-        let [r, g, b, _] = c.to_rgba8(1.0);
-        [r, g, b].map(|v| f32::from(v) / 255.0)
-    });
+    let color = fill.color().map_or(GRAY, |c| c.to_rgb().map(|v| v.clamp(0.0, 1.0)));
     let fields = DialogFields::from_pairs([
         ("artboards", FieldValue::Text("active".into())),
         ("fill", FieldValue::Text(if fill.is_none() { "color" } else { "current" }.into())),

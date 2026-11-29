@@ -315,20 +315,48 @@ fn flood_fill_cancel_rolls_the_preview_back() {
 
 #[test]
 fn flood_fill_all_artboards_in_a_chosen_color() {
-    let mut app = boards();
-    click(&mut app, "Flood Fill Artboards…");
-    let id = host::dialog_id(&app);
-    host::set(&app, id, "artboards", json!("all"));
-    assert_eq!(host::read(&app, id, |f| f.color("color")), Some([1.0, 0.0, 0.0]), "Color opens on the current fill's color");
-    host::set(&app, id, "fill", json!("color"));
-    host::set(&app, id, "color", json!([0.0, 0.0, 1.0]));
-    let params = host::read(&app, id, super::flood_params);
-    assert_eq!(params, json!({"all": true, "color": "#0000ff", "layer": "Flood Fill"}));
-    assert!(host::confirm(&app, id));
-    host::frame(&mut app);
-    let blue = vectorcraft_color::Paint::solid(vectorcraft_color::Color::from_hex("#0000ff").unwrap());
-    let artboards: Vec<_> = app.session.doc().unwrap().doc.artboards.iter().map(|a| (a.rect, blue.clone())).collect();
-    assert_eq!(bottom_art(&app), artboards, "one rectangle per artboard, in the dialog's color");
+    let srgb = std::sync::Arc::new(vectorcraft_color::cms::Cms::new(&Default::default()).unwrap());
+    vectorcraft_color::cms::with_active(srgb, || {
+        let mut app = boards();
+        click(&mut app, "Flood Fill Artboards…");
+        let id = host::dialog_id(&app);
+        host::set(&app, id, "artboards", json!("all"));
+        assert_eq!(host::read(&app, id, |f| f.color("color")), Some([1.0, 0.0, 0.0]), "Color opens on the current fill's color");
+        host::set(&app, id, "fill", json!("color"));
+        host::set(&app, id, "color", json!([0.0, 0.0, 1.0]));
+        let params = host::read(&app, id, super::flood_params);
+        assert_eq!(params, json!({"all": true, "color": [0.0, 0.0, 1.0], "layer": "Flood Fill"}));
+        assert!(host::confirm(&app, id));
+        host::frame(&mut app);
+        let blue = vectorcraft_color::Paint::solid(vectorcraft_color::Color::from_hex("#0000ff").unwrap());
+        let artboards: Vec<_> = app.session.doc().unwrap().doc.artboards.iter().map(|a| (a.rect, blue.clone())).collect();
+        assert_eq!(bottom_art(&app), artboards, "one rectangle per artboard, in the dialog's color");
+    });
+}
+
+/// In a working RGB space other than sRGB, switching from Current Fill to Color without editing the
+/// color fills the artboards in the current fill's color.
+#[test]
+fn flood_fill_color_keeps_the_current_fill_in_a_non_srgb_working_space() {
+    use vectorcraft_color::{Color, cms};
+    let settings = cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), ..Default::default() };
+    let wide = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+    cms::with_active(wide, || {
+        assert!(!cms::active().rgb_is_srgb());
+        let mut app = boards();
+        app.run("paint.setFill", json!({"color": [0.6, 0.5, 0.4]})).unwrap();
+        click(&mut app, "Flood Fill Artboards…");
+        let id = host::dialog_id(&app);
+        host::set(&app, id, "fill", json!("color"));
+        assert!(host::confirm(&app, id));
+        host::frame(&mut app);
+        let art = bottom_art(&app);
+        assert_eq!(art.len(), 1);
+        let Some(Color::Rgb { r, g, b }) = art[0].1.color() else { panic!("an RGB fill: {:?}", art[0].1) };
+        for (got, want) in [(r, 0.6), (g, 0.5), (b, 0.4)] {
+            assert!((got - want).abs() < 1e-3, "{:?} is the current fill [0.6, 0.5, 0.4]", [r, g, b]);
+        }
+    });
 }
 
 #[test]
