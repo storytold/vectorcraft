@@ -2871,18 +2871,22 @@ as `newTarget` for `Map`, `Set`, `WeakMap`, `WeakSet` and typed arrays and uses 
 `set` or `add` method. A missing or noncallable adder throws `TypeError` before the iterable is read;
 an omitted or nullish iterable does not require an adder. An adder that throws closes the iterator.
 An empty-handler proxy also forwards construction of host classes. A distinct host subclass remains unsupported
-and throws `TypeError`. In a realm with `Symbol.toStringTag`, `Reflect` has the tag `Reflect`;
+and throws `TypeError`. For a host constructor, an explicit distinct `newTarget`, including a proxy wrapping that constructor,
+throws `TypeError` before the host constructor runs. In a realm with `Symbol.toStringTag`, `Reflect` has the tag `Reflect`;
 its symbol property is nonwritable, nonenumerable and configurable.
 `ArrayBuffer` and typed arrays constructed from primitive lengths convert the length before reading
 `newTarget.prototype`. `DataView` validates its buffer, byte offset and byte length before reading that prototype.
 A failure during conversion or validation throws before the prototype getter runs. `Reflect.construct(Promise, args, newTarget)`
 rejects a missing or noncallable executor with `TypeError` before reading `newTarget.prototype`.
 For a callable executor, it reads that prototype before calling the executor; a throwing prototype getter prevents the call.
+`Function` and `GeneratorFunction` convert and parse their source arguments before reading `newTarget.prototype`.
+A conversion or syntax error throws before that prototype getter runs.
 `Reflect.has` and an empty-handler proxy's
 membership checks use host collection indexers, including numeric indices and named items.
 `JSON.stringify` uses `ToLength` for proxy array lengths and proxy replacer-array lengths, so negative lengths
 become zero and fractional lengths are truncated. It checks run limits before allocating array traversal keys
-or iterating either list. Its `toJSON` lookup skips host collection indexers through empty-handler proxies
+or iterating either list. Array traversal keys count against the heap limit until their writing frame is dropped.
+Its `toJSON` lookup skips host collection indexers through empty-handler proxies
 and calls an explicit `get` trap when present.
 `concat` and `JSON.parse` reviver traversal also use `ToLength` for proxy arrays. They check lengths before
 walking indices or allocating traversal keys. `concat` throws `TypeError` if the combined length exceeds
@@ -2910,7 +2914,8 @@ object before it finds the property. `Reflect.getOwnPropertyDescriptor`
 and forwarded proxy descriptors throw `ReferenceError` for an uninitialized namespace export. Proxy invariant
 checks that read a target descriptor also throw `ReferenceError` for an uninitialized namespace export.
 The function returned as `Proxy.revocable(...).revoke` has an own empty-string `name` and a `length` of zero;
-both properties are nonwritable, nonenumerable and configurable. A
+both properties are nonwritable, nonenumerable and configurable. Its first call clears the revoker's reference
+to the proxy. Later calls return `undefined` without revoking another object. A
 `.jsx` file and a `source` string read ES5.1 only, and the ECMAScript 2015 forms are syntax errors there; there
 `yield` is a name like any other. A `.js` file
 `.jsx` file and a `source` string read ES5.1 when run as scripts. With `module: true`, they run as modules and

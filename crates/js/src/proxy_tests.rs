@@ -362,6 +362,139 @@ fn transparent_host_constructor_proxies_forward_construction() {
 }
 
 #[test]
+fn host_constructors_reject_distinct_proxy_new_targets_before_calling_the_host() {
+    let calls = Rc::new(RefCell::new(0));
+    let count = calls.clone();
+    let make: HostFunction = Rc::new(move |_| {
+        *count.borrow_mut() += 1;
+        Ok(Data::Object(Vec::new()))
+    });
+    let class = crate::HostClass { name: "Preset".into(), parent: None, members: vec![], info: vec![], index: None, construct: Some(make) };
+    let mut realm = es();
+    realm.define_host_classes(vec![class], vec![]).unwrap();
+    assert_eq!(
+        realm.run(&format!(
+            "{PRELUDE}var reads = 0, proto = {{}};
+             var P = new Proxy(Preset, {{ get: function (t, k) {{
+                 if (k === 'prototype') {{ reads++; return proto; }} return t[k];
+             }} }}), Q = new Proxy(P, {{}});
+             var rejected = type_error(function () {{ Reflect.construct(Preset, [], P); }}) &&
+                 type_error(function () {{ Reflect.construct(Preset, [], Q); }}) &&
+                 type_error(function () {{ Reflect.construct(P, [], Q); }});
+             var a = new P(), b = Reflect.construct(Q, []), c = Reflect.construct(P, [], P);
+             rejected && reads === 0 && Object.getPrototypeOf(a) === Preset.prototype &&
+                 Object.getPrototypeOf(b) === Preset.prototype && Object.getPrototypeOf(c) === Preset.prototype"
+        )),
+        Ok(JsValue::Bool(true))
+    );
+    assert_eq!(*calls.borrow(), 3);
+}
+
+#[test]
+fn dynamic_function_constructors_validate_source_before_reading_new_target_prototype() {
+    truth(
+        "var G = (function* () {}).constructor;
+         [Function, G].every(function (C) {
+             var reads = 0, log = [], proto = {};
+             var nt = new Proxy(function () {}, { get: function (t, k) {
+                 if (k === 'prototype') { reads++; log.push('prototype'); throw 17; } return t[k];
+             } });
+             var syntax = false;
+             try { Reflect.construct(C, ['}'], nt); } catch (e) { syntax = e instanceof SyntaxError; }
+             var conversion = false;
+             try { Reflect.construct(C, [{ toString: function () { throw 23; } }], nt); }
+             catch (e) { conversion = e === 23; }
+             if (!syntax || !conversion || reads !== 0) return false;
+             var thrown = false;
+             try { Reflect.construct(C, ['return 1;'], nt); } catch (e) { thrown = e === 17; }
+             if (!thrown || reads !== 1) return false;
+             log = [];
+             nt = new Proxy(function () {}, { get: function (t, k) {
+                 if (k === 'prototype') { log.push('prototype'); return proto; } return t[k];
+             } });
+             var f = Reflect.construct(C, [{ toString: function () { log.push('source'); return 'return 1;'; } }], nt);
+             var result = C === Function ? f() : f().next().value;
+             return log.join() === 'source,prototype' && Object.getPrototypeOf(f) === proto && result === 1;
+         })",
+    );
+}
+
+#[test]
+fn retained_revokers_release_the_proxy_after_the_first_call() {
+    fn marker_alive(realm: &mut Realm) -> bool {
+        realm.collect_garbage();
+        let interp = realm.interp();
+        let marker = crate::heap::key("revokerRetentionMarker");
+        interp.heap.object_ids().iter().any(|&id| interp.heap.object(id).is_some_and(|o| o.props.get(&marker).is_some()))
+    }
+
+    let mut realm = es();
+    assert_eq!(
+        realm.run(
+            "var retainedRevoke;
+             (function () {
+                 var pair = Proxy.revocable({}, {});
+                 pair.proxy[Symbol('saved')] = { revokerRetentionMarker: true };
+                 retainedRevoke = pair.revoke;
+             })(); true",
+        ),
+        Ok(JsValue::Bool(true))
+    );
+    assert!(marker_alive(&mut realm));
+    assert_eq!(realm.run("retainedRevoke.call({}) === undefined"), Ok(JsValue::Bool(true)));
+    assert!(!marker_alive(&mut realm));
+    assert_eq!(realm.run("retainedRevoke() === undefined && retainedRevoke.bind(null)() === undefined"), Ok(JsValue::Bool(true)));
+    assert!(!marker_alive(&mut realm));
+}
+
+#[test]
+fn stringify_array_traversal_keys_stay_charged_until_the_frame_is_dropped() {
+    use crate::builtins::native;
+    use crate::heap::{HIDDEN, NativeKind, PROP_BYTES, Prop, key};
+    use crate::value::Value;
+
+    fn live_bytes(interp: &mut crate::interp::Interp, _: Value, _: &[Value], _: bool) -> crate::interp::JsResult<Value> {
+        interp.collect_garbage();
+        Ok(Value::Number(f64::from(u32::try_from(interp.heap.bytes).unwrap())))
+    }
+
+    let mut realm = es();
+    let interp = realm.interp();
+    let probe = native(interp, "liveBytes", live_bytes, 0, NativeKind::Plain, false).unwrap();
+    interp.define(interp.global, key("liveBytes"), Prop::Data { value: Value::Object(probe), flags: HIDDEN }).unwrap();
+    let src = format!(
+        "var hops = 0, retained = 0;
+         var handler = {{ get: function (t, k) {{
+             if (k === 'length') return 4096;
+             if (k !== '0') return null;
+             hops++;
+             if (hops < 4) return new Proxy([], handler);
+             retained = liveBytes(); return null;
+         }} }};
+         var p = new Proxy([], handler), baseline = liveBytes();
+         JSON.stringify(p);
+         var released = liveBytes();
+         hops === 4 && retained - baseline > {minimum} && released - baseline < {minimum}",
+        minimum = 3 * 4096 * PROP_BYTES,
+    );
+    assert_eq!(realm.run(&src), Ok(JsValue::Bool(true)));
+    assert_eq!(
+        limit(
+            "var hops = 0;
+             var handler = { get: function (t, k) {
+                 if (k === 'length') return 4096;
+                 if (k !== '0') return null;
+                 if (++hops === 40) throw 17;
+                 return new Proxy([], handler);
+             } };
+             JSON.stringify(new Proxy([], handler));",
+            walk_limits(),
+        ),
+        LimitKind::Heap
+    );
+}
+
+#[test]
 fn reflect_construct_initializes_collections_with_the_new_target_adder() {
     truth(
         "[Map, Set, WeakMap, WeakSet].every(function (C) {

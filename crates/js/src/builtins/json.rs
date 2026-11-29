@@ -659,7 +659,9 @@ fn open(interp: &mut Interp, settings: &Settings, w: &mut Writer, o: ObjId) -> J
         if len > interp.fuel {
             return Err(crate::interp::Abrupt::Limit(crate::LimitKind::Fuel));
         }
-        interp.reserve_heap((len as usize).saturating_mul(crate::heap::PROP_BYTES))?;
+        let mut held = crate::interp::HeldBytes::new(interp);
+        held.add(interp, (len as usize).saturating_mul(crate::heap::PROP_BYTES))?;
+        held_keys = Some(held);
         let mut keys = Vec::with_capacity(len as usize);
         for i in 0..len {
             interp.use_fuel()?;

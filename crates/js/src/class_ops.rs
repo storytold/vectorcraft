@@ -343,12 +343,15 @@ impl Interp {
                     if subclass && name == "Promise" && !args.first().is_some_and(|v| self.is_callable(v)) {
                         return Err(self.type_error("the Promise executor is not a function"));
                     }
-                    // `Number`, `String`, `Date` and `Function` convert their arguments before
-                    // `prototype` is read (sections 20.1.1.1, 21.1.1.1, 20.4.2 and 19.2.1.1.1), so
-                    // a conversion that throws reads nothing from `new.target`.
+                    // `Number`, `String` and `Date` convert arguments before reading `prototype`
+                    // (sections 20.1.1.1, 21.1.1.1 and 20.4.2). `Function` and `GeneratorFunction`
+                    // convert and parse source first (sections 19.2.1.1.1 and 25.2.1.1).
                     let converts_first = {
                         let i = &self.intrinsics;
-                        intrinsic.is_some_and(|p| [i.number_proto, i.string_proto, i.date_proto, i.function_proto].contains(&p))
+                        intrinsic.is_some_and(|p| {
+                            [i.number_proto, i.string_proto, i.date_proto, i.function_proto].contains(&p)
+                                || self.symbols.objects.is_some_and(|o| p == o.generator_function_proto)
+                        })
                     };
                     let fallback = intrinsic.unwrap_or(self.intrinsics.object_proto);
                     let mark = self.temp_roots.len();
@@ -381,7 +384,7 @@ impl Interp {
             // object it gives inherits from the class's prototype. The class's other functions are
             // not constructors. A constructor called with `new` cannot wait for its result.
             Some(Func::Data { f: host, name, read: read @ crate::host::ArgRead::Hosted }) if self.is_host_constructor(callee) => {
-                if nt != callee && !forwarding && self.unwrapped_proxy_target(nt)? != callee {
+                if nt != callee && !forwarding {
                     return Err(self.type_error("this built-in cannot be subclassed"));
                 }
                 let was = std::mem::replace(&mut self.constructing, true);

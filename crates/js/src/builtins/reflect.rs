@@ -72,15 +72,17 @@ fn proxy_ctor(interp: &mut Interp, _: Value, args: &[Value], constructing: bool)
 }
 
 /// `Proxy.revocable(target, handler)` (section 26.2.2.1): an object whose `proxy` is a new proxy
-/// and whose `revoke` function revokes it. The function holds the proxy as the `this` of a bound
-/// call to [`revoke`], and calling it again does nothing.
+/// and whose `revoke` function revokes it. The function's bound `this` holds a private slot
+/// whose proxy reference is cleared by the first call.
 fn revocable(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let p = interp.proxy_create(&arg(args, 0), &arg(args, 1))?;
     interp.rooted(&[Value::Object(p)], |interp| {
-        interp.reserve_heap(3 * OBJECT_BYTES)?;
+        interp.reserve_heap(4 * OBJECT_BYTES + crate::interp::binding_bytes("proxy".len()))?;
         let inner = native(interp, "", revoke, 0, NativeKind::Plain, false)?;
+        let slot = interp.heap.alloc_object(Object::new(Class::Ordinary, None));
+        interp.define(slot, key("proxy"), Prop::Data { value: Value::Object(p), flags: 0 })?;
         let proto = interp.intrinsics.function_proto;
-        let class = Class::Function(Func::Bound { target: inner, this: Value::Object(p), args: Rc::from(Vec::new()) });
+        let class = Class::Function(Func::Bound { target: inner, this: Value::Object(slot), args: Rc::from(Vec::new()) });
         let f = interp.heap.alloc_object(Object::new(class, Some(proto)));
         interp.define(f, key("length"), Prop::Data { value: Value::Number(0.0), flags: CONFIGURABLE })?;
         interp.define(f, key("name"), Prop::Data { value: Value::String(crate::value::Str::from("")), flags: CONFIGURABLE })?;
@@ -91,9 +93,12 @@ fn revocable(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult
     })
 }
 
-/// A revocation function's call (section 26.2.2.1.1): `this` is the proxy it revokes.
+/// A revocation function's call (section 26.2.2.1.1): `this` contains its private revocation slot.
 fn revoke(interp: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
-    if let Value::Object(p) = this {
+    if let Value::Object(slot) = this
+        && let Some(Prop::Data { value, .. }) = interp.object_mut(slot)?.props.get_mut(&key("proxy"))
+        && let Value::Object(p) = std::mem::replace(value, Value::Undefined)
+    {
         interp.proxy_revoke(p);
     }
     Ok(Value::Undefined)
