@@ -1017,6 +1017,42 @@ fn app_with_a_rectangle() -> VectorcraftApp {
     app
 }
 
+/// The in-window Edit menu draws Undo and Redo with the step's name, as the History panel lists it.
+#[test]
+fn the_edit_menu_draws_undo_and_redo_with_the_step_name() {
+    use crate::tests::panel_harness::Panel;
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut menu = Panel::new(app_with_a_rectangle(), draw);
+    menu.click("Edit");
+    assert!(menu.shows("Undo Rectangle"), "the Undo row names the step");
+    assert!(!menu.shows("Undo"), "no bare Undo row");
+    menu.click("Edit");
+    menu.app().run("edit.undo", json!({})).unwrap();
+    menu.click("Edit");
+    assert!(menu.shows("Redo Rectangle"), "the Redo row names the step");
+}
+
+/// The canvas context menu's Undo and Redo rows name the step, as the Edit menu's do.
+#[test]
+fn the_context_menu_names_the_undo_and_redo_step() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app_with_a_rectangle();
+    let labels = |app: &VectorcraftApp| {
+        let mut nodes = context_items(app);
+        crate::menus::shown_labels(app, &mut nodes);
+        command_rows(&nodes).into_iter().map(|(label, id, _)| (id.to_string(), label.to_string())).collect::<Vec<_>>()
+    };
+    let shown = labels(&app);
+    assert!(shown.contains(&("edit.undo".to_string(), "Undo Rectangle".to_string())), "{shown:?}");
+    app.run("edit.undo", json!({})).unwrap();
+    let shown = labels(&app);
+    assert!(shown.contains(&("edit.redo".to_string(), "Redo Rectangle".to_string())), "{shown:?}");
+}
+
 /// Edit › Undo and Edit › Redo name a step named after a style as the History panel lists it:
 /// the template's translation with the style's name in it.
 #[test]
