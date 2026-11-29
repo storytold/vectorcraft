@@ -1225,7 +1225,26 @@ fn path_resize(h: &super::Host, a: &[Data]) -> Answer {
 fn points_path(h: &super::Host, a: &[Data]) -> std::result::Result<Item, HostError> {
     let Some(handle) = handle_of(arg(a, 0), "PathPoints") else { return Err(HostError::Type("this is not a PathPoints".into())) };
     let [run, uid, high, low] = handle.as_slice() else { return Err(HostError::Type("this is not a PathPoints".into())) };
-    path_at(h, *run, *uid, *high, *low)
+    let item = path_at(h, *run, *uid, *high, *low)?;
+    flush_other(h, item)?;
+    Ok(item)
+}
+
+/// Writes the waiting point changes of another path in the same Objects on Path group as `item`.
+fn flush_other(h: &super::Host, item: Item) -> std::result::Result<(), HostError> {
+    let waiting = h.dom.pending.borrow().as_ref().map(|(w, _)| *w);
+    let other = waiting.is_some_and(|w| {
+        w.doc.uid == item.doc.uid
+            && w.id != item.id
+            && with_doc(h, item.doc, |_, st| {
+                let d = &st.doc;
+                let read = d.ancestry(item.id).unwrap_or_default();
+                d.ancestry(w.id).is_some_and(|a| {
+                    a.iter().any(|g| read.contains(g) && d.node(*g).is_some_and(vectorcraft_doc::objects_on_path::is_objects_on_path))
+                })
+            })
+    });
+    if other { flush(h) } else { Ok(()) }
 }
 
 /// `typename` of the points of a path that is still in its document.
@@ -1322,7 +1341,8 @@ fn see_points(h: &super::Host, key: (u64, u64), own: impl FnOnce() -> bool) {
 /// the object model is changing ([`super::State`]), or that object itself, take the change as the
 /// object model's own, and their points stay valid. A document that is the one the run last looked
 /// at is skipped, as are its paths. While the object model writes one path's points
-/// ([`super::State`]'s `one_path`), only that path is looked at in its document.
+/// ([`super::State`]'s `one_path`), only that path and tracked paths in its outermost enclosing
+/// Objects on Path group are looked at in its document.
 pub(super) fn see_all_points(h: &super::Host) {
     let keys: Vec<(u64, u64)> = {
         let seen = h.dom.point_nodes.borrow();
@@ -1335,9 +1355,24 @@ pub(super) fn see_all_points(h: &super::Host) {
         let mut keys = Vec::new();
         // The documents that changed since the last look, kept as they are now.
         for (uid, paths) in seen.iter().filter(|(_, paths)| !paths.is_empty()) {
+            // Editing a path in an Objects on Path group can move other paths in the group.
+            let mut moved = Vec::new();
             match s.documents().iter().find(|d| d.uid == *uid) {
                 Some(st) if docs.get(uid).is_some_and(|d| Arc::ptr_eq(d, &st.doc)) => continue,
                 Some(st) => {
+                    if let Some(item) = one.filter(|i| i.doc.uid == *uid) {
+                        let d = &st.doc;
+                        let group = d.ancestry(item.id).and_then(|a| {
+                            a.into_iter().filter_map(|id| d.node(id)).find(|g| vectorcraft_doc::objects_on_path::is_objects_on_path(g))
+                        });
+                        if let Some(g) = group {
+                            g.walk(&mut |n: &crate::doc::Node| {
+                                if n.id != item.id && paths.contains_key(&n.id.0) {
+                                    moved.push((*uid, n.id.0));
+                                }
+                            });
+                        }
+                    }
                     docs.insert(*uid, st.doc.clone());
                 }
                 None => {
@@ -1345,7 +1380,10 @@ pub(super) fn see_all_points(h: &super::Host) {
                 }
             }
             match one {
-                Some(item) if item.doc.uid == *uid => keys.extend(paths.contains_key(&item.id.0).then_some((*uid, item.id.0))),
+                Some(item) if item.doc.uid == *uid => {
+                    keys.extend(paths.contains_key(&item.id.0).then_some((*uid, item.id.0)));
+                    keys.append(&mut moved);
+                }
                 _ => keys.extend(paths.keys().map(|id| (*uid, *id))),
             }
         }
@@ -1432,6 +1470,7 @@ pub(super) fn this_point(h: &super::Host, a: &[Data]) -> std::result::Result<(It
     let Some(handle) = handle_of(arg(a, 0), "PathPoint") else { return Err(HostError::Type("this is not a PathPoint".into())) };
     let [run, uid, high, low, i, cuts] = handle.as_slice() else { return Err(HostError::Type("this is not a PathPoint".into())) };
     let item = path_at(h, *run, *uid, *high, *low)?;
+    flush_other(h, item)?;
     if whole(*cuts) != Some(point_cuts(h, item)) {
         return Err(HostError::Error(STALE_POINT.into()));
     }
@@ -1664,38 +1703,69 @@ fn pt_remove(h: &super::Host, a: &[Data]) -> Answer {
         let sel = &st.selection;
         (sel.anchors.contains_key(&item.id) || sel.segments.contains_key(&item.id)).then(|| sel.clone())
     };
+    // Writing the points can prune the selection, and selecting loads the selected paths' paint
+    // into new art, so new art's paint, the defaults a script set included, is put back.
+    keeping_paint(h, || remove_point(h, item, i, selected))?;
+    cut_points(h, item);
+    Ok(Data::Undefined)
+}
+
+/// Removes point `i` of the path of `item` for [`pt_remove`], and renumbers `selected`, the
+/// direct selection of the path's points before the removal.
+fn remove_point(h: &super::Host, item: Item, i: usize, selected: Option<crate::doc::Selection>) -> std::result::Result<(), HostError> {
     let removed = edit_points(h, item, |subs| {
         let (s, j) = locate(subs, i)?;
         let sp = subs.get_mut(s)?;
-        // The segment that closes a closed subpath ends at its first anchor.
-        let closing = (sp.closed && j == 0).then(|| sp.anchors.len() - 1);
+        // The segment that closes a closed subpath runs from its last anchor to its first.
+        let last = sp.closed.then(|| sp.anchors.len() - 1);
         sp.anchors.remove(j);
         let gone = sp.anchors.is_empty();
         if gone {
             subs.remove(s);
         }
-        Some((s, j, gone, closing))
+        Some((s, j, gone, last))
     })?;
-    if let (Some((s, j, gone, closing)), Some(mut sel)) = (removed, selected) {
-        // The points are written first, and the selection is then set with selection commands,
-        // which the journal records with the edit.
-        flush(h)?;
-        renumber_selected(&mut sel, item.id, s, j, gone, closing);
-        on_doc(h, item.doc.uid, false, |h| {
-            let doc = h.session.borrow().active().map(|st| st.doc.clone()).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
-            super::restore_selection(h, &doc, &sel)
-        })?;
+    if let (Some((s, j, gone, last)), Some(before)) = (removed, selected) {
+        let mut sel = before.clone();
+        renumber_selected(&mut sel, item.id, s, j, gone, last);
+        // A selection the removal leaves as it was waits with the points, so that removals in a
+        // row are written together, unless its anchors are now all of the path's, which selects
+        // the path whole, or the path is in an Objects on Path group, which places it again.
+        let wait = sel == before && {
+            let valid = read_points(h, item, |subs| {
+                sel.anchors.get(&item.id).is_none_or(|a| a.iter().all(|(p, k)| subs.get(*p).is_some_and(|sp| *k < sp.anchors.len())))
+                    && sel.segments.get(&item.id).is_none_or(|a| a.iter().all(|(p, k)| subs.get(*p).is_some_and(|sp| sp.has_segment(*k, true))))
+            })?;
+            let total = points_of(h, item)?;
+            let all = sel.anchors.get(&item.id).is_some_and(|a| a.len() >= total) && !sel.segments.contains_key(&item.id);
+            let on_path = with_doc(h, item.doc, |_, st| {
+                let d = &st.doc;
+                d.ancestry(item.id).is_some_and(|a| a.iter().any(|g| d.node(*g).is_some_and(vectorcraft_doc::objects_on_path::is_objects_on_path)))
+            });
+            valid && !all && !on_path
+        };
+        if !wait {
+            // The points are written first, and the selection is then set with selection
+            // commands, which the journal records with the edit.
+            flush(h)?;
+            on_doc(h, item.doc.uid, false, |h| {
+                let doc = h.session.borrow().active().map(|st| st.doc.clone()).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
+                super::restore_selection(h, &doc, &sel)
+            })?;
+        }
     }
-    cut_points(h, item);
-    Ok(Data::Undefined)
+    Ok(())
 }
 
 /// Updates the direct selection `sel` of the path `id` after the anchor `j` of its subpath `s` was
 /// removed, and the subpath with it when `gone`: the anchor, the segments it ended and their other
 /// ends leave the selection, unless a segment still selected ends there, and the anchors, segments
-/// and subpaths after it keep the points they selected. `closing` is the segment that closed the
-/// subpath at the removed anchor, when it did.
-fn renumber_selected(sel: &mut crate::doc::Selection, id: NodeId, s: usize, j: usize, gone: bool, closing: Option<usize>) {
+/// and subpaths after it keep the points they selected. `last` is the index of the subpath's last
+/// anchor before the removal when the subpath is closed: its closing segment runs from that anchor
+/// to anchor 0.
+fn renumber_selected(sel: &mut crate::doc::Selection, id: NodeId, s: usize, j: usize, gone: bool, last: Option<usize>) {
+    // The closing segment ends at the removed anchor when the removed anchor is the first one.
+    let closing = last.filter(|_| j == 0);
     // An anchor (or a segment, by its first anchor) after the removed one moves down one place.
     let shift = |(p, k): (usize, usize), segment: bool| -> Option<(usize, usize)> {
         match p.cmp(&s) {
@@ -1713,7 +1783,14 @@ fn renumber_selected(sel: &mut crate::doc::Selection, id: NodeId, s: usize, j: u
         let cut: Vec<(usize, usize)> = segments.iter().copied().filter(|g| shift(*g, true).is_none() && g.0 == s && !gone).collect();
         for (p, k) in cut {
             // Segment k runs from anchor k to anchor k + 1; one of the two is the removed one.
-            let other = if k == j { k + 1 } else { k };
+            // The closing segment of a closed subpath ends at anchor 0.
+            let other = if k != j {
+                k
+            } else if last == Some(k) {
+                0
+            } else {
+                k + 1
+            };
             // The closing segment's other end is its first anchor, the old last one.
             let other = if closing == Some(k) { k } else { other };
             ends.extend(shift((p, other), false));
