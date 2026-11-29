@@ -359,11 +359,12 @@ fn built_in_effect(id: &str) -> bool {
 }
 
 /// [`effect_label`] as shown: a built-in effect's name in the UI language as the Effect menu
-/// shows it ([`crate::i18n::effect_name`]), a plug-in's as it is.
+/// shows it ([`crate::i18n::effect_name`]), a plug-in's by the name the plug-in
+/// gives in the UI language ([`crate::dialogs::plugin::effect_name`]).
 pub(crate) fn shown_effect_label(id: &str) -> String {
     match built_in_effect(id).then(|| crate::i18n::effect_name(crate::i18n::current(), id)).flatten() {
         Some(name) => name,
-        None => effect_label(id),
+        None => crate::dialogs::plugin::effect_name(id).unwrap_or_else(|| effect_label(id)),
     }
 }
 
@@ -438,7 +439,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let order = rows.keys();
     let sel = current_sel(app, node.as_deref());
     let mut selection = node.as_deref().map_or_else(Selection::default, |n| list_selection(app, n, sel));
-    let document = app.session.active().map(|st| st.uid);
+    // The list is keyed by the document's contents: rows held across File › Revert name items of contents that are gone.
+    let document = app.session.active().map(|st| (st.uid, st.reverts));
     let list_id = ui.scope_id().with(("appearance-rows", document));
     let has = node.is_some();
     // A dragged fill/stroke or effect row lights Duplicate and Delete up, also with nothing picked.
@@ -1006,7 +1008,9 @@ fn effect_editor<'r>(app: &VectorcraftApp, pass: &'r RefCell<Pass>, item: Option
         if rows.is_empty() { stored_params(&effect, &values) } else { rows }
     };
     let fields = fields_of(&params, &values);
-    let (name, id) = (effect_label(&e.id), e.id.clone());
+    // A plug-in effect's editor is named as its row is, by the plug-in's name in the UI language.
+    let name = crate::dialogs::plugin::effect_name(&e.id).unwrap_or_else(|| effect_label(&e.id));
+    let id = e.id.clone();
     move |ui| {
         if free_distort {
             // The button keeps its own name: the label says what it edits.
@@ -1835,8 +1839,11 @@ fn effects_move(
 /// their Effect-menu submenu; a pick opens the effect dialog.
 pub(crate) fn fx_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut groups: Vec<(String, Vec<(String, String)>)> = vec![];
-    let plugins: Vec<_> = vectorcraft_effects::plugin_effects().into_iter().map(catalog_entry).collect();
-    // Built-in effects named as the Effect menu names them; a plug-in's by the name it gives.
+    let plugins: Vec<_> = vectorcraft_effects::plugin_effects()
+        .into_iter()
+        .map(|e| (e.id.to_string(), crate::dialogs::plugin::effect_item_label(&e).trim_end_matches('…').to_string(), catalog_entry(e).2))
+        .collect();
+    // Built-in effects named as the Effect menu names them; a plug-in's by the name it gives in it.
     let lang = crate::i18n::current();
     let built_in = catalog().iter().map(|(id, label, menu)| (id, crate::i18n::effect_name(lang, id).unwrap_or_else(|| label.clone()), menu));
     for (id, label, menu) in built_in.chain(plugins.iter().map(|(id, label, menu)| (id, label.clone(), menu))) {

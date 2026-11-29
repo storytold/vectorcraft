@@ -120,6 +120,43 @@ fn selecting_one_object_highlights_the_similar_objects_before_global_edit_starts
 }
 
 #[test]
+fn after_an_edit_only_the_changed_objects_are_compared_again_from_scratch() {
+    use crate::cmd::globaledit::{FORMS_MADE, OUTLINES_MADE, highlights};
+    let made = || (FORMS_MADE.with(std::cell::Cell::get), OUTLINES_MADE.with(std::cell::Cell::get));
+    let since = |b: (usize, usize)| {
+        let n = made();
+        (n.0 - b.0, n.1 - b.1)
+    };
+    let mut s = session();
+    let key = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let copies: Vec<NodeId> = (1..40).map(|i| rect(&mut s, 20.0 * f64::from(i % 20), 100.0 + 20.0 * f64::from(i / 20), 10.0, 10.0)).collect();
+    sel(&mut s, &[key]);
+    let before = made();
+    assert_eq!(highlights(&s).len(), 39);
+    assert_eq!(since(before), (40, 39), "the first preview measures each object");
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let before = made();
+    assert_eq!(highlights(&s).len(), 39);
+    assert_eq!(since(before), (1, 0), "the selected object only: the copies are unchanged");
+    sel(&mut s, &[copies[0]]);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 100})).unwrap();
+    sel(&mut s, &[copies[1]]);
+    s.execute("object.move", &json!({"dx": 300, "dy": 0})).unwrap();
+    sel(&mut s, &[copies[2]]);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    sel(&mut s, &[key]);
+    let before = made();
+    let shown = highlights(&s);
+    assert_eq!(since(before), (4, 2), "the selected object and the three edited copies, two of them still similar");
+    assert_eq!(shown.len(), 38, "the widened copy is another shape; the moved and the enlarged ones still match");
+    let moved = node(&s, copies[1]).stroke_path().unwrap();
+    assert!(shown.iter().any(|(p, _)| *p == moved), "the moved copy is shown where it is now");
+    s.execute("select.globalEditOptions", &json!({"size": true})).unwrap();
+    assert_eq!(highlights(&s).len(), 37, "with Size, the enlarged copy is left out");
+    assert_eq!(crate::cmd::globaledit::match_count(&s), 38);
+}
+
+#[test]
 fn the_canvas_highlights_similar_objects_before_the_start_with_the_selection_tool_only() {
     let mut s = session();
     let [a, b, ..] = squares(&mut s);

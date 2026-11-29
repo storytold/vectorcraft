@@ -65,6 +65,11 @@ impl Known {
         self.bound.len() + self.files.len().saturating_mul(2).saturating_sub(self.folders.len()) + usize::from(self.unsure)
     }
 
+    /// No variable holds a member chain or a File or Folder object. [`Known::unsure`] may be set.
+    pub fn no_names(&self) -> bool {
+        self.bound.is_empty() && self.files.is_empty()
+    }
+
     /// What `other` adds, up to [`crate::Limits::entries`] names of each kind: a name already
     /// bound keeps its chain. A name that holds a File or Folder object on both sides holds a Folder
     /// object only when both sides say so; otherwise it may hold a File object.
