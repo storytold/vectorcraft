@@ -1,5 +1,6 @@
 //! Arrange Tools (`addon.arrange.*`), a built-in add-on: Arrange in Grid lays the selected objects
-//! out in rows and columns, a row or a column; Swap Objects swaps the places (and sizes) of two;
+//! out in rows and columns, a row or a column; Offset Objects chains them one after another in a
+//! row or a column with a set gap, the first staying in place; Swap Objects swaps the places (and sizes) of two;
 //! Replace with Top Object puts a copy of the topmost selected object in place of each of the
 //! others; and Set Size of Each gives every selected object an exact width and height. Places and
 //! sizes are measured and set as `object.setBounds` does. Match Objects gives the other selected
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
 use vectorcraft_doc::{Node, NodeId, OrientedBox};
-use vectorcraft_geom::{Affine, Point, Rect};
+use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 use vectorcraft_render::effects;
 
 use super::super::appearance::series_children_in_paint_order;
@@ -54,6 +55,15 @@ pub fn specs() -> Vec<CommandSpec> {
             grid
         ),
         cmd!(
+            "addon.arrange.offset",
+            "Offset Objects",
+            ["Object", "Plug-ins", "Arrange Tools"],
+            None,
+            "{direction?: \"row\" (left to right) | \"column\" (top to bottom) (\"row\"), gap?: pt −1000000..1000000 (10; negative: the objects overlap), order?: \"stacking\" (stacking order, from the back) | \"position\" (by left edge in a row, by top edge in a column; equal edges keep their stacking order) (\"stacking\"), reverse?: false (true: the order runs the other way)} chain the selected objects (the top-level ones) one after another in that order, as one undo step: the first stays where it is, and each later one moves only along the direction, so that its left (top) edge is `gap` past the right (bottom) edge of the one before it; its place across the direction stays. Everything is measured by visual bounds (strokes and effects as drawn; a clipping group by its mask). A run that moves nothing makes no step → {count}",
+            has_multi,
+            offset
+        ),
+        cmd!(
             "addon.arrange.swap",
             "Swap Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
@@ -85,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Match Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame; to match places, use object.align {to: \"key\"} → {source, count}",
+            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle, measured counter-clockwise, turning the shorter way, at most 180°), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame; to match places, use object.align {to: \"key\"} → {source, count}",
             has_multi,
             match_objects
         ),
@@ -236,6 +246,42 @@ fn grid(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     transform_each(s, "Arrange in Grid", false, &xfs)?;
     Ok(json!({ "count": n }))
+}
+
+fn offset(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "addon.arrange.offset";
+    let row = choice(p, C, "direction", &["row", "column"])?.unwrap_or("row") == "row";
+    let gap = number_in(p, "gap", 10.0, (-LIMIT, LIMIT), C)?;
+    let by_position = choice(p, C, "order", &["stacking", "position"])?.unwrap_or("stacking") == "position";
+    let reverse = switch_or(p, "reverse", false, C)?;
+    let roots = selected_roots(s)?;
+    let d = &s.doc()?.doc;
+    // The objects in stacking order from the back, each with its leading and trailing edge along the direction.
+    let mut items: Vec<(NodeId, f64, f64)> = roots
+        .iter()
+        .filter_map(|id| {
+            let b = effects::preview::bounds_of(d, &[*id], true)?;
+            Some(if row { (*id, b.x0, b.x1) } else { (*id, b.y0, b.y1) })
+        })
+        .collect();
+    if by_position {
+        items.sort_by(|a, b| a.1.total_cmp(&b.1));
+    }
+    if reverse {
+        items.reverse();
+    }
+    // The first stays; each later one starts `gap` past where the one before it now ends.
+    let mut end: Option<f64> = None;
+    let xfs: Vec<(NodeId, Affine)> = items
+        .iter()
+        .map(|&(id, start, finish)| {
+            let shift = end.map_or(0.0, |e| e + gap - start);
+            end = Some(finish + shift);
+            (id, Affine::translate(if row { Vec2::new(shift, 0.0) } else { Vec2::new(0.0, shift) }))
+        })
+        .collect();
+    transform_each(s, "Offset Objects", false, &xfs)?;
+    Ok(json!({ "count": items.len() }))
 }
 
 fn swap(s: &mut Session, p: &Value) -> Result<Value> {

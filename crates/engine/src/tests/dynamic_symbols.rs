@@ -1185,6 +1185,28 @@ fn opacity_and_blend_on_a_picked_object_go_through_transparency_set() {
 }
 
 #[test]
+fn transparency_info_reports_the_picked_object_that_transparency_set_edits() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    s.execute("transparency.set", &json!({"ids": [inst.0], "opacity": 75, "blend": "screen", "isolate": true, "knockout": "on"})).unwrap();
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 50, "blend": "multiply"})).unwrap();
+    let shown = |v: &Value| (v["ids"].clone(), v["opacity"].as_f64(), v["blend"].clone(), v["isolate"].clone(), v["knockout"].clone());
+    // Without ids, the picked object's opacity and blend mode, and the instance's isolate and knockout.
+    let info = s.execute("transparency.info", &json!({})).unwrap();
+    assert_eq!(shown(&info), (json!([inst.0]), Some(50.0), json!("Multiply"), json!(true), json!("on")));
+    let panel = s.transparency_info();
+    assert_eq!((panel.opacity, panel.blend.map(vectorcraft_color::BlendMode::label)), (Some(50.0), Some("Multiply")));
+    // The other object of the art draws as the symbol does.
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [0]})).unwrap();
+    let info = s.execute("transparency.info", &json!({})).unwrap();
+    assert_eq!(shown(&info), (json!([inst.0]), Some(100.0), json!("Normal"), json!(true), json!("on")));
+    // With the instance's id, the instance itself, as transparency.set with that id edits it.
+    let info = s.execute("transparency.info", &json!({"id": inst.0})).unwrap();
+    assert_eq!(shown(&info), (json!([inst.0]), Some(75.0), json!("Screen"), json!(true), json!("on")));
+}
+
+#[test]
 fn select_part_refuses_hidden_and_locked_objects_of_the_art() {
     let mut s = session();
     let (a, b, c) = (square(&mut s, 10.0), square(&mut s, 60.0), square(&mut s, 110.0));
