@@ -48,7 +48,7 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     });
 }
 
-/// The framework control `o` stands for, if it is one: a marquee, a settled outline or a distance.
+/// The framework control `o` stands for, if it is one: a marquee, a settled outline, a set of outlines or a distance.
 fn show_control(ui: &mut egui::Ui, rect: ScreenRect, o: &Overlay) {
     match o {
         Overlay::Marquee(r) => {
@@ -64,6 +64,11 @@ fn show_control(ui: &mut egui::Ui, rect: ScreenRect, o: &Overlay) {
             let revision = super::selection::outline_revision(paths, None, (*color, width.to_bits(), dash.map(f64::to_bits)));
             let outline = if dash.is_some() { SelectionOutline::dashed(Label::Empty, paths) } else { SelectionOutline::solid(Label::Empty, paths) };
             outline.color(data(*color)).revision(revision).show_at(ui, rect);
+        }
+        Overlay::Outlines { paths, color, revision } => {
+            // The overlay's revision changes whenever its paths do, so the lines are stroked again only then or when
+            // the view changes.
+            SelectionOutline::solid(Label::Empty, paths).color(data(*color)).revision(*revision).show_at(ui, rect);
         }
         Overlay::Distance { .. } => {
             if let Some((measure, color)) = distance_measure(o) {
@@ -180,7 +185,7 @@ impl Component for ToolMarks<'_> {
     }
 }
 
-/// Paints the marks of `overlays` through `draw` in `view`; the marquees, shared paths and distances are controls
+/// Paints the marks of `overlays` through `draw` in `view`; the marquees, shared paths, outlines and distances are controls
 /// of their own and paint nothing here.
 // PLAN: contract cv.S14 gives `paint(draw, view, overlays, options)`; the pill, ink and ring colours come from the theme, so the style goes too.
 fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &PathOptionsSettings, style: &ToolMarksStyle) {
@@ -244,6 +249,7 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
             Overlay::Marquee(_)
             | Overlay::SelectionMarquee { .. }
             | Overlay::SharedPath { .. }
+            | Overlay::Outlines { .. }
             | Overlay::Distance { .. }
             | Overlay::HoverText { .. } => {}
         }
