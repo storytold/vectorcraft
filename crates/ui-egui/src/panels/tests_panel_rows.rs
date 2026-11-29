@@ -2,11 +2,10 @@
 
 use serde_json::json;
 
-use super::tests_appearance::app_with_rect;
+use super::tests_appearance::{app_with_rect, run};
 use super::*;
-use crate::i18n::Lang;
 use crate::panel_docking::PANEL_MIN_WIDTH;
-use crate::tests::panel_harness::{Panel, ROOM};
+use crate::tests::panel_harness::{Panel, Place, ROOM, floated};
 
 #[test]
 fn the_arrowhead_row_stays_inside_the_stroke_panel() {
@@ -30,62 +29,19 @@ fn the_color_themes_hex_row_stays_inside_a_narrow_panel() {
     }
 }
 
-/// Panel `panel` floated `width` wide in the whole app window, drawn in `lang`: the rect of its body, and the rects of
-/// the controls named each of `names` (catalog strings, shown in `lang`).
-fn floated(panel: &str, lang: &str, width: f32, names: &[&str]) -> (egui::Rect, Vec<(String, Vec<egui::Rect>)>) {
-    use egui::accesskit::Role;
-    const AT: f32 = 520.0;
-    let mut app = app_with_rect();
-    app.session.prefs.interface_language = lang.into();
-    app.run("window.panel", json!({ "panel": panel })).unwrap();
-    app.run("window.panel.float", json!({ "panel": panel, "x": AT, "y": 120, "width": width, "height": 700 })).unwrap();
-    let ctx = crate::testing::ui_context();
-    ctx.enable_accesskit();
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
-    let mut nodes = Vec::new();
-    for at in 1..=8 {
-        let input = egui::RawInput { time: Some(f64::from(at) * 0.1), screen_rect: Some(screen), ..Default::default() };
-        let out = crate::testing::app_frame(&mut app, &ctx, input);
-        nodes = out.platform_output.accesskit_update.map_or_else(Vec::new, |update| update.nodes);
-    }
-    // The frames set the language from the preference; the names are looked up in it before English is put back.
-    let shown: Vec<&str> = names.iter().map(|name| crate::i18n::t(name)).collect();
-    crate::i18n::set_current(Lang::EN);
-    let rect = |node: &egui::accesskit::Node| {
-        node.bounds().map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
-    };
-    // The floating panel's body: the tab panel at the left edge the float asked for.
-    let body = nodes
-        .iter()
-        .filter(|(_, n)| n.role() == Role::TabPanel)
-        .find_map(|(_, n)| rect(n).filter(|r| (r.left() - AT).abs() < 1.0))
-        .unwrap_or_else(|| panic!("{panel} does not float at x {AT}"));
-    assert!(body.width() <= width + 1.0, "{panel}'s body {body:?} is wider than the {width} the float asked for");
-    let controls = shown
-        .into_iter()
-        .map(|name| {
-            let found: Vec<egui::Rect> = nodes.iter().filter(|(_, n)| n.label().is_some_and(|l| l == name)).filter_map(|(_, n)| rect(n)).collect();
-            assert!(!found.is_empty(), "{panel} shows no {name:?}");
-            (name.to_owned(), found)
-        })
-        .collect();
-    (body, controls)
-}
-
 /// The controls named `names` (catalog strings, shown in `lang`) that reach past either side of panel `panel`,
 /// floated at the narrowest panel width in the whole app window, each with its rect.
 fn past_a_narrow_panel(panel: &str, lang: &str, names: &[&str]) -> Vec<String> {
-    let (body, controls) = floated(panel, lang, PANEL_MIN_WIDTH, names);
-    let outside = |r: &egui::Rect| r.left() < body.left() - 0.5 || r.right() > body.right() + 0.5;
-    controls.iter().flat_map(|(name, found)| found.iter().filter(|r| outside(r)).map(move |r| format!("{name} at {r:?}"))).collect()
+    floated(app_with_rect(), panel, lang, Place::Floating(PANEL_MIN_WIDTH), names).past_named(names)
 }
 
 #[test]
 fn the_profile_row_stays_on_one_line_in_a_wide_stroke_panel() {
-    let (_, controls) = floated("stroke", "en", 360.0, &["Profile", "Flip Along", "Flip Across"]);
+    let names = ["Profile", "Flip Along", "Flip Across"];
+    let panel = floated(app_with_rect(), "stroke", "en", Place::Floating(360.0), &names);
     // The field, its caption, the list and the two buttons share one line, so their middles are level.
-    let middles: Vec<f32> = controls.iter().flat_map(|(_, found)| found.iter().map(|r| r.center().y)).collect();
-    assert!(middles.windows(2).all(|m| (m[0] - m[1]).abs() < 1.0), "{controls:?}");
+    let middles = panel.middles(&names);
+    assert!(middles.windows(2).all(|m| (m[0] - m[1]).abs() < 1.0), "{middles:?}");
 }
 
 #[test]
@@ -120,7 +76,15 @@ fn the_document_info_rows_wrap_in_a_narrow_panel_in_german() {
 
 #[test]
 fn the_magic_wand_rows_wrap_in_a_narrow_panel_in_french() {
-    let past = past_a_narrow_panel("magicWand", "fr", &["Tolerance:"]);
+    use crate::i18n::{Lang, LangExt as _, tr};
+
+    let captions = ["Tolerance:"];
+    let panel = floated(app_with_rect(), "magicWand", "fr", Place::Floating(PANEL_MIN_WIDTH), &captions);
+    let prefix = format!("{} ", tr(Lang::from_code("fr").unwrap(), "Tolerance:"));
+    let fields: Vec<_> = panel.nodes.iter().filter(|(name, _)| name.starts_with(&prefix)).cloned().collect();
+    assert_eq!(fields.len(), 4, "{fields:?}");
+    let mut past = panel.past_named(&captions);
+    past.extend(panel.past(fields));
     assert!(past.is_empty(), "past the panel: {past:?}");
 }
 
@@ -135,10 +99,104 @@ fn the_color_wheel_box_and_its_strip_stay_inside_the_panel() {
 }
 
 #[test]
+fn the_symbols_panel_with_no_symbols_says_how_to_make_one() {
+    let panel = Panel::new(app_with_rect(), symbols::show);
+    assert!(panel.shows("No symbols in this document"));
+    assert!(panel.shows("Select art and click New Symbol to make one."), "the empty panel has no hint");
+}
+
+#[test]
+fn the_appearance_swatches_and_labels_line_up() {
+    let panel = Panel::new(app_with_rect(), appearance::show);
+    let (stroke, fill) = (panel.rect("Stroke swatch"), panel.rect("Fill swatch"));
+    assert!((stroke.left() - fill.left()).abs() < 1.0, "the stroke swatch at {stroke:?} and the fill swatch at {fill:?} are in different columns");
+    let opacity = panel.rect("Opacity:");
+    for name in ["Stroke:", "Fill:"] {
+        let at = panel.rect(name);
+        assert!((at.left() - opacity.left()).abs() < 1.0, "Opacity: at {opacity:?} does not start where {name} at {at:?} does");
+    }
+}
+
+#[test]
+fn the_appearance_swatches_of_neighboring_rows_do_not_touch() {
+    let panel = Panel::new(app_with_rect(), appearance::show);
+    let (stroke, fill) = (panel.rect("Stroke swatch"), panel.rect("Fill swatch"));
+    let gap = (fill.top() - stroke.bottom()).max(stroke.top() - fill.bottom());
+    assert!(gap >= 1.0, "the stroke swatch at {stroke:?} and the fill swatch at {fill:?} touch or overlap (gap {gap})");
+}
+
+#[test]
+fn the_fill_swatch_lines_up_with_a_dashed_stroke_that_has_a_profile() {
+    let mut panel = Panel::new(app_with_rect(), appearance::show);
+    run(&mut panel.app(), "stroke.set", json!({"dash": [4, 2], "profile": "lens"}));
+    panel.frame();
+    assert!(panel.shows("Dashed"), "the stroke row shows no notes");
+    let (stroke, fill) = (panel.rect("Stroke swatch"), panel.rect("Fill swatch"));
+    assert!((stroke.left() - fill.left()).abs() < 1.0, "the stroke swatch at {stroke:?} and the fill swatch at {fill:?} are in different columns");
+}
+
+#[test]
+fn long_stroke_notes_stay_inside_a_narrow_appearance_panel() {
+    let mut panel = Panel::new(app_with_rect(), appearance::show);
+    let name = "A calligraphic brush with a very long name for the notes";
+    run(&mut panel.app(), "brush.new", json!({"type": "calligraphic", "name": name}));
+    run(&mut panel.app(), "brush.apply", json!({"name": name}));
+    run(&mut panel.app(), "stroke.set", json!({"dash": [4, 2]}));
+    panel.room(egui::vec2(PANEL_MIN_WIDTH, ROOM.y)).frame();
+    let (stroke, fill) = (panel.rect("Stroke swatch"), panel.rect("Fill swatch"));
+    assert!((stroke.left() - fill.left()).abs() < 1.0, "the stroke swatch at {stroke:?} and the fill swatch at {fill:?} are in different columns");
+    for at in [stroke, fill] {
+        assert!(at.right() <= PANEL_MIN_WIDTH, "the swatch at {at:?} runs past the {PANEL_MIN_WIDTH} pt panel");
+    }
+}
+
+#[test]
 fn align_to_shares_the_distribute_spacing_line_inside_the_align_panel() {
     let panel = Panel::new(app_with_rect(), align::show);
     let (field, to) = (panel.rect("Distribute Spacing"), panel.rect("Align to Artboard"));
     assert!(to.left() > field.right(), "Align To at {to:?} is not beside the spacing field {field:?}");
     assert!((field.top()..=field.bottom()).contains(&to.center().y), "Align To at {to:?} is off the spacing field's line {field:?}");
     assert!(to.right() <= ROOM.x, "Align To at {to:?} runs past the panel");
+}
+
+#[test]
+fn the_swatches_footer_stays_inside_a_short_panel() {
+    let height = 400.0;
+    let mut panel = Panel::new(app_with_rect(), swatches::show);
+    panel.room(egui::vec2(ROOM.x, height)).frame();
+    // The swatch browser fills the room the footer leaves, so every footer action is in the panel.
+    for name in ["Show Swatch Kinds", "New Swatch", "New Color Group", "Delete Swatch"] {
+        let at = panel.rect(name);
+        assert!(at.bottom() <= height && at.top() >= 0.0, "{name} at {at:?} is outside the panel's {height} pt");
+    }
+}
+
+#[test]
+fn the_arrowhead_heads_and_swap_share_one_line_in_the_stroke_panel() {
+    let names = ["Start arrowhead", "End arrowhead", "Swap start and end arrowheads"];
+    let panel = floated(app_with_rect(), "stroke", "en", Place::Floating(340.0), &names);
+    let middles = panel.middles(&names);
+    let rects: Vec<&(String, egui::Rect)> = panel.nodes.iter().filter(|(name, _)| names.contains(&name.as_str())).collect();
+    assert!(middles.windows(2).all(|m| (m[0] - m[1]).abs() < 1.0), "{middles:?} {rects:?} in {:?}", panel.body);
+    assert!(panel.past_named(&names).is_empty(), "past the panel: {:?}", panel.past_named(&names));
+}
+
+#[test]
+fn the_arrowhead_scale_and_align_rows_show_their_labels() {
+    let mut panel = Panel::new(app_with_rect(), stroke::show);
+    let (shapes, _) = panel.paint_at(1.0);
+    let texts: Vec<(String, egui::Rect)> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            egui::Shape::Text(t) => Some((t.galley.text().trim_end_matches(':').to_string(), t.visual_bounding_rect())),
+            _ => None,
+        })
+        .collect();
+    // Each label sits at the start of its row, before the row's controls.
+    for (label, control) in [("Scale", "Scale"), ("Align", "Align")] {
+        let field = panel.rect(control);
+        let shown =
+            texts.iter().find(|(text, at)| text == label && at.right() <= field.right() && (field.top()..=field.bottom()).contains(&at.center().y));
+        assert!(shown.is_some(), "no {label:?} label on its row at {field:?}; painted: {:?}", texts.iter().map(|t| &t.0).collect::<Vec<_>>());
+    }
 }

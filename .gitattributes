@@ -1,0 +1,2 @@
+# The DXF writer goldens are compared byte for byte with the writer's output (LF line endings).
+crates/cad/tests/data/*.dxf -text

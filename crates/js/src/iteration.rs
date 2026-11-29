@@ -59,7 +59,12 @@ impl Interp {
             Some(_) => Value::Undefined,
             None => return self.walk_record(v),
         };
-        if !self.is_callable(&method) {
+        self.get_iterator_with(v, &method)
+    }
+
+    /// GetIterator (section 7.4.1) with `method`, the `@@iterator` method already read from `v`.
+    pub(crate) fn get_iterator_with(&mut self, v: &Value, method: &Value) -> JsResult<ObjId> {
+        if !self.is_callable(method) {
             let what = match v {
                 Value::Undefined => "undefined",
                 Value::Null => "null",
@@ -67,7 +72,7 @@ impl Interp {
             };
             return Err(self.type_error(&format!("{what} is not iterable")));
         }
-        let iterator = self.call(&method, v, &[])?;
+        let iterator = self.call(method, v, &[])?;
         if !matches!(iterator, Value::Object(_)) {
             return Err(self.type_error("the iterator is not an object"));
         }
@@ -162,7 +167,7 @@ impl Interp {
 
     /// IteratorClose (section 7.4.6) with a normal completion: calls the iterator's `return`
     /// method, unless it is done, and checks that it gives an object.
-    fn iter_close(&mut self, rec: ObjId) -> JsResult<()> {
+    pub(crate) fn iter_close(&mut self, rec: ObjId) -> JsResult<()> {
         let r = self.record(rec)?;
         if r.done {
             return Ok(());
@@ -185,6 +190,41 @@ impl Interp {
                 _ => Err(i.type_error("the iterator's return gave something that is not an object")),
             }
         })
+    }
+
+    /// Calls `f` with each value the iterator of `rec` gives, until it is done. When `f` throws,
+    /// the iterator is closed ([`Interp::iter_close_after_throw`]) and the exception is thrown
+    /// again; when a step throws, the iterator is not closed. `rec` and each value are kept
+    /// reachable while `f` runs.
+    pub(crate) fn for_each_value(&mut self, rec: ObjId, mut f: impl FnMut(&mut Self, Value) -> JsResult<()>) -> JsResult<()> {
+        self.rooted(&[Value::Object(rec)], |i| {
+            while let Some(v) = i.iter_next(rec)? {
+                match i.rooted(std::slice::from_ref(&v), |i| f(i, v.clone())) {
+                    Ok(()) => {}
+                    Err(Abrupt::Throw(reason)) => return Err(i.iter_close_after_throw(rec, reason)),
+                    Err(other) => return Err(other),
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// IteratorClose (section 7.4.6) with the exception `reason`: closes the iterator of `rec`
+    /// unless it is done, and gives back `reason` to throw, with the position it was thrown from.
+    /// What closing it throws is dropped, the lookup of `return` included (ECMA-262 2023 section
+    /// 7.4.8, steps 4 to 6); running out of fuel, heap or time is not.
+    pub(crate) fn iter_close_after_throw(&mut self, rec: ObjId, reason: Value) -> Abrupt {
+        let site = self.throw_site.clone();
+        let mark = self.thrown_mark;
+        match self.rooted(std::slice::from_ref(&reason), |i| i.iter_close(rec)) {
+            Ok(()) | Err(Abrupt::Throw(_)) => {
+                self.throw_site = site;
+                self.thrown_mark = mark;
+                self.passing = reason.clone();
+                Abrupt::Throw(reason)
+            }
+            Err(other) => other,
+        }
     }
 
     /// `value` → `record`.
@@ -227,8 +267,9 @@ impl Interp {
         self.append_values(rec, a)
     }
 
-    /// Appends the values the iterator of `rec` gives to the array `a`; both are on the stack.
-    fn append_values(&mut self, rec: ObjId, a: ObjId) -> JsResult<()> {
+    /// Appends the values the iterator of `rec` gives to the array `a`; both are on the stack or
+    /// otherwise kept reachable.
+    pub(crate) fn append_values(&mut self, rec: ObjId, a: ObjId) -> JsResult<()> {
         while let Some(v) = self.iter_next(rec)? {
             let Class::Array { length, .. } = &self.object(a)?.class else { return internal("not an array") };
             let i = *length;
