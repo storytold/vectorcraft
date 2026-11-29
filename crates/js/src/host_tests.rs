@@ -915,6 +915,7 @@ fn a_read_of_a_class_on_another_branch_gives_a_new_object() {
         name: name.into(),
         parent: parent.map(Into::into),
         members: Vec::new(),
+        info: Vec::new(),
         index: None,
         construct: None,
     };
@@ -941,7 +942,7 @@ fn the_path_of_a_file_a_host_class_gives_is_charged_to_the_heap() {
         r.define_file_classes(vec![("current".into(), HostItem::Function(current))]).unwrap();
         let file: HostFunction = Rc::new(move |_| Ok(file_ref(&"p".repeat(len))));
         let members = vec![("file".to_string(), HostMember::Method(file))];
-        let maker = HostClass { name: "Maker".into(), parent: None, members, index: None, construct: None };
+        let maker = HostClass { name: "Maker".into(), parent: None, members, info: Vec::new(), index: None, construct: None };
         r.define_host_classes(vec![maker], vec![("maker".into(), host_ref("Maker", &[]))]).unwrap();
         assert_eq!(r.run("var f = maker.file(); f instanceof File"), Ok(JsValue::Bool(true)));
         r.interp().heap.bytes

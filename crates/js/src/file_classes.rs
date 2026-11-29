@@ -49,37 +49,6 @@ impl Classes {
     }
 }
 
-/// The one key of the [`crate::Data`] object that stands for a `File` given to a member of a host
-/// class ([`crate::HostClass`]), with the file's path in the host's platform form as its value. A
-/// plain object a script made that carries the key is refused.
-pub const FILE_REF_KEY: &str = "\u{0}fileRef";
-
-/// The path of the `File` that `d` stands for ([`FILE_REF_KEY`]).
-pub fn file_ref_path(d: &crate::Data) -> Option<&str> {
-    let crate::Data::Object(items) = d else { return None };
-    match items.as_slice() {
-        [(k, crate::Data::String(path))] if k == FILE_REF_KEY => Some(path),
-        _ => None,
-    }
-}
-
-impl Interp {
-    /// The [`crate::Data`] for `id` when it is a `File` the `File` class made (its prototype is
-    /// `File.prototype` and it holds its path in its [`Class::FsEntry`]), as [`file_ref_path`] reads
-    /// it; `None` for any other object, one made with `Object.create(File.prototype)` included.
-    pub(crate) fn file_ref_of(&self, id: ObjId) -> JsResult<Option<crate::Data>> {
-        let Some(c) = &self.files else { return Ok(None) };
-        let o = self.object(id)?;
-        if o.proto != Some(c.file_proto) {
-            return Ok(None);
-        }
-        Ok(match &o.class {
-            Class::FsEntry(s) => Some(crate::Data::Object(vec![(FILE_REF_KEY.to_string(), crate::Data::String(s.to_rust_string()))])),
-            _ => None,
-        })
-    }
-}
-
 /// The path of `o` when the `File` or `Folder` class made it.
 fn own_path(i: &Interp, o: ObjId) -> JsResult<Option<Value>> {
     Ok(match &i.object(o)?.class {
@@ -144,17 +113,18 @@ fn slot(i: &Interp, o: ObjId, name: &str) -> JsResult<Value> {
     })
 }
 
-/// The path of `id` when it is a `File`: an object whose prototype is `File.prototype` and whose
-/// path is in its own slot. `None` for anything else, a `Folder` included.
+/// The path of `id` when it is a `File`: an object whose prototype is `File.prototype` and that the
+/// `File` class made, with its path in its [`Class::FsEntry`]. `None` for anything else, a `Folder`
+/// and an object made with `Object.create(File.prototype)` included.
 pub(crate) fn file_path(i: &Interp, id: ObjId) -> JsResult<Option<String>> {
     let Some(c) = &i.files else { return Ok(None) };
     if i.object(id)?.proto != Some(c.file_proto) {
         return Ok(None);
     }
-    Ok(match slot(i, id, PATH)? {
+    Ok(own_path(i, id)?.and_then(|p| match p {
         Value::String(s) => Some(s.to_rust_string()),
         _ => None,
-    })
+    }))
 }
 
 fn set_slot(i: &mut Interp, o: ObjId, name: &str, value: Value) -> JsResult<()> {
@@ -1201,10 +1171,11 @@ pub(crate) fn reset_current(i: &mut Interp) -> JsResult<()> {
     Ok(())
 }
 
-/// The [`crate::Data`] that stands for a `File` of `path` ([`FILE_REF_KEY`]), in the platform's
-/// form. A member of a host class ([`crate::HostClass`]) gives one to hand the script a new `File`.
+/// The [`crate::Data`] that stands for a `File` of `path` ([`crate::FILE_REF_KEY`]), in the
+/// platform's form. A member of a host class ([`crate::HostClass`]) gives one to hand the script a
+/// new `File`.
 pub fn file_ref(path: &str) -> crate::Data {
-    crate::Data::Object(vec![(FILE_REF_KEY.to_string(), crate::Data::String(path.to_string()))])
+    crate::Data::Object(vec![(crate::FILE_REF_KEY.to_string(), crate::Data::String(path.to_string()))])
 }
 
 impl Interp {
