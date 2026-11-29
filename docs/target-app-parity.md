@@ -3126,6 +3126,11 @@ tints, curves, multiplied inks, skip spot), `duotone_*` and `cmd::addons::color:
 params and RGB documents refused), and `the_duotone_dialog_has_a_row_per_tone_and_the_curve_of_one` and
 `print_ink_fixes_opens_its_options_and_runs_on_ok` in `vectorcraft-ui-egui`. Commands: `docs/mcp.md` › Color Effects
 add-on.
+
+## Color Effects add-on: Randomize Fill Colors (2026-11-29)
+
+A VectorCraft addition, so no area score moves. Object › Plug-ins › Color Effects › Randomize Fill Colors… gives each selected filled path and compound path, and each one inside the selected groups and clipping groups, its own top fill color, picked at random and evenly: any color in the document's color mode, a linked tint of a global or spot swatch, or a gray, the tints and grays between a minimum and a maximum percent. A seed repeats a result exactly, and the dialog starts with a new one whenever the document has changed. Paths without a fill, clipping paths, hidden and locked objects, type, images, symbol instances, blends and envelopes keep their fills. One undo step, none when no fill changes; bad params are refused without a change. Tests: `cmd::addons::color::random_fill::tests` in `vectorcraft-engine` (each scheme and its range, the seed, groups, compound paths and clipping groups entered, unfilled, hidden and locked objects left alone, CMYK documents, one undo step or none, bad params refused), `addons::color::random_fill::tests` and the add-on dialog family test in `vectorcraft-ui-egui` (typed values preview, OK and Cancel, the Swatch choice), and `command_sweep`. Commands: `docs/mcp.md` › Color Effects add-on.
+
 ## Arrange Tools add-on (2026-10-31)
 
 A VectorCraft addition, not a feature of the reference app, so no area score moves. Object › Plug-ins › Arrange Tools: Arrange in

@@ -87,6 +87,13 @@ fn select_two_rects(app: &mut VectorcraftApp) {
     app.run("select.all", json!({})).unwrap();
 }
 
+/// Two filled rectangles, both selected.
+fn two_rects_filled() -> VectorcraftApp {
+    let mut app = two_rects();
+    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    app
+}
+
 fn two_drawings() -> VectorcraftApp {
     let mut app = two_rects();
     app.run("file.new", json!({"width": 700, "height": 500})).unwrap();
@@ -220,6 +227,20 @@ fn rows() -> Vec<Row> {
                 });
                 let label = label.expect("Ink's label");
                 assert!(label.contains("#123456") && label.contains("C="), "{label}");
+            },
+        },
+        Row {
+            group: "Color Effects",
+            label: "Randomize Fill Colors…",
+            setup: two_rects_filled,
+            refused: || vec![("scheme", json!("gray")), ("min", json!(80)), ("max", json!(20))],
+            values: || vec![("min", json!(40)), ("max", json!(60))],
+            check: |app| {
+                for i in 0..2 {
+                    let fill = app.session.doc().unwrap().doc.layers[0].children().unwrap()[i].appearance.fill_paint();
+                    let Some(vectorcraft_color::Color::Gray { k }) = fill.color() else { panic!("not a gray: {fill:?}") };
+                    assert!((0.4..=0.6).contains(&k), "{k}");
+                }
             },
         },
     ]

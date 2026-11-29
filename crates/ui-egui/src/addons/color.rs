@@ -3,11 +3,12 @@
 //! filter, into the colours themselves (`addon.color.filter`); below, under Inks, it opens Duotone's
 //! dialog and Print Ink Fixes' (`addon.color.printFixes`). The submenu applies the add-on's live
 //! effects, Duotone and Vector Halftone among them (Effect › Color Effects has them too), opens
-//! Print Ink Fixes, Find Nearest Swatch ([`nearest`]) and Create Swatch Legend ([`legend`]) and
-//! opens the panel.
+//! Print Ink Fixes, Find Nearest Swatch ([`nearest`]), Create Swatch Legend ([`legend`]) and
+//! Randomize Fill Colors ([`random_fill`]) and opens the panel.
 
 pub mod legend;
 pub mod nearest;
+pub mod random_fill;
 
 use craft::imaging::ui::adjust::{AdjustContext, AdjustField, AdjustSliders};
 use craft::menu::Node;
@@ -116,6 +117,7 @@ pub fn menu() -> Vec<Node> {
         // Each selected object's stroke takes its own fill, or the other way (#5530).
         cp("Apply Fill to Stroke", "addon.color.fillToStroke", json!({})),
         cp("Apply Stroke to Fill", "addon.color.strokeToFill", json!({})),
+        c("Randomize Fill Colors…", random_fill::COMMAND),
         Sep,
         sub(
             "Select by Color Kind",
