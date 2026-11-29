@@ -107,6 +107,7 @@ pub(crate) fn open_from_menu(app: &mut VectorcraftApp, id: &str) -> Option<Resul
         typetools::COMMAND => typetools::open,
         color::legend::COMMAND => color::legend::open,
         color::nearest::COMMAND => color::nearest::open,
+        color::screen_marks::COMMAND => color::screen_marks::open,
         select::COMMAND => select::open,
         _ => return super::arrange::open(app, id),
     };

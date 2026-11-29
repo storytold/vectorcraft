@@ -1,0 +1,297 @@
+use serde_json::{Value, json};
+use vectorcraft_color::Paint;
+use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_geom::Rect;
+
+use super::{COMMAND, LAYER_NAME};
+use crate::Session;
+
+fn session() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    s
+}
+
+fn run(s: &mut Session, p: Value) -> Value {
+    s.execute(COMMAND, &p).unwrap()
+}
+
+fn undo_len(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+fn node(s: &Session, id: u64) -> Node {
+    s.doc().unwrap().doc.node(NodeId(id)).unwrap().clone()
+}
+
+/// The targets of group `g`: each one's three paths.
+fn targets(g: &Node) -> Vec<Vec<Node>> {
+    g.children()
+        .unwrap()
+        .iter()
+        .filter(|n| n.name.as_deref() == Some("Registration Target"))
+        .map(|t| t.children().unwrap().iter().map(|p| (**p).clone()).collect())
+        .collect()
+}
+
+/// The type lines of group `g`, top to bottom as stored.
+fn lines(g: &Node) -> Vec<vectorcraft_doc::TextObject> {
+    g.children()
+        .unwrap()
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Text(t) => Some((**t).clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn bounds(n: &Node) -> Rect {
+    n.geometric_bounds().unwrap()
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+/// The swatch solid paint `p` links to.
+fn swatch_of(p: &Paint) -> Option<String> {
+    match p {
+        Paint::Solid { swatch, .. } => swatch.clone(),
+        _ => None,
+    }
+}
+
+#[test]
+fn default_targets_go_on_a_locked_bottom_layer_in_registration_in_one_undo_step() {
+    let mut s = session();
+    let art = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    let undo = undo_len(&s);
+    let r = run(&mut s, json!({}));
+    assert_eq!(r["changed"], json!(true));
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    assert_eq!(s.doc().unwrap().selection.objects, [NodeId(art)], "the selection is kept");
+    let doc = &s.doc().unwrap().doc;
+    let layer = &doc.layers[0];
+    assert_eq!(layer.id.0, r["layer"].as_u64().unwrap(), "the marks layer is at the bottom of the stack");
+    assert_eq!(layer.name.as_deref(), Some(LAYER_NAME));
+    assert!(layer.locked && layer.visible, "the marks layer is locked");
+    assert_eq!(doc.layers.len(), 2);
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 1, "one group for the active artboard");
+    let g = node(&s, ids[0].as_u64().unwrap());
+    assert_eq!(super::tag(&g), Some(doc.artboards[0].id.to_string().as_str()));
+    let t = targets(&g);
+    assert_eq!(t.len(), 4, "top, bottom, left and right by default");
+    assert!(lines(&g).is_empty(), "no type lines unless asked for");
+    for paths in &t {
+        assert_eq!(paths.len(), 3, "a ring and two cross lines");
+        for p in paths {
+            assert!(p.appearance.stroke_paint().is_registration(), "stroked in [Registration]");
+            assert!(p.appearance.fill_paint().is_none());
+            assert!(close(p.appearance.stroke_width(), 1.0));
+        }
+    }
+    // The top target: its 36 pt box 18 pt in from the top edge, centered across.
+    let top = &t[0];
+    let ring = bounds(&top[0]);
+    assert!(close(ring.width(), 18.0) && close(ring.center().x, 300.0) && close(ring.center().y, 36.0), "{ring:?}");
+    let across = bounds(&top[1]);
+    assert!(close(across.x0, 282.0) && close(across.x1, 318.0), "{across:?}");
+    let down = bounds(&top[2]);
+    assert!(close(down.y0, 18.0) && close(down.y1, 54.0), "{down:?}");
+    // Left, right and bottom.
+    let centers: Vec<_> = t.iter().map(|p| bounds(&p[0]).center()).collect();
+    assert!(close(centers[1].x, 36.0) && close(centers[1].y, 200.0), "left: {:?}", centers[1]);
+    assert!(close(centers[2].x, 564.0) && close(centers[2].y, 200.0), "right: {:?}", centers[2]);
+    assert!(close(centers[3].x, 300.0) && close(centers[3].y, 364.0), "bottom: {:?}", centers[3]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "undo removes the layer and its marks");
+}
+
+#[test]
+fn positions_size_weight_inset_and_a_spot_ink_shape_the_targets() {
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Plate Red", "color": "#cc1122", "spot": true})).unwrap();
+    let p = json!({"positions": ["bottomRight", "topLeft"], "size": 20, "weight": 0.5, "inset": -30, "ink": "Plate Red"});
+    let r = run(&mut s, p);
+    let g = node(&s, r["ids"][0].as_u64().unwrap());
+    let t = targets(&g);
+    assert_eq!(t.len(), 2);
+    // Drawn in POSITIONS order: top left first. A negative inset puts the targets outside.
+    let tl = bounds(&t[0][0]).center();
+    let br = bounds(&t[1][0]).center();
+    assert!(close(tl.x, -20.0) && close(tl.y, -20.0), "{tl:?}");
+    assert!(close(br.x, 620.0) && close(br.y, 420.0), "{br:?}");
+    assert!(close(bounds(&t[0][0]).width(), 10.0), "the ring is half the target's width");
+    assert!(close(bounds(&t[0][1]).width(), 20.0));
+    for p in t.iter().flatten() {
+        assert_eq!(swatch_of(&p.appearance.stroke_paint()).as_deref(), Some("Plate Red"), "the stroke links to the spot swatch");
+        assert!(close(p.appearance.stroke_width(), 0.5));
+    }
+}
+
+#[test]
+fn a_second_run_replaces_the_marks_and_an_unchanged_run_adds_no_undo_step() {
+    let mut s = session();
+    let first = run(&mut s, json!({"size": 30}));
+    let layer = first["layer"].clone();
+    let undo = undo_len(&s);
+    let again = run(&mut s, json!({"size": 30}));
+    assert_eq!(again["changed"], json!(false));
+    assert_eq!(again["ids"], first["ids"], "the same group stays");
+    assert_eq!(undo_len(&s), undo, "nothing changed: no undo step");
+    let r = run(&mut s, json!({"size": 40, "positions": ["top"]}));
+    assert_eq!(r["changed"], json!(true));
+    assert_eq!(r["layer"], layer, "the same layer is reused");
+    assert_eq!(undo_len(&s), undo + 1);
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.layers.len(), 2, "no second marks layer");
+    let kids = doc.layers[0].children().unwrap();
+    assert_eq!(kids.len(), 1, "the earlier marks are replaced");
+    let t = targets(&kids[0]);
+    assert_eq!(t.len(), 1);
+    assert!(close(bounds(&t[0][1]).width(), 40.0));
+    assert!(doc.node(NodeId(first["ids"][0].as_u64().unwrap())).is_none(), "the earlier group is gone");
+}
+
+#[test]
+fn replacing_the_marks_keeps_a_selected_slice_selected() {
+    let mut s = session();
+    run(&mut s, json!({}));
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap();
+    s.execute("object.slice.make", &json!({})).unwrap();
+    s.execute("select.object.slices", &json!({})).unwrap();
+    let before = s.doc().unwrap().selection.clone();
+    assert!(!before.slices.is_empty());
+    let r = run(&mut s, json!({"size": 50}));
+    assert_eq!(r["changed"], json!(true));
+    assert!(s.doc().unwrap().selection == before, "the selection is kept as it was");
+}
+
+#[test]
+fn marks_past_the_canvas_edge_are_refused() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 3999000, "y": 0, "width": 900, "height": 100})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let err = s.execute(COMMAND, &json!({"artboard": 1, "positions": ["right"], "inset": -1000})).unwrap_err().to_string();
+    assert!(err.contains("edge of the canvas"), "{err}");
+    assert!(s.doc().unwrap().doc == before);
+    run(&mut s, json!({"artboard": 1, "positions": ["right"]}));
+}
+
+#[test]
+fn every_artboard_gets_its_group_and_one_artboard_rerun_keeps_the_others() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 800, "y": 0, "width": 200, "height": 100})).unwrap();
+    let r = run(&mut s, json!({"allArtboards": true, "positions": ["top"]}));
+    assert_eq!(r["ids"].as_array().unwrap().len(), 2);
+    let second = node(&s, r["ids"][1].as_u64().unwrap());
+    let c = bounds(&targets(&second)[0][0]).center();
+    assert!(close(c.x, 900.0) && close(c.y, 36.0), "the second artboard's own target: {c:?}");
+    let only = run(&mut s, json!({"artboard": 1, "positions": ["bottom"]}));
+    assert_eq!(only["ids"].as_array().unwrap().len(), 1);
+    let doc = &s.doc().unwrap().doc;
+    let kids = doc.layers[0].children().unwrap();
+    assert_eq!(kids.len(), 2, "the first artboard's marks stay");
+    assert!(kids.iter().any(|k| k.id.0 == r["ids"][0].as_u64().unwrap()));
+    let c = bounds(&targets(&node(&s, only["ids"][0].as_u64().unwrap()))[0][0]).center();
+    assert!(close(c.x, 900.0) && close(c.y, 64.0), "{c:?}");
+}
+
+#[test]
+fn the_ink_line_names_each_spot_ink_in_its_own_ink_and_the_file_line_gives_name_and_time() {
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Plate Red", "color": "#cc1122", "spot": true})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Plate Blue", "color": "#1122cc", "spot": true})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Process", "color": "#22cc11"})).unwrap();
+    s.execute("swatch.new", &json!({"colors": [{"swatch": "Plate Red", "tint": 50}]})).unwrap();
+    // A tint swatch marked spot, as a file can hold one, is still a tint of its ink.
+    let st = s.doc_mut().unwrap();
+    let mut tints = 0;
+    for w in std::sync::Arc::make_mut(&mut st.doc).swatches_iter_mut().filter(|w| w.tint_of().is_some()) {
+        w.spot = true;
+        tints += 1;
+    }
+    assert_eq!(tints, 1);
+    let title = s.doc().unwrap().doc.title.clone();
+    // 2026-03-04 05:06 UTC.
+    let r = run(&mut s, json!({"positions": [], "inks": true, "info": true, "time": 1772600760}));
+    assert_eq!(r["inks"], json!(["Plate Red", "Plate Blue"]), "spot inks only: process, tints and [Registration] left out");
+    let g = node(&s, r["ids"][0].as_u64().unwrap());
+    assert!(targets(&g).is_empty());
+    let l = lines(&g);
+    assert_eq!(l.len(), 2);
+    let names: Vec<_> = l[0].runs.iter().map(|run| (run.text.trim().to_string(), swatch_of(&run.style.fill))).collect();
+    assert_eq!(names, [("Plate Red".into(), Some("Plate Red".into())), ("Plate Blue".into(), Some("Plate Blue".into()))]);
+    assert_eq!(l[1].plain_text(), format!("{title}   2026-03-04 05:06 UTC"));
+    assert!(l[1].runs[0].style.fill.is_registration(), "the file line prints on every plate");
+    assert!(l.iter().all(|t| close(t.runs[0].style.size, 9.0)));
+    // At the bottom left by default: the file line is the lower one, both 18 pt in.
+    let doc = &s.doc().unwrap().doc;
+    let kids = g.children().unwrap();
+    let texts: Vec<_> = kids.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| doc.bounds_of(&[n.id], false).unwrap()).collect();
+    assert!(texts[0].y1 <= texts[1].y0 + 1e-6, "the ink line sits above the file line");
+    assert!((texts[1].y1 - 382.0).abs() < 0.5 && (texts[0].x0 - 18.0).abs() < 0.5, "{texts:?}");
+    // No date without a time.
+    let r = run(&mut s, json!({"positions": [], "info": true, "time": null}));
+    assert_eq!(lines(&node(&s, r["ids"][0].as_u64().unwrap()))[0].plain_text(), title);
+}
+
+#[test]
+fn lines_at_the_top_right_start_past_a_corner_target() {
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Plate Red", "color": "#cc1122", "spot": true})).unwrap();
+    let p = json!({"positions": ["topRight"], "inks": true, "textPlace": "top", "textAlign": "right", "textSize": 12});
+    let r = run(&mut s, p);
+    let g = node(&s, r["ids"][0].as_u64().unwrap());
+    let doc = &s.doc().unwrap().doc;
+    let text = g.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| doc.bounds_of(&[n.id], false).unwrap()).unwrap();
+    let target = bounds(&targets(&g)[0][1]);
+    // 600 - 18 (inset) - 36 (target) - 12 (a gap of the type size).
+    assert!((text.x1 - 534.0).abs() < 0.5, "{text:?}");
+    assert!(text.x1 < target.x0, "the line clears the corner target");
+    assert!((text.y0 - 18.0).abs() < 0.5, "{text:?}");
+    assert!(close(lines(&g)[0].runs[0].style.size, 12.0));
+}
+
+#[test]
+fn bad_params_are_refused_and_leave_the_document_unchanged() {
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Process", "color": "#22cc11"})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_len(&s);
+    for bad in [
+        json!({"positions": ["middle"]}),
+        json!({"positions": ["top", "top"]}),
+        json!({"positions": "top"}),
+        json!({"positions": [1]}),
+        json!({"size": 2}),
+        json!({"size": "36"}),
+        json!({"weight": 0}),
+        json!({"inset": 5000}),
+        json!({"textSize": 100}),
+        json!({"textPlace": "middle"}),
+        json!({"textAlign": 1}),
+        json!({"ink": "Nope"}),
+        json!({"ink": "Process"}),
+        json!({"ink": 3}),
+        json!({"inks": "yes"}),
+        json!({"info": 1}),
+        json!({"time": "today", "info": true}),
+        json!({"artboard": 5}),
+        json!({"artboard": -1}),
+        json!({"artboard": 0, "allArtboards": true}),
+        json!({"positions": [], "inks": false, "info": false}),
+        json!({"positions": [], "inks": true}),
+    ] {
+        assert!(s.execute(COMMAND, &bad).is_err(), "{bad}");
+    }
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(undo_len(&s), undo);
+    // An ink line with no spot inks draws the targets and no line.
+    let r = run(&mut s, json!({"inks": true}));
+    assert_eq!(r["inks"], json!([]));
+    assert!(lines(&node(&s, r["ids"][0].as_u64().unwrap())).is_empty());
+}

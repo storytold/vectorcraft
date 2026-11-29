@@ -4,13 +4,15 @@
 //! objects that use spot colours, carry a live colour adjustment, or are images of a colour model,
 //! Print Ink Fixes ([`print_fixes`]) prepares a CMYK document's inks for print, Find Nearest
 //! Swatch ([`nearest`]) matches colours to a swatch library's, Create Swatch Legend
-//! ([`legend`]) draws labelled chips of the document's swatches, and Apply Fill to Stroke and Apply
-//! Stroke to Fill ([`copy_paint`]) copy each object's own paint across. Its panel and its submenu,
-//! Object › Plug-ins › Color Effects, are the UI's.
+//! ([`legend`]) draws labelled chips of the document's swatches, Create Screen Print Marks
+//! ([`screen_marks`]) draws registration targets and ink and file lines on the artboard, and Apply
+//! Fill to Stroke and Apply Stroke to Fill ([`copy_paint`]) copy each object's own paint across. Its
+//! panel and its submenu, Object › Plug-ins › Color Effects, are the UI's.
 
 pub mod legend;
 mod nearest;
 mod print_fixes;
+pub mod screen_marks;
 #[cfg(test)]
 mod tests;
 
@@ -95,6 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
     .into_iter()
     .chain(legend::specs())
+    .chain(screen_marks::specs())
     .collect()
 }
 
