@@ -404,8 +404,15 @@ fn items_parent(h: &super::Host, a: &[Data]) -> Answer {
     Ok(host_ref("Document", &[float(h.run), float(doc.uid)]))
 }
 
+/// `pathItems[i]`, and `pathItems["name"]` as `getByName` reads it.
 fn items_at(h: &super::Host, a: &[Data]) -> Answer {
     let doc = items_doc(h, a)?;
+    if let Data::String(_) = arg(a, 1) {
+        return match items_by_name(h, a) {
+            Err(HostError::Error(e)) if e == NOT_FOUND && super::probing(a) => Ok(Data::Undefined),
+            r => r,
+        };
+    }
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
     Ok(with_doc(h, doc, |_, st| path_items(h, st).get(i).map_or(Data::Undefined, |id| super::item_ref(h, st, *id))))
