@@ -2688,7 +2688,16 @@ fn review_599225_hidden_legacy_geometry_does_not_enable_bounds_ruler() {
     for show in [true, false] {
         for on in [false, true] {
             let actual = review_599225_body_move(60.0, Some(201.0), true, on, show, Some(203.0));
-            let expected = Point::new(if on { 193.0 } else if show { 190.0 } else { 191.0 }, 150.0);
+            let expected = Point::new(
+                if on {
+                    193.0
+                } else if show {
+                    190.0
+                } else {
+                    191.0
+                },
+                150.0,
+            );
             assert!(
                 actual.0.distance(expected) < 1e-9,
                 "REGRESSION: ON uses geometry; OFF retains the prior visibility-based ruler fallback: on={on}, show={show}, {actual:?}"
@@ -2717,7 +2726,11 @@ fn review_599403_option_off_retains_the_prior_constrained_ruler_path() {
         }
         for edge in [None, Some(203.0)] {
             let fallback = review_599225_body_move(60.0, Some(201.0), true, false, show, edge);
-            assert_eq!(fallback.0, Point::new(if show { 190.0 } else { 191.0 }, 150.0), "OFF keeps the prior displayed/hidden bounds fallback: show={show}, edge={edge:?}");
+            assert_eq!(
+                fallback.0,
+                Point::new(if show { 190.0 } else { 191.0 }, 150.0),
+                "OFF keeps the prior displayed/hidden bounds fallback: show={show}, edge={edge:?}"
+            );
             assert!(!review_597185_stroke_label(&fallback.1));
         }
     }
@@ -2980,7 +2993,12 @@ fn review_7909_free_move(on: bool, show: bool, edge: f64, ruler: Option<f64>, x_
     }
     let moving = d.alloc_id();
     let bounds = if x_axis { Rect::new(50.0, 150.0, 70.0, 170.0) } else { Rect::new(150.0, 50.0, 170.0, 70.0) };
-    d.insert(Some(d.layers[0].id), usize::MAX, Node::path(moving, vectorcraft_geom::shapes::rectangle(bounds), vectorcraft_doc::Appearance::default())).unwrap();
+    d.insert(
+        Some(d.layers[0].id),
+        usize::MAX,
+        Node::path(moving, vectorcraft_geom::shapes::rectangle(bounds), vectorcraft_doc::Appearance::default()),
+    )
+    .unwrap();
     let mut selection = Selection::default();
     selection.set([moving]);
     let paint = paint();
@@ -3056,10 +3074,9 @@ fn review_7909_preview_scale_keeps_feasible_geometric_contacts_ahead_of_paint() 
     let bx = OrientedBox::aligned(visual);
     let handle = Handle::BottomRight;
     let raw = crate::bbox::scale_for_drag(visual, handle, Point::new(100.5, 100.5), false, false);
-    for (keep_margins, rejected, feasible, edge) in [
-        (true, Point::new(97.5, 98.5), Point::new(99.5, 99.5), 99.0),
-        (false, Point::new(99.9, 100.4), Point::new(100.8, 100.8), 100.6),
-    ] {
+    for (keep_margins, rejected, feasible, edge) in
+        [(true, Point::new(97.5, 98.5), Point::new(99.5, 99.5), 99.0), (false, Point::new(99.9, 100.4), Point::new(100.8, 100.8), 100.6)]
+    {
         let (selection, paint) = (Selection::default(), paint());
         let snap = |d: &Document, on| {
             let c = ToolContext { smart_guides: true, snap_to_stroke_edges: on, ..cx(d, &selection, &paint) };

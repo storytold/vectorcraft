@@ -111,8 +111,11 @@ impl Scene {
     }
 
     fn toggle(&self, role: Role) -> Option<&Node> {
-        self.nodes.iter().find(|n| n.role() == role && n.label() == Some(LABEL)
-            && Self::rect(n).is_some_and(|r| r.is_positive() && self.ctx.content_rect().contains(r.center())))
+        self.nodes.iter().find(|n| {
+            n.role() == role
+                && n.label() == Some(LABEL)
+                && Self::rect(n).is_some_and(|r| r.is_positive() && self.ctx.content_rect().contains(r.center()))
+        })
     }
 
     fn menu_open(&self) -> bool {
@@ -160,19 +163,36 @@ impl Scene {
         let dialog = self.dialog();
         assert_eq!(dialog["kind"], "preferences");
         assert_eq!(dialog["fields"]["__category"], "Smart Guides");
-        assert!(self.nodes.iter().any(|node| matches!(node.role(), Role::Dialog | Role::Window) && node.label() == Some("Preferences")),
-            "the native Preferences window is drawn");
+        assert!(
+            self.nodes.iter().any(|node| matches!(node.role(), Role::Dialog | Role::Window) && node.label() == Some("Preferences")),
+            "the native Preferences window is drawn"
+        );
         // Scroll the actual settings column if Geometric Guides is below its viewport.
         if self.toggle(Role::CheckBox).is_none() {
-            let in_fields = self.nodes.iter().find(|n| n.role() == Role::CheckBox && n.label() == Some("Alignment Guides"))
-                .and_then(Self::rect).expect("the actual Alignment Guides control").center();
+            let in_fields = self
+                .nodes
+                .iter()
+                .find(|n| n.role() == Role::CheckBox && n.label() == Some("Alignment Guides"))
+                .and_then(Self::rect)
+                .expect("the actual Alignment Guides control")
+                .center();
             for _ in 0..8 {
-                self.frame(vec![Event::PointerMoved(in_fields), Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0), phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Unknown, modifiers: Modifiers::NONE,
-                }]);
-                for _ in 0..10 { self.frame(vec![]); }
-                if self.toggle(Role::CheckBox).is_some() { break; }
+                self.frame(vec![
+                    Event::PointerMoved(in_fields),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0.0, -120.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+                for _ in 0..10 {
+                    self.frame(vec![]);
+                }
+                if self.toggle(Role::CheckBox).is_some() {
+                    break;
+                }
             }
         }
         self.checkbox_point();

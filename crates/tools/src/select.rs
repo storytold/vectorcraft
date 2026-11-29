@@ -421,14 +421,18 @@ impl MoveSnap {
             if !keep.contains(&true) {
                 d = painted;
                 guides = overlays;
-            } else if keep[0] != keep[1] && let (Some(t), Some(b)) = (targets, self.edges) {
+            } else if keep[0] != keep[1]
+                && let (Some(t), Some(b)) = (targets, self.edges)
+            {
                 // Keep the winning ruler axis, then find a real paint contact along the other.
                 // Splicing components of the original diagonal contact could invent a contact.
-                let (pinned, axis) = if keep[0] { (Vec2::new(d.x, raw.y), Vec2::new(0.0, 1.0)) } else { (Vec2::new(raw.x, d.y), Vec2::new(1.0, 0.0)) };
+                let (pinned, axis) =
+                    if keep[0] { (Vec2::new(d.x, raw.y), Vec2::new(0.0, 1.0)) } else { (Vec2::new(raw.x, d.y), Vec2::new(1.0, 0.0)) };
                 let (adj, ov, paint_hit) = t.snap_rects_along_contact(&[b + pinned], axis, cx.snap_tol());
                 let candidate = pinned + adj;
                 let free = if keep[0] { 1 } else { 0 };
-                let (paint_travel, ruler_travel) = if keep[0] { (candidate.y - raw.y, ordinary_pull.y) } else { (candidate.x - raw.x, ordinary_pull.x) };
+                let (paint_travel, ruler_travel) =
+                    if keep[0] { (candidate.y - raw.y, ordinary_pull.y) } else { (candidate.x - raw.x, ordinary_pull.x) };
                 if paint_hit && (!ruler_axes[free] || paint_travel.abs() <= ruler_travel.abs()) {
                     d = candidate;
                     // The other axis no longer has its old alignment; keep only the retained

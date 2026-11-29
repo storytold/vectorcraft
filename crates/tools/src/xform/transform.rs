@@ -441,7 +441,10 @@ impl TransformTool {
                     .collect();
                 Some(ContactDomain { to_local, regions })
             },
-            |p| self.solve(angle, d.origin, SolveDrag { start: d.pick, p, moved: ev.pos - d.start, shift: ev.mods.shift, bounds: d.bounds }).0 * d.pick,
+            |p| {
+                self.solve(angle, d.origin, SolveDrag { start: d.pick, p, moved: ev.pos - d.start, shift: ev.mods.shift, bounds: d.bounds }).0
+                    * d.pick
+            },
         )
     }
 
