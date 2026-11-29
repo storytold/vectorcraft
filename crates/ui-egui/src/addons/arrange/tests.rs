@@ -109,6 +109,94 @@ fn real_opacity_edits_drive_validation_confirmation_and_cancel() {
     assert!((opacity(&panel, a) - 0.8).abs() < 1e-6 && (opacity(&panel, b) - 0.8).abs() < 1e-6);
 }
 
+/// The bounds of the guide paths on the top-level layer Artboard Guides, from the back.
+fn artboard_guides(app: &VectorcraftApp) -> Vec<vectorcraft_geom::Rect> {
+    let d = &app.session.doc().unwrap().doc;
+    let layer = d.layers.iter().find(|l| l.name.as_deref() == Some("Artboard Guides"));
+    let guides = layer.and_then(|l| l.children()).into_iter().flatten();
+    guides.filter(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Path { guide: true, .. })).map(|n| n.geometric_bounds().unwrap()).collect()
+}
+
+#[test]
+fn real_artboard_guide_edits_reach_the_preview_and_ok_adds_one_undo_step() {
+    for cancel in [true, false] {
+        let (app, _, _) = app();
+        let board = app.session.doc().unwrap().doc.artboards[0].rect;
+        let (original, undo) = (app.session.doc().unwrap().doc.clone(), app.session.doc().unwrap().history.undo.len());
+        let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+        click(&mut panel.app(), "Add Artboard Guides…");
+        panel.frame();
+        type_number(&mut panel, "Offset", "-12");
+        let id = host::dialog_id(&panel.app());
+        assert_eq!(host::read(&panel.app(), id, |f| f.number("offset")), Some(-12.0));
+        assert_eq!(artboard_guides(&panel.app()), vec![board.inflate(-12.0, -12.0)], "the preview insets the active artboard");
+        panel.click_role("Preview", craft::ui::contract::Role::CHECK_BOX);
+        panel.frame();
+        assert!(artboard_guides(&panel.app()).is_empty(), "no guide with Preview off");
+        panel.click_role("Preview", craft::ui::contract::Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!(artboard_guides(&panel.app()), vec![board.inflate(-12.0, -12.0)]);
+        assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo, "a preview makes no step");
+        panel.click(if cancel { "Cancel" } else { "OK" });
+        panel.frame();
+        let app = panel.app();
+        assert!(!app.any_dialog_open());
+        let state = app.session.doc().unwrap();
+        if cancel {
+            assert!(*state.doc == *original, "Cancel leaves the document as it was");
+            assert_eq!(state.history.undo.len(), undo);
+        } else {
+            assert_eq!(artboard_guides(&app), vec![board.inflate(-12.0, -12.0)]);
+            assert_eq!(state.history.undo.len(), undo + 1, "OK adds the guide as one undo step");
+        }
+    }
+}
+
+#[test]
+fn add_artboard_guides_puts_one_around_every_artboard_and_refuses_too_large_an_inset() {
+    let (mut app, _, _) = app();
+    app.run("artboard.new", json!({"x": 600, "y": 0, "width": 200, "height": 100})).unwrap();
+    let boards: Vec<_> = app.session.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    click(&mut app, "Add Artboard Guides…");
+    let id = host::dialog_id(&app);
+    assert_eq!(host::read(&app, id, |f| (f.number("offset"), f.text("scope").map(str::to_owned))), (Some(0.0), Some("active".to_owned())));
+    host::set(&app, id, "offset", json!(18));
+    host::set(&app, id, "scope", json!("all"));
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    assert_eq!(artboard_guides(&app), boards.iter().map(|b| b.inflate(18.0, 18.0)).collect::<Vec<_>>());
+    // The second artboard is 100 pt tall: an inset of 50 leaves it nothing, so OK adds nothing.
+    let (before, undo) = (app.session.doc().unwrap().doc.clone(), app.session.doc().unwrap().history.undo.len());
+    click(&mut app, "Add Artboard Guides…");
+    let id = host::dialog_id(&app);
+    host::set(&app, id, "offset", json!(-50));
+    host::set(&app, id, "scope", json!("all"));
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    assert!(*app.session.doc().unwrap().doc == *before);
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn add_artboard_guides_uses_the_artboard_the_view_shows() {
+    let (mut app, _, _) = app();
+    app.run("artboard.new", json!({"x": 600, "y": 0, "width": 200, "height": 100})).unwrap();
+    let second = app.session.doc().unwrap().doc.artboards[1].rect;
+    // The view moves to the second artboard without a command that tells the document, which
+    // still names the first.
+    app.view_mut().unwrap().artboard = 1;
+    let first = app.session.doc().unwrap().doc.artboards[0].id;
+    app.session.active_mut().unwrap().active_artboard = Some(first);
+    click(&mut app, "Add Artboard Guides…");
+    let id = host::dialog_id(&app);
+    host::set(&app, id, "offset", json!(6));
+    host::frame(&mut app);
+    assert_eq!(artboard_guides(&app), vec![second.inflate(6.0, 6.0)], "the preview");
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    assert_eq!(artboard_guides(&app), vec![second.inflate(6.0, 6.0)], "OK");
+}
+
 #[test]
 fn set_size_of_each_sets_the_sides_ticked() {
     let (mut app, a, b) = app();

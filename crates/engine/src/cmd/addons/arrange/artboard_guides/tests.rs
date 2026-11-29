@@ -1,0 +1,205 @@
+//! Add Artboard Guides: the guide rectangles it adds and where, the artboards it takes, the layer
+//! it reuses, one undo step (none when nothing is added), when it is off, and bad params refused
+//! without a change.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_geom::Rect;
+
+use super::{COMMAND, LAYER};
+use crate::Session;
+
+/// A new document with one 400 × 300 pt artboard and a second one beside it.
+fn session() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("artboard.new", &json!({"x": 600, "y": 0, "width": 200, "height": 100})).unwrap();
+    s
+}
+
+fn steps(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+fn board(s: &Session, i: usize) -> Rect {
+    s.doc().unwrap().doc.artboards[i].rect
+}
+
+fn ids(r: &Value) -> Vec<NodeId> {
+    r["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect()
+}
+
+/// The guide rectangle of path `id`: its bounds, and that it is a guide on layer `layer`.
+fn guide(s: &Session, layer: NodeId, id: NodeId) -> Rect {
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(id).unwrap();
+    assert!(matches!(n.kind, NodeKind::Path { guide: true, .. }), "{id:?} is a guide path");
+    assert!(d.node(layer).unwrap().children().unwrap().iter().any(|c| c.id == id), "{id:?} is on the guides layer");
+    n.geometric_bounds().unwrap()
+}
+
+fn near(a: Rect, b: Rect) -> bool {
+    [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(x, y)| (x - y).abs() < 1e-9)
+}
+
+fn layer_names(s: &Session) -> Vec<String> {
+    s.doc().unwrap().doc.layers.iter().map(|l| l.display_name()).collect()
+}
+
+#[test]
+fn a_positive_offset_puts_a_guide_outside_the_active_artboard_on_a_new_layer() {
+    let mut s = session();
+    let n = steps(&s);
+    let before = layer_names(&s);
+    let r = s.execute(COMMAND, &json!({"offset": 9})).unwrap();
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    let layer = NodeId(r["layer"].as_u64().unwrap());
+    assert_eq!(r["skipped"], json!(0));
+    let [id] = ids(&r)[..] else { panic!("one guide: {r}") };
+    // The active artboard is the first when the view has not picked one.
+    assert!(near(guide(&s, layer, id), board(&s, 0).inflate(9.0, 9.0)), "{:?}", guide(&s, layer, id));
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.layers.last().unwrap().id, layer, "the new layer goes above the others");
+    assert_eq!(d.layers.last().unwrap().display_name(), LAYER);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(layer_names(&s), before, "undo takes the layer away with the guide");
+}
+
+#[test]
+fn the_active_artboard_is_the_one_the_view_keeps() {
+    let mut s = session();
+    let second = s.doc().unwrap().doc.artboards[1].id;
+    s.doc_mut().unwrap().active_artboard = Some(second);
+    let r = s.execute(COMMAND, &json!({})).unwrap();
+    let layer = NodeId(r["layer"].as_u64().unwrap());
+    let [id] = ids(&r)[..] else { panic!("one guide: {r}") };
+    assert!(near(guide(&s, layer, id), board(&s, 1)), "offset 0: on the artboard's edges");
+    assert_eq!(s.journal.last().unwrap().1["artboard"], json!(1), "the journal records the artboard for a replay");
+    // The artboard the app passes wins over the view's.
+    let r = s.execute(COMMAND, &json!({"offset": 4, "artboard": 0})).unwrap();
+    let [id] = ids(&r)[..] else { panic!("one guide: {r}") };
+    assert!(near(guide(&s, layer, id), board(&s, 0).inflate(4.0, 4.0)));
+    assert!(s.execute(COMMAND, &json!({"artboard": 5})).is_err(), "no such artboard");
+}
+
+#[test]
+fn a_negative_offset_insets_every_artboard_and_reuses_the_layer_keeping_its_lock_and_visibility() {
+    let mut s = session();
+    let layer = NodeId(s.execute("layer.new", &json!({"name": LAYER})).unwrap()["id"].as_u64().unwrap());
+    s.execute("layer.new", &json!({"name": "Art"})).unwrap();
+    s.execute("layer.setProps", &json!({"id": layer.0, "locked": true})).unwrap();
+    s.execute("layer.setProps", &json!({"ids": [layer.0], "visible": false})).unwrap();
+    let (layers, n) = (s.doc().unwrap().doc.layers.len(), steps(&s));
+    let r = s.execute(COMMAND, &json!({"offset": -12, "all": true})).unwrap();
+    assert_eq!(steps(&s), n + 1, "one undo step for every artboard");
+    assert_eq!(r["layer"], json!(layer.0), "the layer of that name is reused");
+    assert_eq!(s.doc().unwrap().doc.layers.len(), layers, "no layer is added");
+    let added = ids(&r);
+    assert_eq!(added.len(), 2);
+    for (i, id) in added.into_iter().enumerate() {
+        assert!(near(guide(&s, layer, id), board(&s, i).inflate(-12.0, -12.0)), "artboard {i}");
+    }
+    let l = s.doc().unwrap().doc.node(layer).unwrap().clone();
+    assert!(l.locked && !l.visible, "the layer keeps its lock and visibility");
+}
+
+#[test]
+fn listed_artboards_get_a_guide_each_and_a_guide_already_there_is_not_added_again() {
+    let mut s = session();
+    let r = s.execute(COMMAND, &json!({"offset": 5, "artboards": [1]})).unwrap();
+    let layer = NodeId(r["layer"].as_u64().unwrap());
+    let [id] = ids(&r)[..] else { panic!("one guide: {r}") };
+    assert!(near(guide(&s, layer, id), board(&s, 1).inflate(5.0, 5.0)));
+    // Again: nothing to add, and no undo step.
+    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let again = s.execute(COMMAND, &json!({"offset": 5, "artboards": [1, 1]})).unwrap();
+    assert_eq!(again, json!({"ids": [], "layer": layer.0, "skipped": 1}));
+    assert_eq!(steps(&s), n, "a run that adds nothing makes no step");
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &before) || *s.doc().unwrap().doc == *before);
+    // Both artboards: only the new one is added.
+    let both = s.execute(COMMAND, &json!({"offset": 5, "artboards": [0, 1]})).unwrap();
+    assert_eq!(both["skipped"], json!(1));
+    let [first] = ids(&both)[..] else { panic!("one guide: {both}") };
+    assert!(near(guide(&s, layer, first), board(&s, 0).inflate(5.0, 5.0)));
+    assert_eq!(steps(&s), n + 1);
+}
+
+#[test]
+fn a_guide_grouped_inside_the_layer_is_not_added_again() {
+    let mut s = session();
+    let r = s.execute(COMMAND, &json!({"offset": 5})).unwrap();
+    let layer = NodeId(r["layer"].as_u64().unwrap());
+    let [id] = ids(&r)[..] else { panic!("one guide: {r}") };
+    s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(layer).unwrap().children().unwrap().iter().any(|c| c.id == group));
+    assert!(d.node(group).unwrap().children().unwrap().iter().any(|c| c.id == id));
+    let (before, n) = (d.clone(), steps(&s));
+    let again = s.execute(COMMAND, &json!({"offset": 5})).unwrap();
+    assert_eq!(again, json!({"ids": [], "layer": layer.0, "skipped": 1}));
+    assert_eq!(steps(&s), n, "a run that adds nothing makes no step");
+    assert!(*s.doc().unwrap().doc == *before, "the document is unchanged");
+}
+
+#[test]
+fn release_guides_gives_back_a_rectangle_path() {
+    let mut s = session();
+    let r = s.execute(COMMAND, &json!({"offset": 3})).unwrap();
+    let [id] = ids(&r)[..] else { panic!("one guide: {r}") };
+    s.execute("view.guides.release", &json!({"ids": [id.0]})).unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+    assert!(matches!(n.kind, NodeKind::Path { guide: false, .. }));
+    assert!(near(n.geometric_bounds().unwrap(), board(&s, 0).inflate(3.0, 3.0)));
+}
+
+#[test]
+fn an_inset_that_leaves_no_width_or_height_and_bad_params_are_refused_without_a_change() {
+    let mut s = session();
+    let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+    // The second artboard is 100 pt tall: an inset of 50 leaves it no height.
+    for p in [
+        json!({"offset": -50, "all": true}),
+        json!({"offset": -200}),
+        json!({"offset": "9 pt"}),
+        json!({"offset": 1_000_001}),
+        json!({"offset": -1e308}),
+        json!({"all": 1}),
+        json!({"all": true, "artboards": [0]}),
+        json!({"artboards": []}),
+        json!({"artboards": [2]}),
+        json!({"artboards": [-1]}),
+        json!({"artboards": [0.5]}),
+        json!({"artboards": "0"}),
+    ] {
+        assert!(s.execute(COMMAND, &p).is_err(), "{p}");
+    }
+    assert_eq!(steps(&s), n);
+    assert!(*s.doc().unwrap().doc == *before, "the document is unchanged");
+    let e = s.execute(COMMAND, &json!({"offset": -150})).unwrap_err().to_string();
+    assert!(e.contains("no width or height"), "{e}");
+}
+
+#[test]
+fn a_guide_past_the_edge_of_the_canvas_is_refused() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 3_999_000, "y": 0, "width": 500, "height": 100})).unwrap();
+    let n = steps(&s);
+    let e = s.execute(COMMAND, &json!({"offset": 600, "artboards": [2]})).unwrap_err().to_string();
+    assert!(e.contains("past the edge of the canvas"), "{e}");
+    assert_eq!(steps(&s), n);
+    s.execute(COMMAND, &json!({"offset": 400, "artboards": [2]})).unwrap();
+}
+
+#[test]
+fn it_is_off_without_artboards() {
+    let mut s = session();
+    let enabled = |s: &Session| s.commands().into_iter().find(|c| c.id == COMMAND).unwrap().enabled;
+    assert!(enabled(&s));
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards.clear();
+    assert!(!enabled(&s));
+    assert!(s.execute(COMMAND, &json!({})).is_err());
+}

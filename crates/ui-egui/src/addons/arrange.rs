@@ -1,7 +1,8 @@
 //! Arrange Tools in the interface: its submenu (Object › Plug-ins › Arrange Tools); the dialogs of
-//! Arrange in Grid, Replace with Top Object, Set Size of Each, Randomize Opacity and Sort Objects,
-//! which preview on the canvas and run their `addon.arrange.*` command on OK; Group Overlapping
-//! Objects; and Zoom to Selection ([`ZOOM`]), which fits the active view to the selection.
+//! Arrange in Grid, Replace with Top Object, Set Size of Each, Randomize Opacity, Sort Objects and
+//! Add Artboard Guides, which preview on the canvas and run their `addon.arrange.*` command on OK;
+//! Group Overlapping Objects; and Zoom to Selection ([`ZOOM`]), which fits the active view to the
+//! selection.
 
 use std::borrow::Cow;
 
@@ -26,14 +27,18 @@ const REPLACE: &str = "addon.arrange.replace";
 const SIZE: &str = "addon.arrange.size";
 const OPACITY: &str = "addon.arrange.randomizeOpacity";
 const SORT: &str = "addon.arrange.sort";
+const GUIDES: &str = "addon.arrange.artboardGuides";
 /// Each dialog's command and heading.
-const DIALOGS: [(&str, &str); 5] = [
+const DIALOGS: [(&str, &str); 6] = [
     (GRID, "Arrange in Grid"),
     (REPLACE, "Replace with Top Object"),
     (SIZE, "Set Size of Each"),
     (OPACITY, "Randomize Opacity"),
     (SORT, "Sort Objects"),
+    (GUIDES, "Add Artboard Guides"),
 ];
+/// The artboards Add Artboard Guides puts guides around: `all` false or true.
+const SCOPES: [(&str, &str); 2] = [("active", "Active Artboard"), ("all", "All Artboards")];
 /// The widths and heights Set Size of Each takes (pt), and the gaps Arrange in Grid takes.
 const SIZES: std::ops::RangeInclusive<f64> = 0.001..=1e6;
 const GAPS: std::ops::RangeInclusive<f64> = -1e6..=1e6;
@@ -63,6 +68,7 @@ pub fn menu() -> Vec<Node> {
         cp("Group Overlapping Objects", "addon.arrange.groupOverlapping", json!({})),
         c("Randomize Opacity…", OPACITY),
         c("Sort Objects…", SORT),
+        c("Add Artboard Guides…", GUIDES),
         Sep,
         cp("Zoom to Selection", ZOOM, json!({})),
     ]
@@ -73,6 +79,7 @@ static REPLACE_SPEC: Spec = Spec { command: REPLACE, params: replace_params, fou
 static SIZE_SPEC: Spec = Spec { command: SIZE, params: size_params, found: None };
 static OPACITY_SPEC: Spec = Spec { command: OPACITY, params: opacity_params, found: None };
 static SORT_SPEC: Spec = Spec { command: SORT, params: sort_params, found: None };
+static GUIDES_SPEC: Spec = Spec { command: GUIDES, params: guides_params, found: None };
 
 /// The dialog over `rows`, titled by the heading of `command`.
 fn dialog<'a>(command: &str, rows: Vec<Param>) -> ParamDialog<'a> {
@@ -152,6 +159,11 @@ fn sort_rows() -> Vec<Param> {
     ]
 }
 
+fn guides_rows(lengths: LengthUnits) -> Vec<Param> {
+    // More than 0 outside the artboard, less than 0 inside it.
+    vec![length("offset", "Offset:", 0.0, GAPS, lengths), choice("scope", "Artboards:", &SCOPES, "active")]
+}
+
 fn grid_params(fields: &DialogFields) -> Value {
     Value::Object(form::json_of(&grid_rows(POINTS), fields))
 }
@@ -181,6 +193,18 @@ fn sort_params(fields: &DialogFields) -> Value {
     Value::Object(form::json_of(&sort_rows(), fields))
 }
 
+/// Add Artboard Guides' offset, and `all` for All Artboards, else the artboard active when the dialog opened.
+fn guides_params(fields: &DialogFields) -> Value {
+    let mut params = form::json_of(&guides_rows(POINTS), fields);
+    let all = fields.text("scope") == Some("all");
+    params.remove("scope");
+    if all {
+        params.remove("artboard");
+    }
+    params.insert("all".into(), json!(all));
+    Value::Object(params)
+}
+
 /// Opens the dialog of command `id` on the active document; `None` for another command and without a document.
 pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, String>> {
     let &(command, _) = DIALOGS.iter().find(|(command, _)| *command == id)?;
@@ -207,6 +231,11 @@ pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, S
                 "by": "area", "apply": "stacking", "order": "ascending", "distribute": false, "seed": st.revision % SEEDS, "scaleStrokes": strokes,
             }),
         ),
+        // The view's active artboard when the dialog opens (not shown), which Preview and OK pass as the command's `artboard`.
+        GUIDES => (
+            guides_rows(lengths),
+            json!({ "offset": 0, "scope": "active", "artboard": crate::panels::artboards::selected(app, st.doc.artboards.len()) }),
+        ),
         // The first selected object's size, as the command measures it (a side it lacks: the least).
         _ => {
             let (w, h) = st.selection.objects.first().and_then(|id| app.session.transform_box(&[*id])).map_or((100.0, 100.0), |b| {
@@ -229,6 +258,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, S
             dialog(OPACITY, opacity_rows()).ok_enabled(min <= max).values(Bind::bound(fields))
         }),
         SORT => super::dialogs::open(app, &SORT_SPEC, fields, |fields| dialog(SORT, sort_rows()).values(Bind::bound(fields))),
+        GUIDES => super::dialogs::open(app, &GUIDES_SPEC, fields, move |fields| dialog(GUIDES, guides_rows(lengths)).values(Bind::bound(fields))),
         _ => super::dialogs::open(app, &SIZE_SPEC, fields, move |fields| {
             let either = fields.bool("widthOn").unwrap_or(true) || fields.bool("heightOn").unwrap_or(true);
             dialog(SIZE, size_rows(lengths)).ok_enabled(either).ok_reason(tl!("Tick Width or Height.").into()).values(Bind::bound(fields))

@@ -5,9 +5,11 @@
 //! sizes are measured and set as `object.setBounds` does. Group Overlapping Objects groups the
 //! objects whose visual bounds overlap, Randomize Opacity gives each selected object a random
 //! opacity, and Sort Objects sorts the selected objects by one attribute and gives them another in
-//! that order. Its submenu (Object › Plug-ins › Arrange Tools), its dialogs and Zoom to Selection
-//! (a view command) are the UI's.
+//! that order. Add Artboard Guides puts a rectangular guide around artboards ([`artboard_guides`]).
+//! Its submenu (Object › Plug-ins › Arrange Tools), its dialogs and Zoom to Selection (a view
+//! command) are the UI's.
 
+mod artboard_guides;
 #[cfg(test)]
 mod tests;
 
@@ -107,6 +109,9 @@ pub fn specs() -> Vec<CommandSpec> {
             sort
         ),
     ]
+    .into_iter()
+    .chain(artboard_guides::specs())
+    .collect()
 }
 
 /// Exactly two objects are selected (Swap Objects).
