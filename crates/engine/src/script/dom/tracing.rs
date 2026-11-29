@@ -39,11 +39,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use vectorcraft_js::{Data, HostClass, HostError, HostMember, host_ref, host_ref_parts};
+use vectorcraft_js::{Data, HostClass, HostError, HostMember, MemberInfo, host_ref, host_ref_parts};
 
 use super::{
-    Answer, Host, Item, Link, STALE_ITEM, arg, boolean, class, command, command_value, edit_item, find_doc, float, get, id_of, item_of, item_ref,
-    method, named, num, number, on_doc, property, text, typename_of, whole, with_doc,
+    Answer, Described, Host, Item, Link, STALE_ITEM, arg, boolean, class, command, command_value, edit_item, float, get, item_of, item_ref, method,
+    named, node_of, num, number, on_doc, property, returns, text, typed, typename_of, whole, with_doc,
 };
 use crate::doc::{Node, TraceView};
 use crate::{NodeId, NodeKind};
@@ -179,27 +179,27 @@ fn result_id(v: &Value, key: &str) -> Option<NodeId> {
 
 /// The Image Trace object, its document and the id its handle holds, of the `cls` (`TracingObject`
 /// or `TracingOptions`) `d` names. It must still be an Image Trace object of its document.
-fn tracing_of(h: &Host, d: &Data, cls: &str) -> Result<(Item, [f64; 4]), HostError> {
+fn tracing_of(h: &Host, d: &Data, cls: &str) -> Result<(Item, [f64; 5]), HostError> {
     let Some((c, handle)) = host_ref_parts(d).filter(|(c, _)| *c == cls) else {
         return Err(HostError::Type(format!("this is not a {cls}")));
     };
-    let &[run, uid, high, low] = handle.as_slice() else { return Err(HostError::Type(format!("this is not a {c}"))) };
-    let doc = find_doc(h, run, uid).ok_or_else(stale)?;
-    let id = follow(h, doc.uid, id_of(high, low).ok_or_else(stale)?);
+    let &[run, uid, high, low, reverts] = handle.as_slice() else { return Err(HostError::Type(format!("this is not a {c}"))) };
+    let (doc, id) = node_of(h, &handle).ok_or_else(stale)?;
+    let id = follow(h, doc.uid, id);
     let live = with_doc(h, doc, |_, st| st.doc.node(id).is_some_and(crate::cmd::is_trace_group));
     if !live {
         return Err(stale());
     }
-    Ok((Item { doc, id }, [run, uid, high, low]))
+    Ok((Item { doc, id }, [run, uid, high, low, reverts]))
 }
 
 /// The `PluginItem` `this` names, with the handle numbers its `tracing` keeps.
-fn plugin_of(h: &Host, a: &[Data]) -> Result<(Item, [f64; 4]), HostError> {
+fn plugin_of(h: &Host, a: &[Data]) -> Result<(Item, [f64; 5]), HostError> {
     match host_ref_parts(arg(a, 0)) {
         Some(("PluginItem", handle)) => {
             let item = item_of(h, arg(a, 0))?;
             match handle.as_slice() {
-                &[run, uid, high, low] => Ok((item, [run, uid, high, low])),
+                &[run, uid, high, low, reverts] => Ok((item, [run, uid, high, low, reverts])),
                 _ => Err(HostError::Type("this is not a PluginItem".into())),
             }
         }
@@ -681,7 +681,7 @@ fn options_store(h: &Host, a: &[Data]) -> Answer {
 
 /// A member of `TracingOptions` with no VectorCraft setting: reading and assigning it both throw,
 /// after the check that the tracing `this` names is still there.
-fn missing(link: &Link, name: &'static str) -> (String, HostMember) {
+fn missing(link: &Link, name: &'static str) -> Described {
     let message = not_implemented("TracingOptions", name);
     let l = link.clone();
     let f: vectorcraft_js::HostFunction = std::rc::Rc::new(move |a: Vec<Data>| {
@@ -690,52 +690,54 @@ fn missing(link: &Link, name: &'static str) -> (String, HostMember) {
         tracing_of(&h, arg(&a, 0), "TracingOptions")?;
         Err(HostError::Error(message.clone()))
     });
-    (name.to_string(), HostMember::Property { get: f.clone(), set: f })
+    (name.to_string(), HostMember::Property { get: f.clone(), set: f }, MemberInfo { unavailable: true, ..MemberInfo::default() })
 }
 
 /// Adds `trace()` to the `PlacedItem` and `RasterItem` classes in `classes`.
 pub(super) fn add_trace(classes: &mut [HostClass], l: &Link) {
     for c in classes.iter_mut() {
-        match c.name.as_str() {
-            "PlacedItem" => c.members.push(("trace".into(), method(l, placed_trace))),
-            "RasterItem" => c.members.push(("trace".into(), method(l, raster_trace))),
-            _ => {}
-        }
+        let f: super::Member = match c.name.as_str() {
+            "PlacedItem" => placed_trace,
+            "RasterItem" => raster_trace,
+            _ => continue,
+        };
+        c.members.push(("trace".into(), method(l, f)));
+        c.info.push(("trace".into(), returns("PluginItem", &[])));
     }
 }
 
 /// `PluginItem`, after `PageItem`, `TracingObject` and `TracingOptions`.
 pub(super) fn classes(l: &Link) -> Vec<HostClass> {
-    let plugin = named(vec![("isTracing", get(l, plugin_is_tracing)), ("tracing", get(l, plugin_tracing))]);
+    let plugin = named(vec![("isTracing", get(l, plugin_is_tracing), typed("boolean")), ("tracing", get(l, plugin_tracing), typed("TracingObject"))]);
     let tracing = named(vec![
-        ("typename", typename_of("TracingObject")),
-        ("anchorCount", get(l, tracing_anchors)),
-        ("areaCount", get(l, tracing_areas)),
-        ("imageResolution", get(l, tracing_resolution)),
-        ("parent", get(l, tracing_parent)),
-        ("pathCount", get(l, tracing_paths)),
-        ("sourceArt", get(l, tracing_source)),
-        ("tracingOptions", get(l, tracing_options)),
-        ("usedColorCount", get(l, tracing_colors)),
-        ("expandTracing", method(l, tracing_expand)),
-        ("releaseTracing", method(l, tracing_release)),
+        ("typename", typename_of("TracingObject"), typed("string")),
+        ("anchorCount", get(l, tracing_anchors), typed("number")),
+        ("areaCount", get(l, tracing_areas), typed("number")),
+        ("imageResolution", get(l, tracing_resolution), typed("number")),
+        ("parent", get(l, tracing_parent), typed("PluginItem")),
+        ("pathCount", get(l, tracing_paths), typed("number")),
+        ("sourceArt", get(l, tracing_source), typed("PageItem")),
+        ("tracingOptions", get(l, tracing_options), typed("TracingOptions")),
+        ("usedColorCount", get(l, tracing_colors), typed("number")),
+        ("expandTracing", method(l, tracing_expand), returns("GroupItem", &[("viewed", "boolean")])),
+        ("releaseTracing", method(l, tracing_release), returns("PageItem", &[])),
     ]);
     let mut options = named(vec![
-        ("typename", typename_of("TracingOptions")),
-        ("parent", get(l, options_parent)),
-        ("preset", get(l, options_preset)),
-        ("tracingMode", property(l, options_mode, options_set_mode)),
-        ("threshold", property(l, options_threshold, options_set_threshold)),
-        ("fills", property(l, options_fills, options_set_fills)),
-        ("strokes", property(l, options_strokes, options_set_strokes)),
-        ("maxColors", property(l, options_max_colors, options_set_max_colors)),
-        ("palette", property(l, options_palette, options_set_palette)),
-        ("ignoreWhite", property(l, options_ignore_white, options_set_ignore_white)),
-        ("minArea", property(l, options_min_area, options_set_min_area)),
-        ("viewRaster", property(l, options_view_raster, options_set_view_raster)),
-        ("viewVector", property(l, options_view_vector, options_set_view_vector)),
-        ("loadFromPreset", method(l, options_load)),
-        ("storeToPreset", method(l, options_store)),
+        ("typename", typename_of("TracingOptions"), typed("string")),
+        ("parent", get(l, options_parent), typed("TracingObject")),
+        ("preset", get(l, options_preset), typed("string")),
+        ("tracingMode", property(l, options_mode, options_set_mode), typed("TracingModeType")),
+        ("threshold", property(l, options_threshold, options_set_threshold), MemberInfo { min: Some(0.0), max: Some(255.0), ..typed("number") }),
+        ("fills", property(l, options_fills, options_set_fills), typed("boolean")),
+        ("strokes", property(l, options_strokes, options_set_strokes), typed("boolean")),
+        ("maxColors", property(l, options_max_colors, options_set_max_colors), MemberInfo { min: Some(2.0), max: Some(256.0), ..typed("number") }),
+        ("palette", property(l, options_palette, options_set_palette), typed("string")),
+        ("ignoreWhite", property(l, options_ignore_white, options_set_ignore_white), typed("boolean")),
+        ("minArea", property(l, options_min_area, options_set_min_area), typed("number")),
+        ("viewRaster", property(l, options_view_raster, options_set_view_raster), typed("ViewRasterType")),
+        ("viewVector", property(l, options_view_vector, options_set_view_vector), typed("ViewVectorType")),
+        ("loadFromPreset", method(l, options_load), returns("boolean", &[("presetName", "string")])),
+        ("storeToPreset", method(l, options_store), returns("boolean", &[("presetName", "string")])),
     ]);
     options.extend(NOT_IMPLEMENTED.iter().map(|m| missing(l, m)));
     vec![

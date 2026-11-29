@@ -117,7 +117,7 @@ const INSIDE: &[(&str, &str)] = &[
          defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
          defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace groupItems \
          groupItems= height layers layers= name pageItems paragraphStyles parent pathItems placedItems rasterItems \
-         rulerOrigin rulerOrigin= rulerUnits saveAs saveAs= scaleFactor selection selection= stories swatches swatches= \
+         rulerOrigin rulerOrigin= rulerUnits saveAs scaleFactor selection selection= stories swatches swatches= \
          symbols symbols= tags textFrames toString typename views width",
     ),
     ("Views.", "prototype"),

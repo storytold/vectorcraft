@@ -3165,8 +3165,8 @@ through `$`:
   item before the value, so a stale item throws `Stale page item` whatever the value. Assigning `matrix` to an `add()`
   result without a file throws `PlacedItem.file is required` whatever the value, and assigning `file` to one checks
   the file and places the image. A run keeps at most 1,024 `placedItems.add()` results, and one that was not given a
-  file is dropped at the end of the run. `contentVariable`, `colorants`, `colorize` and `overprint` are not available
-  yet.
+  file is dropped at the end of the run. `contentVariable` works as the variables paragraph below describes, and
+  `colorants`, `colorize` and `overprint` are not available yet.
 - `PlacedItem.trace()` and `RasterItem.trace()` trace the image with `imageTrace.make` and the Default preset and
   return the Image Trace object as a `PluginItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PluginItem/), whose
   `isTracing` is `true` and whose `tracing` is its `TracingObject`

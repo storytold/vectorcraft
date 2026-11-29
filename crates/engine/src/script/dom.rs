@@ -575,12 +575,9 @@ fn item_of(h: &Host, d: &Data) -> std::result::Result<Item, HostError> {
     };
     let (doc, id) = match handle.as_slice() {
         [_, _, _, _, _] => node_of(h, &handle).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?,
-        &[run, uid, _, _, reverts, slot] => {
-            let doc = find_doc(h, run, uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
-            if h.session.borrow().documents().get(doc.index).map(|st| st.reverts) != whole(reverts) {
-                return Err(HostError::Error(STALE_ITEM.into()));
-            }
-            (doc, images::pending_id(h, run, uid, slot)?)
+        &[run, uid, _, _, _, slot] => {
+            let id = images::pending_id(h, run, uid, slot)?;
+            (find_doc(h, run, uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?, id)
         }
         _ => return Err(HostError::Type("this is not a page item".into())),
     };
@@ -2972,9 +2969,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     document.extend(defaults::document_members(l));
     document.extend(text::styles::doc_members(l));
-    document.extend(
-        ["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer", "close"].into_iter().map(|m| later(l, "Document", m)),
-    );
+    document
+        .extend(["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer", "close"].into_iter().map(|m| later(l, "Document", m)));
     document.extend(save_open::document_members(l));
     document.extend(images::document_members(l));
     document.extend(variables::document_members(l));

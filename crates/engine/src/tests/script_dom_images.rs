@@ -101,6 +101,24 @@ fn placed_add_file_links_one_image() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A `placedItems.add()` result made before File › Revert is stale, as the document's other objects
+/// are, and places nothing.
+#[test]
+fn a_placed_items_add_result_is_stale_after_a_revert() {
+    let base = folder("add-revert");
+    let png = base.join("main/a.png");
+    std::fs::write(&png, gray_png(4, 2)).unwrap();
+    let mut s = session();
+    s.execute("document.save", &json!({"path": base.join("main/saved.vectorcraft").to_string_lossy()})).unwrap();
+    let assign = format!("p.file = new File('{}')", js_path(&png));
+    for read in ["p.file", assign.as_str()] {
+        let e = failure(&mut s, &base, &format!("var p = app.activeDocument.placedItems.add(); vc.run('file.revert'); {read};"));
+        assert!(e.contains("Stale page item"), "{read}: {e}");
+    }
+    assert!(images(&s).is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn placed_file_refuses_bad_values_without_changing_the_document() {
     let base = folder("bad");
