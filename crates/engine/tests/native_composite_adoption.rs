@@ -1310,12 +1310,12 @@ fn native_symbol_override_patterns_keep_incoming_font_meaning() {
     let pattern = pattern_in_symbol(&source, &inner);
     let base = source.symbols.iter_mut().find(|definition| definition.name == inner).unwrap();
     base.dynamic = true;
-    std::sync::Arc::make_mut(&mut base.art).appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+    std::sync::Arc::make_mut(&mut base.art).appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0).into();
     std::sync::Arc::make_mut(&mut source.layers[0]).children_mut().unwrap().clear();
     let mut instance = Node::new(source.alloc_id(), NodeKind::SymbolInstance {
         symbol: inner.clone(), xf: Affine::translate((40.0, 40.0)) * Affine::scale(0.1),
     });
-    instance.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+    instance.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
     instance.extras_mut().symbol_overrides.push(SymbolOverride {
         path: vec![],
         fill: Some(vectorcraft_doc::pattern::pattern_paint(&pattern)),
