@@ -36,7 +36,12 @@ fn ctx() -> egui::Context {
 
 /// One whole app frame at `time`; returns the named nodes it drew.
 fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, events: Vec<Event>) -> Nodes {
-    let input = RawInput { time: Some(time), events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)), ..Default::default() };
+    frame_in(app, ctx, SCREEN, time, events)
+}
+
+/// [`frame`] in a window of `size`.
+fn frame_in(app: &mut VectorcraftApp, ctx: &egui::Context, size: egui::Vec2, time: f64, events: Vec<Event>) -> Nodes {
+    let input = RawInput { time: Some(time), events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
     let out = crate::testing::app_frame(app, ctx, input);
     let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
     nodes
@@ -580,6 +585,74 @@ fn the_add_tool_menu_fills_a_new_toolbar_without_a_drag() {
     click(&mut app, &ctx, 31.0, items(&nodes, "Lasso Tool")[0].center());
     assert_eq!(held(&app, "Mine"), [["magicWand"]]);
     assert_eq!(slots(&app), shipped);
+}
+
+/// A toolbar named Mine, made with New Toolbar, that holds 21 tools, drawn in a window of `size`;
+/// returns its + button.
+fn long_toolbar(app: &mut VectorcraftApp, ctx: &egui::Context, size: egui::Vec2) -> Rect {
+    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    let tools = ["lasso", "magicWand", "ellipse", "polygon", "star", "pencil", "smooth", "eraser", "scissors", "knife", "paintbrush"];
+    let tools = tools.iter().chain(&["blobBrush", "pen", "curvature", "width", "warp", "rotate", "scale", "shear", "zoom", "hand"]);
+    let bar = crate::custom_toolbars::find_mut(&mut app.ui, "Mine").unwrap();
+    bar.slots = tools.map(|t| vec![t.to_string()]).collect();
+    frame_in(app, ctx, size, 0.0, vec![]);
+    let nodes = frame_in(app, ctx, size, 0.1, vec![]);
+    inside(&nodes, ADD, one(&nodes, "Mine"))
+}
+
+/// The open Add Tool… menu: the Add Tool… node larger than the + button.
+fn add_menu_rect(nodes: &Nodes, plus: Rect) -> Option<Rect> {
+    named(nodes, ADD).into_iter().filter(|r| r.area() > plus.area()).max_by(|a, b| a.area().total_cmp(&b.area()))
+}
+
+/// Opens the Add Tool… menu from `plus` in a window of `size`, then moves the pointer down its rows
+/// for 16 frames; returns where the menu opened and, for each of those frames, whether it was open
+/// and where it was.
+fn point_down_the_add_menu(app: &mut VectorcraftApp, ctx: &egui::Context, size: egui::Vec2, plus: Rect) -> (Rect, Vec<(bool, Option<Rect>)>) {
+    frame_in(app, ctx, size, 1.0, vec![Event::PointerMoved(plus.center()), button(plus.center(), true)]);
+    frame_in(app, ctx, size, 1.05, vec![button(plus.center(), false)]);
+    frame_in(app, ctx, size, 1.5, vec![]);
+    let nodes = frame_in(app, ctx, size, 1.6, vec![]);
+    let opened = add_menu_rect(&nodes, plus).expect("the menu is open");
+    let mut seen = vec![];
+    for k in 0..16u8 {
+        let at = pos2(opened.center().x, opened.top() + 12.0 + f32::from(k) * 20.0);
+        let nodes = frame_in(app, ctx, size, 2.0 + 0.05 * f64::from(k), vec![Event::PointerMoved(at)]);
+        let menu = add_menu_rect(&nodes, plus);
+        seen.push((menu.is_some(), menu));
+    }
+    (opened, seen)
+}
+
+/// On a toolbar made with New Toolbar that holds many tools, the + button sits low in the window,
+/// with less room under it than the Add Tool… menu needs. The menu then opens above the button and
+/// stays where it opened, as tall as it opened, while the pointer moves down its rows.
+#[test]
+fn the_add_tool_menu_stays_put_under_a_long_toolbar() {
+    let mut app = app();
+    let ctx = ctx();
+    let size = vec2(1000.0, 800.0);
+    let plus = long_toolbar(&mut app, &ctx, size);
+    assert!(plus.bottom() > size.y * 0.6, "the + button is low in the window: {plus:?}");
+    let (opened, seen) = point_down_the_add_menu(&mut app, &ctx, size, plus);
+    assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(opened), "the menu at {opened:?} is inside the window");
+    assert!(opened.bottom() <= plus.top(), "the menu at {opened:?} opens above the + button at {plus:?}");
+    assert!(seen.iter().all(|s| *s == (true, Some(opened))), "opened at {opened:?}, then {seen:?}");
+}
+
+/// With the + button of the same toolbar in the middle of a taller window, the Add Tool… menu opens
+/// below the button and stays there, as tall as it opened, while the pointer moves down its rows.
+#[test]
+fn the_add_tool_menu_stays_put_below_a_button_mid_window() {
+    let mut app = app();
+    let ctx = ctx();
+    let size = vec2(1000.0, 2400.0);
+    let plus = long_toolbar(&mut app, &ctx, size);
+    assert!((size.y * 0.3..size.y * 0.7).contains(&plus.center().y), "the + button is in the middle of the window: {plus:?}");
+    let (opened, seen) = point_down_the_add_menu(&mut app, &ctx, size, plus);
+    assert!(Rect::from_min_size(Pos2::ZERO, size).contains_rect(opened), "the menu at {opened:?} is inside the window");
+    assert!(opened.top() >= plus.bottom(), "the menu at {opened:?} opens below the + button at {plus:?}");
+    assert!(seen.iter().all(|s| *s == (true, Some(opened))), "opened at {opened:?}, then {seen:?}");
 }
 
 /// A click on another toolbar's ••• button takes the drawer there, whichever was made first.
