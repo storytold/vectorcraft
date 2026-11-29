@@ -556,15 +556,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let drop_art = move || DropAction::<PanelDrag>::new(move |p| p.artwork_for(uid, reverts).is_some());
     let dropped = if st.doc.assets.is_empty() {
-        // The empty state takes its own height with the settings under it, and the column scrolls when the panel is
-        // shorter than both.
+        // The drop area fills the room above the settings and keeps the notice's content height in a scrolling column.
         let footed = Stack::new().fill().footer(|ui, _| bar_part(ui));
         let zone = footed.show(ui, |ui, _| {
             Stack::new()
+                .label(tl!("Asset Export"))
                 .fill()
                 .scroll(Scroll::vertical())
                 .show(ui, |ui, _| {
-                    let zone = drop_art().sizing(Sizing::FillWidth).show(ui, |ui, _| {
+                    let zone = drop_art().sizing(Sizing::Fill).show(ui, |ui, _| {
                         Notice::new(Tone::Neutral, tl!("Drag art here, or select it and click +. Hold Alt for one asset of several objects."))
                             .title(tl!("No assets"))
                             .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("share-2"))))

@@ -987,6 +987,25 @@ fn tile_menu_rename_opens_the_clicked_assets_inline_field() {
     assert_eq!(assets(&mut p.app())[0]["name"], "Renamed");
 }
 
+#[test]
+fn the_empty_panel_accepts_artwork_below_the_notice() {
+    let (app, _, [_, b]) = app(true);
+    let mut p = Panel::new(app, art_and_assets);
+    p.room(egui::vec2(244.0, 700.0));
+    p.frame();
+    p.frame();
+    let hint = p.painted("Drag art here, or select it and click +. Hold Alt for one asset of several objects.");
+    assert_eq!(hint.len(), 1);
+    let settings = p.painted("Export Settings");
+    assert_eq!(settings.len(), 1);
+    let to = egui::pos2(122.0, settings[0].top() - 40.0);
+    assert!(to.y > hint[0].bottom() + 40.0, "the drop at {to:?} is well below the notice {:?}", hint[0]);
+    p.drag_to("Dragged artwork", to, egui::Modifiers::NONE);
+    let list = assets(&mut p.app());
+    assert_eq!(list.len(), 1, "dropping below the notice collects artwork");
+    assert_eq!(list[0]["nodes"], json!([b]));
+}
+
 /// With no assets, a panel too short for the empty state and the settings under it draws the whole hint, above the
 /// settings, and scrolls; at the floating panel's first-open size and in a narrow panel alike.
 #[test]
@@ -998,8 +1017,14 @@ fn the_empty_state_hint_is_whole_in_a_short_panel() {
         p.room(room);
         p.frame();
         p.frame();
+        assert!(p.shows_role("Asset Export", craft::ui::contract::Role::GROUP), "the scroll region is named at {room:?}");
+        p.scroll_at(egui::pos2(room.x / 2.0, 60.0), 2000.0);
+        p.frame();
         let hint = p.painted(HINT);
         assert_eq!(hint.len(), 1, "the hint is drawn once at {room:?}: {:?}", p.texts());
+        let viewport = p.painted_clips(HINT);
+        assert_eq!(viewport.len(), 1, "the hint has one paint clip at {room:?}");
+        assert!(viewport[0].contains_rect(hint[0]), "the whole hint {:?} is inside the column's clip {:?} at {room:?}", hint[0], viewport[0]);
         assert_eq!(p.painted("No assets").len(), 1, "the title is drawn at {room:?}");
         let settings = p.painted("Export Settings");
         assert_eq!(settings.len(), 1, "the settings heading is drawn at {room:?}");
