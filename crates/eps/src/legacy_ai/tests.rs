@@ -533,16 +533,24 @@ fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
     let board = doc.artboards[0].rect;
     let there = Rect::new(board.x0 + llx, board.y0 + top - ury, board.x0 + urx, board.y0 + top - lly);
     let scale = 300.0 / (urx - llx).max(ury - lly).max(1.0);
-    let want = vectorcraft_render::Renderer::new().render_region(&as_printed(doc, o), there, scale, true);
+    // Images unsmoothed on both sides, as a RIP prints them: the program's image masks come in as
+    // plain images, which the canvas smooths, while the canvas keeps a black-and-white colorized
+    // image's pixels hard.
+    let opts = vectorcraft_render::RenderOptions {
+        background: Some([255, 255, 255, 255]),
+        skip_templates: true,
+        smooth_images: false,
+        ..Default::default()
+    };
+    let render = |d: &Document, r: Rect| vectorcraft_render::Renderer::new().render_region_with(d, r, scale, &opts);
+    let want = render(&as_printed(doc, o), there);
     let drew = match crate::import_with(bytes, false) {
         Ok(page) => {
             assert!(!page.preview, "read as its program");
-            vectorcraft_render::Renderer::new().render_region(&page.document, Rect::new(0.0, 0.0, urx - llx, ury - lly), scale, true)
+            render(&page.document, Rect::new(0.0, 0.0, urx - llx, ury - lly))
         }
         // A page that marks nothing (type alone): blank.
-        Err(e) if e.contains("draws nothing") => {
-            vectorcraft_render::Renderer::new().render_region(&Document::new(1.0, 1.0), Rect::new(0.0, 0.0, urx - llx, ury - lly), scale, true)
-        }
+        Err(e) if e.contains("draws nothing") => render(&Document::new(1.0, 1.0), Rect::new(0.0, 0.0, urx - llx, ury - lly)),
         Err(e) => panic!("the file doesn't run as PostScript: {e}"),
     };
     assert_eq!((drew.width, drew.height), (want.width, want.height));
