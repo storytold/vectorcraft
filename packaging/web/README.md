@@ -18,6 +18,12 @@ There is no server-side code. Upload the folder's contents anywhere that serves 
 > **community-maintained**: it is not built in CI or used for releases, so it can lag behind the
 > official web build above. Fixes are welcome.
 
+Docker with Buildx is required: the `Dockerfile` starts with `# syntax=docker/dockerfile:1` and
+uses `RUN --mount=type=cache`, which the classic builder cannot run, and `--load` is a Buildx
+option. Docker Desktop includes Buildx; with Docker Engine 23 and later it is the default builder
+(the `docker-buildx-plugin` package on Linux). On an older Engine, install that plugin or run
+`docker buildx install` once so `docker build` uses it. The Compose commands below need it too.
+
 From the repository root:
 
 ```sh

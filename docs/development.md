@@ -37,7 +37,12 @@ Any static file server works for `dist/web`, for example `python3 -m http.server
 
 URL flag: `?webgl` forces the WebGL2 backend.
 
-To build and serve the web app entirely in Docker, run from the repository root:
+To build and serve the web app entirely in Docker, run from the repository root. Docker with
+Buildx is required: the `Dockerfile` starts with `# syntax=docker/dockerfile:1` and uses
+`RUN --mount=type=cache`, which the classic builder cannot run, and `--load` is a Buildx option.
+Docker Desktop includes Buildx; with Docker Engine 23 and later it is the default builder (the
+`docker-buildx-plugin` package on Linux). On an older Engine, install that plugin or run
+`docker buildx install` once so `docker build` uses it.
 
 ```sh
 docker build --load -t vectorcraft-web:local .
