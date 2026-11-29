@@ -67,9 +67,9 @@ use vectorcraft_js::{Data, HostClass, HostError, HostItem, HostMember, MemberInf
 use vectorcraft_tools::params::gradient_params;
 
 use super::{
-    Answer, Coords, Described, Doc, Item, Link, NOT_FOUND, STALE_ITEM, arg, boolean, class, colors, command, command_value, coordinate, doc_of, edit_item,
-    editable, find_doc, float, frame, get, given, handle_of, id_of, id_parts, item_of, item_rect, later, method, named, num, number, on_doc, pair,
-    point, point_get, point_method, point_property, property, returns, this_doc, typed, whole, with_doc,
+    Answer, Coords, Described, Doc, Item, Link, NOT_FOUND, STALE_ITEM, arg, boolean, class, colors, command, command_value, coordinate, doc_of,
+    edit_item, editable, find_doc, float, frame, get, given, handle_of, id_of, id_parts, item_of, item_rect, later, method, named, num, number,
+    on_doc, pair, point, point_get, point_method, point_property, property, returns, this_doc, typed, whole, with_doc,
 };
 use crate::{DocState, NodeId, NodeKind};
 
@@ -1155,8 +1155,9 @@ fn path_rotate(h: &super::Host, a: &[Data]) -> Answer {
     let place = about_name(arg(a, 6))?;
     let mut params = json!({"angle": angle});
     transform_options(a, 2, &mut params)?;
-    if angle.rem_euclid(360.0) != 0.0 {
-        let (r, _) = item_rect(h, item, false)?;
+    if angle.rem_euclid(360.0) != 0.0
+        && let (Some(r), _) = item_rect(h, item, false)?
+    {
         let origin = about(h, item, place, r)?;
         params["origin"] = json!([origin.x, origin.y]);
         edit_path(h, item, "object.rotate", params)?;
@@ -1185,8 +1186,9 @@ fn path_resize(h: &super::Host, a: &[Data]) -> Answer {
     if new_width.is_some_and(|w| w > MAX_STROKE_WIDTH) {
         return Err(HostError::Range("changeLineWidths would make the stroke weight more than 1000 points".into()));
     }
-    if sx != 100.0 || sy != 100.0 {
-        let (r, _) = item_rect(h, item, false)?;
+    if (sx != 100.0 || sy != 100.0)
+        && let (Some(r), _) = item_rect(h, item, false)?
+    {
         let origin = about(h, item, place, r)?;
         params["origin"] = json!([origin.x, origin.y]);
         edit_path(h, item, "object.scale", params)?;
@@ -1637,7 +1639,12 @@ fn pt_remove(h: &super::Host, a: &[Data]) -> Answer {
 pub(super) fn path_item_members(l: &Link) -> Vec<Described> {
     let transform = |first: &[(&'static str, &'static str)]| {
         let mut args: Vec<(&str, &str)> = first.to_vec();
-        args.extend([("changePositions", "boolean"), ("changeFillPatterns", "boolean"), ("changeFillGradients", "boolean"), ("changeStrokePattern", "boolean")]);
+        args.extend([
+            ("changePositions", "boolean"),
+            ("changeFillPatterns", "boolean"),
+            ("changeFillGradients", "boolean"),
+            ("changeStrokePattern", "boolean"),
+        ]);
         args
     };
     let mut resize = transform(&[("scaleX", "number"), ("scaleY", "number")]);

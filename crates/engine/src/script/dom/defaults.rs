@@ -192,18 +192,10 @@ pub(super) fn document_members(l: &Link) -> Vec<Described> {
     named(vec![
         ("defaultFillColor", property(l, |h, a| default_color(h, a, true), |h, a| set_default_color(h, a, true)), typed("Color")),
         ("defaultFilled", property(l, |h, a| default_painted(h, a, true), |h, a| set_default_painted(h, a, true)), typed("boolean")),
-        (
-            "defaultFillOverprint",
-            property(l, |h, a| default_overprint(h, a, true), |h, a| set_default_overprint(h, a, true)),
-            typed("boolean"),
-        ),
+        ("defaultFillOverprint", property(l, |h, a| default_overprint(h, a, true), |h, a| set_default_overprint(h, a, true)), typed("boolean")),
         ("defaultStrokeColor", property(l, |h, a| default_color(h, a, false), |h, a| set_default_color(h, a, false)), typed("Color")),
         ("defaultStroked", property(l, |h, a| default_painted(h, a, false), |h, a| set_default_painted(h, a, false)), typed("boolean")),
-        (
-            "defaultStrokeOverprint",
-            property(l, |h, a| default_overprint(h, a, false), |h, a| set_default_overprint(h, a, false)),
-            typed("boolean"),
-        ),
+        ("defaultStrokeOverprint", property(l, |h, a| default_overprint(h, a, false), |h, a| set_default_overprint(h, a, false)), typed("boolean")),
         (
             "defaultStrokeWidth",
             property(l, default_stroke_width, set_default_stroke_width),

@@ -172,7 +172,11 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "dashOffset needs a dash pattern"));
     }
     let nothing = fill.is_none() && stroke.is_none() && change.is_empty() && fill_overprint.is_none() && stroke_overprint.is_none();
-    if !nothing && !s.prefs.new_art_basic && !s.bucket_paints() && s.active().is_some_and(|st| !st.selection.subjects().is_empty()) {
+    if !nothing
+        && !s.prefs.new_art_basic
+        && !(s.tool_paints(false) && s.tool_paints(true))
+        && s.active().is_some_and(|st| !st.selection.subjects().is_empty())
+    {
         return Err(bad(
             C,
             "with New Art Has Basic Appearance off, new art takes the selected object's appearance: deselect it or turn the option on",
