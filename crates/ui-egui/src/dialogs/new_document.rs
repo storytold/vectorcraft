@@ -980,6 +980,10 @@ mod tests {
         canceled_detail_number("Height", "150");
     }
     #[test]
+    fn canceled_new_document_artboards_preserve_preset() {
+        canceled_detail_number("Artboards", "3");
+    }
+    #[test]
     fn canceled_new_document_bleed_preserves_preset() {
         canceled_detail_number("Top", "3");
     }
