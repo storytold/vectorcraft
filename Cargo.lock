@@ -8737,6 +8737,7 @@ dependencies = [
  "craft-psd",
  "craft-stream-codecs",
  "craft-tiff",
+ "craft-vectorcraft-format",
  "flate2",
  "image",
  "jpeg-encoder 0.6.1",

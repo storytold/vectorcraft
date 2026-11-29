@@ -36,6 +36,7 @@ pub(crate) mod marks;
 mod outline;
 mod overlays;
 pub(crate) mod panes;
+pub(crate) mod plugin_overlays;
 mod quick_pen_bar;
 mod quick_pen_wheel;
 mod raster;

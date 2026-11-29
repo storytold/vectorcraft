@@ -727,6 +727,52 @@ fn an_image_under_a_geometry_effect_keeps_its_color_and_smoothing() {
     assert_eq!(seen, vec![(n.extras().colorize.clone(), true, true)]);
 }
 
+/// Standard base64 of `bytes`, with padding: the form a live effect gives its overlay's data in.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0_u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            let sextet = ((n >> (18 - 6 * i)) & 63) as usize;
+            out.push(if i <= chunk.len() { char::from(ALPHABET[sextet]) } else { '=' });
+        }
+    }
+    out
+}
+
+/// A live effect's overlay shows only with its geometry. Geometry past the chain's budget is left
+/// out, as drawing leaves it out, and the canvas then shows no overlay for it (#3807's review).
+#[test]
+fn an_overlay_is_left_out_with_geometry_past_the_budget() {
+    use vectorcraft_plugins::overlay::{FORMAT, Line, Overlay};
+    const ID: &str = "test.effects.overlay.budget";
+    let overlay = Overlay { lines: vec![Line { color: [0, 0, 255, 255], width: 2.0, points: vec![[1.0, 1.0], [9.0, 9.0]] }] };
+    // The plug-in answers any path with one of 8 anchors, and shows a line.
+    let corners: Vec<Point> = (0..8).map(|i| Point::new(f64::from(i), f64::from(i % 2) * 5.0)).collect();
+    let eight = PathData::single(SubPath::polyline(&corners, true));
+    let output = json!({"objects": [{"path": eight}], "overlay": {"format": FORMAT, "data": base64(&overlay.encode())}});
+    let manifest = vectorcraft_plugins::wat::manifest(ID, "effect", "{}");
+    let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, &output.to_string())).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let effects = [fx(&vectorcraft_plugins::effect::effect_id(ID), json!({}))];
+    let square = PathData::single(SubPath::polyline(&[(0.0, 0.0), (9.0, 0.0), (9.0, 9.0), (0.0, 9.0)].map(|(x, y)| Point::new(x, y)), true));
+    let (bounds, ctx) = (square.bounds().unwrap(), GeomContext::default());
+    let shown = |budget: Budget| {
+        let mut overlays = Vec::new();
+        let path = crate::geometry::chain(&effects, &square, bounds, &ctx, budget, (None, Some(&mut overlays)));
+        (path, overlays.iter().map(|o| (**o).clone()).collect::<Vec<Overlay>>())
+    };
+    // Drawing runs the plug-in, which leaves its result in the cache the canvas reads.
+    assert_eq!(within(&effects, &square, Budget::EFFECTS), eight, "the plug-in's geometry, within the budget");
+    assert_eq!(shown(Budget::EFFECTS), (Some(eight.clone()), vec![overlay.clone()]), "the geometry fits: its overlay shows");
+    // A budget of the square's own 4 anchors: the plug-in's 8 don't fit, and the square stays.
+    let tight = Budget { anchors: 4, lines: usize::MAX };
+    assert_eq!(within(&effects, &square, tight), square, "drawing leaves the geometry out");
+    assert_eq!(shown(tight), (Some(square.clone()), vec![]), "and the canvas shows no overlay for it");
+    vectorcraft_plugins::registry::remove(ID);
+}
+
 /// What `effects` make of `path` within `budget`.
 fn within(effects: &[Effect], path: &PathData, budget: Budget) -> PathData {
     apply_geometry_within(effects, path, path.bounds().unwrap(), &GeomContext::default(), budget)
