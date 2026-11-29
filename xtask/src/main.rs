@@ -23,7 +23,7 @@ mod version;
 mod web_fonts;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 const USAGE: &str = "\
 usage: cargo xtask <command>
@@ -264,12 +264,63 @@ fn has_nextest() -> bool {
 /// The workspace's unit and integration tests, without examples (clippy still checks those).
 /// nextest runs each test in its own process, in parallel across all test binaries.
 fn cmd_test() -> Result<(), String> {
-    test_packages(&["--workspace".to_owned()], "--workspace")
+    test_packages(&["--workspace".to_owned()], "--workspace", None)
 }
 
-/// [`cmd_test`] for the packages `select` picks (`--workspace` or `-p` ids), shown as `shown`.
-fn test_packages(select: &[String], shown: &str) -> Result<(), String> {
+/// [`cmd_test`] for the packages `select` picks (`--workspace` or `-p` ids), shown as `shown`;
+/// with `part`, only that part's share of their tests (xtask/src/shards.rs), which needs nextest.
+fn test_packages(select: &[String], shown: &str, part: Option<shards::Part>) -> Result<(), String> {
     const TARGETS: [&str; 3] = ["--lib", "--bins", "--tests"];
+    if let Some(part) = part {
+        if !has_nextest() {
+            return Err(format!("cargo nextest run {shown}: a shard that runs part of a crate's tests needs cargo-nextest"));
+        }
+        let mut c = cargo();
+        c.args(["nextest", "list", "--color", "never", "--message-format", "json"]).args(select).args(TARGETS);
+        let out = c.stderr(Stdio::inherit()).output().map_err(|e| format!("cargo nextest list {shown}: failed to spawn: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("cargo nextest list {shown}: exited with {}", out.status));
+        }
+        let missing = part.missing_pins(&String::from_utf8_lossy(&out.stdout)).map_err(|e| format!("cargo nextest list {shown}: {e}"))?;
+        if !missing.is_empty() {
+            return Err(format!(
+                "cargo nextest list {shown}: no test has the full name of pinned test(s) {} (update `pinned` in xtask/src/shards.rs)",
+                missing.join(", ")
+            ));
+        }
+        let command = |args: Vec<String>| {
+            let mut c = cargo();
+            c.args(["nextest", "run"]).args(select).args(TARGETS).args(&args);
+            let quoted = args.iter().map(|a| if a.contains(' ') { format!("'{a}'") } else { a.clone() }).collect::<Vec<_>>().join(" ");
+            (c, format!("cargo nextest run {shown} --lib --bins --tests {quoted}"))
+        };
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let pinned_threads = part.pins().max(1).min(cpus.saturating_sub(1).max(1));
+        let counted_threads = if part.pins() == 0 { cpus } else { cpus.saturating_sub(pinned_threads).max(1) };
+        let mut runs = part.runs().into_iter();
+        let mut counted = runs.next().ok_or_else(|| format!("cargo nextest run {shown}: no counted run"))?;
+        counted.extend(["--test-threads".to_owned(), counted_threads.to_string()]);
+        let pinned = runs
+            .next()
+            .map(|mut args| {
+                args.extend(["--test-threads".to_owned(), pinned_threads.to_string()]);
+                let (mut c, what) = command(args);
+                eprintln!("$ {what}");
+                c.spawn().map(|child| (child, what.clone())).map_err(|e| format!("{what}: failed to spawn: {e}"))
+            })
+            .transpose()?;
+        let (c, what) = command(counted);
+        let counted_result = run(c, &what);
+        let pinned_result = match pinned {
+            None => Ok(()),
+            Some((mut child, what)) => match child.wait() {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(format!("{what}: exited with {status}")),
+                Err(e) => Err(format!("{what}: failed to wait: {e}")),
+            },
+        };
+        return counted_result.and(pinned_result);
+    }
     let mut c = cargo();
     if has_nextest() {
         c.args(["nextest", "run"]).args(select).args(TARGETS);
@@ -307,7 +358,8 @@ fn cmd_ci() -> Result<(), String> {
 
 /// `cargo xtask ci shard`: shard `GATE_SHARD` of `GATE_SHARDS` (1-based, as the shared gate
 /// workflow sets them). A test shard runs the shard checks, then the tests and doctests of its
-/// crates, and the i18n report where it tests vectorcraft-ui-egui. The checks shard runs every
+/// crates, and the i18n report where it tests vectorcraft-ui-egui; a part of a split runs its
+/// share of the tests, and only part 1 the doctests and the report. The checks shard runs every
 /// other `ci` step and the shard checks.
 fn cmd_ci_shard() -> Result<(), String> {
     let number = |key: &str| -> Result<usize, String> {
@@ -327,16 +379,22 @@ fn cmd_ci_shard() -> Result<(), String> {
     let checked = shards::run()?;
     let mut steps: Vec<Step> = Vec::new();
     match &checked[shard - 1] {
-        shards::Shard::Tests(crates) => {
+        shards::Shard::Tests(crates, part) => {
             let names = shards::names(crates);
-            eprintln!("ci shard {shard}/{count}: the tests of {names}");
+            let share = part.map(|p| format!(" (part {} of {})", p.index, p.split.parts())).unwrap_or_default();
+            eprintln!("ci shard {shard}/{count}: the tests of {names}{share}");
             let select = shards::select(crates);
             let shown = crates.iter().map(|m| format!("-p {}", m.name)).collect::<Vec<_>>().join(" ");
+            let part = *part;
             let (s, w) = (select.clone(), shown.clone());
-            steps.push(("test", Box::new(move || test_packages(&s, &w))));
+            steps.push(("test", Box::new(move || test_packages(&s, &w, part))));
+            // The doctests and the i18n report run once, on a split's first part.
+            let first = part.is_none_or(|p| p.is_first());
             let (s, w) = (select.clone(), shown.clone());
-            steps.push(("doctests", Box::new(move || doctest_packages(&s, &w))));
-            if crates.iter().any(|m| m.name == "vectorcraft-ui-egui") {
+            if first {
+                steps.push(("doctests", Box::new(move || doctest_packages(&s, &w))));
+            }
+            if first && crates.iter().any(|m| m.name == "vectorcraft-ui-egui") {
                 steps.push(("i18n-report", Box::new(move || i18n_report_packages(&select, &shown))));
             }
         }
@@ -361,7 +419,11 @@ fn cmd_ci_warm() -> Result<(), String> {
     let checked = shards::run()?;
     let mut steps: Vec<Step> = Vec::new();
     for shard in checked {
-        if let shards::Shard::Tests(crates) = shard {
+        // A split's later parts build the same tests as its first.
+        if let shards::Shard::Tests(crates, part) = shard {
+            if part.is_some_and(|p| !p.is_first()) {
+                continue;
+            }
             steps.push((
                 "build tests",
                 Box::new(move || {
