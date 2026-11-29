@@ -449,7 +449,8 @@ impl Build<'_> {
         }
         let (id, params) = (command.id.as_str(), &command.params);
         let (enabled, checked) = shown_state(self.app, id, params)?;
-        let mut state = CommandState::new().enabled(enabled).title(self.item_title(id, params, &item.label));
+        let title = self.item_title(id, params, &item.label);
+        let mut state = CommandState::new().enabled(enabled).title(title.clone());
         if let Some(on) = checked {
             state = state.checked(on);
         }
@@ -459,7 +460,7 @@ impl Build<'_> {
         } else if enabled {
             None
         } else {
-            Some(off_reason(self.app, &command, &self.item_title(id, params, &item.label)))
+            Some(off_reason(self.app, &command, &title))
         };
         if let Some(tip) = tip {
             state = state.hint(tip.clone());
@@ -469,6 +470,12 @@ impl Build<'_> {
         }
         self.states.set(command.clone(), state);
         self.refs.push((command.clone(), item.label.clone(), checked.is_some()));
+        // The bar draws a row's own label, not its state's title, so a row named after the app's state (Undo
+        // Rectangle, Last Effect: Drop Shadow) takes that name as its label, keeping the English one for its letter.
+        if title != item.label {
+            item.english.get_or_insert_with(|| item.label.clone());
+            item.label = title;
+        }
         Some(self.decorate(item, id, params))
     }
 
