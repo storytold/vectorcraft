@@ -39,11 +39,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use serde_json::{Map, Value, json};
-use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember};
+use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
 
 use super::{
-    Answer, Host, Link, MAX_TEXT_BYTES, NO_ACTIVE_DOCUMENT, arg, boolean, command, current, doc_ref, given, method, named, num, on_doc, property,
-    text, this_doc, whole,
+    Answer, Described, Host, Link, MAX_TEXT_BYTES, NO_ACTIVE_DOCUMENT, arg, boolean, command, current, doc_ref, given, method, named, num, on_doc,
+    property, returns, text, this_doc, typed, whole,
 };
 
 /// The most a scale factor of an export takes, in percent.
@@ -716,13 +716,19 @@ fn app_set_interaction(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The members these add to `Application`.
-pub(super) fn application_members(l: &Link) -> Vec<(String, HostMember)> {
-    named(vec![("open", method(l, app_open)), ("userInteractionLevel", property(l, app_interaction, app_set_interaction))])
+pub(super) fn application_members(l: &Link) -> Vec<Described> {
+    named(vec![
+        ("open", method(l, app_open), returns("Document", &[("file", "File"), ("documentColorSpace", "DocumentColorSpace"), ("options", "*")])),
+        ("userInteractionLevel", property(l, app_interaction, app_set_interaction), typed("UserInteractionLevel")),
+    ])
 }
 
 /// The members these add to `Document`.
-pub(super) fn document_members(l: &Link) -> Vec<(String, HostMember)> {
-    named(vec![("saveAs", method(l, doc_save_as)), ("exportFile", method(l, doc_export_file))])
+pub(super) fn document_members(l: &Link) -> Vec<Described> {
+    named(vec![
+        ("saveAs", method(l, doc_save_as), returns("undefined", &[("saveIn", "File"), ("options", "*")])),
+        ("exportFile", method(l, doc_export_file), returns("undefined", &[("exportFile", "File"), ("exportFormat", "ExportType"), ("options", "*")])),
+    ])
 }
 
 /// The option classes: each `new Name()` gives a record with its `typename` and the defaults its
@@ -735,7 +741,7 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
             current(&l)?.charge_call(64)?;
             Ok(fresh(c))
         });
-        HostClass { name: c.name.into(), parent: None, members: Vec::new(), index: None, construct: Some(f) }
+        HostClass { name: c.name.into(), parent: None, members: Vec::new(), info: Vec::new(), index: None, construct: Some(f) }
     })
     .collect()
 }

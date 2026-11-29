@@ -140,6 +140,19 @@ impl Panel {
         self.after();
     }
 
+    /// [`Panel::click_role`] on the zero-based `index`th control of `role` named `name`, where controls of one role share
+    /// the name (an In and an Out handle's Length).
+    pub(crate) fn click_role_nth(&mut self, name: &str, role: craft::ui::contract::Role, index: usize) {
+        self.frame();
+        let target = {
+            let tree = self.fixture.tree();
+            self.fixture.by_role(role).into_iter().filter(|t| tree.name_of(t.node) == Some(name)).nth(index)
+        };
+        let target = target.unwrap_or_else(|| panic!("no {role:?} named {name:?} at {index} in {:?}", self.names()));
+        self.fixture.click(&target);
+        self.after();
+    }
+
     /// The control of `role` named `name` in the latest frame, where nodes of other roles share the name.
     fn look_role(&self, name: &str, role: craft::ui::contract::Role) -> Target {
         let tree = self.fixture.tree();
@@ -360,6 +373,16 @@ impl Panel {
         (shapes, images)
     }
 
+    /// The runs of text the latest frame painted, with their rects.
+    pub(crate) fn texts(&self) -> Vec<(String, Rect)> {
+        self.fixture.texts().iter().map(|t| (t.text.clone(), t.rect)).collect()
+    }
+
+    /// Where the latest frame painted `text` as a whole run.
+    pub(crate) fn painted(&self, text: &str) -> Vec<Rect> {
+        self.texts().into_iter().filter(|(t, _)| t == text).map(|(_, r)| r).collect()
+    }
+
     /// Where the control of `role` named `name` is, where nodes of other roles share the name.
     pub(crate) fn rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Rect {
         self.look_role(name, role).rect
@@ -410,6 +433,11 @@ impl Panel {
     // PLAN: assumed the facade re-exports the behavior crate's `Mixed` as `craft::behavior::Mixed`.
     pub(crate) fn toggled(&self, name: &str) -> Option<craft::behavior::Mixed<bool>> {
         self.fixture.tree().toggled_of(self.look(name).node)
+    }
+
+    /// The kind of popup the control named `name` reports that it opens.
+    pub(crate) fn popup_kind(&self, name: &str) -> Option<craft::ui::contract::PopupKind> {
+        self.fixture.tree().has_popup_of(self.look(name).node)
     }
 
     /// Whether the control named `name` has the focus.

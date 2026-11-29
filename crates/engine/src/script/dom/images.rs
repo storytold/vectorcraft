@@ -37,12 +37,12 @@ use std::sync::Arc;
 
 use serde_json::json;
 use vectorcraft_geom::{Affine, Point};
-use vectorcraft_js::{Data, HostClass, HostError, HostMember, file_ref, file_ref_path, host_ref, host_ref_parts};
+use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, file_ref, file_ref_path, host_ref, host_ref_parts};
 
 use super::{
-    Answer, Coords, Doc, Host, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, all_editable, arg, class, command, doc_of, doc_ref, edit_item,
-    editable, find_doc, float, frame, get, item_of, item_ref, later, method, named, num, on_doc, page_items, property, text, typename_of, whole,
-    with_doc,
+    Answer, Coords, Described, Doc, Host, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, all_editable, arg, class, command, doc_of, doc_ref,
+    edit_item, editable, find_doc, float, frame, get, item_of, item_ref, later, method, named, num, on_doc, page_items, property, returns, text,
+    typed, typename_of, whole, with_doc,
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
@@ -651,49 +651,52 @@ fn raster_status(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `Document.placedItems` and `Document.rasterItems`.
-pub(super) fn document_members(l: &Link) -> Vec<(String, HostMember)> {
-    named(vec![("placedItems", get(l, doc_placed)), ("rasterItems", get(l, doc_raster))])
+pub(super) fn document_members(l: &Link) -> Vec<Described> {
+    named(vec![
+        ("placedItems", get(l, doc_placed), MemberInfo { collection: true, ..typed("PlacedItems") }),
+        ("rasterItems", get(l, doc_raster), MemberInfo { collection: true, ..typed("RasterItems") }),
+    ])
 }
 
 /// The collections, `PlacedItem` and `RasterItem`, after `PageItem`.
 pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     let placed_list = named(vec![
-        ("typename", typename_of("PlacedItems")),
-        ("length", get(l, placed_length)),
-        ("parent", get(l, placed_parent)),
-        ("index", method(l, placed_index)),
-        ("getByName", method(l, placed_by_name)),
-        ("removeAll", method(l, placed_remove_all)),
-        ("add", method(l, placed_add)),
+        ("typename", typename_of("PlacedItems"), typed("string")),
+        ("length", get(l, placed_length), typed("number")),
+        ("parent", get(l, placed_parent), typed("Document")),
+        ("index", method(l, placed_index), returns("PlacedItem", &[("itemKey", "*")])),
+        ("getByName", method(l, placed_by_name), returns("PlacedItem", &[("name", "string")])),
+        ("removeAll", method(l, placed_remove_all), returns("undefined", &[])),
+        ("add", method(l, placed_add), returns("PlacedItem", &[])),
     ]);
     let raster_list = named(vec![
-        ("typename", typename_of("RasterItems")),
-        ("length", get(l, raster_length)),
-        ("parent", get(l, raster_parent)),
-        ("index", method(l, raster_index)),
-        ("getByName", method(l, raster_by_name)),
-        ("removeAll", method(l, raster_remove_all)),
+        ("typename", typename_of("RasterItems"), typed("string")),
+        ("length", get(l, raster_length), typed("number")),
+        ("parent", get(l, raster_parent), typed("Document")),
+        ("index", method(l, raster_index), returns("RasterItem", &[("itemKey", "*")])),
+        ("getByName", method(l, raster_by_name), returns("RasterItem", &[("name", "string")])),
+        ("removeAll", method(l, raster_remove_all), returns("undefined", &[])),
     ]);
     let mut placed = named(vec![
-        ("file", property(l, placed_file, placed_set_file)),
-        ("relink", method(l, placed_relink)),
-        ("embed", method(l, placed_embed)),
-        ("matrix", property(l, placed_matrix, placed_set_matrix)),
-        ("boundingBox", get(l, placed_box)),
+        ("file", property(l, placed_file, placed_set_file), typed("File")),
+        ("relink", method(l, placed_relink), returns("undefined", &[("relinkFrom", "File")])),
+        ("embed", method(l, placed_embed), returns("undefined", &[])),
+        ("matrix", property(l, placed_matrix, placed_set_matrix), typed("Matrix")),
+        ("boundingBox", get(l, placed_box), typed("Array")),
     ]);
     placed.extend(super::variables::item_members(l, "PlacedItem"));
     placed.push(later(l, "PlacedItem", "trace"));
     let mut raster = named(vec![
-        ("bitsPerChannel", get(l, raster_bits)),
-        ("channels", get(l, raster_channels)),
-        ("colorizedGrayscale", get(l, raster_colorized)),
-        ("embedded", property(l, raster_embedded, raster_set_embedded)),
-        ("file", get(l, raster_file)),
-        ("imageColorSpace", get(l, raster_color_space)),
-        ("matrix", property(l, raster_matrix, raster_set_matrix)),
-        ("status", get(l, raster_status)),
-        ("transparent", get(l, raster_transparent)),
-        ("boundingBox", get(l, raster_box)),
+        ("bitsPerChannel", get(l, raster_bits), typed("number")),
+        ("channels", get(l, raster_channels), typed("number")),
+        ("colorizedGrayscale", get(l, raster_colorized), typed("boolean")),
+        ("embedded", property(l, raster_embedded, raster_set_embedded), typed("boolean")),
+        ("file", get(l, raster_file), typed("File")),
+        ("imageColorSpace", get(l, raster_color_space), typed("ImageColorSpace")),
+        ("matrix", property(l, raster_matrix, raster_set_matrix), typed("Matrix")),
+        ("status", get(l, raster_status), typed("RasterLinkState")),
+        ("transparent", get(l, raster_transparent), typed("boolean")),
+        ("boundingBox", get(l, raster_box), typed("Array")),
     ]);
     raster.extend(super::variables::item_members(l, "RasterItem"));
     raster.extend(["colorants", "colorize", "overprint", "trace"].into_iter().map(|m| later(l, "RasterItem", m)));

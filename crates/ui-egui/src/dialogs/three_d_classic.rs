@@ -485,7 +485,7 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
         // A custom row, so a pick and automation both write the map through `set_map_value`.
         let symbol = Param::custom(MAP_SYMBOL, tl!("Symbol"), move |ui, fields, _| {
             let picked = Select::new(tl!("Symbol"), Bind::given(shown.clone()), &entries).id_salt(MAP_SYMBOL).show(ui);
-            if let Some(name) = picked.value().cloned() {
+            if let Some(name) = picked.events.committed().cloned() {
                 // The select lists only what the map takes: a refusal cannot come from it.
                 let _ = set_map_value(fields, MAP_SYMBOL, json!(name));
             }
