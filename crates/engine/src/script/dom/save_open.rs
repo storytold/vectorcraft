@@ -569,10 +569,7 @@ pub(super) fn exactly(h: &Host, f: impl FnOnce() -> Answer) -> Answer {
 
 /// The path to give a command for the real path `real`.
 pub(super) fn plain(real: std::path::PathBuf) -> std::result::Result<String, HostError> {
-    crate::cmd::findfiles::plain(real)
-        .into_os_string()
-        .into_string()
-        .map_err(|_| HostError::Error("Script file path is not valid UTF-8".into()))
+    crate::cmd::findfiles::plain(real).into_os_string().into_string().map_err(|_| HostError::Error("Script file path is not valid UTF-8".into()))
 }
 
 /// `document.saveAs(file, options?)`: `file.saveAs` on the document, in the format the options'

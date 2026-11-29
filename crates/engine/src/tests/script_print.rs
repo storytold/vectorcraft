@@ -70,7 +70,8 @@ fn print_blank_assigned_range_clears_the_saved_range() {
             &format!(
                 "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({});
                  o.jobOptions.artboardRange = '{}'; app.activeDocument.print(o);",
-                quoted(&dir.join(name)), range
+                quoted(&dir.join(name)),
+                range
             ),
         );
         assert_eq!(pages(&dir.join(name)).len(), s.active().unwrap().doc.artboards.len());
@@ -93,7 +94,8 @@ fn print_uses_the_assigned_file_object_after_its_path_changes() {
              app.activeDocument.print(o); vc.log(o.jobOptions.file === f);
              vc.log(f.rename('renamed.pdf')); app.activeDocument.print(o);
              o.jobOptions.file = null; vc.log(o.jobOptions.file == null);",
-            quoted(&dir.join("old.pdf")), quoted(&dir.join("new.ps"))
+            quoted(&dir.join("old.pdf")),
+            quoted(&dir.join("new.ps"))
         ),
     );
     assert_eq!(out, json!([true, true, true, true, true]));
@@ -137,10 +139,7 @@ fn print_dot_ps_file_names_write_postscript() {
         logged(
             &mut s,
             &base,
-            &format!(
-                "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({}); app.activeDocument.print(o);",
-                quoted(&path)
-            ),
+            &format!("Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({}); app.activeDocument.print(o);", quoted(&path)),
         );
         assert!(std::fs::read(&path).unwrap().starts_with(b"%!PS"));
     }
