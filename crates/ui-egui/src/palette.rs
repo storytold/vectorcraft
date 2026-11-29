@@ -534,7 +534,7 @@ fn tool_home(app: &VectorcraftApp, tool: &str) -> String {
         None => name.to_string(),
     };
     // Tab hides every toolbar with the panels, as the main window's shell left it.
-    let tab_hidden = app.ui_ctx.as_ref().is_some_and(|ctx| craft::ui::shell::chrome_state(ctx, egui::ViewportId::ROOT).hidden);
+    let tab_hidden = crate::panel_docking::tab_hidden(app);
     let toolbars_shown = app.ui.screen_mode < 3 && !tab_hidden;
     let main = crate::toolbar::slots(app).into_iter().map(|(_, s)| s).find(|s| s.contains(&tool));
     // A group torn off into a strip shows each of its tools on its own button.
