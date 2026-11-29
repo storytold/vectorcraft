@@ -306,9 +306,9 @@ fn the_paint_and_drawing_mode_buttons_fit_the_toolbar_width() {
     assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind);
 }
 
-/// In one column the Color, Gradient and None chips share one line, and a rule across the rail parts the controls under
-/// the tools from the tools, which scroll above them in a short rail: it lies between the last tool and Fill and
-/// Stroke.
+/// In one column the Color, Gradient and None chips share one line, and one rule across the rail parts the controls
+/// under the tools from the tools, which scroll above them in a short rail: it lies between the last tool and Fill and
+/// Stroke, and no second rule doubles it.
 #[test]
 fn the_controls_under_the_tools_share_a_line_under_a_rule() {
     let mut app = app_with(200, 200);
@@ -325,12 +325,15 @@ fn the_controls_under_the_tools_share_a_line_under_a_rule() {
     // A rule is a thin horizontal line or bar across most of the rail's width, between the tools and the controls.
     let between = |y: f32| y > last.bottom() && y < proxy.top();
     let across = |left: f32, right: f32| right - left >= last.width() * 0.75 && left < last.right() && right > last.left();
-    let ruled = flat.iter().any(|shape| match shape {
-        egui::Shape::LineSegment { points: [a, b], .. } => (a.y - b.y).abs() < 0.5 && between(a.y) && across(a.x.min(b.x), a.x.max(b.x)),
-        egui::Shape::Rect(r) => r.rect.height() <= 2.0 && between(r.rect.center().y) && across(r.rect.left(), r.rect.right()),
-        _ => false,
-    });
-    assert!(ruled, "a rule lies between the last tool {last:?} and Fill and Stroke {proxy:?}");
+    let rules = flat
+        .iter()
+        .filter(|shape| match shape {
+            egui::Shape::LineSegment { points: [a, b], .. } => (a.y - b.y).abs() < 0.5 && between(a.y) && across(a.x.min(b.x), a.x.max(b.x)),
+            egui::Shape::Rect(r) => r.rect.height() <= 2.0 && between(r.rect.center().y) && across(r.rect.left(), r.rect.right()),
+            _ => false,
+        })
+        .count();
+    assert_eq!(rules, 1, "one rule lies between the last tool {last:?} and Fill and Stroke {proxy:?}");
 }
 
 /// A screen reader reads the drawing-mode buttons' state as the rail shows it, in every mode: in two columns the
