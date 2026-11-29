@@ -1,9 +1,6 @@
 //! Generated icon table (`assets/icons`). Lucide icons are ISC-licensed; `dc-*` icons are VectorCraft's own.
 //! Regenerate when icons are added: see crates/ui-egui/README.md.
 
-/// The Selection and Direct Selection arrows' fill, painted black or white under their outline.
-pub const DC_ARROW_FILL: &[u8] = include_bytes!("../../../assets/icons/dc-arrow-fill.svg");
-
 pub static ICONS: &[(&str, &[u8])] = &[
     ("align-center-horizontal", include_bytes!("../../../assets/icons/align-center-horizontal.svg")),
     ("align-center-vertical", include_bytes!("../../../assets/icons/align-center-vertical.svg")),
@@ -48,8 +45,10 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-arc-three-point", include_bytes!("../../../assets/icons/dc-arc-three-point.svg")),
     ("dc-arrow-down", include_bytes!("../../../assets/icons/dc-arrow-down.svg")),
     ("dc-arrow-extend", include_bytes!("../../../assets/icons/dc-arrow-extend.svg")),
+    ("dc-arrow-hollow", include_bytes!("../../../assets/icons/dc-arrow-hollow.svg")),
     ("dc-arrow-left", include_bytes!("../../../assets/icons/dc-arrow-left.svg")),
     ("dc-arrow-right", include_bytes!("../../../assets/icons/dc-arrow-right.svg")),
+    ("dc-arrow-solid", include_bytes!("../../../assets/icons/dc-arrow-solid.svg")),
     ("dc-arrow-tip", include_bytes!("../../../assets/icons/dc-arrow-tip.svg")),
     ("dc-arrow-up", include_bytes!("../../../assets/icons/dc-arrow-up.svg")),
     ("dc-artboard", include_bytes!("../../../assets/icons/dc-artboard.svg")),
@@ -80,7 +79,6 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-dimension", include_bytes!("../../../assets/icons/dc-dimension.svg")),
     ("dc-dir-off", include_bytes!("../../../assets/icons/dc-dir-off.svg")),
     ("dc-dir-on", include_bytes!("../../../assets/icons/dc-dir-on.svg")),
-    ("dc-direct", include_bytes!("../../../assets/icons/dc-direct.svg")),
     ("dc-dist-bottom", include_bytes!("../../../assets/icons/dc-dist-bottom.svg")),
     ("dc-dist-hcenter", include_bytes!("../../../assets/icons/dc-dist-hcenter.svg")),
     ("dc-dist-hspace", include_bytes!("../../../assets/icons/dc-dist-hspace.svg")),
@@ -200,7 +198,6 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-scale", include_bytes!("../../../assets/icons/dc-scale.svg")),
     ("dc-scallop", include_bytes!("../../../assets/icons/dc-scallop.svg")),
     ("dc-screen-mode", include_bytes!("../../../assets/icons/dc-screen-mode.svg")),
-    ("dc-selection", include_bytes!("../../../assets/icons/dc-selection.svg")),
     ("dc-shape-builder", include_bytes!("../../../assets/icons/dc-shape-builder.svg")),
     ("dc-shaper", include_bytes!("../../../assets/icons/dc-shaper.svg")),
     ("dc-shared-edge", include_bytes!("../../../assets/icons/dc-shared-edge.svg")),

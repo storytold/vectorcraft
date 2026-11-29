@@ -254,7 +254,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     let mut items: Vec<Action> = vec![];
     let none = || json!({});
     // Edit Path: the Direct Selection tool, to edit the path's anchors.
-    let edit_path = || (tl!("Edit Path"), "dc-direct", "tool.select", json!({"tool": "directSelection"}));
+    // Its icon and Edit Clipping Path's are the Direct Selection tool's, as the theme shows it.
+    let direct_icon = crate::icons::themed(crate::icons::ARROW_HOLLOW, app.ui.brightness.is_dark());
+    let edit_path = || (tl!("Edit Path"), direct_icon, "tool.select", json!({"tool": "directSelection"}));
     if on_artboards {
         artboard_items(&mut items);
     } else if blank {
@@ -308,7 +310,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         } else if is_trace {
             items.push((tl!("Expand"), "maximize-2", "imageTrace.expand", none()));
         } else if is_clip_group {
-            items.push((tl!("Edit Clipping Path"), "dc-direct", "object.clippingMask.editMask", none()));
+            items.push((tl!("Edit Clipping Path"), direct_icon, "object.clippingMask.editMask", none()));
             items.push((tl!("Release Clipping Mask"), "ungroup", "object.clippingMask.release", none()));
         } else if is_group {
             items.push((tl!("Ungroup"), "ungroup", "object.ungroup", none()));
