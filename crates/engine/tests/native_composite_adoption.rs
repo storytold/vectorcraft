@@ -976,8 +976,13 @@ fn native_symbol_options_reuse_without_composite_fonts() {
     builder.add_document(Document::new(100.0, 80.0), None);
     let text = builder.execute("text.create", &json!({"x": 4, "y": 16, "text": "Ab", "font": "Source Sans 3"})).unwrap();
     let symbol = "NativeNoFontOptionsSymbol";
-    builder.execute("symbol.new", &json!({"name": symbol, "ids": [text["id"]], "registration": 0, "exportType": "graphic",
-        "nineSlice": true, "nineSliceGuides": [0.2, 0.3, 0.25, 0.15], "alignToPixelGrid": true})).unwrap();
+    builder
+        .execute(
+            "symbol.new",
+            &json!({"name": symbol, "ids": [text["id"]], "registration": 0, "exportType": "graphic",
+        "nineSlice": true, "nineSliceGuides": [0.2, 0.3, 0.25, 0.15], "alignToPixelGrid": true}),
+        )
+        .unwrap();
     let source = write_native(&path, document(&builder));
     assert!(source.composite_fonts.is_empty(), "CONTROL: no font-family alias can enable resource finalization");
     let source_options = Clipboard::from_document(&source).symbol_options.get(symbol).unwrap().clone();
@@ -1053,8 +1058,8 @@ fn native_source_without_composites_ignores_front_font_meaning() {
 }
 
 fn native_mapping_source(path: &Path, incoming: &CompositeFont, location: usize, classic: bool, mixed: bool) -> (Session, Document) {
-    use vectorcraft_doc::{Appearance, Effect};
     use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect};
     use vectorcraft_geom::{Affine, Rect};
 
     let (builder, mut source) = nested_native_source(path, incoming, 0);
@@ -1063,11 +1068,7 @@ fn native_mapping_source(path: &Path, incoming: &CompositeFont, location: usize,
     let symbol = only_symbol_name(outer_art);
     std::sync::Arc::make_mut(&mut source.layers[0]).children_mut().unwrap().clear();
     let entry = if classic { json!({"surface": 1, "symbol": symbol}) } else { json!({"symbol": symbol}) };
-    let rejected = if classic {
-        json!({"surface": 2, "symbol": symbol, "scaleX": 0})
-    } else {
-        json!({"symbol": symbol, "scale": 0})
-    };
+    let rejected = if classic { json!({"surface": 2, "symbol": symbol, "scaleX": 0}) } else { json!({"symbol": symbol, "scale": 0}) };
     if classic {
         vectorcraft_render::effects::SurfaceMap::from_value(&entry).unwrap();
         assert!(vectorcraft_render::effects::SurfaceMap::from_value(&rejected).is_err());
@@ -1084,8 +1085,11 @@ fn native_mapping_source(path: &Path, incoming: &CompositeFont, location: usize,
         },
         visible: true,
     };
-    let mut carrier = Node::path(source.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(2.0, 2.0, 22.0, 22.0)),
-        Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0));
+    let mut carrier = Node::path(
+        source.alloc_id(),
+        vectorcraft_geom::shapes::rectangle(Rect::new(2.0, 2.0, 22.0, 22.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0),
+    );
     match location {
         0 => carrier.appearance.effects.push(effect),
         1 => carrier.appearance.fill_mut().unwrap().effects.push(effect),
@@ -1315,15 +1319,15 @@ fn native_symbol_override_patterns_keep_incoming_font_meaning() {
     base.dynamic = true;
     std::sync::Arc::make_mut(&mut base.art).appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0).into();
     std::sync::Arc::make_mut(&mut source.layers[0]).children_mut().unwrap().clear();
-    let mut instance = Node::new(source.alloc_id(), NodeKind::SymbolInstance {
-        symbol: inner.clone(), xf: Affine::translate((40.0, 40.0)) * Affine::scale(0.1),
-    });
+    let mut instance =
+        Node::new(source.alloc_id(), NodeKind::SymbolInstance { symbol: inner.clone(), xf: Affine::translate((40.0, 40.0)) * Affine::scale(0.1) });
     instance.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
     instance.extras_mut().symbol_overrides.push(SymbolOverride {
         path: vec![],
         fill: Some(vectorcraft_doc::pattern::pattern_paint(&pattern)),
         stroke: Some(Paint::Pattern { pattern, xf: Affine::scale(2.0) }),
-        opacity: Some(0.65), blend: None,
+        opacity: Some(0.65),
+        blend: None,
     });
     let base = &source.symbols.iter().find(|definition| definition.name == inner).unwrap().art;
     let effective = vectorcraft_doc::symbol_overrides::instance_art(base, &instance);
