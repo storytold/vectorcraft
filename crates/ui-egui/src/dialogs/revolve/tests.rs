@@ -515,7 +515,12 @@ fn the_3d_length_rows_show_the_unit_of_the_number_they_hold() {
             assert_eq!(unit(general, EXTRUDE, "object", key), Some(Some(shown)), "{key} in {general:?}");
             checked += 1;
         }
-        let others = [(REVOLVE, "rotation", "offset"), (CLASSIC_EXTRUDE, "object", "depth"), (CLASSIC_EXTRUDE, "object", "bevelHeight"), (CLASSIC_REVOLVE, "object", "offset")];
+        let others = [
+            (REVOLVE, "rotation", "offset"),
+            (CLASSIC_EXTRUDE, "object", "depth"),
+            (CLASSIC_EXTRUDE, "object", "bevelHeight"),
+            (CLASSIC_REVOLVE, "object", "offset"),
+        ];
         for (effect, page, key) in others {
             assert_eq!(unit(general, effect, page, key), Some(Some(shown)), "{effect} {key} in {general:?}");
             checked += 1;
