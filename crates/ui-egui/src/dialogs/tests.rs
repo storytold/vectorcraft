@@ -1011,6 +1011,13 @@ fn dialog_keys(app: &VectorcraftApp) -> Vec<String> {
     ui["dialogs"].as_array().into_iter().flatten().filter_map(|d| d["key"].as_str().map(str::to_string)).collect()
 }
 
+/// The `key` of each dialog `ui.inspect` lists, bottom first, `None` for a dialog without one.
+fn dialog_entries(app: &VectorcraftApp) -> Vec<Option<String>> {
+    let ctx = app.ui_ctx.clone().expect("a window app");
+    let ui = crate::control::inspect(app, &ctx);
+    ui["dialogs"].as_array().into_iter().flatten().map(|d| d["key"].as_str().map(str::to_string)).collect()
+}
+
 /// A drawing every dialog `ui.menuDialog` lists can open on: two artboards and two selected rectangles, the first a
 /// crease, and for `command` a selected envelope when Reset or Envelope Options needs one.
 fn menu_dialog_app(command: &str) -> VectorcraftApp {
@@ -1019,16 +1026,23 @@ fn menu_dialog_app(command: &str) -> VectorcraftApp {
     let crease = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap()["id"].as_u64().unwrap();
     app.run("shape.rectangle", json!({"x": 100, "y": 10, "width": 60, "height": 20})).unwrap();
     app.run(crate::addons::packaging::SET_ROLE, json!({"role": "crease", "ids": [crease]})).unwrap();
+    // A variable and a data set, for the dialogs that edit one.
+    app.session.execute("variable.define", &json!({"name": "Name", "kind": "text"})).unwrap();
+    app.session.execute("dataset.new", &json!({"name": "Row"})).unwrap();
     app.run("select.all", json!({})).unwrap();
-    let envelope = match command {
-        "object.envelope.resetWithWarp" | "object.envelope.options" => Some("object.envelope.makeWithWarp"),
-        "object.envelope.resetWithMesh" => Some("object.envelope.makeWithMesh"),
-        _ => None,
-    };
-    if let Some(make) = envelope {
+    if let Some(make) = envelope_for(command) {
         app.session.execute(make, &json!({})).unwrap();
     }
     app
+}
+
+/// The command that makes the envelope `command`'s dialog needs selected, if it needs one.
+fn envelope_for(command: &str) -> Option<&'static str> {
+    match command {
+        "object.envelope.resetWithWarp" | "object.envelope.options" => Some("object.envelope.makeWithWarp"),
+        "object.envelope.resetWithMesh" => Some("object.envelope.makeWithMesh"),
+        _ => None,
+    }
 }
 
 /// The part of `doc` after `start`, up to the first of `ends`; empty when `doc` does not have `start`.
@@ -1043,31 +1057,44 @@ fn names(clause: &str, id: &str) -> bool {
     clause.split([' ', ',']).any(|word| word == id)
 }
 
-/// Each command `ui.menuDialog`'s params text lists opens the dialog that text names, by the `key` `ui.inspect` and
-/// `ui.dialog` report: the command id unless the text names another key for that command, and no dialog for the
-/// commands the text says show a slider. Every key the text names is one a listed command opens.
+/// Each command `ui.menuDialog`'s params text lists opens the dialog that text names, by the `key` `ui.inspect`
+/// reports: the command id unless the text names another key for that command, none for the commands the text says
+/// have no key, and no dialog for the commands the text says show a slider. Every key the text names is one a listed
+/// command opens.
 #[test]
 fn menu_dialog_opens_the_dialog_keys_its_params_text_names() {
     let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.menuDialog").expect("registered").3;
     let list = doc.strip_prefix("{command: ").and_then(|rest| rest.split_once('}')).expect("a command list").0;
     let sliders = clause(doc, "not a dialog, for ", &[';']);
+    let keyless = clause(doc, "the dialogs of ", &[';']);
+    let except = clause(doc, "is the command id, except ", &[';']);
     let mut opened = Vec::new();
     for id in list.split('|') {
+        let expected = except
+            .split(',')
+            .filter_map(|entry| entry.split_once('`')?.1.split_once("` for "))
+            .find_map(|(key, commands)| names(commands, id).then_some(key))
+            .unwrap_or(id);
         let mut app = menu_dialog_app(id);
         app.run("ui.menuDialog", json!({"command": id})).unwrap_or_else(|e| panic!("{id}: {e}"));
         settle(&mut app);
-        let keys = dialog_keys(&app);
+        let entries = dialog_entries(&app);
+        assert_eq!(
+            entries.last().is_some_and(Option::is_none),
+            names(keyless, id),
+            "{id}: whether its dialog has a `key` differs from the params text"
+        );
+        let keys: Vec<String> = entries.into_iter().flatten().collect();
         match keys.last() {
+            None if names(keyless, id) => {}
             None => assert!(names(sliders, id), "{id} opens no dialog, and the params text does not say it shows a slider"),
-            Some(key) if key == id => assert!(!names(sliders, id), "{id} opens a dialog, and the params text says it shows a slider"),
-            Some(key) => assert!(
-                names(clause(doc, &format!("`{key}` for "), &[',', ';']), id),
-                "{id} opens `{key}`, which the params text does not name for it"
-            ),
+            Some(key) => {
+                assert!(!names(sliders, id), "{id} opens a dialog, and the params text says it shows a slider");
+                assert_eq!(key, expected, "{id}: its dialog key differs from the params text");
+            }
         }
         opened.extend(keys);
     }
-    let except = clause(doc, "is the command id, except ", &[';']);
     for named in except.split('`').skip(1).step_by(2) {
         assert!(opened.iter().any(|key| key == named), "the params text names `{named}`, which no listed command opens");
     }
@@ -1078,6 +1105,38 @@ fn menu_dialog_opens_the_dialog_keys_its_params_text_names() {
     app.run("ui.menuDialog", json!({"command": "object.path.simplify"})).unwrap();
     settle(&mut app);
     assert_eq!(dialog_keys(&app), ["object.path.simplify"]);
+}
+
+/// Every command whose dialog `ui.menuDialog` opens and `ui.inspect` lists, with a `key` or without one, is one its
+/// params text lists. Open Simplify and Smooth sliders count as dialogs too.
+#[test]
+fn menu_dialog_params_text_lists_every_command_whose_dialog_it_opens() {
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.menuDialog").expect("registered").3;
+    let list: Vec<&str> = doc.strip_prefix("{command: ").and_then(|rest| rest.split_once('}')).expect("a command list").0.split('|').collect();
+    let mut app = menu_dialog_app("");
+    let ids: Vec<String> =
+        app.session.commands().into_iter().map(|c| c.id.to_string()).chain(crate::menus::UI_COMMANDS.iter().map(|c| c.0.to_string())).collect();
+    let mut missing = Vec::new();
+    for id in ids {
+        // The Reset and Envelope Options dialogs open only with an envelope selected.
+        if envelope_for(&id).is_some() {
+            app = menu_dialog_app(&id);
+        }
+        if app.run("ui.menuDialog", json!({"command": id})).is_err() {
+            if envelope_for(&id).is_some() {
+                app = menu_dialog_app("");
+            }
+            continue;
+        }
+        settle(&mut app);
+        let opened =
+            !dialog_entries(&app).is_empty() || crate::dialogs::simplify_slider::showing(&app) || crate::dialogs::smooth_slider::showing(&app);
+        if opened && !list.contains(&id.as_str()) {
+            missing.push(id.clone());
+        }
+        app = menu_dialog_app("");
+    }
+    assert!(missing.is_empty(), "ui.menuDialog opens a dialog for {missing:?}, which its params text does not list");
 }
 
 /// The transform, selection and Type on a Path tools' `tool.options` open dialogs whose `key` its params text names.
