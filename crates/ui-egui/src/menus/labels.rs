@@ -93,11 +93,17 @@ fn slot_label(app: &VectorcraftApp, id: &str) -> Option<String> {
     Some(text)
 }
 
+/// The name Last Effect gives effect `e`: its Effect menu label, a plug-in's name in the UI language
+/// as Effect › Plug-ins shows it ([`crate::dialogs::plugin::effect_item_label`]).
+fn last_effect_name(e: &str) -> &str {
+    vectorcraft_effects::effect_info(e).map(|i| crate::dialogs::plugin::effect_item_label(&i)).unwrap_or(e)
+}
+
 /// The labels that follow the last effect, the envelope being edited, the history and the perspective grid.
 fn command_label(app: &VectorcraftApp, id: &str, label: &str) -> Option<String> {
     let text: String = match id {
         "effect.last" => match &app.last_effect {
-            Some((e, _)) => format!("Last Effect: {}", vectorcraft_effects::effect_info(e).map(|i| i.label).unwrap_or(e.as_str())),
+            Some((e, _)) => format!("Last Effect: {}", last_effect_name(e)),
             None => label.into(),
         },
         // Repeat Pathfinder is named after the Shape Mode or Pathfinder operation that ran last.
@@ -169,7 +175,8 @@ pub(crate) fn shows_a_name(id: &str, label: &str) -> bool {
         )
         || vectorcraft_engine::cmd::plugin::is_command_id(id)
         || (id == "window.workspace" && !crate::workspaces::builtins().iter().any(|w| w.name.eq_ignore_ascii_case(label.trim())))
-        || (matches!(id, "effect.apply" | "effect.dialog") && vectorcraft_effects::plugin_effects().iter().any(|e| e.label == label))
+        || (matches!(id, "effect.apply" | "effect.dialog")
+            && vectorcraft_effects::plugin_effects().iter().any(|e| e.label == label || crate::dialogs::plugin::effect_item_label(e) == label))
 }
 
 /// Does the menu item `id` with `params` list an installed plug-in (an Object › Plug-ins filter, an
@@ -207,8 +214,13 @@ pub fn display_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
         "window.toolbarAdvanced" => crate::i18n::tr(lang, label).to_string(),
         "effect.last" => match &app.last_effect {
             Some((e, _)) => {
-                let name = vectorcraft_effects::effect_info(e).map(|i| i.label).unwrap_or(e.as_str());
-                fmt(tl!("Last Effect: {name}"), &[("name", crate::i18n::tr_id(lang, e, name))])
+                // A plug-in's name is already in the UI language from its translations.
+                let name = if vectorcraft_plugins::effect::plugin_id(e).is_some() {
+                    last_effect_name(e).to_string()
+                } else {
+                    crate::i18n::effect_menu_label(lang, e).unwrap_or_else(|| e.clone())
+                };
+                fmt(tl!("Last Effect: {name}"), &[("name", &name)])
             }
             None => crate::i18n::tr_id(lang, id, label).to_string(),
         },
@@ -232,17 +244,19 @@ pub fn display_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
     }
 }
 
-/// The label of an Effect menu item in the UI language, by the effect's own id. Every effect item
-/// runs `effect.apply` or `effect.dialog`, so the command id can't tell them apart; an `@id` row
-/// for the effect id (for example `pathfinder.add`) wins over the plain row of the English label.
-/// `None` when the catalog has no such row, and the plain translation applies.
-pub(super) fn effect_item_label(id: &str, p: &Value) -> Option<String> {
+/// The label of an Effect menu item in `lang`, by the effect's own id
+/// ([`crate::i18n::effect_menu_label`]). Every effect item runs `effect.apply` or `effect.dialog`,
+/// so the command id can't tell them apart. `None` for any other item, and for a plug-in effect,
+/// whose item shows the plug-in's own text.
+pub(crate) fn effect_item_label(id: &str, p: &Value, lang: crate::i18n::Lang) -> Option<String> {
     if !matches!(id, "effect.apply" | "effect.dialog") {
         return None;
     }
     let effect = p.get("effect")?.as_str()?;
-    let shown = crate::i18n::tr_id(crate::i18n::current(), effect, "");
-    (!shown.is_empty()).then(|| shown.to_string())
+    if vectorcraft_plugins::effect::plugin_id(effect).is_some() {
+        return None;
+    }
+    crate::i18n::effect_menu_label(lang, effect)
 }
 
 /// The label of an item of the canvas context menu's Unlock submenu (`layer.setProps` with one id

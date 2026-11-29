@@ -4,11 +4,9 @@ use super::path_ops::PathOp;
 use super::simplify_slider::StripKind;
 use super::{
     blend_options, dimension, flare_options, graph_data, graph_design, graph_type, indexed_color, live_paint_gaps, object_mosaic, option_form,
-    path_ops, perspective_grid, perspective_presets, saved_names, shapes, simplify_slider, slices, smooth_slider, transform, transform_each,
-    width_point,
+    path_ops, perspective_grid, perspective_presets, saved_names, shapes, simplify_slider, smooth_slider, transform, transform_each, width_point,
 };
 use crate::VectorcraftApp;
-use crate::dialogs::preview::LivePreview;
 
 /// What the object dialogs keep between frames. Held OK records are `app.held`, not here.
 #[derive(Default)]
@@ -27,10 +25,10 @@ pub(crate) struct ObjectDialogs {
     pub flare: Option<flare_options::Open>,
     /// The open shape dialog's Constrain state, shared with its link control.
     pub shape_link: bool,
-    /// The open Blend Options dialog's live preview.
-    pub blend: Option<LivePreview>,
+    /// The open Blend Options dialog's drawing and live preview.
+    pub blend: Option<blend_options::Open>,
     /// The open Indexed Color dialog's live preview.
-    pub indexed: Option<LivePreview>,
+    pub indexed: Option<indexed_color::Open>,
     /// The open Gap Options dialog's live preview.
     pub gaps: Option<live_paint_gaps::Open>,
     /// The Properties section's pending colour pick: dialog id, field key and target dimension.
@@ -59,7 +57,6 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     graph_design::pump(app, ctx);
     perspective_grid::pump(app, ctx);
     perspective_presets::pump(app, ctx);
-    slices::pump(app, ctx);
     blend_options::pump(app, ctx);
     saved_names::pump(app, ctx);
     object_mosaic::pump(app, ctx);

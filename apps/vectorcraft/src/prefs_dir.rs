@@ -24,6 +24,14 @@ pub fn install_fonts() {
     }
 }
 
+/// Have spelling and hyphenation read the Language packs installed in the Craft apps' shared font
+/// store (`proof.installPack`, or another Craft app), and install new ones there (#4936). Like the
+/// Fonts folder, whether or not `VECTORCRAFT_NO_PREFS` is set: the packs are the store's, not
+/// VectorCraft's preferences.
+pub fn use_language_packs() {
+    vectorcraft_engine::packs::use_font_store();
+}
+
 /// The folder `name` next to the settings, for what the user keeps: none in a run without
 /// preferences (`VECTORCRAFT_NO_PREFS`), which keeps nothing.
 fn store_dir(name: &str) -> Option<PathBuf> {
@@ -63,6 +71,14 @@ pub fn attach_plugin_store(session: &mut vectorcraft_engine::Session) {
 pub fn attach_scripts_dir(session: &mut vectorcraft_engine::Session) {
     if let Some(dir) = store_dir("Scripts") {
         session.attach_scripts_dir(dir);
+    }
+}
+
+/// Have `script.startup.run` run the scripts of the `Startup Scripts` folder. The folder is only
+/// read: the user makes it.
+pub fn attach_startup_scripts_dir(session: &mut vectorcraft_engine::Session) {
+    if let Some(dir) = store_dir("Startup Scripts") {
+        session.attach_startup_scripts_dir(dir);
     }
 }
 
@@ -137,6 +153,8 @@ mod tests {
 
     #[test]
     fn the_font_scans_read_the_fonts_folder_next_to_the_settings() {
+        // No test installs a launch's root in this process, so the settings folder stays the same here.
+        assert_eq!(profile::data_root(), None, "a test installed a launch's root beside the others");
         install_fonts();
         let fonts = prefs_dir().map(|dir| dir.join("Fonts"));
         assert!(fonts.is_some(), "a home folder to keep the settings in");

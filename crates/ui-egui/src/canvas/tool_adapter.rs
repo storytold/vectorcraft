@@ -18,6 +18,12 @@ use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind, ToolKey as Eng
 use super::{Ui, VectorcraftApp};
 use crate::cursors::tool_cursor;
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`SessionTool`] asked the session for the tool's cursor on this thread.
+    pub(crate) static CURSOR_ASKS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// The tools that change only the view: they neither autoscroll nor take the document's presses under a modal.
 const VIEW_TOOLS: [&str; 3] = ["hand", "zoom", "rotateView"];
 
@@ -148,6 +154,18 @@ struct SessionTool<'a> {
 impl<'a> SessionTool<'a> {
     fn new(app: &'a mut VectorcraftApp, view: ViewInfo, ui: &Ui) -> Self {
         Self { app: RefCell::new(app), view, carrying: Cell::new(false), ctx: ui.ctx().clone(), layer: ui.layer_id() }
+    }
+
+    /// `ev` with Shift, Alt, Cmd and Ctrl as they were held when the gesture's button went up in this pass, latched ones
+    /// included (the pointer frame's `pick_mods`), instead of as they are at the end of the pass: a modifier pressed or
+    /// let go after the release does not count for it. Space and Backtick stay as the host holds them. Unchanged in a
+    /// pass where that button did not come up.
+    fn at_release(&self, pointer: &ToolPointer, mut ev: PointerEvent) -> PointerEvent {
+        let frame = craft::ui::runtime::pointer::frame(&self.ctx);
+        if frame.release == Some(pointer.button) {
+            ev.mods = tool_mods(frame.pick_mods, ev.mods.space);
+        }
+        ev
     }
 
     /// Whether another window covers the canvas at `pointer`, so art moved there leaves the canvas: a floating
@@ -322,7 +340,8 @@ impl CanvasTool for SessionTool<'_> {
         let covered = self.covered(pointer);
         let carried = super::drops::carry_out(&mut self.app(), cx, pointer, covered);
         if !carried {
-            let ev = pointer_event(PointerKind::Drag, pointer, cx);
+            // The moves of the pass that releases the press came before its release, with the keys held then.
+            let ev = self.at_release(pointer, pointer_event(PointerKind::Drag, pointer, cx));
             dispatch(&mut self.app(), &ev, self.view);
             self.app().canvas.last_drag = Some((pointer.pos, ev));
         }
@@ -340,21 +359,31 @@ impl CanvasTool for SessionTool<'_> {
             return;
         }
         drop(app);
+        // The press ends where it went up, with the keys held at its release.
+        let up = self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx));
         let covered = self.covered(pointer);
         let carried = super::drops::carried(&self.app(), cx, pointer, covered);
         self.app().canvas.panes.released_from = carried.as_ref().map(|art| (art.document, art.revision));
-        if cx.over_drop_target() || carried.is_some() {
+        let given_up = cx.over_drop_target() || carried.is_some();
+        if given_up {
             // The art goes to the drop target, or nowhere off the canvas: the move is given up where it started.
             let _ = self.app().session.cancel_interaction();
         }
         if let Some(art) = carried.filter(|_| !cx.over_drop_target()) {
             // Released over a pane in the frame the pointer reached it: no target could take it yet.
-            let op = if pointer.mods.alt { DropOperation::Copy } else { DropOperation::Move };
+            let op = if up.mods.alt { DropOperation::Copy } else { DropOperation::Move };
             let mut app = self.app();
             app.canvas.panes.released = super::drops::released_on_pane(&app, art, pointer.pos, op);
         }
         self.app().canvas.grab = None;
-        self.send(PointerKind::Up, pointer, cx);
+        // When the pointer moved or the keys changed since the drag's last move, the tool gets a move where the press went
+        // up first, as it does while held: the last move of the release's pass still sizes the shape, and Shift pressed in
+        // that pass still draws a square. A move that was given up gets none.
+        let last = self.app().canvas.last_drag.map(|(_, ev)| ev);
+        if !given_up && last.is_some_and(|last| (last.pos, last.mods, last.backquote) != (up.pos, up.mods, up.backquote)) {
+            dispatch(&mut self.app(), &PointerEvent { kind: PointerKind::Drag, ..up }, self.view);
+        }
+        dispatch(&mut self.app(), &up, self.view);
         if self.app().canvas.last_drag.is_some() {
             // A press that dragged is no click, and the framework counts presses: the next press starts a new run.
             self.app().ui.trace_pick_clicks = pointer.clicks;
@@ -367,7 +396,7 @@ impl CanvasTool for SessionTool<'_> {
             _ => return,
         };
         let before = self.app().session.tool_id();
-        self.send(follow, pointer, cx);
+        dispatch(&mut self.app(), &PointerEvent { kind: follow, ..up }, self.view);
         // A double click on type switched a selection tool to the Type tool: the caret goes where the type was
         // clicked, so typing edits it at once.
         let switched = follow == PointerKind::DoubleClick && before != "type" && self.app().session.tool_id() == "type";
@@ -525,10 +554,31 @@ impl CanvasTool for SessionTool<'_> {
         // The document's overlays are shown by `overlays::show` after the host, in one list.
     }
 
+    /// While the view moves under the pointer, the cursor the tool last gave for the same tool and keys stays: asking
+    /// the tool again would hit-test the art under the pointer in every frame of a pan or zoom (#2452).
     fn cursor(&self, cx: &ToolContext<'_>) -> Cursor {
         let Some(space) = cx.space() else { return tool_cursor(vectorcraft_tools::Cursor::Arrow) };
         let at = cx.pointer.map_or(Point::ZERO, |p| space.view.to_doc(p.pos));
-        let c = self.app().session.cursor(at, tool_mods(cx.mods, cx.held(Key::Space)), self.view);
+        let mods = tool_mods(cx.mods, cx.held(Key::Space));
+        let mut app = self.app();
+        let wait =
+            super::cursor::hover_wait(&mut app.canvas.view_moved, super::ViewKey::of(&space.view), craft::ui::runtime::frame::clock(&self.ctx));
+        let id = app.session.tool_id();
+        let kept = app.canvas.hover_cursor.filter(|&(was, with, _)| wait.is_some() && (was, with) == (id, mods)).map(|(.., c)| c);
+        let c = match kept {
+            Some(c) => c,
+            None => {
+                #[cfg(test)]
+                CURSOR_ASKS.with(|n| n.set(n.get() + 1));
+                let c = app.session.cursor(at, mods, self.view);
+                app.canvas.hover_cursor = Some((id, mods, c));
+                c
+            }
+        };
+        // Once the view has been still long enough, the next pass asks the tool again.
+        if let Some(secs) = wait {
+            self.ctx.request_repaint_after_secs(secs as f32);
+        }
         // PLAN: assumed the engine's own precise step is dropped (canvas-w25); the canvas's Caps Lock/preference state arrives as `cx.precise()`.
         tool_cursor(if cx.precise() { c.precise() } else { c })
     }

@@ -29,9 +29,18 @@
 //! or test file cannot be read, or when no ES5 test runs.
 //!
 //! A fifth test reads the ECMAScript 2015 subset that `Options::es2015` covers (`let`, `const`,
-//! arrow functions, templates, default and rest parameters, and from ECMAScript 2020 optional
-//! chains and `??`) without and with that option, and
-//! prints both counts; its failures with the option go to `es2015-failures.txt`.
+//! arrow functions, templates, default and rest parameters, classes, `super` and `new.target`,
+//! and from ECMAScript 2020 optional chains and `??`) without and with that option, and
+//! prints both counts; its failures with the option go to `es2015-failures.txt`. A sixth test runs
+//! the module tests under `test/language/module-code`, `import` and `export` as modules, reading
+//! the fixture files they import from the suite, and as scripts for comparison; its failures as
+//! modules go to `module-failures.txt`.
+//!
+//! A sixth test runs the tests under the folders [`ES2015_COLLECTION_BUILT_INS`] names (`Map`, `Set`,
+//! `WeakMap`, `WeakSet`, `ArrayBuffer`, `DataView`, `TypedArray` and `TypedArrayConstructors`) in
+//! realms with [`Options::es2015`], each test whose feature tags are all in
+//! [`ES2015_COLLECTION_FEATURES`]; its failures go to `es2015-builtins-failures.txt`. It fails when
+//! the interpreter panics.
 //!
 //! Two more tests read the Annex B trees, where tests name any edition's section: one parses every
 //! test under `test/annexB/language/` without a feature tag the same way as the ES5 parse subset
@@ -51,10 +60,14 @@
 //! [`Options::es2015`]: tests of any edition whose feature tags are all in [`SYMBOL_FEATURES`] and
 //! that parse with that option. Its failures go to `symbol-failures.txt`.
 //!
-//! The last test reads the tests of `for-of` and destructuring (the folders
+//! Another test reads the tests of `for-of` and destructuring (the folders
 //! [`FOR_OF_AND_PATTERN_FOLDERS`] names) with [`Options::es2015`]: tests of any edition whose
 //! feature tags are all in [`FOR_OF_AND_PATTERN_FEATURES`]. Negative parse tests must give a
 //! `SyntaxError`; the others run as the Symbol tests run. Its failures go to `for-of-failures.txt`.
+//!
+//! The last test reads and runs the tests of generator functions, `yield` and the generator objects
+//! (the folders [`GENERATOR_FOLDERS`] names) the same way, with the `generators` tag and the tags of
+//! the two tests before it. Its failures go to `generators-failures.txt`.
 //!
 //! The runner reads only regular files inside the suite: it does not follow symbolic links, refuses
 //! an `includes:` name that leaves the `harness/` folder, and refuses a file over
@@ -63,7 +76,11 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use vectorcraft_js::{JsValue, Limits, Options, Punct, Realm, RunErrorKind, Token, TokenKind, parse, tokenize};
+use vectorcraft_js::{
+    JsValue, Limits, LoadError, LoadedModule, ModuleLimits, Options, Progress, Punct, Realm, RunErrorKind, Token, TokenKind, parse, tokenize,
+    tokenize_module,
+};
+
 /// A test file's metadata, from its `/*--- … ---*/` block.
 #[derive(Default)]
 struct Meta {
@@ -443,6 +460,12 @@ fn needs_missing_builtin_in(sources: &[&str], missing: &HashSet<&str>, options: 
             Err(_) => return true,
         }
     }
+    uses_missing_builtin(&lists, missing)
+}
+
+/// The tokens `lists` (of a test and the harness files it includes) use a missing built-in, as
+/// [`needs_missing_builtin`] counts them.
+fn uses_missing_builtin(lists: &[Vec<Token>], missing: &HashSet<&str>) -> bool {
     let strings_are_code = lists.iter().any(|tokens| runs_strings_as_code(tokens));
     lists.iter().flatten().any(|t| match &t.kind {
         TokenKind::Ident(name) => missing.contains(name.as_str()),
@@ -625,6 +648,108 @@ fn run_text_builtins(dir: &Path) {
     assert_eq!(panicked, 0, "the interpreter panicked; see {}", path.display());
 }
 
+/// The directories under `test/built-ins/` that hold the tests of the ECMAScript 2015 collections
+/// and binary data, which run in a realm with [`Options::es2015`].
+const ES2015_COLLECTION_BUILT_INS: &[&str] = &["Map", "Set", "WeakMap", "WeakSet", "ArrayBuffer", "DataView", "TypedArray", "TypedArrayConstructors"];
+
+/// The names in [`MISSING_BUILTINS`] that a realm with [`Options::es2015`] provides.
+const ES2015_BUILTINS: &str = "Map Set WeakMap WeakSet ArrayBuffer DataView Int8Array Uint8Array Float64Array";
+
+/// The feature tags a test under [`ES2015_COLLECTION_BUILT_INS`] may have and still run: the built-ins
+/// themselves and the stable typed array sort. A tag starting `DataView.prototype.` names one of
+/// the `DataView` methods. Tests with any other tag (symbols, `Reflect`, classes, resizable or
+/// detached buffers, `BigInt` and later additions) are counted as skipped.
+const ES2015_COLLECTION_FEATURES: &[&str] = &[
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "ArrayBuffer",
+    "DataView",
+    "TypedArray",
+    "Int8Array",
+    "Uint8Array",
+    "Float64Array",
+    "stable-typedarray-sort",
+];
+
+#[test]
+fn es2015_collections_and_binary_data_run() {
+    let Some(dir) = suite_dir() else {
+        println!("test262 ECMAScript 2015 built-ins: SKIPPED (no suite; run cargo xtask test262)");
+        return;
+    };
+    let handle = std::thread::Builder::new().stack_size(64 << 20).spawn(move || run_es2015_built_ins(&dir)).unwrap();
+    handle.join().unwrap();
+}
+
+/// Runs the tests under the folders [`ES2015_COLLECTION_BUILT_INS`] names in realms with
+/// [`Options::es2015`], prints each folder's counts and writes the failures to
+/// `es2015-builtins-failures.txt` beside the suite.
+fn run_es2015_built_ins(dir: &Path) {
+    let missing = missing_builtins(&[TEXT_BUILTINS, ES2015_BUILTINS]);
+    let mut report = String::new();
+    let mut panicked = 0;
+    for name in ES2015_COLLECTION_BUILT_INS {
+        let root = or_fail(inside(dir, &format!("test/built-ins/{name}")));
+        assert!(root.is_dir(), "{} is not a test262 checkout", dir.display());
+        let counts = run_es2015_tests(dir, &root, &missing);
+        println!("test262 built-ins/{name} in an ECMAScript 2015 realm: {}.", counts.summary());
+        report.push_str(&format!("# built-ins/{name}\n{}\n", counts.failures));
+        panicked += counts.panicked;
+    }
+    let path = dir.join("es2015-builtins-failures.txt");
+    if let Err(e) = std::fs::write(&path, &report) {
+        println!("could not write {}: {e}", path.display());
+    }
+    println!("test262 ECMAScript 2015 built-ins failures: {}", path.display());
+    assert_eq!(panicked, 0, "the interpreter panicked; see {}", path.display());
+}
+
+/// Runs the tests under `root` whose feature tags are all in [`ES2015_COLLECTION_FEATURES`], as
+/// [`run_tests`] runs the ES5 tests, each in a new realm with [`Options::es2015`].
+fn run_es2015_tests(dir: &Path, root: &Path, missing: &HashSet<&str>) -> RunCounts {
+    // A harness file is named by the test's `includes:`, so it is read only inside `harness/`.
+    let harness = |name: &str| or_fail(inside(dir, &format!("harness/{name}")).and_then(|p| read_source(&p)));
+    let prelude = format!("{}\n{}\n", harness("assert.js"), harness("sta.js"));
+    let mut counts = RunCounts::default();
+    for path in or_fail(test_files(root)) {
+        let source = or_fail(read_source(&path));
+        let meta = meta(&source);
+        if matches!(meta.negative_phase.as_deref(), Some("parse" | "resolution")) || meta.flags.iter().any(|f| f == "module") {
+            continue;
+        }
+        let includes: String = meta.includes.iter().map(|i| harness(i) + "\n").collect();
+        let known = meta.features.iter().all(|f| ES2015_COLLECTION_FEATURES.contains(&f.as_str()) || f.starts_with("DataView.prototype."));
+        if !known || meta.flags.iter().any(|f| f == "async") || needs_missing_builtin(&[&source, &includes], missing) {
+            counts.skipped += 1;
+            continue;
+        }
+        counts.tests += 1;
+        let has = |flag: &str| meta.flags.iter().any(|f| f == flag);
+        let rel = path.strip_prefix(dir).unwrap_or(&path).display().to_string().replace('\\', "/");
+        for &strict in modes(&meta) {
+            let mode = if strict { "strict" } else { "sloppy" };
+            let body = if has("raw") { source.clone() } else { format!("{prelude}{includes}{source}") };
+            let script = if strict { format!("\"use strict\";\n{body}") } else { body };
+            let negative_type = meta.negative_type.clone().filter(|_| meta.negative_phase.as_deref() == Some("runtime"));
+            match std::panic::catch_unwind(|| run_one(&script, negative_type.as_deref(), &Options { es2015: true, ..Options::default() })) {
+                Ok(Ok(())) => counts.passed += 1,
+                Ok(Err(why)) => {
+                    counts.failed += 1;
+                    counts.failures.push_str(&format!("{rel} ({mode}): {why}\n"));
+                }
+                Err(_) => {
+                    counts.failed += 1;
+                    counts.panicked += 1;
+                    counts.failures.push_str(&format!("{rel} ({mode}): PANIC\n"));
+                }
+            }
+        }
+    }
+    counts
+}
+
 /// Runs the tests under `root` that have no feature tag and are not module, asynchronous or
 /// negative parse tests, each in a new realm after the harness. Returns the counts for the tests
 /// that name an ES5 section and, when `later` is set, for the others (otherwise those are left out).
@@ -685,6 +810,10 @@ const ES2015_FOLDERS: &[&str] = &[
     "expressions/template-literal",
     "expressions/tagged-template",
     "rest-parameters",
+    "statements/class",
+    "expressions/class",
+    "expressions/super",
+    "expressions/new.target",
     "expressions/object",
     "computed-property-names",
     "expressions/optional-chaining",
@@ -711,6 +840,9 @@ const ES2015_FEATURES: &[&str] = &[
     "template",
     "default-parameters",
     "rest-parameters",
+    "class",
+    "super",
+    "new.target",
     "computed-property-names",
     "__proto__",
     "optional-chaining",
@@ -848,6 +980,190 @@ fn run_es2015(dir: &Path) {
     assert_eq!(before.panicked + after.panicked, 0, "the interpreter panicked; see {}", report.display());
 }
 
+/// The folders under `test/language/` whose module tests [`modules_run`] reads.
+const MODULE_FOLDERS: &[&str] = &["module-code", "import", "export"];
+
+/// The feature tags a module test may carry: those of [`ES2015_FEATURES`] and `export * as ns from`.
+const MODULE_FEATURES: &[&str] =
+    &["let", "const", "arrow-function", "template", "default-parameters", "rest-parameters", "export-star-as-namespace-from-module"];
+
+#[test]
+fn modules_run() {
+    let Some(dir) = suite_dir() else {
+        println!("test262 modules: SKIPPED (no suite; run cargo xtask test262)");
+        return;
+    };
+    let handle = std::thread::Builder::new().stack_size(64 << 20).spawn(move || run_modules(&dir)).unwrap();
+    handle.join().unwrap();
+}
+
+/// The `/`-separated path, from the suite's folder, of the module `specifier` names for the module
+/// at `referrer` (a path from the suite's folder too): only a `./` or `../` path that stays inside
+/// `test/`.
+fn module_path(referrer: &str, specifier: &str) -> Result<String, LoadError> {
+    if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+        return Err(LoadError::Syntax(format!("the runner reads only relative specifiers: '{specifier}'")));
+    }
+    let mut names: Vec<&str> = referrer.split('/').collect();
+    names.pop();
+    for name in specifier.split('/') {
+        match name {
+            "" | "." => {}
+            ".." if names.len() > 1 => {
+                names.pop();
+            }
+            ".." => return Err(LoadError::Other(format!("'{specifier}' leads out of the suite's tests"))),
+            name => names.push(name),
+        }
+    }
+    Ok(names.join("/"))
+}
+
+/// Runs a module test's `source` (at `rel`, a path from the suite's folder) in a new realm with
+/// `options`, after `prelude` (the harness) as a script; the modules it imports are read from the
+/// suite. `Err` describes a failure. `negative` is the phase (`resolution` or `runtime`) and the
+/// error the test expects. A `resolution` test's module must parse, and the run must end with the
+/// error while the modules load and link, before any runs; an imported module that does not parse
+/// counts for a `SyntaxError`. A `runtime` test's modules must load and link, and the error must be thrown
+/// while they run.
+fn run_module_one(dir: &Path, prelude: &str, rel: &str, source: &str, negative: Option<(&str, &str)>, options: &Options) -> Result<(), String> {
+    let mut realm = Realm::with_options(options.clone(), Limits { fuel: 20_000_000, heap_bytes: 256 << 20, ..Limits::default() });
+    realm.run(prelude).map_err(|e| format!("the harness failed: {}", e.message))?;
+    let mut given = HashSet::new();
+    let mut load = |referrer: &str, specifier: &str| {
+        let key = module_path(referrer, specifier)?;
+        let path = inside(dir, &key).map_err(LoadError::Other)?;
+        let source = if given.insert(key.clone()) { Some(read_source(&path).map_err(LoadError::Other)?) } else { None };
+        Ok(LoadedModule { key, source })
+    };
+    let resolution = negative.is_some_and(|(phase, _)| phase == "resolution");
+    if resolution && let Err(e) = vectorcraft_js::parse_module(source, options) {
+        return Err(format!("did not parse; a resolution error was expected: {} (line {})", e.message, e.line));
+    }
+    let started = realm.start_module(rel, source, ModuleLimits::default(), &mut load);
+    let result = match started {
+        Ok(()) if resolution => return Err("linked; an error while linking was expected".to_string()),
+        Err(e) if !resolution && negative.is_some() => {
+            return Err(format!("did not start; an error while running was expected: {:?}: {} (line {})", e.kind, e.message, e.line));
+        }
+        Err(e) => Err(e),
+        Ok(()) => loop {
+            match realm.advance(u64::MAX) {
+                Ok(Progress::Paused) => {}
+                Ok(Progress::Done(v)) => break Ok(v),
+                Err(e) => break Err(e),
+            }
+        },
+    };
+    match (result, negative.map(|(_, t)| t)) {
+        (Ok(_), None) => Ok(()),
+        (Ok(_), Some(t)) => Err(format!("completed; a {t} was expected")),
+        (Err(e), Some("SyntaxError")) if resolution && e.kind == RunErrorKind::Syntax => Ok(()),
+        (Err(e), Some(t)) if e.kind == RunErrorKind::Thrown => {
+            realm.bind_last_thrown("__thrown");
+            match realm.run(&format!("typeof __thrown === 'object' && __thrown !== null && __thrown.constructor === {t}")) {
+                Ok(JsValue::Bool(true)) => Ok(()),
+                _ => Err(format!("threw {} (line {}); a {t} was expected", e.message, e.line)),
+            }
+        }
+        (Err(e), _) => Err(format!("{:?}: {} (line {}, column {})", e.kind, e.message, e.line, e.column)),
+    }
+}
+
+/// Runs the module tests (`flags: [module]`) under [`MODULE_FOLDERS`] whose feature tags are all in
+/// [`MODULE_FEATURES`], leaving out asynchronous tests and those that use a missing built-in: each
+/// once as a strict script with [`Options::es2015`], as they could run before modules, and once as
+/// a module, and prints both counts. A `negative: phase: parse` test must not parse as a module,
+/// and a `phase: resolution` one must end before it runs with the error its `type:` names.
+/// Failures as a module go to `module-failures.txt`.
+fn run_modules(dir: &Path) {
+    let harness = |name: &str| or_fail(inside(dir, &format!("harness/{name}")).and_then(|p| read_source(&p)));
+    let prelude = format!("{}\n{}\n", harness("assert.js"), harness("sta.js"));
+    let missing = missing_builtins(&[TEXT_BUILTINS]);
+    let options = Options { es2015: true, ..Options::default() };
+    let (mut selected, mut skipped) = (0usize, 0usize);
+    let (mut before, mut after) = ((0usize, 0usize), (0usize, 0usize));
+    let mut failures = String::new();
+    let mut panics = 0usize;
+    for folder in MODULE_FOLDERS {
+        let root = or_fail(inside(dir, &format!("test/language/{folder}")));
+        assert!(root.is_dir(), "{} is not a test262 checkout", dir.display());
+        for path in or_fail(test_files(&root)) {
+            let rel = path.strip_prefix(dir).unwrap_or(&path).display().to_string().replace('\\', "/");
+            let source = or_fail(read_source(&path));
+            let meta = meta(&source);
+            let has = |flag: &str| meta.flags.iter().any(|f| f == flag);
+            if !has("module") || !meta.features.iter().all(|f| MODULE_FEATURES.contains(&f.as_str())) {
+                continue;
+            }
+            let includes: String = meta.includes.iter().map(|i| harness(i) + "\n").collect();
+            let phase = meta.negative_phase.as_deref();
+            // A module that must not parse has no tokens to look at, and one that does not parse
+            // runs, to fail.
+            let missing_builtin = phase != Some("parse")
+                && match (tokenize_module(&source, &options), tokenize(&includes, &options)) {
+                    (Ok(test), Ok(harness)) => uses_missing_builtin(&[test, harness], &missing),
+                    (Err(_), Ok(_)) => false,
+                    (_, Err(_)) => true,
+                };
+            if has("async") || missing_builtin {
+                skipped += 1;
+                continue;
+            }
+            selected += 1;
+            let negative_type = meta.negative_type.clone().filter(|_| matches!(phase, Some("runtime" | "resolution")));
+            let negative = phase.zip(negative_type.as_deref());
+            let as_script = if matches!(phase, Some("parse" | "resolution")) {
+                parse(&source, &Options { strict: true, ..options.clone() }).is_err()
+            } else {
+                run_one(&format!("\"use strict\";\n{prelude}{includes}{source}"), negative_type.as_deref(), &options).is_ok()
+            };
+            if as_script {
+                before.0 += 1;
+            } else {
+                before.1 += 1;
+            }
+            let outcome = if phase == Some("parse") {
+                match vectorcraft_js::parse_module(&source, &options) {
+                    Err(_) => Ok(()),
+                    Ok(_) => Err("parsed; a SyntaxError was expected".to_string()),
+                }
+            } else {
+                let prelude = format!("{prelude}{includes}");
+                match std::panic::catch_unwind(|| run_module_one(dir, &prelude, &rel, &source, negative, &options)) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        panics += 1;
+                        Err("PANIC".to_string())
+                    }
+                }
+            };
+            match outcome {
+                Ok(()) => after.0 += 1,
+                Err(why) => {
+                    after.1 += 1;
+                    failures.push_str(&format!("{rel}: {why}\n"));
+                }
+            }
+        }
+    }
+    assert!(selected > 0, "no module tests under {}", dir.display());
+    let report = dir.join("module-failures.txt");
+    if let Err(e) = std::fs::write(&report, &failures) {
+        println!("could not write {}: {e}", report.display());
+    }
+    println!(
+        "test262 modules: {selected} tests. As scripts: {} passed, {} failed. As modules: {} passed, {} failed. Skipped {skipped} \
+         asynchronous or missing-built-in tests. Failures: {}",
+        before.0,
+        before.1,
+        after.0,
+        after.1,
+        report.display()
+    );
+    assert_eq!(panics, 0, "the interpreter panicked; see {}", report.display());
+}
+
 #[test]
 fn annex_b_runs() {
     let Some(dir) = suite_dir() else {
@@ -918,31 +1234,46 @@ fn promise_builtins_run() {
     handle.join().unwrap();
 }
 
-/// Runs one `test/built-ins/Promise` test in a new realm with [`Options::es2015`] and a global
-/// `print` that collects its output; an `async` test passes when it prints
-/// `Test262:AsyncTestComplete`.
+#[test]
+fn promise_async_completion_requires_an_exact_print_argument() {
+    assert!(run_promise_one("print('not Test262:AsyncTestComplete');", None, true).is_err());
+    assert!(run_promise_one("print('Test262:AsyncTestComplete suffix');", None, true).is_err());
+    assert!(run_promise_one("print('message', 'Test262:AsyncTestComplete');", None, true).is_ok());
+    assert!(run_promise_one("print('Test262:AsyncTestComplete');", None, true).is_ok());
+}
+
+#[test]
+fn promise_async_failure_checks_each_print_argument() {
+    assert!(run_promise_one("print('Test262:AsyncTestComplete', 'Test262:AsyncTestFailure: failed');", None, true).is_err());
+    assert!(run_promise_one("print('not Test262:AsyncTestFailure'); print('Test262:AsyncTestComplete');", None, true).is_ok());
+}
+
+/// Runs one Promise test with a global `print` that collects every argument. An `async` test
+/// needs an exact `Test262:AsyncTestComplete` argument and no `Test262:AsyncTestFailure` prefix.
 fn run_promise_one(script: &str, negative_type: Option<&str>, asynchronous: bool) -> Result<(), String> {
     let options = Options { es2015: true, ..Options::default() };
     let mut realm = Realm::with_options(options, Limits { fuel: 20_000_000, heap_bytes: 256 << 20, ..Limits::default() });
-    let printed = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let printed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let out = printed.clone();
     realm.define_function("print", move |args| {
-        let line = match args.first() {
-            Some(JsValue::String(s)) => s.clone(),
-            Some(other) => format!("{other:?}"),
-            None => String::new(),
-        };
-        out.borrow_mut().push_str(&line);
-        out.borrow_mut().push('\n');
+        let mut printed = out.borrow_mut();
+        for arg in args {
+            printed.push(match arg {
+                JsValue::String(s) => s.clone(),
+                other => format!("{other:?}"),
+            });
+        }
         Ok(JsValue::Undefined)
     });
     let result = realm.run(script);
     if asynchronous && result.is_ok() && negative_type.is_none() {
         let printed = printed.borrow();
-        return if printed.contains("Test262:AsyncTestComplete") && !printed.contains("Test262:AsyncTestFailure") {
+        return if printed.iter().any(|arg| arg == "Test262:AsyncTestComplete")
+            && !printed.iter().any(|arg| arg.starts_with("Test262:AsyncTestFailure"))
+        {
             Ok(())
         } else {
-            Err(format!("printed {:?}", printed.trim()))
+            Err(format!("printed {printed:?}"))
         };
     }
     match (result, negative_type) {
@@ -1173,6 +1504,58 @@ fn run_for_of_and_patterns(dir: &Path) {
         println!("could not write {}: {e}", path.display());
     }
     println!("test262 for-of and destructuring with Options::es2015: {}. Failures: {}", all.summary(), path.display());
+    assert_eq!(all.panicked, 0, "the interpreter panicked; see {}", path.display());
+}
+
+/// The folders of the tests of generator functions, `yield` and the generator objects, which run
+/// in a realm with [`Options::es2015`].
+const GENERATOR_FOLDERS: &[&str] = &[
+    "language/statements/generators",
+    "language/expressions/generators",
+    "language/expressions/yield",
+    "built-ins/GeneratorPrototype",
+    "built-ins/GeneratorFunction",
+];
+
+#[test]
+fn es2015_generators_run() {
+    let Some(dir) = suite_dir() else {
+        println!("test262 generators: SKIPPED (no suite; run cargo xtask test262)");
+        return;
+    };
+    let handle = std::thread::Builder::new().stack_size(64 << 20).spawn(move || run_generators(&dir)).unwrap();
+    handle.join().unwrap();
+}
+
+/// Reads the tests under each folder [`GENERATOR_FOLDERS`] names whose feature tags are all
+/// `generators` or in [`FOR_OF_AND_PATTERN_FEATURES`] or [`SYMBOL_FEATURES`] with
+/// [`Options::es2015`], as [`run_for_of_and_patterns`] reads its tests. Prints the counts of each
+/// folder and writes the failures to `generators-failures.txt` beside the suite.
+fn run_generators(dir: &Path) {
+    let options = Options { es2015: true, ..Options::default() };
+    let missing: HashSet<&str> = missing_builtins(&[TEXT_BUILTINS, "Symbol"]);
+    let mut features: Vec<&str> = vec!["generators"];
+    features.extend(FOR_OF_AND_PATTERN_FEATURES);
+    features.extend(SYMBOL_FEATURES);
+    let mut all = RunCounts::default();
+    let mut report = String::new();
+    for folder in GENERATOR_FOLDERS {
+        let Some(root) = or_fail(present(dir, &format!("test/{folder}"))) else {
+            println!("test262 {folder}: SKIPPED (not in this suite)");
+            continue;
+        };
+        let mut counts = run_parse_negatives(dir, &root, &options, &features);
+        counts.add(run_tagged_tests(dir, &root, &missing, &options, &features));
+        println!("test262 {folder} with Options::es2015: {}.", counts.summary());
+        report.push_str(&format!("# {folder}\n{}\n", counts.failures));
+        all.add(counts);
+    }
+    assert!(all.tests > 0, "no generator tests ran under {}", dir.display());
+    let path = dir.join("generators-failures.txt");
+    if let Err(e) = std::fs::write(&path, &report) {
+        println!("could not write {}: {e}", path.display());
+    }
+    println!("test262 generators with Options::es2015: {}. Failures: {}", all.summary(), path.display());
     assert_eq!(all.panicked, 0, "the interpreter panicked; see {}", path.display());
 }
 
