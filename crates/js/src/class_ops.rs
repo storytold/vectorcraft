@@ -237,6 +237,7 @@ impl Interp {
     /// boundary when `boundary` is set. A proxy runs its `construct` trap, or without one
     /// constructs its target with the same `new.target` (section 9.5.13).
     fn construct_at(&mut self, start: usize, f: Value, mut args: Vec<Value>, new_target: Option<ObjId>, boundary: bool) -> JsResult<()> {
+        let forwarding = new_target.is_none() || new_target == f.as_object();
         let mut f = f;
         let mut new_target = new_target;
         // A bound function constructs its target with its arguments first, and a `new.target`
@@ -261,7 +262,7 @@ impl Interp {
                 }
             }
             let Some(Func::Bound { target, args: bound_args, .. }) = self.func_of(&f) else {
-                break self.construct_function(start, f, args, new_target, boundary);
+                break self.construct_function(start, f, args, new_target, boundary, forwarding);
             };
             if let Err(e) = self.use_fuel() {
                 break Err(e);
@@ -283,7 +284,15 @@ impl Interp {
     }
 
     /// The steps of [`Interp::construct_at`] for `f` once it is neither a proxy nor bound.
-    fn construct_function(&mut self, start: usize, f: Value, args: Vec<Value>, new_target: Option<ObjId>, boundary: bool) -> JsResult<()> {
+    fn construct_function(
+        &mut self,
+        start: usize,
+        f: Value,
+        args: Vec<Value>,
+        new_target: Option<ObjId>,
+        boundary: bool,
+        forwarding: bool,
+    ) -> JsResult<()> {
         let Some(callee) = f.as_object() else { return Err(self.type_error("the value is not a constructor")) };
         let nt = new_target.unwrap_or(callee);
         match self.func_of(&f) {
@@ -304,7 +313,7 @@ impl Interp {
             Some(Func::Native { f: native, constructor: true, name, .. }) => {
                 // `Proxy` does not read `new.target` (section 26.2.1.1).
                 let subclass = nt != callee && name != "Proxy";
-                if !boundary && subclass && self.unwrapped_proxy_target(nt)? != callee && !self.subclassable(callee)? {
+                if !boundary && subclass && !forwarding && self.unwrapped_proxy_target(nt)? != callee && !self.subclassable(callee)? {
                     return Err(self.type_error("this built-in cannot be subclassed"));
                 }
                 let intrinsic = match self.get_own_property(callee, &key("prototype"))? {
@@ -372,7 +381,7 @@ impl Interp {
             // object it gives inherits from the class's prototype. The class's other functions are
             // not constructors. A constructor called with `new` cannot wait for its result.
             Some(Func::Data { f: host, name, read: read @ crate::host::ArgRead::Hosted }) if self.is_host_constructor(callee) => {
-                if nt != callee && self.unwrapped_proxy_target(nt)? != callee {
+                if nt != callee && !forwarding && self.unwrapped_proxy_target(nt)? != callee {
                     return Err(self.type_error("this built-in cannot be subclassed"));
                 }
                 let was = std::mem::replace(&mut self.constructing, true);

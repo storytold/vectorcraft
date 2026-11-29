@@ -2861,8 +2861,9 @@ proxy in a command's params throws a `TypeError` without running its traps. An e
 `Proxy` and `Reflect` at its first `.js` run and keeps them for later `.jsx` runs.
 Existing globals with either name are preserved. If a missing global cannot be added because the global object
 is nonextensible, sealed or frozen, the run fails with an installation error before the script executes.
-An empty-handler proxy forwards construction of built-ins, including `Map` and typed arrays, and reads
-the proxy's `prototype` for the constructed object. `Reflect.construct` also accepts a distinct constructor
+An empty-handler proxy forwards construction of built-ins, including bound built-ins such as `Map.bind(null)`
+and bound typed-array constructors, and reads the proxy's `prototype` for the constructed object.
+`Reflect.construct` also accepts a distinct constructor
 as `newTarget` for `Map`, `Set`, `WeakMap`, `WeakSet` and typed arrays and uses its `prototype` for the new object.
 `Map`, `Set`, `WeakMap` and `WeakSet` initialize iterable arguments through the requested prototype's
 `set` or `add` method. A missing or noncallable adder throws `TypeError` before the iterable is read;
@@ -2877,6 +2878,10 @@ rejects a missing or noncallable executor with `TypeError` before reading `newTa
 For a callable executor, it reads that prototype before calling the executor; a throwing prototype getter prevents the call.
 `Reflect.has` and an empty-handler proxy's
 membership checks use host collection indexers, including numeric indices and named items.
+`JSON.stringify` uses `ToLength` for proxy array lengths and proxy replacer-array lengths, so negative lengths
+become zero and fractional lengths are truncated. It checks run limits before allocating array traversal keys
+or iterating either list. Its `toJSON` lookup skips host collection indexers through empty-handler proxies
+and calls an explicit `get` trap when present.
 The legacy `Object.prototype.reflect` getter throws `TypeError` for a proxy receiver without enumerating
 its properties or calling descriptor traps. Symbol property reads, writes, deletion, descriptor operations
 and symbol enumeration on a revoked proxy also throw `TypeError`.

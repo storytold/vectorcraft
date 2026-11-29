@@ -2017,7 +2017,7 @@ impl Interp {
             Lookup::Found(Prop::Accessor { get: None, .. }) => Ok(Value::Undefined),
             Lookup::Found(Prop::Data { value, .. }) => Ok(value),
             Lookup::Found(Prop::Accessor { get: Some(g), .. }) => self.call(&Value::Object(g), receiver, &[]),
-            Lookup::Proxy(p) => self.proxy_get(p, k, receiver),
+            Lookup::Proxy(p) => self.proxy_get(p, k, receiver, true),
         }
     }
 
@@ -2033,7 +2033,7 @@ impl Interp {
             Lookup::Missing | Lookup::Found(Prop::Accessor { get: None, .. }) => Ok(Value::Undefined),
             Lookup::Found(Prop::Data { value, .. }) => Ok(value),
             Lookup::Found(Prop::Accessor { get: Some(g), .. }) => self.call(&Value::Object(g), receiver, &[]),
-            Lookup::Proxy(p) => self.proxy_get(p, k, receiver),
+            Lookup::Proxy(p) => self.proxy_get(p, k, receiver, false),
         }
     }
 

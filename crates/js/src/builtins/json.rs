@@ -483,12 +483,16 @@ fn settings(interp: &mut Interp, replacer: &Value, space: &Value) -> JsResult<Se
 
 /// The property names a replacer array lists, without repeats (section 15.12.3, step 4.b).
 fn property_list(interp: &mut Interp, r: ObjId) -> JsResult<Vec<Key>> {
-    let len = length_of(interp, r)?;
+    let len = super::collections::length_of(interp, r)?;
+    if len > interp.fuel {
+        return Err(crate::interp::Abrupt::Limit(crate::LimitKind::Fuel));
+    }
+    interp.reserve_heap(usize::try_from(len).unwrap_or(usize::MAX).saturating_mul(ELEMENT_BYTES))?;
     let mut list: Vec<Key> = Vec::new();
     let mut seen = HashSet::new();
     for i in 0..len {
         interp.use_fuel()?;
-        let v = interp.get_from(r, &key_of(f64::from(i)), &Value::Object(r))?;
+        let v = interp.get_from(r, &key_of(i as f64), &Value::Object(r))?;
         let item = match &v {
             Value::String(s) => Some(s.clone()),
             Value::Number(_) => Some(interp.primitive_to_str(&v)),
@@ -633,17 +637,20 @@ fn open(interp: &mut Interp, settings: &Settings, w: &mut Writer, o: ObjId) -> J
     let array = interp.is_array(&Value::Object(o))?;
     let mut held_keys = None;
     let keys = if array {
-        let len = length_of(interp, o)?;
+        let len = super::collections::length_of(interp, o)?;
         // Every element is written as at least `null` and a comma, so a length that cannot fit
         // is refused before anything is listed.
-        if u64::from(len).saturating_mul(5) > (interp.limits.heap_bytes / 4) as u64 {
+        if len.saturating_mul(5) > (interp.limits.heap_bytes / 4) as u64 {
             return Err(crate::interp::Abrupt::Limit(crate::LimitKind::Heap));
+        }
+        if len > interp.fuel {
+            return Err(crate::interp::Abrupt::Limit(crate::LimitKind::Fuel));
         }
         interp.reserve_heap((len as usize).saturating_mul(crate::heap::PROP_BYTES))?;
         let mut keys = Vec::with_capacity(len as usize);
         for i in 0..len {
             interp.use_fuel()?;
-            keys.push(key_of(f64::from(i)));
+            keys.push(key_of(i as f64));
         }
         keys
     } else if let Some(list) = &settings.properties {

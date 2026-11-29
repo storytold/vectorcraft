@@ -348,9 +348,11 @@ impl Interp {
     }
 
     /// [[Get]] of a proxy (section 9.5.8).
-    pub(crate) fn proxy_get(&mut self, p: ObjId, k: &Key, receiver: &Value) -> JsResult<Value> {
+    pub(crate) fn proxy_get(&mut self, p: ObjId, k: &Key, receiver: &Value, indexed: bool) -> JsResult<Value> {
         self.proxy_op(p, "read a property of", &[receiver.clone(), Value::String(Str::from_rc(k.clone()))], |i, target, handler| {
-            let Some(trap) = i.proxy_trap(handler, "get")? else { return i.get_from(target, k, receiver) };
+            let Some(trap) = i.proxy_trap(handler, "get")? else {
+                return if indexed { i.get_from(target, k, receiver) } else { i.get_property_only(target, k, receiver) };
+            };
             let name = i.key_value(k)?;
             let v = i.call_trap(&trap, handler, &[Value::Object(target), name, receiver.clone()])?;
             match i.own_property(target, k)? {

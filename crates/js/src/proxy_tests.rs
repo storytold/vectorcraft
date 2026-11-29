@@ -1328,3 +1328,120 @@ fn revoked_proxies_reject_symbol_operations_on_their_own_properties() {
              function () { Object.getOwnPropertySymbols(p); }].every(type_error)",
     );
 }
+
+#[test]
+fn json_proxy_array_lengths_use_to_length() {
+    truth(
+        "var lengths = [-1, -Infinity, NaN, -0, 0.9], reads = 0;
+         var empty = lengths.every(function (length) {
+             var p = new Proxy([7], { get: function (t, k) {
+                 if (k === 'length') return length;
+                 if (k === '0') reads++;
+                 return t[k];
+             } });
+             return JSON.stringify(new Proxy(p, {})) === '[]';
+         });
+         var p = new Proxy([7, 8], { get: function (t, k) { return k === 'length' ? '1.9' : t[k]; } });
+         empty && reads === 0 && JSON.stringify(p) === '[7]'",
+    );
+}
+
+#[test]
+fn json_proxy_replacer_lengths_use_to_length() {
+    truth(
+        "var lengths = [-1, -Infinity, NaN, -0, 0.9], reads = 0;
+         var empty = lengths.every(function (length) {
+             var p = new Proxy(['a'], { get: function (t, k) {
+                 if (k === 'length') return length;
+                 if (k === '0') reads++;
+                 return t[k];
+             } });
+             return JSON.stringify({ a: 7 }, new Proxy(p, {})) === '{}';
+         });
+         var p = new Proxy(['a', 'b'], { get: function (t, k) { return k === 'length' ? '1.9' : t[k]; } });
+         empty && reads === 0 && JSON.stringify({ a: 7, b: 8 }, p) === '{\"a\":7}'",
+    );
+}
+
+#[test]
+fn json_proxy_lengths_check_limits_before_reading_elements() {
+    for length in ["4294967296", "Infinity"] {
+        let setup = format!(
+            "var p = new Proxy([], {{ get: function (t, k) {{
+                 if (k === 'length') return {length};
+                 if (k === 'toJSON') return undefined;
+                 throw new Error('element read');
+             }} }});"
+        );
+        assert_eq!(limit(&format!("{setup} JSON.stringify(p)"), Limits::default()), LimitKind::Heap);
+        assert_eq!(limit(&format!("{setup} JSON.stringify({{}}, p)"), Limits::default()), LimitKind::Fuel);
+    }
+    let limits = Limits { fuel: 200_000, ..Limits::default() };
+    assert_eq!(
+        limit(
+            "var p = new Proxy([], { get: function (t, k) {
+                 if (k === 'length') return 300000;
+                 if (k === 'toJSON') return undefined;
+                 throw new Error('element read');
+             } }); JSON.stringify(p)",
+            limits,
+        ),
+        LimitKind::Fuel
+    );
+    let limits = Limits { heap_bytes: 4 << 20, ..Limits::default() };
+    assert_eq!(
+        limit(
+            "var p = new Proxy([], { get: function (t, k) {
+                 if (k === 'length') return 1000000;
+                 throw new Error('element read');
+             } }); JSON.stringify({}, p)",
+            limits,
+        ),
+        LimitKind::Heap
+    );
+}
+
+#[test]
+fn transparent_proxies_construct_bound_builtins_without_allowing_subclasses() {
+    truth(
+        "var B = Map.bind(null, [[1, 7]]), P = new Proxy(B, {}), Q = new Proxy(P, {});
+         var a = new P(), b = new Q(), c = Reflect.construct(Q, []);
+         var R = new Proxy(Q.bind(null), {}), d = new R();
+         var U = new Proxy(Uint8Array.bind(null, [7, 8]), {}), u = new U();
+         Object.defineProperty(B, 'prototype', { value: Map.prototype });
+         a.get(1) === 7 && b.get(1) === 7 && c.get(1) === 7 && d.get(1) === 7 &&
+             Object.getPrototypeOf(a) === Map.prototype && u.length === 2 && u[1] === 8 &&
+             type_error(function () { class Child extends P {} new Child(); })",
+    );
+}
+
+#[test]
+fn json_transparent_host_proxies_skip_indexers_but_call_get_traps() {
+    let calls = Rc::new(RefCell::new(0));
+    let count = calls.clone();
+    let index: HostFunction = Rc::new(move |_| {
+        *count.borrow_mut() += 1;
+        Err(crate::HostError::Error("unknown item".into()))
+    });
+    let class = crate::HostClass { name: "Indexed".into(), parent: None, members: vec![], info: vec![], index: Some(index), construct: None };
+    let mut realm = es();
+    realm.define_host_classes(vec![class], vec![("indexed".into(), crate::host_ref("Indexed", &[1.0]))]).unwrap();
+    assert_eq!(
+        realm.run(
+            "var p = new Proxy(new Proxy(indexed, {}), {});
+             var plain = JSON.stringify(indexed);
+             var ok = JSON.stringify(p) === plain;
+             var receiver, reads = 0;
+             var trapped = new Proxy(indexed, { get: function (t, k, r) {
+                 if (k === 'toJSON') { reads++; receiver = r; return function () { return this === outer ? 7 : 0; }; }
+                 return Reflect.get(t, k, r);
+             } });
+             var outer = new Proxy(trapped, {});
+             ok && JSON.stringify(outer) === '7' && reads === 1 && receiver === outer",
+        ),
+        Ok(JsValue::Bool(true))
+    );
+    assert_eq!(*calls.borrow(), 0);
+    assert_eq!(realm.run("var caught = false; try { p.missing; } catch (e) { caught = true; } caught"), Ok(JsValue::Bool(true)));
+    assert_eq!(*calls.borrow(), 1);
+}
