@@ -25,6 +25,7 @@ use crate::ast::{
 use crate::bytecode::{BlockScope, Code, CodeKind, Handler, NamePrefix, Op, Source, Template, fallthrough_effect, verify};
 use crate::error::{SyntaxError, TOO_DEEP};
 use crate::heap::Key;
+use crate::parser::SuperRules;
 use crate::value::Str;
 use pattern::Mode;
 
@@ -112,6 +113,8 @@ struct FnCompiler<'a> {
     optional: Vec<(Label, u32)>,
     /// The code is a generator function's.
     generator: bool,
+    /// [`Code::supers`].
+    supers: SuperRules,
 }
 
 /// The `var` names and function declarations a body hoists.
@@ -162,6 +165,7 @@ impl<'a> FnCompiler<'a> {
             annex: HashSet::new(),
             optional: Vec::new(),
             generator: false,
+            supers: SuperRules::default(),
         }
     }
 
@@ -501,7 +505,7 @@ impl<'a> FnCompiler<'a> {
 
     /// Compiles a nested function and returns its index in the function table.
     fn function(&mut self, fid: FunctionId) -> CResult<u32> {
-        let code = compile_function(self.ast, fid, self.source, self.recursion, true, self.es2015)?;
+        let code = compile_function(self.ast, fid, self.source, self.recursion, true, self.es2015, self.supers)?;
         // An arrow function reads the `this`, `arguments` and `new.target` of the code around it.
         if code.arrow {
             self.uses_this |= code.uses_this;
@@ -1950,6 +1954,9 @@ impl<'a> FnCompiler<'a> {
                             if eval {
                                 self.uses_arguments = true;
                                 self.uses_this = true;
+                                // The eval code may read `new.target`, even when a later run reads
+                                // scripts as ECMAScript 2015 and this code was read as ES5.1.
+                                self.uses_new_target = true;
                             }
                             if self.has_spread(args) {
                                 self.spread_args(args)?;
@@ -2386,6 +2393,7 @@ impl<'a> FnCompiler<'a> {
             own_name: meta.own_name,
             method: meta.method,
             generator: self.generator,
+            supers: self.supers,
         };
         code.max_stack = verify(&code).map_err(CompileFail::Internal)?;
         Ok(Rc::new(code))
@@ -2416,12 +2424,22 @@ fn len_u32(n: usize) -> u32 {
 }
 
 /// Compiles function `fid` of `ast`. With `bind_name`, a function expression's name is bound
-/// inside it. `es2015` is [`crate::Options::es2015`] of the script it is in.
-pub(crate) fn compile_function(ast: &Ast, fid: FunctionId, source: &Rc<Source>, recursion: u32, bind_name: bool, es2015: bool) -> CResult<Rc<Code>> {
+/// inside it. `es2015` is [`crate::Options::es2015`] of the script it is in, and `outer` the
+/// [`Code::supers`] of the code around it, which an arrow function keeps.
+pub(crate) fn compile_function(
+    ast: &Ast,
+    fid: FunctionId,
+    source: &Rc<Source>,
+    recursion: u32,
+    bind_name: bool,
+    es2015: bool,
+    outer: SuperRules,
+) -> CResult<Rc<Code>> {
     let Some(f) = ast.function(fid) else { return internal("function out of range") };
     let mut c = FnCompiler::new(ast, source, CodeKind::Function, f.strict, recursion);
     c.es2015 = es2015;
     c.generator = f.generator;
+    c.supers = if f.kind == FunctionKind::Arrow { outer } else { SuperRules::function(f.home, f.kind == FunctionKind::DerivedConstructor) };
     c.at(f.span.start);
     c.enter()?;
     // A destructured parameter has a binding of its own under a name no script can write, which
@@ -2512,6 +2530,7 @@ pub(crate) fn compile_function(ast: &Ast, fid: FunctionId, source: &Rc<Source>, 
 pub(crate) fn compile_program(program: &crate::Program, source: &Rc<Source>, kind: CodeKind) -> CResult<Rc<Code>> {
     let mut c = FnCompiler::new(&program.ast, source, kind, program.strict, 0);
     c.es2015 = program.es2015;
+    c.supers = program.supers;
     let hoisted = c.hoist(&program.body, &[])?;
     let top_scope = c.list_scope(&program.body, false)?;
     c.stmts(&program.body)?;
@@ -2528,5 +2547,5 @@ pub(crate) fn compile_constructed_function(program: &crate::Program, source: &Rc
     let Some(Stmt::Expr(e)) = program.ast.stmt(*stmt) else { return Ok(None) };
     let Some(Expr::Paren(inner)) = program.ast.expr(*e) else { return Ok(None) };
     let Some(Expr::Function(fid)) = program.ast.expr(*inner) else { return Ok(None) };
-    compile_function(&program.ast, *fid, source, 0, false, program.es2015).map(Some)
+    compile_function(&program.ast, *fid, source, 0, false, program.es2015, program.supers).map(Some)
 }

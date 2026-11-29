@@ -1624,6 +1624,71 @@ fn new_target_names_the_constructor_new_was_applied_to() {
     truth("function F() { this.t = new.target; } var B = F.bind(null); new B().t === F");
 }
 
+/// A direct `eval` inside a function reads the function's `new.target`, from an arrow function
+/// and a nested `eval` too; outside a function, and through an indirect `eval`, it is a
+/// `SyntaxError`.
+#[test]
+fn eval_inside_a_function_reads_its_new_target() {
+    truth("function F() { return eval('new.target'); } new F() === F && F() === undefined");
+    truth("function F() { 'use strict'; return eval('new.target'); } new F() === F");
+    truth("function F() { return (() => eval('new.target'))(); } new F() === F");
+    truth("function F() { return eval('eval(\"new.target\")'); } new F() === F");
+    truth("class A { constructor() { this.t = eval('new.target'); } } class B extends A {} new B().t === B");
+    throws("eval('new.target')", "SyntaxError");
+    throws("(() => eval('new.target'))()", "SyntaxError");
+    throws("function F() { return (0, eval)('new.target'); } new F()", "SyntaxError");
+}
+
+/// A direct `eval` inside a method reads `super` properties of the method's home object, from an
+/// arrow function and a nested `eval` too; in a function that is not a method, at the top of a
+/// script, through an indirect `eval` and in a `Function` body it is a `SyntaxError`.
+#[test]
+fn eval_inside_a_method_reads_super_properties() {
+    truth("class A { get x() { return 'a' + this.n; } } class B extends A { m() { this.n = 1; return eval('super.x'); } } new B().m() === 'a1'");
+    truth("class A { f() { return 3; } } class B extends A { m() { return (() => eval('super.f()'))(); } } new B().m() === 3");
+    truth("class A { f() { return 3; } } class B extends A { m() { return eval('eval(\"super[\\'f\\']()\")'); } } new B().m() === 3");
+    truth("class A { f() { return 3; } } class B extends A { m() { return eval('() => super.f()')(); } } new B().m() === 3");
+    truth("class A {} class B extends A { m() { eval('super.y = 5'); return this.y; } } new B().m() === 5");
+    truth("class A { static s() { return 4; } } class B extends A { static s() { return eval('super.s()'); } } B.s() === 4");
+    truth("class A { constructor() { this.t = eval('super.constructor'); } } new A().t === Object");
+    truth("var o = { __proto__: { x: 2 }, m() { 'use strict'; return eval('super.x'); } }; o.m() === 2");
+    throws("function F() { return eval('super.x'); } F()", "SyntaxError");
+    throws("eval('super.x')", "SyntaxError");
+    throws("class A { m() { return (function () { return eval('super.x'); })(); } } new A().m()", "SyntaxError");
+    throws("class A { m() { return (0, eval)('super.x'); } } new A().m()", "SyntaxError");
+    throws("class A { m() { return Function('return super.x'); } } new A().m()", "SyntaxError");
+}
+
+/// A direct `eval` inside a derived class's constructor calls the superclass's constructor with
+/// `super(…)` and binds `this` once; elsewhere `super(…)` in eval code is a `SyntaxError`.
+#[test]
+fn eval_inside_a_derived_constructor_calls_super() {
+    let a = "class A { constructor(v) { this.a = v; this.t = new.target; } } ";
+    truth(&format!(
+        "{a}class B extends A {{ constructor() {{ eval('super(1)'); this.b = 2; }} }} var b = new B(); b.a === 1 && b.b === 2 && b.t === B && b instanceof B"
+    ));
+    truth(&format!("{a}class B extends A {{ constructor() {{ var r = eval('super(1)'); this.r = r === this; }} }} new B().r"));
+    truth(&format!("{a}class B extends A {{ constructor() {{ (() => eval('super(1)'))(); }} }} new B().a === 1"));
+    truth(&format!("{a}class B extends A {{ constructor() {{ 'use strict'; eval('super(1)'); }} }} new B().a === 1"));
+    throws(&format!("{a}class B extends A {{ constructor() {{ super(1); eval('super(2)'); }} }} new B()"), "ReferenceError");
+    throws(&format!("{a}class B extends A {{ constructor() {{ eval('super(1); super(2)'); }} }} new B()"), "ReferenceError");
+    throws(&format!("{a}class B extends A {{ constructor() {{ eval('this'); super(1); }} }} new B()"), "ReferenceError");
+    throws("class A { constructor() { eval('super()'); } } new A()", "SyntaxError");
+    throws(&format!("{a}class B extends A {{ m() {{ eval('super()'); }} }} new B(1).m()"), "SyntaxError");
+    throws(&format!("{a}class B extends A {{ constructor() {{ (function () {{ eval('super(1)'); }})(); }} }} new B()"), "SyntaxError");
+    throws(&format!("{a}class B extends A {{ constructor() {{ (0, eval)('super(1)'); }} }} new B()"), "SyntaxError");
+    throws(&format!("{a}class B extends A {{ constructor() {{ Function('super(1)'); }} }} new B()"), "SyntaxError");
+    throws("function F() { eval('super()'); } F()", "SyntaxError");
+    throws("eval('super()')", "SyntaxError");
+}
+
+/// A `Function` body reads its own `new.target`, wherever the `Function` constructor is called.
+#[test]
+fn a_function_body_reads_its_own_new_target() {
+    truth("var G = Function('return new.target'); new G() === G && G() === undefined");
+    truth("class A { m() { return Function('return new.target')(); } } new A().m() === undefined");
+}
+
 #[test]
 fn deep_class_chains_stay_within_the_limits() {
     let src = "var C = class {}; for (var i = 0; i < 2000; i++) { C = class extends C {}; } new C();";

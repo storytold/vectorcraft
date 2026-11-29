@@ -494,6 +494,41 @@ fn the_bevel_repeat_and_the_revolve_segments_show_no_unit() {
     assert_eq!(unit(EXTRUDE, "object", "taper"), Some(Some(UnitKind::Percent)));
 }
 
+/// The depth, bevel and offset rows of Extrude & Bevel and Revolve, classic ones included, are lengths in points: their
+/// sliders show "pt" in a points document, "px" in a pixels one, and points in a document of any other unit.
+#[test]
+fn the_3d_length_rows_show_the_unit_of_the_number_they_hold() {
+    use craft::ui::patterns::form_dialogs::DialogFields;
+    use craft::ui::runtime::env::UnitKind;
+    use vectorcraft_doc::Unit;
+    let app = VectorcraftApp::new(Session::new(), crate::Services::default());
+    let unit = |general: Unit, effect: &str, page: &str, key: &str| {
+        let mut data = super::super::three_d::data(&app, Some(effect), &serde_json::Map::new());
+        data.unit = general;
+        let mut fields = DialogFields::new();
+        fields.set("__page", FieldValue::Text(page.into()));
+        super::params(&data, &fields, super::Place::Dialog).into_iter().find(|p| p.key == key).map(|p| p.unit)
+    };
+    let mut checked = 0;
+    for (general, shown) in [(Unit::Points, UnitKind::Points), (Unit::Pixels, UnitKind::Pixels), (Unit::Millimeters, UnitKind::Points)] {
+        for key in ["depth", "bevelWidth", "bevelHeight"] {
+            assert_eq!(unit(general, EXTRUDE, "object", key), Some(Some(shown)), "{key} in {general:?}");
+            checked += 1;
+        }
+        let others = [
+            (REVOLVE, "rotation", "offset"),
+            (CLASSIC_EXTRUDE, "object", "depth"),
+            (CLASSIC_EXTRUDE, "object", "bevelHeight"),
+            (CLASSIC_REVOLVE, "object", "offset"),
+        ];
+        for (effect, page, key) in others {
+            assert_eq!(unit(general, effect, page, key), Some(Some(shown)), "{effect} {key} in {general:?}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 21);
+}
+
 #[test]
 fn reset_all_keeps_map_art_and_its_options() {
     let mut h = drawn(SQUARE, CLASSIC_EXTRUDE);

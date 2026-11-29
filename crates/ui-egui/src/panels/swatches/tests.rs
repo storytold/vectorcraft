@@ -184,6 +184,22 @@ fn the_footer_menu_buttons_report_that_they_open_a_menu() {
     }
 }
 
+/// The footer reads the panel's selection while the browser holds the panel's model: with one swatch selected, Swatch
+/// Options and Delete Swatch are enabled.
+#[test]
+fn the_footer_acts_on_the_panels_selection() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    select_rows(&mut app, &["Red"]);
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    assert_eq!(selected(&panel.app()), vec!["Red".to_string()]);
+    for name in ["Swatch Options", "Delete Swatch"] {
+        assert!(panel.enabled(name), "{name}");
+    }
+}
+
 /// Art `ids` dragged off the canvas.
 fn art_drag(app: &VectorcraftApp, ids: Vec<vectorcraft_doc::NodeId>) -> PanelDrag {
     let (document, reverts) = app.session.active().map_or((0, 0), |st| (st.uid, st.reverts));

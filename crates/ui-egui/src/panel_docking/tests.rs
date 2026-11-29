@@ -926,12 +926,14 @@ fn tab_strip_buttons_are_named_by_their_labels() {
     assert!(ids.is_empty(), "buttons named by a command id: {ids:?}");
 }
 
-/// A panel the Window menu floats opens tall enough for its content: every control of Asset Export,
-/// and every Image Trace control down to the top of its Advanced section, lies between the body's
-/// top and bottom, none scrolled or clipped away.
+/// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
+/// and Fold Lines, and every Image Trace control down to the top of its Advanced section, lies
+/// between the body's top and bottom, none scrolled or clipped away.
 #[test]
 fn window_menu_floats_open_tall_enough_for_their_content() {
-    for (panel, title, until) in [("assetExport", "Asset Export", None), ("imageTrace", "Image Trace", Some("Advanced"))] {
+    for (panel, title, until) in
+        [("assetExport", "Asset Export", None), ("foldLines", "Fold Lines", None), ("imageTrace", "Image Trace", Some("Advanced"))]
+    {
         let mut h = Harness::new();
         h.app.run("window.panel", json!({"panel": panel})).unwrap();
         assert!(floating_window(&h.layout(), panel).is_some(), "{panel} floats");
@@ -1121,8 +1123,7 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
             .filter(|(_, node)| node.label() == Some("Move tab group"))
             .filter_map(|(_, node)| node.bounds())
             .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
-            .filter(|grip| (grip.center().y - tab.center().y).abs() < 20.0)
-            .last()
+            .rfind(|grip| (grip.center().y - tab.center().y).abs() < 20.0)
             .expect("the flyout's grip");
         h.drag(grip.center(), h.canvas().center());
         h.frames(2);

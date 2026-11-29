@@ -130,14 +130,15 @@ fn set_value(fields: &mut DialogFields, key: &str, value: &Value) {
     }
 }
 
-/// A select over `titles`: the index picked this pass. `at` is the shown entry (none shows a placeholder).
+/// A select over `titles`: the index chosen this pass, not one only highlighted. `at` is the shown entry (none shows a
+/// placeholder).
 fn pick(ui: &mut egui::Ui, label: &str, titles: &[String], at: Option<usize>, default: Option<usize>) -> Option<usize> {
     let entries: Vec<Entry<usize>> = titles.iter().enumerate().map(|(i, t)| Entry::new(i, t.clone())).collect();
     let mut bind = Bind::given(at.unwrap_or(usize::MAX));
     if let Some(d) = default {
         bind = bind.reset(d);
     }
-    Select::new(label.to_owned(), bind, &entries).id_salt(label).show(ui).value().copied()
+    Select::new(label.to_owned(), bind, &entries).id_salt(label).show(ui).events.committed().copied()
 }
 
 /// A select row of JSON `options` (value, title) for `key`.
@@ -193,11 +194,12 @@ impl Rows<'_> {
         self.range(key, label, range, 1, UnitKind::Percent)
     }
 
-    /// A length in points, shown in the general unit.
+    /// A length in points, its unit shown as [`length_unit`](super::three_d_classic::length_unit) says.
     fn length(&self, key: &str, label: &'static str, range: (f64, f64)) -> Param {
         // Stored in points; a pixel is a point, as the rulers count it.
         let lengths = LengthUnits::new(UnitKind::Points, crate::canvas::rulers::unit_kind(self.unit), 72.0);
-        self.range(key, label, range, 1, UnitKind::Pixels).length(crate::fields::bare_points(lengths, self.bare_points))
+        let shown = super::three_d_classic::length_unit(self.unit);
+        self.range(key, label, range, 1, shown).length(crate::fields::bare_points(lengths, self.bare_points))
     }
 
     fn flag(&self, key: &str, label: &'static str) -> Param {

@@ -103,10 +103,13 @@
 //! entries added while it runs; `WeakMap` and `WeakSet` (23.3 and 23.4), whose entries the
 //! collector removes once their keys are unreachable; and `ArrayBuffer`, `DataView` and the nine
 //! typed arrays (24.1, 24.2 and 22.2). `keys`, `values` and `entries` give iterator objects with
-//! a `next` method. Until the language has iterators, the collection constructors and
-//! `%TypedArray%.from` read an array, a string (by code point) or an object with a `length`, by
-//! index. A typed array constructor reads an array or an object with a `length` the same way, and
-//! converts a first argument that is not an object to a length. A buffer longer than the heap
+//! a `next` method, and `Map`, `Set` and the typed arrays are iterable. The collection
+//! constructors read their argument through its `@@iterator` method (sections 23.1.1.1 to
+//! 23.4.1.1), so an object without one is a `TypeError`, and a `Map` entry that is not an object
+//! is a `TypeError` too. A typed array constructor given an object that is not a buffer or a typed
+//! array, and `%TypedArray%.from`, read a source with an `@@iterator` method through its iterator
+//! and any other source as an array-like object, by index (sections 22.2.1.4 and 22.2.2.1). A
+//! typed array constructor converts a first argument that is not an object to a length. A buffer longer than the heap
 //! limit is a `RangeError`, and its bytes are checked against the heap before they are allocated.
 #![forbid(unsafe_code)]
 
@@ -217,6 +220,13 @@ pub fn parse(source: &str, options: &Options) -> Result<Program, SyntaxError> {
 pub fn parse_utf16(source: &[u16], options: &Options) -> Result<Program, SyntaxError> {
     check_length(source.len(), options)?;
     parser::Parser::new(source, options, false)?.parse_program().map(|(program, _)| program)
+}
+
+/// [`parse_utf16`] for code a direct `eval` runs, which may use `super` and `new.target` as the
+/// code that calls it may (ECMA-262 2015 section 18.2.1.1).
+pub(crate) fn parse_utf16_with_supers(source: &[u16], options: &Options, rules: parser::SuperRules) -> Result<Program, SyntaxError> {
+    check_length(source.len(), options)?;
+    parser::Parser::new(source, options, false)?.with_supers(rules).parse_program().map(|(program, _)| program)
 }
 
 /// The tokens of `source`, in order, as the parser reads them: preprocessor lines included, and

@@ -29,6 +29,7 @@ use crate::heap::{
     ArgMap, Binding, CONFIGURABLE, Class, ENUMERABLE, ENV_BYTES, Env, EnvId, ForIn, Func, HIDDEN, Heap, Key, NativeKind, OBJECT_BYTES, OPEN, ObjId,
     Object, PROP_BYTES, Prop, PropMap, ROPE_BYTES, Roots, WRITABLE, code_bytes, key, string_bytes,
 };
+use crate::parser::SuperRules;
 use crate::string_builtins::flat_charged;
 use crate::symbol::PropKey;
 use crate::value::{Str, Value, array_index, index_key, number_to_str, string_to_number, to_int32, to_uint32};
@@ -561,9 +562,11 @@ fn scope_bytes(code: &Code, i: u32) -> usize {
 }
 
 /// At least the bytes that the `arguments` object of a call with `args` arguments adds to the
-/// heap: the object, an element for each argument and its other properties.
+/// heap: the object, its map of argument names, an element for each argument and its other
+/// properties.
 fn arguments_bytes(args: usize) -> usize {
-    OBJECT_BYTES.saturating_add(args.saturating_add(4).saturating_mul(binding_bytes(10)))
+    let names = crate::heap::ARG_NAME_BYTES.saturating_mul(args);
+    OBJECT_BYTES.saturating_add(names).saturating_add(args.saturating_add(4).saturating_mul(binding_bytes(10)))
 }
 
 /// A call to a function written in JavaScript, ready to enter; `new_target` is set when it is
@@ -3158,7 +3161,8 @@ impl Interp {
             return Err(Abrupt::Limit(LimitKind::Frames));
         }
         let params = code.params.iter().chain(&code.pattern_names).fold(0usize, |total, p| total.saturating_add(binding_bytes(p.len())));
-        let arguments = if code.uses_arguments { arguments_bytes(args.len()) } else { 0 };
+        // An arrow function reads the `arguments` object of the function around it.
+        let arguments = if code.uses_arguments && !code.arrow { arguments_bytes(args.len()) } else { 0 };
         // The array a rest parameter gets: its binding and one property for each extra argument.
         let rest = match &code.rest {
             Some(name) => {
@@ -3373,7 +3377,10 @@ impl Interp {
             }
         }
         let proto = self.intrinsics.object_proto;
+        let extra = crate::heap::ARG_NAME_BYTES.saturating_mul(names.len());
+        self.reserve_heap(crate::heap::OBJECT_BYTES.saturating_add(extra))?;
         let a = self.heap.alloc_object(Object::new(Class::Arguments(Box::new(ArgMap { env, names })), Some(proto)));
+        self.heap.bytes = self.heap.bytes.saturating_add(extra);
         for (i, v) in args.iter().enumerate() {
             self.define(a, index_key(u32::try_from(i).unwrap_or(u32::MAX)), Prop::Data { value: v.clone(), flags: OPEN })?;
         }
@@ -3539,10 +3546,16 @@ impl Interp {
 
     /// [`Interp::compile_source`], with [`crate::bytecode::Source::strict_writes`] set to `writes`.
     pub(crate) fn compile_source_writes(&mut self, units: &[u16], strict: bool, writes: bool, kind: CodeKind) -> Result<Rc<Code>, CompileError> {
+        self.compile_units(units, strict, writes, kind, SuperRules::default())
+    }
+
+    /// [`Interp::compile_source_writes`]; `supers` says what `super` and `new.target` may do at
+    /// the top of the code: what they may do where a direct `eval` is called.
+    fn compile_units(&mut self, units: &[u16], strict: bool, writes: bool, kind: CodeKind, supers: SuperRules) -> Result<Rc<Code>, CompileError> {
         self.source_units = self.source_units.saturating_add(units.len());
         let remaining = self.options.max_source_units.saturating_sub(self.source_units.saturating_sub(units.len()));
         let options = Options { strict, max_source_units: remaining, ..self.options.clone() };
-        let program = crate::parse_utf16(units, &options).map_err(CompileError::Syntax)?;
+        let program = crate::parse_utf16_with_supers(units, &options, supers).map_err(CompileError::Syntax)?;
         let source = Rc::new(Source { lines: program.lines.clone(), text: units.into(), tag: self.source_tag, strict_writes: writes });
         compile_program(&program, &source, kind).map_err(|e| match e {
             CompileFail::Syntax(s) => CompileError::Syntax(s),
@@ -3569,7 +3582,12 @@ impl Interp {
         self.prepare_source(s.len())?;
         let units = self.flat_reserved(s)?;
         self.observe_code(&units);
-        let code = self.compile_source(&units, strict, CodeKind::Eval).map_err(|e| self.compile_error_to_abrupt(e))?;
+        // The eval code may use `super` and `new.target` as the code that calls it may, and reads
+        // the `new.target` of the function it is in (section 18.2.1.1).
+        let supers = self.frame()?.code.supers;
+        let new_target = if supers.new_target { self.caller_new_target()? } else { None };
+        let writes = self.writes_mode();
+        let code = self.compile_units(&units, strict, writes, CodeKind::Eval, supers).map_err(|e| self.compile_error_to_abrupt(e))?;
         self.charge_code(&code, declaration_bytes(&code).saturating_add(ENV_BYTES))?;
         let frame = self.frame()?;
         let (caller_env, caller_var_env, this, this_in_env) = (frame.env, frame.var_env, frame.this.clone(), frame.this_in_env);
@@ -3584,7 +3602,9 @@ impl Interp {
         let env = self.instantiate_pending(&code, env, var_env, true)?;
         self.push_code_frame(code, env, var_env, this, false)?;
         // The eval code reads `this` the way the code that called it does (section 18.2.1.1).
-        self.frame_mut()?.this_in_env = this_in_env;
+        let frame = self.frame_mut()?;
+        frame.this_in_env = this_in_env;
+        frame.new_target = new_target.and_then(|v| v.as_object());
         Ok(())
     }
 
@@ -4173,11 +4193,7 @@ impl Interp {
                 }
                 let Value::Object(o) = b else { return Err(self.type_error("the right side of 'in' is not an object")) };
                 let k = self.to_prop_key(a)?;
-                match &k {
-                    PropKey::Str(name) => self.has_property_indexed(*o, name),
-                    PropKey::Sym(_) => self.has_pk(*o, &k),
-                }
-                .map(Value::Bool)
+                self.has_pk_indexed(*o, &k).map(Value::Bool)
             }
         }
     }
