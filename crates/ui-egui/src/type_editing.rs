@@ -486,7 +486,8 @@ impl Component for TypeEditor<'_> {
 }
 
 /// Shows the editor part over the Type tool's caret while the tool edits text, before the tool host; returns the part's
-/// id. A new edit target is a new IME owner, so a reloaded document interrupts its composition.
+/// id. A new edit target is a new IME owner, so a reloaded document interrupts its composition. The part is shown at
+/// the caret's rect and takes no room in the canvas's flow, as the canvas's other overlays are.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> Option<egui::Id> {
     if !app.session.tool_wants_text() || app.viewport_hidden(ui.ctx()) {
         return None;
@@ -496,8 +497,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> Option<egui::
     let target = app.session.tool_ime_target(view)?;
     let canvas_view = app.canvas_view()?;
     let caret = Rect::from_two_pos(canvas_view.to_screen(a), canvas_view.to_screen(b)).expand2(egui::vec2(1.0, 0.0));
-    let out =
-        ui.scope_builder(egui::UiBuilder::new().max_rect(caret), |ui| TypeEditor::new(app, caret, ui.ctx().clone()).id_salt(target).show(ui)).inner;
+    let out = TypeEditor::new(app, caret, ui.ctx().clone()).id_salt(target).show_at(ui, caret);
     // Typing goes to the edit that starts, as a click on the part would take the keys.
     if out.unfocused_start {
         focus::request(ui.ctx(), FocusTarget::Id(out.response.id));
