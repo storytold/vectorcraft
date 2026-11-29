@@ -29,6 +29,7 @@ use crate::heap::{
     ArgMap, Binding, CONFIGURABLE, Class, ENUMERABLE, ENV_BYTES, Env, EnvId, ForIn, Func, HIDDEN, Heap, Key, NativeKind, OBJECT_BYTES, OPEN, ObjId,
     Object, PROP_BYTES, Prop, PropMap, ROPE_BYTES, Roots, WRITABLE, code_bytes, key, string_bytes,
 };
+use crate::parser::SuperRules;
 use crate::string_builtins::flat_charged;
 use crate::symbol::PropKey;
 use crate::value::{Str, Value, array_index, index_key, number_to_str, string_to_number, to_int32, to_uint32};
@@ -3545,17 +3546,16 @@ impl Interp {
 
     /// [`Interp::compile_source`], with [`crate::bytecode::Source::strict_writes`] set to `writes`.
     pub(crate) fn compile_source_writes(&mut self, units: &[u16], strict: bool, writes: bool, kind: CodeKind) -> Result<Rc<Code>, CompileError> {
-        self.compile_units(units, strict, writes, kind, false)
+        self.compile_units(units, strict, writes, kind, SuperRules::default())
     }
 
-    /// [`Interp::compile_source_writes`]; `in_function` reads eval code run inside a function,
-    /// where `new.target` is allowed.
-    fn compile_units(&mut self, units: &[u16], strict: bool, writes: bool, kind: CodeKind, in_function: bool) -> Result<Rc<Code>, CompileError> {
+    /// [`Interp::compile_source_writes`]; `supers` says what `super` and `new.target` may do at
+    /// the top of the code: what they may do where a direct `eval` is called.
+    fn compile_units(&mut self, units: &[u16], strict: bool, writes: bool, kind: CodeKind, supers: SuperRules) -> Result<Rc<Code>, CompileError> {
         self.source_units = self.source_units.saturating_add(units.len());
         let remaining = self.options.max_source_units.saturating_sub(self.source_units.saturating_sub(units.len()));
         let options = Options { strict, max_source_units: remaining, ..self.options.clone() };
-        let parse = if in_function { crate::parse_utf16_in_function } else { crate::parse_utf16 };
-        let program = parse(units, &options).map_err(CompileError::Syntax)?;
+        let program = crate::parse_utf16_with_supers(units, &options, supers).map_err(CompileError::Syntax)?;
         let source = Rc::new(Source { lines: program.lines.clone(), text: units.into(), tag: self.source_tag, strict_writes: writes });
         compile_program(&program, &source, kind).map_err(|e| match e {
             CompileFail::Syntax(s) => CompileError::Syntax(s),
@@ -3582,10 +3582,12 @@ impl Interp {
         self.prepare_source(s.len())?;
         let units = self.flat_reserved(s)?;
         self.observe_code(&units);
-        // Inside a function the eval code reads the function's `new.target` (section 18.2.1.1).
-        let new_target = self.caller_new_target()?;
+        // The eval code may use `super` and `new.target` as the code that calls it may, and reads
+        // the `new.target` of the function it is in (section 18.2.1.1).
+        let supers = self.frame()?.code.supers;
+        let new_target = if supers.new_target { self.caller_new_target()? } else { None };
         let writes = self.writes_mode();
-        let code = self.compile_units(&units, strict, writes, CodeKind::Eval, new_target.is_some()).map_err(|e| self.compile_error_to_abrupt(e))?;
+        let code = self.compile_units(&units, strict, writes, CodeKind::Eval, supers).map_err(|e| self.compile_error_to_abrupt(e))?;
         self.charge_code(&code, declaration_bytes(&code).saturating_add(ENV_BYTES))?;
         let frame = self.frame()?;
         let (caller_env, caller_var_env, this, this_in_env) = (frame.env, frame.var_env, frame.this.clone(), frame.this_in_env);
