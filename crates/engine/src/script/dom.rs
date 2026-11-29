@@ -44,6 +44,9 @@
 //!   the active artboard (`ARTBOARDCOORDINATESYSTEM`), as `app.coordinateSystem` says for the run.
 //! - Enumerated values are strings such as `"ZOrderMethod.BRINGTOFRONT"`.
 //! - `app.activeDocument` with no document open throws `No active document`.
+//! - `app.undo()` and `app.redo()` act on the active document and reach only the steps the run
+//!   made; with no such step they change nothing, and with no document open they throw
+//!   `No active document`.
 //! - Assigning `Document.selection` takes one object, a list of them, `null` or `[]`; every object
 //!   must be one of that document's that can be selected, or nothing changes. `undefined` throws.
 //! - `controlBounds` is the visible bounds, widened to take in the direction points of every path
@@ -196,19 +199,24 @@ fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostE
         return f(h);
     }
     let save = Savepoint::take(&mut h.session.borrow_mut(), "edit.duplicate");
+    let styles = text::styles::mark(h);
     let mark = h.growth_mark();
     h.dom.saving.set(true);
     let r = f(h);
     h.dom.saving.set(false);
-    let mut s = h.session.borrow_mut();
-    if r.is_ok() {
-        save.keep(&mut s);
-    } else {
+    {
+        let mut s = h.session.borrow_mut();
+        if r.is_ok() {
+            save.keep(&mut s);
+            return r;
+        }
         h.put_growth_back(mark);
         if !save.restore(&mut s) {
             return Err(HostError::Abort(HISTORY_LOST.to_string()));
         }
     }
+    // Style objects are put back with the documents.
+    text::styles::put_back(h, styles);
     r
 }
 
@@ -293,7 +301,7 @@ fn method(link: &Link, f: Member) -> HostMember {
 }
 
 /// A member of a class with what `reflect` tells of it.
-type Described = (String, HostMember, MemberInfo);
+pub(super) type Described = (String, HostMember, MemberInfo);
 
 /// A property's or a method's result's type for `reflect`.
 fn typed(data_type: &str) -> MemberInfo {
@@ -301,7 +309,7 @@ fn typed(data_type: &str) -> MemberInfo {
 }
 
 /// A method's result's type and its arguments' names and types, for `reflect`.
-fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo {
+pub(super) fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo {
     let arguments = arguments.iter().map(|(n, t)| ArgInfo { name: (*n).into(), data_type: (*t).into(), ..ArgInfo::default() }).collect();
     MemberInfo { arguments, ..typed(data_type) }
 }
@@ -309,7 +317,7 @@ fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo {
 /// A member the help pages list that is not available yet: reading or assigning it throws, after
 /// the check that a document, page item or text range `this` is still there. `hasOwnProperty` is
 /// false for it, so a script that checks for the member first skips it, and `reflect` leaves it out.
-fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
+pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
     let message = format!("{class}.{name} is not available yet");
     let l = link.clone();
     let f: HostFunction = Rc::new(move |a: Vec<Data>| {
@@ -571,7 +579,7 @@ struct Frame {
 }
 
 /// The index of the active artboard of `st`, as the view keeps it.
-fn active_artboard(st: &DocState) -> usize {
+pub(super) fn active_artboard(st: &DocState) -> usize {
     let index_of = |id: u32| st.doc.artboards.iter().position(|a| a.id == id);
     st.active_artboard.and_then(index_of).or_else(|| st.doc.opened_artboard.and_then(index_of)).unwrap_or(0)
 }
@@ -786,6 +794,11 @@ fn on_doc<T>(
     Ok(v)
 }
 
+/// Marks stale the style objects whose styles a command the run ran removed or renamed.
+pub(super) fn after_kept_command(h: &Host) {
+    text::styles::after_command(h);
+}
+
 /// Runs `id` with `params` on the item's document, its selection kept.
 fn edit_item(h: &Host, item: Item, id: &str, params: &Value) -> std::result::Result<Data, HostError> {
     on_doc(h, item.doc.uid, true, |h| command(h, id, params))
@@ -815,6 +828,28 @@ fn app_set_active(h: &Host, a: &[Data]) -> Answer {
         command(h, "document.activate", &json!({"index": doc.index}))?;
     }
     Ok(Data::Undefined)
+}
+
+/// `app.undo()` and `app.redo()`: `edit.undo` or `edit.redo` in the active document, which reach
+/// only the steps the run made. With no step to undo or redo they change nothing.
+fn app_history(h: &Host, id: &str, redo: bool) -> Answer {
+    let has_step = {
+        let s = h.session.borrow();
+        let st = s.active().ok_or_else(|| HostError::Error(NO_ACTIVE_DOCUMENT.into()))?;
+        if redo { !st.history.redo.is_empty() } else { !st.history.undo.is_empty() }
+    };
+    if has_step {
+        command(h, id, &json!({}))?;
+    }
+    Ok(Data::Undefined)
+}
+
+fn app_undo(h: &Host, _: &[Data]) -> Answer {
+    app_history(h, "edit.undo", false)
+}
+
+fn app_redo(h: &Host, _: &[Data]) -> Answer {
+    app_history(h, "edit.redo", true)
 }
 
 fn app_selection(h: &Host, _: &[Data]) -> Answer {
@@ -1736,6 +1771,7 @@ fn selection_ids(h: &Host, doc: Doc, v: &Data) -> std::result::Result<Vec<NodeId
         d => vec![d],
     };
     let mut ids: Vec<NodeId> = Vec::with_capacity(list.len());
+    // The ids listed so far; `ids` keeps them in the order they were first listed.
     let mut seen: HashSet<NodeId> = HashSet::with_capacity(list.len());
     // The document is read once for every object: nothing changes it while the list is checked.
     let (d, isolation, guides_locked) = with_doc(h, doc, |s, st| (st.doc.clone(), st.isolation, s.guides_locked()));
@@ -2318,7 +2354,7 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The error of `remove()` and `removeAll()` for an object on a locked artboard.
-const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
+pub(super) const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
 
 /// The error of `move` and `duplicate` given an object of another document.
 pub const CROSS_DOCUMENT: &str = "Cross-document placement is not available";
@@ -2667,11 +2703,14 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("coordinateSystem", property(l, app_coords, app_set_coords), typed("CoordinateSystem")),
         ("getIsFileOpen", method(l, app_is_open), returns("boolean", &[("filePath", "string")])),
         ("redraw", method(l, app_redraw), returns("undefined", &[])),
+        ("undo", method(l, app_undo), returns("undefined", &[])),
+        ("redo", method(l, app_redo), returns("undefined", &[])),
         ("executeMenuCommand", method(l, app_menu_command), returns("undefined", &[("menuCommandString", "string")])),
         ("toString", class_text("Application"), returns("string", &[])),
     ]);
     application.push(("textFonts".into(), text::app_text_fonts(l), MemberInfo { collection: true, ..typed("TextFonts") }));
     application.push(later(l, "Application", "beep"));
+    application.extend(super::actions::app_members(l));
     let preset = {
         let l = link.clone();
         let f: HostFunction = Rc::new(move |_: Vec<Data>| {
@@ -2740,10 +2779,12 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ),
         ("pageItems", get(l, doc_page_items), MemberInfo { collection: true, ..typed("PageItems") }),
         ("textFrames", text::doc_text_frames(l), MemberInfo { collection: true, ..typed("TextFrames") }),
+        ("stories", text::threads::doc_stories(l), MemberInfo { collection: true, ..typed("Stories") }),
         ("selection", property(l, doc_selection, doc_set_selection), typed("*")),
         ("views", get(l, doc_views), MemberInfo { collection: true, ..typed("Views") }),
         ("toString", method(l, doc_to_string), returns("string", &[])),
     ]);
+    document.extend(text::styles::doc_members(l));
     document.extend(
         ["layers", "artboards", "pathItems", "groupItems", "swatches", "symbols", "activeLayer", "saveAs", "close"]
             .into_iter()
