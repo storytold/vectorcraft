@@ -1,5 +1,5 @@
 //! Arrange Tools in the interface: its submenu (Object › Plug-ins › Arrange Tools); the dialogs of
-//! Arrange in Grid, Offset Objects, Replace with Top Object, Set Size of Each, Randomize Opacity and Sort Objects,
+//! Arrange in Grid, Offset Objects, Replace with Top Object, Set Size of Each, Group by Row, Randomize Opacity and Sort Objects,
 //! which preview on the canvas and run their `addon.arrange.*` command on OK; Group Overlapping
 //! Objects; and Zoom to Selection ([`ZOOM`]), which fits the active view to the selection.
 
@@ -25,14 +25,16 @@ const GRID: &str = "addon.arrange.grid";
 const OFFSET: &str = "addon.arrange.offset";
 const REPLACE: &str = "addon.arrange.replace";
 const SIZE: &str = "addon.arrange.size";
+const ROWS: &str = "addon.arrange.groupRows";
 const OPACITY: &str = "addon.arrange.randomizeOpacity";
 const SORT: &str = "addon.arrange.sort";
 /// Each dialog's command and heading.
-const DIALOGS: [(&str, &str); 6] = [
+const DIALOGS: [(&str, &str); 7] = [
     (GRID, "Arrange in Grid"),
     (OFFSET, "Offset Objects"),
     (REPLACE, "Replace with Top Object"),
     (SIZE, "Set Size of Each"),
+    (ROWS, "Group by Row"),
     (OPACITY, "Randomize Opacity"),
     (SORT, "Sort Objects"),
 ];
@@ -64,6 +66,7 @@ pub fn menu() -> Vec<Node> {
         c("Replace with Top Object…", REPLACE),
         c("Set Size of Each…", SIZE),
         cp("Group Overlapping Objects", "addon.arrange.groupOverlapping", json!({})),
+        c("Group by Row…", ROWS),
         c("Randomize Opacity…", OPACITY),
         c("Sort Objects…", SORT),
         Sep,
@@ -75,6 +78,7 @@ static GRID_SPEC: Spec = Spec { command: GRID, params: grid_params, found: None 
 static OFFSET_SPEC: Spec = Spec { command: OFFSET, params: offset_params, found: None };
 static REPLACE_SPEC: Spec = Spec { command: REPLACE, params: replace_params, found: None };
 static SIZE_SPEC: Spec = Spec { command: SIZE, params: size_params, found: None };
+static ROWS_SPEC: Spec = Spec { command: ROWS, params: group_rows_params, found: None };
 static OPACITY_SPEC: Spec = Spec { command: OPACITY, params: opacity_params, found: None };
 static SORT_SPEC: Spec = Spec { command: SORT, params: sort_params, found: None };
 
@@ -149,6 +153,11 @@ fn size_rows(lengths: LengthUnits) -> Vec<Param> {
     ]
 }
 
+fn group_rows_rows() -> Vec<Param> {
+    let directions = [("row", "Rows"), ("column", "Columns")];
+    vec![choice("direction", "Group By:", &directions, "row")]
+}
+
 fn opacity_rows() -> Vec<Param> {
     vec![percent("min", "Minimum:", 30.0), percent("max", "Maximum:", 100.0), seed()]
 }
@@ -192,6 +201,10 @@ fn size_params(fields: &DialogFields) -> Value {
     Value::Object(params)
 }
 
+fn group_rows_params(fields: &DialogFields) -> Value {
+    Value::Object(form::json_of(&group_rows_rows(), fields))
+}
+
 fn opacity_params(fields: &DialogFields) -> Value {
     Value::Object(form::json_of(&opacity_rows(), fields))
 }
@@ -217,6 +230,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, S
         ),
         OFFSET => (offset_rows(lengths), json!({ "direction": "row", "gap": 10, "order": "stacking", "reverse": false })),
         REPLACE => (replace_rows(), json!({ "fit": "keep", "keep": false, "scaleStrokes": strokes })),
+        ROWS => (group_rows_rows(), json!({ "direction": "row" })),
         // A new seed each time the document has changed, so running it again varies the result.
         OPACITY => (opacity_rows(), json!({ "min": 30, "max": 100, "seed": st.revision % SEEDS })),
         // The random order's seed (not shown): new whenever the document has changed, so each run
@@ -245,6 +259,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, S
         GRID => super::dialogs::open(app, &GRID_SPEC, fields, move |fields| dialog(GRID, grid_rows(lengths)).values(Bind::bound(fields))),
         OFFSET => super::dialogs::open(app, &OFFSET_SPEC, fields, move |fields| dialog(OFFSET, offset_rows(lengths)).values(Bind::bound(fields))),
         REPLACE => super::dialogs::open(app, &REPLACE_SPEC, fields, |fields| dialog(REPLACE, replace_rows()).values(Bind::bound(fields))),
+        ROWS => super::dialogs::open(app, &ROWS_SPEC, fields, |fields| dialog(ROWS, group_rows_rows()).values(Bind::bound(fields))),
         OPACITY => super::dialogs::open(app, &OPACITY_SPEC, fields, |fields| {
             let (min, max) = (fields.number("min").unwrap_or(0.0), fields.number("max").unwrap_or(100.0));
             dialog(OPACITY, opacity_rows()).ok_enabled(min <= max).values(Bind::bound(fields))

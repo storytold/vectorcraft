@@ -4,7 +4,8 @@
 //! Replace with Top Object puts a copy of the topmost selected object in place of each of the
 //! others; and Set Size of Each gives every selected object an exact width and height. Places and
 //! sizes are measured and set as `object.setBounds` does. Group Overlapping Objects groups the
-//! objects whose visual bounds overlap, Randomize Opacity gives each selected object a random
+//! objects whose visual bounds overlap, Group by Row groups them by the rows (or columns) their
+//! visual bounds share, Randomize Opacity gives each selected object a random
 //! opacity, and Sort Objects sorts the selected objects by one attribute and gives them another in
 //! that order. Its submenu (Object › Plug-ins › Arrange Tools), its dialogs and Zoom to Selection
 //! (a view command) are the UI's.
@@ -97,6 +98,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{} group the selected objects (the top-level ones, at most 20000) wherever their visual bounds overlap or touch, chains included (when A overlaps B and B overlaps C, all three go in one group), as one undo step. Only objects in the same layer or group are grouped together, objects that overlap nothing stay as they are, and each new group goes where its frontmost member was in the stacking order; the new groups and the objects left alone stay selected → {groups: [id…], grouped (how many objects went into groups)}",
             has_multi,
             group_overlapping
+        ),
+        cmd!(
+            "addon.arrange.groupRows",
+            "Group by Row",
+            ["Object", "Plug-ins", "Arrange Tools"],
+            None,
+            "{direction?: \"row\" (objects whose vertical extents overlap) | \"column\" (objects whose horizontal extents overlap) (\"row\")} group the selected objects (the top-level ones, at most 20000) into one group for each row (column), as one undo step. An object joins a row when its visual bounds (strokes and effects as drawn; a clipping group by its mask) overlap the row's extent across it; extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row, an object alone in its row stays as it is, and each new group goes where its frontmost member was in the stacking order; the new groups (top to bottom, or left to right) and the objects left alone stay selected. A run with no row of two or more objects makes no step → {groups: [id…], grouped (how many objects went into groups)}",
+            has_multi,
+            group_rows
         ),
         cmd!(
             "addon.arrange.randomizeOpacity",
@@ -407,11 +417,74 @@ fn group_overlapping(s: &mut Session, _: &Value) -> Result<Value> {
         roots.iter().filter_map(|id| Some((*id, (d.parent_of(*id), effects::preview::bounds_of(d, &[*id], true)?)))).collect();
     let keyed: Vec<(Option<NodeId>, Rect)> = items.iter().map(|(_, k)| *k).collect();
     let sets: Vec<Vec<NodeId>> = overlapping(&keyed).into_iter().map(|set| set.iter().filter_map(|i| Some(items.get(*i)?.0)).collect()).collect();
+    group_each(s, "Group Overlapping Objects", &roots, sets)
+}
+
+/// The rows of `items` (each a key and an extent `(start, end)` along the axis across the rows): the sets of
+/// two or more (each in the order given) among items of the same key whose extents overlap, chains included.
+/// Extents that only touch stay apart. Sorted by start, then by end, each item joins its key's open row when it
+/// starts before that row ends, so the rows come out in order along the axis, and an extent with no length at
+/// another's start stays apart from it whatever their order.
+fn rows_of<K: Eq + std::hash::Hash + Copy>(items: &[(K, (f64, f64))]) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|a, b| items[*a].1.0.total_cmp(&items[*b].1.0).then(items[*a].1.1.total_cmp(&items[*b].1.1)));
+    let mut rows: Vec<Vec<usize>> = vec![];
+    // Each key's open row: its index in `rows` and where it ends.
+    let mut open: HashMap<K, (usize, f64)> = HashMap::new();
+    for i in order {
+        let (key, (start, end)) = items[i];
+        match open.get_mut(&key) {
+            Some((row, until)) if start < *until => {
+                if let Some(r) = rows.get_mut(*row) {
+                    r.push(i);
+                }
+                *until = until.max(end);
+            }
+            _ => {
+                open.insert(key, (rows.len(), end));
+                rows.push(vec![i]);
+            }
+        }
+    }
+    rows.retain(|r| r.len() > 1);
+    for r in &mut rows {
+        r.sort_unstable();
+    }
+    rows
+}
+
+fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "addon.arrange.groupRows";
+    let rows = choice(p, C, "direction", &["row", "column"])?.unwrap_or("row") == "row";
+    let roots = selected_roots(s)?;
+    if roots.len() > MAX_OBJECTS {
+        return Err(bad(C, "too many objects selected (at most 20000)"));
+    }
+    let d = &s.doc()?.doc;
+    // Each object's row key (its parent and its artboard) and its extent across the rows.
+    type Keyed = ((Option<NodeId>, Option<usize>), (f64, f64));
+    let items: Vec<(NodeId, Keyed)> = roots
+        .iter()
+        .filter_map(|id| {
+            let b = effects::preview::bounds_of(d, &[*id], true)?;
+            let extent = if rows { (b.y0, b.y1) } else { (b.x0, b.x1) };
+            Some((*id, ((d.parent_of(*id), d.artboard_for_bounds(b)), extent)))
+        })
+        .collect();
+    let keyed: Vec<_> = items.iter().map(|(_, k)| *k).collect();
+    let sets: Vec<Vec<NodeId>> = rows_of(&keyed).into_iter().map(|set| set.iter().filter_map(|i| Some(items.get(*i)?.0)).collect()).collect();
+    group_each(s, if rows { "Group by Row" } else { "Group by Column" }, &roots, sets)
+}
+
+/// Put each of `sets` (two or more of the selected top-level objects `roots`, each in stacking order) into a
+/// new group of its own at its frontmost member's place, as undo step `label`, and select the new groups and
+/// the objects of `roots` left alone. No step when `sets` is empty.
+fn group_each(s: &mut Session, label: &str, roots: &[NodeId], sets: Vec<Vec<NodeId>>) -> Result<Value> {
     if sets.is_empty() {
         return Ok(json!({ "groups": [], "grouped": 0 }));
     }
     let grouped: std::collections::HashSet<NodeId> = sets.iter().flatten().copied().collect();
-    let groups = s.edit("Group Overlapping Objects", |d, sel| {
+    let groups = s.edit(label, |d, sel| {
         // Every group at once: the members behind each front one go, then each front one is
         // replaced by its group (one pass over the tree each, however many groups).
         let (mut places, mut behind, mut groups) = (vec![], vec![], vec![]);

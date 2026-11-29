@@ -390,6 +390,7 @@ fn off_without_a_selection() {
         "addon.arrange.replace",
         "addon.arrange.size",
         "addon.arrange.groupOverlapping",
+        "addon.arrange.groupRows",
         "addon.arrange.randomizeOpacity",
         "addon.arrange.sort",
     ] {
@@ -471,6 +472,159 @@ fn group_overlapping_is_off_with_one_object_and_scales_to_many() {
     let sets = super::overlapping(&rects);
     assert_eq!(sets.len(), 2000);
     assert!(sets.iter().all(|s| s.len() == 2 && s[1] == s[0] + 1));
+}
+
+fn layer_children(s: &Session) -> Vec<NodeId> {
+    s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect()
+}
+
+#[test]
+fn group_rows_groups_each_row_and_leaves_loners() {
+    let mut s = session();
+    // Row one: a and b (y 0 to 12). c only touches it (from y 12), alone in its row. Row two: d and e.
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let d = rect(&mut s, 0.0, 40.0, 10.0, 10.0);
+    let b = rect(&mut s, 20.0, 2.0, 10.0, 10.0);
+    let c = rect(&mut s, 40.0, 12.0, 10.0, 10.0);
+    let e = rect(&mut s, 20.0, 45.0, 10.0, 10.0);
+    select(&mut s, &[a, b, c, d, e]);
+    let n = steps(&s);
+    let r = s.execute("addon.arrange.groupRows", &json!({})).unwrap();
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(r["grouped"], json!(4));
+    let groups = ids_of(&r["groups"]);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(children(&s, groups[0]), [a, b], "the top row first, its members in stacking order");
+    assert_eq!(children(&s, groups[1]), [d, e]);
+    // Each group where its frontmost member was: a d b c e → group(ab) at b, c, group(de) at e.
+    assert_eq!(layer_children(&s), [groups[0], c, groups[1]]);
+    let sel = &s.doc().unwrap().selection.objects;
+    assert!(sel.contains(&groups[0]) && sel.contains(&groups[1]) && sel.contains(&c) && sel.len() == 3, "{sel:?}");
+    assert_eq!(s.doc().unwrap().history.undo.last().map(|step| step.label.as_str()), Some("Group by Row"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(layer_children(&s), [a, d, b, c, e]);
+}
+
+#[test]
+fn group_rows_makes_columns_and_joins_rows_an_object_spans() {
+    let mut s = session();
+    // Columns: a and b share x 0 to 15, c stands apart.
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let b = rect(&mut s, 5.0, 50.0, 10.0, 10.0);
+    let c = rect(&mut s, 30.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[a, b, c]);
+    let r = s.execute("addon.arrange.groupRows", &json!({"direction": "column"})).unwrap();
+    let groups = ids_of(&r["groups"]);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(children(&s, groups[0]), [a, b]);
+    assert_eq!(s.doc().unwrap().history.undo.last().map(|step| step.label.as_str()), Some("Group by Column"));
+    // By row, p and q lie in two rows until r, reaching from one to the other, joins them.
+    let mut s = session();
+    let p = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let q = rect(&mut s, 50.0, 20.0, 10.0, 10.0);
+    select(&mut s, &[p, q]);
+    let n = steps(&s);
+    let r = s.execute("addon.arrange.groupRows", &json!({"direction": "row"})).unwrap();
+    assert_eq!((r["grouped"].clone(), steps(&s)), (json!(0), n), "two rows of one: no groups, no step");
+    let bridge = rect(&mut s, 100.0, 5.0, 10.0, 20.0);
+    select(&mut s, &[p, q, bridge]);
+    let r = s.execute("addon.arrange.groupRows", &json!({"direction": "row"})).unwrap();
+    let groups = ids_of(&r["groups"]);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(children(&s, groups[0]), [p, q, bridge]);
+}
+
+#[test]
+fn group_rows_keeps_layers_and_artboards_apart_and_measures_visual_bounds() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 500, "y": 0, "width": 200, "height": 300})).unwrap();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    // Touching a's bottom edge: a row of its own until strokes reach over the edge.
+    let below = rect(&mut s, 50.0, 20.0, 20.0, 20.0);
+    let far = rect(&mut s, 550.0, 0.0, 20.0, 20.0);
+    s.execute("layer.new", &json!({})).unwrap();
+    let other = rect(&mut s, 100.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, below, far, other]);
+    let n = steps(&s);
+    let r = s.execute("addon.arrange.groupRows", &json!({})).unwrap();
+    assert_eq!((r["grouped"].clone(), steps(&s)), (json!(0), n), "another artboard, another layer, a touching edge: no groups");
+    select(&mut s, &[a, below]);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+    select(&mut s, &[a, below, far, other]);
+    let r = s.execute("addon.arrange.groupRows", &json!({})).unwrap();
+    let groups = ids_of(&r["groups"]);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(children(&s, groups[0]), [a, below], "the strokes overlap");
+    let doc = &s.doc().unwrap().doc;
+    assert_ne!(doc.parent_of(far), Some(groups[0]), "left on its own artboard");
+    assert_ne!(doc.layer_of(other), doc.layer_of(a), "left in its own layer");
+}
+
+#[test]
+fn group_rows_measures_clipping_groups_by_their_mask() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    // A 200 tall object clipped to a 30 tall mask at y 100.
+    let clipped = rect(&mut s, 50.0, 0.0, 10.0, 200.0);
+    let mask = rect(&mut s, 40.0, 100.0, 30.0, 30.0);
+    select(&mut s, &[clipped, mask]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let group = s.doc().unwrap().selection.objects[0];
+    let b = rect(&mut s, 100.0, 110.0, 10.0, 10.0);
+    select(&mut s, &[a, group, b]);
+    let r = s.execute("addon.arrange.groupRows", &json!({})).unwrap();
+    let groups = ids_of(&r["groups"]);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(children(&s, groups[0]), [group, b], "the mask's row, not the clipped art's");
+}
+
+#[test]
+fn group_rows_is_off_with_one_object_skips_locked_ones_and_refuses_bad_params() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a]);
+    assert!(!enabled(&s, "addon.arrange.groupRows"));
+    let b = rect(&mut s, 30.0, 0.0, 20.0, 20.0);
+    let c = rect(&mut s, 60.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, b, c]);
+    assert!(enabled(&s, "addon.arrange.groupRows"));
+    refuses(&mut s, "addon.arrange.groupRows", &[json!({"direction": "diagonal"}), json!({"direction": 3}), json!({"direction": true})]);
+    select(&mut s, &[b]);
+    s.execute("object.lock", &json!({})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    let r = s.execute("addon.arrange.groupRows", &json!({})).unwrap();
+    let groups = ids_of(&r["groups"]);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(children(&s, groups[0]), [a, c], "the locked object stays out");
+    assert_eq!(s.doc().unwrap().doc.parent_of(b), Some(s.doc().unwrap().doc.layers[0].id));
+}
+
+#[test]
+fn group_rows_sorts_many_objects_into_rows() {
+    // 20000 objects in pairs up the page, the front one of each pair starting higher: each pair overlaps,
+    // neighboring pairs only touch.
+    let items: Vec<(u8, (f64, f64))> = (0..20_000)
+        .map(|i| {
+            let top = (10_000 - i / 2) as f64 * 10.0;
+            (0, (if i % 2 == 0 { top + 1.0 } else { top }, top + 10.0))
+        })
+        .collect();
+    let rows = super::rows_of(&items);
+    assert_eq!(rows.len(), 10_000);
+    assert!(rows.iter().all(|r| r.len() == 2 && r[1] == r[0] + 1), "pairs, in the order given");
+    assert_eq!(rows.first(), Some(&vec![19_998, 19_999]), "the top row first");
+}
+
+#[test]
+fn group_rows_keeps_a_flat_object_on_a_row_edge_apart_in_either_order() {
+    // An extent with no height at the top edge of another only touches it, whichever is in front.
+    let flat_behind: Vec<(u8, (f64, f64))> = vec![(0, (0.0, 0.0)), (0, (0.0, 10.0))];
+    let flat_in_front: Vec<(u8, (f64, f64))> = vec![(0, (0.0, 10.0)), (0, (0.0, 0.0))];
+    assert!(super::rows_of(&flat_behind).is_empty());
+    assert!(super::rows_of(&flat_in_front).is_empty(), "{:?}", super::rows_of(&flat_in_front));
+    // Inside the row, it joins.
+    assert_eq!(super::rows_of(&[(0u8, (0.0, 10.0)), (0, (5.0, 5.0))]), vec![vec![0, 1]]);
 }
 
 fn opacity(s: &Session, id: NodeId) -> f32 {
