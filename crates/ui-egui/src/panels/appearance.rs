@@ -1898,8 +1898,8 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let enabled = |on: bool| CommandState::new().enabled(on);
     states.set("appearance.addFill", enabled(has));
     states.set("appearance.addStroke", enabled(has));
-    states.set(DUPLICATE_ITEM, enabled(has && sel.editable()));
-    states.set(REMOVE_ITEM, enabled(has && sel.deletable()));
+    states.set(DUPLICATE_ITEM, enabled(has && sel.editable()).title(tl!("Duplicate Item")));
+    states.set(REMOVE_ITEM, enabled(has && sel.deletable()).title(tl!("Remove Item")));
     states.set("appearance.clear", enabled(has));
     states.set("appearance.reduceToBasic", enabled(any_subject_needs_reduction(app)));
     states.set(new_art_basic(app), enabled(true).checked(app.session.prefs.new_art_basic));

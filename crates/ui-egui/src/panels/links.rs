@@ -1049,14 +1049,14 @@ fn link_info(ui: &mut Ui, app: &VectorcraftApp, info: Option<(u64, &Value)>, uni
     reveal
 }
 
-/// A command row with the state its panel-menu row shows.
-fn entry(app: &VectorcraftApp, f: &Facts, id: &str, params: Value, a: Act) -> (CommandRef, CommandState) {
-    (CommandRef::with_params(id, params), CommandState::new().enabled(can(app, a, f, None)))
+/// A command row named `label` with the state its panel-menu row shows.
+fn entry(app: &VectorcraftApp, f: &Facts, id: &str, params: Value, a: Act, label: &str) -> (CommandRef, CommandState) {
+    (CommandRef::with_params(id, params), CommandState::new().enabled(can(app, a, f, None)).title(tl!(label)))
 }
 
-/// A command row that is always enabled and checked or not.
-fn option_entry(id: &str, params: Value, checked: bool) -> (CommandRef, CommandState) {
-    (CommandRef::with_params(id, params), CommandState::new().enabled(true).checked(checked))
+/// A command row named `label` that is always enabled and checked or not.
+fn option_entry(id: &str, params: Value, checked: bool, label: &str) -> (CommandRef, CommandState) {
+    (CommandRef::with_params(id, params), CommandState::new().enabled(true).checked(checked).title(tl!(label)))
 }
 
 /// The panel menu's command rows with their states, in the groups the menu separates: the link
@@ -1067,29 +1067,32 @@ fn groups(app: &VectorcraftApp) -> [Vec<(CommandRef, CommandState)>; 6] {
     let selected = selected_links(app);
     let f = Facts::of(&cache.list, &selected);
     let o = &app.ui.links.options;
-    let e = |id: &str, params: Value, a: Act| entry(app, &f, id, params, a);
+    let e = |id: &str, params: Value, a: Act, label: &str| entry(app, &f, id, params, a, label);
     [
         vec![
-            e("ui.relinkDialog", json!({ "ids": f.all() }), Act::Relink),
-            e("ui.links.relinkToFolder", Value::Null, Act::RelinkToFolder),
-            e("ui.findLinksInFolder", json!({ "ids": f.linked() }), Act::FindInFolder),
-            e("ui.links.goTo", Value::Null, Act::GoTo),
-            e("ui.links.update", Value::Null, Act::Update),
-            e("links.editOriginal", f.file_row(), Act::Edit),
+            e("ui.relinkDialog", json!({ "ids": f.all() }), Act::Relink, "Relink…"),
+            e("ui.links.relinkToFolder", Value::Null, Act::RelinkToFolder, "Relink to Folder…"),
+            e("ui.findLinksInFolder", json!({ "ids": f.linked() }), Act::FindInFolder, "Find in Folder…"),
+            e("ui.links.goTo", Value::Null, Act::GoTo, "Go To Link"),
+            e("ui.links.update", Value::Null, Act::Update, "Update Link"),
+            e("links.editOriginal", f.file_row(), Act::Edit, "Edit Original"),
         ],
         vec![
-            e("ui.links.embed", Value::Null, Act::Embed),
-            e("ui.links.unembed", Value::Null, Act::Unembed),
-            e("ui.placementOptionsDialog", json!({ "ids": f.all() }), Act::Placement),
-            e("links.reveal", f.file_row(), Act::Reveal),
+            e("ui.links.embed", Value::Null, Act::Embed, "Embed Image(s)"),
+            e("ui.links.unembed", Value::Null, Act::Unembed, "Unembed…"),
+            e("ui.placementOptionsDialog", json!({ "ids": f.all() }), Act::Placement, "Placement Options…"),
+            e("links.reveal", f.file_row(), Act::Reveal, "Show in Folder"),
         ],
-        SHOW.iter().map(|(k, _)| option_entry("ui.links.show", json!({ "show": k }), o.show == *k)).collect(),
-        SORT.iter().map(|(k, _)| option_entry("ui.links.sort", json!({ "sort": k }), o.sort == Some(*k))).collect(),
-        vec![e("links.copyInfo", json!({ "ids": f.all() }), Act::CopyInfo)],
+        SHOW.iter().map(|(k, label)| option_entry("ui.links.show", json!({ "show": k }), o.show == *k, label)).collect(),
+        SORT.iter().map(|(k, label)| option_entry("ui.links.sort", json!({ "sort": k }), o.sort == Some(*k), label)).collect(),
+        vec![e("links.copyInfo", json!({ "ids": f.all() }), Act::CopyInfo, "Copy Info")],
         THUMBS
             .iter()
-            .map(|(k, size, _)| option_entry("ui.links.thumbnails", json!({ "size": k }), o.thumb == *size))
-            .chain([option_entry("ui.links.linkInfo", Value::Null, o.info), option_entry("ui.links.dcs", Value::Null, o.dcs)])
+            .map(|(k, size, label)| option_entry("ui.links.thumbnails", json!({ "size": k }), o.thumb == *size, label))
+            .chain([
+                option_entry("ui.links.linkInfo", Value::Null, o.info, "Show Link Info"),
+                option_entry("ui.links.dcs", Value::Null, o.dcs, "Show DCS Transparency Interactions"),
+            ])
             .collect(),
     ]
 }

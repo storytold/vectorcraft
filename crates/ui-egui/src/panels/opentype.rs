@@ -447,7 +447,7 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let style = text_style(app);
     let has = style.is_some();
-    states.set(CommandRef::new(RESET), CommandState::new().enabled(has));
+    states.set(CommandRef::new(RESET), CommandState::new().enabled(has).title(tl!("Reset OpenType Features")));
     let sets = style.map(|(st, _)| set_entries(app, &st)).unwrap_or_default();
     for (set, flag, on) in &sets {
         if let Some(tag) = flag.tag() {

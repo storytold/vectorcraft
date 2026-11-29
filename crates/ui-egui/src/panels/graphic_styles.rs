@@ -872,6 +872,19 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for (v, _) in View::ALL {
         states.set(view_ref(v), CommandState::new().checked(app.ui.graphic_styles_view == v));
     }
+    let names = [
+        ("new", "New Graphic Style…"),
+        ("duplicate", "Duplicate Graphic Style"),
+        ("merge", "Merge Graphic Styles"),
+        ("delete", "Delete Graphic Style"),
+        ("selectUnused", "Select All Unused"),
+        ("square", "Use Square for Previews"),
+        ("text", "Use Text for Previews"),
+        ("options", "Graphic Style Options…"),
+    ];
+    let rows = names.into_iter().map(|(row, label)| (CommandRef::new(id(row)), label));
+    let views = View::ALL.into_iter().map(|(v, label)| (view_ref(v), label));
+    crate::panels::name_rows(states, rows.chain(views).chain([(override_ref(app), "Override Character Color")]));
 }
 
 /// Run the panel-menu row `id` (an id under `ui.graphicStyles`).
