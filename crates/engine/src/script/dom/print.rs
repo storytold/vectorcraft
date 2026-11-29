@@ -1142,7 +1142,8 @@ pub(super) fn document_members(l: &Link) -> Vec<Described> {
 fn field_info(field: &Field) -> MemberInfo {
     match field.kind {
         Kind::Bool => typed("boolean"),
-        Kind::Number(min, max) => MemberInfo { min: Some(min), max: Some(max), ..typed("number") },
+        // A field with no upper limit, such as `bitmapResolution`, reports no maximum.
+        Kind::Number(min, max) => MemberInfo { min: Some(min), max: (max < f64::MAX).then_some(max), ..typed("number") },
         #[allow(clippy::cast_precision_loss)]
         Kind::Whole(min, max) => MemberInfo { min: Some(min as f64), max: Some(max as f64), ..typed("number") },
         Kind::Text => typed("string"),
