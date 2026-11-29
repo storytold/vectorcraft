@@ -14,14 +14,15 @@ use craft::color_ui::palette::{SwatchColor, SwatchEntry, SwatchGroup, SwatchKind
 use craft::color_ui::ui::{SwatchKey, SwatchesPanel, SwatchesState};
 use craft::theme::Srgba;
 use craft::ui::choice::SwatchFace;
-use craft::ui::contract::{Bind, DropAt, DropPlace, ListDrag, MemoProps, SelectMode};
+use craft::ui::contract::{Bind, DropPlace, ListDrag, MemoProps, PopupKind, SelectMode};
 use craft::ui::contract::{Entry, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::layout_components::Stack;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::patterns::presets::{PresetEvent, PresetView, ThumbInfo};
-use craft::ui::primitives::{ContentPainterCx, Glyph, IconSpec, StrokeWidth};
+use craft::ui::primitives::{ContentPainterCx, Glyph, IconSpec, PaintShape, StrokeWidth};
 use craft::ui::runtime::env::Label;
-use craft::ui::sections::{FooterAction, FooterBar};
-use craft::ui::style::UiTokens;
+use craft::ui::sections::{FooterAction, FooterBar, FooterOutput};
+use craft::ui::style::{DataColor, UiTokens};
 use egui::{Color32, Painter, Rect, Response, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
@@ -65,12 +66,13 @@ impl View {
         (View::SmallList, "Small List View"),
         (View::LargeList, "Large List View"),
     ];
-    /// The browser's view and thumbnail zoom this mode stands for.
+    /// The browser's view and thumbnail zoom this mode stands for: thumbnails of about 12, 16 and 32 points on the
+    /// 48-point large thumbnail, the 11, 15.5 and 30 point tiles of production.
     pub(crate) fn preset(self) -> (PresetView, f64) {
         match self {
-            View::SmallThumb => (PresetView::Grid, 0.5),
-            View::MediumThumb => (PresetView::Grid, 0.75),
-            View::LargeThumb => (PresetView::Grid, 1.0),
+            View::SmallThumb => (PresetView::Grid, 0.25),
+            View::MediumThumb => (PresetView::Grid, 1.0 / 3.0),
+            View::LargeThumb => (PresetView::Grid, 2.0 / 3.0),
             View::SmallList => (PresetView::List, 0.5),
             View::LargeList => (PresetView::List, 1.0),
         }
@@ -217,8 +219,13 @@ fn name_of(key: &SwatchKey) -> &str {
 /// The swatches and colour groups selected in the panel, in click order, without names that no longer exist
 /// (deleted, renamed or undone).
 pub(crate) fn selected(app: &VectorcraftApp) -> Vec<String> {
+    selected_in(app, &app.ui.swatches_panel)
+}
+
+/// The swatches and colour groups selected in `model`, as [`selected`] reads them from the app's panel.
+fn selected_in(app: &VectorcraftApp, model: &Model) -> Vec<String> {
     let Some(st) = app.session.active() else { return vec![] };
-    let mut names = app.ui.swatches_panel.names();
+    let mut names = model.names();
     names.retain(|n| n == REGISTRATION || st.doc.swatch_name_taken(n));
     names
 }
@@ -400,39 +407,58 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.swatches_panel = model;
         return;
     };
-    let thumbs = Thumbs {
-        revision: (st.uid, st.revision),
-        lit: highlighted(&st.doc, &base).into_iter().map(str::to_string).collect(),
-        doc: Arc::clone(&st.doc),
-    };
-    let dragged_doc = Arc::clone(&thumbs.doc);
+    let revision = (st.uid, st.revision);
+    let lit: Vec<String> = highlighted(&st.doc, &base).into_iter().map(str::to_string).collect();
+    let doc = Arc::clone(&st.doc);
+    let document = st.uid;
+    let reverts = st.reverts;
+    let foot = Footer::of(app, &model);
     let shown_app: &VectorcraftApp = app;
-    let out = SwatchesPanel::new(&data, Bind::bound(&mut model.state), Srgba::rgb(0.0, 0.0, 0.0))
-        .drag_payload(move |drag: &ListDrag<SwatchKey>| Some(dnd::drag_of(&dragged_doc, &drag.grabbed, dragged_rows(drag))))
-        .thumb(thumbs, thumb)
-        .row_icons(|key| match key {
-            SwatchKey::Swatch(name) => row_icons(shown_app, name),
-            _ => vec![],
+    let search = model.show_find;
+    let state = &mut model.state;
+    // The browser fills the room the footer leaves, so the footer stays in view under the swatches. The body can run
+    // more than once in a pass, so each run builds its own browser. A list drag is keyed by its browser ID. Each
+    // document has its own browser.
+    let mut footed = None;
+    let out = Stack::new()
+        .label(tl!("Swatches"))
+        .fill()
+        .footer(|ui, _| footed = Some(foot.show(ui)))
+        .show(ui, |ui, _| {
+            let dragged_doc = Arc::clone(&doc);
+            let thumbs = Thumbs { revision, lit: lit.clone(), doc: Arc::clone(&doc) };
+            let browser = SwatchesPanel::new(&data, Bind::bound(&mut *state), Srgba::rgb(0.0, 0.0, 0.0))
+                .drag_payload(move |drag: &ListDrag<SwatchKey>| Some(dnd::drag_of(&dragged_doc, document, &drag.grabbed, dragged_rows(drag))))
+                .thumb(thumbs, thumb)
+                .row_icons(|key| match key {
+                    SwatchKey::Swatch(name) => row_icons(shown_app, name),
+                    _ => vec![],
+                })
+                .row_items(|key| row_items(shown_app, key))
+                .takes_drop::<PanelDrag>(DropPlace::Between, |drag, _| dnd::accepts(drag, document, reverts))
+                .takes_drop::<PanelDrag>(DropPlace::Onto, |drag, _| dnd::accepts(drag, document, reverts))
+                .select(SelectMode::Multi)
+                .search(search)
+                .reveal(focus.clone().map(SwatchKey::Swatch))
+                .footer(None);
+            ui.push_id(("swatch-rows", document), |ui| browser.show(ui)).inner
         })
-        .row_items(|key| row_items(shown_app, key))
-        .takes_drop::<PanelDrag>(DropPlace::Between, takes)
-        .takes_drop::<PanelDrag>(DropPlace::Onto, takes)
-        .select(SelectMode::Multi)
-        .search(model.show_find)
-        .reveal(focus.map(SwatchKey::Swatch))
-        .footer(None)
-        .show(ui);
+        .inner;
     app.ui.swatches_panel = model;
     let shown = shown_keys(&data);
-    if let Some((at, _, alt)) = out.used
-        && let Some(entry) = data.get(at.group).and_then(|g| g.entries.get(at.index))
-    {
-        apply(app, &entry.name, alt);
+    if let Some(out) = out {
+        if let Some((at, _, alt)) = out.used
+            && let Some(entry) = data.get(at.group).and_then(|g| g.entries.get(at.index))
+        {
+            apply(app, &entry.name, alt);
+        }
+        for event in out.events {
+            on_event(app, &shown, event);
+        }
     }
-    for event in out.events {
-        on_event(app, &shown, event);
+    if let Some(out) = footed {
+        on_footer(app, ui, foot, out);
     }
-    footer(app, ui);
 }
 
 /// The rows `drag` moves: the dragged rows of the grabbed row's kind (colour groups or swatches), in panel order.
@@ -464,12 +490,6 @@ fn on_event(app: &mut VectorcraftApp, shown: &[SwatchKey], event: PresetEvent<Sw
         PresetEvent::Reorder(EditEvent::Commit { after, .. } | EditEvent::Set { after, .. }) => dnd::on_reorder(app, shown, &after),
         _ => {}
     }
-}
-
-/// What a swatch's drag or row menu may carry: paints and art dragged off the canvas, not the Appearance panel's
-/// thumbnail.
-fn takes(d: &PanelDrag, _at: &DropAt<SwatchKey>) -> bool {
-    matches!(d, PanelDrag::Paint { .. } | PanelDrag::Art { .. })
 }
 
 /// A double click or Enter: Swatch Options for a swatch, Edit or Apply Color Group for a group.
@@ -543,10 +563,7 @@ pub(super) fn paint_swatch(cx: &ContentPainterCx<'_>, rect: Rect, paint: &Paint,
     match paint {
         _ if paint.is_registration() => registration_mark(cx, inner),
         Paint::Solid { .. } => {}
-        Paint::None => {
-            let slash = Stroke::new(cx.stroke_width(StrokeWidth::Medium), Color32::from_rgb(0xe0, 0x20, 0x20));
-            cx.data_shapes([Shape::line_segment([inner.left_bottom(), inner.right_top()], slash)]);
-        }
+        Paint::None => none_slash(cx, inner),
         Paint::Pattern { .. } if pattern.is_some_and(|doc| pattern_thumb_in(doc, cx, inner, paint)) => {}
         _ => crate::paint_preview::paint_rect(cx, inner, paint),
     }
@@ -591,6 +608,15 @@ fn pattern_thumb_in(doc: &Document, cx: &ContentPainterCx<'_>, r: Rect, paint: &
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     cx.data_shapes([Shape::rect_filled(r, 0.0, Color32::WHITE), Shape::image(tex.id(), r, uv, Color32::WHITE)]);
     true
+}
+
+/// The red of None's slash on a swatch tile and of a disabled opacity mask's cross, drawn on the document's white or
+/// black paper. It is the same in every theme.
+pub(super) const OFF_MARK: Color32 = Color32::from_rgb(0xe0, 0x20, 0x20);
+
+/// None's slash across `r`, from its lower left to its upper right, in [`OFF_MARK`] at the medium stroke width.
+fn none_slash(cx: &ContentPainterCx<'_>, r: Rect) {
+    cx.with_draw(|draw| draw.stroke(&PaintShape::Path(vec![r.left_bottom(), r.right_top()]), StrokeWidth::Medium, DataColor::new(OFF_MARK)));
 }
 
 /// Registration's mark: a black target on white.
@@ -745,43 +771,83 @@ fn popup(ui: &mut Ui, label: &'static str, opener: Option<&Response>, mut body: 
     }
 }
 
+// The footer's actions, in order.
+const LIBRARIES: usize = 0;
+const KINDS: usize = 1;
+const EDIT: usize = 2;
+const DELETE: usize = 3;
+const NEW: usize = 4;
+const NEW_GROUP: usize = 5;
+
 /// The panel's footer: Swatch Libraries, Show Swatch Kinds, Edit Color Group or Swatch Options, New Color Group, New
 /// Swatch and Delete. Alt-click on Delete deletes without asking; Cmd/Ctrl-click on New Swatch makes a spot color, and
 /// Cmd/Ctrl+Shift-click a global process color. Swatches dragged from the list and dropped on New Swatch are
 /// duplicated, and rows dropped on Delete are deleted, also with nothing selected.
-fn footer(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let sel = selected(app);
-    let kind = app.ui.swatches_panel.kind;
-    let del = actions::deletable(app, &sel);
-    let opts = actions::editable(app, &sel);
-    let group = actions::selected_group(app, &sel).filter(|_| opts.is_none());
-    let icon = |id: &'static str| IconSpec::svg(IconId::new(id));
-    let rows_drag = |d: &PanelDrag| matches!(d, PanelDrag::Paint { rows: Some(_), .. });
-    // The first action sits at the end edge.
-    let edit = if group.is_some() {
-        FooterAction::new(icon("palette"), tl!("Edit or Apply Color Group"))
-    } else {
-        FooterAction::new(icon("dc-options"), tl!("Swatch Options")).enabled(opts.is_some())
-    };
-    let actions = [
-        FooterAction::new(icon("trash-2"), tl!("Delete Swatch"))
-            .enabled(!del.is_empty())
-            .takes_drops_disabled(del.is_empty())
-            .accepts_drops::<PanelDrag>(rows_drag),
-        FooterAction::new(icon("dc-new-item"), tl!("New Swatch")).accepts_drops::<PanelDrag>(rows_drag),
-        FooterAction::new(icon("dc-folder"), tl!("New Color Group")),
-        edit,
-        FooterAction::new(icon("dc-swatch-kinds"), tl!("Show Swatch Kinds")).pressed(kind != Kind::All),
-        FooterAction::new(icon("library"), SwatchLibraries::MENU).pressed(library_panel::any_open::<SwatchLibraries>(&app.ui)),
-    ];
-    let out = FooterBar::actions(actions).show_footer(ui);
+struct Footer {
+    sel: Vec<String>,
+    kind: Kind,
+    del: Vec<String>,
+    opts: Option<String>,
+    group: Option<String>,
+    libraries_open: bool,
+    document: Option<u64>,
+}
+
+impl Footer {
+    /// The footer's state for the panel `model`, which is out of the app while the swatch browser borrows it.
+    fn of(app: &VectorcraftApp, model: &Model) -> Self {
+        let sel = selected_in(app, model);
+        let del = actions::deletable(app, &sel);
+        let opts = actions::editable(app, &sel);
+        let group = actions::selected_group(app, &sel).filter(|_| opts.is_none());
+        Footer {
+            kind: model.kind,
+            libraries_open: library_panel::any_open::<SwatchLibraries>(&app.ui),
+            document: app.session.active().map(|state| state.uid),
+            sel,
+            del,
+            opts,
+            group,
+        }
+    }
+
+    /// The footer bar, in the room the panel keeps for it under the swatches.
+    fn show(&self, ui: &mut Ui) -> FooterOutput {
+        let icon = |id: &'static str| IconSpec::svg(IconId::new(id));
+        let document = self.document;
+        let rows_drag = move |d: &PanelDrag| matches!(d, PanelDrag::Paint { rows: Some(rows), .. } if Some(rows.document) == document);
+        let edit = if self.group.is_some() {
+            FooterAction::new(icon("palette"), tl!("Edit or Apply Color Group"))
+        } else {
+            FooterAction::new(icon("dc-options"), tl!("Swatch Options")).enabled(self.opts.is_some())
+        };
+        // Libraries, Show Swatch Kinds and the edit action sit at the start edge; Delete at the end edge, then New
+        // Swatch and New Color Group before it.
+        let actions = [
+            FooterAction::new(icon("library"), tl!(SwatchLibraries::MENU)).popup(PopupKind::Menu).pressed(self.libraries_open),
+            FooterAction::new(icon("dc-swatch-kinds"), tl!("Show Swatch Kinds")).popup(PopupKind::Menu).pressed(self.kind != Kind::All),
+            edit,
+            FooterAction::new(icon("trash-2"), tl!("Delete Swatch"))
+                .enabled(!self.del.is_empty())
+                .takes_drops_disabled(self.del.is_empty())
+                .accepts_drops::<PanelDrag>(rows_drag),
+            FooterAction::new(icon("dc-new-item"), tl!("New Swatch")).accepts_drops::<PanelDrag>(rows_drag),
+            FooterAction::new(icon("dc-folder"), tl!("New Color Group")),
+        ];
+        FooterBar::actions(actions).at_start(EDIT + 1).show_footer(ui)
+    }
+}
+
+/// Runs what the footer reported: a pressed action, a drop on New Swatch or Delete, or a menu it opened.
+fn on_footer(app: &mut VectorcraftApp, ui: &mut Ui, footer: Footer, out: FooterOutput) {
+    let Footer { sel, kind, del, opts, group, .. } = footer;
     match out.picked {
-        Some(0) if !del.is_empty() => actions::delete(app, del, out.mods.alt),
-        Some(1) => actions::new_swatch(app, &sel, out.mods),
-        Some(2) => {
+        Some(DELETE) if !del.is_empty() => actions::delete(app, del, out.mods.alt),
+        Some(NEW) => actions::new_swatch(app, &sel, out.mods),
+        Some(NEW_GROUP) => {
             app.run("ui.newColorGroup", json!({"swatches": del})).ok();
         }
-        Some(3) => match (group, opts) {
+        Some(EDIT) => match (group, opts) {
             (Some(g), _) => actions::edit_group(app, &g),
             (None, Some(n)) => {
                 app.run("ui.swatchOptions", json!({"name": n})).ok();
@@ -794,22 +860,19 @@ fn footer(app: &mut VectorcraftApp, ui: &mut Ui) {
         && let Some(drag) = drop.payload::<PanelDrag>()
     {
         match drop.index {
-            0 => dnd::on_footer_drop(app, dnd::FooterTarget::Delete, drag),
-            1 => dnd::on_footer_drop(app, dnd::FooterTarget::New, drag),
+            DELETE => dnd::on_footer_drop(app, dnd::FooterTarget::Delete, drag),
+            NEW => dnd::on_footer_drop(app, dnd::FooterTarget::New, drag),
             _ => {}
         }
     }
-    popup(ui, tl!("Show Swatch Kinds"), out.responses.get(4), |ui| {
+    popup(ui, tl!("Show Swatch Kinds"), out.responses.get(KINDS), |ui| {
         for (k, label) in Kind::ALL {
             if item(ui, label, true, Some(k == kind)) {
                 app.ui.swatches_panel.kind = k;
             }
         }
     });
-    popup(ui, tl!("Swatch Libraries"), out.responses.get(5), |ui| {
-        ui.set_min_width(200.0);
-        library_panel::library_menu::<SwatchLibraries>(app, ui);
-    });
+    popup(ui, tl!("Swatch Libraries"), out.responses.get(LIBRARIES), |ui| library_panel::library_menu::<SwatchLibraries>(app, ui));
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {

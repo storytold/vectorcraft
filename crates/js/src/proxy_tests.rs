@@ -552,9 +552,9 @@ fn a_function_stays_reachable_while_a_trap_runs_as_it_is_declared() {
 #[test]
 fn spread_lets_a_proxy_shrink_the_array_it_reads() {
     // A proxy's `get` trap answers for the indices the array does not hold, so the length is not
-    // refused before the elements are read.
+    // refused before the elements are read. The array keeps the array iterator as its own.
     truth(
-        "var a = []; a.length = 4294967295;
+        "var a = []; a.length = 4294967295; a[Symbol.iterator] = Array.prototype[Symbol.iterator];
          Reflect.setPrototypeOf(a, new Proxy({}, { get: function (t, k) { if (k === '0') a.length = 1; return 'v'; } }));
          var r = [...a];
          r.length === 1 && r[0] === 'v'",
@@ -577,12 +577,9 @@ fn spread_lets_a_proxy_shrink_the_array_it_reads() {
          var p = new Proxy([1, 2], { has: function (t, k) { asked = true; return k in t; } });
          [...p].join() === '1,2' && !asked",
     );
-    // Without a proxy or a getter, the length is refused at once.
-    let src = "var a = []; a.length = 4294967295; [...a]";
-    match es().run(src) {
-        Err(RunError { kind: RunErrorKind::Thrown, message, .. }) => assert!(message.starts_with("RangeError"), "{src}: {message}"),
-        other => panic!("{src}: {other:?}"),
-    }
+    // Without a proxy or a getter, the array iterator reads every index of the length, and the
+    // result stops at the heap limit.
+    assert_eq!(limit("var a = []; a.length = 4294967295; [...a]", walk_limits()), LimitKind::Heap);
 }
 
 #[test]

@@ -102,7 +102,7 @@ fn argument_list(interp: &mut Interp, list: &Value, function: &str) -> JsResult<
     if !matches!(list, Value::Object(_)) {
         return Err(interp.type_error(&format!("Reflect.{function}: the argument list is not an object")));
     }
-    interp.list_from_array_like(list, true)
+    interp.create_list_from_array_like(list)
 }
 
 /// `Reflect.apply(target, thisArgument, argumentsList)` (section 26.1.1).
@@ -135,7 +135,7 @@ fn construct(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult
     let list = argument_list(interp, &arg(args, 1), "construct")?;
     let mark = interp.temp_roots.len();
     interp.temp_roots.extend(list.iter().cloned());
-    let r = interp.construct(&f, &list, &new_target);
+    let r = interp.construct_value(&f, &list, &new_target);
     interp.temp_roots.truncate(mark);
     r
 }

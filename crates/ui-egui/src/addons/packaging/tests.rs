@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
+use egui::{Key, Modifiers};
 use serde_json::json;
 use vectorcraft_engine::Session;
 
-use super::{CHECK, ID, SET_ROLE, follow_role, last_check, rows, run_check, select_issue};
+use super::{CHECK, ID, SET_FOLD_ANGLE, SET_ROLE, follow_role, last_check, read_rows, rows, run_check, select_issue, show};
 use crate::i18n::LangExt as _;
+use crate::tests::panel_harness::Panel;
 use crate::{VectorcraftApp, menus};
 
 /// An app with two rectangles, nothing selected → (app, their ids).
@@ -142,8 +144,127 @@ fn every_issue_message_translates_in_every_complete_message_catalog() {
         "ca", "nl", "da",
     ] {
         let lang = crate::i18n::Lang::from_code(code).unwrap();
-        for m in ISSUE_MESSAGES.into_iter().chain(["Panels: 3, hinges: 2, errors: 1, warnings: 0"]) {
+        let no_fold_line = "select a crease, partial cut or perforation line that is neither locked nor hidden";
+        for m in ISSUE_MESSAGES.into_iter().chain(["Panels: 3, hinges: 2, errors: 1, warnings: 0", no_fold_line]) {
             assert_ne!(crate::i18n::message(lang, m), m, "{code}: {m}");
         }
+    }
+}
+
+#[test]
+fn set_fold_angle_is_listed_after_check_fold_lines() {
+    let (app, _, _) = app();
+    let entries = menus::menu_entries(&app);
+    let items: Vec<&str> = entries.iter().filter(|e| e.path == ["Object", "Plug-ins", "Packaging Tools"]).map(|e| e.label.as_str()).collect();
+    let at = |label: &str| items.iter().position(|l| *l == label).unwrap_or_else(|| panic!("{label}: {items:?}"));
+    assert_eq!(at("Set Fold Angle…"), at("Check Fold Lines") + 1);
+    let item = entries.iter().find(|e| e.label == "Set Fold Angle…").expect("listed");
+    assert_eq!(item.command.as_deref(), Some(SET_FOLD_ANGLE));
+}
+
+#[test]
+fn a_fold_angle_field_shows_every_place_the_angle_has() {
+    use super::angle_places;
+    assert_eq!([None, Some(90.0), Some(-135.5), Some(179.9999999), Some(1e-12)].map(angle_places), [1, 1, 1, 7, 12]);
+}
+
+#[test]
+fn the_panel_shows_the_selected_lines_fold_angle_and_what_reset_takes_away() {
+    let (mut app, a, b) = app();
+    app.run(SET_ROLE, json!({"role": "crease", "ids": [a]})).unwrap();
+    app.run(SET_ROLE, json!({"role": "cut", "ids": [b]})).unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    let text = crate::tests_labels::painted_text(&mut app, show);
+    assert!(!text.contains("Fold Angle"), "a cut line has no fold angle: {text}");
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let kept = read_rows(&mut app);
+    assert_eq!((kept.selection, kept.fold_lines, kept.angle, kept.stored_angles), (true, 1, Some(90.0), 0), "Reset is dimmed");
+    app.run(SET_FOLD_ANGLE, json!({"angle": 135})).unwrap();
+    let text = crate::tests_labels::painted_text(&mut app, show);
+    assert!(text.contains("Fold Angle") && text.contains("Reset"), "{text}");
+    let panel = Panel::new(app, show);
+    let values = panel.values();
+    let mut app = panel.app();
+    assert!(values.iter().any(|v| v.strip_prefix("135").is_some_and(|unit| unit.is_empty() || unit.starts_with([' ', '°']))), "{values:?}");
+    let kept = read_rows(&mut app);
+    assert_eq!((kept.angle, kept.stored_angles), (Some(135.0), 1));
+    // Stored text that is not an angle: the field shows the role's angle, and Reset can still remove the text.
+    app.session
+        .edit("Test", |d, _| {
+            if let Some(n) = d.node_mut(vectorcraft_doc::NodeId(a)) {
+                n.edit_attrs(|at| {
+                    at.data.retain(|(k, _)| k != "vc-fold-angle");
+                    at.data.push(("vc-fold-angle".into(), "wide".into()));
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+    let kept = read_rows(&mut app);
+    assert_eq!((kept.angle, kept.stored_angles), (Some(90.0), 1));
+    // Nothing selected: the rows count the document and no Fold Angle row shows.
+    app.run("select.none", json!({})).unwrap();
+    assert!(!read_rows(&mut app).selection);
+    let text = crate::tests_labels::painted_text(&mut app, show);
+    assert!(!text.contains("Fold Angle"), "{text}");
+}
+
+fn undo_len(app: &VectorcraftApp) -> usize {
+    app.session.active().unwrap().history.undo.len()
+}
+
+#[test]
+fn canceling_a_fold_angle_edit_restores_the_angle_and_enter_is_one_undo_step() {
+    // (the angle the second line folds at first, the text typed, the angle the lines then fold at): one angle, angles
+    // that differ, and a typed angle the field holds to its range.
+    for (second, text, typed) in [(None, "135", 135.0), (Some(-45.0), "135", 135.0), (None, "200", 180.0)] {
+        for cancel in [false, true] {
+            let (mut app, a, b) = app();
+            app.run(SET_ROLE, json!({"role": "crease", "ids": [a, b]})).unwrap();
+            if let Some(angle) = second {
+                app.run(SET_FOLD_ANGLE, json!({"angle": angle, "ids": [b]})).unwrap();
+            }
+            app.run("select.set", json!({"ids": [a, b]})).unwrap();
+            let mut panel = Panel::new(app, show);
+            let doc = panel.app().session.active().unwrap().doc.clone();
+            let angle = read_rows(&mut panel.app()).angle;
+            let undo = undo_len(&panel.app());
+            panel.focus("Fold Angle");
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text(text);
+            panel.frame();
+            assert_eq!(read_rows(&mut panel.app()).angle, Some(typed), "{second:?} {text}: the lines fold at the angle while it is typed");
+            panel.key(if cancel { Key::Escape } else { Key::Enter }, Modifiers::NONE);
+            panel.frame();
+            assert!(panel.shows("Fold Angle"), "{text}: the field stays");
+            let mut app = panel.app();
+            if cancel {
+                assert_eq!(app.session.active().unwrap().doc, doc, "{second:?} {text}: Escape restores the lines");
+                assert_eq!(read_rows(&mut app).angle, angle, "{second:?} {text}: Escape restores the angle");
+                assert_eq!(undo_len(&app), undo, "{second:?} {text}: Escape leaves no undo step");
+            } else {
+                assert_eq!(read_rows(&mut app).angle, Some(typed), "{second:?} {text}: Enter keeps the angle");
+                assert_eq!(undo_len(&app), undo + 1, "{second:?} {text}: the edit is one undo step");
+            }
+        }
+    }
+}
+
+/// At the size the panel floats at, the role list is as tall as its rows, and the Fold Angle row,
+/// Check and Fold Preview under it lie inside the panel.
+#[test]
+fn the_fold_angle_row_check_and_fold_preview_show_under_the_roles() {
+    let (mut app, a, _) = app();
+    app.run(SET_ROLE, json!({"role": "crease", "ids": [a]})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let room = crate::panel_docking::floating_size(ID);
+    panel.room(room).frame();
+    panel.frame();
+    let (list, last) = (panel.rect("Fold line roles"), panel.rect("Perforation Line"));
+    assert!(list.bottom() <= last.bottom() + 8.0, "the list ends at its last role: {list:?} {last:?}");
+    for name in ["Fold Angle", "Check", "Fold Preview"] {
+        let rect = panel.rect(name);
+        assert!(rect.top() >= list.bottom() && rect.bottom() <= room.y, "{name} at {rect:?} lies under the list {list:?}, inside {room:?}");
     }
 }
