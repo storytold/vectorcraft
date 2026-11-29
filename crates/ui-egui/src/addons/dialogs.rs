@@ -108,6 +108,7 @@ pub(crate) fn open_from_menu(app: &mut VectorcraftApp, id: &str) -> Option<Resul
         color::legend::COMMAND => color::legend::open,
         color::nearest::COMMAND => color::nearest::open,
         select::COMMAND => select::open,
+        select::points_only::COMMAND => select::points_only::open,
         _ => return super::arrange::open(app, id),
     };
     Some(open(app))

@@ -17313,6 +17313,27 @@ locked". Select by Link Status… lists every image and placed document with its
 name and filters by status (Show), chooses rows with checkboxes (All / None act on the rows shown), and on Select
 selects the rows chosen, zooming to them when Zoom to Selection is on (the default).
 
+`addon.select.editPointsOnly {segmentEnds?}` (Edit Points Only…) narrows the selection to the anchor points selected in
+it, so that a move or transform that follows acts on those points alone. A path with selected anchor points keeps them.
+A path with selected segments drops the segments and keeps its other selected anchor points; the points at the ends of
+the segments leave the selection unless `segmentEnds` is `true` (default `false`), which keeps them as selected anchor
+points. A path selected whole keeps all its points. A group or compound path selected whole is replaced by the paths
+inside it, each selected whole, without hidden and locked ones, without a Shaper Group's original shapes and, while
+guides are locked, without paths made into guides. Type,
+images, symbols, meshes and other objects without anchor points, and ruler guides, leave the selection. Only the
+selection changes, so there is nothing to undo. It returns `{changed, count, points}`: `changed` is `false` when the
+selection already held only anchor points, `count` is the number of paths left selected and `points` the number of
+anchor points selected on them. Nothing selected, no anchor point left to keep ("no anchor points are selected"), or a
+`segmentEnds` that is not `true` or `false` is an error, and the selection is left as it was.
+
+```json
+{"name":"run_command","arguments":{"command":"addon.select.editPointsOnly","params":{"segmentEnds":false}}}
+```
+
+In the desktop app, Object › Plug-ins › Selection Tools › Edit Points Only… opens a dialog with Keep Ends of Selected
+Segments (off). With Preview on, the canvas shows the narrowed selection; OK keeps it and Cancel puts the selection
+back.
+
 ### Vector Halftone (live)
 
 `addon.color.halftone` (Effect › Color Effects › Vector Halftone…, also in Object › Plug-ins › Color Effects) draws its

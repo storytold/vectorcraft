@@ -1,0 +1,85 @@
+use std::collections::BTreeSet;
+
+use serde_json::json;
+use vectorcraft_doc::NodeId;
+use vectorcraft_engine::Session;
+
+use crate::VectorcraftApp;
+use crate::addons::dialogs::tests as host;
+use crate::tests::panel_harness::Panel as Harness;
+
+/// An app with a window and two rectangles: anchors 0 and 1 of the first selected, and segment 1
+/// of the second (whose ends are its anchors 1 and 2) beside its anchor 3.
+fn app() -> (VectorcraftApp, NodeId, NodeId) {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let mut rect = |x| NodeId(app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    let (a, b) = (rect(10), rect(100));
+    let items = json!([{"id": a.0, "anchors": [[0, 0], [0, 1]]}, {"id": b.0, "anchors": [[0, 3]]}]);
+    app.run("select.anchorsMany", json!({"items": items})).unwrap();
+    app.run("select.segments", json!({"id": b.0, "segments": [[0, 1]], "mode": "add"})).unwrap();
+    (app, a, b)
+}
+
+fn refs(v: &[(usize, usize)]) -> BTreeSet<(usize, usize)> {
+    v.iter().copied().collect()
+}
+
+/// The selected anchors of `id`, and whether any segment is selected.
+fn points(app: &VectorcraftApp, id: NodeId) -> (Option<BTreeSet<(usize, usize)>>, bool) {
+    let sel = &app.session.doc().unwrap().selection;
+    (sel.anchors.get(&id).cloned(), !sel.segments.is_empty())
+}
+
+#[test]
+fn the_dialog_previews_keeps_on_ok_and_takes_the_segment_ends_from_the_keyboard() {
+    let (app, a, b) = app();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    host::open_item(&mut panel.app(), "Selection Tools", "Edit Points Only…");
+    panel.frame();
+    let id = host::dialog_id(&panel.app());
+    assert_eq!(host::read(&panel.app(), id, |f| f.bool("segmentEnds")), Some(false));
+    assert_eq!(points(&panel.app(), b), (Some(refs(&[(0, 3)])), false), "the preview drops the segment and its ends");
+    assert_eq!(points(&panel.app(), a).0, Some(refs(&[(0, 0), (0, 1)])));
+    panel.focus("Keep Ends of Selected Segments");
+    panel.key(egui::Key::Space, egui::Modifiers::NONE);
+    panel.frame();
+    assert_eq!(host::read(&panel.app(), id, |f| f.bool("segmentEnds")), Some(true));
+    assert_eq!(points(&panel.app(), b), (Some(refs(&[(0, 1), (0, 2), (0, 3)])), false), "the ends are kept as anchor points");
+    panel.click("OK");
+    panel.frame();
+    let app = panel.app();
+    assert!(!app.any_dialog_open());
+    assert_eq!(points(&app, b), (Some(refs(&[(0, 1), (0, 2), (0, 3)])), false));
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "a selection change is not an undo step");
+}
+
+#[test]
+fn cancel_puts_the_selection_back() {
+    let (app, _, b) = app();
+    let before = app.session.doc().unwrap().selection.clone();
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    host::open_item(&mut panel.app(), "Selection Tools", "Edit Points Only…");
+    panel.frame();
+    assert_eq!(points(&panel.app(), b), (Some(refs(&[(0, 3)])), false));
+    panel.click("Cancel");
+    panel.frame();
+    let app = panel.app();
+    assert!(!app.any_dialog_open());
+    assert_eq!(app.session.doc().unwrap().selection, before);
+}
+
+#[test]
+fn ok_with_nothing_to_keep_says_why_and_leaves_the_selection() {
+    let (mut app, a, _) = app();
+    app.run("select.segments", json!({"id": a.0, "segments": [[0, 0]]})).unwrap();
+    let before = app.session.doc().unwrap().selection.clone();
+    host::open_item(&mut app, "Selection Tools", "Edit Points Only…");
+    let id = host::dialog_id(&app);
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    assert!(!app.any_dialog_open());
+    assert_eq!(app.session.doc().unwrap().selection, before);
+    assert!(app.ui.status.contains("no anchor points are selected"), "{}", app.ui.status);
+}
