@@ -97,15 +97,32 @@ mod tests {
     #[test]
     fn version_queries_are_recognized_plain_and_via_launcher() {
         let spec = app_profile_spec();
-        for argv in [
-            args(&["--version"]),
-            args(&["-V"]),
-            args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--version"]),
-            args(&["--launch-profile", VERSION, "--profile-root", absolute(), "-V"]),
-            args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--", "--version"]),
-        ] {
-            let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv.clone(), &StartupOptions::default()).unwrap();
-            assert!(launch.is_version_query(), "{argv:?}");
+        for flag in ["--version", "-V"] {
+            for argv in [
+                args(&[flag]),
+                args(&["--launch-profile", VERSION, "--profile-root", absolute(), flag]),
+                args(&["--profile-root", absolute(), "--launch-profile", VERSION, flag]),
+                args(&["--launch-profile", VERSION, "--profile-root", absolute(), "--", flag]),
+            ] {
+                let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv.clone(), &StartupOptions::default()).unwrap();
+                assert!(launch.is_version_query(), "{argv:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn version_and_document_arguments_are_not_a_version_only_query() {
+        let spec = app_profile_spec();
+        for flag in ["--version", "-V"] {
+            for argv in [
+                args(&[flag, "art with spaces.svg"]),
+                args(&["--launch-profile", VERSION, "--profile-root", absolute(), flag, "art with spaces.svg"]),
+                args(&["--profile-root", absolute(), "--launch-profile", VERSION, flag, "art with spaces.svg"]),
+            ] {
+                let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv, &StartupOptions::default()).unwrap();
+                assert!(!launch.is_version_query());
+                assert_eq!(launch.passthrough_args, args(&[flag, "art with spaces.svg"]));
+            }
         }
     }
 

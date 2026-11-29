@@ -191,7 +191,9 @@ mod tests {
             fs::create_dir(canonical.join(name)).unwrap();
         }
         assert_eq!(validate_and_prepare_root(&private, &spec).unwrap(), canonical);
-        assert_eq!(fs::read(canonical.join("config.toml")).unwrap(), b"saved profile data");
+        for name in ["config.toml", "instance.json", "Color Settings.json", "app.ron"] {
+            assert_eq!(fs::read(canonical.join(name)).unwrap(), b"saved profile data", "{name} remains intact after reopen");
+        }
 
         for name in PROFILE_FOLDERS {
             let path = canonical.join(name);
