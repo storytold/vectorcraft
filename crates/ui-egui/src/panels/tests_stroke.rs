@@ -24,3 +24,13 @@ fn turning_dashes_on_fits_them_to_corners_and_turning_back_on_restores_the_last_
     let d = toggle_dashes(&mut panel).expect("dashes on");
     assert_eq!((d.pattern, d.align_corners), (vec![4.0, 2.0], false));
 }
+
+#[test]
+fn the_panel_rows_start_their_controls_at_one_x() {
+    let mut panel = Panel::new(app_with_rect(), stroke::show);
+    panel.frame();
+    panel.frame();
+    let starts: Vec<(&str, f32)> = ["Weight", "Start arrowhead", "Profile"].into_iter().map(|name| (name, panel.rect(name).min.x)).collect();
+    let first = starts[0].1;
+    assert!(starts.iter().all(|(_, x)| (x - first).abs() < 0.5), "controls start at {starts:?}");
+}

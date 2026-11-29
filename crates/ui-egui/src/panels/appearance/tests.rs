@@ -215,6 +215,34 @@ fn a_plug_in_effect_s_editor_follows_its_manifest() {
     panel.app().run("plugin.remove", json!({"id": "test.ui.inlinekeys"})).unwrap();
 }
 
+/// A plug-in effect's editor is named by the plug-in's name in the UI language, as its row is.
+#[test]
+fn a_plug_in_effect_s_editor_is_named_in_the_ui_language() {
+    use vectorcraft_plugins::wat as tpl;
+    let id = "test.ui.inlinename";
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Hatch","version":"1","kind":"effect","params":{{"width":{{"type":"number","min":0,"max":10,"default":1,"label":"Width"}}}},
+            "translations":{{"de":{{"name":"Schraffur"}}}}}}"#
+    );
+    let src = tpl::module(&manifest, tpl::ECHO, "", 1);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wat::parse_str(src).unwrap())})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("effect.apply", json!({"effect": format!("plugin.{id}")})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+    let mut panel = Panel::new(app, show);
+    let group = craft::ui::contract::Role::GROUP;
+    let en = panel.shows_role("Hatch", group);
+    crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+    panel.frame();
+    let de = (panel.shows_role("Schraffur", group), panel.shows_role("Hatch", group));
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    panel.app().run("plugin.remove", json!({"id": id})).unwrap();
+    assert!(en, "the editor in English");
+    assert_eq!(de, (true, false), "the editor in German");
+}
+
 /// Glass with a loaded texture lists Loaded Texture in its Texture menu, as its dialog does.
 #[test]
 fn the_effect_editor_lists_a_loaded_glass_texture() {
@@ -611,6 +639,42 @@ fn the_selection_summary_is_reused_until_the_document_or_its_subjects_change() {
     assert!(fresh_summary(&mut app).mixed(&app).is_some_and(|m| m.transparency), "the second document's own summary");
     app.run("document.activate", json!({"index": 0})).unwrap();
     assert!(fresh_summary(&mut app).mixed(&app).is_some_and(|m| !m.transparency), "the first document's again");
+}
+
+/// A fill row held across File › Revert and released on Duplicate Selected Item leaves the restored object's
+/// appearance as it is; the same drag started after the revert still duplicates the row.
+#[test]
+fn an_appearance_row_held_across_file_revert_is_not_dropped_on_the_footer() {
+    use craft::ui::runtime::drag;
+
+    let mut app = app_with_a_selected_rectangle();
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    let id = app.session.active().unwrap().selection.objects[0];
+    let folder = vectorcraft_testkit::TempDir::new("appearance-rows-revert");
+    let path = folder.join("drawing.vectorcraft");
+    app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    let items = |panel: &Panel| node(&panel.app()).appearance.items.len();
+
+    let mut panel = Panel::new(app, show);
+    let hold = |panel: &mut Panel| {
+        let (from, to) = (panel.rect("Fill").center(), panel.rect("Duplicate Selected Item").center());
+        panel.drag_hold_between(from, to);
+    };
+    hold(&mut panel);
+    assert!(drag::mark(panel.ctx()).is_some(), "Duplicate Selected Item takes rows of the current contents");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({ "ids": [id.0] })).unwrap();
+    panel.frame();
+    let before = items(&panel);
+    assert!(drag::mark(panel.ctx()).is_none(), "the footer refuses rows of the contents File › Revert replaced");
+    panel.release();
+    assert_eq!(items(&panel), before, "the stale row duplicates nothing");
+
+    hold(&mut panel);
+    panel.release();
+    assert_eq!(items(&panel), before + 1, "a drag started after the revert still duplicates the row");
 }
 
 /// The panel's subject is the `Arc` the document holds for the selected object, a targeted group
