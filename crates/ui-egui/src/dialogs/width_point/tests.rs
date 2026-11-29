@@ -1,7 +1,11 @@
 use super::*;
+use craft::ui::contract::Role;
 use craft::ui::dialog::DialogHost;
+use egui::{Key, Modifiers};
 use vectorcraft_engine::Session;
 use vectorcraft_tools::{PointerEvent, PointerKind};
+
+use crate::tests::panel_harness::Panel;
 
 /// A 10 pt line from (100, 150) to (300, 150) with a 4 + 4 pt width point in the middle.
 fn app() -> (VectorcraftApp, u64) {
@@ -126,6 +130,609 @@ fn double_click_opens_it_and_ok_sets_the_widths() {
             assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo + 1, 0));
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelFixture {
+    One,
+    Asymmetric,
+    Several,
+    Pair,
+    Pairs,
+    Mixed,
+    MixedPair,
+    Shared,
+}
+
+impl CancelFixture {
+    fn name(self) -> &'static str {
+        match self {
+            Self::One => "one",
+            Self::Asymmetric => "asymmetric",
+            Self::Several => "several",
+            Self::Pair => "pair",
+            Self::Pairs => "pairs",
+            Self::Mixed => "mixed",
+            Self::MixedPair => "mixed_pair",
+            Self::Shared => "shared",
+        }
+    }
+
+    fn several(self) -> bool {
+        matches!(self, Self::Several | Self::Pairs | Self::Mixed | Self::MixedPair | Self::Shared)
+    }
+
+    fn mixed(self) -> bool {
+        matches!(self, Self::Mixed | Self::MixedPair)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelAction {
+    None,
+    Same,
+    Other,
+    OwnedOther,
+    Outgoing,
+    Adjust,
+    AdjustSame,
+    Link,
+    Unlink,
+    Click,
+    Commit,
+    CommitTotal,
+    EqualAssignment,
+    EqualOutgoingAssignment,
+    EqualOutgoingGesture,
+}
+
+struct CancelCase {
+    name: String,
+    fixture: CancelFixture,
+    set: usize,
+    field: usize,
+    linked: bool,
+    action: CancelAction,
+    escape: bool,
+}
+
+fn cancel_cases() -> Vec<CancelCase> {
+    let mut cases = vec![
+        CancelCase {
+            name: "asymmetric_zero_total".to_owned(),
+            fixture: CancelFixture::Asymmetric,
+            set: 0,
+            field: 2,
+            linked: false,
+            action: CancelAction::None,
+            escape: false,
+        },
+        CancelCase {
+            name: "common_linked_side".to_owned(),
+            fixture: CancelFixture::Several,
+            set: 0,
+            field: 0,
+            linked: true,
+            action: CancelAction::None,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_same_side1".to_owned(),
+            fixture: CancelFixture::One,
+            set: 0,
+            field: 0,
+            linked: true,
+            action: CancelAction::Same,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_same_side2".to_owned(),
+            fixture: CancelFixture::One,
+            set: 0,
+            field: 1,
+            linked: true,
+            action: CancelAction::Same,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_same_common_side".to_owned(),
+            fixture: CancelFixture::Several,
+            set: 0,
+            field: 0,
+            linked: true,
+            action: CancelAction::Same,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_other_side_one".to_owned(),
+            fixture: CancelFixture::One,
+            set: 0,
+            field: 0,
+            linked: false,
+            action: CancelAction::Other,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_other_side_several".to_owned(),
+            fixture: CancelFixture::Several,
+            set: 0,
+            field: 0,
+            linked: false,
+            action: CancelAction::Other,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_written_side_one".to_owned(),
+            fixture: CancelFixture::One,
+            set: 0,
+            field: 0,
+            linked: true,
+            action: CancelAction::OwnedOther,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_written_side_several".to_owned(),
+            fixture: CancelFixture::Several,
+            set: 0,
+            field: 0,
+            linked: true,
+            action: CancelAction::OwnedOther,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_outgoing_one".to_owned(),
+            fixture: CancelFixture::Pair,
+            set: 0,
+            field: 0,
+            linked: true,
+            action: CancelAction::Outgoing,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_outgoing_several".to_owned(),
+            fixture: CancelFixture::Pairs,
+            set: 0,
+            field: 0,
+            linked: false,
+            action: CancelAction::Outgoing,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_adjust_one".to_owned(),
+            fixture: CancelFixture::One,
+            set: 0,
+            field: 0,
+            linked: true,
+            action: CancelAction::Adjust,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_adjust_several".to_owned(),
+            fixture: CancelFixture::Several,
+            set: 0,
+            field: 0,
+            linked: false,
+            action: CancelAction::Adjust,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_adjust_same_one".to_owned(),
+            fixture: CancelFixture::One,
+            set: 0,
+            field: 0,
+            linked: true,
+            action: CancelAction::AdjustSame,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_adjust_same_several".to_owned(),
+            fixture: CancelFixture::Several,
+            set: 0,
+            field: 0,
+            linked: false,
+            action: CancelAction::AdjustSame,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_link_one".to_owned(),
+            fixture: CancelFixture::Asymmetric,
+            set: 0,
+            field: 0,
+            linked: false,
+            action: CancelAction::Link,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_link_several".to_owned(),
+            fixture: CancelFixture::Several,
+            set: 0,
+            field: 0,
+            linked: false,
+            action: CancelAction::Link,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_out_link_one".to_owned(),
+            fixture: CancelFixture::Pair,
+            set: 1,
+            field: 0,
+            linked: false,
+            action: CancelAction::Link,
+            escape: false,
+        },
+        CancelCase {
+            name: "outside_out_link_several".to_owned(),
+            fixture: CancelFixture::Pairs,
+            set: 1,
+            field: 0,
+            linked: false,
+            action: CancelAction::Link,
+            escape: false,
+        },
+        CancelCase {
+            name: "unlink_during_linked_edit".to_owned(),
+            fixture: CancelFixture::One,
+            set: 0,
+            field: 0,
+            linked: true,
+            action: CancelAction::Unlink,
+            escape: false,
+        },
+        CancelCase {
+            name: "click_link_one".to_owned(),
+            fixture: CancelFixture::Asymmetric,
+            set: 0,
+            field: 0,
+            linked: false,
+            action: CancelAction::Click,
+            escape: false,
+        },
+        CancelCase {
+            name: "click_link_several".to_owned(),
+            fixture: CancelFixture::Several,
+            set: 0,
+            field: 0,
+            linked: false,
+            action: CancelAction::Click,
+            escape: false,
+        },
+        CancelCase {
+            name: "after_side_commit".to_owned(),
+            fixture: CancelFixture::One,
+            set: 0,
+            field: 1,
+            linked: false,
+            action: CancelAction::Commit,
+            escape: false,
+        },
+        CancelCase {
+            name: "after_total_commit".to_owned(),
+            fixture: CancelFixture::Asymmetric,
+            set: 0,
+            field: 0,
+            linked: false,
+            action: CancelAction::CommitTotal,
+            escape: false,
+        },
+    ];
+    for fixture in [CancelFixture::One, CancelFixture::Pair, CancelFixture::Pairs] {
+        for set in 0..if fixture == CancelFixture::One { 1 } else { 2 } {
+            for field in 0..3 {
+                for escape in [false, true] {
+                    let fixture_name = fixture.name();
+                    let name = format!("{fixture_name}_set{set}_field{field}_{}", if escape { "escape" } else { "blur" });
+                    cases.push(CancelCase { name, fixture, set, field, linked: false, action: CancelAction::None, escape });
+                }
+            }
+        }
+    }
+    for field in 0..3 {
+        cases.push(CancelCase {
+            name: format!("linked_one_field{field}"),
+            fixture: CancelFixture::One,
+            set: 0,
+            field,
+            linked: true,
+            action: CancelAction::None,
+            escape: false,
+        });
+        for (fixture, set) in [(CancelFixture::Mixed, 0), (CancelFixture::MixedPair, 0), (CancelFixture::MixedPair, 1)] {
+            let fixture_name = fixture.name();
+            cases.push(CancelCase {
+                name: format!("{fixture_name}_set{set}_field{field}"),
+                fixture,
+                set,
+                field,
+                linked: false,
+                action: CancelAction::None,
+                escape: true,
+            });
+        }
+    }
+    for (name, fixture, action, linked) in [
+        ("outside_equal_side_one", CancelFixture::One, CancelAction::EqualAssignment, false),
+        ("outside_equal_side_several", CancelFixture::Shared, CancelAction::EqualOutgoingAssignment, false),
+        ("other_set_equal_gesture_shared_point", CancelFixture::Shared, CancelAction::EqualOutgoingGesture, false),
+        ("outside_equal_link_write", CancelFixture::One, CancelAction::Link, true),
+    ] {
+        cases.push(CancelCase { name: name.to_owned(), fixture, set: 0, field: 0, linked, action, escape: false });
+    }
+    cases
+}
+
+struct CancelSetup {
+    panel: Panel,
+    id: u64,
+    selected: Vec<(usize, [bool; 2])>,
+    expected_points: Vec<(f64, f64, f64)>,
+}
+
+fn cancel_fixture(case: &CancelCase) -> CancelSetup {
+    let (mut app, id) = match case.fixture {
+        CancelFixture::One | CancelFixture::Asymmetric | CancelFixture::Pairs => app(),
+        CancelFixture::Pair => pair_app(),
+        _ => three_app(),
+    };
+    if case.fixture == CancelFixture::Asymmetric {
+        app.run("stroke.widthPoint.set", json!({"id": id, "t": 0.5, "left": 6, "right": 2})).unwrap();
+    }
+    if matches!(case.fixture, CancelFixture::Pairs | CancelFixture::MixedPair | CancelFixture::Shared) {
+        let profile = if case.fixture == CancelFixture::Pairs {
+            json!([[0, 1, 1], [0.25, 0.8, 0.4], [0.25, 0.4, 1.2], [0.75, 0.8, 0.4], [0.75, 0.4, 1.2], [1, 1, 1]])
+        } else if case.fixture == CancelFixture::Shared {
+            json!([[0, 1, 1], [0.25, 0.8, 0.8], [0.5, 0.8, 0.8], [0.75, 0.8, 0.4], [0.75, 0.8, 1.2], [1, 1, 1]])
+        } else {
+            json!([[0, 1, 1], [0.25, 0.8, 0.4], [0.5, 0.8, 0.8], [0.75, 0.4, 1.2], [0.75, 0.6, 0.8], [1, 1, 1]])
+        };
+        app.run("stroke.widthProfile.set", json!({"ids": [id], "points": profile})).unwrap();
+    }
+    let selected = match case.fixture {
+        CancelFixture::Pairs => vec![(1, [true, false]), (2, [false, true]), (3, [true, false]), (4, [false, true])],
+        CancelFixture::MixedPair | CancelFixture::Shared => vec![(1, [true, true]), (3, [true, false]), (4, [false, true])],
+        CancelFixture::Mixed => vec![(1, [true, true]), (3, [true, true])],
+        CancelFixture::Several => vec![(1, [true, true]), (2, [true, true])],
+        CancelFixture::Pair => vec![(1, [true, false]), (2, [false, true])],
+        _ => vec![(1, [true, true])],
+    };
+    let expected_points = points(&app, id);
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 900.0));
+    let target = match case.fixture {
+        CancelFixture::Pairs | CancelFixture::MixedPair | CancelFixture::Mixed | CancelFixture::Shared => json!({"id": id, "indices": [1, 3]}),
+        CancelFixture::Several => json!({"id": id, "indices": [1, 2]}),
+        _ => json!({"id": id, "index": 1}),
+    };
+    open(&mut panel.app(), &target).unwrap();
+    panel.frame();
+    set(&panel.app(), SET_KEYS[case.set][3], json!(case.linked));
+    panel.frame();
+    CancelSetup { panel, id, selected, expected_points }
+}
+
+fn commit_before_cancel(panel: &mut Panel, case: &CancelCase, expected_points: &mut [(f64, f64, f64)]) {
+    let name = &case.name;
+    if matches!(case.action, CancelAction::Commit | CancelAction::CommitTotal) {
+        let previous = if case.action == CancelAction::Commit { "Side 1" } else { "Total Width" };
+        panel.click_role(previous, Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("12");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        let committed = fields(&panel.app());
+        let sides = if case.action == CancelAction::Commit { [12.0, 4.0] } else { [9.0, 3.0] };
+        assert_eq!((committed["side1"].clone(), committed["side2"].clone()), (json!(sides[0]), json!(sides[1])), "{name}: commit lands");
+        expected_points[1].1 = sides[0] / 5.0;
+        expected_points[1].2 = sides[1] / 5.0;
+    }
+}
+
+fn propose_canceled_width(panel: &mut Panel, case: &CancelCase, before: &Value) {
+    let name = &case.name;
+    let caption = ["Side 1", "Side 2", "Total Width"][case.field];
+    if before.get("outSide1").is_some() {
+        panel.click_role_nth(caption, Role::SPIN_BUTTON, case.set);
+    } else {
+        panel.click_role(caption, Role::SPIN_BUTTON);
+    }
+    panel.key(Key::A, Modifiers::COMMAND);
+    let proposal = if name == "asymmetric_zero_total" || name == "common_linked_side" {
+        "0"
+    } else if case.action == CancelAction::CommitTotal {
+        "7"
+    } else {
+        "9"
+    };
+    panel.type_text(proposal);
+    if case.fixture.mixed() {
+        propose_mixed_canceled_width(panel, name, before);
+    } else if case.escape {
+        assert_ne!(fields(&panel.app()), *before, "{name}: the gesture proposes widths");
+        cancel_typed_width_by_blur(panel, name, before, "blur cancellation restores widths");
+        press_and_wheel_width(panel);
+    }
+    assert_ne!(fields(&panel.app()), *before, "{name}: the gesture proposes widths");
+}
+
+fn propose_mixed_canceled_width(panel: &mut Panel, name: &str, before: &Value) {
+    assert_eq!(fields(&panel.app()), *before, "{name}: mixed typing waits for commit");
+    cancel_typed_width_by_blur(panel, name, before, "invalid typing preserves mixed widths");
+    press_and_wheel_width(panel);
+}
+
+fn cancel_typed_width_by_blur(panel: &mut Panel, name: &str, before: &Value, message: &str) {
+    panel.type_text("x");
+    panel.key(Key::Tab, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(fields(&panel.app()), *before, "{name}: {message}");
+}
+
+fn press_and_wheel_width(panel: &mut Panel) {
+    let at = panel.ctx().input(|i| i.pointer.latest_pos()).expect("the field was clicked");
+    panel.frame_with(vec![craft::ui::testing::pointer::press(at)]);
+    panel.frame_with(vec![craft::ui::testing::pointer::wheel_lines(1.0)]);
+}
+
+fn outside_cancel_action(
+    panel: &mut Panel,
+    case: &CancelCase,
+    selected: &[(usize, [bool; 2])],
+    expected: &mut Value,
+    expected_points: &mut [(f64, f64, f64)],
+) {
+    let keys = SET_KEYS[case.set];
+    match case.action {
+        CancelAction::EqualAssignment | CancelAction::EqualOutgoingAssignment | CancelAction::EqualOutgoingGesture => {
+            equal_cancel_action(panel, case, selected, expected, expected_points);
+        }
+        CancelAction::Same | CancelAction::Other | CancelAction::OwnedOther | CancelAction::Outgoing => {
+            if case.action == CancelAction::OwnedOther {
+                set(&panel.app(), keys[3], json!(false));
+                expected[keys[3]] = json!(false);
+            }
+            let (assigned_set, assigned_side) = match case.action {
+                CancelAction::Same => (case.set, case.field),
+                CancelAction::Other | CancelAction::OwnedOther => (case.set, 1),
+                _ => (1, 0),
+            };
+            set(&panel.app(), SET_KEYS[assigned_set][assigned_side], json!(13));
+            for &(index, sets) in selected {
+                if sets[assigned_set] {
+                    if assigned_side == 0 || (case.action == CancelAction::Same && case.linked) {
+                        expected_points[index].1 = 2.6;
+                    }
+                    if assigned_side == 1 || (case.action == CancelAction::Same && case.linked) {
+                        expected_points[index].2 = 2.6;
+                    }
+                }
+            }
+        }
+        CancelAction::Adjust | CancelAction::AdjustSame => {
+            let on = case.action == CancelAction::Adjust;
+            set(&panel.app(), "adjustAdjoining", json!(on));
+            expected["adjustAdjoining"] = json!(on);
+        }
+        CancelAction::Link | CancelAction::Unlink => {
+            let on = case.action == CancelAction::Link;
+            set(&panel.app(), keys[3], json!(on));
+            expected[keys[3]] = json!(on);
+            if on && !case.fixture.several() {
+                expected_points[if case.set == 0 { 1 } else { 2 }].2 = 1.8;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn equal_cancel_action(
+    panel: &mut Panel,
+    case: &CancelCase,
+    selected: &[(usize, [bool; 2])],
+    expected: &mut Value,
+    expected_points: &mut [(f64, f64, f64)],
+) {
+    let set_index = usize::from(case.action != CancelAction::EqualAssignment);
+    set(&panel.app(), SET_KEYS[set_index][3], json!(false));
+    expected[SET_KEYS[set_index][3]] = json!(false);
+    if case.action == CancelAction::EqualOutgoingGesture {
+        host(&panel.app(), |host| {
+            let dialog = host.get_mut::<WidthPointDialog>().unwrap();
+            let Target::Several { points, linked, .. } = &mut dialog.form.target else { panic!("several points are selected") };
+            let entries = points.iter_mut().filter(|e| e.sets[set_index]).map(|e| (e.index, &mut e.left, &mut e.right, &mut e.writes));
+            let commit = FieldEdit { value: Some(9.0), ended: true, cancel: None };
+            dialog.gestures[set_index][0].land(commit, Edit::Side1, linked[set_index], entries);
+        });
+    } else {
+        set(&panel.app(), SET_KEYS[set_index][0], json!(9));
+    }
+    for &(index, sets) in selected {
+        if sets[set_index] {
+            expected_points[index].1 = 1.8;
+        }
+    }
+}
+
+fn end_canceled_width(panel: &mut Panel, case: &CancelCase, expected: &mut Value, expected_points: &mut [(f64, f64, f64)]) {
+    let name = &case.name;
+    let keys = SET_KEYS[case.set];
+    if case.action == CancelAction::Same {
+        let assigned = fields(&panel.app());
+        panel.frame();
+        assert_eq!(fields(&panel.app()), assigned, "{name}: HostChanged preserves the assigned fields");
+    } else if case.action == CancelAction::Click {
+        panel.type_text("x");
+        panel.click_role_nth("Keep both sides the same width", Role::BUTTON, case.set);
+        expected[keys[3]] = json!(true);
+        if !case.fixture.several() {
+            expected_points[1].2 = expected_points[1].1;
+        }
+    } else {
+        if !case.fixture.mixed() && !case.escape {
+            panel.type_text("x");
+        }
+        panel.key(if case.escape { Key::Escape } else { Key::Tab }, Modifiers::NONE);
+        if case.escape {
+            panel.release();
+        }
+    }
+    panel.frame();
+}
+
+fn expected_cancel_fields(
+    fixture: CancelFixture,
+    before: &Value,
+    selected: &[(usize, [bool; 2])],
+    expected_points: &[(f64, f64, f64)],
+    expected: &mut Value,
+) {
+    for (set, keys) in SET_KEYS.iter().enumerate().take(if before.get("outSide1").is_some() { 2 } else { 1 }) {
+        let widths: Vec<_> = selected
+            .iter()
+            .filter(|(_, sets)| sets[set])
+            .map(|&(index, _)| [expected_points[index].1 * 5.0, expected_points[index].2 * 5.0])
+            .collect();
+        for field in 0..if fixture.several() { 3 } else { 2 } {
+            let values: Vec<_> = widths.iter().map(|sides| if field == 2 { sides[0] + sides[1] } else { sides[field] }).collect();
+            expected[keys[field]] = if values.iter().all(|v| (v - values[0]).abs() < SAME_WIDTH) { json!(values[0]) } else { Value::Null };
+        }
+    }
+}
+
+/// Canceled gestures restore their own widths and preserve independent assignments.
+#[test]
+fn canceled_width_gestures_restore_only_their_writes() {
+    for case in cancel_cases() {
+        let name = &case.name;
+        let CancelSetup { mut panel, id, selected, mut expected_points } = cancel_fixture(&case);
+        commit_before_cancel(&mut panel, &case, &mut expected_points);
+        let before = fields(&panel.app());
+        let mut expected = before.clone();
+        propose_canceled_width(&mut panel, &case, &before);
+        outside_cancel_action(&mut panel, &case, &selected, &mut expected, &mut expected_points);
+        end_canceled_width(&mut panel, &case, &mut expected, &mut expected_points);
+        assert!(is_open(&panel.app()), "{name}: cancellation keeps the dialog open");
+        expected_cancel_fields(case.fixture, &before, &selected, &expected_points, &mut expected);
+        assert_eq!(fields(&panel.app()), expected, "{name}: cancellation restores only the gesture's writes");
+        ok(&mut panel.app()).unwrap();
+        assert!(!is_open(&panel.app()), "{name}: OK closes the dialog");
+        assert_eq!(points(&panel.app(), id), expected_points, "{name}: OK applies the restored widths and outside assignments");
+    }
+}
+
+/// Canceling a large selection restores every entry without a timing requirement.
+#[test]
+fn canceled_width_gesture_restores_two_thousand_selected_points() {
+    let mut points: Vec<Entry> = (0..2_000)
+        .map(|index| Entry { index, t: index as f64 / 2_000.0, left: index as f64 + 1.0, right: 4.0, sets: [true; 2], writes: Writes::default() })
+        .collect();
+    let opening = points.clone();
+    let mut gesture = Gesture::default();
+    let proposal = FieldEdit { value: Some(9.0), ended: false, cancel: None };
+    gesture.land(proposal, Edit::Side1, false, points.iter_mut().map(|e| (e.index, &mut e.left, &mut e.right, &mut e.writes)));
+    assert!(points.iter().all(|e| e.left == 9.0));
+    let cancel = FieldEdit { value: None, ended: true, cancel: Some(CancelReason::Blur) };
+    gesture.land(cancel, Edit::Side1, false, points.iter_mut().map(|e| (e.index, &mut e.left, &mut e.right, &mut e.writes)));
+    assert_eq!(points, opening);
+    assert!(gesture.entries.is_empty());
 }
 
 #[test]

@@ -230,7 +230,7 @@ fn resolution_row() -> Param {
                     .step(1.0)
                     .unit_kind(UnitKind::PixelsPerInch)
                     .show(ui);
-                typed = field.edit.value().copied().flatten();
+                typed = field.edit.events.landed().copied().flatten();
             }
         });
         if let Some(i) = picked {

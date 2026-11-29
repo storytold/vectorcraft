@@ -312,7 +312,7 @@ enum Measure {
 /// One captioned side: a slider over `rail` and a number field in ±`limit`, `value` being none
 /// while the objects differ (the field reads Mixed). `caption` is the row (Scale or Move) and the
 /// visible label; the label repeats in each row, so it only describes the controls, and their
-/// names start with the row. Returns the value the user set this pass.
+/// names start with the row. Returns the value the user set this pass, or the value a canceled typing gives back.
 fn side(
     ui: &mut Ui,
     key: &'static str,
@@ -337,7 +337,7 @@ fn side(
                 Measure::Percent => NumberField::new(name.clone(), Bind::given(shown)).unit_kind(UnitKind::Percent),
                 Measure::Length(lengths) => NumberField::length(name.clone(), Bind::given(shown), lengths),
             };
-            let typed = field.range(-limit..=limit).id_salt("field").show(ui).edit.value().cloned().flatten();
+            let typed = field.range(-limit..=limit).id_salt("field").show(ui).edit.events.landed().cloned().flatten();
             edit = typed.or(dragged);
         });
     });
@@ -361,8 +361,14 @@ fn rotate_row(ui: &mut Ui, angle: f64) -> Option<f64> {
     Field::new(tl!("Angle:")).id_salt("rotate").show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
             let dialed = AngleDial::new(Bind::given(angle)).label(tl!("Angle:")).range(-360.0..=360.0).show(ui).value().copied();
-            let typed =
-                NumberField::new(tl!("Angle:"), Bind::given(Some(angle))).unit_kind(UnitKind::Degrees).show(ui).edit.value().cloned().flatten();
+            let typed = NumberField::new(tl!("Angle:"), Bind::given(Some(angle)))
+                .unit_kind(UnitKind::Degrees)
+                .show(ui)
+                .edit
+                .events
+                .landed()
+                .cloned()
+                .flatten();
             edit = typed.or(dialed);
         });
     });

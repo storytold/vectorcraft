@@ -719,7 +719,7 @@ fn percent<'r>(list: ListRow<'r>, spec: &Percent, value: f64, at: usize, edits: 
     let Percent { column, label, range, edit } = spec;
     let (edit, field) = (*edit, NumberField::new(*label, Bind::given(Some(value))).range((*range).clone()).unit("%"));
     list.cell_field(column.clone(), field, move |out| {
-        if let Some(Some(v)) = out.edit.value().copied() {
+        if let Some(Some(v)) = out.edit.events.landed().copied() {
             edits.borrow_mut().push((at, edit(v)));
         }
     })
