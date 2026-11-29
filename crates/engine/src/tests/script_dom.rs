@@ -1081,10 +1081,11 @@ fn selecting_an_item_keeps_the_direct_selected_anchors_of_others() {
     s.execute("select.add", &json!({"ids": [b.0]})).unwrap();
     let anchors = s.active().unwrap().selection.anchors.clone();
     assert!(anchors.contains_key(&a));
-    log(&mut s, "app.activeDocument.pageItems[1].selected = false;");
+    // Lists start with the topmost object, so `b` is `pageItems[0]`.
+    log(&mut s, "app.activeDocument.pageItems[0].selected = false;");
     let sel = &s.active().unwrap().selection;
     assert_eq!((sel.objects.clone(), sel.anchors.clone()), (vec![a], anchors.clone()));
-    log(&mut s, "app.activeDocument.pageItems[1].selected = true;");
+    log(&mut s, "app.activeDocument.pageItems[0].selected = true;");
     let sel = &s.active().unwrap().selection;
     assert_eq!((sel.objects.clone(), sel.anchors.get(&a)), (vec![a, b], anchors.get(&a)));
 }
@@ -1506,7 +1507,13 @@ fn document_preset_applies_only_its_given_fields() {
     assert_eq!(s.documents().len(), 2, "a refused preset makes no document");
     // A saved preset with the built-in preset's name does not make the refused settings fit.
     s.execute("file.newPresets.save", &json!({"name": "Letter", "artboardLayout": "column"})).unwrap();
-    let e = failure(&mut s, "var p = new DocumentPreset(); p.width = 1000000; p.numArtboards = 5; app.documents.addDocument('Print', p);");
+    // With the layout unset, the built-in preset puts the five 1,000,000 pt artboards in one row,
+    // which does not fit, while the saved preset would put them in one column.
+    let e = failure(
+        &mut s,
+        "var p = new DocumentPreset(); p.width = 1000000; p.numArtboards = 5;\
+         p.artboardLayout = undefined; p.artboardRowsOrCols = undefined; app.documents.addDocument('Print', p);",
+    );
     assert!(e.contains("don't fit"), "{e}");
     assert_eq!(s.documents().len(), 2, "settings the built-in preset refuses make no document");
 }
@@ -2181,7 +2188,7 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('rotate'), d.hasOwnProperty('layers'),\
+         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('transform'), d.hasOwnProperty('layers'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
          vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
     );
