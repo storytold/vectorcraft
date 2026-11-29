@@ -164,6 +164,29 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     assert_eq!(menu.toggled("Pixel Snapping Options…"), None);
 }
 
+/// A key press builds the menus' states again once: the frames after it, with no press, keep them.
+#[test]
+fn a_key_press_rebuilds_the_menus_once() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    let before = app.menus.rebuilds;
+    for _ in 0..3 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(app.menus.rebuilds, before, "idle frames keep the menus");
+    // F20 runs no command and changes nothing the menus show.
+    let press = |pressed| egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    app_frame(&mut app, &ctx, vec![press(true), press(false)]);
+    for _ in 0..4 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(app.menus.rebuilds, before + 1);
+}
+
 #[test]
 fn help_f1_opens_discover_without_a_document() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
