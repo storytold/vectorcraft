@@ -309,13 +309,14 @@ impl Parser<'_> {
     fn default_function(&mut self) -> Result<(StmtId, crate::ast::FunctionId, String)> {
         let keyword = self.expect_keyword(Keyword::Function)?;
         let start = keyword.span;
+        let generator = self.es2015 && self.eat(Punct::Star)?;
         let name = if matches!(self.tok.kind, TokenKind::Ident(_)) {
             self.function_name()?
         } else {
             (Name { name: DEFAULT_BINDING.into(), span: start }, keyword)
         };
         let local = name.0.name.clone();
-        let fid = self.parse_function_rest(FunctionKind::Declaration, Some(name), start)?;
+        let fid = self.parse_function_rest(FunctionKind::Declaration, Some(name), start, generator)?;
         let stmt = self.ast.push_stmt(Stmt::FunctionDecl(fid), self.span_from(start));
         Ok((stmt, fid, local))
     }
