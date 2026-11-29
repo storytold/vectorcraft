@@ -66,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Current Layer",
             [],
             None,
-            "{id} click a row: it alone is highlighted, and the layer it is (or the layer it is in) becomes the current layer, where new art goes. Not an undo step → {id, layer}",
+            "{id, keepRows?: bool} click a row: it alone is highlighted, and the layer it is (or the layer it is in) becomes the current layer, where new art goes. `keepRows` true leaves the highlighted rows as they are. Not an undo step → {id, layer}",
             has_doc,
             set_current
         ),
@@ -84,7 +84,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Layer Options…",
             ["Window", "Layers"],
             None,
-            "{ids?|id? (default: the highlighted rows, else the current layer), name? (with prefs.identifyObjectsBy xmlId: a valid XML ID, stored as the object name), visible?, locked?, template?, printable?, preview?, dimImages?: 0..100|false, color?: index 0..26|\"#rrggbb\"|preset name (a hex color with an alpha part, #rrggbbaa or #rgba, is an error)} Layer Options; rows that are not layers take name, visible and locked, and `ids` may name ruler guides (their `guide.list` id), which hide or lock on their own. Template on also locks the layer and dims its images to 50% (unless given); off unlocks it and stops dimming. A path directly in a Live Paint group can't take the name Face or Edge, which name the group's faces and edges, unless it has it already. One undo step",
+            "{ids?|id? (default: the highlighted rows, else the current layer), name? (with prefs.identifyObjectsBy xmlId: a valid XML ID, stored as the object name), visible?, locked?, template?, printable?, preview?, dimImages?: 0..100|false, color?: index 0..26|\"#rrggbb\"|preset name (a hex color with an alpha part, #rrggbbaa or #rgba, is an error)} Layer Options; rows that are not layers take name, visible and locked, and `ids` may name ruler guides (their `guide.list` id), which hide or lock on their own. Template on also locks the layer and dims its images to 50% (unless given); off unlocks it and stops dimming. A path directly in a Live Paint group can't take the name Face or Edge, which name the group's faces and edges, unless it has it already. One undo step, and none when every row already has every option given",
             has_doc,
             set_props
         ),
@@ -102,9 +102,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Art",
             [],
             None,
-            "{id, add?: bool} the Layers panel's selection column: select the visible, unlocked art of a layer (its sublayers' too), or the object itself; `add` (Shift-click) adds it to the selection, or removes it when it is all selected already → {selected: [..]}",
+            "{id, add?: bool} or {range: [id…], add?: bool} the Layers panel's selection column: select the visible, unlocked art of a layer (its sublayers' too), or the object itself; `add` (Shift-click with no square clicked before, or Ctrl/Cmd-click) adds it to the selection, or removes it when it is all selected already. `range` (Shift-click, the rows from the last square clicked to this one): the art of every listed row that is visible, unlocked and inside the isolated art is selected, or added to the selection with `add` (Shift+Ctrl/Cmd-click); a range with no such row is an error. Not an undo step; the highlighted rows stay → {selected: [..]} (with `range`: {range, selected})",
             has_doc,
             select_art
+        ),
+        cmd!(
+            "layer.selectHighlighted",
+            "Select Art of Highlighted Rows",
+            [],
+            None,
+            "{add?: bool} select the art of the Layers panel's highlighted rows, as clicking each row's selection square does: a layer's or sublayer's visible, unlocked art (its sublayers' too), or the group or object itself; hidden and locked rows and rows outside the isolated art are left out. `add` adds the art to the selection. No highlighted row, or none that is visible and unlocked, is an error. Not an undo step; the highlighted rows stay → {rows, selected: [..]}",
+            has_doc,
+            select_highlighted
         ),
         cmd!(
             "layer.move",
@@ -391,6 +400,18 @@ fn apply_options(n: &mut Node, p: &Value, xml_id: bool) {
     }
 }
 
+/// Whether Layer Options `p` ([`apply_options`]) would change row `n`: its name, eye, lock or
+/// layer options.
+fn changes_options(n: &Node, p: &Value, xml_id: bool) -> bool {
+    let mut after = n.clone();
+    apply_options(&mut after, p, xml_id);
+    let options = |n: &Node| match &n.kind {
+        NodeKind::Layer { color, template, printable, preview, dim_images, .. } => Some((*color, *template, *printable, *preview, *dim_images)),
+        _ => None,
+    };
+    after.name != n.name || after.visible != n.visible || after.locked != n.locked || options(&after) != options(n)
+}
+
 /// Bad values in Layer Options params, as an error for `cmd`.
 /// `xml_id`: Preferences › Units › Identify Objects By › XML ID — a non-empty `name` must be a
 /// valid XML id.
@@ -633,10 +654,13 @@ fn duplicate_rows(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_current(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.setCurrent";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
+    let keep_rows = switch_or(p, "keepRows", false, C)?;
     let st = s.doc_mut()?;
     let layer = st.doc.layer_containing(id).ok_or(EngineError::NoNode(id))?;
     st.active_layer = Some(layer);
-    st.layer_rows = vec![id];
+    if !keep_rows {
+        st.layer_rows = vec![id];
+    }
     st.revision += 1;
     Ok(json!({ "id": id.0, "layer": layer.0 }))
 }
@@ -693,6 +717,17 @@ fn set_props(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = str_param(p, "name").filter(|v| !v.trim().is_empty()) {
         let name = if xml_id { vectorcraft_doc::xml_id::to_object_name(v) } else { v.to_string() };
         super::buildcmds::check_part_name(&s.doc()?.doc, &ids, &name)?;
+    }
+    // When every row already has every option given, the document and its undo history stay as
+    // they are.
+    let d = &s.doc()?.doc;
+    if ids.iter().all(|id| d.node(*id).is_some_and(|n| !changes_options(n, p, xml_id))) {
+        // Hidden or locked rows' art can't stay selected.
+        let flag = |k: &str| p.get(k).and_then(Value::as_bool);
+        if flag("visible") == Some(false) || flag("locked") == Some(true) || flag("template") == Some(true) {
+            s.select(|d, sel| sel.deselect_uneditable(d))?;
+        }
+        return ok();
     }
     s.edit("Layer Options", |d, sel| {
         for id in &ids {
@@ -753,6 +788,11 @@ fn in_isolation(doc: &Document, isolation: Option<NodeId>, id: NodeId) -> bool {
 /// The selection column: select a row's art.
 fn select_art(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "layer.selectAll";
+    if let Some(ids) = ids_param(p, "range", C)? {
+        let add = switch_or(p, "add", false, C)?;
+        let (range, selected) = select_rows_art(s, ids, add, C, "no row in the range is visible, unlocked and inside the isolated art")?;
+        return Ok(json!({ "range": range, "selected": selected }));
+    }
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let add = switch_or(p, "add", false, C)?;
     let st = s.doc()?;
@@ -787,6 +827,51 @@ fn select_art(s: &mut Session, p: &Value) -> Result<Value> {
     // The selection column leaves the highlighted rows as they are.
     st.layer_rows = rows;
     Ok(json!({ "selected": st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() }))
+}
+
+/// Select Art of Highlighted Rows: the art of the highlighted rows, as their selection squares
+/// select it.
+fn select_highlighted(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "layer.selectHighlighted";
+    let add = switch_or(p, "add", false, C)?;
+    let rows = s.doc()?.highlighted_rows();
+    if rows.is_empty() {
+        return Err(bad(C, "no row is highlighted"));
+    }
+    let (rows, selected) = select_rows_art(s, rows, add, C, "no highlighted row is visible, unlocked and inside the isolated art")?;
+    Ok(json!({ "rows": rows, "selected": selected }))
+}
+
+/// Selects the art of the Layers panel rows `ids` (at most [`MAX_ROWS`]), or adds it to the
+/// selection with `add`: each row that is visible, unlocked and inside the isolated art (or is the
+/// isolated layer) gives what its selection square selects, a layer's visible, unlocked art (its
+/// sublayers' too) or the group or object itself, as [`Selection::target_range`] gathers it for a
+/// range of target circles. Nothing is targeted and the highlighted rows stay. Without such a row it
+/// is the error `none`. Returns the rows used and the selected objects.
+///
+/// [`Selection::target_range`]: vectorcraft_doc::Selection::target_range
+fn select_rows_art(s: &mut Session, mut ids: Vec<NodeId>, add: bool, c: &str, none: &str) -> Result<(Vec<u64>, Vec<u64>)> {
+    ids.truncate(MAX_ROWS);
+    let rows = {
+        let st = s.doc()?;
+        // Measures the locked artboards once for every row, not once per row.
+        let editable = st.doc.editable();
+        ids.retain(|id| {
+            st.doc.node(*id).is_some_and(|n| {
+                let isolated_layer = st.isolation == Some(*id) && n.is_layer();
+                !n.is_ruler_guide() && editable(*id) && (isolated_layer || in_isolation(&st.doc, st.isolation, *id))
+            })
+        });
+        st.layer_rows.clone()
+    };
+    if ids.is_empty() {
+        return Err(bad(c, none));
+    }
+    s.select(|d, sel| sel.target_range(d, &ids, add))?;
+    let st = s.doc_mut()?;
+    // The selection column leaves the highlighted rows as they are.
+    st.layer_rows = rows;
+    Ok((ids.iter().map(|i| i.0).collect(), st.selection.objects.iter().map(|i| i.0).collect()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

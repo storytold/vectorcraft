@@ -22,12 +22,21 @@ pub struct PropertiesUi {
     pub global_edit_open: bool,
     /// The panel's More Options popover is open.
     pub more_options_open: bool,
+    /// The cache of `appearance_section::edited_strokes_profiled`, keyed by (document uid, revision,
+    /// active Appearance row).
+    pub edited_profiled: Option<(ProfiledKey, bool)>,
+    /// The Quick Actions last listed, with the [`quick_actions_key`] they were listed at.
+    quick_actions: Option<(u64, Vec<QuickAction>)>,
 }
+
+/// The key of [`PropertiesUi::edited_profiled`]: (document uid, revision, active Appearance row).
+type ProfiledKey = (u64, u64, Option<usize>);
 
 /// Two equal columns: the Quick Actions and the paired buttons of the sections.
 const HALVES: [ColumnWidth; 2] = [ColumnWidth::fill(1.0); 2];
 
 /// One Quick Actions button: its label and the command it runs.
+#[derive(Clone, Debug)]
 pub(crate) struct QuickAction {
     /// The button's label.
     pub label: &'static str,
@@ -38,9 +47,12 @@ pub(crate) struct QuickAction {
 /// The panel for what is selected: the selection's kind as its heading, then its sections (Edit
 /// Artboards' with the Artboard tool, the document's with nothing selected).
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let inspector = Inspector::new(tl!("Properties")).title_strength(HeaderStrength::Quiet).empty(tl!("No document open"));
+    let inspector = Inspector::new(tl!("Properties")).title_strength(HeaderStrength::Quiet);
     let Some(key) = target_key(app) else {
-        inspector.show(ui, |_, _| {});
+        // The panel's own empty state, inside the roomy pad: the inspector's notice has no pad of its own.
+        inspector.target("no-document").show(ui, |ui, _| {
+            super::empty_state(ui, "settings", tl!("No document open"), tl!("Open a document to see its properties."));
+        });
         return;
     };
     let n_sel = app.session.active().map_or(0, |st| st.selection.len());
@@ -140,18 +152,60 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
     if anchors != crate::chrome::AnchorControls::None {
         section(tl!("Anchor Point")).show(ui, |ui, _| crate::chrome::anchor_buttons(app, ui, anchors));
     }
-    let actions = quick_actions(app);
     section(tl!("Quick Actions")).show(ui, |ui, _| {
         if is_image {
             crate::panels::image_trace::trace_button(app, ui);
         }
-        Grid::new(&HALVES).show(ui, |ui, _| {
-            for a in &actions {
-                Button::command(a.command).label(a.label).show(ui);
-            }
-        });
+        quick_action_buttons(app, ui);
         appearance_section::global_edit_row(app, ui);
     });
+}
+
+fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
+    // Several images and nothing else: Embed and Unembed… for them, first.
+    let images = crate::place::SeveralImages::selected(app);
+    Grid::new(&HALVES).show(ui, |ui, _| {
+        if let Some(images) = &images {
+            for action in images.shown(app) {
+                if Button::new(action.label()).show(ui).clicked() {
+                    images.run(app, action);
+                }
+            }
+        }
+        for action in shown_quick_actions(app) {
+            Button::command(action.command).label(action.label).show(ui);
+        }
+    });
+}
+
+/// What the Quick Actions are listed from: the menus' state ([`crate::menus::model::state_key`]), which
+/// moves with every command run, the document and its revision, the tool and isolation mode.
+fn quick_actions_key(app: &VectorcraftApp) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    crate::menus::model::state_key(app, None).hash(&mut h);
+    app.session.tool_id().hash(&mut h);
+    app.session.active().map(|st| (st.uid, st.revision, st.isolation)).hash(&mut h);
+    h.finish()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has listed the Quick Actions.
+    pub(crate) static QUICK_ACTION_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`quick_actions`], listed again only when [`quick_actions_key`] changed.
+fn shown_quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
+    let key = quick_actions_key(app);
+    if let Some((kept, actions)) = &app.ui.properties_panel.quick_actions
+        && *kept == key
+    {
+        return actions.clone();
+    }
+    let actions = quick_actions(app);
+    app.ui.properties_panel.quick_actions = Some((key, actions.clone()));
+    actions
 }
 
 /// The ellipsis button that shows the panel `panel` for the section's further options.
@@ -162,10 +216,18 @@ fn more_options(ui: &mut Ui, panel: &str, tip: &'static str) {
 /// The Quick Actions the selection offers, in order. Lock and Isolate Group are left out while their commands are
 /// off (in isolation mode, while an opacity mask is edited).
 pub(crate) fn quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
+    #[cfg(test)]
+    QUICK_ACTION_LISTS.with(|n| n.set(n.get() + 1));
     let n_sel = super::selection_len(app);
     let first = first_selected(app);
     let kind = first.as_deref().map(|n| &n.kind);
-    let is_group = matches!(kind, Some(NodeKind::Group { .. }));
+    let (has_group, all_vector) = app.session.active().map_or((false, false), |st| {
+        let kinds = || st.selection.objects.iter().map(|id| st.doc.node(*id).map(|node| &node.kind));
+        (
+            kinds().any(|kind| matches!(kind, Some(NodeKind::Group { .. }))),
+            kinds().all(|kind| matches!(kind, Some(NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }))),
+        )
+    });
     let is_live = matches!(kind, Some(NodeKind::Path { live: Some(l), .. }) if !matches!(**l, LiveShape::Path { .. }));
     // Blend Options for one selected blend, Merge Live Paint for a Live Paint group selected with more to merge into
     // it, as the Properties panel overview lists them
@@ -184,11 +246,12 @@ pub(crate) fn quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
     };
     add(n_sel > 1, tl!("Group"), "object.group");
     add(n_sel > 1, tl!("Make Clipping Mask"), "object.clippingMask.make");
+    add(n_sel > 1 && all_vector, tl!("Unite"), "object.pathfinder.unite");
     add(merge_live_paint, tl!("Merge Live Paint"), "livePaint.merge");
     add(blend_options, tl!("Blend Options"), "ui.blendOptions");
     add(repeat_options, tl!("Repeat Options"), "object.repeat.options");
-    add(is_group, tl!("Ungroup"), "object.ungroup");
-    add(is_group, tl!("Isolate Group"), "object.isolate");
+    add(has_group, tl!("Ungroup"), "object.ungroup");
+    add(n_sel == 1 && has_group, tl!("Isolate Group"), "object.isolate");
     add(is_live, tl!("Expand Shape"), "object.expandShape");
     // A dynamic symbol instance with appearance changes of its own: Reset shows the symbol's again.
     add(super::symbols::changed_instances_selected(app), tl!("Reset"), "symbol.instance.reset");
