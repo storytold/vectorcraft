@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use craft::keymap::CommandRef;
-use craft::ui::contract::{Show as _, ShowContainer as _};
+use craft::ui::contract::{Gap, Show as _, ShowContainer as _};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::{Row, Stack};
@@ -35,11 +35,20 @@ pub struct DocInfoView {
 /// the second or third click of a double or triple click.
 pub(crate) fn row(ui: &mut Ui, label: &str, value: &str) -> bool {
     let mut clicked = false;
-    Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(true).show(ui, |ui, _| {
+    // A row whose label and value fit on one line keeps the value at its end. A wrapping row places its children as
+    // `Start` does, so the row wraps only when the two do not fit, as in a narrow panel or a longer translation.
+    let width = |text: &str| {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        ui.painter().layout_no_wrap(text.to_string(), font, egui::Color32::WHITE).size().x
+    };
+    let fits = width(label) + width(value) + 2.0 * ui.spacing().item_spacing.x <= ui.available_width();
+    Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(!fits).show(ui, |ui, _| {
         Text::new(label.to_string()).shade(Shade::Muted).show(ui);
         // The value can be selected and copied, and a click copies all of it (#8432). A drag selects
-        // and a Shift-click extends the selection, so neither copies.
-        clicked = copy_value(ui, label, value, false);
+        // and a Shift-click extends the selection, so neither copies. A value wider than the panel
+        // wraps inside it.
+        let shown = SelectableText::new(label.to_string(), value).multiline().show(ui);
+        clicked = copy_shown(ui, &shown, value);
     });
     clicked
 }
@@ -97,10 +106,13 @@ pub(crate) fn copy_shown(ui: &mut Ui, shown: &egui::Response, value: &str) -> bo
             None => d.remove::<egui::Pos2>(press_id),
         });
     }
-    ui.ctx().accesskit_node_builder(shown.id, |node| {
-        node.set_description(tl!("Copy"));
-        node.add_action(egui::accesskit::Action::Click);
-    });
+    // A value that cannot be copied (empty, disabled or clipped away) offers no Copy action.
+    if eligible {
+        ui.ctx().accesskit_node_builder(shown.id, |node| {
+            node.set_description(tl!("Copy"));
+            node.add_action(egui::accesskit::Action::Click);
+        });
+    }
     let activated = ui.input(|i| i.num_accesskit_action_requests(shown.id, egui::accesskit::Action::Click) > 0);
     eligible
         && (activated
@@ -151,7 +163,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let DocInfoView { selection_only: sel_only, category } = app.ui.doc_info.clone();
     let mut copy = None;
-    Stack::new().show(ui, |ui, _| {
+    // The sections fill the panel's width, so each row's value stands at its end, and a section gap sets the
+    // dividers apart from the sections around them.
+    Stack::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
         if sel_only && no_artwork_selected(app) {
             Text::new(tl!("(No artwork selected)").to_string()).shade(Shade::Muted).show(ui);
         }
@@ -161,38 +175,43 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             if n > 0 {
                 Divider::horizontal().show(ui);
             }
-            let title = s["title"].as_str().unwrap_or_default();
-            let rows = s["rows"].as_array().map_or(&[][..], Vec::as_slice);
-            // Lists show how many they hold; the selection scope shows on the first.
-            let title = match s["id"].as_str() {
-                Some("document" | "objects") => tl!(title).to_string(),
-                _ => format!("{} ({})", tl!(title), rows.len()),
-            };
-            let title =
-                if sel_only && n == 0 && category.is_empty() { crate::i18n::fmt(tl!("{title} (selection)"), &[("title", &title)]) } else { title };
-            Text::new(title).role(TypeRole::Heading).show(ui);
-            if rows.is_empty() {
-                Text::new(tl!("None").to_string()).shade(Shade::Muted).show(ui);
-            }
-            let id = s["id"].as_str().unwrap_or_default();
-            let named = named_rows(id, rows);
-            for (k, r) in rows.iter().enumerate() {
-                let (label, value) = (r[0].as_str().unwrap_or_default(), r[1].as_str().unwrap_or_default());
-                if value.is_empty() {
-                    if named.contains(&k) && !label.is_empty() {
-                        if copy_value(ui, label, label, false) {
-                            copy = Some(label.to_string());
+            Stack::new().fill_width().show(ui, |ui, _| {
+                let title = s["title"].as_str().unwrap_or_default();
+                let rows = s["rows"].as_array().map_or(&[][..], Vec::as_slice);
+                // Lists show how many they hold; the selection scope shows on the first.
+                let title = match s["id"].as_str() {
+                    Some("document" | "objects") => tl!(title).to_string(),
+                    _ => format!("{} ({})", tl!(title), rows.len()),
+                };
+                let title = if sel_only && n == 0 && category.is_empty() {
+                    crate::i18n::fmt(tl!("{title} (selection)"), &[("title", &title)])
+                } else {
+                    title
+                };
+                Text::new(title).role(TypeRole::Heading).show(ui);
+                if rows.is_empty() {
+                    Text::new(tl!("None").to_string()).shade(Shade::Muted).show(ui);
+                }
+                let id = s["id"].as_str().unwrap_or_default();
+                let named = named_rows(id, rows);
+                for (k, r) in rows.iter().enumerate() {
+                    let (label, value) = (r[0].as_str().unwrap_or_default(), r[1].as_str().unwrap_or_default());
+                    if value.is_empty() {
+                        if named.contains(&k) && !label.is_empty() {
+                            if copy_value(ui, label, label, false) {
+                                copy = Some(label.to_string());
+                            }
+                        } else {
+                            Text::new(super::label_or_name(label, !named.contains(&k)).to_string()).shade(Shade::Muted).show(ui);
                         }
                     } else {
-                        Text::new(super::label_or_name(label, !named.contains(&k)).to_string()).shade(Shade::Muted).show(ui);
-                    }
-                } else {
-                    let shown = shown_value(&i, id, k, (label, value), named.contains(&k)).unwrap_or_else(|| value.to_string());
-                    if row(ui, super::label_or_name(label, !named.contains(&k)), &shown) {
-                        copy = Some(shown);
+                        let shown = shown_value(&i, id, k, (label, value), named.contains(&k)).unwrap_or_else(|| value.to_string());
+                        if row(ui, super::label_or_name(label, !named.contains(&k)), &shown) {
+                            copy = Some(shown);
+                        }
                     }
                 }
-            }
+            });
         }
     });
     if let Some(text) = copy {

@@ -150,6 +150,37 @@ pub(super) fn full_layers(doc: &Document, sel: &HashSet<NodeId>) -> HashSet<Node
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many nodes [`holding`] visited on this thread.
+    pub(super) static HOLDING_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The nodes of `doc` that hold an object of `sel` below them, found in one pass over the tree: the rows whose
+/// selection square shows the small mark when they are not full.
+pub(super) fn holding(doc: &Document, sel: &HashSet<NodeId>) -> HashSet<NodeId> {
+    /// Adds `n` to `out` when an object of `sel` is below it, and returns whether `n` or one below it is in `sel`.
+    fn visit(n: &Node, sel: &HashSet<NodeId>, out: &mut HashSet<NodeId>) -> bool {
+        #[cfg(test)]
+        HOLDING_VISITS.with(|v| v.set(v.get() + 1));
+        let mut below = false;
+        for c in n.children().into_iter().flatten() {
+            below |= visit(c, sel, out);
+        }
+        if below {
+            out.insert(n.id);
+        }
+        below || sel.contains(&n.id)
+    }
+    let mut out = HashSet::new();
+    if !sel.is_empty() {
+        for n in &doc.layers {
+            visit(n, sel, &mut out);
+        }
+    }
+    out
+}
+
 /// The `layer.target` of a click with `mods` on the target circle of `id`, by the rules of a row click (#8639): plain
 /// targets it, Ctrl/Cmd adds it to the selection or takes it out, Shift selects the art of every row `filter` lists
 /// from `anchor` (the last circle clicked, else the targeted row) to it, and Shift+Ctrl/Cmd adds that art. With it,
@@ -253,11 +284,16 @@ pub(super) fn apply(app: &mut VectorcraftApp, events: Vec<LayersEvent<RowId>>) {
     }
 }
 
-/// Runs the commands of one event other than a toggle sweep or an open.
+/// Runs the commands of one event other than a toggle sweep or an open. A plug-in command from a
+/// row's menu asks for its parameters first, as its menu item does.
 fn run_commands(app: &mut VectorcraftApp, event: LayersEvent<RowId>) {
     let Some(st) = app.session.active() else { return };
     for (c, p) in commands(app, st, event) {
-        app.run(&c, p).ok();
+        if vectorcraft_engine::cmd::plugin::is_command_id(&c) {
+            crate::menus::invoke(app, &c, p);
+        } else {
+            app.run(&c, p).ok();
+        }
     }
 }
 
@@ -463,7 +499,7 @@ fn drop_command(tree: &DocLayers<'_>, mv: &LayerMove<RowId>) -> Option<(String, 
 /// The selected art carried by a row's selection square, dropped on `target`: the selection's top
 /// objects, as Arrange and Group take them, move there (Alt copies them).
 fn art_drop(st: &DocState, payload: &DropPayload, target: NodeId, position: LayerPosition, copy: bool) -> Option<(String, Value)> {
-    let art = payload.get::<ArtDrag>().filter(|art| art.document == st.uid)?;
+    let art = payload.get::<ArtDrag>().filter(|art| art.document == (st.uid, st.reverts))?;
     let ids: Vec<u64> = st.doc.paint_order(art.ids.iter().copied()).iter().map(|i| i.0).collect();
     Some(("layer.move".into(), json!({"ids": ids, "target": target.0, "place": place(position), "copy": copy})))
 }
