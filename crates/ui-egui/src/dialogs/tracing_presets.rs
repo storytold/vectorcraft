@@ -484,7 +484,9 @@ fn build(data: Arc<RowsData>) -> impl for<'b> Fn(&'b mut DialogFields) -> ParamD
                 fields.set("params", FieldValue::Json(params));
             }
             shown.response
-        });
+        })
+        // The rows bring their own labels: under a row label a check box's own label is not drawn.
+        .full_width();
         ParamDialog::new(PRESET_KIND, tl!("Save Preset"), vec![Param::new("name", tl!("Name:"), ParamKind::text("")), settings])
             .values(Bind::bound(fields))
             .ok_enabled(named)

@@ -171,6 +171,25 @@ fn the_selected_preset_shows_beside_the_list_under_a_strong_name() {
 }
 
 #[test]
+fn the_editor_labels_its_check_boxes_in_the_control_column() {
+    let (mut app, ctx) = windowed(Default::default());
+    app.run("ui.tracingPresetsDialog", json!({})).unwrap();
+    pass(&mut app, &ctx);
+    press(&mut app, &ctx, Action::New);
+    // The editor paints over the manager, whose summary of the selected preset names the same settings.
+    let all = frame_runs(&app, &ctx);
+    let title = all.iter().rposition(|(s, _, _)| s == "Save Preset").expect("the editor's title");
+    let runs = &all[title..];
+    let at = |t: &str| runs.iter().find(|(s, _, _)| s == t).map(|(_, r, _)| *r).unwrap_or_else(|| panic!("{t}: {runs:?}"));
+    let (create, fills) = (at("Create:"), at("Fills"));
+    for t in ["Snap Curves To Lines", "Shapes", "Auto Grouping", "Gradients", "Ignore Color"] {
+        let label = at(t);
+        assert!(label.left() > create.right(), "{t} sits in the label column: {label:?} beside Create: {create:?}");
+        assert!((label.left() - fills.left()).abs() < 1.0, "{t} lines up with Fills: {label:?} {fills:?}");
+    }
+}
+
+#[test]
 fn the_editor_shows_document_library_s_library_and_colors() {
     let (mut app, ctx) = windowed(Default::default());
     app.run("ui.tracingPresetsDialog", json!({})).unwrap();
