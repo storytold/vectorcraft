@@ -51,6 +51,7 @@ use super::{
 use crate::{DocState, Document, NodeId, NodeKind};
 
 pub(super) mod styles;
+pub(super) mod threads;
 
 /// The error of a text range, or of a collection of one, whose frame's text changed other than
 /// through the object model.
@@ -196,6 +197,7 @@ pub(in crate::script) struct TextState {
     /// The fonts `app.textFonts` lists, as family and style, read once a run; a font a character
     /// names that is not installed is added at the end.
     fonts: RefCell<Option<Vec<(String, String)>>>,
+    stories: threads::StoryState,
     /// The number of text range objects made, which numbers the next one.
     made: Cell<u64>,
     /// The span of each range object, by its number, whose `length` the script set.
@@ -613,7 +615,10 @@ fn range_set_length(h: &Host, a: &[Data]) -> Answer {
     let Some(n) = usize_of(n).filter(|n| *n <= left) else {
         return Err(HostError::Range(format!("length must be a whole number from 0 to {left}")));
     };
-    h.dom.text.resized.borrow_mut().insert(number, (s, s + n, stamp));
+    // An end inside a surrogate pair moves out to the end of its character.
+    let end = s + n;
+    let end = index.chars.get(index.chars.partition_point(|&c| c < end)).copied().unwrap_or(end);
+    h.dom.text.resized.borrow_mut().insert(number, (s, end, stamp));
     Ok(Data::Undefined)
 }
 
@@ -1326,28 +1331,36 @@ fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
         return Err(HostError::Error(super::CROSS_DOCUMENT.into()));
     }
     if rest.iter().any(|i| !matches!(arg(a, *i), Data::Undefined)) {
-        return Err(HostError::Error("TextFrames: threading and path positions are not available yet".into()));
+        return Err(HostError::Error("TextFrames: path positions are not available yet".into()));
     }
-    let orientation = if on_path { 4 } else { 2 };
+    let (orientation, base) = if on_path { (4, 5) } else { (2, 3) };
     let vertical = vertical_of(arg(a, orientation))?;
+    let base = threads::base_frame(h, doc, arg(a, base), arg(a, base + 1))?;
+    if base.is_some() {
+        threads::check_base_path(h, path)?;
+    }
     let mode = if on_path { "onPath" } else { "area" };
     let params = json!({"path": path.id.0, "mode": mode, "text": "", "vertical": vertical});
     let (_, r) = on_doc(h, doc.uid, true, |h| super::command_value(h, "text.createInPath", &params))?;
-    new_ref(h, doc, result_id(&r))
+    let id = result_id(&r);
+    if let (Some((base, postfix)), Some(id)) = (base, id) {
+        threads::thread_new(h, base, id, postfix)?;
+    }
+    new_ref(h, doc, id)
 }
 
 /// `areaText(textPath, orientation?, baseFrame?, postFix?)`.
 fn frames_area_text(h: &Host, a: &[Data]) -> Answer {
-    in_path(h, a, false, &[3, 4])
+    in_path(h, a, false, &[])
 }
 
 /// `pathText(textPath, startTValue?, endTValue?, orientation?, baseFrame?, postFix?)`.
 fn frames_path_text(h: &Host, a: &[Data]) -> Answer {
-    in_path(h, a, true, &[2, 3, 5, 6])
+    in_path(h, a, true, &[2, 3])
 }
 
 /// `removeAll()`: deletes every type object in one command; a hidden or locked one, or one on a
-/// locked artboard, stops it first.
+/// locked artboard, stops it first, as `PageItems.removeAll()` does.
 fn frames_remove_all(h: &Host, a: &[Data]) -> Answer {
     let doc = frames_doc(h, a)?;
     let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
@@ -1536,6 +1549,23 @@ fn read_only(link: &Link, g: super::Member, class: &'static str, name: &'static 
     }
 }
 
+/// The type `reflect` gives for character attribute `attr`.
+fn attr_type(attr: Attr) -> &'static str {
+    match attr {
+        Attr::AutoLeading | Attr::Underline | Attr::StrikeThrough => "boolean",
+        Attr::TextFont => "TextFont",
+        _ => "number",
+    }
+}
+
+/// The type `reflect` gives for paragraph attribute `attr`.
+fn para_type(attr: ParaAttr) -> &'static str {
+    match attr {
+        ParaAttr::Justification => "Justification",
+        _ => "number",
+    }
+}
+
 fn attr_members(link: &Link) -> Vec<Described> {
     let mut out = Vec::new();
     for (name, attr) in ATTRS {
@@ -1551,12 +1581,7 @@ fn attr_members(link: &Link) -> Vec<Described> {
             h.charge_call(16 + a.iter().map(super::data_size).sum::<u64>())?;
             write_attr(&h, &a, attr, name)
         });
-        let data_type = match attr {
-            Attr::AutoLeading | Attr::Underline | Attr::StrikeThrough => "boolean",
-            Attr::TextFont => "TextFont",
-            _ => "number",
-        };
-        out.push((name.to_string(), HostMember::Property { get: g, set: s }, typed(data_type)));
+        out.push((name.to_string(), HostMember::Property { get: g, set: s }, typed(attr_type(attr))));
     }
     out
 }
@@ -1576,8 +1601,7 @@ fn para_members(link: &Link) -> Vec<Described> {
             h.charge_call(16 + a.iter().map(super::data_size).sum::<u64>())?;
             write_para(&h, &a, attr, name)
         });
-        let data_type = if matches!(attr, ParaAttr::Justification) { "Justification" } else { "number" };
-        out.push((name.to_string(), HostMember::Property { get: g, set: s }, typed(data_type)));
+        out.push((name.to_string(), HostMember::Property { get: g, set: s }, typed(para_type(attr))));
     }
     out
 }
@@ -1603,27 +1627,26 @@ pub(super) fn install_enums(realm: &mut Realm) -> std::result::Result<(), RunErr
 
 /// The classes of type, `TextFrame` among them, which inherits from `PageItem`.
 pub(super) fn classes(l: &Link) -> Vec<HostClass> {
+    let collection = |t: &str| MemberInfo { collection: true, ..typed(t) };
     let mut frame = named(vec![
         ("kind", get(l, frame_kind), typed("TextType")),
         ("contents", property(l, frame_contents, frame_set_contents), typed("string")),
         ("textRange", get(l, frame_range), typed("TextRange")),
-        ("characters", get(l, characters), MemberInfo { collection: true, ..typed("Characters") }),
-        ("words", get(l, words), MemberInfo { collection: true, ..typed("Words") }),
-        ("paragraphs", get(l, paragraphs), MemberInfo { collection: true, ..typed("Paragraphs") }),
+        ("characters", get(l, characters), collection("Characters")),
+        ("words", get(l, words), collection("Words")),
+        ("paragraphs", get(l, paragraphs), collection("Paragraphs")),
         ("orientation", read_only(l, frame_orientation, "TextFrame", "orientation"), typed("TextOrientation")),
         ("createOutline", method(l, frame_outline), returns("GroupItem", &[])),
         ("convertAreaObjectToPointObject", method(l, frame_to_point), returns("TextFrame", &[])),
         ("convertPointObjectToAreaObject", method(l, frame_to_area), returns("TextFrame", &[])),
     ]);
     frame.extend(super::variables::item_members(l, "TextFrame"));
+    frame.extend(threads::frame_members(l));
     frame.extend(
         [
             "lines",
             "insertionPoints",
             "textRanges",
-            "story",
-            "nextFrame",
-            "previousFrame",
             "textPath",
             "anchor",
             "antialias",
@@ -1648,9 +1671,9 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("end", read_only(l, range_end, "TextRange", "end"), typed("number")),
         ("characterOffset", read_only(l, range_start, "TextRange", "characterOffset"), typed("number")),
         ("length", property(l, range_length, range_set_length), typed("number")),
-        ("characters", get(l, characters), MemberInfo { collection: true, ..typed("Characters") }),
-        ("words", get(l, words), MemberInfo { collection: true, ..typed("Words") }),
-        ("paragraphs", get(l, paragraphs), MemberInfo { collection: true, ..typed("Paragraphs") }),
+        ("characters", get(l, characters), collection("Characters")),
+        ("words", get(l, words), collection("Words")),
+        ("paragraphs", get(l, paragraphs), collection("Paragraphs")),
         ("characterAttributes", get(l, character_attributes), typed("CharacterAttributes")),
         ("paragraphAttributes", get(l, paragraph_attributes), typed("ParagraphAttributes")),
         ("getParagraphLength", method(l, range_paragraph_length), returns("number", &[("charIndex", "number")])),
@@ -1658,6 +1681,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("remove", method(l, range_remove), returns("undefined", &[])),
     ]);
     range.extend(attr_members(l));
+    range.push(threads::range_member(l));
     range.extend(para_members(l));
     range.extend(styles::range_members(l));
     range.extend(
@@ -1665,7 +1689,6 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "lines",
             "insertionPoints",
             "textRanges",
-            "story",
             "kerning",
             "textSelection",
             "changeCaseTo",
@@ -1686,8 +1709,8 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             named(vec![
                 ("typename", get(l, part_typename), typed("string")),
                 ("length", get(l, part_length), typed("number")),
-                ("parent", get(l, part_parent), typed("*")),
-                ("add", method(l, part_add_after), returns("TextRange", &[("contents", "string")])),
+                ("parent", get(l, part_parent), typed("TextRange")),
+                ("add", method(l, part_add_after), returns("TextRange", &[("contents", "string"), ("relativeObject", "TextRange")])),
                 ("addBefore", method(l, part_add_before), returns("TextRange", &[("contents", "string")])),
             ]),
             Some(function(l, part_at)),
@@ -1697,6 +1720,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     chars.extend(attr_members(l));
     let mut paras = named(vec![("typename", get(l, para_attrs_typename), typed("string"))]);
     paras.extend(para_members(l));
+    let stories = threads::classes(l);
     let mut out = vec![
         class("TextFrame", Some("PageItem"), frame, None),
         class("TextRange", None, range, None),
@@ -1712,12 +1736,29 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("typename", get(l, frames_typename), typed("string")),
                 ("length", get(l, frames_length), typed("number")),
                 ("parent", get(l, frames_parent), typed("Document")),
-                ("index", method(l, frames_index), returns("number", &[("itemKey", "TextFrame")])),
+                ("index", method(l, frames_index), returns("number", &[("itemKey", "*")])),
                 ("getByName", method(l, frames_by_name), returns("TextFrame", &[("name", "string")])),
                 ("add", method(l, frames_add), returns("TextFrame", &[])),
                 ("pointText", method(l, frames_point_text), returns("TextFrame", &[("anchor", "Array"), ("orientation", "TextOrientation")])),
-                ("areaText", method(l, frames_area_text), returns("TextFrame", &[("textPath", "PathItem"), ("orientation", "TextOrientation")])),
-                ("pathText", method(l, frames_path_text), returns("TextFrame", &[("textPath", "PathItem"), ("startTValue", "number")])),
+                (
+                    "areaText",
+                    method(l, frames_area_text),
+                    returns("TextFrame", &[("textPath", "PathItem"), ("orientation", "TextOrientation"), ("baseFrame", "TextFrame")]),
+                ),
+                (
+                    "pathText",
+                    method(l, frames_path_text),
+                    returns(
+                        "TextFrame",
+                        &[
+                            ("textPath", "PathItem"),
+                            ("startTValue", "number"),
+                            ("endTValue", "number"),
+                            ("orientation", "TextOrientation"),
+                            ("baseFrame", "TextFrame"),
+                        ],
+                    ),
+                ),
                 ("removeAll", method(l, frames_remove_all), returns("undefined", &[])),
             ]),
             Some(function(l, frames_at)),
@@ -1729,7 +1770,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("typename", typename_of("TextFonts"), typed("string")),
                 ("length", get(l, fonts_length), typed("number")),
                 ("parent", get(l, app_ref), typed("Application")),
-                ("index", method(l, fonts_index), returns("number", &[("itemKey", "TextFont")])),
+                ("index", method(l, fonts_index), returns("number", &[("itemKey", "*")])),
                 ("getByName", method(l, fonts_by_name), returns("TextFont", &[("name", "string")])),
             ]),
             Some(function(l, fonts_at)),
@@ -1748,6 +1789,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ),
     ];
     out.extend(styles::classes(l));
+    out.extend(stories);
     out
 }
 
