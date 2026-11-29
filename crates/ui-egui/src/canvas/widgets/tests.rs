@@ -101,6 +101,12 @@ fn corner_widgets_hide_above_the_preference_angle() {
     assert!(corners(&app, app.session.tool_id(), app.view_info().zoom).is_none());
 }
 
+/// The tools hit-test corner widgets at the inset the canvas draws them at.
+#[test]
+fn corner_widgets_are_hit_tested_at_the_inset_they_are_drawn_at() {
+    assert_eq!(vectorcraft_tools::corners::MIN_INSET_PX, f64::from(CornerWidgets::INSET));
+}
+
 /// #1232: the pointer within 5 screen points of a corner widget gives the cut of the corner it controls, in the
 /// layer colour, with Direct Selection, the Selection tool and the Rectangle tool. It gives none with a mouse button
 /// down (a press on the widget or a pan), during a drag from the widget, off the canvas, away from the widgets, or
