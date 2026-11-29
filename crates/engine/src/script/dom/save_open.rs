@@ -60,11 +60,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use serde_json::{Map, Value, json};
-use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember};
+use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
 
 use super::{
-    Answer, Host, Link, MAX_TEXT_BYTES, NO_ACTIVE_DOCUMENT, arg, boolean, command, current, doc_ref, get, given, method, named, num, on_doc,
-    property, text, this_doc, whole,
+    Answer, Described, Host, Link, MAX_TEXT_BYTES, NO_ACTIVE_DOCUMENT, arg, boolean, class, command, current, doc_ref, get, given, method, named,
+    num, on_doc, property, returns, text, this_doc, typed, whole,
 };
 
 /// The most a scale factor of an export takes, in percent.
@@ -961,19 +961,22 @@ fn app_set_interaction(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The members these add to `Application`.
-pub(super) fn application_members(l: &Link) -> Vec<(String, HostMember)> {
-    named(vec![("open", method(l, app_open)), ("userInteractionLevel", property(l, app_interaction, app_set_interaction))])
+pub(super) fn application_members(l: &Link) -> Vec<Described> {
+    named(vec![
+        ("open", method(l, app_open), returns("Document", &[("file", "File"), ("documentColorSpace", "DocumentColorSpace"), ("options", "*")])),
+        ("userInteractionLevel", property(l, app_interaction, app_set_interaction), typed("UserInteractionLevel")),
+    ])
 }
 
 /// The members these add to `Document`.
-pub(super) fn document_members(l: &Link) -> Vec<(String, HostMember)> {
+pub(super) fn document_members(l: &Link) -> Vec<Described> {
     named(vec![
-        ("saveAs", method(l, doc_save_as)),
-        ("exportFile", method(l, doc_export_file)),
-        ("fullName", get(l, doc_full_name)),
-        ("path", get(l, doc_path)),
-        ("saved", property(l, doc_saved, doc_set_saved)),
-        ("close", method(l, doc_close)),
+        ("saveAs", method(l, doc_save_as), returns("undefined", &[("saveIn", "File"), ("options", "*")])),
+        ("exportFile", method(l, doc_export_file), returns("undefined", &[("exportFile", "File"), ("exportFormat", "ExportType"), ("options", "*")])),
+        ("fullName", get(l, doc_full_name), typed("File")),
+        ("path", get(l, doc_path), typed("File")),
+        ("saved", property(l, doc_saved, doc_set_saved), typed("boolean")),
+        ("close", method(l, doc_close), returns("undefined", &[("saveOptions", "SaveOptions")])),
     ])
 }
 
@@ -987,7 +990,7 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
             current(&l)?.charge_call(64)?;
             Ok(fresh(c))
         });
-        HostClass { name: c.name.into(), parent: None, members: Vec::new(), index: None, construct: Some(f) }
+        HostClass { construct: Some(f), ..class(c.name, None, Vec::new(), None) }
     })
     .collect()
 }
