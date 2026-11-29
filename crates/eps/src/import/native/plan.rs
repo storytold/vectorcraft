@@ -170,7 +170,7 @@ pub(super) fn made_only(
         rest = shown.iter().filter(|o| !o.iter().any(|n| taken.contains(&n.id))).cloned().collect();
         &rest
     };
-    match see_page_type(&mut content, untaken) {
+    match see_page_type(infos, &mut content, untaken) {
         Some(0) => {}
         Some(_) => warn.push(PAGE_TYPE_LEFT_OUT.into()),
         None => warn.push(PAGE_TYPE_UNCHECKED.into()),
@@ -337,8 +337,11 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 /// Mark the made type that has at least half of a piece of the page's type where it draws (or round
 /// it, as far as strokes round type reach) as type the page draws. How many of the page's text
 /// objects no made type takes, shown or not: none that holds a piece of the object has its words
-/// ([`spelling`]). Past `MAX_PAIRS` comparisons nothing is marked or counted (`None`).
-fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<usize> {
+/// ([`spelling`]). Made type has its story's words (`infos` says each slot's story): a story threaded
+/// through several frames is made whole in its first frame's text object, and the later frames,
+/// empty here, are threaded to it after this and show the rest of it. Past `MAX_PAIRS` comparisons
+/// nothing is marked or counted (`None`).
+fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<usize> {
     let texts = |o: &[Arc<Node>]| o.iter().filter_map(|n| if let NodeKind::Text(_) = &n.kind { Some(n.clone()) } else { None }).collect::<Vec<_>>();
     // Each object's pieces of type, and the words of them that no made type holding it has yet.
     let mut objects: Vec<(Vec<Rect>, Vec<String>, bool)> =
@@ -348,11 +351,25 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<us
         return None;
     }
     let holds = |drawn: Rect, r: &Rect| drawn.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r).area() >= 0.5 * r.area().max(1e-9);
-    for c in content {
+    let story_of = |k: usize| infos.get(k).and_then(|i| i.story);
+    // Each story's words, from the made type of its frames (a space between them, so no word runs
+    // from one into the next).
+    let mut stories: std::collections::HashMap<u32, String> = Default::default();
+    for (k, c) in content.iter().enumerate() {
+        if let (Some(story), Content::Made(node, ..)) = (story_of(k), c) {
+            let words = stories.entry(story).or_default();
+            words.push(' ');
+            words.push_str(&spelling(&plain_text(node)));
+        }
+    }
+    for (k, c) in content.iter_mut().enumerate() {
         let Content::Made(node, region, seen) = c else { continue };
         // Hidden made type has no region: where it draws, shown, is its own box.
         let Some(drawn) = region.or_else(|| node.visual_bounds()) else { continue };
-        let spelled = if let NodeKind::Text(t) = &node.kind { spelling(&t.plain_text()) } else { String::new() };
+        let spelled = match story_of(k).and_then(|s| stories.get(&s)) {
+            Some(words) => words.clone(),
+            None => spelling(&plain_text(node)),
+        };
         for (rects, words, held) in &mut objects {
             if rects.iter().any(|r| holds(drawn, r)) {
                 *held = true;
@@ -441,7 +458,7 @@ pub(super) fn plan(
         }
     }
     // The page's type that no made type takes is the spare type below.
-    let _ = see_page_type(&mut content, shown);
+    let _ = see_page_type(infos, &mut content, shown);
     for (k, c) in content.iter_mut().enumerate() {
         if let (Content::Page(parts), Some(Some(l))) = (c, lines.get(k)) {
             join_pieces(parts, l);
