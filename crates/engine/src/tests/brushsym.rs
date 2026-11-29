@@ -969,6 +969,21 @@ fn brush_apply_that_changes_nothing_records_no_undo_step() {
     assert_eq!(undo_steps(&s), steps + 1, "a new stroke to paint is one undo step");
 }
 
+/// Applying the current brush again to a stroke with settings of its own clears them as one undo step.
+#[test]
+fn brush_apply_clears_object_options_as_one_undo_step() {
+    let mut s = session();
+    let a = line(&mut s);
+    select(&mut s, &[a]);
+    s.execute("brush.apply", &json!({"name": "Arrow"})).unwrap();
+    s.execute("brush.objectOptions", &json!({"params": {"width": 50}})).unwrap();
+    assert_eq!(own_options(&s, a), json!({"width": 50.0}));
+    let steps = undo_steps(&s);
+    s.execute("brush.apply", &json!({"name": "Arrow"})).unwrap();
+    assert_eq!(own_options(&s, a), json!({}), "applying the brush clears the stroke's own settings");
+    assert_eq!(undo_steps(&s), steps + 1, "clearing the settings is one undo step");
+}
+
 /// A document whose brushes repeat a name opens with the later brush numbered: strokes of the name
 /// keep the first brush, and renaming or deleting one brush leaves the other and its strokes alone.
 #[test]
