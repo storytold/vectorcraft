@@ -2992,7 +2992,8 @@ other files through `$`:
   `(a·x + c·y + tx, b·x + d·y + ty)`, as a PDF `cm` matrix does (ISO 32000-1, 8.3.4), with Y up. VectorCraft's own
   rules: `concatenateMatrix(m, n)` applies `m` and then `n`, and the other `concatenate…` functions apply the record
   and then the transformation they make; a left-out move or angle is 0, a left-out `scaleX` is 100 and a left-out
-  `scaleY` is `scaleX`; quarter turns are exact; a matrix whose determinant is 0 is singular, and `invertMatrix` of one
+  `scaleY` is `scaleX`; quarter turns are exact; each value `concatenateMatrix` gives is its exact sum of products
+  rounded once; a matrix whose determinant is 0 is singular, and `invertMatrix` of one
   throws; `isEqualMatrix` compares the six values exactly. A value that is not a finite number throws a `TypeError`,
   and a result too large for a number throws a `RangeError`.
 - `app.copy()`, `app.cut()` and `app.paste()` (https://ai-scripting.docsforadobe.dev/jsobjref/Application/) run

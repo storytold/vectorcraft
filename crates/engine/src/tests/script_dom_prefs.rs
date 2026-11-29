@@ -396,6 +396,19 @@ fn concatenation_rounds_once_at_the_smallest_normal_number_and_the_largest_numbe
 }
 
 #[test]
+fn concatenation_keeps_a_small_translation_that_a_large_one_cancels() {
+    let mut s = Session::new();
+    // 2^53 + 1 rounds to 2^53, so adding the rounded products and then -2^53 gives 0; the exact X is 1.
+    let out = log(
+        &mut s,
+        "function mat(v) { return {mValueA: v[0], mValueB: v[1], mValueC: v[2], mValueD: v[3], mValueTX: v[4], mValueTY: v[5]}; }\
+         var big = Math.pow(2, 53);\
+         vc.log(app.concatenateMatrix(mat([1, 0, 0, 1, big, 1]), mat([1, 0, 1, 1, -big, 0])).mValueTX);",
+    );
+    assert_eq!(out, vec![json!(1)]);
+}
+
+#[test]
 fn concatenation_keeps_a_finite_result_whose_products_leave_the_range_of_a_number() {
     let mut s = Session::new();
     let out = log(

@@ -103,19 +103,23 @@ fn then(m: Matrix, n: Matrix) -> Matrix {
     ]
 }
 
-/// `x·y + z·w + t`. When the whole sum is below half the largest number, and a product at or below the
-/// smallest normal number is the only term that is not 0, the sum is taken as numbers are.
-/// Otherwise the products are summed past the range of a number and rounded at the end, so a
-/// finite value is not lost to a product too large or too small for a number, or to a sum that
-/// rounds twice. A product that rounds up to the smallest normal number can have dropped part of a
-/// step below it, so it counts as one too small.
+/// `x·y + z·w + t`. When at most one of the three terms is not 0 and it is finite, that term is the
+/// sum, rounded once. When both products and their sum are exact numbers, adding `t` rounds once.
+/// Otherwise the products are summed past the range of a number and rounded at
+/// the end, so a finite value is not lost to a product too large or too small for a number, to a
+/// sum that rounds twice, or to a rounding error that a later term cancels down to.
 fn products_sum(x: f64, y: f64, z: f64, w: f64, t: f64) -> f64 {
     let (p, q) = (x * y, z * w);
-    let lost = |v: f64, a: f64, b: f64| a != 0.0 && b != 0.0 && v.abs() <= f64::MIN_POSITIVE;
-    let alone = |a: f64, b: f64| (a == 0.0 || b == 0.0) && t == 0.0;
+    let terms = [x != 0.0 && y != 0.0, z != 0.0 && w != 0.0, t != 0.0];
+    let total = p + q + t;
+    if terms.iter().filter(|&&on| on).count() <= 1 && total.is_finite() {
+        return total;
+    }
+    // A product at or above 2^-969 that rounds drops a part a number can hold, so a zero
+    // remainder shows the product is exact.
+    let exact = |v: f64, a: f64, b: f64| a == 0.0 || b == 0.0 || (v.abs() >= f64::MIN_POSITIVE * 2f64.powi(53) && a.mul_add(b, -v) == 0.0);
     let plain = p + q;
-    let total = plain + t;
-    if total.abs() < f64::MAX / 2.0 && (!lost(p, x, y) || alone(z, w)) && (!lost(q, z, w) || alone(x, y)) {
+    if total.is_finite() && exact(p, x, y) && exact(q, z, w) && plain - p == q && plain - q == p {
         return total;
     }
     // Each product is split into its rounded value and the part that rounding drops, both exact.
@@ -127,32 +131,50 @@ fn products_sum(x: f64, y: f64, z: f64, w: f64, t: f64) -> f64 {
         [Wide::new(hi, e), Wide::new(a.m.mul_add(b.m, 0.0 - hi), e)]
     };
     let ([p, p_lost], [q, q_lost]) = (product(x, y), product(z, w));
-    let exact = [p, p_lost, q, q_lost, Wide::of(t)].into_iter().fold(Vec::with_capacity(10), grow);
-    nearest(&exact)
+    let exact = [p, p_lost, q, q_lost, Wide::of(t)].into_iter().fold(Parts::EMPTY, grow);
+    nearest(exact)
+}
+
+/// Values that do not overlap, smallest first, held without allocating. Each value added keeps at
+/// most one more, so the five parts of a sum and the two of a comparison fit.
+#[derive(Clone, Copy)]
+struct Parts {
+    v: [Wide; 8],
+    n: usize,
+}
+
+impl Parts {
+    const EMPTY: Self = Self { v: [Wide { m: 0.0, e: 0 }; 8], n: 0 };
+
+    fn as_slice(&self) -> &[Wide] {
+        &self.v[..self.n]
+    }
 }
 
 /// `sums` with `part` added: values that do not overlap, smallest first, whose sum is exactly the
 /// sum of `sums` and `part`. The last value is the largest and has the sign of the sum.
-fn grow(sums: Vec<Wide>, part: Wide) -> Vec<Wide> {
+fn grow(sums: Parts, part: Wide) -> Parts {
     let mut carry = part;
-    let mut kept = Vec::with_capacity(sums.len() + 1);
-    for h in sums {
-        let (sum, rest) = carry.two_sum(h);
-        if rest.m != 0.0 {
-            kept.push(rest);
+    let mut kept = Parts::EMPTY;
+    let mut keep = |w: Wide| {
+        if w.m != 0.0 && kept.n < kept.v.len() {
+            kept.v[kept.n] = w;
+            kept.n += 1;
         }
+    };
+    for &h in sums.as_slice() {
+        let (sum, rest) = carry.two_sum(h);
+        keep(rest);
         carry = sum;
     }
-    if carry.m != 0.0 {
-        kept.push(carry);
-    }
+    keep(carry);
     kept
 }
 
 /// The sign of the exact sum of `sums`, `0.0 - v` and `offset`: 1, -1 or 0.
-fn sign_past(sums: &[Wide], v: f64, offset: Wide) -> i32 {
-    let rest = [Wide::of(0.0 - v), offset].into_iter().fold(sums.to_vec(), grow);
-    match rest.last() {
+fn sign_past(sums: Parts, v: f64, offset: Wide) -> i32 {
+    let rest = [Wide::of(0.0 - v), offset].into_iter().fold(sums, grow);
+    match rest.as_slice().last() {
         Some(w) if w.m > 0.0 => 1,
         Some(w) if w.m < 0.0 => -1,
         _ => 0,
@@ -163,9 +185,9 @@ fn sign_past(sums: &[Wide], v: f64, offset: Wide) -> i32 {
 /// rounds to 2^1024 or past it. The sum of the values from the smallest up comes within a step of
 /// it; the halfway points to the neighbors of that number are then compared with the exact sum, so
 /// the result is rounded once.
-fn nearest(sums: &[Wide]) -> f64 {
+fn nearest(sums: Parts) -> f64 {
     let even = |v: f64| v.to_bits() & 1 == 0;
-    let mut v = sums.iter().fold(Wide::of(0.0), |total, &h| total.two_sum(h).0).value().clamp(f64::MIN, f64::MAX);
+    let mut v = sums.as_slice().iter().fold(Wide::of(0.0), |total, &h| total.two_sum(h).0).value().clamp(f64::MIN, f64::MAX);
     for _ in 0..4 {
         // Half the step to the next number up, and to the next number down. Past the largest
         // number the step is to 2^1024, which is 2^971 away.
