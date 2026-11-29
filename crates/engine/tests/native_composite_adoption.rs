@@ -617,8 +617,13 @@ fn native_composite_nested_alias_copies_keep_outer_and_inner_options_and_reuse()
             if dependency == 1 {
                 builder.execute("object.pattern.make", &json!({"ids":[text_id.unwrap().0],"name":pattern_name,"edit":false})).unwrap();
             } else {
-                builder.execute("brush.new", &json!({"type":"art","name":brush_name,"ids":[text_id.unwrap().0],
-                    "params":{"width":137.0}})).unwrap();
+                builder
+                    .execute(
+                        "brush.new",
+                        &json!({"type":"art","name":brush_name,"ids":[text_id.unwrap().0],
+                    "params":{"width":137.0}}),
+                    )
+                    .unwrap();
             }
             let mut doc = document(&builder).clone();
             doc.remove(text_id.unwrap()).unwrap();
@@ -626,12 +631,15 @@ fn native_composite_nested_alias_copies_keep_outer_and_inner_options_and_reuse()
             let appearance = if dependency == 1 {
                 vectorcraft_doc::Appearance::basic(vectorcraft_doc::pattern::pattern_paint(pattern_name), vectorcraft_color::Paint::None, 0.0)
             } else {
-                let mut appearance = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None,
-                    vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+                let mut appearance = vectorcraft_doc::Appearance::basic(
+                    vectorcraft_color::Paint::None,
+                    vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+                    1.0,
+                );
                 appearance.stroke_mut().unwrap().brush = Some(brush_name.into());
                 appearance
             };
-            let rectangle = Node::path(id, vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0,0.0,20.0,20.0)), appearance);
+            let rectangle = Node::path(id, vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)), appearance);
             std::sync::Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(std::sync::Arc::new(rectangle));
             doc.fix_next_id();
             builder = Session::new();
@@ -640,19 +648,29 @@ fn native_composite_nested_alias_copies_keep_outer_and_inner_options_and_reuse()
         }
         let inner = "NativeAdoptionInner";
         let outer = "NativeAdoptionOuter";
-        let made = builder.execute("symbol.new", &json!({
-            "name": inner, "ids": [text_id.unwrap().0], "registration": 0, "exportType": "graphic",
-            "nineSlice": true, "nineSliceGuides": [0.2,0.3,0.25,0.15], "alignToPixelGrid": true
-        })).unwrap();
-        builder.execute("symbol.new", &json!({
-            "name": outer, "ids": [made["id"]], "registration": 8, "exportType": "graphic",
-            "nineSlice": true, "nineSliceGuides": [0.1,0.2,0.3,0.25], "alignToPixelGrid": true
-        })).unwrap();
+        let made = builder
+            .execute(
+                "symbol.new",
+                &json!({
+                    "name": inner, "ids": [text_id.unwrap().0], "registration": 0, "exportType": "graphic",
+                    "nineSlice": true, "nineSliceGuides": [0.2,0.3,0.25,0.15], "alignToPixelGrid": true
+                }),
+            )
+            .unwrap();
+        builder
+            .execute(
+                "symbol.new",
+                &json!({
+                    "name": outer, "ids": [made["id"]], "registration": 8, "exportType": "graphic",
+                    "nineSlice": true, "nineSliceGuides": [0.1,0.2,0.3,0.25], "alignToPixelGrid": true
+                }),
+            )
+            .unwrap();
         let source = write_native(&path, document(&builder));
         let source_options = Clipboard::from_document(&source).symbol_options;
         for (name, registration, guides) in [
-            (inner, 0, vectorcraft_doc::SymbolNineSlice::new(0.2,0.3,0.25,0.15)),
-            (outer, 8, vectorcraft_doc::SymbolNineSlice::new(0.1,0.2,0.3,0.25)),
+            (inner, 0, vectorcraft_doc::SymbolNineSlice::new(0.2, 0.3, 0.25, 0.15)),
+            (outer, 8, vectorcraft_doc::SymbolNineSlice::new(0.1, 0.2, 0.3, 0.25)),
         ] {
             let options = source_options.get(name).unwrap();
             assert!(options.size.is_some());
@@ -750,12 +768,12 @@ fn native_composite_async_replace_is_independent_of_an_unrelated_live_tool_drag(
         session.execute("select.set", &json!({"ids":[b.0]})).unwrap();
         session.select_tool("selection", view).unwrap();
         let steps = session.doc().unwrap().history.undo.len();
-        session.pointer(&PointerEvent::new(PointerKind::Down,120.0,120.0),view).unwrap();
-        session.pointer(&PointerEvent::new(PointerKind::Drag,140.0,130.0),view).unwrap();
+        session.pointer(&PointerEvent::new(PointerKind::Down, 120.0, 120.0), view).unwrap();
+        session.pointer(&PointerEvent::new(PointerKind::Drag, 140.0, 130.0), view).unwrap();
         assert!(session.in_interaction(), "CONTROL: actual selection-tool pointer actions began a drag");
         assert_eq!(session.tool_id(), "selection");
         assert_eq!(session.doc().unwrap().selection.objects, vec![b]);
-        assert_eq!(document(&session).bounds_of(&[b],false), Some(Rect::new(120.0,110.0,160.0,150.0)));
+        assert_eq!(document(&session).bounds_of(&[b], false), Some(Rect::new(120.0, 110.0, 160.0, 150.0)));
         assert_eq!(session.doc().unwrap().history.undo.len(), steps, "CONTROL: this is still an uncommitted tool preview");
 
         let reply = session.place_read(read).expect("CONTROL: the native replacement succeeds while a different object is dragged");
@@ -764,11 +782,11 @@ fn native_composite_async_replace_is_independent_of_an_unrelated_live_tool_drag(
         let completed_steps = session.doc().unwrap().history.undo.len();
         assert_ne!(document(&session).node(a), Some(&old_a));
         assert!(session.in_interaction(), "the unrelated tool drag remains live after external completion");
-        session.pointer(&PointerEvent::new(PointerKind::Drag,170.0,150.0),view).unwrap();
+        session.pointer(&PointerEvent::new(PointerKind::Drag, 170.0, 150.0), view).unwrap();
         if cancel {
-            session.tool_key(ToolKey::Escape,Mods::default(),view).unwrap();
+            session.tool_key(ToolKey::Escape, Mods::default(), view).unwrap();
         }
-        session.pointer(&PointerEvent::new(PointerKind::Up,170.0,150.0),view).unwrap();
+        session.pointer(&PointerEvent::new(PointerKind::Up, 170.0, 150.0), view).unwrap();
         assert!(!session.in_interaction());
         assert_eq!(document(&session).node(replacement), Some(&published), "cancel/release of B must keep the published replacement of A");
         assert_eq!(completed_steps, steps + 1, "the completion has its own undo step before the drag ends");
@@ -776,7 +794,7 @@ fn native_composite_async_replace_is_independent_of_an_unrelated_live_tool_drag(
             assert_eq!(document(&session).node(b), Some(&old_b));
             assert_eq!(session.doc().unwrap().history.undo.len(), steps + 1);
         } else {
-            assert_eq!(document(&session).bounds_of(&[b],false), Some(Rect::new(150.0,130.0,190.0,170.0)));
+            assert_eq!(document(&session).bounds_of(&[b], false), Some(Rect::new(150.0, 130.0, 190.0, 170.0)));
             assert_eq!(session.doc().unwrap().history.undo.len(), steps + 2, "commit creates a separate drag step");
             session.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(document(&session).node(b), Some(&old_b));
