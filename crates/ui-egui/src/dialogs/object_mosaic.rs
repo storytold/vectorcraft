@@ -32,7 +32,7 @@ use craft::ui::sections::GroupBox;
 use craft::ui::text::{NumberField, StepArrows};
 use egui::{Context, Ui};
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeKind;
+use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::VectorcraftApp;
 
@@ -94,11 +94,21 @@ pub struct Mosaic {
     delete_raster: bool,
 }
 
+/// The warnings the dialog gave for being away from its image, one for each place it shows one.
+#[derive(Default)]
+struct Away {
+    /// OK's held refusal.
+    held: Option<Label>,
+    /// Use Ratio's note.
+    note: Option<Label>,
+}
+
 /// Create Object Mosaic on the dialog host.
 pub struct ObjectMosaicDialog {
     id: DialogId,
     values: Mosaic,
-    /// The size (pt) of the image as of the last [`sync`]; the last size read while none is selected.
+    source: MosaicSource,
+    /// The last size (pt) read while the opening image was selected.
     image: (f64, f64),
     /// Whether an image is selected.
     selected: bool,
@@ -107,6 +117,9 @@ pub struct ObjectMosaicDialog {
     note: Option<Label>,
     /// Use Ratio was pressed; [`pump`] works out the counts.
     use_ratio: bool,
+    /// Why OK and why Use Ratio last found the dialog away from its image (another drawing, or the
+    /// image not selected), each warning on its own. Back on the image, [`sync`] takes them away.
+    away: Away,
     /// OK, until [`pump`] has run the command on it.
     held: HeldAnswer<Mosaic>,
 }
@@ -115,12 +128,42 @@ fn label(text: &str) -> Label {
     text.to_owned().into()
 }
 
-/// The size (pt) of the first selected image, which the mosaic is made from.
-fn image_size(app: &VectorcraftApp) -> Option<(f64, f64)> {
+/// The selected raster and the drawing contents it belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MosaicSource {
+    document: u64,
+    reverts: u64,
+    history_restores: u64,
+    image: NodeId,
+}
+
+impl MosaicSource {
+    fn size(self, app: &VectorcraftApp) -> Result<(f64, f64), String> {
+        let st = app
+            .session
+            .active()
+            .filter(|st| st.uid == self.document)
+            .ok_or_else(|| tl!("Return to the original drawing to create the mosaic.").to_owned())?;
+        if st.reverts != self.reverts {
+            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+        }
+        if st.history_restores != self.history_restores {
+            return Err(tl!("Reopen Create Object Mosaic after Undo or Redo.").to_owned());
+        }
+        match selected_image(app) {
+            Some((source, size)) if source == self => Ok(size),
+            None => Err(NO_IMAGE.to_owned()),
+            _ => Err(tl!("Select the original image to create the mosaic.").to_owned()),
+        }
+    }
+}
+
+/// The first selected image and its size in points, as the mosaic command reads them.
+fn selected_image(app: &VectorcraftApp) -> Option<(MosaicSource, (f64, f64))> {
     let st = app.session.active()?;
     let node = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).find(|n| matches!(n.kind, NodeKind::Image(_)))?;
     let b = node.geometric_bounds()?;
-    Some((b.width(), b.height()))
+    Some((MosaicSource { document: st.uid, reverts: st.reverts, history_restores: st.history_restores, image: node.id }, (b.width(), b.height())))
 }
 
 /// Open the dialog on the selected image, with the values `given` holds (the menu item's params, or
@@ -128,7 +171,7 @@ fn image_size(app: &VectorcraftApp) -> Option<(f64, f64)> {
 /// command's defaults for the rest. With no image selected, or with params the command refuses,
 /// nothing opens and the error says why.
 pub fn open(app: &mut VectorcraftApp, given: &Value) -> Result<Value, String> {
-    let Some((w, h)) = image_size(app) else { return Err(NO_IMAGE.into()) };
+    let Some((source, (w, h))) = selected_image(app) else { return Err(NO_IMAGE.into()) };
     let none = json!({});
     let given = if given.is_null() { &none } else { given };
     app.session.check_params(COMMAND, given).map_err(|e| e.to_string())?;
@@ -161,19 +204,25 @@ pub fn open(app: &mut VectorcraftApp, given: &Value) -> Result<Value, String> {
     };
     let dialogs = app.dialogs().ok_or("no window")?;
     let lengths = crate::canvas::general_lengths(app);
-    dialogs.with(|host| host.open(ObjectMosaicDialog::new(values, (w, h), lengths)));
+    dialogs.with(|host| host.open(ObjectMosaicDialog::new(values, source, (w, h), lengths)));
     Ok(json!({ "dialog": KIND }))
 }
 
-/// Pushes the selected image's size and the document's length units into the open dialog. A frame runs
+/// Pushes the opening image's current size and length units into the open dialog. A frame runs
 /// it before the dialogs, and `ui.dialog.*` before each method.
 pub(crate) fn sync(app: &mut VectorcraftApp) {
     let Some(dialogs) = app.dialogs() else { return };
-    let size = image_size(app);
+    let selected = selected_image(app);
     let lengths = crate::canvas::general_lengths(app);
+    let Some(source) = dialogs.with(|host| host.get_mut::<ObjectMosaicDialog>().map(|dialog| dialog.source)) else { return };
+    let back = source.size(app).is_ok();
     dialogs.with(|host| {
         if let Some(dialog) = host.get_mut::<ObjectMosaicDialog>() {
+            let size = selected.filter(|(source, _)| *source == dialog.source).map(|(_, size)| size);
             dialog.sync(size, lengths);
+            if back {
+                dialog.came_back();
+            }
         }
     });
 }
@@ -181,9 +230,9 @@ pub(crate) fn sync(app: &mut VectorcraftApp) {
 /// What the dialog asked of the app.
 enum Work {
     /// Use Ratio: the counts for these values.
-    Ratio(Mosaic, (f64, f64)),
+    Ratio(Mosaic, MosaicSource),
     /// The held OK: the command for these values.
-    Run(Mosaic, (f64, f64)),
+    Run(Mosaic, MosaicSource),
 }
 
 /// Runs what the open dialog asked of the app, outside the host's lock: Use Ratio's counts, and the
@@ -195,19 +244,26 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
         let _ = host.take::<ObjectMosaicDialog>();
         let dialog = host.get_mut::<ObjectMosaicDialog>()?;
         if std::mem::take(&mut dialog.use_ratio) {
-            return Some(Work::Ratio(dialog.values.clone(), dialog.image));
+            return Some(Work::Ratio(dialog.values.clone(), dialog.source));
         }
-        dialog.held.take().map(|values| Work::Run(values, dialog.image))
+        dialog.held.take().map(|values| Work::Run(values, dialog.source))
     });
     match work {
         None => {}
-        Some(Work::Ratio(mut values, image)) => {
-            follow_ratio(&mut values, image);
-            let mut p = params(&values, image);
-            p["useRatio"] = json!(values.side.key());
-            let counts = vectorcraft_engine::cmd::mosaic_counts(&app.session, &p).map_err(|e| e.to_string());
+        Some(Work::Ratio(mut values, source)) => {
+            let image = source.size(app);
+            let away = image.as_ref().err().map(|why| Label::from(why.clone()));
+            let counts = image.and_then(|image| {
+                follow_ratio(&mut values, image);
+                let mut p = params(&values, image);
+                p["useRatio"] = json!(values.side.key());
+                vectorcraft_engine::cmd::mosaic_counts(&app.session, &p).map_err(|e| e.to_string())
+            });
             dialogs.with(|host| {
                 let Some(dialog) = host.get_mut::<ObjectMosaicDialog>() else { return };
+                if away.is_some() {
+                    dialog.away.note = away;
+                }
                 match counts {
                     Ok((cols, rows)) => {
                         dialog.values.columns = cols as f64;
@@ -218,15 +274,20 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
                 }
             });
         }
-        Some(Work::Run(mut values, image)) => {
-            follow_ratio(&mut values, image);
-            // With no image selected the dialog says what it needs, not that the command is unavailable.
-            let answer = match image_size(app) {
-                Some(_) => app.run(COMMAND, params(&values, image)).map(|_| ()).map_err(Label::from),
-                None => Err(Label::from(NO_IMAGE.to_string())),
-            };
+        Some(Work::Run(mut values, source)) => {
+            let image = source.size(app);
+            let away = image.as_ref().err().map(|why| Label::from(why.clone()));
+            let answer = image
+                .and_then(|image| {
+                    follow_ratio(&mut values, image);
+                    app.run(COMMAND, params(&values, image)).map(|_| ())
+                })
+                .map_err(Label::from);
             dialogs.with(|host| {
                 if let Some(dialog) = host.get_mut::<ObjectMosaicDialog>() {
+                    if away.is_some() {
+                        dialog.away.held = away;
+                    }
                     dialog.held.answer(answer);
                 }
             });
@@ -235,20 +296,46 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
 }
 
 impl ObjectMosaicDialog {
-    fn new(values: Mosaic, image: (f64, f64), lengths: LengthUnits) -> Self {
-        ObjectMosaicDialog { id: dialog_id(KIND), values, image, selected: true, lengths, note: None, use_ratio: false, held: HeldAnswer::new() }
+    fn new(values: Mosaic, source: MosaicSource, image: (f64, f64), lengths: LengthUnits) -> Self {
+        ObjectMosaicDialog {
+            id: dialog_id(KIND),
+            values,
+            source,
+            image,
+            selected: true,
+            lengths,
+            note: None,
+            use_ratio: false,
+            away: Away::default(),
+            held: HeldAnswer::new(),
+        }
     }
 
     /// `size` is the selected image's size, `None` while none is selected: the last size stays and a
     /// switch to percentages is refused until one is.
     fn sync(&mut self, size: Option<(f64, f64)>, lengths: LengthUnits) {
-        self.lengths = lengths;
         self.selected = size.is_some();
         if let Some(size) = size {
+            self.lengths = lengths;
             self.image = size;
             if self.note.as_ref().is_some_and(|n| n.as_str() == NO_IMAGE) {
                 self.note = None;
             }
+        }
+    }
+
+    /// The dialog is on its image again: the warning that being away gave goes. A refusal of the
+    /// values themselves, and one after Revert or Undo (which never comes back), stays.
+    fn came_back(&mut self) {
+        if let Some(away) = self.away.note.take()
+            && self.note.as_ref().is_some_and(|n| n.as_str() == away.as_str())
+        {
+            self.note = None;
+        }
+        if let Some(away) = self.away.held.take()
+            && self.held.refusal().is_some_and(|(reason, _)| reason.as_str() == away.as_str())
+        {
+            self.held.clear_refusal();
         }
     }
 }
@@ -375,7 +462,7 @@ impl StackDialog for ObjectMosaicDialog {
     }
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<()>> {
-        let ObjectMosaicDialog { id: _, values, image, selected, lengths, note, use_ratio, held } = self;
+        let ObjectMosaicDialog { values, image, selected, lengths, note, use_ratio, held, .. } = self;
         // A refusal shows until a value it refused changes.
         if held.refusal().is_some_and(|(_, refused)| refused != values) {
             held.clear_refusal();
@@ -557,11 +644,15 @@ mod tests {
     /// An app with a 100 × 50 pt embedded image selected.
     fn app_with_image() -> VectorcraftApp {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        add_image(&mut app);
+        app
+    }
+
+    fn add_image(app: &mut VectorcraftApp) {
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
         app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 50})).unwrap();
         app.run("paint.setStroke", json!({"none": true})).unwrap();
         app.run("object.rasterize", json!({"ppi": 72})).unwrap();
-        app
     }
 
     /// The mosaic group's size and tile count.
@@ -850,5 +941,132 @@ mod tests {
         set(&mut app, "columns", json!(3.0)).unwrap();
         ok(&mut app);
         assert_eq!(mosaic(&app).map(|m| m.2), Some(30));
+    }
+
+    #[test]
+    fn held_mosaic_does_not_delete_another_drawings_raster() {
+        let mut app = app_with_image();
+        open(&mut app, &json!({"columns": 2, "rows": 2, "deleteRaster": true})).unwrap();
+        add_image(&mut app);
+        let second = image_id(&app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        ok(&mut app);
+        assert_eq!(mosaic(&app), None);
+        assert_eq!(image_id(&app), second);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        assert!(is_open(&mut app));
+
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        ok(&mut app);
+        assert_eq!(mosaic(&app), Some((100.0, 50.0, 4)));
+        assert!(!is_open(&mut app));
+    }
+
+    #[test]
+    fn held_mosaic_does_not_delete_a_raster_restored_by_revert() {
+        let mut app = app_with_image();
+        let source = image_id(&app);
+        let dir = vectorcraft_testkit::TempDir::new("mosaic-revert");
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+        app.run("object.move", json!({"dx": 10, "dy": 0})).unwrap();
+        open(&mut app, &json!({"columns": 2, "rows": 2, "deleteRaster": true})).unwrap();
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        app.run("select.set", json!({"ids": [source]})).unwrap();
+
+        let undo = app.session.active().unwrap().history.undo.len();
+        ok(&mut app);
+        assert_eq!(mosaic(&app), None);
+        assert_eq!(image_id(&app), source);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        assert!(is_open(&mut app));
+
+        open(&mut app, &json!({"columns": 2, "rows": 2, "deleteRaster": true})).unwrap();
+        ok(&mut app);
+        assert_eq!(mosaic(&app), Some((100.0, 50.0, 4)));
+        assert!(!is_open(&mut app));
+    }
+
+    #[test]
+    fn held_mosaic_does_not_delete_a_raster_created_after_undo() {
+        let mut app = app_with_image();
+        let source = image_id(&app);
+        open(&mut app, &json!({"columns": 2, "rows": 2, "deleteRaster": true})).unwrap();
+
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.session.active().unwrap().doc.node(NodeId(source)).is_none_or(|node| !matches!(node.kind, NodeKind::Image(_))));
+        app.run("object.rasterize", json!({"ppi": 72})).unwrap();
+        assert_eq!(image_id(&app), source, "the new raster repeats the same ID and pixels");
+        let undo = app.session.active().unwrap().history.undo.len();
+        ok(&mut app);
+        assert_eq!(mosaic(&app), None, "the old approval cannot delete the new raster");
+        assert_eq!(image_id(&app), source);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        assert!(is_open(&mut app));
+
+        open(&mut app, &json!({"columns": 2, "rows": 2, "deleteRaster": true})).unwrap();
+        ok(&mut app);
+        assert_eq!(mosaic(&app), Some((100.0, 50.0, 4)));
+        assert!(!is_open(&mut app));
+    }
+
+    /// The warning in the dialog's notice: a held refusal, or a refused Use Ratio's note.
+    fn warning(app: &mut VectorcraftApp) -> Option<String> {
+        with_dialog(app, |d| d.note.clone().or_else(|| d.held.refusal().map(|(reason, _)| reason.clone())).map(|l| l.as_str().to_owned())).flatten()
+    }
+
+    /// Use Ratio as a click: the dialog asks, and the app works out the counts.
+    fn use_ratio(app: &mut VectorcraftApp) {
+        with_dialog(app, |d| d.use_ratio = true).expect("an open dialog");
+        crate::dialogs::host::pump(app, &crate::testing::ui_context());
+    }
+
+    /// The warning that OK or Use Ratio gave in another drawing shows only while the dialog is away
+    /// from its image: back on it, with the fields unchanged, the warning goes.
+    #[test]
+    fn a_warning_from_another_drawing_goes_on_return_to_the_original_image() {
+        let mut app = app_with_image();
+        open(&mut app, &json!({"columns": 2, "rows": 2})).unwrap();
+        add_image(&mut app);
+        let away = tl!("Return to the original drawing to create the mosaic.");
+
+        ok(&mut app);
+        assert_eq!(warning(&mut app).as_deref(), Some(away));
+        sync(&mut app);
+        assert_eq!(warning(&mut app).as_deref(), Some(away), "still away, the warning stays");
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        sync(&mut app);
+        assert_eq!(warning(&mut app), None, "back on the image, OK's warning goes");
+
+        app.run("document.activate", json!({"index": 1})).unwrap();
+        use_ratio(&mut app);
+        assert_eq!(warning(&mut app).as_deref(), Some(away));
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        sync(&mut app);
+        assert_eq!(warning(&mut app), None, "back on the image, Use Ratio's warning goes");
+
+        ok(&mut app);
+        assert_eq!(mosaic(&app), Some((100.0, 50.0, 4)));
+    }
+
+    /// OK's warning and Use Ratio's are taken away each on its own: a later, different one from
+    /// Use Ratio leaves OK's to go as well once the dialog is back on its image.
+    #[test]
+    fn both_away_warnings_go_on_return_to_the_original_image() {
+        let mut app = app_with_image();
+        let source = image_id(&app);
+        open(&mut app, &json!({"columns": 2, "rows": 2})).unwrap();
+        add_image(&mut app);
+        ok(&mut app);
+
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        app.run("select.set", json!({"ids": []})).unwrap();
+        use_ratio(&mut app);
+        sync(&mut app);
+        assert!(warning(&mut app).is_some(), "with no image selected the dialog is still away");
+        app.run("select.set", json!({"ids": [source]})).unwrap();
+        sync(&mut app);
+        assert_eq!(with_dialog(&mut app, |d| d.held.refusal().is_none() && d.note.is_none()), Some(true), "{:?}", warning(&mut app));
     }
 }

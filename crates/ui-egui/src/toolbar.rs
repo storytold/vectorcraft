@@ -127,7 +127,7 @@ pub(crate) fn strips_follow(app: &mut VectorcraftApp, owner: &Owner, shown: bool
 
 /// The Basic toolbar: (category, slots); each slot is a flyout group (first = default).
 pub const BASIC: &[(&str, &[&[&str]])] = &[
-    ("Select", &[&["selection"], &["directSelection", "groupSelection"], &["lasso", "enclosingLasso", "magicWand"]]),
+    ("Select", &[&["selection"], &["directSelection", "groupSelection"], &["lasso", "enclosingLasso", "polygonalLasso", "magicWand"]]),
     (
         "Shapes",
         &[
@@ -143,7 +143,7 @@ pub const BASIC: &[(&str, &[&[&str]])] = &[
             &["pencil", "smooth", "pathEraser", "join"],
             &["eraser", "scissors", "knife", "trimAtCrossings", "mirrorCut", "lineCut", "rectCut"],
             &["paintbrush", "blobBrush"],
-            &["pen", "addAnchor", "deleteAnchor", "anchorPoint", "quickPen"],
+            &["pen", "addAnchor", "deleteAnchor", "anchorPoint", "quickPen", "smartPen"],
             &["curvature"],
         ],
     ),
@@ -184,7 +184,15 @@ pub(crate) fn slots(app: &VectorcraftApp) -> Vec<(Option<&'static str>, Vec<&'st
 /// The slot a group of tools is in the rail's last-used memory: the index of its first tool in the
 /// catalog, which stays put while the user edits the toolbar.
 pub(crate) fn slot_id(first: &str) -> SlotId {
-    vectorcraft_tools::catalog::all_tools().position(|t| t.id == first).and_then(|i| SlotId::try_from(i).ok()).unwrap_or(SlotId::MAX)
+    static IDS: std::sync::OnceLock<std::collections::HashMap<&'static str, SlotId>> = std::sync::OnceLock::new();
+    let ids = IDS.get_or_init(|| {
+        let mut ids = std::collections::HashMap::new();
+        for (i, tool) in vectorcraft_tools::catalog::all_tools().enumerate() {
+            ids.entry(tool.id).or_insert_with(|| SlotId::try_from(i).unwrap_or(SlotId::MAX));
+        }
+        ids
+    });
+    ids.get(first).copied().unwrap_or(SlotId::MAX)
 }
 
 /// A rail tool that selects `id`: the tool's command in the catalog, which gives the button its name, its icon and
@@ -196,6 +204,8 @@ pub(crate) fn rail_tool(id: &str) -> RailTool<String> {
 /// The rail's slots for `slots`: a category's first slot carries its caption, and its last ends the
 /// group.
 pub(crate) fn rail_slots(slots: &[(Option<&'static str>, Vec<&'static str>)]) -> Vec<ToolSlot<String>> {
+    #[cfg(test)]
+    SLOT_BUILDS.with(|n| n.set(n.get() + slots.len()));
     slots
         .iter()
         .enumerate()
@@ -344,19 +354,54 @@ pub(crate) fn rail_view(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at:
     height
 }
 
+/// The tool groups a rail's slots are built from, with the language their captions are in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SlotSource {
+    /// A strip's slots hold one tool each.
+    strip: bool,
+    /// The UI language.
+    lang: crate::i18n::Lang,
+    /// Each slot's caption and tools.
+    groups: Vec<(Option<&'static str>, Vec<&'static str>)>,
+}
+
+impl SlotSource {
+    /// The rail's slots for these groups.
+    fn slots(&self) -> Vec<ToolSlot<String>> {
+        if !self.strip {
+            return rail_slots(&self.groups);
+        }
+        #[cfg(test)]
+        SLOT_BUILDS.with(|n| n.set(n.get() + self.groups.len()));
+        self.groups.iter().flat_map(|(_, tools)| tools).map(|tool| ToolSlot::new(slot_id(tool), vec![rail_tool(tool)])).collect()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many rail slots this thread has built.
+    pub(crate) static SLOT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What a rail reads across passes: its slots and the tools they showed last, each edited only when
-/// it changed, so a pass where neither changed reads neither.
+/// it changed, so a pass where neither changed reads neither. The slots are built again only when
+/// the groups they come from change.
 #[derive(Default)]
 pub(crate) struct RailModel {
+    source: Option<SlotSource>,
     slots: Tracked<Vec<ToolSlot<String>>>,
     last_used: Tracked<LastUsed<String>>,
 }
 
 impl RailModel {
-    /// Brings the model up to `slots` and `last_used`.
-    fn refresh(&mut self, slots: Vec<ToolSlot<String>>, last_used: LastUsed<String>) {
-        if *self.slots != slots {
-            self.slots.edit(|kept| *kept = slots);
+    /// Brings the model up to `source` and `last_used`.
+    fn refresh(&mut self, source: SlotSource, last_used: LastUsed<String>) {
+        if self.source.as_ref() != Some(&source) {
+            let slots = source.slots();
+            if *self.slots != slots {
+                self.slots.edit(|kept| *kept = slots);
+            }
+            self.source = Some(source);
         }
         if *self.last_used != last_used {
             self.last_used.edit(|kept| *kept = last_used);
@@ -366,21 +411,22 @@ impl RailModel {
 
 /// [`rail_view`] over `model`, the rail's own.
 fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, model: &mut RailModel) -> f32 {
-    let (slots, last_used) = match &owner {
-        Owner::Tools => (rail_slots(&slots(app)), app.ui.tools_last_used.clone()),
+    let lang = crate::i18n::current();
+    let (source, last_used) = match &owner {
+        Owner::Tools => (SlotSource { strip: false, lang, groups: slots(app) }, app.ui.tools_last_used.clone()),
         Owner::Toolbar(id) => {
             let Some(bar) = bar_of(&app.ui, *id) else { return 0.0 };
-            let groups: Vec<_> = groups_of(app, &owner).into_iter().map(|g| (None, g)).collect();
-            (rail_slots(&groups), bar.last_used.clone())
+            let groups = groups_of(app, &owner).into_iter().map(|g| (None, g)).collect();
+            (SlotSource { strip: false, lang, groups }, bar.last_used.clone())
         }
         // One slot per tool, so a strip has no flyouts. A group no longer in the toolbar draws
         // nothing; `keep_strips` closes its panel.
         Owner::Strip(parent, first) => {
-            let tools = strip_tools(app, parent, first);
-            (tools.iter().map(|tool| ToolSlot::new(slot_id(tool), vec![rail_tool(tool)])).collect(), Default::default())
+            let groups = vec![(None, strip_tools(app, parent, first))];
+            (SlotSource { strip: true, lang, groups }, Default::default())
         }
     };
-    model.refresh(slots, last_used);
+    model.refresh(source, last_used);
     let current = app.session.tool_id().to_string();
     // PLAN: the sheet's `Cards<'a> { app }` cannot be held beside the footer's `&mut app`; Cards copies the two prefs.
     let cards = card::Cards::new(app);
@@ -481,7 +527,8 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
 /// Reflect and Shear tools' are their Object › Transform dialogs, the selection tools' are the
 /// Move dialog, and the Pencil, Paintbrush, Smooth, Blob Brush, Eraser, Shape Builder and Objects
 /// on Path tools' are their Tool Options, as are the Line Segment, Arc, Rectangular Grid and Polar Grid tools'
-/// ([`crate::dialogs::shapes::open_options`]) and the Circle tool's ([`crate::dialogs::circle_options::open`]). The Type on a Path and Vertical Type on a Path
+/// ([`crate::dialogs::shapes::open_options`]), the Circle tool's ([`crate::dialogs::circle_options::open`]) and the
+/// Curvature Circle tool's ([`crate::dialogs::curvature_circle_options::open`]). The Type on a Path and Vertical Type on a Path
 /// tools' are Type on a Path Options for the selected type on a path.
 pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::Value, String> {
     match tool {
@@ -522,6 +569,9 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         // The Circle tool: what it shows while a circle is drawn, where its anchors go and how
         // the third point is placed.
         vectorcraft_tools::circle::ID => Ok(crate::dialogs::circle_options::open(app)),
+        // The Curvature Circle tool: how near a path pulls the pointer, the radius label, where
+        // the circle's anchors go and whether a circular arc gives its own radius.
+        vectorcraft_tools::curvature_circle::ID => crate::dialogs::curvature_circle_options::open(app),
         // The Three-Point Arc tool: whether the third point gives a direction.
         vectorcraft_tools::three_point_arc::ID => Ok(crate::dialogs::three_point_arc_options::open(app)),
         // The Flare tool: its options, which draw the next flare (OK draws none); with flares
@@ -560,8 +610,9 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
 }
 
 /// The active tool's options in the Control bar: Mirror & Cut's axis and the side it keeps, Puppet
-/// Warp's mesh and pins (set through `tool.setOption`). The Artboard tool's options are drawn by
-/// [`crate::panels::artboards::control_bar`]. The bar's rows drop the controls that do not fit.
+/// Warp's mesh and pins, the Circle tool's From Center (set through `tool.setOption`). The Artboard
+/// tool's options are drawn by [`crate::panels::artboards::control_bar`]. The bar's rows drop the
+/// controls that do not fit.
 pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     // PLAN: assumed `addons::shapes::control_bar(app, ui)` and `dimension::controls(app, ui)` lose their `reserve` (chrome-w16 ranks).
     if crate::addons::shapes::control_bar(app, ui) {
@@ -583,6 +634,9 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.tool_id() == vectorcraft_tools::cropimage::ID {
         return crop_options(app, ui);
     }
+    if app.session.tool_id() == vectorcraft_tools::circle::ID {
+        return circle_options(app, ui);
+    }
     if app.session.tool_id() != "mirrorCut" {
         return;
     }
@@ -591,12 +645,24 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         let entries: Vec<Entry<&'static str>> = choices.iter().map(|&(value, name)| Entry::new(value, tl!(name))).collect();
         let current = opts[key].as_str().and_then(|v| choices.iter().find(|(value, _)| *value == v)).map(|(value, _)| *value);
         let picked = Field::new(tl!(label))
-            .show(ui, |ui, _| Select::new(tl!(label), Bind::given(current.map_or(Mixed::Mixed, Mixed::Same)), &entries).show(ui).value().copied())
+            .show(ui, |ui, _| {
+                Select::new(tl!(label), Bind::given(current.map_or(Mixed::Mixed, Mixed::Same)), &entries).show(ui).events.committed().copied()
+            })
             .inner
             .flatten();
         if let Some(value) = picked {
             app.run("tool.setOption", json!({ "key": key, "value": value })).ok();
         }
+    }
+}
+
+/// The Circle tool's Control bar: From Center (the first point is the circle's center and the
+/// outline passes through the second), set through `tool.setOption`.
+fn circle_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let on = app.session.tool_options()["fromCenter"].as_bool().unwrap_or(false);
+    let picked = Checkbox::new(Bind::given(on)).label(tl!("From Center")).id_salt("fromCenter").show(ui).value().copied();
+    if let Some(value) = picked.filter(|value| *value != on) {
+        app.run("tool.setOption", json!({ "key": "fromCenter", "value": value })).ok();
     }
 }
 
@@ -627,7 +693,7 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let label = |v: f64| crate::i18n::fmt(tl!("{n} ppi"), &[("n", &format!("{}", (v * 100.0).round() / 100.0))]);
     let choices: Vec<Entry<f64>> = PPI_CHOICES.iter().map(|&v| Entry::new(v, label(v)).enabled(v <= max + 1e-6)).collect();
     Field::new(tl!("PPI")).show(ui, |ui, _| {
-        if let Some(v) = Select::new(tl!("PPI"), Bind::given(ppi), &choices).placeholder(label(ppi)).show(ui).value().copied() {
+        if let Some(v) = Select::new(tl!("PPI"), Bind::given(ppi), &choices).placeholder(label(ppi)).show(ui).events.committed().copied() {
             edits.push(("ppi", json!(v)));
         }
         // An image's own resolution above the limit (a linked image's, or one past 2400 ppi) still
@@ -700,10 +766,11 @@ fn quad_bounds(quad: &[Point; 4]) -> vectorcraft_geom::Rect {
 /// The Fill/Stroke proxy, Color/Gradient/None, the drawing modes and screen mode under the rail's
 /// tools: in two columns the three drawing modes show, in one only the current one, which cycles
 /// them. A row the rail is too narrow for goes on in the next line. The All Tools drawer's Show
-/// section hides any of them.
+/// section hides any of them. A rule above them parts them from the tools, which scroll above it in a short rail.
 fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     let two = footer.columns > 1;
     let show = app.ui.toolbar_show;
+    Divider::horizontal().show(ui);
     if show.fill_stroke {
         crate::panels::proxy(app, ui);
     }
@@ -716,7 +783,8 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
         ];
         let fallback = crate::panels::srgba(&app.session.last_solid);
         let mut clicked = None;
-        Row::new().wrap(true).show(ui, |ui, _| {
+        // A tight gap apart, as the drawing modes, so the three share one line in a one-column rail.
+        Row::new().gap(Gap::Tight).wrap(true).show(ui, |ui, _| {
             for (label, cmd, paint) in &chips {
                 let shown = Mixed::Same(well_paint(paint, &|_| None));
                 let out =
@@ -740,9 +808,14 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
         (vectorcraft_engine::DrawMode::Behind, "dc-draw-behind", "Draw Behind", "behind"),
         (vectorcraft_engine::DrawMode::Inside, "dc-draw-inside", "Draw Inside", "inside"),
     ];
-    let mode_button = |ui: &mut Ui, icon: &'static str, name: &str, on: bool| {
+    // `on` is the pressed state of one of the three side-by-side buttons; the single one-column button has none.
+    let mode_button = |ui: &mut Ui, icon: &'static str, name: &str, on: Option<bool>| {
         let tip = format!("{} (Shift+D)", tl!(name));
-        let button = IconButton::new(IconId::new(icon)).label(tip.clone()).tooltip(tip).selected(on);
+        let button = IconButton::new(IconId::new(icon)).label(tip.clone()).tooltip(tip);
+        let button = match on {
+            Some(on) => button.selected(on),
+            None => button,
+        };
         // Small in two columns, where the three sit side by side in the rail's width.
         let button = if two { button.size(ControlSize::Sm) } else { button };
         button.show(ui).clicked()
@@ -754,15 +827,16 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
                 // Side by side, each one a click away, a tight gap apart to fit the rail's width.
                 Row::new().gap(Gap::Tight).show(ui, |ui, _| {
                     for (mode, icon, name, id) in modes {
-                        if mode_button(ui, icon, name, app.session.draw_mode == mode) {
+                        if mode_button(ui, icon, name, Some(app.session.draw_mode == mode)) {
                             run = Some(("view.drawMode", json!({ "mode": id })));
                         }
                     }
                 });
-            } else if let Some((mode, icon, name, _)) = modes.into_iter().find(|m| m.0 == app.session.draw_mode)
-                && mode_button(ui, icon, name, mode != vectorcraft_engine::DrawMode::Normal)
+            } else if let Some((_, icon, name, _)) = modes.into_iter().find(|m| m.0 == app.session.draw_mode)
+                && mode_button(ui, icon, name, None)
             {
-                // One column: the current mode's button, which cycles them.
+                // One column: the current mode's button, named for it, which cycles them; it is always the
+                // current mode, so it has no pressed state.
                 run = Some(("view.drawMode", json!({})));
             }
         }

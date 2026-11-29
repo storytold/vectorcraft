@@ -24,10 +24,10 @@
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, LineCap, LineJoin};
-use vectorcraft_js::{Data, HostError, HostMember};
+use vectorcraft_js::{Data, HostError, MemberInfo};
 
 use super::paths::{CAPS, JOINS, MAX_STROKE_WIDTH, dash_lengths};
-use super::{Answer, Host, Link, arg, boolean, colors, command, get, num, number, property, this_doc};
+use super::{Answer, Described, Host, Link, arg, boolean, colors, command, get, named, num, number, property, this_doc, typed};
 
 /// New art's appearance, after the check that the document `this` names is still open.
 fn new_art(h: &Host, a: &[Data]) -> std::result::Result<Appearance, HostError> {
@@ -188,21 +188,32 @@ fn scale_factor(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The `Document` members of this module.
-pub(super) fn document_members(l: &Link) -> Vec<(String, HostMember)> {
-    let members: Vec<(&str, HostMember)> = vec![
-        ("defaultFillColor", property(l, |h, a| default_color(h, a, true), |h, a| set_default_color(h, a, true))),
-        ("defaultFilled", property(l, |h, a| default_painted(h, a, true), |h, a| set_default_painted(h, a, true))),
-        ("defaultFillOverprint", property(l, |h, a| default_overprint(h, a, true), |h, a| set_default_overprint(h, a, true))),
-        ("defaultStrokeColor", property(l, |h, a| default_color(h, a, false), |h, a| set_default_color(h, a, false))),
-        ("defaultStroked", property(l, |h, a| default_painted(h, a, false), |h, a| set_default_painted(h, a, false))),
-        ("defaultStrokeOverprint", property(l, |h, a| default_overprint(h, a, false), |h, a| set_default_overprint(h, a, false))),
-        ("defaultStrokeWidth", property(l, default_stroke_width, set_default_stroke_width)),
-        ("defaultStrokeCap", property(l, default_cap, set_default_cap)),
-        ("defaultStrokeJoin", property(l, default_join, set_default_join)),
-        ("defaultStrokeMiterLimit", property(l, default_miter, set_default_miter)),
-        ("defaultStrokeDashes", property(l, default_dashes, set_default_dashes)),
-        ("defaultStrokeDashOffset", property(l, default_dash_offset, set_default_dash_offset)),
-        ("scaleFactor", get(l, scale_factor)),
-    ];
-    members.into_iter().map(|(k, m)| (k.to_string(), m)).collect()
+pub(super) fn document_members(l: &Link) -> Vec<Described> {
+    named(vec![
+        ("defaultFillColor", property(l, |h, a| default_color(h, a, true), |h, a| set_default_color(h, a, true)), typed("Color")),
+        ("defaultFilled", property(l, |h, a| default_painted(h, a, true), |h, a| set_default_painted(h, a, true)), typed("boolean")),
+        (
+            "defaultFillOverprint",
+            property(l, |h, a| default_overprint(h, a, true), |h, a| set_default_overprint(h, a, true)),
+            typed("boolean"),
+        ),
+        ("defaultStrokeColor", property(l, |h, a| default_color(h, a, false), |h, a| set_default_color(h, a, false)), typed("Color")),
+        ("defaultStroked", property(l, |h, a| default_painted(h, a, false), |h, a| set_default_painted(h, a, false)), typed("boolean")),
+        (
+            "defaultStrokeOverprint",
+            property(l, |h, a| default_overprint(h, a, false), |h, a| set_default_overprint(h, a, false)),
+            typed("boolean"),
+        ),
+        (
+            "defaultStrokeWidth",
+            property(l, default_stroke_width, set_default_stroke_width),
+            MemberInfo { min: Some(0.0), max: Some(MAX_STROKE_WIDTH), ..typed("number") },
+        ),
+        ("defaultStrokeCap", property(l, default_cap, set_default_cap), typed("StrokeCap")),
+        ("defaultStrokeJoin", property(l, default_join, set_default_join), typed("StrokeJoin")),
+        ("defaultStrokeMiterLimit", property(l, default_miter, set_default_miter), typed("number")),
+        ("defaultStrokeDashes", property(l, default_dashes, set_default_dashes), typed("Array")),
+        ("defaultStrokeDashOffset", property(l, default_dash_offset, set_default_dash_offset), typed("number")),
+        ("scaleFactor", get(l, scale_factor), typed("number")),
+    ])
 }
