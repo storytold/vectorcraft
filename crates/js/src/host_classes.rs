@@ -41,6 +41,7 @@ use std::rc::Rc;
 use crate::heap::{CONFIGURABLE, Class, ENUMERABLE, Func, Key, ObjId, Object, Prop, key};
 use crate::host::ArgRead;
 use crate::interp::{Abrupt, ErrorType, Interp, JsResult};
+use crate::symbol::PropKey;
 use crate::value::Value;
 use crate::{Data, HostError, HostFunction};
 
@@ -249,6 +250,22 @@ impl Interp {
         Ok(false)
     }
 
+    /// [`Self::is_host_member`] for a property key. A Symbol names no host member.
+    pub(crate) fn is_host_member_pk(&self, id: ObjId, k: &PropKey) -> JsResult<bool> {
+        match k {
+            PropKey::Str(name) => self.is_host_member(id, name),
+            PropKey::Sym(_) => Ok(false),
+        }
+    }
+
+    /// [`Self::has_property_indexed`] for a property key. A Symbol does not go to the indexer.
+    pub(crate) fn has_pk_indexed(&mut self, id: ObjId, k: &PropKey) -> JsResult<bool> {
+        match k {
+            PropKey::Str(name) => self.has_property_indexed(id, name),
+            PropKey::Sym(_) => self.has_pk(id, k),
+        }
+    }
+
     /// The [`Data`] for the object of a host class `id`, or `None` when it is not one.
     pub(crate) fn host_ref_of(&self, id: ObjId) -> JsResult<Option<Data>> {
         let Class::Host(h) = &self.object(id)?.class else { return Ok(None) };
@@ -257,6 +274,8 @@ impl Interp {
         Ok(Some(host_ref(&name, &h.handle)))
     }
 
+    /// The length of the class name and of the handle of the object of a host class `id`, or `None`
+    /// when it is not one.
     pub(crate) fn host_ref_size(&self, id: ObjId) -> JsResult<Option<(usize, usize)>> {
         let Class::Host(h) = &self.object(id)?.class else { return Ok(None) };
         let name = self.host_classes.get(h.class as usize).map(|e| e.name.len()).ok_or_else(|| Abrupt::Internal("host class out of range".into()))?;
