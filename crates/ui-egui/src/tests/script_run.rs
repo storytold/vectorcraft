@@ -192,7 +192,7 @@ fn only_js_and_jsx_files_are_taken() {
     let mut app = app();
     for name in ["a.txt", "a.jsxbin", "a"] {
         let e = menus::run_ui_command(&mut app, "ui.runScript", &json!({ "path": name })).unwrap().unwrap_err();
-        assert!(e.contains(".js or .jsx"), "{name}: {e}");
+        assert!(e.contains(".js, .mjs or .jsx"), "{name}: {e}");
     }
     assert!(!app.any_dialog_open());
     assert!(!is_open::<RunQuestion>(&app));
@@ -245,6 +245,17 @@ fn a_picked_script_goes_to_the_warning() {
     finish(&mut app);
     assert_eq!(objects(&app), 2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_web_pick_of_a_mjs_file_runs_as_a_module() {
+    let mut app = app();
+    app.session.prefs.show_external_script_warning = false;
+    // `export` is a syntax error outside a module, and `this` is undefined at a module's top.
+    let module = format!("export var a = 1;\nif (this !== undefined) throw new Error('not a module');\n{DRAW}");
+    script_run::picked_script(&mut app, Picked::Contents(vec![("Picked.MJS".into(), module.into_bytes())])).unwrap();
+    finish(&mut app);
+    assert_eq!(objects(&app), 2, "{}", app.ui.status);
 }
 
 #[test]
@@ -615,13 +626,6 @@ fn a_scripts_file_dialog_keeps_at_most_2048_picked_files() {
 
 /// The texts the open warning draws, after a few frames of the whole app.
 fn dialog_texts(app: &mut VectorcraftApp) -> Vec<String> {
-    fn texts(s: &egui::Shape, out: &mut Vec<String>) {
-        match s {
-            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-            _ => {}
-        }
-    }
     let ctx = app.ui_ctx.clone().unwrap();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 4000.0));
     let mut out = None;
@@ -629,9 +633,8 @@ fn dialog_texts(app: &mut VectorcraftApp) -> Vec<String> {
         let raw = egui::RawInput { time: Some(0.1 * f64::from(i)), screen_rect: Some(screen), ..Default::default() };
         out = Some(crate::testing::app_frame(app, &ctx, raw));
     }
-    let mut v = vec![];
-    out.unwrap().shapes.iter().for_each(|c| texts(&c.shape, &mut v));
-    v
+    let out = out.unwrap();
+    crate::tests_labels::text_shapes(&out).into_iter().map(|(t, _)| t.galley.text().to_string()).collect()
 }
 
 /// The warning before a run lists the files the script writes, read without running it.

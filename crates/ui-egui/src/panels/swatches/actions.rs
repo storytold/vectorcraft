@@ -197,6 +197,27 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for (v, _) in View::ALL {
         states.set(view_ref(v), CommandState::new().checked(v == app.ui.swatches_view));
     }
+    let names = [
+        ("newSwatch", "New Swatch…"),
+        ("newColorGroup", "New Color Group…"),
+        ("duplicate", "Duplicate Swatch"),
+        ("merge", "Merge Swatches"),
+        ("delete", "Delete Swatch"),
+        ("editGroup", "Edit or Apply Color Group…"),
+        ("ungroup", "Ungroup Color Group"),
+        ("groupOptions", "Color Group Options…"),
+        ("selectUnused", "Select All Unused"),
+        ("addUsedColors", "Add Used Colors"),
+        ("addSelectedColors", "Add Selected Colors"),
+        ("sortByName", "Sort by Name"),
+        ("sortByKind", "Sort by Kind"),
+        ("showFind", "Show Find Field"),
+        ("showRecent", "Show Recent Colors"),
+        ("options", "Swatch Options…"),
+        ("spotColors", "Spot Colors…"),
+    ];
+    let views = View::ALL.into_iter().map(|(v, label)| (view_ref(v), label));
+    crate::panels::name_rows(states, names.into_iter().map(|(row, label)| (CommandRef::new(id(row)), label)).chain(views));
 }
 
 /// Runs panel menu row `id` (`ui.swatches.<row>`); `None` for another panel's id.
