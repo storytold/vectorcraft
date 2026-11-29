@@ -55,6 +55,13 @@ pub struct Interaction {
     pub keep_on_switch: bool,
 }
 
+impl Interaction {
+    /// The active tool began it (a drag).
+    pub fn by_tool(&self) -> bool {
+        self.tool
+    }
+}
+
 /// An interaction that a command from outside the tool set aside while it runs
 /// ([`crate::Session::outside_interaction`]).
 #[derive(Debug)]
