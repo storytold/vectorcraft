@@ -39,7 +39,7 @@ pub(crate) mod panes;
 mod quick_pen_bar;
 mod raster;
 pub(crate) mod rulers;
-mod selection;
+pub(crate) mod selection;
 mod selection_widgets;
 pub(crate) mod task_bar;
 mod tool_adapter;

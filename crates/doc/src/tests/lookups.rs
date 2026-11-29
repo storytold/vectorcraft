@@ -579,3 +579,32 @@ fn nearest_finder_reads_one_path_per_object() {
     assert_eq!(path_lookups() - lookups, 0, "lookups by id");
     assert_eq!(tree_walks() - walks, 0, "walks of the tree");
 }
+
+/// `Document::node` reads a node from the lookup cache without copying its index path, in nested groups and after
+/// objects were removed, and finds what a walk finds: 10,000 objects looked up one at a time copy no path.
+#[test]
+fn node_lookups_copy_no_index_path() {
+    let (mut d, ids) = squares(10_000);
+    let layer = d.layers[0].id;
+    let mut nested = vec![];
+    for g in 0..50 {
+        let kids: Vec<Arc<Node>> = (0..4)
+            .map(|_| {
+                let id = d.alloc_id();
+                nested.push(id);
+                Arc::new(Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art()))
+            })
+            .collect();
+        let (gid, inner) = (d.alloc_id(), d.alloc_id());
+        d.insert(Some(layer), g, Node::group(gid, vec![Arc::new(Node::group(inner, kids))])).unwrap();
+    }
+    d.remove_many(&ids[..100]).unwrap();
+    d.node(layer);
+    let copies = path_copies();
+    let found = ids[100..].iter().chain(&nested).filter(|id| d.node(**id).is_some_and(|n| n.id == **id)).count();
+    assert_eq!(found, ids.len() - 100 + nested.len());
+    assert_eq!(path_copies() - copies, 0, "index paths copied");
+    assert!(ids[..100].iter().all(|id| d.node(*id).is_none()), "removed objects are not found");
+    agree(&d, &ids[..200], "after remove_many");
+    agree(&d, &nested, "nested");
+}
