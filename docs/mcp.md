@@ -5179,7 +5179,9 @@ already walks Image Trace. Short agent entry points:
   `paint.setFill` and `paint.setStroke` (solid, none, gradient or pattern) and `paint.invert` and `paint.complement`
   on a solid color change that object's fill or stroke for this instance only when `ids`, `id` and `item` are omitted.
   `transparency.set` with opacity and/or blend does the same when `ids`, `id` and `item` are omitted; with `ids` or
-  `id` it edits those objects, so the instance's id changes the instance. `appearance.copyFrom` takes the source's
+  `id` it edits those objects, so the instance's id changes the instance. `transparency.info` without `ids` or `id`
+  reports that object's opacity and blend mode for this instance, with the instance's isolate and knockout values; with
+  the instance's id it reports the instance. `appearance.copyFrom` takes the source's
   fill and stroke (including a gradient or pattern) for this instance only when `ids` is omitted and `reverse`,
   `append` and `defaultsOnly` are false or omitted, and only for each paint the Eyedropper Options pick up and
   apply; a paint disabled in either tree stays as it was. With `ids`, and `reverse` false or omitted, it copies
