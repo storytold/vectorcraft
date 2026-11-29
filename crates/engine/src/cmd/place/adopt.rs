@@ -5,13 +5,16 @@
 //! defines differently keeps its colour, unlinked. Text styles are left as they are: the art carries
 //! its own formatting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, PatternDef, Symbol};
 
+use super::super::clipboard::SymbolOptions;
+use super::super::compositefonts::{CompositeImport, node_families, plan_import};
+use super::super::Result;
 use super::unique_name;
 
 /// Visit `n` and every descendant (children and opacity-mask art) mutably.
@@ -220,14 +223,64 @@ fn brush_art(b: &mut Brush) -> Vec<&mut Node> {
     }
 }
 
+/// Remap only incoming users before resource equality decides whether to share or copy.
+/// A symbol whose new font alias forces a copy keeps its existing pixel/export options.
+fn remap_composite_families(
+    src: &Document,
+    nodes: &mut [Node],
+    used: &Used,
+    brushes: &mut [Brush],
+    plan: &CompositeImport,
+) -> (Document, BTreeSet<String>) {
+    let mut staged = src.clone();
+    for node in nodes.iter_mut() {
+        each_mut(node, &mut |node| {
+            node_families(node, &mut |family| { plan.rename(family); });
+        });
+    }
+    let mut changed_symbols = BTreeSet::new();
+    for symbol in staged.symbols.iter_mut().filter(|symbol| used.symbols.contains(&symbol.name)) {
+        let mut changed = false;
+        each_mut(Arc::make_mut(&mut symbol.art), &mut |node| {
+            node_families(node, &mut |family| { changed |= plan.rename(family); });
+        });
+        if changed {
+            changed_symbols.insert(symbol.name.clone());
+        }
+    }
+    for pattern in staged.patterns.iter_mut().filter(|pattern| used.patterns.contains(&pattern.name)) {
+        for art in &mut pattern.art {
+            each_mut(Arc::make_mut(art), &mut |node| {
+                node_families(node, &mut |family| { plan.rename(family); });
+            });
+        }
+    }
+    for brush in brushes.iter_mut().filter(|brush| used.brushes.contains(&brush.name)) {
+        for art in brush_art(brush) {
+            each_mut(art, &mut |node| {
+                node_families(node, &mut |family| { plan.rename(family); });
+            });
+        }
+    }
+    (staged, changed_symbols)
+}
+
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
 /// `nodes` at the names they got.
-pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node]) {
+pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
     let mut used = Used::default();
+    let composites = !src.composite_fonts.is_empty();
+    let mut families = BTreeSet::new();
+    let mut note_family = |name: &mut String| {
+        families.insert(name.to_lowercase());
+    };
     for n in nodes.iter_mut() {
         refs(n, &mut |r| used.note(r));
+        if composites {
+            each_mut(n, &mut |node| node_families(node, &mut note_family));
+        }
     }
-    let src_brushes = vectorcraft_brush::library(src);
+    let mut src_brushes = vectorcraft_brush::library(src);
     // Symbol, pattern and brush art and tint swatches can use more resources (the lists grow while
     // they are walked).
     let (mut si, mut pi, mut wi, mut bi) = (0, 0, 0, 0);
@@ -254,8 +307,22 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node]) {
         }
         for mut a in art {
             refs(&mut a, &mut |r| used.note(r));
+            if composites {
+                each_mut(&mut a, &mut |node| node_families(node, &mut note_family));
+            }
         }
     }
+    let fonts = src.composite_fonts.iter().filter(|font| families.contains(&font.name.to_lowercase())).cloned().collect::<Vec<_>>();
+    // All representability/validation errors precede incoming or destination mutation.
+    let plan = if fonts.is_empty() { None } else { Some(plan_import(fonts, families, dst, cmd)?) };
+    let staged;
+    let mut changed_symbols = BTreeSet::new();
+    let src = if let Some(plan) = &plan {
+        (staged, changed_symbols) = remap_composite_families(src, nodes, &used, &mut src_brushes, plan);
+        &staged
+    } else {
+        src
+    };
 
     let images = names(&used.images, |k| src.images.get(k), |k| dst.images.get(k), |a, b| a == b, |c| dst.images.contains_key(c));
     // Symbol and pattern art copied in takes ids of `dst`, so their art is compared by what it
@@ -330,6 +397,9 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node]) {
         unshare(&mut brushes, &bru, &used.brushes, |c| dst_brushes.iter().any(|b| b.name == c));
     }
 
+    if let Some(plan) = plan {
+        dst.composite_fonts = plan.combined.into();
+    }
     let mut rename = |r: Ref| {
         let (map, k) = match r {
             Ref::Image(k) => (&images, k),
@@ -375,6 +445,9 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node]) {
             // The art takes ids of `dst`: those of `src` may name objects of `dst` already.
             def.art = Arc::new(dst.reid(&def.art));
             dst.symbols.push(def);
+            if changed_symbols.contains(old) {
+                SymbolOptions::of(src, old).give(dst, new);
+            }
         }
     }
     for (old, new) in copies(&patterns) {
@@ -406,4 +479,5 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node]) {
             dst.swatches.push(w);
         }
     }
+    Ok(())
 }

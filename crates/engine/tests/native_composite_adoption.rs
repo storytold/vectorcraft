@@ -379,3 +379,82 @@ fn native_composite_preview_fonts_follow_cancel_replacement_commit_and_undo() {
         assert_eq!(CompositeFont::named(&document(&session).composite_fonts, &held.name), Some(&held));
     }
 }
+
+#[test]
+fn native_composite_alias_forced_symbol_copy_keeps_all_symbol_options() {
+    use vectorcraft_engine::cmd::clipboard::Clipboard;
+
+    let _context = FontContext::hold();
+    let dir = TempDir::new("native-composite-symbol");
+    let path = dir.join("symbol-lettering.vectorcraft");
+    let incoming = CompositeFont::new("NativeAdoptionSymbolFont", "Source Sans 3", "Regular");
+    let mut builder = Session::new();
+    builder.add_document(font_document(&incoming), None);
+    let mut text_id = None;
+    document(&builder).layers[0].walk(&mut |node| {
+        if matches!(&node.kind, NodeKind::Text(_)) {
+            assert!(text_id.replace(node.id).is_none(), "CONTROL: exactly one source lettering object");
+        }
+    });
+    let symbol = "NativeAdoptionLetteringSymbol";
+    builder.execute("symbol.new", &json!({
+        "name": symbol, "ids": [text_id.unwrap().0], "registration": 0, "exportType": "graphic",
+        "nineSlice": true, "nineSliceGuides": [0.2, 0.3, 0.25, 0.15], "alignToPixelGrid": true
+    })).unwrap();
+    let source = write_native(&path, document(&builder));
+    let options = Clipboard::from_document(&source).symbol_options.get(symbol).unwrap().clone();
+    assert!(options.size.is_some(), "CONTROL: the real symbol constructor recorded its natural size");
+    assert_eq!(options.registration, vectorcraft_doc::SymbolRegistration(0));
+    assert_eq!(options.export_type, vectorcraft_doc::SymbolExportType::Graphic);
+    assert_eq!(options.nine_slice, vectorcraft_doc::SymbolNineSlice::new(0.2, 0.3, 0.25, 0.15));
+    assert!(options.pixel_aligned);
+
+    for linked in [false, true] {
+        let mut target = source.clone();
+        let index = target.composite_fonts.iter().position(|font| CompositeFont::same_name(&font.name, &incoming.name)).unwrap();
+        target.composite_fonts[index].parts.roman.size = 125.0;
+        let held_font = target.composite_fonts[index].clone();
+        assert_eq!(target.symbols, source.symbols, "CONTROL: identical symbol names and art before only the font meaning changes");
+        let mut session = Session::new();
+        session.add_document(target, None);
+        let before = document(&session).clone();
+        let held_options = Clipboard::from_document(&before).symbol_options.get(symbol).unwrap().clone();
+        assert_eq!(held_options, options, "CONTROL: options also match; the font alias alone must force the new copy");
+
+        let id = place(&mut session, &path, linked);
+        let mut used_symbols = Vec::new();
+        document(&session).node(id).unwrap().walk(&mut |node| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &node.kind {
+                used_symbols.push(symbol.clone());
+            }
+        });
+        assert_eq!(used_symbols.len(), 1);
+        let copied_name = &used_symbols[0];
+        assert_ne!(copied_name.as_str(), symbol, "the import must not reuse art whose same family name has a different meaning here");
+        let copied = document(&session).symbols.iter().find(|definition| &definition.name == copied_name).unwrap();
+        let mut families = Vec::new();
+        copied.art.walk(&mut |node| {
+            if let NodeKind::Text(text) = &node.kind {
+                families.extend(text.runs.iter().filter(|run| run.text == "Ab").map(|run| run.style.font_family.clone()));
+            }
+        });
+        assert_eq!(families.len(), 1);
+        assert!(!CompositeFont::same_name(&families[0], &incoming.name));
+        let adopted = CompositeFont::named(&document(&session).composite_fonts, &families[0]).unwrap();
+        assert_eq!((&adopted.parts, &adopted.custom), (&incoming.parts, &incoming.custom));
+        let after = Clipboard::from_document(document(&session));
+        assert_eq!(after.symbol_options.get(copied_name), Some(&options), "the alias-forced copy preserves all five option fields");
+        assert_eq!(after.symbol_options.get(symbol), Some(&held_options));
+        assert_eq!(CompositeFont::named(&document(&session).composite_fonts, &incoming.name), Some(&held_font));
+        assert_eq!(
+            document(&session).symbols.iter().find(|definition| definition.name == symbol),
+            before.symbols.iter().find(|definition| definition.name == symbol)
+        );
+        for layer in &before.layers {
+            for child in layer.children().unwrap() {
+                assert_eq!(document(&session).node(child.id), Some(child.as_ref()), "existing destination art remains exact");
+            }
+        }
+        assert_eq!(document(&session).symbols.len(), before.symbols.len() + 1);
+    }
+}
