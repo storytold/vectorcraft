@@ -212,7 +212,8 @@ pub(super) fn face(rings: &[&Ring], points: &[Vec<Point>], step: &Along, budget:
 /// takes). `ends` are the corners of the whole edges at `near` and at `far` (projected, where each
 /// starts and ends on all of `span`), so that a piece follows the curve the whole edge does, as the
 /// cap's edge it meets. An edge without its outline stays straight. `None` when neither edge is
-/// curved.
+/// curved. With `triangle`, return only half 0 (`a`, `a'`, `b'`) or half 1 (`a`, `b'`, `b`),
+/// keeping that half's profile curve and a straight shared diagonal from `a` to `b'`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wall(
     span: &Span,
@@ -221,6 +222,7 @@ pub(super) fn wall(
     quad: &[Point],
     near: Option<&Along>,
     far: Option<&Along>,
+    triangle: Option<usize>,
     budget: &mut Budget,
 ) -> Option<PathData> {
     let [a, a2, b2, b] = <[Point; 4]>::try_from(quad).ok()?;
@@ -231,21 +233,25 @@ pub(super) fn wall(
         finite.then_some(Whole { t: (span.t0, span.t1), d })
     };
     let [near_ends, far_ends] = ends;
-    let front = near.and_then(|near| piece(near, span, t0, t1, (t1, t0), a, a2, whole(near, near_ends), budget));
-    let back = far.and_then(|far| piece(far, span, t1, t0, (t0, t1), b2, b, whole(far, far_ends), budget));
+    let front = near.filter(|_| triangle != Some(1)).and_then(|near| piece(near, span, t0, t1, (t1, t0), a, a2, whole(near, near_ends), budget));
+    let back = far.filter(|_| triangle != Some(0)).and_then(|far| piece(far, span, t1, t0, (t0, t1), b2, b, whole(far, far_ends), budget));
     if front.is_none() && back.is_none() {
         return None;
     }
     let mut path = BezPath::new();
     path.move_to(a);
-    match front {
-        Some(curves) => curves.iter().for_each(|c| path.curve_to(c.p1, c.p2, c.p3)),
-        None => path.line_to(a2),
+    if triangle != Some(1) {
+        match front {
+            Some(curves) => curves.iter().for_each(|c| path.curve_to(c.p1, c.p2, c.p3)),
+            None => path.line_to(a2),
+        }
     }
     path.line_to(b2);
-    match back {
-        Some(curves) => curves.iter().for_each(|c| path.curve_to(c.p1, c.p2, c.p3)),
-        None => path.line_to(b),
+    if triangle != Some(0) {
+        match back {
+            Some(curves) => curves.iter().for_each(|c| path.curve_to(c.p1, c.p2, c.p3)),
+            None => path.line_to(b),
+        }
     }
     path.close_path();
     Some(PathData::from_bezpath(&path))

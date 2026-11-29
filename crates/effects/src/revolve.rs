@@ -103,6 +103,7 @@ pub fn revolve_options(p: &Value) -> Revolve {
         light_softness: num(p, "lightSoftness", 0.0) / 100.0,
         ambient: num(p, "ambient", 25.0) / 100.0,
         shade: flag(p, "shade", true),
+        material: crate::solids::material::read(p),
         smooth_shading: true,
         cap_ends: flag(p, "cap", true),
         fill_rule: FillRule::NonZero,
@@ -316,9 +317,10 @@ fn paint_copies(faces: usize, paint: &Paint) -> usize {
     faces.saturating_mul(4).saturating_mul(paint_bytes(paint))
 }
 
-/// Do Revolve's `options` light its surface with colored lights?
+/// Do Revolve's `options` light its surface with colored lights, or with a material other than the
+/// default, which also shades in RGB?
 fn colored(options: &Revolve) -> bool {
-    options.light_color != [1.0; 3] || options.lights.is_some()
+    options.light_color != [1.0; 3] || options.lights.is_some() || (options.shade && !options.material.is_default())
 }
 
 /// Do Revolve's `faces` in `paint` lie over an underlay of themselves ([`sealed_run`])? Under
@@ -382,6 +384,7 @@ pub(crate) fn validate_params_of(id: &str, p: &Value) -> Result<(), String> {
     validate_revolve_params(p)?;
     crate::solids::graphics::validate(id, p)?;
     crate::solids::wireframe::validate_render(id, p)?;
+    crate::solids::material::validate(id, p)?;
     if id == CLASSIC_REVOLVE {
         classic::validate(p)?;
     }
@@ -487,6 +490,8 @@ fn group_shadow(
 /// Geometry does ([`crate::solids::classic::surface`]). The last two values are whether the faces
 /// go over an underlay of themselves ([`seals`]): the caller seals them ([`sealed_surface`],
 /// [`sealed_runs`]) in the order it draws them; and whether the faces were left out.
+/// A surface painted with a pattern takes no material highlight: a white coverage paint does not
+/// keep the transparency of the pattern's tiles.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn surface(
     doc: Option<&Document>,
@@ -551,6 +556,16 @@ fn surface(
     if copies.surfaces > MAX_PAINT_COPIES {
         return None;
     }
+    // Under a material's highlight the faces are drawn opaque under one mask of a transparent
+    // paint's coverage ([`crate::lighting::opaque_surface_paint`]), so the faces and their
+    // highlights take that coverage once.
+    let (paint, mask) = if options.shade && !options.material.is_default() {
+        crate::lighting::opaque_surface_paint(&paint, || {
+            faces.iter().filter_map(|f| f.path().bounds()).reduce(|a, b| a.union(b)).unwrap_or(Rect::ZERO)
+        })
+    } else {
+        (paint, None)
+    };
     let order = crate::solids::surface_order(faces.iter().map(|f| (f.points.as_slice(), f.plane, f.depth)));
     let faces = in_order(faces, &order);
     let graphics = crate::solids::mapped_graphics(&merged_params(&fx.id, &fx.params));
@@ -600,11 +615,14 @@ fn surface(
                     illumination: f.illumination,
                     light_gradient: f.light_gradient,
                     rgb_gradient: f.rgb_gradient,
+                    highlight: f.highlight,
                 })
                 .collect();
             (faces, keys)
         }
     };
+    // A material's highlight goes over each face and the parts of graphics drawn on it.
+    let lights: Vec<_> = faces.iter().map(|face| (face.path.clone(), face.highlight)).collect();
     let children = faces
         .into_iter()
         .map(|face| {
@@ -667,9 +685,25 @@ fn surface(
     } else {
         children
     };
+    let children = children
+        .into_iter()
+        .zip(lights)
+        .map(|(face, (path, highlight))| {
+            if highlight.is_none() || matches!(paint, Paint::Pattern { .. }) {
+                return face;
+            }
+            let face = Arc::unwrap_or_clone(face);
+            Arc::new(crate::lighting::highlighted(n.id, face, &path, SEAM_WIDTH, highlight))
+        })
+        .collect();
     let mut group = Node::group(n.id, children);
     group.opacity = opacity;
     group.blend = blend;
+    if let Some(mask) = mask {
+        let bounds = group.visual_bounds().unwrap_or(Rect::ZERO).inflate(1.0, 1.0);
+        let coverage = Node::path(n.id, vectorcraft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
+        group.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(coverage, true)));
+    }
     Some((keys, group, kept, seal, false))
 }
 
@@ -689,13 +723,14 @@ fn sealed_surface(id: NodeId, surface: Node, seal: bool) -> Node {
 /// order with its part; the part is cut to its face's outline ([`crate::solids::graphics::surface_parts`]),
 /// so the clip keeps it. `None` when [`crate::lighting::underlay`] does not take the faces.
 fn sealed_run(id: NodeId, run: &[Arc<Node>]) -> Option<Node> {
-    let faces: Vec<Arc<Node>> = run
-        .iter()
-        .map(|face| match &face.kind {
-            NodeKind::Group { children, clip: false } => children.first().cloned(),
-            _ => Some(face.clone()),
-        })
-        .collect::<Option<_>>()?;
+    let facet = |face: &Arc<Node>| {
+        let mut facet = face.clone();
+        while let NodeKind::Group { children, clip: false } = &facet.kind {
+            facet = children.first()?.clone();
+        }
+        Some(facet)
+    };
+    let faces: Vec<Arc<Node>> = run.iter().map(facet).collect::<Option<_>>()?;
     if faces.is_empty() {
         return None;
     }
@@ -882,6 +917,21 @@ fn surface_meshes(
     (paint, opacity, member): (&Paint, f32, f32),
     graphics: bool,
 ) -> Result<Vec<crate::SolidMesh>, String> {
+    let material = crate::solids::material::of(&fx.id, &merged_params(&fx.id, &fx.params));
+    surface_meshes_of(path, rule, b, fx, options, (paint, opacity, member), graphics)
+        .map(|meshes| meshes.into_iter().map(|m| crate::SolidMesh { material, ..m }).collect())
+}
+
+/// [`surface_meshes`] in the default material.
+fn surface_meshes_of(
+    path: &PathData,
+    rule: FillRule,
+    b: Rect,
+    fx: &Effect,
+    options: Revolve,
+    (paint, opacity, member): (&Paint, f32, f32),
+    graphics: bool,
+) -> Result<Vec<crate::SolidMesh>, String> {
     let color = crate::solids::mesh_color(paint, opacity * member);
     let list: Vec<crate::MappedGraphic> = if graphics && fx.id == REVOLVE && options.map_surface {
         crate::solids::mapped_graphics(&merged_params(&fx.id, &fx.params)).into_iter().filter(|g| g.face == crate::PlanarFace::Front).collect()
@@ -922,7 +972,7 @@ fn surface_meshes(
     if !side.is_empty() {
         let graphics =
             crate::MeshGraphics { face: crate::PlanarFace::Front, graphics: list, center: Point::ZERO, art, opacity, object: member.clamp(0.0, 1.0) };
-        out.push(crate::SolidMesh { mesh: side, color, graphics: Some(graphics) });
+        out.push(crate::SolidMesh { graphics: Some(graphics), ..crate::SolidMesh::plain(side, color) });
     }
     Ok(out)
 }

@@ -36,6 +36,7 @@ pub(crate) fn options(p: &Value) -> Revolve {
         smooth_shading: false,
         lights: None,
         light_color: [1.0; 3],
+        material: vectorcraft_three_d::Material::DEFAULT,
         map_surface: !map_art::surface_maps(p).is_empty(),
         ..super::revolve_options(p)
     }

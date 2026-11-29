@@ -1406,3 +1406,127 @@ fn export_3d_object_state_is_worked_out_once_per_revision() {
     painted_text(&mut app, show);
     assert_eq!(app.canvas.three_d_exportable, Some((key(&app), false)));
 }
+
+/// The Materials tab's Properties show Roughness and Metallic, and a change of them is one undo
+/// step that writes the effect's `material`.
+#[test]
+fn the_materials_tab_sets_roughness_and_metallic_in_one_undo_step() {
+    let (mut app, ctx) = materials_app();
+    ctx.enable_accesskit();
+    let nodes = controls(&mut app, &ctx);
+    named(&nodes, "Roughness");
+    named(&nodes, "Metallic");
+    let history = undo_len(&app);
+    let before = begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("material", json!({"roughness": 0.3, "metallic": 0.6}))]);
+    commit(&mut app, GESTURE, before);
+    assert_eq!(undo_len(&app), history + 1);
+    assert_eq!(effect(&app).1["material"], json!({"roughness": 0.3, "metallic": 0.6}));
+}
+
+fn selected_materials(app: &VectorcraftApp) -> Vec<Value> {
+    let st = app.session.active().unwrap();
+    st.selection
+        .objects
+        .iter()
+        .map(|id| {
+            let t = super::find(st.doc.node(*id).unwrap()).unwrap();
+            let material = vectorcraft_effects::merged_params(&t.effect, &t.params)["material"].clone();
+            json!({"roughness": material.get("roughness").and_then(Value::as_f64).unwrap_or(1.0),
+                "metallic": material.get("metallic").and_then(Value::as_f64).unwrap_or(0.0)})
+        })
+        .collect()
+}
+
+/// A Roughness and a Metallic the selected objects hold with different values are shown blank with their reset dots
+/// filled; a typed Roughness sets it on every object and keeps each object's Metallic.
+#[test]
+fn a_mixed_material_shows_its_defaults_and_sets_every_object() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let (mut app, _) = materials_app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"material": {"roughness": 0.5}}})).unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"material": {"roughness": 0.2, "metallic": 1.0}}})).unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.three_d.page = "materials".into();
+    let mut panel = Panel::new(app, show);
+    for name in ["Roughness", "Metallic"] {
+        assert!(panel.shows_role(name, Role::SLIDER));
+        assert_eq!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some(""), "a mixed {name} is shown blank");
+        assert!(panel.part_rect_role(name, Role::LABEL, craft::behavior::PartKey::new("reset")).is_some(), "{name} has a filled reset dot");
+    }
+    let history = undo_len(&panel.app());
+    let (fields, _) = mixed_settings(&panel.app());
+    assert!(fields.is_mixed("__materialRoughness"));
+    assert!(fields.is_mixed("__materialMetallic"));
+    panel.type_into("Roughness", "0.4");
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert_eq!(selected_materials(&panel.app()), vec![json!({"roughness": 0.4, "metallic": 0.0}), json!({"roughness": 0.4, "metallic": 1.0})]);
+    let (fields, _) = mixed_settings(&panel.app());
+    assert!(!fields.is_mixed("__materialRoughness"));
+    assert!(fields.is_mixed("__materialMetallic"));
+    assert_eq!(panel.value_role("Roughness", Role::SPIN_BUTTON).unwrap().parse::<f64>().unwrap(), 0.4);
+}
+
+/// Numeric entry commits once, unchanged entry does nothing, a slider drag commits on release,
+/// and the reset dot applies to every selected effect in one step.
+#[test]
+fn the_materials_sliders_commit_typing_dragging_and_resetting() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let (app, _) = materials_app();
+    let mut panel = Panel::new(app, show);
+    let history = undo_len(&panel.app());
+    let journal = panel.app().session.journal.len();
+    panel.type_into("Roughness", "0.3");
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert_eq!(effect(&panel.app()).1["material"], json!({"roughness": 0.3, "metallic": 0.0}));
+    {
+        let app = panel.app();
+        let commands = app.session.journal.since(journal);
+        assert_eq!(commands.len(), 1, "typing commits one command");
+        assert_eq!(commands[0].0, "effect.setParams");
+    }
+    let params = effect(&panel.app()).1;
+    panel.type_into("Roughness", "0.3");
+    assert_eq!(undo_len(&panel.app()), history + 1, "typing the same value adds no undo step");
+    assert_eq!(effect(&panel.app()).1, params);
+
+    let from = panel.rect_role("Metallic", Role::SLIDER).center();
+    panel.drag_hold_role("Metallic", Role::SLIDER, egui::vec2(10.0, 0.0));
+    for dx in [15.0, 20.0, 25.0] {
+        panel.frame_with(vec![egui::Event::PointerMoved(from + egui::vec2(dx, 0.0))]);
+        assert!(panel.app().session.in_interaction());
+        assert_eq!(undo_len(&panel.app()), history + 1, "a held drag adds no undo step");
+    }
+    let preview = effect(&panel.app()).1;
+    assert!(preview["material"]["metallic"].as_f64().unwrap() > 0.0);
+    panel.release();
+    assert_eq!(undo_len(&panel.app()), history + 2, "release records the whole drag once");
+    assert_eq!(effect(&panel.app()).1, preview);
+    assert!(!panel.app().session.in_interaction());
+
+    {
+        let mut app = panel.app();
+        let a = app.session.active().unwrap().selection.objects[0].0;
+        let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.inflate", "item": null, "params": {"material": {"roughness": 0.2, "metallic": 1.0}}}))
+            .unwrap();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    }
+    panel.frame();
+    let before = selected_materials(&panel.app());
+    let history = undo_len(&panel.app());
+    let reset = panel.part_rect_role("Roughness", Role::LABEL, craft::behavior::PartKey::new("reset")).unwrap();
+    panel.click_at(reset.center());
+    assert_eq!(undo_len(&panel.app()), history + 1, "reset is one step for the selection");
+    let after = selected_materials(&panel.app());
+    for (before, after) in before.iter().zip(after) {
+        assert_eq!(after["roughness"], 1.0);
+        assert_eq!(after["metallic"], before["metallic"]);
+    }
+}

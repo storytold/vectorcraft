@@ -216,11 +216,25 @@ pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase:
             let takes = vectorcraft_effects::default_params(&t.effect).unwrap_or(Value::Null);
             // A custom bevel's name and points go with `bevel` to the effects that take one.
             let custom_bevel = |k: &str| (k == BEVEL_NAME || k == BEVEL_PROFILE) && takes.get("bevel").is_some();
-            let params: Map<String, Value> = pending
+            let mut params: Map<String, Value> = pending
                 .iter()
                 .filter(|(k, _)| (takes.get(k.as_str()).is_some() || custom_bevel(k)) && (k.as_str() != "lights" || *same_lights))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
+            if takes.get(vectorcraft_effects::MATERIAL).is_some() {
+                let merged = vectorcraft_effects::merged_params(&t.effect, &t.params);
+                let mut material = merged[vectorcraft_effects::MATERIAL].as_object().cloned().unwrap_or_default();
+                let mut edited = false;
+                for (field, key, _) in materials::MATERIAL_KEYS {
+                    if let Some(value) = pending.get(field) {
+                        material.insert(key.into(), value.clone());
+                        edited = true;
+                    }
+                }
+                if edited {
+                    params.insert(vectorcraft_effects::MATERIAL.into(), Value::Object(material));
+                }
+            }
             (!params.is_empty())
                 .then(|| json!({"command": "effect.setParams", "params": {"ids": [id], "index": t.index, "item": t.item, "params": params}}))
         })
@@ -241,7 +255,15 @@ pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase:
 /// one-step `Set` commit. A cancel rolls back, except the ones that keep what was previewed: the
 /// document moved under the gesture, or the panel was removed (the gesture commits as one step).
 pub(crate) fn apply(app: &mut VectorcraftApp, params: &[Param], input: &DialogFields, events: &EditEvents<DialogFields>) {
-    let settings = |fields: &DialogFields| Value::Object(form::json_of(params, fields));
+    let settings = |fields: &DialogFields| {
+        let mut settings = form::json_of(params, fields);
+        for (field, _, _) in materials::MATERIAL_KEYS {
+            if let Some(value) = fields.number(field) {
+                settings.insert(field.into(), json!(value));
+            }
+        }
+        Value::Object(settings)
+    };
     // The one-step changes of a pass (several key presses in one frame) are one undo step, to where the last left them.
     let mut set = None;
     for event in events {
@@ -509,15 +531,26 @@ pub(crate) fn expand_as_wireframes(app: &mut VectorcraftApp) -> Result<(), Strin
 }
 
 /// Marks in `fields` (the first selected object's 3D effect) each setting that the 3D effect of
-/// another selected object has with another value. The rows then show it blank (a checkbox shows a
-/// dash), and an edit of it is a change sent to every effect. The light list (`lights`, where null
+/// another selected object has with another value, including each material property separately.
+/// An edit of a mixed setting applies to every effect. The light list (`lights`, where null
 /// is the single light) is left as it is.
 pub(crate) fn mark_mixed(app: &VectorcraftApp, fields: &mut DialogFields) {
     let Some(st) = app.session.active() else { return };
-    let mut effects =
+    let effects =
         st.selection.objects.iter().filter_map(|id| find(st.doc.node(*id)?)).map(|t| vectorcraft_effects::merged_params(&t.effect, &t.params));
-    let Some(first) = effects.next() else { return };
-    for other in effects {
+    let effects: Vec<_> = effects.collect();
+    for (field, key, default) in materials::MATERIAL_KEYS {
+        let mut values =
+            effects.iter().filter_map(|p| p.get(vectorcraft_effects::MATERIAL)).map(|m| m.get(key).and_then(Value::as_f64).unwrap_or(default));
+        if let Some(first) = values.next() {
+            fields.set(field, first);
+            if values.any(|v| v != first) {
+                fields.set_mixed(field);
+            }
+        }
+    }
+    let Some(first) = effects.first() else { return };
+    for other in effects.iter().skip(1) {
         let differing: Vec<&String> = other
             .as_object()
             .into_iter()

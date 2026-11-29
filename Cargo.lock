@@ -1833,6 +1833,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-pbr"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=186a229c8da8db5916f8a863dfd894f1879af735#186a229c8da8db5916f8a863dfd894f1879af735"
+dependencies = [
+ "craft-texture",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-pcraft-format"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=186a229c8da8db5916f8a863dfd894f1879af735#186a229c8da8db5916f8a863dfd894f1879af735"
@@ -2071,6 +2080,14 @@ dependencies = [
  "unicode-general-category",
  "unicode-linebreak",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "craft-texture"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=186a229c8da8db5916f8a863dfd894f1879af735#186a229c8da8db5916f8a863dfd894f1879af735"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -9089,6 +9106,7 @@ dependencies = [
 name = "vectorcraft-three-d"
 version = "0.25.0"
 dependencies = [
+ "craft-pbr",
  "proptest",
  "vectorcraft-geom 0.25.0",
  "vectorcraft-pathops 0.25.0",
