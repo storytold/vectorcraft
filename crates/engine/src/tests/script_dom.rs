@@ -193,6 +193,140 @@ fn ruler_origin_round_trips_without_moving_art() {
     assert!(failure(&mut s, "app.activeDocument.rulerOrigin = [1e12, 0];").contains("outside the canvas"));
 }
 
+/// A window on the document of [`doc`] that shows 300 × 200 pt around (200, 150) at 200%.
+fn window() -> WindowView {
+    WindowView {
+        center: vectorcraft_geom::Point::new(200.0, 150.0),
+        zoom: 2.0,
+        zoom_baseline: 1.0,
+        rotation: 0.0,
+        size: [600.0, 400.0],
+        screen_mode: 0,
+    }
+}
+
+/// Shows the active document in the window `v`.
+fn show(s: &mut Session, v: WindowView) {
+    let uid = s.active().unwrap().uid;
+    s.window_views = vec![((uid, 1), v)];
+}
+
+/// The window of the active document.
+fn shown(s: &Session) -> Option<WindowView> {
+    let uid = s.active().unwrap().uid;
+    s.window_views.iter().find(|((u, _), _)| *u == uid).map(|(_, v)| *v)
+}
+
+#[test]
+fn the_view_shows_the_part_of_the_document_its_window_shows() {
+    let (mut s, ..) = doc();
+    let none = "var v = app.activeDocument.views; vc.log(v.length); vc.log(v[0] === undefined); vc.log(0 in v); vc.log('a' in v);";
+    assert_eq!(log(&mut s, none), vec![json!(0), json!(true), json!(false), json!(false)], "a document without a window has no view");
+    show(&mut s, window());
+    // A rectangle drawn over the visible part of the document has the view's bounds.
+    let r = window().visible();
+    rect(&mut s, r.x0, r.y0, r.width(), r.height());
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument; var v = d.views[0]; vc.log(d.views.length); vc.log(v.typename);\
+         vc.log(v.parent === d); vc.log(v.bounds); var r = d.pageItems[0];\
+         vc.log(r.geometricBounds); vc.log(v.centerPoint); vc.log(r.position[0] + r.width / 2);\
+         vc.log(r.position[1] - r.height / 2);",
+    );
+    assert_eq!(out[..3], [json!(1), json!("View"), json!(true)]);
+    assert_eq!(out[3], out[4], "the view's bounds are the visible area");
+    assert_eq!(out[5], json!([out[6], out[7]]), "the centre is the middle of the visible area");
+    // Turning the view shows more of the document around the same centre.
+    show(&mut s, WindowView { rotation: 30.0, ..window() });
+    let turned = log(&mut s, "vc.log(app.activeDocument.views[0].bounds);");
+    let width = |b: &Value| b[2].as_f64().unwrap() - b[0].as_f64().unwrap();
+    assert!(width(&turned[0]) > width(&out[3]));
+    let names = log(&mut s, "var d = app.activeDocument; vc.log(String(d.views) + String(d.views[0]));");
+    assert_eq!(names, vec![json!("[Views][View]")]);
+    assert_eq!(log(&mut s, "var v = app.activeDocument.views; vc.log(0 in v); vc.log(1 in v);"), vec![json!(true), json!(false)]);
+    // A named engine keeps the views from an earlier run, but they are stale.
+    run(&mut s, "#targetengine keep\nvar vs = app.activeDocument.views, v = vs[0];").unwrap();
+    for member in ["String(vs)", "String(v)"] {
+        let e = failure(&mut s, &format!("#targetengine keep\n{member};"));
+        assert!(e.contains("Stale document"), "{member}: {e}");
+    }
+}
+
+#[test]
+fn setting_the_zoom_changes_the_view_without_an_undo_step() {
+    let (mut s, ..) = doc();
+    show(&mut s, window());
+    // Another document's window.
+    s.window_views.push(((u64::MAX, 1), window()));
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var v = app.activeDocument.views[0]; var b = v.bounds; v.zoom = 4; vc.log(v.zoom);\
+         vc.log(v.bounds[2] - v.bounds[0] < b[2] - b[0]); v.centerPoint = [100, 100]; vc.log(v.centerPoint);\
+         v.screenMode = ScreenMode.FULLSCREEN; vc.log(v.screenMode);",
+    );
+    assert_eq!(out, vec![json!(4), json!(true), json!([100, 100]), json!("ScreenMode.FULLSCREEN")]);
+    let now = shown(&s).unwrap();
+    assert!(now.zoom > window().zoom);
+    assert!(now.center != window().center && now.screen_mode != window().screen_mode);
+    assert_eq!(s.window_views[1].1.screen_mode, now.screen_mode, "the screen mode is the same in every window");
+    assert_eq!(s.window_views[1].1.zoom, window().zoom, "the zoom is each window's own");
+    assert_eq!(undo_steps(&s), steps, "a view change is not undoable");
+    // A bad value throws and leaves the view as it is.
+    let bad = [
+        ("v.zoom = 0;", "RangeError"),
+        ("v.zoom = 1000;", "RangeError"),
+        ("v.zoom = '2';", "TypeError"),
+        ("v.centerPoint = [1];", "TypeError"),
+        ("v.centerPoint = [1e12, 0];", "RangeError"),
+        ("v.screenMode = 'FULLSCREEN';", "TypeError"),
+    ];
+    for (bad, name) in bad {
+        let out = log(&mut s, &format!("var v = app.activeDocument.views[0]; try {{ {bad} vc.log('set'); }} catch (e) {{ vc.log(e.name); }}"));
+        assert_eq!(out, vec![json!(name)], "{bad}");
+        assert_eq!(shown(&s), Some(now), "{bad}");
+    }
+    // A run that fails after changing the view keeps the change.
+    failure(&mut s, "app.activeDocument.views[0].zoom = 1; throw new Error('stop');");
+    assert_eq!(shown(&s).map(|v| v.zoom), Some(1.0));
+}
+
+#[test]
+fn view_centers_stay_inside_the_canvas_after_coordinate_conversion() {
+    let (mut s, ..) = doc();
+    let origin = vectorcraft_geom::Point::new(3.0e6, 3.0e6);
+    s.edit("Move Artboard", |d, _| {
+        d.artboards[0].rect = vectorcraft_geom::Rect::from_origin_size(origin, (400.0, 300.0));
+        Ok(())
+    })
+    .unwrap();
+    show(&mut s, window());
+    let steps = undo_steps(&s);
+    for coordinates in ["ARTBOARDCOORDINATESYSTEM", "DOCUMENTCOORDINATESYSTEM"] {
+        let script_point = |p: vectorcraft_geom::Point| {
+            let y = if coordinates == "ARTBOARDCOORDINATESYSTEM" { p.y - origin.y } else { origin.y + 300.0 - p.y };
+            [p.x - origin.x, y]
+        };
+        for bound in [-MAX_COORD, MAX_COORD] {
+            for horizontal in [false, true] {
+                let point = |n| if horizontal { vectorcraft_geom::Point::new(n, 0.0) } else { vectorcraft_geom::Point::new(0.0, n) };
+                let before = shown(&s);
+                let [x, y] = script_point(point(bound + bound.signum()));
+                let source = format!(
+                    "app.coordinateSystem = CoordinateSystem.{coordinates}; var v = app.activeDocument.views[0]; \
+                     try {{ v.centerPoint = [{x}, {y}]; vc.log('set'); }} catch (e) {{ vc.log(e.name); }}"
+                );
+                assert_eq!(log(&mut s, &source), vec![json!("RangeError")], "{source}");
+                assert_eq!(shown(&s), before, "a rejected center leaves the view unchanged");
+                let [x, y] = script_point(point(bound));
+                log(&mut s, &format!("app.coordinateSystem = CoordinateSystem.{coordinates}; app.activeDocument.views[0].centerPoint = [{x}, {y}];"));
+                assert_eq!(shown(&s).unwrap().center, point(bound), "the canvas boundary is allowed");
+            }
+        }
+    }
+    assert_eq!(undo_steps(&s), steps);
+}
+
 #[test]
 fn page_item_properties_join_one_undo_step() {
     let (mut s, a, _) = doc();
@@ -220,6 +354,37 @@ fn page_item_properties_join_one_undo_step() {
     ] {
         assert!(failure(&mut s, source).contains(part), "{source}");
     }
+}
+
+/// `app.undo()` and `app.redo()` step through the run's own edits, and the run still ends as one
+/// undo step. They change nothing past the run's first edit or its last undone one.
+#[test]
+fn app_undo_and_redo_step_through_the_runs_edits() {
+    let (mut s, a, b) = doc();
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument; var i = d.pageItems[0]; var unnamed = i.name;\
+         app.undo(); app.redo();\
+         i.name = 'first'; i.opacity = 40;\
+         app.undo(); vc.log([i.name, i.opacity]);\
+         app.redo(); vc.log(i.opacity);\
+         app.redo(); vc.log(i.opacity);\
+         app.undo(); app.undo(); app.undo(); vc.log([i.name === unnamed, i.opacity]);\
+         vc.log(typeof app.undo());\
+         d.pageItems[1].name = 'kept';",
+    );
+    assert_eq!(out, vec![json!(["first", 100]), json!(40), json!(40), json!([true, 100]), json!("undefined")]);
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step for the run");
+    let st = s.active().unwrap();
+    let names: Vec<_> = [a, b].iter().map(|id| st.doc.node(*id).unwrap().name.clone()).collect();
+    assert!(names.contains(&Some("kept".to_string())) && !names.contains(&Some("first".to_string())), "{names:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let st = s.active().unwrap();
+    assert!(st.doc.node(a).is_some_and(|n| n.name.is_none()) && st.doc.node(b).is_some_and(|n| n.name.is_none()), "undoing the run");
+    let mut s = Session::new();
+    assert!(failure(&mut s, "app.undo();").contains("No active document"));
+    assert!(failure(&mut s, "app.redo();").contains("No active document"));
 }
 
 /// An opacity a graph mark already has still replaces the opacity another mark of its series left on
@@ -260,6 +425,71 @@ fn an_opacity_a_graph_mark_already_has_replaces_the_one_its_series_keeps() {
     assert_eq!(kept(&s), None);
 }
 
+/// A blend mode a graph mark or axis label already has still replaces the blend mode another object
+/// of its series or kind left on the graph, and is refused in a hidden or locked layer.
+#[test]
+fn a_blend_mode_a_graph_mark_or_label_already_has_replaces_the_one_the_graph_keeps() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4";
+    let r = s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let spec = |s: &Session| s.active().unwrap().doc.node(id).unwrap().extras().graph.as_deref().unwrap().clone();
+    let kept_mark = |s: &Session| spec(s).series_paints.first().and_then(|p| p.blend);
+    let kept_label = |s: &Session| spec(s).label_styles.values_rows.as_ref().and_then(|r| r.paint.blend);
+    let graph = s.active().unwrap().doc.node(id).unwrap().clone();
+    let group = graph.children().unwrap().iter().find(|c| c.extras().series_index == Some(0)).unwrap().clone();
+    let marks: Vec<NodeId> = group.children().unwrap().iter().map(|m| m.id).collect();
+    let axes = graph.children().unwrap().iter().find(|c| c.name.as_deref() == Some("Axes")).unwrap().clone();
+    // The value axis numbers come first among the Axes group's labels.
+    let labels: Vec<NodeId> = axes.children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id).collect();
+    s.execute("object.setProps", &json!({"id": marks[0].0, "blend": "Multiply"})).unwrap();
+    s.execute("object.setProps", &json!({"id": labels[0].0, "blend": "Screen"})).unwrap();
+    let both = (Some(vectorcraft_color::BlendMode::Multiply), Some(vectorcraft_color::BlendMode::Screen));
+    assert_eq!((kept_mark(&s), kept_label(&s)), both);
+    s.execute("object.setProps", &json!({"id": marks[1].0, "name": "mark"})).unwrap();
+    s.execute("object.setProps", &json!({"id": labels[1].0, "name": "label"})).unwrap();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    for (on, off) in [
+        (json!({"ids": [layer.0], "visible": false}), json!({"ids": [layer.0], "visible": true})),
+        (json!({"ids": [layer.0], "locked": true}), json!({"ids": [layer.0], "locked": false})),
+    ] {
+        s.execute("object.setProps", &on).unwrap();
+        for name in ["mark", "label"] {
+            let steps = undo_steps(&s);
+            let e = failure(&mut s, &format!("var m = app.activeDocument.pageItems.getByName('{name}'); m.blendingMode = m.blendingMode;"));
+            assert!(e.contains("Cannot edit"), "{on} {name}: {e}");
+            assert_eq!((kept_mark(&s), kept_label(&s)), both, "{on} {name}");
+            assert_eq!(undo_steps(&s), steps, "{on} {name}");
+        }
+        s.execute("object.setProps", &off).unwrap();
+    }
+    log(
+        &mut s,
+        "var p = app.activeDocument.pageItems; p.getByName('mark').blendingMode = BlendModes.NORMAL; p.getByName('label').blendingMode = BlendModes.NORMAL;",
+    );
+    assert_eq!((kept_mark(&s), kept_label(&s)), (None, None));
+}
+
+/// `app.redraw()` returns `undefined` and leaves the art and the undo history as they were.
+#[test]
+fn redraw_returns_and_changes_nothing() {
+    let (mut s, _, top) = doc();
+    let (art, steps) = (format!("{:?}", s.active().unwrap().doc.layers), undo_steps(&s));
+    assert_eq!(log(&mut s, "vc.log(typeof app.redraw()); vc.log(app.redraw(1, 'x') === undefined);"), vec![json!("undefined"), json!(true)]);
+    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), art);
+    assert_eq!(undo_steps(&s), steps);
+    // In a run in the app, edits before and after the calls still end as one undo step.
+    s.script_frames = true;
+    let source = "var i = app.activeDocument.pageItems[0]; i.opacity = 40; app.redraw(); i.opacity = 30; app.redraw();";
+    assert_eq!(s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap()["running"], true);
+    let ended = (0..10_000).find_map(|_| s.script_pump()).unwrap_or_else(|| panic!("the run did not end"));
+    ended.unwrap();
+    // The edit after the first call landed too: the opacity is below the 40% set before it.
+    assert!(s.active().unwrap().doc.node(top).unwrap().opacity < 0.4);
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
 /// Assigning an item the opacity it reports, rounded to four decimals, changes nothing.
 #[test]
 fn assigning_the_reported_opacity_changes_nothing() {
@@ -276,6 +506,51 @@ fn assigning_the_reported_opacity_changes_nothing() {
     log(&mut s, "app.activeDocument.pageItems[1].opacity = 50.00005;");
     assert!(s.active().unwrap().doc.node(a).unwrap().opacity > before, "the assigned opacity was applied");
     assert_eq!(undo_steps(&s), steps + 1);
+}
+
+/// `blendingMode` reads and sets the object's own blend mode as a `BlendModes` value; the mode it
+/// already has adds no undo step, and any other value throws and changes nothing.
+#[test]
+fn blending_mode_reads_and_sets_the_objects_blend_mode() {
+    let (mut s, a, b) = doc();
+    let blend = |s: &Session, id: NodeId| s.active().unwrap().doc.node(id).unwrap().blend;
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var i = app.activeDocument.pageItems[1]; vc.log(i.blendingMode);\
+         i.blendingMode = BlendModes.MULTIPLY; vc.log(i.blendingMode);\
+         vc.log([i.hasOwnProperty('blendingMode'), BlendModes.SATURATIONBLEND, BlendModes.COLORBLEND]);",
+    );
+    assert_eq!(out[..2], [json!("BlendModes.NORMAL"), json!("BlendModes.MULTIPLY")]);
+    assert_eq!(out[2], json!([true, "BlendModes.SATURATIONBLEND", "BlendModes.COLORBLEND"]));
+    assert_ne!(blend(&s, a), blend(&s, b), "only the assigned object changed");
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step for the run");
+    let (before, steps) = (blend(&s, a), undo_steps(&s));
+    log(&mut s, "var i = app.activeDocument.pageItems[1]; i.blendingMode = BlendModes.MULTIPLY; i.blendingMode = i.blendingMode;");
+    assert_eq!((blend(&s, a), undo_steps(&s)), (before, steps), "the mode the object has adds no step");
+    // Two modes the help page names with a suffix set the modes the Transparency panel calls Color
+    // and Saturation.
+    log(&mut s, "var p = app.activeDocument.pageItems; p[1].blendingMode = BlendModes.COLORBLEND; p[0].blendingMode = BlendModes.SATURATIONBLEND;");
+    assert_eq!((blend(&s, a).label(), blend(&s, b).label()), ("Color", "Saturation"));
+    let (before, steps) = (blend(&s, a), undo_steps(&s));
+    for value in
+        ["'BlendModes.SCREEN '", "'MULTIPLY'", "'Multiply'", "'BlendModes.multiply'", "'BlendModes.NOPE'", "5", "null", "ZOrderMethod.BRINGTOFRONT"]
+    {
+        // The error is caught in the script, so the run does not roll back and the mode read right
+        // after it is the one the setter left.
+        let out = log(
+            &mut s,
+            &format!(
+                "var i = app.activeDocument.pageItems[1], e = '';\
+                 try {{ i.blendingMode = {value}; }} catch (x) {{ e = String(x); }}\
+                 vc.log(e); vc.log(i.blendingMode);"
+            ),
+        );
+        let e = out[0].as_str().unwrap_or_default();
+        assert!(e.contains("blendingMode needs a BlendModes value"), "{value}: {e}");
+        assert_eq!(out[1], json!("BlendModes.COLORBLEND"), "{value}");
+        assert_eq!((blend(&s, a), undo_steps(&s)), (before, steps), "{value}");
+    }
 }
 
 #[test]
@@ -299,6 +574,41 @@ fn selection_assignment_is_atomic_across_invalid_items() {
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let e = failure(&mut s, "app.activeDocument.selection = app.documents[1].pageItems[0];");
     assert!(e.contains("Cannot select"), "{e}");
+}
+
+/// An index past the end of `pageItems` gives `undefined`, which does not clear the selection;
+/// `null` and `[]` do.
+#[test]
+fn assigning_an_index_past_the_end_to_the_selection_throws_and_keeps_it() {
+    let (mut s, a, _) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let caught = "var d = app.activeDocument, m = '';\
+                  try { d.selection = d.pageItems[99]; } catch (e) { m = e.name; }\
+                  vc.log(m); vc.log(d.selection.length);";
+    assert_eq!(log(&mut s, caught), vec![json!("TypeError"), json!(1)]);
+    assert_eq!(s.active().unwrap().selection.objects, vec![a]);
+    for clear in ["null", "[]"] {
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        log(&mut s, &format!("app.activeDocument.selection = {clear};"));
+        assert!(s.active().unwrap().selection.objects.is_empty(), "{clear}");
+    }
+}
+
+/// `controlBounds` takes in a direction point that lies past the curve; `visibleBounds` does not.
+#[test]
+fn control_bounds_take_in_direction_points_past_the_curve() {
+    let (mut s, _, _) = doc();
+    s.execute("path.create", &json!({"anchors": [{"x": 200, "y": 0, "out": [200, -100]}, {"x": 300, "y": 0, "in": [300, -100]}]})).unwrap();
+    let out = log(
+        &mut s,
+        "app.coordinateSystem = CoordinateSystem.ARTBOARDCOORDINATESYSTEM; var p = app.activeDocument.pageItems;\
+         vc.log(p[0].controlBounds); vc.log(p[0].visibleBounds); vc.log(p[2].controlBounds); vc.log(p[2].visibleBounds);",
+    );
+    let top = |v: &Value| v[1].as_f64().unwrap();
+    assert!((top(&out[0]) + 100.0).abs() < 1e-9, "{out:?}");
+    assert!(top(&out[1]) > -90.0, "{out:?}");
+    // A rectangle's direction points lie on its edges.
+    assert_eq!(out[2], out[3]);
 }
 
 #[test]
@@ -490,6 +800,17 @@ fn a_copy_that_cannot_be_placed_is_deleted() {
     assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
     // The refused copy leaves no undo step and does not change the document's step.
     assert_eq!((undo_steps(&s), s.active().unwrap().history.step()), (steps, step));
+    // Nor does it count toward the run's growth allowance: many refused copies stay within one
+    // that a few kept copies would pass.
+    crate::script::TEST_GROWTH.with(|g| g.set(Some(5)));
+    let r = run(
+        &mut s,
+        "var p = app.activeDocument.pageItems, n = p.length, g = p[0], t = p[n - 1], refused = 0;\
+         for (var k = 0; k < 20; k++) { try { t.duplicate(g, ElementPlacement.INSIDE); } catch (e) { refused++; } }\
+         vc.log(refused);",
+    );
+    crate::script::TEST_GROWTH.with(|g| g.set(None));
+    assert_eq!(r.unwrap()["log"], json!([20]));
 }
 
 #[test]
@@ -559,14 +880,14 @@ fn moving_the_last_path_out_of_a_compound_path_keeps_the_compound_path() {
          m[1].move(c, ElementPlacement.PLACEBEFORE); vc.log(d.pageItems.length);\
          vc.log([c.typename, c === d.pageItems[2]]);\
          var bad = []; for (var k in c) { try { c[k]; } catch (e) { bad.push(k + ': ' + e.message); } } vc.log(bad);\
-         vc.log([c.geometricBounds, c.visibleBounds, c.position, c.width, c.height]);\
+         vc.log([c.geometricBounds, c.visibleBounds, c.controlBounds, c.position, c.width, c.height]);\
          c.left = 5; c.top = 5; c.position = [1, 2]; c.width = 10; c.height = 10; vc.log(c.geometricBounds);",
     );
     let zeros = json!([0, 0, 0, 0]);
     assert_eq!(out[..3], [json!(3), json!(3), json!(["CompoundPathItem", true])]);
     // Every property `for`-`in` lists reads, and the emptied compound path has zero bounds that
     // moving or resizing leaves as they are.
-    assert_eq!(out[3..], [json!([]), json!([zeros, zeros, [0, 0], 0, 0]), zeros]);
+    assert_eq!(out[3..], [json!([]), json!([zeros, zeros, zeros, [0, 0], 0, 0]), zeros]);
     let doc = &s.active().unwrap().doc;
     assert!(doc.node(compound).is_some_and(|n| n.children().is_some_and(|c| c.is_empty())), "the compound path stays, empty");
     // Each path went directly above the compound path, the second above the first.
@@ -687,6 +1008,14 @@ fn file_new_takes_the_rows_of_a_grid_by_column() {
         let by_row = stored.clone().with_params(&json!({"artboardLayout": layout}), "file.new").unwrap();
         assert_eq!((by_row.rows, by_row.to_json()["artboardLayout"].get("rows")), (0, None), "{layout}");
     }
+    // A change of spacing alone leaves the stored columns as they are, so leaving the rows later
+    // gives the same grid with or without it.
+    let to_row = json!({"artboardLayout": {"layout": "gridByRow"}});
+    let plain = stored.clone().with_params(&json!({"artboards": 9}), "file.new").unwrap();
+    let spaced = stored.clone().with_params(&json!({"artboards": 9, "artboardLayout": {"spacing": 20}}), "file.new").unwrap();
+    assert_eq!((plain.grid_columns(), spaced.grid_columns()), (3, 3));
+    let (plain, spaced) = (plain.with_params(&to_row, "file.new").unwrap(), spaced.with_params(&to_row, "file.new").unwrap());
+    assert_eq!(plain.grid_columns(), spaced.grid_columns());
     let e = s.execute("file.new", &json!({"artboardLayout": {"layout": "gridByColumn", "rows": 0}})).unwrap_err().to_string();
     assert!(e.contains("rows must be 1 or more"), "{e}");
     for layout in ["gridByRow", "row", "column"] {
@@ -756,6 +1085,26 @@ fn an_edit_keeps_the_order_of_a_mixed_selection() {
     log(&mut s, "app.activeDocument.pageItems[2].duplicate();");
     let sel = &s.active().unwrap().selection;
     assert_eq!((sel.objects.clone(), sel.anchors.clone()), (before.objects, before.anchors));
+}
+
+/// A path with segments selected and no anchors gets the segments back, not every anchor.
+#[test]
+fn an_edit_keeps_a_path_with_only_a_segment_selected() {
+    let (mut s, a, b) = doc();
+    rect(&mut s, 200.0, 200.0, 20.0, 20.0);
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.segments", &json!({"id": b.0, "segments": [[0, 1]], "mode": "add"})).unwrap();
+    s.doc_mut().unwrap().selection.anchors.remove(&b);
+    let before = s.active().unwrap().selection.clone();
+    log(&mut s, "app.activeDocument.pageItems[2].duplicate();");
+    let sel = &s.active().unwrap().selection;
+    assert_eq!((&sel.objects, &sel.segments, sel.anchors.get(&a)), (&before.objects, &before.segments, before.anchors.get(&a)));
+    // The segment brings back its own two end points, as `select.segments` selects them, and none
+    // of the path's other anchors: the journaled restore selects none of them first.
+    assert_eq!(sel.anchors.get(&b).map(|k| k.len()), Some(2), "{sel:?}");
+    let restore = s.journal.iter().rev().find(|(id, _)| id == "select.anchorsMany").map(|(_, p)| p.clone()).unwrap();
+    let path = restore["items"].as_array().unwrap().iter().find(|i| i["id"] == json!(b.0)).cloned().unwrap();
+    assert_eq!(path["anchors"], json!([]), "{restore}");
 }
 
 #[test]
@@ -911,13 +1260,13 @@ fn a_startup_preset_alone_gives_its_first_size() {
 fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     let (mut s, _, _) = doc();
     for source in
-        ["app.activeDocument.pageItems[0].blendingMode;", "app.activeDocument.pageItems[0].uuid = 'x';", "app.activeDocument.pageItems[0].rotate(5);"]
+        ["app.activeDocument.pageItems[0].isIsolated;", "app.activeDocument.pageItems[0].uuid = 'x';", "app.activeDocument.pageItems[0].rotate(5);"]
     {
         assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
     }
     assert!(failure(&mut s, "app.activeDocument.layers = 1;").contains("Document.layers is not available yet"));
     // A deleted item or an earlier run's document is stale first.
-    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.blendingMode;");
+    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.isIsolated;");
     assert!(e.contains("Stale page item"), "{e}");
     run(&mut s, "#targetengine keep\nvar d = app.activeDocument;").unwrap();
     let e = failure(&mut s, "#targetengine keep\nd.layers;");
@@ -983,6 +1332,55 @@ fn a_document_preset_is_an_instance_of_its_class() {
     let mut s = Session::new();
     let out = log(&mut s, "var p = new DocumentPreset(); vc.log(p instanceof DocumentPreset); vc.log(p.typename); vc.log(p.width);");
     assert_eq!(out, vec![json!(true), json!("DocumentPreset"), json!(612)]);
+}
+
+/// The values the presets hold count against the run's heap, a value assigned again in place of
+/// the one before it.
+#[test]
+fn document_preset_values_are_bounded_by_the_runs_heap() {
+    use crate::script::TEST_ENGINE_HEAP;
+    TEST_ENGINE_HEAP.with(|h| h.set(Some(2 << 20)));
+    let mut s = Session::new();
+    // A title of 4,092 bytes, which with the loop counter stays within the 4,096 a title may have.
+    let big = "var s = 'a'; while (s.length < 4092) s += 'a';";
+    let again =
+        format!("#targetengine presets\n{big} var p = new DocumentPreset(); for (var k = 0; k < 1000; k++) p.title = s + k; vc.log(p.title.length);");
+    assert_eq!(log(&mut s, &again), vec![json!(4095)]);
+    let many = format!(
+        "#targetengine presets\n{big} var m = '';\
+         try {{ for (var k = 0; k < 2000; k++) {{ var p = new DocumentPreset(); p.title = s; }} }} catch (e) {{ m = e.name + ': ' + e.message; }}\
+         vc.log(k < 2000); vc.log(m);"
+    );
+    let out = log(&mut s, &many);
+    TEST_ENGINE_HEAP.with(|h| h.set(None));
+    assert_eq!(out[0], json!(true), "{out:?}");
+    assert!(out[1].as_str().unwrap().starts_with("RangeError: the DocumentPreset settings"), "{out:?}");
+}
+
+/// An array a preset holds counts a whole value for each element: presets that each hold a
+/// `documentBleedOffsetRect` of four numbers reach the run's heap after fewer presets than ones
+/// that each hold an eight-byte `title`, which counts one value and its text.
+#[test]
+fn document_preset_arrays_count_each_element_they_hold() {
+    use crate::script::TEST_ENGINE_HEAP;
+    let made = |assign: &str| {
+        TEST_ENGINE_HEAP.with(|h| h.set(Some(1 << 20)));
+        let mut s = Session::new();
+        let out = log(
+            &mut s,
+            &format!(
+                "#targetengine presets\nvar m = '';\
+                 try {{ for (var k = 0; k < 10000; k++) {{ var p = new DocumentPreset(); {assign} }} }} catch (e) {{ m = e.name + ': ' + e.message; }}\
+                 vc.log(k); vc.log(m);"
+            ),
+        );
+        TEST_ENGINE_HEAP.with(|h| h.set(None));
+        assert!(out[1].as_str().unwrap().starts_with("RangeError: the DocumentPreset settings"), "{assign}: {out:?}");
+        out[0].as_f64().unwrap()
+    };
+    let with_title = made("p.title = 'abcdefgh';");
+    let with_rect = made("p.documentBleedOffsetRect = [1, 2, 3, 4];");
+    assert!(with_rect < with_title, "{with_rect} presets with a rectangle, {with_title} with a title");
 }
 
 #[test]
@@ -1265,20 +1663,75 @@ fn wrappers_go_stale_after_delete_and_undo() {
     assert!(e.contains("Stale page item"), "{e}");
 }
 
+/// File › Revert loads objects with the ids they were saved with: an object or a layer read before
+/// the revert does not name the loaded one.
+#[test]
+fn objects_read_before_a_revert_are_stale_and_ones_read_after_are_the_loaded_ones() {
+    // `pageItems[0]` is the topmost object, the one made last.
+    let (mut s, _, b) = doc();
+    let dir = std::env::temp_dir().join(format!("vc-dom-revert-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("saved.vectorcraft");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    for read in ["i.name", "i.name = 'after'", "app.activeDocument.selection = i", "l.name"] {
+        let source = format!("var i = app.activeDocument.pageItems[0], l = i.parent; i.name = 'before'; vc.run('file.revert'); {read};");
+        let e = failure(&mut s, &source);
+        assert!(e.contains("Stale page item"), "{read}: {e}");
+    }
+    // Objects read after the revert are the loaded ones.
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pageItems; p[0].name = 'before'; vc.run('file.revert');\
+         app.activeDocument.pageItems[0].name = 'loaded'; vc.log(app.activeDocument.pageItems.length);",
+    );
+    assert_eq!(out, vec![json!(2)]);
+    assert_eq!(s.active().unwrap().doc.node(b).unwrap().name.as_deref(), Some("loaded"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wrappers_go_stale_after_revert() {
+    let (mut s, ..) = doc();
+    let folder = vectorcraft_testkit::TempDir::new("script-dom-revert");
+    let path = folder.join("saved's art.vectorcraft");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let held = "var d = app.activeDocument, i = d.pageItems[0], l = i.parent; i.name = 'changed'; vc.run('file.revert');";
+    let out = log(&mut s, &format!("{held} vc.log(d.pageItems.length); vc.log(d.pageItems[0] === i); vc.log(d.pageItems[0].parent === l);"));
+    assert_eq!(out, vec![json!(2), json!(false), json!(false)]);
+    for operation in [
+        "i.name",
+        "i.name = 'wrong'",
+        "l.name",
+        "i.move(d.pageItems[1], ElementPlacement.PLACEBEFORE)",
+        "d.pageItems[1].duplicate(i, ElementPlacement.PLACEBEFORE)",
+        "d.pageItems[1].move(l, ElementPlacement.PLACEATEND)",
+    ] {
+        let source = format!("{held} try {{ {operation}; vc.log('ran'); }} catch (e) {{ vc.log(e.message); }} vc.log(d.pageItems.length);");
+        assert_eq!(log(&mut s, &source), vec![json!("Stale page item"), json!(2)], "{operation}");
+    }
+}
+
 #[test]
 fn remove_all_refuses_locked_art_before_deleting_anything() {
     let (mut s, a, b) = doc();
     s.execute("object.setProps", &json!({"ids": [b.0], "locked": true})).unwrap();
-    let e = failure(&mut s, "app.activeDocument.pageItems.removeAll();");
-    assert!(e.contains(&b.0.to_string()), "{e}");
-    assert_eq!(s.active().unwrap().doc.layers[0].children().unwrap().len(), 2);
+    // The script catches the error and finds both objects still there before the run ends, so the
+    // run's own rollback cannot hide a deletion.
+    let caught = "var p = app.activeDocument.pageItems, m = '';\
+                  try { p.removeAll(); } catch (e) { m = e.message; }\
+                  vc.log(m); vc.log(p.length);";
+    let out = log(&mut s, caught);
+    assert!(out[0].as_str().unwrap().contains(&b.0.to_string()), "{out:?}");
+    assert_eq!(out[1], json!(2));
+    assert!(s.active().unwrap().doc.node(a).is_some() && s.active().unwrap().doc.node(b).is_some());
     s.execute("object.setProps", &json!({"ids": [b.0], "locked": false})).unwrap();
     // A locked object inside an unlocked group stops it too.
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
     s.execute("object.setProps", &json!({"ids": [b.0], "locked": true})).unwrap();
-    let e = failure(&mut s, "app.activeDocument.pageItems.removeAll();");
-    assert!(e.contains(&g.to_string()), "{e}");
+    let out = log(&mut s, caught);
+    assert!(out[0].as_str().unwrap().contains(&g.to_string()), "{out:?}");
+    assert_eq!(out[1], json!(3));
     assert!(s.active().unwrap().doc.node(b).is_some());
     s.execute("object.setProps", &json!({"ids": [b.0], "locked": false})).unwrap();
     let out = log(&mut s, "var p = app.activeDocument.pageItems; p.removeAll(); vc.log(p.length);");
@@ -1343,6 +1796,23 @@ fn remove_and_remove_all_refuse_art_on_a_locked_artboard() {
     assert_eq!(log(&mut s, editable), vec![json!([true, true, true])]);
     let out = log(&mut s, "var p = app.activeDocument.pageItems; p[1].remove(); p.removeAll(); vc.log(p.length);");
     assert_eq!(out, vec![json!(0)]);
+}
+
+#[test]
+fn text_frames_remove_all_refuses_type_on_a_locked_artboard() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let steps = undo_steps(&s);
+    let e = failure(&mut s, "app.activeDocument.textFrames.removeAll();");
+    assert!(e.contains(&format!("cannot delete objects on a locked artboard: {}", t.0)), "{e}");
+    assert!(s.active().unwrap().doc.node(t).is_some());
+    assert_eq!(undo_steps(&s), steps);
 }
 
 #[test]
@@ -1592,7 +2062,7 @@ fn unsupported_members_say_so() {
 
 /// A script that names each visible selected object after its place in `app.selection`, testing
 /// the members it uses with `hasOwnProperty` and `propertyIsEnumerable` first. A member that is not
-/// available yet, such as `blendingMode`, is read only when `hasOwnProperty` reports it, so it is
+/// available yet, such as `isIsolated`, is read only when `hasOwnProperty` reports it, so it is
 /// never read.
 const NAME_PICKED: &str = "\
     var picked = app.selection, k = picked.length, named = 0;\
@@ -1600,7 +2070,7 @@ const NAME_PICKED: &str = "\
     while (k--) {\
         var obj = picked[k];\
         var usable = obj.propertyIsEnumerable('name') && obj.hasOwnProperty('hidden') && !obj.hidden;\
-        if (obj.hasOwnProperty('blendingMode') && obj.blendingMode) usable = false;\
+        if (obj.hasOwnProperty('isIsolated') && obj.isIsolated) usable = false;\
         if (usable) { obj.name = 'picked ' + k; named += 1; }\
     }\
     if (picked.length && named < picked.length) alert('Some objects were skipped.');";
@@ -1679,9 +2149,9 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('blendingMode'), p.hasOwnProperty('rotate'), d.hasOwnProperty('layers'),\
+         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('rotate'), d.hasOwnProperty('layers'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
-         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('blendingMode')]);",
+         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
     );
     assert_eq!(out[0], json!([true, true, true, true, true, true, true]));
     // Members that are not available yet, unknown names and inherited ones are not the object's own.
@@ -1810,7 +2280,37 @@ fn a_collection_read_with_a_name_gives_the_named_object() {
     assert_eq!(out, vec![json!([true, "n", true, false, true]), json!([true, true, false]), json!(["Not found", "Not found"])]);
 }
 
-/// `opacity`, `hidden`, `locked` and the position and size setters on an object in a hidden or
+/// A collection read with a name that is the text of a number but not an array index, such as `-1`
+/// or `1.5`, gives the object of that name, and `undefined` when nothing has it; array indices stay
+/// positions, and `index` still takes a number as a position.
+#[test]
+fn a_collection_read_with_a_number_name_that_is_not_an_index_gives_the_named_object() {
+    let (mut s, a, b) = doc();
+    s.execute("object.setProps", &json!({"ids": [a.0], "name": "-1"})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [b.0], "name": "NaN"})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pageItems, m = [];\
+         vc.log([p['-1'] === p.getByName('-1'), '-1' in p, p[-1] === p.getByName('-1'), p.NaN === p.getByName('NaN'), 'NaN' in p]);\
+         vc.log([p['1.5'] === undefined, '1.5' in p, p[0].name, p['1'].name]);\
+         try { p.index(-1); } catch (e) { m.push(e.message); }\
+         var t = new DocumentPreset(); t.title = '1.5'; var d = app.documents.addDocument('Print', t);\
+         var ds = app.documents; vc.log([ds['1.5'] === d, '1.5' in ds, ds[1.5] === d, ds['-1'] === undefined, '-1' in ds]);\
+         try { ds.index(1.5); } catch (e) { m.push(e.message); }\
+         vc.log(m);",
+    );
+    assert_eq!(
+        out,
+        vec![
+            json!([true, true, true, true, true]),
+            json!([true, false, "NaN", "-1"]),
+            json!([true, true, true, true, false]),
+            json!(["Not found", "Not found"]),
+        ]
+    );
+}
+
+/// `opacity`, `blendingMode`, `hidden`, `locked` and the position and size setters on an object in a hidden or
 /// locked layer throw and the run changes nothing, while its name and note still change; an object
 /// that is hidden or locked itself takes them.
 #[test]
@@ -1830,6 +2330,7 @@ fn setters_refuse_art_in_a_hidden_or_locked_layer() {
         // `hidden` and `locked` are refused even when the value is the one the object has.
         for set in [
             "opacity = 50",
+            "blendingMode = BlendModes.MULTIPLY",
             "hidden = true",
             "hidden = false",
             "locked = true",
@@ -1851,9 +2352,9 @@ fn setters_refuse_art_in_a_hidden_or_locked_layer() {
         let out = log(
             &mut s,
             "var c = app.activeDocument.pageItems.getByName('closed'); c.note = 'n'; c.name = 'renamed'; c.opacity = c.opacity;\
-             vc.log([c.name, c.note, c.opacity]); c.name = 'closed'; c.note = '';",
+             c.blendingMode = c.blendingMode; vc.log([c.name, c.note, c.opacity, c.blendingMode]); c.name = 'closed'; c.note = '';",
         );
-        assert_eq!(out, vec![json!(["renamed", "n", 100])], "{on}");
+        assert_eq!(out, vec![json!(["renamed", "n", 100, "BlendModes.NORMAL"])], "{on}");
         s.execute("object.setProps", &off).unwrap();
     }
     s.execute("object.setProps", &json!({"ids": [a.0], "locked": true})).unwrap();
@@ -1861,9 +2362,11 @@ fn setters_refuse_art_in_a_hidden_or_locked_layer() {
     let out = log(
         &mut s,
         "var p = app.activeDocument.pageItems; p.getByName('locked').opacity = 50; p.getByName('free').opacity = 40;\
-         vc.log([p.getByName('locked').opacity, p.getByName('free').opacity]);",
+         p.getByName('locked').blendingMode = BlendModes.SCREEN; p.getByName('free').blendingMode = BlendModes.DARKEN;\
+         vc.log([p.getByName('locked').opacity, p.getByName('free').opacity, p.getByName('locked').blendingMode,\
+           p.getByName('free').blendingMode]);",
     );
-    assert_eq!(out, vec![json!([50, 40])]);
+    assert_eq!(out, vec![json!([50, 40, "BlendModes.SCREEN", "BlendModes.DARKEN"])]);
 }
 
 /// `name` takes a number or a Boolean as the text `String` gives it, and nothing else.
@@ -1898,7 +2401,8 @@ fn objects_of_the_object_model_print_their_class_and_name() {
 }
 
 /// `activeDocument`, `documents` and `selection` without `app.` read the application's members, and
-/// assigning one assigns the member: `selection` selects, `documents` keeps its value.
+/// assigning one assigns the member: `selection` selects, and `documents` keeps its value outside
+/// strict mode and throws a `TypeError` in strict mode code or with `#strict on`.
 #[test]
 fn the_application_members_can_be_named_without_app() {
     let (mut s, a, b) = doc();
@@ -1924,6 +2428,8 @@ fn the_application_members_can_be_named_without_app() {
     assert!(s.active().unwrap().selection.objects.is_empty());
     assert!(failure(&mut s, "activeDocument = 5;").contains("not a Document"));
     let e = failure(&mut s, "'use strict'; documents = 5;");
+    assert!(e.contains("TypeError") && e.contains("cannot assign to property 'documents': it has only a getter"), "{e}");
+    let e = failure(&mut s, "#strict on\ndocuments = 5;");
     assert!(e.contains("TypeError") && e.contains("cannot assign to property 'documents': it has only a getter"), "{e}");
     // With no document open, reading `activeDocument` throws as `app.activeDocument` does.
     let mut s = Session::new();

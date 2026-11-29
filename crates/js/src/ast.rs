@@ -250,6 +250,54 @@ pub enum Expr {
         arg: Option<ExprId>,
         delegate: bool,
     },
+    /// A class expression.
+    Class(Box<ClassDef>),
+    /// `super(arguments)` in a derived class's constructor.
+    SuperCall(Vec<ExprId>),
+    /// `super.property` in a class's methods and constructor.
+    SuperMember(Name),
+    /// `super[index]`.
+    SuperIndex(ExprId),
+    /// `new.target`.
+    NewTarget,
+}
+
+/// A class declaration or expression (ECMA-262 2015 section 14.5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassDef {
+    pub name: Option<Name>,
+    /// The expression after `extends`.
+    pub heritage: Option<ExprId>,
+    /// The constructor as written, or the default one a class without one gets. Its span is the
+    /// class's.
+    pub constructor: FunctionId,
+    /// The methods and accessors other than the constructor, in source order.
+    pub elements: Vec<ClassElement>,
+    pub span: Span,
+}
+
+/// A method or accessor in a class body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassElement {
+    pub key: ClassKey,
+    /// Defined on the constructor (`static`) rather than on its `prototype`.
+    pub is_static: bool,
+    pub kind: MethodKind,
+    pub function: FunctionId,
+}
+
+/// A class element's name: written out, or computed (`[expression]`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClassKey {
+    Fixed(PropertyKey),
+    Computed(ExprId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodKind {
+    Method,
+    Get,
+    Set,
 }
 
 /// A piece of a template literal's text between its substitutions.
@@ -359,6 +407,8 @@ pub enum Stmt {
     /// `let` or `const` declarations (a `const` always has an initializer).
     Lexical(LexKind, Vec<VarDecl>),
     FunctionDecl(FunctionId),
+    /// A class declaration, its name a `let`-like binding of the scope it stands in.
+    Class(Box<ClassDef>),
     Expr(ExprId),
     Block(Vec<StmtId>),
     Empty,
@@ -428,8 +478,12 @@ pub enum FunctionKind {
     Setter,
     /// An arrow function; one with an expression body has a body of one `return` statement.
     Arrow,
-    /// A method in an object literal.
+    /// A method in a class body or an object literal.
     Method,
+    /// The constructor of a class without `extends`.
+    ClassConstructor,
+    /// The constructor of a class with `extends`.
+    DerivedConstructor,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -449,9 +503,17 @@ pub struct Function {
     /// A generator function (`function*`, or `*name() {…}` in an object literal).
     pub generator: bool,
     pub span: Span,
+    /// The function is defined in a class body (a method, an accessor or the constructor): it has
+    /// a home object for `super.property`.
+    pub home: bool,
 }
 
 impl Function {
+    /// The function is a class constructor.
+    pub fn is_class_constructor(&self) -> bool {
+        matches!(self.kind, FunctionKind::ClassConstructor | FunctionKind::DerivedConstructor)
+    }
+
     /// The parameters are plain names: no pattern, no default value and no rest parameter.
     pub fn simple_params(&self) -> bool {
         self.rest.is_none() && self.defaults.iter().all(Option::is_none) && self.params.iter().all(|p| matches!(p, Binding::Name(_)))
@@ -552,7 +614,66 @@ pub struct Program {
     pub(crate) lines: crate::LineTable,
     /// It was read with [`crate::Options::es2015`].
     pub(crate) es2015: bool,
+    /// What `super` and `new.target` may do at its top: nothing in a script, and in eval code
+    /// what they may do in the code that calls a direct `eval` (ECMA-262 2015 section 18.2.1.1).
+    pub(crate) supers: crate::parser::SuperRules,
 }
+
+/// The name an import takes from the module it names, or an export from a module it re-exports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportName {
+    /// The export of this name (`default` for a default import).
+    Name(String),
+    /// The module's namespace object (`* as ns`).
+    Namespace,
+}
+
+/// A module a module imports or re-exports from: the specifier as written and where it stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleRequest {
+    /// The specifier as text, with each unpaired surrogate written as U+FFFD.
+    pub specifier: String,
+    /// The specifier's string value, code unit for code unit (ECMA-262 2015 section 15.2.1.16,
+    /// ModuleRequests). It may hold an unpaired surrogate, which no host path can name.
+    pub units: Vec<u16>,
+    pub span: Span,
+}
+
+/// One name an import declaration binds (ECMA-262 2015 section 15.2.1.16, ImportEntry).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportEntry {
+    /// The index of the module in [`ModuleInfo::requests`].
+    pub request: usize,
+    pub import: ImportName,
+    /// The name bound in the importing module.
+    pub local: Name,
+}
+
+/// One name a module exports (ExportEntry).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportEntry {
+    /// `export_name` is the module's own binding `local` (`*default*` for a default export of an
+    /// expression or an anonymous function).
+    Local { export_name: String, local: String, span: Span },
+    /// `export_name` is the export `import` of the module `request` (`export { a as b } from`,
+    /// `export * as ns from`, or an exported import).
+    Indirect { export_name: String, request: usize, import: ImportName, span: Span },
+    /// Every export of the module `request` but `default` (`export * from`).
+    Star { request: usize, span: Span },
+}
+
+/// What a module imports and exports, read by [`crate::parse_module`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModuleInfo {
+    /// The modules it names, each specifier once, in the order they first appear.
+    pub requests: Vec<ModuleRequest>,
+    pub imports: Vec<ImportEntry>,
+    pub exports: Vec<ExportEntry>,
+}
+
+/// The binding name of a default export that has no name of its own (ECMA-262 2015 section
+/// 15.2.3.5); no identifier can name it.
+pub const DEFAULT_BINDING: &str = "*default*";
 
 impl Program {
     /// The line and column (both from 1, the column in UTF-16 code units) of a source offset.

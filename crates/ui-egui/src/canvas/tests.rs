@@ -1191,6 +1191,45 @@ fn the_art_renders_within_the_largest_texture_side() {
     assert_eq!(pixel_region(&view, 1024), None, "more than the display's largest texture");
 }
 
+/// On a display of 2 pixels a point, a canvas whose corner falls between device pixels still draws
+/// its art's frame on whole device pixels at its own size, so each frame pixel covers one device
+/// pixel and a stroke's edges stay sharp instead of spreading over two device pixels.
+#[test]
+fn the_art_lands_on_whole_device_pixels() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width":400,"height":300})).unwrap();
+    app.canvas.worker_started = true; // every frame on this thread
+    let ctx = crate::testing::ui_context();
+    ctx.set_pixels_per_point(2.0);
+    let mut shapes = vec![];
+    // The first frame sets the pixels a point, the second draws at them.
+    for _ in 0..2 {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(pos2(31.3, 19.7), vec2(800.3, 600.35))), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| show(&mut app, ui));
+        out.textures_delta.clear();
+        shapes = flat_shapes(out.shapes);
+    }
+    let ppp = ctx.pixels_per_point();
+    assert_eq!(ppp, 2.0);
+    let rect = app.canvas_view().unwrap().rect;
+    let off_grid = |c: f32| ((c * ppp) - (c * ppp).round()).abs() > 0.01;
+    assert!(off_grid(rect.min.x) || off_grid(rect.min.y), "the canvas {rect:?} starts between device pixels");
+    let tex = app.canvas.texture.as_ref().expect("a rendered frame");
+    let (tid, size) = (tex.id(), tex.size());
+    let drawn = shapes
+        .iter()
+        .find_map(|s| match s {
+            Shape::Mesh(m) if m.texture_id == tid => Some(m.calc_bounds()),
+            _ => None,
+        })
+        .expect("the frame is drawn");
+    for (c, what) in [(drawn.min.x, "left"), (drawn.min.y, "top")] {
+        assert!(!off_grid(c), "the frame's {what} edge {c} is not on a device pixel");
+    }
+    assert!((drawn.width() * ppp - size[0] as f32).abs() < 0.01, "{} device pixels across for {} frame pixels", drawn.width() * ppp, size[0]);
+    assert!((drawn.height() * ppp - size[1] as f32).abs() < 0.01, "{} device pixels down for {} frame pixels", drawn.height() * ppp, size[1]);
+}
+
 /// `rgb` as the display transform `t` shows it.
 fn convert8(t: &craft::color_ui::display::DisplayTransform, rgb: [u8; 3]) -> [u8; 3] {
     let mut px = [rgb[0], rgb[1], rgb[2], 255];
@@ -6660,4 +6699,87 @@ fn a_move_stops_snapping_to_guides_hidden_during_it() {
         // Within the precision of the pointer's f32 screen points.
         assert!((centre - xf.to_doc(near).x).abs() < 1e-4 || snaps, "{hide:?}: unsnapped, it follows the pointer: {centre}");
     }
+}
+
+/// The canvas measures the art and the artboards once per document revision, not in every pass: frames that change
+/// nothing measure nothing, an edit measures once, and two open documents keep a measure each.
+#[test]
+fn the_canvas_measures_the_document_once_per_revision() {
+    let measures = || crate::app::view::CONTENT_MEASURES.with(std::cell::Cell::get);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for i in 0..20 {
+        let x = f64::from(i) * 15.0;
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 10, "height": 10})).unwrap();
+    }
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let before = measures();
+    for _ in 0..10 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(measures() - before, 0, "frames that change nothing measure nothing");
+    app.session.execute("shape.rectangle", &json!({"x": 500, "y": 400, "width": 10, "height": 10})).unwrap();
+    for _ in 0..5 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(measures() - before, 1, "an edit measures once");
+    let win = crate::doc_windows::current(&app).unwrap();
+    let size = super::view_target(&mut app, win).document;
+    assert!(size.width >= 510.0 && size.height >= 410.0, "the new rectangle is in the size: {size:?}");
+
+    app.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let before = measures();
+    for _ in 0..5 {
+        for index in 0..2 {
+            let _ = super::view_target(&mut app, (index, 0));
+        }
+    }
+    assert_eq!(measures() - before, 1, "the new document is measured once, and the first keeps its measure");
+}
+
+/// While the wheel pans the view under a resting pointer, the canvas keeps the tool's last cursor instead of asking the
+/// tool for it in every frame, which hit-tests the art under the pointer each time (#2452). Once the view has been
+/// still for `HOVER_STILL_SECS`, the tool is asked again.
+#[test]
+fn a_wheel_pan_under_a_resting_pointer_keeps_the_tool_cursor() {
+    let asks = || super::tool_adapter::CURSOR_ASKS.with(std::cell::Cell::get);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for i in 0..20 {
+        let x = f64::from(i) * 15.0;
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 10, "height": 10})).unwrap();
+    }
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let at = app.canvas_view().unwrap().rect.center();
+    // The pointer comes in and rests, and the view is still: the tool gives its cursor.
+    for _ in 0..12 {
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    }
+    assert!(asks() > 0, "the tool gives the cursor over a still view");
+    let wheel = |dy: f32| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, dy),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::default(),
+        source: egui::MouseWheelSource::Unknown,
+    };
+    let before = (asks(), app.canvas_view().unwrap().center);
+    for i in 0..10 {
+        app_step(&mut app, &ctx, vec![wheel(if i % 2 == 0 { -2.0 } else { 3.0 })]);
+    }
+    assert_ne!(app.canvas_view().unwrap().center, before.1, "the wheel pans the view");
+    assert_eq!(asks() - before.0, 0, "no frame of the pan asks the tool for its cursor");
+    // Still for longer than HOVER_STILL_SECS (egui steps 1/60 s per frame here): the tool is asked again.
+    let before = asks();
+    for _ in 0..20 {
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    }
+    assert!(asks() > before, "once the view is still, the tool gives the cursor again");
 }
