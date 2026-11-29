@@ -18,6 +18,12 @@ use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind, ToolKey as Eng
 use super::{Ui, VectorcraftApp};
 use crate::cursors::tool_cursor;
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`SessionTool`] asked the session for the tool's cursor on this thread.
+    pub(crate) static CURSOR_ASKS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// The tools that change only the view: they neither autoscroll nor take the document's presses under a modal.
 const VIEW_TOOLS: [&str; 3] = ["hand", "zoom", "rotateView"];
 
@@ -548,10 +554,31 @@ impl CanvasTool for SessionTool<'_> {
         // The document's overlays are shown by `overlays::show` after the host, in one list.
     }
 
+    /// While the view moves under the pointer, the cursor the tool last gave for the same tool and keys stays: asking
+    /// the tool again would hit-test the art under the pointer in every frame of a pan or zoom (#2452).
     fn cursor(&self, cx: &ToolContext<'_>) -> Cursor {
         let Some(space) = cx.space() else { return tool_cursor(vectorcraft_tools::Cursor::Arrow) };
         let at = cx.pointer.map_or(Point::ZERO, |p| space.view.to_doc(p.pos));
-        let c = self.app().session.cursor(at, tool_mods(cx.mods, cx.held(Key::Space)), self.view);
+        let mods = tool_mods(cx.mods, cx.held(Key::Space));
+        let mut app = self.app();
+        let wait =
+            super::cursor::hover_wait(&mut app.canvas.view_moved, super::ViewKey::of(&space.view), craft::ui::runtime::frame::clock(&self.ctx));
+        let id = app.session.tool_id();
+        let kept = app.canvas.hover_cursor.filter(|&(was, with, _)| wait.is_some() && (was, with) == (id, mods)).map(|(.., c)| c);
+        let c = match kept {
+            Some(c) => c,
+            None => {
+                #[cfg(test)]
+                CURSOR_ASKS.with(|n| n.set(n.get() + 1));
+                let c = app.session.cursor(at, mods, self.view);
+                app.canvas.hover_cursor = Some((id, mods, c));
+                c
+            }
+        };
+        // Once the view has been still long enough, the next pass asks the tool again.
+        if let Some(secs) = wait {
+            self.ctx.request_repaint_after_secs(secs as f32);
+        }
         // PLAN: assumed the engine's own precise step is dropped (canvas-w25); the canvas's Caps Lock/preference state arrives as `cx.precise()`.
         tool_cursor(if cx.precise() { c.precise() } else { c })
     }

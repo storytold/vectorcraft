@@ -13,8 +13,9 @@ use craft::behavior::Mixed;
 use craft::behavior::item_source::keyed;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, FieldLayout, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
+use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, RowEvent, ThumbSize, ThumbTarget};
 use craft::ui::menu::PanelRow;
@@ -247,15 +248,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut opacity = None;
     Row::new().show(ui, |ui, _| {
         Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend).policy(EditPolicy::OnCommit), &entries).enabled(has).show(ui);
-        opacity = Some(
-            NumberField::new(tl!("Opacity"), Bind::given(op.map(|o| f64::from(o) * 100.0)))
-                .unit_kind(UnitKind::Percent)
-                .range(0.0..=100.0)
-                .popup_slider(0.0..=100.0)
-                .enabled(has)
-                .show(ui)
-                .edit,
-        );
+        opacity = Field::new(tl!("Opacity"))
+            .layout(FieldLayout::Line)
+            .sizing(Sizing::Content)
+            .show(ui, |ui, _| {
+                NumberField::new(tl!("Opacity"), Bind::given(op.map(|o| f64::from(o) * 100.0)))
+                    .unit_kind(UnitKind::Percent)
+                    .range(0.0..=100.0)
+                    .popup_slider(0.0..=100.0)
+                    .enabled(has)
+                    .show(ui)
+                    .edit
+            })
+            .inner;
     });
     if let (Mixed::Same(b), true) = (&shown_blend, shown_blend != blend_before) {
         app.run("transparency.set", json!({"blend": b.label()})).ok();
@@ -491,6 +496,16 @@ mod tests {
         panel.app().run("select.set", json!({"ids": [instance]})).unwrap();
         panel.frame();
         assert_eq!(values(&panel), whole);
+    }
+
+    #[test]
+    fn opacity_field_has_a_visible_label_before_it() {
+        let mut app = new_app();
+        run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+        let panel = Panel::new(app, show);
+        let field = panel.rect_role("Opacity", Role::SPIN_BUTTON);
+        let labels: Vec<_> = panel.texts().into_iter().filter(|(t, r)| t.trim_end_matches(':') == "Opacity" && r.right() <= field.left()).collect();
+        assert_eq!(labels.len(), 1, "one Opacity label painted before the field at {field:?}: {:?}", panel.texts());
     }
 
     #[test]

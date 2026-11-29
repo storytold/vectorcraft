@@ -707,6 +707,25 @@ fn advanced_is_a_section_that_stays_as_it_was_left() {
 }
 
 #[test]
+fn the_sliders_and_selects_start_in_one_column() {
+    use craft::ui::contract::Role;
+    let mut panel = panel_over(traced_app());
+    panel.room(egui::vec2(320.0, 1400.0));
+    panel.frame();
+    panel.frame();
+    assert!(panel.app().ui.image_trace_advanced);
+    // Threshold sits with the main rows and the others in Advanced; the Stroke slider shows dimmed.
+    let sliders: Vec<(&str, egui::Rect)> =
+        ["Threshold", "Paths", "Corners", "Noise", "Stroke"].into_iter().map(|n| (n, panel.rect_role(n, Role::SLIDER))).collect();
+    let (_, first) = sliders[0];
+    for (name, rect) in &sliders {
+        assert_eq!(rect.left(), first.left(), "the {name} slider starts where Threshold's does");
+        assert_eq!(rect.width(), first.width(), "the {name} slider is as long as Threshold's");
+    }
+    assert_eq!(panel.rect_role("Mode:", Role::COMBO_BOX).left(), first.left(), "the Mode select starts in the sliders' column");
+}
+
+#[test]
 fn the_palette_shows_in_color_mode_and_traces_again() {
     let mut panel = panel_over(traced_app());
     assert!(!panel.shows("Palette:"), "Black and White has no palette");
