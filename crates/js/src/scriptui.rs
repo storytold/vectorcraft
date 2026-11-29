@@ -885,6 +885,9 @@ fn new_items(i: &mut Interp, o: ObjId, texts: &[Value]) -> JsResult<usize> {
         let kept = list(i, &items, false)?;
         i.temp_roots.push(Value::Object(kept));
         set_items(i, o, kept)?;
+        // Each item counts as one change of the list's items ([`REVISION`]), as `add` counts it.
+        let revision = number_slot(i, o, REVISION)? + items.len() as f64;
+        set_slot(i, o, REVISION, Value::Number(revision))?;
         let copy = list(i, &items, true)?;
         set_open(i, o, "items", Value::Object(copy))?;
         Ok(items.len())
@@ -1204,7 +1207,14 @@ fn event_stop(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Val
 /// it was added again, and neither does one registered after `cutoff`, the last registration on
 /// `at` when the event started. None runs once the palette of `taker` no longer takes the event.
 /// → whether it had any; `None` when the palette stopped taking the event.
-fn run_listeners(i: &mut Interp, at: ObjId, ty: &str, capture: Option<bool>, (event, phase, cutoff): (ObjId, f64, f64), taker: Taker) -> JsResult<Option<bool>> {
+fn run_listeners(
+    i: &mut Interp,
+    at: ObjId,
+    ty: &str,
+    capture: Option<bool>,
+    (event, phase, cutoff): (ObjId, f64, f64),
+    taker: Taker,
+) -> JsResult<Option<bool>> {
     let wanted = |i: &Interp| -> JsResult<Vec<(Value, f64)>> {
         Ok(listeners_of(i, at)?
             .into_iter()

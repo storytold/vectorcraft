@@ -333,9 +333,7 @@ impl StackDialog for ScriptWindow {
         let dialog = Dialog::new(heading).buttons(buttons).initial_focus(initial).opened(Bind::bound(open));
         // The body can run twice in a pass (measure, then paint), so it only reports what the
         // person did; the dialog applies the last run's report after the container.
-        let shown = dialog.show(ui, |ui, _| {
-            controls(ui, window, drafts, waiting)
-        });
+        let shown = dialog.show(ui, |ui, _| controls(ui, window, drafts, waiting));
         let pass = shown.inner.unwrap_or_default();
         if pass.layer.is_some() {
             self.layer = pass.layer;
