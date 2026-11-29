@@ -1610,28 +1610,12 @@ impl Targets {
         let (d0, [sx, _, _, sy, _, _]) = (handle.pos(r) - origin, a.as_coeffs());
         // Margins that keep their size are only measured on a box that does not flip.
         let edges = edges.filter(|(g, keep)| g.is_finite() && (!keep || (sx > 0.0 && sy > 0.0)));
-        // A point `h` of the box that may land on a target goes to `origin + scale·v + off` for
-        // its `(v, off)`.
-        let lands = |h: Handle| -> (Vec2, Vec2) {
-            match edges {
-                Some((g, true)) => (h.pos(r) - origin, h.pos(g) - h.pos(r)),
-                Some((g, false)) => (h.pos(g) - origin, Vec2::ZERO),
-                None => (h.pos(r) - origin, Vec2::ZERO),
-            }
-        };
+        let lands = |h: Handle| scale_lands(r, edges, origin, h);
         let at = |nx: f64, ny: f64, h: Handle| {
             let (v, off) = lands(h);
             origin + Vec2::new(nx * v.x, ny * v.y) + off
         };
-        // The box whose edges line up, on the page, after the scale `out`.
-        let landed = |out: Affine| match edges {
-            Some((g, true)) => {
-                let n = out.transform_rect_bbox(r);
-                bx.to_doc().transform_rect_bbox(Rect::new(n.x0 + g.x0 - r.x0, n.y0 + g.y0 - r.y0, n.x1 - (r.x1 - g.x1), n.y1 - (r.y1 - g.y1)))
-            }
-            Some((g, false)) => (bx.to_doc() * out).transform_rect_bbox(g),
-            None => (bx.to_doc() * out).transform_rect_bbox(r),
-        };
+        let landed = |out: Affine| scale_landed(bx, edges, out);
         let (to_doc, to_local) = (bx.to_doc(), bx.to_doc().inverse());
         // A scale that collapses or flips the box is no snap.
         let valid = |n: f64, s: f64| n.is_finite() && n * s > 0.0;
@@ -1749,18 +1733,7 @@ impl Targets {
                     let (lo, hi) = span(&nr, is_x);
                     let len = hi - lo;
                     let new_len = if moves_min { hi - (lo + shift) } else { hi + shift - lo };
-                    // The length the scale multiplies: the box's own, when the margins between it
-                    // and the edges keep their size.
-                    let scaled = match edges {
-                        Some((_, true)) => {
-                            let (lo, hi) = span(&(to_doc * out).transform_rect_bbox(r), is_x);
-                            hi - lo
-                        }
-                        _ => len,
-                    };
-                    let grown = scaled + new_len - len;
-                    if len > 1e-9 && new_len > 1e-9 && scaled > 1e-9 && grown > 1e-9 {
-                        let f = grown / scaled;
+                    if let Some(f) = spacing_factor(bx, edges, out, is_x, len, new_len) {
                         let (ax, ay) = handle.axes();
                         if is_x {
                             nx *= f;
@@ -1781,5 +1754,44 @@ impl Targets {
             }
         }
         (out, ov)
+    }
+}
+
+/// Where a point `h` of the box `r` scaled about `origin` goes when the box `edges` lines up in
+/// its place ([`Targets::snap_scale_edges`]): to `origin + scale·v + off` for the `(v, off)` given.
+fn scale_lands(r: Rect, edges: Option<(Rect, bool)>, origin: Point, h: Handle) -> (Vec2, Vec2) {
+    match edges {
+        Some((g, true)) => (h.pos(r) - origin, h.pos(g) - h.pos(r)),
+        Some((g, false)) => (h.pos(g) - origin, Vec2::ZERO),
+        None => (h.pos(r) - origin, Vec2::ZERO),
+    }
+}
+
+/// What the scale `out` of `bx` is multiplied by along x (`is_x`) or y for the box whose edges
+/// line up to go from length `len` to `new_len` ([`Targets::snap_scale_edges`]). When the margins
+/// between `bx` and those edges keep their size, the scale multiplies `bx`'s own length, which
+/// changes by as much. None for a length that would collapse.
+fn spacing_factor(bx: &OrientedBox, edges: Option<(Rect, bool)>, out: Affine, is_x: bool, len: f64, new_len: f64) -> Option<f64> {
+    let scaled = if matches!(edges, Some((_, true))) {
+        let (lo, hi) = span(&(bx.to_doc() * out).transform_rect_bbox(bx.rect), is_x);
+        hi - lo
+    } else {
+        len
+    };
+    let grown = scaled + new_len - len;
+    (len > 1e-9 && new_len > 1e-9 && scaled > 1e-9 && grown > 1e-9).then(|| grown / scaled)
+}
+
+/// The box whose edges line up ([`Targets::snap_scale_edges`]), on the page, after the scale `out`
+/// of `bx`.
+fn scale_landed(bx: &OrientedBox, edges: Option<(Rect, bool)>, out: Affine) -> Rect {
+    let r = bx.rect;
+    match edges {
+        Some((g, true)) => {
+            let n = out.transform_rect_bbox(r);
+            bx.to_doc().transform_rect_bbox(Rect::new(n.x0 + g.x0 - r.x0, n.y0 + g.y0 - r.y0, n.x1 - (r.x1 - g.x1), n.y1 - (r.y1 - g.y1)))
+        }
+        Some((g, false)) => (bx.to_doc() * out).transform_rect_bbox(g),
+        None => (bx.to_doc() * out).transform_rect_bbox(r),
     }
 }
