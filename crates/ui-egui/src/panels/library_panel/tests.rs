@@ -767,14 +767,12 @@ fn built_in_library_swatches_are_listed_in_the_ui_language() {
     let panel = shown(&app);
     app.run("ui.libraryPanel", json!({"panel": panel, "view": "smallList"})).unwrap();
     let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &panel);
-    let mut texts = vec![];
-    for _ in 0..2 {
-        let out = draw_frame(&mut app, &ctx, &draw, vec![]);
-        texts =
-            out.shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_string()) } else { None }).collect();
-    }
-    assert!(texts.iter().any(|t| t == "Argile") && texts.iter().any(|t| t == "Argile 1"), "{texts:?}");
-    assert!(!texts.iter().any(|t| t == "Clay" || t == "Clay 1"), "{texts:?}");
+    draw_frame(&mut app, &ctx, &draw, vec![]);
+    let out = draw_frame(&mut app, &ctx, &draw, vec![]);
+    let painted = crate::tests_labels::shapes_text(&out);
+    let texts: Vec<_> = painted.lines().collect();
+    assert!(texts.contains(&"Argile") && texts.contains(&"Argile 1"), "{texts:?}");
+    assert!(!texts.contains(&"Clay") && !texts.contains(&"Clay 1"), "{texts:?}");
     let lib = SwatchLibraries::get(&app, "earth-tones").unwrap().1;
     // The browser's Find matches the shown name and the stored one.
     let rows = SwatchLibraries::rows(&lib, "earth-tones");
