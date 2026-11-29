@@ -698,3 +698,28 @@ fn a_black_and_white_colorized_image_reduced_draws_from_its_mip() {
     let px = out.pixel(8, 8);
     assert!(px[2] > 100 && (100..160).contains(&px[3]), "the ink at about half, got {px:?}");
 }
+
+/// A black-and-white colorized image drawn below its own resolution, even from its full pixels
+/// (no mips), or squeezed below it one way only, is smoothed as before, as other images are: a
+/// nearest sample would alias a fine dither. Drawn above its resolution it keeps hard pixels.
+#[test]
+fn a_black_and_white_colorized_image_reduced_from_its_full_pixels_is_smoothed() {
+    let checker = (0..64 * 64).map(|i| if (i % 64 + i / 64) % 2 == 0 { 0 } else { 255 }).collect();
+    let blob = ImageBlob::new("image/png", gray_png_of(64, 64, checker));
+    let blue = Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    let soft = RenderOptions { hard_image_masks: false, ..Default::default() };
+    let draw = |view: Affine, opts: &RenderOptions| {
+        let d = doc_of(blob.clone(), blue.clone(), (64, 64), 1.0);
+        Renderer::new().render(&d, 40, 20, view, opts).pixels
+    };
+    for (what, view) in [
+        ("reduced", Affine::scale(0.3)),
+        ("squeezed one way", Affine::scale_non_uniform(4.0, 0.3)),
+        ("reduced and rotated", Affine::rotate(0.5) * Affine::scale(0.4)),
+    ] {
+        assert_eq!(draw(view, &RenderOptions::default()), draw(view, &soft), "{what}: smoothed as before");
+    }
+    for (what, view) in [("enlarged", Affine::scale(3.0)), ("enlarged and rotated", Affine::rotate(0.5) * Affine::scale(3.0))] {
+        assert_ne!(draw(view, &RenderOptions::default()), draw(view, &soft), "{what}: hard");
+    }
+}

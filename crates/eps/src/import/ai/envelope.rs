@@ -648,8 +648,11 @@ fn alone(node: &Node, layer: NodeId, shared: &Shared<'_>) -> Document {
 /// black), those whose neighbours all differ too (where one draws something the other doesn't, not
 /// an edge drawn a little apart), and the pixels either inks. `None` when they can't be drawn.
 fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64) -> Option<(usize, usize, usize)> {
-    let x = vectorcraft_render::Renderer::new().render_region(live, region, scale, false);
-    let y = vectorcraft_render::Renderer::new().render_region(drawn, region, scale, false);
+    // As the page check draws them (`comparison_render`): black-and-white colorized images
+    // smoothed, as other images are.
+    let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
+    let x = vectorcraft_render::Renderer::new().render_region_with(live, region, scale, &opts);
+    let y = vectorcraft_render::Renderer::new().render_region_with(drawn, region, scale, &opts);
     if x.width == 0 || x.height == 0 || x.width != y.width || x.height != y.height {
         return None;
     }

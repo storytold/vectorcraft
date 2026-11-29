@@ -615,6 +615,17 @@ pub(crate) fn bilevel(key: &ImageKey, scan: bool) -> bool {
     b
 }
 
+/// Whether an image drawn with `m` (image pixels → device pixels) is magnified: each of its
+/// pixels covers at least a device pixel every way, rotated or skewed (the smaller singular value
+/// of the linear part is at least 1).
+pub(crate) fn magnified(m: vectorcraft_geom::Affine) -> bool {
+    let [a, b, c, d, _, _] = m.as_coeffs();
+    let (p, q) = (a * a + b * b + c * c + d * d, a * d - b * c);
+    let s = ((p - ((p * p - 4.0 * q * q).max(0.0)).sqrt()) / 2.0).max(0.0).sqrt();
+    // Within rounding of 1:1 counts as magnified: nearest and bilinear sampling draw it alike.
+    s.is_finite() && s >= 1.0 - 1e-6
+}
+
 /// How many times to halve an image drawn with `m` (image pixels → device pixels): while a pixel
 /// of the halved image still covers at most one device pixel each way, at most down to one pixel.
 pub(crate) fn mip_level(m: vectorcraft_geom::Affine, w: u16, h: u16) -> u8 {

@@ -137,10 +137,12 @@ impl Renderer {
         // With `kept_images_only`, an image still to be decoded: it draws as a light box, not as
         // an undecoded image.
         let mut pending = false;
-        // A black-and-white colorized image (a 1-bit image mask) drawn from its full pixels is
-        // never smoothed, as a RIP prints it: smoothing invents grey edges a screen print can't
-        // hold (and PDF export doesn't let viewers smooth it either). A mip, drawn far zoomed out,
-        // already averages its pixels, so it is drawn as other images are.
+        // A black-and-white colorized image (a 1-bit image mask) drawn magnified from its full
+        // pixels is never smoothed, as a RIP prints it: smoothing invents grey edges a screen
+        // print can't hold (and PDF export doesn't let viewers smooth it either). Drawn reduced
+        // (a mip, or its full pixels below their size) it is smoothed as other images are, so a
+        // fine dither shows its tone instead of aliasing.
+        let hard = tint.is_some() && f.opts.hard_image_masks && images::magnified(f.view * im.xf);
         let mut bilevel = false;
         let shown = if outline && !self.shows_outline_images(f) {
             None
@@ -148,8 +150,7 @@ impl Renderer {
             let kept = self.nearest_kept(f, &im.key, im.pixels.as_deref(), outline, tint, unit);
             pending = kept.is_none() && !self.noted_undecodable(f.doc, &im.key, im.pixels.as_deref());
             // The full pixels drawn: nothing is scanned here, a full frame's answer is used.
-            if tint.is_some()
-                && f.opts.hard_image_masks
+            if hard
                 && let Some(pm) = &kept
                 && let Some((key, size)) = self.image_key(f.doc, &im.key, im.pixels.as_deref(), outline)
                 && size == (pm.width(), pm.height())
@@ -181,7 +182,7 @@ impl Renderer {
                 // Shrunk first, so what is made of the pixels below is made of the ones drawn: a
                 // 141-megapixel photo is separated at the size it shows, not at its own (#4155).
                 let (key, pm) = if mips { image_mip(key, pm, unit) } else { (key, pm) };
-                bilevel = tint.is_some() && f.opts.hard_image_masks && key.mip == 0 && images::bilevel(&full, true);
+                bilevel = hard && key.mip == 0 && images::bilevel(&full, true);
                 let blob = f.doc.image_blob(im);
                 // Zoomed in on it, only the tiles in view.
                 if let Some(window) = in_view(f, im, &key, &pm, outline, tint) {
