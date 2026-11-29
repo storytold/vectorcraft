@@ -1065,12 +1065,18 @@ fn several_colors(d: &Document, ids: &[NodeId], only: Option<&BTreeSet<NodeId>>)
             self.read(n);
             for c in n.children().into_iter().flatten() {
                 self.read_tree(c, only);
+                if self.several {
+                    return;
+                }
             }
         }
     }
     let mut seen = Seen { first: None, several: false, patterns: vec![] };
     for n in ids.iter().filter_map(|id| d.node(*id)) {
         seen.read_tree(n, only);
+        if seen.several {
+            return true;
+        }
     }
     let mut next = 0;
     while !seen.several
@@ -1078,11 +1084,13 @@ fn several_colors(d: &Document, ids: &[NodeId], only: Option<&BTreeSet<NodeId>>)
     {
         next += 1;
         for a in d.pattern(name).map(|def| def.art.as_slice()).unwrap_or_default() {
-            a.walk(&mut |m| {
-                if !seen.several {
-                    seen.read(m);
-                }
+            let _ = a.try_walk(&mut |m| {
+                seen.read(m);
+                if seen.several { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
             });
+            if seen.several {
+                break;
+            }
         }
     }
     seen.several
