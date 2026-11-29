@@ -231,7 +231,9 @@ pub fn check(name: &str, bytes: &[u8], loader: Option<&mut dyn Loader>, limits: 
 /// that includes nothing, so a variable a function uses before the global code assigns it holds
 /// what it is assigned. `first` holds the scan made with nothing known, which found `known`, and
 /// `pre` what came before it. A scan made with what the scans before it found, and that finds
-/// nothing more, is the report scan; no other scan is repeated.
+/// nothing more, is the report scan; no other scan is repeated. When `known` holds no names, the
+/// first scan is the report: its [`analyze::Known::unsure`] comes from the script's own
+/// declarations, which that scan already read.
 fn settle<'l>(
     first: report::Acc<'l>,
     pre: report::Acc<'l>,
@@ -240,7 +242,7 @@ fn settle<'l>(
     braced: &[analyze::Braced],
     mut known: analyze::Known,
 ) -> report::Acc<'l> {
-    if known.len() == 0 {
+    if known.bound.is_empty() && known.files.is_empty() {
         return first;
     }
     let entries = pre.limits.entries;
