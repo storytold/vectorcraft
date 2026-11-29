@@ -76,6 +76,7 @@ mod tree;
 mod ui_commands;
 
 pub use context::context_items;
+pub(crate) use context::shown_labels;
 #[cfg(test)]
 use entries::flatten;
 pub use entries::{InsertableItem, MenuEntry, context_entries, insertable, insertable_items, menu_entries, plays_in_app, shown_label};

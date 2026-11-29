@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 
 use craft::behavior::overlay::{Align, Side};
 use craft::behavior::{ColumnKey, ColumnWidth, CopyKeys, DisplayOrder, EditEvent, IconId, ItemSource, Selection};
-use craft::theme::Srgba;
+use craft::theme::{ControlSize, Srgba};
 use craft::ui::buttons::{Button, ButtonOutput};
 use craft::ui::choice::{Swatch, SwatchOutput};
 use craft::ui::contract::overlay::{Anchor, Place};
@@ -359,11 +359,12 @@ fn built_in_effect(id: &str) -> bool {
 }
 
 /// [`effect_label`] as shown: a built-in effect's name in the UI language as the Effect menu
-/// shows it ([`crate::i18n::effect_name`]), a plug-in's as it is.
+/// shows it ([`crate::i18n::effect_name`]), a plug-in's by the name the plug-in
+/// gives in the UI language ([`crate::dialogs::plugin::effect_name`]).
 pub(crate) fn shown_effect_label(id: &str) -> String {
     match built_in_effect(id).then(|| crate::i18n::effect_name(crate::i18n::current(), id)).flatten() {
         Some(name) => name,
-        None => effect_label(id),
+        None => crate::dialogs::plugin::effect_name(id).unwrap_or_else(|| effect_label(id)),
     }
 }
 
@@ -877,7 +878,8 @@ fn item_row<'r>(cx: &'r RowCx<'_>, key: RowKey, i: usize) -> ListRow<'r> {
 }
 
 /// The well of a fill (`fill`) or stroke row, named for it: `paint` as its face, its colour (a solid paint's) as its
-/// value.
+/// value. The well is a small control, so it stands inside its control-high row and the wells of neighboring rows do
+/// not touch.
 fn paint_swatch(fill: bool, paint: &Paint) -> Swatch {
     let color = paint.color().map_or(Srgba::BLACK, |c| {
         let [r, g, b] = c.to_rgb();
@@ -886,6 +888,7 @@ fn paint_swatch(fill: bool, paint: &Paint) -> Swatch {
     let row = if fill { tl!("Fill") } else { tl!("Stroke") };
     Swatch::new(crate::i18n::fmt(tl!("{row} swatch"), &[("row", row)]), color)
         .face(paint_preview::rect_face(paint))
+        .size(ControlSize::Sm)
         .tooltip(tl!("Click to choose a swatch, Shift-click to mix a colour"))
 }
 
@@ -1005,7 +1008,9 @@ fn effect_editor<'r>(app: &VectorcraftApp, pass: &'r RefCell<Pass>, item: Option
         if rows.is_empty() { stored_params(&effect, &values) } else { rows }
     };
     let fields = fields_of(&params, &values);
-    let (name, id) = (effect_label(&e.id), e.id.clone());
+    // A plug-in effect's editor is named as its row is, by the plug-in's name in the UI language.
+    let name = crate::dialogs::plugin::effect_name(&e.id).unwrap_or_else(|| effect_label(&e.id));
+    let id = e.id.clone();
     move |ui| {
         if free_distort {
             // The button keeps its own name: the label says what it edits.
@@ -1834,8 +1839,11 @@ fn effects_move(
 /// their Effect-menu submenu; a pick opens the effect dialog.
 pub(crate) fn fx_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut groups: Vec<(String, Vec<(String, String)>)> = vec![];
-    let plugins: Vec<_> = vectorcraft_effects::plugin_effects().into_iter().map(catalog_entry).collect();
-    // Built-in effects named as the Effect menu names them; a plug-in's by the name it gives.
+    let plugins: Vec<_> = vectorcraft_effects::plugin_effects()
+        .into_iter()
+        .map(|e| (e.id.to_string(), crate::dialogs::plugin::effect_item_label(&e).trim_end_matches('…').to_string(), catalog_entry(e).2))
+        .collect();
+    // Built-in effects named as the Effect menu names them; a plug-in's by the name it gives in it.
     let lang = crate::i18n::current();
     let built_in = catalog().iter().map(|(id, label, menu)| (id, crate::i18n::effect_name(lang, id).unwrap_or_else(|| label.clone()), menu));
     for (id, label, menu) in built_in.chain(plugins.iter().map(|(id, label, menu)| (id, label.clone(), menu))) {

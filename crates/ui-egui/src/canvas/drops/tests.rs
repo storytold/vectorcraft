@@ -238,7 +238,15 @@ fn a_pattern_swatch_dropped_off_the_art_places_a_copy_of_its_tile_art_there() {
     app.run("select.none", json!({})).unwrap();
     let document = app.session.active().unwrap().uid;
     let swatch = |name: &str, paint: Paint| {
-        let rows = SwatchRows { document, reverts: 0, grabbed: name.into(), names: vec![name.into()], groups: false, unlinked_process_color: false };
+        let rows = SwatchRows {
+            document,
+            reverts: 0,
+            grabbed: name.into(),
+            names: vec![name.into()],
+            groups: false,
+            unlinked_process_color: false,
+            held: Default::default(),
+        };
         Payload::Panel(PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None })
     };
     let pattern = swatch("Checks", vectorcraft_doc::pattern::pattern_paint("Checks"));
@@ -341,6 +349,7 @@ fn a_process_swatch_canvas_drop_keeps_its_color_in_another_document() {
         names: vec![name.into()],
         groups: false,
         unlinked_process_color: true,
+        held: Default::default(),
     };
     let payload = PanelDrag::Paint { paint: paint.clone(), params: json!({"swatch": name}), rows: Some(rows), library: None };
 

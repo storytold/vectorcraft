@@ -304,6 +304,7 @@ fn a_library_drop_of_a_swatch_row_held_across_file_revert_adds_nothing() {
             names: vec![name.into()],
             groups: false,
             unlinked_process_color: false,
+            held: Default::default(),
         }),
         library: None,
     };

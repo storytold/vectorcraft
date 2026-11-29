@@ -12,7 +12,7 @@ use craft::ui::buttons::IconButton;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, Entry, FieldLabelRole, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, TooltipSpec};
 use craft::ui::display::Divider;
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Grid, Row};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::PanelRow;
@@ -362,10 +362,27 @@ pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static 
 }
 
 /// The Stroke panel: the weight, the stroke editor (cap, corner, align, dashes), arrowheads, scale, align and the
-/// width profile.
+/// width profile. The panel's own rows share one label column, so their controls start at one x.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
 
+    // VectorCraft's catalog calls the editor's "Miter limit" field "Miter Limit". The words are set outside the
+    // group, whose measuring run may not set them.
+    let word = craft::i18n::Word::keyed("strokeEditor.miterLimit", "Miter limit");
+    let lang = app.ui_language();
+    let translated = crate::i18n::tr(lang, "Miter Limit");
+    let group = |app: &mut VectorcraftApp, ui: &mut Ui| {
+        FieldGroup::new(tl!("Stroke Options")).show(ui, |ui, _| rows(app, ui));
+    };
+    if translated != "Miter Limit" && crate::i18n::tr_id(lang, word.id, word.english) == word.english {
+        with_env(ui, |env| env.words = Some(WordsOverride::Overlay(WordRows::new().row(word, translated))), |ui| group(app, ui));
+    } else {
+        group(app, ui);
+    }
+}
+
+/// The rows of [`show`].
+fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     let st = current_stroke(app);
     let mixed = stroke_mixed(app, ui.ctx());
     let weight = shown_weight(app, st.as_ref(), &mixed);
@@ -380,15 +397,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .sections(StrokeSections::PANEL | StrokeSections::DASH_ALIGN)
         .closed(mixed.can_align)
         .mixed(&mixed_of(&mixed));
-    // VectorCraft's catalog calls this field "Miter Limit".
-    let word = craft::i18n::Word::keyed("strokeEditor.miterLimit", "Miter limit");
-    let lang = app.ui_language();
-    let translated = crate::i18n::tr(lang, "Miter Limit");
-    let output = if translated != "Miter Limit" && crate::i18n::tr_id(lang, word.id, word.english) == word.english {
-        with_env(ui, |env| env.words = Some(WordsOverride::Overlay(WordRows::new().row(word, translated))), |ui| editor.show(ui))
-    } else {
-        editor.show(ui)
-    };
+    let output = editor.show(ui);
     if let (Some(new), Some(field)) = (output.events.landed(), output.field) {
         apply_style(app, &style, new.clone(), field);
     }

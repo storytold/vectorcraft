@@ -1152,6 +1152,7 @@ mod tests {
                 names: vec![name.into()],
                 groups: false,
                 unlinked_process_color: false,
+                held: Default::default(),
             };
             PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None }
         };
@@ -1188,6 +1189,7 @@ mod tests {
             names: vec![name.into()],
             groups: false,
             unlinked_process_color: true,
+            held: Default::default(),
         };
         let drag = PanelDrag::Paint { paint: paint.clone(), params: json!({"swatch": name}), rows: Some(rows), library: None };
         app.run("swatch.edit", json!({"name": name, "color": "#ff8800"})).unwrap();
@@ -1223,6 +1225,7 @@ mod tests {
                     names: vec![name.into()],
                     groups: false,
                     unlinked_process_color: false,
+                    held: Default::default(),
                 };
                 let drag = PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None };
                 if different_drawing {
@@ -1284,6 +1287,8 @@ mod tests_color_wheel;
 mod tests_color_wheel_box;
 #[cfg(test)]
 mod tests_color_wheel_contrast;
+#[cfg(test)]
+mod tests_color_wheel_contrast_lines;
 #[cfg(test)]
 mod tests_color_wheel_document_colors;
 #[cfg(test)]
