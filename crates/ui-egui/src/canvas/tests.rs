@@ -956,17 +956,10 @@ fn shapes(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<Shape> {
     shapes
 }
 
-/// The shapes of a frame's output, `Shape::Vec`s flattened: the canvas's picture slot holds the art's.
+/// The shapes of a frame's output, `Shape::Vec`s and retained paint chunks flattened: the canvas's
+/// picture slot holds the art's.
 fn flat_shapes(clipped: Vec<egui::epaint::ClippedShape>) -> Vec<Shape> {
-    fn flat(s: Shape, out: &mut Vec<Shape>) {
-        match s {
-            Shape::Vec(v) => v.into_iter().for_each(|s| flat(s, out)),
-            s => out.push(s),
-        }
-    }
-    let mut v = vec![];
-    clipped.into_iter().for_each(|c| flat(c.shape, &mut v));
-    v
+    crate::tests_labels::flat_painted_shapes(&clipped)
 }
 
 /// One headless canvas frame → the shapes drawn ([`flat_shapes`]) and the textures uploaded by it
