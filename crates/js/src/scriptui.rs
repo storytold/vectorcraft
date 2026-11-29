@@ -94,6 +94,10 @@ use crate::interp::{Abrupt, ErrorType, Interp, JsResult, Pause};
 use crate::scriptui_resource::{self, Fault, Res, Spec};
 use crate::value::{Value, index_key};
 
+/// The global property, not an identifier, that the run of a palette's handler calls as
+/// `this[PALETTE_EVENT_GLOBAL]()` to take its event ([`palette_event`]).
+pub const PALETTE_EVENT_GLOBAL: &str = "%vcPaletteEvent";
+
 /// The most controls a dialog holds, its groups and panels included.
 pub const MAX_CONTROLS: usize = 512;
 /// How deeply controls nest in a dialog: a control the dialog holds is at depth 1.
@@ -1654,7 +1658,7 @@ fn control_update(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult
     if !is_container(&kind) {
         return Err(i.type_error("update: this is not a ScriptUI window or container"));
     }
-    let Some(win) = object_slot(i, o, WINDOW)? else { return Err(Abrupt::Internal("a container without its window".into())) };
+    let win = window_of(i, o, "update")?;
     let palette = matches!(slot(i, win, KIND)?, Value::String(s) if s.to_rust_string() == "palette");
     update_window(i, win, palette, own)?;
     Ok(Value::Undefined)
@@ -1742,10 +1746,11 @@ fn close_palette(i: &mut Interp, win: ObjId) -> JsResult<()> {
     if let Value::Number(id) = slot(i, win, PALETTE_ID)? {
         set_slot(i, win, PALETTE_ID, Value::Undefined)?;
         set_slot(i, win, SHOWN, Value::Bool(false))?;
-        i.put(win, key("visible"), Value::Bool(false), true)?;
         set_palettes(i, |p| p.retain(|o| *o != win));
         let f = host_fn(i, "paletteClose")?;
         i.call(&f, &Value::Undefined, &[Value::Number(id)])?;
+        // The host has closed it; a `visible` the script made read-only stays as it is.
+        i.put(win, key("visible"), Value::Bool(false), false)?;
     }
     Ok(())
 }
@@ -2551,8 +2556,12 @@ pub(crate) fn install(i: &mut Interp, items: Vec<(String, HostItem)>) -> JsResul
         constructor(i, "Window", window, window_proto)?;
         let event = native(i, "__vcPaletteEvent", palette_event, 0, NativeKind::Plain, false)?;
         i.define(window, key("__vcPaletteEvent"), Prop::Data { value: Value::Object(event), flags: 0 })?;
-        // `Window.alert`, `Window.confirm` and `Window.prompt` are the host's global functions.
+        // The run of a palette's handler calls the global one through `this`, under a name that is
+        // not an identifier: a script can neither replace nor delete it nor declare the name, so
+        // the palettes still take events after a script assigns to `Window`.
         let global = i.global;
+        i.define(global, key(PALETTE_EVENT_GLOBAL), Prop::Data { value: Value::Object(event), flags: 0 })?;
+        // `Window.alert`, `Window.confirm` and `Window.prompt` are the host's global functions.
         for name in ["alert", "confirm", "prompt"] {
             if let Some(Prop::Data { value, .. }) = i.get_own_property(global, &key(name))?
                 && i.is_callable(&value)

@@ -262,6 +262,23 @@ impl ScopeHandle {
         Self(Some(scope), GATE.with(|g| g.borrow().clone()), GATE_READS_EXEMPT.with(std::cell::Cell::get))
     }
 
+    /// Whether this scope allows everything the calling thread's scope allows: its roots are none or
+    /// the same roots, and its script gate is none or the same gate.
+    pub(crate) fn covers_current(&self) -> bool {
+        let here = Self::capture();
+        let gate = match (&self.1, &here.1) {
+            (None, _) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(_), None) => false,
+        };
+        let roots = match (self.roots(), here.roots()) {
+            (None, _) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
+            (Some(_), None) => false,
+        };
+        gate && roots
+    }
+
     /// Run `f` in the captured scope.
     pub fn run<T>(self, f: impl FnOnce() -> T) -> T {
         let Self(scope, gate, exempt) = self;

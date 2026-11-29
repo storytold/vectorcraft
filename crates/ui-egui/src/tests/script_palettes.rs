@@ -46,8 +46,7 @@ fn follow(app: &mut VectorcraftApp) {
 fn frame_delay(app: &mut VectorcraftApp, mut f: impl FnMut(&mut VectorcraftApp, &egui::Context)) -> std::time::Duration {
     let ctx = app.ui_ctx.clone().unwrap();
     let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
-    let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| f(app, ui.ctx()));
-    out.textures_delta.clear();
+    let out = crate::testing::part_frame(app, &ctx, egui::RawInput { screen_rect, ..Default::default() }, |app, ui| f(app, ui.ctx()));
     out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
 }
 
@@ -92,6 +91,27 @@ fn a_script_dialog_opens_while_a_palette_is_open() {
 }
 
 #[test]
+fn a_palette_shown_before_a_modal_dialog_does_not_open_above_it() {
+    let mut app = app();
+    start(
+        &mut app,
+        "#targetengine tools\nvar p = new Window('palette', 'Tools'); p.add('button', undefined, 'Go'); p.show(); \
+         var d = new Window('dialog', 'Ask'); d.add('button', undefined, 'OK'); vc.log(d.show());",
+    );
+    for _ in 0..10_000 {
+        if app.session.script_window().is_some() {
+            break;
+        }
+        script_runs::poll(&mut app);
+    }
+    assert!(app.session.script_window().is_some(), "the run waits at its dialog");
+    script_runs::poll(&mut app);
+    follow(&mut app);
+    assert!(crate::dialogs::script_window::is_top(&app), "the modal dialog stays on top and takes its answers");
+    assert!(!is_open::<PaletteWindow>(&app), "the palette waits for the modal dialog to close");
+}
+
+#[test]
 fn a_click_on_a_palette_asks_for_the_frame_that_starts_its_run() {
     let mut app = app();
     let id = shown(&mut app, TOOLS);
@@ -103,6 +123,75 @@ fn a_click_on_a_palette_asks_for_the_frame_that_starts_its_run() {
     run_to_end(&mut app);
     assert_eq!(app.session.script_report().unwrap()["log"], json!(["clicked"]));
     assert_eq!(app.session.script_palette_events_waiting(), 0);
+}
+
+#[test]
+fn recorded_palette_events_keep_their_scopes_across_the_engine_handoff() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    for recorded_confined in [false, true] {
+        let mut app = app();
+        let id = shown(&mut app, TOOLS);
+        if recorded_confined {
+            confine(Some(&roots), || give(&app, id, UiEvent::Click(1)));
+            unconfined(|| follow(&mut app));
+        } else {
+            unconfined(|| give(&app, id, UiEvent::Click(1)));
+            confine(Some(&roots), || follow(&mut app));
+        }
+        unconfined(|| {
+            start(&mut app, "#targetengine tools\np.update(); vc.log('after');");
+            run_to_end(&mut app);
+        });
+        if recorded_confined {
+            assert_eq!(app.session.script_report().unwrap()["log"], json!(["after"]));
+            assert_eq!(app.session.script_palette_events_waiting(), 1);
+            unconfined(|| {
+                script_runs::poll(&mut app);
+                run_to_end(&mut app);
+            });
+            assert_eq!(app.session.script_report().unwrap()["log"], json!(["clicked"]));
+        } else {
+            assert_eq!(app.session.script_report().unwrap()["log"], json!(["clicked", "after"]));
+        }
+        assert_eq!(app.session.script_palette_events_waiting(), 0);
+    }
+}
+
+#[test]
+fn a_recorded_text_change_is_not_given_again_in_a_later_clicks_scope() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine texts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+         var go = p.add('button', undefined, 'Go'); t.onChange = function () { vc.log('changed'); }; \
+         go.onClick = function () { vc.log('clicked'); }; p.show();",
+    );
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    confine(Some(&roots), || {
+        with_palette(&app, id, |w| {
+            w.type_text(1, "typed");
+            w.give(UiEvent::Change(1, UiValue::Text("typed".into())));
+        })
+        .unwrap();
+    });
+    unconfined(|| {
+        give(&app, id, UiEvent::Click(2));
+        follow(&mut app);
+        start(&mut app, "#targetengine texts\np.update(); vc.log(t.text);");
+        run_to_end(&mut app);
+    });
+    assert_eq!(app.session.script_report().unwrap()["log"], json!(["clicked", "a"]));
+    assert_eq!(app.session.script_palette_events_waiting(), 1);
+    unconfined(|| {
+        script_runs::poll(&mut app);
+        run_to_end(&mut app);
+    });
+    assert_eq!(app.session.script_report().unwrap()["log"], json!(["changed"]));
+    assert_eq!(app.session.script_palettes()[0].dialog.nodes[1].text, "typed");
 }
 
 #[test]

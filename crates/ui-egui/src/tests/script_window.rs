@@ -532,8 +532,7 @@ fn a_run_waiting_at_its_dialog_asks_for_no_frames() {
     let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
     let mut delay = std::time::Duration::ZERO;
     for _ in 0..5 {
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| app.tick(ui.ctx()));
-        out.textures_delta.clear();
+        let out = crate::testing::part_frame(&mut app, &ctx, egui::RawInput { screen_rect, ..Default::default() }, |app, ui| app.tick(ui.ctx()));
         delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
         if delay == std::time::Duration::MAX {
             break;
@@ -552,8 +551,7 @@ fn a_control_request_while_a_run_waits_at_its_dialog_asks_for_the_next_frame() {
     let ctx = app.ui_ctx.clone().unwrap();
     let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
     let drain = |app: &mut VectorcraftApp| {
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| app.run_control(ui.ctx()));
-        out.textures_delta.clear();
+        let out = crate::testing::part_frame(app, &ctx, egui::RawInput { screen_rect, ..Default::default() }, |app, ui| app.run_control(ui.ctx()));
         out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
     };
     // A new context asks for a frame or two of its own first.
@@ -581,8 +579,7 @@ fn a_pass_that_gives_the_dialog_s_queued_event_asks_for_the_next_frame() {
     let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
     // One pass of the frame's pump, which gives the run the dialog's next queued event.
     let pass = |app: &mut VectorcraftApp| {
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |_| script_window::pump(app));
-        out.textures_delta.clear();
+        let out = crate::testing::part_frame(app, &ctx, egui::RawInput { screen_rect, ..Default::default() }, |app, _| script_window::pump(app));
         out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
     };
     let mut settled = false;

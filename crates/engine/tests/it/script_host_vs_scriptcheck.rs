@@ -46,8 +46,9 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
 /// change anything outside it. The document model (`app`, its classes and the enumerations) acts on
 /// the open documents; `Document.saveAs` and `close` throw "not available yet".
 const INSIDE: &[(&str, &str)] = &[
-    ("", "$ File Folder UnitValue Window alert confirm localize prompt toSource"),
+    ("", "$ %vcPaletteEvent File Folder UnitValue Window alert confirm localize prompt toSource"),
     ("Window.", "__vcPaletteEvent alert confirm length prompt prototype"),
+    ("%vcPaletteEvent.", "length"),
     ("Window.prototype.", "add addEventListener center close constructor findElement hide remove removeEventListener show update"),
     ("Object.prototype.", "reflect toSource"),
     ("UnitValue.", "baseUnit baseUnit= length prototype"),

@@ -251,6 +251,81 @@ fn a_handler_keeps_the_file_grants_of_the_script_that_showed_the_palette() {
 }
 
 #[test]
+fn update_takes_eligible_events_past_deferred_events_in_scope_order() {
+    let mut s = one_doc();
+    run_in_app(
+        &mut s,
+        "#targetengine eligible\nvar p = new Window('palette'); var stopped = false; \
+         var a = p.add('button', undefined, 'A'); var b = p.add('button', undefined, 'B'); \
+         var c = p.add('button', undefined, 'C'); var cancel = p.add('button', undefined, 'Cancel'); \
+         a.onClick = function () { vc.log('a'); }; b.onClick = function () { vc.log('b'); }; \
+         c.onClick = function () { vc.log('c'); }; cancel.onClick = function () { stopped = true; vc.log('cancel'); }; p.show();",
+    );
+    let id = only_palette(&s);
+    let roots = crate::file_access::AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    for control in 1..=4 {
+        let queued = if control % 2 == 1 {
+            crate::file_access::confine(Some(&roots), || s.script_palette_event(id, UiEvent::Click(control)))
+        } else {
+            crate::file_access::unconfined(|| s.script_palette_event(id, UiEvent::Click(control)))
+        };
+        assert_eq!(queued, Ok(Waiting::Added));
+    }
+    let report = crate::file_access::unconfined(|| run_in_app(&mut s, "#targetengine eligible\nwhile (!stopped) p.update(); vc.log('stopped');"));
+    assert_eq!(report["log"], json!(["b", "cancel", "stopped"]));
+    assert_eq!(s.script_palette_events_waiting(), 2);
+    for expected in ["a", "c"] {
+        crate::file_access::unconfined(|| {
+            assert!(s.script_palette_start().unwrap().is_ok());
+            assert_eq!(pump(&mut s).unwrap().unwrap()["log"], json!([expected]));
+        });
+    }
+    assert_eq!(s.script_palette_events_waiting(), 0);
+}
+
+#[test]
+fn a_handler_keeps_the_file_access_scope_of_the_request_that_gave_its_event() {
+    let base = std::env::temp_dir().join(format!("vc-script-palette-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("main")).unwrap();
+    std::fs::create_dir_all(base.join("other")).unwrap();
+    let base = std::fs::canonicalize(&base).unwrap();
+    std::fs::write(base.join("main/data.txt"), "hello").unwrap();
+    let main = base.join("main/main.jsx");
+    let path = serde_json::to_string(&base.join("main/data.txt").to_string_lossy()).unwrap();
+    std::fs::write(
+        &main,
+        format!(
+            "#targetengine scope\nvar p = new Window('palette'); var b = p.add('button', undefined, 'Read'); var stop = false; \
+             b.onClick = function () {{ stop = true; vc.log(new File({path}).exists); }}; p.show();"
+        ),
+    )
+    .unwrap();
+    let mut s = Session::new();
+    s.attach_script_data(base.join("settings/Script Data"));
+    s.script_frames = true;
+    assert_eq!(s.execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap()["running"], true);
+    pump(&mut s).expect("the run ended").unwrap();
+    let id = only_palette(&s);
+    let roots = crate::file_access::AutomationRoots::new(&[&base.join("other")], &[]).unwrap().unwrap();
+    // A confined request gives the click; the frame that starts its run later is not confined.
+    assert_eq!(crate::file_access::confine(Some(&roots), || s.script_palette_event(id, UiEvent::Click(1))), Ok(Waiting::Added));
+    // An update() in a later unconfined run of the engine leaves the confined click waiting.
+    let r = crate::file_access::unconfined(|| run_in_app(&mut s, "#targetengine scope\np.update(); vc.log(stop);"));
+    assert_eq!(r["log"], json!([false]), "{r}");
+    assert_eq!(s.script_palette_events_waiting(), 1);
+    crate::file_access::unconfined(|| {
+        assert!(s.script_palette_start().expect("the click starts its run").is_ok());
+        assert_eq!(pump(&mut s).expect("the handler ended").unwrap()["log"], json!([false]), "the handler reads inside the roots only");
+        // A click the person gives, as the desktop app's pass gives it, goes to an update() at once.
+        assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
+        let r = run_in_app(&mut s, "#targetengine scope\nstop = false; for (var k = 0; k < 1000 && !stop; k++) p.update(); vc.log(stop);");
+        assert_eq!(r["log"].as_array().and_then(|l| l.last()), Some(&json!(true)), "the handler ran in the update() loop: {r}");
+    });
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn a_failed_run_in_the_engine_still_changes_what_the_palette_shows() {
     let mut s = one_doc();
     run(&mut s, TOOLS).unwrap();
@@ -494,6 +569,45 @@ fn close_fires_on_close_and_frees_the_window() {
     assert_eq!(s.script_palettes().len(), 1, "onClose returned false: the palette stays open");
     run(&mut s, "#targetengine tools\np.close();").unwrap();
     assert!(s.script_palettes().is_empty(), "close() freed the palette");
+}
+
+#[test]
+fn update_on_a_removed_group_throws_an_error_the_script_catches_and_keeps_the_engine() {
+    let mut s = one_doc();
+    let r = run(
+        &mut s,
+        "#targetengine tools\nvar p = new Window('palette'); var g = p.add('group'); p.show(); p.remove(g); \
+         try { g.update(); } catch (e) { vc.log(e.message); } vc.log('after');",
+    )
+    .unwrap();
+    assert_eq!(r["log"], json!(["update: the control was removed from its dialog", "after"]), "{r}");
+    assert_eq!(s.script_palettes().len(), 1, "the engine and its palette stay");
+}
+
+#[test]
+fn a_palette_still_takes_events_after_the_script_replaces_window() {
+    let mut s = one_doc();
+    run(&mut s, &format!("{TOOLS} Window = function () {{}};")).unwrap();
+    let id = only_palette(&s);
+    let clicked = s.execute("script.palette.event", &json!({"palette": id, "event": "click", "control": "Go"})).unwrap();
+    assert_eq!(clicked["log"], json!(["click 1"]));
+    run(&mut s, "#targetengine tools\nWindow = 5;").unwrap();
+    let closed = s.execute("script.palette.event", &json!({"palette": id, "event": "close"})).unwrap();
+    assert!(closed["ok"].as_bool().unwrap_or(false), "{closed}");
+    assert!(s.script_palettes().is_empty(), "the close box reached the palette");
+}
+
+#[test]
+fn closing_a_palette_whose_visible_is_read_only_still_closes_it() {
+    let mut s = one_doc();
+    let r = run(
+        &mut s,
+        &format!(
+            "{TOOLS} Object.defineProperty(p, 'visible', {{value: true, writable: false}}); try {{ p.close(); }} catch (e) {{ vc.log(e.name); }}"
+        ),
+    )
+    .unwrap();
+    assert!(s.script_palettes().is_empty(), "the host closed the palette: {r}");
 }
 
 #[test]

@@ -18,6 +18,7 @@ use craft::ui::contract::{Bind, ShowContainer as _};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::runtime::focus::Initial;
 use egui::Ui;
+use vectorcraft_engine::file_access::ScopeHandle;
 use vectorcraft_engine::script::{ScriptPalette, ScriptUiDialog, UiEvent, UiValue};
 
 use crate::VectorcraftApp;
@@ -41,7 +42,7 @@ pub(crate) struct PaletteWindow {
     /// The events the person gave since the app last took them, each with its control by its id,
     /// and a list's change with the items the person saw, so a run that changes the palette before
     /// the app takes them leaves each with its own control.
-    given: Vec<Queued>,
+    given: Vec<(ScopeHandle, Vec<Queued>)>,
     open: bool,
 }
 
@@ -74,7 +75,14 @@ impl PaletteWindow {
     /// Gives `event`, as the person does in the palette.
     #[cfg(test)]
     pub(crate) fn give(&mut self, event: UiEvent) {
-        self.given.extend(script_window::queued(&self.palette.dialog, &event));
+        self.record(std::slice::from_ref(&event));
+    }
+
+    fn record(&mut self, events: &[UiEvent]) {
+        let events: Vec<Queued> = events.iter().filter_map(|e| script_window::queued(&self.palette.dialog, e)).collect();
+        if !events.is_empty() {
+            self.given.push((ScopeHandle::capture_now(), events));
+        }
     }
 }
 
@@ -99,7 +107,7 @@ impl StackDialog for PaletteWindow {
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<()>> {
         let heading = script_window::heading(&self.palette.dialog);
-        let PaletteWindow { palette, drafts, given, open } = self;
+        let PaletteWindow { palette, drafts, open, .. } = self;
         let (palette, drafts_now) = (&*palette, &*drafts);
         // The body can run twice in a pass (measure, then paint), so the last run's report is
         // applied after the container.
@@ -115,14 +123,14 @@ impl StackDialog for PaletteWindow {
                 None => drafts.remove(&id),
             };
         }
-        let events = pass.events;
-        given.extend(events.iter().filter_map(|e| script_window::queued(&palette.dialog, e)));
+        let mut events = pass.events;
         // The close box gives the script the close; the palette stays open until the script closes
         // it.
         if shown.output.closed.is_some() {
             self.open = true;
-            self.given.push(Queued::Close);
+            events.push(UiEvent::Close);
         }
+        self.record(&events);
         None
     }
 }
@@ -132,6 +140,10 @@ impl StackDialog for PaletteWindow {
 /// each palette in line.
 pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let shown: Vec<ScriptPalette> = app.session.script_palettes().iter().filter(|p| p.visible).cloned().collect();
+    // A new palette waits while the run waits at a modal dialog, a file dialog or a growth prompt,
+    // which stays the top dialog and takes its answers.
+    let s = &app.session;
+    let modal = s.script_window().is_some() || s.script_dialog().is_some() || s.script_picker().is_some() || s.script_waiting();
     let taken = with_host(app, |host, ctx| {
         let ids: Vec<DialogId> = shown.iter().map(|p| palette_id(p.id)).collect();
         for d in host.open_dialogs() {
@@ -147,9 +159,10 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     w.sync(p.clone());
                     taken.push((p.id, std::mem::take(&mut w.drafts), std::mem::take(&mut w.given)));
                 }
-                None => {
+                None if !modal => {
                     host.open(PaletteWindow::new(p.clone()));
                 }
+                None => {}
             }
         }
         taken
@@ -159,9 +172,14 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let Some(p) = shown.iter().find(|p| p.id == id) else { continue };
         // Each event goes to its control as the palette is now; one whose control is gone, or whose
         // list's items changed since the person chose, is dropped.
-        let mut events: Vec<UiEvent> = given.into_iter().filter_map(|q| script_window::resolved(&p.dialog, q)).collect();
-        drafted(app, &p.dialog, &mut drafts, &mut events);
-        give(app, ctx, p, &mut drafts, events);
+        let mut change_refused = false;
+        for (scope, given) in given {
+            scope.run(|| {
+                let mut events: Vec<UiEvent> = given.into_iter().filter_map(|q| script_window::resolved(&p.dialog, q)).collect();
+                drafted(app, &p.dialog, &mut drafts, &mut events);
+                give(app, ctx, p, &mut drafts, events, &mut change_refused);
+            });
+        }
         with_host(app, |host, _| {
             if let Some(w) = host.get_mut_by_id::<PaletteWindow>(palette_id(id)) {
                 w.drafts = drafts;
@@ -188,10 +206,16 @@ fn drafted(app: &mut VectorcraftApp, w: &ScriptUiDialog, drafts: &mut BTreeMap<u
 /// Puts the events the person gave the palette `p` in line, or shows why one was refused. A
 /// refused text goes back in its field (`drafts`), and once a change is refused, the clicks and
 /// closes after it are not given, so no handler runs without the change before it.
-fn give(app: &mut VectorcraftApp, ctx: &egui::Context, p: &ScriptPalette, drafts: &mut BTreeMap<u64, String>, events: Vec<UiEvent>) {
-    let mut change_refused = false;
+fn give(
+    app: &mut VectorcraftApp,
+    ctx: &egui::Context,
+    p: &ScriptPalette,
+    drafts: &mut BTreeMap<u64, String>,
+    events: Vec<UiEvent>,
+    change_refused: &mut bool,
+) {
     for e in events {
-        if change_refused && matches!(e, UiEvent::Click(_) | UiEvent::Close) {
+        if *change_refused && matches!(e, UiEvent::Click(_) | UiEvent::Close) {
             continue;
         }
         let change = match &e {
@@ -200,13 +224,21 @@ fn give(app: &mut VectorcraftApp, ctx: &egui::Context, p: &ScriptPalette, drafts
         };
         match app.session.script_palette_event(p.id, e) {
             // The next frame starts its run.
-            Ok(_) => ctx.request_repaint(),
+            Ok(_) => {
+                if let Some((i, Some(text))) = &change
+                    && let Some(n) = p.dialog.nodes.get(*i)
+                    && drafts.get(&n.id) == Some(text)
+                {
+                    drafts.remove(&n.id);
+                }
+                ctx.request_repaint();
+            }
             Err(error) => {
                 if let Some((i, text)) = change {
                     if let Some((n, text)) = p.dialog.nodes.get(i).zip(text) {
                         drafts.insert(n.id, text);
                     }
-                    change_refused = true;
+                    *change_refused = true;
                 }
                 app.status(error);
             }

@@ -75,6 +75,9 @@ pub(crate) struct Queued {
     /// Once its run starts, the SHA-256 the file grants of the palette's script are kept for, which
     /// the run takes as its own ([`super::files::Setup::own`]).
     pub(crate) grants: Option<String>,
+    /// The file access scope of the request that gave the event, which its run keeps, narrowed to
+    /// the scope in force when the run starts ([`crate::file_access::ScopeHandle::within_current`]).
+    pub(crate) scope: crate::file_access::ScopeHandle,
 }
 
 /// The palettes of a session, and the events that wait for a run.
@@ -173,15 +176,17 @@ impl Palettes {
             _ => None,
         };
         let element = control_of(&mut event).and_then(|c| p.dialog.nodes.get(*c)).map(|n| n.id);
+        let scope = crate::file_access::ScopeHandle::capture();
         if let Some(slot) = self.waiting.iter_mut().find(|q| q.palette == id && same_place(q, &event, element)) {
             slot.event = event;
             slot.list = list;
+            slot.scope = scope;
             return Ok(Waiting::Merged);
         }
         if self.waiting.len() >= MAX_WAITING {
             return Err(format!("{MAX_WAITING} script palette events already wait; this one was not kept"));
         }
-        self.waiting.push_back(Queued { palette: id, event, element, list, grants: None });
+        self.waiting.push_back(Queued { palette: id, event, element, list, grants: None, scope });
         Ok(Waiting::Added)
     }
 
@@ -199,11 +204,12 @@ impl Palettes {
     }
 
     /// As [`Palettes::next`], for the palettes of the engine `engine` only: the events of other
-    /// engines' palettes keep their places in line.
+    /// engines' palettes keep their places in line. Events whose file access scopes do not cover
+    /// the run's scope wait for runs of their own ([`Queued::scope`]). Eligible events run oldest
+    /// first, preserving the order within each scope.
     fn next_of(&mut self, engine: &str) -> Option<(ScriptPalette, Queued)> {
         loop {
-            let list = &self.list;
-            let at = self.waiting.iter().position(|q| list.iter().any(|p| p.id == q.palette && p.engine == engine))?;
+            let at = self.oldest_for(engine)?;
             let q = self.waiting.remove(at)?;
             if let Some(taken) = self.checked(q) {
                 return Some(taken);
@@ -244,7 +250,13 @@ impl Palettes {
     /// Whether an event waits for a palette of the engine `engine`, which [`Palettes::take_for`]
     /// would then check and take.
     pub(crate) fn waits_for(&self, engine: &str) -> bool {
-        self.waiting.iter().any(|q| self.list.iter().any(|p| p.id == q.palette && p.engine == engine))
+        self.oldest_for(engine).is_some()
+    }
+
+    /// The place of the oldest event for a palette of `engine`, when a palette's `update()` in a
+    /// run of that engine may take it ([`Palettes::next_of`]).
+    fn oldest_for(&self, engine: &str) -> Option<usize> {
+        self.waiting.iter().position(|q| q.scope.covers_current() && self.list.iter().any(|p| p.id == q.palette && p.engine == engine))
     }
 }
 
@@ -257,7 +269,7 @@ fn engine_line(name: &str) -> String {
 /// The source of a palette's handler run: its engine, and the call that hands the event to the
 /// palette, which takes it from the run's host.
 fn handler_source(engine: &str) -> String {
-    format!("{}\nWindow.__vcPaletteEvent();\n", engine_line(engine))
+    format!("{}\nthis[{:?}]();\n", engine_line(engine), vectorcraft_js::scriptui::PALETTE_EVENT_GLOBAL)
 }
 
 /// The event `event` (`click`, `change` or `close`) for `dialog`, from `script.palette.event`'s
@@ -406,8 +418,10 @@ impl Session {
             module: false,
             actions: Vec::new(),
         };
+        // The run takes the scope of the request that gave the event, within the scope in force now.
+        let scope = queued.scope.clone().within_current();
         self.script_palettes.starting = Some(queued);
-        let r = self.script_start(request);
+        let r = scope.run(|| self.script_start(request));
         self.script_palettes.starting = None;
         Some(r)
     }
