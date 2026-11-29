@@ -194,6 +194,51 @@ impl Options {
 /// Outlines with their layer colours ([`highlights`]).
 pub type Outlines = Vec<(BezPath, [u8; 3])>;
 
+/// The outlines [`highlights`] gives the canvas, grouped by layer color. The canvas asks every frame and gets the same
+/// allocation back until the outlines are found again.
+#[derive(Debug, Default, PartialEq)]
+pub struct Highlights {
+    /// A number given to each set of outlines when it is found, and never to another set: the canvas keeps the lines
+    /// it stroked for these outlines while the number stays the same.
+    pub revision: u64,
+    /// The outlines in each layer color, the colors in the order of their first outline.
+    pub groups: Vec<([u8; 3], std::sync::Arc<[BezPath]>)>,
+}
+
+/// The [`Highlights::revision`] the next set of outlines takes.
+static NEXT_HIGHLIGHTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// [`Highlights`] with no outline, shared so the frames that show none allocate nothing.
+static NO_HIGHLIGHTS: std::sync::LazyLock<std::sync::Arc<Highlights>> = std::sync::LazyLock::new(Default::default);
+
+impl Highlights {
+    /// `outlines` grouped by color, under a new revision.
+    fn new(outlines: Outlines) -> std::sync::Arc<Self> {
+        if outlines.is_empty() {
+            return NO_HIGHLIGHTS.clone();
+        }
+        let mut groups: Vec<([u8; 3], Vec<BezPath>)> = vec![];
+        for (path, color) in outlines {
+            match groups.iter_mut().find(|(c, _)| *c == color) {
+                Some((_, paths)) => paths.push(path),
+                None => groups.push((color, vec![path])),
+            }
+        }
+        let revision = NEXT_HIGHLIGHTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::sync::Arc::new(Highlights { revision, groups: groups.into_iter().map(|(c, paths)| (c, paths.into())).collect() })
+    }
+
+    /// How many outlines there are, in every color.
+    pub fn len(&self) -> usize {
+        self.groups.iter().map(|(_, paths)| paths.len()).sum()
+    }
+
+    /// Whether there is no outline.
+    pub fn is_empty(&self) -> bool {
+        self.groups.iter().all(|(_, paths)| paths.is_empty())
+    }
+}
+
 /// A Global Edit in progress (per document; not saved, not an undo step).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlobalEdit {
@@ -202,7 +247,7 @@ pub struct GlobalEdit {
     /// outline onto its own.
     pub members: Vec<(NodeId, Affine)>,
     /// [`highlights`] as of a document revision: the canvas asks every frame.
-    outlines: std::cell::RefCell<Option<(u64, Outlines)>>,
+    outlines: std::cell::RefCell<Option<(u64, std::sync::Arc<Highlights>)>>,
 }
 
 /// An outline reduced to its form: the anchors and handles placed in a unit box, with what tells
@@ -1021,15 +1066,15 @@ fn keep_series_changes(before: &Document, d: &mut Document, edited: &[NodeId]) {
 /// highlights them while Global Edit is on. While it is off, with one supported object selected,
 /// they are the outlines of the objects Start Global Edit would take with the Global Edit Options
 /// ([`similar`]).
-pub fn highlights(s: &Session) -> Outlines {
-    let Some(st) = s.active() else { return vec![] };
+pub fn highlights(s: &Session) -> std::sync::Arc<Highlights> {
+    let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
     let Some(ge) = &st.global_edit else { return similar(s) };
     if let Some((rev, out)) = &*ge.outlines.borrow()
         && *rev == st.revision
     {
         return out.clone();
     }
-    let out = outlines(st, &ge.members);
+    let out = Highlights::new(outlines(st, &ge.members));
     *ge.outlines.borrow_mut() = Some((st.revision, out.clone()));
     out
 }
@@ -1046,7 +1091,7 @@ pub struct Similar {
     doc: Arc<Document>,
     key: NodeId,
     isolation: Option<NodeId>,
-    out: Outlines,
+    out: Arc<Highlights>,
 }
 
 /// Before Global Edit starts: with one supported object selected, the outlines of the other
@@ -1056,11 +1101,11 @@ pub struct Similar {
 /// options, as finding them walks the whole document. After an edit that replaced only the
 /// selected object, and left what the others are compared with as it was (a move), the outlines
 /// found before are kept without a walk.
-pub fn similar(s: &Session) -> Outlines {
-    let Some(st) = s.active() else { return vec![] };
+pub fn similar(s: &Session) -> std::sync::Arc<Highlights> {
+    let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
     // Global Edit is refused while an object of a dynamic symbol instance's art is selected.
     if st.global_edit.is_some() || st.interaction.is_some() || st.selection.objects.len() != 1 || super::edit::refuse_symbol_part(s).is_err() {
-        return vec![];
+        return NO_HIGHLIGHTS.clone();
     }
     let o = &s.global_edit_options;
     let key = st.selection.objects[0];
@@ -1074,10 +1119,10 @@ pub fn similar(s: &Session) -> Outlines {
         c.doc = st.doc.clone();
         return c.out.clone();
     }
-    let out = match matches(s, o) {
+    let out = Highlights::new(match matches(s, o) {
         Ok(m) if m.len() >= 2 => outlines(st, &m),
         _ => vec![],
-    };
+    });
     *st.similar_outlines.borrow_mut() =
         Some(Similar { revision: st.revision, options: o.clone(), doc: st.doc.clone(), key, isolation: st.isolation, out: out.clone() });
     out
