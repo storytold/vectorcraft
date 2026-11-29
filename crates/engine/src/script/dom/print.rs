@@ -984,6 +984,10 @@ const PRINT: &str = "file.print";
 /// only `id` passes the fence, and only for this one command.
 fn unfenced(h: &Host, id: &'static str, params: &Value) -> Answer {
     h.session.borrow_mut().script_unfenced = Some(id);
+    #[cfg(test)]
+    if crate::script::PANIC_WHILE_UNFENCED.with(std::cell::Cell::get) {
+        panic!("a command past the fence failed");
+    }
     let r = command(h, id, params);
     h.session.borrow_mut().script_unfenced = None;
     r

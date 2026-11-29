@@ -118,6 +118,22 @@ fn print_writes_the_file_with_the_assigned_options_over_the_saved_settings() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A panic while `print` has the fence open for `file.print` closes it again for the next run.
+#[test]
+fn a_panic_while_printing_leaves_the_fence_closed() {
+    let base = folder("panic-unfenced");
+    let mut s = session(&base);
+    let print = "var o = new PrintOptions(); o.jobOptions.file = new File(Folder.userData.fsName + '/p.pdf'); app.activeDocument.print(o);";
+    crate::script::PANIC_WHILE_UNFENCED.with(|p| p.set(true));
+    let r = run(&mut s, &base, print);
+    crate::script::PANIC_WHILE_UNFENCED.with(|p| p.set(false));
+    let e = r.map(|r| panic!("the print ran: {r}")).unwrap_err().to_string();
+    assert!(e.contains("a command past the fence failed"), "the run ends at the panic: {e}");
+    let e = failure(&mut s, &base, "vc.run('file.print', {});");
+    assert!(e.contains("a script cannot run"), "{e}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn print_without_a_file_does_not_print() {
     let base = folder("no-file");
