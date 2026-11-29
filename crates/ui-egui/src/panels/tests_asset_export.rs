@@ -1004,6 +1004,22 @@ fn the_empty_state_hint_is_whole_in_a_short_panel() {
         let settings = p.painted("Export Settings");
         assert_eq!(settings.len(), 1, "the settings heading is drawn at {room:?}");
         assert!(hint[0].bottom() <= settings[0].top(), "the hint {:?} ends above the settings {:?} at {room:?}", hint[0], settings[0]);
+        if room.y < 300.0 {
+            // The column is taller than the panel: the wheel brings Export into view, and the footer bar stays put.
+            let bar = p.rect("Export for Screens…");
+            assert!(p.rect("Export").bottom() > bar.top(), "Export starts under the footer bar at {room:?}");
+            let viewport = p.painted_clips("Export");
+            assert_eq!(viewport.len(), 1, "the Export label is drawn once at {room:?}");
+            assert!(!viewport[0].contains_rect(p.rect("Export")), "the column's viewport cuts Export at {room:?}");
+            p.scroll_at(egui::pos2(room.x / 2.0, 60.0), -2000.0);
+            p.frame();
+            let viewport = p.painted_clips("Export");
+            assert!(viewport[0].contains_rect(p.rect("Export")), "the wheel scrolls all of Export into the viewport at {room:?}");
+            assert!(p.rect("Export").bottom() <= bar.top(), "Export ends above the footer bar at {room:?}");
+            assert!(p.painted("Export Settings")[0].top() < settings[0].top(), "the settings scroll up at {room:?}");
+            assert!(p.in_view("Export for Screens…"), "the footer bar stays in view at {room:?}");
+            assert_eq!(p.rect("Export for Screens…"), bar, "the footer bar does not scroll at {room:?}");
+        }
     }
 }
 
