@@ -698,12 +698,19 @@ with a slider and a percent field sets the opacity of the fill row (`paint.setFi
 (`paint.setStroke {opacity}`), the selected gradient stop or the selected freeform point (the first stop or point
 when none is selected), and `false` hides the row. The row is gray with nothing selected, for an object selected in
 a symbol instance, and when the fill or stroke row it would set is on type characters or missing.
-`{"contrast": true}` shows Show Contrast's row under the wheel or the box, `contrastFor` (`normalText`, `largeText` or
-`graphics`, which has AA only) picks the category its results are for, and `contrastBackground` (a color, or `null` for
-the color behind the selection) pins the background it measures against, as `color.contrast` below answers it.
+Keys left out keep their values, and so do keys given as `null`, except `contrastBackground`. Params that are not an object, another key or a value off
+the list return an error and change nothing. `{"contrast": true}` shows Show Contrast's row under the wheel or the
+box, `contrastFor` (`normalText`, `largeText` or `graphics`, which has AA only) picks the category its results are for, and
+`contrastBackground` (a color, or `null` for the color behind the selection) pins the background it measures against,
+as `color.contrast` below answers it. With the row shown, the wheel's square and the box's field draw lines where the
+color picked there meets AA (solid) and AAA (dashed) for the category, also when the active fill or stroke is None
+or a pattern and the row shows a dash. The lines are hidden while Alt is held, since a pick then goes to the other
+proxy. The row's first chip shows the background the ratio is measured against, so a pinned 100 % K shows as black
+with a rich black Appearance of Black. When the color fails a level and
+`color.contrast`'s `fix` has a color for the first level it fails, a chip at the end of the row shows that color; a
+click, or Enter while the chip has the focus, applies it. When that fix is `null`, the row shows no chip.
 `{"documentColors": true}` shows the row the panel menu's Show Document Colors adds under the wheel
-or the box. Keys left out keep their values. Params that are not an object, another key or a value off
-the list return an error and change nothing. The command returns `{view, channel, sliders, gamut, harmony, harmonyRule, opacity,
+or the box. The command returns `{view, channel, sliders, gamut, harmony, harmonyRule, opacity,
 hexField, contrast, contrastFor, contrastBackground, vision, documentColors}`, and the settings are kept with the preferences.
 
 `ui.colorWheel {"sliders": "oklch"}` shows the Color Wheel panel's OKLCH Sliders (L, C and H rows under the wheel or
@@ -714,7 +721,6 @@ saturation and lightness (0 to 100 %) of the color's display sRGB, as CSS Color 
 `color.convert {"color": "#ff0000", "to": "oklch"}` answers the color's OKLCH as `[L %, C, H°]` of its display sRGB.
 A color outside sRGB (a Lab or CMYK color, an RGB color in a wider RGB space, or RGB numbers past 0 to 1) is clipped
 to sRGB first.
-The answer of `ui.colorWheel` and the settings also carry `sliders`.
 
 `ui.colorWheel {"vision": true}` turns on the Color Wheel panel's Show Color Vision Preview, as its panel menu
 does: a row of four chips under the wheel or the box shows the current color through the protanopia, deuteranopia
@@ -748,12 +754,32 @@ angles and `none`, so `calc()`, `var()`, `color-mix()`, relative color syntax an
 errors, as are named colors and the functions and color spaces not listed above (`hwb()`, `lab()`, `oklab()` and
 `color()`). A hex color, `rgb()` and `hsl()` give their numbers as the document's RGB numbers, as
 `#rrggbb` does in every command, and `oklch()` gives its sRGB color, with the chroma lowered to fit sRGB as OKLCH
-Sliders lower it; `oklch()` is an error while the working RGB space is not sRGB. Values are clamped where CSS clamps
+Sliders lower it; `oklch()` is an error while the active document's RGB space (its assigned profile, else the working RGB space) is not sRGB. Values are clamped where CSS clamps
 them when it parses them (red, green and blue to 0 to 255, the alpha to 0 to 1, a negative saturation to 0, OKLCH
 lightness to 0 to 1 and a negative chroma to 0), and an `hsl()` color's red, green or blue outside 0 to 255 is
 clipped. An `hsl()` color whose saturation and lightness are so large that a channel overflows to an infinity is an
 error. `opacity` is the alpha as a percentage, or `null` when the text gives none. Any other text is an error. The
 color parameters of the other commands still refuse `#rrggbbaa` and `#rgba`.
+
+`color.format {"color": "#336699", "opacity": 50, "notation": "rgb"}` answers `{"text": "rgb(51 102 153 / 50%)"}`.
+`notation` is `hex` (`#336699`), `hexAlpha` (`#33669980`, and `#336699ff` at 100 % or without `opacity`), `rgb`, `hsl`
+(`hsl(210 50% 40% / 50%)`), `oklch` (`oklch(49.93% 0.0987 250.43 / 50%)`) or `cmyk` (`C=87 M=61 Y=19 K=0` with the
+default color settings). The CSS forms are space-separated and add ` / opacity%` when the opacity, rounded to two decimal places, is under 100 (`99.999` writes no suffix);
+`hex` and `cmyk` leave the opacity out. Every notation but `cmyk` writes the working RGB numbers, the same numbers
+the Color panel's hex field shows, with lowercase hex digits; `oklch` is an error while the working RGB space is not
+sRGB. `hsl()` and `oklch()` give their numbers to two decimal places (chroma to four), and `oklch()` takes up to two
+more where fewer would read back to another color. `cmyk` is the color in the working CMYK space
+through the color settings, written as a new swatch is named; a CMYK color keeps its own values. `color.parse` reads
+every notation but `cmyk` back to the same `#rrggbb`. `opacity` is 0 to 100, and any other value, or another
+`notation`, is an error.
+
+The Color Wheel panel menu's Copy Color As puts the panel's color on the clipboard as Hex, Hex with Alpha, CSS
+rgb(), CSS hsl(), CSS oklch() or CMYK Values, the six `color.format` notations, with the opacity that Show Opacity
+edits when it has one (whether or not that row shows), and the status bar shows what was copied. Its items are the
+menu commands `ui.colorWheel.copy.hex`, `ui.colorWheel.copy.hexAlpha`, `ui.colorWheel.copy.rgb`,
+`ui.colorWheel.copy.hsl`, `ui.colorWheel.copy.oklch` and `ui.colorWheel.copy.cmyk`, which answer `{text}`, or null without a solid color. They are gray without a solid color, and CSS oklch() is also gray
+while the active document's RGB space is not sRGB. Without a window to copy through, an item puts nothing on the clipboard and
+leaves the status bar as it was, and still answers `{text}`.
 
 In remote desktop mode, `invoke_menu` with `{"command":"ui.sampleScreenColor","params":{}}` shows the system's
 screen color sampler and returns `null` before a color is picked: the system's sampler on macOS, the XDG desktop
@@ -967,7 +993,7 @@ its own. A color for a grayscale or 1-bit image's drawing color creates no fill 
 to a fill row the image has. With New Art Has Basic Appearance off, the next shape copies the first selected object's
 appearance after any command, its opacity included. Without a new paint, `objects` counts only the targets that took the opacity. `paint.proxies` answers it as `fillOpacity` and `strokeOpacity`, from the first selected object that has
 that row (a selected path of a compound path answers with its compound path's row, which the commands edit, and a
-selected Live Paint group answers with its faces' fills and its edges' strokes). It answers null with nothing selected, for an object selected in a symbol instance, while the Live Paint Bucket paints (it is the active tool, or a Cmd+click or an Eyedropper pick works for it),
+selected Live Paint group answers with its faces' fills and its edges' strokes). With a layer targeted, it reads the layer's visible, unlocked art, as the commands do. It answers null with nothing selected, for an object selected in a symbol instance, while the Live Paint Bucket paints (it is the active tool, or a Cmd+click or an Eyedropper pick works for it),
 while the Type tool has characters selected, and when only type characters (which have no opacity of their own) or objects without that
 row are selected. Live effects take the same `item` to apply to one fill or
 stroke instead of the whole object: `run_command effect.apply {"effect": "path.offsetPath", "item": 0}`, and
@@ -1256,7 +1282,7 @@ panel's Limit to Library does (`ui.colorGuideLimit`); Recolor Artwork's `limitTo
 that is not a string, such as `5`, names no library and gets the same error as an unknown name; `null` or `""` sets no
 limit.
 
-`color.contrast {color?, against?, opacity?}` answers the WCAG 2 contrast ratio
+`color.contrast {color?, against?, opacity?, for?}` answers the WCAG 2 contrast ratio
 ([definition](https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio)) of a color against a background, from 1 to 21, and
 whether it meets AA and AAA for normal text (4.5:1 and 7:1), large text (3:1 and 4.5:1) and graphics (3:1, AA only):
 `{ratio, against, normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}}`. The results compare the unrounded
@@ -1280,15 +1306,29 @@ is drawn); a picked object of a dynamic symbol instance hides only itself, and t
 These are errors: `"below"` with nothing selected; a "?" proxy (hidden objects count there, as in the Color panel);
 selected objects that draw one color with different blend modes, or at different opacities without `opacity` (with
 `"below"`, also in different groups or layers that are translucent, have a blend mode or isolate their blending, or
-with a translucent or blending row over different shown rows below it), where hidden objects do not count, and the
+with a translucent or blending row over different shown rows below it, or over a shown row that blends in objects
+that differ in isolating their blending), where hidden objects do not count, and the
 error names `opacity` when giving it settles the difference; a proxy of None, a pattern or a hidden row without `color`; and without `color`, a
 proxy's object drawn through an opacity mask that is not disabled, its own or that of a group, layer or instance
-around it, since the mask sets how much of the color shows at each point. `against` in the
+around it, since the mask sets how much of the color shows at each point; and with `"below"`, a color drawn with a
+blend mode other than Normal (its row's, the object's, or a group's or layer's) while the art read behind it (a 1 pt
+square at the center, as each level reads it) is not one color, since the mode mixes the color with each part of
+that art in its own way. `against` in the
 answer is the background as a working RGB `#rrggbb`, the form `against` takes; the sampled background is rounded to 8
 bits, so giving it back answers the same ratio, except when `opacity` is omitted and a group or layer around the
 object is translucent, has a blend mode or isolates its blending, or the measured row is translucent or blends over
 rows below it: there `"below"` reads the art below each such level, and a given background stands for that art.
-Headless MCP answers it too.
+Headless MCP answers it too. The answer also has `for` (the category `for` names: `normalText`, the default,
+`largeText` or `graphics`) and `fix: {aa, aaa}` (no `aaa` for graphics): for each level of that category, the closest
+color that meets it when drawn the same way, in the model of the measured color, as the Color Wheel stores a pick. The
+closest color also meets the level with the color, the background, the art below each group or layer it is drawn
+through, the opacities, and the color and alpha each level gives rounded to 8 bits per channel. The
+search keeps the color's [OKLCH](https://bottosson.github.io/posts/oklab/) hue, raises or lowers its lightness,
+whichever takes the smaller step, and lowers its chroma where sRGB cannot show it. It tests 16 lightnesses on each
+side and narrows down the first that passes, so where the passing lightnesses on a side fall apart in more than one
+stretch (under some blend modes), a nearer passing color between two tested lightnesses can be missed. A level is
+`null` when the color already meets it, or when no lightness of the hue does (white on `#355f78` is 6.87:1, so no
+color meets 7:1 there).
 
 Color Themes (local only: no online service) keeps five-colour themes in the preferences. `colorTheme.save
 {colors: [...]}` saves up to five colours as they are, `colorTheme.save {color, rule}` saves the five-colour theme a
@@ -2752,12 +2792,12 @@ the included files too.
 vectorcraft-cli run --cmd script.check --params '{"path": "Tidy Layers.jsx"}'
 ```
 
-`script.run {path? | source?, name?, args?, answers?, maxFuel?}` runs a JavaScript file against the open documents.
+`script.run {path? | source?, module?, name?, args?, answers?, maxFuel?}` runs a JavaScript file against the open documents.
 
 In an ES2015 realm, `Symbol.for` lookups and insertions take fuel for the key's code units. A registered description
 shares the key's existing string buffer.
 Block-scoped declaration checks retain one copy of each `var` declaration name through nested blocks.
-File › Scripts › Other Script… (Cmd+F12) picks a `.js` or `.jsx` file and runs it the same way; the help page
+File › Scripts › Other Script… (Cmd+F12) picks a `.js`, `.mjs` or `.jsx` file and runs it the same way; the help page
 https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/install-and-run-scripts.html
 describes that menu item. Its warning before the run lists what `script.check` finds the script reaches outside
 the document, read without running it: each `outside` category of the report (files it writes, moves or deletes,
@@ -2768,7 +2808,7 @@ says when the script is too large to check, compiled or not a script, when the c
 short at its limit. The listing does not stop the run. Run checks the script again, and when the report has changed
 since the warning opened, nothing runs and the warning opens again with the new report. A script from the Scripts
 folder runs without the warning.
-Pass exactly one of `path` and `source`. A `path` must end in `.js` or `.jsx`, in any
+Pass exactly one of `path` and `source`. A `path` must end in `.js`, `.mjs` or `.jsx`, in any
 case. A `.jsxbin` file or text that starts with `@JSXBIN@` is compiled and ends with an error, as does text that is
 not UTF-8. The language is ES5.1, except that identifiers take the characters Unicode's `ID_Start` and
 `ID_Continue` properties allow, as later editions define them, and may use `\u{...}` escapes. A `path` that ends in
@@ -2781,7 +2821,10 @@ shorthand and computed property names in object literals, and classes with `exte
 computed method names, `super` calls and properties and `new.target` (https://262.ecma-international.org/11.0/).
 `new.target` in a string given to direct `eval` inside a function, or inside an arrow function within one, reads that
 function's `new.target`; at the top of a script, in an arrow function at the top of a script and through an indirect
-`eval` it is a `SyntaxError`. A
+`eval` it is a `SyntaxError`. In the same way, a string given to direct `eval` may use `super.name` and `super[key]`
+inside a method, accessor or class constructor, and `super(…)` inside a derived class's constructor, also from an
+arrow function within one; elsewhere, through an indirect `eval` and in a `Function` body they are a `SyntaxError`
+(https://262.ecma-international.org/6.0/#sec-performeval). A
 class can extend a class, a function, `null` or the built-in constructors `Object`, `Function`, `Array`, `String`,
 `Number`, `Boolean`, `RegExp`, `Date` and the error types. A class can name another built-in constructor in
 `extends`, but `new` on that class throws a `TypeError` when it reaches the built-in constructor, a rule that is
@@ -2811,23 +2854,71 @@ throws a `TypeError`, since that engine was made without the ECMAScript 2015 bui
 an engine that `#targetengine` keeps reads each run the way that run's script does. A
 `.jsx` file and a `source` string read ES5.1 only, and the ECMAScript 2015 forms are syntax errors there; there
 `yield` is a name like any other. A `.js` file
+`.jsx` file and a `source` string read ES5.1 when run as scripts. With `module: true`, they run as modules and
+accept the ECMAScript 2015 forms listed here. A `.js` file
 also reads two ECMAScript 2020 forms (https://262.ecma-international.org/11.0/): optional chains (`a?.b`, `a?.[key]`,
 `f?.(args)`), which give `undefined` and skip the rest of the chain when the value before `?.` is `undefined` or
 `null`, and `??`, which evaluates its right side only when its left side is `undefined` or `null`. Mixing `??` with `&&`
 or `||` without parentheses, and assigning to an optional chain, are syntax errors. In a `.jsx` file and a `source`
-string, `?.` and `??` are syntax errors. Which files read these forms is VectorCraft's own rule. Every script, `.js`,
-`.jsx` or `source`, also reads ECMAScript for XML (E4X, ECMA-357, 2nd edition,
+string that runs as a script, `?.` and `??` are syntax errors. Which files read these forms is VectorCraft's own rule.
+Every script, `.js`, `.jsx` or `source`, also reads ECMAScript for XML (E4X, ECMA-357, 2nd edition,
 https://ecma-international.org/publications-and-standards/standards/ecma-357/): XML and XMLList literals, the `..`,
 `.@`, `.*`, `.()` and `::` selectors, `for each`, `default xml namespace`, and the global `XML`, `XMLList`,
 `Namespace`, `QName`, `isXMLName` and `setDefaultXMLNamespace`, as the XML object pages describe them
-(https://extendscript.docsforadobe.dev/integrating-xml/the-xml-object/). A script run from a `.js` file also has
-`Promise` (described below); a `.jsx` file and a script given as `source` do not, except that a named engine
-(`#targetengine`) has `Promise` from the first `.js` run that names it and keeps it for every later run, as it keeps
+(https://extendscript.docsforadobe.dev/integrating-xml/the-xml-object/). A script run from a `.js` file or a module also has
+`Promise` (described below); a `.jsx` file and a script given as `source` that runs as a script do not, except that a named engine
+(`#targetengine`) has `Promise` from the first `.js` or module run that names it and keeps it for every later run, as it keeps
 its globals. An ES5.1 script does not have `Map`, `Set`, `WeakMap`, `WeakSet`, `ArrayBuffer`, `DataView` or the
 typed arrays; the JavaScript engine's ECMAScript 2015 mode (`Options::es2015` in `vectorcraft-js`) adds them, as
 `docs/target-app-parity.md` describes. The collector retains tagged-template cache entries only while the site's code
 is reachable. The script reaches the app through the global object `vc`, and writes to the Script Console and runs
 other files through `$`:
+`Promise` (described below); a `.jsx` file and a `source` string that runs as a script do not, except that a named engine
+(`#targetengine`) has `Promise` from its first `.js` or module run and keeps it for every later run, as it keeps its globals.
+
+A `path` that ends in `.mjs` (in any case) runs as an ECMAScript 2015 module
+(https://262.ecma-international.org/6.0/#sec-modules): strict mode code with the forms above (optional chains and `??`
+included), and `import` and
+`export` declarations at its top level. Module source reserves `await` as an identifier. A module namespace has an
+own `Symbol.toStringTag` property with value `"Module"` that is nonwritable, nonenumerable and nonconfigurable.
+`import` and `export` are syntax errors in a `.js` or `.jsx` script.
+`module` (true or false) chooses this for any `path` or `source`; it defaults to true for a `path` that ends in
+`.mjs` and false otherwise. The app passes `module: true` for a `.mjs` file picked on the web, where the script
+arrives as `source`. A `source` that runs as a module imports no files: each import ends the run with an error that
+names the specifier.
+
+- A specifier is a path relative to the file that imports it. It starts with `./` or `../`, separates names with
+  `/` and names a `.mjs` or `.js` file, which is read as a module. A bare name such as `'lib'`, a URL, an absolute
+  path, and a specifier with `\`, `:` or a control character end the run with a `SyntaxError` that names the
+  specifier.
+- Modules are read through the script's own file scope: only from the script's folder and the folders below it.
+  A specifier whose `..` names lead above the script's folder, and a link that leads out of it, end the run with an
+  error that names the specifier. A missing file ends the run with an error that names the specifier.
+- Every module is read, parsed and linked before any of them runs. A syntax error, a missing or refused file, an
+  import of a name the module does not export, and an import of a name that two `export *` declarations give from
+  different modules end the run with no code run, at the file, line and column of the module they are in.
+- Each module runs once in a run, after the modules it imports, in the order it imports them. In a cycle of imports
+  a module does not wait for a module that is still waiting for its own imports, so it can run before that module
+  has initialized its bindings. Two paths to one file
+  (a link, `sub/../x.mjs`, or names that differ only in letter case in a Windows folder that ignores case) are one
+  module, and a module's relative imports are read from the folder the file is in, whichever path reached it first. An import reads
+  the exporting module's binding each time, so it sees later assignments, and reading it before that module has
+  initialized it (in a cycle of imports) throws a `ReferenceError`. Assigning to an import throws a `TypeError`.
+- `import * as ns` gives a namespace object: not extensible, with no prototype, its export names in code unit order
+  as properties that cannot be written or deleted, and `[object Module]` from `Object.prototype.toString`.
+  Export redefinitions use the ECMAScript 2020 rule, which accepts a descriptor only when it leaves the current
+  export unchanged (https://262.ecma-international.org/11.0/#sec-module-namespace-exotic-objects-defineownproperty-p-desc).
+  `export *` passes on every name but `default`, and `export * as ns from` passes on a namespace.
+- A module's top-level names stay in the module, `this` is `undefined` at its top, it has no preprocessor lines,
+  and `import()` is a syntax error. `vc`, `$` and the other globals are there as in a script.
+- In the host API, `Realm::run_module` drains queued Promise jobs before returning, as sliced module execution does.
+  `Realm::start_module` and `Realm::run_module` end a paused or waiting run before loading replacement source,
+  including when that source fails to compile. Existing globals remain available.
+- Module files count against the limits of `#include` files: 8 MiB a file, 32 MiB of source in all, 64 files
+  besides the script, imports 16 deep and 1,024 paths looked up. These limits are VectorCraft's own.
+
+The script reaches the app through the global object `vc`, and writes to the Script Console and runs other files
+through `$`:
 
 - `vc.run(id, params)` runs a command and returns its result. A command that fails throws an error the script can
   catch. The documents and the session state the command changed, preferences included, go back, and any file it
@@ -2840,8 +2931,12 @@ other files through `$`:
 - `app` is the application object the help page https://ai-scripting.docsforadobe.dev/jsobjref/Application/
   describes: `app.documents`, `app.activeDocument` (assigning an open document makes it the active one),
   `app.selection` (assigning it sets the active document's selection), `app.coordinateSystem`,
-  `app.redraw()`,
-  `app.getIsFileOpen(path)` and `app.executeMenuCommand(name)`. `executeMenuCommand` runs the command of a menu item
+  `app.redraw()`, `app.undo()`, `app.redo()`,
+  `app.getIsFileOpen(path)` and `app.executeMenuCommand(name)`. `app.redraw()` returns without changing
+  anything. `app.undo()` and `app.redo()` run `edit.undo` and `edit.redo` in the active document and reach
+  only the steps the run made; with no such step they change nothing, and with no document open they throw
+  `No active document` (VectorCraft's own rules). After a run that succeeds, each document that was open
+  before it, is still open and whose content changed has one new undo step. `executeMenuCommand` runs the command of a menu item
   on the active document, as the type definitions at https://www.indesignjs.de/indesignapi/illustrator/illustrator.d.ts
   describe the method, and takes these names from the list at
   https://community.adobe.com/questions-652/a-list-of-illustrator-menu-commands-we-can-call-from-javascript-769510:
@@ -2877,8 +2972,8 @@ other files through `$`:
   `addDocument` checks the ranges of the values. `documentBleedLink`, `documentBleedOffsetRect` and
   `transparencyGrid` also take `null` and can be assigned, but `addDocument` throws an error that says they are not available yet when
   the preset it is given holds one of them with a value other than `null`, and makes no document. A
-  `presetSettings` that is not a `DocumentPreset` (a plain object such as `{width: 500}` included) throws a
-  `TypeError`. A script's `file.new` reads the profile's file in the profiles folder as the person's does, under the
+  `presetSettings` that is omitted, `undefined` or `null` gives the preset's settings unchanged; any other value
+  that is not a `DocumentPreset` (a plain object such as `{width: 500}` included) throws a `TypeError`. A script's `file.new` reads the profile's file in the profiles folder as the person's does, under the
   automation roots in force; when `file.new` reports a `profileError`, `addDocument` throws an error that names the
   profile and the reason, and makes no document. Each warning from reading the profile's file (a color profile in it
   that cannot be used, for example) goes to the Script Console as a line `addDocument: <warning>`. A `previewMode` of
@@ -3150,6 +3245,33 @@ other files through `$`:
   shape, which the paint commands paint in its place. A change to a path's paint or stroke leaves the paint for new
   art, the active Fill or Stroke proxy and Recent Colors as they were. `transform`, `polarity`, the gradient stops and
   the document's default paint are not available yet.
+- `Document.characterStyles` and `Document.paragraphStyles`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterStyles/,
+  https://ai-scripting.docsforadobe.dev/jsobjref/ParagraphStyles/) list the document's styles with `length`, `[i]`,
+  `index(key)`, `getByName(name)`, `add(name)` (`charStyle.new` or `paraStyle.new` with no attributes) and
+  `removeAll()` (`charStyle.delete` or `paraStyle.delete` of every style but the Normal style). A `CharacterStyle`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterStyle/) has `name` (`charStyle.rename`), `parent`,
+  `characterAttributes`, `applyTo(text, clearingOverrides?)` (`charStyle.apply`) and `remove()` (`charStyle.delete`);
+  a `ParagraphStyle` (https://ai-scripting.docsforadobe.dev/jsobjref/ParagraphStyle/) has the same members with
+  `paragraphAttributes` and the `paraStyle` commands. A style's attributes are those of a text range's
+  `characterAttributes` and `paragraphAttributes`, with the same ranges, and setting one runs `charStyle.setAttrs` or
+  `paraStyle.setAttrs`. `TextRange.characterStyles` and `TextRange.paragraphStyles`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) list the styles the range's text is in, with `length`,
+  `[i]`, `index(key)` and `getByName(name)`. A script loads styles from another document with `vc.run` and
+  `charStyle.load`, `paraStyle.load` or `textStyle.loadAll`, from a file the script may read.
+  VectorCraft's own rules: a document's list starts with `[Normal Character Style]` or `[Normal Paragraph Style]`,
+  followed by the panel's order. A name is trimmed and must then have 1 to 256 characters and no control characters.
+  An attribute a style does not set reads `undefined`, and setting one changes text in the style where it had the
+  style's old value. `applyTo` takes a text range, a text frame or its characters, words or paragraphs, in the
+  style's document; a character style on an empty range inside text changes nothing, on empty text it styles the
+  text typed or set later, and a paragraph style styles every paragraph the text touches. `clearingOverrides` left
+  out is false. A range lists each style once, in the order
+  its text first uses it, the Normal style standing for text in no other style, and its lists cannot add or remove
+  styles. The Normal styles cannot be renamed or removed. A style object keeps naming its style after a rename made
+  through `name`; after the style is removed, renamed another way or its document closed or reverted, it throws
+  `Stale style`.
+  One run names at most 4,096 styles. `ParagraphStyle.characterAttributes` throws an error that says it is not
+  available yet.
 - Threaded type (https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItem/,
   https://ai-scripting.docsforadobe.dev/jsobjref/Story/, https://ai-scripting.docsforadobe.dev/jsobjref/Stories/): a
   `TextFrame` has `nextFrame` and `previousFrame`, the frames after and before it in its story (`null` at either end),
@@ -3200,6 +3322,29 @@ other files through `$`:
   `importVariables` and `exportVariables` take a `File`, not a path, which must be a file the script may read, or
   write, through its `File` objects; the files of the open documents do not count. A value that changes nothing runs
   no command.
+- `app.doScript(action, set, dialogs?)` plays an action of the Actions panel inside the run, as the `DoScript` method
+  of the scripting reference
+  https://web.archive.org/web/20170621180804/https://wwwimages.adobe.com/content/dam/Adobe/en/devnet/illustrator/sdk/CC2015_3/Illustrator%20VBScript%20Reference.pdf
+  describes it, and returns `undefined` once every step has run. The actions come from `script.run`'s `actions`; the
+  app passes the Actions panel's actions with their included steps, and a recorded `command.batch` step gives its own
+  steps. A step that acts on the active artboard (Paste in Place, in Front and in Back, Align, Distribute Objects and
+  Distribute Spacing to the artboard, Select › All on Active Artboard, Edit Symbol, Fit to Artwork Bounds and Fit to
+  Selected Art) and does not name one acts on the active document's active artboard, by the index it had as the run
+  started, which the view keeps: after the script deletes artboards, the artboard now at that index, or the last one
+  past the end. While the Artboard tool has several artboards selected as the run starts, a paste step and a Fit to
+  Artwork Bounds step act on those instead, as in the panel's playback. A step of a recorded `command.batch` step that
+  names its `artboard` acts on that artboard, or the last one past the end, as `command.batch` gives it. VectorCraft's
+  own rules: the action and its set are matched by their exact names, and a name that matches no action or more than
+  one throws an error before any step runs, as does an action with no included step. A stop, and a step whose command a script may not run or the engine does not have
+  (a View menu step, or a step that plays an action or runs a script), throw an error that names the step before any
+  step runs, as does such a command among the commands a Batch step (`action.batch`) plays on each file, so an
+  action cannot play itself.
+  Each step then runs as `vc.run` runs a command: it joins the run's one undo step for each changed document, counts
+  as a host call, and reads and writes files only where the script may. A step that fails is put back and throws an
+  error that gives the step's place, the action's name and the step's command, and the steps before it stay done; an
+  uncaught error later puts them back with the rest of the run. `dialogs` must be `true` or `false` (default
+  `false`); no step opens a dialog, so it changes nothing. `app.loadAction` and `app.unloadAction` throw an error
+  that says they are not available yet when they are read or assigned.
 - `PageItem.tags` and `Document.tags` are `Tags` collections (https://ai-scripting.docsforadobe.dev/jsobjref/Tags/)
   with `typename`, `length`, `parent`, `[i]`, `index(key)`, `getByName(name)`, `add()` and `removeAll()`, and each
   `Tag` (https://ai-scripting.docsforadobe.dev/jsobjref/Tag/) has `typename`, `name`, `value`, `parent` (its page
@@ -6011,7 +6156,8 @@ Their OK runs `brush.new {type, name, params, ids?}`, and Cancel adds no brush.
 `brush.placeArt {name, x?, y?}` places a copy of the art a scatter, art or pattern brush is made of, centered on
 (`x`, `y`) (default: the center of the first artboard), and selects it, in one undo step. The app runs it when a
 brush is dragged from the Brushes panel onto an empty part of the canvas; dropped on a path, a brush is applied to it
-(`brush.apply`). A pattern brush places its tiles left to right, 10 pt apart, in the order side, outer corner, inner
+(`brush.apply`). A brush, graphic style, symbol, swatch or appearance whose drag started before File › Revert is not
+dropped on the restored drawing. A pattern brush places its tiles left to right, 10 pt apart, in the order side, outer corner, inner
 corner, start, end (only the tiles it has art for), each in a group named Side Tile, Outer Corner Tile, Inner Corner
 Tile, Start Tile or End Tile. A tile with a repeat frame has an unpainted rectangle at the back of its group that marks
 the frame. A symbol instance in the art is measured by its symbol's art. A calligraphic or bristle brush is refused
@@ -7159,7 +7305,8 @@ the panel shows) is meant.
 takes them), `fillColor` / `strokeColor` (the first selected object's solid colour, else the default one, or `color`),
 `charStyle` / `paraStyle` (the selected text's attributes). The new item goes into `group` (by default into none) and,
 with `before` or `after` (another item of its kind), just before or after that item, as `library.moveItem` places one;
-art and swatches dropped among the panel's items are added this way. An item the library already has is reported as
+art and swatches dropped among the panel's items are added this way (a swatch dragged before File › Revert of its
+drawing is not added). An item the library already has is reported as
 `existing`, and stays where it is. `library.use {library?, kind, item,
 center?, to?}` uses one: a graphic is placed centred on `center` (pasted with its resources; a swatch name the document
 gives another colour merges into the document's), a colour paints the selection's fill or stroke, and a style is added
@@ -8418,6 +8565,25 @@ the dialog on those settings next time.
 `"joins": 3`, `"rows": "many"` or `"addGuides": "yes"`, and change nothing. A distance still takes a string with a unit
 (`"5 mm"`). `joins` must be `miter`, `round` or `bevel`. Omitting a param or giving null keeps its default.
 
+`object.path.cleanUp` with `hairlineSlivers: true` also removes hairline slivers: closed paths and compound paths with
+a visible fill, no visible stroke and no effect, so thin that no circle `sliverWidth` across fits inside their fill
+(Unpainted Objects covers shapes with no paint). A compound path is measured as one fill, so a compound path with one
+sliver member and one real shape stays. `sliverWidth` is a distance from 0.001 to 3 pt; it defaults to 0.03 mm,
+VectorCraft's own value, and `hairlineSlivers` is off by default. In the desktop app the Clean Up dialog has a Hairline
+Slivers checkbox and a Sliver Width field, shown in the stroke unit, or in points when that unit's field would round
+0.001 pt to 0. `select.object.hairlineSlivers {width?}` (Select › Object › Hairline Slivers…) selects the objects Clean
+Up would remove, only inside the isolated group while one is isolated, and replies `{count, warning?}`. Neither command
+takes hidden or locked objects, objects at 0% opacity or in a group or layer at 0% opacity, objects in template
+layers, art on locked artboards, guides, the clipping paths of groups and layers, what a group or compound path used as
+a clipping path holds, shapes with an effect, or the members of Live Paint groups and other live or generated art. A shape
+that holds a circle 15/16 of the width across is kept too. A shape too complex to measure is kept as well, and so is
+every shape still unmeasured when one run reaches its limit of work; the reply's `warning` says how many there were:
+
+```json
+{"name":"run_command","arguments":{"command":"object.path.cleanUp","params":{"strayPoints":false,"unpaintedObjects":false,"emptyTextPaths":false,"hairlineSlivers":true,"sliverWidth":"0.03 mm"}}}
+{"name":"run_command","arguments":{"command":"select.object.hairlineSlivers","params":{"width":0.1}}}
+```
+
 ## Smooth
 
 `object.path.smooth` smooths the selected paths (or the objects in `ids`), compound path members included, as one undo
@@ -8984,9 +9150,12 @@ the corners where they are records none. Image info (`image.info`) gives a disto
 Info (`links.info`) gives its scale and rotation there.
 
 Crop Image (`object.cropImage`), Image Trace (`imageTrace.make`, `imageTrace.makeAndExpand`) and Place with Replace
-(`file.place` with `replace`) of anything but a text file refuse a
-distorted image with an error that names the distortion; Place with Replace does not refuse a clipping group that holds
-a distorted image of a DCS file's plates. Create Gradient Mesh (`object.mesh.create`) converts the other objects it is
+(`file.place` with `replace`) of a file that is not text, a raster image or a DCS file refuse a distorted image with an error that names the distortion; Place with Replace does not
+refuse a clipping group that holds a distorted image of a DCS file's plates. Place with Replace of a distorted image by
+a raster image or a DCS file puts the new image's pixels between the old image's corners, in one undo step; the new
+image's transform is the old one scaled to the new pixel size, the clipping path a PSD, PSB or DCS file names is
+drawn through the corners, and each slice a PSD or PSB file brings in covers the box around its part of the pixels
+where the corners put it. Create Gradient Mesh (`object.mesh.create`) converts the other objects it is
 given and lists each distorted image it leaves as it is in `skipped`, with its `id` and the error as `reason`; with
 nothing else to convert, it returns that error. Update Links (`links.update`) and Relink
 (`links.relink`) put the file's pixels between a distorted image's corners, without applying its Placement Options or
@@ -9127,10 +9296,20 @@ draws no larger than takes the cut halfway along the corner's shorter side (half
 same limit for its four corners), the corners stay circular through uneven scales (the radius scales by the mean scale,
 or keeps its size with Scale Corners off), and a rectangle from a file that kept an uneven scale in its transform
 (elliptical corners) gets circular ones in document units when its corners are next set. Dragging a corner widget
-rounds the corners whose widgets show (every corner, or the Direct-Selected ones) on every selected path at once,
+rounds the picked corners (every corner, or the Direct-Selected ones) whose widgets show, on every selected path at once,
 outlining in red those that reach their limit; the Selection tool shows the widgets of live rectangles and polygons,
-the Direct Selection tool those of any path. `rectanglesOnly: true` sets them on the live rectangles among the targets
-alone and leaves the other objects as they are (the Rectangle Properties corner fields and menus send it with the
+the Direct Selection tool those of any path. Direct Selection shows the widget of every corner, picked or not: a
+picked corner's widget has a dot at its center and the others are hollow. A click on a widget that is not picked
+picks its corner alone (`select.anchors` with mode `set`), and a click on a picked widget leaves the picks as they
+are. A Shift-click adds or removes that corner, on any selected path, and keeps the other picks (`select.anchors`
+with mode `toggle`, or `select.anchorsMany` with mode `toggle` on a path selected whole). While every corner of every
+selected path is picked, paths whose widgets are hidden included, a click or Shift-click picks that corner alone. A drag or Alt-click on a widget whose
+corner is not picked edits that corner with the picked ones and does not pick it. A double-click on a
+picked widget opens Corners for the picked corners of its path, and on a widget that is not picked, for its corner
+alone; while every corner is picked, the double-click's first click has already picked the widget's corner alone. A
+selected anchor's handle end, or an anchor as near to the pointer as the center of a widget that is not picked or nearer, takes
+the press there. `rectanglesOnly: true` sets them on
+the live rectangles among the targets alone and leaves the other objects as they are (the Rectangle Properties corner fields and menus send it with the
 selection, so an action that records them acts on the rectangles selected when it plays). Several objects each with their own corners are one call:
 `items: [{id, corners?}]` in place of `ids` and `corners`. Alt-clicking one cycles their kind. Double-clicking one with Direct Selection opens Corners (`ui.corners {id?, corners?}`,
 dialog `corners`: `kind`, `radii`, `radius`, a percentage of each corner's own maximum while `radii` is `relative`; OK runs
@@ -14774,7 +14953,8 @@ uses, in panel order and never the Normal style, and the panel highlights them; 
 (Load Character Styles… and Load Paragraph Styles… in the panel menus, where `ui.loadCharStyles` and
 `ui.loadParaStyles` pick the file) copy the styles of that kind from another document VectorCraft opens (`path`, `data`
 or `dataBase64`), and `textStyle.loadAll` (Load All Styles…, `ui.loadAllStyles`) copies both kinds, each in one undo
-step. The swatches and patterns the styles paint with, the symbols and brushes those patterns use, and the styles of
+step. A file larger than 64 MB is refused without being read in full. The 64 MB limit also applies to `data` and to the
+decoded bytes of `dataBase64`; a `dataBase64` string too long to decode to 64 MB or less is refused before it is decoded. The swatches and patterns the styles paint with, the symbols and brushes those patterns use, and the styles of
 either kind that type in those patterns and symbols is set in, come along as Paste brings those of pasted type; a global or spot color whose name the document gives another color
 is the document's. A loaded style that is the same as the style of
 its name, or of its name with a number (`Body 2`), is not added again; any other is added under a free name. The
@@ -15094,6 +15274,9 @@ The preference `pluginInstructionBudget` (`normal`, the default, or `large`; `pr
 sets the instructions every object filter run gets: Large gives a light filter 250 M instructions instead of 50 M,
 plus 4,000 per input byte either way, with its 60 s time budget unchanged; a heavy filter keeps its own budget with
 either value. The next `plugin.run` or plug-in command uses the value set ([plug-ins](plugins.md#instruction-budget-preference)).
+A manifest's `translations` ([plug-ins](plugins.md#translations)) change only the text the app shows: `plugin.list`,
+`plugin.info` and plug-in command entries keep the manifest's own names and labels, and `plugin.inspect` and
+`plugin.info`'s `manifest` give `translations` as declared.
 A plug-in whose manifest lists permissions (`permissions` in its `plugin.inspect` entry, with `needsApproval: true`)
 needs a person's approval too, and `plugin.install` refuses `grant: [permission]` from a request. With a desktop
 app connected, `ui.installPlugin` opens the approval dialog and returns `{pending: "pluginInstall"}`; `answer_dialog`,
