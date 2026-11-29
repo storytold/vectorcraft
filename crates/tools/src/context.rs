@@ -253,6 +253,8 @@ pub struct ToolContext<'a> {
     pub raster_sample: u32,
     /// General → Use Preview Bounds: the bounding box measures visual bounds (strokes included).
     pub preview_bounds: bool,
+    /// General → Scale Strokes & Effects: a scale scales the strokes and effects with the art.
+    pub scale_strokes: bool,
     /// Type › Measure Type by Glyph Bounds: the bounding box measures each point type object
     /// selected as an object (not inside a selected group) by the ink of its glyphs
     /// ([`vectorcraft_effects::preview::Measure`]).

@@ -698,12 +698,19 @@ with a slider and a percent field sets the opacity of the fill row (`paint.setFi
 (`paint.setStroke {opacity}`), the selected gradient stop or the selected freeform point (the first stop or point
 when none is selected), and `false` hides the row. The row is gray with nothing selected, for an object selected in
 a symbol instance, and when the fill or stroke row it would set is on type characters or missing.
-`{"contrast": true}` shows Show Contrast's row under the wheel or the box, `contrastFor` (`normalText`, `largeText` or
-`graphics`, which has AA only) picks the category its results are for, and `contrastBackground` (a color, or `null` for
-the color behind the selection) pins the background it measures against, as `color.contrast` below answers it.
+Keys left out keep their values, and so do keys given as `null`, except `contrastBackground`. Params that are not an object, another key or a value off
+the list return an error and change nothing. `{"contrast": true}` shows Show Contrast's row under the wheel or the
+box, `contrastFor` (`normalText`, `largeText` or `graphics`, which has AA only) picks the category its results are for, and
+`contrastBackground` (a color, or `null` for the color behind the selection) pins the background it measures against,
+as `color.contrast` below answers it. With the row shown, the wheel's square and the box's field draw lines where the
+color picked there meets AA (solid) and AAA (dashed) for the category, also when the active fill or stroke is None
+or a pattern and the row shows a dash. The lines are hidden while Alt is held, since a pick then goes to the other
+proxy. The row's first chip shows the background the ratio is measured against, so a pinned 100 % K shows as black
+with a rich black Appearance of Black. When the color fails a level and
+`color.contrast`'s `fix` has a color for the first level it fails, a chip at the end of the row shows that color; a
+click, or Enter while the chip has the focus, applies it. When that fix is `null`, the row shows no chip.
 `{"documentColors": true}` shows the row the panel menu's Show Document Colors adds under the wheel
-or the box. Keys left out keep their values. Params that are not an object, another key or a value off
-the list return an error and change nothing. The command returns `{view, channel, sliders, gamut, harmony, harmonyRule, opacity,
+or the box. The command returns `{view, channel, sliders, gamut, harmony, harmonyRule, opacity,
 hexField, contrast, contrastFor, contrastBackground, vision, documentColors}`, and the settings are kept with the preferences.
 
 `ui.colorWheel {"sliders": "oklch"}` shows the Color Wheel panel's OKLCH Sliders (L, C and H rows under the wheel or
@@ -1256,7 +1263,7 @@ panel's Limit to Library does (`ui.colorGuideLimit`); Recolor Artwork's `limitTo
 that is not a string, such as `5`, names no library and gets the same error as an unknown name; `null` or `""` sets no
 limit.
 
-`color.contrast {color?, against?, opacity?}` answers the WCAG 2 contrast ratio
+`color.contrast {color?, against?, opacity?, for?}` answers the WCAG 2 contrast ratio
 ([definition](https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio)) of a color against a background, from 1 to 21, and
 whether it meets AA and AAA for normal text (4.5:1 and 7:1), large text (3:1 and 4.5:1) and graphics (3:1, AA only):
 `{ratio, against, normalText: {aa, aaa}, largeText: {aa, aaa}, graphics: {aa}}`. The results compare the unrounded
@@ -1280,15 +1287,29 @@ is drawn); a picked object of a dynamic symbol instance hides only itself, and t
 These are errors: `"below"` with nothing selected; a "?" proxy (hidden objects count there, as in the Color panel);
 selected objects that draw one color with different blend modes, or at different opacities without `opacity` (with
 `"below"`, also in different groups or layers that are translucent, have a blend mode or isolate their blending, or
-with a translucent or blending row over different shown rows below it), where hidden objects do not count, and the
+with a translucent or blending row over different shown rows below it, or over a shown row that blends in objects
+that differ in isolating their blending), where hidden objects do not count, and the
 error names `opacity` when giving it settles the difference; a proxy of None, a pattern or a hidden row without `color`; and without `color`, a
 proxy's object drawn through an opacity mask that is not disabled, its own or that of a group, layer or instance
-around it, since the mask sets how much of the color shows at each point. `against` in the
+around it, since the mask sets how much of the color shows at each point; and with `"below"`, a color drawn with a
+blend mode other than Normal (its row's, the object's, or a group's or layer's) while the art read behind it (a 1 pt
+square at the center, as each level reads it) is not one color, since the mode mixes the color with each part of
+that art in its own way. `against` in the
 answer is the background as a working RGB `#rrggbb`, the form `against` takes; the sampled background is rounded to 8
 bits, so giving it back answers the same ratio, except when `opacity` is omitted and a group or layer around the
 object is translucent, has a blend mode or isolates its blending, or the measured row is translucent or blends over
 rows below it: there `"below"` reads the art below each such level, and a given background stands for that art.
-Headless MCP answers it too.
+Headless MCP answers it too. The answer also has `for` (the category `for` names: `normalText`, the default,
+`largeText` or `graphics`) and `fix: {aa, aaa}` (no `aaa` for graphics): for each level of that category, the closest
+color that meets it when drawn the same way, in the model of the measured color, as the Color Wheel stores a pick. The
+closest color also meets the level with the color, the background, the art below each group or layer it is drawn
+through, the opacities, and the color and alpha each level gives rounded to 8 bits per channel. The
+search keeps the color's [OKLCH](https://bottosson.github.io/posts/oklab/) hue, raises or lowers its lightness,
+whichever takes the smaller step, and lowers its chroma where sRGB cannot show it. It tests 16 lightnesses on each
+side and narrows down the first that passes, so where the passing lightnesses on a side fall apart in more than one
+stretch (under some blend modes), a nearer passing color between two tested lightnesses can be missed. A level is
+`null` when the color already meets it, or when no lightness of the hue does (white on `#355f78` is 6.87:1, so no
+color meets 7:1 there).
 
 Color Themes (local only: no online service) keeps five-colour themes in the preferences. `colorTheme.save
 {colors: [...]}` saves up to five colours as they are, `colorTheme.save {color, rule}` saves the five-colour theme a
@@ -2752,12 +2773,12 @@ the included files too.
 vectorcraft-cli run --cmd script.check --params '{"path": "Tidy Layers.jsx"}'
 ```
 
-`script.run {path? | source?, name?, args?, answers?, maxFuel?}` runs a JavaScript file against the open documents.
+`script.run {path? | source?, module?, name?, args?, answers?, maxFuel?}` runs a JavaScript file against the open documents.
 
 In an ES2015 realm, `Symbol.for` lookups and insertions take fuel for the key's code units. A registered description
 shares the key's existing string buffer.
 Block-scoped declaration checks retain one copy of each `var` declaration name through nested blocks.
-File › Scripts › Other Script… (Cmd+F12) picks a `.js` or `.jsx` file and runs it the same way; the help page
+File › Scripts › Other Script… (Cmd+F12) picks a `.js`, `.mjs` or `.jsx` file and runs it the same way; the help page
 https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/install-and-run-scripts.html
 describes that menu item. Its warning before the run lists what `script.check` finds the script reaches outside
 the document, read without running it: each `outside` category of the report (files it writes, moves or deletes,
@@ -2768,7 +2789,7 @@ says when the script is too large to check, compiled or not a script, when the c
 short at its limit. The listing does not stop the run. Run checks the script again, and when the report has changed
 since the warning opened, nothing runs and the warning opens again with the new report. A script from the Scripts
 folder runs without the warning.
-Pass exactly one of `path` and `source`. A `path` must end in `.js` or `.jsx`, in any
+Pass exactly one of `path` and `source`. A `path` must end in `.js`, `.mjs` or `.jsx`, in any
 case. A `.jsxbin` file or text that starts with `@JSXBIN@` is compiled and ends with an error, as does text that is
 not UTF-8. The language is ES5.1, except that identifiers take the characters Unicode's `ID_Start` and
 `ID_Continue` properties allow, as later editions define them, and may use `\u{...}` escapes. A `path` that ends in
@@ -2781,7 +2802,10 @@ shorthand and computed property names in object literals, and classes with `exte
 computed method names, `super` calls and properties and `new.target` (https://262.ecma-international.org/11.0/).
 `new.target` in a string given to direct `eval` inside a function, or inside an arrow function within one, reads that
 function's `new.target`; at the top of a script, in an arrow function at the top of a script and through an indirect
-`eval` it is a `SyntaxError`. A
+`eval` it is a `SyntaxError`. In the same way, a string given to direct `eval` may use `super.name` and `super[key]`
+inside a method, accessor or class constructor, and `super(…)` inside a derived class's constructor, also from an
+arrow function within one; elsewhere, through an indirect `eval` and in a `Function` body they are a `SyntaxError`
+(https://262.ecma-international.org/6.0/#sec-performeval). A
 class can extend a class, a function, `null` or the built-in constructors `Object`, `Function`, `Array`, `String`,
 `Number`, `Boolean`, `RegExp`, `Date` and the error types. A class can name another built-in constructor in
 `extends`, but `new` on that class throws a `TypeError` when it reaches the built-in constructor, a rule that is
@@ -2817,23 +2841,71 @@ proxy in a command's params throws a `TypeError` without running its traps. An e
 `Proxy` and `Reflect` at its first `.js` run and keeps them for later `.jsx` runs. A
 `.jsx` file and a `source` string read ES5.1 only, and the ECMAScript 2015 forms are syntax errors there; there
 `yield` is a name like any other. A `.js` file
+`.jsx` file and a `source` string read ES5.1 when run as scripts. With `module: true`, they run as modules and
+accept the ECMAScript 2015 forms listed here. A `.js` file
 also reads two ECMAScript 2020 forms (https://262.ecma-international.org/11.0/): optional chains (`a?.b`, `a?.[key]`,
 `f?.(args)`), which give `undefined` and skip the rest of the chain when the value before `?.` is `undefined` or
 `null`, and `??`, which evaluates its right side only when its left side is `undefined` or `null`. Mixing `??` with `&&`
 or `||` without parentheses, and assigning to an optional chain, are syntax errors. In a `.jsx` file and a `source`
-string, `?.` and `??` are syntax errors. Which files read these forms is VectorCraft's own rule. Every script, `.js`,
-`.jsx` or `source`, also reads ECMAScript for XML (E4X, ECMA-357, 2nd edition,
+string that runs as a script, `?.` and `??` are syntax errors. Which files read these forms is VectorCraft's own rule.
+Every script, `.js`, `.jsx` or `source`, also reads ECMAScript for XML (E4X, ECMA-357, 2nd edition,
 https://ecma-international.org/publications-and-standards/standards/ecma-357/): XML and XMLList literals, the `..`,
 `.@`, `.*`, `.()` and `::` selectors, `for each`, `default xml namespace`, and the global `XML`, `XMLList`,
 `Namespace`, `QName`, `isXMLName` and `setDefaultXMLNamespace`, as the XML object pages describe them
-(https://extendscript.docsforadobe.dev/integrating-xml/the-xml-object/). A script run from a `.js` file also has
-`Promise` (described below); a `.jsx` file and a script given as `source` do not, except that a named engine
-(`#targetengine`) has `Promise` from the first `.js` run that names it and keeps it for every later run, as it keeps
+(https://extendscript.docsforadobe.dev/integrating-xml/the-xml-object/). A script run from a `.js` file or a module also has
+`Promise` (described below); a `.jsx` file and a script given as `source` that runs as a script do not, except that a named engine
+(`#targetengine`) has `Promise` from the first `.js` or module run that names it and keeps it for every later run, as it keeps
 its globals. An ES5.1 script does not have `Map`, `Set`, `WeakMap`, `WeakSet`, `ArrayBuffer`, `DataView` or the
 typed arrays; the JavaScript engine's ECMAScript 2015 mode (`Options::es2015` in `vectorcraft-js`) adds them, as
 `docs/target-app-parity.md` describes. The collector retains tagged-template cache entries only while the site's code
 is reachable. The script reaches the app through the global object `vc`, and writes to the Script Console and runs
 other files through `$`:
+`Promise` (described below); a `.jsx` file and a `source` string that runs as a script do not, except that a named engine
+(`#targetengine`) has `Promise` from its first `.js` or module run and keeps it for every later run, as it keeps its globals.
+
+A `path` that ends in `.mjs` (in any case) runs as an ECMAScript 2015 module
+(https://262.ecma-international.org/6.0/#sec-modules): strict mode code with the forms above (optional chains and `??`
+included), and `import` and
+`export` declarations at its top level. Module source reserves `await` as an identifier. A module namespace has an
+own `Symbol.toStringTag` property with value `"Module"` that is nonwritable, nonenumerable and nonconfigurable.
+`import` and `export` are syntax errors in a `.js` or `.jsx` script.
+`module` (true or false) chooses this for any `path` or `source`; it defaults to true for a `path` that ends in
+`.mjs` and false otherwise. The app passes `module: true` for a `.mjs` file picked on the web, where the script
+arrives as `source`. A `source` that runs as a module imports no files: each import ends the run with an error that
+names the specifier.
+
+- A specifier is a path relative to the file that imports it. It starts with `./` or `../`, separates names with
+  `/` and names a `.mjs` or `.js` file, which is read as a module. A bare name such as `'lib'`, a URL, an absolute
+  path, and a specifier with `\`, `:` or a control character end the run with a `SyntaxError` that names the
+  specifier.
+- Modules are read through the script's own file scope: only from the script's folder and the folders below it.
+  A specifier whose `..` names lead above the script's folder, and a link that leads out of it, end the run with an
+  error that names the specifier. A missing file ends the run with an error that names the specifier.
+- Every module is read, parsed and linked before any of them runs. A syntax error, a missing or refused file, an
+  import of a name the module does not export, and an import of a name that two `export *` declarations give from
+  different modules end the run with no code run, at the file, line and column of the module they are in.
+- Each module runs once in a run, after the modules it imports, in the order it imports them. In a cycle of imports
+  a module does not wait for a module that is still waiting for its own imports, so it can run before that module
+  has initialized its bindings. Two paths to one file
+  (a link, `sub/../x.mjs`, or names that differ only in letter case in a Windows folder that ignores case) are one
+  module, and a module's relative imports are read from the folder the file is in, whichever path reached it first. An import reads
+  the exporting module's binding each time, so it sees later assignments, and reading it before that module has
+  initialized it (in a cycle of imports) throws a `ReferenceError`. Assigning to an import throws a `TypeError`.
+- `import * as ns` gives a namespace object: not extensible, with no prototype, its export names in code unit order
+  as properties that cannot be written or deleted, and `[object Module]` from `Object.prototype.toString`.
+  Export redefinitions use the ECMAScript 2020 rule, which accepts a descriptor only when it leaves the current
+  export unchanged (https://262.ecma-international.org/11.0/#sec-module-namespace-exotic-objects-defineownproperty-p-desc).
+  `export *` passes on every name but `default`, and `export * as ns from` passes on a namespace.
+- A module's top-level names stay in the module, `this` is `undefined` at its top, it has no preprocessor lines,
+  and `import()` is a syntax error. `vc`, `$` and the other globals are there as in a script.
+- In the host API, `Realm::run_module` drains queued Promise jobs before returning, as sliced module execution does.
+  `Realm::start_module` and `Realm::run_module` end a paused or waiting run before loading replacement source,
+  including when that source fails to compile. Existing globals remain available.
+- Module files count against the limits of `#include` files: 8 MiB a file, 32 MiB of source in all, 64 files
+  besides the script, imports 16 deep and 1,024 paths looked up. These limits are VectorCraft's own.
+
+The script reaches the app through the global object `vc`, and writes to the Script Console and runs other files
+through `$`:
 
 - `vc.run(id, params)` runs a command and returns its result. A command that fails throws an error the script can
   catch. The documents and the session state the command changed, preferences included, go back, and any file it
@@ -2846,8 +2918,12 @@ other files through `$`:
 - `app` is the application object the help page https://ai-scripting.docsforadobe.dev/jsobjref/Application/
   describes: `app.documents`, `app.activeDocument` (assigning an open document makes it the active one),
   `app.selection` (assigning it sets the active document's selection), `app.coordinateSystem`,
-  `app.redraw()`,
-  `app.getIsFileOpen(path)` and `app.executeMenuCommand(name)`. `executeMenuCommand` runs the command of a menu item
+  `app.redraw()`, `app.undo()`, `app.redo()`,
+  `app.getIsFileOpen(path)` and `app.executeMenuCommand(name)`. `app.redraw()` returns without changing
+  anything. `app.undo()` and `app.redo()` run `edit.undo` and `edit.redo` in the active document and reach
+  only the steps the run made; with no such step they change nothing, and with no document open they throw
+  `No active document` (VectorCraft's own rules). After a run that succeeds, each document that was open
+  before it, is still open and whose content changed has one new undo step. `executeMenuCommand` runs the command of a menu item
   on the active document, as the type definitions at https://www.indesignjs.de/indesignapi/illustrator/illustrator.d.ts
   describe the method, and takes these names from the list at
   https://community.adobe.com/questions-652/a-list-of-illustrator-menu-commands-we-can-call-from-javascript-769510:
@@ -2883,8 +2959,8 @@ other files through `$`:
   `addDocument` checks the ranges of the values. `documentBleedLink`, `documentBleedOffsetRect` and
   `transparencyGrid` also take `null` and can be assigned, but `addDocument` throws an error that says they are not available yet when
   the preset it is given holds one of them with a value other than `null`, and makes no document. A
-  `presetSettings` that is not a `DocumentPreset` (a plain object such as `{width: 500}` included) throws a
-  `TypeError`. A script's `file.new` reads the profile's file in the profiles folder as the person's does, under the
+  `presetSettings` that is omitted, `undefined` or `null` gives the preset's settings unchanged; any other value
+  that is not a `DocumentPreset` (a plain object such as `{width: 500}` included) throws a `TypeError`. A script's `file.new` reads the profile's file in the profiles folder as the person's does, under the
   automation roots in force; when `file.new` reports a `profileError`, `addDocument` throws an error that names the
   profile and the reason, and makes no document. Each warning from reading the profile's file (a color profile in it
   that cannot be used, for example) goes to the Script Console as a line `addDocument: <warning>`. A `previewMode` of
@@ -9097,10 +9173,20 @@ draws no larger than takes the cut halfway along the corner's shorter side (half
 same limit for its four corners), the corners stay circular through uneven scales (the radius scales by the mean scale,
 or keeps its size with Scale Corners off), and a rectangle from a file that kept an uneven scale in its transform
 (elliptical corners) gets circular ones in document units when its corners are next set. Dragging a corner widget
-rounds the corners whose widgets show (every corner, or the Direct-Selected ones) on every selected path at once,
+rounds the picked corners (every corner, or the Direct-Selected ones) whose widgets show, on every selected path at once,
 outlining in red those that reach their limit; the Selection tool shows the widgets of live rectangles and polygons,
-the Direct Selection tool those of any path. `rectanglesOnly: true` sets them on the live rectangles among the targets
-alone and leaves the other objects as they are (the Rectangle Properties corner fields and menus send it with the
+the Direct Selection tool those of any path. Direct Selection shows the widget of every corner, picked or not: a
+picked corner's widget has a dot at its center and the others are hollow. A click on a widget that is not picked
+picks its corner alone (`select.anchors` with mode `set`), and a click on a picked widget leaves the picks as they
+are. A Shift-click adds or removes that corner, on any selected path, and keeps the other picks (`select.anchors`
+with mode `toggle`, or `select.anchorsMany` with mode `toggle` on a path selected whole). While every corner of every
+selected path is picked, paths whose widgets are hidden included, a click or Shift-click picks that corner alone. A drag or Alt-click on a widget whose
+corner is not picked edits that corner with the picked ones and does not pick it. A double-click on a
+picked widget opens Corners for the picked corners of its path, and on a widget that is not picked, for its corner
+alone; while every corner is picked, the double-click's first click has already picked the widget's corner alone. A
+selected anchor's handle end, or an anchor as near to the pointer as the center of a widget that is not picked or nearer, takes
+the press there. `rectanglesOnly: true` sets them on
+the live rectangles among the targets alone and leaves the other objects as they are (the Rectangle Properties corner fields and menus send it with the
 selection, so an action that records them acts on the rectangles selected when it plays). Several objects each with their own corners are one call:
 `items: [{id, corners?}]` in place of `ids` and `corners`. Alt-clicking one cycles their kind. Double-clicking one with Direct Selection opens Corners (`ui.corners {id?, corners?}`,
 dialog `corners`: `kind`, `radii`, `radius`, a percentage of each corner's own maximum while `radii` is `relative`; OK runs
@@ -15065,6 +15151,9 @@ The preference `pluginInstructionBudget` (`normal`, the default, or `large`; `pr
 sets the instructions every object filter run gets: Large gives a light filter 250 M instructions instead of 50 M,
 plus 4,000 per input byte either way, with its 60 s time budget unchanged; a heavy filter keeps its own budget with
 either value. The next `plugin.run` or plug-in command uses the value set ([plug-ins](plugins.md#instruction-budget-preference)).
+A manifest's `translations` ([plug-ins](plugins.md#translations)) change only the text the app shows: `plugin.list`,
+`plugin.info` and plug-in command entries keep the manifest's own names and labels, and `plugin.inspect` and
+`plugin.info`'s `manifest` give `translations` as declared.
 A plug-in whose manifest lists permissions (`permissions` in its `plugin.inspect` entry, with `needsApproval: true`)
 needs a person's approval too, and `plugin.install` refuses `grant: [permission]` from a request. With a desktop
 app connected, `ui.installPlugin` opens the approval dialog and returns `{pending: "pluginInstall"}`; `answer_dialog`,
