@@ -519,6 +519,9 @@
 	Fill Color	Täyttöväri
 	Opacity	Peittävyys
 	Show Opacity	Näytä peittävyys
+	Show Hex Field	Näytä heksakenttä
+	Hex or CSS color	Heksa- tai CSS-väri
+	Parse Color	Jäsennä väri
 	Stroke Color	Viivan väri
 	Fill Gradient	Täytön liukuväri
 	Stroke Gradient	Viivan liukuväri
@@ -2149,6 +2152,7 @@ digits	Malayalam	Malajalam
 	Fail	Ei läpäise
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	WCAG 2.2:n vähimmäiskontrastit: tavallinen teksti AA 4.5:1 (1.4.3) ja AAA 7:1 (1.4.6), suuri teksti AA 3:1 ja AAA 4.5:1, grafiikka ja säätimet AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Tausta luetaan valinnan keskeltä.
+	The closest color that passes {level}: click to apply it.	Lähin väri, joka läpäisee tason {level}: käytä sitä napsauttamalla.
 	Local Libraries	Paikalliset kirjastot
 	Add Content	Lisää sisältöä
 	Click to apply to the selected type	Käytä valittuun tekstiin napsauttamalla
@@ -5174,7 +5178,7 @@ imageTrace	Outline	Ääriviiva
 	Do not show this warning again	Älä näytä tätä varoitusta uudelleen
 	Stop the script and undo what it did? Then quit again.	Pysäytetäänkö komentosarja ja kumotaan sen muutokset? Lopeta sitten uudelleen.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Tämä komentosarja on lisännyt hyvin paljon objekteja. Jatketaanko, vai pysäytetäänkö se ja kumotaan sen muutokset?
-@msg	Choose a .js or .jsx script	Valitse .js- tai .jsx-komentosarja
+@msg	Choose a .js, .mjs or .jsx script	Valitse .js-, .mjs- tai .jsx-komentosarja
 @msg	Ran {name}	Suoritettu: {name}
 @msg	The script was stopped and its changes were undone	Komentosarja pysäytettiin ja sen muutokset kumottiin
 @msg	a script is running: stop it or wait for it to finish	komentosarja on käynnissä: pysäytä se tai odota sen valmistumista
@@ -5336,7 +5340,9 @@ liquify-list-end	{0}, {1}	{0} ja {1}
 @msg	is a confirm's answer, whose `value` must be true or false	on confirm-vastaus, joten sen `value`-arvon on oltava true tai false
 @msg	is longer than 16 KiB	on pidempi kuin 16 KiB
 @msg	is a prompt's answer, whose `value` must be a string or null	on prompt-vastaus, joten sen `value`-arvon on oltava merkkijono tai null
-@msg	must have `kind` alert, confirm or prompt	`kind`-arvon on oltava alert, confirm tai prompt
+@msg	must have `kind` alert, confirm, prompt or window	`kind`-arvon on oltava alert, confirm, prompt tai window
+@msg	is a window's answer, whose `value` must be a list of steps	on ikkunan vastaus, jonka `value`-arvon on oltava luettelo vaiheista
+@msg	has a step {i} that is not a valid click, change or close	sisältää vaiheen {i}, joka ei ole kelvollinen napsautus, muutos tai sulkeminen
 @msg	`answers` is only for a run with nobody to ask: in the app, the person answers each dialog	`answers` on vain ajolle, jossa ei ole ketään kysyttävää: sovelluksessa henkilö vastaa jokaiseen valintaikkunaan
 @msg	`maxFuel` must be a whole number from 1 to {_1}	`maxFuel` on oltava kokonaisluku väliltä 1–{_1}
 @msg	`args{place}` is nested more than 64 levels deep	`args{place}` on sisäkkäin yli 64 tason syvyydellä
@@ -5344,7 +5350,7 @@ liquify-list-end	{0}, {1}	{0} ja {1}
 @msg	`args` is larger than 1 MiB	`args` on suurempi kuin 1 MiB
 @msg	`path` is empty	`path` on tyhjä
 @msg	`installed` takes a `path`, not a `source`	`installed` ottaa `path`-arvon, ei `source`-arvoa
-@msg	`path` must name a .js or .jsx file	`path` on oltava .js- tai .jsx-tiedosto
+@msg	`path` must name a .js, .mjs or .jsx file	`path` on oltava .js-, .mjs- tai .jsx-tiedosto
 @msg	give exactly one of `path` and `source`	anna tasan yksi arvoista `path` ja `source`
 @msg	Running a script	Suoritetaan komentosarjaa
 @msg	Copied the script report	Komentosarjan raportti kopioitiin
@@ -7089,6 +7095,7 @@ mark-style	Japanese	Japanilainen
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel`-arvon on oltava hue, saturation, brightness, red, green tai blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` on oltava none, oklch tai hsl
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH vaatii sRGB:n RGB-työväriavaruudeksi
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` on oltava heksaväri (#rgb, #rgba, #rrggbb tai #rrggbbaa) tai CSS-väri rgb(), hsl() tai oklch(), enintään 48 merkkiä
 @msg	`{key}` must be an array of these names: {_1}	`{key}`-arvon on oltava taulukko, jossa on näitä nimiä: {_1}
 @msg	choose a destination folder	valitse kohdekansio
 @msg	choose a source folder	valitse lähdekansio
@@ -7579,6 +7586,7 @@ axis	Y Axis	Y-akseli
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Asennetaanko ”{name}”, joka pyytää näitä käyttöoikeuksia?
 	ID: {id}	Tunnus: {id}
+	Manifest name: {name}	Nimi manifestissa: {name}
 	Version: {version}	Versio: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Asennetaanko ”{name}” samaa tunnusta käyttävän laajennuksen tilalle?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Tämä tiedosto ei ole laajennus, joka oli aiemmin asennettu tällä tunnuksella. Se saa tälle tunnukselle säilytetyt asetukset ja välimuistin.
@@ -7692,6 +7700,11 @@ axis	Y Axis	Y-akseli
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	”{name}” ei saanut käyttöoikeutta `{p}`, jota sen tulos tarvitsee: mitään ei muutettu
 @msg	a heavy filter runs in the background, so it can't declare `commands`	raskas suodin suoritetaan taustalla, joten se ei voi määritellä `commands`-kohtaa
 @msg	at most {MAX_COMMANDS} `commands`	enintään {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` antaa enintään {MAX_LANGUAGES} kieltä
+@msg	{at} gives two options the same label	{at} antaa kahdelle vaihtoehdolle saman nimen
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} ei ole kielikoodi kuten `de` tai `pt-BR`, tai toistaa aiemmin annetun koodin
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} saa olla 1-{max} tulostettavaa merkkiä ilman suunta- tai rivinerotinmerkkejä
+@msg	{at} names or translates something the manifest doesn't declare	{at} nimeää tai kääntää jotain, mitä manifesti ei määrittele
 @msg	command {name} is declared twice	komento {name} on määritelty kahdesti
 @msg	command {name}: `label` must be 1-64 printable characters	komento {name}: `label`-kentässä on oltava 1-64 tulostettavaa merkkiä
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	komento {name}: käytä 1-{MAX_COMMAND_ID} merkin tunnusta merkeistä a-z 0-9 _, joka alkaa kirjaimella
@@ -8844,6 +8857,27 @@ breakText	Glyphs	Merkit
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` on live-tehoste: käytä sitä komennolla effect.apply {{"effect": "{_2}"}}
 @msg	the importer returned no objects	tuontilaajennus ei palauttanut objekteja
 @msg	an importer returns `objects` and `warnings`, not `{key}`	tuontilaajennus palauttaa `objects` ja `warnings`, ei `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects`-avaimessa on lueteltava objektien indeksit nousevassa järjestyksessä, jokainen pienempi kuin {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` luettelee kohteen `{shown}` kahdesti
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` nimeää tuntemattoman lajin `{shown}`: käytä arvoa type, image, layer tai artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` edellyttää laajennus-API:n tasoa {OUTPUT_KINDS_API}: anna `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` on oltava [width, height]: kaksi kokonaislukua väliltä 1-{MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` on sisällettävä 4 × leveys × korkeus = {want} tavua base64-muodossa
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` on oltava [x, y, width, height]: äärellisiä lukuja välillä ±{MAX_COORD}, leveys ja korkeus yli 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` on {len} tavua (raja {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` ei saa sisältää muita ohjausmerkkejä kuin rivinvaihtoja ja sarkaimia
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` on oltava 1-{MAX_NAME_CHARS} merkkiä ilman ohjausmerkkejä tai tekstin suunnan merkkejä
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` on oltava kuusi äärellistä lukua välillä ±{MAX_COORD}, jotka eivät litistä objektia
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` on sisällettävä 1-{max} merkintää (siinä on {n})
+@msg	a type fill must be a color or a gradient	tekstin täytön on oltava väri tai liukuväri
+@msg	artboard name `{shown}` is used twice	piirtoalustan nimeä `{shown}` käytetään kahdesti
+@msg	object {k} must be in exactly one layer	objektin {k} on oltava täsmälleen yhdellä tasolla
+@msg	only an importer declares `outputKinds`	vain tuontilaajennus voi määrittää `outputKinds`-avaimen
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	kuvissa on yli {MAX_PIXEL_BYTES} tavua pikseleitä
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	tuloste sisältää lajin `{kind}`, jota tuontilaajennuksen `outputKinds` ei luettele
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	tekstissä on yli {MAX_TEXT_TOTAL} tavua
+@msg	unknown field `{key}`	tuntematon kenttä `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} pikseliä (raja {MAX_IMAGE_SIDE} pikseliä sivua kohden)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	tiedosto on suurempi kuin tuontilaajennuksen lukemat {MAX_INPUT_BYTES} tavua
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	tuontilaajennus ilmoittaa 1–{MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	vain vienti- tai tuontilaajennus ilmoittaa `extensions`

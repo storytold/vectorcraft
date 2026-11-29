@@ -1598,6 +1598,7 @@ font-technology	Variable	Μεταβλητές
 	Fail	Αποτυχία
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Ελάχιστη αντίθεση κατά WCAG 2.2: κανονικό κείμενο AA 4.5:1 (1.4.3) και AAA 7:1 (1.4.6), μεγάλο κείμενο AA 3:1 και AAA 4.5:1, γραφικά και στοιχεία ελέγχου AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Το φόντο διαβάζεται στο κέντρο της επιλογής.
+	The closest color that passes {level}: click to apply it.	Το πλησιέστερο χρώμα που περνά το {level}: κάντε κλικ για να το εφαρμόσετε.
 	Graphics Processor	Επεξεργαστής γραφικών
 	Graphics: {adapter}	Γραφικά: {adapter}
 	Gravity	Βαρύτητα
@@ -2161,6 +2162,9 @@ font-technology	Variable	Μεταβλητές
 	Only Web Colors	Μόνο χρώματα ιστού
 	Opacity	Αδιαφάνεια
 	Show Opacity	Εμφάνιση αδιαφάνειας
+	Show Hex Field	Εμφάνιση πεδίου Hex
+	Hex or CSS color	Χρώμα Hex ή CSS
+	Parse Color	Ανάλυση χρώματος
 	Opacity Mask	Μάσκα αδιαφάνειας
 	Opacity:	Αδιαφάνεια:
 	Open	Άνοιγμα
@@ -2652,7 +2656,7 @@ axis	Both	Και τα δύο
 	Do not show this warning again	Να μην εμφανιστεί ξανά αυτή η προειδοποίηση
 	Stop the script and undo what it did? Then quit again.	Διακοπή του σεναρίου και αναίρεση όσων έκανε; Έπειτα κάντε ξανά έξοδο.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Αυτό το σενάριο πρόσθεσε πάρα πολλά αντικείμενα. Συνέχεια, ή διακοπή και αναίρεση όσων έκανε;
-@msg	Choose a .js or .jsx script	Επιλέξτε ένα σενάριο .js ή .jsx
+@msg	Choose a .js, .mjs or .jsx script	Επιλέξτε ένα σενάριο .js, .mjs ή .jsx
 @msg	Ran {name}	Εκτελέστηκε: {name}
 @msg	The script was stopped and its changes were undone	Το σενάριο διακόπηκε και οι αλλαγές του αναιρέθηκαν
 @msg	a script is running: stop it or wait for it to finish	εκτελείται ένα σενάριο: διακόψτε το ή περιμένετε να τελειώσει
@@ -2815,7 +2819,9 @@ liquify-list-end	{0}, {1}	{0} και {1}
 @msg	is a confirm's answer, whose `value` must be true or false	είναι απάντηση σε confirm, οπότε το `value` πρέπει να είναι true ή false
 @msg	is longer than 16 KiB	είναι μεγαλύτερο από 16 KiB
 @msg	is a prompt's answer, whose `value` must be a string or null	είναι απάντηση σε prompt, οπότε το `value` πρέπει να είναι συμβολοσειρά ή null
-@msg	must have `kind` alert, confirm or prompt	πρέπει να έχει `kind` alert, confirm ή prompt
+@msg	must have `kind` alert, confirm, prompt or window	πρέπει να έχει `kind` alert, confirm, prompt ή window
+@msg	is a window's answer, whose `value` must be a list of steps	είναι απάντηση παραθύρου, της οποίας το `value` πρέπει να είναι λίστα βημάτων
+@msg	has a step {i} that is not a valid click, change or close	έχει ένα βήμα {i} που δεν είναι έγκυρο κλικ, αλλαγή ή κλείσιμο
 @msg	`answers` is only for a run with nobody to ask: in the app, the person answers each dialog	το `answers` είναι μόνο για εκτέλεση χωρίς κανέναν να ερωτηθεί: στην εφαρμογή, το άτομο απαντά σε κάθε παράθυρο διαλόγου
 @msg	`maxFuel` must be a whole number from 1 to {_1}	το `maxFuel` πρέπει να είναι ακέραιος από 1 έως {_1}
 @msg	`args{place}` is nested more than 64 levels deep	το `args{place}` έχει ένθεση μεγαλύτερη των 64 επιπέδων
@@ -2823,7 +2829,7 @@ liquify-list-end	{0}, {1}	{0} και {1}
 @msg	`args` is larger than 1 MiB	το `args` είναι μεγαλύτερο από 1 MiB
 @msg	`path` is empty	το `path` είναι κενό
 @msg	`installed` takes a `path`, not a `source`	το `installed` δέχεται `path`, όχι `source`
-@msg	`path` must name a .js or .jsx file	το `path` πρέπει να ορίζει αρχείο .js ή .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	το `path` πρέπει να ορίζει αρχείο .js, .mjs ή .jsx
 @msg	give exactly one of `path` and `source`	δώστε ακριβώς ένα από τα `path` και `source`
 @msg	Running a script	Εκτελείται σενάριο
 @msg	Copied the script report	Η αναφορά του σεναρίου αντιγράφηκε
@@ -7084,6 +7090,7 @@ effect	Points	Σημεία
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	το `channel` πρέπει να είναι hue, saturation, brightness, red, green ή blue
 @msg	`sliders` must be none, oklch or hsl	Το `sliders` πρέπει να είναι none, oklch ή hsl
 @msg	OKLCH needs sRGB as the working RGB space	Το OKLCH απαιτεί sRGB ως χώρο εργασίας RGB
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	Το `text` πρέπει να είναι χρώμα Hex (#rgb, #rgba, #rrggbb ή #rrggbbaa) ή χρώμα CSS rgb(), hsl() ή oklch() με έως 48 χαρακτήρες
 @msg	`{key}` must be an array of these names: {_1}	το `{key}` πρέπει να είναι πίνακας με αυτά τα ονόματα: {_1}
 @msg	choose a destination folder	επιλέξτε φάκελο προορισμού
 @msg	choose a source folder	επιλέξτε φάκελο προέλευσης
@@ -7502,6 +7509,7 @@ axis	Y Axis	Άξονας Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Να εγκατασταθεί το «{name}», που ζητά αυτά τα δικαιώματα;
 	ID: {id}	Αναγνωριστικό: {id}
+	Manifest name: {name}	Όνομα στο manifest: {name}
 	Version: {version}	Έκδοση: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Να εγκατασταθεί το «{name}» στη θέση του πρόσθετου με το ίδιο αναγνωριστικό;
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Αυτό το αρχείο δεν είναι το πρόσθετο που ήταν εγκατεστημένο πριν με αυτό το αναγνωριστικό. Παίρνει τις ρυθμίσεις και την κρυφή μνήμη που διατηρούνται για αυτό το αναγνωριστικό.
@@ -7615,6 +7623,11 @@ axis	Y Axis	Άξονας Y
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	στο «{name}» δεν παραχωρήθηκε το `{p}`, που χρειάζεται η έξοδός του: δεν άλλαξε τίποτα
 @msg	a heavy filter runs in the background, so it can't declare `commands`	ένα βαρύ φίλτρο εκτελείται στο παρασκήνιο, οπότε δεν μπορεί να δηλώνει `commands`
 @msg	at most {MAX_COMMANDS} `commands`	το πολύ {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	το `translations` δίνει το πολύ {MAX_LANGUAGES} γλώσσες
+@msg	{at} gives two options the same label	το {at} δίνει την ίδια ετικέτα σε δύο επιλογές
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	το {at} δεν είναι κωδικός γλώσσας όπως `de` ή `pt-BR`, ή επαναλαμβάνει έναν που δόθηκε πριν
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	το {at} πρέπει να έχει 1-{max} εκτυπώσιμους χαρακτήρες, χωρίς χαρακτήρες κατεύθυνσης ή διαχωρισμού γραμμών
+@msg	{at} names or translates something the manifest doesn't declare	το {at} ονομάζει ή μεταφράζει κάτι που το manifest δεν δηλώνει
 @msg	command {name} is declared twice	η εντολή {name} δηλώνεται δύο φορές
 @msg	command {name}: `label` must be 1-64 printable characters	εντολή {name}: το `label` πρέπει να έχει 1-64 εκτυπώσιμους χαρακτήρες
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	εντολή {name}: χρησιμοποιήστε αναγνωριστικό 1-{MAX_COMMAND_ID} χαρακτήρων από a-z 0-9 _ που αρχίζει με γράμμα
@@ -8763,6 +8776,27 @@ breakText	Glyphs	Γλύφοι
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	το `{_1}` είναι δυναμικό εφέ: εφαρμόστε το με effect.apply {{"effect": "{_2}"}}
 @msg	the importer returned no objects	το πρόσθετο εισαγωγής δεν επέστρεψε κανένα αντικείμενο
 @msg	an importer returns `objects` and `warnings`, not `{key}`	ένα πρόσθετο εισαγωγής επιστρέφει `objects` και `warnings`, όχι `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	το `objects` πρέπει να αναφέρει δείκτες αντικειμένων σε αύξουσα σειρά, ο καθένας μικρότερος από {count}
+@msg	`outputKinds` lists `{shown}` twice	το `outputKinds` αναφέρει το `{shown}` δύο φορές
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	το `outputKinds` ορίζει άγνωστο είδος `{shown}`: χρησιμοποιήστε type, image, layer ή artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	το `outputKinds` απαιτεί επίπεδο API προσθέτων {OUTPUT_KINDS_API}: δώστε `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	το `pixelSize` πρέπει να είναι [width, height]: δύο ακέραιοι από 1 έως {MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	το `pixelsBase64` πρέπει να περιέχει 4 × πλάτος × ύψος = {want} byte σε base64
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	το `rect` πρέπει να είναι [x, y, width, height]: πεπερασμένοι αριθμοί εντός ±{MAX_COORD}, πλάτος και ύψος πάνω από 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	το `text` είναι {len} byte (όριο {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	το `text` δεν πρέπει να περιέχει χαρακτήρες ελέγχου εκτός από αλλαγές γραμμής και στηλοθέτες
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	το `{key}` πρέπει να έχει 1-{MAX_NAME_CHARS} χαρακτήρες, χωρίς χαρακτήρες ελέγχου ή κατεύθυνσης κειμένου
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	το `{key}` πρέπει να είναι έξι πεπερασμένοι αριθμοί εντός ±{MAX_COORD} που δεν ισοπεδώνουν το αντικείμενο
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	το `{key}` πρέπει να περιέχει 1 έως {max} καταχωρίσεις (περιέχει {n})
+@msg	a type fill must be a color or a gradient	το γέμισμα κειμένου πρέπει να είναι χρώμα ή ντεγκραντέ
+@msg	artboard name `{shown}` is used twice	το όνομα πίνακα σχεδίασης `{shown}` χρησιμοποιείται δύο φορές
+@msg	object {k} must be in exactly one layer	το αντικείμενο {k} πρέπει να βρίσκεται σε ακριβώς ένα επίπεδο
+@msg	only an importer declares `outputKinds`	μόνο ένα πρόσθετο εισαγωγής δηλώνει `outputKinds`
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	οι εικόνες περιέχουν περισσότερα από {MAX_PIXEL_BYTES} byte εικονοστοιχείων
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	η έξοδος περιέχει `{kind}`, που δεν αναφέρεται στο `outputKinds` του προσθέτου εισαγωγής
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	το κείμενο περιέχει περισσότερα από {MAX_TEXT_TOTAL} byte
+@msg	unknown field `{key}`	άγνωστο πεδίο `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} εικονοστοιχεία (όριο {MAX_IMAGE_SIDE} εικονοστοιχεία ανά πλευρά)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	το αρχείο είναι μεγαλύτερο από τα {MAX_INPUT_BYTES} byte που διαβάζει ένα πρόσθετο εισαγωγής
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	ένα πρόσθετο εισαγωγής δηλώνει 1 έως {MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	μόνο ένα πρόσθετο εξαγωγής ή εισαγωγής δηλώνει `extensions`

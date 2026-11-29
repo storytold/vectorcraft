@@ -158,6 +158,61 @@ fn map_art_maps_a_symbol_onto_a_surface_of_extrude_and_bevel_classic() {
     assert!(params.get("__mapArt").is_none() && params.get("__mapSurface").is_none(), "the dialog's own state stays out of the effect");
 }
 
+/// Map Art's Symbol: a symbol highlighted with the arrow keys maps nothing and leaves the drawing as it was, Escape
+/// closes the list with the dialog open and nothing changed, and Enter maps the symbol.
+#[test]
+fn a_highlighted_map_art_symbol_applies_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+    use craft::ui::dialog::StackDialog as _;
+
+    use super::super::three_d;
+    use crate::tests::panel_harness::Panel;
+
+    fn whole_frame(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        app.tick(ui.ctx());
+        app.ui(ui);
+    }
+    fn settle(panel: &mut Panel) {
+        for _ in 0..6 {
+            panel.frame();
+        }
+    }
+
+    let mut panel = Panel::new(with_symbol("M50 50L150 50L150 150L50 150Z"), whole_frame);
+    panel.room(vec2(1440.0, 900.0));
+    settle(&mut panel);
+    if let Err(e) = effect::open(&mut panel.app(), &json!({"effect": CLASSIC_EXTRUDE, "item": null})) {
+        panic!("the dialog did not open: {e}");
+    }
+    settle(&mut panel);
+    let ctx = panel.ctx().clone();
+    let page = three_d::with_fields(&mut panel.app(), |d| d.set_json_field(&ctx, "__page", json!("mapArt")));
+    assert!(matches!(page, Some(Ok(()))), "{page:?}");
+    settle(&mut panel);
+    let state = |panel: &Panel| {
+        let mut app = panel.app();
+        let maps = three_d::with_fields(&mut app, |d| d.json_fields()).flatten().and_then(|v| v.get("mapArt").cloned()).unwrap_or(Value::Null);
+        (maps, app.session.doc().unwrap().doc.clone())
+    };
+    let before = state(&panel);
+    assert!(vectorcraft_effects::surface_maps(&json!({"mapArt": before.0})).is_empty(), "no surface has a map yet");
+    panel.click_role("Symbol", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    settle(&mut panel);
+    assert_eq!(state(&panel), before, "a highlighted symbol maps nothing");
+    panel.key(Key::Escape, Modifiers::NONE);
+    settle(&mut panel);
+    assert!(panel.app().three_d_dialog.is_some(), "Escape closes the list, not the dialog");
+    assert_eq!(state(&panel), before, "Escape leaves the maps as they were");
+    panel.click_role("Symbol", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    settle(&mut panel);
+    assert!(panel.app().three_d_dialog.is_some(), "Enter in the list keeps the dialog open");
+    let maps = vectorcraft_effects::surface_maps(&json!({"mapArt": state(&panel).0}));
+    assert_eq!(maps.iter().map(|m| (m.surface, m.symbol.as_str())).collect::<Vec<_>>(), [(1, "Mark")], "Enter maps the symbol");
+}
+
 /// The theme's plot size, as a pass of the app's interface resolves it.
 fn plot_size() -> egui::Vec2 {
     let mut plot = None;
@@ -437,6 +492,41 @@ fn the_bevel_repeat_and_the_revolve_segments_show_no_unit() {
     assert_eq!(unit(EXTRUDE, "object", "bevelRepeat"), Some(None));
     assert_eq!(unit(REVOLVE, "rotation", "segments"), Some(None));
     assert_eq!(unit(EXTRUDE, "object", "taper"), Some(Some(UnitKind::Percent)));
+}
+
+/// The depth, bevel and offset rows of Extrude & Bevel and Revolve, classic ones included, are lengths in points: their
+/// sliders show "pt" in a points document, "px" in a pixels one, and points in a document of any other unit.
+#[test]
+fn the_3d_length_rows_show_the_unit_of_the_number_they_hold() {
+    use craft::ui::patterns::form_dialogs::DialogFields;
+    use craft::ui::runtime::env::UnitKind;
+    use vectorcraft_doc::Unit;
+    let app = VectorcraftApp::new(Session::new(), crate::Services::default());
+    let unit = |general: Unit, effect: &str, page: &str, key: &str| {
+        let mut data = super::super::three_d::data(&app, Some(effect), &serde_json::Map::new());
+        data.unit = general;
+        let mut fields = DialogFields::new();
+        fields.set("__page", FieldValue::Text(page.into()));
+        super::params(&data, &fields, super::Place::Dialog).into_iter().find(|p| p.key == key).map(|p| p.unit)
+    };
+    let mut checked = 0;
+    for (general, shown) in [(Unit::Points, UnitKind::Points), (Unit::Pixels, UnitKind::Pixels), (Unit::Millimeters, UnitKind::Points)] {
+        for key in ["depth", "bevelWidth", "bevelHeight"] {
+            assert_eq!(unit(general, EXTRUDE, "object", key), Some(Some(shown)), "{key} in {general:?}");
+            checked += 1;
+        }
+        let others = [
+            (REVOLVE, "rotation", "offset"),
+            (CLASSIC_EXTRUDE, "object", "depth"),
+            (CLASSIC_EXTRUDE, "object", "bevelHeight"),
+            (CLASSIC_REVOLVE, "object", "offset"),
+        ];
+        for (effect, page, key) in others {
+            assert_eq!(unit(general, effect, page, key), Some(Some(shown)), "{effect} {key} in {general:?}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 21);
 }
 
 #[test]

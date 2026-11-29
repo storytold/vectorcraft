@@ -587,6 +587,9 @@ digits	Malayalam	マラヤーラム数字
 	Make Sides Equal	辺の長さをそろえる
 	Opacity	不透明度
 	Show Opacity	不透明度を表示
+	Show Hex Field	16 進フィールドを表示
+	Hex or CSS color	16 進または CSS カラー
+	Parse Color	カラーを解析
 	Pie End Angle:	扇形の終了角度:
 	Pie Start Angle:	扇形の開始角度:
 	Stroke Color	カラー (線)
@@ -4454,6 +4457,7 @@ file-filter	Templates	テンプレート
 	Fail	不合格
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	WCAG 2.2 の最小コントラスト：通常のテキスト AA 4.5:1 (1.4.3) と AAA 7:1 (1.4.6)、大きなテキスト AA 3:1 と AAA 4.5:1、グラフィックとコントロール AA 3:1 (1.4.11)。
 	The background is read at the center of the selection.	背景は選択範囲の中央で読み取ります。
+	The closest color that passes {level}: click to apply it.	{level} を満たす最も近いカラー：クリックで適用します。
 	Greek & Cyrillic	ギリシャ文字とキリル文字
 	Hex by Column	六角形 (列)
 	Hex by Row	六角形 (行)
@@ -5715,6 +5719,7 @@ variable-list-end	{0}, {1}	{0}、{1}
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` には hue、saturation、brightness、red、green、blue のいずれかを指定してください
 @msg	`sliders` must be none, oklch or hsl	`sliders` には none、oklch、hsl のいずれかを指定してください
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH には作業用 RGB スペースとして sRGB が必要です
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` には 16 進カラー (#rgb、#rgba、#rrggbb、#rrggbbaa) または 48 文字以内の CSS の rgb()、hsl()、oklch() カラーを指定してください
 @msg	`{key}` must be true or false	`{key}` には true または false を指定してください
 @msg	`top` and `below` can't both be true	`top` と `below` を同時に true にすることはできません
 @msg	`select` must be true or false	`select` には true または false を指定してください
@@ -5819,7 +5824,7 @@ variable-list-end	{0}, {1}	{0}、{1}
 	Do not show this warning again	今後この警告を表示しない
 	Stop the script and undo what it did? Then quit again.	スクリプトを停止して変更を取り消しますか？その後、もう一度終了してください。
 	This script has added a great many objects. Continue, or stop it and undo what it did?	このスクリプトは非常に多くのオブジェクトを追加しました。続行しますか、それとも停止して変更を取り消しますか？
-@msg	Choose a .js or .jsx script	.js または .jsx スクリプトを選択してください
+@msg	Choose a .js, .mjs or .jsx script	.js、.mjs または .jsx スクリプトを選択してください
 @msg	Ran {name}	{name} を実行しました
 @msg	The script was stopped and its changes were undone	スクリプトを停止し、変更を取り消しました
 @msg	a script is running: stop it or wait for it to finish	スクリプトの実行中です: 停止するか、終了するまでお待ちください
@@ -5966,7 +5971,7 @@ liquify-list-end	{0}, {1}	{0}、{1}
 @msg	`args` is larger than 1 MiB	`args` が 1 MiB を超えています
 @msg	`path` is empty	`path` が空です
 @msg	`installed` takes a `path`, not a `source`	`installed` には `source` ではなく `path` を指定してください
-@msg	`path` must name a .js or .jsx file	`path` には .js または .jsx ファイルを指定してください
+@msg	`path` must name a .js, .mjs or .jsx file	`path` には .js、.mjs または .jsx ファイルを指定してください
 @msg	give exactly one of `path` and `source`	`path` と `source` のうち 1 つだけを指定してください
 @msg	Running a script	スクリプトを実行中
 @msg	Copied the script report	スクリプトのレポートをコピーしました
@@ -7207,6 +7212,7 @@ axis	Y Axis	Y 軸
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	これらの権限を求める「{name}」をインストールしますか？
 	ID: {id}	ID: {id}
+	Manifest name: {name}	マニフェストの名前: {name}
 	Version: {version}	バージョン: {version}
 	Install “{name}” in place of the plug-in with the same ID?	同じ ID のプラグインの代わりに「{name}」をインストールしますか？
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	このファイルは、以前にこの ID でインストールされていたプラグインではありません。この ID 用に保持されている設定とキャッシュを引き継ぎます。
@@ -7320,6 +7326,11 @@ axis	Y Axis	Y 軸
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	「{name}」には出力に必要な `{p}` が付与されていません。何も変更されませんでした
 @msg	a heavy filter runs in the background, so it can't declare `commands`	重いフィルターはバックグラウンドで実行されるため、`commands` を宣言できません
 @msg	at most {MAX_COMMANDS} `commands`	`commands` は最大 {MAX_COMMANDS} 個です
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` に指定できる言語は最大 {MAX_LANGUAGES} 個です
+@msg	{at} gives two options the same label	{at} で 2 つの選択肢に同じラベルが付いています
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} は `de` や `pt-BR` のような言語コードではないか、前に指定したコードの繰り返しです
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} は方向制御文字や行区切り文字を含まない 1-{max} 文字の印字可能な文字にしてください
+@msg	{at} names or translates something the manifest doesn't declare	{at} はマニフェストで宣言されていないものを指定または翻訳しています
 @msg	command {name} is declared twice	コマンド {name} が 2 回宣言されています
 @msg	command {name}: `label` must be 1-64 printable characters	コマンド {name}: `label` は印刷可能な 1-64 文字にしてください
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	コマンド {name}: a-z 0-9 _ からなり英字で始まる 1-{MAX_COMMAND_ID} 文字の ID を使用してください
@@ -7618,7 +7629,9 @@ axis	Y Axis	Y 軸
 @msg	missing `picks`	`picks` がありません
 @msg	missing `word`	`word` がありません
 @msg	must be an object with `kind` and `value`	には `kind` と `value` を持つオブジェクトを指定してください
-@msg	must have `kind` alert, confirm or prompt	の `kind` には alert、confirm、prompt のいずれかを指定してください
+@msg	must have `kind` alert, confirm, prompt or window	の `kind` には alert、confirm、prompt、window のいずれかを指定してください
+@msg	is a window's answer, whose `value` must be a list of steps	は window の回答で、`value` には手順のリストを指定してください
+@msg	has a step {i} that is not a valid click, change or close	の手順 {i} は有効なクリック、変更、閉じる操作のいずれでもありません
 @msg	must have exactly `kind` and `value`	には `kind` と `value` だけを指定してください
 @msg	needs a closing quote after the name	名前の後に閉じ引用符が必要です
 @msg	needs a name	名前が必要です
@@ -10324,6 +10337,27 @@ breakText	Glyphs	字形
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` はライブ効果です: effect.apply {{"effect": "{_2}"}} で適用してください
 @msg	the importer returned no objects	読み込みプラグインがオブジェクトを返しませんでした
 @msg	an importer returns `objects` and `warnings`, not `{key}`	読み込みプラグインが返すのは `objects` と `warnings` で、`{key}` ではありません
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` にはオブジェクトのインデックスを昇順で指定してください (各値は {count} 未満)
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` に `{shown}` が 2 回指定されています
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` に不明な種類 `{shown}` が指定されています: type、image、layer、artboard のいずれかを使用してください
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` にはプラグイン API レベル {OUTPUT_KINDS_API} が必要です: `api` {OUTPUT_KINDS_API} を指定してください
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` は [width, height] の形式で指定してください: 1 から {MAX_IMAGE_SIDE} までの整数 2 つ
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` には 4 × 幅 × 高さ = {want} バイトを base64 で指定してください
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` は [x, y, width, height] の形式で指定してください: ±{MAX_COORD} 以内の有限の数値で、幅と高さは 0 より大きくします
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` は {len} バイトです (上限 {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` には改行とタブ以外の制御文字を含めないでください
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` は 1-{MAX_NAME_CHARS} 文字にし、制御文字や文字方向を変える文字を含めないでください
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` は ±{MAX_COORD} 以内の有限の数値 6 つで、オブジェクトをつぶさないものにしてください
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` の項目数は 1 から {max} にしてください (現在 {n})
+@msg	a type fill must be a color or a gradient	テキストの塗りはカラーまたはグラデーションにしてください
+@msg	artboard name `{shown}` is used twice	アートボード名 `{shown}` が 2 回使われています
+@msg	object {k} must be in exactly one layer	オブジェクト {k} はちょうど 1 つのレイヤーに入れてください
+@msg	only an importer declares `outputKinds`	`outputKinds` を宣言できるのは読み込みプラグインだけです
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	画像のピクセルが {MAX_PIXEL_BYTES} バイトを超えています
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	出力に `{kind}` が含まれていますが、読み込みプラグインの `outputKinds` には指定されていません
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	テキストが {MAX_TEXT_TOTAL} バイトを超えています
+@msg	unknown field `{key}`	不明なフィールド `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} ピクセル (1 辺の上限 {MAX_IMAGE_SIDE} ピクセル)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	ファイルが読み込みプラグインの読み取る {MAX_INPUT_BYTES} バイトを超えています
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	読み込みプラグインは `extensions` を 1～{MAX_EXTENSIONS} 個宣言します
 @msg	only an exporter or an importer declares `extensions`	`extensions` を宣言できるのは書き出しプラグインと読み込みプラグインだけです

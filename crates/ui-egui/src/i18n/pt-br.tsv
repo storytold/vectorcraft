@@ -2157,6 +2157,9 @@ antiAlias	Sharp	Nítido
 	Only Web Colors	Apenas Cores da Web
 	Opacity	Opacidade
 	Show Opacity	Mostrar Opacidade
+	Show Hex Field	Mostrar Campo Hex
+	Hex or CSS color	Cor hex ou CSS
+	Parse Color	Interpretar Cor
 	Opacity & Mask Define Knockout Shape	Opacidade e Máscara Definem Forma de Isolamento
 	Opacity Mask	Máscara de Opacidade
 	Opacity Mask Info	Informações da Máscara de Opacidade
@@ -4136,6 +4139,7 @@ font-technology	Variable	Variáveis
 	Fail	Reprovado
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Contraste mínimo da WCAG 2.2: texto normal AA 4.5:1 (1.4.3) e AAA 7:1 (1.4.6), texto grande AA 3:1 e AAA 4.5:1, gráficos e controles AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	O fundo é lido no centro da seleção.
+	The closest color that passes {level}: click to apply it.	A cor mais próxima que atende a {level}: clique para aplicá-la.
 	Highlight Rows	Destacar linhas
 	Highlight Variable	Destacar variável
 	Sort Variables	Ordenar variáveis
@@ -6140,7 +6144,7 @@ variable-list-end	{0}, {1}	{0} e {1}
 	Do not show this warning again	Não mostrar este aviso novamente
 	Stop the script and undo what it did? Then quit again.	Parar o script e desfazer o que ele fez? Depois, saia novamente.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Este script adicionou muitíssimos objetos. Continuar, ou pará-lo e desfazer o que ele fez?
-@msg	Choose a .js or .jsx script	Escolha um script .js ou .jsx
+@msg	Choose a .js, .mjs or .jsx script	Escolha um script .js, .mjs ou .jsx
 @msg	Ran {name}	{name} executado
 @msg	The script was stopped and its changes were undone	O script foi parado e suas alterações foram desfeitas
 @msg	a script is running: stop it or wait for it to finish	um script está em execução: pare-o ou aguarde até que termine
@@ -7030,6 +7034,7 @@ mark-style	Japanese	Japonesas
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` deve ser hue, saturation, brightness, red, green ou blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` deve ser none, oklch ou hsl
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH requer sRGB como espaço de trabalho RGB
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` deve ser uma cor hex (#rgb, #rgba, #rrggbb ou #rrggbbaa) ou uma cor CSS rgb(), hsl() ou oklch() de no máximo 48 caracteres
 @msg	the image can't be read as a texture	a imagem não pode ser lida como textura
 
 # User Interface › Accent Color
@@ -7411,6 +7416,7 @@ axis	Y Axis	Eixo Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Instalar “{name}”, que pede estas permissões?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Nome no manifesto: {name}
 	Version: {version}	Versão: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Instalar “{name}” no lugar do plug-in com o mesmo ID?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Este arquivo não é o plug-in instalado antes com este ID. Ele recebe as configurações e o cache guardados para esse ID.
@@ -7524,6 +7530,11 @@ axis	Y Axis	Eixo Y
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	“{name}” não recebeu `{p}`, de que sua saída precisa: nada foi alterado
 @msg	a heavy filter runs in the background, so it can't declare `commands`	um filtro pesado é executado em segundo plano, então não pode declarar `commands`
 @msg	at most {MAX_COMMANDS} `commands`	no máximo {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` dá no máximo {MAX_LANGUAGES} idiomas
+@msg	{at} gives two options the same label	{at} dá o mesmo rótulo a duas opções
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} não é um código de idioma como `de` ou `pt-BR`, ou repete um dado antes
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} deve ter 1-{max} caracteres imprimíveis, sem caracteres de direção ou separadores de linha
+@msg	{at} names or translates something the manifest doesn't declare	{at} nomeia ou traduz algo que o manifesto não declara
 @msg	command {name} is declared twice	o comando {name} está declarado duas vezes
 @msg	command {name}: `label` must be 1-64 printable characters	comando {name}: `label` deve ter 1-64 caracteres imprimíveis
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	comando {name}: use um id de 1-{MAX_COMMAND_ID} caracteres de a-z 0-9 _ que comece com uma letra
@@ -8951,6 +8962,27 @@ swatch	Yellow Green	Verde-amarelado
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` é um efeito dinâmico: aplique-o com effect.apply {{"effect": "{_2}"}}
 @msg	the importer returned no objects	o plug-in de importação não retornou nenhum objeto
 @msg	an importer returns `objects` and `warnings`, not `{key}`	um plug-in de importação retorna `objects` e `warnings`, não `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` deve listar índices de objetos em ordem crescente, cada um menor que {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` lista `{shown}` duas vezes
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` indica um tipo desconhecido `{shown}`: use type, image, layer ou artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` exige o nível de API de plug-ins {OUTPUT_KINDS_API}: informe `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` deve ser [width, height]: dois números inteiros de 1 a {MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` deve conter 4 × largura × altura = {want} bytes em base64
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` deve ser [x, y, width, height]: números finitos dentro de ±{MAX_COORD}, com largura e altura maiores que 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` tem {len} bytes (limite {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` não deve conter caracteres de controle além de quebras de linha e tabulações
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` deve ter 1-{MAX_NAME_CHARS} caracteres, sem caracteres de controle nem de direção do texto
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` deve ser seis números finitos dentro de ±{MAX_COORD} que não achatem o objeto
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` deve conter de 1 a {max} entradas (contém {n})
+@msg	a type fill must be a color or a gradient	o preenchimento de um texto deve ser uma cor ou um gradiente
+@msg	artboard name `{shown}` is used twice	o nome de mesa de trabalho `{shown}` é usado duas vezes
+@msg	object {k} must be in exactly one layer	o objeto {k} deve estar em exatamente uma camada
+@msg	only an importer declares `outputKinds`	somente um plug-in de importação declara `outputKinds`
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	as imagens contêm mais de {MAX_PIXEL_BYTES} bytes de pixels
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	a saída contém `{kind}`, que `outputKinds` do plug-in de importação não lista
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	o texto contém mais de {MAX_TEXT_TOTAL} bytes
+@msg	unknown field `{key}`	campo desconhecido `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} pixels (limite de {MAX_IMAGE_SIDE} pixels por lado)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	o arquivo é maior que os {MAX_INPUT_BYTES} bytes que um plug-in de importação lê
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	um plug-in de importação declara de 1 a {MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	só um plug-in de exportação ou de importação declara `extensions`
@@ -9175,7 +9207,7 @@ swatch	Yellow Green	Verde-amarelado
 @msg	`args` is larger than 1 MiB	`args` tem mais de 1 MiB
 @msg	`path` is empty	`path` está vazio
 @msg	`installed` takes a `path`, not a `source`	`installed` aceita um `path`, não um `source`
-@msg	`path` must name a .js or .jsx file	`path` deve indicar um arquivo .js ou .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` deve indicar um arquivo .js, .mjs ou .jsx
 @msg	give exactly one of `path` and `source`	informe exatamente um de `path` e `source`
 @msg	`answers` must be a list of answers	`answers` deve ser uma lista de respostas
 @msg	`artboard` must be the index of an artboard of the document	`artboard` deve ser o índice de uma prancheta do documento
@@ -10061,7 +10093,9 @@ swatch	Yellow Green	Verde-amarelado
 @msg	more than {MAX_IMPORT} presets	mais de {MAX_IMPORT} predefinições
 @msg	moved must be [[x,y]…]	moved deve ser [[x,y]…]
 @msg	must be an object with `kind` and `value`	deve ser um objeto com `kind` e `value`
-@msg	must have `kind` alert, confirm or prompt	deve ter `kind` alert, confirm ou prompt
+@msg	must have `kind` alert, confirm, prompt or window	deve ter `kind` alert, confirm, prompt ou window
+@msg	is a window's answer, whose `value` must be a list of steps	é a resposta de uma janela, cujo `value` deve ser uma lista de etapas
+@msg	has a step {i} that is not a valid click, change or close	tem uma etapa {i} que não é um clique, uma alteração nem um fechamento válido
 @msg	must have exactly `kind` and `value`	deve ter exatamente `kind` e `value`
 @msg	name (a toolbar's name) is required	name (o nome de uma barra de ferramentas) é obrigatório
 @msg	name (a toolbar's name) must be a string	name (o nome de uma barra de ferramentas) deve ser uma string
