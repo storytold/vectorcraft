@@ -701,7 +701,7 @@ fn pathfinder_children_result(doc: Option<&Document>, group: &Node, hook: Option
             _ => false,
         };
         if nothing_left {
-            return Some(vec![]);
+            return Some(PathfinderChildren { art: vec![], fell_back: false });
         }
         shapes.retain(|s| !s.path.is_empty() && s.path.subpaths.iter().all(|sp| sp.anchors.iter().all(|a| a.p.x.is_finite() && a.p.y.is_finite())));
         if shapes.is_empty() {
