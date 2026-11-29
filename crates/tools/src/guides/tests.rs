@@ -3390,7 +3390,7 @@ fn review_7909_radial_onset(d: &Document, id: &'static str, on: bool, raw: Point
     assert!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 105.0, 100.0)).is_empty());
     let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, raw.x, raw.y));
     assert!(matches!(actions.as_slice(), [Action::Begin(_), Action::Preview(_, _)]), "a real free {id} begins: {actions:?}");
-    let Action::Preview(_, value) = &actions[1] else { unreachable!() };
+    let Action::Preview(_, value) = &actions[1] else { panic!("expected second Preview action: {actions:?}") };
     let value = value.clone();
     assert!(!review_597185_stroke_label(&tool.overlays(&c)));
     assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)), vec![Action::Commit]);
