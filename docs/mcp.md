@@ -6956,7 +6956,8 @@ the panel shows) is meant.
 takes them), `fillColor` / `strokeColor` (the first selected object's solid colour, else the default one, or `color`),
 `charStyle` / `paraStyle` (the selected text's attributes). The new item goes into `group` (by default into none) and,
 with `before` or `after` (another item of its kind), just before or after that item, as `library.moveItem` places one;
-art and swatches dropped among the panel's items are added this way. An item the library already has is reported as
+art and swatches dropped among the panel's items are added this way (a swatch dragged before File › Revert of its
+drawing is not added). An item the library already has is reported as
 `existing`, and stays where it is. `library.use {library?, kind, item,
 center?, to?}` uses one: a graphic is placed centred on `center` (pasted with its resources; a swatch name the document
 gives another colour merges into the document's), a colour paints the selection's fill or stroke, and a style is added
