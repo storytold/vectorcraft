@@ -118,6 +118,15 @@ impl ImageTraceUi {
     pub(crate) fn reset(&mut self) {
         self.shown = TraceUi::default();
     }
+
+    /// Release pending settings for drawings that have closed, even when the panel is hidden.
+    pub(crate) fn retain_open_drawings(&mut self, open: &[u64]) {
+        self.shown.drafts.retain(|(uid, _, _), _| open.contains(uid));
+        if self.shown.object.is_some_and(|(uid, _, _)| !open.contains(&uid)) {
+            self.shown.object = None;
+            self.shown.synced = Value::Null;
+        }
+    }
 }
 
 /// A preset: its name, its parameters, those of its enhanced version (null if it has none), and
@@ -1023,13 +1032,16 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
     split_row(app, ui);
 
     let data = RowsData::of(app);
-    let main = rows::main_rows(ui, &mut st.params, &data, RowsHost::Panel);
     let sampler = Sampler { enabled: t.is_trace || t.is_image, armed: app.ui.trace_ignore_sampler.is_some() };
-    let advanced = Section::new(tl!("Advanced"))
-        .open(Bind::bound(&mut app.ui.image_trace_advanced))
-        .show(ui, |ui, _| rows::advanced_rows(ui, &mut st.params, &data, RowsHost::Panel, Some(sampler)))
-        .inner
-        .unwrap_or_default();
+    let (main, advanced) = rows::settings_group(ui, |ui| {
+        let main = rows::main_rows(ui, &mut st.params, &data, RowsHost::Panel);
+        let advanced = Section::new(tl!("Advanced"))
+            .open(Bind::bound(&mut app.ui.image_trace_advanced))
+            .show(ui, |ui, _| rows::advanced_rows(ui, &mut st.params, &data, RowsHost::Panel, Some(sampler)))
+            .inner
+            .unwrap_or_default();
+        (main, advanced)
+    });
     // A setting is settled when its pick, check or drag ends. Switching to Custom while a slider
     // still drags would remove the preset's Enhanced row from under it.
     for RowsOutput { committed, .. } in [main, advanced] {

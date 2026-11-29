@@ -82,6 +82,7 @@ impl Paths {
     /// isn't in the table or it, or a node it is in, was removed.
     pub(crate) fn get(&self, id: &NodeId) -> Option<Option<Vec<usize>>> {
         let e = (*self.table.ids.get(id)?)?;
+        note_path_copy();
         let mut path = Vec::new();
         let mut cur = e;
         // Each step goes to a parent entry, made before its children: at most `at.len()` steps.
@@ -95,6 +96,29 @@ impl Paths {
             cur = parent;
         }
         Some(None)
+    }
+    /// The node with `id` in `layers` at the place the table has for it, found without copying its index path: `None`
+    /// when the table does not have one place for `id`, its path is deeper than [`NODE_IN_DEPTH`], or the node there
+    /// does not have the id (the tree changed). The caller then looks it up as [`crate::Document::index_path`] does.
+    pub(crate) fn node_in<'a>(&self, layers: &'a [Arc<Node>], id: NodeId) -> Option<&'a Node> {
+        let mut cur = (*self.table.ids.get(&id)?)?;
+        let mut steps = [0u32; NODE_IN_DEPTH];
+        let mut depth = 0;
+        loop {
+            let &(parent, i) = self.table.at.get(cur as usize)?;
+            *steps.get_mut(depth)? = self.shifted(parent, i)?;
+            depth += 1;
+            if parent == u32::MAX {
+                break;
+            }
+            cur = parent;
+        }
+        let mut path = steps[..depth].iter().rev();
+        let mut node: &Node = layers.get(*path.next()? as usize)?;
+        for &i in path {
+            node = node.children()?.get(i as usize)?;
+        }
+        (node.id == id).then_some(node)
     }
     /// Where the table has `id` as it was built: its parent's entry and its index among its
     /// siblings then; `None` when the id isn't in the table or appears more than once.
@@ -168,6 +192,25 @@ pub fn path_lookups() -> u64 {
 /// Adds one to [`path_lookups`].
 pub(crate) fn note_path_lookup() {
     PATH_LOOKUPS.set(PATH_LOOKUPS.get().saturating_add(1));
+}
+
+/// The deepest index path [`Paths::node_in`] follows without copying it.
+const NODE_IN_DEPTH: usize = 32;
+
+thread_local! {
+    /// [`path_copies`] of this thread.
+    static PATH_COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many index paths the lookup cache has copied out on this thread, one for each [`crate::Document::index_path`]
+/// that it answered. [`crate::Document::node`] reads the node from the cache without one.
+pub fn path_copies() -> u64 {
+    PATH_COPIES.get()
+}
+
+/// Adds one to [`path_copies`].
+fn note_path_copy() {
+    PATH_COPIES.set(PATH_COPIES.get().saturating_add(1));
 }
 
 /// The cache, shared by clones of a document (each checks every path it uses against its own tree),

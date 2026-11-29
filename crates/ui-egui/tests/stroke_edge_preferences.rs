@@ -40,6 +40,7 @@ struct Scene {
     ctx: egui::Context,
     time: f64,
     nodes: Vec<Node>,
+    focused: Option<(Role, String)>,
 }
 
 impl Scene {
@@ -54,7 +55,7 @@ impl Scene {
         ctx.enable_accesskit();
         embed::install(&ctx, craft::ui::testing::install_spec(), &vectorcraft_ui_egui::ui_fonts()).unwrap();
         app.adopt_context(&ctx);
-        let mut s = Self { app, ctx, time: 0.0, nodes: vec![] };
+        let mut s = Self { app, ctx, time: 0.0, nodes: vec![], focused: None };
         s.settle();
         s.app.take_prefs_changed();
         s
@@ -76,8 +77,11 @@ impl Scene {
             self.app.ui(ui);
         });
         let _ = self.app.frame_input(take_output(&self.ctx));
-        self.nodes =
-            output.platform_output.accesskit_update.take().map(|update| update.nodes.into_iter().map(|(_, node)| node).collect()).unwrap_or_default();
+        let update = output.platform_output.accesskit_update.take();
+        self.focused = update.as_ref().and_then(|update| {
+            update.nodes.iter().find(|(id, _)| *id == update.focus).and_then(|(_, node)| node.label().map(|label| (node.role(), label.to_owned())))
+        });
+        self.nodes = update.map(|update| update.nodes.into_iter().map(|(_, node)| node).collect()).unwrap_or_default();
         output.textures_delta.clear();
     }
 
@@ -120,6 +124,30 @@ impl Scene {
         self.frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
         self.frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
         self.settle();
+    }
+
+    fn key(&mut self, key: egui::Key) {
+        let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        self.frame(vec![Event::ModifiersChanged(Modifiers::NONE), event(true)]);
+        self.frame(vec![event(false)]);
+        self.settle();
+    }
+
+    fn has_focus(&self, role: Role, label: &str) -> bool {
+        self.focused.as_ref().is_some_and(|(focused_role, focused_label)| *focused_role == role && focused_label == label)
+    }
+
+    fn tab_to(&mut self, role: Role, label: &str) {
+        // One traversal of the drawn nodes bounds this search without assigning focus to the target.
+        let nodes = self.nodes.len();
+        for _ in 0..=nodes {
+            self.key(egui::Key::Tab);
+            if self.has_focus(role, label) {
+                assert!(self.ctx.memory(|memory| memory.focused()).is_some(), "the AX focus has a real egui keyboard owner");
+                return;
+            }
+        }
+        panic!("Tab did not reach {role:?} {label:?}; last AX focus: {:?}", self.focused);
     }
 
     fn value(&mut self) -> bool {
@@ -310,4 +338,52 @@ fn stroke_edge_preferences_control_bar_snapping_click_and_preferences_share_the_
     assert_eq!(state.doc, document);
     assert_eq!(state.selection, selection);
     assert_eq!((state.history.undo.len(), state.history.redo.len()), history);
+}
+
+/// Tab reaches the real checkbox; Space changes its draft, Escape cancels, and Enter on OK saves.
+#[test]
+fn stroke_edge_preferences_keyboard_activation_keeps_cancel_and_ok_distinct() {
+    let _language = Language::english();
+    let mut s = Scene::new();
+    assert!(!s.value(), "the keyboard route starts with the same false default");
+    // Opening the existing dialog is setup. All changes and answers below use real key events.
+    s.open_preferences();
+    s.tab_to(Role::CheckBox, LABEL);
+    s.assert_checkbox_value(false);
+    s.key(egui::Key::Space);
+    assert!(s.has_focus(Role::CheckBox, LABEL), "Space leaves focus on the checkbox it activated");
+    s.assert_checkbox_value(true);
+    assert!(s.draft());
+    assert!(!s.value(), "keyboard edits remain a draft before OK");
+    assert!(!s.app.take_prefs_changed());
+    s.key(egui::Key::Escape);
+    assert!(s.dialog().is_null(), "Escape closes Preferences");
+    assert!(!s.value(), "Escape discards the keyboard draft");
+    assert!(!s.app.take_prefs_changed());
+
+    s.open_preferences();
+    s.tab_to(Role::CheckBox, LABEL);
+    s.assert_checkbox_value(false);
+    s.key(egui::Key::Space);
+    s.assert_checkbox_value(true);
+    assert!(s.draft());
+    assert!(!s.value());
+    s.tab_to(Role::Button, "OK");
+    s.key(egui::Key::Enter);
+    assert!(s.dialog().is_null(), "Enter activates the actually focused OK button");
+    assert!(s.value(), "OK applies the keyboard draft to the shared preference");
+    assert!(s.app.take_prefs_changed());
+
+    s.open_preferences();
+    s.tab_to(Role::CheckBox, LABEL);
+    s.assert_checkbox_value(true);
+    s.key(egui::Key::Space);
+    s.assert_checkbox_value(false);
+    assert!(!s.draft());
+    assert!(s.value(), "changing the saved value is still only a draft");
+    s.tab_to(Role::Button, "Cancel");
+    s.key(egui::Key::Enter);
+    assert!(s.dialog().is_null(), "Enter activates the actually focused Cancel button");
+    assert!(s.value(), "Cancel retains the value saved by the earlier OK");
+    assert!(!s.app.take_prefs_changed());
 }

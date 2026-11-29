@@ -12,6 +12,7 @@ use craft::ui::buttons::{Button, IconButton};
 use craft::ui::canvas::Canvas;
 use craft::ui::canvas::{CanvasSpace, canvas_space};
 use craft::ui::canvas_controls::SelectionOutline;
+use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Picture, Text};
 use craft::ui::layout_components::Row;
@@ -49,9 +50,13 @@ const MAP_SYMBOL: &str = "mapSymbol";
 /// The Map Art page's rows of the shown surface's map: views of `mapArt`, never effect parameters.
 pub(super) const MAP_ROWS: [&str; 6] = [MAP_SYMBOL, MAP_KEYS[0], MAP_KEYS[1], MAP_KEYS[2], MAP_KEYS[3], MAP_KEYS[4]];
 
-/// The unit of the general-unit length rows.
-fn length_unit(unit: Unit) -> UnitKind {
-    crate::canvas::rulers::unit_kind(unit)
+/// The unit shown after a 3D length row, whose slider shows the number of points it holds: the general `unit` when
+/// that counts the same number (points, or pixels at 72 per inch), and points otherwise.
+pub(super) fn length_unit(unit: Unit) -> UnitKind {
+    match crate::canvas::rulers::unit_kind(unit) {
+        UnitKind::Pixels => UnitKind::Pixels,
+        _ => UnitKind::Points,
+    }
 }
 
 /// Where the rows show: the 3D and Materials panel marks its fields with `__panel`.
@@ -195,11 +200,11 @@ fn shading_custom() -> Param {
             fields.set(SHADING_CUSTOM, Srgba::from_rgb_array(rgb).to_hex());
         }
         let color = shading_color(fields);
-        let button = Button::new(color.to_hex().to_uppercase()).show(ui); // PLAN: assumed a swatch icon via IconSpec::Swatch
-        if button.clicked() {
+        let swatch = Swatch::new(tl!("Color"), color).show(ui);
+        if swatch.clicked {
             cx.pick_color(SHADING_CUSTOM, color);
         }
-        button.response
+        swatch.response
     })
     .opens_with("#000000")
 }
@@ -484,7 +489,7 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
         // A custom row, so a pick and automation both write the map through `set_map_value`.
         let symbol = Param::custom(MAP_SYMBOL, tl!("Symbol"), move |ui, fields, _| {
             let picked = Select::new(tl!("Symbol"), Bind::given(shown.clone()), &entries).id_salt(MAP_SYMBOL).show(ui);
-            if let Some(name) = picked.value().cloned() {
+            if let Some(name) = picked.events.committed().cloned() {
                 // The select lists only what the map takes: a refusal cannot come from it.
                 let _ = set_map_value(fields, MAP_SYMBOL, json!(name));
             }

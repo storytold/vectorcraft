@@ -682,8 +682,8 @@ fn drawn_points_snap_to_ruler_guides_with_smart_guides_on() {
     assert_eq!(snap.press(&off, Point::new(260.0, 315.0), &[], None), Point::new(260.0, 315.0));
 }
 
-/// A drawing tool's snapper reuses its targets while hovering over the same document state, and
-/// gathers them again when it changes, and on every press.
+/// A drawing tool's snapper reuses its targets while hovering and pressing over the same document
+/// state, and gathers them again when it changes.
 #[test]
 fn draw_snap_gathers_once_per_document_state() {
     let (d, _) = doc_with_rect();
@@ -694,17 +694,19 @@ fn draw_snap_gathers_once_per_document_state() {
     let c = ToolContext { revision: (1, 1), ..cx(&d, &s, &p) };
     assert_eq!(snap.hover(&c, at, &[], None), Point::new(200.0, 200.0));
     assert_eq!(labels(snap.guides()), ["anchor"]);
-    // The same revision: the targets are the ones gathered (the document isn't read again).
+    // The same revision: the targets are the ones gathered (the document isn't read again), for
+    // a hover and for the press after it.
     let c = ToolContext { revision: (1, 1), ..cx(&empty, &s, &p) };
     assert_eq!(snap.hover(&c, at, &[], None), Point::new(200.0, 200.0));
-    // A new revision, or a press, reads it.
+    assert_eq!(snap.press(&c, at, &[], None), Point::new(200.0, 200.0));
+    // A new revision reads it, for a hover and for a press.
     let c = ToolContext { revision: (1, 2), ..cx(&empty, &s, &p) };
     assert_eq!(snap.hover(&c, at, &[], None), at);
     assert!(snap.guides().is_empty());
-    let c = ToolContext { revision: (1, 2), ..cx(&d, &s, &p) };
+    let c = ToolContext { revision: (1, 3), ..cx(&d, &s, &p) };
     assert_eq!(snap.press(&c, at, &[], None), Point::new(200.0, 200.0));
     // The drag keeps what the press gathered, though the document now shows its preview.
-    let c = ToolContext { revision: (1, 3), ..cx(&empty, &s, &p) };
+    let c = ToolContext { revision: (1, 4), ..cx(&empty, &s, &p) };
     assert_eq!(snap.drag(&c, at, None), Point::new(200.0, 200.0));
     snap.clear();
     assert!(snap.guides().is_empty());
@@ -3043,5 +3045,45 @@ fn review_7909_free_bounds_keep_nearer_rulers_and_compatible_paint() {
                 }
             }
         }
+    }
+}
+
+/// Preview bounds can put a valid geometric landing outside the visual box's open sign region.
+#[test]
+fn review_7909_preview_scale_keeps_feasible_geometric_contacts_ahead_of_paint() {
+    let visual = Rect::new(100.0, 100.0, 110.0, 110.0);
+    let geometric = Rect::new(102.0, 102.0, 108.0, 108.0);
+    let bx = OrientedBox::aligned(visual);
+    let handle = Handle::BottomRight;
+    let raw = crate::bbox::scale_for_drag(visual, handle, Point::new(100.5, 100.5), false, false);
+    for (keep_margins, rejected, feasible, edge) in [
+        (true, Point::new(97.5, 98.5), Point::new(99.5, 99.5), 99.0),
+        (false, Point::new(99.9, 100.4), Point::new(100.8, 100.8), 100.6),
+    ] {
+        let (selection, paint) = (Selection::default(), paint());
+        let snap = |d: &Document, on| {
+            let c = ToolContext { smart_guides: true, snap_to_stroke_edges: on, ..cx(d, &selection, &paint) };
+            let (a, guides) = Targets::for_scale(&c).snap_scale_edges(&bx, Some((geometric, keep_margins)), handle, raw, false, false, 4.0);
+            let moved = a.transform_rect_bbox(visual);
+            let landing = if keep_margins {
+                Point::new(moved.x1 - (visual.x1 - geometric.x1), moved.y1 - (visual.y1 - geometric.y1))
+            } else {
+                a * handle.pos(geometric)
+            };
+            (landing, guides)
+        };
+        let paint_only = review_597569_bbox_document(Some(edge), &[]);
+        let (q, guides) = snap(&paint_only, true);
+        assert!((q.x - edge).abs() < 1e-7 && review_597185_stroke_label(&guides), "CONTROL: the actual geometric corner reaches paint: {q:?}");
+        let both = [rejected, feasible];
+        let empty = review_597569_bbox_document(None, &both);
+        let off = snap(&empty, false);
+        let on = snap(&empty, true);
+        assert_eq!(on.0, off.0, "CONTROL: no eligible paint preserves the ordinary scale");
+        assert_eq!(labels(&on.1), labels(&off.1));
+        let d = review_597569_bbox_document(Some(edge), &both);
+        let (q, guides) = snap(&d, true);
+        assert!(q.distance(feasible) < 1e-7, "the feasible anchor, not the rejected nearer anchor or paint, owns the geometric landing: {q:?}");
+        assert_eq!(labels(&guides), ["anchor"]);
     }
 }

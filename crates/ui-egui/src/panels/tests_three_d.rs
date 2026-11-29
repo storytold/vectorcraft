@@ -237,6 +237,39 @@ fn a_drag_previews_and_records_one_undo_step_when_released() {
     assert_eq!(undo_len(&app), history + 1);
 }
 
+/// A bevel shape highlighted with the arrow keys leaves the effect as it was, Escape closes the list with nothing
+/// changed, and the shape chosen with Enter applies in one undo step.
+#[test]
+fn a_highlighted_bevel_shape_applies_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    let mut panel = Panel::new(app, show);
+    let state = |panel: &Panel| {
+        let app = panel.app();
+        (effect(&app).1, undo_len(&app))
+    };
+    let before = state(&panel);
+    panel.click_role("Bevel Shape", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(state(&panel), before, "a highlighted bevel shape changes nothing");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(state(&panel), before, "Escape leaves the effect as it was");
+    panel.click_role("Bevel Shape", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    let (params, undo) = state(&panel);
+    assert_ne!(params["bevel"], before.0["bevel"], "Enter applies the chosen bevel shape");
+    assert_eq!(undo, before.1 + 1, "the choice is one undo step");
+}
+
 #[test]
 fn a_change_reaches_each_selected_3d_effect_and_no_other_effect() {
     let mut app = app();
@@ -696,7 +729,7 @@ fn three_d_graphics_accepts_artwork_only_from_its_document() {
 
     fn with_artwork(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         let st = app.session.active().unwrap();
-        let payload = PanelDrag::Art { document: st.uid, ids: st.selection.objects.clone() };
+        let payload = PanelDrag::Art { document: st.uid, reverts: st.reverts, ids: st.selection.objects.clone() };
         ui.allocate_ui(egui::vec2(ui.available_width(), 80.0), |ui| {
             let keys = craft::behavior::keyed(&[0_usize], |key: &usize| *key);
             List::<usize>::new("Artwork")
@@ -1107,6 +1140,40 @@ fn the_lighting_widget_selects_a_light_and_moves_it_behind_the_object() {
     fixture.click(&to_front);
     assert_eq!(behind(), [json!(false), json!(false)]);
     assert_eq!(undo_len(&app.borrow()), history + 2);
+}
+
+/// The lights' list, buttons and sphere are one group and the selected light's settings another, a stack gap apart;
+/// the rows inside the first group are a row gap apart.
+#[test]
+fn the_light_settings_are_a_stack_gap_below_the_sphere_and_its_button() {
+    let gaps = Rc::new(std::cell::Cell::new((0.0, 0.0)));
+    let seen = Rc::clone(&gaps);
+    Fixture::new(move |ui| {
+        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+        seen.set((gap.row, gap.stack));
+    })
+    .frame(vec![]);
+    let (row, stack) = gaps.get();
+    assert!(row > 0.0 && stack > row, "the interface resolved its gaps: row {row}, stack {stack}");
+    let (_app, fixture) = lighting(json!({}));
+    let tree = fixture.tree();
+    let rect = |name: &str, role: craft::ui::contract::Role| {
+        tree.keys()
+            .into_iter()
+            .find(|key| tree.name_of(*key) == Some(name) && tree.role_of(*key) == Some(role))
+            .and_then(|key| fixture.target(key))
+            .unwrap_or_else(|| panic!("the panel shows {name}"))
+            .rect
+    };
+    let (sphere, button, settings) = (
+        rect("Lights", craft::ui::contract::Role::GROUP),
+        rect("Move Light to Back", craft::ui::contract::Role::BUTTON),
+        rect("Light Settings", craft::ui::contract::Role::GROUP),
+    );
+    let below_button = settings.min.y - button.max.y;
+    assert!((below_button - stack).abs() < 0.01, "the settings are {below_button} below the button, the stack gap is {stack}");
+    let below_sphere = button.min.y - sphere.max.y;
+    assert!((below_sphere - row).abs() < 0.01, "the button is {below_sphere} below the sphere, the row gap is {row}");
 }
 
 /// A light the pointer took has the keyboard focus: the arrow keys raise and lower it and turn it

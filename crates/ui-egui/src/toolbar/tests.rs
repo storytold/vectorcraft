@@ -306,6 +306,40 @@ fn the_paint_and_drawing_mode_buttons_fit_the_toolbar_width() {
     assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind);
 }
 
+/// In one column the Color, Gradient and None chips share one line, and a rule across the rail parts the controls under
+/// the tools from the tools, which scroll above them in a short rail: it lies between the last tool and Fill and
+/// Stroke.
+#[test]
+fn the_controls_under_the_tools_share_a_line_under_a_rule() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
+    let nodes = settled(&mut app, &ctx, 0.0, 2000.0);
+    let chips = ["Color (, or Shift+,)", "Gradient (. or Shift+.)", "None (/)"].map(|label| named_rect(&nodes, label));
+    assert!(chips.iter().all(|r| (r.top() - chips[0].top()).abs() < 0.5), "one line: {chips:?}");
+    let last = cells(&app, &nodes).into_iter().max_by(|a, b| a.bottom().total_cmp(&b.bottom())).expect("the rail shows tools");
+    let proxy = named_rect(&nodes, "Fill and Stroke");
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 2000.0)));
+    let out = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { time: Some(1.0), screen_rect, ..Default::default() });
+    let mut flat = Vec::new();
+    let mut stack: Vec<egui::Shape> = out.shapes.into_iter().map(|clipped| clipped.shape).collect();
+    while let Some(shape) = stack.pop() {
+        match shape {
+            egui::Shape::Vec(inner) => stack.extend(inner),
+            shape => flat.push(shape),
+        }
+    }
+    // A rule is a thin horizontal line or bar across most of the rail's width, between the tools and the controls.
+    let between = |y: f32| y > last.bottom() && y < proxy.top();
+    let across = |left: f32, right: f32| right - left >= last.width() * 0.75 && left < last.right() && right > last.left();
+    let ruled = flat.iter().any(|shape| match shape {
+        egui::Shape::LineSegment { points: [a, b], .. } => (a.y - b.y).abs() < 0.5 && between(a.y) && across(a.x.min(b.x), a.x.max(b.x)),
+        egui::Shape::Rect(r) => r.rect.height() <= 2.0 && between(r.rect.center().y) && across(r.rect.left(), r.rect.right()),
+        _ => false,
+    });
+    assert!(ruled, "a rule lies between the last tool {last:?} and Fill and Stroke {proxy:?}");
+}
+
 /// A screen reader reads the drawing-mode buttons' state as the rail shows it, in every mode: in two columns the
 /// current mode's button reads pressed and the other two not pressed; in one column the single button is named for the
 /// current mode and cycles the modes, so it reads as a plain button with no pressed state.
@@ -472,4 +506,113 @@ fn a_tool_card_shows_what_the_tool_does_and_what_its_keys_do() {
     assert!(!card::Cards::new(&app).has(&"lasso".to_string()), "no description: the tool tip");
     app.run("prefs.set", json!({"key": "showToolTips", "value": false})).unwrap();
     assert!(!card::Cards::new(&app).has(&"selection".to_string()), "tool tips off: no card");
+}
+
+/// The Control bar's lists of the Mirror & Cut tool (Axis, Keep) and of Crop Image (PPI): an entry highlighted with the
+/// arrow keys leaves the tool's options as they were, Escape closes the list with nothing changed, and the entry
+/// chosen with Enter sets the option without touching the drawing.
+#[test]
+fn a_highlighted_control_bar_option_applies_only_once_it_is_chosen() {
+    use craft::ui::contract::Role as Kind;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let png = vectorcraft_testkit::temp_dir("toolbar-crop-ppi").join("red.png");
+    let image = craft_image_codecs::Image::from_raw(
+        40,
+        40,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        [200u8, 40, 40, 255].repeat(40 * 40),
+    )
+    .unwrap();
+    let encoded = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    std::fs::write(&png, encoded).unwrap();
+    for (tool, name, key) in [("mirrorCut", "Axis:", "axis"), ("mirrorCut", "Keep:", "keep"), (vectorcraft_tools::cropimage::ID, "PPI", "ppi")] {
+        let mut app = app_with(300, 300);
+        if tool == vectorcraft_tools::cropimage::ID {
+            app.run("file.place", json!({"path": png, "link": true, "at": [100.0, 100.0]})).unwrap();
+            app.run("ui.cropImage", json!({})).unwrap();
+        } else {
+            app.run("tool.select", json!({ "tool": tool })).unwrap();
+        }
+        assert_eq!(app.session.tool_id(), tool);
+        let mut panel = Panel::new(app, control_bar_options);
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            let st = app.session.active().unwrap();
+            (app.session.tool_options()[key].clone(), st.doc.clone(), st.history.undo.len())
+        };
+        let before = state(&panel);
+        panel.click_role(name, Kind::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "a highlighted {name} entry changes no option");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "Escape leaves {name} as it was");
+        panel.click_role(name, Kind::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        let (option, doc, undo) = state(&panel);
+        assert_ne!(option, before.0, "Enter sets {name}");
+        assert_eq!((doc, undo), (before.1, before.2), "{name} only changes the tool's options");
+    }
+}
+
+#[test]
+fn the_rail_builds_its_slots_only_when_its_tool_groups_change() {
+    let mut app = app_with(300, 300);
+    let ctx = reader();
+    settled(&mut app, &ctx, 0.0, 800.0);
+    let built = || SLOT_BUILDS.with(|n| n.get());
+    let before = built();
+    frame(&mut app, &ctx, 0.2, vec![], 800.0);
+    frame(&mut app, &ctx, 0.25, vec![], 800.0);
+    assert_eq!(built() - before, 0, "frames with the same tool groups build no slots");
+    let basic = rail_slots(&slots(&app)).len();
+    app.run("window.toolbarAdvanced", json!({"advanced": true})).unwrap();
+    let before = built();
+    frame(&mut app, &ctx, 0.3, vec![], 800.0);
+    let advanced = slots(&app).len();
+    assert_ne!(advanced, basic);
+    assert_eq!(built() - before, advanced, "the Advanced toolbar's slots are built once");
+    let kept = app.dock_rt.rail_models.get(&Owner::Tools.panel()).map(|model| model.slots.len());
+    assert_eq!(kept, Some(advanced), "the rail shows the Advanced toolbar's slots");
+}
+
+/// A window too short for the tools shows the rail's scroll bar with the pointer away from the rail: a narrow bar,
+/// several times taller than wide, inside the rail's end edge. A window tall enough for every tool shows none.
+#[test]
+fn a_short_tools_rail_shows_its_scroll_bar_at_rest() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
+    let bars = |app: &mut VectorcraftApp, t0: f64, height: f32| {
+        let nodes = settled(app, &ctx, t0, height);
+        let rail = nodes.iter().find(|n| n.role() == Role::Toolbar && n.label() == Some("Tools")).and_then(bounds).expect("the rail is drawn");
+        let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, height)));
+        let out = crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(t0 + 0.2), screen_rect, ..Default::default() });
+        let mut stack: Vec<egui::Shape> = out.shapes.into_iter().map(|clipped| clipped.shape).collect();
+        let mut found = 0;
+        while let Some(shape) = stack.pop() {
+            match shape {
+                egui::Shape::Vec(inner) => stack.extend(inner),
+                egui::Shape::Rect(r) => {
+                    let b = r.rect;
+                    let narrow = b.width() > 0.0 && b.width() <= rail.width() * 0.25 && b.height() >= b.width() * 3.0;
+                    let at_end = rail.expand(0.5).contains_rect(b) && b.center().x > rail.center().x;
+                    if narrow && at_end {
+                        found += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    };
+    assert!(bars(&mut app, 0.0, 400.0) > 0, "a short rail shows its scroll bar with the pointer away");
+    assert_eq!(bars(&mut app, 10.0, 2000.0), 0, "a rail with room for every tool shows no scroll bar");
 }
