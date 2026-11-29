@@ -15,21 +15,19 @@
 //! every buffer's bytes are checked against the heap before they are allocated. Every element
 //! a method visits takes a unit of fuel, and a sort's comparisons take one each.
 //!
-//! The language has no iterators yet, so constructing from an object reads an array or an object
-//! with a `length`, by index, and `%TypedArray%.from` reads those or a string, by code point. A
-//! constructor given a primitive string reads it as a length.
+//! Constructing from an object that is not a buffer or a typed array, and `%TypedArray%.from`,
+//! read a source with an `@@iterator` method through its iterator (a string by code point), and
+//! any other source as an array-like object, by index. `%TypedArray%.prototype[@@iterator]` is
+//! `values`. A constructor given a primitive string reads it as a length.
 
-use super::collections::{for_each_item, getter, length_of, new_iter, new_proto};
-use super::{arg, array, data, method, native, require_callable, to_integer};
+use super::collections::{getter, length_of, new_iter, new_proto};
+use super::{arg, array, data, method, native, new_array, require_callable, to_integer};
 use crate::heap::{Class, Elem, HIDDEN, IterKind, IterSource, NativeFn, NativeKind, OBJECT_BYTES, ObjId, Object, VIEW_BYTES, View, key};
 use crate::interp::{Abrupt, Desc, ErrorType, Interp, JsResult};
 use crate::value::{Value, array_index, number_to_str, string_to_number, to_uint32};
 
 /// The longest buffer, in bytes.
 const MAX_BUFFER: u64 = u32::MAX as u64;
-
-/// The bytes each item a method gathers before it writes them is charged.
-const ITEM_BYTES: usize = 16;
 
 pub(super) fn install(interp: &mut Interp) -> JsResult<()> {
     install_array_buffer(interp)?;
@@ -123,6 +121,11 @@ fn install_typed_arrays(interp: &mut Interp) -> JsResult<()> {
     ];
     for (name, f, length) in methods {
         method(interp, proto, name, f, length)?;
+    }
+    // `%TypedArray%.prototype[@@iterator]` is `values` (section 22.2.3.30).
+    if let Some(iterator) = interp.well_known(|w| &w.iterator) {
+        let values = interp.get_from(proto, &key("values"), &Value::Object(proto))?;
+        interp.define_sym(proto, iterator, crate::heap::Prop::Data { value: values, flags: HIDDEN })?;
     }
     // `%TypedArray%.prototype.toString` is `Array.prototype.toString` (section 22.2.3.28).
     let array_proto = interp.intrinsics.array_proto;
@@ -645,21 +648,59 @@ fn typed_ctor(interp: &mut Interp, args: &[Value], constructing: bool, elem: Ele
         }
         return Ok(Value::Object(ta));
     }
-    let len = length_of(interp, o)?;
-    let ta = new_typed(interp, elem, len)?;
-    interp.rooted(&[Value::Object(ta)], |interp| fill_from(interp, ta, &first, len))?;
-    Ok(Value::Object(ta))
+    // Any other object is read as TypedArrayFrom reads it (section 22.2.1.4).
+    typed_array_from(interp, &first, None, |interp, len| new_typed(interp, elem, len))
 }
 
-/// Writes the elements `0` to `len - 1` of the array-like object `src` to the typed array `ta`,
-/// each converted with ToNumber.
-fn fill_from(interp: &mut Interp, ta: ObjId, src: &Value, len: u64) -> JsResult<()> {
-    let Value::Object(o) = src else { return Ok(()) };
+/// TypedArrayFrom (section 22.2.2.1.1): a typed array with the values of `items`, made by `make`
+/// once their number is known, each value mapped with `map` (the function and its `this`) when
+/// one is given and converted with ToNumber. An `items` with an `@@iterator` method is read
+/// through its iterator to the end before the typed array is made. Any other value is read as
+/// an array-like object, each element read, mapped and written before the next is read.
+fn typed_array_from(
+    interp: &mut Interp,
+    items: &Value,
+    map: Option<(&Value, &Value)>,
+    make: impl FnOnce(&mut Interp, u64) -> JsResult<ObjId>,
+) -> JsResult<Value> {
+    let using_iterator = match interp.well_known(|w| &w.iterator) {
+        Some(iterator) => interp.get_value_sym(items, &iterator)?,
+        None => Value::Undefined,
+    };
+    let src = if using_iterator.is_nullish() {
+        interp.to_object(items)?
+    } else {
+        let rec = interp.get_iterator_with(items, &using_iterator)?;
+        interp.rooted(&[Value::Object(rec)], |interp| {
+            let list = new_array(interp, 0)?;
+            interp.rooted(&[Value::Object(list)], |interp| interp.append_values(rec, list))?;
+            Ok(list)
+        })?
+    };
+    let src_value = Value::Object(src);
+    interp.rooted(std::slice::from_ref(&src_value), |interp| {
+        let len = length_of(interp, src)?;
+        let ta = make(interp, len)?;
+        interp.rooted(&[Value::Object(ta)], |interp| fill_from(interp, ta, src, len, map))?;
+        Ok(Value::Object(ta))
+    })
+}
+
+/// Writes the elements `0` to `len - 1` of the object `src` to the typed array `ta`, each mapped
+/// with `map` when one is given and converted with ToNumber. Each element is read just before it
+/// is mapped and written.
+fn fill_from(interp: &mut Interp, ta: ObjId, src: ObjId, len: u64, map: Option<(&Value, &Value)>) -> JsResult<()> {
     let view = view_of(interp, ta).ok_or_else(|| Abrupt::Internal("not a typed array".into()))?;
+    let src_value = Value::Object(src);
     for i in 0..len {
         interp.use_fuel()?;
         #[allow(clippy::cast_precision_loss)]
-        let v = interp.get_from(*o, &super::key_of(i as f64), src)?;
+        let item = interp.get_from(src, &super::key_of(i as f64), &src_value)?;
+        #[allow(clippy::cast_precision_loss)]
+        let v = match map {
+            Some((f, this_arg)) => interp.call(f, this_arg, &[item, Value::Number(i as f64)])?,
+            None => item,
+        };
         let n = interp.to_number(&v)?;
         write(interp, &view, usize::try_from(i).unwrap_or(usize::MAX), n);
     }
@@ -741,54 +782,11 @@ fn typed_from(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsRe
         require_callable(interp, &map_fn, "the map function")?;
     }
     let this_arg = arg(args, 2);
-    let source = arg(args, 0);
-    if !matches!(source, Value::String(_)) {
-        // An array-like source: each element is read, mapped and written before the next is read.
-        let src = interp.to_object(&source)?;
-        let src_value = Value::Object(src);
-        let len = length_of(interp, src)?;
+    let map = mapping.then_some((&map_fn, &this_arg));
+    typed_array_from(interp, &arg(args, 0), map, |interp, len| {
         let elem = ctor_elem(interp, &this, "from")?;
-        let ta = interp.rooted(std::slice::from_ref(&src_value), |interp| new_typed(interp, elem, len))?;
-        let view = view_of(interp, ta).ok_or_else(|| Abrupt::Internal("not a typed array".into()))?;
-        return interp.rooted(&[Value::Object(ta), src_value.clone()], |interp| {
-            for i in 0..len {
-                interp.use_fuel()?;
-                #[allow(clippy::cast_precision_loss)]
-                let item = interp.get_from(src, &super::key_of(i as f64), &src_value)?;
-                #[allow(clippy::cast_precision_loss)]
-                let v = if mapping { interp.call(&map_fn, &this_arg, &[item, Value::Number(i as f64)])? } else { item };
-                let n = interp.to_number(&v)?;
-                write(interp, &view, usize::try_from(i).unwrap_or(usize::MAX), n);
-            }
-            Ok(Value::Object(ta))
-        });
-    }
-    // A string is read by code point first, as an iterable source is, and then mapped.
-    let mark = interp.temp_roots.len();
-    let mut held = crate::interp::HeldBytes::new(interp);
-    let gathered = for_each_item(interp, &source, false, |interp, item| {
-        held.add(interp, ITEM_BYTES)?;
-        interp.temp_roots.push(item);
-        Ok(())
-    });
-    let result = gathered.and_then(|()| {
-        let items: Vec<Value> = interp.temp_roots.get(mark..).map(<[Value]>::to_vec).unwrap_or_default();
-        let elem = ctor_elem(interp, &this, "from")?;
-        let ta = new_typed(interp, elem, items.len() as u64)?;
-        interp.temp_roots.push(Value::Object(ta));
-        let view = view_of(interp, ta).ok_or_else(|| Abrupt::Internal("not a typed array".into()))?;
-        for (i, item) in items.into_iter().enumerate() {
-            interp.use_fuel()?;
-            #[allow(clippy::cast_precision_loss)]
-            let v = if mapping { interp.call(&map_fn, &this_arg, &[item, Value::Number(i as f64)])? } else { item };
-            let n = interp.to_number(&v)?;
-            write(interp, &view, i, n);
-        }
-        Ok(Value::Object(ta))
-    });
-    interp.temp_roots.truncate(mark);
-    drop(held);
-    result
+        new_typed(interp, elem, len)
+    })
 }
 
 /// `%TypedArray%.of(...items)` (section 22.2.2.2).
