@@ -9108,6 +9108,7 @@ version = "0.24.1"
 dependencies = [
  "craft-image-codecs",
  "kurbo 0.13.1",
+ "polycool",
  "serde",
  "serde_json",
  "vectorcraft-brush",
