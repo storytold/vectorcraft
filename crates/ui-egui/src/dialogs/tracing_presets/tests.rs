@@ -72,16 +72,6 @@ fn frame_texts(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<String> {
 
 /// The texts the dialogs paint with where each is drawn and its font, once they have faded in.
 fn frame_runs(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(String, egui::Rect, Option<egui::FontId>)> {
-    fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Rect, Option<egui::FontId>)>) {
-        match s {
-            egui::Shape::Text(t) => {
-                let font = t.galley.job.sections.first().map(|section| section.format.font_id.clone());
-                out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()), font));
-            }
-            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
-            _ => {}
-        }
-    }
     let dialogs = app.dialogs().expect("a window");
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1200.0));
     let mut texts = vec![];
@@ -89,8 +79,13 @@ fn frame_runs(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(String, egui::R
         let raw = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(k) * 0.25), ..Default::default() };
         let mut out = ctx.run_ui(raw, |ui| dialogs.with(|host| host.run(ui)));
         out.textures_delta.clear();
-        texts.clear();
-        out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
+        texts = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| {
+                let font = t.galley.job.sections.first().map(|section| section.format.font_id.clone());
+                (t.galley.text().to_string(), transform * t.galley.rect.translate(t.pos.to_vec2()), font)
+            })
+            .collect();
     }
     texts
 }
