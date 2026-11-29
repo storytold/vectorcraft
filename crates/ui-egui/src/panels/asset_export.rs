@@ -34,8 +34,8 @@ use craft::theme::Variant;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
-    Bind, CollectionEvent, Entry, Props as _, RowAlign, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, TooltipSpec, clicked,
-    request_rename,
+    Bind, CollectionEvent, Entry, Props as _, RowAlign, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, TooltipSpec,
+    clicked, request_rename,
 };
 use craft::ui::dialog::StackDialog as _;
 use craft::ui::display::{Divider, Shade, Text};
@@ -523,8 +523,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let has_art = !st.selection.is_empty();
     let (selection, saving) = (&mut model.selection, &mut model.saving);
     let (mut export_clicked, mut footer, mut screens) = (false, None, false);
-    // The grid takes the room the settings, Export and the footer bar leave.
-    let footed = Stack::new().fill().footer(|ui, _| {
+    let mut settings_part = |ui: &mut Ui| {
         crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
             let (change, files_each) = settings(ui, st);
             (seen.change, seen.files_each) = (change, files_each);
@@ -544,6 +543,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .show(ui);
             export_clicked = clicked(&button);
         });
+    };
+    let mut bar_part = |ui: &mut Ui| {
         // The first action sits at the end edge, so Remove comes first and Add stands before it.
         let remove = FooterAction::new(IconSpec::svg(IconId::new("trash-2")), tl!("Remove Selected Assets")).enabled(!shown_sel.is_empty());
         let add = FooterAction::new(IconSpec::svg(IconId::new("plus")), tl!("Add Selected Artwork (Alt: as one asset)")).enabled(has_art);
@@ -552,27 +553,49 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
         screens = leading.is_some_and(|r| clicked(&r));
         footer = Some(bar);
-    });
-    let zone = footed.show(ui, |ui, _| {
-        let drop_art = DropAction::<PanelDrag>::new(move |p| p.artwork_for(uid, reverts).is_some());
-        drop_art.sizing(Sizing::Fill).show(ui, |ui, _| {
-            if st.doc.assets.is_empty() {
-                Notice::new(Tone::Neutral, tl!("Drag art here, or select it and click +. Hold Alt for one asset of several objects."))
-                    .title(tl!("No assets"))
-                    .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("share-2"))))
-                    .layout(NoticeLayout::Centred)
-                    .show(ui);
-            } else {
+    };
+    let drop_art = move || DropAction::<PanelDrag>::new(move |p| p.artwork_for(uid, reverts).is_some());
+    let dropped = if st.doc.assets.is_empty() {
+        // The empty state takes its own height with the settings under it, and the column scrolls when the panel is
+        // shorter than both.
+        let footed = Stack::new().fill().footer(|ui, _| bar_part(ui));
+        let zone = footed.show(ui, |ui, _| {
+            Stack::new()
+                .fill()
+                .scroll(Scroll::vertical())
+                .show(ui, |ui, _| {
+                    let zone = drop_art().sizing(Sizing::FillWidth).show(ui, |ui, _| {
+                        Notice::new(Tone::Neutral, tl!("Drag art here, or select it and click +. Hold Alt for one asset of several objects."))
+                            .title(tl!("No assets"))
+                            .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("share-2"))))
+                            .layout(NoticeLayout::Centred)
+                            .show(ui);
+                    });
+                    settings_part(ui);
+                    zone
+                })
+                .inner
+        });
+        zone.inner.flatten().and_then(|zone| zone.output.dropped)
+    } else {
+        // The grid takes the room the settings, Export and the footer bar leave.
+        let footed = Stack::new().fill().footer(|ui, _| {
+            settings_part(ui);
+            bar_part(ui);
+        });
+        let zone = footed.show(ui, |ui, _| {
+            drop_art().sizing(Sizing::Fill).show(ui, |ui, _| {
                 let items = Assets::of(st);
                 let grid =
                     TileGrid::<u64>::new(tl!("Assets")).id(grid_id).select(SelectMode::Multi).selection(Bind::bound(&mut *selection)).rename(true);
                 let out = grid.show_items(ui, &items, &mut |id, _| tile(st, *id));
                 opener = Some(out.response.response.clone());
                 events = out.response.events;
-            }
-        })
-    });
-    if let Some(payload) = zone.inner.and_then(|zone| zone.output.dropped)
+            })
+        });
+        zone.inner.and_then(|zone| zone.output.dropped)
+    };
+    if let Some(payload) = dropped
         && let Some(ids) = payload.artwork_for(uid, reverts)
     {
         seen.dropped = Some((ids.iter().map(|id| id.0).collect(), alt));

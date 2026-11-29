@@ -987,6 +987,26 @@ fn tile_menu_rename_opens_the_clicked_assets_inline_field() {
     assert_eq!(assets(&mut p.app())[0]["name"], "Renamed");
 }
 
+/// With no assets, a panel too short for the empty state and the settings under it draws the whole hint, above the
+/// settings, and scrolls; at the floating panel's first-open size and in a narrow panel alike.
+#[test]
+fn the_empty_state_hint_is_whole_in_a_short_panel() {
+    const HINT: &str = "Drag art here, or select it and click +. Hold Alt for one asset of several objects.";
+    for room in [egui::vec2(244.0, 280.0), egui::vec2(214.0, 360.0), egui::vec2(244.0, 600.0)] {
+        let (app, _, _) = app(true);
+        let mut p = panel(app);
+        p.room(room);
+        p.frame();
+        p.frame();
+        let hint = p.painted(HINT);
+        assert_eq!(hint.len(), 1, "the hint is drawn once at {room:?}: {:?}", p.texts());
+        assert_eq!(p.painted("No assets").len(), 1, "the title is drawn at {room:?}");
+        let settings = p.painted("Export Settings");
+        assert_eq!(settings.len(), 1, "the settings heading is drawn at {room:?}");
+        assert!(hint[0].bottom() <= settings[0].top(), "the hint {:?} ends above the settings {:?} at {room:?}", hint[0], settings[0]);
+    }
+}
+
 /// In a panel narrower than the scale row's fields at their full length, the row's Scale, Suffix, Format and Remove
 /// share the panel's width, and the Save As Preset row under them stays inside it too.
 #[test]
