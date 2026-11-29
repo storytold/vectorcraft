@@ -93,6 +93,61 @@ fn save_as_export_file_and_open_write_and_read_where_the_script_may() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn scripted_file_writes_log_command_warnings() {
+    for (method, extension, call) in [("saveAs", "pdf", "d.saveAs(file)"), ("exportFile", "png", "d.exportFile(file, ExportType.PNG24)")] {
+        let base = folder(&format!("warning-{method}"));
+        let mut s = session(&base);
+        let dir = data_folder(&mut s, &base);
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        super::menucmds::place_undecodable_png(&mut s);
+        let path = dir.join(format!("output.{extension}"));
+        let out = run(&mut s, &base, &format!("Folder.userData; var d = app.activeDocument, file = new File({}); {call};", quoted(&path))).unwrap();
+        assert!(path.is_file(), "{method}");
+        let prefix = format!("{method}: ");
+        let lines = out["console"]["lines"].as_array().unwrap();
+        assert!(
+            lines.iter().filter_map(Value::as_str).any(|s| s.starts_with(&prefix) && s.contains("couldn't be decoded")),
+            "{method}: {out}"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+#[test]
+fn open_does_not_inherit_an_existing_documents_link_permission() {
+    let base = folder("inherited-link");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let linked = base.join("outside/linked.png");
+    std::fs::write(&linked, super::links::png(2, 2, [255, 0, 0])).unwrap();
+    s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+    s.execute("file.place", &json!({"path": linked.to_string_lossy(), "link": true})).unwrap();
+    let href = linked.to_string_lossy().replace('\\', "/").replace('&', "&amp;").replace('<', "&lt;").replace('\'', "&apos;");
+    let page = dir.join("page.svg");
+    std::fs::write(
+        &page,
+        format!("<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='20' height='20'><image width='10' height='10' xlink:href='{href}'/></svg>"),
+    )
+    .unwrap();
+    let capture = dir.join("existing.png");
+    logged(
+        &mut s,
+        &base,
+        &format!("Folder.userData; app.activeDocument.imageCapture(new File({})); app.open(new File({}));", quoted(&capture), quoted(&page)),
+    );
+    let pixels = image::open(&capture).unwrap().to_rgb8();
+    assert!(pixels.pixels().any(|p| p.0 == [255, 0, 0]), "existing art can still read its linked image");
+    let mut images = vec![];
+    s.active().unwrap().doc.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            images.push((im.width, im.height, im.link.as_ref().is_some_and(|l| l.hash.is_some())));
+        }
+    });
+    assert_eq!(images, [(64, 64, false)], "the new document cannot read the inherited link");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Without options, a save or export writes what an untouched new options object of its class gives.
 #[test]
 fn omitted_options_are_a_new_options_objects_defaults() {

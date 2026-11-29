@@ -212,7 +212,8 @@ pub(crate) fn linked_groups(d: &Document) -> Vec<(String, Vec<u64>)> {
 /// from, wherever it is stored, brush art included, whether or not a file is there: each place
 /// [`locate`] looks at, and beside each one the plate files of an image placed from a DCS file,
 /// as its plate-change check finds them. A link's absolute stored and relative paths are listed
-/// as they are too, for the relative path of every object in a group.
+/// too, for the relative path of every object in a group. Document-path restrictions apply before
+/// any filesystem probe.
 pub(crate) fn link_read_places(d: &Document, base: LinkBase) -> Vec<String> {
     let mut out = vec![];
     for g in groups(d, None) {
@@ -221,7 +222,7 @@ pub(crate) fn link_read_places(d: &Document, base: LinkBase) -> Vec<String> {
             let mut mains: Vec<String> = std::iter::once(link.path.as_str())
                 .chain(link.relative.as_deref())
                 .filter(|p| Path::new(p).is_absolute())
-                .map(str::to_string)
+                .filter_map(|p| fileio::document_path(p, base.doc).ok())
                 .collect();
             mains.extend(places(&link, base));
             for main in mains {

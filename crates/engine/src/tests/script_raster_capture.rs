@@ -166,12 +166,12 @@ fn script_rasterize_fractional_clip_bounds_stay_inside_the_rectangle() {
 /// though the subtraction of its edges is not exact.
 #[test]
 fn script_rasterize_clip_bounds_from_a_fractional_origin_keep_whole_pixels() {
-    for (right, width, partial) in [(10.7, 3, false), (10.75, 4, true)] {
+    for (left, right, width, partial) in [(10.4, 10.7, 3, false), (10.1, 10.4, 3, false), (10.4, 10.75, 4, true)] {
         let (mut s, ..) = doc();
         log(
             &mut s,
             &format!(
-                "{RASTERIZE_A} var o = new RasterizeOptions(); o.resolution = 720; o.transparency = true; d.rasterize(a, [10.4, 280, {right}, 240], o);"
+                "{RASTERIZE_A} var o = new RasterizeOptions(); o.resolution = 720; o.transparency = true; d.rasterize(a, [{left}, 280, {right}, 240], o);"
             ),
         );
         assert_eq!(images(&s), vec![(width, 400)]);
@@ -241,6 +241,53 @@ fn script_rasterize_rejects_locked_art() {
     let (mut s, ..) = doc();
     log(&mut s, "app.activeDocument.pageItems[0].locked = true;");
     refused(&mut s, "var d = app.activeDocument; d.rasterize(d.pageItems[0]);", "locked");
+}
+
+#[test]
+fn rasterize_rejects_explicit_art_on_a_locked_artboard() {
+    let (mut s, a, b) = doc();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let undo = undo_steps(&s);
+    let e = s.execute("object.rasterize", &json!({"ids": [a.0, b.0]})).unwrap_err().to_string();
+    assert!(e.contains("locked artboard"), "{e}");
+    assert_eq!(*s.active().unwrap().doc, *before);
+    assert_eq!(undo_steps(&s), undo);
+    refused(&mut s, "var d = app.activeDocument; d.rasterize(d.pageItems[0]);", "locked artboard");
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": false})).unwrap();
+    s.execute("object.rasterize", &json!({"ids": [a.0, b.0]})).unwrap();
+}
+
+#[test]
+fn script_rasterize_logs_a_missing_image_warning() {
+    let (mut s, ..) = doc();
+    let id = super::menucmds::place_undecodable_png(&mut s);
+    let out = run(&mut s, "var d = app.activeDocument; vc.log(d.rasterize(d.pageItems[0]).typename);").unwrap();
+    let lines = out["console"]["lines"].as_array().unwrap();
+    assert!(
+        lines.iter().filter_map(Value::as_str).any(|s| s.starts_with("rasterize: ") && s.contains("couldn't be decoded")),
+        "{out}"
+    );
+    assert_eq!(out["log"], json!(["RasterItem"]));
+    assert!(s.active().unwrap().doc.node(id).is_none());
+}
+
+#[test]
+fn image_capture_logs_a_missing_image_warning() {
+    let base = folder("warning");
+    let (mut s, dir) = capture_doc(&base);
+    let id = super::menucmds::place_undecodable_png(&mut s);
+    let before = s.active().unwrap().doc.clone();
+    let out = run_file(&mut s, &base, &format!("app.activeDocument.imageCapture(new File({}));", quoted(&dir.join("capture.png")))).unwrap();
+    let lines = out["console"]["lines"].as_array().unwrap();
+    assert!(
+        lines.iter().filter_map(Value::as_str).any(|s| s.starts_with("imageCapture: ") && s.contains("couldn't be decoded")),
+        "{out}"
+    );
+    assert!(dir.join("capture.png").is_file());
+    assert!(s.active().unwrap().doc.node(id).is_some());
+    assert_eq!(*s.active().unwrap().doc, *before);
+    let _ = std::fs::remove_dir_all(base);
 }
 
 #[test]

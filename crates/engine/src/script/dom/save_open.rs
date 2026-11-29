@@ -571,6 +571,23 @@ fn exactly(h: &Host, f: impl FnOnce() -> Answer) -> Answer {
     r
 }
 
+pub(super) fn command_warnings(h: &Host, method: &str, result: &Data) {
+    if let Data::Object(items) = result {
+        for (key, value) in items {
+            let warnings: &[Data] = match (key.as_str(), value) {
+                ("warning", Data::String(_)) => std::slice::from_ref(value),
+                ("warnings", Data::Array(warnings)) => warnings,
+                _ => continue,
+            };
+            for warning in warnings {
+                if let Data::String(warning) = warning {
+                    super::super::each_line(&format!("{method}: {warning}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
+                }
+            }
+        }
+    }
+}
+
 /// The path to give a command for the real path `real`.
 fn plain(real: std::path::PathBuf) -> String {
     crate::cmd::findfiles::plain(real).to_string_lossy().into_owned()
@@ -602,7 +619,8 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
     }
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
     p.insert("path".into(), json!(plain(real)));
-    exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "file.saveAs", &Value::Object(p))))?;
+    let r = exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "file.saveAs", &Value::Object(p))))?;
+    command_warnings(h, "saveAs", &r);
     Ok(Data::Undefined)
 }
 
@@ -656,7 +674,8 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
     let named = with_extension(path, &kind, svgz);
     let real = h.disk.borrow().save_target(&named).map_err(|m| refused(m, &named))?;
     p.insert("path".into(), json!(plain(real)));
-    exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "document.export", &Value::Object(p))))?;
+    let r = exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "document.export", &Value::Object(p))))?;
+    command_warnings(h, "exportFile", &r);
     Ok(Data::Undefined)
 }
 
@@ -705,17 +724,7 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
         }),
         _ => None,
     };
-    // Each warning from reading the file (content left out, an image that could not be read) goes
-    // to the console, as `addDocument` sends its profile's.
-    if let Data::Object(items) = &r {
-        for (k, v) in items {
-            if let ("warnings", Data::Array(ws)) = (k.as_str(), v) {
-                for w in ws.iter().filter_map(|w| if let Data::String(w) = w { Some(w) } else { None }) {
-                    super::super::each_line(&format!("open: {w}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
-                }
-            }
-        }
-    }
+    command_warnings(h, "open", &r);
     let s = h.session.borrow();
     let st = index.and_then(|i| s.documents().get(i)).or_else(|| s.active()).ok_or_else(|| HostError::Error(NO_ACTIVE_DOCUMENT.into()))?;
     Ok(doc_ref(h, st.uid))

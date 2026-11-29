@@ -3148,8 +3148,11 @@ other files through `$`:
   document's file, a link that leads outside them, or the settings folder; a read-only file throws `Script file is
   read-only`; a file a `File` object holds open for writing throws `Script file is open for writing` on `saveAs`
   and `exportFile`, and `Script file access denied` when a command would write it besides the file named; and the
-  files a command reads or writes besides the one named, such as an SVG's linked files, are
-  read and written only where the script's folders allow. `userInteractionLevel` does not change what a command
+  files `app.open` reads besides the one named, such as an SVG's linked files, are read only where the script's
+  folders allow, including links inherited from documents that were already open. Rendering existing documents
+  can still read their inherited linked files. Ancillary writes require the script's write grants.
+  `saveAs` and `exportFile` send command warnings to the Script Console with the method name.
+  `userInteractionLevel` does not change what a command
   does or where it may read and write, since a command a script runs never shows a dialog. `exportFile` adds the
   format's extension unless the name already ends with it (`.jpg` or `.jpeg`, `.tif` or `.tiff`, `.svgz` with
   `compressed`), and writes one file: the active artboard with `artBoardClipping`, otherwise the bounds of the
@@ -3177,7 +3180,10 @@ other files through `$`:
   below the top one, throw an error. For bounds that miss all the art, `rasterize` throws an error and `imageCapture`
   writes a blank image of that area. `rasterize` takes one page item or a list of at most 10,000; an object of another
   document, one listed twice, one inside another listed one, a path of a compound path, and one that is locked or in
-  a locked layer or group throw an error, and nothing changes. It keeps the selection, less the art it replaces. With
+  a locked layer or group or on a locked artboard throw an error, and nothing changes.
+  Clip dimensions within floating-point error of a whole pixel use that whole pixel count; other fractional
+  dimensions round up. `rasterize` and `imageCapture` send command warnings to the Script Console with the method name.
+  `rasterize` keeps the selection, less the art it replaces. With
   `clippingMask` the `RasterItem` is the image inside its clip group. `transparency` wins over `backgroundBlack`, and
   `padding` takes 0 to 1,000 points. `convertSpotColors`, `convertTextToOutlines` and `includeLayers` true throw an
   error that says they are not available yet. `imageCapture` writes a PNG, and the file's name must end with `.png`. With
@@ -3186,7 +3192,8 @@ other files through `$`:
   opened for writing is checked, and a path that is an open document's file or a file one of them links throws an
   error, also when that file is missing. The linked files are every place opening the document looks for a link's
   file (its stored path, its relative path from the file the document was read from, and its name in those files' folders), with a DCS
-  image's plate files beside each, and the documents count whether they were open when the run started or were
+  image's plate files beside each. Paths rejected by the document's path restrictions are excluded before filesystem
+  probes. The documents count whether they were open when the run started or were
   opened while it was paused. A name that differs from it only in letter case throws the same error in a
   folder whose names ignore case, and in a folder where that cannot be told. An image of more than 64 megapixels or
   32,768 pixels a side throws an error before anything is drawn or written, and the resolution is never lowered to
@@ -11083,8 +11090,10 @@ With `ids`, `object.rasterize` rasterizes those objects instead of the selection
 without the objects it replaced. An object inside another listed one is left out, as it is from a selection. An id
 listed twice, a layer, a path of a compound path or a part of another object that is not a group, a clip group's
 clipping path (give the clip group's id instead), a clipped layer's clipping path, and an object that is locked or
-in a locked layer or group are refused, and nothing changes. `clipBounds: [x0, y0, x1, y1]` (points, y down)
-keeps only the part of the art's area inside that rectangle; a rectangle that misses the art is refused. The result's
+in a locked layer or group or on a locked artboard are refused, and nothing changes. `clipBounds: [x0, y0, x1, y1]` (points, y down)
+keeps only the part of the art's area inside that rectangle; a rectangle that misses the art is refused.
+Dimensions within floating-point error of a whole pixel use that whole pixel count; other fractional dimensions
+round up. The result's
 `imageId` is the image, which is `id` itself unless `clippingMask` put the image in a clip group.
 
 ```json

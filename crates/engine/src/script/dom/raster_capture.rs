@@ -222,6 +222,7 @@ fn doc_rasterize(h: &Host, a: &[Data]) -> Answer {
         p.insert("clipBounds".into(), json!([r.x0, r.y0, r.x1, r.y1]));
     }
     let r = on_doc(h, doc.uid, true, |h| command(h, "object.rasterize", &Value::Object(p)))?;
+    super::save_open::command_warnings(h, "rasterize", &r);
     let image = match &r {
         Data::Object(o) => o.iter().find_map(|(k, v)| match (k.as_str(), v) {
             ("imageId", Data::Number(n)) => super::whole(*n),
@@ -421,7 +422,7 @@ fn doc_image_capture(h: &Host, a: &[Data]) -> Answer {
     h.disk.borrow_mut().exact = true;
     let r = on_doc(h, doc.uid, false, |h| command(h, "document.export", &p));
     h.disk.borrow_mut().exact = false;
-    r?;
+    super::save_open::command_warnings(h, "imageCapture", &r?);
     Ok(Data::Undefined)
 }
 
