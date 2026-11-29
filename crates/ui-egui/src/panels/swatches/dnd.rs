@@ -8,6 +8,15 @@ use craft::ui::contract::{DropAt, ReorderMove};
 use vectorcraft_color::SwatchGroup;
 use vectorcraft_engine::{DocState, History, HistoryEntry};
 
+/// Swatches take paints, and take swatch rows or canvas art from the current document.
+pub(super) fn accepts(drag: &PanelDrag, document: u64, reverts: u64) -> bool {
+    match drag {
+        PanelDrag::Paint { rows: Some(rows), .. } => rows.document == document,
+        PanelDrag::Paint { .. } => true,
+        _ => drag.artwork_for(document, reverts).is_some(),
+    }
+}
+
 /// A drag released on the panel.
 pub(super) enum Drop {
     /// Swatches (or colour groups) dropped before or `after` row `target`, into folder `target`, or
@@ -39,7 +48,6 @@ impl Drop {
                 Some(Drop::Move { names: r.names.clone(), target, after, with })
             }
             PanelDrag::Paint { paint, .. } => Some(Drop::New { paint: paint.clone(), target, replace: mods.alt, spot: mods.cmd }),
-            // PLAN: assumed `Art { document: u64, ids: Vec<NodeId> }` (widgets-w13).
             PanelDrag::Art { ids, .. } => Some(Drop::Pattern { ids: ids.iter().map(|id| id.0).collect(), target, replace: mods.alt }),
             _ => None,
         }
@@ -51,16 +59,20 @@ impl Drop {
 pub(super) fn drag_of(start: &DragStart, key: &SwatchKey, names: Vec<String>) -> PanelDrag {
     let d = &start.doc;
     let name = name_of(key);
-    let (paint, params) = match key {
-        SwatchKey::Swatch(_) if name == REGISTRATION => (Paint::registration(), swatch_params(d, name)),
+    let (paint, params, unlinked_process_color) = match key {
+        SwatchKey::Swatch(_) if name == REGISTRATION => (Paint::registration(), swatch_params(d, name), false),
         SwatchKey::Swatch(_) => match d.swatch(name) {
-            Some(w) => (w.paint.clone(), swatch_params(d, name)),
-            None => (Paint::None, Value::Null),
+            Some(w) => {
+                let process = !w.global && !w.spot && matches!(w.paint, Paint::Solid { swatch: None, .. });
+                (w.paint.clone(), swatch_params(d, name), process)
+            }
+            None => (Paint::None, Value::Null, false),
         },
-        _ => (Paint::None, Value::Null),
+        _ => (Paint::None, Value::Null, false),
     };
     let held = Arc::new(start.rows(&names));
-    let rows = SwatchRows { grabbed: name.to_string(), names, groups: matches!(key, SwatchKey::Group(_)), held };
+    let groups = matches!(key, SwatchKey::Group(_));
+    let rows = SwatchRows { document: start.uid, grabbed: name.to_string(), names, groups, unlinked_process_color, held };
     PanelDrag::Paint { paint, params, rows: Some(rows), library: None }
 }
 
@@ -126,7 +138,7 @@ impl DragStart {
 /// its count of File › Revert) and the state and undo history they were last checked against. A
 /// row is `None` once a state of the document since the drag started did not hold it unchanged:
 /// deleted, edited, or deleted and made again under its name, also with the same paint.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct HeldRows {
     uid: u64,
     reverts: u64,
@@ -266,6 +278,9 @@ fn place(shown: &[SwatchKey], at: &DropAt<SwatchKey>) -> (Option<String>, bool) 
 /// `drag` dropped onto a swatch or between rows of the `shown` list (ap.AP2 `Dropped`); a gap with no
 /// row under the pointer is the end of the list.
 pub(super) fn on_dropped(app: &mut VectorcraftApp, shown: &[SwatchKey], at: &DropAt<SwatchKey>, drag: &PanelDrag, mods: Mods) {
+    if !app.session.active().is_some_and(|st| accepts(drag, st.uid, st.reverts)) {
+        return;
+    }
     let (target, after) = place(shown, at);
     if let Some(drop) = Drop::of(drag, target, after, mods) {
         apply_drop(app, drop);
@@ -305,6 +320,9 @@ pub(super) enum FooterTarget {
 /// started in another document, is left alone. Other drags are left to their own targets.
 pub(super) fn on_footer_drop(app: &mut VectorcraftApp, target: FooterTarget, drag: &PanelDrag) {
     let PanelDrag::Paint { rows: Some(r), .. } = drag else { return };
+    if !app.session.active().is_some_and(|state| state.uid == r.document) {
+        return;
+    }
     let held = follow(app, r);
     if held.is_empty() {
         return;

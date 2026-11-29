@@ -1,14 +1,17 @@
 use super::{ROTATE_VIEW_ANGLES, Ui, VectorcraftApp, json};
-use craft::behavior::IconId;
 use craft::behavior::kurbo::Size;
+use craft::behavior::{CanvasView, IconId};
 use craft::ui::bars::{Bar, BarKind, StatusMessage, StatusProgress};
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Bind, BodyCx, Entry, Gap, LabelKind, Outcome as _, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger};
+use craft::ui::contract::{
+    Bind, BodyCx, Entry, Gap, LabelKind, MemoProps, MemoView, Outbox, Outcome as _, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger,
+};
 use craft::ui::display::{Divider, Elide, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::menu::Menu;
 use craft::ui::pickers::{Select, SelectLook};
+use craft::ui::runtime::env::Env;
 use craft::ui::style::TypeRole;
 use craft::ui::text::ZoomField;
 
@@ -21,83 +24,87 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(secs));
     }
     let print = app.print_ppi();
-    let nab = app.session.active().map(|d| d.doc.artboards.len()).unwrap_or(0);
+    let st = app.session.active();
+    let nab = st.map_or(0, |d| d.doc.artboards.len());
     let cur = crate::panels::artboards::selected(app, nab);
+    let view = app.view();
+    let rotation = view.map_or(0.0, |v| v.rotation);
+    let lang = crate::i18n::current();
+    let canvas_view = app.canvas_view();
     // PLAN: assumed Artboard::rect has `width()` and `height()`.
-    let document =
-        app.session.active().and_then(|d| d.doc.artboards.get(cur)).map_or(Size::new(1.0, 1.0), |a| Size::new(a.rect.width(), a.rect.height()));
-    let boards: Vec<Entry<usize>> = app
-        .session
-        .active()
-        .map(|d| d.doc.artboards.iter().enumerate().map(|(i, a)| Entry::new(i, format!("{}  {}", i + 1, a.name))).collect())
-        .unwrap_or_default();
-    let angles: Vec<Entry<usize>> = ROTATE_VIEW_ANGLES.iter().enumerate().map(|(i, (label, _))| Entry::new(i, *label)).collect();
-    let rotation = app.view().map_or(0.0, |v| v.rotation);
+    let document = st.and_then(|d| d.doc.artboards.get(cur)).map_or(Size::new(1.0, 1.0), |a| Size::new(a.rect.width(), a.rect.height()));
+    let scaling = app.ui_scaling();
     let turned = ROTATE_VIEW_ANGLES.iter().position(|(_, a)| (rotation - a).abs() < 1e-9).unwrap_or(usize::MAX);
+    // An angle between the presets, from the Rotate View tool or `view.rotate`, shows in whole degrees; adding 0.0
+    // turns the -0 of a small negative angle into 0.
+    let degrees = rotation.round() + 0.0;
+    let revision = st.map(|d| (d.uid, d.revision));
+    let artboards = st.map_or(&[][..], |d| d.doc.artboards.as_slice());
+    let mut picks = Vec::new();
     let shows: Vec<Entry<StatusBarShow>> =
         StatusBarShow::ALL.into_iter().map(|s| Entry::new(s, s.label()).checked(app.ui.status_bar_show == s)).collect();
     let unit = app.session.general_unit();
-    let lang = crate::i18n::current();
     let render = crate::i18n::tr_ctx(lang, "diagnostics", "render");
     let ui_name = crate::i18n::tr_ctx(lang, "diagnostics", "ui");
     let busy = busy_labels(app);
 
-    let (mut zoom_to, mut rotate_to, mut go, mut show_pick, mut stop) = (None, None, None, None, false);
-    // The readouts end the bar, the pointer's position and then the timings; a narrow bar leaves out the timings
-    // first, then the position, before the message.
+    let (mut show_pick, mut stop) = (None, false);
+    let mut snapping = None;
+    // Convenience controls leave first: direct toggles, then the menu. The existing timings and pointer position
+    // retain their priority, and all trailing groups leave before the navigation, info field or message narrows.
     let readouts = |ui: &mut Ui, _: &mut BodyCx<'_>| {
         // With no hover point the axes stay empty and keep their width.
         let origin = app.ruler_origin();
-        Row::new().gap(Gap::Item).fit_rank(2).show(ui, |ui, _| {
+        Row::new().gap(Gap::Item).fit_rank(4).show(ui, |ui, _| {
             for (axis, value) in [("X", app.hover_doc.map(|p| p.x - origin.x)), ("Y", app.hover_doc.map(|p| p.y - origin.y))] {
                 let text = value.map(|v| format!("{axis}: {}", unit.readout(v))).unwrap_or_default();
                 Text::new(text).role(TypeRole::Mono).shade(Shade::Muted).sample(format!("{axis}: -8888.88 {}", unit.suffix())).show(ui);
             }
         });
         let readout = |text: String, sample: String| Text::new(text).shade(Shade::Faint).sample(sample);
-        Row::new().gap(Gap::Item).fit_rank(1).show(ui, |ui, _| {
+        Row::new().gap(Gap::Item).fit_rank(3).show(ui, |ui, _| {
             readout(format!("{render} {:.1} ms", app.perf.render_ms), format!("{render} 8888.8 ms")).show(ui);
             readout(format!("{ui_name} {:.1} ms", app.perf.frame_ms), format!("{ui_name} 8888.8 ms")).show(ui);
             // No rate until the window has drawn continuously for a moment (`frame_rate`).
             let fps = if app.perf.fps > 0.0 { format!("{:.0} fps", app.perf.fps) } else { "\u{2013} fps".into() };
             readout(fps, "8888 fps".into()).show(ui);
         });
+        Row::new().gap(Gap::Item).fit_rank(1).show(ui, |ui, _| {
+            for (icon, label, command, on) in [
+                ("sparkles", tl!("Smart Guides"), "view.smartGuides", app.ui.view.smart_guides),
+                ("dc-reference-point", tl!("Snap to Point"), "view.snapToPoint", app.ui.view.snap_to_point),
+                ("grid-3x3", tl!("Snap to Grid"), "view.snapToGrid", app.ui.view.snap_to_grid),
+            ] {
+                if IconButton::new(IconId::new(icon)).label(label).selected(on).show(ui).clicked() {
+                    snapping = Some((command, json!({})));
+                }
+            }
+        });
+        Row::new().fit_rank(2).show(ui, |ui, _| {
+            let label = tl!("Snapping");
+            let button = Button::new(label).trailing_icon(IconId::new("chevron-down")).show(ui);
+            Menu::new(label).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
+                snapping = super::control_bar::snapping_menu_contents(app, ui).or(snapping.take());
+            });
+        });
     };
     // PLAN: assumed VectorcraftApp::canvas_view() -> Option<CanvasView> (cv.S4) and the label msgid "Status Bar".
     Bar::new(tl!("Status Bar"), BarKind::Status).trailing(readouts).show(ui, |ui, _| {
-        let zoom = Field::new(tl!("Zoom"))
-            .side(SideLabel::new().kind(LabelKind::Hidden))
-            .show(ui, |ui, _| ZoomField::new(tl!("Zoom"), app.canvas_view(), document).scrub(true).show(ui));
-        // PLAN: assumed CanvasView::zoom and crate::state::zoom_display_percent(zoom, print) through the scheme (cv.S4).
-        if let Some(view) = zoom.inner.and_then(|z| z.view.committed().copied()) {
-            zoom_to = Some(crate::state::zoom_display_percent(view.zoom, print));
-        }
-        Field::new(tl!("Rotation")).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
-            // Entries are keyed by index: an angle is not a hashable value.
-            rotate_to = Select::new(tl!("Rotation"), Bind::given(turned), &angles).look(SelectLook::Filled).show(ui).value().copied();
-        });
-        Divider::vertical().show(ui);
-        for (icon, to, tip, enabled) in
-            [("chevrons_left", "first", tl!("First Artboard"), cur > 0), ("chevron_left", "previous", tl!("Previous Artboard"), cur > 0)]
-        {
-            if IconButton::new(IconId::new(icon)).label(tip).enabled(enabled).show(ui).clicked() {
-                go = Some(json!(to));
-            }
-        }
-        Field::new(tl!("Artboard")).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
-            if let Some(i) =
-                Select::new(tl!("Artboard"), Bind::given(cur), &boards).look(SelectLook::Filled).enabled(nab > 0).show(ui).value().copied()
-            {
-                go = Some(json!(i));
-            }
-        });
-        for (icon, to, tip, enabled) in
-            [("chevron_right", "next", tl!("Next Artboard"), cur + 1 < nab), ("chevrons_right", "last", tl!("Last Artboard"), cur + 1 < nab)]
-        {
-            if IconButton::new(IconId::new(icon)).label(tip).enabled(enabled).show(ui).clicked() {
-                go = Some(json!(to));
-            }
-        }
+        let navigation = Navigation {
+            view: canvas_view,
+            document,
+            scaling,
+            print,
+            has_view: view.is_some(),
+            turned,
+            degrees,
+            cur,
+            revision,
+            artboards,
+            lang,
+            picked: Outbox::new(&mut picks),
+        };
+        let _ = MemoView::new("status-bar-navigation", navigation, show_navigation).show(ui);
         Divider::vertical().show(ui);
         // An empty readout shows a dash.
         let shown = if info.is_empty() { "\u{2013}" } else { info.as_str() };
@@ -129,6 +136,19 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     if stop {
         app.session.script_interrupt().set();
     }
+    if let Some((id, params)) = snapping {
+        crate::menus::invoke(app, id, params);
+    }
+    // The last choice of each kind counts, as the controls report one choice of each in a pass.
+    let (mut zoom_to, mut invalid_zoom, mut rotate_to, mut go) = (None, None, None, None);
+    for pick in picks {
+        match pick {
+            NavigationPick::Zoom(zoom) => zoom_to = Some(zoom),
+            NavigationPick::InvalidZoom(message) => invalid_zoom = Some(message),
+            NavigationPick::Rotate(i) => rotate_to = Some(i),
+            NavigationPick::Artboard(to) => go = Some(to),
+        }
+    }
     // It fails only without a document, when there is no view to turn or zoom.
     if let Some(zoom) = zoom_to {
         app.run("view.setZoom", json!({"zoom": zoom})).ok();
@@ -145,6 +165,245 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         && let Err(e) = app.run("view.statusBarShow", json!({ "show": show.param() }))
     {
         app.status(e);
+    }
+    if let Some(message) = invalid_zoom {
+        app.status(message);
+    }
+}
+
+/// What the status bar's navigation controls read: the Zoom field, the Rotation menu and the artboard navigator. The
+/// bar replays them while these hold still and nothing reaches them (`MemoView`), as most frames only move the
+/// readouts.
+#[derive(MemoProps)]
+struct Navigation<'a> {
+    /// The canvas view the Zoom field shows and edits.
+    view: Option<CanvasView>,
+    /// The size of the artboard the navigator shows, which the Zoom field fits.
+    document: Size,
+    /// UI Scaling, which divides the canvas view's zoom.
+    scaling: f32,
+    /// The density zoom percentages count from ([`VectorcraftApp::print_ppi`]).
+    print: Option<f64>,
+    /// Whether the active document has a view to turn.
+    has_view: bool,
+    /// The Rotate View preset the view is turned to, else `usize::MAX`.
+    turned: usize,
+    /// The view's angle in whole degrees, shown when it is between the presets.
+    degrees: f64,
+    /// The artboard the navigator shows.
+    cur: usize,
+    /// The active document's uid and revision.
+    revision: Option<(u64, u64)>,
+    #[memo_props(covered_by = "revision", reason = "a document's uid and revision change with every edit of it")]
+    artboards: &'a [vectorcraft_doc::Artboard],
+    #[memo_props(hash = "an interface language: an index into the languages offered")]
+    lang: crate::i18n::Lang,
+    /// What the controls chose in the pass.
+    picked: Outbox<'a, NavigationPick>,
+}
+
+/// A choice made in the status bar's navigation controls ([`Navigation`]).
+enum NavigationPick {
+    /// The view's zoom percentage the Zoom field committed (`view.setZoom`).
+    Zoom(f64),
+    /// The message of a zoom the Zoom field could not read.
+    InvalidZoom(String),
+    /// The Rotate View preset chosen (an index into [`ROTATE_VIEW_ANGLES`]).
+    Rotate(usize),
+    /// The `index` of `view.goToArtboard`: an artboard's index, or first, previous, next or last.
+    Artboard(serde_json::Value),
+}
+
+/// The Zoom field, the Rotation menu and the artboard navigator of the status bar, from [`Navigation`].
+fn show_navigation(p: &mut Navigation<'_>, ui: &mut Ui) {
+    #[cfg(test)]
+    tests::NAVIGATION_RUNS.with(|n| n.set(n.get() + 1));
+    let (view, document) = (p.view, p.document);
+    let zoom = Field::new(tl!("Zoom"))
+        .side(SideLabel::new().kind(LabelKind::Hidden))
+        .show(ui, |ui, _| ZoomField::new(tl!("Zoom"), view, document).scrub(true).show(ui));
+    // The field edits the canvas view, whose zoom is divided by UI Scaling; `view.setZoom` takes the view's zoom.
+    if let Some(zoom) = zoom.inner {
+        if let Some(view) = zoom.view.committed() {
+            let percent = crate::state::zoom_display_percent(crate::state::View::zoom_of_canvas(view, p.scaling), p.print);
+            p.picked.send(NavigationPick::Zoom(percent));
+        }
+        if let Some(invalid) = zoom.invalid_zoom {
+            p.picked.send(NavigationPick::InvalidZoom(invalid.message(&Env::of(ui))));
+        }
+    }
+    let angles: Vec<Entry<usize>> = ROTATE_VIEW_ANGLES.iter().enumerate().map(|(i, (label, _))| Entry::new(i, *label)).collect();
+    let (turned, angle, has_view) = (p.turned, format!("{}°", p.degrees), p.has_view);
+    let mut rotate_to = None;
+    Field::new(tl!("Rotation")).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
+        // Entries are keyed by index: an angle is not a hashable value.
+        rotate_to = Select::new(tl!("Rotation"), Bind::given(turned), &angles)
+            .placeholder(angle.clone())
+            .look(SelectLook::Filled)
+            .enabled(has_view)
+            .show(ui)
+            .events
+            .committed()
+            .copied();
+    });
+    if let Some(i) = rotate_to {
+        p.picked.send(NavigationPick::Rotate(i));
+    }
+    Divider::vertical().show(ui);
+    let (cur, nab) = (p.cur, p.artboards.len());
+    for (icon, to, tip, enabled) in
+        [("chevrons_left", "first", tl!("First Artboard"), cur > 0), ("chevron_left", "previous", tl!("Previous Artboard"), cur > 0)]
+    {
+        if IconButton::new(IconId::new(icon)).label(tip).enabled(enabled).show(ui).clicked() {
+            p.picked.send(NavigationPick::Artboard(json!(to)));
+        }
+    }
+    let boards: Vec<Entry<usize>> = p.artboards.iter().enumerate().map(|(i, a)| Entry::new(i, format!("{}  {}", i + 1, a.name))).collect();
+    let mut go = None;
+    Field::new(tl!("Artboard")).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
+        // With no document the navigator shows a dash, as the info readout does.
+        go = Select::new(tl!("Artboard"), Bind::given(cur), &boards)
+            .placeholder("\u{2013}")
+            .look(SelectLook::Filled)
+            .enabled(nab > 0)
+            .show(ui)
+            .events
+            .committed()
+            .copied();
+    });
+    if let Some(i) = go {
+        p.picked.send(NavigationPick::Artboard(json!(i)));
+    }
+    for (icon, to, tip, enabled) in
+        [("chevron_right", "next", tl!("Next Artboard"), cur + 1 < nab), ("chevrons_right", "last", tl!("Last Artboard"), cur + 1 < nab)]
+    {
+        if IconButton::new(IconId::new(icon)).label(tip).enabled(enabled).show(ui).clicked() {
+            p.picked.send(NavigationPick::Artboard(json!(to)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    #[test]
+    fn canceling_artboard_choices_keeps_the_active_artboard_and_view() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.run("artboard.new", json!({"x": 400, "y": 50, "width": 100, "height": 80, "name": "Back"})).unwrap();
+        app.run("view.goToArtboard", json!({"index": 0})).unwrap();
+        app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let original = {
+            let view = app.view().unwrap();
+            (view.artboard, view.center, view.zoom, view.rotation)
+        };
+        let document = app.session.active().unwrap().doc.clone();
+        let undo = app.session.active().unwrap().history.undo.len();
+        let mut panel = Panel::new(app, status_bar);
+        panel.room(egui::vec2(1200.0, 300.0));
+        panel.click_role("Artboard", Role::COMBO_BOX);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_eq!(panel.app().view().unwrap().artboard, 0, "highlighting another board does not navigate");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        {
+            let app = panel.app();
+            let view = app.view().unwrap();
+            assert_eq!((view.artboard, view.center, view.zoom, view.rotation), original);
+            assert_eq!(app.session.active().unwrap().doc, document);
+            assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        }
+        panel.click_role("Artboard", Role::COMBO_BOX);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(panel.app().view().unwrap().artboard, 1, "an accepted choice navigates to the board");
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+    }
+
+    #[test]
+    fn canceling_rotation_choices_keeps_an_unlisted_view_angle() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        app.run("view.rotate", json!({"angle": 17})).unwrap();
+        let original = {
+            let view = app.view().unwrap();
+            (view.rotation, view.center, view.zoom)
+        };
+        let document = app.session.active().unwrap().doc.clone();
+        let undo = app.session.active().unwrap().history.undo.len();
+        let mut panel = Panel::new(app, status_bar);
+        panel.room(egui::vec2(1200.0, 300.0));
+        panel.click_role("Rotation", Role::COMBO_BOX);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_eq!(panel.app().view().unwrap().rotation, 17.0, "highlighting a preset does not rotate the canvas");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        {
+            let app = panel.app();
+            let view = app.view().unwrap();
+            assert_eq!((view.rotation, view.center, view.zoom), original, "Escape keeps the arbitrary opening view");
+            assert_eq!(app.session.active().unwrap().doc, document);
+            assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        }
+        panel.click_role("Rotation", Role::COMBO_BOX);
+        panel.click("30°");
+        {
+            let app = panel.app();
+            let view = app.view().unwrap();
+            assert_eq!(view.rotation, 30.0, "a deliberate choice rotates the view");
+            assert_eq!((view.center, view.zoom), (original.1, original.2));
+            assert_eq!(app.session.active().unwrap().doc, document);
+            assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        }
+    }
+
+    thread_local! {
+        /// How many times this thread ran the status bar's navigation controls ([`show_navigation`]).
+        pub(super) static NAVIGATION_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Frames that change nothing the navigation controls show replay them instead of laying them out again; a new
+    /// zoom or a new artboard runs them once, and they show it.
+    #[test]
+    fn idle_frames_replay_the_navigation_controls() {
+        let runs = || NAVIGATION_RUNS.with(std::cell::Cell::get);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let mut panel = Panel::new(app, status_bar);
+        panel.room(egui::vec2(1200.0, 300.0));
+        panel.frame();
+        panel.frame();
+        let before = runs();
+        for _ in 0..10 {
+            panel.frame();
+        }
+        assert_eq!(runs() - before, 0, "idle frames run the navigation controls no more");
+        panel.app().run("view.setZoom", json!({"zoom": 200})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(runs() > before, "a new zoom runs them again");
+        assert_eq!(panel.value("Zoom").as_deref(), Some("200%"), "and the field shows it");
+        panel.app().run("artboard.new", json!({"x": 400, "y": 50, "width": 100, "height": 80, "name": "Back"})).unwrap();
+        panel.frame();
+        panel.frame();
+        let before = runs();
+        for _ in 0..10 {
+            panel.frame();
+        }
+        assert_eq!(runs() - before, 0, "idle frames after an edit run them no more");
+        assert!(panel.enabled("Next Artboard") || panel.enabled("Previous Artboard"), "the navigator counts the new artboard");
+    }
+
+    #[test]
+    fn with_no_document_the_artboard_navigator_shows_a_dash() {
+        let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut panel = Panel::new(app, status_bar);
+        panel.room(egui::vec2(1200.0, 300.0));
+        panel.frame();
+        assert_eq!(panel.value_role("Artboard", Role::COMBO_BOX).as_deref(), Some("\u{2013}"), "the empty navigator reads as a dash");
     }
 }
 
