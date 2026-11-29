@@ -126,7 +126,9 @@ impl Interrupt {
     }
 }
 
-/// A value passed between a script and the host. An object is given by its class name.
+/// A value passed between a script and the host. An object is given by its class name, and a
+/// Symbol by its description; a Symbol the host passes in is a new Symbol each time, and one a
+/// host function returns in a realm without [`Options::es2015`] throws a `TypeError`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JsValue {
     Undefined,
@@ -135,6 +137,7 @@ pub enum JsValue {
     Number(f64),
     String(String),
     Object(String),
+    Symbol(Option<String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,6 +237,14 @@ impl Realm {
         self.interp.reset_gc_threshold();
     }
 
+    /// Gives a realm made without [`Options::es2015`] the `Promise` that option adds, for its next
+    /// runs; a realm that has it already is left as it is. It does not take it away again, and it
+    /// does not add the option's other built-ins (`Symbol` and the iterators). Call it between
+    /// runs.
+    pub fn add_es2015(&mut self) {
+        crate::builtins::promise::add_to(&mut self.interp);
+    }
+
     /// Sets [`Options::es2015`] for the next runs, and for the code they evaluate. The `let` and
     /// `const` names earlier runs declared stay visible when it is turned off. A run begun with
     /// [`Realm::start`] that is still going keeps the language it started with for the code it
@@ -269,13 +280,6 @@ impl Realm {
         }
     }
 
-    /// Gives a realm made without [`Options::es2015`] the built-ins that option adds (`Promise`),
-    /// for its next runs; a realm that has them already is left as it is. It does not take them
-    /// away again. Call it between runs.
-    pub fn add_es2015(&mut self) {
-        crate::builtins::promise::add_to(&mut self.interp);
-    }
-
     /// The realm's interrupt flag. Setting it stops a running script, or the next one to start.
     pub fn interrupt(&self) -> Interrupt {
         Interrupt(self.interp.interrupt.clone())
@@ -295,6 +299,7 @@ impl Realm {
     /// Runs `source` as a script in the global environment, then the promise jobs it queued, and
     /// returns its completion value (the value of the last expression statement that ran). A realm
     /// whose built-ins could not be installed runs nothing and gives an internal error.
+    /// A paused or waiting run ends first; its globals remain available.
     pub fn run(&mut self, source: &str) -> Result<JsValue, RunError> {
         let code = self.compile(source)?;
         let result = self.interp.run_global(code, false).and_then(|v| self.interp.drain_jobs(v));
@@ -303,6 +308,7 @@ impl Realm {
 
     /// Compiles `source` and readies the realm for a run.
     fn compile(&mut self, source: &str) -> Result<std::rc::Rc<crate::bytecode::Code>, RunError> {
+        self.end();
         self.script_tag = UNKNOWN_SOURCE;
         self.rejections = (Vec::new(), 0);
         let interp = &mut self.interp;
@@ -318,12 +324,33 @@ impl Realm {
         interp.last_error = Value::Null;
         interp.host_abort = None;
         interp.waiting = false;
+        interp.waiting_hosted = false;
+        interp.constructing = false;
         interp.resuming = None;
+        interp.again = None;
+        crate::scriptui::end_run(interp);
         interp.error_tag = UNKNOWN_SOURCE;
         interp.thrown_mark = None;
         interp.finally_marks.clear();
         interp.finally_sites.clear();
         interp.error_mark = None;
+        // The first run with ECMAScript 2015 names the built-in functions; a run whose heap has no
+        // room for the names ends with the heap limit, and the next run tries again.
+        if interp.options.es2015
+            && let Err(e) = crate::builtins::es2015_names(interp)
+        {
+            return match self.outcome(Err(e)) {
+                Err(e) => Err(e),
+                Ok(_) => Err(RunError {
+                    kind: RunErrorKind::Internal,
+                    message: "the built-in function names could not be set".into(),
+                    line: 0,
+                    column: 0,
+                    authored: false,
+                }),
+            };
+        }
+        let interp = &mut self.interp;
         let strict = interp.options.strict;
         interp.evaluated = next_tag(interp.evaluated);
         self.script_tag = interp.evaluated;
@@ -350,11 +377,18 @@ impl Realm {
         interp.finally_marks.clear();
         interp.finally_sites.clear();
         interp.stack.clear();
+        // A generator whose body was running when the run ended cannot go on.
+        let running: Vec<_> = interp.frames.iter().filter_map(|f| f.generator).collect();
+        running.into_iter().for_each(|g| interp.end_generator(Some(g)));
         interp.frames.clear();
         interp.temp_roots.clear();
         interp.join_stack.clear();
         interp.waiting = false;
+        interp.waiting_hosted = false;
+        interp.constructing = false;
         interp.resuming = None;
+        interp.again = None;
+        crate::scriptui::end_run(interp);
         interp.passing = Value::Undefined;
         interp.end_jobs(result.is_ok());
         if let Some(es2015) = interp.next_es2015.take() {
@@ -391,6 +425,7 @@ impl Realm {
     }
 
     /// Begins a run that [`Realm::advance`] carries on: compiles `source` and enters it.
+    /// A paused or waiting run ends first; its globals remain available.
     pub fn start(&mut self, source: &str) -> Result<(), RunError> {
         let code = self.compile(source)?;
         match self.interp.enter_global(code, false) {
@@ -507,8 +542,11 @@ impl Realm {
             });
         }
         interp.waiting = false;
+        // A member of a host class gets its answer as it gets an immediate result.
+        let hosted = std::mem::take(&mut interp.waiting_hosted);
         // The value on top of the stack stood in for the result.
-        let r = interp.write_data(d, 0, false).and_then(|v| {
+        let written = if hosted { interp.write_hosted(d) } else { interp.write_data(d, 0, false) };
+        let r = written.and_then(|v| {
             interp.stack.pop();
             interp.push(v)
         });
@@ -592,6 +630,19 @@ impl Realm {
         }
     }
 
+    /// Adds ScriptUI's global constructor `Window` ([`crate::scriptui`]), whose dialogs the host
+    /// functions in `items` show: `open` and `wait`, each given the dialog's description, and
+    /// `end`, given the result of `show()` and whether `show()` ended normally. A run that ends
+    /// while `show()` waits for `wait`'s answer, because it is stopped or the host does not resume
+    /// it, ends without a call to `end`: the host releases what it holds for the dialog when the run
+    /// ends, and does not wait for `end`.
+    pub fn define_script_ui(&mut self, items: Vec<(String, crate::HostItem)>) -> Result<(), RunError> {
+        match crate::scriptui::install(&mut self.interp, items) {
+            Ok(()) => Ok(()),
+            Err(e) => self.outcome(Err(e)).map(drop),
+        }
+    }
+
     /// Adds the global constructors `File` and `Folder`, whose file system work the host functions
     /// in `items` do: `parse`, `relative`, `tempName`, `stat`, `open`, `close`, `read`, `readln`,
     /// `readch`, `seek`, `tell`, `eof`, `encoding`, `setEncoding`, `list`, `resolve`, `execute`,
@@ -603,6 +654,44 @@ impl Realm {
     /// enumerable.
     pub fn define_file_classes(&mut self, items: Vec<(String, crate::HostItem)>) -> Result<(), RunError> {
         match crate::file_classes::install(&mut self.interp, items) {
+            Ok(()) => Ok(()),
+            Err(e) => self.outcome(Err(e)).map(drop),
+        }
+    }
+
+    /// Adds the global `ExternalObject`. `new ExternalObject("lib:AdobeXMPScript")` defines the
+    /// globals `XMPMeta`, `XMPFile` and `XMPConst`; any other library name throws. `XMPFile` reads
+    /// and writes files through the host functions `xmpOpen` and `xmpWrite` of
+    /// [`Realm::define_file_classes`], which the host adds first; without `File` and `Folder`,
+    /// `XMPFile` throws. An `XMPFile` is open only in the run that opened it: each
+    /// [`Realm::reset_folder_current`] begins a new run for it, and [`Realm::run`] and
+    /// [`Realm::start`] do not. A successful close or a new file run releases its packet buffers.
+    /// Registered namespace storage counts toward the realm's heap limit.
+    /// After a successful installation, another call fails with an internal
+    /// error and preserves `ExternalObject` and registered namespaces. A failed installation can be retried.
+    pub fn define_external_object(&mut self) -> Result<(), RunError> {
+        match crate::xmp_classes::install(&mut self.interp) {
+            Ok(()) => Ok(()),
+            Err(e) => self.outcome(Err(e)).map(drop),
+        }
+    }
+
+    /// Adds the host classes `classes` ([`crate::HostClass`]), each a global constructor whose
+    /// prototype holds its members, and the global objects `instances`, each made from the
+    /// [`crate::host_ref`] given. Prototypes and constructors are frozen; the instances cannot be
+    /// replaced. A heap too small for them ends with the error the realm's next run would give.
+    pub fn define_host_classes(&mut self, classes: Vec<crate::HostClass>, instances: Vec<(String, crate::Data)>) -> Result<(), RunError> {
+        match crate::host_classes::install(&mut self.interp, classes, instances) {
+            Ok(()) => Ok(()),
+            Err(e) => self.outcome(Err(e)).map(drop),
+        }
+    }
+
+    /// Adds the global properties `globals`: a name, the function that answers a read, and the
+    /// function that answers an assignment, each called with `undefined` as `this` (and the value
+    /// assigned). Assigning one without a setter keeps its value, and throws in strict mode code.
+    pub fn define_host_globals(&mut self, globals: Vec<(String, crate::HostFunction, Option<crate::HostFunction>)>) -> Result<(), RunError> {
+        match crate::host_classes::install_globals(&mut self.interp, globals) {
             Ok(()) => Ok(()),
             Err(e) => self.outcome(Err(e)).map(drop),
         }
@@ -625,7 +714,9 @@ impl Realm {
     /// Adds the script extensions: the global `localize(object, ...values)`, which gives a
     /// localization object's text for the locale of [`Realm::localization`], the global
     /// `toSource(value)` and `Object.prototype.toSource()`, which write plain data as source text,
-    /// and the localized `Object.prototype.toString` while [`crate::Localization::enabled`].
+    /// `Object.prototype.reflect`, which describes an object's properties and methods (a host
+    /// class's from its [`crate::HostClass`]), and the localized `Object.prototype.toString` while
+    /// [`crate::Localization::enabled`].
     pub fn add_script_extensions(&mut self) -> Result<(), RunError> {
         match crate::builtins::extensions::install(&mut self.interp) {
             Ok(()) => Ok(()),

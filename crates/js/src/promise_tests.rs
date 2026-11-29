@@ -39,6 +39,95 @@ fn an_extendscript_realm_has_no_promise() {
 }
 
 #[test]
+fn adding_promise_leaves_the_language_and_the_other_built_ins_as_they_were() {
+    let mut r = Realm::new();
+    r.add_es2015();
+    assert_eq!(r.run("typeof Promise").unwrap(), JsValue::String("function".into()));
+    assert_eq!(r.run("typeof Symbol").unwrap(), JsValue::String("undefined".into()));
+    assert!(matches!(r.run("let a = 1;"), Err(RunError { kind: RunErrorKind::Syntax, .. })));
+    r.set_es2015(true);
+    assert_eq!(r.run("let b = 2; b").unwrap(), JsValue::Number(2.0));
+}
+
+#[test]
+fn promise_prototype_cannot_be_replaced() {
+    let src = "var before = Promise.prototype; Promise.prototype = {}; \
+               var p = new Promise(function () {}); \
+               [Promise.prototype === before, Object.getPrototypeOf(p) === before, p instanceof Promise].join()";
+    assert_eq!(string(src), "true,true,true");
+}
+
+#[test]
+fn promise_statics_accept_registered_host_constructors_and_bound_targets() {
+    let mut r = realm();
+    let make: HostFunction = std::rc::Rc::new(|_| Ok(Data::Object(Vec::new())));
+    r.define_host_classes(
+        vec![HostClass { name: "Thing".into(), parent: None, members: Vec::new(), info: Vec::new(), index: None, construct: Some(make) }],
+        Vec::new(),
+    )
+    .unwrap();
+    r.define_host_function("ordinary", Vec::new(), std::rc::Rc::new(|_| Ok(Data::Undefined))).unwrap();
+    let result = r
+        .run(
+            "var constructors = [Thing, Thing.bind(null), Thing.bind(null).bind(null)]; \
+         var methods = ['resolve', 'reject', 'all', 'allSettled', 'race']; var log = []; \
+         for (var i = 0; i < constructors.length; i++) { \
+           var C = constructors[i]; C.resolve = Promise.resolve; \
+           log.push(new C() instanceof Thing); \
+           for (var j = 0; j < methods.length; j++) { \
+             var p = Promise[methods[j]].call(C, []); \
+             log.push(p instanceof Promise); p.catch(function () {}); \
+           } \
+         } \
+         for (var j = 0; j < methods.length; j++) { \
+           try { Promise[methods[j]].call(ordinary, []); log.push(false); } \
+           catch (e) { log.push(e instanceof TypeError); } \
+         } log.join()",
+        )
+        .unwrap();
+    assert_eq!(result, JsValue::String(vec!["true"; 23].join(",")));
+}
+
+#[test]
+fn promise_statics_reject_host_classes_registered_without_construct() {
+    let mut r = realm();
+    r.define_host_classes(
+        vec![HostClass { name: "Fixed".into(), parent: None, members: Vec::new(), info: Vec::new(), index: None, construct: None }],
+        Vec::new(),
+    )
+    .unwrap();
+    let result = r
+        .run(
+            "var log = []; \
+         try { new Fixed(); log.push('constructed'); } \
+         catch (e) { log.push(e instanceof TypeError && e.message === 'Fixed cannot be constructed by a script'); } \
+         var methods = ['resolve', 'reject', 'all', 'allSettled', 'race']; \
+         for (var j = 0; j < methods.length; j++) { \
+           try { Promise[methods[j]].call(Fixed, []); log.push('accepted'); } \
+           catch (e) { log.push(e instanceof TypeError && e.message.indexOf('not a constructor') >= 0); } \
+         } log.join()",
+        )
+        .unwrap();
+    assert_eq!(result, JsValue::String(["true"; 6].join(",")));
+}
+
+#[test]
+fn promise_prototype_has_a_configurable_string_tag() {
+    assert_eq!(
+        string(
+            "var d = Object.getOwnPropertyDescriptor(Promise.prototype, Symbol.toStringTag); \
+             [Object.prototype.toString.call(Promise.prototype), \
+              Object.prototype.toString.call(Promise.resolve()), \
+              d.value, d.writable, d.enumerable, d.configurable].join()"
+        ),
+        "[object Promise],[object Promise],Promise,false,false,true"
+    );
+    let mut r = Realm::new();
+    r.add_es2015();
+    assert_eq!(r.run("Object.prototype.toString.call(Promise.resolve())").unwrap(), JsValue::String("[object Promise]".into()));
+}
+
+#[test]
 fn then_callbacks_run_after_the_scripts_code_in_order() {
     let src = "Promise.resolve(1).then(function (v) { log.push('a' + v); });\n\
                new Promise(function (res) { log.push('executor'); res(2); }).then(function (v) { log.push('b' + v); });\n\
@@ -128,7 +217,73 @@ fn catch_finally_and_the_combinators_settle_as_the_specification_says() {
 }
 
 #[test]
-fn the_combinators_read_an_array_to_its_length_at_each_step_and_another_object_to_its_first_length() {
+fn promise_combinator_iterators_use_custom_values_and_boxed_string_code_points() {
+    let src = "var input = {}; input[Symbol.iterator] = function () {\n\
+                 var n = 0; return { next: function () { return n < 2 ? { value: ++n, done: false } : { done: true }; } };\n\
+               };\n\
+               Promise.all(input).then(function (v) { log.push('all ' + v.join(',')); });\n\
+               Promise.allSettled(input).then(function (v) { log.push('settled ' + v[0].value + ',' + v[1].value); });\n\
+               Promise.race(input).then(function (v) { log.push('race ' + v); });\n\
+               var a = [99]; a[Symbol.iterator] = input[Symbol.iterator];\n\
+               Promise.all(a).then(function (v) { log.push('array ' + v.join(',')); });\n\
+               Promise.all(new String('\u{1d306}x')).then(function (v) { log.push('string ' + v.length + ',' + v[0].length); });";
+    let out = log(src);
+    for expected in ["all 1,2", "settled 1,2", "race 1", "array 1,2", "string 2,2"] {
+        assert!(out.contains(expected), "{expected} in {out}");
+    }
+}
+
+#[test]
+fn promise_combinator_iterators_close_after_resolve_or_then_throws() {
+    let src = "function check(name, failure) {\n\
+                 var closed = 0, input = {};\n\
+                 input[Symbol.iterator] = function () { return {\n\
+                   next: function () { return { value: 1, done: false }; },\n\
+                   return: function () { closed++; throw 'close'; }\n\
+                 }; };\n\
+                 Promise.resolve = failure === 'resolve' ? function () { throw 'resolve'; } :\n\
+                   function () { return { get then() { throw 'then'; } }; };\n\
+                 Promise[name](input).then(null, function (e) { log.push(name + ':' + failure + ':' + e + ':' + closed); });\n\
+               }\n\
+               var original = Promise.resolve;\n\
+               for (var i = 0; i < 3; i++) { var name = ['all', 'allSettled', 'race'][i]; check(name, 'resolve'); check(name, 'then'); }\n\
+               Promise.resolve = original;";
+    let out = log(src);
+    for name in ["all", "allSettled", "race"] {
+        for failure in ["resolve", "then"] {
+            let expected = format!("{name}:{failure}:{failure}:1");
+            assert!(out.contains(&expected), "{expected} in {out}");
+        }
+    }
+}
+
+#[test]
+fn promise_combinator_iterators_do_not_close_when_the_step_throws_or_finishes() {
+    let src = "var closed = 0;\n\
+               function input(failure) { var o = {}; o[Symbol.iterator] = function () { return {\n\
+                 next: function () { if (failure === 'next') throw failure;\n\
+                   return { get done() { if (failure === 'done') throw failure; return false; },\n\
+                     get value() { throw failure; } }; },\n\
+                 return: function () { closed++; return {}; }\n\
+               }; }; return o; }\n\
+               for (var i = 0; i < 3; i++) {\n\
+                 Promise.all(input(['next', 'done', 'value'][i])).then(null, function (e) { log.push(e); });\n\
+               }\n\
+               var empty = {}; empty[Symbol.iterator] = function () { return {\n\
+                 next: function () { return { done: true }; }, return: function () { closed++; return {}; }\n\
+               }; };\n\
+               Promise.all(empty).then(function (v) { log.push('empty ' + v.length); });\n\
+               Promise.race(empty).then(function () { log.push('race settled'); });\n\
+               log.push('closed ' + closed);";
+    let out = log(src);
+    for expected in ["next", "done", "value", "empty 0", "closed 0"] {
+        assert!(out.contains(expected), "{expected} in {out}");
+    }
+    assert!(!out.contains("race settled"), "{out}");
+}
+
+#[test]
+fn the_combinators_read_an_array_to_its_changing_length_and_reject_noniterable_array_likes() {
     // `Promise.resolve` runs once for each input and appends to the input while it is read.
     let src = "var resolve = Promise.resolve; var input;\n\
                Promise.resolve = function (x) {\n\
@@ -136,11 +291,10 @@ fn the_combinators_read_an_array_to_its_length_at_each_step_and_another_object_t
                  return resolve.call(this, x);\n\
                };\n\
                input = [1]; Promise.all(input).then(function (v) { log.push('array ' + v.join(',')); });\n\
-               input = { length: 1, 0: 1 }; Promise.all(input).then(function (v) { log.push('object ' + v.join(',')); });";
+               input = { length: 1, 0: 1 }; Promise.all(input).then(null, function (e) { log.push('object ' + (e instanceof TypeError)); });";
     let out = log(src);
     assert!(out.contains("array 1,2,3"), "{out}");
-    assert!(out.contains("object 1"), "{out}");
-    assert!(!out.contains("object 1,"), "{out}");
+    assert!(out.contains("object true"), "{out}");
 }
 
 #[test]
@@ -166,6 +320,9 @@ fn calling_promise_without_new_or_without_an_executor_is_a_type_error() {
         "Promise.prototype.then.call({}, null)",
         "Promise.resolve.call(1, 2)",
         "Promise.all.call(Math.max, [])",
+        "Promise.resolve.call(() => {}, 1)",
+        "Promise.reject.call({ m() {} }.m, 1)",
+        "Promise.race.call((() => {}).bind(null), [])",
     ] {
         match r.run(src) {
             Err(RunError { kind: RunErrorKind::Thrown, message, .. }) => assert!(message.starts_with("TypeError"), "{src}: {message}"),
@@ -183,6 +340,74 @@ fn an_unhandled_rejection_is_reported_with_its_line() {
     assert_eq!(got, vec![("Error: lost".to_string(), 2), ("TypeError: also".to_string(), 4)]);
     assert_eq!(r.unhandled_rejection_count(), 2);
     assert!(r.unhandled_rejections().iter().all(|j| j.authored));
+}
+
+#[test]
+fn a_long_rejection_reason_is_reported_cut_to_its_first_500_characters() {
+    let mut r = realm();
+    r.run(
+        "function rep(t, n) { var s = ''; for (var i = 0; i < n; i++) s = s + t; return s; }\n\
+         var ab = 'ab'; for (var i = 0; i < 16; i++) ab = ab + ab;\n\
+         Promise.reject(ab);\n\
+         Promise.reject(new RangeError(ab));\n\
+         Promise.reject(rep('\\ud83d\\ude00', 600));\n\
+         Promise.reject(rep('x', 500));",
+    )
+    .unwrap();
+    let got: Vec<String> = r.unhandled_rejections().iter().map(|j| j.message.clone()).collect();
+    let want = vec![
+        format!("{}…", "ab".repeat(250)),
+        format!("RangeError: {}…", "ab".repeat(244)),
+        format!("{}…", "\u{1F600}".repeat(500)),
+        "x".repeat(500),
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn combinator_rejection_relays_keep_the_input_location() {
+    for method in ["all", "race"] {
+        let mut r = realm();
+        r.run(&format!("var input =\n  Promise.reject('lost');\nPromise.{method}([input]);")).unwrap();
+        let reported = r.unhandled_rejections();
+        assert_eq!(reported.len(), 1, "{method}: {reported:?}");
+        assert_eq!(reported[0].line, 2, "{method}: {:?}", reported[0]);
+        assert!(reported[0].column > 0);
+        assert_eq!(reported[0].tag, r.script_tag());
+    }
+    let mut r = realm();
+    r.run("var reject; new Promise(function (_, no) { reject = no; });\nPromise.reject('handled').catch(function () {\n  reject('lost');\n});")
+        .unwrap();
+    assert_eq!(r.unhandled_rejections().len(), 1);
+    assert_eq!(r.unhandled_rejections()[0].line, 3);
+    assert!(r.unhandled_rejections()[0].column > 0);
+    let mut r = realm();
+    r.run("eval(\"Promise.reject('eval')\"); Function(\"Promise.reject('function')\")();").unwrap();
+    let reported = r.unhandled_rejections();
+    assert_eq!(reported.len(), 2);
+    assert!(reported.iter().all(|r| r.tag == UNKNOWN_SOURCE), "{reported:?}");
+}
+
+#[test]
+fn an_interpreter_error_given_a_long_message_is_reported_as_the_scripts_text_without_copying_it() {
+    let mut r = realm();
+    r.run(
+        "var ab = 'ab'; for (var i = 0; i < 16; i++) ab = ab + ab;\n\
+         var e; try { null.x; } catch (x) { e = x; }\n\
+         e.message = ab;\n\
+         Promise.reject(e);\n\
+         try { null.x; } catch (x) { Promise.reject(x); }",
+    )
+    .unwrap();
+    let got: Vec<(String, bool)> = r.unhandled_rejections().iter().map(|j| (j.message.clone(), j.authored)).collect();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0], (format!("TypeError: {}a…", "ab".repeat(244)), true));
+    assert!(!got[1].1, "an error the interpreter threw, unchanged: {:?}", got[1]);
+    let interp = r.interp();
+    match interp.find_property(interp.global, &crate::heap::key("ab")) {
+        Ok(Some(crate::heap::Prop::Data { value: crate::value::Value::String(s), .. })) => assert!(s.is_rope(), "the message was flattened"),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -316,6 +541,26 @@ fn a_sliced_run_pauses_inside_a_finally_callback() {
     assert_eq!(v, JsValue::String("done".into()));
     assert!(paused_in_jobs > 10, "{paused_in_jobs}");
     assert_eq!(r.run("t + ' ' + kept + ' ' + caught").unwrap(), JsValue::String("24995000 1 2".into()));
+}
+
+#[test]
+fn a_finally_callback_that_returns_a_pending_promise_holds_the_result_until_a_later_run_settles_it() {
+    let mut r = realm();
+    r.run(
+        "var log = [], settle = {};\n\
+         function wait(name) { return function () { return new Promise(function (res, rej) { settle[name] = { res: res, rej: rej }; }); }; }\n\
+         function report(name) { return [function (v) { log.push(name + ' kept ' + v); }, function (e) { log.push(name + ' rejected ' + e); }]; }\n\
+         var a = report('a'), b = report('b'), c = report('c'), d = report('d');\n\
+         Promise.resolve(1).finally(wait('a')).then(a[0], a[1]);\n\
+         Promise.reject(2).finally(wait('b')).then(b[0], b[1]);\n\
+         Promise.resolve(3).finally(wait('c')).then(c[0], c[1]);\n\
+         Promise.reject(4).finally(wait('d')).then(d[0], d[1]);",
+    )
+    .unwrap();
+    assert_eq!(r.run("Object.keys(settle).sort().join(' ') + '|' + log.join(' ')").unwrap(), JsValue::String("a b c d|".into()));
+    r.collect_garbage();
+    r.run("settle.a.res('ignored'); settle.b.res('ignored'); settle.c.rej('new c'); settle.d.rej('new d');").unwrap();
+    assert_eq!(r.run("log.join(', ')").unwrap(), JsValue::String("a kept 1, b rejected 2, c rejected new c, d rejected new d".into()));
 }
 
 #[test]

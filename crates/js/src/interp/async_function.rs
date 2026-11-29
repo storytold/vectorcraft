@@ -26,7 +26,11 @@ pub(crate) struct Activation {
     var_env: EnvId,
     env_depth: u32,
     this: Value,
+    this_in_env: bool,
+    strict_class: bool,
     callee: Option<ObjId>,
+    new_target: Option<ObjId>,
+    this_env: Option<EnvId>,
     completion: Value,
     /// The promise the async function's call returned.
     pub(crate) promise: ObjId,
@@ -43,7 +47,14 @@ impl Activation {
 
     /// The objects and environments the activation holds, for the collector.
     pub(crate) fn ids(&self) -> impl Iterator<Item = u32> {
-        self.callee.iter().chain([&self.promise]).chain(self.marks.iter().map(|(o, _, _)| o)).map(|o| o.0).chain([self.env.0, self.var_env.0])
+        self.callee
+            .iter()
+            .chain(self.new_target.iter())
+            .chain([&self.promise])
+            .chain(self.marks.iter().map(|(o, _, _)| o))
+            .map(|o| o.0)
+            .chain([self.env.0, self.var_env.0])
+            .chain(self.this_env.iter().map(|e| e.0))
     }
 
     /// The code the activation runs and the code of its `finally` sites, for the collector.
@@ -112,7 +123,11 @@ impl Interp {
             var_env: frame.var_env,
             env_depth: frame.env_depth,
             this: frame.this,
+            this_in_env: frame.this_in_env,
+            strict_class: frame.strict_class,
             callee: frame.callee,
+            new_target: frame.new_target,
+            this_env: frame.this_env,
             completion: frame.completion,
             promise,
             stack,
@@ -142,10 +157,15 @@ impl Interp {
             var_env: a.var_env,
             env_depth: a.env_depth,
             this: a.this,
+            this_in_env: a.this_in_env,
+            strict_class: a.strict_class,
             callee: a.callee,
             construct: None,
+            new_target: a.new_target,
+            this_env: a.this_env,
             completion: a.completion,
             boundary: true,
+            generator: None,
             async_promise: Some(a.promise),
             annex_off: Vec::new(),
         });

@@ -18,9 +18,9 @@
 //! 25.6.1.9); one that still has none when the run ends successfully is reported by
 //! [`crate::Realm::unhandled_rejections`], with the place it was rejected at when known.
 //!
-//! Until the language has iterators, `all`, `allSettled` and `race` read an array or another object
-//! whose `length` is a whole number by index, and a string by code point; other values reject the
-//! promise they return with a `TypeError`. The statics need a constructor as `this`, and the
+//! `all`, `allSettled` and `race` read their input through `Symbol.iterator` and close the iterator
+//! when processing a yielded value throws. Noniterable values reject the promise they return
+//! with a `TypeError`. The statics need a constructor as `this`, and the
 //! promises they and `then` make are always built-in promises: subclasses and `Symbol.species`
 //! are not read.
 
@@ -30,9 +30,11 @@ use std::rc::Rc;
 use super::{arg, constructor, create_at, method, native, new_array};
 use crate::LimitKind;
 use crate::bytecode::Code;
-use crate::heap::{BOUND_ARG_BYTES, Class, Func, NativeFn, NativeKind, OBJECT_BYTES, OPEN, ObjId, Object, PROP_BYTES, Prop, Roots, key};
+use crate::heap::{
+    BOUND_ARG_BYTES, CONFIGURABLE, Class, Func, NativeFn, NativeKind, OBJECT_BYTES, OPEN, ObjId, Object, PROP_BYTES, Prop, Roots, key,
+};
+use crate::host::ArgRead;
 use crate::interp::{Abrupt, ErrorType, Interp, JsResult};
-use crate::string_builtins::flat_charged;
 use crate::value::Value;
 
 /// Where a promise was rejected: the code and the instruction.
@@ -140,7 +142,7 @@ enum Job {
 /// What happens when the running job's call ends.
 enum Then {
     /// The result resolves this promise, and an exception rejects it.
-    Settle(ObjId),
+    Settle(ObjId, Option<Site>),
     /// An exception rejects through this resolving record.
     Reject(ObjId),
     /// An async function goes on after `await`; its own promise takes its result.
@@ -227,7 +229,11 @@ impl Promises {
         roots.objects.extend(self.async_function_proto.iter().chain(&self.async_function_ctor));
         roots.values.extend(self.completion.iter());
         match &self.running {
-            Some(Then::Settle(o) | Then::Reject(o)) => roots.objects.push(*o),
+            Some(Then::Settle(o, site)) => {
+                roots.objects.push(*o);
+                roots.codes.extend(site.iter().map(|(code, _)| &**code));
+            }
+            Some(Then::Reject(o)) => roots.objects.push(*o),
             Some(Then::Finally { derived, value, .. }) => {
                 roots.objects.push(*derived);
                 roots.values.push(value);
@@ -271,6 +277,9 @@ pub(crate) fn install(interp: &mut Interp) -> JsResult<()> {
     let object_proto = interp.intrinsics.object_proto;
     let proto = interp.heap.alloc_object(Object::new(Class::Ordinary, Some(object_proto)));
     interp.promises.proto = Some(proto);
+    if let Some(tag) = interp.well_known(|w| &w.to_string_tag) {
+        interp.define_sym(proto, tag, Prop::Data { value: Value::str("Promise"), flags: CONFIGURABLE })?;
+    }
     let ctor = native(interp, "Promise", promise_ctor, 1, NativeKind::Plain, true)?;
     interp.promises.ctor = Some(ctor);
     constructor(interp, "Promise", ctor, proto)?;
@@ -289,12 +298,12 @@ pub(crate) fn install(interp: &mut Interp) -> JsResult<()> {
     super::async_function::install(interp)
 }
 
-/// Turns on [`crate::Options::es2015`] in a realm made without it and creates `Promise` there,
-/// replacing a global `Promise` an earlier script defined. A realm that has the built-in `Promise`
-/// already keeps it. When `Promise` cannot be created, every later run of the realm ends with an
-/// internal error, as for a realm whose built-ins could not be installed.
+/// Creates `Promise` in a realm made without [`crate::Options::es2015`], replacing a global
+/// `Promise` an earlier script defined, and leaves the language the realm's runs read as it is. A
+/// realm that has the built-in `Promise` already keeps it. When `Promise` cannot be created, every
+/// later run of the realm ends with an internal error, as for a realm whose built-ins could not be
+/// installed.
 pub(crate) fn add_to(interp: &mut Interp) {
-    interp.options.es2015 = true;
     if interp.promises.ctor.is_some() || interp.install_error.is_some() {
         return;
     }
@@ -793,7 +802,7 @@ impl Interp {
                             interp.temp_roots.extend([handler, argument.clone()]);
                             (on_finally, Value::Undefined, Vec::new(), Then::Finally { derived, value: argument, throws })
                         }
-                        None => (handler, Value::Undefined, vec![argument], Then::Settle(derived)),
+                        None => (handler, Value::Undefined, vec![argument], Then::Settle(derived, site)),
                     }
                 }
                 Job::Thenable { promise, thenable, then } => {
@@ -820,8 +829,8 @@ impl Interp {
         let site = if r.is_err() { caught(self) } else { None };
         let Some(then) = self.promises.running.take() else { return Err(Abrupt::Internal("no promise job is running".into())) };
         match (then, r) {
-            (Then::Settle(d), Ok(v)) => resolve_promise(self, d, v),
-            (Then::Settle(d), Err(e)) => reject_promise(self, d, e, site),
+            (Then::Settle(d, _), Ok(v)) => resolve_promise(self, d, v),
+            (Then::Settle(d, _), Err(e)) => reject_promise(self, d, e, site),
             (Then::Reject(_), Ok(_)) | (Then::Resume, _) => Ok(()),
             (Then::Reject(rec), Err(e)) => scoped(self, |interp| {
                 root(interp, &Value::Object(rec));
@@ -862,6 +871,7 @@ impl Interp {
     pub(crate) fn take_unhandled(&mut self) -> (Vec<crate::Rejection>, usize) {
         let rejected = std::mem::take(&mut self.promises.rejected);
         let mut out = Vec::new();
+        let mut attribution = Vec::new();
         let mut count = 0;
         for p in rejected {
             let (reason, site) = match self.heap.object(p).map(|o| &o.class) {
@@ -872,12 +882,24 @@ impl Interp {
             if out.len() >= MAX_REPORTED {
                 continue;
             }
-            let mut message = self.describe(&reason);
+            // Two code units per character keeps MAX_REASON_CHARS characters and one more, so the
+            // cut below still marks a longer reason.
+            let mut message = self.describe_prefix(&reason, 2 * MAX_REASON_CHARS + 2);
             if let Some((cut, _)) = message.char_indices().nth(MAX_REASON_CHARS) {
                 message.truncate(cut);
                 message.push('…');
             }
-            let authored = self.thrown_by_script(&reason);
+            let authored = if let Some(object) = reason.as_object() {
+                if let Some((_, authored)) = attribution.iter().find(|(seen, _)| *seen == object) {
+                    *authored
+                } else {
+                    let authored = self.thrown_by_script(&reason);
+                    attribution.push((object, authored));
+                    authored
+                }
+            } else {
+                self.thrown_by_script(&reason)
+            };
             let (tag, (line, column)) = site.map_or((crate::UNKNOWN_SOURCE, (0, 0)), |(code, pc)| (code.source.tag, code.line_column(pc)));
             out.push(crate::Rejection { message, line, column, tag, authored });
         }
@@ -925,7 +947,10 @@ fn resolve_function(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> J
 /// A promise's reject function (section 25.6.1.3.1).
 fn reject_function(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let rec = arg(args, 0).as_object().ok_or_else(|| Abrupt::Internal("a reject function lost its record".into()))?;
-    let site = here(interp);
+    let site = here(interp).or_else(|| match &interp.promises.running {
+        Some(Then::Settle(_, site)) => site.clone(),
+        _ => None,
+    });
     reject_through(interp, rec, arg(args, 1), site)?;
     Ok(Value::Undefined)
 }
@@ -1040,8 +1065,9 @@ fn thrower(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<V
     Err(Abrupt::Throw(thunk_value(interp, args)?))
 }
 
-/// `v` is a constructor: a function written in JavaScript other than an arrow or async function,
-/// a built-in constructor, or a bound function whose target is one.
+/// `v` is a constructor: a function written in JavaScript other than an arrow function, generator
+/// function, async function or method, a built-in or registered host constructor, or a bound
+/// function whose target is one.
 fn is_constructor(interp: &mut Interp, v: &Value) -> JsResult<bool> {
     let mut v = v.clone();
     loop {
@@ -1050,8 +1076,9 @@ fn is_constructor(interp: &mut Interp, v: &Value) -> JsResult<bool> {
             _ => return Ok(false),
         };
         match func {
-            Func::Closure { code, .. } => return Ok(!code.arrow && !code.is_async),
+            Func::Closure { code, .. } => return Ok(!code.arrow && !code.method && !code.generator && !code.is_async),
             Func::Native { constructor, .. } => return Ok(constructor),
+            Func::Data { read: ArgRead::Hosted, .. } => return Ok(v.as_object().is_some_and(|o| interp.is_constructible_host_class(o))),
             Func::Bound { target, .. } => {
                 interp.use_fuel()?;
                 v = Value::Object(target);
@@ -1139,74 +1166,41 @@ fn combine(interp: &mut Interp, this: Value, input: Value, how: Combine) -> JsRe
     })
 }
 
-/// Where the inputs of `Promise.all`, `allSettled` and `race` come from. An array is read up to
-/// its length at each step, as an array iterator reads it, and another object up to the `length`
-/// it had at the start. A string, and a `String` object, gives its characters.
-enum Inputs {
-    Indexed { object: ObjId, length: f64 },
-    CodePoints(Rc<[u16]>),
-}
-
-impl Inputs {
-    fn new(interp: &mut Interp, input: &Value, how: Combine) -> JsResult<Self> {
-        // A `String` object iterates as the string it holds does (ECMA-262 2015 section 21.1.3.27).
-        if let Value::Object(o) = input
-            && let Some(Class::String(s)) = interp.heap.object(*o).map(|obj| &obj.class)
-        {
-            let s = s.clone();
-            return Ok(Inputs::CodePoints(flat_charged(interp, &s)?));
-        }
-        match input {
-            Value::Object(o) => match interp.get_from(*o, &key("length"), input)? {
-                Value::Number(length) if length >= 0.0 && length.fract() == 0.0 && length <= 9_007_199_254_740_991.0 => {
-                    Ok(Inputs::Indexed { object: *o, length })
-                }
-                _ => Err(interp.type_error(&format!("Promise.{} needs an array, a string or an object with a whole-number length", how.name()))),
-            },
-            Value::String(s) => Ok(Inputs::CodePoints(flat_charged(interp, s)?)),
-            _ => Err(interp.type_error(&format!("Promise.{} needs an array, a string or an object with a whole-number length", how.name()))),
-        }
-    }
-
-    /// The input at `index`, which counts code units for a string; `None` past the end.
-    fn get(&self, interp: &mut Interp, index: &mut f64) -> JsResult<Option<Value>> {
-        match self {
-            Inputs::Indexed { object, length } => {
-                let end = match interp.heap.object(*object).map(|o| &o.class) {
-                    Some(Class::Array { length, .. }) => f64::from(*length),
-                    _ => *length,
-                };
-                if *index >= end {
-                    return Ok(None);
-                }
-                let v = super::get_at(interp, *object, *index)?;
-                *index += 1.0;
-                Ok(Some(v))
-            }
-            Inputs::CodePoints(units) => {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let i = *index as usize;
-                let Some(&first) = units.get(i) else { return Ok(None) };
-                let pair = (0xD800..0xDC00).contains(&first) && units.get(i + 1).is_some_and(|u| (0xDC00..0xE000).contains(u));
-                let n = if pair { 2 } else { 1 };
-                let piece = units.get(i..i + n).unwrap_or_default().to_vec();
-                *index += n as f64;
-                let bytes = crate::heap::string_bytes(piece.len());
-                interp.reserve_heap(bytes)?;
-                interp.heap.bytes = interp.heap.bytes.saturating_add(bytes);
-                Ok(Some(Value::String(crate::value::Str::from_units(piece))))
-            }
-        }
-    }
-}
-
 fn combine_inputs(interp: &mut Interp, this: &Value, input: &Value, how: Combine, rec: ObjId, resolve: &Value, reject: &Value) -> JsResult<()> {
     let resolve_fn = interp.get_value(this, &key("resolve"))?;
     if !interp.is_callable(&resolve_fn) {
         return Err(interp.type_error(&format!("Promise.{}: the constructor's resolve is not a function", how.name())));
     }
     root(interp, &resolve_fn);
-    let inputs = Inputs::new(interp, input, how)?;
+    let iterator = interp.get_iterator(input)?;
+    root(interp, &Value::Object(iterator));
+    let result = combine_iterator(interp, this, iterator, how, rec, &resolve_fn, (resolve, reject));
+    if let Err(Abrupt::Throw(reason)) = &result {
+        root(interp, reason);
+        let site = interp.throw_site.clone();
+        let mark = interp.thrown_mark;
+        match interp.iter_close(iterator) {
+            Ok(()) | Err(Abrupt::Throw(_)) => {
+                interp.throw_site = site;
+                interp.thrown_mark = mark;
+                interp.passing = reason.clone();
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    result
+}
+
+fn combine_iterator(
+    interp: &mut Interp,
+    this: &Value,
+    iterator: ObjId,
+    how: Combine,
+    rec: ObjId,
+    resolve_fn: &Value,
+    handlers: (&Value, &Value),
+) -> JsResult<()> {
+    let (resolve, reject) = handlers;
     let combinator = if how == Combine::Race {
         None
     } else {
@@ -1216,14 +1210,12 @@ fn combine_inputs(interp: &mut Interp, this: &Value, input: &Value, how: Combine
         root(interp, &Value::Object(c));
         Some((c, values))
     };
-    let mut position = 0.0;
     let mut index: u32 = 0;
     loop {
-        interp.use_fuel()?;
         let mark = interp.temp_roots.len();
-        let Some(next) = inputs.get(interp, &mut position)? else { break };
+        let Some(next) = interp.iter_next(iterator)? else { break };
         root(interp, &next);
-        let next_promise = interp.call(&resolve_fn, this, &[next])?;
+        let next_promise = interp.call(resolve_fn, this, &[next])?;
         root(interp, &next_promise);
         match combinator {
             None => {

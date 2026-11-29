@@ -3,7 +3,7 @@
 //! [`crate::Options::es2015`]: the prototype of every async function, and the constructor a script
 //! reaches through it. `AsyncFunction` is not a global.
 
-use super::{data, dynamic_function, native};
+use super::{create_dynamic_function, data, native};
 use crate::heap::{CONFIGURABLE, Class, NativeKind, Object};
 use crate::interp::{Interp, JsResult};
 use crate::value::Value;
@@ -30,5 +30,5 @@ pub(crate) fn install(interp: &mut Interp) -> JsResult<()> {
 
 /// `AsyncFunction(p1, …, body)` and `new AsyncFunction(…)` (section 25.5.1.1).
 fn async_function_ctor(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
-    dynamic_function(interp, args, true)
+    create_dynamic_function(interp, args, false, true)
 }
