@@ -342,6 +342,11 @@ pub(crate) fn set_element(interp: &mut Interp, id: ObjId, n: f64, v: &Value) -> 
     Ok(())
 }
 
+/// Does the numeric name `n` name an element of the typed array `id` (IsValidIntegerIndex)?
+pub(crate) fn is_element(interp: &Interp, id: ObjId, n: f64) -> bool {
+    view_of(interp, id).is_some_and(|view| valid_index(n, view.length).is_some())
+}
+
 /// `[[DefineOwnProperty]]` of a numeric name of a typed array (section 9.4.5.3, with the
 /// configurable elements of later editions).
 pub(crate) fn define_element(interp: &mut Interp, id: ObjId, k: &[u16], desc: &Desc, throw: bool) -> JsResult<bool> {

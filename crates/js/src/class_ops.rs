@@ -557,14 +557,6 @@ impl Interp {
         }
     }
 
-    /// The property `k` of `start` or an object it inherits from.
-    fn find_pk(&mut self, start: ObjId, k: &PropKey) -> JsResult<Option<Prop>> {
-        match k {
-            PropKey::Str(name) => self.find_property(start, name),
-            PropKey::Sym(s) => self.find_sym(start, s),
-        }
-    }
-
     /// [[Get]] of `k` from `start` with `receiver` as `this`.
     fn get_pk_from(&mut self, start: ObjId, k: &PropKey, receiver: &Value) -> JsResult<Value> {
         match k {
@@ -605,7 +597,20 @@ impl Interp {
     /// 6.2.3.2).
     fn super_put(&mut self, proto: ObjId, k: PropKey, v: Value, receiver: &Value) -> JsResult<()> {
         let throw = self.strict_writes();
-        let why = match self.find_pk(proto, &k)? {
+        let inherited = match &k {
+            PropKey::Str(name) => match self.lookup(proto, name)? {
+                crate::interp::Lookup::Proxy(p) => {
+                    if !self.set_with_receiver(p, name.clone(), v, receiver)? {
+                        return self.super_reject(throw, &k, "the proxy did not set it");
+                    }
+                    return Ok(());
+                }
+                crate::interp::Lookup::Found(prop) => Some(prop),
+                crate::interp::Lookup::Missing => None,
+            },
+            PropKey::Sym(s) => self.find_sym(proto, s)?,
+        };
+        let why = match inherited {
             Some(Prop::Accessor { set: Some(s), .. }) => return self.call(&Value::Object(s), receiver, &[v]).map(drop),
             Some(Prop::Accessor { set: None, .. }) => Some("it has only a getter"),
             Some(Prop::Data { flags, .. }) if flags & WRITABLE == 0 => Some("it is read-only"),

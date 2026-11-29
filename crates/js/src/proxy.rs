@@ -109,8 +109,15 @@ impl Interp {
         Ok(v)
     }
 
-    fn key_value(k: &[u16]) -> Value {
-        Value::String(Str::from_units(k.to_vec()))
+    /// The property name a trap is given, a copy of `k` counted against the heap limit, its code
+    /// units charged as fuel.
+    fn key_value(&mut self, k: &Key) -> JsResult<Value> {
+        let bytes = string_bytes(k.len());
+        self.reserve_heap(bytes)?;
+        crate::string_builtins::charge_units(self, k.len())?;
+        let copy = Value::String(Str::from_units(k.to_vec()));
+        self.heap.bytes = self.heap.bytes.saturating_add(bytes);
+        Ok(copy)
     }
 
     fn invariant(&mut self, trap: &str, why: &str) -> Abrupt {
@@ -220,10 +227,11 @@ impl Interp {
     // ---- properties ----
 
     /// [[GetOwnProperty]] of a proxy (section 9.5.5).
-    pub(crate) fn proxy_get_own_property(&mut self, p: ObjId, k: &[u16]) -> JsResult<Option<Prop>> {
-        self.proxy_op(p, "read a property of", &[], |i, target, handler| {
+    pub(crate) fn proxy_get_own_property(&mut self, p: ObjId, k: &Key) -> JsResult<Option<Prop>> {
+        self.proxy_op(p, "read a property of", &[Value::String(Str::from_rc(k.clone()))], |i, target, handler| {
             let Some(trap) = i.proxy_trap(handler, "getOwnPropertyDescriptor")? else { return i.get_own_property(target, k) };
-            let result = i.call_trap(&trap, handler, &[Value::Object(target), Self::key_value(k)])?;
+            let name = i.key_value(k)?;
+            let result = i.call_trap(&trap, handler, &[Value::Object(target), name])?;
             if !matches!(result, Value::Object(_) | Value::Undefined) {
                 return Err(i.invariant("getOwnPropertyDescriptor", "returned a value that is neither an object nor undefined"));
             }
@@ -267,12 +275,14 @@ impl Interp {
 
     /// [[DefineOwnProperty]] of a proxy (section 9.5.6): whether the trap defined the property.
     pub(crate) fn proxy_define_own_property(&mut self, p: ObjId, k: &Key, desc: &Desc) -> JsResult<bool> {
-        let roots = desc_values(desc);
+        let mut roots = desc_values(desc);
+        roots.push(Value::String(Str::from_rc(k.clone())));
         self.proxy_op(p, "define a property of", &roots, |i, target, handler| {
             let Some(trap) = i.proxy_trap(handler, "defineProperty")? else { return i.define_own_property(target, k.clone(), desc, false) };
             let desc_obj = from_desc(i, desc)?;
             i.temp_roots.push(desc_obj.clone());
-            if !i.call_trap(&trap, handler, &[Value::Object(target), Self::key_value(k), desc_obj])?.truthy() {
+            let name = i.rooted(std::slice::from_ref(&desc_obj), |i| i.key_value(k))?;
+            if !i.call_trap(&trap, handler, &[Value::Object(target), name, desc_obj])?.truthy() {
                 return Ok(false);
             }
             let target_prop = i.get_own_property(target, k)?;
@@ -305,10 +315,11 @@ impl Interp {
     }
 
     /// [[HasProperty]] of a proxy (section 9.5.7).
-    pub(crate) fn proxy_has(&mut self, p: ObjId, k: &[u16]) -> JsResult<bool> {
-        self.proxy_op(p, "test a property of", &[], |i, target, handler| {
+    pub(crate) fn proxy_has(&mut self, p: ObjId, k: &Key) -> JsResult<bool> {
+        self.proxy_op(p, "test a property of", &[Value::String(Str::from_rc(k.clone()))], |i, target, handler| {
             let Some(trap) = i.proxy_trap(handler, "has")? else { return i.has_property(target, k) };
-            let found = i.call_trap(&trap, handler, &[Value::Object(target), Self::key_value(k)])?.truthy();
+            let name = i.key_value(k)?;
+            let found = i.call_trap(&trap, handler, &[Value::Object(target), name])?.truthy();
             if !found && let Some(current) = i.get_own_property(target, k)? {
                 if !current.configurable() {
                     return Err(i.invariant("has", "hid a non-configurable property of its target"));
@@ -322,10 +333,11 @@ impl Interp {
     }
 
     /// [[Get]] of a proxy (section 9.5.8).
-    pub(crate) fn proxy_get(&mut self, p: ObjId, k: &[u16], receiver: &Value) -> JsResult<Value> {
-        self.proxy_op(p, "read a property of", std::slice::from_ref(receiver), |i, target, handler| {
+    pub(crate) fn proxy_get(&mut self, p: ObjId, k: &Key, receiver: &Value) -> JsResult<Value> {
+        self.proxy_op(p, "read a property of", &[receiver.clone(), Value::String(Str::from_rc(k.clone()))], |i, target, handler| {
             let Some(trap) = i.proxy_trap(handler, "get")? else { return i.get_from(target, k, receiver) };
-            let v = i.call_trap(&trap, handler, &[Value::Object(target), Self::key_value(k), receiver.clone()])?;
+            let name = i.key_value(k)?;
+            let v = i.call_trap(&trap, handler, &[Value::Object(target), name, receiver.clone()])?;
             match i.get_own_property(target, k)? {
                 Some(Prop::Data { value, flags }) if flags & (CONFIGURABLE | WRITABLE) == 0 && !same_value(&v, &value) => {
                     Err(i.invariant("get", "gave a value other than its target's non-configurable, read-only property"))
@@ -340,9 +352,10 @@ impl Interp {
 
     /// [[Set]] of a proxy (section 9.5.9): whether the trap set the property.
     fn proxy_set(&mut self, p: ObjId, k: &Key, v: &Value, receiver: &Value) -> JsResult<bool> {
-        self.proxy_op(p, "set a property of", &[v.clone(), receiver.clone()], |i, target, handler| {
+        self.proxy_op(p, "set a property of", &[v.clone(), receiver.clone(), Value::String(Str::from_rc(k.clone()))], |i, target, handler| {
             let Some(trap) = i.proxy_trap(handler, "set")? else { return i.set_with_receiver(target, k.clone(), v.clone(), receiver) };
-            if !i.call_trap(&trap, handler, &[Value::Object(target), Self::key_value(k), v.clone(), receiver.clone()])?.truthy() {
+            let name = i.key_value(k)?;
+            if !i.call_trap(&trap, handler, &[Value::Object(target), name, v.clone(), receiver.clone()])?.truthy() {
                 return Ok(false);
             }
             match i.get_own_property(target, k)? {
@@ -358,10 +371,11 @@ impl Interp {
     }
 
     /// [[Delete]] of a proxy (section 9.5.10): whether the trap deleted the property.
-    pub(crate) fn proxy_delete(&mut self, p: ObjId, k: &[u16]) -> JsResult<bool> {
-        self.proxy_op(p, "delete a property of", &[], |i, target, handler| {
+    pub(crate) fn proxy_delete(&mut self, p: ObjId, k: &Key) -> JsResult<bool> {
+        self.proxy_op(p, "delete a property of", &[Value::String(Str::from_rc(k.clone()))], |i, target, handler| {
             let Some(trap) = i.proxy_trap(handler, "deleteProperty")? else { return i.delete(target, k, false) };
-            if !i.call_trap(&trap, handler, &[Value::Object(target), Self::key_value(k)])?.truthy() {
+            let name = i.key_value(k)?;
+            if !i.call_trap(&trap, handler, &[Value::Object(target), name])?.truthy() {
                 return Ok(false);
             }
             let Some(current) = i.get_own_property(target, k)? else { return Ok(true) };
@@ -468,6 +482,19 @@ impl Interp {
     }
 
     fn ordinary_set(&mut self, o: ObjId, k: Key, v: Value, receiver: &Value) -> JsResult<bool> {
+        // A typed array set on itself writes a numeric key as its element, converting the value
+        // and ignoring a key outside the view; with another receiver a key outside the view is
+        // ignored and an element is set on the receiver as usual, as the typed arrays' other
+        // writes follow the later editions (https://tc39.es/ecma262/#sec-typedarray-set).
+        if let Some(n) = crate::builtins::binary::typed_key(self, o, &k) {
+            if receiver.as_object() == Some(o) {
+                crate::builtins::binary::set_element(self, o, n, &v)?;
+                return Ok(true);
+            }
+            if !crate::builtins::binary::is_element(self, o, n) {
+                return Ok(true);
+            }
+        }
         let own = match self.lookup(o, &k)? {
             Lookup::Proxy(p) => return self.proxy_set(p, &k, &v, receiver),
             Lookup::Found(prop) => prop,

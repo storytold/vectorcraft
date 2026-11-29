@@ -749,7 +749,7 @@ impl Interp {
     }
 
     /// Whether a scope object has the variable `name`.
-    pub(crate) fn scope_has(&mut self, object: ObjId, name: &[u16]) -> JsResult<bool> {
+    pub(crate) fn scope_has(&mut self, object: ObjId, name: &Key) -> JsResult<bool> {
         if self.options.e4x && self.is_xml(&Value::Object(object)) {
             let k = Value::String(Str::from_units(name.to_vec()));
             return self.xml_has(&Value::Object(object), &k);
@@ -871,7 +871,7 @@ impl Interp {
 
     /// The function a call `base.name(...)` runs and its `this` (ECMA-357 section 11.2.2.1). A
     /// call looks the name up among the methods, never among the children.
-    pub(crate) fn xml_method(&mut self, base: &Value, name: &[u16]) -> JsResult<(Value, Value)> {
+    pub(crate) fn xml_method(&mut self, base: &Value, name: &Key) -> JsResult<(Value, Value)> {
         let mut base = base.clone();
         loop {
             let Value::Object(o) = base else { return Err(self.not_xml()) };
@@ -896,7 +896,7 @@ impl Interp {
     }
 
     /// A method found through an XML value in scope, for a call of a bare name in a filter.
-    pub(crate) fn xml_scope_method(&mut self, name: &[u16]) -> JsResult<Option<(Value, Value)>> {
+    pub(crate) fn xml_scope_method(&mut self, name: &Key) -> JsResult<Option<(Value, Value)>> {
         let mut cur = Some(self.frame()?.env);
         while let Some(e) = cur {
             match self.heap.env(e) {

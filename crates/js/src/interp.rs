@@ -1458,7 +1458,7 @@ impl Interp {
 
     // ---- variables ----
 
-    fn resolve(&mut self, name: &[u16]) -> JsResult<Resolved> {
+    fn resolve(&mut self, name: &Key) -> JsResult<Resolved> {
         let mut cur = Some(self.frame()?.env);
         while let Some(e) = cur {
             match self.heap.env(e) {
@@ -1685,7 +1685,7 @@ impl Interp {
     }
 
     /// [[GetOwnProperty]] (section 8.12.1), through a proxy's trap when `id` is a proxy.
-    pub(crate) fn get_own_property(&mut self, id: ObjId, k: &[u16]) -> JsResult<Option<Prop>> {
+    pub(crate) fn get_own_property(&mut self, id: ObjId, k: &Key) -> JsResult<Option<Prop>> {
         if self.is_proxy(id) {
             return self.proxy_get_own_property(id, k);
         }
@@ -1783,7 +1783,7 @@ impl Interp {
 
     /// [[GetProperty]]: the property found on the object or its prototype chain, through the
     /// `getOwnPropertyDescriptor` and `getPrototypeOf` traps of the proxies on it.
-    pub(crate) fn find_property(&mut self, id: ObjId, k: &[u16]) -> JsResult<Option<Prop>> {
+    pub(crate) fn find_property(&mut self, id: ObjId, k: &Key) -> JsResult<Option<Prop>> {
         // One root slot holds the prototype the walk has reached; each hop replaces it.
         let mark = self.temp_roots.len();
         self.temp_roots.push(Value::Undefined);
@@ -1821,7 +1821,7 @@ impl Interp {
     }
 
     /// [[HasProperty]], through the `has` trap of a proxy on the prototype chain.
-    pub(crate) fn has_property(&mut self, id: ObjId, k: &[u16]) -> JsResult<bool> {
+    pub(crate) fn has_property(&mut self, id: ObjId, k: &Key) -> JsResult<bool> {
         match self.lookup(id, k)? {
             Lookup::Found(_) => Ok(true),
             Lookup::Missing => Ok(false),
@@ -1831,7 +1831,7 @@ impl Interp {
 
     /// [[Get]] starting at `start`, with `receiver` as `this` for a getter, through the `get` trap
     /// of a proxy on the prototype chain.
-    pub(crate) fn get_from(&mut self, start: ObjId, k: &[u16], receiver: &Value) -> JsResult<Value> {
+    pub(crate) fn get_from(&mut self, start: ObjId, k: &Key, receiver: &Value) -> JsResult<Value> {
         // An array index of an object of a host class with an indexer is the indexer's answer.
         if let Some(i) = array_index(k)
             && let Some(f) = self.host_indexer(start)?
@@ -1854,7 +1854,7 @@ impl Interp {
     /// [[Get]] of a name that is not an array index, without the indexer of an object of a host
     /// class: a name the object and its prototypes lack is `undefined`. For names the engine looks
     /// up itself, such as `toJSON`, which a collection's indexer would answer with an error.
-    pub(crate) fn get_property_only(&mut self, start: ObjId, k: &[u16], receiver: &Value) -> JsResult<Value> {
+    pub(crate) fn get_property_only(&mut self, start: ObjId, k: &Key, receiver: &Value) -> JsResult<Value> {
         match self.lookup(start, k)? {
             Lookup::Missing | Lookup::Found(Prop::Accessor { get: None, .. }) => Ok(Value::Undefined),
             Lookup::Found(Prop::Data { value, .. }) => Ok(value),
@@ -1880,7 +1880,7 @@ impl Interp {
     }
 
     /// `base[k]` for any value (GetValue, section 8.7.1).
-    pub(crate) fn get_value(&mut self, base: &Value, k: &[u16]) -> JsResult<Value> {
+    pub(crate) fn get_value(&mut self, base: &Value, k: &Key) -> JsResult<Value> {
         if self.options.e4x && self.is_xml(base) {
             return self.xml_get(base, &Value::String(Str::from_units(k.to_vec())));
         }
@@ -2253,7 +2253,7 @@ impl Interp {
     }
 
     /// [[Delete]] (section 8.12.7).
-    pub(crate) fn delete(&mut self, id: ObjId, k: &[u16], throw: bool) -> JsResult<bool> {
+    pub(crate) fn delete(&mut self, id: ObjId, k: &Key, throw: bool) -> JsResult<bool> {
         if self.is_proxy(id) {
             let deleted = self.proxy_delete(id, k)?;
             if !deleted && throw {
@@ -3136,7 +3136,7 @@ impl Interp {
     /// the objects that follow it are searched. A name deleted or made non-enumerable after the
     /// names were listed is skipped, on an ordinary object as on a proxy. A proxy's `has` trap is
     /// not asked. Each proxy on the chain takes a unit of fuel.
-    fn for_in_still_has(&mut self, o: ObjId, k: &[u16]) -> JsResult<bool> {
+    fn for_in_still_has(&mut self, o: ObjId, k: &Key) -> JsResult<bool> {
         // One root slot holds the prototype the walk has reached; each hop replaces it.
         let mark = self.temp_roots.len();
         self.temp_roots.push(Value::Undefined);
@@ -3145,7 +3145,7 @@ impl Interp {
         r
     }
 
-    fn for_in_still_has_rooted(&mut self, mut cur: ObjId, k: &[u16], slot: usize) -> JsResult<bool> {
+    fn for_in_still_has_rooted(&mut self, mut cur: ObjId, k: &Key, slot: usize) -> JsResult<bool> {
         loop {
             let p = match self.lookup(cur, k)? {
                 Lookup::Found(prop) => return Ok(prop.enumerable()),
@@ -4421,8 +4421,9 @@ impl Interp {
                     return self.xml_has(b, a).map(Value::Bool);
                 }
                 let Value::Object(o) = b else { return Err(self.type_error("the right side of 'in' is not an object")) };
-                let k = self.to_prop_key(a)?;
-                self.has_pk_indexed(*o, &k).map(Value::Bool)
+                // The key stays rooted while a proxy's trap is given a copy of it.
+                let o = *o;
+                self.with_prop_key(a, |i, k| i.has_pk_indexed(o, &k)).map(Value::Bool)
             }
         }
     }

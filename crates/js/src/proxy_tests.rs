@@ -42,6 +42,33 @@ fn limit(src: &str, limits: Limits) -> LimitKind {
     }
 }
 
+#[test]
+fn the_name_a_trap_is_given_counts_against_the_heap_limit() {
+    // The same key fits for an ordinary object, but its copy for the trap does not fit in what
+    // is left.
+    let limits = Limits { heap_bytes: 4 << 20, ..Limits::default() };
+    let make = "var k = 'x'; while (k.length < 1048576) k += k;";
+    assert_eq!(Realm::with_options(es_options(), limits.clone()).run(&format!("{make} k in {{}}")), Ok(JsValue::Bool(false)));
+    let src = format!("{make} var p = new Proxy({{}}, {{ has: function () {{ return false; }} }}); k in p");
+    assert_eq!(limit(&src, limits.clone()), LimitKind::Heap);
+    // A key made fresh by converting an object stays counted while its copy is reserved.
+    let fresh = "var o = { toString: function () { var k = 'x'; while (k.length < 1048576) k += k; return k; } };";
+    assert_eq!(Realm::with_options(es_options(), limits.clone()).run(&format!("{fresh} o in {{}}")), Ok(JsValue::Bool(false)));
+    let src = format!("{fresh} var p = new Proxy({{}}, {{ has: function () {{ return false; }} }}); o in p");
+    assert_eq!(limit(&src, limits.clone()), LimitKind::Heap);
+    assert_eq!(Realm::with_options(es_options(), limits.clone()).run(&format!("{fresh} var t = {{}}; delete t[o]")), Ok(JsValue::Bool(true)));
+    let src = format!("{fresh} var p = new Proxy({{}}, {{ deleteProperty: function () {{ return true; }} }}); delete p[o]");
+    assert_eq!(limit(&src, limits.clone()), LimitKind::Heap);
+    assert_eq!(
+        Realm::with_options(es_options(), limits.clone()).run(&format!("{fresh} Object.getOwnPropertyDescriptor({{}}, o) === undefined")),
+        Ok(JsValue::Bool(true))
+    );
+    let src = format!(
+        "{fresh} var p = new Proxy({{}}, {{ getOwnPropertyDescriptor: function () {{ return undefined; }} }}); Object.getOwnPropertyDescriptor(p, o)"
+    );
+    assert_eq!(limit(&src, limits), LimitKind::Heap);
+}
+
 // ---- the realm gate ----
 
 #[test]
@@ -65,6 +92,24 @@ fn only_a_realm_that_ran_es2015_code_has_proxy_and_reflect() {
     assert_eq!(taken.run("var Proxy = 1; Object.defineProperty(this, 'Reflect', { value: 2 }); 0"), Ok(JsValue::Number(0.0)));
     taken.set_es2015(true);
     assert_eq!(taken.run("Proxy + Reflect"), Ok(JsValue::Number(3.0)));
+}
+
+#[test]
+fn late_proxy_and_reflect_installation_keeps_their_methods_reachable() {
+    let mut realm = Realm::new();
+    assert_eq!(realm.run("typeof Proxy + ' ' + typeof Reflect"), Ok(JsValue::String("undefined undefined".into())));
+    realm.set_es2015(true);
+    crate::interp::COLLECT_ON_RESERVE.with(|c| c.set(true));
+    let r = realm.run(
+        "var pair = Proxy.revocable({ a: 7 }, {});
+         var keys = Reflect.ownKeys(pair.proxy);
+         var value = pair.proxy.a;
+         pair.revoke();
+         value === 7 && keys.length === 1 && keys[0] === 'a'",
+    );
+    crate::interp::COLLECT_ON_RESERVE.with(|c| c.set(false));
+    assert_eq!(r, Ok(JsValue::Bool(true)));
+    assert!(realm.interp().heap.collections > 0);
 }
 
 // ---- Proxy ----
@@ -623,4 +668,64 @@ fn a_host_function_refuses_a_proxy_and_names_the_argument() {
     realm.define_host_object("host", vec![("take".into(), HostItem::Function(f))]).unwrap();
     let r = realm.run("var ran = false; try { host.take(new Proxy({}, { ownKeys: function () { ran = true; return []; } })); } catch (e) {} ran");
     assert_eq!(r, Ok(JsValue::Bool(false)));
+}
+
+#[test]
+fn a_bound_proxy_inherits_from_the_prototype_its_trap_gives() {
+    truth(
+        "var p = new Proxy(function () { return 7; }, {});
+         var b = p.bind(null);
+         Object.getPrototypeOf(b) === Function.prototype && typeof b.call === 'function' && b() === 7",
+    );
+    // A prototype the trap makes stays the bound function's while `length` and `name` are read.
+    truth_collecting(
+        "var target = function () {}, reads = [];
+         Object.defineProperty(target, 'length', { get: function () { reads.push({ key: 'length' }); return 2; } });
+         Object.defineProperty(target, 'name', { get: function () { reads.push({ key: 'name' }); return 'target'; } });
+         var q = new Proxy(target, { getPrototypeOf: function () { return { tag: 'made' }; } });
+         var c = q.bind(null);
+         Object.getPrototypeOf(c).tag === 'made' && c.length === 2 && c.name === 'bound target'
+             && reads.length === 2 && reads[0].key === 'length' && reads[1].key === 'name'",
+    );
+}
+
+#[test]
+fn in_asks_a_proxy_s_has_trap_once() {
+    truth(
+        "var n = 0, p = new Proxy({}, { has: function () { n++; return false; } });
+         !('a' in p) && n === 1 && !(0 in p) && n === 2",
+    );
+}
+
+#[test]
+fn to_string_reads_the_tag_of_a_proxy_s_target() {
+    truth(
+        "var t = {}; t[Symbol.toStringTag] = 'Thing';
+         Object.prototype.toString.call(new Proxy(t, {})) === '[object Thing]'
+             && Object.prototype.toString.call(new Proxy([], {})) === '[object Array]'",
+    );
+}
+
+#[test]
+fn reflect_set_writes_a_typed_array_element_and_ignores_a_key_outside_the_view() {
+    truth(
+        "var a = new Uint8Array(1);
+         var converted = false, big = { valueOf: function () { converted = true; return 5; } };
+         Reflect.set(a, '0', 300) && a[0] === 44 && Reflect.set(a, '3', big) && converted && a.length === 1
+             && !a.hasOwnProperty('3')
+             && (function () { var r = {}; return Reflect.set(a, '0', 7, r) && a[0] === 44 && r[0] === 7; })()
+             && (function () { var r = {}; return Reflect.set(a, '5', 7, r) && !r.hasOwnProperty('5'); })()",
+    );
+}
+
+#[test]
+fn a_super_assignment_runs_the_set_trap_of_a_proxy_on_the_chain() {
+    truth(
+        "var seen = [];
+         var base = new Proxy({}, { set: function (t, k, v, r) { seen.push(k); return true; } });
+         var o = { m() { super.x = 1; } };
+         Reflect.setPrototypeOf(o, base);
+         o.m();
+         seen.join() === 'x' && !o.hasOwnProperty('x')",
+    );
 }

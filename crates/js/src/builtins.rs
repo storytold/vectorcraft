@@ -537,11 +537,14 @@ fn object_to_string(interp: &mut Interp, this: Value, _: &[Value], _: bool) -> J
         // A proxy reads as an array when its target is one, and a revoked proxy is a
         // `TypeError` (ECMA-262 2020 section 19.1.3.6).
         Value::Object(o) if interp.is_proxy(*o) => {
-            if interp.is_array(&this)? {
-                "Array"
-            } else {
-                interp.heap.object(*o).map_or("Object", |o| o.class.name())
+            let array = interp.is_array(&this)?;
+            // `Symbol.toStringTag` is read through the proxy to its target.
+            let o = *o;
+            if let Some(tag) = interp.rooted(std::slice::from_ref(&this), |i| i.string_tag_of(o))? {
+                let roots = [Value::String(tag.clone())];
+                return interp.rooted(&roots, |i| i.wrap_str("[object ", Some(&tag), "]"));
             }
+            if array { "Array" } else { interp.heap.object(o).map_or("Object", |o| o.class.name()) }
         }
         _ => {
             let o = interp.to_object(&this)?;
@@ -740,13 +743,30 @@ fn function_bind(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> J
     let bound_args: Rc<[Value]> = args.get(1..).unwrap_or_default().into();
     // With ECMAScript 2015 the bound function inherits from the target's prototype, read before
     // `length` and `name` (ECMA-262 2020 section 9.4.1.3 step 2), so a bound generator function
-    // inherits from %GeneratorFunction.prototype%.
-    let target_proto = interp.heap.object(target).and_then(|o| o.proto);
+    // inherits from %GeneratorFunction.prototype%. A proxy's prototype comes from its
+    // `getPrototypeOf` trap, and it stays reachable while `length` and `name` are read.
+    let target_proto = if interp.options.es2015 { interp.get_prototype_of(target)? } else { interp.heap.object(target).and_then(|o| o.proto) };
+    let mark = interp.temp_roots.len();
+    interp.temp_roots.extend(target_proto.map(Value::Object));
+    let r = bind_from(interp, &this, target, target_proto, bound_this, bound_args);
+    interp.temp_roots.truncate(mark);
+    r
+}
+
+/// The steps of `Function.prototype.bind` after the target's prototype is read.
+fn bind_from(
+    interp: &mut Interp,
+    this: &Value,
+    target: ObjId,
+    target_proto: Option<ObjId>,
+    bound_this: Value,
+    bound_args: Rc<[Value]>,
+) -> JsResult<Value> {
     // A host function's `length` is an ordinary property a script can set, so it is converted
     // to an integer first, as later editions specify. With ECMAScript 2015 only an own `length` is
     // read (ECMA-262 2020 section 19.2.3.2 step 4), so an inherited getter does not run.
     let has_length = !interp.options.es2015 || interp.get_own_property(target, &key("length"))?.is_some();
-    let length_value = if has_length { interp.get_from(target, &key("length"), &this)? } else { Value::Undefined };
+    let length_value = if has_length { interp.get_from(target, &key("length"), this)? } else { Value::Undefined };
     let target_length = match length_value {
         Value::Number(n) if n.is_nan() => 0.0,
         Value::Number(n) => n.trunc(),

@@ -19,7 +19,9 @@ pub(super) fn install(interp: &mut Interp, keep: bool) -> JsResult<()> {
     let global = interp.global;
     if !(keep && interp.get_own_property(global, &key("Proxy"))?.is_some()) {
         let proxy = native(interp, "Proxy", proxy_ctor, 2, NativeKind::Plain, true)?;
-        method(interp, proxy, "revocable", revocable, 2)?;
+        // Naming a new method can collect, and the constructor is reachable from nowhere else
+        // until it is published.
+        interp.rooted(&[Value::Object(proxy)], |interp| method(interp, proxy, "revocable", revocable, 2))?;
         data(interp, global, "Proxy", Value::Object(proxy), HIDDEN)?;
     }
     if !(keep && interp.get_own_property(global, &key("Reflect"))?.is_some()) {
@@ -34,6 +36,12 @@ fn install_reflect(interp: &mut Interp) -> JsResult<()> {
     let global = interp.global;
     let object_proto = interp.intrinsics.object_proto;
     let reflect = interp.heap.alloc_object(Object::new(Class::Ordinary, Some(object_proto)));
+    interp.rooted(&[Value::Object(reflect)], |interp| reflect_methods(interp, reflect))?;
+    data(interp, global, "Reflect", Value::Object(reflect), HIDDEN)
+}
+
+/// Defines `Reflect`'s functions on `reflect`, which the caller keeps reachable.
+fn reflect_methods(interp: &mut Interp, reflect: ObjId) -> JsResult<()> {
     method(interp, reflect, "apply", apply, 3)?;
     method(interp, reflect, "construct", construct, 2)?;
     method(interp, reflect, "defineProperty", define_property, 3)?;
@@ -46,8 +54,7 @@ fn install_reflect(interp: &mut Interp) -> JsResult<()> {
     method(interp, reflect, "ownKeys", own_keys, 1)?;
     method(interp, reflect, "preventExtensions", prevent_extensions, 1)?;
     method(interp, reflect, "set", set, 3)?;
-    method(interp, reflect, "setPrototypeOf", set_prototype_of, 2)?;
-    data(interp, global, "Reflect", Value::Object(reflect), HIDDEN)
+    method(interp, reflect, "setPrototypeOf", set_prototype_of, 2)
 }
 
 // ---- Proxy ----
