@@ -332,7 +332,15 @@ fn run_button(app: &mut VectorcraftApp, d: &FindFontDialog, button: Action, from
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread asked the engine for the document's fonts ([`fonts`]).
+    static FONT_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn fonts(app: &mut VectorcraftApp) -> Vec<Value> {
+    #[cfg(test)]
+    FONT_LISTS.set(FONT_LISTS.get() + 1);
     app.session.execute("text.fonts", &json!({})).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default()
 }
 
@@ -374,6 +382,10 @@ fn change(app: &mut VectorcraftApp, d: &FindFontDialog, from: &Value, all: bool)
 /// acts, and the copy goes back.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     let Some(dialogs) = app.dialogs() else { return };
+    // The document's fonts are listed only while the dialog is open.
+    if !dialogs.with(|host| host.get_mut::<FindFontDialog>().is_some()) {
+        return;
+    }
     let (used, offer_folder) = current_fonts(app);
     let taken = dialogs.with(|host| {
         let d = host.get_mut::<FindFontDialog>()?;
@@ -529,7 +541,7 @@ impl StackDialog for FindFontDialog {
                 crate::panels::section(tl!("Replace With Font").to_string()).show(ui, |ui, _| {
                     Field::new(tl!("Replace With Font From").to_string()).show(ui, |ui, _| {
                         let edit = Select::new(tl!("Replace With Font From").to_string(), Bind::given(source), &source_entries).show(ui);
-                        new_source = edit.events.value().copied();
+                        new_source = edit.events.committed().copied();
                     });
                     let edit = TextField::search(tl!("Search").to_string(), Bind::given(self.search.clone())).show(ui);
                     new_search = edit.events.value().cloned();
@@ -544,7 +556,7 @@ impl StackDialog for FindFontDialog {
                 });
                 Field::new(tl!("Find In").to_string()).show(ui, |ui, _| {
                     let edit = Select::new(tl!("Find In").to_string(), Bind::given(find_in), &find_in_entries).show(ui);
-                    new_find_in = edit.events.value().copied();
+                    new_find_in = edit.events.committed().copied();
                 });
             });
         });
@@ -659,6 +671,37 @@ mod tests {
     fn pump_now(app: &mut VectorcraftApp) {
         let ctx = app.ui_ctx.clone().expect("the window has a context");
         pump(app, &ctx);
+    }
+
+    /// While the dialog is closed, the pump does not list the document's fonts, which walks the whole
+    /// document, after each edit. Once it is open, an edit lists them again.
+    #[test]
+    fn the_pump_lists_the_fonts_only_while_the_dialog_is_open() {
+        let mut app = new_app();
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        app.session.execute("text.create", &json!({"x": 10, "y": 40, "text": "Hi", "font": "Inter"})).unwrap();
+        FONT_LISTS.set(0);
+        for i in 0..5 {
+            app.session.execute("shape.rectangle", &json!({"x": i * 10, "y": 0, "width": 5, "height": 5})).unwrap();
+            pump_now(&mut app);
+        }
+        assert_eq!(FONT_LISTS.get(), 0, "fonts listed with the dialog closed");
+        open(&mut app);
+        assert_eq!(FONT_LISTS.get(), 1, "opening lists the fonts once");
+        // Another test thread that changes the available fonts during the two passes makes the
+        // second pass list them again, so the edit is repeated until the generation stays the same.
+        for i in 0..20 {
+            let generation = vectorcraft_text::FontDb::global().generation();
+            let before = FONT_LISTS.get();
+            app.session.execute("shape.rectangle", &json!({"x": 60 + i, "y": 0, "width": 5, "height": 5})).unwrap();
+            pump_now(&mut app);
+            pump_now(&mut app);
+            if vectorcraft_text::FontDb::global().generation() == generation {
+                assert_eq!(FONT_LISTS.get(), before + 1, "an edit lists the fonts again once while the dialog is open");
+                return;
+            }
+        }
+        panic!("the available fonts kept changing")
     }
 
     /// Find In passes Find the active artboard, or the selected layers (else the current
@@ -1011,6 +1054,48 @@ mod tests {
         crate::tests::picks::poll(&mut app, &ctx);
         assert!(!app.dialogs().unwrap().with(|host| host.is_open::<FindFontDialog>()), "Find Font is gone");
         // PLAN: files-w11 owns Missing Fonts' hosted type; its test asserts the search there
+    }
+
+    /// Replace With Font From and Find In: an entry highlighted with the arrow keys changes no choice, Escape closes
+    /// the list with the dialog open and nothing changed, and Enter applies the entry.
+    #[test]
+    fn a_highlighted_source_or_find_in_applies_only_once_it_is_chosen() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        use crate::tests::panel_harness::Panel;
+
+        // Replace With Font From opens on System, its last entry, and Find In on Document, its first.
+        for (name, step) in [("Replace With Font From", Key::ArrowUp), ("Find In", Key::ArrowDown)] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+            app.session.execute("text.create", &json!({"x": 10, "y": 40, "text": "Hi", "font": "Inter"})).unwrap();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1280.0, 1100.0));
+            open(&mut panel.app());
+            panel.frame();
+            panel.frame();
+            let state = |panel: &Panel| {
+                let d = opened(&panel.app());
+                (d.replace_from, d.find_in)
+            };
+            let before = state(&panel);
+            assert_eq!(before, ("system".to_string(), "document".to_string()));
+            panel.click_role(name, Role::COMBO_BOX);
+            panel.key(step, Modifiers::NONE);
+            panel.frame();
+            assert_eq!(state(&panel), before, "a highlighted {name} entry changes no choice");
+            panel.key(Key::Escape, Modifiers::NONE);
+            panel.frame();
+            assert!(panel.app().dialogs().unwrap().with(|host| host.is_open::<FindFontDialog>()), "Escape closes the {name} list, not the dialog");
+            assert_eq!(state(&panel), before, "Escape leaves {name} as it was");
+            panel.click_role(name, Role::COMBO_BOX);
+            panel.key(step, Modifiers::NONE);
+            panel.key(Key::Enter, Modifiers::NONE);
+            panel.frame();
+            assert!(panel.app().dialogs().unwrap().with(|host| host.is_open::<FindFontDialog>()), "Enter in the {name} list keeps the dialog open");
+            assert_ne!(state(&panel), before, "Enter applies the {name} entry");
+        }
     }
 
     /// `f`'s answer, read while the font menu held still: tests running alongside add fonts to
