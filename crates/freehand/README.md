@@ -18,7 +18,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Rectangles, including a corner radius, ovals (full ellipses; version 11 arcs as polylines), polygons and stars | closed paths |
 | Solid fills and strokes, dash patterns | solid paints and dash arrays. Caps stay butt and joins stay miter: the file stores a miter-like number and a 4-byte tail, and neither is a confirmed cap or join |
 | Linear gradients (`TaperedFillX` with a stop list) and radial gradients (`RadialFillX`) | linear and radial gradients, when a shown object uses them |
-| Text blocks (`TextColumn`, `TextInPath`, `TFOnPath`) | text, best effort: string, font name, size, box and colour |
+| Text blocks (`TextColumn`, `TextInPath`, `TFOnPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
 | Symbol instances | the symbol's artwork, with the instance matrix |
 
 Y-up page space is flipped so each page's top-left is the artboard's origin.
@@ -27,7 +27,8 @@ Y-up page space is flipped so each page's top-left is the artboard's origin.
 
 These are skipped or approximated. Each kind is named once in the warnings, with a count.
 
-Placed images (`ImageImport`, `SwfImport`) are left out. Tile fills are left unfilled. Pattern
+Files containing `TextEffs` or FreeHand 8 `ImageImport` currently return the unknown-record-size error.
+Other placed images (`ImageImport`, `SwfImport`) are left out. Tile fills are left unfilled. Pattern
 fills and pattern strokes become their solid colour. Procedure (custom) paints and PostScript
 paints become a solid colour. Lens fills become a flat colour (or nothing, for magnify and
 invert). Conic gradients become linear. Contour gradients become radial. Tapered gradients
@@ -78,6 +79,8 @@ decompressor diagnostic:
 * `the FreeHand file decompresses past the safety limit`
 * `the FreeHand file's data block runs past the end of the file`
 * `the FreeHand file is larger than can be read`
+* `the FreeHand file claims more objects than can be read`
+* `the FreeHand file claims more path geometry than can be read`
 * `the FreeHand file claims more entries than can be read`
 * `the FreeHand file has a record whose size is not known`
 * `unsupported FreeHand version {n}: VectorCraft opens FreeHand 8 to MX (11); open it in a newer FreeHand and save, or export it as EPS, PDF or AI`
@@ -126,19 +129,18 @@ inspecting existing files locally. All fixtures checked into this repository are
   cargo +nightly fuzz run synth -- -max_total_time=60 -rss_limit_mb=2048 -timeout=10
   ```
 
-  Seeds are not stored in git. `FREEHAND_SEED_DIR=/path cargo test -p vectorcraft-freehand -- --ignored write_fuzz_seeds`
-  writes the synthetic fixtures into that directory. Copy them into `fuzz/corpus/read` or
-  `fuzz/corpus/synth` locally.
+  Run the seed command from the repository root. `FREEHAND_SEED_DIR=/path cargo test -p vectorcraft-freehand -- --ignored write_fuzz_seeds`
+  writes the synthetic fixtures into that directory. Use them in `crates/freehand/fuzz/corpus/read`. The `synth` target takes selector bytes as input.
 
 ## Safety limits
 
 Every size is checked before it is allocated (`Limits`): 64 MiB of input, 256 MiB decompressed,
-250_000 records, 8_192 dictionary names, 2_000_000 list entries and path nodes together,
+250_000 records, 8_192 dictionary names, 2_000_000 cumulative list and property entries and a separate cap of 2_000_000 path nodes,
 2_000_000 cubic segments of built path geometry, strings of at most 1_048_576 bytes. The
 inflated stream is capped before it grows. A child list spends its length from the object
 budget before it is walked, including a zero id and an entry the cycle or depth check then
 skips. A compound path's children spend the same object budget and the same geometry budget
-as any other path, before their points are allocated. The text budget covers expanded text,
+as any other path, before their points are allocated. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
 run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
 already read.
 Record-graph cycles,

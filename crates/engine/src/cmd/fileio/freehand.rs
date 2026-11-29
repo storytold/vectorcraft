@@ -183,9 +183,10 @@ impl Builder {
         }
         let first = text.runs.first()?;
         let mut obj = TextObject::point(Point::new(text.x, text.y), &first.text, style_of(first));
+        let [a, b, c, d] = text.axes;
+        obj.xf = kurbo::Affine::new([a, b, c, d, text.x, text.y]);
         obj.runs = text.runs.iter().map(|r| TextRun::new(r.text.clone(), style_of(r))).collect();
         if text.width > 0.5 && text.height > 0.5 && text.width.is_finite() && text.height.is_finite() {
-            obj.xf = kurbo::Affine::translate((text.x, text.y));
             obj.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, text.width, text.height)) };
         }
         Some(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Text(Box::new(obj)))))

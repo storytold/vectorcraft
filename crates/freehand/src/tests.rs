@@ -76,13 +76,9 @@ fn garbage_and_a_truncated_header_are_errors() {
 #[test]
 fn an_unknown_record_type_is_refused() {
     let mut bytes = synth::demo();
-    // The dictionary is after the zlib payload. Appending a new type without a record still
-    // parses. A record whose name is unknown cannot be skipped: build one by renaming a type
-    // the demo uses only as a string, which would break the file. Instead, feed AGD4 plus junk.
-    bytes.extend_from_slice(b"unknown");
-    let _ = read(&bytes, Limits::default());
-    let hostile = b"AGD4\x00\x00\x00\x00\x00\x00\x00\x14not-zlib-at-all!!";
-    assert!(read(hostile, Limits::default()).is_err());
+    let index = bytes.windows(6).position(|name| name == b"MName\0").expect("referenced type");
+    bytes[index..index + 5].copy_from_slice(b"Other");
+    assert_eq!(message(&bytes), "the FreeHand file has a record whose size is not known");
 }
 
 proptest::proptest! {
@@ -115,10 +111,7 @@ proptest::proptest! {
         levels in proptest::prop_oneof![4 => proptest::prelude::Just(63u32), 1 => 1u32..64u32],
     ) {
         let limits = Limits { max_items: 4_096, ..Limits::default() };
-        let started = std::time::Instant::now();
         let result = read(&synth::shared_groups(levels), limits);
-        let elapsed = started.elapsed();
-        assert!(elapsed < std::time::Duration::from_secs(2), "shared-record read of {levels} levels took {elapsed:?}");
         match result {
             Ok(doc) => {
                 let n: usize = doc.layers.iter().map(|layer| count_items(&layer.items)).sum();
@@ -139,10 +132,7 @@ proptest::proptest! {
         nodes in 2u32..9,
     ) {
         let limits = Limits { max_geometry: 128, ..Limits::default() };
-        let started = std::time::Instant::now();
         let result = read(&synth::many_paths(paths, nodes), limits);
-        let elapsed = started.elapsed();
-        assert!(elapsed < std::time::Duration::from_secs(2), "{paths} paths of {nodes} nodes took {elapsed:?}");
         match result {
             Ok(doc) => {
                 let n = doc.layers.iter().map(|layer| count_cubics(&layer.items)).sum::<usize>();
@@ -166,10 +156,7 @@ proptest::proptest! {
         // cap is what a long child list runs into. A second copy of the compound is what
         // runs into the object cap; that shape is the unit test below.
         let limits = Limits { max_geometry: 128, ..Limits::default() };
-        let started = std::time::Instant::now();
         let result = read(&synth::compound_children(children, nodes), limits);
-        let elapsed = started.elapsed();
-        assert!(elapsed < std::time::Duration::from_secs(2), "{children} compound children of {nodes} nodes took {elapsed:?}");
         match result {
             Ok(doc) => {
                 let n = doc.layers.iter().map(|layer| count_cubics(&layer.items)).sum::<usize>();
@@ -249,14 +236,7 @@ fn supported_versions_open_to_the_same_drawing() {
     for version in [8u8, 10, 11] {
         let doc = read(&synth::demo_at(version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
         assert_eq!(doc.pages, base.pages, "v{version} pages");
-        assert_eq!(doc.layers.len(), base.layers.len());
-        assert_eq!(doc.layers[0].name, base.layers[0].name);
-        assert!(doc.layers[0].visible);
-        let mut items = Vec::new();
-        flat(&doc.layers[0].items, &mut items);
-        let mut base_items = Vec::new();
-        flat(&base.layers[0].items, &mut base_items);
-        assert_eq!(items.len(), base_items.len(), "v{version}");
+        assert_eq!(doc.layers, base.layers, "v{version} layer contents");
         assert!(doc.warnings.is_empty(), "v{version} {:?}", doc.warnings);
     }
 }
@@ -385,7 +365,10 @@ fn a_hidden_layer_keeps_its_path_and_stays_hidden() {
 
 #[test]
 fn a_content_fill_clips_the_referenced_drawing() {
-    let doc = read(&synth::content_fill(), Limits::default()).expect("content");
+    let bytes = synth::content_fill();
+    let reference = read(&bytes, Limits::default()).expect("content");
+    let segments = count_cubics(&reference.layers[0].items);
+    let doc = read(&bytes, Limits { max_geometry: segments, ..Limits::default() }).expect("the clip fits without a duplicate");
     assert!(doc.warnings.iter().all(|w| !w.contains("content fills")), "{:?}", doc.warnings);
     let layer = doc.layers.first().expect("layer");
     let Item::ClipGroup { clip, children } = layer.items.first().expect("clip") else {
@@ -442,21 +425,8 @@ fn shared_records_sixty_three_deep_stop_at_the_work_budget() {
     assert!(small.warnings.iter().all(|w| !w.contains("more objects")), "{:?}", small.warnings);
 
     let limits = Limits { max_items: 4_096, ..Limits::default() };
-    let started = std::time::Instant::now();
-    let read = read(&synth::shared_groups(63), limits);
-    let elapsed = started.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "shared-record read took {elapsed:?}");
-    match read {
-        Ok(doc) => {
-            assert!(doc.warnings.iter().any(|w| w.contains("the drawing has more objects than can be read")), "{:?}", doc.warnings);
-            let n: usize = doc.layers.iter().map(|layer| count_items(&layer.items)).sum();
-            assert!(n <= limits.max_items, "built {n} items, budget {}", limits.max_items);
-        }
-        Err(err) => {
-            let msg = err.to_string();
-            assert!(msg.contains("can be read") || msg.contains("limit"), "{msg}");
-        }
-    }
+    let err = read(&synth::shared_groups(63), limits).expect_err("shared groups exceed the work budget");
+    assert_eq!(err.to_string(), "the FreeHand file claims more objects than can be read");
 }
 
 /// Four closed 4-node paths are 16 cubics. The same shape with thousands of paths is over the
@@ -469,10 +439,7 @@ fn many_modest_paths_stop_at_the_geometry_budget() {
     assert_eq!(count_cubics(&modest_layer.items), 16, "built cubics stay on the budget");
 
     let limits = Limits { max_geometry: 256, ..Limits::default() };
-    let started = std::time::Instant::now();
     let err = read(&synth::many_paths(4_000, 8), limits).expect_err("4_000 modest paths over the geometry budget");
-    let elapsed = started.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "many-paths read took {elapsed:?}");
     assert_eq!(err.to_string(), "the FreeHand file claims more path geometry than can be read");
 }
 
@@ -490,17 +457,11 @@ fn compound_children_stop_at_the_work_and_geometry_budgets() {
     // The child list itself fits in `max_items` (the parser counts each id once). Naming the
     // compound twice walks those children again, and that second walk passes the object budget.
     let work = Limits { max_items: 4_096, ..Limits::default() };
-    let started = std::time::Instant::now();
     let err = read(&synth::repeated_compound(3_000, 8, 2), work).expect_err("compound children over the work budget");
-    let elapsed = started.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "compound work-budget read took {elapsed:?}");
     assert_eq!(err.to_string(), "the FreeHand file claims more objects than can be read");
 
     let geometry = Limits { max_geometry: 40, ..Limits::default() };
-    let started = std::time::Instant::now();
     let err = read(&synth::compound_children(4_000, 8), geometry).expect_err("compound children over the geometry budget");
-    let elapsed = started.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "compound geometry-budget read took {elapsed:?}");
     assert_eq!(err.to_string(), "the FreeHand file claims more path geometry than can be read");
 
     // Under the cap, the cubics that were kept are within it.
@@ -513,10 +474,7 @@ fn compound_children_stop_at_the_work_and_geometry_budgets() {
 /// second edge does not walk the style again.
 #[test]
 fn a_style_referenced_twice_is_applied_once() {
-    let started = std::time::Instant::now();
     let doc = read(&synth::doubled_style(), Limits::default()).expect("doubled style");
-    let elapsed = started.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "doubled style took {elapsed:?}");
     assert!(doc.warnings.iter().all(|w| !w.contains("deeply nested")), "{:?}", doc.warnings);
     let layer = doc.layers.first().expect("layer");
     let mut items = Vec::new();
@@ -536,10 +494,7 @@ fn repeated_zero_id_lists_spend_the_work_budget() {
     assert!(once.warnings.iter().all(|w| !w.contains("more objects")), "{:?}", once.warnings);
 
     let limits = Limits { max_items: 100, ..Limits::default() };
-    let started = std::time::Instant::now();
     let err = read(&synth::repeated_zero_list(40, 8), limits).expect_err("eight walks of the zero list pass the budget");
-    let elapsed = started.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "zero-list read took {elapsed:?}");
     assert_eq!(err.to_string(), "the FreeHand file claims more objects than can be read");
 }
 

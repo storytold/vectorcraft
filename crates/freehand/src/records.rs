@@ -188,7 +188,7 @@ pub(crate) enum Rec {
 pub(crate) struct RawFile {
     pub version: u16,
     pub recs: Vec<Rec>,
-    pub names: Vec<String>,
+    pub names: Vec<std::rc::Rc<str>>,
     pub block_id: u32,
     pub props_id: u32,
     pub fallback: Option<(f64, f64)>,
@@ -203,7 +203,7 @@ impl RawFile {
         if id == 0 {
             return "";
         }
-        self.names.get(usize::try_from(id.saturating_sub(1)).unwrap_or(usize::MAX)).map(String::as_str).unwrap_or("")
+        self.names.get(usize::try_from(id.saturating_sub(1)).unwrap_or(usize::MAX)).map(AsRef::as_ref).unwrap_or("")
     }
 }
 
@@ -215,7 +215,7 @@ struct Ctx<'a, 'b> {
     items: usize,
 }
 
-pub(crate) fn parse(c: &mut Cur<'_>, types: &[String], version: u16, limits: &Limits) -> Result<Vec<Rec>, Error> {
+pub(crate) fn parse(c: &mut Cur<'_>, types: &[std::rc::Rc<str>], version: u16, limits: &Limits) -> Result<Vec<Rec>, Error> {
     c.set_max_id(types.len());
     let mut ctx = Ctx { c, version, limits, nodes: 0, items: 0 };
     let mut recs = Vec::new();
@@ -503,12 +503,7 @@ fn text_blok(x: &mut Ctx<'_, '_>) -> Result<String, Error> {
         if u == 0 {
             break;
         }
-        match u {
-            0x09 => units.push(u),
-            0x0B => units.push(u16::from(b'\n')),
-            0x01..=0x1F => {}
-            _ => units.push(u),
-        }
+        units.push(u);
     }
     x.c.pos = end;
     Ok(String::from_utf16_lossy(&units))

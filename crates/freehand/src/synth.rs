@@ -777,8 +777,12 @@ pub fn demo() -> Vec<u8> {
 /// The same drawing as [`demo`], stored with the layout of FreeHand `version` (8, 9, 10 or 11).
 pub fn demo_at(version: u8) -> Vec<u8> {
     let version = version.clamp(8, 11);
+    pack_at(&demo_records(version), 26, 25, version)
+}
+
+fn demo_records(version: u8) -> Vec<(&'static str, Vec<u8>)> {
     // Record ids are the 1-based positions in this list.
-    let records = vec![
+    vec![
         ("MName", mname("fill")),                                           // 1
         ("MName", mname("stroke")),                                         // 2
         ("MName", mname("pages")),                                          // 3
@@ -805,8 +809,7 @@ pub fn demo_at(version: u8) -> Vec<u8> {
         ("MList", list(&[23])),                                             // 24
         ("PropLst", prop_list(3, 24)),                                      // 25
         ("Block", block_at(22, version)),                                   // 26
-    ];
-    pack_at(&records, 26, 25, version)
+    ]
 }
 
 /// A shown layer and a hidden layer that still holds a path.
@@ -896,8 +899,19 @@ pub fn fuzz_file(input: &[u8]) -> Vec<u8> {
     // Other files of those shapes stay small so a mutated read at the default budget stays small.
     let many = if b(7) == 0 { 4_000 } else { u32::from(b(1) % 6).max(1) };
     let repeated = if b(8) == 0 { 4_000 } else { u32::from(b(1) % 6).max(1) };
+    // In structured mode vary a real transform and paint before encoding the container.
+    if b(2) % 5 == 0 {
+        let mut records = demo_records(version);
+        for (kind, bytes) in &mut records {
+            match *kind {
+                "Xform" => *bytes = xform_at(f64::from(b(3)), f64::from(b(4)), version),
+                "Color6" => *bytes = color6_at(u16::from(b(5)) * 257, u16::from(b(6)) * 257, u16::from(b(7)) * 257, version),
+                _ => {}
+            }
+        }
+        return pack_at(&records, 26, 25, version);
+    }
     let mut file = match b(2) % 5 {
-        0 => demo_at(version),
         1 => nested_groups(nest),
         2 => shared_groups(shared_levels),
         3 => many_paths(many, 8),
@@ -907,15 +921,14 @@ pub fn fuzz_file(input: &[u8]) -> Vec<u8> {
         return file;
     }
     let n = file.len();
-    // Record-count, id and node-count slots: poke the fuzzer's bytes into a few offsets.
+    // Exercise damage to the packed container separately.
     for i in 0..16 {
         let at = usize::from(b(3 + i)).wrapping_mul(17).wrapping_add(i * 13) % n;
         if let Some(slot) = file.get_mut(at) {
             *slot = b(20 + i);
         }
     }
-    // 16.16 bit patterns, including the quiet-NaN and infinity payloads of an IEEE float,
-    // written where a fixed-point value would sit.
+    // Also replace a four-byte window in the packed file.
     let patterns: [u32; 4] = [0x7fc0_0000, 0x7f80_0000, 0xff80_0000, 0x8000_0000];
     let which = patterns[usize::from(b(2) % 4)];
     let at = 12 + (usize::from(b(4)) % n.saturating_sub(16).max(1));

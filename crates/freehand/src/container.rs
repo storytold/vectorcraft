@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
+use std::rc::Rc;
 
 use flate2::read::ZlibDecoder;
 
@@ -19,7 +20,8 @@ pub struct Limits {
     /// Compressed file bytes read from the AGD block.
     pub max_input: usize,
     /// Decompressed record stream. Also the budget for expanded paragraph text,
-    /// run metadata and the storage needed to resolve UTF-16 offsets.
+    /// run metadata and the storage needed to resolve UTF-16 offsets. A separate allowance
+    /// of the same size covers layer labels, gradient stops and dash arrays.
     pub max_decompressed: usize,
     pub max_records: usize,
     pub max_dict: usize,
@@ -127,7 +129,7 @@ pub(crate) fn locate(bytes: &[u8]) -> Option<usize> {
         if payload > bytes.len().saturating_sub(pos) {
             return None;
         }
-        if op == 0x080A && magic_at(bytes, pos) {
+        if op == 0x080A && payload >= 4 && magic_at(bytes, pos) {
             return Some(pos);
         }
         pos += payload;
@@ -170,7 +172,7 @@ fn inflate(data: &[u8], max: usize) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-fn read_dict(c: &mut Cur<'_>, version: u16, limits: &Limits) -> Result<HashMap<u16, String>, Error> {
+fn read_dict(c: &mut Cur<'_>, version: u16, limits: &Limits) -> Result<HashMap<u16, Rc<str>>, Error> {
     let count = usize::from(c.u16()?);
     let _gap = c.u16()?;
     if count > limits.max_dict {
@@ -189,7 +191,7 @@ fn read_dict(c: &mut Cur<'_>, version: u16, limits: &Limits) -> Result<HashMap<u
             let _ = c.cstr(limits.max_string)?;
         }
         let text = String::from_utf8_lossy(name).into_owned();
-        names.entry(id).or_insert(text);
+        names.entry(id).or_insert_with(|| Rc::from(text));
     }
     Ok(names)
 }
@@ -258,7 +260,7 @@ pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
     types.try_reserve(rec_count).map_err(|_| Error::new("the FreeHand file claims more records than can be read"))?;
     for _ in 0..rec_count {
         let id = tail.u16()?;
-        let name = dict.get(&id).cloned().unwrap_or_else(|| format!("type {id}"));
+        let name = dict.get(&id).cloned().ok_or_else(crate::unknown_size)?;
         types.push(name);
     }
     // Anything after the list (a `FlateDecode` trailer, when present) is not the drawing.

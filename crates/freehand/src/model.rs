@@ -83,6 +83,8 @@ pub struct Text {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// Local right and down axes in document points, including scale and shear.
+    pub axes: [f64; 4],
     pub runs: Vec<TextRun>,
 }
 
@@ -135,7 +137,7 @@ pub fn read(bytes: &[u8], limits: Limits) -> Result<Document, Error> {
 
 fn build(raw: &RawFile, limits: &Limits) -> Result<Document, Error> {
     let mut b = Builder::new(raw, limits);
-    if raw.names.iter().any(|name| name == "PathTextLineInfo") {
+    if raw.names.iter().any(|name| name.as_ref() == "PathTextLineInfo") {
         b.note_once("placement of text on a path was left out");
     }
     let (pages, matrix) = b.pages()?;
@@ -162,6 +164,7 @@ struct Builder<'a> {
     budget: usize,
     /// Bytes still allowed for expanded text. Starts at `Limits::max_decompressed`.
     text_budget: usize,
+    attribute_bytes: usize,
     /// Cubic segments still allowed. Starts at `Limits::max_geometry`.
     geometry: usize,
     notes: BTreeMap<String, usize>,
@@ -185,6 +188,7 @@ impl<'a> Builder<'a> {
             budget: limits.max_items,
             // Expanded text, style runs and scratch storage, charged before allocation.
             text_budget: limits.max_decompressed,
+            attribute_bytes: limits.max_decompressed,
             // Cubic segments still allowed across every path and shape. A shared path
             // record is charged again each time its geometry is built.
             geometry: limits.max_geometry,
@@ -287,6 +291,7 @@ impl<'a> Builder<'a> {
     fn page_rects(&mut self) -> Result<Vec<[f64; 4]>, Error> {
         let Some(Rec::Pairs { pairs, .. }) = self.raw.get(self.raw.props_id) else { return Ok(Vec::new()) };
         let mut out = Vec::new();
+        let mut rectangles = HashMap::new();
         for (name, value) in pairs {
             if self.raw.text(*name) != "pages" {
                 continue;
@@ -294,9 +299,11 @@ impl<'a> Builder<'a> {
             let ids = self.list(*value);
             self.spend_work(ids.len())?;
             for &id in ids {
-                if let Some(Rec::Props(props)) = self.raw.get(id)
-                    && let Some(r) = page_rect(props)
-                {
+                let rect = rectangles.entry(id).or_insert_with(|| match self.raw.get(id) {
+                    Some(Rec::Props(props)) => page_rect(props),
+                    _ => None,
+                });
+                if let Some(r) = *rect {
                     out.push(r);
                 }
             }
@@ -314,13 +321,20 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn charge_attributes(&mut self, bytes: usize) -> Result<(), Error> {
+        self.attribute_bytes = self.attribute_bytes.checked_sub(bytes).ok_or_else(crate::entries)?;
+        Ok(())
+    }
+
     fn layer(&mut self, id: u32, matrix: Matrix) -> Result<Option<Layer>, Error> {
         let Some(Rec::Layer { elements, name, visibility }) = self.raw.get(id) else { return Ok(None) };
         let (elements, name, visibility) = (*elements, *name, *visibility);
         let visible = visibility == 3;
         let items = self.children(elements, matrix)?;
         let label = self.raw.text(name);
-        Ok(Some(Layer { name: if label.is_empty() { "Layer".into() } else { label.to_string() }, visible, locked: false, items }))
+        let label = if label.is_empty() { "Layer" } else { label };
+        self.charge_attributes(label.len())?;
+        Ok(Some(Layer { name: label.to_owned(), visible, locked: false, items }))
     }
 
     fn children(&mut self, list: u32, matrix: Matrix) -> Result<Vec<Item>, Error> {
@@ -461,7 +475,7 @@ impl<'a> Builder<'a> {
         if subpaths.is_empty() {
             return Ok(None);
         }
-        let (fill, stroke, contents) = self.paint(paint_style);
+        let (fill, stroke, contents) = self.paint(paint_style)?;
         let path = Path { subpaths, even_odd: even, fill, stroke };
         Ok(Some(self.with_content(path, true, contents, matrix)?))
     }
@@ -486,7 +500,7 @@ impl<'a> Builder<'a> {
             return Err("the FreeHand file claims more path geometry than can be read".into());
         }
         self.refund_geometry(segs - used);
-        let (fill, stroke, contents) = self.paint(style);
+        let (fill, stroke, contents) = self.paint(style)?;
         let path = Path { subpaths: vec![sub], even_odd, fill, stroke };
         Ok(Some(self.with_content(path, false, contents, matrix)?))
     }
@@ -517,7 +531,7 @@ impl<'a> Builder<'a> {
         if used == 0 {
             return Ok(None);
         }
-        let (fill, stroke, contents) = self.paint(style);
+        let (fill, stroke, contents) = self.paint(style)?;
         let path = Path { subpaths: vec![sub], even_odd, fill, stroke };
         Ok(Some(self.with_content(path, false, contents, matrix)?))
     }
@@ -535,20 +549,19 @@ impl<'a> Builder<'a> {
             self.note("content fills were left unfilled");
             return Ok(plain(path));
         }
-        // The clip is a second copy of the same cubics, and a stroked shape keeps a third.
-        let copies = 1 + usize::from(path.stroke.is_some());
-        self.charge_geometry(path_segments(&path).saturating_mul(copies))?;
-        let mut clip_path = path.clone();
-        clip_path.fill = Fill::None;
-        clip_path.stroke = None;
-        let clipped = Item::ClipGroup { clip: clip_path, children: art };
-        if path.stroke.is_some() {
-            let mut outline = path;
-            outline.fill = Fill::None;
-            Ok(Item::Group(vec![clipped, plain(outline)]))
+        let mut clip = path;
+        clip.fill = Fill::None;
+        let outline = if let Some(stroke) = clip.stroke.take() {
+            self.charge_geometry(path_segments(&clip))?;
+            Some(Path { subpaths: clip.subpaths.clone(), even_odd: clip.even_odd, fill: Fill::None, stroke: Some(stroke) })
         } else {
-            Ok(clipped)
-        }
+            None
+        };
+        let clipped = Item::ClipGroup { clip, children: art };
+        Ok(match outline {
+            Some(path) => Item::Group(vec![clipped, plain(path)]),
+            None => clipped,
+        })
     }
 
     fn symbol(&mut self, class: u32, local: Matrix, matrix: Matrix) -> Result<Vec<Item>, Error> {
@@ -568,13 +581,13 @@ impl<'a> Builder<'a> {
         let width = prop_num(&text.props, 0x140C).unwrap_or(0.0).abs();
         let height = prop_num(&text.props, 0x131C).unwrap_or(0.0).abs();
         let origin = apply(m, [left, top]);
-        let w = apply(m, [left + width, top]);
-        let h = apply(m, [left, top + height]);
         let runs = self.runs(text.text, text.attrs);
         if runs.iter().all(|r| r.text.is_empty()) {
             return None;
         }
-        Some(Item::Text(Text { x: origin[0], y: origin[1], width: dist(origin, w), height: dist(origin, h), runs }))
+        // Glyph and frame coordinates run downwards from the FreeHand box top.
+        let axes = [m[0], m[3], -m[1], -m[4]];
+        Some(Item::Text(Text { x: origin[0], y: origin[1], width, height, axes, runs }))
     }
 
     fn runs(&mut self, story: u32, defaults: u32) -> Vec<TextRun> {
@@ -593,7 +606,7 @@ impl<'a> Builder<'a> {
             let Some(Rec::Paragraph(p)) = self.raw.get(para) else { continue };
             let block = self.raw.text(p.block);
             let complete = if p.runs.is_empty() {
-                block.is_empty() || self.push_run(&mut out, defaults, block.len(), || block.to_owned())
+                block.is_empty() || self.push_run(&mut out, defaults, block.len(), || normalize_text(block.chars()))
             } else {
                 self.styled_runs(&mut out, block, &p.runs, defaults)
             };
@@ -623,7 +636,9 @@ impl<'a> Builder<'a> {
                 let style = if style == 0 { defaults } else { style };
                 // Each UTF-16 unit decodes to at most three UTF-8 bytes, including a
                 // replacement for an unpaired surrogate at a run boundary.
-                if !self.push_run(out, style, span.len().saturating_mul(3), || String::from_utf16_lossy(span)) {
+                if !self.push_run(out, style, span.len().saturating_mul(3), || {
+                    normalize_text(char::decode_utf16(span.iter().copied()).map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER)))
+                }) {
                     return false;
                 }
             }
@@ -636,7 +651,11 @@ impl<'a> Builder<'a> {
         if !self.spend_text(size_of::<TextRun>().saturating_add(font.len()).saturating_add(text_bytes)) {
             return false;
         }
-        out.push(TextRun { text: text(), font: font.to_owned(), size, color });
+        let text = text();
+        if text.is_empty() {
+            return true;
+        }
+        out.push(TextRun { text, font: font.to_owned(), size, color });
         true
     }
 
@@ -677,9 +696,21 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn paint(&mut self, style: u32) -> (Fill, Option<Stroke>, u32) {
+    fn paint(&mut self, style: u32) -> Result<(Fill, Option<Stroke>, u32), Error> {
         let (fill_id, stroke_id, contents) = self.styles(style);
-        (self.fill_of(fill_id), self.stroke_of(stroke_id), contents)
+        if let Some(Rec::Fill(FillRec::Linear { stops, .. } | FillRec::Radial { stops, .. })) = self.raw.get(fill_id) {
+            let count = match self.raw.get(*stops) {
+                Some(Rec::Stops(entries)) => entries.len().max(2),
+                _ => 2,
+            };
+            self.charge_attributes(count.saturating_mul(size_of::<Stop>()))?;
+        }
+        if let Some(Rec::Stroke(stroke)) = self.raw.get(stroke_id)
+            && let Some(Rec::Dashes(entries)) = self.raw.get(stroke.dashes)
+        {
+            self.charge_attributes(entries.len().saturating_mul(size_of::<f64>()))?;
+        }
+        Ok((self.fill_of(fill_id), self.stroke_of(stroke_id), contents))
     }
 
     fn styles(&mut self, style: u32) -> (u32, u32, u32) {
@@ -919,6 +950,17 @@ impl<'a> Builder<'a> {
     }
 }
 
+fn normalize_text(chars: impl Iterator<Item = char>) -> String {
+    chars
+        .filter_map(|c| match c {
+            '\u{000b}' => Some('\n'),
+            '\t' => Some(c),
+            '\u{0001}'..='\u{001f}' => None,
+            _ => Some(c),
+        })
+        .collect()
+}
+
 /// FreeHand's angle is counterclockwise from +x in y-up space. After the page flip that is the
 /// same angle [`vectorcraft_color::GradientGeom::fit`] uses (0 = +x, positive toward the top).
 fn gradient_angle(fh_deg: f64) -> f64 {
@@ -999,11 +1041,6 @@ fn mul(a: Matrix, b: Matrix) -> Matrix {
 
 fn apply(m: Matrix, p: [f64; 2]) -> [f64; 2] {
     [m[0] * p[0] + m[1] * p[1] + m[2], m[3] * p[0] + m[4] * p[1] + m[5]]
-}
-
-fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
-    let d = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
-    if d.is_finite() { d } else { 0.0 }
 }
 
 /// Cubics a path of `node_count` points will allocate: one per step, plus the closing step.
@@ -1306,8 +1343,8 @@ mod tests {
         let file = RawFile {
             version: 11,
             recs: vec![
-                Rec::Str("a😀bc".into()),
-                Rec::Paragraph(ParaRec { block: 1, runs: vec![(3, 0), (0, 0), (0, 0), (5, 0)] }),
+                Rec::Str("a\u{001f}😀bc".into()),
+                Rec::Paragraph(ParaRec { block: 1, runs: vec![(4, 0), (0, 0), (0, 0), (6, 0)] }),
                 Rec::Story { paras: vec![2, 2] },
             ],
             names: Vec::new(),
@@ -1319,5 +1356,27 @@ mod tests {
         let mut builder = Builder::new(&file, &limits);
         let runs = builder.runs(3, 0);
         assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["a😀", "bc\n", "a😀", "bc"]);
+    }
+    #[test]
+    fn transformed_text_keeps_its_local_frame_and_both_axes() {
+        let file = RawFile {
+            version: 11,
+            names: Vec::new(),
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            recs: vec![Rec::Str("Ink".into()), Rec::Paragraph(crate::records::ParaRec { block: 1, runs: vec![] }), Rec::Story { paras: vec![2] }],
+        };
+        let column = crate::records::TextRec {
+            xform: 0,
+            text: 3,
+            attrs: 0,
+            props: vec![Prop { kind: 0, id: 0x140C, num: 90 << 16 }, Prop { kind: 0, id: 0x131C, num: 60 << 16 }],
+        };
+        let matrix = [0.0, -2.0, 30.0, -1.0, 0.5, 40.0];
+        let mut builder = Builder::new(&file, &Limits::default());
+        let Some(Item::Text(t)) = builder.text_item(&column, matrix) else { panic!("text") };
+        let corner = [t.x + t.axes[0] * t.width + t.axes[2] * t.height, t.y + t.axes[1] * t.width + t.axes[3] * t.height];
+        assert_eq!(corner, apply(matrix, [90.0, -60.0]));
     }
 }
