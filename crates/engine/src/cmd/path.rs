@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Direction Handles",
             [],
             None,
-            "{handles: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...], dx, dy, independent?: bool} move several direction handles by (dx, dy) as one undo step; an anchor with one handle listed moves it as path.setHandle does (a smooth anchor turns its other handle in line at its own length), and an anchor with both handles listed moves both and becomes a corner; independent (default false) makes every listed handle's anchor a corner and leaves its other handle; a handle listed twice moves once; an empty list, a missing or unknown path, subpath or anchor, or a which other than \"in\" or \"out\" is refused",
+            "{handles: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...], dx, dy, independent?: bool} move several direction handles by (dx, dy) as one undo step; an anchor with one handle listed moves it as path.setHandle does (a smooth anchor turns its other handle in line at its own length), and an anchor with both handles listed moves both and becomes a corner; independent (default false) makes every listed handle's anchor a corner and leaves its other handle; a handle listed twice moves once; a move by 0, 0 changes only the anchors it makes corners, so a live shape with no such anchor stays live and one with such an anchor becomes a plain path, and with none it changes nothing and records no undo step; an empty list, a missing or unknown path, subpath or anchor, or a which other than \"in\" or \"out\" is refused",
             has_doc,
             move_handles
         ),
@@ -643,8 +643,9 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A move by nothing changes only the kind of anchors that become corners: those with both
     // handles listed, or every listed one with `independent`.
+    // The other anchors are left out, so a live shape that only they lie on is not expanded.
     if d == Vec2::ZERO {
-        let corners = anchors.iter().any(|(&(id, si, ai), &(inn, out))| {
+        anchors.retain(|&(id, si, ai), &mut (inn, out)| {
             (independent || (inn && out))
                 && doc
                     .node(id)
@@ -652,7 +653,7 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
                     .and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai))
                     .is_some_and(|a| a.kind != AnchorKind::Corner)
         });
-        if !corners {
+        if anchors.is_empty() {
             return ok();
         }
     }

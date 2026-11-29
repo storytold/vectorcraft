@@ -8029,8 +8029,10 @@ same way for a blend's spine point; without `handle` it is refused. These rules 
 on one path or several, by the same offset as one undo step. An anchor with one handle listed places it as
 `path.setHandle` does, so a smooth anchor turns its other handle in line at its own length; an anchor with both handles
 listed moves both and becomes a corner. `independent: true` makes the anchor of every listed handle a corner and leaves
-its other handle where it is. A handle listed twice moves once, and a move by 0, 0 that makes no anchor a corner leaves
-the document as it is and records no undo step. An empty or missing `handles`, a `which` other than `"in"` or `"out"`,
+its other handle where it is. A handle listed twice moves once. A move by 0, 0 changes only the anchors it makes corners, so a live
+shape whose listed anchors need no change stays live, and a live shape with an anchor it makes a corner becomes a plain
+path; when it makes no anchor a corner it leaves the document as it is
+and records no undo step. An empty or missing `handles`, a `which` other than `"in"` or `"out"`,
 an object that is not a path, a missing subpath or anchor, a `dx` or `dy` that is missing, not a number or 1e9 pt or
 more in size, and an `independent` that is not true or false are refused, and the document does not change. With Direct
 Selection, a click on the end of a direction handle of a path picks that handle, a Shift-click adds it to the picked
