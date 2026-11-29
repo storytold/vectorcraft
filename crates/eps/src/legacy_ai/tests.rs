@@ -2910,3 +2910,30 @@ fn graphs_the_records_cant_keep_are_written_as_their_art() {
         assert_eq!(paths(&read.document), paths(&doc), "{what}: the graph's art is kept");
     }
 }
+
+/// A legacy file with a colorized image mask that another app wrote (its program isn't
+/// VectorCraft's, so its layers are checked against the page it prints) comes in from its layers:
+/// the page's image mask is a plain image, which the check draws as smoothly as the layers'
+/// black-and-white colorized image, though the canvas keeps that one's pixels hard.
+#[test]
+fn a_colorized_image_mask_from_another_app_comes_in_from_its_layers() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.layers.clear();
+    let layer = doc.add_layer(Some("Art"));
+    let paint = Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0));
+    let mask: Vec<u8> = "1001011001101001".bytes().map(|b| if b == b'1' { 0 } else { 255 }).collect();
+    let bitmap = colorized_image(&mut doc, (8, 2), mask, &paint, (10.0, 10.0));
+    doc.insert(Some(layer), usize::MAX, bitmap).unwrap();
+    let text = String::from_utf8(write(&doc).bytes).unwrap();
+    let own = format!("%%DocumentSuppliedResources: procset {PROCSET}\n");
+    assert!(text.contains(&own), "{text}");
+    let read = crate::import(text.replace(&own, "").as_bytes()).unwrap();
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    let mut found = vec![];
+    read.document.walk(|n| {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            found.push(n.extras().colorize.as_deref().cloned());
+        }
+    });
+    assert_eq!(found, [Some(paint)]);
+}

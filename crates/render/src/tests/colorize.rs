@@ -656,8 +656,8 @@ fn blended(out: &Rendered) -> usize {
 
 /// A black-and-white image colorized by a fill (a 1-bit image mask) keeps hard pixels drawn
 /// larger than its pixels, as PDF export asks viewers to: smoothing would show grey edges a
-/// screen print can't hold. A colorized image with grey pixels, and an image that isn't
-/// colorized, are still smoothed.
+/// screen print can't hold. A colorized image with grey pixels, an image that isn't colorized,
+/// and any image drawn without [`RenderOptions::hard_image_masks`] are still smoothed.
 #[test]
 fn a_black_and_white_colorized_image_keeps_hard_pixels() {
     let blue = Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
@@ -673,6 +673,10 @@ fn a_black_and_white_colorized_image_keeps_hard_pixels() {
             assert_eq!(blended(&out), 0, "{what}, mips {image_mips}, kept pixels: blue, then the band");
         }
     }
+    // Without hard image masks (the import's page checks), smoothed as other images are.
+    let opts = RenderOptions { hard_image_masks: false, ..Default::default() };
+    let out = Renderer::new().render(&doc(ImageBlob::new("image/png", gray_png()), blue.clone()), 40, 20, Affine::IDENTITY, &opts);
+    assert!(blended(&out) >= 4, "hard image masks off: smoothed");
     let gray = ImageBlob::new("image/png", gray_png_of(2, 1, vec![64, 255]));
     let out = Renderer::new().render(&doc(gray, blue), 40, 20, Affine::IDENTITY, &RenderOptions::default());
     assert!(blended(&out) >= 4, "a grey pixel: smoothed");

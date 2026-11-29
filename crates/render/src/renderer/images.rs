@@ -149,6 +149,7 @@ impl Renderer {
             pending = kept.is_none() && !self.noted_undecodable(f.doc, &im.key, im.pixels.as_deref());
             // The full pixels drawn: nothing is scanned here, a full frame's answer is used.
             if tint.is_some()
+                && f.opts.hard_image_masks
                 && let Some(pm) = &kept
                 && let Some((key, size)) = self.image_key(f.doc, &im.key, im.pixels.as_deref(), outline)
                 && size == (pm.width(), pm.height())
@@ -180,7 +181,7 @@ impl Renderer {
                 // Shrunk first, so what is made of the pixels below is made of the ones drawn: a
                 // 141-megapixel photo is separated at the size it shows, not at its own (#4155).
                 let (key, pm) = if mips { image_mip(key, pm, unit) } else { (key, pm) };
-                bilevel = tint.is_some() && key.mip == 0 && images::bilevel(&full, true);
+                bilevel = tint.is_some() && f.opts.hard_image_masks && key.mip == 0 && images::bilevel(&full, true);
                 let blob = f.doc.image_blob(im);
                 // Zoomed in on it, only the tiles in view.
                 if let Some(window) = in_view(f, im, &key, &pm, outline, tint) {
