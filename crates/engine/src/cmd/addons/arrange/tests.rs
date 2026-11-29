@@ -368,6 +368,43 @@ fn match_scales_strokes_as_asked() {
     assert!(near(bounds(&s, a), (-5.0, -5.0, 20.0, 20.0)), "{:?}", bounds(&s, a));
 }
 
+/// Running `cmd` with Scale Strokes & Effects on doubles the 2 pt stroke of a 10 pt square, and
+/// replaying its journal entry after the preference is turned off scales the stroke the same way.
+fn replays_the_stroke_scaling_it_ran_with(cmd: &str, p: Value) {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let b = rect(&mut s, 100.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, b]);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 2})).unwrap();
+    let weight = |s: &Session| s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width();
+    s.execute("prefs.set", &json!({"key": "scaleStrokes", "value": true})).unwrap();
+    s.execute(cmd, &p).unwrap();
+    assert!((weight(&s) - 4.0).abs() < 1e-9, "{cmd}: {}", weight(&s));
+    let (id, q) = s.journal.last().unwrap().clone();
+    assert_eq!(id, cmd);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("prefs.set", &json!({"key": "scaleStrokes", "value": false})).unwrap();
+    select(&mut s, &[a, b]);
+    s.execute(&id, &q).unwrap();
+    assert!((weight(&s) - 4.0).abs() < 1e-9, "{cmd} replayed: {}", weight(&s));
+}
+
+#[test]
+fn match_replays_with_the_stroke_scaling_it_ran_with() {
+    replays_the_stroke_scaling_it_ran_with("addon.arrange.match", json!({"size": "both"}));
+}
+
+#[test]
+fn set_size_of_each_replays_with_the_stroke_scaling_it_ran_with() {
+    replays_the_stroke_scaling_it_ran_with("addon.arrange.size", json!({"width": 20, "height": 20}));
+}
+
+#[test]
+fn swap_replays_with_the_stroke_scaling_it_ran_with() {
+    replays_the_stroke_scaling_it_ran_with("addon.arrange.swap", json!({"size": true}));
+}
+
 #[test]
 fn match_refuses_bad_params() {
     let mut s = session();
