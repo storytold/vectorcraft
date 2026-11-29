@@ -2835,10 +2835,18 @@ throws a `TypeError`, since that engine was made without the ECMAScript 2015 bui
 an engine that `#targetengine` keeps reads each run the way that run's script does. A `.js` script also has the
 globals `Proxy`, with `Proxy.revocable`, and `Reflect` (https://262.ecma-international.org/11.0/, sections 9.5, 26.1
 and 26.2), with string property names. A trap is a script call: it takes fuel and counts against the limit on nested calls,
-the copy of the property name it is given counts against the heap limit, and
+the copy of the property name it is given and the names retained during a `for-in` prototype walk count against the heap limit, and
 a trap result that breaks one of the proxy invariants, or any operation on a revoked proxy, throws a `TypeError`. A
 proxy in a command's params throws a `TypeError` without running its traps. An engine that `#targetengine` keeps gets
-`Proxy` and `Reflect` at its first `.js` run and keeps them for later `.jsx` runs. A
+`Proxy` and `Reflect` at its first `.js` run and keeps them for later `.jsx` runs.
+An empty-handler proxy forwards construction of built-ins, including `Map` and typed arrays, and reads
+the proxy's `prototype` for the constructed object. `Object.freeze`, `Object.seal`, `Object.isFrozen`
+and `Object.isSealed` throw `TypeError` for a proxy when it or any of its proxy targets has symbol properties.
+`Reflect.set` and a write a proxy forwards return false when the lookup reaches a module namespace
+object before it finds the property. `Reflect.getOwnPropertyDescriptor`
+and forwarded proxy descriptors throw `ReferenceError` for an uninitialized namespace export.
+The function returned as `Proxy.revocable(...).revoke` has an own empty-string `name` and a `length` of zero;
+both properties are nonwritable, nonenumerable and configurable. A
 `.jsx` file and a `source` string read ES5.1 only, and the ECMAScript 2015 forms are syntax errors there; there
 `yield` is a name like any other. A `.js` file
 `.jsx` file and a `source` string read ES5.1 when run as scripts. With `module: true`, they run as modules and

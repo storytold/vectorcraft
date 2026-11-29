@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::object::{from_prop, names_array, to_desc};
 use super::{arg, data, method, native};
-use crate::heap::{Class, Func, HIDDEN, NativeKind, OBJECT_BYTES, OPEN, ObjId, Object, Prop, key};
+use crate::heap::{CONFIGURABLE, Class, Func, HIDDEN, NativeKind, OBJECT_BYTES, OPEN, ObjId, Object, Prop, key};
 use crate::interp::{Desc, Interp, JsResult};
 use crate::proxy::desc_values;
 use crate::value::Value;
@@ -78,7 +78,8 @@ fn revocable(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult
         let proto = interp.intrinsics.function_proto;
         let class = Class::Function(Func::Bound { target: inner, this: Value::Object(p), args: Rc::from(Vec::new()) });
         let f = interp.heap.alloc_object(Object::new(class, Some(proto)));
-        interp.define(f, key("length"), Prop::Data { value: Value::Number(0.0), flags: 0 })?;
+        interp.define(f, key("length"), Prop::Data { value: Value::Number(0.0), flags: CONFIGURABLE })?;
+        interp.define(f, key("name"), Prop::Data { value: Value::String(crate::value::Str::from("")), flags: CONFIGURABLE })?;
         let result = interp.new_object();
         interp.define(result, key("proxy"), Prop::Data { value: Value::Object(p), flags: OPEN })?;
         interp.define(result, key("revoke"), Prop::Data { value: Value::Object(f), flags: OPEN })?;
@@ -174,7 +175,7 @@ fn get(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value
 /// `Reflect.getOwnPropertyDescriptor(target, propertyKey)` (section 26.1.6).
 fn get_own_property_descriptor(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let o = target(interp, args, "getOwnPropertyDescriptor")?;
-    interp.with_key(&arg(args, 1), |interp, k| match interp.get_own_property(o, &k)? {
+    interp.with_key(&arg(args, 1), |interp, k| match interp.own_property(o, &k)? {
         Some(p) => from_prop(interp, &p),
         None => Ok(Value::Undefined),
     })

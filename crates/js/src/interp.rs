@@ -1824,6 +1824,31 @@ impl Interp {
         Ok(self.lookup_on(id, k)?.1)
     }
 
+    pub(crate) fn lookup_for_set(&self, id: ObjId, k: &[u16]) -> JsResult<Option<Lookup>> {
+        let mut cur = Some(id);
+        let mut steps = 0usize;
+        while let Some(o) = cur {
+            if self.is_proxy(o) {
+                return Ok(Some(Lookup::Proxy(o)));
+            }
+            if matches!(self.object(o)?.class, Class::ModuleNamespace(_)) {
+                return Ok(None);
+            }
+            if let Some(p) = self.ordinary_own_property(o, k)? {
+                return Ok(Some(Lookup::Found(p)));
+            }
+            if crate::builtins::binary::typed_key(self, o, k).is_some() {
+                break;
+            }
+            cur = self.object(o)?.proto;
+            steps += 1;
+            if steps > 1_000_000 {
+                return internal("prototype chain too long");
+            }
+        }
+        Ok(Some(Lookup::Missing))
+    }
+
     /// [`Self::lookup`], with the object the search stopped at: the one that has the property, or
     /// the proxy.
     fn lookup_on(&self, id: ObjId, k: &[u16]) -> JsResult<(ObjId, Lookup)> {
@@ -2300,22 +2325,15 @@ impl Interp {
             Some(Prop::Accessor { set: None, .. }) => return self.reject(throw, &k, "it has only a getter"),
             None => {}
         }
-        // A write that reaches a module namespace object on the prototype chain, before any proxy,
-        // is refused there too: its [[Set]] returns false for every key.
         let proto = self.object(id)?.proto;
-        let mut cur = proto;
-        let mut steps = 0usize;
-        while let Some(o) = cur.filter(|&o| !self.is_proxy(o)) {
-            if matches!(self.object(o)?.class, Class::ModuleNamespace(_)) {
-                return self.reject(throw, &k, "a module namespace object is read-only");
-            }
-            cur = self.object(o)?.proto;
-            steps += 1;
-            if steps > 1_000_000 {
-                return internal("prototype chain too long");
-            }
-        }
-        let inherited = match proto.map(|p| self.lookup(p, &k)).transpose()? {
+        let lookup = match proto {
+            Some(p) => match self.lookup_for_set(p, &k)? {
+                Some(found) => Some(found),
+                None => return self.reject(throw, &k, "a module namespace object is read-only"),
+            },
+            None => None,
+        };
+        let inherited = match lookup {
             Some(Lookup::Proxy(p)) => {
                 if !self.set_with_receiver(p, k.clone(), v, &Value::Object(id))? {
                     return self.reject(throw, &k, "the proxy did not set it");
@@ -3179,16 +3197,21 @@ impl Interp {
     /// whose descriptor trap gives `undefined` does not hide the same name further up the chain.
     fn enumerable_keys_from(&mut self, id: ObjId, slot: usize) -> JsResult<Vec<Key>> {
         let mut seen = std::collections::HashSet::new();
+        let mut held = HeldBytes::new(self);
         let mut out = Vec::new();
         let mut cur = Some(id);
         while let Some(o) = cur {
             if self.is_proxy(o) {
-                for k in self.own_keys(o)? {
+                let keys = self.own_keys(o)?;
+                let mut listed = HeldBytes::new(self);
+                listed.add(self, keys.iter().fold(0usize, |bytes, k| bytes.saturating_add(string_bytes(k.len()) + KEY_ENTRY_BYTES)))?;
+                for k in keys {
                     self.use_fuel()?;
                     if seen.contains(&k) {
                         continue;
                     }
                     let Some(p) = self.get_own_property(o, &k)? else { continue };
+                    held.add(self, string_bytes(k.len()).saturating_add(2 * KEY_ENTRY_BYTES))?;
                     seen.insert(k.clone());
                     if p.enumerable() {
                         out.push(k);
@@ -3212,17 +3235,27 @@ impl Interp {
                 for i in 0..len {
                     self.use_fuel()?;
                     let k = index_key(u32::try_from(i).unwrap_or(u32::MAX));
-                    if seen.insert(k.clone()) {
+                    if !seen.contains(&k) {
+                        held.add(self, string_bytes(k.len()).saturating_add(2 * KEY_ENTRY_BYTES))?;
+                        seen.insert(k.clone());
                         out.push(k);
                     }
                 }
             }
-            if is_array {
+            if is_array && !seen.contains(&key("length")) {
+                held.add(self, string_bytes(6) + KEY_ENTRY_BYTES)?;
                 seen.insert(key("length"));
             }
             for _ in 0..self.object(o)?.props.len() {
                 self.use_fuel()?;
             }
+            let retained = self
+                .object(o)?
+                .props
+                .iter()
+                .filter(|(k, _)| !seen.contains(*k))
+                .fold(0usize, |bytes, (k, _)| bytes.saturating_add(string_bytes(k.len()) + 2 * KEY_ENTRY_BYTES));
+            held.add(self, retained)?;
             let obj = self.object(o)?;
             for (k, p) in obj.props.iter() {
                 if seen.insert(k.clone()) && p.enumerable() {

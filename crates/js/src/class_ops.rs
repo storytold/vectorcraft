@@ -304,7 +304,7 @@ impl Interp {
             Some(Func::Native { f: native, constructor: true, name, .. }) => {
                 // `Proxy` does not read `new.target` (section 26.2.1.1).
                 let subclass = nt != callee && name != "Proxy";
-                if subclass && !self.subclassable(callee)? {
+                if subclass && self.unwrapped_proxy_target(nt)? != callee && !self.subclassable(callee)? {
                     return Err(self.type_error("this built-in cannot be subclassed"));
                 }
                 let intrinsic = match self.get_own_property(callee, &key("prototype"))? {

@@ -190,6 +190,10 @@ fn a_revoked_proxy_refuses_every_operation() {
     truth(
         "var r = Proxy.revocable(function () {}, {});
          var p = r.proxy;
+         var name = Object.getOwnPropertyDescriptor(r.revoke, 'name');
+         var length = Object.getOwnPropertyDescriptor(r.revoke, 'length');
+         var descriptors = name.value === '' && !name.writable && !name.enumerable && name.configurable &&
+             length.value === 0 && !length.writable && !length.enumerable && length.configurable;
          r.revoke();
          r.revoke();
          var ops = [
@@ -202,7 +206,7 @@ fn a_revoked_proxy_refuses_every_operation() {
          ];
          var all = true;
          for (var i = 0; i < ops.length; i++) all = all && type_error(ops[i]);
-         all && typeof p === 'function' && r.revoke.length === 0 && r.revoke() === undefined",
+         all && descriptors && typeof p === 'function' && r.revoke.length === 0 && r.revoke() === undefined",
     );
     // A trap that revokes its own proxy still has its target for the checks that follow.
     truth(
@@ -557,6 +561,134 @@ const FRESH_CHAIN: &str = "var hops = 0;
 
 fn walk_limits() -> Limits {
     Limits { heap_bytes: 4 << 20, ..Limits::default() }
+}
+
+#[test]
+fn non_enumerable_names_retained_from_proxy_prototypes_count_against_the_heap_limit() {
+    let setup = "var hops = 0;
+        var handler = {
+            ownKeys: function () { var k = 'x'; while (k.length < 65536) k += k; return [k + hops]; },
+            getOwnPropertyDescriptor: function () { return { value: 1, enumerable: false, configurable: true }; },
+            getPrototypeOf: function () { hops++; return hops < 80 ? new Proxy({}, handler) : null; }
+        };";
+    let control =
+        format!("{setup} var p = new Proxy({{}}, handler); while (p !== null) {{ Reflect.ownKeys(p); p = Reflect.getPrototypeOf(p); }} hops === 80");
+    assert_eq!(Realm::with_options(es_options(), walk_limits()).run(&control), Ok(JsValue::Bool(true)));
+    let src = format!("{setup} for (var k in new Proxy({{}}, handler)) {{}} hops");
+    assert_eq!(limit(&src, walk_limits()), LimitKind::Heap);
+}
+
+#[test]
+fn transparent_builtin_constructors_read_the_proxy_new_target_prototype() {
+    truth(
+        "var M = new Proxy(Map, {}), U = new Proxy(Uint8Array, {});
+         var m = new M(), u = new U(3);
+         m.set('x', 7); u[1] = 9;
+         var reads = 0;
+         var P = new Proxy(M, { get: function (t, k) { if (k === 'prototype') reads++; return t[k]; } });
+         var other = new P(); other.set('y', 8);
+         m.get('x') === 7 && u.length === 3 && u[1] === 9 &&
+             Object.getPrototypeOf(m) === Map.prototype && Object.getPrototypeOf(u) === Uint8Array.prototype &&
+             Object.getPrototypeOf(other) === Map.prototype && other.get('y') === 8 && reads === 1",
+    );
+}
+
+#[test]
+fn proxy_integrity_operations_reject_symbol_properties() {
+    truth(
+        "var s = Symbol('x'), t = {}; t[s] = 1;
+         var p = new Proxy(new Proxy(t, {}), {});
+         var freeze = type_error(function () { Object.freeze(p); });
+         var seal = type_error(function () { Object.seal(p); });
+         var extensible = Object.isExtensible(t);
+         Object.preventExtensions(t);
+         freeze && seal && extensible && type_error(function () { Object.isFrozen(p); }) &&
+             type_error(function () { Object.isSealed(p); }) && Object.getOwnPropertyDescriptor(t, s).writable",
+    );
+    truth(
+        "var p = new Proxy({}, {}); p[Symbol('x')] = 1;
+         type_error(function () { Object.freeze(p); }) && type_error(function () { Object.isFrozen(p); })",
+    );
+    truth(
+        "var p = new Proxy({}, { ownKeys: function () { p[Symbol('x')] = 1; return []; } });
+         type_error(function () { Object.freeze(p); })",
+    );
+}
+
+fn namespace_script(source: &str) -> Realm {
+    let mut realm = es();
+    assert!(realm.run("var out = false;").is_ok());
+    let mut load = |_: &str, _: &str| -> Result<crate::LoadedModule, crate::LoadError> {
+        Ok(crate::LoadedModule { key: "exports.mjs".into(), source: Some("export let x = 1;".into()) })
+    };
+    assert_eq!(realm.run_module("main.mjs", source, crate::ModuleLimits::default(), &mut load), Ok(JsValue::Undefined));
+    realm
+}
+
+#[test]
+fn assignment_stops_at_a_descriptor_before_a_namespace_prototype() {
+    let mut realm = namespace_script(
+        "import * as ns from './exports.mjs';
+         var middle = Object.create(ns), o = Object.create(middle), receiver;
+         Object.defineProperty(middle, 'x', { value: 2, writable: true });
+         Object.defineProperty(middle, 'saved', { value: 0, writable: true });
+         Object.defineProperty(middle, 'y', { set: function (v) { receiver = this; this.saved = v; } });
+         o.x = 3; o.y = 4;
+         var direct = o.x === 3 && ns.x === 1 && receiver === o && o.saved === 4;
+         var r = Object.create(middle);
+         out = direct && Reflect.set(middle, 'x', 5, r) && Reflect.set(middle, 'y', 6, r) &&
+             r.x === 5 && receiver === r && r.saved === 6;",
+    );
+    assert_eq!(realm.run("out"), Ok(JsValue::Bool(true)));
+}
+
+#[test]
+fn reflected_and_forwarded_namespace_writes_always_fail() {
+    let mut realm = es();
+    assert!(realm.run("var out = false;").is_ok());
+    let mut load = |_: &str, _: &str| -> Result<crate::LoadedModule, crate::LoadError> {
+        Ok(crate::LoadedModule { key: "exports.mjs".into(), source: Some("export let x = 1;".into()) })
+    };
+    let source = "import * as ns from './exports.mjs';
+        var targets = [ns, new Proxy(ns, {}), Object.create(ns)], r = {}, ok = true;
+        targets.forEach(function (t) {
+            ok = ok && !Reflect.set(t, 'x', 1) && !Reflect.set(t, 'missing', 2) &&
+                !Reflect.set(t, 'x', 1, r) && !Reflect.set(t, 'missing', 2, r);
+        });
+        out = ok && !('x' in r) && !('missing' in r) && ns.x === 1;";
+    assert_eq!(realm.run_module("main.mjs", source, crate::ModuleLimits::default(), &mut load), Ok(JsValue::Undefined));
+    assert_eq!(realm.run("out"), Ok(JsValue::Bool(true)));
+}
+
+#[test]
+fn reflected_and_forwarded_namespace_descriptors_preserve_the_temporal_dead_zone() {
+    let mut realm = es();
+    assert!(realm.run("var out = [];").is_ok());
+    let mut load = |_: &str, specifier: &str| -> Result<crate::LoadedModule, crate::LoadError> {
+        let (key, source) = if specifier == "main" {
+            ("main.mjs", None)
+        } else {
+            (
+                "cycle.mjs",
+                Some(
+                    "import * as ns from 'main';
+                var p = new Proxy(ns, {});
+                [function () { Reflect.getOwnPropertyDescriptor(ns, 'x'); },
+                 function () { Reflect.getOwnPropertyDescriptor(p, 'x'); },
+                 function () { Object.getOwnPropertyDescriptor(p, 'x'); }].forEach(function (f) {
+                    try { f(); out.push(false); } catch (e) { out.push(e instanceof ReferenceError); }
+                });"
+                    .into(),
+                ),
+            )
+        };
+        Ok(crate::LoadedModule { key: key.into(), source })
+    };
+    assert_eq!(
+        realm.run_module("main.mjs", "import './cycle.mjs'; export let x = 1;", crate::ModuleLimits::default(), &mut load),
+        Ok(JsValue::Undefined)
+    );
+    assert_eq!(realm.run("out.join()"), Ok(JsValue::String("true,true,true".into())));
 }
 
 #[test]

@@ -41,6 +41,14 @@ impl Interp {
         }
     }
 
+    pub(crate) fn unwrapped_proxy_target(&mut self, mut id: ObjId) -> JsResult<ObjId> {
+        while let Some(target) = self.symbol_lookup_target(id)? {
+            self.use_fuel()?;
+            id = target;
+        }
+        Ok(id)
+    }
+
     fn proxy_data(&self, id: ObjId) -> Option<ProxyData> {
         match self.heap.object(id).map(|o| &o.class) {
             Some(Class::Proxy(p)) => Some(**p),
@@ -229,13 +237,13 @@ impl Interp {
     /// [[GetOwnProperty]] of a proxy (section 9.5.5).
     pub(crate) fn proxy_get_own_property(&mut self, p: ObjId, k: &Key) -> JsResult<Option<Prop>> {
         self.proxy_op(p, "read a property of", &[Value::String(Str::from_rc(k.clone()))], |i, target, handler| {
-            let Some(trap) = i.proxy_trap(handler, "getOwnPropertyDescriptor")? else { return i.get_own_property(target, k) };
+            let Some(trap) = i.proxy_trap(handler, "getOwnPropertyDescriptor")? else { return i.own_property(target, k) };
             let name = i.key_value(k)?;
             let result = i.call_trap(&trap, handler, &[Value::Object(target), name])?;
             if !matches!(result, Value::Object(_) | Value::Undefined) {
                 return Err(i.invariant("getOwnPropertyDescriptor", "returned a value that is neither an object nor undefined"));
             }
-            let target_prop = i.get_own_property(target, k)?;
+            let target_prop = i.own_property(target, k)?;
             if matches!(result, Value::Undefined) {
                 let Some(current) = target_prop else { return Ok(None) };
                 if !current.configurable() {
@@ -495,7 +503,8 @@ impl Interp {
                 return Ok(true);
             }
         }
-        let own = match self.lookup(o, &k)? {
+        let Some(found) = self.lookup_for_set(o, &k)? else { return Ok(false) };
+        let own = match found {
             Lookup::Proxy(p) => return self.proxy_set(p, &k, &v, receiver),
             Lookup::Found(prop) => prop,
             Lookup::Missing => Prop::Data { value: Value::Undefined, flags: OPEN },
