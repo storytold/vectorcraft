@@ -190,7 +190,7 @@ fn get_prototype_of(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> J
 /// `Reflect.has(target, propertyKey)` (section 26.1.8).
 fn has(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let o = target(interp, args, "has")?;
-    interp.with_key(&arg(args, 1), |interp, k| interp.has_property(o, &k)).map(Value::Bool)
+    interp.with_key(&arg(args, 1), |interp, k| interp.has_property_indexed(o, &k)).map(Value::Bool)
 }
 
 /// `Reflect.isExtensible(target)` (section 26.1.9).

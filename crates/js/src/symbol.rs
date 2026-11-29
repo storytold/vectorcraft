@@ -315,7 +315,8 @@ impl Interp {
         self.reject(true, &name, why)
     }
 
-    pub(crate) fn get_own_sym(&self, id: ObjId, k: &Sym) -> JsResult<Option<Prop>> {
+    pub(crate) fn get_own_sym(&mut self, id: ObjId, k: &Sym) -> JsResult<Option<Prop>> {
+        self.symbol_lookup_target(id)?;
         Ok(self.object(id)?.syms.as_ref().and_then(|m| m.get(k)).cloned())
     }
 
@@ -364,6 +365,7 @@ impl Interp {
 
     /// Adds or replaces an own property directly, keeping the heap estimate.
     pub(crate) fn define_sym(&mut self, id: ObjId, k: Sym, prop: Prop) -> JsResult<()> {
+        self.symbol_lookup_target(id)?;
         let o = self.object_mut(id)?;
         if o.syms.get_or_insert_with(Box::default).insert(k, prop) {
             self.heap.bytes = self.heap.bytes.saturating_add(PROP_BYTES);
@@ -488,6 +490,7 @@ impl Interp {
     /// An object's own Symbol keys in the order they were added. Each takes a unit of fuel, and
     /// the heap for the list is checked first.
     pub(crate) fn own_symbols(&mut self, id: ObjId) -> JsResult<Vec<Sym>> {
+        self.symbol_lookup_target(id)?;
         let count = self.object(id)?.syms.as_ref().map_or(0, |m| m.len());
         self.reserve_heap(count.saturating_mul(16))?;
         for _ in 0..count {

@@ -19,7 +19,7 @@ use crate::builtins::object::{from_desc, to_desc};
 use crate::heap::{
     CONFIGURABLE, Class, ENUMERABLE, Key, OBJECT_BYTES, OPEN, ObjId, Object, PROP_BYTES, PROXY_BYTES, Prop, ProxyData, WRITABLE, key, string_bytes,
 };
-use crate::interp::{Abrupt, Desc, ErrorType, HeldBytes, Interp, JsResult, KEY_ENTRY_BYTES, ProxyCall, SetLookup, merge_desc, same_value};
+use crate::interp::{Abrupt, Desc, ErrorType, HeldBytes, HeldKeys, Interp, JsResult, KEY_ENTRY_BYTES, ProxyCall, SetLookup, merge_desc, same_value};
 use crate::value::{Str, Value, index_key};
 
 /// The most names an `ownKeys` trap may give.
@@ -112,7 +112,11 @@ impl Interp {
 
     /// Calls the trap with the handler as `this`, keeping its result rooted.
     fn call_trap(&mut self, trap: &Value, handler: ObjId, args: &[Value]) -> JsResult<Value> {
-        let v = self.call(trap, &Value::Object(handler), args)?;
+        let mark = self.temp_roots.len();
+        self.temp_roots.extend(args.iter().cloned());
+        let result = self.call(trap, &Value::Object(handler), args);
+        self.temp_roots.truncate(mark);
+        let v = result?;
         self.temp_roots.push(v.clone());
         Ok(v)
     }
@@ -296,7 +300,7 @@ impl Interp {
             if !i.call_trap(&trap, handler, &[Value::Object(target), name, desc_obj])?.truthy() {
                 return Ok(false);
             }
-            let target_prop = i.get_own_property(target, k)?;
+            let target_prop = i.own_property(target, k)?;
             let extensible = i.is_extensible(target)?;
             let setting_config_false = desc.configurable == Some(false);
             let Some(current) = target_prop else {
@@ -328,10 +332,10 @@ impl Interp {
     /// [[HasProperty]] of a proxy (section 9.5.7).
     pub(crate) fn proxy_has(&mut self, p: ObjId, k: &Key) -> JsResult<bool> {
         self.proxy_op(p, "test a property of", &[Value::String(Str::from_rc(k.clone()))], |i, target, handler| {
-            let Some(trap) = i.proxy_trap(handler, "has")? else { return i.has_property(target, k) };
+            let Some(trap) = i.proxy_trap(handler, "has")? else { return i.has_property_indexed(target, k) };
             let name = i.key_value(k)?;
             let found = i.call_trap(&trap, handler, &[Value::Object(target), name])?.truthy();
-            if !found && let Some(current) = i.get_own_property(target, k)? {
+            if !found && let Some(current) = i.own_property(target, k)? {
                 if !current.configurable() {
                     return Err(i.invariant("has", "hid a non-configurable property of its target"));
                 }
@@ -349,7 +353,7 @@ impl Interp {
             let Some(trap) = i.proxy_trap(handler, "get")? else { return i.get_from(target, k, receiver) };
             let name = i.key_value(k)?;
             let v = i.call_trap(&trap, handler, &[Value::Object(target), name, receiver.clone()])?;
-            match i.get_own_property(target, k)? {
+            match i.own_property(target, k)? {
                 Some(Prop::Data { value, flags }) if flags & (CONFIGURABLE | WRITABLE) == 0 && !same_value(&v, &value) => {
                     Err(i.invariant("get", "gave a value other than its target's non-configurable, read-only property"))
                 }
@@ -369,7 +373,7 @@ impl Interp {
             if !i.call_trap(&trap, handler, &[Value::Object(target), name, v.clone(), receiver.clone()])?.truthy() {
                 return Ok(false);
             }
-            match i.get_own_property(target, k)? {
+            match i.own_property(target, k)? {
                 Some(Prop::Data { value, flags }) if flags & (CONFIGURABLE | WRITABLE) == 0 && !same_value(v, &value) => {
                     Err(i.invariant("set", "set a value other than its target's non-configurable, read-only property"))
                 }
@@ -389,7 +393,7 @@ impl Interp {
             if !i.call_trap(&trap, handler, &[Value::Object(target), name])?.truthy() {
                 return Ok(false);
             }
-            let Some(current) = i.get_own_property(target, k)? else { return Ok(true) };
+            let Some(current) = i.own_property(target, k)? else { return Ok(true) };
             if !current.configurable() {
                 return Err(i.invariant("deleteProperty", "deleted a non-configurable property of its target"));
             }
@@ -403,15 +407,15 @@ impl Interp {
     /// [[OwnPropertyKeys]] of a proxy (section 9.5.11). The trap must give an array-like object
     /// of distinct strings, at most [`MAX_OWN_KEYS`] of them, that holds every non-configurable
     /// name of the target, and of a non-extensible target exactly its names. Each name takes a
-    /// unit of fuel and counts against the heap limit while the list is built.
-    pub(crate) fn proxy_own_keys(&mut self, p: ObjId) -> JsResult<Vec<Key>> {
+    /// unit of fuel and counts against the heap limit until the caller drops the list.
+    pub(crate) fn proxy_own_keys(&mut self, p: ObjId) -> JsResult<HeldKeys> {
         self.proxy_op(p, "list the properties of", &[], |i, target, handler| {
             let Some(trap) = i.proxy_trap(handler, "ownKeys")? else { return i.ecma_own_keys(target) };
             let result = i.call_trap(&trap, handler, &[Value::Object(target)])?;
             let mut held = HeldBytes::new(i);
             let keys = i.trap_key_list(&result, &mut held)?;
             i.check_own_keys(target, &keys)?;
-            Ok(keys)
+            Ok(HeldKeys { keys, held })
         })
     }
 
@@ -449,12 +453,12 @@ impl Interp {
         let target_keys = self.own_keys(target)?;
         let mut fixed = Vec::new();
         let mut configurable = Vec::new();
-        for k in target_keys {
+        for k in target_keys.iter() {
             self.use_fuel()?;
-            if self.get_own_property(target, &k)?.is_some_and(|p| !p.configurable()) {
-                fixed.push(k);
+            if self.own_property(target, k)?.is_some_and(|p| !p.configurable()) {
+                fixed.push(k.clone());
             } else {
-                configurable.push(k);
+                configurable.push(k.clone());
             }
         }
         if extensible && fixed.is_empty() {

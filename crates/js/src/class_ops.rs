@@ -176,7 +176,7 @@ impl Interp {
     }
 
     /// `new.target`'s `prototype` when it is an object, otherwise `fallback` (section 9.1.14).
-    fn prototype_from(&mut self, new_target: ObjId, fallback: ObjId) -> JsResult<ObjId> {
+    pub(crate) fn prototype_from(&mut self, new_target: ObjId, fallback: ObjId) -> JsResult<ObjId> {
         match self.get_from(new_target, &key("prototype"), &Value::Object(new_target))? {
             Value::Object(p) => Ok(p),
             _ => Ok(fallback),
@@ -317,11 +317,15 @@ impl Interp {
                     let fallback = self.intrinsics.object_proto;
                     let proto = self.prototype_from(nt, fallback)?;
                     Value::Object(self.heap.alloc_object(Object::new(Class::Ordinary, Some(proto))))
+                } else if subclass && crate::builtins::binary::defers_prototype(self, intrinsic, &args) {
+                    let held = self.held_bytes;
+                    let r = crate::builtins::binary::construct_with_target(self, intrinsic, &args, nt);
+                    self.held_bytes = held;
+                    r?
                 } else {
                     // `Number`, `String`, `Date` and `Function` convert their arguments before
                     // `prototype` is read (sections 20.1.1.1, 21.1.1.1, 20.4.2 and 19.2.1.1.1), so
-                    // a conversion that throws reads nothing from `new.target`; the others read it
-                    // first.
+                    // a conversion that throws reads nothing from `new.target`.
                     let converts_first = {
                         let i = &self.intrinsics;
                         intrinsic.is_some_and(|p| [i.number_proto, i.string_proto, i.date_proto, i.function_proto].contains(&p))

@@ -135,7 +135,7 @@ fn descriptor_object(interp: &mut Interp, prop: &Prop) -> JsResult<Value> {
 }
 
 /// An array of the names, kept reachable while it is filled.
-pub(crate) fn names_array(interp: &mut Interp, names: Vec<Key>) -> JsResult<Value> {
+pub(crate) fn names_array(interp: &mut Interp, names: impl IntoIterator<Item = Key>) -> JsResult<Value> {
     let a = new_array(interp, 0)?;
     interp.rooted(&[Value::Object(a)], |interp| {
         for (i, k) in names.into_iter().enumerate() {
@@ -148,10 +148,11 @@ pub(crate) fn names_array(interp: &mut Interp, names: Vec<Key>) -> JsResult<Valu
 
 /// The object's own property keys: its names, then its Symbols (ECMA-262 11th edition, section
 /// 9.1.11).
-fn own_prop_keys(interp: &mut Interp, o: ObjId) -> JsResult<Vec<PropKey>> {
-    let mut keys: Vec<PropKey> = interp.own_keys(o)?.into_iter().map(PropKey::Str).collect();
+fn own_prop_keys(interp: &mut Interp, o: ObjId) -> JsResult<(Vec<PropKey>, crate::interp::HeldBytes)> {
+    let crate::interp::HeldKeys { keys: names, held } = interp.own_keys(o)?;
+    let mut keys: Vec<PropKey> = names.into_iter().map(PropKey::Str).collect();
     keys.extend(interp.own_symbols(o)?.into_iter().map(PropKey::Sym));
-    Ok(keys)
+    Ok((keys, held))
 }
 
 /// `Object.getPrototypeOf` (section 15.2.3.2).
@@ -224,7 +225,7 @@ fn define_all(interp: &mut Interp, o: ObjId, props: &Value) -> JsResult<()> {
     interp.temp_roots.push(Value::Object(p));
     let r = (|| {
         let mut descs = Vec::new();
-        let keys = own_prop_keys(interp, p)?;
+        let (keys, _held) = own_prop_keys(interp, p)?;
         // A getter can delete a Symbol-keyed property already read, so the Symbols stay rooted
         // until they are defined on `o`.
         for k in &keys {
@@ -263,7 +264,7 @@ fn lock(interp: &mut Interp, v: Value, freeze: bool) -> JsResult<Value> {
         let what = if freeze { "frozen" } else { "sealed" };
         return Err(interp.type_error(&format!("the object cannot be {what}: it did not stop being extensible")));
     }
-    let keys = own_prop_keys(interp, o)?;
+    let (keys, _held) = own_prop_keys(interp, o)?;
     check_integrity_symbols(interp, o)?;
     for k in keys {
         interp.use_fuel()?;
@@ -311,7 +312,7 @@ fn locked(interp: &mut Interp, v: &Value, frozen: bool) -> JsResult<Value> {
     if interp.is_extensible(o)? {
         return Ok(Value::Bool(false));
     }
-    let keys = own_prop_keys(interp, o)?;
+    let (keys, _held) = own_prop_keys(interp, o)?;
     check_integrity_symbols(interp, o)?;
     for k in keys {
         interp.use_fuel()?;
@@ -357,13 +358,14 @@ fn is_extensible(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsRe
 fn keys(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let o = interp.to_object(&arg(args, 0))?;
     interp.rooted(&[Value::Object(o)], |interp| {
+        let crate::interp::HeldKeys { keys, held } = interp.own_keys(o)?;
         let mut names = Vec::new();
-        for k in interp.own_keys(o)? {
+        for k in keys {
             interp.use_fuel()?;
             if interp.own_property(o, &k)?.is_some_and(|p| p.enumerable()) {
                 names.push(k);
             }
         }
-        names_array(interp, names)
+        names_array(interp, crate::interp::HeldKeys { keys: names, held })
     })
 }

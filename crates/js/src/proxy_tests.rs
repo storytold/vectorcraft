@@ -975,3 +975,172 @@ fn typed_array_prototypes_ignore_invalid_numeric_indices_during_assignment() {
              Reflect.set(o, 'label', 8) && o.label === 8",
     );
 }
+
+#[test]
+fn proxy_key_lists_stay_charged_during_nested_descriptor_callbacks() {
+    use crate::builtins::native;
+    use crate::heap::{HIDDEN, NativeKind, Prop, key};
+    use crate::value::Value;
+
+    fn live_bytes(interp: &mut crate::interp::Interp, _: Value, _: &[Value], _: bool) -> crate::interp::JsResult<Value> {
+        interp.collect_garbage();
+        Ok(Value::Number(f64::from(u32::try_from(interp.heap.bytes).unwrap())))
+    }
+
+    for operation in ["Object.keys(p)", "JSON.stringify(p)"] {
+        let mut realm = es();
+        let interp = realm.interp();
+        let probe = native(interp, "liveBytes", live_bytes, 0, NativeKind::Plain, false).unwrap();
+        interp.define(interp.global, key("liveBytes"), Prop::Data { value: Value::Object(probe), flags: HIDDEN }).unwrap();
+        let src = format!(
+            "var name = 'x'; while (name.length < 65536) name += name;
+             var names = [name], depth = 0, retained = 0;
+             var inner = new Proxy({{}}, {{
+                 ownKeys: function () {{ return names; }},
+                 getOwnPropertyDescriptor: function () {{
+                     depth++;
+                     if (depth < 3) {{ {operation}; }} else {{ retained = liveBytes(); }}
+                     depth--;
+                     return {{ configurable: true, enumerable: false }};
+                 }}
+             }});
+             var p = new Proxy(inner, {{}}), baseline = liveBytes();
+             {operation};
+             retained - baseline > 5 * name.length * 2"
+        );
+        assert_eq!(realm.run(&src), Ok(JsValue::Bool(true)), "{operation}");
+    }
+}
+
+#[test]
+fn legacy_reflection_rejects_proxy_receivers_without_enumerating_them() {
+    let mut realm = es();
+    realm.add_script_extensions().unwrap();
+    let src = format!(
+        "{PRELUDE}
+         var calls = 0;
+         var p = new Proxy({{}}, {{
+             ownKeys: function () {{ calls++; return {{ length: 10001 }}; }},
+             getOwnPropertyDescriptor: function () {{ calls++; throw 1; }}
+         }});
+         var getter = Object.getOwnPropertyDescriptor(Object.prototype, 'reflect').get;
+         type_error(function () {{ p.reflect; }}) && type_error(function () {{ getter.call(p); }}) && calls === 0"
+    );
+    assert_eq!(realm.run(&src), Ok(JsValue::Bool(true)));
+}
+
+#[test]
+fn transparent_proxy_and_reflect_membership_use_host_indexers() {
+    let index: HostFunction = Rc::new(|args| {
+        assert_eq!(args.get(2), Some(&Data::Bool(true)));
+        Ok(match args.get(1) {
+            Some(Data::Number(n)) if *n == 0.0 => Data::Bool(true),
+            Some(Data::String(s)) if s == "named" => Data::Bool(true),
+            _ => Data::Undefined,
+        })
+    });
+    let class = crate::HostClass { name: "Indexed".into(), parent: None, members: vec![], info: vec![], index: Some(index), construct: None };
+    let mut realm = es();
+    realm.define_host_classes(vec![class], vec![("indexed".into(), crate::host_ref("Indexed", &[1.0]))]).unwrap();
+    assert_eq!(
+        realm.run(
+            "var p = new Proxy(new Proxy(indexed, {}), {});
+             var ok = [indexed, p].every(function (t) {
+                 return 0 in t && 'named' in t && !(1 in t) && !('missing' in t) &&
+                     Reflect.has(t, 0) && Reflect.has(t, 'named') && !Reflect.has(t, 1) && !Reflect.has(t, 'missing');
+             });
+             var calls = 0;
+             var trapped = new Proxy(indexed, { has: function () { calls++; return false; } });
+             ok && !Reflect.has(trapped, 0) && calls === 1",
+        ),
+        Ok(JsValue::Bool(true))
+    );
+}
+
+#[test]
+fn binary_constructors_validate_arguments_before_reading_new_target_prototype() {
+    truth(
+        "var reads = 0, proto = {};
+         var nt = new Proxy(function () {}, { get: function () { reads++; return proto; } });
+         var constructors = [ArrayBuffer, Int8Array, Uint8Array, Uint8ClampedArray, Int16Array,
+             Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array];
+         var ok = constructors.every(function (C) {
+             try { Reflect.construct(C, [-1], nt); } catch (e) { return e instanceof RangeError && reads === 0; }
+             return false;
+         });
+         var buffer = new ArrayBuffer(4);
+         ok = ok && [function () { Reflect.construct(DataView, [{}], nt); },
+             function () { Reflect.construct(DataView, [buffer, -1], nt); },
+             function () { Reflect.construct(DataView, [buffer, 5], nt); },
+             function () { Reflect.construct(DataView, [buffer, 0, 5], nt); }].every(function (f) {
+                 try { f(); } catch (e) { return (e instanceof RangeError || e instanceof TypeError) && reads === 0; }
+                 return false;
+             });
+         var a = Reflect.construct(ArrayBuffer, [2], nt), u = Reflect.construct(Uint8Array, ['2'], nt);
+         var d = Reflect.construct(DataView, [buffer, 1, 2], nt);
+         ok && reads === 3 && Object.getPrototypeOf(a) === proto && Object.getPrototypeOf(u) === proto &&
+             Object.getPrototypeOf(d) === proto && Uint8Array.prototype.join.call(u) === '0,0'",
+    );
+    truth(
+        "var log = [], proto = {};
+         var nt = new Proxy(function () {}, { get: function () { log.push('prototype'); return proto; } });
+         var length = { valueOf: function () { log.push('length'); return 2; } };
+         var offset = { valueOf: function () { log.push('offset'); return 1; } };
+         Reflect.construct(ArrayBuffer, [length], nt);
+         Reflect.construct(DataView, [new ArrayBuffer(4), offset, length], nt);
+         log.join() === 'length,prototype,offset,length,prototype'",
+    );
+}
+
+#[test]
+fn proxy_invariants_preserve_namespace_initialization_errors() {
+    let mut realm = es();
+    assert!(realm.run("var out = [];").is_ok());
+    let mut load = |_: &str, specifier: &str| -> Result<crate::LoadedModule, crate::LoadError> {
+        let (key, source) = if specifier == "main" {
+            ("main.mjs", None)
+        } else {
+            (
+                "cycle.mjs",
+                Some(
+                    "import * as ns from 'main';
+                     var p = new Proxy(ns, {
+                         get: function () { return 9; }, set: function () { return true; },
+                         has: function () { return false; }, deleteProperty: function () { return true; },
+                         defineProperty: function () { return true; }, ownKeys: function () { return ['x']; }
+                     });
+                     [function () { p.x; }, function () { p.x = 9; }, function () { 'x' in p; },
+                      function () { delete p.x; }, function () { Reflect.defineProperty(p, 'x', { value: 9 }); },
+                      function () { Reflect.ownKeys(p); }].forEach(function (f) {
+                         try { f(); out.push(false); } catch (e) { out.push(e instanceof ReferenceError); }
+                     });"
+                    .into(),
+                ),
+            )
+        };
+        Ok(crate::LoadedModule { key: key.into(), source })
+    };
+    assert_eq!(
+        realm.run_module("main.mjs", "import './cycle.mjs'; export let x = 1;", crate::ModuleLimits::default(), &mut load),
+        Ok(JsValue::Undefined)
+    );
+    assert_eq!(realm.run("out.join()"), Ok(JsValue::String("true,true,true,true,true,true".into())));
+}
+
+#[test]
+fn revoked_proxies_reject_symbol_operations_on_their_own_properties() {
+    truth(
+        "var s = Symbol('saved'), missing = Symbol('missing'), pair = Proxy.revocable({}, {}), p = pair.proxy;
+         p[s] = 7;
+         var child = Object.create(p);
+         var ok = p[s] === 7 && s in p && Object.getOwnPropertyDescriptor(p, s).value === 7;
+         pair.revoke();
+         ok && [function () { p[s]; }, function () { p[missing]; }, function () { child[s]; },
+             function () { s in p; }, function () { p[s] = 8; }, function () { p[missing] = 8; },
+             function () { delete p[s]; }, function () { delete p[missing]; },
+             function () { Object.getOwnPropertyDescriptor(p, s); },
+             function () { Object.defineProperty(p, s, { value: 8 }); },
+             function () { Object.defineProperty(p, missing, { value: 8 }); },
+             function () { Object.getOwnPropertySymbols(p); }].every(type_error)",
+    );
+}

@@ -2853,14 +2853,22 @@ counts against the call depth. A generator function called in an engine that `#t
 throws a `TypeError`, since that engine was made without the ECMAScript 2015 built-ins. `eval`, `Function`, `#include` files and `$.evalFile` read code the way the script does, and
 an engine that `#targetengine` keeps reads each run the way that run's script does. A `.js` script also has the
 globals `Proxy`, with `Proxy.revocable`, and `Reflect` (https://262.ecma-international.org/11.0/, sections 9.5, 26.1
-and 26.2), with string property names. A trap is a script call: it takes fuel and counts against the limit on nested calls,
-the copy of the property name it is given and the names retained during a `for-in` prototype walk count against the heap limit, and
-a trap result that breaks one of the proxy invariants, or any operation on a revoked proxy, throws a `TypeError`. A
+and 26.2), with string property names. A trap is a script call: it takes fuel and counts against the limit on nested calls.
+The copy of the property name it is given, key lists retained by enumeration callers, and the names retained during
+a `for-in` prototype walk count against the heap limit. A trap result that breaks one of the proxy invariants,
+or any operation on a revoked proxy, throws a `TypeError`. A
 proxy in a command's params throws a `TypeError` without running its traps. An engine that `#targetengine` keeps gets
 `Proxy` and `Reflect` at its first `.js` run and keeps them for later `.jsx` runs.
 An empty-handler proxy forwards construction of built-ins, including `Map` and typed arrays, and reads
 the proxy's `prototype` for the constructed object. `Reflect.construct` also accepts a distinct constructor
 as `newTarget` for `Map`, `Set` and typed arrays and uses its `prototype` for the new object.
+`ArrayBuffer` and typed arrays constructed from primitive lengths convert the length before reading
+`newTarget.prototype`. `DataView` validates its buffer, byte offset and byte length before reading that prototype.
+A failure during conversion or validation throws before the prototype getter runs. `Reflect.has` and an empty-handler proxy's
+membership checks use host collection indexers, including numeric indices and named items.
+The legacy `Object.prototype.reflect` getter throws `TypeError` for a proxy receiver without enumerating
+its properties or calling descriptor traps. Symbol property reads, writes, deletion, descriptor operations
+and symbol enumeration on a revoked proxy also throw `TypeError`.
 `Reflect.ownKeys` returns string keys only. Ordinary targets list array-index keys in ascending order,
 then other strings in insertion order; an array's `length` precedes its other non-index strings.
 A proxy's `ownKeys` trap determines its key order. A `for-in` loop checks each proxy candidate's descriptor
@@ -2872,7 +2880,8 @@ without creating a property on the receiver. `Object.freeze`, `Object.seal`, `Ob
 and `Object.isSealed` throw `TypeError` for a proxy when it or any of its proxy targets has symbol properties.
 `Reflect.set` and a write a proxy forwards return false when the lookup reaches a module namespace
 object before it finds the property. `Reflect.getOwnPropertyDescriptor`
-and forwarded proxy descriptors throw `ReferenceError` for an uninitialized namespace export.
+and forwarded proxy descriptors throw `ReferenceError` for an uninitialized namespace export. Proxy invariant
+checks that read a target descriptor also throw `ReferenceError` for an uninitialized namespace export.
 The function returned as `Proxy.revocable(...).revoke` has an own empty-string `name` and a `length` of zero;
 both properties are nonwritable, nonenumerable and configurable. A
 `.jsx` file and a `source` string read ES5.1 only, and the ECMAScript 2015 forms are syntax errors there; there

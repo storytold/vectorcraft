@@ -483,6 +483,47 @@ impl Drop for HeldBytes {
     }
 }
 
+pub(crate) struct HeldKeys {
+    pub(crate) keys: Vec<Key>,
+    pub(crate) held: HeldBytes,
+}
+
+impl std::ops::Deref for HeldKeys {
+    type Target = Vec<Key>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.keys
+    }
+}
+
+impl std::ops::DerefMut for HeldKeys {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.keys
+    }
+}
+
+pub(crate) struct HeldKeyIter {
+    keys: std::vec::IntoIter<Key>,
+    _held: HeldBytes,
+}
+
+impl Iterator for HeldKeyIter {
+    type Item = Key;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.keys.next()
+    }
+}
+
+impl IntoIterator for HeldKeys {
+    type Item = Key;
+    type IntoIter = HeldKeyIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        HeldKeyIter { keys: self.keys.into_iter(), _held: self.held }
+    }
+}
+
 /// The least heap size a collection waits for.
 const MIN_GC_BYTES: usize = 1 << 20;
 
@@ -2248,7 +2289,7 @@ impl Interp {
     /// `length` first, then the rest in the order they were added, which is the order `for-in`
     /// visits them, then an array's `length`. Each name takes a unit of fuel, and the heap for the
     /// list is checked first. A proxy's names come from its `ownKeys` trap.
-    pub(crate) fn own_keys(&mut self, id: ObjId) -> JsResult<Vec<Key>> {
+    pub(crate) fn own_keys(&mut self, id: ObjId) -> JsResult<HeldKeys> {
         if self.is_proxy(id) {
             return self.proxy_own_keys(id);
         }
@@ -2262,7 +2303,8 @@ impl Interp {
         let is_string = matches!(o.class, Class::String(_));
         let is_array = matches!(o.class, Class::Array { .. });
         let count = o.props.len().saturating_add(string_len).saturating_add(usize::from(is_string || is_array));
-        self.reserve_heap(index_keys_bytes(string_len).saturating_add(count.saturating_mul(KEY_ENTRY_BYTES)))?;
+        let mut held = HeldBytes::new(self);
+        held.add(self, index_keys_bytes(string_len).saturating_add(count.saturating_mul(KEY_ENTRY_BYTES)))?;
         let mut out = Vec::with_capacity(count);
         for i in 0..string_len {
             self.use_fuel()?;
@@ -2278,10 +2320,10 @@ impl Interp {
         if is_array {
             out.push(key("length"));
         }
-        Ok(out)
+        Ok(HeldKeys { keys: out, held })
     }
 
-    pub(crate) fn ecma_own_keys(&mut self, id: ObjId) -> JsResult<Vec<Key>> {
+    pub(crate) fn ecma_own_keys(&mut self, id: ObjId) -> JsResult<HeldKeys> {
         let mut keys = self.own_keys(id)?;
         if !self.is_proxy(id) {
             if matches!(self.object(id)?.class, Class::Array { .. }) {
@@ -3213,8 +3255,6 @@ impl Interp {
         while let Some(o) = cur {
             if self.is_proxy(o) {
                 let keys = self.own_keys(o)?;
-                let mut listed = HeldBytes::new(self);
-                listed.add(self, keys.iter().fold(0usize, |bytes, k| bytes.saturating_add(string_bytes(k.len()) + KEY_ENTRY_BYTES)))?;
                 for k in keys {
                     self.use_fuel()?;
                     if seen.contains(&k) {

@@ -415,6 +415,7 @@ enum Item {
 struct Writing {
     obj: ObjId,
     keys: Vec<Key>,
+    _held_keys: Option<crate::interp::HeldBytes>,
     array: bool,
     next: usize,
     count: usize,
@@ -630,6 +631,7 @@ fn open(interp: &mut Interp, settings: &Settings, w: &mut Writer, o: ObjId) -> J
     }
     // A proxy whose target is an array is written as one (ECMA-262 2020 section 24.5.2.1).
     let array = interp.is_array(&Value::Object(o))?;
+    let mut held_keys = None;
     let keys = if array {
         let len = length_of(interp, o)?;
         // Every element is written as at least `null` and a comma, so a length that cannot fit
@@ -647,8 +649,10 @@ fn open(interp: &mut Interp, settings: &Settings, w: &mut Writer, o: ObjId) -> J
     } else if let Some(list) = &settings.properties {
         list.clone()
     } else {
+        let crate::interp::HeldKeys { keys: names, held } = interp.own_keys(o)?;
+        held_keys = Some(held);
         let mut keys = Vec::new();
-        for k in interp.own_keys(o)? {
+        for k in names {
             if interp.get_own_property(o, &k)?.is_some_and(|p| p.enumerable()) {
                 keys.push(k);
             }
@@ -659,7 +663,7 @@ fn open(interp: &mut Interp, settings: &Settings, w: &mut Writer, o: ObjId) -> J
     let stepback = w.indent.len();
     w.indent.extend_from_slice(&settings.gap);
     w.out.push_str(interp, if array { "[" } else { "{" })?;
-    w.stack.push(Writing { obj: o, keys, array, next: 0, count: 0, stepback });
+    w.stack.push(Writing { obj: o, keys, _held_keys: held_keys, array, next: 0, count: 0, stepback });
     Ok(())
 }
 
