@@ -37,13 +37,14 @@ use std::rc::Rc;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{CharStyle, Shared, TextObject, TextStyleDef};
 use vectorcraft_geom::Point;
-use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, host_ref};
+use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, MemberInfo, host_ref};
 
 use super::{
     ATTRS, Answer, Attr, Doc, Host, Link, NOT_FOUND, PARA_ATTRS, ParaAttr, Span, arg, attr_param, class, command, doc_of, doc_ref, float, font_ref,
     function, get, handle_of, item_of, method, named, num, on_doc, para_param, para_range, property, range_ref, resolve, span_of, styles_in, text,
     text_of, this_range, typename_of, usize_of, whole_span, with_doc,
 };
+use crate::script::dom::{Described, returns, typed};
 use crate::DocState;
 use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, style_attrs};
 
@@ -533,17 +534,27 @@ fn charged(link: &Link, g: impl Fn(&Host, &[Data]) -> Answer + 'static, s: impl 
     HostMember::Property { get: wrap(Rc::new(g)), set: wrap(Rc::new(s)) }
 }
 
-fn char_members(link: &Link) -> Vec<(String, HostMember)> {
+fn char_members(link: &Link) -> Vec<Described> {
     ATTRS
         .iter()
-        .map(|&(name, attr)| (name.to_string(), charged(link, move |h, a| read_char(h, a, attr), move |h, a| write_char(h, a, attr, name))))
+        .map(|&(name, attr)| {
+            let data_type = match attr {
+                Attr::AutoLeading | Attr::Underline | Attr::StrikeThrough => "boolean",
+                Attr::TextFont => "TextFont",
+                _ => "number",
+            };
+            (name.to_string(), charged(link, move |h, a| read_char(h, a, attr), move |h, a| write_char(h, a, attr, name)), typed(data_type))
+        })
         .collect()
 }
 
-fn para_members(link: &Link) -> Vec<(String, HostMember)> {
+fn para_members(link: &Link) -> Vec<Described> {
     PARA_ATTRS
         .iter()
-        .map(|&(name, attr)| (name.to_string(), charged(link, move |h, a| read_para(h, a, attr), move |h, a| write_para(h, a, attr, name))))
+        .map(|&(name, attr)| {
+            let data_type = if matches!(attr, ParaAttr::Justification) { "Justification" } else { "number" };
+            (name.to_string(), charged(link, move |h, a| read_para(h, a, attr), move |h, a| write_para(h, a, attr, name)), typed(data_type))
+        })
         .collect()
 }
 
@@ -725,53 +736,60 @@ fn range_para_styles(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `document.characterStyles` and `document.paragraphStyles`.
-pub(in crate::script) fn doc_members(l: &Link) -> Vec<(String, HostMember)> {
-    named(vec![("characterStyles", get(l, doc_char_styles)), ("paragraphStyles", get(l, doc_para_styles))])
+pub(in crate::script) fn doc_members(l: &Link) -> Vec<Described> {
+    named(vec![
+        ("characterStyles", get(l, doc_char_styles), MemberInfo { collection: true, ..typed("CharacterStyles") }),
+        ("paragraphStyles", get(l, doc_para_styles), MemberInfo { collection: true, ..typed("ParagraphStyles") }),
+    ])
 }
 
 /// `TextRange.characterStyles` and `TextRange.paragraphStyles`.
-pub(super) fn range_members(l: &Link) -> Vec<(String, HostMember)> {
-    named(vec![("characterStyles", get(l, range_char_styles)), ("paragraphStyles", get(l, range_para_styles))])
+pub(super) fn range_members(l: &Link) -> Vec<Described> {
+    named(vec![
+        ("characterStyles", get(l, range_char_styles), MemberInfo { collection: true, ..typed("CharacterStyles") }),
+        ("paragraphStyles", get(l, range_para_styles), MemberInfo { collection: true, ..typed("ParagraphStyles") }),
+    ])
 }
 
 /// The style classes.
 pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     let style = |para: bool| {
         let mut members = named(vec![
-            ("typename", get(l, style_typename)),
-            ("name", property(l, style_name_get, style_name_set)),
-            ("parent", get(l, style_parent)),
-            ("applyTo", method(l, style_apply_to)),
-            ("remove", method(l, style_remove)),
+            ("typename", get(l, style_typename), typed("string")),
+            ("name", property(l, style_name_get, style_name_set), typed("string")),
+            ("parent", get(l, style_parent), typed("Document")),
+            ("applyTo", method(l, style_apply_to), returns("undefined", &[("textItem", "*"), ("clearingOverrides", "boolean")])),
+            ("remove", method(l, style_remove), returns("undefined", &[])),
         ]);
         if para {
-            members.push(("paragraphAttributes".into(), get(l, style_paragraph_attributes)));
+            members.push(("paragraphAttributes".into(), get(l, style_paragraph_attributes), typed("ParagraphStyleAttributes")));
             members.push(super::super::later(l, "ParagraphStyle", "characterAttributes"));
         } else {
-            members.push(("characterAttributes".into(), get(l, style_character_attributes)));
+            members.push(("characterAttributes".into(), get(l, style_character_attributes), typed("CharacterStyleAttributes")));
         }
         class(style_class(para), None, members, None)
     };
     let list = |para: bool| {
         let name = list_class(para);
+        let item = style_class(para);
         class(
             name,
             None,
             named(vec![
-                ("typename", typename_of(name)),
-                ("length", get(l, list_length)),
-                ("parent", get(l, list_parent)),
-                ("index", method(l, list_index)),
-                ("getByName", method(l, list_by_name)),
-                ("add", method(l, list_add)),
-                ("removeAll", method(l, list_remove_all)),
+                ("typename", typename_of(name), typed("string")),
+                ("length", get(l, list_length), typed("number")),
+                ("parent", get(l, list_parent), typed("*")),
+                ("index", method(l, list_index), returns(item, &[("itemKey", "*")])),
+                ("getByName", method(l, list_by_name), returns(item, &[("name", "string")])),
+                ("add", method(l, list_add), returns(item, &[("name", "string")])),
+                ("removeAll", method(l, list_remove_all), returns("undefined", &[])),
             ]),
             Some(function(l, list_at)),
         )
     };
-    let mut chars = named(vec![("typename", get(l, attrs_typename_char))]);
+    let mut chars = named(vec![("typename", get(l, attrs_typename_char), typed("string"))]);
     chars.extend(char_members(l));
-    let mut paras = named(vec![("typename", get(l, attrs_typename_para))]);
+    let mut paras = named(vec![("typename", get(l, attrs_typename_para), typed("string"))]);
     paras.extend(para_members(l));
     vec![
         style(false),

@@ -62,12 +62,16 @@ fn text_frames_add_point_area_and_path_type() {
          var at = d.textFrames.pointText([30, 40]); at.contents = 'At';\
          vc.log(d.textFrames.length); vc.log([area.kind, path.kind, pt.kind]);\
          vc.log(pt.typename); vc.log(pt instanceof TextFrame && pt instanceof PageItem);\
-         vc.log(d.textFrames[3].contents); vc.log(d.textFrames[9] === undefined);\
+         vc.log([d.textFrames[0].contents, d.textFrames[3].contents]); vc.log(d.textFrames[9] === undefined);\
          vc.log(at.orientation); vc.log(d.textFrames.parent.typename);",
     );
     assert_eq!(out[0], json!(4));
     assert_eq!(out[1], json!(["TextType.AREATEXT", "TextType.PATHTEXT", "TextType.POINTTEXT"]));
-    assert_eq!(out[2..], [json!("TextFrame"), json!(true), json!("Area"), json!(true), json!("TextOrientation.HORIZONTAL"), json!("Document")]);
+    // Topmost first, as `pageItems` lists them: the newest type, then the area type on the rectangle.
+    assert_eq!(
+        out[2..],
+        [json!("TextFrame"), json!(true), json!(["At", "Area"]), json!(true), json!("TextOrientation.HORIZONTAL"), json!("Document")]
+    );
     assert_eq!(undo_steps(&s), before + 1);
     // A path of another kind, or no path, is refused.
     assert!(failure(&mut s, "app.activeDocument.textFrames.areaText(app.activeDocument.textFrames[0]);").contains("PathItem"));
@@ -88,7 +92,19 @@ fn contents_reads_paragraph_breaks_as_r_and_accepts_every_break() {
     let out = log(&mut s, "var t = app.activeDocument.textFrames[0]; t.contents = 'a\\rb\\r\\nc\\nd\\u0003e'; vc.log(t.contents);");
     assert_eq!(out, vec![json!("a\rb\rc\rd\u{3}e")]);
     assert_eq!(plain(&s, id), "a\nb\nc\nd\u{2028}e");
-    assert!(failure(&mut s, "app.activeDocument.textFrames[0].contents = 5;").contains("contents must be a string"));
+    assert!(failure(&mut s, "app.activeDocument.textFrames[0].contents = true;").contains("contents must be a string or a number"));
+}
+
+#[test]
+fn contents_takes_a_number_as_its_text() {
+    let (mut s, id) = doc_with("x");
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0]; t.contents = 7; vc.log(t.contents);\
+         t.textRange.characters[0].contents = 2.5; vc.log(t.contents);",
+    );
+    assert_eq!(out, vec![json!("7"), json!("2.5")]);
+    assert_eq!(plain(&s, id), "2.5");
 }
 
 #[test]
@@ -163,6 +179,29 @@ fn ranges_made_before_file_revert_go_stale_even_when_the_text_is_the_same() {
 }
 
 #[test]
+fn a_frame_and_its_ranges_held_across_file_revert_go_stale() {
+    let (mut s, _) = doc_with("one two");
+    let path = std::env::temp_dir().join(format!("vc-text-revert-held-{}.vectorcraft", std::process::id()));
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0], r = t.textRange, w = t.words;\
+         vc.run('shape.rectangle', {x: 1, y: 1, width: 5, height: 5}); vc.run('file.revert', {});\
+         try { vc.log(t.contents); } catch (e) { vc.log(e.message); }\
+         try { vc.log(r.contents); } catch (e) { vc.log(e.message); }\
+         try { vc.log(w.length); } catch (e) { vc.log(e.message); }\
+         var now = app.activeDocument.textFrames[0], r2 = now.textRange;\
+         vc.log(r2.contents); r2.contents = 'three'; vc.log(now.contents);",
+    );
+    let _ = std::fs::remove_file(&path);
+    assert!(out[0].as_str().is_some_and(|m| m.contains("Stale page item")), "{out:?}");
+    assert!(out[1].as_str().is_some_and(|m| m.contains("Stale text range")), "{out:?}");
+    assert!(out[2].as_str().is_some_and(|m| m.contains("Stale text range")), "{out:?}");
+    assert_eq!(out[3], json!("one two"), "a range made after the revert reads the reverted text");
+    assert_eq!(out[4], json!("three"), "a frame found after the revert can be edited");
+}
+
+#[test]
 fn a_range_an_edit_covers_holds_the_edits_new_text() {
     let (mut s, _) = doc_with("abc");
     let out = log(
@@ -189,7 +228,10 @@ fn bad_attribute_values_are_refused_without_a_change() {
         ("r.textFont = 'Arial';", "textFont must be a TextFont"),
         ("r.paragraphAttributes.justification = 'LEFT';", "Justification value"),
         ("r.paragraphAttributes.leftIndent = 5000;", "leftIndent"),
-        ("r.length = 1;", "cannot be set yet"),
+        ("r.length = -1;", "length must be a whole number from 0 to 3"),
+        ("r.length = 1.5;", "length must be a whole number from 0 to 3"),
+        ("r.length = 4;", "length must be a whole number from 0 to 3"),
+        ("r.length = 'two';", "length must be a finite number"),
     ] {
         let e = failure(&mut s, &format!("var r = app.activeDocument.textFrames[0].textRange; {src}"));
         assert!(e.contains(want), "{src}: {e}");
@@ -246,10 +288,10 @@ fn paragraph_attributes_set_the_paragraphs_a_range_touches() {
         &mut s,
         "var p = app.activeDocument.textFrames[0].paragraphs; p[0].paragraphAttributes.justification = Justification.RIGHT;\
          p[0].paragraphAttributes.spaceAfter = 4;\
-         vc.log([p[0].justification === undefined, p[0].paragraphAttributes.justification, p[1].paragraphAttributes.justification]);\
+         vc.log([p[0].justification, p[0].paragraphAttributes.justification, p[1].paragraphAttributes.justification]);\
          vc.log([p[0].paragraphAttributes.spaceAfter, p[1].paragraphAttributes.spaceAfter]);",
     );
-    assert_eq!(out, vec![json!([true, "Justification.RIGHT", "Justification.CENTER"]), json!([4, 0])]);
+    assert_eq!(out, vec![json!(["Justification.RIGHT", "Justification.RIGHT", "Justification.CENTER"]), json!([4, 0])]);
     // The empty paragraph after a final break belongs only to an empty range at the end.
     let (mut s, id) = doc_with("a\n");
     let out = log(
@@ -429,6 +471,102 @@ fn text_fonts_list_and_assign_fonts_by_name() {
         _ => panic!("not text"),
     };
     assert_eq!(&set, &(family.clone(), style.clone()));
+}
+
+#[test]
+fn setting_a_ranges_length_moves_its_end_and_leaves_the_text() {
+    let (mut s, id) = doc_with("hello world");
+    let before = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0], r = t.textRange, w = t.words[1]; r.length = 2;\
+         vc.log([r.length, r.contents, r.start, r.end, t.textRange.length]);\
+         w.length = 3; vc.log([w.contents, w.start]); r.length = 0; vc.log([r.length, r.contents]);\
+         t.characters[0].contents = 'J'; r.length = 5; vc.log(r.contents);",
+    );
+    assert_eq!(out, vec![json!([2, "he", 0, 2, 11]), json!(["wor", 6]), json!([0, ""]), json!("Jello")]);
+    assert_eq!(plain(&s, id), "Jello world");
+    assert_eq!(undo_steps(&s), before + 1);
+}
+
+#[test]
+fn collections_of_text_add_words_characters_and_paragraphs() {
+    let cases = [
+        ("t.words.add('x')", "hello world", "hello world x", "x"),
+        ("t.words.addBefore('x')", "hello world", "x hello world", "x"),
+        ("t.words[0].words.add('x')", "hello world", "hello x world", "x"),
+        ("t.words.add('x', t.words[0], ElementPlacement.PLACEBEFORE)", "hello world", "x hello world", "x"),
+        ("t.words.add('x', t.words[1], ElementPlacement.PLACEATBEGINNING)", "hello world", "hello x world", "x"),
+        ("t.words.add('x', t, ElementPlacement.PLACEATEND)", "hello world", "hello world x", "x"),
+        ("t.words.add('x')", "hello world ", "hello world x ", "x"),
+        ("t.words.add('x')", "", "x", "x"),
+        ("t.words.add(7)", "a", "a 7", "7"),
+        ("t.characters.add('!')", "hi", "hi!", "!"),
+        ("t.characters[0].characters.add('x')", "hi", "hxi", "x"),
+        ("t.paragraphs.add('end')", "one\ntwo", "one\ntwo\nend", "end"),
+        ("t.paragraphs[0].paragraphs.add('mid')", "one\ntwo", "one\nmid\ntwo", "mid"),
+        ("t.paragraphs.addBefore('top')", "one", "top\none", "top"),
+    ];
+    for (call, text, after, added) in cases {
+        let (mut s, id) = doc_with(text);
+        let before = undo_steps(&s);
+        let out = log(&mut s, &format!("var t = app.activeDocument.textFrames[0], n = {call}; vc.log([n.typename, n.contents]);"));
+        assert_eq!(out, vec![json!(["TextRange", added])], "{call} on {text:?}");
+        assert_eq!(plain(&s, id), after, "{call} on {text:?}");
+        assert_eq!(undo_steps(&s), before + 1, "{call} on {text:?}");
+    }
+    // Empty contents add nothing; bad arguments throw before anything changes.
+    let (mut s, id) = doc_with("ab");
+    s.execute("text.create", &json!({"x": 20, "y": 200, "text": "other", "size": 12})).unwrap();
+    let before = undo_steps(&s);
+    // `textFrames` lists the topmost first, so the newer "other" is [0].
+    let out = log(&mut s, "var n = app.activeDocument.textFrames[0].words.add(''); vc.log([n.length, n.start]);");
+    assert_eq!(out, vec![json!([0, 5])]);
+    for (call, want) in [
+        ("t.words.add(null)", "contents must be a string or a number"),
+        ("t.words.add('x', t.words[0], 'after')", "insertionLocation must be"),
+        ("t.words.add('x', t.words[0], ElementPlacement.INSIDE)", "insertionLocation must be"),
+        ("t.words.add('x', app.activeDocument.textFrames[1])", "same text frame"),
+        ("t.words.add('x', 5)", "relativeObject must be a TextRange or a TextFrame"),
+    ] {
+        let e = failure(&mut s, &format!("var t = app.activeDocument.textFrames[0]; {call};"));
+        assert!(e.contains(want), "{call}: {e}");
+    }
+    assert_eq!(undo_steps(&s), before);
+    assert_eq!(plain(&s, id), "ab");
+}
+
+#[test]
+fn text_fonts_find_a_bundled_face_by_its_postscript_name() {
+    let Some(face) = vectorcraft_text::FontDb::global().loaded_faces().into_iter().find(|f| f.family == "Source Sans 3") else {
+        return; // Built without the bundled fonts.
+    };
+    let ps = face.postscript_name();
+    let (mut s, _) = doc_with("abc");
+    let out = log(&mut s, &format!("var f = app.textFonts.getByName('{ps}'); vc.log([f.family, f.style, f.name]);"));
+    assert_eq!(out, vec![json!([face.family, face.style, ps])]);
+}
+
+#[test]
+fn a_text_range_sets_the_paragraph_attributes_of_the_paragraphs_it_touches() {
+    let (mut s, id) = doc_with("first\nsecond\nthird");
+    let before = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0], r = t.textRange; r.justification = Justification.CENTER;\
+         vc.log([r.justification, t.paragraphs[2].paragraphAttributes.justification]);\
+         t.characters[7].leftIndent = 9; vc.log([t.paragraphs[0].leftIndent, t.paragraphs[1].leftIndent, t.paragraphs[2].leftIndent]);",
+    );
+    assert_eq!(out, vec![json!(["Justification.CENTER", "Justification.CENTER"]), json!([0, 9, 0])]);
+    let justify: Vec<Justify> = match &s.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => (0..3).map(|i| t.para_at(i).justify).collect(),
+        _ => panic!("not text"),
+    };
+    assert_eq!(justify, vec![Justify::Center; 3]);
+    assert_eq!(undo_steps(&s), before + 1);
+    let e = failure(&mut s, "app.activeDocument.textFrames[0].textRange.justification = 'CENTER';");
+    assert!(e.contains("Justification value"), "{e}");
+    assert_eq!(undo_steps(&s), before + 1);
 }
 
 #[test]
