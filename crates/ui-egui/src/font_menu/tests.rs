@@ -270,3 +270,43 @@ fn a_preview_size_asked_for_sets_the_preference_and_keeps_the_preview() {
         "undo takes the type away: no step was added for the size"
     );
 }
+
+#[test]
+fn a_highlighted_font_style_applies_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let styles = vectorcraft_text::FontDb::global().styles("Source Sans 3");
+    assert!(styles.len() >= 2, "{styles:?}");
+    let mut app = app_with_type(&[]);
+    let params = serde_json::json!({"x": 20, "y": 90, "text": "Style", "font": "Source Sans 3", "style": styles[0]});
+    let id = app.run("text.create", params).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", serde_json::json!({"ids": [id]})).unwrap();
+    let mut panel = Panel::new(app, super::font_fields);
+    let state = |panel: &Panel| {
+        let app = panel.app();
+        let style = match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+            vectorcraft_doc::NodeKind::Text(t) => t.first_style().font_style,
+            _ => String::new(),
+        };
+        (style, app.session.doc().unwrap().history.undo.len())
+    };
+    let before = state(&panel);
+    assert_eq!(before.0, styles[0]);
+    panel.click_role("Style", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(state(&panel), before, "a highlighted style changes nothing");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(state(&panel), before, "Escape leaves the style as it was");
+    panel.click_role("Style", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    let (style, undo) = state(&panel);
+    assert_eq!(style, styles[1], "Enter applies the style");
+    assert_eq!(undo, before.1 + 1, "the choice is one undo step");
+}

@@ -698,6 +698,8 @@ pub(crate) const ENV_BYTES: usize = 64;
 pub(crate) const ROPE_BYTES: usize = 48;
 /// The estimated bytes of each argument a bound function holds.
 pub(crate) const BOUND_ARG_BYTES: usize = 24;
+/// The estimated bytes of each entry an `arguments` object holds in its map of argument names.
+pub(crate) const ARG_NAME_BYTES: usize = std::mem::size_of::<Option<Key>>();
 /// The estimated bytes of an XML node without its names and text.
 pub(crate) const XML_NODE_BYTES: usize = 160;
 /// The estimated bytes of an XML list without its items.
@@ -1097,7 +1099,10 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
             }
             extra = BOUND_ARG_BYTES * args.len();
         }
-        Class::Arguments(map) => work.push(map.env.0),
+        Class::Arguments(map) => {
+            work.push(map.env.0);
+            extra = ARG_NAME_BYTES * map.names.len();
+        }
         Class::String(s) => strings.add(s),
         Class::RegExp(re) => {
             if strings.seen.insert(Rc::as_ptr(re) as *const () as usize) {
