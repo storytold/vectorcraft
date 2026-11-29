@@ -213,17 +213,13 @@ fn native_composite_limit_errors_are_atomic_for_place_embed_and_async_replace() 
         .collect();
     for linked in [false, true] {
         let mut session = destination(&full);
-        let command;
-        let params;
-        if linked {
+        let (command, params) = if linked {
             let placed = session.execute("file.place", &json!({"path": path, "link": true})).unwrap();
             assert_eq!(placed["linked"], true);
-            command = "links.embed";
-            params = json!({"ids": placed["ids"]});
+            ("links.embed", json!({"ids": placed["ids"]}))
         } else {
-            command = "file.place";
-            params = json!({"path": path, "link": false});
-        }
+            ("file.place", json!({"path": path, "link": false}))
+        };
         let before = snapshot(&session);
         let registry = registered_fonts();
         let error = session.execute(command, &params).expect_err("REGRESSION: the prospective document exceeds its real composite-font cap");
@@ -594,6 +590,80 @@ fn brush_font_family(doc: &Document, name: &str) -> String {
     names.pop().unwrap()
 }
 
+const NESTED_INNER: &str = "NativeAdoptionInner";
+const NESTED_OUTER: &str = "NativeAdoptionOuter";
+const NESTED_PATTERN: &str = "NativeAdoptionPatternText";
+const NESTED_BRUSH: &str = "NativeAdoptionBrushText";
+
+// Build the same nested native artifact for each direct, pattern-backed or brush-backed case.
+fn nested_native_source(path: &std::path::Path, incoming: &CompositeFont, dependency: usize) -> (Session, Document) {
+    let inner = NESTED_INNER;
+    let outer = NESTED_OUTER;
+    let mut builder = Session::new();
+    builder.add_document(font_document(incoming), None);
+    let mut text_id = None;
+    document(&builder).layers[0].walk(&mut |node| {
+        if matches!(&node.kind, NodeKind::Text(_)) {
+            assert!(text_id.replace(node.id).is_none());
+        }
+    });
+    let pattern_name = NESTED_PATTERN;
+    let brush_name = NESTED_BRUSH;
+    if dependency != 0 {
+        if dependency == 1 {
+            builder.execute("object.pattern.make", &json!({"ids":[text_id.unwrap().0],"name":pattern_name,"edit":false})).unwrap();
+        } else {
+            builder
+                .execute(
+                    "brush.new",
+                    &json!({"type":"art","name":brush_name,"ids":[text_id.unwrap().0],
+                "params":{"width":137.0}}),
+                )
+                .unwrap();
+        }
+        let mut doc = document(&builder).clone();
+        doc.remove(text_id.unwrap()).unwrap();
+        let id = doc.alloc_id();
+        let appearance = if dependency == 1 {
+            vectorcraft_doc::Appearance::basic(vectorcraft_doc::pattern::pattern_paint(pattern_name), vectorcraft_color::Paint::None, 0.0)
+        } else {
+            let mut appearance = vectorcraft_doc::Appearance::basic(
+                vectorcraft_color::Paint::None,
+                vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+                1.0,
+            );
+            appearance.stroke_mut().unwrap().brush = Some(brush_name.into());
+            appearance
+        };
+        let rectangle = Node::path(id, vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)), appearance);
+        std::sync::Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(std::sync::Arc::new(rectangle));
+        doc.fix_next_id();
+        builder = Session::new();
+        builder.add_document(doc, None);
+        text_id = Some(id);
+    }
+    let made = builder
+        .execute(
+            "symbol.new",
+            &json!({
+                "name": inner, "ids": [text_id.unwrap().0], "registration": 0, "exportType": "graphic",
+                "nineSlice": true, "nineSliceGuides": [0.2,0.3,0.25,0.15], "alignToPixelGrid": true
+            }),
+        )
+        .unwrap();
+    builder
+        .execute(
+            "symbol.new",
+            &json!({
+                "name": outer, "ids": [made["id"]], "registration": 8, "exportType": "graphic",
+                "nineSlice": true, "nineSliceGuides": [0.1,0.2,0.3,0.25], "alignToPixelGrid": true
+            }),
+        )
+        .unwrap();
+    let source = write_native(path, document(&builder));
+    (builder, source)
+}
+
 #[test]
 fn native_composite_nested_alias_copies_keep_outer_and_inner_options_and_reuse() {
     use vectorcraft_engine::cmd::clipboard::Clipboard;
@@ -603,70 +673,11 @@ fn native_composite_nested_alias_copies_keep_outer_and_inner_options_and_reuse()
     let incoming = CompositeFont::new("NativeAdoptionNestedFont", "Source Sans 3", "Regular");
     for dependency in 0..3 {
         let path = dir.join(format!("nested-lettering-{dependency}.vectorcraft"));
-        let mut builder = Session::new();
-        builder.add_document(font_document(&incoming), None);
-        let mut text_id = None;
-        document(&builder).layers[0].walk(&mut |node| {
-            if matches!(&node.kind, NodeKind::Text(_)) {
-                assert!(text_id.replace(node.id).is_none());
-            }
-        });
-        let pattern_name = "NativeAdoptionPatternText";
-        let brush_name = "NativeAdoptionBrushText";
-        if dependency != 0 {
-            if dependency == 1 {
-                builder.execute("object.pattern.make", &json!({"ids":[text_id.unwrap().0],"name":pattern_name,"edit":false})).unwrap();
-            } else {
-                builder
-                    .execute(
-                        "brush.new",
-                        &json!({"type":"art","name":brush_name,"ids":[text_id.unwrap().0],
-                    "params":{"width":137.0}}),
-                    )
-                    .unwrap();
-            }
-            let mut doc = document(&builder).clone();
-            doc.remove(text_id.unwrap()).unwrap();
-            let id = doc.alloc_id();
-            let appearance = if dependency == 1 {
-                vectorcraft_doc::Appearance::basic(vectorcraft_doc::pattern::pattern_paint(pattern_name), vectorcraft_color::Paint::None, 0.0)
-            } else {
-                let mut appearance = vectorcraft_doc::Appearance::basic(
-                    vectorcraft_color::Paint::None,
-                    vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
-                    1.0,
-                );
-                appearance.stroke_mut().unwrap().brush = Some(brush_name.into());
-                appearance
-            };
-            let rectangle = Node::path(id, vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)), appearance);
-            std::sync::Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(std::sync::Arc::new(rectangle));
-            doc.fix_next_id();
-            builder = Session::new();
-            builder.add_document(doc, None);
-            text_id = Some(id);
-        }
-        let inner = "NativeAdoptionInner";
-        let outer = "NativeAdoptionOuter";
-        let made = builder
-            .execute(
-                "symbol.new",
-                &json!({
-                    "name": inner, "ids": [text_id.unwrap().0], "registration": 0, "exportType": "graphic",
-                    "nineSlice": true, "nineSliceGuides": [0.2,0.3,0.25,0.15], "alignToPixelGrid": true
-                }),
-            )
-            .unwrap();
-        builder
-            .execute(
-                "symbol.new",
-                &json!({
-                    "name": outer, "ids": [made["id"]], "registration": 8, "exportType": "graphic",
-                    "nineSlice": true, "nineSliceGuides": [0.1,0.2,0.3,0.25], "alignToPixelGrid": true
-                }),
-            )
-            .unwrap();
-        let source = write_native(&path, document(&builder));
+        let inner = NESTED_INNER;
+        let outer = NESTED_OUTER;
+        let pattern_name = NESTED_PATTERN;
+        let brush_name = NESTED_BRUSH;
+        let (_builder, source) = nested_native_source(&path, &incoming, dependency);
         let source_options = Clipboard::from_document(&source).symbol_options;
         for (name, registration, guides) in [
             (inner, 0, vectorcraft_doc::SymbolNineSlice::new(0.2, 0.3, 0.25, 0.15)),
@@ -804,5 +815,95 @@ fn native_composite_async_replace_is_independent_of_an_unrelated_live_tool_drag(
         assert_eq!(document(&session).node(a), Some(&old_a), "the next Undo independently restores the replaced target");
         assert_ne!(document(&session).node(replacement), Some(&published), "Undo removes the replacement meaning even if an id is reused");
         assert_eq!(document(&session).node(b), Some(&old_b));
+    }
+}
+
+#[test]
+fn native_composite_mapped_symbol_art_shares_only_matching_options() {
+    use vectorcraft_engine::cmd::clipboard::Clipboard;
+
+    let _context = FontContext::hold();
+    let dir = TempDir::new("native-composite-mapped-options");
+    let path = dir.join("mapped-options.vectorcraft");
+    let incoming = CompositeFont::new("NativeAdoptionMappedOptions", "Source Sans 3", "Regular");
+    let mut builder = Session::new();
+    builder.add_document(font_document(&incoming), None);
+    let children = document(&builder).layers[0].children().unwrap();
+    assert_eq!(children.len(), 1, "CONTROL: the one source lettering object");
+    let text_id = children[0].id;
+    let symbol = "NativeAdoptionMappedOptionsSymbol";
+    builder
+        .execute(
+            "symbol.new",
+            &json!({
+                "name": symbol, "ids": [text_id.0], "registration": 0, "exportType": "graphic",
+                "nineSlice": true, "nineSliceGuides": [0.2, 0.3, 0.25, 0.15], "alignToPixelGrid": true
+            }),
+        )
+        .unwrap();
+    let source = write_native(&path, document(&builder));
+    let source_options = Clipboard::from_document(&source).symbol_options.get(symbol).unwrap().clone();
+    for linked in [false, true] {
+        let mut target = source.clone();
+        let font = target.composite_fonts.iter_mut().find(|font| CompositeFont::same_name(&font.name, &incoming.name)).unwrap();
+        font.parts.roman.size = 125.0;
+        let mut seed = Session::new();
+        seed.add_document(target, None);
+        let first = place(&mut seed, &path, linked);
+        let alias_symbol = only_symbol_name(document(&seed).node(first).unwrap());
+        let alias_family = symbol_font_family(document(&seed), &alias_symbol);
+        assert_ne!(alias_symbol, symbol);
+        assert!(!CompositeFont::same_name(&alias_family, &incoming.name));
+        for matching_options in [false, true] {
+            let mut target = document(&seed).clone();
+            let definition = target.symbols.iter_mut().find(|definition| definition.name == symbol).unwrap();
+            // The original-name art now already uses the equivalent font selected by the import.
+            std::sync::Arc::make_mut(&mut definition.art).walk_mut(&mut |node| {
+                if let NodeKind::Text(text) = &mut node.kind {
+                    for run in &mut text.runs {
+                        if CompositeFont::same_name(&run.style.font_family, &incoming.name) {
+                            run.style.font_family = alias_family.clone();
+                        }
+                    }
+                }
+            });
+            assert_eq!(symbol_font_family(&target, symbol), alias_family);
+            if !matching_options {
+                // Public document storage keeps natural size separately from the symbol's art.
+                target.unknown.get_mut(vectorcraft_doc::SYMBOL_SIZES).unwrap().as_object_mut().unwrap().remove(symbol);
+                target.set_symbol_registration(symbol, vectorcraft_doc::SymbolRegistration(8));
+                target.set_symbol_export_type(symbol, vectorcraft_doc::SymbolExportType::default());
+                target.set_symbol_nine_slice(symbol, None);
+                target.set_symbol_pixel_aligned(symbol, false);
+            }
+            let held_options = Clipboard::from_document(&target).symbol_options.get(symbol).unwrap().clone();
+            if matching_options {
+                assert_eq!(held_options, source_options, "CONTROL: equal art and options may still share the original name");
+            } else {
+                assert_ne!(held_options.size, source_options.size);
+                assert_ne!(held_options.registration, source_options.registration);
+                assert_ne!(held_options.export_type, source_options.export_type);
+                assert_ne!(held_options.nine_slice, source_options.nine_slice);
+                assert_ne!(held_options.pixel_aligned, source_options.pixel_aligned);
+            }
+            let mut session = Session::new();
+            session.add_document(target, None);
+            let before = document(&session).clone();
+            let resources = native_resource_counts(&before);
+            let id = place(&mut session, &path, linked);
+            let imported = only_symbol_name(document(&session).node(id).unwrap());
+            let expected = if matching_options { symbol } else { alias_symbol.as_str() };
+            assert_eq!(imported, expected, "matching art must not capture different incoming symbol options");
+            assert_eq!(symbol_font_family(document(&session), &imported), alias_family);
+            let options = Clipboard::from_document(document(&session)).symbol_options;
+            assert_eq!(options.get(&imported), Some(&source_options));
+            assert_eq!(options.get(symbol), Some(&held_options));
+            assert_eq!(native_resource_counts(document(&session)), resources);
+            assert_original_native_art(document(&session), &before);
+            let repeated = place(&mut session, &path, linked);
+            assert_eq!(only_symbol_name(document(&session).node(repeated).unwrap()), imported);
+            assert_eq!(native_resource_counts(document(&session)), resources);
+            assert_original_native_art(document(&session), &before);
+        }
     }
 }
