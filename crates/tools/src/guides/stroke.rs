@@ -718,6 +718,11 @@ struct Eligibility<'a> {
 }
 
 impl Eligibility<'_> {
+    /// Clipping depends on geometry even when the mask is outside the requested paint roots.
+    fn blocked_dependency(&self, n: &Node) -> bool {
+        n.extras().query_origin.0.is_some_and(|o| self.blocked.contains(&o.paint_owner) || self.blocked.contains(&o.geometry_source))
+    }
+
     fn accepts(&self, n: &Node) -> bool {
         n.extras().query_origin.0.is_some_and(|o| {
             !self.blocked.contains(&o.paint_owner)
@@ -821,6 +826,11 @@ fn gather_node(
         // The clipping object's own stroke paints above the mask, under only
         // the outer clip context. Its original fill never enters this channel.
         gather_node(doc, clip, clips, eligibility, visible, out, depth + 1);
+        // The sibling paint's clipped boundary changes with this mask. Its old boundary cannot
+        // be a stationary target while the mask (or its geometry dependency) is being edited.
+        if eligibility.blocked_dependency(clip) {
+            return;
+        }
         let Some((path, rule)) = vectorcraft_effects::clip_outline(clip) else {
             return;
         };

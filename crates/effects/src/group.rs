@@ -477,6 +477,15 @@ fn styled(src: &Node, path: PathData, outline: bool) -> Node {
     }
     let mut n = Node::path(src.id, path, appearance);
     crate::bake::carry_query_origin(src, &mut n);
+    // Outline replaces a materialized fill with a real stroke. Its source owners and item stay
+    // the same, but the new painted channel must no longer be discarded as fill-only query art.
+    if outline
+        && let Some(mut origin) = n.extras().query_origin.0
+        && origin.kind == vectorcraft_doc::QueryPaintKind::Fill
+    {
+        origin.kind = vectorcraft_doc::QueryPaintKind::Stroke;
+        n.extras_mut().query_origin.0 = Some(origin);
+    }
     n.opacity = src.opacity;
     n.blend = src.blend;
     n

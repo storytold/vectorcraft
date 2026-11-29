@@ -880,9 +880,14 @@ impl Targets {
         if let Some(q) = self.on_segment(p, tol) {
             return (q, self.label(q, Kind::Edge.label()).into_iter().collect(), true);
         }
+        // An optical contact must not turn an ordinary initial shape drag back into a click.
+        // Only onset asks for this fallback; begun drags retain their existing query order.
+        let legacy = minimum.zip(from).filter(|_| stroke_edges && self.stroke_points).map(|_| self.snap_from_inner(p, from, tol, false, None));
+        let onset = minimum.zip(from).filter(|(m, f)| legacy.as_ref().is_some_and(|(q, _, _)| q.distance(f.at) >= *m));
+        let valid = |q: Point| onset.is_none_or(|(m, f)| q.distance(f.at) >= m);
         if stroke_edges
             && self.stroke_points
-            && let Some(q) = self.stroke_contours.nearest(p, tol)
+            && let Some(q) = self.stroke_contours.nearest_with(p, tol, valid)
         {
             return (q, self.label(q, "stroke edge").into_iter().collect(), true);
         }
@@ -894,13 +899,19 @@ impl Targets {
             .or_else(|| self.on_angled(p, tol))
         {
             let construction = |q: Point| Overlay::Line { a: at, b: q, color: self.style.color, dashed: false };
-            if stroke_edges && let Some((q, kind)) = self.stroke_line(at, dir, q, tol, false) {
+            if stroke_edges && let Some((q, kind)) = self.stroke_line_with_filter(at, dir, q, tol, (false, None), valid) {
                 return (q, std::iter::once(construction(q)).chain(self.label(q, kind.label())).collect(), true);
+            }
+            if let Some(legacy) = legacy {
+                return legacy;
             }
             return match self.slide(at, dir, q, tol, false) {
                 Some((q, target)) => (q, std::iter::once(construction(q)).chain(self.lined_up(q, target)).collect(), true),
                 None => (q, vec![construction(q)], true),
             };
+        }
+        if let Some(legacy) = legacy {
+            return legacy;
         }
         let mut out = p;
         let mut ov = vec![];
@@ -1175,6 +1186,18 @@ impl Targets {
     }
 
     fn stroke_line_with_minimum(&self, at: Point, dir: Vec2, near: Point, tol: f64, ray: bool, minimum: Option<f64>) -> Option<(Point, Kind)> {
+        self.stroke_line_with_filter(at, dir, near, tol, (ray, minimum), |q| minimum.is_none_or(|m| q.distance(at) >= m))
+    }
+
+    fn stroke_line_with_filter(
+        &self,
+        at: Point,
+        dir: Vec2,
+        near: Point,
+        tol: f64,
+        (ray, minimum): (bool, Option<f64>),
+        valid: impl Fn(Point) -> bool,
+    ) -> Option<(Point, Kind)> {
         if !self.stroke_points || self.stroke_contours.is_empty() {
             return None;
         }
@@ -1199,9 +1222,7 @@ impl Targets {
         if has_anchor {
             return None;
         }
-        self.stroke_contours
-            .on_line_with_minimum(at, dir, near, tol, (ray, minimum), |q| minimum.is_none_or(|m| q.distance(at) >= m))
-            .map(|q| (q, Kind::StrokeEdge))
+        self.stroke_contours.on_line_with_minimum(at, dir, near, tol, (ray, minimum), valid).map(|q| (q, Kind::StrokeEdge))
     }
 
     pub(crate) fn snap_stroke_along(&self, p: Point, dir: Vec2, tol: f64) -> Option<(Point, Vec<Overlay>)> {

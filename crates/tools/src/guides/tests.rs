@@ -3104,3 +3104,252 @@ fn review_7909_preview_scale_keeps_feasible_geometric_contacts_ahead_of_paint() 
         assert_eq!(labels(&guides), ["anchor"]);
     }
 }
+
+/// A per-fill Transform materializes Fill-tagged art before Pathfinder Outline makes a stroke.
+#[test]
+fn review_7909_outline_materialized_fill_keeps_painted_contact() {
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Effect, QueryPaintKind};
+    use vectorcraft_geom::{FillRule, shapes};
+
+    let document = |outline| {
+        let mut d = Document::new(500.0, 500.0);
+        let (owner, child) = (d.alloc_id(), d.alloc_id());
+        let mut appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0);
+        let fill = appearance
+            .items
+            .iter_mut()
+            .find_map(|item| match item {
+                AppearanceItem::Fill(fill) => Some(fill),
+                _ => None,
+            })
+            .unwrap();
+        fill.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 40.0}), visible: true });
+        let path = Node::path(child, shapes::rectangle(Rect::new(100.0, 100.0, 160.0, 200.0)), appearance);
+        let mut group = Node::group(owner, vec![Arc::new(path)]);
+        if outline {
+            group.appearance.effects.push(review_599225_effect("pathfinder.outline"));
+        }
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        (d, owner, child)
+    };
+    let probe = Point::new(202.0, 140.0);
+    let (plain, _, _) = document(false);
+    let plain_view = vectorcraft_effects::stroke_paint_view(&plain);
+    let mut materialized_fill = false;
+    for layer in &plain_view.layers {
+        layer.walk(&mut |n| {
+            materialized_fill |= n.extras().query_origin.0.is_some_and(|o| o.kind == QueryPaintKind::Fill);
+        });
+    }
+    assert!(materialized_fill, "the actual per-fill effect reaches the Fill-tagged query path");
+    let (selection, paint) = (Selection::default(), paint());
+    let plain_cx = ToolContext { smart_guides: true, snap_to_stroke_edges: true, ..cx(&plain, &selection, &paint) };
+    assert!(stroke::gather(&plain_cx, &[], None, None).nearest(probe, 4.0).is_none(), "a transformed fill alone is not a stroke target");
+
+    let (d, owner, child) = document(true);
+    let original = d.clone();
+    // Ordinary baking follows the real per-fill/Pathfinder order, but carries no query metadata.
+    let ordinary = vectorcraft_effects::bake_document(&d).expect("the real geometry effects require baking");
+    let mut contacts = vec![];
+    for layer in &ordinary.layers {
+        layer.walk(&mut |n| {
+            assert!(n.extras().query_origin.0.is_none(), "ordinary painted art stays untagged");
+            if let (Some(path), Some(stroke)) = (n.path_data(), n.appearance.stroke())
+                && stroke.visible
+                && !stroke.paint.is_none()
+                && stroke.width > 0.0
+            {
+                let band = vectorcraft_effects::stroke::outline_region(path, FillRule::NonZero, stroke).to_bezpath();
+                contacts.extend(band.segments().map(|segment| segment.eval(segment.nearest(probe, 1e-6).t)));
+            }
+        });
+    }
+    let expected = contacts.into_iter().min_by(|a, b| a.distance_squared(probe).total_cmp(&b.distance_squared(probe))).unwrap();
+    assert!(expected.x > 200.0 && expected.distance(probe) < 4.0, "the real Outline stroke lies outside the transformed fill: {expected:?}");
+    let on = ToolContext { smart_guides: true, snap_to_stroke_edges: true, ..cx(&d, &selection, &paint) };
+    let actual = stroke::gather(&on, &[], None, Some(&[child])).nearest(probe, 4.0);
+    assert!(actual.is_some_and(|p| p.distance(expected) < 1e-6), "the materialized fill's Outline must snap to its actual painted band: {actual:?}");
+    for excluded in [owner, child] {
+        assert!(stroke::gather(&on, &[excluded], None, None).nearest(probe, 4.0).is_none(), "the original owner/dependency remains excluded");
+    }
+    let off = ToolContext { snap_to_stroke_edges: false, ..on };
+    assert!(stroke::gather(&off, &[], None, None).nearest(probe, 4.0).is_none());
+    let view = vectorcraft_effects::stroke_paint_view(&d);
+    let mut strokes = 0;
+    for layer in &view.layers {
+        layer.walk(&mut |n| {
+            if n.appearance.stroke().is_some_and(|stroke| stroke.visible && !stroke.paint.is_none()) {
+                let origin = n.extras().query_origin.0.expect("Outline keeps the real source provenance");
+                assert_eq!((origin.paint_owner, origin.geometry_source, origin.item, origin.kind), (child, owner, 0, QueryPaintKind::Stroke));
+                strokes += 1;
+            }
+        });
+    }
+    assert!(strokes > 0);
+    assert_eq!(d, original);
+    for layer in &d.layers {
+        layer.walk(&mut |n| assert!(n.extras().query_origin.0.is_none(), "the source acquires no transient query metadata"));
+    }
+}
+
+/// A sibling's clipped stroke depends on its mask even though the sibling owns the paint.
+#[test]
+fn review_7909_moving_mask_contacts_exclude_old_boundary() {
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, NodeKind};
+    use vectorcraft_geom::shapes;
+
+    let mut d = Document::new(500.0, 500.0);
+    let (group, mask, sibling, independent) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let mut clip =
+        Node::path(mask, shapes::rectangle(Rect::new(100.0, 96.0, 200.0, 200.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0));
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0);
+    let line = Node::path(sibling, shapes::line(Point::new(50.0, 100.0), Point::new(250.0, 100.0)), stroke.clone());
+    let clipped = Node::new(group, NodeKind::Group { children: vec![Arc::new(clip), Arc::new(line)], clip: true });
+    d.insert(Some(d.layers[0].id), 0, clipped).unwrap();
+    d.insert(Some(d.layers[0].id), 1, Node::path(independent, shapes::rectangle(Rect::new(300.0, 100.0, 340.0, 140.0)), stroke)).unwrap();
+    let original = d.clone();
+    let (selection, paint) = (Selection::default(), paint());
+    let on = ToolContext { smart_guides: true, snap_to_stroke_edges: true, ..cx(&d, &selection, &paint) };
+    let probe = Point::new(201.0, 95.0);
+    let corner = Point::new(200.0, 96.0);
+    let stationary = stroke::gather(&on, &[], None, Some(&[sibling])).nearest(probe, 4.0);
+    assert!(
+        stationary.is_some_and(|p| p.distance(corner) < 1e-6),
+        "stationary mask clips the sibling at its actual old corner, even outside the allowed paint roots: {stationary:?}"
+    );
+    assert!(
+        stroke::gather(&on, &[mask], None, Some(&[sibling])).nearest(probe, 4.0).is_none(),
+        "moving a mask excludes sibling contacts created by its old outline"
+    );
+    assert!(stroke::gather(&on, &[sibling], None, None).nearest(probe, 4.0).is_none(), "excluding the paint owner still excludes that stroke");
+    let independent_probe = Point::new(346.0, 120.0);
+    let independent_contact = stroke::gather(&on, &[mask], None, Some(&[independent])).nearest(independent_probe, 4.0);
+    assert!(
+        independent_contact.is_some_and(|p| p.distance(Point::new(344.0, 120.0)) < 1e-6),
+        "moving the mask must not discard unrelated painted targets: {independent_contact:?}"
+    );
+    let off = ToolContext { snap_to_stroke_edges: false, ..on };
+    assert!(stroke::gather(&off, &[], None, None).nearest(probe, 4.0).is_none());
+    assert_eq!(d, original);
+    for layer in &d.layers {
+        layer.walk(&mut |n| assert!(n.extras().query_origin.0.is_none(), "the actual mask and source paint remain untouched"));
+    }
+}
+
+/// Handle drags leave out every reshaped path's paint while retaining fixed anchors.
+#[test]
+fn review_7909_handle_contours_exclude_every_reshaped_owner() {
+    let mut d = Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let (a, b) = (d.alloc_id(), d.alloc_id());
+    let mut first = BezPath::new();
+    first.move_to((20.0, 20.0));
+    first.curve_to((50.0, 20.0), (60.0, 60.0), (80.0, 60.0));
+    let mut second = BezPath::new();
+    second.move_to((100.0, 100.0));
+    second.curve_to((125.0, 125.0), (175.0, 175.0), (200.0, 200.0));
+    let mut appearance = vectorcraft_doc::Appearance::default_art();
+    appearance.set_fill(vectorcraft_color::Paint::None);
+    appearance.stroke_mut().unwrap().width = 10.0;
+    for (id, path) in [(a, first), (b, second)] {
+        d.insert(Some(layer), 0, Node::path(id, vectorcraft_geom::PathData::from_bezpath(&path), appearance.clone())).unwrap();
+    }
+    let original = d.clone();
+    let (selection, paint) = (Selection { objects: vec![a, b], ..Default::default() }, paint());
+    let c = ToolContext { smart_guides: true, snap_to_stroke_edges: true, snapping_tolerance: 4.0, ..cx(&d, &selection, &paint) };
+    let at = Point::new(162.0, 150.0);
+    let off = ToolContext { snap_to_stroke_edges: false, ..c };
+    let ordinary = HandleSnap::default().snap(&off, (a, 0, 0), at, false);
+    assert_eq!(ordinary.0, at, "CONTROL: no fixed anchor or ordinary alignment moves this input");
+    let single = HandleSnap::default().snap(&c, (a, 0, 0), at, false);
+    assert!(single.0.distance(at) > 0.25, "CONTROL: B's real stroke remains eligible while only A is reshaped");
+    assert!(review_597185_stroke_label(&single.1));
+    let mut both = HandleSnap::default();
+    let actual = both.snap_excluding(&c, (a, 0, 0), at, false, &[a, b]);
+    assert_eq!(actual, ordinary, "both actually reshaped paths are absent only from the optical channel");
+    let fixed = d.node(b).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+    assert_eq!(both.snap_excluding(&c, (a, 0, 0), fixed, false, &[a, b]).0, fixed, "B's fixed anchors stay ordinary targets");
+    let shifted = both.snap_excluding(&c, (a, 0, 0), at, true, &[a, b]);
+    assert_eq!(shifted, HandleSnap::default().snap(&c, (a, 0, 0), at, true), "Shift keeps its existing angular solver");
+    assert_eq!(d, original);
+}
+
+fn review_7909_free_onset_shape(d: &Document, on: bool, moves: &[Point]) -> (serde_json::Value, Vec<Overlay>) {
+    use crate::{Action, PointerEvent, PointerKind, Tool};
+
+    let original = d.clone();
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_stroke_edges: on, snapping_tolerance: 4.0, ..cx(d, &selection, &paint) };
+    let mut tool = crate::shape::ShapeTool::new("rectangle");
+    assert!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 105.0, 100.0)).is_empty());
+    let mut value = None;
+    for (i, raw) in moves.iter().enumerate() {
+        let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, raw.x, raw.y));
+        assert_eq!(actions.iter().filter(|a| matches!(a, Action::Begin(_))).count(), usize::from(i == 0), "one actual Begin: {actions:?}");
+        value = actions.iter().find_map(|a| match a {
+            Action::Preview(id, v) if id == "shape.rectangle" => Some(v.clone()),
+            _ => None,
+        });
+        let v = value.as_ref().expect("free Rectangle drag emits a preview");
+        assert_eq!((v["x"].as_f64(), v["y"].as_f64()), (Some(105.0), Some(100.0)));
+    }
+    let guides = tool.overlays(&c);
+    let raw = moves.last().unwrap();
+    assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)), vec![Action::Commit]);
+    assert!(!tool.busy());
+    assert_eq!(d, &original);
+    (value.unwrap(), guides)
+}
+
+#[test]
+fn review_7909_free_shape_onset_preserves_begin_and_eligible_paint() {
+    let mut d = Document::new(2000.0, 1200.0);
+    review_597185_path(&mut d, &[Point::new(100.0, -1000.0), Point::new(100.0, 2000.0)], Some(10.0));
+    let raw = Point::new(108.0, 101.0);
+    let (ordinary, _) = review_7909_free_onset_shape(&d, false, &[raw]);
+    assert_eq!(ordinary["width"], 3.0);
+    assert_eq!(ordinary["height"], 1.0);
+    let (actual, guides) = review_7909_free_onset_shape(&d, true, &[raw]);
+    assert_eq!(actual, ordinary, "the subthreshold contact (105,101) cannot turn this Begin into a click");
+    assert!(!review_597185_stroke_label(&guides));
+    for id in ["polygon", "star"] {
+        let off = review_7909_radial_onset(&d, id, false, raw);
+        let on = review_7909_radial_onset(&d, id, true, raw);
+        assert_eq!(on, off, "a free {id} radius retains the ordinary Begin without an angular constraint");
+    }
+
+    let (small, guides) = review_7909_free_onset_shape(&d, true, &[Point::new(115.0, 110.0), raw]);
+    assert_eq!(small["width"], 0.0, "a begun shape may return to a subthreshold painted edge");
+    assert_eq!(small["height"], 1.0);
+    assert!(review_597185_stroke_label(&guides));
+
+    review_597185_vertical(&mut d, 109.25);
+    let (next, guides) = review_7909_free_onset_shape(&d, true, &[raw]);
+    assert_eq!(next["width"], 4.0, "another eligible real painted edge remains usable");
+    assert_eq!(next["height"], 1.0);
+    assert!(review_597185_stroke_label(&guides));
+}
+
+fn review_7909_radial_onset(d: &Document, id: &'static str, on: bool, raw: Point) -> serde_json::Value {
+    use crate::{Action, PointerEvent, PointerKind, Tool};
+
+    let original = d.clone();
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_stroke_edges: on, snapping_tolerance: 4.0, ..cx(d, &selection, &paint) };
+    let mut tool = crate::shape::ShapeTool::new(id);
+    assert!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 105.0, 100.0)).is_empty());
+    let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, raw.x, raw.y));
+    assert!(matches!(actions.as_slice(), [Action::Begin(_), Action::Preview(_, _)]), "a real free {id} begins: {actions:?}");
+    let Action::Preview(_, value) = &actions[1] else { unreachable!() };
+    let value = value.clone();
+    assert!(!review_597185_stroke_label(&tool.overlays(&c)));
+    assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)), vec![Action::Commit]);
+    assert!(!tool.busy());
+    assert_eq!(d, &original);
+    value
+}

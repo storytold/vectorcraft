@@ -2006,7 +2006,11 @@ impl DirectSelectionTool {
         }
         let (id, (si, ai, _)) = handle;
         let input = from + (p - start);
-        let (q, guides) = self.handle_snap.snap(cx, (id, si, ai), input, ev.mods.shift);
+        // The same owners whose handles the preview below moves must not be optical targets.
+        let mut moving: Vec<_> = items.iter().map(|(owner, _)| *owner).chain(std::iter::once(id)).collect();
+        moving.sort_unstable();
+        moving.dedup();
+        let (q, guides) = self.handle_snap.snap_excluding(cx, (id, si, ai), input, ev.mods.shift, &moving);
         self.snapped = snapped(q.to_vec2(), input.to_vec2(), ev.mods.shift, &guides);
         self.guides = guides;
         let d = q - from;

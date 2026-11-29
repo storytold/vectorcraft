@@ -638,7 +638,20 @@ pub struct HandleSnap(pub(crate) DrawSnap);
 impl HandleSnap {
     /// Where the handle of anchor `ai` of subpath `si` of path `id` goes with the pointer at `p`,
     /// and the guides showing why.
-    pub fn snap(&mut self, cx: &ToolContext, (id, si, ai): (NodeId, usize, usize), p: Point, shift: bool) -> (Point, Vec<Overlay>) {
+    pub fn snap(&mut self, cx: &ToolContext, handle: (NodeId, usize, usize), p: Point, shift: bool) -> (Point, Vec<Overlay>) {
+        self.snap_excluding(cx, handle, p, shift, &[handle.0])
+    }
+
+    /// The same handle snap, leaving out the paint of every path the gesture reshapes.
+    /// Their fixed anchors remain ordinary targets; only the optical channel excludes them.
+    pub(crate) fn snap_excluding(
+        &mut self,
+        cx: &ToolContext,
+        (id, si, ai): (NodeId, usize, usize),
+        p: Point,
+        shift: bool,
+        moving: &[NodeId],
+    ) -> (Point, Vec<Overlay>) {
         // A path's anchor, or one of type on a path's path (#3565), in document space.
         let anchor = cx.doc.node(id).and_then(|n| match &n.kind {
             vectorcraft_doc::NodeKind::Text(t) => t.type_path()?.subpaths.get(si)?.anchors.get(ai).copied(),
@@ -648,7 +661,7 @@ impl HandleSnap {
             return (a.p + constrain_angle_from(p - a.p, 45.0, cx.constrain_angle), vec![]);
         }
         if self.0.targets.is_none() {
-            self.0.hold(cx, || Targets::for_handle(cx.doc, id).with_stroke_edges(cx, &[id], None));
+            self.0.hold(cx, || Targets::for_handle(cx.doc, id).with_stroke_edges(cx, moving, None));
         }
         let q = self.0.drag(cx, p, None);
         (q, self.0.guides().to_vec())
@@ -662,10 +675,12 @@ pub fn snap_pick(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
 }
 
 /// Transform reference-point hover keeps the expensive contour channel while
-/// its actual roots/document/view/options stay unchanged. Hit tests and legacy
+/// its actual roots/document/live inputs/view/options stay unchanged. Hit tests and legacy
 /// nearby points remain cheap per pointer, and the pointer is NOT a cache key.
 #[derive(Default)]
 pub(crate) struct PickSnap {
+    /// Layout and plug-in inputs shared by both slots. A change discards the view as well as its contours.
+    live: Option<u64>,
     /// One detached paint view per authoritative document identity/revision, independent of hits.
     view: Option<((u64, u64), std::sync::Arc<vectorcraft_doc::Document>)>,
     contours: Option<(SnapKey, Vec<NodeId>, std::sync::Arc<super::stroke::Contours>)>,
@@ -674,6 +689,7 @@ pub(crate) struct PickSnap {
 impl PickSnap {
     pub(crate) fn snap(&mut self, cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
         if !(cx.snap_to_point || cx.smart_guides) {
+            self.live = None;
             self.view = None;
             self.contours = None;
             return (p, vec![]);
@@ -690,6 +706,14 @@ impl PickSnap {
             contour_roots.sort_unstable();
             contour_roots.dedup();
             let key = SnapKey::of(cx, &[]);
+            let live = vectorcraft_doc::hit::live_inputs();
+            if self.live != Some(live) {
+                self.view = None;
+                self.contours = None;
+                // Keep the inputs from before evaluation. If they change while it runs, the
+                // next hover invalidates both slots instead of blessing them with a new stamp.
+                self.live = Some(live);
+            }
             if self.view.as_ref().is_some_and(|(revision, _)| *revision != cx.revision) {
                 self.view = None;
             }
@@ -708,6 +732,7 @@ impl PickSnap {
                 targets.stroke_points = true;
             }
         } else {
+            self.live = None;
             self.view = None;
             self.contours = None;
         }
@@ -849,6 +874,7 @@ mod pick_cache_tests {
 
     #[test]
     fn review_4625303961_pick_roots_reuse_one_revision_view() {
+        let _inputs = crate::testutil::steady_layout_inputs();
         let (doc, selection, other) = scene();
         let original = doc.clone();
         let paint = paint();
@@ -870,5 +896,115 @@ mod pick_cache_tests {
         for layer in &doc.layers {
             layer.walk(&mut |node| assert!(node.extras().query_origin.0.is_none()));
         }
+    }
+    /// A kept reference-point hover follows real font-layout changes without changing the document.
+    #[test]
+    fn review_7909_pick_rebuilds_from_actual_layout_inputs() {
+        use vectorcraft_doc::{CharStyle, CompositeFont, NodeKind, TextObject};
+        use vectorcraft_geom::{PathSeg, Shape};
+        use vectorcraft_text::FontDb;
+
+        let _inputs = crate::testutil::changing_layout_inputs();
+        // This is the exact production Session::new registration, using the real evaluator and its
+        // real input generations. The first registration wins; no test counter or callback override.
+        vectorcraft_doc::hit::set_live_art(vectorcraft_effects::expand_live, || {
+            let mut h = std::hash::DefaultHasher::new();
+            std::hash::Hash::hash(&(vectorcraft_text::layout_inputs(), vectorcraft_effects::plugin_revision()), &mut h);
+            std::hash::Hasher::finish(&h)
+        });
+        const FAMILY: &str = "Review4730228970 layout font";
+        let db = FontDb::global();
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(db);
+        struct Restore(Option<CompositeFont>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let db = FontDb::global();
+                if let Some(font) = &self.0 {
+                    db.set_composite_font(font);
+                } else {
+                    db.remove_composite_font(FAMILY);
+                }
+            }
+        }
+        let _restore = Restore(db.composite_font(FAMILY).map(|font| (*font).clone()));
+        let mut font = CompositeFont::new(FAMILY, "Source Sans 3", "Regular");
+        db.set_composite_font(&font);
+        let mut doc = Document::new(1000.0, 800.0);
+        let id = doc.alloc_id();
+        let stroke_paint = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::rgb(1.0, 0.0, 0.0));
+        let style = CharStyle {
+            font_family: FAMILY.into(),
+            size: 160.0,
+            fill: vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK),
+            stroke: stroke_paint.clone(),
+            stroke_width: 8.0,
+            ..CharStyle::default()
+        };
+        let mut text = TextObject::point(Point::ZERO, "H", style);
+        // A non-similarity actually materializes the glyph and its stroke in the retained view.
+        text.xf = Affine::new([2.0, 0.0, 0.35, 1.0, 150.0, 300.0]);
+        doc.insert(Some(doc.layers[0].id), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let original = doc.clone();
+        let old_art = vectorcraft_effects::outline_text(doc.node(id).unwrap()).unwrap();
+        let mut probes = vec![];
+        old_art.walk(&mut |node| {
+            // Non-similarity outline_text materializes the red run stroke as its own filled band.
+            // Sample that actual painted boundary, never the black glyph fill's centreline.
+            if node.appearance.stroke().is_none()
+                && node.appearance.fill_paint() == stroke_paint
+                && let Some(path) = node.path_data()
+            {
+                let band = path.to_bezpath();
+                for segment in band.segments() {
+                    if let PathSeg::Line(line) = segment {
+                        let tangent = line.p1 - line.p0;
+                        let len = tangent.hypot();
+                        if len > 12.0 {
+                            let middle = line.p0.midpoint(line.p1);
+                            let normal = Vec2::new(-tangent.y, tangent.x) * (0.75 / len);
+                            let probe = if band.winding(middle + normal) == 0 { middle + normal } else { middle - normal };
+                            if band.winding(probe) == 0 {
+                                probes.push(probe);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(!probes.is_empty(), "CONTROL: the first-party H has an actual filled stroke band with outward probes");
+        let selection = Selection { objects: vec![id], ..Default::default() };
+        let paint = paint();
+        let c = ToolContext { revision: (4730228970, 1), snap_to_stroke_edges: true, snapping_tolerance: 1.5, ..cx(&doc, &selection, &paint) };
+        let off = ToolContext { snap_to_stroke_edges: false, ..c };
+        let mut kept = PickSnap::default();
+        let old: Vec<_> = probes.iter().map(|&at| (at, kept.snap(&c, at), PickSnap::default().snap(&off, at).0)).collect();
+        assert!(
+            old.iter().any(|(at, hit, legacy)| *legacy == *at
+                && hit.0.distance(*at) > 0.25
+                && hit.1.iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "stroke edge"))),
+            "CONTROL: an outward probe actually snaps to the original painted boundary, independently of legacy points"
+        );
+        let initial_view = view(&kept);
+        let initial_contours = contours(&kept);
+        let inputs = vectorcraft_doc::hit::live_inputs();
+        assert_ne!(inputs, 0, "CONTROL: actual live-input callback is registered");
+        font.parts.roman.size = 125.0;
+        assert!(db.set_composite_font(&font));
+        assert_ne!(vectorcraft_doc::hit::live_inputs(), inputs, "CONTROL: a real font-layout mutation, not a fake cache stamp");
+        let mut fresh = PickSnap::default();
+        let (at, expected) = old
+            .into_iter()
+            .find_map(|(at, old, legacy)| {
+                let now = fresh.snap(&c, at);
+                (legacy == at && old.0.distance(at) > 0.25 && now.0 == at).then_some((at, now))
+            })
+            .expect("CONTROL: changing the real H's size moves an old stroke contour away from a probe");
+        assert_eq!(kept.snap(&c, at), expected, "a cached hover must agree with a fresh actual evaluation after layout changes");
+        assert!(!Arc::ptr_eq(&initial_view, &view(&kept)) && !Arc::ptr_eq(&initial_contours, &contours(&kept)));
+        let next_view = view(&kept);
+        let next_contours = contours(&kept);
+        assert_eq!(kept.snap(&c, at), expected);
+        assert!(Arc::ptr_eq(&next_view, &view(&kept)) && Arc::ptr_eq(&next_contours, &contours(&kept)), "unchanged real inputs retain both slots");
+        assert_eq!(doc, original, "the source Document and its revision never changed");
     }
 }

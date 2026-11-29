@@ -522,7 +522,12 @@ impl Tool for TransformTool {
                     d.began = true;
                     // The selection moves, so only the other objects are targets. The Scale tool's
                     // drag scales; the others move the art about the reference point.
-                    let targets = || Targets::collect(cx.doc, &cx.selection.objects, None).with_stroke_edges(cx, &cx.selection.objects, None);
+                    let targets = || {
+                        let targets = Targets::collect(cx.doc, &cx.selection.objects, None);
+                        // Scale validates the solved grab. Other transform trajectories retain
+                        // ordinary targets instead of reporting an unreachable painted contact.
+                        if self.kind == TransformKind::Scale { targets.with_stroke_edges(cx, &cx.selection.objects, None) } else { targets }
+                    };
                     self.snap =
                         Some(if self.kind == TransformKind::Scale { PointSnap::scaling(cx, targets) } else { PointSnap::moving(cx, targets) });
                     out.push(Action::Begin(self.kind.label().into()));
@@ -1737,6 +1742,66 @@ mod tests {
                 }
                 None => assert!(labels.is_empty(), "{name}: infeasible contact must have no stroke-edge feedback: {labels:?}"),
             }
+        }
+    }
+    #[test]
+    fn review_7909_rotate_keeps_ordinary_contacts_without_false_paint() {
+        use vectorcraft_doc::{Appearance, Node};
+
+        for legacy_anchor in [false, true] {
+            let (mut d, selected) = doc_with_rect();
+            let target = d.alloc_id();
+            let mut appearance = Appearance::default_art();
+            appearance.set_fill(vectorcraft_color::Paint::None);
+            appearance.stroke_mut().unwrap().width = 10.0;
+            d.insert(
+                Some(d.layers[0].id),
+                1,
+                Node::path(target, vectorcraft_geom::shapes::line(Point::new(180.0, 197.0), Point::new(320.0, 197.0)), appearance),
+            )
+            .unwrap();
+            if legacy_anchor {
+                let id = d.alloc_id();
+                d.insert(
+                    Some(d.layers[0].id),
+                    2,
+                    Node::path(id, vectorcraft_geom::shapes::line(Point::new(250.0, 192.0), Point::new(400.0, 300.0)), Appearance::default()),
+                )
+                .unwrap();
+            }
+            let original = d.clone();
+            let mut selection = Selection::default();
+            selection.add(selected);
+            let paint = paint();
+            let grab = Point::new(250.0, 150.0);
+            let mut results = Vec::new();
+            for on in [false, true] {
+                let mut c = cx(&d, &selection, &paint);
+                c.snap_to_stroke_edges = on;
+                c.alignment_guides = false;
+                c.construction_angles = &[];
+                c.transform_tools_guides = false;
+                let mut tool = TransformTool::new(TransformKind::Rotate);
+                assert!(tool.pointer(&c, &ev(PointerKind::Down, grab.x, grab.y)).is_empty());
+                assert_eq!(tool.drag.unwrap().origin, Point::new(150.0, 150.0));
+                let mods = Mods { shift: true, ..Mods::default() };
+                let drag = tool.pointer(&c, &ev(PointerKind::Drag, 250.0, 190.0).with_mods(mods));
+                assert!(matches!(drag.as_slice(), [Action::Begin(_), Action::Preview(_, _)]));
+                let m = matrix(&drag[1]);
+                assert!(
+                    !tool.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "stroke edge")),
+                    "Rotate must not label an unreachable free painted contact"
+                );
+                let up = tool.pointer(&c, &ev(PointerKind::Up, 250.0, 190.0).with_mods(mods));
+                assert!(matches!(up.as_slice(), [Action::Preview(_, _), Action::Commit]));
+                assert_eq!(matrix(&up[0]), m);
+                assert!(!tool.busy());
+                results.push(m);
+            }
+            assert_eq!(results[0], results[1], "optical targets cannot change this ordinary constrained rotation");
+            let expected = if legacy_anchor { Point::new(150.0 + 100.0 / 2.0_f64.sqrt(), 150.0 + 100.0 / 2.0_f64.sqrt()) } else { grab };
+            assert!((results[1] * grab).distance(expected) < 1e-9, "ordinary legacy anchor priority is retained");
+            assert_eq!(d, original);
         }
     }
 }
