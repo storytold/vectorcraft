@@ -58,6 +58,96 @@ fn pages(path: &Path) -> Vec<(f64, f64)> {
 }
 
 #[test]
+fn print_blank_assigned_range_clears_the_saved_range() {
+    let base = folder("blank-range");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("print.setup", &json!({"settings": {"artboards": "range", "range": "1"}})).unwrap();
+    for (name, range) in [("empty.pdf", ""), ("spaces.pdf", "   ")] {
+        logged(
+            &mut s,
+            &base,
+            &format!(
+                "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({});
+                 o.jobOptions.artboardRange = '{}'; app.activeDocument.print(o);",
+                quoted(&dir.join(name)), range
+            ),
+        );
+        assert_eq!(pages(&dir.join(name)).len(), s.active().unwrap().doc.artboards.len());
+    }
+    assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["range"], json!("1"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn print_uses_the_assigned_file_object_after_its_path_changes() {
+    let base = folder("file-reference");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var o = new PrintOptions(), f = new File({}); o.jobOptions.file = f;
+             vc.log(o.jobOptions.file === f); vc.log(f.changePath({}));
+             app.activeDocument.print(o); vc.log(o.jobOptions.file === f);
+             vc.log(f.rename('renamed.pdf')); app.activeDocument.print(o);
+             o.jobOptions.file = null; vc.log(o.jobOptions.file == null);",
+            quoted(&dir.join("old.pdf")), quoted(&dir.join("new.ps"))
+        ),
+    );
+    assert_eq!(out, json!([true, true, true, true, true]));
+    assert!(!dir.join("old.pdf").exists());
+    assert!(!dir.join("new.ps").exists());
+    assert!(std::fs::read(dir.join("renamed.pdf")).unwrap().starts_with(b"%PDF"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn print_custom_profile_requires_an_assigned_or_base_profile() {
+    let base = folder("custom-profile-required");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let path = dir.join("custom.pdf");
+    std::fs::write(&path, "original").unwrap();
+    let script = format!(
+        "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({});
+         o.colorManagementOptions.colorProfileMode = PrintColorProfile.CUSTOMPROFILE; app.activeDocument.print(o);",
+        quoted(&path)
+    );
+    let error = failure(&mut s, &base, &script);
+    assert!(error.contains("must name a color profile for CUSTOMPROFILE"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    s.execute("print.setup", &json!({"settings": {"color": {"profile": "sRGB IEC61966-2.1"}}})).unwrap();
+    logged(&mut s, &base, &script);
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
+    let preset_script = script.replace("app.activeDocument.print(o);", "o.printPreset = '[Default]'; app.activeDocument.print(o);");
+    let error = failure(&mut s, &base, &preset_script);
+    assert!(error.contains("must name a color profile for CUSTOMPROFILE"), "{error}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn print_dot_ps_file_names_write_postscript() {
+    let base = folder("dot-ps");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    for name in [".ps", ".PS"] {
+        let path = dir.join(name);
+        logged(
+            &mut s,
+            &base,
+            &format!(
+                "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({}); app.activeDocument.print(o);",
+                quoted(&path)
+            ),
+        );
+        assert!(std::fs::read(&path).unwrap().starts_with(b"%!PS"));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn print_writes_the_file_with_the_assigned_options_over_the_saved_settings() {
     let base = folder("happy");
     let mut s = session(&base);

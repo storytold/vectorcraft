@@ -1243,7 +1243,13 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
             extra = std::mem::size_of::<PropMap<Value>>() + PROP_BYTES * fields.len();
         }
         Class::UnitValue(_) => extra = UNIT_VALUE_BYTES,
-        Class::Host(h) => extra = crate::host_classes::handle_bytes(h.handle.len()),
+        Class::Host(h) => {
+            for (_, file, _) in &h.files {
+                mark_value(file, work, strings);
+            }
+            extra = crate::host_classes::handle_bytes(h.handle.len())
+                + h.files.iter().map(|(name, _, path)| PROP_BYTES + name.len() + path.len()).sum::<usize>();
+        }
         Class::Promise(p) => {
             for v in p.values() {
                 mark_value(&v, work, strings);

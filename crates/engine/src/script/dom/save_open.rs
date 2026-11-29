@@ -568,8 +568,11 @@ pub(super) fn exactly(h: &Host, f: impl FnOnce() -> Answer) -> Answer {
 }
 
 /// The path to give a command for the real path `real`.
-pub(super) fn plain(real: std::path::PathBuf) -> String {
-    crate::cmd::findfiles::plain(real).to_string_lossy().into_owned()
+pub(super) fn plain(real: std::path::PathBuf) -> std::result::Result<String, HostError> {
+    crate::cmd::findfiles::plain(real)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| HostError::Error("Script file path is not valid UTF-8".into()))
 }
 
 /// `document.saveAs(file, options?)`: `file.saveAs` on the document, in the format the options'
@@ -601,7 +604,7 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
         p.insert("format".into(), json!(format));
     }
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
-    p.insert("path".into(), json!(plain(real)));
+    p.insert("path".into(), json!(plain(real)?));
     let result = exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "file.saveAs", &Value::Object(p))))?;
     report_warnings(h, "Document.saveAs", &result);
     Ok(Data::Undefined)
@@ -669,7 +672,7 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
     }
     let named = with_extension(path, &kind, svgz);
     let real = h.disk.borrow().save_target(&named).map_err(|m| refused(m, &named))?;
-    p.insert("path".into(), json!(plain(real)));
+    p.insert("path".into(), json!(plain(real)?));
     let result = exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "document.export", &Value::Object(p))))?;
     report_warnings(h, "Document.exportFile", &result);
     Ok(Data::Undefined)
@@ -711,7 +714,8 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
         }
     }
     let real = h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
-    p.insert("path".into(), json!(plain(real)));
+    plain(real)?;
+    p.insert("path".into(), json!(path));
     let r = exactly(h, || command(h, "document.open", &Value::Object(p)))?;
     report_warnings(h, "app.open", &r);
     let index = match &r {

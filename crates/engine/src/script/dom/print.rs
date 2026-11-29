@@ -522,6 +522,7 @@ struct Job {
     paper_size: bool,
     /// `colorProfileMode` is `SOURCEPROFILE`: the colors print as they are, whatever `name` says.
     source: bool,
+    custom: bool,
     /// `printArea` is assigned: the artboards print even when the base settings ignore them.
     print_area: bool,
     /// The groups of `settings`: the top level and each nested object by its key.
@@ -657,6 +658,9 @@ fn map_job(h: &Host, slot: usize, job: &mut Job) {
                 if let Some(range) = job.range.as_ref().filter(|_| value("printAllArtboards").is_none()) {
                     s.insert("range".into(), json!(range));
                 }
+                if job.range.is_none() && value("printAllArtboards").is_none() {
+                    s.insert("artboards".into(), json!("all"));
+                }
             }
             "printArea" => job.print_area = true,
             _ => {}
@@ -669,6 +673,7 @@ fn map_color(h: &Host, slot: usize, job: &mut Job) {
     let source = set.iter().any(|(k, v)| *k == "colorProfileMode" && member_of(v) == "SOURCEPROFILE");
     job.profile = set.iter().find(|(k, _)| *k == "name").map(|(_, v)| string_of(v));
     job.source = source;
+    job.custom = set.iter().any(|(k, v)| *k == "colorProfileMode" && member_of(v) == "CUSTOMPROFILE");
     let g = job.group("color");
     for (k, v) in &set {
         if *k == "intent" {
@@ -866,7 +871,7 @@ fn doc_print(h: &Host, a: &[Data]) -> Answer {
         p.insert("preset".into(), json!(preset));
     }
     // The format follows the name `jobOptions.file` gives, not the real path a link leads to.
-    let postscript = job.level.is_some() || crate::cmd::fileio::extension(path) == "ps";
+    let postscript = job.level.is_some() || path.rsplit(['/', '\\']).next().is_some_and(|name| name.to_lowercase().ends_with(".ps"));
     p.insert("format".into(), json!(if postscript { "postscript" } else { "pdf" }));
     // PostScript prints at the level the options read as: an unassigned `postScriptLevel` is `PSLEVEL2`.
     if postscript {
@@ -876,7 +881,7 @@ fn doc_print(h: &Host, a: &[Data]) -> Answer {
     if !settings.is_empty() {
         p.insert("settings".into(), Value::Object(settings));
     }
-    p.insert("path".into(), json!(plain(real)));
+    p.insert("path".into(), json!(plain(real)?));
     let printed = exactly(h, || on_doc(h, doc.uid, false, |h| unfenced(h, PRINT, &Value::Object(p))))?;
     // What the job lost or how its options apply: one Script Console line each.
     let warnings = match &printed {
@@ -899,10 +904,11 @@ fn doc_print(h: &Host, a: &[Data]) -> Answer {
 /// name (any case) and a paper by its id or label. An empty name, or one with a path separator or
 /// a control character, throws.
 fn check_names(h: &Host, doc: Doc, job: &mut Job) -> std::result::Result<(), HostError> {
-    let (count, saved_ignore, saved_fit) = with_doc(h, doc, |_, st| {
+    let (count, saved_ignore, saved_fit, mut base_profile) = with_doc(h, doc, |_, st| {
         let mode = st.doc.print_setup.as_ref().and_then(|v| v.get("artboards")).and_then(Value::as_str);
         let fit = st.doc.print_setup.as_ref().and_then(|v| v.get("scaling")).and_then(Value::as_str) == Some("fit");
-        (st.doc.artboards.len(), mode == Some("ignore"), fit)
+        let profile = st.doc.print_setup.as_ref().and_then(|v| v.get("color")).and_then(|v| v.get("profile")).and_then(Value::as_str);
+        (st.doc.artboards.len(), mode == Some("ignore"), fit, profile.unwrap_or("").to_string())
     });
     if let Some(range) = &job.range {
         vectorcraft_doc::range::parse_range(range, count).map_err(|e| HostError::Range(format!("PrintJobOptions.artboardRange: {e}")))?;
@@ -915,6 +921,7 @@ fn check_names(h: &Host, doc: Doc, job: &mut Job) -> std::result::Result<(), Hos
         let preset = s.print_preset_settings(n).ok_or_else(|| no_such("PrintOptions.printPreset", "print preset", &name))?;
         base_ignore = matches!(preset.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
         base_fit = matches!(preset.scaling, vectorcraft_pdf::PrintScaling::Fit);
+        base_profile.clone_from(&preset.color.profile);
         job.preset = Some(n.to_string());
     }
     if job.clear_fit && base_fit {
@@ -944,6 +951,8 @@ fn check_names(h: &Host, doc: Doc, job: &mut Job) -> std::result::Result<(), Hos
         if !job.source {
             job.group("color").insert("profile".into(), json!(profile.name));
         }
+    } else if job.custom && base_profile.trim().is_empty() {
+        return Err(HostError::Error("PrintColorManagementOptions.name must name a color profile for CUSTOMPROFILE".into()));
     }
     if let Some(name) = job.paper.take() {
         let n = plain_name("PrintPaperOptions.name", "paper", &name)?;

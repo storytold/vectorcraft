@@ -51,6 +51,107 @@ fn quoted(p: &Path) -> String {
 }
 
 #[test]
+fn save_description_limits_the_preflight_guarantee() {
+    let params = crate::cmd::find_command("document.save").unwrap().params;
+    assert!(params.contains("failure found before writing leaves every file unchanged"));
+    assert!(params.contains("a later write failure can leave earlier files written"));
+}
+
+#[cfg(unix)]
+#[test]
+fn svg_save_and_export_refuse_resolved_destination_collisions() {
+    let base = folder("svg-collision");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let pic = base.join("outside/pic.png");
+    std::fs::write(&pic, super::links::png(2, 2, [10, 200, 30])).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("file.place", &json!({"path": pic.to_string_lossy(), "link": false})).unwrap();
+    let svg = dir.join("a.svg");
+    let export = format!("app.activeDocument.exportFile(new File({}), ExportType.SVG);", quoted(&svg));
+    logged(&mut s, &base, &format!("Folder.userData; {export}"));
+    s.execute("file.saveAs", &json!({"path": svg.to_string_lossy(), "format": "svg", "images": "link"})).unwrap();
+    let images: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| *p != svg).collect();
+    assert_eq!(images.len(), 1);
+    std::fs::remove_file(&images[0]).unwrap();
+    std::os::unix::fs::symlink(&svg, &images[0]).unwrap();
+    for call in [export, format!("app.activeDocument.saveAs(new File({}));", quoted(&svg))] {
+        std::fs::write(&svg, "original").unwrap();
+        let error = failure(&mut s, &base, &format!("Folder.userData; {call}"));
+        assert!(error.contains("resolve to the same file"), "{error}");
+        assert_eq!(std::fs::read(&svg).unwrap(), b"original");
+        assert!(std::fs::symlink_metadata(&images[0]).unwrap().file_type().is_symlink());
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn script_file_commands_refuse_non_utf8_resolved_paths() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let base = folder("non-utf8-target");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let original = dir.join("original.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": original.to_string_lossy()})).unwrap();
+    let bytes = std::fs::read(&original).unwrap();
+    let target = dir.join(std::ffi::OsString::from_vec(b"target-\xff.vectorcraft".to_vec()));
+    std::fs::write(&target, &bytes).unwrap();
+    let link = dir.join("alias.vectorcraft");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let lossy = PathBuf::from(target.to_string_lossy().into_owned());
+    std::fs::write(&lossy, &bytes).unwrap();
+    for call in [
+        "app.activeDocument.saveAs(f);",
+        "app.activeDocument.exportFile(f, ExportType.SVG);",
+        "app.open(f);",
+    ] {
+        let alias = if call.contains("exportFile") {
+            let alias = dir.join("alias.svg");
+            std::os::unix::fs::symlink(&target, &alias).unwrap();
+            alias
+        } else {
+            link.clone()
+        };
+        let count = s.documents().len();
+        let error = failure(&mut s, &base, &format!("Folder.userData; var f = new File({}); {call}", quoted(&alias)));
+        assert!(error.contains("Script file path is not valid UTF-8"), "{call}: {error}");
+        assert_eq!(s.documents().len(), count);
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        assert_eq!(std::fs::read(&lossy).unwrap(), bytes);
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn open_template_link_creates_an_untitled_copy() {
+    let base = folder("template-link");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let target = dir.join("drawing.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": target.to_string_lossy()})).unwrap();
+    let link = dir.join("drawing.vctemplate");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let count = s.documents().len();
+    logged(&mut s, &base, &format!("Folder.userData; app.open(new File({}));", quoted(&link)));
+    assert_eq!(s.documents().len(), count + 1);
+    assert!(s.active().unwrap().path.is_none());
+    assert_ne!(s.active().unwrap().title(), "drawing.vectorcraft");
+    assert!(!s.active().unwrap().doc.template);
+    let template = dir.join("source.vctemplate");
+    std::fs::write(&template, std::fs::read(&target).unwrap()).unwrap();
+    let document = dir.join("alias.vectorcraft");
+    std::os::unix::fs::symlink(&template, &document).unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.open(new File({}));", quoted(&document)));
+    assert!(s.active().unwrap().path.is_some());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn save_as_export_file_and_open_write_and_read_where_the_script_may() {
     let base = folder("happy");
     let mut s = session(&base);

@@ -3124,7 +3124,9 @@ through `$`:
   each run. The enumerations `ExportType`, `Compatibility`, `PDFCompatibility`, `PDFBoxType`, `EPSPreview`,
   `EPSPostScriptLevelEnum`, `PDFOverprint` and `UserInteractionLevel` hold strings such as `"ExportType.PNG24"`.
   VectorCraft's own rules: each path is checked as a `File` opened for reading or writing is checked, before the
-  command runs. A path outside the script's folders throws `Script file access denied`, also when it is an open
+  command runs. A resolved path that is not valid UTF-8 throws before the command runs. `app.open` keeps the
+  supplied name for format detection, so a `.vctemplate` link to a native document opens an untitled copy.
+  A path outside the script's folders throws `Script file access denied`, also when it is an open
   document's file, a link that leads outside them, or the settings folder; a read-only file throws `Script file is
   read-only`; a file a `File` object holds open for writing throws `Script file is open for writing` on `saveAs`
   and `exportFile`, and `Script file access denied` when a command would write it besides the file named; and the
@@ -3134,7 +3136,9 @@ through `$`:
   format's extension unless the name already ends with it (`.jpg` or `.jpeg`, `.tif` or `.tiff`, `.svgz` with
   `compressed`), and writes one file: the active artboard with `artBoardClipping`, otherwise the bounds of the
   visible art. An SVG with `embedRasterImages` false also writes the document's embedded images beside it, and
-  when one of those files may not be written, none of them is. A listed option that is not mapped is accepted at its help page's default, and any other value throws
+  an access-rule, file-type or destination-collision failure found before writing leaves every file unchanged.
+  Destinations that resolve to the same file are refused. A later write failure can leave earlier files written.
+  A listed option that is not mapped is accepted at its help page's default, and any other value throws
   an error that says it is not available yet, as do `ExportType.FLASH` and `ExportType.AutoCAD`; properties the help
   pages do not list are left out. With `pDFPreset` named, a `PDFSaveOptions` option still at a new object's default
   keeps the preset's value. A bad value throws an error before anything is written.
@@ -3162,14 +3166,16 @@ through `$`:
   `PrintPosition`, `PrintTiling`, `PrintArtworkDesignation`, `PrintingBounds`, `PrintFontDownloadMode`,
   `FontSubstitutionPolicy`, `PageMarksTypes`, `PostScriptImageCompressionType` and `PrinterPostScriptLevelEnum` hold
   strings such as `"PrintTiling.TILEFULLPAGES"`. VectorCraft's own rules: `print` writes the file `jobOptions.file`
-  names, checked as `saveAs` checks its file: PostScript when the name ends with `.ps` or `postScriptLevel` is
+  names. `jobOptions.file` keeps the assigned File object and uses its current path when printing.
+  The file is checked as `saveAs` checks its file: PostScript when the name ends with `.ps` (any case, including `.ps` alone) or `postScriptLevel` is
   assigned, a print-ready PDF otherwise, also when that name is a link to a file with another extension. The
   PostScript is level 2 when `postScriptLevel` is not assigned, the default it reads as. Without a file it throws `Printing to a printer is not available to scripts yet`, and `app.printerList` throws an error
   that says it is not available yet. `fitToPage` set to true wins over the scale factors and the tiling mode. With
   `printAllArtboards` false, `artboardRange` picks the artboards, and without a range every artboard prints. With
   `printAllArtboards` not assigned, an assigned `artboardRange` replaces the range of the settings `print` starts
-  from, which prints when those settings print a range. `print` starts from the preset's settings when `printPreset`
-  is assigned, otherwise from the document's saved settings. When those settings ignore the artboards, an assigned
+  from, which prints when those settings print a range. An assigned empty or whitespace-only range prints every
+  artboard. `print` starts from the preset's settings when `printPreset` is assigned, otherwise from the document's
+  saved settings. When those settings ignore the artboards, an assigned
   `printArea` prints the artboards an assigned `artboardRange` names, or each artboard without a range. With one of
   `horizontalScale` and `verticalScale` assigned, the other keeps its value in the settings `print` starts from.
   With no scale or tiling assigned, `fitToPage = false` clears a base fit mode and preserves other base scaling modes.
@@ -3177,7 +3183,8 @@ through `$`:
   artboard the document does not have, also with `printAllArtboards` true, when `printPreset` or `flattenerPreset`
   is not a preset's name (any case), when `colorManagementOptions.name` is not an RGB or CMYK profile's name (any
   case), when `paperOptions.name` is not a paper `file.print` knows, or when it names a paper other than `custom`
-  and `width` or `height` is assigned above 0. An assigned name that is empty or only spaces, or holds `/`, `\` or
+  and `width` or `height` is assigned above 0. `CUSTOMPROFILE` requires an assigned profile name or a profile in
+  the base settings; otherwise `print` throws before writing. An assigned name that is empty or only spaces, or holds `/`, `\` or
   a control character (also at either end), throws too, and each checked name is sent without the spaces around it. `printerName` and `PPDName` take only `""`. A listed option that is not mapped, or a value that is not mapped such as
   `PrintingBounds.ARTWORKBOUNDS`, `INRIPSEPARATION` or `PSLEVEL1`, throws an error that says it
   is not available yet. Print scale factors must be from 1 to 1000 percent. Each value is checked when it is assigned: a wrong type, a number that is not finite or is
