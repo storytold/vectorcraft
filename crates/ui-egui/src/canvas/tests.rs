@@ -303,7 +303,22 @@ fn press(at: Pos2, pressed: bool) -> egui::Event {
 /// object has after that frame's event, and none at the corner it had before it.
 #[test]
 fn a_selection_drag_draws_its_marks_in_the_frame_the_pointer_moves() {
+    selection_drag_marks_follow(drag_app());
+}
+
+/// With Show Bounding Box While Moving and Drawing on, a Selection tool drag draws the bounding box and its handles in
+/// the frame the pointer moves: at the corner the object has after that frame's event, and none at the corner it had
+/// before it.
+#[test]
+fn a_selection_drag_draws_its_bounding_box_in_the_frame_the_pointer_moves() {
     let mut app = drag_app();
+    app.session.prefs.bounding_box_while_moving_and_drawing = true;
+    selection_drag_marks_follow(app);
+}
+
+/// Drags a selected rectangle with the Selection tool in six frames and checks each frame that moved it: a mark at
+/// its corner after the frame's event, none at its corner before.
+fn selection_drag_marks_follow(mut app: VectorcraftApp) {
     let id = app.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap();
     app.select_tool("selection");
     app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
