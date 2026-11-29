@@ -328,7 +328,7 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: O
             let task_bar = (app.ui.task_bar && !revolve_editing(app) && !strip && !dragging).then(|| task_bar::task_bar(app, ui, space)).flatten();
             let bar = quick_pen_bar::quick_pen_bar(app, ui, space);
             // A Ctrl-wheel turn with the Quick Pen tool changes its arc size; the view stays as it was before the pass.
-            out.arc_turn = quick_pen_wheel::arc_size(app, ui, space.wheel(), bar);
+            out.arc_turn = quick_pen_wheel::arc_size(app, space.wheel(), bar);
             contour_bar::contour_bar(app, ui, space);
             // After the task bar, which the row of character alternates keeps clear of.
             alternates_bar::alternates_bar(app, ui, space, task_bar);
