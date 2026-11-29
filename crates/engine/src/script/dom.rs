@@ -196,19 +196,24 @@ fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostE
         return f(h);
     }
     let save = Savepoint::take(&mut h.session.borrow_mut(), "edit.duplicate");
+    let styles = text::styles::mark(h);
     let mark = h.growth_mark();
     h.dom.saving.set(true);
     let r = f(h);
     h.dom.saving.set(false);
-    let mut s = h.session.borrow_mut();
-    if r.is_ok() {
-        save.keep(&mut s);
-    } else {
+    {
+        let mut s = h.session.borrow_mut();
+        if r.is_ok() {
+            save.keep(&mut s);
+            return r;
+        }
         h.put_growth_back(mark);
         if !save.restore(&mut s) {
             return Err(HostError::Abort(HISTORY_LOST.to_string()));
         }
     }
+    // Style objects are put back with the documents.
+    text::styles::put_back(h, styles);
     r
 }
 
@@ -784,6 +789,11 @@ fn on_doc<T>(
     restored?;
     back?;
     Ok(v)
+}
+
+/// Marks stale the style objects whose styles a command the run ran removed or renamed.
+pub(super) fn after_kept_command(h: &Host) {
+    text::styles::after_command(h);
 }
 
 /// Runs `id` with `params` on the item's document, its selection kept.
@@ -2318,7 +2328,7 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The error of `remove()` and `removeAll()` for an object on a locked artboard.
-const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
+pub(super) const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
 
 /// The error of `move` and `duplicate` given an object of another document.
 pub const CROSS_DOCUMENT: &str = "Cross-document placement is not available";
@@ -2746,6 +2756,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("views", get(l, doc_views), MemberInfo { collection: true, ..typed("Views") }),
         ("toString", method(l, doc_to_string), returns("string", &[])),
     ]);
+    document.extend(text::styles::doc_members(l));
     document.extend(
         ["layers", "artboards", "pathItems", "groupItems", "swatches", "symbols", "activeLayer", "saveAs", "close"]
             .into_iter()
