@@ -187,6 +187,7 @@ mod script_run;
 mod script_scriptui;
 mod script_tags;
 mod script_text;
+mod script_threads;
 mod script_variables;
 mod script_xmp;
 mod scripts;

@@ -2740,6 +2740,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ),
         ("pageItems", get(l, doc_page_items), MemberInfo { collection: true, ..typed("PageItems") }),
         ("textFrames", text::doc_text_frames(l), MemberInfo { collection: true, ..typed("TextFrames") }),
+        ("stories", text::threads::doc_stories(l), MemberInfo { collection: true, ..typed("Stories") }),
         ("selection", property(l, doc_selection, doc_set_selection), typed("*")),
         ("views", get(l, doc_views), MemberInfo { collection: true, ..typed("Views") }),
         ("toString", method(l, doc_to_string), returns("string", &[])),
