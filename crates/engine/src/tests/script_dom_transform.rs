@@ -23,12 +23,13 @@ fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap()["id"].as_u64().unwrap())
 }
 
-/// A 400 × 300 pt document with a 30 × 40 pt rectangle and a 50 × 50 pt one above it.
+/// A 400 × 300 pt document with a 30 × 40 pt rectangle above a 50 × 50 pt one, so that `pageItems`
+/// (topmost first) lists the 30 × 40 pt one first.
 fn doc() -> (Session, NodeId, NodeId) {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
-    let a = rect(&mut s, 10.0, 20.0, 30.0, 40.0);
     let b = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let a = rect(&mut s, 10.0, 20.0, 30.0, 40.0);
     (s, a, b)
 }
 
@@ -167,6 +168,47 @@ fn a_move_too_small_to_round_away_moves_the_object() {
     let out = log(&mut s, "var i = app.activeDocument.pageItems[0], l = i.left; i.translate(5e-13, 0); vc.log(i.left > l);");
     assert_eq!(out, vec![json!(true)]);
     assert_eq!(undo_steps(&s), steps + 1);
+}
+
+#[test]
+fn a_tiny_move_about_a_distant_center_moves_the_object() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    // The center is at x = 100, where 1e-15 rounds away; the left edge at 0 keeps it.
+    rect(&mut s, 0.0, 0.0, 200.0, 10.0);
+    let out = log(
+        &mut s,
+        "var i = app.activeDocument.pageItems[0], l = i.left;\
+         i.transform({mValueA: 1, mValueB: 0, mValueC: 0, mValueD: 1, mValueTX: 1e-15, mValueTY: 0}); vc.log(i.left > l);",
+    );
+    assert_eq!(out, vec![json!(true)]);
+}
+
+#[test]
+fn a_scale_and_translation_about_the_center_straddle_the_origin() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let line = NodeId(s.execute("shape.line", &json!({"x1": 127, "y1": 0, "x2": 129, "y2": 0})).unwrap()["id"].as_u64().unwrap());
+    log(
+        &mut s,
+        "app.activeDocument.pageItems[0].transform({mValueA: Math.pow(2, -55), mValueB: 0, mValueC: 0, mValueD: 1, mValueTX: -128, mValueTY: 0});",
+    );
+    let r = s.active().unwrap().doc.bounds_of(&[line], false).unwrap();
+    assert!(r.x0 < 0.0 && r.x1 > 0.0, "{r:?}");
+}
+
+#[test]
+fn a_clipped_object_moved_past_the_canvas_is_refused() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let far = rect(&mut s, 0.9 * crate::MAX_COORD, 0.0, 10.0, 10.0);
+    let mask = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    s.execute("select.set", &json!({"ids": [far.0, mask.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let e = failure(&mut s, &format!("app.activeDocument.pageItems[0].translate({}, 0);", 0.2 * crate::MAX_COORD));
+    assert!(e.contains("past the canvas"), "{e}");
+    assert_eq!(s.active().unwrap().doc.node(far), before.node(far));
 }
 
 #[test]

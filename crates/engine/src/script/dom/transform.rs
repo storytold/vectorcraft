@@ -117,17 +117,30 @@ fn anchor(h: &Host, item: Item, r: Rect, d: &Data) -> std::result::Result<Point,
 /// The matrix `m` (Y up) as it acts on the page (Y down), about `o`.
 fn on_page(m: Matrix, o: Point) -> Affine {
     let [a, b, c, d, tx, ty] = m;
-    let page = Affine::new([a, 0.0 - b, 0.0 - c, d, tx, 0.0 - ty]);
-    Affine::translate(o.to_vec2()) * page * Affine::translate(-o.to_vec2())
+    let (b, c, ty) = (0.0 - b, 0.0 - c, 0.0 - ty);
+    if [a, b, c, d] == [1.0, 0.0, 0.0, 1.0] {
+        return Affine::translate((tx, ty));
+    }
+    Affine::translate((o.x + tx, o.y + ty)) * Affine::new([a, b, c, d, 0.0, 0.0]) * Affine::translate((-o.x, -o.y))
 }
 
 /// Whether the object `id` of `d` stays within the canvas under `xf` (page coordinates), symbol
-/// instances measured by their art as [`vectorcraft_doc::Document::bounds_of`] measures them.
+/// instances measured by their art as [`vectorcraft_doc::Document::bounds_of`] measures them. The
+/// object is measured whole, and a group is looked into object by object, as the native file's
+/// canvas check does (`vectorcraft_doc::canvas_range`), since a clipping group's bounds are its
+/// clipping path's and leave out the art it clips.
 fn fits(d: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId, xf: Affine) -> bool {
+    fn within(n: &vectorcraft_doc::Node, symbols: &vectorcraft_doc::SymbolBoxes<'_>) -> bool {
+        if matches!(n.kind, vectorcraft_doc::NodeKind::Group { .. } | vectorcraft_doc::NodeKind::Layer { .. }) {
+            n.children().into_iter().flatten().all(|c| within(c, symbols))
+        } else {
+            n.geometric_bounds_with(symbols).is_none_or(crate::sanity::rect_in_range)
+        }
+    }
     d.node(id).is_some_and(|n| {
         let mut n = n.clone();
         n.transform(xf, false);
-        n.geometric_bounds_with(&d.symbol_boxes()).is_none_or(crate::sanity::rect_in_range)
+        within(&n, &d.symbol_boxes())
     })
 }
 
@@ -141,17 +154,19 @@ fn apply(h: &Host, a: &[Data], m: Matrix, about: Option<&Data>, opts: &Options) 
     if matrix::singular(m) {
         return Err(HostError::Error("the transformation is singular and would flatten the object".into()));
     }
-    let (locked, on_locked, bounds, uses_pattern) = with_doc(h, item.doc, |_, st| {
+    let (locked, on_locked, bounds, uses_pattern, clipped) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
         let mut locked = d.ancestry(item.id).is_none_or(|a| a.iter().any(|i| d.node(*i).is_none_or(|n| n.locked)));
-        let mut uses = false;
+        let (mut uses, mut clipped) = (false, false);
         if let Some(n) = d.node(item.id) {
             n.walk(&mut |c| {
                 locked |= c.locked;
                 uses |= vectorcraft_doc::pattern::uses_pattern(c, None);
+                clipped |=
+                    matches!(c.kind, vectorcraft_doc::NodeKind::Group { clip: true, .. } | vectorcraft_doc::NodeKind::Layer { clip: true, .. });
             });
         }
-        (locked, d.on_locked_artboard(item.id), d.bounds_of(&[item.id], false), uses)
+        (locked, d.on_locked_artboard(item.id), d.bounds_of(&[item.id], false), uses, clipped)
     });
     if locked {
         return Err(HostError::Error(format!("{LOCKED}: {}", item.id.0)));
@@ -168,12 +183,16 @@ fn apply(h: &Host, a: &[Data], m: Matrix, about: Option<&Data>, opts: &Options) 
     if opts.strokes && !opts.objects {
         return Err(HostError::Error("changeLineWidths other than 100 with changePositions false is not available yet".into()));
     }
-    if let Some(r) = bounds.filter(|_| opts.objects) {
+    if opts.objects && xf != Affine::IDENTITY {
         // The transformed corners of the bounds hold the transformed object. When one of them is
-        // past the canvas, the transformed object itself is measured.
-        let corners = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)];
+        // past the canvas, or the object holds a clipping group (whose bounds leave out the art
+        // it clips), the transformed object itself is measured.
         let inside = |p: Point| p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD;
-        if !corners.iter().all(|p| inside(xf * *p)) && !with_doc(h, item.doc, |_, st| fits(&st.doc, item.id, xf)) {
+        let outside = bounds.is_some_and(|r| {
+            let corners = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)];
+            !corners.iter().all(|p| inside(xf * *p))
+        });
+        if (clipped || outside) && !with_doc(h, item.doc, |_, st| fits(&st.doc, item.id, xf)) {
             return Err(HostError::Range("the transformation would take the object past the canvas".into()));
         }
     }

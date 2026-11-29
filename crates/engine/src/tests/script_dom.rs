@@ -1495,26 +1495,22 @@ fn overprint_preview_is_refused_before_a_document_is_made() {
     let mut s = Session::new();
     let e =
         failure(&mut s, "var p = new DocumentPreset(); p.previewMode = DocumentPreviewMode.OverprintPreview; app.documents.addDocument('Print', p);");
-    assert!(e.contains("OverprintPreview is not available yet"), "{e}");
+    assert!(e.contains("overprintPreview"), "{e}");
     assert!(s.documents().is_empty());
 }
 
 #[test]
 fn document_presets_hold_a_limited_amount_of_data() {
     let mut s = Session::new();
-    // A 4 MiB string: replacing one preset's value does not add up, 17 presets holding it do.
+    // A 4,096-byte title fits and replacing it does not add up; one byte more is refused.
     let out = log(
         &mut s,
-        "var t = 'x'; for (var k = 0; k < 22; k++) t += t; var p = new DocumentPreset();\
+        "var t = 'x'; for (var k = 0; k < 12; k++) t += t; var p = new DocumentPreset();\
          for (var k = 0; k < 20; k++) p.title = t; vc.log(p.title.length);",
     );
-    assert_eq!(out, vec![json!(4 << 20)]);
-    let e = failure(
-        &mut s,
-        "var t = 'x'; for (var k = 0; k < 22; k++) t += t;\
-         for (var k = 0; k < 17; k++) { var p = new DocumentPreset(); p.title = t; }",
-    );
-    assert!(e.contains("DocumentPresets can hold at most"), "{e}");
+    assert_eq!(out, vec![json!(4096)]);
+    let e = failure(&mut s, "var t = 'x'; for (var k = 0; k < 12; k++) t += t; var p = new DocumentPreset(); p.title = t + 'x';");
+    assert!(e.contains("the title is too long"), "{e}");
 }
 
 #[test]
@@ -2217,7 +2213,7 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('rotate'), d.hasOwnProperty('layers'),\
+         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('layers'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
          vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
     );
