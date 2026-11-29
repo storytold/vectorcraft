@@ -651,6 +651,94 @@ fn double_and_triple_click_select_word_and_paragraph() {
     assert_eq!(tool.sel(), (0, 10), "paragraph");
 }
 
+/// While editing with no text selected the caret is its own overlay, which the canvas blinks
+/// (#6406), at the caret's place; with text selected there is none.
+#[test]
+fn the_caret_is_an_overlay_of_its_own() {
+    let (d, id, mut tool) = editing("Blink");
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let t = TypeTool::text(&c, id).unwrap().clone();
+    let lay = vectorcraft_text::layout(FontDb::global(), &t);
+    let (top, bot) = vectorcraft_text::caret_position(&lay, tool.sel().0);
+    let o = tool.overlays(&c);
+    let carets: Vec<_> = o.iter().filter(|o| matches!(o, Overlay::Caret { .. })).collect();
+    assert_eq!(carets, [&Overlay::Caret { a: t.xf * top, b: t.xf * bot }], "{o:?}");
+    assert!(!o.iter().any(|o| matches!(o, Overlay::Line { color: [0, 0, 0], .. })), "no black line besides it: {o:?}");
+    let (a, b) = (t.xf * top.midpoint(bot), {
+        let (p, q) = vectorcraft_text::caret_position(&lay, 3);
+        t.xf * p.midpoint(q)
+    });
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Down, a.x + 0.1, a.y));
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, b.x + 0.1, b.y));
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Up, b.x + 0.1, b.y));
+    assert!(!tool.overlays(&c).iter().any(|o| matches!(o, Overlay::Caret { .. })), "a selection has no caret");
+}
+
+#[test]
+fn split_caret_overlay_follows_the_active_run_and_the_object_transform() {
+    for text in ["aאבz", "aابz"] {
+        let (mut d, id, mut tool) = editing(text);
+        let xf = vectorcraft_geom::Affine::new([-1.0, 0.5, 0.25, 1.0, 40.0, 20.0]);
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text fixture") };
+        t.xf = xf;
+        let (sel, p) = (Selection::default(), paint());
+        let c = cx(&d, &sel, &p);
+        let t = TypeTool::text(&c, id).unwrap();
+        let lay = vectorcraft_text::layout(FontDb::global(), t);
+        for byte in [1, text.len() - 1] {
+            tool.caret = byte;
+            tool.anchor = byte;
+            let split = vectorcraft_text::split_caret_position(&lay, byte).unwrap();
+            let (a, b) = split.primary;
+            let sign = if split.rtl { -1.0 } else { 1.0 };
+            let flag = Point::new(a.x + (b.y - a.y) * sign, a.y - (b.x - a.x) * sign);
+            let expected =
+                Overlay::SplitCaret { a: xf * a, b: xf * b, other_a: xf * split.alternate.0, other_b: xf * split.alternate.1, flag: xf * flag };
+            assert!(tool.overlays(&c).contains(&expected));
+            assert_eq!(tool.sel(), (byte, byte), "drawing does not change editing affinity");
+        }
+        tool.anchor = 0;
+        assert!(!tool.overlays(&c).iter().any(|o| matches!(o, Overlay::SplitCaret { .. })), "selection has no caret");
+    }
+}
+
+/// A paired bidi caret does not change which logical neighbor Backspace or Delete removes.
+#[test]
+fn split_caret_keeps_backspace_and_delete_on_logical_neighbors() {
+    for (at, pressed, expected, caret) in [
+        (1, ToolKey::Backspace, "אבz", 0),
+        (1, ToolKey::Delete, "aבz", 1),
+        ("aאב".len(), ToolKey::Backspace, "aאz", "aא".len()),
+        ("aאב".len(), ToolKey::Delete, "aאב", "aאב".len()),
+    ] {
+        let (mut d, id, mut tool) = editing("aאבz");
+        tool.caret = at;
+        tool.anchor = at;
+        let (sel, p) = (Selection::default(), paint());
+        let overlays = tool.overlays(&cx(&d, &sel, &p));
+        let paired: Vec<_> = overlays
+            .iter()
+            .filter_map(|overlay| match overlay {
+                Overlay::SplitCaret { a, b, other_a, other_b, .. } => Some((*a, *b, *other_a, *other_b)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paired.len(), 1, "{pressed:?} at {at}: the paired caret must be present before the key");
+        assert!(
+            paired.iter().all(|(a, b, other_a, other_b)| a != b && other_a != other_b && (a, b) != (other_a, other_b)),
+            "{pressed:?} at {at}: both visible caret segments are nonempty and distinct"
+        );
+        assert!(!overlays.iter().any(|overlay| matches!(overlay, Overlay::Caret { .. })), "not a single-caret fallback");
+        assert_eq!(tool.sel(), (at, at), "the visible pair leaves one collapsed logical insertion point");
+        let snapshot = d.clone();
+        let actions = key(&mut tool, &d, pressed, Mods::default());
+        apply(&mut d, &snapshot, &actions);
+        assert_eq!(plain_of(&d, id), expected, "{pressed:?} at {at}: remove the logical neighbor, not the visually adjacent glyph");
+        assert_eq!(tool.sel(), (caret, caret), "{pressed:?} at {at}: keep the logical insertion point after deletion");
+    }
+}
+
 #[test]
 fn drag_selects_and_overlay_highlights() {
     let (d, id, mut tool) = editing("Select me please");
