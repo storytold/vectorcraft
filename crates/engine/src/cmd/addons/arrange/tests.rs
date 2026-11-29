@@ -107,6 +107,134 @@ fn grid_measures_visual_bounds() {
 }
 
 #[test]
+fn offset_chains_a_row_in_stacking_order_from_the_first_in_place() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 50.0, 20.0, 10.0);
+    let b = rect(&mut s, 0.0, 200.0, 40.0, 30.0);
+    let c = rect(&mut s, 300.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[c, a, b]);
+    let n = steps(&s);
+    let r = s.execute("addon.arrange.offset", &json!({"gap": 5})).unwrap();
+    assert_eq!(r["count"], json!(3));
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    // From the back: a stays, b starts 5 past a's right edge, c 5 past b's; each keeps its y.
+    assert!(near(bounds(&s, a), (100.0, 50.0, 20.0, 10.0)), "{:?}", bounds(&s, a));
+    assert!(near(bounds(&s, b), (125.0, 200.0, 40.0, 30.0)), "{:?}", bounds(&s, b));
+    assert!(near(bounds(&s, c), (170.0, 0.0, 10.0, 10.0)), "{:?}", bounds(&s, c));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(near(bounds(&s, b), (0.0, 200.0, 40.0, 30.0)));
+    assert!(near(bounds(&s, c), (300.0, 0.0, 10.0, 10.0)));
+    // Reversed: c stays, then b, then a. The gap defaults to 10.
+    s.execute("addon.arrange.offset", &json!({"reverse": true})).unwrap();
+    assert!(near(bounds(&s, c), (300.0, 0.0, 10.0, 10.0)), "{:?}", bounds(&s, c));
+    assert!(near(bounds(&s, b), (320.0, 200.0, 40.0, 30.0)), "{:?}", bounds(&s, b));
+    assert!(near(bounds(&s, a), (370.0, 50.0, 20.0, 10.0)), "{:?}", bounds(&s, a));
+}
+
+#[test]
+fn offset_chains_a_column_by_position_either_way_and_overlaps_with_a_negative_gap() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 100.0, 10.0, 20.0);
+    let b = rect(&mut s, 50.0, 0.0, 10.0, 10.0);
+    let c = rect(&mut s, 100.0, 40.0, 10.0, 30.0);
+    select(&mut s, &[a, b, c]);
+    // Top to bottom: b, c, a; each 5 into the one before it, keeping its x.
+    s.execute("addon.arrange.offset", &json!({"direction": "column", "order": "position", "gap": -5})).unwrap();
+    assert!(near(bounds(&s, b), (50.0, 0.0, 10.0, 10.0)), "{:?}", bounds(&s, b));
+    assert!(near(bounds(&s, c), (100.0, 5.0, 10.0, 30.0)), "{:?}", bounds(&s, c));
+    assert!(near(bounds(&s, a), (0.0, 30.0, 10.0, 20.0)), "{:?}", bounds(&s, a));
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Bottom to top: a stays, then c, then b.
+    s.execute("addon.arrange.offset", &json!({"direction": "column", "order": "position", "reverse": true, "gap": 0})).unwrap();
+    assert!(near(bounds(&s, a), (0.0, 100.0, 10.0, 20.0)), "{:?}", bounds(&s, a));
+    assert!(near(bounds(&s, c), (100.0, 120.0, 10.0, 30.0)), "{:?}", bounds(&s, c));
+    assert!(near(bounds(&s, b), (50.0, 150.0, 10.0, 10.0)), "{:?}", bounds(&s, b));
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Left to right in a row: a, b, c.
+    s.execute("addon.arrange.offset", &json!({"order": "position", "gap": 1})).unwrap();
+    assert!(near(bounds(&s, a), (0.0, 100.0, 10.0, 20.0)), "{:?}", bounds(&s, a));
+    assert!(near(bounds(&s, b), (11.0, 0.0, 10.0, 10.0)), "{:?}", bounds(&s, b));
+    assert!(near(bounds(&s, c), (22.0, 40.0, 10.0, 30.0)), "{:?}", bounds(&s, c));
+}
+
+#[test]
+fn offset_measures_visual_bounds_and_clipping_groups_by_their_mask() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    let b = rect(&mut s, 100.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, b]);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+    s.execute("addon.arrange.offset", &json!({"gap": 0})).unwrap();
+    // Visual boxes 24 wide, touching.
+    assert!(near(bounds(&s, b), (24.0, 0.0, 20.0, 20.0)), "{:?}", bounds(&s, b));
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    // A 200 wide object clipped to a 30 wide mask at x 100.
+    let clipped = rect(&mut s, 50.0, 50.0, 200.0, 10.0);
+    let mask = rect(&mut s, 100.0, 40.0, 30.0, 30.0);
+    select(&mut s, &[clipped, mask]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let group = s.doc().unwrap().selection.objects[0];
+    let c = rect(&mut s, 300.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[a, group, c]);
+    s.execute("addon.arrange.offset", &json!({"gap": 0})).unwrap();
+    // The mask starts at a's right edge, and c at the mask's.
+    assert!(near(bounds(&s, mask), (20.0, 40.0, 30.0, 30.0)), "{:?}", bounds(&s, mask));
+    assert!(near(bounds(&s, clipped), (-30.0, 50.0, 200.0, 10.0)), "{:?}", bounds(&s, clipped));
+    assert!(near(bounds(&s, c), (50.0, 0.0, 10.0, 10.0)), "{:?}", bounds(&s, c));
+}
+
+#[test]
+fn offset_makes_no_step_when_nothing_moves_and_skips_locked_objects() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    let b = rect(&mut s, 30.0, 50.0, 20.0, 20.0);
+    select(&mut s, &[a]);
+    assert!(!enabled(&s, "addon.arrange.offset"), "off with one object");
+    select(&mut s, &[a, b]);
+    assert!(enabled(&s, "addon.arrange.offset"));
+    // Already 10 apart in a row.
+    let n = steps(&s);
+    s.execute("addon.arrange.offset", &json!({})).unwrap();
+    assert_eq!(steps(&s), n, "no step when nothing moves");
+    // Two objects in one group are one object: nothing to chain.
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    assert!(!enabled(&s, "addon.arrange.offset"), "off with one group");
+    refuses(&mut s, "addon.arrange.offset", &[json!({"gap": 50})]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let c = rect(&mut s, 200.0, 200.0, 10.0, 10.0);
+    select(&mut s, &[b]);
+    s.execute("object.lock", &json!({})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("addon.arrange.offset", &json!({"gap": 0})).unwrap();
+    assert!(near(bounds(&s, b), (30.0, 50.0, 20.0, 20.0)), "the locked object stays, {:?}", bounds(&s, b));
+    assert!(near(bounds(&s, c), (20.0, 200.0, 10.0, 10.0)), "{:?}", bounds(&s, c));
+}
+
+#[test]
+fn offset_refuses_bad_params() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 10.0);
+    let b = rect(&mut s, 100.0, 100.0, 40.0, 40.0);
+    select(&mut s, &[a, b]);
+    refuses(
+        &mut s,
+        "addon.arrange.offset",
+        &[
+            json!({"direction": "diagonal"}),
+            json!({"direction": 1}),
+            json!({"gap": 1e7}),
+            json!({"gap": -1e7}),
+            json!({"gap": "10"}),
+            json!({"order": "size"}),
+            json!({"reverse": "yes"}),
+        ],
+    );
+}
+
+#[test]
 fn swap_trades_places_and_optionally_sizes() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 20.0, 10.0);
