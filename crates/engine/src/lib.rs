@@ -33,7 +33,7 @@ pub use cmd::flare::flare_settings;
 pub use cmd::gradient::{GradientEditPaints, StopOwner};
 pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject};
 pub use cmd::params::{check_keys, check_params};
-pub use cmd::pathops::{auto_simplify_level, can_outline_stroke};
+pub use cmd::pathops::{HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, auto_simplify_level, can_outline_stroke};
 pub use cmd::rasterfx::{export_pdf, flatten_raster_effects};
 pub use cmd::select::{path_fingerprint, storable_selection, stored_path_params, stored_path_step};
 pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;
@@ -373,6 +373,9 @@ pub struct Session {
     pub(crate) startup_failures: Vec<(String, String)>,
     /// Each open document's highest next id a run has seen, by [`DocState::uid`].
     pub(crate) script_high_water: std::collections::HashMap<u64, u64>,
+    /// The styles the steps of a batch a script runs removed or renamed and the documents they
+    /// reverted ([`script::note_style_lists`]).
+    pub(crate) script_style_trail: script::StyleTrail,
     /// While a slice of a script runs in this session.
     pub(crate) script_in_run: bool,
     /// The desktop app supplies each window by (document uid, runtime window identity) while a

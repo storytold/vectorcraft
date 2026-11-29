@@ -39,7 +39,7 @@ pub(crate) mod panes;
 mod quick_pen_bar;
 mod raster;
 pub(crate) mod rulers;
-mod selection;
+pub(crate) mod selection;
 mod selection_widgets;
 pub(crate) mod task_bar;
 mod tool_adapter;
@@ -299,6 +299,7 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: O
         crate::dialogs::simplify_slider::show(app, ui, &space.view);
     }
     guides::show(app, ui, space, win, kind);
+    widgets::show_hollow_corners(app, ui, space, kind);
     // The selection's marks paint here, under the widgets and bars, and are drawn after the tool host has taken this
     // frame's pointer event, from the document as the event leaves it.
     let marks = PaintSlot::reserve(ui.painter());

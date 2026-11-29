@@ -631,29 +631,64 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     if let Some(h) = hovered {
         HoverOutline::new("Object highlight", Some(HoverShape::Path(h.path))).color(DataColor::new(h.color)).show_at(ui, rect);
     }
-    for o in outlines(app, st) {
+    let key = marks_key(app, st, tool, tool_points);
+    let marks = match app.canvas.selection_marks.take() {
+        Some(kept) if kept.key == key => kept,
+        _ => SelectionMarks::build(app, st, tool, tool_points, key),
+    };
+    for o in &marks.outlines {
         let mut outline = SelectionOutline::solid("Selection", &o.paths).color(DataColor::new(o.color)).revision(o.revision);
         if let Some(key) = &o.key {
             outline = outline.key(key);
         }
         outline.show_at(ui, rect);
     }
-    let marks = anchors(app, st, tool, tool_points);
-    if !marks.paths.is_empty() {
-        let mut paths = marks.paths;
+    let anchors = &marks.anchors;
+    if !anchors.paths.is_empty() {
+        let mut paths = anchors.paths.clone();
         // The marks only show the selection: the tools make the edits.
-        let _ = BezierOverlay::new("Anchors", Bind::bound(&mut paths), &marks.selection)
+        let _ = BezierOverlay::new("Anchors", Bind::bound(&mut paths), &anchors.selection)
             .tool(BezierTool::Anchors)
-            .handles(marks.handles)
-            .anchors(marks.shown)
-            .segment_mark(marks.segment_mark)
-            .path_options(&marks.options)
+            .handles(anchors.handles)
+            .anchors(anchors.shown)
+            .segment_mark(anchors.segment_mark)
+            .path_options(&anchors.options)
             .show_at(ui, rect);
     }
-    let dots = dots(app, st);
+    let dots = &marks.dots;
     if !(dots.centers.is_empty() && dots.origins.is_empty() && dots.key_anchor.is_none()) {
-        SelectionDots { common: Common::new(), dots: &dots }.label("Selection dots").show_at(ui, rect);
+        SelectionDots { common: Common::new(), dots }.label("Selection dots").show_at(ui, rect);
     }
+    app.canvas.selection_marks = Some(marks);
+}
+
+/// The outlines, anchors and dots `show` draws, kept between passes while their [`marks_key`] stays: a frame with
+/// nothing changed walks no selected object.
+pub(crate) struct SelectionMarks {
+    key: u64,
+    outlines: Vec<Outlined>,
+    anchors: Anchors,
+    dots: Dots,
+}
+
+impl SelectionMarks {
+    fn build(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool, key: u64) -> Self {
+        #[cfg(test)]
+        tests::MARKS_BUILT.with(|built| built.set(built.get() + 1));
+        Self { key, outlines: outlines(app, st), anchors: anchors(app, st, tool, tool_points), dots: dots(app, st) }
+    }
+}
+
+/// What the selection's marks are built from: the document and its selection (its uid and revision), the parts the
+/// view hides, Halftone Preview, the tool whose marks show, whether that tool draws its own points, and the
+/// Selection & Anchor Display preferences.
+fn marks_key(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) -> u64 {
+    let mut h = DefaultHasher::new();
+    let hides = ViewHides::of(app);
+    (st.uid, st.revision, hides.templates, hides.guides, hidden(app), tool, tool_points).hash(&mut h);
+    let prefs = &app.session.prefs;
+    (prefs.anchor_size, prefs.show_handles_multiple_anchors, prefs.handle_style.as_str()).hash(&mut h);
+    h.finish()
 }
 
 #[cfg(test)]
