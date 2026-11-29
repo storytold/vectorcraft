@@ -1087,7 +1087,15 @@ fn menu_dialog_opens_the_dialog_keys_its_params_text_names() {
         let keys: Vec<String> = entries.into_iter().flatten().collect();
         match keys.last() {
             None if names(keyless, id) => {}
-            None => assert!(names(sliders, id), "{id} opens no dialog, and the params text does not say it shows a slider"),
+            None => {
+                assert!(names(sliders, id), "{id} opens no dialog, and the params text does not say it shows a slider");
+                let showing = match id {
+                    "object.path.simplify" => crate::dialogs::simplify_slider::showing(&app),
+                    "object.path.smooth" => crate::dialogs::smooth_slider::showing(&app),
+                    _ => false,
+                };
+                assert!(showing, "{id}: its slider is not showing");
+            }
             Some(key) => {
                 assert!(!names(sliders, id), "{id} opens a dialog, and the params text says it shows a slider");
                 assert_eq!(key, expected, "{id}: its dialog key differs from the params text");
@@ -1143,7 +1151,12 @@ fn menu_dialog_params_text_lists_every_command_whose_dialog_it_opens() {
 #[test]
 fn tool_options_opens_the_dialog_keys_its_params_text_names() {
     let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "tool.options").expect("registered").3;
-    for group in ["rotate|scale|reflect|shear", "selection|directSelection|groupSelection", "typeOnPath|verticalTypeOnPath"] {
+    for (group, response_doc) in [
+        ("rotate|scale|reflect|shear", "rotate|scale|reflect|shear for the corresponding transform tool"),
+        ("selection|directSelection|groupSelection", "move for selection|directSelection|groupSelection"),
+        ("typeOnPath|verticalTypeOnPath", "command for typeOnPath|verticalTypeOnPath"),
+    ] {
+        assert!(doc.contains(response_doc), "{group}: the params text must document its expected response dialog values");
         let documented = clause(doc, &format!("{group} → "), &[';']);
         let keys: Vec<&str> = documented.split('`').skip(1).step_by(2).collect();
         let tools: Vec<&str> = group.split('|').collect();
@@ -1157,11 +1170,18 @@ fn tool_options_opens_the_dialog_keys_its_params_text_names() {
                 let text = app.session.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "Along"})).unwrap();
                 app.session.execute("select.set", &json!({"ids": [text["id"]]})).unwrap();
             }
-            app.run("tool.options", json!({"tool": tool})).unwrap_or_else(|e| panic!("{tool}: {e}"));
+            let response = app.run("tool.options", json!({"tool": tool})).unwrap_or_else(|e| panic!("{tool}: {e}"));
+            let expected_dialog = match tool {
+                "selection" | "directSelection" | "groupSelection" => "move",
+                "typeOnPath" | "verticalTypeOnPath" => "command",
+                _ => tool,
+            };
+            assert_eq!(response["dialog"], expected_dialog, "{tool}: its response names the wrong dialog");
             settle(&mut app);
             let keys = dialog_keys(&app);
             let key = keys.last().unwrap_or_else(|| panic!("{tool} opens no dialog"));
             assert_eq!(key, expected, "{tool}: its dialog key differs from the params text");
+            assert!(doc.contains(&format!("`{key}`")), "{tool} opens `{key}`, which the tool.options params text does not name");
         }
     }
 }
