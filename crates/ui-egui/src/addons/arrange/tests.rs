@@ -62,6 +62,60 @@ fn real_grid_edits_reach_the_preview_and_confirmed_geometry() {
     assert!(!app.any_dialog_open());
 }
 
+fn steps(app: &VectorcraftApp) -> usize {
+    app.session.doc().unwrap().history.undo.len()
+}
+
+#[test]
+fn real_offset_edits_reach_the_preview_and_ok_applies_them_as_one_step() {
+    let (app, a, b) = app();
+    let n = steps(&app);
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Offset Objects…");
+    type_number(&mut panel, "Gap", "3");
+    let id = host::dialog_id(&panel.app());
+    assert_eq!(host::read(&panel.app(), id, |f| f.number("gap")), Some(3.0));
+    {
+        // From the back: a stays and b starts 3 past its right edge, keeping its y.
+        let app = panel.app();
+        assert_eq!((bounds(&app, a).x0, bounds(&app, a).y0), (0.0, 0.0));
+        assert_eq!((bounds(&app, b).x0, bounds(&app, b).y0), (23.0, 100.0));
+    }
+    panel.focus("Reverse Order");
+    panel.key(egui::Key::Space, egui::Modifiers::NONE);
+    panel.frame();
+    let preview = {
+        // Reversed: b stays and a starts 3 past b's right edge, keeping its y.
+        let app = panel.app();
+        assert_eq!((bounds(&app, b).x0, bounds(&app, b).y0), (100.0, 100.0));
+        assert_eq!((bounds(&app, a).x0, bounds(&app, a).y0), (143.0, 0.0));
+        (bounds(&app, a), bounds(&app, b))
+    };
+    panel.click("OK");
+    panel.frame();
+    let app = panel.app();
+    assert_eq!((bounds(&app, a), bounds(&app, b)), preview);
+    assert_eq!(steps(&app), n + 1, "one undo step");
+    assert!(!app.any_dialog_open());
+}
+
+#[test]
+fn real_offset_cancel_puts_the_objects_back() {
+    let (app, a, b) = app();
+    let n = steps(&app);
+    let before = (bounds(&app, a), bounds(&app, b));
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Offset Objects…");
+    type_number(&mut panel, "Gap", "50");
+    assert_eq!(bounds(&panel.app(), b).x0, 70.0, "the preview moves b");
+    panel.click("Cancel");
+    panel.frame();
+    let app = panel.app();
+    assert_eq!((bounds(&app, a), bounds(&app, b)), before);
+    assert_eq!(steps(&app), n);
+    assert!(!app.any_dialog_open());
+}
+
 #[test]
 fn real_size_keyboard_edits_keep_unticked_sides_unchanged() {
     let (app, a, b) = app();

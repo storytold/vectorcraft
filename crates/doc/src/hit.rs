@@ -446,6 +446,66 @@ impl Drop for InMask {
     }
 }
 
+thread_local! {
+    /// While an [`InteriorProbe`] lives, whether a leaf tested without
+    /// [`HitOptions::unfilled_interiors`] would have been hit inside an unfilled closed path with
+    /// it; `None` outside a probe.
+    static INTERIOR_SEEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// While a guard lives, the leaves tested without [`HitOptions::unfilled_interiors`] note whether
+/// they would be hit inside an unfilled closed path with it ([`unfilled_inside`]). A walk that hits
+/// nothing then looks inside the unfilled closed paths with a second walk only when one of them
+/// holds the point.
+struct InteriorProbe {
+    was: Option<bool>,
+}
+
+impl InteriorProbe {
+    /// A probe when `wanted`, the walk that follows a miss looking inside unfilled closed paths.
+    /// Otherwise the guard leaves things as they are, and no leaf measures an interior for it.
+    fn open(wanted: bool) -> Self {
+        Self { was: if wanted { INTERIOR_SEEN.replace(Some(false)) } else { INTERIOR_SEEN.get() } }
+    }
+
+    /// Did a leaf tested since [`Self::open`] have an unfilled closed path holding the point?
+    fn seen(&self) -> bool {
+        INTERIOR_SEEN.get() == Some(true)
+    }
+}
+
+impl Drop for InteriorProbe {
+    fn drop(&mut self) {
+        // A probe opened inside another passes what it saw on to it.
+        let seen = INTERIOR_SEEN.get() == Some(true);
+        INTERIOR_SEEN.set(self.was.map(|was| was || seen));
+    }
+}
+
+/// The hit inside path or compound path `n`'s closed subpaths, which have no visible fill, when
+/// `n` takes one there ([`takes_interior`]) and `contains` says they hold the point. Without
+/// [`HitOptions::unfilled_interiors`], under an [`InteriorProbe`], notes whether `n` would take
+/// one with it, and hits nothing.
+fn unfilled_inside(n: &Node, opt: HitOptions, contains: impl FnOnce() -> bool) -> Option<HitKind> {
+    if takes_interior(n, opt) {
+        return contains().then_some(HitKind::Fill);
+    }
+    if INTERIOR_SEEN.get() == Some(false) && takes_interior(n, HitOptions { unfilled_interiors: true, ..opt }) {
+        #[cfg(test)]
+        INTERIORS_PROBED.with(|c| c.set(c.get() + 1));
+        if contains() {
+            INTERIOR_SEEN.set(Some(true));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many interiors [`unfilled_inside`] measured for an [`InteriorProbe`] on this thread.
+    static INTERIORS_PROBED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `f()`, with `mask` under a [`DrawnOff`] guard: the clipping path of a clip group or of a
 /// clipping layer is clicked and touched by its own geometry, whatever its geometry effects do to
 /// the region it clips to. It is also under an [`InMask`] guard.
@@ -667,10 +727,15 @@ pub fn objects_at(doc: &Document, p: Point, opt: HitOptions, scope: Option<NodeI
     let locks = doc.locked_artboards_kept();
     let symbols = doc.kept_symbol_boxes().keeping(&locks.symbols);
     // As [`hit_test`] does: the objects hit by what they paint first, then those hit only inside
-    // an unfilled closed path ([`HitOptions::unfilled_interiors`]).
+    // an unfilled closed path ([`HitOptions::unfilled_interiors`]), when the first pass passes one
+    // holding `p` ([`InteriorProbe`]).
     let painted = HitOptions { unfilled_interiors: false, ..opt };
     let interiors = opt.unfilled_interiors && !opt.path_only && !opt.outline;
+    let mut probe = Some(InteriorProbe::open(interiors));
     'passes: for pass in [Some(painted), interiors.then_some(opt)].into_iter().flatten() {
+        if pass.unfilled_interiors && !probe.take().is_some_and(|probe| probe.seen()) {
+            break;
+        }
         for layer in doc.layers.iter().rev() {
             if !layer.visible || layer.locked || layer.is_template() || doc.pattern_edit.as_ref().is_some_and(|e| e.layer != layer.id) {
                 continue;
@@ -1017,12 +1082,15 @@ fn object_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editab
 /// an isolated group on one ([`crate::LockedArtboards::holds`]). Symbol instances are measured by their art
 /// ([`Node::geometric_bounds_with`]), and are also hit outside that box where their art paints.
 /// With [`HitOptions::unfilled_interiors`], a second walk looks inside the unfilled closed paths
-/// only when the first, without it, hits nothing.
+/// only when the first, without it, hits nothing and passes an unfilled closed path holding `p`
+/// ([`InteriorProbe`]).
 fn hit_test_skipping(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool, editable_only: bool) -> Option<Hit> {
+    let probe = InteriorProbe::open(opt.unfilled_interiors && !opt.path_only && !opt.outline);
     let painted = hit_test_walk(doc, p, HitOptions { unfilled_interiors: false, ..opt }, skip, editable_only);
-    if painted.is_some() || !opt.unfilled_interiors || opt.path_only || opt.outline {
+    if painted.is_some() || !opt.unfilled_interiors || opt.path_only || opt.outline || !probe.seen() {
         return painted;
     }
+    drop(probe);
     hit_test_walk(doc, p, opt, skip, editable_only)
 }
 
@@ -1672,8 +1740,8 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
     match &n.kind {
         NodeKind::Path { path, rule, .. } => {
             let has_fill = n.appearance.has_visible_fill();
-            let interior = !has_fill && path.subpaths.iter().any(|sp| sp.closed) && takes_interior(n, opt);
-            let inside = || (interior && fill_contains(&closed_subpaths_at([path], p), *rule, p)).then_some(HitKind::Fill);
+            let interior = !has_fill && path.subpaths.iter().any(|sp| sp.closed);
+            let inside = || interior.then(|| unfilled_inside(n, opt, || fill_contains(&closed_subpaths_at([path], p), *rule, p))).flatten();
             if opt.outline
                 && let Some((hit, needs_full_check)) = near_path_body(path, p, opt.tol, 0.0)
             {
@@ -1740,7 +1808,7 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
                 return (!opt.outline && !opt.path_only && fill_contains(&near, *rule, p)).then_some(HitKind::Fill);
             }
             let closed = || closed_subpaths_at(children.iter().filter_map(|m| m.path_data()), p);
-            (takes_interior(n, opt) && fill_contains(&closed(), *rule, p)).then_some(HitKind::Fill)
+            unfilled_inside(n, opt, || fill_contains(&closed(), *rule, p))
         }
         // The type path lies within the bounds: they rule out the rest before it is measured.
         NodeKind::Text(t) if opt.type_path_only => {
@@ -2121,11 +2189,14 @@ pub fn symbol_part_at(doc: &Document, inst: &Node, p: Point, opt: HitOptions) ->
         let find = FindPart { art: &art, p, opt, symbols: &symbols, whole_instance: false, drawn: true };
         find.find(&art.art, &mut path, None, outline).map(|_| path)
     };
-    // As [`hit_test`] does: inside an unfilled closed path only where nothing else is hit.
+    // As [`hit_test`] does: inside an unfilled closed path only where nothing else is hit, and only
+    // when the first walk passes one holding `p` ([`InteriorProbe`]).
+    let probe = InteriorProbe::open(opt.unfilled_interiors && !opt.path_only && !outline);
     pick(HitOptions { unfilled_interiors: false, ..opt }).or_else(|| {
-        if !opt.unfilled_interiors || opt.path_only || outline {
+        if !opt.unfilled_interiors || opt.path_only || outline || !probe.seen() {
             return None;
         }
+        drop(probe);
         walk.restart();
         pick(opt)
     })
