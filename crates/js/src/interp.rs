@@ -561,9 +561,11 @@ fn scope_bytes(code: &Code, i: u32) -> usize {
 }
 
 /// At least the bytes that the `arguments` object of a call with `args` arguments adds to the
-/// heap: the object, an element for each argument and its other properties.
+/// heap: the object, its map of argument names, an element for each argument and its other
+/// properties.
 fn arguments_bytes(args: usize) -> usize {
-    OBJECT_BYTES.saturating_add(args.saturating_add(4).saturating_mul(binding_bytes(10)))
+    let names = crate::heap::ARG_NAME_BYTES.saturating_mul(args);
+    OBJECT_BYTES.saturating_add(names).saturating_add(args.saturating_add(4).saturating_mul(binding_bytes(10)))
 }
 
 /// A call to a function written in JavaScript, ready to enter; `new_target` is set when it is
@@ -3158,7 +3160,8 @@ impl Interp {
             return Err(Abrupt::Limit(LimitKind::Frames));
         }
         let params = code.params.iter().chain(&code.pattern_names).fold(0usize, |total, p| total.saturating_add(binding_bytes(p.len())));
-        let arguments = if code.uses_arguments { arguments_bytes(args.len()) } else { 0 };
+        // An arrow function reads the `arguments` object of the function around it.
+        let arguments = if code.uses_arguments && !code.arrow { arguments_bytes(args.len()) } else { 0 };
         // The array a rest parameter gets: its binding and one property for each extra argument.
         let rest = match &code.rest {
             Some(name) => {
@@ -3373,7 +3376,10 @@ impl Interp {
             }
         }
         let proto = self.intrinsics.object_proto;
+        let extra = crate::heap::ARG_NAME_BYTES.saturating_mul(names.len());
+        self.reserve_heap(crate::heap::OBJECT_BYTES.saturating_add(extra))?;
         let a = self.heap.alloc_object(Object::new(Class::Arguments(Box::new(ArgMap { env, names })), Some(proto)));
+        self.heap.bytes = self.heap.bytes.saturating_add(extra);
         for (i, v) in args.iter().enumerate() {
             self.define(a, index_key(u32::try_from(i).unwrap_or(u32::MAX)), Prop::Data { value: v.clone(), flags: OPEN })?;
         }
