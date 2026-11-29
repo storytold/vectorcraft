@@ -181,12 +181,7 @@ fn composite_alias(base: &str, reserved: &BTreeSet<String>, cmd: &str) -> Result
 
 /// Plan used incoming definitions before changing either document or the font database.
 /// Keep existing meanings even for an uninstalled family that destination art still names.
-pub(super) fn plan_import(
-    source: Vec<CompositeFont>,
-    source_families: BTreeSet<String>,
-    target: &Document,
-    cmd: &str,
-) -> Result<CompositeImport> {
+pub(super) fn plan_import(source: Vec<CompositeFont>, source_families: BTreeSet<String>, target: &Document, cmd: &str) -> Result<CompositeImport> {
     if source.len() > COMPOSITE_FONTS_MAX || target.composite_fonts.len() > COMPOSITE_FONTS_MAX {
         return Err(bad(cmd, format!("a document keeps at most {COMPOSITE_FONTS_MAX} composite fonts")));
     }

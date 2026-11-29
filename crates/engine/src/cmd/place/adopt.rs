@@ -12,9 +12,9 @@ use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, PatternDef, Symbol};
 
+use super::super::Result;
 use super::super::clipboard::SymbolOptions;
 use super::super::compositefonts::{CompositeImport, node_families, plan_import};
-use super::super::Result;
 use super::unique_name;
 
 /// Visit `n` and every descendant (children and opacity-mask art) mutably.
@@ -235,14 +235,18 @@ fn remap_composite_families(
     let mut staged = src.clone();
     for node in nodes.iter_mut() {
         each_mut(node, &mut |node| {
-            node_families(node, &mut |family| { plan.rename(family); });
+            node_families(node, &mut |family| {
+                plan.rename(family);
+            });
         });
     }
     let mut changed_symbols = BTreeSet::new();
     for symbol in staged.symbols.iter_mut().filter(|symbol| used.symbols.contains(&symbol.name)) {
         let mut changed = false;
         each_mut(Arc::make_mut(&mut symbol.art), &mut |node| {
-            node_families(node, &mut |family| { changed |= plan.rename(family); });
+            node_families(node, &mut |family| {
+                changed |= plan.rename(family);
+            });
         });
         if changed {
             changed_symbols.insert(symbol.name.clone());
@@ -251,14 +255,18 @@ fn remap_composite_families(
     for pattern in staged.patterns.iter_mut().filter(|pattern| used.patterns.contains(&pattern.name)) {
         for art in &mut pattern.art {
             each_mut(Arc::make_mut(art), &mut |node| {
-                node_families(node, &mut |family| { plan.rename(family); });
+                node_families(node, &mut |family| {
+                    plan.rename(family);
+                });
             });
         }
     }
     for brush in brushes.iter_mut().filter(|brush| used.brushes.contains(&brush.name)) {
         for art in brush_art(brush) {
             each_mut(art, &mut |node| {
-                node_families(node, &mut |family| { plan.rename(family); });
+                node_families(node, &mut |family| {
+                    plan.rename(family);
+                });
             });
         }
     }

@@ -234,8 +234,11 @@ fn native_composite_limit_errors_are_atomic_for_place_embed_and_async_replace() 
     // The public async handoff must not leave its provisional reselection behind on this new failure.
     let mut session = destination(&full);
     let a = session.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 10, "height": 10})).unwrap()["id"].clone();
-    let b = NodeId(session.execute("text.create", &json!({"x": 40, "y": 50, "text": "Bravo", "font": "Source Sans 3", "size": 20}))
-        .unwrap()["id"].as_u64().unwrap());
+    let b = NodeId(
+        session.execute("text.create", &json!({"x": 40, "y": 50, "text": "Bravo", "font": "Source Sans 3", "size": 20})).unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
     session.execute("select.set", &json!({"ids": [a]})).unwrap();
     let read = session.prepare_place(&json!({"path": path, "link": false, "replace": true})).unwrap().read().unwrap();
     let (view, options) = select_type_range(&mut session, b);
@@ -317,12 +320,20 @@ fn native_composite_fonts_reach_later_batch_outline_steps() {
     old.parts.roman.size = 100.0;
     let mut batch = destination(std::slice::from_ref(&old));
     let (kept_id, kept_art) = kept_text(&mut batch, &old);
-    let reply = batch.execute("command.batch", &json!({"commands": [
-        {"command": "file.place", "params": {"path": path, "link": false, "at": [30,25]}},
-        {"command": "type.createOutlines", "params": {}}
-    ]})).unwrap();
+    let reply = batch
+        .execute(
+            "command.batch",
+            &json!({"commands": [
+                {"command": "file.place", "params": {"path": path, "link": false, "at": [30,25]}},
+                {"command": "type.createOutlines", "params": {}}
+            ]}),
+        )
+        .unwrap();
     let actual = outline_paths(&batch, &reply["results"][1]);
-    let imported = document(&batch).composite_fonts.iter().find(|font| font.parts == incoming.parts && font.custom == incoming.custom)
+    let imported = document(&batch)
+        .composite_fonts
+        .iter()
+        .find(|font| font.parts == incoming.parts && font.custom == incoming.custom)
         .expect("CONTROL: this batch adopted the distinct 125% meaning");
     assert!(!CompositeFont::same_name(&imported.name, &old.name));
     assert_eq!(document(&batch).node(kept_id), Some(&kept_art));
@@ -352,9 +363,14 @@ fn native_composite_preview_fonts_follow_cancel_replacement_commit_and_undo() {
         let registry = registered_fonts();
         assert!(!menu_has(&session.execute("text.fontList", &json!({})).unwrap(), &incoming.name));
         session.begin_interaction("Preview native lettering").unwrap();
-        session.preview("command.batch", &json!({"commands": [
-            {"command": "file.place", "params": {"path": path, "link": false}}
-        ]})).unwrap();
+        session
+            .preview(
+                "command.batch",
+                &json!({"commands": [
+                    {"command": "file.place", "params": {"path": path, "link": false}}
+                ]}),
+            )
+            .unwrap();
         assert_eq!(CompositeFont::named(&document(&session).composite_fonts, &incoming.name), Some(&incoming));
         assert_eq!(*FontDb::global().composite_font(&incoming.name).unwrap(), incoming);
         match boundary {
@@ -397,10 +413,15 @@ fn native_composite_alias_forced_symbol_copy_keeps_all_symbol_options() {
         }
     });
     let symbol = "NativeAdoptionLetteringSymbol";
-    builder.execute("symbol.new", &json!({
-        "name": symbol, "ids": [text_id.unwrap().0], "registration": 0, "exportType": "graphic",
-        "nineSlice": true, "nineSliceGuides": [0.2, 0.3, 0.25, 0.15], "alignToPixelGrid": true
-    })).unwrap();
+    builder
+        .execute(
+            "symbol.new",
+            &json!({
+                "name": symbol, "ids": [text_id.unwrap().0], "registration": 0, "exportType": "graphic",
+                "nineSlice": true, "nineSliceGuides": [0.2, 0.3, 0.25, 0.15], "alignToPixelGrid": true
+            }),
+        )
+        .unwrap();
     let source = write_native(&path, document(&builder));
     let options = Clipboard::from_document(&source).symbol_options.get(symbol).unwrap().clone();
     assert!(options.size.is_some(), "CONTROL: the real symbol constructor recorded its natural size");
