@@ -377,6 +377,7 @@ const NOT_LOCATIONS: &[&str] = &[
     "emptyTextPaths",
     "sortPaths",
     "alterPaths",
+    "compoundPaths",
     "includeLinkedFiles",
     "linksFolder",
 ];

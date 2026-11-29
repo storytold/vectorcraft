@@ -521,6 +521,7 @@ fn ids_null_takes_the_selection_in_every_command_that_falls_back_to_it() {
         ("addon.arrange.sort", json!({"by": "area", "apply": "x"}), both),
         ("addon.cleanup.simplify", json!({}), rect),
         ("addon.cleanup.deepUngroup", json!({}), rect),
+        ("addon.cleanup.releaseAll", json!({}), rect),
         ("addon.cleanup.rejoin", json!({}), rect),
         ("addon.color.nearestSwatch", json!({}), rect),
         ("addon.pathtools.cornerSet", json!({"radius": 2}), rect),

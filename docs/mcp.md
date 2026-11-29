@@ -16581,6 +16581,25 @@ apart the locked and hidden groups the ids name and the groups inside the groups
 stays a layer), but not groups on a locked artboard; an object of a hidden group becomes hidden, and an object of a
 locked group becomes locked. Locked and hidden objects stay locked or hidden and are left out of the selection.
 
+`addon.cleanup.releaseAll {scope?, ids?, groups?, clipGroups?, compoundPaths?}` (Object › Plug-ins › Artwork Cleanup ›
+Release All Containers…) takes apart every container at every level of nesting as one undo step, so that only the
+objects they held are left. `scope` is `"selection"` or `"document"`; by default it is the selection, or the document
+while nothing is selected. `ids` names the objects, groups and layers to release in instead of `scope`; giving both is
+an error. `groups` ungroups groups, `clipGroups` ungroups clipping groups and makes layers stop clipping (their
+clipping paths stay as plain paths), and `compoundPaths` turns compound paths, and paths of several subpaths, into one
+path per subpath. Each is true by default, and at least one must be true. Layers stay. Objects keep the opacity of
+the groups and compound paths they were in, and the paths of a compound path take its paint. Objects with an opacity
+mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups,
+Image Trace objects, blends, envelopes and other live objects stay whole, and the clipping path of a clipping group or
+layer that stays is left as it is, also when it is selected or named itself. From the selection or the document, locked and hidden objects
+and objects on a locked artboard stay whole. With `ids`, the locked and hidden containers it names, or that are in what
+it names, are taken apart too and their objects become locked or hidden as the containers were, but containers on a
+locked artboard stay whole. The selection keeps what it held, with each object taken apart replaced by the objects
+left in its place, and locked and hidden objects left out. With nothing to release, the document, the selection and the
+undo history stay as they are. It replies `{scope ("selection", "document" or "ids"), ids, groups, clipGroups,
+compoundPaths}`, the last three counting what it released. The dialog previews on the canvas and turns OK off when no
+kind is ticked, or when Selection is chosen with nothing selected.
+
 `addon.cleanup.rejoin {gap?, ids?}` welds the selected open paths whose ends lie within `gap` (0 to 6 pt, 0.1 by
 default) back into paths. Each end joins one other end: where several are in reach, the one the path turns least to go
 on into. Pieces may run either way, and a chain whose ends meet closes. Each new path takes the place and paint of its
