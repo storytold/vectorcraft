@@ -424,8 +424,10 @@ fn group_overlapping(s: &mut Session, _: &Value) -> Result<Value> {
 /// two or more (each in the order given) among items of the same key whose extents overlap, chains included.
 /// Extents that only touch stay apart. Sorted by start, then by end, each item joins its key's open row when it
 /// starts before that row ends, so the rows come out in order along the axis, and an extent with no length at
-/// another's start stays apart from it whatever their order.
+/// another's start stays apart from it whatever their order. Adding 0.0 turns -0.0 into 0.0, which
+/// `total_cmp` would otherwise order first.
 fn rows_of<K: Eq + std::hash::Hash + Copy>(items: &[(K, (f64, f64))]) -> Vec<Vec<usize>> {
+    let items: Vec<(K, (f64, f64))> = items.iter().map(|(k, (start, end))| (*k, (start + 0.0, end + 0.0))).collect();
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|a, b| items[*a].1.0.total_cmp(&items[*b].1.0).then(items[*a].1.1.total_cmp(&items[*b].1.1)));
     let mut rows: Vec<Vec<usize>> = vec![];

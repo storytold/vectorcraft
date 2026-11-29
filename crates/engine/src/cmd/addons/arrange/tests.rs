@@ -625,6 +625,9 @@ fn group_rows_keeps_a_flat_object_on_a_row_edge_apart_in_either_order() {
     assert!(super::rows_of(&flat_in_front).is_empty(), "{:?}", super::rows_of(&flat_in_front));
     // Inside the row, it joins.
     assert_eq!(super::rows_of(&[(0u8, (0.0, 10.0)), (0, (5.0, 5.0))]), vec![vec![0, 1]]);
+    // A start of -0.0 is the same edge as 0.0, so the flat extent there still only touches.
+    let negative_zero: Vec<(u8, (f64, f64))> = vec![(0, (0.0, 0.0)), (0, (-0.0, 10.0))];
+    assert!(super::rows_of(&negative_zero).is_empty(), "{:?}", super::rows_of(&negative_zero));
 }
 
 fn opacity(s: &Session, id: NodeId) -> f32 {
