@@ -93,10 +93,10 @@ jobs:
               cat /etc/os-release > /results/os-release.txt
               if [ "$DISTRO" = opensuse ]; then
                 zypper --non-interactive refresh
-                zypper --non-interactive install python3 Mesa-dri Mesa-libEGL1 libX11-6 libXcursor1 libXi6 libXrandr2 libxkbcommon0
+                zypper --non-interactive install python3 Mesa-dri Mesa-libEGL1 libX11-6 libXcursor1 libXi6 libXrandr2 libxkbcommon0 libxkbcommon-x11-0
                 zypper --non-interactive --no-gpg-checks install /packages/*.rpm
               else
-                dnf -y install python3 mesa-dri-drivers mesa-libEGL libX11 libXcursor libXi libXrandr libxkbcommon
+                dnf -y install python3 mesa-dri-drivers mesa-libEGL libX11 libXcursor libXi libXrandr libxkbcommon libxkbcommon-x11
                 dnf -y --nogpgcheck install /packages/*.rpm
               fi
               rpm -qp --requires /packages/*.rpm > /results/rpm-requires.txt
