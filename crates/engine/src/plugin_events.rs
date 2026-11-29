@@ -125,15 +125,22 @@ pub struct PluginEvents {
     queued: u64,
     dispatching: bool,
     frame_handlers: usize,
+    interaction_ended: bool,
     failures: BTreeMap<String, Failures>,
     notices: VecDeque<Notice>,
     /// The installed plug-ins that react to events, as of a registry revision.
     subscribers: Option<(u64, Vec<Arc<Plugin>>)>,
+    #[cfg(test)]
+    pub(crate) test_subscribers: Option<Vec<Arc<Plugin>>>,
 }
 
 impl PluginEvents {
     /// The installed plug-ins that react to events (none in Safe Mode).
     fn subscribers(&mut self) -> Vec<Arc<Plugin>> {
+        #[cfg(test)]
+        if let Some(subs) = &self.test_subscribers {
+            return subs.clone();
+        }
         if vectorcraft_plugins::safe_mode::active() {
             return Vec::new();
         }
@@ -425,11 +432,9 @@ impl Session {
             if !p.event.outlives_document() && !self.docs.iter().any(|d| d.uid == p.document) {
                 continue;
             }
-            for plugin in subs.iter().filter(|s| s.manifest().reacts_to(p.event)) {
-                let r = recipient(plugin);
-                if !p.is_for(&r) {
-                    continue;
-                }
+            let recipients = p.to.clone();
+            for (r, _) in recipients {
+                let Some(plugin) = subs.iter().find(|s| recipient(s) == r && s.manifest().reacts_to(p.event)) else { continue };
                 if self.plugin_events.failures_of(plugin).disabled {
                     p.to.retain(|(to, _)| *to != r);
                     continue;
@@ -549,6 +554,9 @@ impl Session {
     /// them once a frame ([`Session::plugin_event_frames`]) or a script is running.
     pub(crate) fn plugin_events_after_command(&mut self) {
         self.plugin_events_see_new_documents();
+        if std::mem::take(&mut self.plugin_events.interaction_ended) {
+            self.plugin_events_interaction_ended();
+        }
         if !self.plugin_event_frames && !self.script_in_run {
             self.deliver_plugin_events();
         }
@@ -568,7 +576,11 @@ impl Session {
     /// installed during its previews. Tool actions may still be finishing; handlers wait for them.
     pub(crate) fn plugin_events_interaction_ended(&mut self) {
         if !self.plugin_events.dispatching {
-            self.check_plugin_events(true);
+            if self.depth == 0 {
+                self.check_plugin_events(true);
+            } else {
+                self.plugin_events.interaction_ended = true;
+            }
         }
     }
 

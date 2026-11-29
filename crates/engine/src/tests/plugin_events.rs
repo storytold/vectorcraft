@@ -36,6 +36,21 @@ fn install(s: &mut Session, id: &str, events: &str, more: &[&str], imports: &str
     run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
 }
 
+fn local_session() -> Session {
+    let mut s = Session::new();
+    s.plugin_events.test_subscribers = Some(Vec::new());
+    run(&mut s, "file.new", json!({"width": 400, "height": 200}));
+    s
+}
+
+fn subscribe(s: &mut Session, id: &str, events: &str, handler: &str) {
+    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["progress","events"],"events":{events}}}"#);
+    let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, handler)).unwrap();
+    let plugin = vectorcraft_plugins::Plugin::load(&wasm, vectorcraft_plugins::Limits::default()).unwrap();
+    s.plugin_events.test_subscribers.as_mut().unwrap().push(std::sync::Arc::new(plugin));
+    s.plugins_changed_for_events();
+}
+
 /// The events plug-in `id`'s handler was given since the last call, as it logged them.
 fn given(s: &mut Session, id: &str) -> Vec<Value> {
     let notices = s.take_plugin_event_notices();
@@ -197,8 +212,8 @@ fn background_installs_during_a_drag_record_the_settled_baseline() {
 fn silent_handlers_report_when_another_frame_is_needed() {
     use vectorcraft_plugins::events::Event;
     let id = "test.events.silent_pending";
-    let mut s = session();
-    install(&mut s, id, r#"["document.saved"]"#, &[], "", "(i32.const 0)", &[]);
+    let mut s = local_session();
+    subscribe(&mut s, id, r#"["document.saved"]"#, "(i32.const 0)");
     s.plugin_event_frames = true;
     let doc = s.doc().unwrap().uid;
     for _ in 0..=crate::plugin_events::MAX_FRAME_HANDLERS {
@@ -210,15 +225,14 @@ fn silent_handlers_report_when_another_frame_is_needed() {
     s.begin_plugin_event_frame();
     assert!(!s.deliver_plugin_events(), "the next frame drains the remaining handler");
     assert!(s.take_plugin_event_notices().is_empty());
-    run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
 #[test]
 fn deliveries_in_one_frame_share_the_handler_budget() {
     use vectorcraft_plugins::events::Event;
     let id = "test.events.shared_frame_budget";
-    let mut s = session();
-    install(&mut s, id, r#"["document.saved"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    let mut s = local_session();
+    subscribe(&mut s, id, r#"["document.saved"]"#, tpl::LOG_EVENT);
     s.plugin_event_frames = true;
     let doc = s.doc().unwrap().uid;
     for _ in 0..(crate::plugin_events::MAX_FRAME_HANDLERS * 2) {
@@ -232,17 +246,16 @@ fn deliveries_in_one_frame_share_the_handler_budget() {
     s.begin_plugin_event_frame();
     assert!(!s.deliver_plugin_events());
     assert_eq!(given(&mut s, id).len(), crate::plugin_events::MAX_FRAME_HANDLERS);
-    run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
 #[test]
 fn frame_delivery_bounds_handlers_and_resumes_remaining_recipients() {
     use vectorcraft_plugins::events::Event;
-    let mut s = session();
+    let mut s = local_session();
     s.plugin_event_frames = true;
     let ids: Vec<String> = (0..=crate::plugin_events::MAX_FRAME_HANDLERS).map(|i| format!("test.events.frame_budget_{i}")).collect();
     for id in &ids {
-        install(&mut s, id, r#"["document.saved"]"#, &[], "", tpl::LOG_EVENT, &[]);
+        subscribe(&mut s, id, r#"["document.saved"]"#, tpl::LOG_EVENT);
     }
     let doc = s.doc().unwrap().uid;
     s.note_plugin_event(Event::DocumentSaved, doc);
@@ -258,7 +271,62 @@ fn frame_delivery_bounds_handlers_and_resumes_remaining_recipients() {
     assert_eq!(delivered.len(), ids.len() * 2);
     for id in &ids {
         assert_eq!(delivered.iter().filter(|got| *got == id).count(), 2, "{id}");
-        run(&mut s, "plugin.remove", json!({"id": id}));
+    }
+}
+
+#[test]
+fn coalesced_changes_serve_waiting_recipients_before_readded_recipients() {
+    let mut s = local_session();
+    let r = rect(&mut s, 10.0);
+    run(&mut s, "select.none", json!({}));
+    let ids: Vec<String> = (0..9).map(|i| format!("test.events.fair_selection_{i}")).collect();
+    for id in &ids {
+        subscribe(&mut s, id, r#"["selection.changed"]"#, tpl::LOG_EVENT);
+    }
+    s.plugin_event_frames = true;
+    let mut delivered = Vec::new();
+    for frame in 0..3 {
+        s.begin_plugin_event_frame();
+        let selection = if frame % 2 == 0 { vec![r.0] } else { Vec::new() };
+        run(&mut s, "select.set", json!({"ids": selection}));
+        assert!(s.deliver_plugin_events());
+        let notices = s.take_plugin_event_notices();
+        assert_eq!(notices.len(), crate::plugin_events::MAX_FRAME_HANDLERS);
+        delivered.extend(notices.into_iter().map(|n| n.plugin));
+    }
+    for id in &ids {
+        assert!(delivered.contains(id), "{id} was not served while selection kept changing");
+    }
+}
+
+#[test]
+fn a_failed_batch_drops_layer_changes_from_a_settled_interaction() {
+    let id = "test.events.rolled_back_layer";
+    for frames in [false, true] {
+        let mut s = local_session();
+        subscribe(&mut s, id, r#"["layer.changed","document.opened"]"#, tpl::LOG_EVENT);
+        s.plugin_event_frames = frames;
+        let before = s.doc().unwrap().doc.clone();
+        let error = s
+            .execute(
+                "command.batch",
+                &json!({"commands": [
+                    {"command": "layer.new", "params": {"name": "Notes"}},
+                    {"command": "edit.newDocumentFromState", "params": {}},
+                    {"command": "no.such.command", "params": {}}
+                ]}),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("batch step 2"), "{error}");
+        assert_eq!(s.documents().len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc));
+        s.deliver_plugin_events();
+        assert!(given(&mut s, id).is_empty(), "the batch's layer was rolled back");
+        run(&mut s, "layer.new", json!({"name": "Committed"}));
+        s.deliver_plugin_events();
+        let got = given(&mut s, id);
+        assert_eq!(types(&got), ["layer.changed"]);
+        assert!(got[0]["reasons"].as_array().unwrap().contains(&json!("added")));
     }
 }
 
