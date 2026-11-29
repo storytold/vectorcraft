@@ -3212,8 +3212,9 @@ through `$`:
   stroke options through `stroke.set`, the fill rule through `path.setFillRule`, overprint through
   `object.setOverprint` and the transforms through `object.move`, `object.rotate` and `object.scale`. Changes to the
   points of a path (`closed`, `setEntirePath`, `pathPoints` and each `PathPoint`) are written together with one
-  `path.setAnchors` before the script uses any other member or command, or the points of another path, and when the
-  script ends; a path aligned to the pixel grid, or in an object that is, is written at each change, so its points
+  `path.setAnchors` before the script uses any other member or command, edits the points of another path, or reads
+  the points of another path in the same Objects on Path group, and when the script ends;
+  a path aligned to the pixel grid, or in an object that is, is written at each change, so its points
   read as the grid snaps them.
   `pathPoints`
   (https://ai-scripting.docsforadobe.dev/jsobjref/PathPoints/) has `length`, `[i]`, `index(i)`, `add()` and
@@ -3238,7 +3239,10 @@ through `$`:
   a point of its path (`remove()`, `removeAll()`) or replaced its points (`setEntirePath`), or before anything other
   than the object model changed the path's points (a command run with `vc.run`, such as `path.setAnchors`,
   `object.move` or `edit.undo`); points stay valid through the object model's other changes to the path or to an
-  object that holds it, such as `translate()`. Every point of a path selected as a whole is a selected anchor point,
+  object that holds it, such as `translate()`. An exception applies when editing another path in an Objects on
+  Path group moves a path inside that group. Its existing `PathPoint` handles throw `Stale path point`.
+  Read those points again from `pathPoints`. Reading a path's points first writes any waiting point changes of
+  another path in the same Objects on Path group. Every point of a path selected as a whole is a selected anchor point,
   and the endpoints of selected segments are not; a path in a selected group or compound path is selected as a whole.
   Direction handles are not selected on their own, so assigning `LEFTDIRECTION`, `RIGHTDIRECTION` or `LEFTRIGHTPOINT`
   to `selected` throws an error that says it is not available yet, and so does assigning `NOSELECTION` to a point of a

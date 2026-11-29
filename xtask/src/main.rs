@@ -316,13 +316,18 @@ fn test_packages(select: &[String], shown: &str, part: Option<shards::Part>) -> 
 
 /// The doctests, which nextest doesn't run.
 fn cmd_doctests() -> Result<(), String> {
-    doctest_packages(&["--workspace".to_owned()], "--workspace")
+    doctest_packages(&shards::members(&metadata()?)?)
 }
 
-/// [`cmd_doctests`] for the packages `select` picks, shown as `shown`.
-fn doctest_packages(select: &[String], shown: &str) -> Result<(), String> {
+/// [`cmd_doctests`] for the crates of `crates` that have doc tests.
+fn doctest_packages(crates: &[shards::Member]) -> Result<(), String> {
+    let crates = shards::with_doctests(crates);
+    if crates.is_empty() {
+        return Ok(());
+    }
+    let shown = crates.iter().map(|m| format!("-p {}", m.name)).collect::<Vec<_>>().join(" ");
     let mut c = cargo();
-    c.arg("test").args(select).arg("--doc");
+    c.arg("test").args(shards::select(&crates)).arg("--doc");
     run(c, &format!("cargo test {shown} --doc"))
 }
 
@@ -372,9 +377,9 @@ fn cmd_ci_shard() -> Result<(), String> {
             steps.push(("test", Box::new(move || test_packages(&s, &w, part))));
             // The doctests and the i18n report run once, on a split's first part.
             let first = part.is_none_or(|p| p.is_first());
-            let (s, w) = (select.clone(), shown.clone());
             if first {
-                steps.push(("doctests", Box::new(move || doctest_packages(&s, &w))));
+                let c = crates.clone();
+                steps.push(("doctests", Box::new(move || doctest_packages(&c))));
             }
             if first && crates.iter().any(|m| m.name == "vectorcraft-ui-egui") {
                 steps.push(("i18n-report", Box::new(move || i18n_report_packages(&select, &shown))));
