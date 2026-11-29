@@ -2000,6 +2000,8 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
         Some(ids) => ids,
         None => super::edit::selected_roots(s)?,
     };
+    // Read before the default is recolored, so that a bad `target` or `aligned` is refused with nothing selected too.
+    let item = item_target(s, p, cmd)?;
     if ids.is_empty() {
         let def = if stroke { &mut s.paint.stroke } else { &mut s.paint.fill };
         let changed = super::colorcmds::map_paint(def, f);
@@ -2007,7 +2009,7 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
         s.remember_paint(&shown);
         return Ok(json!({ "changed": changed as usize }));
     }
-    let item = item_target(s, p, cmd)?.of_kind(s, !stroke);
+    let item = item.of_kind(s, !stroke);
     // Read before the check below, so that a bad param (such as `target` or `aligned`, or an explicit `item` the art has
     // no row for) is still an error.
     let targets = super::appearance::drop_design_art_rows(s, item.targets_for(s, p, !stroke)?, item, !stroke, cmd)?;
