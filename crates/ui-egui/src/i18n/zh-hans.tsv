@@ -5489,7 +5489,7 @@ imageTrace	Outline	轮廓
 	Do not show this warning again	不再显示此警告
 	Stop the script and undo what it did? Then quit again.	要停止脚本并撤销其更改吗？然后请再次退出。
 	This script has added a great many objects. Continue, or stop it and undo what it did?	此脚本已添加大量对象。要继续，还是停止并撤销其更改？
-@msg	Choose a .js or .jsx script	请选择 .js 或 .jsx 脚本
+@msg	Choose a .js, .mjs or .jsx script	请选择 .js、.mjs 或 .jsx 脚本
 @msg	Ran {name}	已运行 {name}
 @msg	The script was stopped and its changes were undone	脚本已停止，其更改已撤销
 @msg	a script is running: stop it or wait for it to finish	脚本正在运行：请停止它或等待其完成
@@ -7349,6 +7349,7 @@ axis	Y Axis	Y 轴
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	要安装需要这些权限的“{name}”吗？
 	ID: {id}	ID：{id}
+	Manifest name: {name}	清单中的名称：{name}
 	Version: {version}	版本：{version}
 	Install “{name}” in place of the plug-in with the same ID?	要安装“{name}”来替换具有相同 ID 的插件吗？
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	此文件不是之前以此 ID 安装的插件。它将获得为该 ID 保存的设置和缓存。
@@ -7462,6 +7463,11 @@ axis	Y Axis	Y 轴
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	“{name}”未获授予其输出所需的 `{p}`：未作任何更改
 @msg	a heavy filter runs in the background, so it can't declare `commands`	重型滤镜在后台运行，因此不能声明 `commands`
 @msg	at most {MAX_COMMANDS} `commands`	最多 {MAX_COMMANDS} 个 `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` 最多给出 {MAX_LANGUAGES} 种语言
+@msg	{at} gives two options the same label	{at} 为两个选项给出了相同的标签
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} 不是 `de` 或 `pt-BR` 这样的语言代码，或重复了前面给出的代码
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} 必须为 1-{max} 个可打印字符，且不含方向字符或行分隔符
+@msg	{at} names or translates something the manifest doesn't declare	{at} 指定或翻译了清单未声明的内容
 @msg	command {name} is declared twice	命令 {name} 声明了两次
 @msg	command {name}: `label` must be 1-64 printable characters	命令 {name}：`label` 必须是 1-64 个可打印字符
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	命令 {name}：请使用由 a-z 0-9 _ 组成、以字母开头的 1-{MAX_COMMAND_ID} 个字符的 ID
@@ -8838,7 +8844,7 @@ breakText	Glyphs	字形
 @msg	`args` is larger than 1 MiB	`args` 大于 1 MiB
 @msg	`path` is empty	`path` 为空
 @msg	`installed` takes a `path`, not a `source`	`installed` 需要 `path`，而不是 `source`
-@msg	`path` must name a .js or .jsx file	`path` 必须指向 .js 或 .jsx 文件
+@msg	`path` must name a .js, .mjs or .jsx file	`path` 必须指向 .js、.mjs 或 .jsx 文件
 @msg	give exactly one of `path` and `source`	`path` 和 `source` 中必须且只能给出一个
 @msg	`answers` must be a list of answers	`answers` 必须是回答的列表
 @msg	`artboard` must be the index of an artboard of the document	`artboard` 必须是文档中某个画板的索引

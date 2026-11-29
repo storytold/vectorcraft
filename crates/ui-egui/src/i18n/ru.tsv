@@ -4973,7 +4973,7 @@ axis	Both	Оба
 	Do not show this warning again	Больше не показывать это предупреждение
 	Stop the script and undo what it did? Then quit again.	Остановить скрипт и отменить его изменения? Затем выйдите ещё раз.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Этот скрипт добавил очень много объектов. Продолжить или остановить его и отменить его изменения?
-@msg	Choose a .js or .jsx script	Выберите скрипт .js или .jsx
+@msg	Choose a .js, .mjs or .jsx script	Выберите скрипт .js, .mjs или .jsx
 @msg	Ran {name}	Выполнено: {name}
 @msg	The script was stopped and its changes were undone	Скрипт остановлен, его изменения отменены
 @msg	a script is running: stop it or wait for it to finish	выполняется скрипт: остановите его или дождитесь завершения
@@ -5132,7 +5132,7 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	`args` is larger than 1 MiB	`args` больше 1 МиБ
 @msg	`path` is empty	параметр `path` пуст
 @msg	`installed` takes a `path`, not a `source`	`installed` принимает `path`, а не `source`
-@msg	`path` must name a .js or .jsx file	`path` должен указывать на файл .js или .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` должен указывать на файл .js, .mjs или .jsx
 @msg	give exactly one of `path` and `source`	укажите ровно одно из: `path` и `source`
 @msg	Running a script	Выполняется скрипт
 @msg	Copied the script report	Отчёт о сценарии скопирован
@@ -7139,6 +7139,7 @@ axis	Y Axis	Ось Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Установить «{name}», которому нужны эти разрешения?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Имя в манифесте: {name}
 	Version: {version}	Версия: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Установить «{name}» вместо модуля с тем же ID?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Этот файл не является модулем, установленным ранее с этим ID. Он получит настройки и кэш, сохранённые для этого ID.
@@ -7252,6 +7253,11 @@ axis	Y Axis	Ось Y
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	«{name}» не получил разрешение `{p}`, нужное для его результата: ничего не изменено
 @msg	a heavy filter runs in the background, so it can't declare `commands`	тяжёлый фильтр выполняется в фоне, поэтому не может объявлять `commands`
 @msg	at most {MAX_COMMANDS} `commands`	не более {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` задаёт не более {MAX_LANGUAGES} языков
+@msg	{at} gives two options the same label	{at} даёт двум вариантам одинаковую подпись
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} не является кодом языка вроде `de` или `pt-BR` или повторяет код, заданный ранее
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} должен содержать 1-{max} печатных символов без символов направления текста и разделителей строк
+@msg	{at} names or translates something the manifest doesn't declare	{at} называет или переводит то, что манифест не объявляет
 @msg	command {name} is declared twice	команда {name} объявлена дважды
 @msg	command {name}: `label` must be 1-64 printable characters	команда {name}: `label` должен содержать 1-64 печатаемых символа
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	команда {name}: используйте id из 1-{MAX_COMMAND_ID} символов a-z 0-9 _, начинающийся с буквы

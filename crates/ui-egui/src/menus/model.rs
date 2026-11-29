@@ -552,6 +552,12 @@ impl Build<'_> {
         }
         self.states.set(command.clone(), state);
         self.refs.push((command.clone(), item.label.clone(), checked.is_some()));
+        // The bar draws a row's own label, not its state's title, so a row named after the app's state (Undo
+        // Rectangle, Last Effect: Drop Shadow) takes that name as its label, keeping the English one for its letter.
+        if title != item.label {
+            item.english.get_or_insert_with(|| item.label.clone());
+            item.label = title;
+        }
         Some(self.decorate(item, id, params))
     }
 
