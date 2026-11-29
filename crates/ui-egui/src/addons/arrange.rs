@@ -30,7 +30,7 @@ const MATCH: &str = "addon.arrange.match";
 const OPACITY: &str = "addon.arrange.randomizeOpacity";
 const SORT: &str = "addon.arrange.sort";
 /// Each dialog's command and heading.
-const DIALOGS: [(&str, &str); 6] = [
+const DIALOGS: [(&str, &str); 7] = [
     (GRID, "Arrange in Grid"),
     (OFFSET, "Offset Objects"),
     (REPLACE, "Replace with Top Object"),

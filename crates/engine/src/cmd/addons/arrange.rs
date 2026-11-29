@@ -95,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Match Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target turns, clockwise or counter-clockwise, to the source's bounding-box angle), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame; to match places, use object.align {to: \"key\"} → {source, count}",
+            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target turns, clockwise or counter-clockwise, to the source's bounding-box angle), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame, and a size that a target has no width or height to take is refused, as is a stacking match that would move a clipping path; to match places, use object.align {to: \"key\"} → {source, count}",
             has_multi,
             match_objects
         ),
@@ -418,8 +418,13 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     if targets.is_empty() {
         return Err(bad(C, "select at least two objects"));
     }
-    let sb = box_of(s, source)?;
-    let (w, h) = (sb.rect.width(), sb.rect.height());
+    // Only sizing measures the source; a stacking or rotate match doesn't need its bounds.
+    let (w, h) = if size == "none" {
+        (0.0, 0.0)
+    } else {
+        let sb = box_of(s, source)?;
+        (sb.rect.width(), sb.rect.height())
+    };
     let wanted = match size {
         "width" if w < LEAST => return Err(bad(C, "the source object has no width")),
         "height" if h < LEAST => return Err(bad(C, "the source object has no height")),
@@ -432,7 +437,16 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let angle = s.doc()?.doc.bbox_angle(&[source]);
     let mut xfs = Vec::with_capacity(targets.len());
     for &id in &targets {
-        let Some(b) = s.transform_box(&[id]) else { continue };
+        let turn = if rotate { vectorcraft_geom::normalize_deg(angle - s.doc()?.doc.bbox_angle(&[id])) } else { 0.0 };
+        let Some(b) = s.transform_box(&[id]) else {
+            if wanted.is_some() {
+                return Err(bad(C, format!("object {} has no bounds to size", id.0)));
+            }
+            if turn.abs() > 1e-9 {
+                return Err(bad(C, format!("object {} has no bounds to rotate", id.0)));
+            }
+            continue;
+        };
         let mut xf = Affine::IDENTITY;
         if let Some(q) = &wanted {
             let mut q = q.clone();
@@ -440,13 +454,33 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             q["strokes"] = json!(strokes);
             xf = object_bounds_transform(s, &q, id)?;
         }
-        if rotate {
-            // Turned about the reference point, which the sizing keeps in place; angles are
-            // counter-clockwise and y is down.
-            let turn = vectorcraft_geom::normalize_deg(angle - s.doc()?.doc.bbox_angle(&[id]));
-            if turn.abs() > 1e-9 {
-                let at = b.to_doc() * vectorcraft_geom::reference_point(b.rect, reference as usize);
-                xf = Affine::rotate_about(-turn.to_radians(), at) * xf;
+        if turn.abs() > 1e-9 {
+            // Rotation uses the reference point that sizing keeps in place.
+            let at = b.to_doc() * vectorcraft_geom::reference_point(b.rect, reference as usize);
+            xf = Affine::rotate_about(-turn.to_radians(), at) * xf;
+        }
+        if wanted.is_some() {
+            let sc = scaling(s, &json!({ "strokes": strokes }));
+            let d = &s.doc()?.doc;
+            let symbols = d.symbol_boxes();
+            let measure = |xf| {
+                d.node(id).and_then(|n| {
+                    let mut n = n.clone();
+                    transform_node(&mut n, xf, sc, true);
+                    let frame = OrientedBox { angle: n.bbox_angle, rect: Rect::ZERO };
+                    effects::preview::bounds_in_with(&symbols, &n, frame.to_doc().inverse(), s.bounds_measure())
+                })
+            };
+            let misses = |measured: Option<Rect>| {
+                measured.is_none_or(|r| match size {
+                    "width" => (r.width() - w).abs() > 1e-6,
+                    "height" => (r.height() - h).abs() > 1e-6,
+                    _ => (r.width() - w).abs() > 1e-6 || (r.height() - h).abs() > 1e-6,
+                })
+            };
+            // The sized and turned object, measured in its final frame, must have the size asked for.
+            if misses(measure(xf)) {
+                return Err(bad(C, format!("object {} can't take the requested size", id.0)));
             }
         }
         xfs.push((id, xf));
@@ -454,6 +488,22 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let still = |xf: &Affine| xf.as_coeffs().iter().zip(Affine::IDENTITY.as_coeffs()).all(|(a, b)| (a - b).abs() <= 1e-9);
     xfs.retain(|(_, xf)| !still(xf));
     let restack = stacking && !stacked_above(&s.doc()?.doc, source, &targets);
+    let (mut placed, mut left) = (vec![], vec![]);
+    if restack {
+        let d = &s.doc()?.doc;
+        // In a clip group or a clipping layer the bottom child is the clipping path: it stays there.
+        let is_clip =
+            |id: &NodeId| d.position(*id).is_some_and(|(_, idx, _)| idx == 0) && d.parent_of(*id).and_then(|p| d.node(p)).is_some_and(Node::clips);
+        if targets.iter().any(is_clip) {
+            return Err(bad(C, "a clipping path can't change its place in the stacking order"));
+        }
+        let parent = d.parent_of(source);
+        if let Some(what) = targets.iter().filter_map(|id| d.node(*id)).find_map(|n| crate::cmd::intertwine::refused_in(d, parent, n)) {
+            return Err(bad(C, format!("{what} can't be intertwined")));
+        }
+        placed = targets.iter().map(|i| (*i, d.parent_of(*i))).collect::<Vec<(NodeId, Option<NodeId>)>>();
+        left = crate::cmd::intertwine::groups_of(d, &targets);
+    }
     let count = json!({ "source": source.0, "count": targets.len() });
     if xfs.is_empty() && !restack {
         return Ok(count);
@@ -471,6 +521,8 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
         if restack {
             let moved = d.remove_many(&targets)?;
             d.insert_beside(vec![(source, moved.into_iter().map(Arc::unwrap_or_clone).collect())], false)?;
+            // Targets moved out of an Intertwine group leave it as ordinary art.
+            crate::cmd::intertwine::settle_members(d, &placed, &left)?;
         }
         Ok(())
     })?;
