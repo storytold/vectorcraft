@@ -196,19 +196,24 @@ fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostE
         return f(h);
     }
     let save = Savepoint::take(&mut h.session.borrow_mut(), "edit.duplicate");
+    let styles = text::styles::mark(h);
     let mark = h.growth_mark();
     h.dom.saving.set(true);
     let r = f(h);
     h.dom.saving.set(false);
-    let mut s = h.session.borrow_mut();
-    if r.is_ok() {
-        save.keep(&mut s);
-    } else {
+    {
+        let mut s = h.session.borrow_mut();
+        if r.is_ok() {
+            save.keep(&mut s);
+            return r;
+        }
         h.put_growth_back(mark);
         if !save.restore(&mut s) {
             return Err(HostError::Abort(HISTORY_LOST.to_string()));
         }
     }
+    // Style objects are put back with the documents.
+    text::styles::put_back(h, styles);
     r
 }
 
@@ -293,7 +298,7 @@ fn method(link: &Link, f: Member) -> HostMember {
 }
 
 /// A member of a class with what `reflect` tells of it.
-type Described = (String, HostMember, MemberInfo);
+pub(super) type Described = (String, HostMember, MemberInfo);
 
 /// A property's or a method's result's type for `reflect`.
 fn typed(data_type: &str) -> MemberInfo {
@@ -301,7 +306,7 @@ fn typed(data_type: &str) -> MemberInfo {
 }
 
 /// A method's result's type and its arguments' names and types, for `reflect`.
-fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo {
+pub(super) fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo {
     let arguments = arguments.iter().map(|(n, t)| ArgInfo { name: (*n).into(), data_type: (*t).into(), ..ArgInfo::default() }).collect();
     MemberInfo { arguments, ..typed(data_type) }
 }
@@ -309,7 +314,7 @@ fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo {
 /// A member the help pages list that is not available yet: reading or assigning it throws, after
 /// the check that a document, page item or text range `this` is still there. `hasOwnProperty` is
 /// false for it, so a script that checks for the member first skips it, and `reflect` leaves it out.
-fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
+pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
     let message = format!("{class}.{name} is not available yet");
     let l = link.clone();
     let f: HostFunction = Rc::new(move |a: Vec<Data>| {
@@ -571,7 +576,7 @@ struct Frame {
 }
 
 /// The index of the active artboard of `st`, as the view keeps it.
-fn active_artboard(st: &DocState) -> usize {
+pub(super) fn active_artboard(st: &DocState) -> usize {
     let index_of = |id: u32| st.doc.artboards.iter().position(|a| a.id == id);
     st.active_artboard.and_then(index_of).or_else(|| st.doc.opened_artboard.and_then(index_of)).unwrap_or(0)
 }
@@ -784,6 +789,11 @@ fn on_doc<T>(
     restored?;
     back?;
     Ok(v)
+}
+
+/// Marks stale the style objects whose styles a command the run ran removed or renamed.
+pub(super) fn after_kept_command(h: &Host) {
+    text::styles::after_command(h);
 }
 
 /// Runs `id` with `params` on the item's document, its selection kept.
@@ -2318,7 +2328,7 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The error of `remove()` and `removeAll()` for an object on a locked artboard.
-const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
+pub(super) const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
 
 /// The error of `move` and `duplicate` given an object of another document.
 pub const CROSS_DOCUMENT: &str = "Cross-document placement is not available";
@@ -2672,6 +2682,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     application.push(("textFonts".into(), text::app_text_fonts(l), MemberInfo { collection: true, ..typed("TextFonts") }));
     application.push(later(l, "Application", "beep"));
+    application.extend(super::actions::app_members(l));
     let preset = {
         let l = link.clone();
         let f: HostFunction = Rc::new(move |_: Vec<Data>| {
@@ -2745,6 +2756,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("views", get(l, doc_views), MemberInfo { collection: true, ..typed("Views") }),
         ("toString", method(l, doc_to_string), returns("string", &[])),
     ]);
+    document.extend(text::styles::doc_members(l));
     document.extend(
         ["layers", "artboards", "pathItems", "groupItems", "swatches", "symbols", "activeLayer", "saveAs", "close"]
             .into_iter()
