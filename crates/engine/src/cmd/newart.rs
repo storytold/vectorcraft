@@ -72,6 +72,8 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// The most dash and gap lengths `appearance.setNewArt` takes.
 const MAX_DASHES: usize = 64;
+/// The settings a `fill` or `stroke` paint of `appearance.setNewArt` takes.
+const PAINT_KEYS: [&str; 6] = ["color", "none", "swatch", "tint", "gradient", "keepModel"];
 /// The largest dash, gap or dash offset `appearance.setNewArt` takes, in points.
 const MAX_DASH_LENGTH: f64 = 1_000_000.0;
 
@@ -115,6 +117,9 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(v) = p.get(key) else { return Ok(None) };
         if !v.is_object() {
             return Err(bad(C, format!("{key} must be a paint object (color, none, swatch or gradient), got {v}")));
+        }
+        if let Some(k) = v.as_object().and_then(|o| o.keys().find(|k| !PAINT_KEYS.contains(&k.as_str()))) {
+            return Err(bad(C, format!("{key}: unknown setting `{k}` (a paint takes {})", PAINT_KEYS.join(", "))));
         }
         if v.get("swatch").is_some_and(|w| !w.is_string()) {
             return Err(bad(C, format!("{key}: `swatch` must be a swatch name")));

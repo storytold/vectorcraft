@@ -429,6 +429,9 @@ fn set_new_art_refuses_bad_values_with_nothing_changed() {
         json!({"stroke": {"tint": 50, "color": "#000000"}}),
         json!({"fillOverprint": "yes"}),
         json!({"widht": 3}),
+        // A setting a paint does not take, here or nested in it, is refused too.
+        json!({"fill": {"color": "#ff0000", "opacity": 25}}),
+        json!({"stroke": {"none": true, "weight": 2}}),
     ] {
         assert!(s.execute("appearance.setNewArt", &params).is_err(), "accepted {params}");
         assert_eq!(s.paint, before, "changed new art for {params}");

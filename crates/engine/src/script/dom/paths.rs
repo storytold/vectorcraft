@@ -459,14 +459,18 @@ fn made_id(r: &Value) -> std::result::Result<NodeId, HostError> {
 }
 
 /// Runs the command `id` that makes a path in `doc` on top of the active layer, the selection kept,
-/// and reverses the new path's direction when `reversed`. → the new path.
+/// and reverses the new path's direction when `reversed`. → the new path. Selecting the new path
+/// and putting the selection back load the selected objects' paint and stroke width into new art,
+/// so new art's paint from before, the defaults a script set included, is put back.
 fn make(h: &super::Host, doc: Doc, id: &str, params: &Value, reversed: bool) -> Answer {
-    let made = on_doc(h, doc.uid, true, |h| {
-        let id = made_id(&drawing_normally(h, || command_value(h, id, params))?.1)?;
-        if reversed {
-            command(h, "path.reverse", &json!({"ids": [id.0]}))?;
-        }
-        Ok(id)
+    let made = keeping_paint(h, || {
+        on_doc(h, doc.uid, true, |h| {
+            let id = made_id(&drawing_normally(h, || command_value(h, id, params))?.1)?;
+            if reversed {
+                command(h, "path.reverse", &json!({"ids": [id.0]}))?;
+            }
+            Ok(id)
+        })
     })?;
     let s = h.session.borrow();
     let st = s.documents().iter().find(|d| d.uid == doc.uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
@@ -616,22 +620,23 @@ fn items_star(h: &super::Host, a: &[Data]) -> Answer {
 /// path is set back to none in the same step, and new art keeps the paint it had before.
 fn items_add(h: &super::Host, a: &[Data]) -> Answer {
     let doc = items_doc(h, a)?;
-    let add = |h: &super::Host, unpainted: bool| {
+    // New art's paint is read with the document active, since activating a document can load its
+    // selection's appearance into new art. Selecting the new path loads its temporary stroke into
+    // new art, and putting the selection back does not undo that, so new art's paint from before
+    // the path is put back.
+    let made = keeping_paint(h, || {
         on_doc(h, doc.uid, true, |h| {
+            let unpainted = {
+                let ap = h.session.borrow().new_art();
+                ap.fill_paint().is_none() && ap.stroke_paint().is_none()
+            };
             let id = made_id(&drawing_normally(h, || command_value(h, "path.create", &json!({"d": ""})))?.1)?;
             if unpainted {
                 command(h, "paint.setStroke", &json!({"none": true, "ids": [id.0]}))?;
             }
             Ok(id)
         })
-    };
-    let unpainted = {
-        let ap = h.session.borrow().new_art();
-        ap.fill_paint().is_none() && ap.stroke_paint().is_none()
-    };
-    // Selecting the new path loads its temporary stroke into new art, and putting the selection
-    // back does not undo that, so new art's paint from before the path is put back.
-    let made = if unpainted { keeping_paint(h, || add(h, true))? } else { add(h, false)? };
+    })?;
     let s = h.session.borrow();
     let st = s.documents().iter().find(|d| d.uid == doc.uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
     Ok(super::item_ref(h, st, made))
@@ -1652,18 +1657,82 @@ fn path_selected_points(h: &super::Host, a: &[Data]) -> Answer {
 /// `remove()`: deletes the point; a subpath left with no points goes too.
 fn pt_remove(h: &super::Host, a: &[Data]) -> Answer {
     let (item, i) = this_point(h, a)?;
-    edit_points(h, item, |subs| {
-        if let Some((s, j)) = locate(subs, i)
-            && let Some(sp) = subs.get_mut(s)
-        {
-            sp.anchors.remove(j);
-            if sp.anchors.is_empty() {
-                subs.remove(s);
-            }
+    // A direct selection of the path's points is renumbered after the removal.
+    let selected = {
+        let s = h.session.borrow();
+        let st = s.documents().iter().find(|d| d.uid == item.doc.uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
+        let sel = &st.selection;
+        (sel.anchors.contains_key(&item.id) || sel.segments.contains_key(&item.id)).then(|| sel.clone())
+    };
+    let removed = edit_points(h, item, |subs| {
+        let (s, j) = locate(subs, i)?;
+        let sp = subs.get_mut(s)?;
+        // The segment that closes a closed subpath ends at its first anchor.
+        let closing = (sp.closed && j == 0).then(|| sp.anchors.len() - 1);
+        sp.anchors.remove(j);
+        let gone = sp.anchors.is_empty();
+        if gone {
+            subs.remove(s);
         }
+        Some((s, j, gone, closing))
     })?;
+    if let (Some((s, j, gone, closing)), Some(mut sel)) = (removed, selected) {
+        // The points are written first, and the selection is then set with selection commands,
+        // which the journal records with the edit.
+        flush(h)?;
+        renumber_selected(&mut sel, item.id, s, j, gone, closing);
+        on_doc(h, item.doc.uid, false, |h| {
+            let doc = h.session.borrow().active().map(|st| st.doc.clone()).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
+            super::restore_selection(h, &doc, &sel)
+        })?;
+    }
     cut_points(h, item);
     Ok(Data::Undefined)
+}
+
+/// Updates the direct selection `sel` of the path `id` after the anchor `j` of its subpath `s` was
+/// removed, and the subpath with it when `gone`: the anchor, the segments it ended and their other
+/// ends leave the selection, unless a segment still selected ends there, and the anchors, segments
+/// and subpaths after it keep the points they selected. `closing` is the segment that closed the
+/// subpath at the removed anchor, when it did.
+fn renumber_selected(sel: &mut crate::doc::Selection, id: NodeId, s: usize, j: usize, gone: bool, closing: Option<usize>) {
+    // An anchor (or a segment, by its first anchor) after the removed one moves down one place.
+    let shift = |(p, k): (usize, usize), segment: bool| -> Option<(usize, usize)> {
+        match p.cmp(&s) {
+            std::cmp::Ordering::Less => Some((p, k)),
+            std::cmp::Ordering::Greater => Some((if gone { p - 1 } else { p }, k)),
+            std::cmp::Ordering::Equal if gone => None,
+            std::cmp::Ordering::Equal if k == j || (segment && (k + 1 == j || closing == Some(k))) => None,
+            std::cmp::Ordering::Equal => Some((p, if k > j { k - 1 } else { k })),
+        }
+    };
+    // The other ends of the selected segments that the removal joins, in the new numbering: the
+    // anchor before the removed one and the one after it.
+    let mut ends: Vec<(usize, usize)> = Vec::new();
+    if let Some(segments) = sel.segments.get_mut(&id) {
+        let cut: Vec<(usize, usize)> = segments.iter().copied().filter(|g| shift(*g, true).is_none() && g.0 == s && !gone).collect();
+        for (p, k) in cut {
+            // Segment k runs from anchor k to anchor k + 1; one of the two is the removed one.
+            let other = if k == j { k + 1 } else { k };
+            // The closing segment's other end is its first anchor, the old last one.
+            let other = if closing == Some(k) { k } else { other };
+            ends.extend(shift((p, other), false));
+        }
+        *segments = segments.iter().filter_map(|g| shift(*g, true)).collect();
+        if segments.is_empty() {
+            sel.segments.remove(&id);
+        }
+    }
+    let kept_ends: Vec<(usize, usize)> =
+        sel.segments.get(&id).map(|g| g.iter().flat_map(|(p, k)| [(*p, *k), (*p, k + 1)]).collect()).unwrap_or_default();
+    if let Some(anchors) = sel.anchors.get_mut(&id) {
+        *anchors = anchors.iter().filter_map(|a| shift(*a, false)).filter(|a| !ends.contains(a) || kept_ends.contains(a)).collect();
+    }
+    if let Some((key, a)) = sel.key_anchor
+        && key == id
+    {
+        sel.key_anchor = shift(a, false).filter(|a| sel.anchors.get(&id).is_some_and(|set| set.contains(a))).map(|a| (key, a));
+    }
 }
 
 // ---- Registration ----

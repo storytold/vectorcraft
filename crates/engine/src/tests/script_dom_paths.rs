@@ -753,6 +753,62 @@ fn an_added_path_leaves_new_art_unpainted_with_basic_appearance_off() {
     assert_eq!(s.paint, paint, "new art keeps no fill and no stroke");
 }
 
+/// With Basic Appearance off, a path added to a document in the back takes the appearance of that
+/// document's selection, which its activation loads into new art, even when new art in the
+/// document in front has no paint.
+#[test]
+fn a_path_added_to_a_document_in_the_back_keeps_that_documents_stroke() {
+    let (mut s, a, _) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.prefs.new_art_basic = false;
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.prefs.new_art_basic = true;
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.prefs.new_art_basic = false;
+    assert!(s.new_art().stroke_paint().is_none());
+    let out = log(&mut s, "var d = app.documents[1]; var n = d.pathItems.add(); vc.log(n.stroked); vc.log(app.activeDocument == d);");
+    assert_eq!(out, [json!(true), json!(false)]);
+}
+
+/// Drawing a path and putting the selection back keep the defaults a script set, so a second
+/// path gets them too.
+#[test]
+fn every_path_a_script_draws_gets_its_default_stroke_width() {
+    let (mut s, a, _) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument; d.defaultStrokeWidth = 7;\
+         var r1 = d.pathItems.rectangle(10, 10, 5, 5), r2 = d.pathItems.rectangle(20, 20, 5, 5);\
+         vc.log([r1.strokeWidth, r2.strokeWidth, d.defaultStrokeWidth]);",
+    );
+    assert_eq!(out, [json!([7, 7, 7])]);
+}
+
+/// Removing a point renumbers the direct-selected anchors after it, and a removed selected anchor
+/// leaves the selection.
+#[test]
+fn removing_a_point_keeps_the_direct_selection_on_the_same_anchors() {
+    let (mut s, a, _) = doc();
+    s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": [[0, 3]]}], "mode": "set"})).unwrap();
+    log(&mut s, "app.activeDocument.pathItems[0].pathPoints[3].remove();");
+    // A path left with no selected anchor leaves the selection, as `select.anchorsMany` leaves it.
+    assert_eq!(selected_anchors(&s, a), None, "the removed anchor is not selected");
+    assert!(!s.active().unwrap().selection.objects.contains(&a));
+    s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": [[0, 2]]}], "mode": "set"})).unwrap();
+    let at = node(&s, a).path_data().unwrap().subpaths[0].anchors[2].p;
+    log(&mut s, "app.activeDocument.pathItems[0].pathPoints[0].remove();");
+    assert_eq!(selected_anchors(&s, a), Some(vec![(0, 1)]), "the selected anchor moved down one place");
+    assert_eq!(node(&s, a).path_data().unwrap().subpaths[0].anchors[1].p, at);
+    // A selected segment that the removal joins leaves the selection with its other end.
+    s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 0]], "mode": "set"})).unwrap();
+    log(&mut s, "app.activeDocument.pathItems[0].pathPoints[1].remove();");
+    assert_eq!(selected_anchors(&s, a), None, "the segment's other end is not selected");
+    assert!(!s.active().unwrap().selection.objects.contains(&a));
+}
+
 /// [`doc`] with pattern `Dots` and spot swatch `Ink`, and path `a` with no fill or stroke.
 fn doc_with_paints() -> (Session, NodeId) {
     let (mut s, a, _) = doc();
