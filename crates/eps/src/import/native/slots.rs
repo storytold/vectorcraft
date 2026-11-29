@@ -269,8 +269,10 @@ fn text_ids(nodes: &[Arc<Node>], out: &mut Vec<NodeId>) {
 /// the page draws it and the strokes around it with no transparency, the slot's, or the slot's
 /// combined with that of the objects around `nodes`; otherwise they keep their own. Where the slot has
 /// transparency and the type comes with other art that has none of its own, a group of them takes the
-/// slot's instead. `round` has the opacity and blend mode of each object around `nodes`, which the page
-/// can have folded into its type. `empty` counts those left out. `filled` gets what each slot
+/// slot's instead. The slot's opacity mask goes to the type with it: to the made type, to the page's one
+/// part, or to a group of the page's parts, unless the page's parts come with a mask of their own.
+/// `round` has the opacity and blend mode of each object around `nodes`, which the page can have folded
+/// into its type. `empty` counts those left out. `filled` gets what each slot
 /// became, by the slot's id.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn fill_slots(
@@ -296,6 +298,8 @@ pub(super) fn fill_slots(
             let transparent = see_through(n) || shape;
             // A text object that is a wrap object stays one.
             let wrap = n.extras().wrap;
+            // The opacity mask read onto the slot (`/AI9_Mask` after the text object) is the type's.
+            let mask = n.extras().mask.clone();
             // An art style read onto the slot (fills, strokes and effects round the characters) is the type's.
             let styled = (!n.appearance.items.is_empty() || !n.appearance.effects.is_empty()).then(|| n.appearance.clone());
             // The graphic style it is linked to, which the type made from the text document keeps with it.
@@ -347,6 +351,18 @@ pub(super) fn fill_slots(
                             parts.push(Arc::new(group));
                         }
                     }
+                    // The slot's opacity mask masks the page's type as one: on the one part, or on a group
+                    // of the parts. A part the page draws with a mask of its own keeps it, and the slot's goes.
+                    if let Some(mask) = mask.filter(|_| !parts.iter().any(|p| p.extras().mask.is_some())) {
+                        if parts.len() > 1 {
+                            let mut group = Node::group(doc.alloc_id(), std::mem::take(&mut parts));
+                            group.visible = visible;
+                            parts.push(Arc::new(group));
+                        }
+                        for p in &mut parts {
+                            Arc::make_mut(p).extras_mut().mask = Some(mask.clone());
+                        }
+                    }
                     // A wrap object stays one: the page's parts of it in a group, when there are several.
                     if wrap.is_some() {
                         if parts.len() > 1 {
@@ -394,6 +410,10 @@ pub(super) fn fill_slots(
                     (text.opacity, text.blend, text.isolate, text.knockout, text.knockout_shape) = (state.0, state.1, state.2, state.3, shape);
                     if wrap.is_some() {
                         text.extras_mut().wrap = wrap;
+                    }
+                    // And its opacity mask.
+                    if mask.is_some() {
+                        text.extras_mut().mask = mask;
                     }
                     if let Some(slot) = nodes.get_mut(i) {
                         *slot = Arc::new(*text);
@@ -729,6 +749,53 @@ mod tests {
         assert!(children.iter().all(|c| c.extras().wrap.is_none() && matches!(c.kind, NodeKind::Text(_))));
         // The slot became the group, which holds its two text objects.
         assert_eq!(filled.get(&slot), Some(&Filled { text: children.iter().map(|c| c.id).collect(), objects: vec![nodes[0].id] }));
+    }
+
+    /// A text slot with an opacity mask hands it to the type that fills it: to made type, to the
+    /// page's one text object, and to a group of the page's parts when there are several. A page part
+    /// with a mask of its own keeps it.
+    #[test]
+    fn a_masked_slot_hands_its_opacity_mask_to_its_type() {
+        let mut doc = Document::new(100.0, 100.0);
+        let art = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), Default::default());
+        let mask = vectorcraft_doc::OpacityMask::new(art, true);
+        let text = |doc: &mut Document, x: f64| {
+            let t = vectorcraft_doc::TextObject::point(Point::new(x, 50.0), "SCHOOL", Default::default());
+            Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)))
+        };
+        let fill = |doc: &mut Document, content: Content| {
+            let mut slot = Node::group(doc.alloc_id(), vec![]);
+            slot.name = Some("\u{0}text0:0".into());
+            slot.extras_mut().mask = Some(Box::new(mask.clone()));
+            let mut nodes = vec![Arc::new(slot)];
+            let mut content = vec![content].into_iter();
+            let (mut empty, mut made, mut filled) = (0, vec![], std::collections::HashMap::new());
+            fill_slots(doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled);
+            nodes
+        };
+        // Made type.
+        let made = text(&mut doc, 10.0);
+        let nodes = fill(&mut doc, Content::Made(Box::new(made), None, true));
+        assert!(matches!(nodes.as_slice(), [n] if matches!(n.kind, NodeKind::Text(_))), "{nodes:?}");
+        assert_eq!(nodes[0].extras().mask.as_deref(), Some(&mask));
+        // The page's one text object.
+        let part = Arc::new(text(&mut doc, 10.0));
+        let nodes = fill(&mut doc, Content::Page(vec![part]));
+        assert!(matches!(nodes.as_slice(), [n] if matches!(n.kind, NodeKind::Text(_))), "{nodes:?}");
+        assert_eq!(nodes[0].extras().mask.as_deref(), Some(&mask));
+        // The page's two parts: a group of them takes it, and they keep none.
+        let parts = vec![Arc::new(text(&mut doc, 10.0)), Arc::new(text(&mut doc, 60.0))];
+        let nodes = fill(&mut doc, Content::Page(parts));
+        let [group] = nodes.as_slice() else { panic!("one group: {nodes:?}") };
+        assert_eq!(group.extras().mask.as_deref(), Some(&mask));
+        let children = group.children().expect("a group");
+        assert!(children.len() == 2 && children.iter().all(|c| c.extras().mask.is_none() && matches!(c.kind, NodeKind::Text(_))));
+        // A part the page masks already keeps its own mask, and nothing masks it twice.
+        let own = vectorcraft_doc::OpacityMask::new(Node::group(doc.alloc_id(), vec![]), false);
+        let mut masked = text(&mut doc, 10.0);
+        masked.extras_mut().mask = Some(Box::new(own.clone()));
+        let nodes = fill(&mut doc, Content::Page(vec![Arc::new(masked)]));
+        assert!(matches!(nodes.as_slice(), [n] if n.extras().mask.as_deref() == Some(&own)), "{nodes:?}");
     }
 
     /// A slot filled with the page's type in a group and a stroke beside it became both of them, and
