@@ -1,0 +1,49 @@
+name: Diagnose release credit API
+on:
+  pull_request:
+    paths: ['.github/workflows/credit-api-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: step-security/harden-runner@v2.23.0
+        with:
+          egress-policy: audit
+      - name: Probe head-bound GraphQL history with the release token permissions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          owner, name = os.environ['GITHUB_REPOSITORY'].split('/')
+          query = '''query($owner: String!, $name: String!, $head: String!, $cursor: String) {
+            repository(owner: $owner, name: $name) { object(expression: $head) { ... on Commit {
+              history(first: 100, after: $cursor) {
+                nodes { oid author { email user { login } } signature { state signer { login } }
+                  authors(first: 100) { nodes { email user { login } } pageInfo { hasNextPage } }
+                }
+                pageInfo { hasNextPage endCursor }
+              }
+            } } }
+          }'''
+          cursor = None
+          for page_number in range(1, 1001):
+              body = json.dumps(dict(query=query, variables=dict(owner=owner, name=name, head='release', cursor=cursor)))
+              response = subprocess.run(['gh', 'api', 'graphql', '--input', '-'], input=body,
+                                        text=True, capture_output=True, timeout=120)
+              if response.returncode:
+                  print(f'GraphQL history failed on page {page_number}: {response.stderr.strip()}', flush=True)
+                  raise SystemExit(response.returncode)
+              page = json.loads(response.stdout)['data']['repository']['object']['history']
+              print(f'History page {page_number}: {len(page["nodes"])} commits', flush=True)
+              if not page['pageInfo']['hasNextPage']:
+                  break
+              cursor = page['pageInfo']['endCursor']
+          else:
+              raise SystemExit('History exceeds probe page budget')
+          PY
