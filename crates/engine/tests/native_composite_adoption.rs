@@ -826,6 +826,7 @@ fn native_composite_mapped_symbol_art_shares_only_matching_options() {
     let dir = TempDir::new("native-composite-mapped-options");
     let path = dir.join("mapped-options.vectorcraft");
     let incoming = CompositeFont::new("NativeAdoptionMappedOptions", "Source Sans 3", "Regular");
+    assert_native_source_font_geometry(&dir.join("source-geometry.vectorcraft"), &incoming);
     let mut builder = Session::new();
     builder.add_document(font_document(&incoming), None);
     let children = document(&builder).layers[0].children().unwrap();
@@ -892,64 +893,6 @@ fn native_composite_mapped_symbol_art_shares_only_matching_options() {
             let id = place(&mut session, &path, linked);
             let imported = only_symbol_name(document(&session).node(id).unwrap());
             let expected = if matching_options { symbol } else { alias_symbol.as_str() };
-            // Temporary: compare the real stored candidates before changing the fixture or reuse policy.
-            let canonical_art = |doc: &Document, name: &str| {
-                let definition = doc.symbols.iter().find(|definition| definition.name == name).unwrap();
-                Document::new(0.0, 0.0).reid(&definition.art)
-            };
-            let original_art = canonical_art(&before, symbol);
-            let seeded_art = canonical_art(&before, &alias_symbol);
-            let imported_art = canonical_art(document(&session), &imported);
-            let before_options = Clipboard::from_document(&before).symbol_options;
-            let after_options = Clipboard::from_document(document(&session)).symbol_options;
-            eprintln!(
-                "MAPPED_OPTIONS_DIAGNOSTIC {}",
-                json!({
-                    "linked": linked, "matchingOptions": matching_options,
-                    "originalName": symbol, "seedName": alias_symbol, "importedName": imported,
-                    "seedFamily": alias_family, "importedFamily": symbol_font_family(document(&session), &imported),
-                    "sourceOptions": format!("{source_options:?}"),
-                    "heldOptions": format!("{held_options:?}"),
-                    "seedOptions": format!("{:?}", before_options.get(&alias_symbol)),
-                    "importedOptions": format!("{:?}", after_options.get(&imported)),
-                    "originalEqualsSeed": original_art == seeded_art,
-                    "seedEqualsImported": seeded_art == imported_art,
-                    "originalEqualsImported": original_art == imported_art,
-                    "originalArt": original_art, "seedArt": seeded_art, "importedArt": imported_art
-                })
-            );
-            let layout_cache = |art: &Node| {
-                let NodeKind::Text(text) = &art.kind else {
-                    panic!("CONTROL: canonical symbol art is the one text object");
-                };
-                json!({
-                    "bounds": format!("{:?}", text.cached_bounds),
-                    "baselines": format!("{:?}", text.cached_baselines),
-                    "ink": format!("{:?}", text.cached_ink),
-                    "fileFontIds": text.runs.iter().map(|run| run.style.file_font_id).collect::<Vec<_>>()
-                })
-            };
-            let without_layout_cache = |art: &Node| {
-                let mut diagnostic_clone = art.clone();
-                let NodeKind::Text(text) = &mut diagnostic_clone.kind else {
-                    panic!("CONTROL: canonical symbol art is the one text object");
-                };
-                text.cached_bounds = None;
-                text.cached_baselines.clear();
-                text.cached_ink = None;
-                diagnostic_clone
-            };
-            eprintln!(
-                "MAPPED_OPTIONS_CACHE_DIAGNOSTIC {}",
-                json!({
-                    "originalCache": layout_cache(&original_art),
-                    "seedCache": layout_cache(&seeded_art),
-                    "importedCache": layout_cache(&imported_art),
-                    "originalEqualsSeedWithoutCache": without_layout_cache(&original_art) == without_layout_cache(&seeded_art),
-                    "seedEqualsImportedWithoutCache": without_layout_cache(&seeded_art) == without_layout_cache(&imported_art),
-                    "originalEqualsImportedWithoutCache": without_layout_cache(&original_art) == without_layout_cache(&imported_art)
-                })
-            );
             assert_eq!(imported, expected, "matching art must not capture different incoming symbol options");
             assert_eq!(symbol_font_family(document(&session), &imported), alias_family);
             let options = Clipboard::from_document(document(&session)).symbol_options;
@@ -961,6 +904,49 @@ fn native_composite_mapped_symbol_art_shares_only_matching_options() {
             assert_eq!(only_symbol_name(document(&session).node(repeated).unwrap()), imported);
             assert_eq!(native_resource_counts(document(&session)), resources);
             assert_original_native_art(document(&session), &before);
+        }
+    }
+}
+
+// The native reader must measure its own composite meanings before cropping, not the front document's.
+fn assert_native_source_font_geometry(path: &Path, incoming: &CompositeFont) {
+    write_native(path, &font_document(incoming));
+    for linked in [false, true] {
+        let mut ordinary_placement = None;
+        let mut ordinary_destination_width = None;
+        for scale in [100.0, 125.0] {
+            let mut existing = incoming.clone();
+            existing.parts.roman.size = scale;
+            let mut session = destination(std::slice::from_ref(&existing));
+            let (kept_id, kept_art) = kept_text(&mut session, &existing);
+            let kept_width = kept_art.geometric_bounds().unwrap().width();
+            if let Some(width) = ordinary_destination_width {
+                assert!(kept_width > width, "CONTROL: the destination really measures this same font family at the larger size");
+            } else {
+                ordinary_destination_width = Some(kept_width);
+            }
+            let reply = session
+                .execute("file.place", &json!({"path": path, "link": linked, "crop": "bounding", "at": [30, 25]}))
+                .unwrap();
+            assert_eq!(reply["linked"], linked);
+            let id = NodeId(reply["ids"][0].as_u64().unwrap());
+            if linked {
+                session.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+            }
+            let doc = document(&session);
+            let family = placed_family(&session, id);
+            let font = CompositeFont::named(&doc.composite_fonts, &family).unwrap();
+            assert_eq!((&font.parts, &font.custom), (&incoming.parts, &incoming.custom));
+            assert_eq!(CompositeFont::same_name(&family, &incoming.name), scale == 100.0);
+            let bounds = doc.node(id).unwrap().geometric_bounds_with(&doc.symbol_boxes()).unwrap();
+            assert!(bounds.width() > 0.0 && bounds.height() > 0.0);
+            if let Some(expected) = ordinary_placement {
+                assert_eq!(bounds, expected, "bounding placement keeps source geometry under a conflicting destination font meaning");
+            } else {
+                ordinary_placement = Some(bounds);
+            }
+            assert_eq!(doc.node(kept_id), Some(&kept_art), "source measurement does not alter the existing destination artwork");
+            assert_eq!(CompositeFont::named(&doc.composite_fonts, &existing.name), Some(&existing));
         }
     }
 }

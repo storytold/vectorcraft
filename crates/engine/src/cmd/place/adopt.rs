@@ -165,7 +165,16 @@ fn canon(dst: &Document, n: &Node) -> Node {
             own.images.insert(k.clone(), blob.clone());
         }
     }
-    own.reid(n)
+    let mut canonical = own.reid(n);
+    // Derived layout caches do not define the stored art's resource identity.
+    each_mut(&mut canonical, &mut |node| {
+        if let NodeKind::Text(text) = &mut node.kind {
+            text.cached_bounds = None;
+            text.cached_baselines.clear();
+            text.cached_ink = None;
+        }
+    });
+    canonical
 }
 
 /// Do symbols `a` and `b` draw the same, whatever ids their art has ([`canon`])?
