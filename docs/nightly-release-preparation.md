@@ -78,8 +78,12 @@ Read on 2026-11-24; re-read anything that may have moved before `nightly-signer`
 | `manual_actors` / `automatic_signer_actors` | the five release managers / `[]` | release-managers team (id 19837241) members who can push; equals the producer caller's `manual-actors` |
 | `max_age_seconds`, `max_artifact_bytes` | `86400`, `2147483648` | Go-live checklist |
 | `platforms` | three rows | Learning Machines stable identities (Windows Authenticode publisher subject, Linux OpenPGP fingerprint, Apple Developer ID team `DJ6XS33FX8`) |
-| `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `380135806`), 8 jobs | Workflow list API; jobs that succeeded on recent main push runs |
+| `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `380135806`), 9 jobs | Workflow list API; jobs that succeeded on recent main push runs |
 | `candidate_policy.sonar` | `storytold` / `storytold_vectorcraft`, app `12526` | `sonar-project.properties`; the SonarCloud check on main commits |
+
+The signer reads the policy from `nightly-signer`, so a candidate whose CI ran six test shards
+(`test 1/6` to `test 6/6`) is admitted only after `nightly-signer` advances to a main commit with
+this policy. Candidates whose CI ran five shards should be signed before that advance.
 
 ## Ownership and interface
 

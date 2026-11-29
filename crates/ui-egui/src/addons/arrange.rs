@@ -1,5 +1,5 @@
 //! Arrange Tools in the interface: its submenu (Object › Plug-ins › Arrange Tools); the dialogs of
-//! Arrange in Grid, Replace with Top Object, Set Size of Each, Randomize Opacity and Sort Objects,
+//! Arrange in Grid, Offset Objects, Replace with Top Object, Set Size of Each, Randomize Opacity and Sort Objects,
 //! which preview on the canvas and run their `addon.arrange.*` command on OK; Group Overlapping
 //! Objects; and Zoom to Selection ([`ZOOM`]), which fits the active view to the selection.
 
@@ -7,6 +7,7 @@ use std::borrow::Cow;
 
 use craft::menu::Node;
 use craft::ui::canvas::ViewCommands;
+use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::{Value, json};
@@ -21,19 +22,21 @@ use crate::menus::{Sep, c, cp};
 /// Zoom to Selection: a view command, since the view is the interface's.
 pub const ZOOM: &str = "addon.arrange.zoomSelection";
 const GRID: &str = "addon.arrange.grid";
+const OFFSET: &str = "addon.arrange.offset";
 const REPLACE: &str = "addon.arrange.replace";
 const SIZE: &str = "addon.arrange.size";
 const OPACITY: &str = "addon.arrange.randomizeOpacity";
 const SORT: &str = "addon.arrange.sort";
 /// Each dialog's command and heading.
-const DIALOGS: [(&str, &str); 5] = [
+const DIALOGS: [(&str, &str); 6] = [
     (GRID, "Arrange in Grid"),
+    (OFFSET, "Offset Objects"),
     (REPLACE, "Replace with Top Object"),
     (SIZE, "Set Size of Each"),
     (OPACITY, "Randomize Opacity"),
     (SORT, "Sort Objects"),
 ];
-/// The widths and heights Set Size of Each takes (pt), and the gaps Arrange in Grid takes.
+/// The widths and heights Set Size of Each takes (pt), and the gaps Arrange in Grid and Offset Objects take.
 const SIZES: std::ops::RangeInclusive<f64> = 0.001..=1e6;
 const GAPS: std::ops::RangeInclusive<f64> = -1e6..=1e6;
 /// The seeds the Randomize Opacity dialog offers.
@@ -55,6 +58,7 @@ const ATTRIBUTES: [(&str, &str); 7] = [
 pub fn menu() -> Vec<Node> {
     vec![
         c("Arrange in Grid…", GRID),
+        c("Offset Objects…", OFFSET),
         cp("Swap Objects", "addon.arrange.swap", json!({})),
         cp("Swap Objects and Sizes", "addon.arrange.swap", json!({ "size": true })),
         c("Replace with Top Object…", REPLACE),
@@ -68,6 +72,7 @@ pub fn menu() -> Vec<Node> {
 }
 
 static GRID_SPEC: Spec = Spec { command: GRID, params: grid_params, found: None };
+static OFFSET_SPEC: Spec = Spec { command: OFFSET, params: offset_params, found: None };
 static REPLACE_SPEC: Spec = Spec { command: REPLACE, params: replace_params, found: None };
 static SIZE_SPEC: Spec = Spec { command: SIZE, params: size_params, found: None };
 static OPACITY_SPEC: Spec = Spec { command: OPACITY, params: opacity_params, found: None };
@@ -115,6 +120,17 @@ fn grid_rows(lengths: LengthUnits) -> Vec<Param> {
     ]
 }
 
+fn offset_rows(lengths: LengthUnits) -> Vec<Param> {
+    let directions = [("row", "Row (Left to Right)"), ("column", "Column (Top to Bottom)")];
+    let orders = [("stacking", "Stacking Order"), ("position", "Position")];
+    vec![
+        choice("direction", "Direction:", &directions, "row"),
+        length("gap", "Gap:", 10.0, GAPS, lengths),
+        choice("order", "Order:", &orders, "stacking"),
+        check("reverse", "Reverse Order", false),
+    ]
+}
+
 fn replace_rows() -> Vec<Param> {
     let fits = [("keep", "Actual Size"), ("bounds", "Bounds"), ("proportional", "Bounds (Fit Proportionally)")];
     vec![choice("fit", "Size:", &fits, "keep"), check("keep", "Keep Original", false), scale_strokes()]
@@ -153,6 +169,10 @@ fn sort_rows() -> Vec<Param> {
 
 fn grid_params(fields: &DialogFields) -> Value {
     Value::Object(form::json_of(&grid_rows(POINTS), fields))
+}
+
+fn offset_params(fields: &DialogFields) -> Value {
+    Value::Object(form::json_of(&offset_rows(POINTS), fields))
 }
 
 fn replace_params(fields: &DialogFields) -> Value {
@@ -195,6 +215,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, S
                 "gapX": 10, "gapY": 10, "centerOnArtboard": false,
             }),
         ),
+        OFFSET => (offset_rows(lengths), json!({ "direction": "row", "gap": 10, "order": "stacking", "reverse": false })),
         REPLACE => (replace_rows(), json!({ "fit": "keep", "keep": false, "scaleStrokes": strokes })),
         // A new seed each time the document has changed, so running it again varies the result.
         OPACITY => (opacity_rows(), json!({ "min": 30, "max": 100, "seed": st.revision % SEEDS })),
@@ -221,16 +242,17 @@ pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, S
     };
     let fields = form::fields_of(&rows, opening.as_object()?);
     let opened = match command {
-        GRID => super::dialogs::open(app, &GRID_SPEC, fields, move |_| dialog(GRID, grid_rows(lengths))),
-        REPLACE => super::dialogs::open(app, &REPLACE_SPEC, fields, |_| dialog(REPLACE, replace_rows())),
+        GRID => super::dialogs::open(app, &GRID_SPEC, fields, move |fields| dialog(GRID, grid_rows(lengths)).values(Bind::bound(fields))),
+        OFFSET => super::dialogs::open(app, &OFFSET_SPEC, fields, move |fields| dialog(OFFSET, offset_rows(lengths)).values(Bind::bound(fields))),
+        REPLACE => super::dialogs::open(app, &REPLACE_SPEC, fields, |fields| dialog(REPLACE, replace_rows()).values(Bind::bound(fields))),
         OPACITY => super::dialogs::open(app, &OPACITY_SPEC, fields, |fields| {
             let (min, max) = (fields.number("min").unwrap_or(0.0), fields.number("max").unwrap_or(100.0));
-            dialog(OPACITY, opacity_rows()).ok_enabled(min <= max)
+            dialog(OPACITY, opacity_rows()).ok_enabled(min <= max).values(Bind::bound(fields))
         }),
-        SORT => super::dialogs::open(app, &SORT_SPEC, fields, |_| dialog(SORT, sort_rows())),
+        SORT => super::dialogs::open(app, &SORT_SPEC, fields, |fields| dialog(SORT, sort_rows()).values(Bind::bound(fields))),
         _ => super::dialogs::open(app, &SIZE_SPEC, fields, move |fields| {
             let either = fields.bool("widthOn").unwrap_or(true) || fields.bool("heightOn").unwrap_or(true);
-            dialog(SIZE, size_rows(lengths)).ok_enabled(either).ok_reason(tl!("Tick Width or Height.").into())
+            dialog(SIZE, size_rows(lengths)).ok_enabled(either).ok_reason(tl!("Tick Width or Height.").into()).values(Bind::bound(fields))
         }),
     };
     Some(opened)

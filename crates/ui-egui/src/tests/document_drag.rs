@@ -37,15 +37,10 @@ fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, events: Vec<E
     out.textures_delta.clear();
     // A tab's title starts with its document's name (an inactive tab shows the name alone).
     let names: Vec<String> = app.session.documents().iter().map(|d| d.title()).collect();
-    let mut titles: Vec<_> = out
-        .shapes
-        .iter()
-        .filter_map(|s| match &s.shape {
-            egui::Shape::Text(t) if names.iter().any(|n| t.galley.text().starts_with(n.as_str())) => {
-                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
-            }
-            _ => None,
-        })
+    let mut titles: Vec<_> = crate::tests_labels::text_shapes(&out)
+        .into_iter()
+        .filter(|(t, _)| names.iter().any(|n| t.galley.text().starts_with(n.as_str())))
+        .map(|(t, transform)| transform * egui::Rect::from_min_size(t.pos, t.galley.size()))
         .collect();
     titles.sort_by(|a, b| a.left().total_cmp(&b.left()));
     titles

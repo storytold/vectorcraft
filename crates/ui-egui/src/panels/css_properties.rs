@@ -285,17 +285,18 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let panel = &app.ui.css_properties_panel;
     let selection = app.session.active().map(|st| !st.selection.is_empty());
     let (has_doc, selected) = (selection.is_some(), selection == Some(true));
-    states.set(CommandRef::new(COPY_SELECTED), CommandState::new().enabled(selected));
-    states.set(CommandRef::new(EXPORT_SELECTED), CommandState::new().enabled(selected));
-    states.set(CommandRef::new(EXPORT_ALL), CommandState::new().enabled(has_doc));
-    states.set(CommandRef::new(GENERATE), CommandState::new().enabled(has_doc).checked(panel.all));
+    states.set(CommandRef::new(COPY_SELECTED), CommandState::new().enabled(selected).title(tl!("Copy Selected Style")));
+    states.set(CommandRef::new(EXPORT_SELECTED), CommandState::new().enabled(selected).title(tl!("Export Selected CSS…")));
+    states.set(CommandRef::new(EXPORT_ALL), CommandState::new().enabled(has_doc).title(tl!("Export All…")));
+    states.set(CommandRef::new(GENERATE), CommandState::new().enabled(has_doc).checked(panel.all).title(tl!("Generate CSS")));
     for units in CssUnits::ALL {
-        states.set(units_ref(units), CommandState::new().checked(panel.options.units == units));
+        states.set(units_ref(units), CommandState::new().checked(panel.options.units == units).title(units.name()));
     }
     let mut options = panel.options.clone();
-    for name in FLAGS {
+    let labels = [tl!("Absolute Position"), tl!("Width and Height"), tl!("Unnamed Objects"), tl!("Rasterize Unsupported Art")];
+    for (name, label) in FLAGS.into_iter().zip(labels) {
         let on = flag_mut(&mut options, name).is_some_and(|on| *on);
-        states.set(option_ref(name), CommandState::new().checked(on));
+        states.set(option_ref(name), CommandState::new().checked(on).title(label));
     }
 }
 

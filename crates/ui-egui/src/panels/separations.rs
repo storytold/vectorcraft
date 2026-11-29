@@ -15,7 +15,7 @@ use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{
     Bind, CollectionEvent, ColumnSpec, Entry, Lazy, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
-    ToggleColumn, clicked,
+    ToggleColumn, TooltipSpec, clicked,
 };
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
@@ -66,7 +66,7 @@ fn check(ui: &mut Ui, label: &'static str, on: bool, enabled: bool) -> Option<bo
 }
 
 /// A select named `name` (shown before it when `caption`) over `items` of `(value, shown name)`; the
-/// value the user picked this pass.
+/// value the user chose this pass, not one only highlighted.
 fn pick<T: Clone + PartialEq + Send + Sync + 'static>(
     ui: &mut Ui,
     name: &str,
@@ -82,7 +82,8 @@ fn pick<T: Clone + PartialEq + Send + Sync + 'static>(
         if caption {
             Text::new(label.clone()).show(ui);
         }
-        picked = Select::new(label.clone(), Bind::given(current.clone()), &entries).enabled(enabled).id_salt(name).show(ui).value().cloned();
+        picked =
+            Select::new(label.clone(), Bind::given(current.clone()), &entries).enabled(enabled).id_salt(name).show(ui).events.committed().cloned();
     });
     picked
 }
@@ -249,7 +250,12 @@ fn settings_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     }
     Row::new().show(ui, |ui, _| {
-        if clicked(&Button::new(tl!("Load Profile…")).id_salt("load-profile").show(ui)) {
+        let load = tl!("Load Profile…");
+        let picker = Button::new(load)
+            .id_salt("load-profile")
+            .enabled(app.host.files().can_pick())
+            .tooltip(TooltipSpec::new(load).disabled_text(tl!("Loading color profiles requires a desktop file picker.")));
+        if clicked(&picker.show(ui)) {
             load_profile(app);
         }
         if clicked(&Button::new(tl!("Gamut Check")).id_salt("gamut-check").show(ui)) {
@@ -440,7 +446,7 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 
 /// Show All Plates is available while the separations preview is on.
 pub(crate) fn menu_states(_app: &VectorcraftApp, states: &mut CommandStates) {
-    states.set(SHOW_ALL_PLATES, CommandState::new().enabled(proof::view().separations.is_some()));
+    states.set(SHOW_ALL_PLATES, CommandState::new().enabled(proof::view().separations.is_some()).title(tl!("Show All Plates")));
 }
 
 /// Runs the panel's own menu command `id`; `None` for any other id. Show All Plates turns the
@@ -457,6 +463,25 @@ mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
     use vectorcraft_engine::Session;
+
+    #[test]
+    fn load_profile_only_offers_a_picker_that_returns_a_path() {
+        use craft::host::ScriptedFiles;
+        use std::sync::Arc;
+
+        for browser in [false, true] {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({})).unwrap();
+            let files = ScriptedFiles::held();
+            let files = Arc::new(if browser { files.in_browser() } else { files });
+            crate::tests::picks::install_files(&mut app, files.clone());
+            let mut panel = Panel::new(app, settings_rows);
+            assert_eq!(panel.enabled("Load Profile…"), !browser);
+            assert!(panel.enabled("Gamut Check"));
+            panel.click("Load Profile…");
+            assert_eq!(files.requests().len(), usize::from(!browser));
+        }
+    }
 
     #[test]
     fn browser_profile_pick_reports_why_it_cannot_load() {
@@ -517,11 +542,54 @@ mod tests {
         assert_eq!(none.params(AssignChoice::Profile, None), None, "no other profile to pick");
     }
 
+    /// A profile highlighted in the Assign rows' Profile list assigns nothing, Escape leaves the document as it was,
+    /// and the profile chosen with Enter is assigned in one undo step.
+    #[test]
+    fn a_highlighted_profile_is_assigned_only_once_it_is_chosen() {
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        // Assigning a profile to the front document changes the process's active color settings.
+        if !crate::testing::in_own_process("panels::separations::tests::a_highlighted_profile_is_assigned_only_once_it_is_chosen") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": null, "cmyk": null})).unwrap();
+        let row = AssignRow::of(&app.session.active().unwrap().doc);
+        assert!(row.others.len() >= 2, "{row:?}");
+        let mut panel = Panel::new(app, show);
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            let st = app.session.active().unwrap();
+            (vectorcraft_engine::cmd::colormgmt::doc_profiles(&st.doc), st.history.undo.len())
+        };
+        let before = state(&panel);
+        panel.click_role("Profile:", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "a highlighted profile assigns nothing");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "Escape leaves the document's profiles as they were");
+        panel.click_role("Profile:", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        let ((rgb, _), undo) = state(&panel);
+        assert_eq!(rgb.as_deref(), Some(row.others[1].as_str()), "Enter assigns the chosen profile");
+        assert_eq!(undo, before.1 + 1, "the choice is one undo step");
+    }
+
     /// The Assign rows follow the document's color mode: an RGB document lists the RGB working space
     /// and the RGB profiles and assigns its RGB profile, a CMYK document the CMYK ones, and the other
     /// model's profile stays as it was.
     #[test]
     fn assign_rows_follow_the_document_color_mode() {
+        // Assigning a profile to the front document changes the process's active color settings.
+        if !crate::testing::in_own_process("panels::separations::tests::assign_rows_follow_the_document_color_mode") {
+            return;
+        }
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({})).unwrap();
         for (mode, key, kind, other) in [("rgb", "rgb", ProfileKind::Rgb, "cmyk"), ("cmyk", "cmyk", ProfileKind::Cmyk, "rgb")] {
