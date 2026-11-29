@@ -52,6 +52,9 @@ pub struct SwatchRows {
     pub groups: bool,
     /// Whether the grabbed swatch's paint can travel as an unlinked process color.
     pub unlinked_process_color: bool,
+    /// The rows as the document held them when the drag started, which New Swatch and Delete
+    /// Swatch check before acting on them.
+    pub(crate) held: std::sync::Arc<crate::panels::swatches::HeldRows>,
 }
 
 impl PanelDrag {

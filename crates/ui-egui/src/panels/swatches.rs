@@ -41,6 +41,7 @@ mod libraries;
 #[cfg(test)]
 use actions::{deletable, delete, mergeable, new_swatch, selected_group};
 pub(crate) use actions::{menu_rows, menu_states, run};
+pub(crate) use dnd::{HeldRows, follow_drag};
 pub(crate) use libraries::{
     DOCUMENT_SWATCHES, SwatchLibraries, USER_SLOT, colour_libraries, library_entries, limit_key, limit_name, load_library, open_library,
     other_library, user_library, window_menu,
@@ -130,6 +131,9 @@ pub(crate) struct Model {
     kept: Option<(String, Option<String>)>,
     /// The art and the active swatch the last pass saw ([`Model::focus`]).
     seen: Option<(Option<SelectedArt>, Option<String>)>,
+    /// The rows of the last drag from the list (as it started) and what its last check found
+    /// ([`dnd::follow`]).
+    drag: Option<(Arc<HeldRows>, HeldRows)>,
 }
 
 impl Model {
@@ -388,6 +392,12 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         super::color_guide::choose_base(app, c);
         apply_click(app, ui, json!({"color": color_json(&c)}));
     }
+    // A drag whose rows were all replaced or removed since it started (or that started in another
+    // document) is not taken.
+    let held = match craft::ui::runtime::drag::active::<PanelDrag>(ui.ctx()).as_deref() {
+        Some(PanelDrag::Paint { rows: Some(r), .. }) => !dnd::follow(app, r).is_empty(),
+        _ => true,
+    };
     // The model leaves the app while the browser borrows the document, and comes back before the events run.
     let mut model = std::mem::take(&mut app.ui.swatches_panel);
     let view = app.ui.swatches_view;
@@ -410,9 +420,10 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     let revision = (st.uid, st.revision);
     let lit: Vec<String> = highlighted(&st.doc, &base).into_iter().map(str::to_string).collect();
     let doc = Arc::clone(&st.doc);
+    let start = dnd::DragStart::of(st);
     let document = st.uid;
     let reverts = st.reverts;
-    let foot = Footer::of(app, &model);
+    let foot = Footer::of(app, &model, held);
     let shown_app: &VectorcraftApp = app;
     let search = model.show_find;
     let state = &mut model.state;
@@ -425,10 +436,10 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         .fill()
         .footer(|ui, _| footed = Some(foot.show(ui)))
         .show(ui, |ui, _| {
-            let dragged_doc = Arc::clone(&doc);
+            let start = start.clone();
             let thumbs = Thumbs { revision, lit: lit.clone(), doc: Arc::clone(&doc) };
             let browser = SwatchesPanel::new(&data, Bind::bound(&mut *state), Srgba::rgb(0.0, 0.0, 0.0))
-                .drag_payload(move |drag: &ListDrag<SwatchKey>| Some(dnd::drag_of(&dragged_doc, document, &drag.grabbed, dragged_rows(drag))))
+                .drag_payload(move |drag: &ListDrag<SwatchKey>| Some(dnd::drag_of(&start, &drag.grabbed, dragged_rows(drag))))
                 .thumb(thumbs, thumb)
                 .row_icons(|key| match key {
                     SwatchKey::Swatch(name) => row_icons(shown_app, name),
@@ -445,6 +456,11 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         })
         .inner;
     app.ui.swatches_panel = model;
+    // The rows being dragged from the list are checked on every pass, so the footer's drop finds
+    // the ones replaced since the drag started.
+    if let Some(PanelDrag::Paint { rows: Some(r), .. }) = craft::ui::runtime::drag::active::<PanelDrag>(ui.ctx()).as_deref() {
+        dnd::follow(app, r);
+    }
     let shown = shown_keys(&data);
     if let Some(out) = out {
         if let Some((at, _, alt)) = out.used
@@ -791,11 +807,14 @@ struct Footer {
     group: Option<String>,
     libraries_open: bool,
     document: Option<u64>,
+    /// Whether a drag from the list still has rows the document holds unchanged ([`dnd::follow`]).
+    held: bool,
 }
 
 impl Footer {
-    /// The footer's state for the panel `model`, which is out of the app while the swatch browser borrows it.
-    fn of(app: &VectorcraftApp, model: &Model) -> Self {
+    /// The footer's state for the panel `model`, which is out of the app while the swatch browser borrows it, with
+    /// `held` from the drag check ([`Footer::held`]).
+    fn of(app: &VectorcraftApp, model: &Model, held: bool) -> Self {
         let sel = selected_in(app, model);
         let del = actions::deletable(app, &sel);
         let opts = actions::editable(app, &sel);
@@ -804,6 +823,7 @@ impl Footer {
             kind: model.kind,
             libraries_open: library_panel::any_open::<SwatchLibraries>(&app.ui),
             document: app.session.active().map(|state| state.uid),
+            held,
             sel,
             del,
             opts,
@@ -815,7 +835,8 @@ impl Footer {
     fn show(&self, ui: &mut Ui) -> FooterOutput {
         let icon = |id: &'static str| IconSpec::svg(IconId::new(id));
         let document = self.document;
-        let rows_drag = move |d: &PanelDrag| matches!(d, PanelDrag::Paint { rows: Some(rows), .. } if Some(rows.document) == document);
+        let held = self.held;
+        let rows_drag = move |d: &PanelDrag| held && matches!(d, PanelDrag::Paint { rows: Some(rows), .. } if Some(rows.document) == document);
         let edit = if self.group.is_some() {
             FooterAction::new(icon("palette"), tl!("Edit or Apply Color Group"))
         } else {
