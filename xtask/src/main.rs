@@ -269,6 +269,8 @@ fn cmd_test() -> Result<(), String> {
 
 /// [`cmd_test`] for the packages `select` picks (`--workspace` or `-p` ids), shown as `shown`;
 /// with `part`, only that part's share of their tests (xtask/src/shards.rs), which needs nextest.
+/// A part runs its counted share, then its pinned tests, each with nextest's default thread count.
+/// Every run finishes before the first error is returned.
 fn test_packages(select: &[String], shown: &str, part: Option<shards::Part>) -> Result<(), String> {
     const TARGETS: [&str; 3] = ["--lib", "--bins", "--tests"];
     if let Some(part) = part {
@@ -294,32 +296,12 @@ fn test_packages(select: &[String], shown: &str, part: Option<shards::Part>) -> 
             let quoted = args.iter().map(|a| if a.contains(' ') { format!("'{a}'") } else { a.clone() }).collect::<Vec<_>>().join(" ");
             (c, format!("cargo nextest run {shown} --lib --bins --tests {quoted}"))
         };
-        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-        let pinned_threads = part.pins().max(1).min(cpus.saturating_sub(1).max(1));
-        let counted_threads = if part.pins() == 0 { cpus } else { cpus.saturating_sub(pinned_threads).max(1) };
-        let mut runs = part.runs().into_iter();
-        let mut counted = runs.next().ok_or_else(|| format!("cargo nextest run {shown}: no counted run"))?;
-        counted.extend(["--test-threads".to_owned(), counted_threads.to_string()]);
-        let pinned = runs
-            .next()
-            .map(|mut args| {
-                args.extend(["--test-threads".to_owned(), pinned_threads.to_string()]);
-                let (mut c, what) = command(args);
-                eprintln!("$ {what}");
-                c.spawn().map(|child| (child, what.clone())).map_err(|e| format!("{what}: failed to spawn: {e}"))
-            })
-            .transpose()?;
-        let (c, what) = command(counted);
-        let counted_result = run(c, &what);
-        let pinned_result = match pinned {
-            None => Ok(()),
-            Some((mut child, what)) => match child.wait() {
-                Ok(status) if status.success() => Ok(()),
-                Ok(status) => Err(format!("{what}: exited with {status}")),
-                Err(e) => Err(format!("{what}: failed to wait: {e}")),
-            },
-        };
-        return counted_result.and(pinned_result);
+        let mut result = Ok(());
+        for args in part.runs() {
+            let (c, what) = command(args);
+            result = result.and(run(c, &what));
+        }
+        return result;
     }
     let mut c = cargo();
     if has_nextest() {

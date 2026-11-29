@@ -15,7 +15,8 @@
 //! part builds the same tests and runs its share of them: the tests its `pinned` list names, and
 //! every other test of the crates by nextest's counted partition (`--partition count:<k>/<n>`
 //! with the pinned tests filtered out, so each of them runs once). The doctests and the i18n
-//! report run on part 1.
+//! report run on part 1. A part runs its counted share and then its pinned tests, each with
+//! nextest's default thread count, and runs both even when the first fails.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,8 +52,8 @@ impl Split {
     }
 }
 
-/// vectorcraft-ui-egui's tests, on two shards. The pinned tests took 23 to 74 s each in CI
-/// (run 46256086023), and each part's pinned tests add up to about 120 to 130 s.
+/// vectorcraft-ui-egui's tests, on two shards. The pinned tests took 18 to 44 s each in CI
+/// run 46267439238.
 pub static UI_EGUI: Split = Split {
     crates: &["vectorcraft-ui-egui"],
     pinned: &[
@@ -60,11 +61,11 @@ pub static UI_EGUI: Split = Split {
             "panels::actions::tests_edits::every_listed_menu_item_runs_from_the_menu_what_its_step_holds",
             "dialogs::revolve::tests::a_3d_row_sets_its_param_previews_and_applies_in_one_step",
             "shortcuts::tests::alt_chords_type_special_characters_while_editing_text",
+            "menus::tests::help_f1_opens_discover_without_a_document",
         ],
         &[
             "palette::tests::the_palette_leaves_out_the_commands_a_pick_cannot_run",
             "chrome::tests::the_control_bar_leaves_members_out_in_its_priority_order",
-            "menus::tests::help_f1_opens_discover_without_a_document",
         ],
     ],
 };
@@ -104,11 +105,6 @@ pub struct Part {
 }
 
 impl Part {
-    /// The number of tests this part pins.
-    pub fn pins(&self) -> usize {
-        self.split.pinned[self.index - 1].len()
-    }
-
     /// The arguments `cargo nextest run` takes after the package and target selection, once for
     /// each run this part makes: the counted share (`--partition count:<k>/<n>`, with every
     /// pinned test filtered out when the split pins any), then the tests this part pins.
