@@ -1845,7 +1845,9 @@ mod tests {
         let before = d.clone();
         let selection_before = selection.clone();
         let frame = OrientedBox { angle: 30.0, rect: Rect::ZERO }.to_doc();
-        let grab = origin + (frame * Point::new(50.0, 0.0)).to_vec2();
+        // Press inside the selected stroke, beyond its optical tolerance, so the actual
+        // Smart Guides pick keeps this lever in both page and box solver frames.
+        let grab = origin + (frame * Point::new(40.0, 0.0)).to_vec2();
         let raw = Point::new(240.0, 142.0);
         let contact = Point::new(raw.x, 145.0);
         // The centerline is eight points from the pointer, but its painted edge is three.
