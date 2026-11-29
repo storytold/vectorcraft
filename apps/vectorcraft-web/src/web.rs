@@ -22,6 +22,7 @@ use vectorcraft_ui_egui::print::{PrintJob, PrintService, Printer};
 use vectorcraft_ui_egui::{Services, VectorcraftApp};
 use wasm_bindgen::JsCast as _;
 
+use crate::file_drops::{DragPosition, DropBatch, FileDrops};
 use crate::locks::WebLocks;
 use crate::pencil::SharedPointers;
 
@@ -39,7 +40,7 @@ struct OpenInboxes {
 
 /// Where the pointer was over the canvas during the last file drag (CSS px from its top-left) and
 /// whether Shift was held: where dropped files land.
-type DragPos = Rc<Cell<Option<(f32, f32, bool)>>>;
+type DragPos = Rc<Cell<Option<DragPosition>>>;
 
 /// A picture or file pasted into the page, read and waiting for the next frame with the modifiers
 /// held at the paste, and the context to wake for it (the current runner's).
@@ -176,7 +177,7 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                     }
                 };
                 app.adopt_context(ctx);
-                Ok(Box::new(WebShell { app: Some(app), host, canvas: page, loss, dropped: Vec::new() }))
+                Ok(Box::new(WebShell { app: Some(app), host, canvas: page, loss, dropped: FileDrops::default() }))
             }),
         )
         .await;
@@ -376,7 +377,7 @@ struct WebShell {
     host: Host,
     canvas: web_sys::HtmlCanvasElement,
     loss: GraphicsLoss,
-    dropped: Vec<egui::DroppedFileHandle>,
+    dropped: FileDrops,
 }
 
 impl WebShell {
@@ -413,9 +414,7 @@ impl eframe::App for WebShell {
 
     /// Gather browser drops and forward host pointer events before egui runs.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        // The shared file router reads drops at the start of a pass, before `ui` can take them.
-        // Keep them for the browser's drop position and async read path.
-        self.dropped.append(&mut raw.dropped_files);
+        self.dropped.capture(raw);
         raw.events.extend(self.host.pointers.borrow_mut().take());
         if let Some(app) = &mut self.app {
             app.raw_input(ctx, raw);
@@ -433,12 +432,8 @@ impl eframe::App for WebShell {
             if let Some((f, held)) = pasted {
                 app.paste_from_host(&ctx, f, held);
             }
-            let dropped = std::mem::take(&mut self.dropped);
-            if !dropped.is_empty() {
-                let at = self.host.drag.take();
-                let z = ctx.zoom_factor();
-                let (pos, shift) = (at.map(|(x, y, _)| egui::pos2(x / z, y / z)), at.is_some_and(|a| a.2));
-                for f in dropped {
+            if let Some(DropBatch { files, pos, shift }) = self.dropped.take(&ctx, &self.host.drag) {
+                for f in files {
                     let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
                     let target = app.drop_target(&name, app.drop_spot(pos), shift);
                     let (inbox, place_inbox, repaint) = (self.host.inbox.dropped.clone(), self.host.place_inbox.clone(), ctx.clone());
