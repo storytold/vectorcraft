@@ -113,7 +113,7 @@ const INSIDE: &[(&str, &str)] = &[
          defaultStrokeDashOffset= defaultStrokeDashes defaultStrokeDashes= defaultStrokeJoin defaultStrokeJoin= \
          defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
          defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace groupItems \
-         groupItems= height layers layers= name pageItems paragraphStyles parent pathItems pathItems= rulerOrigin \
+         groupItems= height layers layers= name pageItems paragraphStyles parent pathItems rulerOrigin \
          rulerOrigin= rulerUnits saveAs saveAs= scaleFactor selection selection= stories swatches swatches= \
          symbols symbols= tags textFrames toString typename views width",
     ),

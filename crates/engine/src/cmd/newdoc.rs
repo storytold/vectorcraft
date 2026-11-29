@@ -395,9 +395,10 @@ impl DocSettings {
                 "rows" => {
                     self.rows = v
                         .as_f64()
-                        .filter(|r| r.fract() == 0.0 && (1.0..=MAX_ARTBOARDS as f64).contains(r))
+                        .map(f64::round)
+                        .filter(|r| (1.0..=MAX_ARTBOARDS as f64).contains(r))
                         .map(|r| r as u32)
-                        .ok_or_else(|| bad(cmd, format!("artboardLayout.rows must be a whole number from 1 to {MAX_ARTBOARDS}")))?
+                        .ok_or_else(|| bad(cmd, format!("artboardLayout.rows must be from 1 to {MAX_ARTBOARDS}")))?
                 }
                 "spacing" => {
                     self.spacing = v
