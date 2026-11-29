@@ -172,17 +172,19 @@ pub fn layered_ai_from(
     }
     // The PDF part, its pages placed and named as the editing data's artboards are, when the
     // layers can't be used (`why`).
-    let structure = structure.unwrap_or_else(|| ai::read_over_page(&data, false, names).map(Box::new));
-    let private_layers: Vec<LockTree> =
-        structure.as_ref().ok().map(|s| s.doc.layers.iter().map(|l| LockTree::from_node(l)).collect()).unwrap_or_default();
-    let from_pdf_part = |mut visible: Document, mut warnings: Vec<String>, why: &str| {
+    let from_pdf_part = |mut visible: Document, mut warnings: Vec<String>, why: &str, layers_read: bool| {
         let mut read = ai::Names::new(names);
         let mut board_names = ai::Names::new(names);
         let (boards, active) = ai::artboards(&data, &mut board_names);
         if place_pages(&boards, active, &mut visible, unit) {
             read.absorb(board_names);
         }
-        apply_private_layer_locks(&mut visible.layers, &private_layers);
+        // The editing data's locks, read again only here (and only when its layers could be read):
+        // the layers read below are spent on the editable document, which most files open as.
+        if let Some(layers) = layers_read.then(|| ai::read_over_page(&data, false, names).ok()).flatten() {
+            let private_layers: Vec<LockTree> = layers.doc.layers.iter().map(|l| LockTree::from_node(l)).collect();
+            apply_private_layer_locks(&mut visible.layers, &private_layers);
+        }
         let have = visible.patterns.len();
         let own_palette = use_palette(&data, &mut visible, &mut read);
         use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
@@ -196,6 +198,8 @@ pub fn layered_ai_from(
     // The envelopes of type the page doesn't hold against layers that don't draw as it, and how many
     // envelopes of type the layers had.
     let (mut free, mut count) = (None, 0);
+    let structure = structure.unwrap_or_else(|| ai::read_over_page(&data, false, names).map(Box::new));
+    let layers_read = structure.is_ok();
     let built = structure.and_then(|structure| {
         count = structure.warped_type.envelope_count();
         build_weighing(*structure, &data, Some(&visible), Page::Artboard, outlined, trust, unit, &mut free, &mut text)
@@ -227,7 +231,7 @@ pub fn layered_ai_from(
             all.extend(notes.into_iter().filter(|n| !all.contains(n)).collect::<Vec<_>>());
             (done, all, true)
         }
-        Err(why) => from_pdf_part(visible, warnings, &why),
+        Err(why) => from_pdf_part(visible, warnings, &why, layers_read),
     }
 }
 

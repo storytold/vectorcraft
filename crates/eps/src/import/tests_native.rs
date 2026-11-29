@@ -8599,3 +8599,44 @@ fn ai_duplicate_visible_name_does_not_lock_multiple_from_single_private_node() {
     assert!(!r1.locked, "ambiguous duplicate visible name does not receive private lock");
     assert!(!r2.locked, "second duplicate visible name remains unlocked");
 }
+
+/// #9176: a file with more text objects than the page's type can be matched with each, all but one
+/// of them made from its text document, opens with its layers, and what is locked in it stays
+/// locked. Only the one text object whose type isn't made is matched with the page's type; the made
+/// ones are weighed by where they lie. (Our own minimized copy of the reported file's structure:
+/// about two thousand text objects whose type the text document makes, a few it can't, and as many
+/// pieces of type on the page, with locked groups.)
+#[test]
+fn a_file_with_many_made_text_objects_and_one_unread_keeps_its_layers_and_locks() {
+    // Every text object against every piece of the page's type is past `MAX_PAIRS` (four million).
+    let many = 2050;
+    let doc =
+        last_frame_unread(&text_document(&[("Hi there\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Odd\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)]));
+    let locked_group = format!("1 A\nu\n{}\nU\n0 A\n", square(10, 10));
+    let art = native_with_text(&layer("Map", true, &(locked_group + &text_object(0).repeat(many) + &text_object(1))), &doc);
+    // The PDF part: the square, the made type where the text document puts it, once per text object,
+    // and as many small pieces of type apart from one another, which the one text object whose type
+    // isn't made takes.
+    let mut page = pdf_part(10.0, 86.0);
+    let layer_id = page.layers[0].id;
+    let put = |page: &mut Document, at: (f64, f64), text: &str, size: f64| {
+        let style = vectorcraft_doc::CharStyle { size, ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(at.0, at.1), text, style);
+        let id = page.alloc_id();
+        let end = page.layers[0].children().map_or(0, |c| c.len());
+        page.insert(Some(layer_id), end, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    };
+    for _ in 0..many {
+        put(&mut page, (58.5, 38.5), "Hi there", 14.0);
+    }
+    for k in 0..many {
+        // Down each column, so that no two pieces painted one after the other are on one line.
+        put(&mut page, (1.0 + (k / 46) as f64 * 2.1, 1.0 + (k % 46) as f64 * 2.1), "o", 1.0);
+    }
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    assert!(read, "{w:?}");
+    assert_eq!(names(&d), ["Map"], "{w:?}");
+    let group = d.layers[0].children().and_then(|c| c.iter().find(|n| matches!(n.kind, NodeKind::Group { .. })));
+    assert!(group.is_some_and(|g| g.locked), "the group locked in the file stays locked: {w:?}");
+    assert!(all_texts(&d).iter().filter(|t| *t == "Hi there").count() >= many, "{w:?}");
+}

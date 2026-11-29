@@ -50,6 +50,11 @@ pub(crate) const MAX_TEXT: usize = 16 << 20;
 /// kept as outlines and a node of the page's type.
 pub(super) const MAX_PAIRS: usize = 4_000_000;
 
+/// Most pairs of a text object whose type is made and a piece of the page's type weighed only by
+/// where each lies (a box against a box, far cheaper than matching the page's type with a text
+/// object's words, which [`MAX_PAIRS`] limits).
+pub(super) const MAX_PLACE_PAIRS: usize = 4 * MAX_PAIRS;
+
 /// `names` for a note: the first few, and how many more.
 pub(super) fn few(names: BTreeSet<String>) -> String {
     const SHOWN: usize = 5;
