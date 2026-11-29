@@ -954,9 +954,43 @@ pub(crate) fn selected_roots(s: &Session) -> Result<Vec<NodeId>> {
     Ok(selection_roots(s.doc()?))
 }
 
-/// [`selected_roots`] of one document's selection.
+/// [`selected_roots`] of one document's selection, found once for each document version and set of selected
+/// objects and kept on this thread: the menus' enabled checks read it many times for one selection.
 pub(crate) fn selection_roots(st: &crate::DocState) -> Vec<NodeId> {
-    roots_of(&st.doc, st.selection.in_paint_order(&st.doc))
+    let at = Arc::as_ptr(&st.doc);
+    ROOTS.with_borrow_mut(|kept| {
+        if let Some((doc, objects, roots)) = kept.as_ref()
+            && doc.as_ptr() == at
+            && *objects == st.selection.objects
+        {
+            return roots.clone();
+        }
+        #[cfg(test)]
+        ROOTS_FOUND.set(ROOTS_FOUND.get() + 1);
+        let roots = roots_of(&st.doc, st.selection.in_paint_order(&st.doc));
+        *kept = Some((Arc::downgrade(&st.doc), st.selection.objects.clone(), roots.clone()));
+        roots
+    })
+}
+
+/// The selected objects and roots of the last [`selection_roots`], with the document version they belong to. It is
+/// held weakly, so its address is not reused while it is kept, and an edit in place moves it.
+type KeptRoots = Option<(std::sync::Weak<Document>, Vec<NodeId>, Vec<NodeId>)>;
+
+thread_local! {
+    static ROOTS: std::cell::RefCell<KeptRoots> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`selection_roots`] found the roots on this thread.
+    static ROOTS_FOUND: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`selection_roots`] has found the roots on this thread.
+#[cfg(test)]
+pub(crate) fn roots_found() -> u64 {
+    ROOTS_FOUND.get()
 }
 
 /// [`super::brushsym::part_only`] while an object of a dynamic symbol instance's art is selected:
