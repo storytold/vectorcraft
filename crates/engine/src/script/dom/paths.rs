@@ -136,8 +136,11 @@ fn read_path<T>(h: &super::Host, item: Item, f: impl FnOnce(&DocState, &crate::d
 }
 
 fn path_ref(h: &super::Host, item: Item) -> Data {
-    let [high, low] = id_parts(item.id);
-    host_ref("PathItem", &[float(h.run), float(item.doc.uid), high, low])
+    let s = h.session.borrow();
+    match s.documents().iter().find(|d| d.uid == item.doc.uid) {
+        Some(st) => host_ref("PathItem", &super::node_handle(h, st, item.id)),
+        None => Data::Null,
+    }
 }
 
 /// The index of the first point of each subpath of `subs`, followed by the number of points.
@@ -309,7 +312,12 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
     }
     let subpaths: Vec<Value> =
         subs.iter().map(|sp| json!({"anchors": sp.anchors.iter().map(anchor_json).collect::<Vec<_>>(), "closed": sp.closed})).collect();
-    edit_item(h, item, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}))?;
+    // Changes made before this one are looked at in full first.
+    see_all_points(h);
+    let kept = h.dom.one_path.replace(Some(item));
+    let r = edit_item(h, item, "path.setAnchors", &json!({"id": item.id.0, "subpaths": subpaths}));
+    h.dom.one_path.set(kept);
+    r?;
     Ok(())
 }
 
@@ -605,20 +613,25 @@ fn items_star(h: &super::Host, a: &[Data]) -> Answer {
 
 /// `pathItems.add()`: a path with no points on top of the active layer, from `path.create` with
 /// empty path data, painted as new art. When new art has no fill and no stroke, the black stroke `path.create` gives an open
-/// path is set back to none in the same step.
+/// path is set back to none in the same step, and new art keeps the paint it had before.
 fn items_add(h: &super::Host, a: &[Data]) -> Answer {
     let doc = items_doc(h, a)?;
-    let made = on_doc(h, doc.uid, true, |h| {
-        let unpainted = {
-            let ap = h.session.borrow().new_art();
-            ap.fill_paint().is_none() && ap.stroke_paint().is_none()
-        };
-        let id = made_id(&drawing_normally(h, || command_value(h, "path.create", &json!({"d": ""})))?.1)?;
-        if unpainted {
-            keeping_paint(h, || command(h, "paint.setStroke", &json!({"none": true, "ids": [id.0]})))?;
-        }
-        Ok(id)
-    })?;
+    let add = |h: &super::Host, unpainted: bool| {
+        on_doc(h, doc.uid, true, |h| {
+            let id = made_id(&drawing_normally(h, || command_value(h, "path.create", &json!({"d": ""})))?.1)?;
+            if unpainted {
+                command(h, "paint.setStroke", &json!({"none": true, "ids": [id.0]}))?;
+            }
+            Ok(id)
+        })
+    };
+    let unpainted = {
+        let ap = h.session.borrow().new_art();
+        ap.fill_paint().is_none() && ap.stroke_paint().is_none()
+    };
+    // Selecting the new path loads its temporary stroke into new art, and putting the selection
+    // back does not undo that, so new art's paint from before the path is put back.
+    let made = if unpainted { keeping_paint(h, || add(h, true))? } else { add(h, false)? };
     let s = h.session.borrow();
     let st = s.documents().iter().find(|d| d.uid == doc.uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
     Ok(super::item_ref(h, st, made))
@@ -746,7 +759,8 @@ fn path_set_entire(h: &super::Host, a: &[Data]) -> Answer {
     let f = with_doc(h, item.doc, |_, st| frame(st))?;
     let closed = read_points(h, item, |subs| !subs.is_empty() && subs.iter().all(|sp| sp.closed))?;
     let c = h.dom.coords.get();
-    let anchors: Vec<Anchor> = script.iter().map(|p| Anchor::corner(f.to_document(c, *p))).collect();
+    let anchors: Vec<Anchor> =
+        script.iter().map(|p| on_canvas(f.to_document(c, *p), "each point").map(Anchor::corner)).collect::<std::result::Result<_, _>>()?;
     let subs = if anchors.is_empty() { Vec::new() } else { vec![SubPath::new(anchors, closed)] };
     write_path(h, item, subs)?;
     cut_points(h, item);
@@ -1251,6 +1265,12 @@ fn cut_key(h: &super::Host, key: (u64, u64)) {
     *n = n.saturating_add(1);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread looked at a path's points ([`see_points`]), for the tests.
+    pub(crate) static POINT_LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The node of `id` in `d`, as the document holds it.
 fn node_arc(d: &crate::Document, id: NodeId) -> Option<&Arc<crate::doc::Node>> {
     let at = d.index_path(id)?;
@@ -1269,6 +1289,8 @@ fn node_arc(d: &crate::Document, id: NodeId) -> Option<&Arc<crate::doc::Node>> {
 /// the document, so a node whose pointer is unchanged has unchanged points, and any change to it
 /// makes a new node.
 fn see_points(h: &super::Host, key: (u64, u64), own: impl FnOnce() -> bool) {
+    #[cfg(test)]
+    POINT_LOOKS.with(|n| n.set(n.get() + 1));
     let node = {
         let s = h.session.borrow();
         s.documents().iter().find(|d| d.uid == key.0).and_then(|st| node_arc(&st.doc, NodeId(key.1)).cloned())
@@ -1276,12 +1298,12 @@ fn see_points(h: &super::Host, key: (u64, u64), own: impl FnOnce() -> bool) {
     // A path that is gone makes its points stale, so that an undo that brings it back leaves them
     // stale.
     let Some(node) = node else {
-        if h.dom.point_nodes.borrow_mut().remove(&key).is_some() {
+        if h.dom.point_nodes.borrow_mut().get_mut(&key.0).and_then(|paths| paths.remove(&key.1)).is_some() {
             cut_key(h, key);
         }
         return;
     };
-    let changed = match h.dom.point_nodes.borrow_mut().insert(key, node.clone()) {
+    let changed = match h.dom.point_nodes.borrow_mut().entry(key.0).or_default().insert(key.1, node.clone()) {
         Some(old) => !Arc::ptr_eq(&old, &node) && old.path_data().map(|pd| &pd.subpaths) != node.path_data().map(|pd| &pd.subpaths),
         None => false,
     };
@@ -1294,34 +1316,35 @@ fn see_points(h: &super::Host, key: (u64, u64), own: impl FnOnce() -> bool) {
 /// change that a later command reverses still makes the points stale. Paths under the object that
 /// the object model is changing ([`super::State`]), or that object itself, take the change as the
 /// object model's own, and their points stay valid. A document that is the one the run last looked
-/// at is skipped, as are its paths.
+/// at is skipped, as are its paths. While the object model writes one path's points
+/// ([`super::State`]'s `one_path`), only that path is looked at in its document.
 pub(super) fn see_all_points(h: &super::Host) {
     let keys: Vec<(u64, u64)> = {
         let seen = h.dom.point_nodes.borrow();
-        if seen.is_empty() {
+        if seen.values().all(|paths| paths.is_empty()) {
             return;
         }
         let s = h.session.borrow();
         let mut docs = h.dom.point_docs.borrow_mut();
+        let one = h.dom.one_path.get();
+        let mut keys = Vec::new();
         // The documents that changed since the last look, kept as they are now.
-        let mut changed = std::collections::HashSet::new();
-        for (uid, _) in seen.keys() {
-            if changed.contains(uid) {
-                continue;
-            }
+        for (uid, paths) in seen.iter().filter(|(_, paths)| !paths.is_empty()) {
             match s.documents().iter().find(|d| d.uid == *uid) {
-                Some(st) if docs.get(uid).is_some_and(|d| Arc::ptr_eq(d, &st.doc)) => {}
+                Some(st) if docs.get(uid).is_some_and(|d| Arc::ptr_eq(d, &st.doc)) => continue,
                 Some(st) => {
                     docs.insert(*uid, st.doc.clone());
-                    changed.insert(*uid);
                 }
                 None => {
                     docs.remove(uid);
-                    changed.insert(*uid);
                 }
             }
+            match one {
+                Some(item) if item.doc.uid == *uid => keys.extend(paths.contains_key(&item.id.0).then_some((*uid, item.id.0))),
+                _ => keys.extend(paths.keys().map(|id| (*uid, *id))),
+            }
         }
-        seen.keys().copied().filter(|(uid, _)| changed.contains(uid)).collect()
+        keys
     };
     let editing = h.dom.editing.get();
     for (uid, id) in keys {
@@ -1439,7 +1462,17 @@ fn assigned_point(h: &super::Host, a: &[Data], what: &str) -> std::result::Resul
     let p = point(arg(a, 1), what)?;
     let (item, _) = this_point(h, a)?;
     let fr = with_doc(h, item.doc, |_, st| frame(st))?;
-    Ok(fr.to_document(h.dom.coords.get(), p))
+    on_canvas(fr.to_document(h.dom.coords.get(), p), what)
+}
+
+/// `p`, a point a script gave in document coordinates, when it is on the canvas (within
+/// [`crate::MAX_COORD`] of the origin); a `RangeError` otherwise.
+fn on_canvas(p: Point, what: &str) -> std::result::Result<Point, HostError> {
+    if p.x.is_finite() && p.y.is_finite() && p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD {
+        Ok(p)
+    } else {
+        Err(HostError::Range(format!("{what} is outside the canvas")))
+    }
 }
 
 fn pt_anchor(h: &super::Host, a: &[Data]) -> Answer {

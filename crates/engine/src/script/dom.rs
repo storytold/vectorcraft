@@ -115,6 +115,9 @@ mod colors;
 mod defaults;
 mod paths;
 
+#[cfg(test)]
+pub(crate) use paths::POINT_LOOKS;
+
 /// The error for a member read or called with no document open.
 pub const NO_ACTIVE_DOCUMENT: &str = "No active document";
 /// The error for an object that was deleted, or that came from an earlier run.
@@ -185,9 +188,12 @@ pub(super) struct State {
     /// How many times the points the run read of each path went stale, by document uid and path id
     /// ([`paths`]).
     point_cuts: RefCell<std::collections::HashMap<(u64, u64), u64>>,
-    /// Each path whose points the run read, as the run last saw it, by document uid and path id
-    /// ([`paths`]).
-    point_nodes: RefCell<std::collections::HashMap<(u64, u64), Arc<crate::doc::Node>>>,
+    /// Each path whose points the run read, as the run last saw it, by document uid and then path
+    /// id ([`paths`]).
+    point_nodes: RefCell<std::collections::HashMap<u64, std::collections::HashMap<u64, Arc<crate::doc::Node>>>>,
+    /// The path whose points the object model is writing with `path.setAnchors`, the only path
+    /// that command changes ([`paths`]).
+    one_path: Cell<Option<Item>>,
     /// Each document, by uid, as it was when the run last looked at all the paths in it whose
     /// points it read ([`paths`]).
     point_docs: RefCell<std::collections::HashMap<u64, Arc<Document>>>,
@@ -741,6 +747,12 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
         return Ok(());
     }
     let partial = |id: &NodeId| before.anchors.contains_key(id) || before.segments.contains_key(id);
+    // Anchors and segments the change removed (a path opened or given fewer points) are left out.
+    let left = |id: &NodeId, p: usize, test: &dyn Fn(&vectorcraft_geom::path::SubPath) -> bool| {
+        doc.node(*id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.get(p).is_some_and(test))
+    };
+    let anchor_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| k < sp.anchors.len());
+    let segment_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| sp.has_segment(k, true));
     let kept: Vec<NodeId> = before.objects.iter().copied().filter(keep).collect();
     if kept.is_empty() {
         command(h, "select.none", &json!({}))?;
@@ -753,7 +765,7 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
             .iter()
             .map(|i| {
                 let anchors: Vec<[usize; 2]> = match before.anchors.get(i) {
-                    Some(a) => a.iter().map(|(p, k)| [*p, *k]).collect(),
+                    Some(a) => a.iter().filter(|(p, k)| anchor_left(i, *p, *k)).map(|(p, k)| [*p, *k]).collect(),
                     // A path with only segments selected gets them back below, with no anchors.
                     None if before.segments.contains_key(i) => Vec::new(),
                     None => doc.node(*i).and_then(|n| n.path_data()).map(|p| p.anchors().map(|(s, k, _)| [s, k]).collect()).unwrap_or_default(),
@@ -764,7 +776,10 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
         command(h, "select.anchorsMany", &json!({"items": items, "mode": "set"}))?;
     }
     for (i, segments) in before.segments.iter().filter(|(i, _)| keep(i)) {
-        let segments: Vec<[usize; 2]> = segments.iter().map(|(p, k)| [*p, *k]).collect();
+        let segments: Vec<[usize; 2]> = segments.iter().filter(|(p, k)| segment_left(i, *p, *k)).map(|(p, k)| [*p, *k]).collect();
+        if segments.is_empty() {
+            continue;
+        }
         command(h, "select.segments", &json!({"id": i.0, "segments": segments, "mode": "add"}))?;
     }
     let guides: Vec<NodeId> = doc.ruler_guides().into_iter().filter_map(|g| g.id).collect();
@@ -1366,13 +1381,12 @@ fn docs_add_document(h: &Host, a: &[Data]) -> Answer {
     }
     // The document starts from the first built-in preset of the profile's category (Print:
     // Letter) with `presetSettings` over it, given in full so that a saved preset of the same name
-    // does not stand in for it. Settings `file.new` refuses are left for it to report.
+    // does not stand in for it. Settings the built-in preset refuses are an error.
     let first = profile.and_then(|n| crate::cmd::newdoc::category(&h.session.borrow(), n)?.into_iter().next());
     if let Some(first) = first {
         p.insert("preset".into(), json!(first.name));
-        if let Ok(full) = first.with_params(&Value::Object(p.clone()), "file.new")
-            && let Value::Object(settings) = full.to_json()
-        {
+        let full = first.with_params(&Value::Object(p.clone()), "file.new").map_err(|e| HostError::Error(e.to_string()))?;
+        if let Value::Object(settings) = full.to_json() {
             for key in BUILT_IN_SETTINGS {
                 if let Some(v) = settings.get(*key) {
                     p.insert((*key).into(), v.clone());

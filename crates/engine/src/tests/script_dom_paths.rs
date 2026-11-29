@@ -195,6 +195,21 @@ fn hostile_set_entire_path_input_is_bounded() {
 }
 
 #[test]
+fn points_off_the_canvas_throw_where_they_are_given() {
+    let (mut s, _, _) = doc();
+    let before = art(&s);
+    for source in [
+        "app.activeDocument.pathItems[0].setEntirePath([[0, 0], [7000000, 1]]);",
+        "app.activeDocument.pathItems[0].pathPoints[0].anchor = [7000000, 1];",
+        "app.activeDocument.pathItems[0].pathPoints[0].leftDirection = [1, -7000000];",
+    ] {
+        let out = log(&mut s, &format!("try {{ {source} vc.log('kept'); }} catch (e) {{ vc.log(e.name); }}"));
+        assert_eq!(out, vec![json!("RangeError")], "{source}");
+        assert_eq!(art(&s), before, "{source}");
+    }
+}
+
+#[test]
 fn path_point_setters_edit_one_anchor() {
     let (mut s, a, _) = doc();
     let anchors_before = node(&s, a).path_data().unwrap().subpaths[0].anchors.to_vec();
@@ -525,6 +540,24 @@ fn many_point_edits_run_one_command() {
 }
 
 #[test]
+fn editing_one_point_on_each_of_many_paths_looks_at_each_path_a_few_times() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for i in 0..300 {
+        rect(&mut s, f64::from(i % 30) * 10.0, f64::from(i / 30) * 10.0, 5.0, 5.0);
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    let start = crate::script::dom::POINT_LOOKS.with(|n| n.get());
+    log(
+        &mut s,
+        "var ps = app.activeDocument.pathItems;\
+         for (var i = 0; i < ps.length; i++) { var q = ps[i].pathPoints[0]; var a = q.anchor; q.anchor = [a[0] + 1, a[1]]; }",
+    );
+    let looks = crate::script::dom::POINT_LOOKS.with(|n| n.get()) - start;
+    assert!(looks < 3000, "{looks} looks at paths for 300 one-point edits");
+}
+
+#[test]
 fn point_edits_are_written_before_the_next_other_member_reads() {
     let (mut s, a, _) = doc();
     let out = log(
@@ -704,6 +737,19 @@ fn an_added_path_takes_new_art_without_a_fill_or_stroke() {
     s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
     let out = log(&mut s, "var n = app.activeDocument.pathItems.add(); vc.log(n.filled); vc.log(n.stroked); vc.log(n.strokeColor.red);");
     assert_eq!(out, [json!(false), json!(true), json!(255)], "a new-art stroke stays");
+}
+
+#[test]
+fn an_added_path_leaves_new_art_unpainted_with_basic_appearance_off() {
+    let (mut s, _, _) = doc();
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.prefs.new_art_basic = false;
+    let paint = s.paint.clone();
+    let out = log(&mut s, "var n = app.activeDocument.pathItems.add(); vc.log(n.stroked);");
+    assert_eq!(out, [json!(false)]);
+    assert!(s.active().unwrap().selection.is_empty());
+    assert_eq!(s.paint, paint, "new art keeps no fill and no stroke");
 }
 
 /// [`doc`] with pattern `Dots` and spot swatch `Ink`, and path `a` with no fill or stroke.
@@ -1091,6 +1137,20 @@ fn path_point_selected_refuses_handles_bad_values_and_locked_paths() {
     let e = failure(&mut s, "app.activeDocument.pathItems[0].pathPoints[0].selected = PathPointSelection.ANCHORPOINT;");
     assert!(e.contains("Cannot select"), "{e}");
     assert!(s.active().unwrap().selection.is_empty());
+}
+
+#[test]
+fn opening_a_path_with_its_closing_segment_selected_keeps_the_edit() {
+    let (mut s, a, b) = doc();
+    s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 3]], "mode": "set"})).unwrap();
+    s.execute("select.segments", &json!({"id": b.0, "segments": [[0, 0], [0, 3]], "mode": "add"})).unwrap();
+    log(&mut s, "var p = app.activeDocument.pathItems; p[0].closed = false; p[1].closed = false;");
+    for id in [a, b] {
+        assert!(!node(&s, id).path_data().unwrap().subpaths[0].closed, "{id:?} stayed closed");
+    }
+    let sel = &s.active().unwrap().selection;
+    assert_eq!(sel.segments.get(&b).map(|g| g.iter().copied().collect::<Vec<_>>()), Some(vec![(0, 0)]));
+    assert!(sel.segments.get(&a).is_none_or(|g| g.is_empty()), "{:?}", sel.segments);
 }
 
 /// The ways an editable path cannot be selected: on a locked artboard, and outside the isolated

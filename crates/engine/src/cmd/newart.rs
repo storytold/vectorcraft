@@ -116,6 +116,9 @@ fn set_new_art(s: &mut Session, p: &Value) -> Result<Value> {
         if !v.is_object() {
             return Err(bad(C, format!("{key} must be a paint object (color, none, swatch or gradient), got {v}")));
         }
+        if v.get("swatch").is_some_and(|w| !w.is_string()) {
+            return Err(bad(C, format!("{key}: `swatch` must be a swatch name")));
+        }
         let pattern_only = |name: &str| s.doc().is_ok_and(|st| st.doc.swatch(name).is_none() && st.doc.pattern(name).is_some());
         if v.get("tint").is_some() && v.get("swatch").and_then(Value::as_str).is_none_or(pattern_only) {
             return Err(bad(C, format!("{key}: `tint` goes with a global or spot `swatch`")));

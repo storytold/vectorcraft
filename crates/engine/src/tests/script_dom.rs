@@ -1504,6 +1504,11 @@ fn document_preset_applies_only_its_given_fields() {
         assert!(e.contains(part), "{source}: {e}");
     }
     assert_eq!(s.documents().len(), 2, "a refused preset makes no document");
+    // A saved preset with the built-in preset's name does not make the refused settings fit.
+    s.execute("file.newPresets.save", &json!({"name": "Letter", "artboardLayout": "column"})).unwrap();
+    let e = failure(&mut s, "var p = new DocumentPreset(); p.width = 1000000; p.numArtboards = 5; app.documents.addDocument('Print', p);");
+    assert!(e.contains("don't fit"), "{e}");
+    assert_eq!(s.documents().len(), 2, "settings the built-in preset refuses make no document");
 }
 
 #[test]

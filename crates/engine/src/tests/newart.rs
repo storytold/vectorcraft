@@ -449,6 +449,16 @@ fn set_new_art_refuses_a_tint_on_a_pattern_without_a_swatch_entry() {
 }
 
 #[test]
+fn set_new_art_refuses_a_swatch_that_is_not_a_name() {
+    let mut s = session();
+    let before = s.paint.clone();
+    for p in [json!({"fill": {"swatch": 7, "color": "#ff0000"}}), json!({"stroke": {"swatch": null, "color": "#ff0000"}})] {
+        assert!(s.execute("appearance.setNewArt", &p).is_err(), "accepted {p}");
+        assert_eq!(s.paint, before, "{p} changed new art");
+    }
+}
+
+#[test]
 fn set_new_art_refuses_while_new_art_takes_the_selected_look() {
     let mut s = session();
     let picked = rect(&mut s, 20.0);
