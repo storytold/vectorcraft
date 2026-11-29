@@ -295,7 +295,28 @@ pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> 
             Err(why) => Some(Some(why)),
         };
     }
+    if id == "ui.expandDialog" {
+        return expand_dialog_off(app);
+    }
     (!ui_enabled(app, id)).then_some(None)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`expand_dialog_off`] walked the selection's appearance on this thread.
+    pub(crate) static APPEARANCE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Why Object › Expand… can't open now: dimmed with nothing selected, and with
+/// [`crate::dialogs::expand::appearance_first`] for appearance attributes, which Expand Appearance expands first
+/// (#3089). The selection's appearance is walked once, for the row's state and its tooltip together.
+fn expand_dialog_off(app: &VectorcraftApp) -> Option<Option<String>> {
+    if !app.session.active().is_some_and(|d| !d.selection.is_empty()) {
+        return Some(None);
+    }
+    #[cfg(test)]
+    APPEARANCE_WALKS.set(APPEARANCE_WALKS.get() + 1);
+    vectorcraft_engine::cmd::expand::has_appearance(&app.session).then(|| Some(crate::dialogs::expand::appearance_first().to_string()))
 }
 
 /// Can UI command `id` run now?
@@ -388,10 +409,6 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         id if id.starts_with(crate::panels::symbols::USER_SLOT) => crate::panels::symbols::user_library(app, id).is_some(),
         "ui.saveBrushLibrary" => crate::panels::brushes::has_brushes(app),
         id if id.starts_with(crate::panels::brushes::USER_SLOT) => crate::panels::brushes::user_library(app, id).is_some(),
-        // Dimmed for appearance attributes, which Expand Appearance expands first (#3089).
-        "ui.expandDialog" => {
-            app.session.active().is_some_and(|d| !d.selection.is_empty()) && !vectorcraft_engine::cmd::expand::has_appearance(&app.session)
-        }
         "ui.spotColors" => app.session.active().is_some(),
         "ui.menuDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.simplifyAuto" | "ui.simplifyMoreOptions" => crate::dialogs::simplify_slider::showing(app),
