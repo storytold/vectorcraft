@@ -552,6 +552,32 @@ fn an_object_placed_at_the_end_of_a_tracing_stays_above_its_source() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// The source image stays a tracing's first child when it goes to the front of the tracing, and
+/// when another object in the tracing is sent to the back or the source is brought to the front.
+#[test]
+fn reordering_inside_a_tracing_keeps_the_source_first() {
+    let base = folder("reorder");
+    let (mut s, _) = session(&base, false);
+    let png = base.join("main/disc.png");
+    s.execute("file.place", &json!({"path": png.to_string_lossy(), "link": false})).unwrap();
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, a = d.rasterItems[1]; a.name = 'src'; var p = a.trace(), r = d.rasterItems[0]; r.name = 'moved';\
+         r.move(p, ElementPlacement.PLACEATBEGINNING);\
+         var s = p.tracing.sourceArt; s.hidden = false; s.move(p, ElementPlacement.PLACEATBEGINNING); vc.log(p.isTracing);\
+         r.zOrder(ZOrderMethod.SENDTOBACK); vc.log(p.isTracing); r.zOrder(ZOrderMethod.SENDBACKWARD); vc.log(p.isTracing);\
+         s.zOrder(ZOrderMethod.BRINGTOFRONT); s.zOrder(ZOrderMethod.BRINGFORWARD); vc.log(p.isTracing); vc.log(p.tracing.sourceArt.name);",
+    );
+    assert_eq!(out, [json!(true), json!(true), json!(true), json!(true), json!("src")]);
+    let groups = traces(&s);
+    assert_eq!(groups.len(), 1);
+    let d = &s.active().unwrap().doc;
+    let names: Vec<Option<String>> = d.children(Some(groups[0])).unwrap().iter().map(|n| n.name.clone()).collect();
+    assert_eq!(names[..2], [Some("src".to_string()), Some("moved".to_string())], "the source stays first: {names:?}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn trace_source_art_is_not_listed_with_the_images() {
     let base = folder("lists");

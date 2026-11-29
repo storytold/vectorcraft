@@ -2632,9 +2632,11 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
         let from = d.position(id);
         let count = d.children(Some(to.parent)).map_or(0, Vec::len) - usize::from(from.is_some_and(|(p, ..)| p == Some(to.parent)));
         // A clip group's first child is its clipping path, and an Image Trace object's its source
-        // image: both stay first (the source image itself may go to the end of its own tracing).
-        let source = crate::cmd::is_trace_source(d, id) && d.parent_of(id) == Some(to.parent);
-        let clips = d.node(to.parent).is_some_and(|n| n.clips() || (crate::cmd::is_trace_group(n) && !source)) && count > 0;
+        // image: both stay first, and the source image moved within its own tracing stays where it is.
+        if crate::cmd::is_trace_source(d, id) && d.parent_of(id) == Some(to.parent) {
+            return Ok(0);
+        }
+        let clips = d.node(to.parent).is_some_and(|n| n.clips() || crate::cmd::is_trace_group(n)) && count > 0;
         let at = match (to.how, to.beside) {
             (Placement::Top, _) => count,
             (Placement::Bottom, _) => 0,
@@ -2743,19 +2745,36 @@ fn item_z_order(h: &Host, a: &[Data]) -> Answer {
     }
     refuse_protected_edit(h, item)?;
     selection_ids(h, item.doc, arg(a, 0))?;
-    let (before, after) = with_doc(h, item.doc, |_, st| {
-        let at = st.doc.position(item.id);
-        let count = at.and_then(|(p, ..)| st.doc.children(p).map(Vec::len)).unwrap_or(0);
-        (at.map(|(_, i, _)| i), count)
+    let (before, after, parent, source, in_trace) = with_doc(h, item.doc, |_, st| {
+        let d = &st.doc;
+        let at = d.position(item.id);
+        let count = at.and_then(|(p, ..)| d.children(p).map(Vec::len)).unwrap_or(0);
+        let parent = d.parent_of(item.id);
+        let in_trace = parent.and_then(|p| d.node(p)).is_some_and(crate::cmd::is_trace_group);
+        (at.map(|(_, i, _)| i), count, parent, crate::cmd::is_trace_source(d, item.id), in_trace)
     });
     let Some(i) = before else { return Err(HostError::Error(STALE_ITEM.into())) };
+    // The source image an Image Trace object keeps first stays first, and the other objects in it
+    // stay above it.
+    if source {
+        return Ok(Data::Undefined);
+    }
+    let bottom = usize::from(in_trace);
     let top = i + 1 >= after;
     let unchanged = match id {
         "object.arrange.bringToFront" | "object.arrange.bringForward" => top,
-        _ => i == 0,
+        _ => i <= bottom,
     };
-    if !unchanged {
-        edit_item(h, item, id, &json!({"ids": [item.id.0]}))?;
+    if unchanged {
+        return Ok(Data::Undefined);
+    }
+    match parent {
+        Some(p) if in_trace && id == "object.arrange.sendToBack" => {
+            edit_item(h, item, "node.move", &json!({"id": item.id.0, "parent": p.0, "index": bottom}))?;
+        }
+        _ => {
+            edit_item(h, item, id, &json!({"ids": [item.id.0]}))?;
+        }
     }
     Ok(Data::Undefined)
 }

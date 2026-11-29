@@ -3097,7 +3097,8 @@ through `$`:
   strict-mode code, which throws a `TypeError`. On a collection it throws `Not found`, except for the text of a number that is not an array index, as described above. Other members
   those pages list, such as `app.version` and `Document.save()`, and the members of the pages of the page-item kinds
   themselves that this page does not describe are not defined yet and read as `undefined`.
-- `Document.saveAs(file, options?)` runs `file.saveAs`, and the document then has the new file.
+- `Document.saveAs(file, options?)` runs `file.saveAs`, and the document then has the new file. Each warning the
+  save gives goes to the console as a line that starts with `saveAs: `.
   `Document.exportFile(file, exportType, options?)` runs `document.export` and leaves the document's file as it is.
   `app.open(file, documentColorSpace?, options?)` runs `document.open` and gives the new `Document`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Document/, https://ai-scripting.docsforadobe.dev/jsobjref/Application/).

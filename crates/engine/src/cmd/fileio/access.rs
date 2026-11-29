@@ -267,6 +267,17 @@ pub(crate) fn may_write(path: &str) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Other)
 }
 
+/// [`may_write`], and an error when something other than a regular file is at `path` (a folder):
+/// the check each file of a set gets before the first of them is written.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn may_write_file(path: &str) -> Result<()> {
+    may_write(path)?;
+    match std::fs::metadata(path) {
+        Ok(m) if !m.is_file() => Err(EngineError::Other(format!("{path}: not a file"))),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
     may_read(path)?;

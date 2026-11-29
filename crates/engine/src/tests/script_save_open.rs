@@ -93,6 +93,25 @@ fn save_as_export_file_and_open_write_and_read_where_the_script_may() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// The warnings of the save go to the console, and `saveAs` still returns nothing.
+#[test]
+fn save_as_logs_the_saves_warnings() {
+    let base = folder("warnings");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let d = quoted(&dir);
+    let text = format!(
+        "Folder.userData; var d = app.documents.add(DocumentColorSpace.RGB, 200, 100);\n\
+         vc.log(String(d.saveAs(new File({d} + '/a.svg'))));"
+    );
+    let r = run(&mut s, &base, &text).unwrap_or_else(|e| panic!("{text}: {e}"));
+    assert_eq!(r["log"], json!(["undefined"]));
+    let lines = r["console"]["lines"].as_array().cloned().unwrap_or_default();
+    let warned = lines.iter().filter_map(Value::as_str).any(|l| l.starts_with("saveAs: ") && l.contains("keeps the artwork"));
+    assert!(warned, "{lines:?}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Without options, a save or export writes what an untouched new options object of its class gives.
 #[test]
 fn omitted_options_are_a_new_options_objects_defaults() {
@@ -234,7 +253,35 @@ fn a_save_writes_nothing_when_one_of_its_files_is_refused() {
     #[allow(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
     std::fs::set_permissions(&board, perms).unwrap();
+    // A folder where an artboard's file goes writes none of them either.
+    std::fs::remove_file(&board).unwrap();
+    std::fs::create_dir(&board).unwrap();
+    let e = failure(&mut s, &base, &save);
+    assert!(e.contains("not a file"), "{e}");
+    assert!(!central.exists(), "the central file is not written when a folder is where an artboard's file goes");
     let _ = std::fs::remove_dir_all(base);
+}
+
+/// An export that writes several files writes none of them when a folder is where one of them goes.
+#[test]
+fn an_export_writes_nothing_when_a_folder_is_where_one_of_its_files_goes() {
+    let dir = vectorcraft_testkit::TempDir::new("export-folder-target");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let path = dir.join("a.eps").to_string_lossy().into_owned();
+    let export = json!({"path": path, "format": "eps", "useArtboards": true});
+    let r = s.execute("document.export", &export).unwrap();
+    let files: Vec<PathBuf> =
+        r["files"].as_array().unwrap_or_else(|| panic!("several files: {r}")).iter().map(|f| PathBuf::from(f.as_str().unwrap())).collect();
+    assert!(files.len() > 1, "{r}");
+    for f in &files {
+        std::fs::remove_file(f).unwrap();
+    }
+    std::fs::create_dir(files.last().unwrap()).unwrap();
+    let e = s.execute("document.export", &export).unwrap_err().to_string();
+    assert!(e.contains("not a file"), "{e}");
+    assert!(files[..files.len() - 1].iter().all(|f| !f.exists()), "no file is written when a folder is where one goes");
 }
 
 /// Every path goes through the script's file grants, as a `File` opened for reading or writing.
@@ -365,6 +412,34 @@ fn open_reads_linked_files_only_where_the_script_may() {
     std::fs::copy(dir.join("page.svg"), dir.join("copy.svg")).unwrap();
     s.execute("document.open", &json!({"path": dir.join("copy.svg").to_string_lossy()})).unwrap();
     assert!(ims(&s).is_empty() && kinds(&s).iter().any(|k| k.starts_with("Path")), "{:?}", kinds(&s));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A file an open document links to is read by `open` only where the script may read, too.
+#[test]
+fn open_reads_files_open_documents_link_to_only_where_the_script_may() {
+    let base = folder("linked-by-open");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let pic = base.join("outside/linked.png");
+    std::fs::write(&pic, super::links::png(2, 2, [10, 200, 30])).unwrap();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("file.place", &json!({"path": pic.to_string_lossy(), "link": true})).unwrap();
+    let href = pic.to_string_lossy().replace('\\', "/").replace('&', "&amp;").replace('<', "&lt;").replace('\'', "&apos;");
+    std::fs::write(
+        dir.join("page.svg"),
+        format!("<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='50' height='50'><image x='0' y='0' width='10' height='10' xlink:href='{href}'/></svg>"),
+    )
+    .unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.open(new File({}));", quoted(&dir.join("page.svg"))));
+    let mut sizes = vec![];
+    s.active().unwrap().doc.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            sizes.push((im.width, im.height));
+        }
+    });
+    assert_eq!(sizes.len(), 1, "{sizes:?}");
+    assert_ne!(sizes[0], (2, 2), "the linked file outside the script's folders is not read");
     let _ = std::fs::remove_dir_all(base);
 }
 

@@ -1086,7 +1086,7 @@ impl SaveJob {
         // job names refused files ([`SaveJob::naming_refused_files`]).
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1
-            && let Some((p, refused)) = files.iter().find_map(|(p, _)| super::may_write(p).err().map(|e| (p, e)))
+            && let Some((p, refused)) = files.iter().find_map(|(p, _)| super::access::may_write_file(p).err().map(|e| (p, e)))
         {
             return Err(if self.names_refused { super::access::naming_in_error(refused, p) } else { refused });
         }
