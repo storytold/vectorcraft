@@ -10,6 +10,9 @@ pub struct Interaction {
     pub doc: Arc<Document>,
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
+    /// The document's [`crate::DocState::revision`] when the interaction began. The previews change the document's
+    /// revision, and this value stays the same until the interaction ends.
+    pub revision: u64,
     pub preview: Option<(String, Value)>,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an

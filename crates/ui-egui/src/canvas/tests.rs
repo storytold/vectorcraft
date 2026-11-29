@@ -841,6 +841,35 @@ fn the_move_of_a_releasing_frame_counts_for_the_tool_drag() {
     assert_eq!(draw(true), Rect::new(130.0, 115.0, 160.0, 130.0), "with Space held through the release the last move moves it");
 }
 
+/// A Selection tool move builds the menus' states again twice, in the frame of its press and in the frame of its
+/// release, which commits the move. The frame the move begins in and the frames of its previews, which change the
+/// document's revision, keep them.
+#[test]
+fn a_selection_move_rebuilds_the_menus_for_its_press_and_release_only() {
+    let (mut app, ctx, xf) = rectangle_tool();
+    let id = app.session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 60, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let (from, to) = (xf.to_screen(Point::new(130.0, 115.0)), xf.to_screen(Point::new(170.0, 135.0)));
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+    for _ in 0..2 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    let none = egui::Modifiers::NONE;
+    let mut steps = vec![vec![primary(from, true, none)]];
+    steps.extend((1..=8).map(|i| vec![egui::Event::PointerMoved(from.lerp(to, i as f32 / 8.0))]));
+    steps.push(vec![primary(to, false, none)]);
+    steps.extend([vec![], vec![], vec![]]);
+    let mut rebuilt = vec![];
+    for events in steps {
+        let before = app.menus.rebuilds;
+        app_step(&mut app, &ctx, events);
+        rebuilt.push(app.menus.rebuilds - before);
+    }
+    assert_eq!(drawn_paths(&app), vec![Rect::new(140.0, 120.0, 200.0, 150.0)], "the drag moves the rectangle");
+    assert_eq!(rebuilt, [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0], "rebuilds in each frame: press, 8 moves, release, 3 idle");
+}
+
 /// #6369: only the selection box remains over the temporary halftone, and the original
 /// selection's outlines come back when Preview is turned off or the dialog is cancelled.
 #[test]
