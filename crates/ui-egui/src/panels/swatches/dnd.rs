@@ -8,10 +8,10 @@ use craft::ui::contract::{DropAt, ReorderMove};
 use vectorcraft_color::SwatchGroup;
 use vectorcraft_engine::{DocState, History, HistoryEntry};
 
-/// Swatches take paints, and take swatch rows or canvas art from the current document.
+/// Swatches take paints, and take swatch rows or canvas art from the current document's current contents.
 pub(super) fn accepts(drag: &PanelDrag, document: u64, reverts: u64) -> bool {
     match drag {
-        PanelDrag::Paint { rows: Some(rows), .. } => rows.document == document,
+        PanelDrag::Paint { rows: Some(rows), .. } => (rows.document, rows.reverts) == (document, reverts),
         PanelDrag::Paint { .. } => true,
         _ => drag.artwork_for(document, reverts).is_some(),
     }
@@ -72,7 +72,7 @@ pub(super) fn drag_of(start: &DragStart, key: &SwatchKey, names: Vec<String>) ->
     };
     let held = Arc::new(start.rows(&names));
     let groups = matches!(key, SwatchKey::Group(_));
-    let rows = SwatchRows { document: start.uid, grabbed: name.to_string(), names, groups, unlinked_process_color, held };
+    let rows = SwatchRows { document: start.uid, reverts: start.reverts, grabbed: name.to_string(), names, groups, unlinked_process_color, held };
     PanelDrag::Paint { paint, params, rows: Some(rows), library: None }
 }
 
@@ -320,7 +320,7 @@ pub(super) enum FooterTarget {
 /// started in another document, is left alone. Other drags are left to their own targets.
 pub(super) fn on_footer_drop(app: &mut VectorcraftApp, target: FooterTarget, drag: &PanelDrag) {
     let PanelDrag::Paint { rows: Some(r), .. } = drag else { return };
-    if !app.session.active().is_some_and(|state| state.uid == r.document) {
+    if !app.session.active().is_some_and(|state| (state.uid, state.reverts) == (r.document, r.reverts)) {
         return;
     }
     let held = follow(app, r);

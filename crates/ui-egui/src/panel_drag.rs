@@ -46,6 +46,8 @@ pub enum PanelDrag {
 pub struct SwatchRows {
     /// The document whose rows the drag started on.
     pub document: u64,
+    /// The document's revert count: rows held across File › Revert name swatches of contents that are gone.
+    pub reverts: u64,
     pub grabbed: String,
     pub names: Vec<String>,
     /// The names are colour groups.
@@ -93,13 +95,24 @@ impl PanelDrag {
         }
     }
 
+    /// Whether the drag carries swatch rows of `current` (`(uid, reverts)` of the active document) from before
+    /// File › Revert: their names may now stand for other swatches, so a drop of them applies nothing.
+    pub(crate) fn stale_rows(&self, current: Option<(u64, u64)>) -> bool {
+        matches!(self, Self::Paint { rows: Some(r), .. } if current.is_some_and(|(uid, reverts)| uid == r.document && reverts != r.reverts))
+    }
+
     /// A named process swatch follows the source drawing's swatch. In another drawing its
-    /// captured process color applies without using a same-name swatch there.
-    pub(crate) fn paint_drop_params(&self, destination: Option<u64>) -> Option<Value> {
+    /// captured process color applies without using a same-name swatch there. Swatch rows of the destination's
+    /// contents from before File › Revert apply nothing.
+    pub(crate) fn paint_drop_params(&self, destination: Option<(u64, u64)>) -> Option<Value> {
+        if self.stale_rows(destination) {
+            return None;
+        }
         let Self::Paint { paint, params, rows, .. } = self else { return None };
         if params.is_null() {
             return None;
         }
+        let destination = destination.map(|d| d.0);
         if let Some(rows) = rows.as_ref().filter(|rows| rows.unlinked_process_color)
             && destination.is_some_and(|uid| uid != rows.document)
             && let Some(color) = paint.color()

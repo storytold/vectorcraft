@@ -641,6 +641,42 @@ fn the_selection_summary_is_reused_until_the_document_or_its_subjects_change() {
     assert!(fresh_summary(&mut app).mixed(&app).is_some_and(|m| !m.transparency), "the first document's again");
 }
 
+/// A fill row held across File › Revert and released on Duplicate Selected Item leaves the restored object's
+/// appearance as it is; the same drag started after the revert still duplicates the row.
+#[test]
+fn an_appearance_row_held_across_file_revert_is_not_dropped_on_the_footer() {
+    use craft::ui::runtime::drag;
+
+    let mut app = app_with_a_selected_rectangle();
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    let id = app.session.active().unwrap().selection.objects[0];
+    let folder = vectorcraft_testkit::TempDir::new("appearance-rows-revert");
+    let path = folder.join("drawing.vectorcraft");
+    app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    let items = |panel: &Panel| node(&panel.app()).appearance.items.len();
+
+    let mut panel = Panel::new(app, show);
+    let hold = |panel: &mut Panel| {
+        let (from, to) = (panel.rect("Fill").center(), panel.rect("Duplicate Selected Item").center());
+        panel.drag_hold_between(from, to);
+    };
+    hold(&mut panel);
+    assert!(drag::mark(panel.ctx()).is_some(), "Duplicate Selected Item takes rows of the current contents");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({ "ids": [id.0] })).unwrap();
+    panel.frame();
+    let before = items(&panel);
+    assert!(drag::mark(panel.ctx()).is_none(), "the footer refuses rows of the contents File › Revert replaced");
+    panel.release();
+    assert_eq!(items(&panel), before, "the stale row duplicates nothing");
+
+    hold(&mut panel);
+    panel.release();
+    assert_eq!(items(&panel), before + 1, "a drag started after the revert still duplicates the row");
+}
+
 /// The panel's subject is the `Arc` the document holds for the selected object, a targeted group
 /// or a targeted layer, not a copy of it; nothing with nothing selected.
 #[test]
