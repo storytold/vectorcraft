@@ -664,6 +664,81 @@ fn nested_native_source(path: &std::path::Path, incoming: &CompositeFont, depend
     (builder, source)
 }
 
+// Check one complete inline or embedded import and its repeat against the same source artifact.
+fn assert_nested_alias_roundtrip(
+    source: &Document,
+    source_options: &std::collections::BTreeMap<String, vectorcraft_engine::cmd::clipboard::SymbolOptions>,
+    path: &Path,
+    incoming: &CompositeFont,
+    dependency: usize,
+    linked: bool,
+) {
+    use vectorcraft_engine::cmd::clipboard::Clipboard;
+
+    let inner = NESTED_INNER;
+    let outer = NESTED_OUTER;
+    let pattern_name = NESTED_PATTERN;
+    let brush_name = NESTED_BRUSH;
+    let mut target = source.clone();
+    let font = target.composite_fonts.iter_mut().find(|font| CompositeFont::same_name(&font.name, &incoming.name)).unwrap();
+    font.parts.roman.size = 125.0;
+    assert_eq!(target.symbols, source.symbols, "CONTROL: only the meaning of the existing font differs");
+    let mut session = Session::new();
+    session.add_document(target, None);
+    let before = document(&session).clone();
+    let id = place(&mut session, path, linked);
+    let copied_outer = only_symbol_name(document(&session).node(id).unwrap());
+    assert_ne!(copied_outer, outer);
+    let outer_art = &document(&session).symbols.iter().find(|definition| definition.name == copied_outer).unwrap().art;
+    let copied_inner = only_symbol_name(outer_art);
+    assert_ne!(copied_inner, inner, "the child follows its aliased composite-font meaning");
+    let copied_pattern = (dependency == 1).then(|| pattern_in_symbol(document(&session), &copied_inner));
+    let copied_brush = (dependency == 2).then(|| brush_in_symbol(document(&session), &copied_inner));
+    let family = if let Some(pattern) = &copied_pattern {
+        assert_ne!(pattern.as_str(), pattern_name, "the pattern also gets a new meaning under the font alias");
+        pattern_font_family(document(&session), pattern)
+    } else if let Some(brush) = &copied_brush {
+        assert_ne!(brush.as_str(), brush_name, "the stored brush gets its own aliased font meaning");
+        brush_font_family(document(&session), brush)
+    } else {
+        symbol_font_family(document(&session), &copied_inner)
+    };
+    assert!(!CompositeFont::same_name(&family, &incoming.name));
+    let definition = CompositeFont::named(&document(&session).composite_fonts, &family).unwrap();
+    assert_eq!((&definition.parts, &definition.custom), (&incoming.parts, &incoming.custom));
+    let imported_options = Clipboard::from_document(document(&session)).symbol_options;
+    assert_eq!(imported_options.get(&copied_inner), source_options.get(inner));
+    assert_eq!(imported_options.get(&copied_outer), source_options.get(outer), "indirect parent copies keep all five option fields");
+    assert_eq!(imported_options.get(inner), source_options.get(inner));
+    assert_eq!(imported_options.get(outer), source_options.get(outer));
+    assert_original_native_art(document(&session), &before);
+    assert_eq!(document(&session).symbols.len(), before.symbols.len() + 2);
+
+    let first_symbols = document(&session).symbols.clone();
+    let first_fonts = document(&session).composite_fonts.clone();
+    let first_resources = native_resource_counts(document(&session));
+    let first_brushes = vectorcraft_brush::library(document(&session));
+    let repeated = place(&mut session, path, linked);
+    let repeated_outer = only_symbol_name(document(&session).node(repeated).unwrap());
+    let repeated_art = &document(&session).symbols.iter().find(|definition| definition.name == repeated_outer).unwrap().art;
+    assert_eq!(repeated_outer, copied_outer);
+    assert_eq!(only_symbol_name(repeated_art), copied_inner, "repeat also reuses the actual mapped child name");
+    if let Some(pattern) = &copied_pattern {
+        assert_eq!(pattern_in_symbol(document(&session), &copied_inner), *pattern);
+        assert_eq!(pattern_font_family(document(&session), pattern), family);
+    } else if let Some(brush) = &copied_brush {
+        assert_eq!(brush_in_symbol(document(&session), &copied_inner), *brush);
+        assert_eq!(brush_font_family(document(&session), brush), family);
+    } else {
+        assert_eq!(symbol_font_family(document(&session), &copied_inner), family);
+    }
+    assert_eq!(native_resource_counts(document(&session)), first_resources);
+    assert_eq!(document(&session).symbols, first_symbols);
+    assert_eq!(document(&session).composite_fonts, first_fonts);
+    assert_eq!(vectorcraft_brush::library(document(&session)), first_brushes);
+    assert_original_native_art(document(&session), &before);
+}
+
 #[test]
 fn native_composite_nested_alias_copies_keep_outer_and_inner_options_and_reuse() {
     use vectorcraft_engine::cmd::clipboard::Clipboard;
@@ -675,8 +750,6 @@ fn native_composite_nested_alias_copies_keep_outer_and_inner_options_and_reuse()
         let path = dir.join(format!("nested-lettering-{dependency}.vectorcraft"));
         let inner = NESTED_INNER;
         let outer = NESTED_OUTER;
-        let pattern_name = NESTED_PATTERN;
-        let brush_name = NESTED_BRUSH;
         let (_builder, source) = nested_native_source(&path, &incoming, dependency);
         let source_options = Clipboard::from_document(&source).symbol_options;
         for (name, registration, guides) in [
@@ -691,64 +764,7 @@ fn native_composite_nested_alias_copies_keep_outer_and_inner_options_and_reuse()
             assert!(options.pixel_aligned);
         }
         for linked in [false, true] {
-            let mut target = source.clone();
-            let font = target.composite_fonts.iter_mut().find(|font| CompositeFont::same_name(&font.name, &incoming.name)).unwrap();
-            font.parts.roman.size = 125.0;
-            assert_eq!(target.symbols, source.symbols, "CONTROL: only the meaning of the existing font differs");
-            let mut session = Session::new();
-            session.add_document(target, None);
-            let before = document(&session).clone();
-            let id = place(&mut session, &path, linked);
-            let copied_outer = only_symbol_name(document(&session).node(id).unwrap());
-            assert_ne!(copied_outer, outer);
-            let outer_art = &document(&session).symbols.iter().find(|definition| definition.name == copied_outer).unwrap().art;
-            let copied_inner = only_symbol_name(outer_art);
-            assert_ne!(copied_inner, inner, "the child follows its aliased composite-font meaning");
-            let copied_pattern = (dependency == 1).then(|| pattern_in_symbol(document(&session), &copied_inner));
-            let copied_brush = (dependency == 2).then(|| brush_in_symbol(document(&session), &copied_inner));
-            let family = if let Some(pattern) = &copied_pattern {
-                assert_ne!(pattern.as_str(), pattern_name, "the pattern also gets a new meaning under the font alias");
-                pattern_font_family(document(&session), pattern)
-            } else if let Some(brush) = &copied_brush {
-                assert_ne!(brush.as_str(), brush_name, "the stored brush gets its own aliased font meaning");
-                brush_font_family(document(&session), brush)
-            } else {
-                symbol_font_family(document(&session), &copied_inner)
-            };
-            assert!(!CompositeFont::same_name(&family, &incoming.name));
-            let definition = CompositeFont::named(&document(&session).composite_fonts, &family).unwrap();
-            assert_eq!((&definition.parts, &definition.custom), (&incoming.parts, &incoming.custom));
-            let imported_options = Clipboard::from_document(document(&session)).symbol_options;
-            assert_eq!(imported_options.get(&copied_inner), source_options.get(inner));
-            assert_eq!(imported_options.get(&copied_outer), source_options.get(outer), "indirect parent copies keep all five option fields");
-            assert_eq!(imported_options.get(inner), source_options.get(inner));
-            assert_eq!(imported_options.get(outer), source_options.get(outer));
-            assert_original_native_art(document(&session), &before);
-            assert_eq!(document(&session).symbols.len(), before.symbols.len() + 2);
-
-            let first_symbols = document(&session).symbols.clone();
-            let first_fonts = document(&session).composite_fonts.clone();
-            let first_resources = native_resource_counts(document(&session));
-            let first_brushes = vectorcraft_brush::library(document(&session));
-            let repeated = place(&mut session, &path, linked);
-            let repeated_outer = only_symbol_name(document(&session).node(repeated).unwrap());
-            let repeated_art = &document(&session).symbols.iter().find(|definition| definition.name == repeated_outer).unwrap().art;
-            assert_eq!(repeated_outer, copied_outer);
-            assert_eq!(only_symbol_name(repeated_art), copied_inner, "repeat also reuses the actual mapped child name");
-            if let Some(pattern) = &copied_pattern {
-                assert_eq!(pattern_in_symbol(document(&session), &copied_inner), *pattern);
-                assert_eq!(pattern_font_family(document(&session), pattern), family);
-            } else if let Some(brush) = &copied_brush {
-                assert_eq!(brush_in_symbol(document(&session), &copied_inner), *brush);
-                assert_eq!(brush_font_family(document(&session), brush), family);
-            } else {
-                assert_eq!(symbol_font_family(document(&session), &copied_inner), family);
-            }
-            assert_eq!(native_resource_counts(document(&session)), first_resources);
-            assert_eq!(document(&session).symbols, first_symbols);
-            assert_eq!(document(&session).composite_fonts, first_fonts);
-            assert_eq!(vectorcraft_brush::library(document(&session)), first_brushes);
-            assert_original_native_art(document(&session), &before);
+            assert_nested_alias_roundtrip(&source, &source_options, &path, &incoming, dependency, linked);
         }
     }
 }
@@ -946,5 +962,375 @@ fn assert_native_source_font_geometry(path: &Path, incoming: &CompositeFont) {
             assert_eq!(doc.node(kept_id), Some(&kept_art), "source measurement does not alter the existing destination artwork");
             assert_eq!(CompositeFont::named(&doc.composite_fonts, &existing.name), Some(&existing));
         }
+    }
+}
+
+#[test]
+fn native_symbol_options_reuse_without_composite_fonts() {
+    use vectorcraft_engine::cmd::clipboard::Clipboard;
+
+    let _context = FontContext::hold();
+    let dir = TempDir::new("native-no-font-options");
+    let path = dir.join("plain-symbol.vectorcraft");
+    let mut builder = Session::new();
+    builder.add_document(Document::new(100.0, 80.0), None);
+    let text = builder.execute("text.create", &json!({"x": 4, "y": 16, "text": "Ab", "font": "Source Sans 3"})).unwrap();
+    let symbol = "NativeNoFontOptionsSymbol";
+    builder.execute("symbol.new", &json!({"name": symbol, "ids": [text["id"]], "registration": 0, "exportType": "graphic",
+        "nineSlice": true, "nineSliceGuides": [0.2, 0.3, 0.25, 0.15], "alignToPixelGrid": true})).unwrap();
+    let source = write_native(&path, document(&builder));
+    assert!(source.composite_fonts.is_empty(), "CONTROL: no font-family alias can enable resource finalization");
+    let source_options = Clipboard::from_document(&source).symbol_options.get(symbol).unwrap().clone();
+    for linked in [false, true] {
+        for matching_options in [false, true] {
+            let mut target = source.clone();
+            if !matching_options {
+                target.unknown.get_mut(vectorcraft_doc::SYMBOL_SIZES).unwrap().as_object_mut().unwrap().remove(symbol);
+                target.set_symbol_registration(symbol, vectorcraft_doc::SymbolRegistration(8));
+                target.set_symbol_export_type(symbol, vectorcraft_doc::SymbolExportType::default());
+                target.set_symbol_nine_slice(symbol, None);
+                target.set_symbol_pixel_aligned(symbol, false);
+            }
+            let held_options = Clipboard::from_document(&target).symbol_options.get(symbol).unwrap().clone();
+            if matching_options {
+                assert_eq!(held_options, source_options);
+            } else {
+                assert_ne!(held_options.size, source_options.size);
+                assert_ne!(held_options.registration, source_options.registration);
+                assert_ne!(held_options.export_type, source_options.export_type);
+                assert_ne!(held_options.nine_slice, source_options.nine_slice);
+                assert_ne!(held_options.pixel_aligned, source_options.pixel_aligned);
+            }
+            let mut session = Session::new();
+            session.add_document(target, None);
+            let before = document(&session).clone();
+            let first = place(&mut session, &path, linked);
+            let name = only_symbol_name(document(&session).node(first).unwrap());
+            assert_eq!(name == symbol, matching_options, "equal options share; different options retain a separate definition");
+            let options = Clipboard::from_document(document(&session)).symbol_options;
+            assert_eq!(options.get(&name), Some(&source_options));
+            assert_eq!(options.get(symbol), Some(&held_options));
+            assert_eq!(document(&session).symbols.len(), before.symbols.len() + usize::from(!matching_options));
+            assert!(document(&session).composite_fonts.is_empty());
+            assert_original_native_art(document(&session), &before);
+            let resources = native_resource_counts(document(&session));
+            let second = place(&mut session, &path, linked);
+            assert_eq!(only_symbol_name(document(&session).node(second).unwrap()), name, "repeat reuses the actual first alias");
+            assert_eq!(native_resource_counts(document(&session)), resources);
+            assert_original_native_art(document(&session), &before);
+        }
+    }
+}
+
+#[test]
+fn native_source_without_composites_ignores_front_font_meaning() {
+    let _context = FontContext::hold();
+    let dir = TempDir::new("native-empty-source-fonts");
+    let path = dir.join("undefined-family.vectorcraft");
+    let mut font = CompositeFont::new("NativeEmptySourceFamily", "Source Sans 3", "Regular");
+    let mut source = font_document(&font);
+    source.composite_fonts = Vec::new().into();
+    let source = write_native(&path, &source);
+    assert!(source.composite_fonts.is_empty());
+    let params = json!({"path": path, "crop": "bounding"});
+    let mut control = destination(&[]);
+    let expected = control.execute("file.place.info", &params).unwrap();
+    assert!(expected["width"].as_f64().unwrap() > 0.0 && expected["height"].as_f64().unwrap() > 0.0);
+    font.parts.roman.size = 125.0;
+    let mut front = destination(std::slice::from_ref(&font));
+    let (kept, art) = kept_text(&mut front, &font);
+    let before = document(&front).clone();
+    let registered = FontDb::global().composite_font(&font.name).unwrap();
+    assert_eq!(&*registered, &font, "CONTROL: the front document really declares the conflicting meaning");
+    let actual = front.execute("file.place.info", &params).unwrap();
+    assert_eq!(actual["width"], expected["width"], "bounding reads must not borrow a family absent from the source");
+    assert_eq!(actual["height"], expected["height"]);
+    assert_eq!(actual["warnings"], expected["warnings"]);
+    assert_eq!(document(&front), &before, "a source-size query does not edit the front document");
+    assert_eq!(document(&front).node(kept), Some(&art));
+    assert_eq!(&*FontDb::global().composite_font(&font.name).unwrap(), &font, "source measurement restores the front meaning");
+    // The file's undefined family is not given a new alias or post-adoption policy by this query test.
+}
+
+fn native_mapping_source(path: &Path, incoming: &CompositeFont, location: usize, classic: bool, mixed: bool) -> (Session, Document) {
+    use vectorcraft_doc::{Appearance, Effect};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_geom::{Affine, Rect};
+
+    let (builder, mut source) = nested_native_source(path, incoming, 0);
+    let outer = only_symbol_name(&source.layers[0]);
+    let outer_art = &source.symbols.iter().find(|definition| definition.name == outer).unwrap().art;
+    let symbol = only_symbol_name(outer_art);
+    std::sync::Arc::make_mut(&mut source.layers[0]).children_mut().unwrap().clear();
+    let entry = if classic { json!({"surface": 1, "symbol": symbol}) } else { json!({"symbol": symbol}) };
+    let rejected = if classic {
+        json!({"surface": 2, "symbol": symbol, "scaleX": 0})
+    } else {
+        json!({"symbol": symbol, "scale": 0})
+    };
+    if classic {
+        vectorcraft_render::effects::SurfaceMap::from_value(&entry).unwrap();
+        assert!(vectorcraft_render::effects::SurfaceMap::from_value(&rejected).is_err());
+    } else {
+        vectorcraft_render::effects::MappedGraphic::from_value(&entry).unwrap();
+        assert!(vectorcraft_render::effects::MappedGraphic::from_value(&rejected).is_err());
+    }
+    let effect = Effect {
+        id: if classic { vectorcraft_render::effects::CLASSIC_EXTRUDE } else { vectorcraft_render::effects::ROTATE }.into(),
+        params: if classic {
+            json!({"mapArt": [entry, rejected, {"surface": 1, "symbol": symbol}], "graphics": [{"symbol": symbol}]})
+        } else {
+            json!({"graphics": [entry, rejected], "mapArt": [{"surface": 1, "symbol": symbol}]})
+        },
+        visible: true,
+    };
+    let mut carrier = Node::path(source.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(2.0, 2.0, 22.0, 22.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0));
+    match location {
+        0 => carrier.appearance.effects.push(effect),
+        1 => carrier.appearance.fill_mut().unwrap().effects.push(effect),
+        _ => carrier.appearance.stroke_mut().unwrap().effects.push(effect),
+    }
+    assert_eq!(vectorcraft_render::effects::appearance_graphic_symbols(&carrier.appearance), vec![symbol.clone()]);
+    let mut added = vec![std::sync::Arc::new(carrier)];
+    if mixed {
+        let xf = Affine::translate((40.0, 40.0)) * Affine::scale(0.1);
+        added.push(std::sync::Arc::new(Node::new(source.alloc_id(), NodeKind::SymbolInstance { symbol, xf })));
+    }
+    std::sync::Arc::make_mut(&mut source.layers[0]).children_mut().unwrap().extend(added);
+    source.fix_next_id();
+    (builder, source)
+}
+
+fn one_mapping_effect(root: &Node) -> vectorcraft_doc::Effect {
+    let mut effects = Vec::new();
+    root.walk(&mut |node| {
+        effects.extend(node.appearance.effects.iter().cloned());
+        for item in &node.appearance.items {
+            effects.extend(item.effects().iter().cloned());
+        }
+    });
+    assert_eq!(effects.len(), 1, "CONTROL: one own/fill/stroke mapping effect, not rendered output");
+    effects.pop().unwrap()
+}
+
+fn assert_native_mapping_roundtrip(source: &Document, path: &Path, incoming: &CompositeFont, classic: bool, mixed: bool, linked: bool) {
+    use vectorcraft_engine::cmd::clipboard::Clipboard;
+
+    let key = if classic { "mapArt" } else { "graphics" };
+    let original_effect = one_mapping_effect(&source.layers[0]);
+    let original = original_effect.params[key][0]["symbol"].as_str().unwrap();
+    let source_options = Clipboard::from_document(source).symbol_options.get(original).unwrap().clone();
+    let mut target = source.clone();
+    target.composite_fonts.iter_mut().find(|font| CompositeFont::same_name(&font.name, &incoming.name)).unwrap().parts.roman.size = 125.0;
+    let mut session = Session::new();
+    session.add_document(target, None);
+    let before = document(&session).clone();
+    let first = place(&mut session, path, linked);
+    let effect = one_mapping_effect(document(&session).node(first).unwrap());
+    let mapped = effect.params[key][0]["symbol"].as_str().unwrap();
+    assert_ne!(mapped, original, "the accepted mapping must follow incoming art, not the conflicting destination symbol");
+    let family = symbol_font_family(document(&session), mapped);
+    assert!(!CompositeFont::same_name(&family, &incoming.name));
+    let font = CompositeFont::named(&document(&session).composite_fonts, &family).unwrap();
+    assert_eq!((&font.parts, &font.custom), (&incoming.parts, &incoming.custom));
+    assert_eq!(Clipboard::from_document(document(&session)).symbol_options.get(mapped), Some(&source_options));
+    let mut expected = original_effect.clone();
+    expected.params[key][0]["symbol"] = json!(mapped);
+    assert_eq!(effect, expected, "rejected records, duplicate surfaces and inactive keys retain their original fields");
+    if mixed {
+        assert_eq!(only_symbol_name(document(&session).node(first).unwrap()), mapped, "ordinary and mapped users follow the same copy");
+    }
+    assert_original_native_art(document(&session), &before);
+    let resources = native_resource_counts(document(&session));
+    let repeated = place(&mut session, path, linked);
+    assert_eq!(one_mapping_effect(document(&session).node(repeated).unwrap()), effect);
+    assert_eq!(native_resource_counts(document(&session)), resources);
+    assert_original_native_art(document(&session), &before);
+}
+
+#[test]
+fn native_mapped_effect_symbols_keep_incoming_font_and_options() {
+    let _context = FontContext::hold();
+    let dir = TempDir::new("native-mapped-fonts");
+    let incoming = CompositeFont::new("NativeMappedFont", "Source Sans 3", "Regular");
+    // Three distinct storage seams, rather than an effect/backend matrix.
+    for (location, classic, mixed) in [(0, false, false), (1, true, false), (2, true, true)] {
+        let path = dir.join(format!("mapped-{location}.vectorcraft"));
+        let (_builder, source) = native_mapping_source(&path, &incoming, location, classic, mixed);
+        let source = write_native(&path, &source);
+        for linked in [false, true] {
+            assert_native_mapping_roundtrip(&source, &path, &incoming, classic, mixed, linked);
+        }
+    }
+}
+
+fn one_inline_art(root: &Node) -> vectorcraft_doc::InlineArt {
+    let mut found = Vec::new();
+    root.walk(&mut |node| {
+        if let NodeKind::Text(text) = &node.kind {
+            found.extend(text.runs.iter().filter_map(|run| run.inline.clone()));
+        }
+    });
+    assert_eq!(found.len(), 1, "CONTROL: one inline-only symbol reference");
+    found.pop().unwrap()
+}
+
+fn assert_inline_native_roundtrip(source: &Document, path: &Path, incoming: &CompositeFont, linked: bool) {
+    use vectorcraft_engine::cmd::clipboard::Clipboard;
+
+    let original = one_inline_art(&source.layers[0]);
+    let source_options = Clipboard::from_document(source).symbol_options.get(&original.symbol).unwrap().clone();
+    let mut target = source.clone();
+    target.composite_fonts.iter_mut().find(|font| CompositeFont::same_name(&font.name, &incoming.name)).unwrap().parts.roman.size = 125.0;
+    let mut session = Session::new();
+    session.add_document(target, None);
+    let before = document(&session).clone();
+    let id = place(&mut session, path, linked);
+    let imported = one_inline_art(document(&session).node(id).unwrap());
+    assert_ne!(imported.symbol, original.symbol, "inline art must not resolve to the destination's different font meaning");
+    assert_eq!((imported.scale, imported.baseline_shift), (original.scale, original.baseline_shift));
+    let family = symbol_font_family(document(&session), &imported.symbol);
+    assert!(!CompositeFont::same_name(&family, &incoming.name));
+    let font = CompositeFont::named(&document(&session).composite_fonts, &family).unwrap();
+    assert_eq!((&font.parts, &font.custom), (&incoming.parts, &incoming.custom));
+    assert_eq!(Clipboard::from_document(document(&session)).symbol_options.get(&imported.symbol), Some(&source_options));
+    assert_original_native_art(document(&session), &before);
+    let resources = native_resource_counts(document(&session));
+    let second = place(&mut session, path, linked);
+    let repeated = one_inline_art(document(&session).node(second).unwrap());
+    assert_eq!(repeated.symbol, imported.symbol);
+    assert_eq!((repeated.scale, repeated.baseline_shift), (original.scale, original.baseline_shift));
+    assert_eq!(native_resource_counts(document(&session)), resources);
+    assert_original_native_art(document(&session), &before);
+}
+
+#[test]
+fn native_inline_symbol_keeps_incoming_font_and_options() {
+    use vectorcraft_doc::{InlineArt, TextRun};
+
+    let _context = FontContext::hold();
+    let dir = TempDir::new("native-inline-font");
+    let path = dir.join("inline-lettering.vectorcraft");
+    let incoming = CompositeFont::new("NativeInlineFont", "Source Sans 3", "Regular");
+    let (mut builder, source) = nested_native_source(&path, &incoming, 0);
+    let outer = only_symbol_name(&source.layers[0]);
+    let outer_art = &source.symbols.iter().find(|definition| definition.name == outer).unwrap().art;
+    let inner = only_symbol_name(outer_art);
+    let ids = document(&builder).layers[0].children().unwrap().iter().map(|node| node.id.0).collect::<Vec<_>>();
+    builder.execute("edit.clear", &json!({"ids": ids})).unwrap();
+    let made = builder.execute("text.create", &json!({"x": 10, "y": 30, "text": "X", "font": "Source Sans 3"})).unwrap();
+    let mut source = document(&builder).clone();
+    let NodeKind::Text(text) = &mut source.node_mut(NodeId(made["id"].as_u64().unwrap())).unwrap().kind else {
+        panic!("CONTROL: public text.create produces the inline holder");
+    };
+    let style = text.runs[0].style.clone();
+    assert!(!CompositeFont::same_name(&style.font_family, &incoming.name));
+    let mut inline = InlineArt::new(inner);
+    inline.scale = 1.25;
+    inline.baseline_shift = 2.0;
+    text.runs = vec![TextRun::inline(inline, style)];
+    let source = write_native(&path, &source);
+    let mut ordinary = false;
+    source.layers[0].walk(&mut |node| ordinary |= matches!(node.kind, NodeKind::SymbolInstance { .. }));
+    assert!(!ordinary, "CONTROL: no ordinary instance seeds the inline symbol dependency");
+    for linked in [false, true] {
+        assert_inline_native_roundtrip(&source, &path, &incoming, linked);
+    }
+}
+
+fn one_pattern_override(root: &Node) -> vectorcraft_doc::SymbolOverride {
+    let mut found = Vec::new();
+    root.walk(&mut |node| found.extend(node.extras().symbol_overrides.iter().cloned()));
+    assert_eq!(found.len(), 1, "CONTROL: one stored dynamic override");
+    found.pop().unwrap()
+}
+
+fn override_pattern(override_: &vectorcraft_doc::SymbolOverride) -> String {
+    use vectorcraft_color::Paint;
+
+    let Some(Paint::Pattern { pattern: fill, .. }) = &override_.fill else { panic!("CONTROL: a pattern fill override") };
+    let Some(Paint::Pattern { pattern: stroke, .. }) = &override_.stroke else { panic!("CONTROL: a pattern stroke override") };
+    assert_eq!(fill, stroke);
+    fill.clone()
+}
+
+fn assert_override_native_roundtrip(source: &Document, path: &Path, incoming: &CompositeFont, linked: bool) {
+    use vectorcraft_color::Paint;
+    use vectorcraft_engine::cmd::clipboard::Clipboard;
+
+    let original = one_pattern_override(&source.layers[0]);
+    let original_pattern = override_pattern(&original);
+    let symbol = only_symbol_name(&source.layers[0]);
+    let options = Clipboard::from_document(source).symbol_options.get(&symbol).unwrap().clone();
+    let mut target = source.clone();
+    target.composite_fonts.iter_mut().find(|font| CompositeFont::same_name(&font.name, &incoming.name)).unwrap().parts.roman.size = 125.0;
+    let mut session = Session::new();
+    session.add_document(target, None);
+    let before = document(&session).clone();
+    let first = place(&mut session, path, linked);
+    let imported = one_pattern_override(document(&session).node(first).unwrap());
+    let pattern = override_pattern(&imported);
+    assert_ne!(pattern, original_pattern, "override-only pattern art follows the incoming composite meaning");
+    let family = pattern_font_family(document(&session), &pattern);
+    assert!(!CompositeFont::same_name(&family, &incoming.name));
+    let font = CompositeFont::named(&document(&session).composite_fonts, &family).unwrap();
+    assert_eq!((&font.parts, &font.custom), (&incoming.parts, &incoming.custom));
+    let mut expected = original.clone();
+    for paint in [&mut expected.fill, &mut expected.stroke].into_iter().flatten() {
+        let Paint::Pattern { pattern: name, .. } = paint else { panic!("CONTROL: both override paints are patterns") };
+        *name = pattern.clone();
+    }
+    assert_eq!(imported, expected, "override paths, transforms, opacity and blend retain their source values");
+    let used_symbol = only_symbol_name(document(&session).node(first).unwrap());
+    assert_eq!(used_symbol, symbol, "plain base symbol still shares its unchanged art and options");
+    assert_eq!(Clipboard::from_document(document(&session)).symbol_options.get(&used_symbol), Some(&options));
+    assert_original_native_art(document(&session), &before);
+    let resources = native_resource_counts(document(&session));
+    let repeated = place(&mut session, path, linked);
+    assert_eq!(one_pattern_override(document(&session).node(repeated).unwrap()), imported);
+    assert_eq!(native_resource_counts(document(&session)), resources);
+    assert_original_native_art(document(&session), &before);
+}
+
+#[test]
+fn native_symbol_override_patterns_keep_incoming_font_meaning() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, SymbolOverride};
+    use vectorcraft_geom::Affine;
+
+    let _context = FontContext::hold();
+    let dir = TempDir::new("native-override-font");
+    let path = dir.join("override-lettering.vectorcraft");
+    let incoming = CompositeFont::new("NativeOverrideFont", "Source Sans 3", "Regular");
+    let (_builder, mut source) = nested_native_source(&path, &incoming, 1);
+    let outer = only_symbol_name(&source.layers[0]);
+    let outer_art = &source.symbols.iter().find(|definition| definition.name == outer).unwrap().art;
+    let inner = only_symbol_name(outer_art);
+    let pattern = pattern_in_symbol(&source, &inner);
+    let base = source.symbols.iter_mut().find(|definition| definition.name == inner).unwrap();
+    base.dynamic = true;
+    std::sync::Arc::make_mut(&mut base.art).appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+    std::sync::Arc::make_mut(&mut source.layers[0]).children_mut().unwrap().clear();
+    let mut instance = Node::new(source.alloc_id(), NodeKind::SymbolInstance {
+        symbol: inner.clone(), xf: Affine::translate((40.0, 40.0)) * Affine::scale(0.1),
+    });
+    instance.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+    instance.extras_mut().symbol_overrides.push(SymbolOverride {
+        path: vec![],
+        fill: Some(vectorcraft_doc::pattern::pattern_paint(&pattern)),
+        stroke: Some(Paint::Pattern { pattern, xf: Affine::scale(2.0) }),
+        opacity: Some(0.65), blend: None,
+    });
+    let base = &source.symbols.iter().find(|definition| definition.name == inner).unwrap().art;
+    let effective = vectorcraft_doc::symbol_overrides::instance_art(base, &instance);
+    let override_ = &instance.extras().symbol_overrides[0];
+    assert_eq!(Some(effective.appearance.fill_paint()), override_.fill);
+    assert_eq!(Some(effective.appearance.stroke().unwrap().paint.clone()), override_.stroke);
+    std::sync::Arc::make_mut(&mut source.layers[0]).children_mut().unwrap().push(std::sync::Arc::new(instance));
+    source.fix_next_id();
+    let source = write_native(&path, &source);
+    for linked in [false, true] {
+        assert_override_native_roundtrip(&source, &path, &incoming, linked);
     }
 }

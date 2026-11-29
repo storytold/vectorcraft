@@ -181,7 +181,7 @@ fn opened_document_art(
     // Measure and crop in this source's composite fonts, not those of the front document.
     // The existing thread-local loan restores its caller's context on every return or unwind.
     let source_fonts = l.doc.composite_fonts.clone();
-    let _source_fonts = (!source_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&source_fonts));
+    let _source_fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&source_fonts);
     // The native file does not store type's layout bounds. Measure them before cropping or
     // copying the art, so the placed group keeps the positions of aligned point type.
     for warning in crate::Session::refresh_text_bounds(&mut l.doc) {

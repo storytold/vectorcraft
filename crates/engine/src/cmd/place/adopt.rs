@@ -55,9 +55,56 @@ fn paint_refs(p: &mut Paint, f: &mut impl FnMut(Ref)) {
     });
 }
 
+/// Visit only the records the shared reader accepted, in their original order. Consuming
+/// each accepted record once also leaves ignored duplicate surfaces and capped records alone.
+fn accepted_graphic_refs<T: PartialEq>(
+    list: &mut serde_json::Value,
+    accepted: Vec<T>,
+    parse: impl Fn(&serde_json::Value) -> Option<T>,
+    f: &mut impl FnMut(Ref),
+) {
+    let Some(list) = list.as_array_mut() else { return };
+    let mut accepted = accepted.into_iter().peekable();
+    for value in list {
+        let Some(next) = accepted.peek() else { break };
+        if parse(value).as_ref() != Some(next) {
+            continue;
+        }
+        let _ = accepted.next();
+        if let Some(serde_json::Value::String(symbol)) = value.get_mut("symbol") {
+            f(Ref::Symbol(symbol));
+        }
+    }
+}
+
+/// Symbol references in accepted Graphics and Map Art records, including fill/stroke effects.
+/// Each stored name is visited once, so a rename cannot feed a second rename in the same map.
+fn appearance_graphic_refs(appearance: &mut vectorcraft_doc::Appearance, f: &mut impl FnMut(Ref)) {
+    use vectorcraft_render::effects as fx;
+
+    if fx::appearance_graphic_symbols(appearance).is_empty() {
+        return;
+    }
+    let (effects, items) = (&mut appearance.effects, &mut appearance.items);
+    for effect in effects.iter_mut().chain(items.iter_mut().flat_map(|item| item.effects_mut())) {
+        if fx::takes_graphics(&effect.id) {
+            let accepted = fx::mapped_graphics(&effect.params);
+            if let Some(list) = effect.params.get_mut(fx::GRAPHICS) {
+                accepted_graphic_refs(list, accepted, |value| fx::MappedGraphic::from_value(value).ok(), f);
+            }
+        } else if fx::takes_map_art(&effect.id) {
+            let accepted = fx::surface_maps(&effect.params);
+            if let Some(list) = effect.params.get_mut(fx::MAP_ART) {
+                accepted_graphic_refs(list, accepted, |value| fx::SurfaceMap::from_value(value).ok(), f);
+            }
+        }
+    }
+}
+
 /// Every resource reference in `n` and its descendants.
 fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
     each_mut(n, &mut |n| {
+        appearance_graphic_refs(&mut n.appearance, f);
         for it in &mut n.appearance.items {
             match it {
                 AppearanceItem::Fill(fl) => paint_refs(&mut fl.paint, f),
@@ -74,6 +121,9 @@ fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
                 for r in &mut t.runs {
                     paint_refs(&mut r.style.fill, f);
                     paint_refs(&mut r.style.stroke, f);
+                    if let Some(inline) = &mut r.inline {
+                        f(Ref::Symbol(&mut inline.symbol));
+                    }
                 }
                 if let Some(fonts) = &mut t.file_fonts {
                     fonts.map_keys(|key| f(Ref::Image(key)));
@@ -83,6 +133,14 @@ fn refs(n: &mut Node, f: &mut impl FnMut(Ref)) {
             NodeKind::PlacedDocument(pl) => f(Ref::Image(&mut pl.key)),
             NodeKind::SymbolInstance { symbol, .. } => f(Ref::Symbol(symbol)),
             _ => {}
+        }
+        if let Some(extras) = n.extras_if_any() {
+            extras
+                .symbol_overrides
+                .iter_mut()
+                .flat_map(|override_| [&mut override_.fill, &mut override_.stroke])
+                .flatten()
+                .for_each(|paint| paint_refs(paint, f));
         }
         // A color-masked image's masked pixels come along, and the key they were made from
         // follows the image's.
@@ -446,7 +504,7 @@ fn reuse_remapped_resources(
 }
 
 /// Remap only incoming users before resource equality decides whether to share or copy.
-/// Report actual family renaming so only that case needs the alias reuse phase.
+/// Report actual family renaming for the final copied-resource reuse phase.
 fn remap_composite_families(src: &Document, nodes: &mut [Node], used: &Used, brushes: &mut [Brush], plan: &CompositeImport) -> (Document, bool) {
     let mut staged = src.clone();
     let mut aliased = false;
@@ -624,7 +682,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         unshare(&mut brushes, &bru, &used.brushes, |c| dst_brushes.iter().any(|b| b.name == c));
     }
 
-    if aliased {
+    if aliased || symbols.values().any(|(_, copy)| *copy) {
         reuse_remapped_resources(dst, src, &src_brushes, &dst_brushes, &used, [&images, &swatches], [&mut symbols, &mut patterns, &mut brushes]);
     }
 
