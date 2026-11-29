@@ -1942,14 +1942,6 @@ fn get_is_file_open_cannot_probe_outside_script_scope() {
     let query = format!("vc.log(app.getIsFileOpen({p})); vc.log(app.getIsFileOpen({other}));");
     let out = log(&mut s, &query);
     assert_eq!(out, vec![json!(true), json!(false)]);
-    // Outside Windows a `\` is a character of a name: the folder and the name joined by one name
-    // another file.
-    #[cfg(not(windows))]
-    {
-        let (dir, name) = (path.parent().unwrap().to_string_lossy(), path.file_name().unwrap().to_string_lossy());
-        let joined = serde_json::to_string(&format!("{dir}\\{name}")).unwrap();
-        assert_eq!(log(&mut s, &format!("vc.log(app.getIsFileOpen({joined}));")), vec![json!(false)], "{joined}");
-    }
     // Read roots that leave out the document's file: the same path does not count.
     let elsewhere = fixture.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();

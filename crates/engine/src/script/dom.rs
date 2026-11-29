@@ -881,14 +881,13 @@ fn app_set_coords(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Undefined)
 }
 
-/// A path as `getIsFileOpen` compares it. A Windows path (any path on Windows, or one with a drive
-/// letter) has `\` and `/` alike and letters in one case; elsewhere a `\` is a character of a name.
+/// A path as `getIsFileOpen` compares it: `\` and `/` alike, and on Windows paths (a drive letter
+/// or a `\`) letters in one case.
 fn path_key(p: &str) -> String {
-    if cfg!(windows) || p.as_bytes().get(1) == Some(&b':') {
-        p.replace('\\', "/").trim_end_matches('/').to_lowercase()
-    } else {
-        p.trim_end_matches('/').to_string()
-    }
+    let windows = p.contains('\\') || p.as_bytes().get(1) == Some(&b':');
+    let p = p.replace('\\', "/");
+    let p = p.trim_end_matches('/').to_string();
+    if windows { p.to_lowercase() } else { p }
 }
 
 /// `app.redraw()`: returns without changing anything. The app draws a frame between the run's
