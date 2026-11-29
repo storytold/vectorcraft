@@ -244,6 +244,30 @@ fn script_rasterize_rejects_locked_art() {
 }
 
 #[test]
+fn script_rasterize_rejects_groups_with_locked_descendants() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let inner = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let c = rect(&mut s, 200.0, 100.0, 20.0, 20.0);
+    s.execute("select.set", &json!({"ids": [inner, c.0]})).unwrap();
+    let outer = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setProps", &json!({"id": a.0, "locked": true})).unwrap();
+    for id in [inner, outer] {
+        let before = s.active().unwrap().doc.clone();
+        let selection = s.active().unwrap().selection.objects.clone();
+        let undo = undo_steps(&s);
+        let e = s.execute("object.rasterize", &json!({"ids": [id]})).unwrap_err().to_string();
+        assert!(e.contains("locked"), "{e}");
+        assert_eq!(*s.active().unwrap().doc, *before);
+        assert_eq!(s.active().unwrap().selection.objects, selection);
+        assert_eq!(undo_steps(&s), undo);
+    }
+    refused(&mut s, "var d = app.activeDocument; d.rasterize(d.pageItems[0]);", "locked");
+    s.execute("object.setProps", &json!({"id": a.0, "locked": false})).unwrap();
+    s.execute("object.rasterize", &json!({"ids": [outer], "ppi": 72})).unwrap();
+}
+
+#[test]
 fn rasterize_rejects_explicit_art_on_a_locked_artboard() {
     let (mut s, a, b) = doc();
     s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();

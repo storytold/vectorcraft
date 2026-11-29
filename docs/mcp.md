@@ -3326,7 +3326,8 @@ through `$`:
   below the top one, throw an error. For bounds that miss all the art, `rasterize` throws an error and `imageCapture`
   writes a blank image of that area. `rasterize` takes one page item or a list of at most 10,000; an object of another
   document, one listed twice, one inside another listed one, a path of a compound path, and one that is locked or in
-  a locked layer or group or on a locked artboard throw an error, and nothing changes.
+  a locked layer or group or on a locked artboard throw an error, and nothing changes. An object containing
+  locked descendants also throws an error.
   Clip dimensions within floating-point error of a whole pixel use that whole pixel count; other fractional
   dimensions round up. `rasterize` and `imageCapture` send command warnings to the Script Console with the method name.
   `rasterize` keeps the selection, less the art it replaces. With
@@ -12095,7 +12096,7 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
 - `separateArtboards: true` also writes each artboard of `range` (`"1-3, 5"`, default `"all"`) to
   `<name>-<artboard>.<ext>` beside the file: that artboard and the art touching it. The result's `files` lists every
   file written, the master file first (without a path: `files: [{name, dataBase64}]`). 3 artboards give 4 files.
-  The save checks every destination before writing. If any destination is a directory or access is refused,
+  The save checks every destination before writing. If any destination is a directory, an existing read-only file, or access is refused,
   it leaves every file unwritten. The same check applies to EPS saves that write multiple files.
 - `includeLinked: true` keeps linked images' own pixels in the file (they stay linked), not just the previews. Linked
   images in the art of the stored brushes count as those in the layers do, and an image key that the layers or a

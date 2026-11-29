@@ -29,6 +29,37 @@ fn readonly_error_is_typed_and_other_writers_keep_their_error() {
 }
 
 #[test]
+fn readonly_sidecar_leaves_every_save_destination_unchanged() {
+    let dir = vectorcraft_testkit::TempDir::new("save-readonly-sidecar");
+    for format in ["vectorcraft", "eps"] {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 40, "height": 40, "artboards": 2})).unwrap();
+        let path = dir.join(format!("Poster.{format}")).to_string_lossy().into_owned();
+        let params = if format == "eps" { json!({"path": path, "useArtboards": true}) } else { json!({"path": path, "separateArtboards": true}) };
+        let saved = session.execute("file.saveAs", &params).unwrap();
+        let files: Vec<_> = saved["files"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
+        assert!(files.len() > 1);
+        let before: Vec<_> = files.iter().map(std::fs::read).collect::<std::io::Result<_>>().unwrap();
+        session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap();
+        let doc = session.doc().unwrap().doc.clone();
+        let sidecar = files.last().unwrap();
+        let original = std::fs::metadata(sidecar).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(sidecar, readonly).unwrap();
+        let result = session.execute("file.saveAs", &params);
+        std::fs::set_permissions(sidecar, original).unwrap();
+        let error = result.unwrap_err();
+        assert!(matches!(error, EngineError::ReadOnlyLocation(_)), "{error}");
+        for (file, bytes) in files.iter().zip(before) {
+            assert_eq!(std::fs::read(file).unwrap(), bytes, "{file}");
+        }
+        assert_eq!(*session.doc().unwrap().doc, *doc);
+        assert!(session.doc().unwrap().is_dirty());
+    }
+}
+
+#[test]
 fn readonly_failed_save_keeps_document_and_options() {
     let mut session = Session::new();
     session.execute("file.new", &json!({"width": 40, "height": 40})).unwrap();
