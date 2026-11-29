@@ -59,11 +59,12 @@
 //!   A center outside the canvas after coordinate conversion throws a `RangeError`.
 //! - Members the help pages list that are not here yet throw an error that says so, and `reflect`
 //!   leaves them out.
-//! - Assigning `hidden`, `locked`, `opacity`, `position`, `left`, `top`, `width` or `height` to an
-//!   object in a hidden or locked layer, and `zOrder()` on one, throw `Cannot edit` and change
-//!   nothing, even for the value the object has. The exception is `opacity` given the value the
-//!   object has when that changes nothing; on a graph's mark or label whose series or kind keeps
-//!   another opacity it would still change the graph, so it is refused too. Its `name` and `note`
+//! - Assigning `hidden`, `locked`, `opacity`, `blendingMode`, `position`, `left`, `top`, `width` or
+//!   `height` to an object in a hidden or locked layer, and `zOrder()` on one, throw `Cannot edit`
+//!   and change nothing, even for the value the object has. The exception is `opacity` or
+//!   `blendingMode` given the value the object has when that changes nothing; on a graph's mark or
+//!   label whose series or kind keeps another opacity or blend mode it would still change the graph,
+//!   so it is refused too. Its `name` and `note`
 //!   still change. An object that is hidden or locked itself, or is in a hidden or locked group,
 //!   takes them.
 //! - `name` and `note` take a number or a Boolean as the text `String(value)` gives.
@@ -81,6 +82,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use vectorcraft_color::BlendMode;
 use vectorcraft_geom::{Point, Rect};
 use vectorcraft_js::{
     ArgInfo, Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref, host_ref_parts,
@@ -93,6 +95,7 @@ mod colors;
 mod paths;
 mod resources;
 mod tags;
+mod text;
 mod variables;
 
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
@@ -175,6 +178,7 @@ pub(super) struct State {
     /// The swatches, symbols, styles and brushes the run's objects name ([`resources`]).
     resources: RefCell<resources::Table>,
     saving: Cell<bool>,
+    text: text::TextState,
     presets: RefCell<Vec<Vec<(String, Data)>>>,
     preset_bytes: Cell<u64>,
     preset_limit: u64,
@@ -352,7 +356,7 @@ fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo {
 }
 
 /// A member the help pages list that is not available yet: reading or assigning it throws, after
-/// the check that a document, page item or path point `this` is still there. `hasOwnProperty` is
+/// the check that a document, page item, path point or text range `this` is still there. `hasOwnProperty` is
 /// false for it, so a script that checks for the member first skips it, and `reflect` leaves it out.
 fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
     let message = format!("{class}.{name} is not available yet");
@@ -364,11 +368,14 @@ fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
             "Document" => {
                 doc_of(&h, arg(&a, 0), "Document")?;
             }
-            "PageItem" | "PathItem" => {
+            "PageItem" | "PathItem" | "TextFrame" => {
                 item_of(&h, arg(&a, 0))?;
             }
             "PathPoint" => {
                 paths::this_point(&h, &a)?;
+            }
+            "TextRange" => {
+                text::check_range(&h, arg(&a, 0))?;
             }
             _ => {}
         }
@@ -2083,6 +2090,56 @@ fn item_set_opacity(h: &Host, a: &[Data]) -> Answer {
     set_props(h, a, |_| false, json!({"opacity": now.unwrap_or(v)}))
 }
 
+/// The members of `BlendModes` with the blend mode each one names.
+const BLEND_MODES: [(&str, BlendMode); 16] = [
+    ("COLORBLEND", BlendMode::Color),
+    ("COLORBURN", BlendMode::ColorBurn),
+    ("COLORDODGE", BlendMode::ColorDodge),
+    ("DARKEN", BlendMode::Darken),
+    ("DIFFERENCE", BlendMode::Difference),
+    ("EXCLUSION", BlendMode::Exclusion),
+    ("HARDLIGHT", BlendMode::HardLight),
+    ("HUE", BlendMode::Hue),
+    ("LIGHTEN", BlendMode::Lighten),
+    ("LUMINOSITY", BlendMode::Luminosity),
+    ("MULTIPLY", BlendMode::Multiply),
+    ("NORMAL", BlendMode::Normal),
+    ("OVERLAY", BlendMode::Overlay),
+    ("SATURATIONBLEND", BlendMode::Saturation),
+    ("SCREEN", BlendMode::Screen),
+    ("SOFTLIGHT", BlendMode::SoftLight),
+];
+
+fn item_blending_mode(h: &Host, a: &[Data]) -> Answer {
+    read_item(h, a, |_, n| {
+        let name = BLEND_MODES.iter().find(|(_, m)| *m == n.blend).map_or("NORMAL", |(name, _)| name);
+        Ok(text(format!("BlendModes.{name}")))
+    })
+}
+
+/// `blendingMode = BlendModes.<MODE>`: the object's own blend mode, as `object.setProps` sets it.
+/// The mode the object already has may be assigned while its layer is hidden or locked, unless it
+/// would still replace the blend mode a graph keeps for the item's series or kind.
+fn item_set_blending_mode(h: &Host, a: &[Data]) -> Answer {
+    let mode = match arg(a, 1) {
+        Data::String(s) => s.strip_prefix("BlendModes.").and_then(|m| BLEND_MODES.iter().find(|(name, _)| *name == m)).map(|(_, mode)| *mode),
+        _ => None,
+    };
+    let mode = mode.ok_or_else(|| HostError::Type("blendingMode needs a BlendModes value".into()))?;
+    let item = this_item(h, a)?;
+    let (same, keeps_other) = with_doc(h, item.doc, |_, st| {
+        let d = &st.doc;
+        let same = d.node(item.id).is_some_and(|n| n.blend == mode);
+        let keeps_other =
+            crate::cmd::graph::series_object_opacity_differs(d, &[item.id]) || crate::cmd::graph::label_object_opacity_differs(d, &[item.id]);
+        (same, keeps_other)
+    });
+    if !same || keeps_other {
+        refuse_protected_edit(h, item)?;
+    }
+    set_props(h, a, |_| false, json!({"blend": mode.label()}))
+}
+
 fn item_selected(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     Ok(Data::Bool(with_doc(h, item.doc, |_, st| st.selection.objects.contains(&item.id))))
@@ -2598,10 +2655,13 @@ const ENUMS: &[(&str, &[&str])] = &[
 /// Adds `app`, its classes and the enumerations to `realm`; their members act for the run `link`
 /// holds.
 pub(super) fn install(realm: &mut Realm, link: &Link) -> std::result::Result<(), RunError> {
+    text::install_enums(realm)?;
     for (name, members) in ENUMS {
         let items = members.iter().map(|m| (m.to_string(), HostItem::Value(text(format!("{name}.{m}"))))).collect();
         realm.define_host_object(name, items)?;
     }
+    let blend_modes = BLEND_MODES.iter().map(|(m, _)| (m.to_string(), HostItem::Value(text(format!("BlendModes.{m}"))))).collect();
+    realm.define_host_object("BlendModes", blend_modes)?;
     variables::define_enums(realm)?;
     paths::install_enums(realm)?;
     resources::install_enums(realm)?;
@@ -2630,6 +2690,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("executeMenuCommand", method(l, app_menu_command), returns("undefined", &[("menuCommandString", "string")])),
         ("toString", class_text("Application"), returns("string", &[])),
     ]);
+    application.push(("textFonts".into(), text::app_text_fonts(l), MemberInfo { collection: true, ..typed("TextFonts") }));
     application.push(later(l, "Application", "beep"));
     let preset = {
         let l = link.clone();
@@ -2698,14 +2759,14 @@ fn classes(link: &Link) -> Vec<HostClass> {
             returns("Array", &[("point", "Array"), ("source", "CoordinateSystem"), ("destination", "CoordinateSystem")]),
         ),
         ("pageItems", get(l, doc_page_items), MemberInfo { collection: true, ..typed("PageItems") }),
+        ("textFrames", text::doc_text_frames(l), MemberInfo { collection: true, ..typed("TextFrames") }),
         ("selection", property(l, doc_selection, doc_set_selection), typed("*")),
         ("pathItems", get(l, paths::doc_path_items), MemberInfo { collection: true, ..typed("PathItems") }),
         ("views", get(l, doc_views), MemberInfo { collection: true, ..typed("Views") }),
         ("toString", method(l, doc_to_string), returns("string", &[])),
     ]);
     document.extend(resources::document_members(l));
-    document
-        .extend(["layers", "artboards", "groupItems", "textFrames", "activeLayer", "saveAs", "close"].into_iter().map(|m| later(l, "Document", m)));
+    document.extend(["layers", "artboards", "groupItems", "activeLayer", "saveAs", "close"].into_iter().map(|m| later(l, "Document", m)));
     document.extend(variables::document_members(l));
     document.push(("tags".into(), get(l, tags::doc_tags), MemberInfo { collection: true, ..typed("Tags") }));
     classes.push(class("Document", None, document, None));
@@ -2759,6 +2820,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("locked", property(l, item_locked, item_set_locked), typed("boolean")),
         ("selected", property(l, item_selected, item_set_selected), typed("boolean")),
         ("opacity", property(l, item_opacity, item_set_opacity), MemberInfo { min: Some(0.0), max: Some(100.0), ..typed("number") }),
+        ("blendingMode", property(l, item_blending_mode, item_set_blending_mode), typed("BlendModes")),
         ("position", property(l, item_position, item_set_position), typed("Array")),
         ("left", property(l, item_left, item_set_left), typed("number")),
         ("top", property(l, item_top, item_set_top), typed("number")),
@@ -2784,7 +2846,6 @@ fn classes(link: &Link) -> Vec<HostClass> {
     page_item.extend(
         [
             "artworkKnockout",
-            "blendingMode",
             "isIsolated",
             "layer",
             "pixelAligned",
@@ -2805,7 +2866,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     );
     page_item.extend(variables::page_item_members(l));
     classes.push(class("PageItem", None, page_item, None));
-    classes.extend(ITEM_CLASSES.iter().map(|c| {
+    classes.extend(ITEM_CLASSES.iter().filter(|c| **c != "TextFrame").map(|c| {
         let mut members = match *c {
             "PathItem" => paths::path_item_members(l),
             "SymbolItem" => resources::symbol_item_members(l),
@@ -2817,6 +2878,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     classes.extend(paths::classes(l));
     classes.extend(colors::classes(l));
     classes.extend(resources::classes(l));
+    classes.extend(text::classes(l));
     classes.extend(variables::classes(l));
     classes.push(class(
         "Layer",
