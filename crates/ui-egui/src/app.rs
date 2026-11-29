@@ -673,6 +673,17 @@ impl VectorcraftApp {
                 self.handle_input(&ctx);
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
+                // What the canvas, a panel, a dialog or a window key changed in this pass reaches
+                // the plug-ins that react to it now, since an idle app draws no further frame; a
+                // line a handler wrote shows in the next one. The handlers' time counts toward the
+                // frame-time sample of a pass egui presents.
+                let t0 = monotonic_ms();
+                if !self.session.script_running() && self.deliver_plugin_events() {
+                    ctx.request_repaint();
+                }
+                if !ctx.will_discard() {
+                    self.perf.frame_ms += monotonic_ms() - t0;
+                }
             })
         }) {
             self.session.set_replaying(false);
@@ -757,12 +768,6 @@ impl VectorcraftApp {
         // A command run by a menu, panel or dialog in this pass may have queued its text copy
         // after the input. Publish it now: an idle web host may have no further frame to run it in.
         self.flush_clipboard_out();
-        // What the canvas, a panel or a dialog changed in this pass reaches the plug-ins that react
-        // to it now, since an idle app draws no further frame; a line a handler wrote shows in the
-        // next one.
-        if !self.session.script_running() && self.deliver_plugin_events() {
-            ctx.request_repaint();
-        }
         crate::cursors::request_busy(self, &ctx);
         // A pass egui will discard and rerun is not a presented frame: it must not become the
         // frame-time sample, and it must not issue a capture of what it drew.

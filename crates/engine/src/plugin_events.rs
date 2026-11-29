@@ -281,10 +281,12 @@ impl Session {
         }
     }
 
-    /// At the end of a script's run. When the run failed (`kept` false), drops the waiting
-    /// `document.opened` events its commands queued, since the documents they opened were discarded
-    /// with its working copy. Its saves stay, since the files they wrote stay written, and so do the
-    /// events of documents a frontend opened while the run was paused.
+    /// At the end of a script's run. The opens and saves its commands queued wait until then, also
+    /// through deliveries between its slices ([`Session::deliver_plugin_events`]). When the run
+    /// failed (`kept` false), drops the waiting `document.opened` events its commands queued, since
+    /// the documents they opened were discarded with its working copy. Its saves stay, since the
+    /// files they wrote stay written, and so do the events of documents a frontend opened while the
+    /// run was paused. The next delivery gives what is left in the order it was queued.
     pub(crate) fn plugin_events_script_ended(&mut self, kept: bool) {
         if !kept {
             self.plugin_events.pending.retain(|p| !(p.by_script && p.event == Event::DocumentOpened));
@@ -375,7 +377,15 @@ impl Session {
         // as it was found.
         let depth = self.depth;
         self.depth += 1;
+        // An open or a save a running script queued waits for the end of the run
+        // ([`Session::plugin_events_script_ended`]), also when a frontend delivers between its
+        // slices: a run that fails discards the documents it opened.
+        let mut held = VecDeque::new();
         while let Some(p) = self.plugin_events.pending.pop_front() {
+            if p.by_script {
+                held.push_back(p);
+                continue;
+            }
             if !p.event.outlives_document() && !self.docs.iter().any(|d| d.uid == p.document) {
                 continue;
             }
@@ -385,6 +395,10 @@ impl Session {
                 }
                 self.run_handler(plugin, &p);
             }
+        }
+        // The held events are older than any a handler's calls queued meanwhile.
+        while let Some(p) = held.pop_back() {
+            self.plugin_events.pending.push_front(p);
         }
         self.depth = depth;
         self.plugin_events.dispatching = false;

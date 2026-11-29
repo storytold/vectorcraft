@@ -873,14 +873,18 @@ or the document's contents.
   leaves the document as it was (a Layer Options that sets the name it had). Installing a plug-in hands it no past
   events, also none that were waiting for the next delivery when it was installed. A change made to a document opened
   or created since the last delivery is an event at the next one, after that document's `document.opened`.
-- Changes between two deliveries are one event with the state they ended with. The desktop app delivers in each
-  frame, after the work that finished in the background and again at the end of the frame, after the canvas, panels
-  and dialogs have run, so a burst of selection changes in one frame is one `selection.changed` and an idle window does
+- The selection changes of one document between two deliveries are one `selection.changed` with the state they ended
+  with, and its layer changes are one `layer.changed`; each document's events are separate. The desktop app delivers
+  in each frame, after the work that finished in the background and again at the end of the frame, after the canvas,
+  panels, dialogs and window keys have run, so a burst of selection changes in one frame is one `selection.changed` and an idle window does
   not hold an event back. Requests through the control channel, and through MCP in remote mode, run in the desktop app
   and are delivered by the frame too, and several of them can run in one frame. `vectorcraft-cli` and headless MCP
   deliver after each request, also one that fails: a save in a `command.batch` whose later step fails still gives its
   `document.saved`. Opens and saves are each their own event, in order, and are delivered even when the
-  document closed before the delivery. At most 32 events wait; past that the oldest is dropped.
+  document closed before the delivery. The opens and saves of a running script wait until its run ends, also
+  through any delivery between its slices. The desktop app does not deliver while a script runs; a frontend that
+  does can give its own opens and saves made while the run was paused before the script's earlier ones. A run that fails gives its saves and none of its opens. At most 32
+  events wait; past that the oldest is dropped.
 - A handler only reads. VectorCraft applies nothing it returns, and it is outside any undo step. With `commands` and a
   `commandAllowlist`, it may [call](#command-calls) these commands, when the allowlist also names them, on the active
   document: `dataset.list`, `graphicStyle.list`, `guide.list`, `image.info`, `object.blend.info`, `swatch.list`,

@@ -371,6 +371,50 @@ fn a_failed_script_gives_its_save_but_not_its_open() {
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
+/// A delivery between a script's slices, as a frontend makes one for a command it runs while the
+/// script is paused, gives the frontend's open but holds the open and the save the script queued
+/// until the run ends: the run fails, so its open is never given, and its save is given after it.
+#[test]
+fn a_delivery_between_script_slices_holds_the_script_events() {
+    let id = "test.events.between_slices";
+    let mut s = session();
+    let doc = s.doc().unwrap().uid;
+    install(&mut s, id, r#"["document.saved","document.opened"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    s.plugin_event_frames = true;
+    let dir = std::env::temp_dir().join(format!("vectorcraft-engine-plugin-events-between-slices-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    run(&mut s, "document.save", json!({"path": dir.join("between-slices.vectorcraft").to_string_lossy()}));
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id), [json!({"type": "document.saved", "document": doc})]);
+    let data = run(&mut s, "document.serialize", json!({}))["dataBase64"].as_str().unwrap().to_string();
+
+    s.script_frames = true;
+    let source = format!(
+        "vc.run('document.save', {{}}); vc.run('document.open', {{name: 'b.vectorcraft', dataBase64: '{data}'}}); \
+         for (var i = 0; i < 3000000; i++) {{}} throw new Error('stop');"
+    );
+    assert_eq!(run(&mut s, "script.run", json!({"source": source, "name": "t.js"}))["running"], true);
+    assert!(s.script_pump().is_none(), "paused after its first slice");
+    let bytes = vectorcraft_format::base64_decode(&data).unwrap();
+    let index = crate::cmd::fileio::open_bytes(&mut s, "front.vectorcraft", &bytes, None).unwrap()["index"].as_u64().unwrap();
+    let front = s.documents()[index as usize].uid;
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id), [json!({"type": "document.opened", "document": front})], "only the frontend's open, while the run is paused");
+    let mut slices = 0;
+    let r = loop {
+        slices += 1;
+        assert!(slices < 100_000, "the script ends");
+        if let Some(r) = s.script_pump() {
+            break r;
+        }
+    };
+    assert!(r.is_err(), "the script threw");
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id), [json!({"type": "document.saved", "document": doc})], "the script's save, and not its open");
+    std::fs::remove_dir_all(&dir).ok();
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
 /// A `selection.changed` event of a plug-in without `doc.read` gives the count and no ids; one
 /// with it lists the selected ids.
 #[test]

@@ -1065,6 +1065,39 @@ fn a_change_made_in_a_ui_pass_is_delivered_in_that_pass() {
     app.run("plugin.remove", json!({"id": id})).unwrap();
 }
 
+/// Escape leaving isolation mode restores the selection from before entry after the window's
+/// panels and dialogs are drawn; the plug-in that reacts to `selection.changed` is still given the
+/// change in that pass.
+#[test]
+fn a_selection_a_window_key_changes_is_delivered_in_that_pass() {
+    let mut app = app();
+    app.session.allow_plugin_grants_from_requests();
+    let id = "test.UI.window_key_events";
+    let grant = json!(["progress", "events"]);
+    let manifest = format!(r#"{{"id":"{id}","name":"Key Events","kind":"filter","api":2,"permissions":{grant},"events":["selection.changed"]}}"#);
+    let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true})).unwrap();
+    let a = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let b = app.run("shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    let g = app.run("object.group", json!({})).unwrap()["id"].clone();
+    app.run("object.isolate", json!({"id": g})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    super::synthetic::key_frame(&mut app, &ctx, vec![]);
+    super::synthetic::key_frame(&mut app, &ctx, vec![]);
+    app.session.deliver_plugin_events();
+    let _ = app.session.take_plugin_event_notices();
+    let before = app.session.doc().unwrap().selection.objects.clone();
+    let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    super::synthetic::key_frame(&mut app, &ctx, vec![esc]);
+    assert_ne!(app.session.doc().unwrap().selection.objects, before, "Escape left isolation and restored the selection");
+    app.session.deliver_plugin_events();
+    let left: Vec<String> = app.session.take_plugin_event_notices().into_iter().filter(|n| n.plugin == id).map(|n| n.text).collect();
+    assert!(left.is_empty(), "delivered in the pass of the key, not later: {left:?}");
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// The approval names a plug-in whose manifest translates its name in the UI language and also
 /// gives the manifest's own name, both escaped; a language without a translation shows the
 /// manifest's name alone. What OK installs stays bound to the id and hash shown.
