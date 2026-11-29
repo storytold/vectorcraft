@@ -264,10 +264,7 @@ fn script_rasterize_logs_a_missing_image_warning() {
     let id = super::menucmds::place_undecodable_png(&mut s);
     let out = run(&mut s, "var d = app.activeDocument; vc.log(d.rasterize(d.pageItems[0]).typename);").unwrap();
     let lines = out["console"]["lines"].as_array().unwrap();
-    assert!(
-        lines.iter().filter_map(Value::as_str).any(|s| s.starts_with("rasterize: ") && s.contains("couldn't be decoded")),
-        "{out}"
-    );
+    assert!(lines.iter().filter_map(Value::as_str).any(|s| s.starts_with("rasterize: ") && s.contains("couldn't be decoded")), "{out}");
     assert_eq!(out["log"], json!(["RasterItem"]));
     assert!(s.active().unwrap().doc.node(id).is_none());
 }
@@ -280,10 +277,7 @@ fn image_capture_logs_a_missing_image_warning() {
     let before = s.active().unwrap().doc.clone();
     let out = run_file(&mut s, &base, &format!("app.activeDocument.imageCapture(new File({}));", quoted(&dir.join("capture.png")))).unwrap();
     let lines = out["console"]["lines"].as_array().unwrap();
-    assert!(
-        lines.iter().filter_map(Value::as_str).any(|s| s.starts_with("imageCapture: ") && s.contains("couldn't be decoded")),
-        "{out}"
-    );
+    assert!(lines.iter().filter_map(Value::as_str).any(|s| s.starts_with("imageCapture: ") && s.contains("couldn't be decoded")), "{out}");
     assert!(dir.join("capture.png").is_file());
     assert!(s.active().unwrap().doc.node(id).is_some());
     assert_eq!(*s.active().unwrap().doc, *before);

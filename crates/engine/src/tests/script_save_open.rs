@@ -106,10 +106,7 @@ fn scripted_file_writes_log_command_warnings() {
         assert!(path.is_file(), "{method}");
         let prefix = format!("{method}: ");
         let lines = out["console"]["lines"].as_array().unwrap();
-        assert!(
-            lines.iter().filter_map(Value::as_str).any(|s| s.starts_with(&prefix) && s.contains("couldn't be decoded")),
-            "{method}: {out}"
-        );
+        assert!(lines.iter().filter_map(Value::as_str).any(|s| s.starts_with(&prefix) && s.contains("couldn't be decoded")), "{method}: {out}");
         let _ = std::fs::remove_dir_all(base);
     }
 }
