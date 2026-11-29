@@ -1574,9 +1574,10 @@ mod tests {
 
         let mut p = PanelHarness::new(app, appearance_and_styles);
         let hold = |p: &mut PanelHarness| {
-            // The thumbnail is the first part of the object row, at its start.
+            // The thumbnail is the first part of the object row, after the empty disclosure column that lines the row's
+            // label up with the Stroke and Fill labels.
             let row = p.rect("Rectangle: Drop Target");
-            let (from, to) = (row.left_center() + egui::vec2(14.0, 0.0), p.rect("Drop Target").center());
+            let (from, to) = (row.left_center() + egui::vec2(34.0, 0.0), p.rect("Drop Target").center());
             p.drag_hold_between(from, to);
             let carried = drag::active::<PanelDrag>(p.ctx());
             assert!(

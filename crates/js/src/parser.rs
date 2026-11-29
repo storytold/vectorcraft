@@ -176,6 +176,12 @@ impl<'s> Parser<'s> {
         Ok(parser)
     }
 
+    /// Allows `new.target` at the top of the source: eval code run inside a function.
+    pub(crate) fn with_new_target(mut self) -> Self {
+        self.supers.new_target = self.es2015;
+        self
+    }
+
     pub(crate) fn parse_program(mut self) -> Result<(Program, Vec<Token>)> {
         let body = self.parse_body(false)?;
         if self.tok.kind != TokenKind::Eof {
