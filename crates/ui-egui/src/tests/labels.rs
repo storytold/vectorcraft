@@ -34,6 +34,7 @@ pub(crate) fn shapes_text(out: &egui::FullOutput) -> String {
                 out.push('\n');
             }
             Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            Shape::PaintChunk(shapes) => shapes.iter().for_each(|clipped| collect(&clipped.shape, out)),
             _ => {}
         }
     }
