@@ -20,7 +20,7 @@ use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamKind};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::ContentPainterCx;
-use craft::ui::runtime::env::{Env, UnitKind};
+use craft::ui::runtime::env::{Env, LengthUnits, UnitKind};
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::style::DataColor;
 use craft::ui::text::NumberField;
@@ -50,13 +50,23 @@ const MAP_SYMBOL: &str = "mapSymbol";
 /// The Map Art page's rows of the shown surface's map: views of `mapArt`, never effect parameters.
 pub(super) const MAP_ROWS: [&str; 6] = [MAP_SYMBOL, MAP_KEYS[0], MAP_KEYS[1], MAP_KEYS[2], MAP_KEYS[3], MAP_KEYS[4]];
 
-/// The unit shown after a 3D length row, whose slider shows the number of points it holds: the general `unit` when
-/// that counts the same number (points, or pixels at 72 per inch), and points otherwise.
-pub(super) fn length_unit(unit: Unit) -> UnitKind {
-    match crate::canvas::rulers::unit_kind(unit) {
-        UnitKind::Pixels => UnitKind::Pixels,
-        _ => UnitKind::Points,
-    }
+/// The lengths of a 3D length row: stored in points and shown in the general `unit` (a pixel is a point, as the rulers
+/// count it), a bare number read as Numbers Without Units Are Points (`bare_points`) says.
+pub(super) fn length_units(unit: Unit, bare_points: bool) -> LengthUnits {
+    crate::fields::bare_points(LengthUnits::new(UnitKind::Points, crate::canvas::rulers::unit_kind(unit), 72.0), bare_points)
+}
+
+/// `row`, a range row of points with no decimals set, as a length shown in `lengths.shown`. Without set decimals the
+/// field keeps the shown unit's own places and step, and the points are kept unrounded, so a value typed in
+/// millimeters or inches reads back as typed.
+pub(super) fn as_length(row: Param, lengths: LengthUnits) -> Param {
+    row.unit(lengths.shown).length(lengths)
+}
+
+/// A length row over `range` points with the effect's default, shown as [`as_length`] says.
+fn length_row(effect: &str, key: &str, label: &'static str, range: (f64, f64), lengths: LengthUnits) -> Param {
+    let default = vectorcraft_effects::default_params(effect).and_then(|p| p.get(key).and_then(Value::as_f64)).unwrap_or(range.0);
+    as_length(Param::new(key, label, ParamKind::range(range.0, range.1, default, SliderScale::Linear)).resettable(), lengths)
 }
 
 /// Where the rows show: the 3D and Materials panel marks its fields with `__panel`.
@@ -120,15 +130,15 @@ fn map_art_button(fields: &DialogFields) -> Option<Param> {
 /// Extrude & Bevel (Classic)'s Object page: depth and cap, then the bevel: its shape (a custom one included), its
 /// height and whether it is added around the shape or carved into it.
 pub(crate) fn object_params(data: &Data, fields: &DialogFields, effect: &str) -> Vec<Param> {
-    let unit = Some(length_unit(data.unit));
+    let lengths = length_units(data.unit, data.bare_points);
     let shaped: Vec<&str> = options_of(effect, "bevel").into_iter().map(|(value, _)| value).filter(|v| *v != "none").collect();
     let mut rows = vec![
         Param::section(tl!("Object")),
-        range_row(effect, "depth", tl!("Depth"), (0.0, 2000.0), unit, 1),
+        length_row(effect, "depth", tl!("Depth"), (0.0, 2000.0), lengths),
         cap_row(effect),
         Param::section(c3("Bevel")),
         bevel_row(data, CLASSIC_EXTRUDE, place_of(fields)),
-        range_row(effect, "bevelHeight", tl!("Height"), (1.0, 100.0), unit, 1).enabled_when_in("bevel", shaped.clone()),
+        length_row(effect, "bevelHeight", tl!("Height"), (1.0, 100.0), lengths).enabled_when_in("bevel", shaped.clone()),
         toggle_row(effect, "bevelInside", tl!("Bevel Inside")).enabled_when_in("bevel", shaped),
     ];
     rows.extend(map_art_button(fields));
@@ -141,7 +151,7 @@ pub(crate) fn revolve_params(data: &Data, fields: &DialogFields, effect: &str) -
         Param::section(tl!("Object")),
         range_row(effect, "angle", tl!("Angle"), (0.0, 360.0), Some(UnitKind::Degrees), 1),
         cap_row(effect),
-        range_row(effect, "offset", tl!("Offset"), (0.0, 1000.0), Some(length_unit(data.unit)), 1),
+        length_row(effect, "offset", tl!("Offset"), (0.0, 1000.0), length_units(data.unit, data.bare_points)),
         choice_row(effect, "edge", tl!("Axis side")),
     ];
     rows.extend(map_art_button(fields));
@@ -505,7 +515,7 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
     let flat_row = flat.clone();
     rows.push(Param::custom("__mapFlat", "", move |ui, fields, _| flat_view(ui, fields, &flat_row)).full_width());
     if let Some(m) = &map {
-        let unit = Some(length_unit(data.unit));
+        let lengths = length_units(data.unit, data.bare_points);
         let values = [m.x, m.y, m.scale_x, m.scale_y, m.rotation];
         let labels = ["X", "Y", tl!("Horizontal Scale"), tl!("Vertical Scale"), tl!("Rotation")];
         let bounds = [
@@ -515,14 +525,14 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
             GRAPHIC_SCALE_RANGE,
             (-360.0, 360.0),
         ];
-        let kinds = [unit, unit, Some(UnitKind::Percent), Some(UnitKind::Percent), Some(UnitKind::Degrees)];
+        // X and Y are lengths in points; the scales are shares and the rotation an angle.
+        let kinds = [None, None, Some(UnitKind::Percent), Some(UnitKind::Percent), Some(UnitKind::Degrees)];
         for i in 0..MAP_KEYS.len() {
-            let row = Param::new(MAP_KEYS[i], labels[i], ParamKind::range(bounds[i].0, bounds[i].1, values[i], SliderScale::Linear))
-                .decimals(2)
-                .on_set(set_map_value);
+            let row =
+                Param::new(MAP_KEYS[i], labels[i], ParamKind::range(bounds[i].0, bounds[i].1, values[i], SliderScale::Linear)).on_set(set_map_value);
             rows.push(match kinds[i] {
-                Some(kind) => row.unit(kind),
-                None => row,
+                Some(kind) => row.decimals(2).unit(kind),
+                None => as_length(row, lengths),
             });
         }
     }
