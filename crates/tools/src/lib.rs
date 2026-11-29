@@ -88,6 +88,11 @@ pub enum Overlay {
     /// the dash pattern: the pieces of one line, each starting where the one before it ends, dash
     /// as the whole line does.
     SharedPath { path: std::sync::Arc<BezPath>, color: [u8; 3], width: f32, dash: Option<f64> },
+    /// Thin solid outlines of many objects in one color (the objects Global Edit takes). Later calls
+    /// return the same `paths` with the same `revision` for as long as the outlines do not change, and
+    /// a new `revision` when they do. The host strokes them again only when `revision` or the view
+    /// changes.
+    Outlines { paths: std::sync::Arc<[BezPath]>, color: [u8; 3], revision: u64 },
     /// A line segment (smart guide, handle line).
     Line { a: Point, b: Point, color: [u8; 3], dashed: bool },
     /// An anchor square: filled = selected.

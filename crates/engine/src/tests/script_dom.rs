@@ -1787,6 +1787,29 @@ fn wrappers_go_stale_after_delete_and_undo() {
     assert!(e.contains("Stale page item"), "{e}");
 }
 
+/// A setter on a removed item reports the stale item before it checks the value it was given.
+#[test]
+fn setters_on_a_stale_item_report_it_before_a_bad_value() {
+    let (mut s, _, _) = doc();
+    for set in [
+        "name = {}",
+        "note = {}",
+        "hidden = 'x'",
+        "locked = 'x'",
+        "opacity = 500",
+        "blendingMode = 'x'",
+        "selected = 'x'",
+        "position = 'x'",
+        "left = 'x'",
+        "top = 'x'",
+        "width = -1",
+        "height = -1",
+    ] {
+        let e = failure(&mut s, &format!("var i = app.activeDocument.pageItems[0].duplicate(); i.remove(); i.{set};"));
+        assert!(e.contains("Stale page item"), "{set}: {e}");
+    }
+}
+
 /// File › Revert loads objects with the ids they were saved with: an object or a layer read before
 /// the revert does not name the loaded one.
 #[test]
