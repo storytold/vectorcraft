@@ -1136,7 +1136,14 @@ mod tests {
         app.run("swatch.new", json!({"name": name, "color": "#ff0000"})).unwrap();
         let source = app.session.active().unwrap();
         let paint = source.doc.swatch(name).unwrap().paint.clone();
-        let rows = SwatchRows { document: source.uid, grabbed: name.into(), names: vec![name.into()], groups: false, unlinked_process_color: true };
+        let rows = SwatchRows {
+            document: source.uid,
+            grabbed: name.into(),
+            names: vec![name.into()],
+            groups: false,
+            unlinked_process_color: true,
+            held: Default::default(),
+        };
         let drag = PanelDrag::Paint { paint: paint.clone(), params: json!({"swatch": name}), rows: Some(rows), library: None };
         app.run("swatch.edit", json!({"name": name, "color": "#ff8800"})).unwrap();
         drop_paint(&mut app, Well::Primary, &drag);
@@ -1164,8 +1171,14 @@ mod tests {
                 app.run("swatch.new", json!({"name": name, "color": "#ff0000", "global": true, "spot": spot})).unwrap();
                 let source = app.session.active().unwrap();
                 let paint = source.doc.swatch(name).unwrap().paint.clone();
-                let rows =
-                    SwatchRows { document: source.uid, grabbed: name.into(), names: vec![name.into()], groups: false, unlinked_process_color: false };
+                let rows = SwatchRows {
+                    document: source.uid,
+                    grabbed: name.into(),
+                    names: vec![name.into()],
+                    groups: false,
+                    unlinked_process_color: false,
+                    held: Default::default(),
+                };
                 let drag = PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None };
                 if different_drawing {
                     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
@@ -1226,6 +1239,8 @@ mod tests_color_wheel;
 mod tests_color_wheel_box;
 #[cfg(test)]
 mod tests_color_wheel_contrast;
+#[cfg(test)]
+mod tests_color_wheel_contrast_lines;
 #[cfg(test)]
 mod tests_color_wheel_document_colors;
 #[cfg(test)]

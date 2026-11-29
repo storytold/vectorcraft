@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 
 use craft::behavior::overlay::{Align, Side};
 use craft::behavior::{ColumnKey, ColumnWidth, CopyKeys, DisplayOrder, EditEvent, IconId, ItemSource, Selection};
-use craft::theme::Srgba;
+use craft::theme::{ControlSize, Srgba};
 use craft::ui::buttons::{Button, ButtonOutput};
 use craft::ui::choice::{Swatch, SwatchOutput};
 use craft::ui::contract::overlay::{Anchor, Place};
@@ -876,7 +876,8 @@ fn item_row<'r>(cx: &'r RowCx<'_>, key: RowKey, i: usize) -> ListRow<'r> {
 }
 
 /// The well of a fill (`fill`) or stroke row, named for it: `paint` as its face, its colour (a solid paint's) as its
-/// value.
+/// value. The well is a small control, so it stands inside its control-high row and the wells of neighboring rows do
+/// not touch.
 fn paint_swatch(fill: bool, paint: &Paint) -> Swatch {
     let color = paint.color().map_or(Srgba::BLACK, |c| {
         let [r, g, b] = c.to_rgb();
@@ -885,6 +886,7 @@ fn paint_swatch(fill: bool, paint: &Paint) -> Swatch {
     let row = if fill { tl!("Fill") } else { tl!("Stroke") };
     Swatch::new(crate::i18n::fmt(tl!("{row} swatch"), &[("row", row)]), color)
         .face(paint_preview::rect_face(paint))
+        .size(ControlSize::Sm)
         .tooltip(tl!("Click to choose a swatch, Shift-click to mix a colour"))
 }
 
