@@ -2840,11 +2840,12 @@ other files through `$`:
 - `app` is the application object the help page https://ai-scripting.docsforadobe.dev/jsobjref/Application/
   describes: `app.documents`, `app.activeDocument` (assigning an open document makes it the active one),
   `app.selection` (assigning it sets the active document's selection), `app.coordinateSystem`,
-  `app.redraw()`, `app.undo()` and `app.redo()`, which run `edit.undo` and `edit.redo` in the active
-  document and so reach only the steps the run made. The run still ends as one undo step. `app.undo()` and
-  `app.redo()` with no such step change nothing, and with no document open they throw `No active document`
-  (VectorCraft's own rules).
-  `app.getIsFileOpen(path)` and `app.executeMenuCommand(name)`. `executeMenuCommand` runs the command of a menu item
+  `app.redraw()`, `app.undo()`, `app.redo()`,
+  `app.getIsFileOpen(path)` and `app.executeMenuCommand(name)`. `app.redraw()` returns without changing
+  anything. `app.undo()` and `app.redo()` run `edit.undo` and `edit.redo` in the active document and reach
+  only the steps the run made; with no such step they change nothing, and with no document open they throw
+  `No active document` (VectorCraft's own rules). After a run that succeeds, each document that was open
+  before it, is still open and whose content changed has one new undo step. `executeMenuCommand` runs the command of a menu item
   on the active document, as the type definitions at https://www.indesignjs.de/indesignapi/illustrator/illustrator.d.ts
   describe the method, and takes these names from the list at
   https://community.adobe.com/questions-652/a-list-of-illustrator-menu-commands-we-can-call-from-javascript-769510:
