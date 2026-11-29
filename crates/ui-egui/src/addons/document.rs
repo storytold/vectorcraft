@@ -97,6 +97,7 @@ fn flood_params(fields: &DialogFields) -> Value {
 pub(crate) fn open_flood_fill(app: &mut VectorcraftApp) -> Result<Value, String> {
     let board = app.view().map_or(0, |v| v.artboard);
     let fill = &app.session.paint.fill;
+    let no_current_fill = fill.is_none();
     let color = fill.color().map_or(GRAY, |c| c.to_rgb().map(|v| v.clamp(0.0, 1.0)));
     let fields = DialogFields::from_pairs([
         ("artboards", FieldValue::Text("active".into())),
@@ -121,6 +122,8 @@ pub(crate) fn open_flood_fill(app: &mut VectorcraftApp) -> Result<Value, String>
             Some(tl!("Use at most 255 characters for the layer name."))
         } else if layer_clips.get(name) == Some(&true) {
             Some(tl!("The layer holds a clipping mask."))
+        } else if no_current_fill && fields.text("fill") == Some("current") {
+            Some(tl!("There is no current fill."))
         } else {
             None
         };

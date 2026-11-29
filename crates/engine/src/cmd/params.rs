@@ -1089,6 +1089,9 @@ pub fn check_params(id: &str, params: &Value) -> Result<()> {
 /// `command.batch` or `action.batch` step aren't checked (running it reports that), however deep they go.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     let Some(spec) = find_command(id) else { return Ok(()) };
+    if id == "addon.document.floodFillArtboards" && !params.is_null() && !params.is_object() {
+        return Err(bad(id, "params must be an object or null"));
+    }
     if let ("effect.apply" | "appearance.addEffect", Some(effect), Some(given)) =
         (id, super::effectcmd::requested_effect(params), params.get("params"))
     {

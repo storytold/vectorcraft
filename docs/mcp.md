@@ -17518,10 +17518,12 @@ colors the paint commands take (`#rrggbbaa` and `#rgba` are refused, as is a com
 (in a Flood Fill preview, the fill the preview began with; in a batch step, the live fill after preceding steps), and a current fill of None is an error. The rectangles go on top of the top-level layer named `layer` (`Flood Fill` by
 default, trimmed and nonempty, at most 255 characters after trimming), which is made at the bottom of the layers when the document has none. A destination layer that holds a clipping mask is rejected before any edit. A layer that
 already exists keeps its lock and visibility. The rectangles are selected unless that layer is locked or hidden, and
-the current layer stays as it was. Null and values of the wrong type are errors; the command is refused while an
-opacity mask is edited. The desktop app's Flood Fill Artboards… dialog picks the active artboard or all of them, the
+the current layer stays as it was. Params must be an object or null (omitted options). Null option values and values
+of the wrong type are errors. The command is refused while a symbol, pattern or opacity mask is edited.
+The desktop app's Flood Fill Artboards… dialog picks the active artboard or all of them, the
 current fill or a color, and the layer, and previews on the canvas. The dialog disables OK for an empty or overlong
-trimmed layer name. → `{ids: [rectangle id…], layer, created}`
+trimmed layer name, a destination layer that holds a clipping mask, or Current Fill when there is no current fill.
+→ `{ids: [rectangle id…], layer, created}`
 
 ```json
 {"name":"run_command","arguments":{"command":"addon.document.floodFillArtboards","params":{}}}

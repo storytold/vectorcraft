@@ -24,6 +24,12 @@ const MAX_NAME: usize = 255;
 pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let d = &st.doc;
+    if d.symbol_edit.is_some() {
+        return Err(bad(COMMAND, "finish editing the symbol before filling artboards"));
+    }
+    if d.pattern_edit.is_some() {
+        return Err(bad(COMMAND, "finish editing the pattern before filling artboards"));
+    }
     if d.artboards.is_empty() {
         return Err(bad(COMMAND, "the document has no artboards"));
     }

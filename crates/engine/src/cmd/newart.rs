@@ -235,6 +235,12 @@ impl Session {
         if matches!(&self.defaults_only_ran, Some(Some(ran)) if *ran == source) {
             return;
         }
+        if self.previewing
+            && let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
+            && it.selection.is_empty()
+        {
+            it.inherited_preview_paint = true;
+        }
         let NewArtSource { appearance, opacity, blend, style, .. } = source;
         let kept_fill = fill.then(|| self.paint.fill.clone());
         let kept_stroke = stroke.then(|| (self.paint.stroke.clone(), self.paint.stroke_width));

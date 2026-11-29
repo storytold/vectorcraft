@@ -549,6 +549,7 @@ impl Session {
             tool: false,
             paint,
             used_defaults_only: false,
+            inherited_preview_paint: false,
             preview_paint: None,
             color_mode_paints: None,
             tool_paints: false,
@@ -577,7 +578,7 @@ impl Session {
         // preview starts from the colors the interaction began with; so does a preview with
         // `defaultsOnly: true`, and one after it.
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
-        let inherits = !self.prefs.new_art_basic;
+        let new_art_basic = self.prefs.new_art_basic;
         let (paint, restore_paint) = {
             let menu = self.menu.clone();
             let st = self.doc_mut()?;
@@ -599,8 +600,10 @@ impl Session {
                 || it.used_defaults_only
                 || it.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
                 || it.color_mode_paints.is_some()
-                || (inherits && it.preview.is_some() && it.selection.is_empty());
+                || it.inherited_preview_paint
+                || (!new_art_basic && it.selection.is_empty() && it.preview.is_some() && cmd.starts_with("paint."));
             let paint = it.paint.clone();
+            it.inherited_preview_paint = false;
             it.preview_paint = None;
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
@@ -772,7 +775,6 @@ impl Session {
         // With New Art Has Basic Appearance off, a preview that selected new art from an empty
         // selection gave that art's appearance to the new-art paints; after the undo nothing is
         // selected to take them from, so the cancel puts back the paints the interaction began with.
-        let inherits = !self.prefs.new_art_basic;
         if let Some(paint) = self
             .active()
             .and_then(|st| st.interaction.as_ref())
@@ -782,7 +784,8 @@ impl Session {
                     || it.used_defaults_only
                     || it.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
                     || it.color_mode_paints.is_some()
-                    || (inherits && it.preview.is_some() && it.selection.is_empty())
+                    || it.inherited_preview_paint
+                    || (!self.prefs.new_art_basic && it.preview.is_some() && it.selection.is_empty())
             })
             .map(|it| it.paint.clone())
         {

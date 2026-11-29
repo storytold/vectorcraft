@@ -399,6 +399,28 @@ fn flood_fill_rejects_a_layer_with_a_clipping_mask_and_keeps_the_dialog_open() {
 }
 
 #[test]
+fn flood_fill_current_fill_without_a_fill_keeps_the_dialog_open() {
+    let mut app = boards();
+    app.run("paint.setFill", json!({"none": true})).unwrap();
+    let before = app.session.doc().unwrap().history.undo.len();
+    click(&mut app, "Flood Fill Artboards…");
+    let id = host::dialog_id(&app);
+    host::set(&app, id, "layer", json!("Paper"));
+    host::set(&app, id, "fill", json!("current"));
+    assert!(!host::confirm(&app, id));
+    host::frame(&mut app);
+    assert!(app.any_dialog_open());
+    assert_eq!(host::read(&app, id, |f| f.text("layer").map(str::to_owned)), Some("Paper".to_owned()));
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), before);
+    host::set(&app, id, "fill", json!("color"));
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    assert!(!app.any_dialog_open());
+    assert_eq!(layer_names(&app)[0], "Paper");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), before + 1);
+}
+
+#[test]
 fn flood_fill_opens_on_color_without_a_fill_and_needs_a_layer_name() {
     let mut app = boards();
     app.run("paint.setFill", json!({"none": true})).unwrap();

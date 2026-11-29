@@ -323,6 +323,95 @@ fn flood_fill_rejects_a_destination_layer_with_a_clipping_mask_without_an_edit()
 }
 
 #[test]
+fn flood_fill_refuses_symbol_and_pattern_editing_without_an_edit() {
+    for symbol in [true, false] {
+        let mut s = boards();
+        if symbol {
+            s.execute("symbol.new", &json!({"name": "Flood Fill"})).unwrap();
+            s.execute("symbol.edit", &json!({"name": "Flood Fill"})).unwrap();
+        } else {
+            s.execute("object.pattern.make", &json!({"name": "Tile"})).unwrap();
+        }
+        let st = s.doc().unwrap();
+        let layer = if symbol { st.doc.symbol_edit.as_ref().unwrap().layer } else { st.doc.pattern_edit.as_ref().unwrap().layer };
+        let name = st.doc.node(layer).unwrap().name.clone().unwrap();
+        let before = (st.doc.clone(), st.selection.clone(), st.history.undo.len(), s.paint.clone());
+        for params in [json!({}), json!({"layer": name}), json!({"layer": "Paper"})] {
+            let error = s.execute(FLOOD, &params).unwrap_err().to_string();
+            assert!(error.contains(if symbol { "finish editing the symbol" } else { "finish editing the pattern" }), "{error}");
+            let st = s.doc().unwrap();
+            assert_eq!(*st.doc, *before.0);
+            assert_eq!(st.selection, before.1);
+            assert_eq!(st.history.undo.len(), before.2);
+            assert_eq!(s.paint, before.3);
+        }
+    }
+}
+
+#[test]
+fn flood_fill_is_disabled_while_editing_symbols_or_patterns() {
+    let spec = crate::find_command(FLOOD).unwrap();
+    for symbol in [true, false] {
+        let mut s = boards();
+        assert!(spec.info(&s).enabled);
+        if symbol {
+            s.execute("symbol.new", &json!({"name": "Flood Fill"})).unwrap();
+            s.execute("symbol.edit", &json!({"name": "Flood Fill"})).unwrap();
+        } else {
+            s.execute("object.pattern.make", &json!({"name": "Tile"})).unwrap();
+        }
+        let info = spec.info(&s);
+        assert!(!info.enabled);
+        assert!(info.disabled_reason.unwrap().contains(if symbol { "finish editing the symbol" } else { "finish editing the pattern" }));
+    }
+}
+
+#[test]
+fn flood_fill_action_batch_rejects_non_object_params_at_preflight() {
+    let mut s = boards();
+    let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len(), s.paint.clone());
+    for params in [json!([]), json!([{}]), json!(5), json!(true), json!("all")] {
+        let batch = json!({"commands": [{"command": FLOOD, "params": params}]});
+        for error in [s.check_params("action.batch", &batch).unwrap_err(), s.execute("action.batch", &batch).unwrap_err()] {
+            let error = error.to_string();
+            assert!(error.contains("action step 1 (`addon.document.floodFillArtboards`)"), "{error}");
+            assert!(error.contains("params must be an object or null"), "{error}");
+        }
+        assert_eq!(*s.doc().unwrap().doc, *before.0);
+        assert_eq!(s.doc().unwrap().history.undo.len(), before.1);
+        assert_eq!(s.paint, before.2);
+    }
+}
+
+#[test]
+fn flood_fill_requires_object_or_null_params_directly_and_in_a_batch() {
+    for batch in [false, true] {
+        let mut s = boards();
+        for params in [json!([]), json!([{}]), json!(5), json!(true), json!("all")] {
+            let st = s.doc().unwrap();
+            let before = (st.doc.clone(), st.selection.clone(), st.history.undo.len(), s.paint.clone());
+            let result = if batch {
+                s.execute("command.batch", &json!({"commands": [{"command": FLOOD, "params": params}]}))
+            } else {
+                s.execute(FLOOD, &params)
+            };
+            assert!(result.is_err(), "batch: {batch}, params: {params}");
+            let st = s.doc().unwrap();
+            assert_eq!(*st.doc, *before.0);
+            assert_eq!(st.selection, before.1);
+            assert_eq!(st.history.undo.len(), before.2);
+            assert_eq!(s.paint, before.3);
+        }
+        let result = if batch {
+            s.execute("command.batch", &json!({"commands": [{"command": FLOOD}]})).unwrap()["results"][0].clone()
+        } else {
+            s.execute(FLOOD, &Value::Null).unwrap()
+        };
+        assert_eq!(result["ids"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn flood_fill_refuses_bad_params_and_a_none_fill() {
     let mut s = boards();
     let long = "x".repeat(256);
@@ -376,6 +465,82 @@ fn flood_fill_previews_without_color_use_the_fill_the_interaction_began_with() {
     let id = NodeId(r["ids"][0].as_u64().unwrap());
     let fill = s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint();
     assert_eq!(fill, red, "the fill the interaction began with, not the previewed color");
+}
+
+#[test]
+fn paint_swap_previews_from_an_empty_selection_commit_one_swap() {
+    let mut s = boards();
+    s.prefs.new_art_basic = false;
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#00ff00"})).unwrap();
+    let before = s.paint.clone();
+    assert_ne!(before.fill, before.stroke);
+    s.begin_interaction("Swap").unwrap();
+    for _ in 0..2 {
+        s.preview("paint.swap", &json!({})).unwrap();
+        assert_eq!((&s.paint.fill, &s.paint.stroke), (&before.stroke, &before.fill));
+    }
+    s.commit_interaction().unwrap();
+    assert_eq!((&s.paint.fill, &s.paint.stroke), (&before.stroke, &before.fill));
+}
+
+#[test]
+fn paint_preview_replacement_from_an_empty_selection_uses_the_starting_defaults() {
+    let mut s = boards();
+    s.prefs.new_art_basic = false;
+    s.execute("select.none", &json!({})).unwrap();
+    let before = s.paint.clone();
+    s.begin_interaction("Paint").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+    assert_ne!(s.paint.fill, before.fill);
+    s.preview("paint.swap", &json!({})).unwrap();
+    assert_eq!((&s.paint.fill, &s.paint.stroke), (&before.stroke, &before.fill));
+    s.commit_interaction().unwrap();
+    assert_eq!((&s.paint.fill, &s.paint.stroke), (&before.stroke, &before.fill));
+}
+
+#[test]
+fn paint_previews_from_an_empty_selection_restore_defaults_on_cancel() {
+    for (command, params) in [
+        ("paint.swap", json!({})),
+        ("paint.setFill", json!({"color": "#0000ff"})),
+        ("paint.setStroke", json!({"color": "#0000ff"})),
+    ] {
+        let mut s = boards();
+        s.prefs.new_art_basic = false;
+        s.execute("select.none", &json!({})).unwrap();
+        let before = s.paint.clone();
+        s.begin_interaction("Paint").unwrap();
+        s.preview(command, &params).unwrap();
+        assert_ne!(s.paint, before, "{command}");
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.paint, before, "{command}");
+    }
+}
+
+#[test]
+fn paint_preview_from_an_empty_selection_keeps_its_fill_for_the_next_step() {
+    for cancel in [false, true] {
+        let mut s = boards();
+        s.prefs.new_art_basic = false;
+        s.execute("select.none", &json!({})).unwrap();
+        let red = s.paint.fill.clone();
+        s.begin_interaction("Fill").unwrap();
+        s.preview("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+        let blue = s.paint.fill.clone();
+        assert_ne!(blue, red);
+        assert!(s.doc().unwrap().selection.is_empty());
+        if cancel {
+            s.cancel_interaction().unwrap();
+            assert_eq!(s.paint.fill, red);
+        } else {
+            let result = s.preview("shape.rectangle", &json!({"x": 40, "y": 40, "width": 10, "height": 10})).unwrap();
+            let id = NodeId(result["id"].as_u64().unwrap());
+            assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint(), blue);
+            assert_eq!(s.paint.fill, blue);
+            s.commit_interaction().unwrap();
+        }
+    }
 }
 
 /// With New Art Has Basic Appearance off and nothing selected, a canceled preview in a color puts

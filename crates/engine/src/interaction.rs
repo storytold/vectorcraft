@@ -20,6 +20,8 @@ pub struct Interaction {
     /// A preview of the interaction gave `defaultsOnly: true`: every later preview and a cancel put
     /// `paint` back, whichever preview is the latest.
     pub(crate) used_defaults_only: bool,
+    /// The preview inherited new-art paints from a selection absent at interaction start.
+    pub(crate) inherited_preview_paint: bool,
     /// An accepted batch preview uses these final paints after changing the document color mode.
     pub(crate) preview_paint: Option<vectorcraft_tools::PaintDefaults>,
     /// Conversion of new-art paints waits until a color-mode preview is accepted.
