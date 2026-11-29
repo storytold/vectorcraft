@@ -178,6 +178,8 @@ fn point_count(subs: &[SubPath]) -> usize {
 /// The subpath and the place in it of point `i`, among the subpaths `subs`.
 fn locate(subs: &[SubPath], mut i: usize) -> Option<(usize, usize)> {
     for (s, sp) in subs.iter().enumerate() {
+        #[cfg(test)]
+        tests::LOCATE_STEPS.with(|steps| steps.set(steps.get() + 1));
         if i < sp.anchors.len() {
             return Some((s, i));
         }
@@ -380,17 +382,26 @@ fn items_at(h: &super::Host, a: &[Data]) -> Answer {
         };
     }
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
-    let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
+    let Some(i) = super::position(*n) else {
+        return match items_named(h, doc, &vectorcraft_js::number_to_string(*n)) {
+            Err(HostError::Error(e)) if e == NOT_FOUND => Ok(Data::Undefined),
+            r => r,
+        };
+    };
     Ok(with_doc(h, doc, |_, st| path_items(h, st).get(i).map_or(Data::Undefined, |id| super::item_ref(h, st, *id))))
 }
 
 fn items_by_name(h: &super::Host, a: &[Data]) -> Answer {
     let doc = items_doc(h, a)?;
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
+    items_named(h, doc, name)
+}
+
+fn items_named(h: &super::Host, doc: Doc, name: &str) -> Answer {
     with_doc(h, doc, |_, st| {
         let ids = path_items(h, st);
         h.charge_call(ids.len() as u64)?;
-        let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name.as_str()));
+        let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name));
         id.map(|id| super::item_ref(h, st, *id)).ok_or_else(|| HostError::Error(NOT_FOUND.into()))
     })
 }
@@ -398,6 +409,7 @@ fn items_by_name(h: &super::Host, a: &[Data]) -> Answer {
 fn items_index(h: &super::Host, a: &[Data]) -> Answer {
     match arg(a, 1) {
         Data::String(_) => items_by_name(h, a),
+        Data::Number(n) if super::position(*n).is_none() => Err(HostError::Error(NOT_FOUND.into())),
         Data::Number(_) => match items_at(h, a)? {
             Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
             d => Ok(d),
@@ -1526,12 +1538,19 @@ fn same_layout(a: &[SubPath], b: &[SubPath]) -> bool {
 
 /// `selected`: `PathPointSelection.ANCHORPOINT` when the point is a selected anchor point
 /// ([`anchor_selected`]), otherwise `PathPointSelection.NOSELECTION`. The point changes waiting in
-/// [`super::State`] are written first only when they add or remove points of this path, since
-/// the selection names anchors by their place in the document's path.
+/// [`super::State`] are written first when they add or remove points of this path or invalidate
+/// selected segments.
 fn pt_selected(h: &super::Host, a: &[Data]) -> Answer {
     let (item, i) = this_point(h, a)?;
     let moved = match &*h.dom.pending.borrow() {
-        Some((waiting, subs)) if same_path(*waiting, item) => !read_path(h, item, |_, _, pd| same_layout(subs, &pd.subpaths))?,
+        Some((waiting, subs)) if same_path(*waiting, item) => read_path(h, item, |st, _, pd| {
+            !same_layout(subs, &pd.subpaths)
+                || st
+                    .selection
+                    .segments
+                    .get(&item.id)
+                    .is_some_and(|segments| segments.iter().any(|&(s, i)| !subs.get(s).is_some_and(|sp| i < sp.segment_count())))
+        })?,
         _ => false,
     };
     if moved {
@@ -1602,8 +1621,25 @@ fn path_selected_points(h: &super::Host, a: &[Data]) -> Answer {
         if !held && !sel.contains(item.id) {
             return Vec::new();
         }
-        let total: usize = pd.subpaths.iter().map(|sp| sp.anchors.len()).sum();
-        (0..total).filter(|&i| anchor_selected(sel, item.id, held, &pd.subpaths, i)).collect()
+        let segments = sel.segments.get(&item.id);
+        let ends: std::collections::BTreeSet<_> = segments
+            .into_iter()
+            .flatten()
+            .filter_map(|&(s, i)| pd.subpaths.get(s).filter(|sp| !sp.anchors.is_empty()).map(|sp| [(s, i), (s, (i + 1) % sp.anchors.len())]))
+            .flatten()
+            .collect();
+        let partial = sel.partial(item.id).filter(|_| !held);
+        let mut picked = Vec::new();
+        let mut offset = 0;
+        for (s, sp) in pd.subpaths.iter().enumerate() {
+            for j in 0..sp.anchors.len() {
+                if partial.is_none_or(|a| a.contains(&(s, j)) && !ends.contains(&(s, j))) {
+                    picked.push(offset + j);
+                }
+            }
+            offset += sp.anchors.len();
+        }
+        picked
     })?;
     h.charge_call(picked.len() as u64)?;
     let points = picked.into_iter().map(|i| point_ref(h, item, i)).collect();
@@ -1674,8 +1710,22 @@ fn pt_remove(h: &super::Host, a: &[Data]) -> Answer {
         if selection.contains(item.id) && (selection.anchors.get(&item.id).is_some_and(|a| a.is_empty()) || read_points(h, item, point_count)? == 0) {
             selection.remove(item.id);
         }
-        if let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid) {
-            st.selection = selection;
+        super::flush(h)?;
+        let (doc, changed, layer, rows) =
+            with_doc(h, item.doc, |_, st| (st.doc.clone(), st.selection != selection, st.active_layer, st.highlighted_rows()));
+        if changed {
+            on_doc(h, item.doc.uid, false, |h| {
+                super::restore_selection(h, &doc, &selection)?;
+                if let Some(anchors) = selection.anchors.get(&item.id)
+                    && with_doc(h, item.doc, |_, st| st.selection.anchors.get(&item.id) != Some(anchors))
+                {
+                    command(h, "select.anchors", &json!({"id": item.id.0, "anchors": anchors, "mode": "add"}))?;
+                    if let Some(segments) = selection.segments.get(&item.id).filter(|s| !s.is_empty()) {
+                        command(h, "select.segments", &json!({"id": item.id.0, "segments": segments, "mode": "add"}))?;
+                    }
+                }
+                super::restore_layer(h, item.doc.uid, layer, &rows)
+            })?;
         }
     }
     cut_points(h, item);
@@ -1835,4 +1885,34 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             None,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use serde_json::json;
+
+    use crate::Session;
+
+    thread_local! {
+        pub(super) static LOCATE_STEPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn selected_points_do_not_rescan_subpaths() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        let subpaths = vec![json!({"anchors": [{"x": 0, "y": 0}, {"x": 10, "y": 0}, {"x": 10, "y": 10}, {"x": 0, "y": 10}], "closed": true}); 128];
+        s.execute("path.setAnchors", &json!({"id": id, "subpaths": subpaths})).unwrap();
+        s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 3], [127, 3]]})).unwrap();
+        s.execute("select.segments", &json!({"id": id, "segments": [[0, 0], [127, 1]], "mode": "add"})).unwrap();
+        LOCATE_STEPS.with(|steps| steps.set(0));
+        let out = s
+            .execute("script.run", &json!({"source": "vc.log(app.activeDocument.pathItems[0].selectedPathPoints.length);", "name": "t.js"}))
+            .unwrap();
+        assert_eq!(out["log"], json!([2]));
+        LOCATE_STEPS.with(|steps| assert!(steps.get() <= 512, "subpath visits: {}", steps.get()));
+    }
 }

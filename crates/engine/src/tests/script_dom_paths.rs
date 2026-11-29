@@ -221,6 +221,23 @@ fn path_items_read_with_a_name_give_the_named_path() {
     assert_eq!(out, vec![json!([true, "n", true, false, true]), json!(["Not found"])]);
 }
 
+#[test]
+fn path_items_read_non_index_numbers_as_names() {
+    for name in ["-1", "1.5", "4294967295"] {
+        let (mut s, a, _) = doc();
+        s.execute("object.setProps", &json!({"ids": [a.0], "name": name})).unwrap();
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument; vc.log(d.pathItems['{name}'].name);\
+                 vc.log(d.pathItems[{name}].name == d.pageItems[{name}].name);\
+                 vc.log(d.pathItems[-2] === undefined); vc.log(d.pathItems[1].name == '{name}');"
+            ),
+        );
+        assert_eq!(out, vec![json!(name), json!(true), json!(true), json!(false)]);
+    }
+}
+
 /// Paths on a locked artboard stay, a path in a group included: `removeAll()` throws and deletes
 /// nothing, as `pageItems.removeAll()` and `remove()` do.
 #[test]
@@ -435,6 +452,50 @@ fn removing_a_point_remaps_selection_and_clears_deleted_geometry() {
     log(&mut s, "app.activeDocument.pathItems[0].pathPoints[0].remove();");
     assert_eq!(s.active().unwrap().selection.segments.get(&a).unwrap().iter().copied().collect::<Vec<_>>(), vec![(0, 1)]);
     assert_eq!(selected_anchors(&s, a), Some(vec![(0, 1), (0, 2)]));
+}
+
+#[test]
+fn removing_a_point_replays_selection_before_moving_anchors() {
+    for segments in [false, true] {
+        let setup = || {
+            let (mut s, a, _) = doc();
+            s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1], [0, 3]]})).unwrap();
+            if segments {
+                s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 2]], "mode": "add"})).unwrap();
+            } else {
+                s.execute("select.key", &json!({"id": a.0, "anchor": [0, 1]})).unwrap();
+            }
+            s
+        };
+        let mut s = setup();
+        let start = s.journal.len();
+        log(&mut s, "app.activeDocument.pathItems[0].pathPoints[0].remove();");
+        let a = s.active().unwrap().selection.objects[0];
+        assert_eq!(selected_anchors(&s, a), Some(if segments { vec![(0, 0), (0, 1), (0, 2)] } else { vec![(0, 0), (0, 2)] }));
+        s.execute("path.moveAnchors", &json!({"dx": 7, "dy": 3})).unwrap();
+        let mut replay = setup();
+        for (id, params) in s.journal.since(start) {
+            replay.replay(id, params).unwrap();
+        }
+        assert_eq!(art(&replay), art(&s), "segments: {segments}");
+        assert_eq!(replay.active().unwrap().selection, s.active().unwrap().selection, "segments: {segments}");
+    }
+}
+
+#[test]
+fn point_selection_reads_flush_removed_closing_segments() {
+    for segments in [json!([[0, 3]]), json!([[0, 1], [0, 3]])] {
+        let (mut s, a, _) = doc();
+        s.execute("select.segments", &json!({"id": a.0, "segments": segments, "mode": "set"})).unwrap();
+        let out = log(
+            &mut s,
+            "var p = app.activeDocument.pathItems[0], first = p.pathPoints[0], last = p.pathPoints[3];\
+             p.closed = false; vc.log(first.selected); vc.log(last.selected); p.name;\
+             vc.log(first.selected); vc.log(last.selected); vc.log(p.pathPoints[1].selected);",
+        );
+        assert_eq!(out[..4], vec![json!("PathPointSelection.ANCHORPOINT"); 4]);
+        assert_eq!(out[4], json!("PathPointSelection.NOSELECTION"));
+    }
 }
 
 #[test]
