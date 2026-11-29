@@ -1185,4 +1185,20 @@ mod tests {
         ok(&mut app);
         assert_eq!(app.session.active().unwrap().doc.node(layer).unwrap().display_name(), "Fresh Draft");
     }
+
+    /// `ui.layerOptions` and `ui.newLayer` open the dialog whose `key` their params text names, as `ui.inspect`
+    /// lists it.
+    #[test]
+    fn layer_options_params_text_names_the_dialog_key_ui_inspect_lists() {
+        for (command, arguments) in [("ui.layerOptions", json!({})), ("ui.newLayer", json!({})), ("ui.newLayer", json!({"sublayer": true}))] {
+            let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == command).expect("registered").3;
+            let mut app = app();
+            app.run(command, arguments).unwrap();
+            let ctx = app.ui_ctx.clone().unwrap();
+            let ui = crate::control::inspect(&app, &ctx);
+            let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+            assert_eq!(key, KEY);
+            assert!(doc.contains(&format!("dialog `{key}`")), "{command} opens `{key}`, which its params text does not name");
+        }
+    }
 }
