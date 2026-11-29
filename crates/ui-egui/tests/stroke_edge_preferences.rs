@@ -40,6 +40,7 @@ struct Scene {
     ctx: egui::Context,
     time: f64,
     nodes: Vec<Node>,
+    node_ids: Vec<u64>,
     focused: Option<(Role, String)>,
 }
 
@@ -55,7 +56,7 @@ impl Scene {
         ctx.enable_accesskit();
         embed::install(&ctx, craft::ui::testing::install_spec(), &vectorcraft_ui_egui::ui_fonts()).unwrap();
         app.adopt_context(&ctx);
-        let mut s = Self { app, ctx, time: 0.0, nodes: vec![], focused: None };
+        let mut s = Self { app, ctx, time: 0.0, nodes: vec![], node_ids: vec![], focused: None };
         s.settle();
         s.app.take_prefs_changed();
         s
@@ -81,7 +82,9 @@ impl Scene {
         self.focused = update.as_ref().and_then(|update| {
             update.nodes.iter().find(|(id, _)| *id == update.focus).and_then(|(_, node)| node.label().map(|label| (node.role(), label.to_owned())))
         });
-        self.nodes = update.map(|update| update.nodes.into_iter().map(|(_, node)| node).collect()).unwrap_or_default();
+        let (node_ids, nodes) = update.map(|update| update.nodes.into_iter().map(|(id, node)| (id.0, node)).unzip()).unwrap_or_default();
+        self.node_ids = node_ids;
+        self.nodes = nodes;
         output.textures_delta.clear();
     }
 
@@ -100,6 +103,64 @@ impl Scene {
         let nodes: Vec<_> = self.nodes.iter().filter(|n| n.role() == Role::Button && n.label() == Some(label)).filter_map(Self::rect).collect();
         assert_eq!(nodes.len(), 1, "one actual native button {label:?}");
         nodes[0].center()
+    }
+
+    fn control_snapping_button(&self) -> Pos2 {
+        let groups: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|n| n.role() == Role::Group && n.label() == Some("Control"))
+            .filter_map(Self::rect)
+            .filter(|r| r.is_positive())
+            .collect();
+        assert_eq!(groups.len(), 1, "one actual Control bar group");
+        let buttons: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|n| n.role() == Role::Button && n.label() == Some("Snapping"))
+            .filter_map(Self::rect)
+            .filter(|r| r.is_positive() && groups[0].contains(r.center()))
+            .collect();
+        assert_eq!(buttons.len(), 1, "one actual Snapping button inside the Control bar");
+        buttons[0].center()
+    }
+
+    /// The named checkbox's current screen rectangle and its actual AccessKit id.
+    fn checkbox_target(&self, label: &str) -> Option<(u64, Pos2)> {
+        assert_eq!(self.node_ids.len(), self.nodes.len(), "ids and nodes come from the same AX update");
+        let targets: Vec<_> = self
+            .node_ids
+            .iter()
+            .zip(&self.nodes)
+            .filter(|(_, node)| node.role() == Role::CheckBox && node.label() == Some(label) && !node.is_disabled())
+            .filter_map(|(id, node)| {
+                Self::rect(node).filter(|r| r.is_positive() && self.ctx.content_rect().contains(r.center())).map(|r| (*id, r.center()))
+            })
+            .collect();
+        assert!(targets.len() <= 1, "one enabled checkbox {label:?}; actual targets: {targets:?}");
+        targets.into_iter().next()
+    }
+
+    /// AX bounds are not the inner scroll clip: require the real pointer winner too.
+    fn hover_checkbox(&mut self, label: &str) -> Option<Pos2> {
+        // One retry permits the hover frame to settle a moved row; it never scans arbitrary points.
+        for _ in 0..2 {
+            let (id, pos) = self.checkbox_target(label)?;
+            self.frame(vec![Event::ModifiersChanged(Modifiers::NONE), Event::PointerMoved(pos)]);
+            self.settle();
+            if self.checkbox_target(label) != Some((id, pos)) {
+                continue;
+            }
+            let owners: std::collections::HashSet<_> = craft::ui::runtime::pointer::shapes_at(&self.ctx, pos)
+                .into_iter()
+                .map(|(owner, _)| owner)
+                .filter(|owner| craft::ui::runtime::egui::access::NodeKey::of(*owner).raw() == id)
+                .collect();
+            assert!(owners.len() <= 1, "one pointer owner for actual AX checkbox {label:?}, id={id}");
+            let owner = owners.into_iter().next()?;
+            return craft::ui::runtime::pointer::hovers(&self.ctx, owner).then_some(pos);
+        }
+        None
     }
 
     fn dialog(&self) -> Value {
@@ -167,15 +228,10 @@ impl Scene {
             self.nodes.iter().any(|node| matches!(node.role(), Role::Dialog | Role::Window) && node.label() == Some("Preferences")),
             "the native Preferences window is drawn"
         );
-        // Scroll the actual settings column if Geometric Guides is below its viewport.
-        if self.toggle(Role::CheckBox).is_none() {
-            let in_fields = self
-                .nodes
-                .iter()
-                .find(|n| n.role() == Role::CheckBox && n.label() == Some("Alignment Guides"))
-                .and_then(Self::rect)
-                .expect("the actual Alignment Guides control")
-                .center();
+        // An on-screen AX rectangle may still lie beyond the settings column's inner clip.
+        if self.hover_checkbox(LABEL).is_none() {
+            let in_fields =
+                self.hover_checkbox("Alignment Guides").expect("the actual Alignment Guides checkbox must own pointer hover before scrolling");
             for _ in 0..8 {
                 self.frame(vec![
                     Event::PointerMoved(in_fields),
@@ -190,11 +246,17 @@ impl Scene {
                 for _ in 0..10 {
                     self.frame(vec![]);
                 }
-                if self.toggle(Role::CheckBox).is_some() {
+                if self.hover_checkbox(LABEL).is_some() {
                     break;
                 }
             }
         }
+        assert!(
+            self.hover_checkbox(LABEL).is_some(),
+            "the enabled Preferences checkbox must own actual clipped pointer hover after bounded scrolling; target={:?}, focused={:?}",
+            self.checkbox_target(LABEL),
+            self.focused
+        );
         self.checkbox_point();
     }
 
@@ -326,7 +388,7 @@ fn stroke_edge_preferences_control_bar_snapping_click_and_preferences_share_the_
     let state = s.app.session.active().unwrap();
     let (document, selection, history) = (state.doc.clone(), state.selection.clone(), (state.history.undo.len(), state.history.redo.len()));
     assert!(!s.value());
-    s.click(s.button("Snapping"));
+    s.click(s.control_snapping_button());
     assert!(s.dialog().is_null(), "this checkbox is in the real Control bar popup");
     s.assert_menu_value(false);
     s.click(s.menu_point());
@@ -341,7 +403,7 @@ fn stroke_edge_preferences_control_bar_snapping_click_and_preferences_share_the_
     assert_eq!(reopened.run("prefs.get", json!({"key": KEY})).unwrap(), true, "the actual popup change survives the host snapshot/restore path");
     // Dismiss the menu normally before opening the other UI surface.
     if s.menu_open() {
-        s.click(s.button("Snapping"));
+        s.click(s.control_snapping_button());
     }
     s.open_preferences();
     assert!(s.draft());
@@ -351,7 +413,7 @@ fn stroke_edge_preferences_control_bar_snapping_click_and_preferences_share_the_
     s.click(s.button("OK"));
     assert!(!s.value());
     assert!(s.app.take_prefs_changed());
-    s.click(s.button("Snapping"));
+    s.click(s.control_snapping_button());
     s.assert_menu_value(false);
     assert!(!s.value(), "reopened Snapping popup reads the value applied by Preferences");
     let state = s.app.session.active().unwrap();

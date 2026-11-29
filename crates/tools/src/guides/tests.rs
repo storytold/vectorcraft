@@ -3114,7 +3114,7 @@ fn review_7909_outline_materialized_fill_keeps_painted_contact() {
 
     let document = |outline| {
         let mut d = Document::new(500.0, 500.0);
-        let (owner, child) = (d.alloc_id(), d.alloc_id());
+        let (owner, materializer, child) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
         let mut appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0);
         let fill = appearance
             .items
@@ -3126,20 +3126,29 @@ fn review_7909_outline_materialized_fill_keeps_painted_contact() {
             .unwrap();
         fill.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 40.0}), visible: true });
         let path = Node::path(child, shapes::rectangle(Rect::new(100.0, 100.0, 160.0, 200.0)), appearance);
-        let mut group = Node::group(owner, vec![Arc::new(path)]);
+        // A geometry effect on the nested group evaluates the member's per-fill effects
+        // before the outer Pathfinder sees it, as in the ordinary renderer.
+        let mut nested = Node::group(materializer, vec![Arc::new(path)]);
+        nested.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10.0}), visible: true });
+        let mut group = Node::group(owner, vec![Arc::new(nested)]);
         if outline {
             group.appearance.effects.push(review_599225_effect("pathfinder.outline"));
         }
         d.insert(Some(d.layers[0].id), 0, group).unwrap();
-        (d, owner, child)
+        (d, owner, materializer, child)
     };
-    let probe = Point::new(202.0, 140.0);
-    let (plain, _, _) = document(false);
+    let probe = Point::new(212.0, 140.0);
+    let (plain, _, materializer, source) = document(false);
     let plain_view = vectorcraft_effects::stroke_paint_view(&plain);
     let mut materialized_fill = false;
     for layer in &plain_view.layers {
         layer.walk(&mut |n| {
-            materialized_fill |= n.extras().query_origin.0.is_some_and(|o| o.kind == QueryPaintKind::Fill);
+            materialized_fill |= n
+                .extras()
+                .query_origin
+                .0
+                .is_some_and(|o| o.kind == QueryPaintKind::Fill && o.paint_owner == source && o.geometry_source == materializer)
+                && n.path_data().is_some_and(|path| path.to_bezpath().bounding_box().x1 > 200.0);
         });
     }
     assert!(materialized_fill, "the actual per-fill effect reaches the Fill-tagged query path");
@@ -3147,7 +3156,7 @@ fn review_7909_outline_materialized_fill_keeps_painted_contact() {
     let plain_cx = ToolContext { smart_guides: true, snap_to_stroke_edges: true, ..cx(&plain, &selection, &paint) };
     assert!(stroke::gather(&plain_cx, &[], None, None).nearest(probe, 4.0).is_none(), "a transformed fill alone is not a stroke target");
 
-    let (d, owner, child) = document(true);
+    let (d, owner, materializer, child) = document(true);
     let original = d.clone();
     // Ordinary baking follows the real per-fill/Pathfinder order, but carries no query metadata.
     let ordinary = vectorcraft_effects::bake_document(&d).expect("the real geometry effects require baking");
@@ -3166,11 +3175,11 @@ fn review_7909_outline_materialized_fill_keeps_painted_contact() {
         });
     }
     let expected = contacts.into_iter().min_by(|a, b| a.distance_squared(probe).total_cmp(&b.distance_squared(probe))).unwrap();
-    assert!(expected.x > 200.0 && expected.distance(probe) < 4.0, "the real Outline stroke lies outside the transformed fill: {expected:?}");
+    assert!(expected.x > 210.0 && expected.distance(probe) < 4.0, "the real Outline stroke lies outside the transformed fill: {expected:?}");
     let on = ToolContext { smart_guides: true, snap_to_stroke_edges: true, ..cx(&d, &selection, &paint) };
     let actual = stroke::gather(&on, &[], None, Some(&[child])).nearest(probe, 4.0);
     assert!(actual.is_some_and(|p| p.distance(expected) < 1e-6), "the materialized fill's Outline must snap to its actual painted band: {actual:?}");
-    for excluded in [owner, child] {
+    for excluded in [owner, materializer, child] {
         assert!(stroke::gather(&on, &[excluded], None, None).nearest(probe, 4.0).is_none(), "the original owner/dependency remains excluded");
     }
     let off = ToolContext { snap_to_stroke_edges: false, ..on };
@@ -3328,7 +3337,9 @@ fn review_7909_free_shape_onset_preserves_begin_and_eligible_paint() {
     assert_eq!(small["height"], 1.0);
     assert!(review_597185_stroke_label(&guides));
 
-    review_597185_vertical(&mut d, 109.25);
+    // Keep the real path centre outside legacy segment reach; only its thick painted edge
+    // is near this pointer. A thin line here would test ordinary segment priority instead.
+    review_597185_path(&mut d, &[Point::new(114.0, -1000.0), Point::new(114.0, 2000.0)], Some(10.0));
     let (next, guides) = review_7909_free_onset_shape(&d, true, &[raw]);
     assert_eq!(next["width"], 4.0, "another eligible real painted edge remains usable");
     assert_eq!(next["height"], 1.0);
