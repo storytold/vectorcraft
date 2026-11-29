@@ -188,7 +188,7 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                             log::error!("vectorcraft-web: couldn't install window.vectorcraft: {}", js_err(e));
                         }
                         if let Some(bridge) = crate::host::installed() {
-                            bridge.listen(host.inbox.clone(), ctx.clone());
+                            bridge.listen(host.inbox.page.clone(), ctx.clone());
                         }
                         VectorcraftApp::new(Session::new(), services).with_control(control_rx)
                     }
@@ -438,7 +438,6 @@ impl eframe::App for WebShell {
         let Some(app) = &mut self.app else { return };
         app.tick(ctx);
         crate::host::report_dirty(app, ctx);
-        crate::api::poll_replies();
         embed::logic(ctx, || app.close_decision());
     }
 
