@@ -3317,6 +3317,11 @@ fn review_7909_handle_contours_exclude_every_reshaped_owner() {
     assert_eq!(actual, ordinary, "both actually reshaped paths are absent only from the optical channel");
     let fixed = d.node(b).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
     assert_eq!(both.snap_excluding(&c, (a, 0, 0), fixed, false, &[a, b]).0, fixed, "B's fixed anchors stay ordinary targets");
+    let nearby = fixed + Vec2::new(1.0, -1.0);
+    let anchored = both.snap_excluding(&c, (a, 0, 0), nearby, false, &[a, b]);
+    assert_ne!(anchored.0, nearby, "a missing anchor cannot pass by returning the unsnapped input");
+    assert_eq!(anchored.0, fixed, "B's fixed anchor remains an ordinary target while its paint is excluded");
+    assert!(anchored.1.iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "anchor")), "the actual anchor contact is labelled");
     let shifted = both.snap_excluding(&c, (a, 0, 0), at, true, &[a, b]);
     assert_eq!(shifted, HandleSnap::default().snap(&c, (a, 0, 0), at, true), "Shift keeps its existing angular solver");
     assert_eq!(d, original);
@@ -3358,12 +3363,13 @@ fn review_7909_free_shape_onset_preserves_begin_and_eligible_paint() {
     assert_eq!(ordinary["width"], 3.0);
     assert_eq!(ordinary["height"], 1.0);
     let (actual, guides) = review_7909_free_onset_shape(&d, true, &[raw]);
-    assert_eq!(actual, ordinary, "the subthreshold contact (105,101) cannot turn this Begin into a click");
-    assert!(!review_597185_stroke_label(&guides));
+    assert_eq!(actual["width"], 0.0, "the same painted edge still contains an eligible onset contact");
+    assert!((actual["height"].as_f64().unwrap() - 2.0).abs() <= 1e-6);
+    assert!(review_597185_stroke_label(&guides));
     for id in ["polygon", "star"] {
         let off = review_7909_radial_onset(&d, id, false, raw);
         let on = review_7909_radial_onset(&d, id, true, raw);
-        assert_eq!(on, off, "a free {id} radius retains the ordinary Begin without an angular constraint");
+        assert_ne!(on, off, "a free {id} radius can use the feasible part of the same painted edge");
     }
 
     let (small, guides) = review_7909_free_onset_shape(&d, true, &[Point::new(115.0, 110.0), raw]);
@@ -3392,7 +3398,7 @@ fn review_7909_radial_onset(d: &Document, id: &'static str, on: bool, raw: Point
     assert!(matches!(actions.as_slice(), [Action::Begin(_), Action::Preview(_, _)]), "a real free {id} begins: {actions:?}");
     let Action::Preview(_, value) = &actions[1] else { panic!("expected second Preview action: {actions:?}") };
     let value = value.clone();
-    assert!(!review_597185_stroke_label(&tool.overlays(&c)));
+    assert_eq!(review_597185_stroke_label(&tool.overlays(&c)), on, "the actual free radial gesture reports optical contact only when enabled");
     assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)), vec![Action::Commit]);
     assert!(!tool.busy());
     assert_eq!(d, &original);

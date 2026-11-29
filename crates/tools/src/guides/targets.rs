@@ -899,7 +899,7 @@ impl Targets {
         let valid = |q: Point| onset.is_none_or(|(m, f)| q.distance(f.at) >= m);
         if stroke_edges
             && self.stroke_points
-            && let Some(q) = self.stroke_contours.nearest_with(p, tol, valid)
+            && let Some(q) = self.stroke_contours.nearest_with_minimum(p, tol, onset.map(|(m, f)| (f.at, m)))
         {
             return (q, self.label(q, "stroke edge").into_iter().collect(), true);
         }

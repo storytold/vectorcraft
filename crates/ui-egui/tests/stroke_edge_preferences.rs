@@ -333,6 +333,7 @@ fn stroke_edge_preferences_generic_commands_and_saved_ui_restore_one_false_defau
     let mut reset_reopened = VectorcraftApp::new(Session::new(), Default::default());
     reset_reopened.ui = serde_json::from_slice::<UiState>(&bytes).unwrap().sanitized();
     prefs_dialog::restore(&mut reset_reopened);
+    assert_eq!(reset_reopened.run("prefs.get", json!({"key": "keyboardIncrement"})).unwrap(), 3.0);
     assert_eq!(
         reset_reopened.run("prefs.get", json!({"key": KEY})).unwrap(),
         false,

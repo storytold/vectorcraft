@@ -85,6 +85,8 @@ struct Drag {
     /// The snapped pointer and Shift at the last drag event, to work out the transform again
     /// when the Alt state at the release changes what it transforms.
     pointer: Point,
+    /// The solver frame that accepted the last snapped pointer.
+    last_angle: f64,
     shift: bool,
     /// The pointer's own movement since the press, before snapping: a snapped press can turn a
     /// level drag diagonal, so Scale's Shift-drag uses this to pick an axis (#6324).
@@ -499,6 +501,7 @@ impl Tool for TransformTool {
                     angle,
                     anchors,
                     pointer: p,
+                    last_angle: angle,
                     shift: false,
                     moved: Vec2::ZERO,
                     last: Affine::IDENTITY,
@@ -535,12 +538,9 @@ impl Tool for TransformTool {
                 let moved = p - d.start;
                 let (p, guides) = self.snap_pointer(cx, d, ev);
                 self.hover = guides;
-                let (m, a, b) = self.solve(
-                    d.angle_for(ev.mods.alt, ev.backquote),
-                    d.origin,
-                    SolveDrag { start: d.pick, p, moved, shift: ev.mods.shift, bounds: d.bounds },
-                );
-                (d.last, d.pointer, d.shift, d.moved) = (m, p, ev.mods.shift, moved);
+                let angle = d.angle_for(ev.mods.alt, ev.backquote);
+                let (m, a, b) = self.solve(angle, d.origin, SolveDrag { start: d.pick, p, moved, shift: ev.mods.shift, bounds: d.bounds });
+                (d.last, d.pointer, d.last_angle, d.shift, d.moved) = (m, p, angle, ev.mods.shift, moved);
                 self.drag = Some(d);
                 self.measure = Some((p, self.label(a, b)));
                 self.readout = Some(self.readout_of(m, a, b, d.bounds));
@@ -548,6 +548,21 @@ impl Tool for TransformTool {
                 out
             }
             PointerKind::Up => {
+                // A changed anchor/copy frame must accept its own painted contact. Keep the
+                // last raw position and Shift, as release has always used the last drag.
+                let release_pointer = self
+                    .drag
+                    .filter(|d| {
+                        d.began
+                            && d.anchors
+                            && self.kind == TransformKind::Scale
+                            && cx.snap_to_stroke_edges
+                            && d.last_angle != d.angle_for(ev.mods.alt, ev.backquote)
+                    })
+                    .map(|d| {
+                        let release = PointerEvent { pos: d.start + d.moved, mods: Mods { shift: d.shift, ..ev.mods }, ..*ev };
+                        self.snap_pointer(cx, d, &release).0
+                    });
                 let Some(d) = self.end_drag() else { return vec![] };
                 if d.began {
                     // The Alt and backquote states at release decide whether the result is a copy
@@ -557,7 +572,7 @@ impl Tool for TransformTool {
                         self.solve(
                             d.angle_for(ev.mods.alt, ev.backquote),
                             d.origin,
-                            SolveDrag { start: d.pick, p: d.pointer, moved: d.moved, shift: d.shift, bounds: d.bounds },
+                            SolveDrag { start: d.pick, p: release_pointer.unwrap_or(d.pointer), moved: d.moved, shift: d.shift, bounds: d.bounds },
                         )
                         .0
                     } else {
@@ -1803,5 +1818,111 @@ mod tests {
             assert!((results[1] * grab).distance(expected) < 1e-9, "ordinary legacy anchor priority is retained");
             assert_eq!(d, original);
         }
+    }
+
+    /// Release revalidates a painted Scale contact only when the anchor/copy frame changes.
+    #[test]
+    fn review_7909_scale_release_rechecks_changed_anchor_frame() {
+        use vectorcraft_doc::{Appearance, Node};
+
+        let (mut d, selected) = doc_with_rect();
+        let origin = Point::new(150.0, 150.0);
+        d.node_mut(selected).unwrap().transform(about(origin, Affine::rotate(-30f64.to_radians())), false);
+        let target = d.alloc_id();
+        let mut appearance = Appearance::default_art();
+        appearance.set_fill(vectorcraft_color::Paint::None);
+        appearance.stroke_mut().unwrap().width = 10.0;
+        d.insert(
+            Some(d.layers[0].id),
+            1,
+            Node::path(target, vectorcraft_geom::shapes::line(Point::new(40.0, 150.0), Point::new(400.0, 150.0)), appearance),
+        )
+        .unwrap();
+        let mut selection = Selection::default();
+        selection.add(selected);
+        selection.anchors.insert(selected, [(0, 0), (0, 1)].into());
+        let paint = paint();
+        let before = d.clone();
+        let selection_before = selection.clone();
+        let frame = OrientedBox { angle: 30.0, rect: Rect::ZERO }.to_doc();
+        let grab = origin + (frame * Point::new(50.0, 0.0)).to_vec2();
+        let raw = Point::new(240.0, 142.0);
+        let contact = Point::new(raw.x, 145.0);
+        // The centerline is eight points from the pointer, but its painted edge is three.
+        // Its endpoints/center are farther away than the four-point snapping tolerance.
+        for (on, drag_alt, release_alt) in [(true, false, false), (true, false, true), (true, true, false), (true, true, true), (false, false, true)]
+        {
+            let mut observed = Vec::new();
+            // The second gesture supplies the real final preview in the release frame.
+            for preview_alt in [drag_alt, release_alt] {
+                let mut c = cx(&d, &selection, &paint);
+                c.snap_to_stroke_edges = on;
+                c.snapping_tolerance = 4.0;
+                c.smart_guides = false;
+                c.snap_to_point = false;
+                c.snap_to_grid = false;
+                c.snap_to_pixel = false;
+                c.snap_to_glyph = false;
+                c.snap_tangent = false;
+                c.snap_perpendicular = false;
+                c.guides = false;
+                c.alignment_guides = false;
+                c.construction_angles = &[];
+                c.anchor_path_labels = true;
+                c.measurement_labels = false;
+                c.transform_tools_guides = false;
+                let mut tool = TransformTool::new(TransformKind::Scale);
+                assert!(tool.pointer(&c, &ev(PointerKind::Down, origin.x, origin.y)).is_empty());
+                assert!(tool.pointer(&c, &ev(PointerKind::Up, origin.x, origin.y)).is_empty());
+                assert_eq!(tool.reference_point(&c), Some(origin));
+                c.smart_guides = true;
+                assert!(tool.pointer(&c, &ev(PointerKind::Down, grab.x, grab.y)).is_empty());
+                let d = tool.drag.unwrap();
+                assert!(d.anchors && (d.angle - 30.0).abs() < 1e-9);
+                assert!(d.pick.distance(grab) < 1e-9);
+                let drag = tool.pointer(&c, &ev(PointerKind::Drag, raw.x, raw.y).with_mods(Mods { alt: preview_alt, ..Mods::default() }));
+                assert!(
+                    matches!(drag.as_slice(), [Action::Begin(label), Action::Preview(command, _)] if label == "Scale" && command == "object.transform")
+                );
+                let preview = matrix(&drag[1]);
+                let contacts: Vec<Point> = tool
+                    .overlays(&c)
+                    .iter()
+                    .filter_map(|overlay| match overlay {
+                        Overlay::Label { p, text, .. } if text == "stroke edge" => Some(*p),
+                        _ => None,
+                    })
+                    .collect();
+                if on && !preview_alt {
+                    assert_eq!(contacts.len(), 1);
+                    assert!(contacts[0].distance(contact) < 1e-9 && (preview * grab).distance(contact) < 1e-9);
+                } else {
+                    assert!(contacts.is_empty(), "the turned frame cannot reach this painted edge: {contacts:?}");
+                }
+                let up = tool.pointer(&c, &ev(PointerKind::Up, raw.x, raw.y).with_mods(Mods { alt: release_alt, ..Mods::default() }));
+                assert!(
+                    matches!(up.as_slice(), [Action::Preview(command, v), Action::Commit] if command == "object.transform" && v["copy"] == release_alt)
+                );
+                let committed = matrix(&up[0]);
+                if preview_alt == release_alt {
+                    assert_eq!(committed, preview, "an unchanged frame retains the exact preview");
+                }
+                assert!((committed * origin).distance(origin) < 1e-9);
+                assert!(!tool.busy());
+                assert!(!tool.overlays(&c).iter().any(|overlay| matches!(overlay, Overlay::Label { text, .. } if text == "stroke edge")));
+                observed.push((preview, committed));
+            }
+            let actual = observed[0].1;
+            let expected = observed[1].0;
+            assert!(
+                actual.as_coeffs().into_iter().zip(expected.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-10),
+                "on={on}, Alt {drag_alt}->{release_alt}: release must match a contact accepted by its own frame: actual={actual:?}, expected={expected:?}"
+            );
+            if on && !release_alt {
+                assert!((actual * grab).distance(contact) < 1e-9);
+            }
+        }
+        assert_eq!(d, before, "previews and release do not edit source art");
+        assert_eq!(selection, selection_before);
     }
 }

@@ -98,6 +98,20 @@ impl Contours {
         let domain = domain
             .filter(|d| d.to_local.as_coeffs().iter().all(|n| n.is_finite()) && offset.x.is_finite() && offset.y.is_finite())
             .map(|d| DomainQuery::new(d, offset));
+        self.nearest_in_domain(p, tol, domain, valid)
+    }
+
+    /// A free shape may begin only outside its press's minimum-travel circle.
+    pub(super) fn nearest_with_minimum(&self, p: Point, tol: f64, minimum: Option<(Point, f64)>) -> Option<Point> {
+        let domain =
+            minimum.map(|(at, radius)| DomainQuery { domain: None, minimum: Some((at, radius)), offset: Vec2::ZERO, xs: vec![], ys: vec![] });
+        self.nearest_in_domain(p, tol, domain, |_| true)
+    }
+
+    fn nearest_in_domain(&self, p: Point, tol: f64, domain: Option<DomainQuery<'_>>, valid: impl Fn(Point) -> bool) -> Option<Point> {
+        if !finite_point(p) || !tol.is_finite() || tol < 0.0 {
+            return None;
+        }
         self.contours
             .iter()
             .filter(|c| contains_closed(c.bounds.inflate(tol, tol), p))
@@ -106,7 +120,7 @@ impl Contours {
                 let n = s.nearest(p, NEAREST_ACCURACY);
                 if n.distance_sq <= tol * tol {
                     let q = s.eval(n.t);
-                    if valid(q) {
+                    if valid(q) && domain.as_ref().is_none_or(|d| d.minimum.is_none() || d.contains(q)) {
                         // Preserve the ordinary solver's accepted point, including a caller's numeric collar.
                         Some((n.distance_sq, q))
                     } else {
@@ -188,7 +202,7 @@ impl Contours {
             .iter()
             .filter(|c| contains_closed(c.bounds.inflate(tol, tol), near))
             .flat_map(|c| &c.segments)
-            .flat_map(|s| intersections(*s, line))
+            .flat_map(|s| intersections(*s, line, Some(near)))
             .filter(|q| q.distance(near) <= tol && (!ray || (*q - at).dot(u) > 0.0) && valid(*q))
             .min_by(|a, b| a.distance_squared(near).total_cmp(&b.distance_squared(near)))
     }
@@ -275,7 +289,8 @@ impl Contours {
 
 /// Prepared once per query: a four-region domain shares its finite axis boundaries.
 struct DomainQuery<'a> {
-    domain: &'a ContactDomain,
+    domain: Option<&'a ContactDomain>,
+    minimum: Option<(Point, f64)>,
     offset: Vec2,
     xs: Vec<f64>,
     ys: Vec<f64>,
@@ -295,20 +310,28 @@ impl<'a> DomainQuery<'a> {
             bounds.sort_by(f64::total_cmp);
             bounds.dedup_by(|a, b| *a == *b);
         }
-        Self { domain, offset, xs, ys }
+        Self { domain: Some(domain), minimum: None, offset, xs, ys }
     }
 
     fn contains(&self, contact: Point) -> bool {
-        let p = self.domain.to_local * (contact - self.offset);
-        finite_point(p) && self.domain.regions.iter().any(|r| r.contains(p))
+        if let Some((at, radius)) = self.minimum {
+            return finite_point(contact) && contact.distance(at) >= radius;
+        }
+        self.domain.is_some_and(|domain| {
+            let p = domain.to_local * (contact - self.offset);
+            finite_point(p) && domain.regions.iter().any(|r| r.contains(p))
+        })
     }
 
     fn nearest(&self, seg: PathSeg, p: Point, tol_sq: f64, valid: &impl Fn(Point) -> bool) -> Option<(f64, Point)> {
-        let local = self.domain.to_local * Affine::translate(-self.offset) * seg;
+        let local = self.domain.map_or(seg, |domain| domain.to_local * Affine::translate(-self.offset) * seg);
         if !local.is_finite() {
             return None;
         }
         let mut cuts = vec![0.0, 1.0];
+        if let Some((at, radius)) = self.minimum {
+            minimum_cuts(seg, at, radius, &mut cuts);
+        }
         for &x in &self.xs {
             axis_cuts(local, x, true, &mut cuts);
         }
@@ -377,6 +400,37 @@ impl<'a> DomainQuery<'a> {
         let q = seg.eval(inside);
         (self.contains(q) && q.distance(end) <= NEAREST_ACCURACY && q.distance_squared(p) <= tol_sq).then_some(q)
     }
+}
+
+/// Partition the original curve at the minimum-travel circle. Reuse the polynomial
+/// solver used by kurbo, including distance extrema for closed tangential contacts.
+fn minimum_cuts(seg: PathSeg, at: Point, radius: f64, cuts: &mut Vec<f64>) {
+    let points = controls(seg);
+    let scale = points.iter().fold(radius.abs(), |s, p| s.max((p.x - at.x).abs()).max((p.y - at.y).abs()));
+    if !finite_point(at) || !radius.is_finite() || radius < 0.0 || !scale.is_finite() || scale == 0.0 {
+        return;
+    }
+    let points: Vec<_> = points.into_iter().map(|p| (p - at) / scale).collect();
+    let p0 = points[0];
+    let coefficients = match points.as_slice() {
+        [_, p1] => [p0, *p1 - p0, Vec2::ZERO, Vec2::ZERO],
+        [_, p1, p2] => [p0, 2.0 * (*p1 - p0), p0 - 2.0 * *p1 + *p2, Vec2::ZERO],
+        [_, p1, p2, p3] => [p0, 3.0 * (*p1 - p0), 3.0 * (p0 - 2.0 * *p1 + *p2), -p0 + 3.0 * *p1 - 3.0 * *p2 + *p3],
+        _ => return,
+    };
+    let mut squared = [0.0; 7];
+    for (i, a) in coefficients.iter().enumerate() {
+        for (j, b) in coefficients.iter().enumerate() {
+            squared[i + j] += a.dot(*b);
+        }
+    }
+    squared[0] -= (radius / scale).powi(2);
+    let polynomial = polycool::Poly::new(squared);
+    // Parameter accuracy scales with a bound on the curve's document-space speed.
+    let speed = points.windows(2).map(|p| (p[1] - p[0]).hypot()).fold(0.0, f64::max) * 3.0 * scale;
+    let accuracy = (NEAREST_ACCURACY / speed.max(1.0)).clamp(f64::EPSILON, 1e-6);
+    cuts.extend(polynomial.roots_between(0.0, 1.0, accuracy));
+    cuts.extend(polynomial.deriv().roots_between(0.0, 1.0, accuracy));
 }
 
 /// Analytic intersections with an infinite axis boundary. Normalizing coordinates keeps the
@@ -484,7 +538,9 @@ fn finite_point(p: Point) -> bool {
     p.x.is_finite() && p.y.is_finite()
 }
 
-fn intersections(seg: PathSeg, line: Line) -> Vec<Point> {
+// Pointer-ranked callers pass the original pointer: clipping a minimum ray moves its midpoint.
+// Other contact queries keep their existing midpoint sample and endpoint candidates.
+fn intersections(seg: PathSeg, line: Line, near: Option<Point>) -> Vec<Point> {
     if line.p0 == line.p1 {
         let nearest = seg.nearest(line.p0, 1e-6);
         return (nearest.distance_sq <= 1e-18).then_some(line.p0).into_iter().collect();
@@ -496,7 +552,12 @@ fn intersections(seg: PathSeg, line: Line) -> Vec<Point> {
         let ts: Vec<_> = projected_extrema(seg, v).into_iter().map(|t| (seg.eval(t) - line.p0).dot(v) / l2).collect();
         let lo = ts.iter().copied().fold(f64::INFINITY, f64::min).max(0.0);
         let hi = ts.iter().copied().fold(f64::NEG_INFINITY, f64::max).min(1.0);
-        return if lo <= hi { vec![line.eval(0.5_f64.clamp(lo, hi)), line.eval(lo), line.eval(hi)] } else { vec![] };
+        return if lo <= hi {
+            let t = near.map_or(0.5, |p| (p - line.p0).dot(v) / l2);
+            vec![line.eval(t.clamp(lo, hi)), line.eval(lo), line.eval(hi)]
+        } else {
+            vec![]
+        };
     }
     seg.intersect_line(line)
         .into_iter()
@@ -516,7 +577,7 @@ fn constrained_domain_contact(
     domain: &DomainQuery<'_>,
     valid: &impl Fn(Point) -> bool,
 ) -> Option<Point> {
-    let samples = intersections(seg, line);
+    let samples = intersections(seg, line, Some(near));
     let closest_valid = samples.first().is_some_and(|q| q.distance(near) <= tol && valid(*q));
     let best = samples
         .into_iter()
@@ -559,7 +620,7 @@ fn constrained_side(side: Line, seg: PathSeg, u: Vec2, tol: f64, emit: &mut impl
         endpoint_contacts(side.p0, seg, u, tol, emit);
         return;
     }
-    for q in intersections(seg, side) {
+    for q in intersections(seg, side, None) {
         emit(Vec2::ZERO, q);
     }
     let n = Vec2::new(-v.y, v.x);
@@ -600,7 +661,7 @@ fn nonparallel_side(side: Line, seg: PathSeg, u: Vec2, tol: f64, emit: &mut impl
 fn endpoint_contacts(endpoint: Point, seg: PathSeg, u: Vec2, tol: f64, emit: &mut impl FnMut(Vec2, Point)) {
     let line = Line::new(endpoint - u * tol, endpoint + u * tol);
     if line.p0 == line.p1 {
-        for q in intersections(seg, line) {
+        for q in intersections(seg, line, None) {
             emit(Vec2::ZERO, q);
         }
         return;
@@ -610,7 +671,7 @@ fn endpoint_contacts(endpoint: Point, seg: PathSeg, u: Vec2, tol: f64, emit: &mu
     // Preserve the existing coincident-trajectory behavior for a degenerate
     // point box too. These points are already on the permitted finite line.
     if controls(seg).iter().all(|p| normal.dot(*p - line.p0) == 0.0) {
-        for q in intersections(seg, line) {
+        for q in intersections(seg, line, None) {
             let lambda = (q - endpoint).dot(u);
             emit(u * lambda, endpoint + u * lambda);
         }
@@ -646,7 +707,7 @@ fn parallel_side(side: Line, seg: PathSeg, _u: Vec2, tol: f64, emit: &mut impl F
         }
         points
     } else {
-        intersections(seg, line)
+        intersections(seg, line, None)
     };
     for q in hits {
         let at = (q - side.p0).dot(w);
@@ -1124,6 +1185,28 @@ mod review_597185_domain_after {
     }
 
     #[test]
+    fn review_7909_free_minimum_searches_line_quad_and_cubic_portions() {
+        let at = Point::new(105.0, 100.0);
+        let near = Point::new(108.0, 101.0);
+        for seg in [
+            PathSeg::Line(Line::new((105.0, 90.0), (105.0, 110.0))),
+            PathSeg::Quad(QuadBez::new((105.0, 90.0), (105.0, 100.0), (105.0, 110.0))),
+            PathSeg::Cubic(CubicBez::new((105.0, 90.0), (105.0, 95.0), (105.0, 105.0), (105.0, 110.0))),
+        ] {
+            let c = contour(seg);
+            let ordinary = c.nearest(near, 4.0).unwrap();
+            assert!(ordinary.distance(at) < 2.0, "the old nearest contact cannot begin drawing");
+            let q = c.nearest_with_minimum(near, 4.0, Some((at, 2.0))).unwrap();
+            assert!(q.distance(Point::new(105.0, 102.0)) <= NEAREST_ACCURACY, "nearest feasible point stays on the original curve: {q:?}");
+            assert!(q.distance(at) >= 2.0 && q.distance(near) <= 4.0);
+            assert_eq!(c.nearest_with_minimum(near, 4.0, None), Some(ordinary), "begun drags retain the exact unrestricted nearest");
+            assert!(c.nearest_with_minimum(near, 3.0, Some((at, 2.0))).is_none(), "minimum travel never expands snapping tolerance");
+        }
+        let inside = contour(PathSeg::Line(Line::new((104.0, 100.0), (106.0, 100.0))));
+        assert!(inside.nearest_with_minimum(near, 4.0, Some((at, 2.0))).is_none(), "an entirely subthreshold edge remains ineligible");
+    }
+
+    #[test]
     fn review_4626304623_line_searches_its_feasible_interior_and_maps_handle_offset() {
         let contours = contour(PathSeg::Line(Line::new((-5.0, 6.0), (10.0, 21.0))));
         let p = Point::new(2.0, 10.0);
@@ -1241,5 +1324,36 @@ mod review_597368_collinear_after {
         let at = Point::new(2.0, 50.0);
         assert_eq!(crossing.on_line_in_domain(at, dir, at, 0.0, (&region, Vec2::ZERO), valid), crossing.on_line_with(at, dir, at, 0.0, false, valid));
         assert_eq!(crossing.on_line_in_domain(at, Vec2::ZERO, at, 4.0, (&region, Vec2::ZERO), valid), None);
+    }
+
+    #[test]
+    fn review_7909_collinear_minimum_ray_keeps_the_pointer_contact() {
+        let contours = review_597368_contour(PathSeg::Line(Line::new((-10.0, 50.0), (20.0, 50.0))));
+        let at = Point::new(0.0, 50.0);
+        let dir = Vec2::new(1.0, 0.0);
+        let near = Point::new(4.0, 50.0);
+        let valid = |q: Point| q.distance(at) >= 2.0;
+        assert_eq!(
+            contours.on_line_with_minimum(at, dir, near, 4.0, (true, Some(2.0)), valid),
+            Some(near),
+            "the pointer is already on eligible paint; the clipped query midpoint at x=5 must not displace it"
+        );
+        assert_eq!(
+            contours.on_line_with_minimum(at, dir, Point::new(1.0, 50.0), 4.0, (true, Some(2.0)), valid),
+            Some(Point::new(2.0, 50.0)),
+            "below-floor pointers retain the nearest allowed overlap endpoint"
+        );
+        assert_eq!(
+            contours.on_line_with_minimum(at, dir, near, 4.0, (true, Some(2.0)), |q| q.x == 2.0 || q.x == 8.0),
+            Some(Point::new(2.0, 50.0)),
+            "overlap endpoints remain eligible when the closest interior sample is rejected"
+        );
+        assert_eq!(contours.on_line(at, dir, near, 4.0, false), Some(near), "ordinary untrimmed contacts stay exact");
+        let crossing = review_597368_contour(PathSeg::Line(Line::new((3.0, 48.0), (3.0, 52.0))));
+        assert_eq!(
+            crossing.on_line_with_minimum(at, dir, near, 4.0, (true, Some(2.0)), valid),
+            Some(Point::new(3.0, 50.0)),
+            "ordinary noncollinear intersections keep their exact contact"
+        );
     }
 }
