@@ -560,6 +560,17 @@ fn selection_assignment_is_atomic_across_invalid_items() {
     let e = failure(&mut s, "var p = app.activeDocument.pageItems; app.activeDocument.selection = [p[0], p[1]];");
     assert!(e.contains("Cannot select PathItem"), "{e}");
     assert!(s.active().unwrap().selection.objects.is_empty());
+    // A selectable item listed before the locked one is not selected either. The script catches the
+    // error and reads the selection itself, so a failed run's rollback does not hide a partial change.
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, p = d.pageItems, e = '';\
+         try { d.selection = [p[1], p[0]]; } catch (x) { e = String(x); }\
+         vc.log(e); vc.log(d.selection.length);",
+    );
+    assert!(out[0].as_str().unwrap_or_default().contains("Cannot select PathItem"), "{out:?}");
+    assert_eq!(out[1], json!(0));
+    assert!(s.active().unwrap().selection.objects.is_empty());
     s.execute("object.setProps", &json!({"ids": [b.0], "locked": false})).unwrap();
     let out = log(
         &mut s,
