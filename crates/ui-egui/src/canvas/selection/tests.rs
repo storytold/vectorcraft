@@ -881,3 +881,40 @@ fn grouping_selected_anchors_by_path_compares_each_path_a_bounded_number_of_time
     assert_eq!(grouped[5].1, vec![5, 9]);
     assert!(compared.get() < 2 * 2001, "{} comparisons for 2,001 entries", compared.get());
 }
+
+thread_local! {
+    /// How many times the canvas built the selection's marks ([`SelectionMarks::build`]).
+    pub(super) static MARKS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The marks the canvas drew last, for comparing with what the builders give now.
+fn kept(app: &VectorcraftApp) -> (Vec<Vec<vectorcraft_geom::Rect>>, usize) {
+    let marks = app.canvas.selection_marks.as_ref().expect("the canvas drew the selection's marks");
+    let boxes = marks.outlines.iter().map(|o| o.paths.iter().map(|p| p.bounding_box()).collect()).collect();
+    (boxes, all_selected(&marks.anchors.selection))
+}
+
+// Whole-app frames build the selection's marks once for each change: none in frames that change nothing, one after
+// the selection changes and one after the tool changes, and what the canvas keeps is what the builders give.
+#[test]
+fn the_canvas_builds_the_selection_marks_once_per_change() {
+    let (mut app, curve) = scene();
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp, n: usize| {
+        let before = MARKS_BUILT.with(std::cell::Cell::get);
+        for _ in 0..n {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+            crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+        }
+        MARKS_BUILT.with(std::cell::Cell::get) - before
+    };
+    frames(&mut app, 3);
+    assert_eq!(frames(&mut app, 10), 0, "frames that change nothing build no marks");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    assert_eq!(frames(&mut app, 5), 1, "a new selection builds its marks once");
+    let st = app.session.active().unwrap();
+    let boxes = outlines(&app, st).iter().map(|o| o.paths.iter().map(|p| p.bounding_box()).collect()).collect::<Vec<_>>();
+    assert_eq!(kept(&app), (boxes, all_selected(&marks(&app).selection)));
+    app.select_tool("directSelection");
+    assert_eq!(frames(&mut app, 5), 1, "another tool builds the marks once");
+}
