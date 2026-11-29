@@ -1,6 +1,8 @@
 //! Type Tools in the interface: its submenu (Object › Plug-ins › Type Tools) and Text Tweaker's
 //! dialog, which picks an attribute, its start and end values and a shape, previews on the canvas
-//! and runs `addon.type.textTweaker` on OK.
+//! and runs `addon.type.textTweaker` on OK. Create Font Sheet's dialog is [`font_sheet`]'s.
+
+pub mod font_sheet;
 
 use craft::menu::Node;
 use craft::ui::contract::Bind;
@@ -40,7 +42,11 @@ pub const RELEASE_MODES: &[(&str, &str)] = &[("Text and Path", "both"), ("Path O
 
 /// Object › Plug-ins › Type Tools.
 pub fn menu() -> Vec<Node> {
-    vec![c("Text Tweaker…", COMMAND), cp("Release Type on a Path…", RELEASE, json!({"mode": "both", "keepOriginal": false}))]
+    vec![
+        c("Text Tweaker…", COMMAND),
+        cp("Release Type on a Path…", RELEASE, json!({"mode": "both", "keepOriginal": false})),
+        c("Create Font Sheet…", font_sheet::COMMAND),
+    ]
 }
 
 /// The attribute row of param `key` (the first, Font Size, for an unknown one).

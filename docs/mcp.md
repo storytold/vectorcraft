@@ -17913,8 +17913,8 @@ enabled only when a selected image has a mask. → `{changed, ids}`
 
 ## Type Tools add-on
 
-Type Tools is a built-in add-on for type: its commands are `addon.type.textTweaker` and `addon.type.releasePath`, and
-in the desktop app it lives in Object › Plug-ins › Type Tools (#4924, #5532). Text Tweaker gives one character attribute to the characters letter by letter,
+Type Tools is a built-in add-on for type: its commands are `addon.type.textTweaker`, `addon.type.releasePath` and
+`addon.type.fontSheet`, and in the desktop app it lives in Object › Plug-ins › Type Tools (#4924, #5532). Text Tweaker gives one character attribute to the characters letter by letter,
 from a start value to an end value along a shape, as one undo step; the text stays live and editable. Each value is set
 as `text.setRangeStyle` sets it (the Character panel), in its units and ranges ([formatting type](https://helpx.adobe.com/illustrator/using/formatting-type.html)), so on scaled
 type it is the size shown.
@@ -17976,6 +17976,51 @@ Path Options' Preview does (#5360).
 ```json
 {"name":"run_command","arguments":{"command":"addon.type.releasePath","params":{}}}
 {"name":"run_command","arguments":{"command":"addon.type.releasePath","params":{"mode":"path","keepOriginal":true}}}
+```
+
+### Create Font Sheet
+
+`addon.type.fontSheet` makes a font specimen sheet in the active document: a line of sample text set once in each
+font family the font menus list (the bundled, added and installed fonts), each entry labeled with its font's name, so
+the fonts can be compared on the artboard or printed.
+
+- **Entries** are point type, one per family in the font menus' order (or in the order `families` gives), each named
+  after its font. With `labels` on, an entry starts with a line naming its font in the document's normal type font, at
+  the sample's size up to 9 pt, and the sample follows on the next line. With `allStyles` each style of a family gets
+  its own entry, labeled with the family and style; otherwise the family's Regular is used, else its closest style.
+- **Layout:** the entries flow down the columns of the active artboard, inside `margin`, with `gap` between entries
+  and between columns. A sample wider than its column runs on past it. When the artboard is full, the sheet continues
+  on new artboards of the same size to the right of the rightmost artboard, 20 pt apart; with `newArtboards` off the
+  later pages are laid out in the same places without artboards. A document without artboards lays the sheet out on a
+  612 × 792 pt page at the origin and adds no artboards.
+- **Fonts that don't load:** a family whose font can't be loaded (text in it would be drawn in the fallback font), or
+  with `allStyles` a style that can't (it would be drawn in the family's closest style), is left out, listed in
+  `skipped` and named in `warning`, which the status bar shows.
+- The sheet is one group named Font Sheet, in the current layer, made in one undo step and selected. Nothing changes,
+  and an error is returned, when no family matches, when there would be more than 5000 entries, when no font loads,
+  when the margin, gap and columns leave no room for one entry, or when the current layer is locked or hidden.
+
+| Parameter | Values (default) |
+|---|---|
+| `text` | one line of sample text, at most 1000 characters, without line or paragraph breaks or other control characters (`The quick brown fox jumps over the lazy dog`) |
+| `size` | the sample's size, pt 1…1296 (12) |
+| `filter` | only the families whose name contains this text, in any case; empty: every family |
+| `families` | instead of `filter`: these family names, in this order; each must be available and named once |
+| `allStyles` | false; true: one entry for each style of each family |
+| `labels` | true; false: the sample alone |
+| `columns` | whole number 1…50 (2) |
+| `gap` | pt 0…1000, between entries and between columns (12) |
+| `margin` | pt 0…1000, inside each page (36) |
+| `newArtboards` | true; false: the pages after the first get no artboards |
+
+→ `{id, count, skipped: [family, or family and style…], artboards: [index…] (the artboards added), warning?}`. Create Font Sheet… opens a dialog
+(`ui.menuDialog {command}`) whose fields are the command's parameters except `families`, with Preview, which starts
+off: switched on, it sets the whole sheet again after each change. OK is off while the sample text is empty. Plug-ins can't call the command, since the sheet lists the installed fonts as
+`text.fontList` does.
+
+```json
+{"name":"run_command","arguments":{"command":"addon.type.fontSheet","params":{"text":"Hamburgefonstiv","size":18,"filter":"sans"}}}
+{"name":"run_command","arguments":{"command":"addon.type.fontSheet","params":{"families":["Inter","JetBrains Mono"],"allStyles":true,"columns":1}}}
 ```
 
 ## Unit Converter add-on

@@ -1,0 +1,243 @@
+use serde_json::{Value, json};
+use vectorcraft_doc::{Node, NodeId, NodeKind, TextObject};
+use vectorcraft_text::FontDb;
+
+use super::{COMMAND, DEFAULT_TEXT, MAX_CHARS};
+use crate::Session;
+
+/// The bundled families, available on every platform.
+const BUNDLED: [&str; 3] = ["Inter", "Source Serif 4", "JetBrains Mono"];
+
+fn session() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    s
+}
+
+fn steps(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+fn group(s: &Session, r: &Value) -> Node {
+    s.doc().unwrap().doc.node(NodeId(r["id"].as_u64().unwrap())).unwrap().clone()
+}
+
+/// Each entry of the sheet `g`: its name and its type.
+fn entries(g: &Node) -> Vec<(String, TextObject)> {
+    g.children()
+        .unwrap()
+        .iter()
+        .map(|n| match &n.kind {
+            NodeKind::Text(t) => (n.name.clone().unwrap_or_default(), (**t).clone()),
+            _ => panic!("a font sheet holds only type"),
+        })
+        .collect()
+}
+
+/// Where the first baseline of `t` starts.
+fn origin(t: &TextObject) -> (f64, f64) {
+    let [.., x, y] = t.xf.as_coeffs();
+    (x, y)
+}
+
+#[test]
+fn a_sheet_sets_the_text_in_each_family_labeled_in_columns_in_one_undo_step() {
+    let mut s = session();
+    let undo = steps(&s);
+    let r = s.execute(COMMAND, &json!({"families": BUNDLED, "columns": 2, "size": 12, "gap": 10, "margin": 20, "text": "Hamburgefonstiv"})).unwrap();
+    assert_eq!(r["count"], 3);
+    assert_eq!(r["skipped"], json!([]));
+    assert_eq!(r["artboards"], json!([]), "three entries fit on the artboard");
+    assert_eq!(steps(&s), undo + 1, "one undo step");
+    let g = group(&s, &r);
+    assert_eq!(g.name.as_deref(), Some("Font Sheet"));
+    assert_eq!(s.doc().unwrap().selection.objects, [g.id], "the sheet is selected");
+    let e = entries(&g);
+    assert_eq!(e.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), BUNDLED, "in the order given, each named after its font");
+    for ((name, t), family) in e.iter().zip(BUNDLED) {
+        assert_eq!(t.plain_text(), format!("{name}\nHamburgefonstiv"), "a label line, then the sample");
+        let [label, sample] = &t.runs[..] else { panic!("a label run and a sample run: {:?}", t.runs.len()) };
+        assert_eq!(sample.style.font_family, family);
+        assert!((sample.style.size - 12.0).abs() < 1e-9 && (label.style.size - 9.0).abs() < 1e-9, "the label is set at 9 pt");
+        assert_eq!(label.style.font_family, "Source Sans 3", "the label is in the normal type font");
+    }
+    // Down the first column, 9 + 18 + 10 pt apart, inside the 20 pt margin, the first baseline one label below the top.
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    let (a, b) = (origin(&e[0].1), origin(&e[1].1));
+    assert!((a.0 - board.x0 - 20.0).abs() < 1e-9 && (a.1 - board.y0 - 29.0).abs() < 1e-9, "{a:?}");
+    assert!((b.0 - a.0).abs() < 1e-9 && (b.1 - a.1 - 37.0).abs() < 1e-9, "{b:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(g.id).is_none(), "undo removes the sheet");
+}
+
+#[test]
+fn a_full_artboard_continues_on_new_artboards_to_the_right() {
+    let mut s = session();
+    let undo = steps(&s);
+    // 400 pt tall less 2 × 100 pt of margin: 200 pt, room for two 72 pt entries (9 + 54 + 9).
+    let r = s.execute(COMMAND, &json!({"families": BUNDLED, "columns": 1, "size": 36, "gap": 9, "margin": 100})).unwrap();
+    assert_eq!(r["count"], 3);
+    assert_eq!(r["artboards"], json!([1]), "the third entry goes on a new artboard");
+    assert_eq!(steps(&s), undo + 1, "the new artboard is in the same undo step");
+    let doc = &s.doc().unwrap().doc;
+    let (first, added) = (doc.artboards[0].rect, doc.artboards[1].rect);
+    assert!((added.x0 - first.x1 - 20.0).abs() < 1e-9 && (added.y0 - first.y0).abs() < 1e-9, "{added:?}");
+    assert!((added.width() - first.width()).abs() < 1e-9 && (added.height() - first.height()).abs() < 1e-9, "the same size");
+    let e = entries(&group(&s, &r));
+    assert!((origin(&e[2].1).0 - added.x0 - 100.0).abs() < 1e-9, "inset by the margin on the new artboard");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 1, "undo removes the artboard too");
+
+    // Without new artboards, the page after the first is laid out in the same place with none.
+    let r = s.execute(COMMAND, &json!({"families": BUNDLED, "columns": 1, "size": 36, "gap": 9, "margin": 100, "newArtboards": false})).unwrap();
+    assert_eq!(r["artboards"], json!([]));
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 1);
+    let e = entries(&group(&s, &r));
+    assert!((origin(&e[2].1).0 - added.x0 - 100.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_filter_picks_families_and_all_styles_lists_each_style() {
+    let mut s = session();
+    let r = s.execute(COMMAND, &json!({"filter": "  sOURCE s ", "labels": false})).unwrap();
+    let e = entries(&group(&s, &r));
+    let names: Vec<&str> = e.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&"Source Sans 3") && names.contains(&"Source Serif 4"), "{names:?}");
+    assert!(names.iter().all(|n| n.to_lowercase().contains("source s")), "{names:?}");
+    assert!(e.iter().all(|(_, t)| t.runs.len() == 1 && t.plain_text() == DEFAULT_TEXT), "no labels: the sample alone");
+
+    let r = s.execute(COMMAND, &json!({"families": ["Source Sans 3"], "allStyles": true})).unwrap();
+    let e = entries(&group(&s, &r));
+    let styles: Vec<String> = vectorcraft_text::FontDb::global().styles("Source Sans 3");
+    assert!(styles.len() > 1, "{styles:?}");
+    assert_eq!(e.len(), styles.len(), "one entry for each style");
+    for ((name, t), style) in e.iter().zip(&styles) {
+        assert_eq!(name, &format!("Source Sans 3 {style}"));
+        assert_eq!(&t.runs[1].style.font_style, style);
+    }
+}
+
+/// Columns sit side by side, each `gap` apart and as wide as the room inside the margin allows.
+#[test]
+fn columns_share_the_room_inside_the_margin() {
+    let mut s = session();
+    // 400 pt less 2 × 50 pt of margin leaves 300 pt: eight 39 pt entries (9 + 18 + 12) fit in a column.
+    let r = s.execute(COMMAND, &json!({"families": BUNDLED, "columns": 3, "margin": 50, "gap": 12})).unwrap();
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    let e = entries(&group(&s, &r));
+    // The first column fills before the second starts, so all three share it.
+    let xs: Vec<f64> = e.iter().map(|(_, t)| origin(t).0).collect();
+    assert!(xs.iter().all(|x| (x - board.x0 - 50.0).abs() < 1e-9), "{xs:?}");
+    // One row per column: each entry starts a column, (500 − 2 × 12) / 3 wide plus the gap apart.
+    let r = s.execute(COMMAND, &json!({"families": BUNDLED, "columns": 3, "margin": 50, "gap": 12, "size": 150})).unwrap();
+    let e = entries(&group(&s, &r));
+    let step = (500.0 - 24.0) / 3.0 + 12.0;
+    for (i, (_, t)) in e.iter().enumerate() {
+        let (x, y) = origin(t);
+        assert!((x - board.x0 - 50.0 - i as f64 * step).abs() < 1e-9 && (y - board.y0 - 59.0).abs() < 1e-9, "entry {i}: {x}, {y}");
+    }
+    assert_eq!(r["artboards"], json!([]));
+}
+
+#[test]
+fn bad_params_are_refused_without_a_change() {
+    let mut s = session();
+    let before = steps(&s);
+    let long = "x".repeat(MAX_CHARS + 1);
+    for bad in [
+        json!({"text": ""}),
+        json!({"text": "   "}),
+        json!({"text": "two\nlines"}),
+        json!({"text": "two\u{2028}lines"}),
+        json!({"text": "two\u{2029}paragraphs"}),
+        json!({"text": long}),
+        json!({"text": 5}),
+        json!({"size": 0.5}),
+        json!({"size": "12"}),
+        json!({"columns": 0}),
+        json!({"columns": 1.5}),
+        json!({"gap": -1}),
+        json!({"margin": 2000}),
+        json!({"margin": 300}),
+        json!({"columns": 50, "gap": 1000}),
+        json!({"filter": "no family is called this"}),
+        json!({"filter": 3}),
+        json!({"families": []}),
+        json!({"families": "Inter"}),
+        json!({"families": ["Inter", "inter"]}),
+        json!({"families": ["No Such Family Anywhere"]}),
+        json!({"families": [""]}),
+        json!({"families": ["Inter"], "filter": "Inter"}),
+        json!({"labels": "yes"}),
+        json!({"allStyles": 1}),
+        json!({"newArtboards": "no"}),
+    ] {
+        assert!(s.execute(COMMAND, &bad).is_err(), "{bad}");
+    }
+    assert_eq!(steps(&s), before);
+    assert!(s.doc().unwrap().doc.layers.iter().all(|l| l.children().is_none_or(|c| c.is_empty())), "nothing was drawn");
+}
+
+/// Fonts left out are named in the warning, the first five of them, with a count of the rest.
+#[test]
+fn fonts_left_out_are_named_in_a_warning() {
+    let names = |n: usize| (1..=n).map(|i| format!("Font {i}")).collect::<Vec<_>>();
+    assert_eq!(super::skipped_warning(&[]), None);
+    assert_eq!(super::skipped_warning(&names(2)).as_deref(), Some("2 font(s) could not be loaded and were left out: Font 1, Font 2"));
+    assert_eq!(
+        super::skipped_warning(&names(7)).as_deref(),
+        Some("7 font(s) could not be loaded and were left out: Font 1, Font 2, Font 3, Font 4, Font 5 and 2 more")
+    );
+    let mut s = session();
+    let r = s.execute(COMMAND, &json!({"families": ["Inter"]})).unwrap();
+    assert!(r.get("warning").is_none(), "nothing left out: no warning");
+}
+
+/// A family the font menus list whose file no longer reads as a font is left out, as is a style
+/// that would be drawn in another style of its family; the rest of the sheet is made.
+#[test]
+fn fonts_that_do_not_load_are_left_out_and_named() {
+    use vectorcraft_text::test_fonts::named_copy;
+    let dir = vectorcraft_testkit::temp_dir("font-sheet-unreadable");
+    let file = |family: &str, style: &str| dir.join(format!("{}-{style}.ttf", family.replace(' ', "")));
+    for (family, style) in [("Sheet Gone", "Regular"), ("Sheet Half", "Regular"), ("Sheet Half", "Bold")] {
+        let postscript = format!("{}-{style}", family.replace(' ', ""));
+        std::fs::write(file(family, style), named_copy(false, (family, style, "Version 1.000", &postscript)).unwrap()).unwrap();
+    }
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    // Cataloged while every file reads; then two of them stop reading as fonts.
+    assert_eq!(db.styles("Sheet Half").len(), 2, "{:?}", db.styles("Sheet Half"));
+    assert!(db.menu_family_list().iter().any(|f| f == "Sheet Gone"));
+    for (family, style) in [("Sheet Gone", "Regular"), ("Sheet Half", "Bold")] {
+        std::fs::write(file(family, style), b"not a font").unwrap();
+    }
+    let mut s = session();
+    let r = super::font_sheet_in(&mut s, &json!({"families": ["Sheet Gone", "Inter"]}), &db).unwrap();
+    assert_eq!(r["skipped"], json!(["Sheet Gone"]), "drawn in the fallback font, it is left out: {r}");
+    assert_eq!(r["count"], 1);
+    assert_eq!(r["warning"], "1 font(s) could not be loaded and were left out: Sheet Gone");
+    assert_eq!(entries(&group(&s, &r)).iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Inter"]);
+    let r = super::font_sheet_in(&mut s, &json!({"families": ["Sheet Half"], "allStyles": true}), &db).unwrap();
+    assert_eq!(r["skipped"], json!(["Sheet Half Bold"]), "drawn in its Regular, the Bold is left out: {r}");
+    assert_eq!(entries(&group(&s, &r)).iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Sheet Half Regular"]);
+    // Nothing that loads: an error, with nothing changed.
+    let before = steps(&s);
+    assert!(super::font_sheet_in(&mut s, &json!({"families": ["Sheet Gone"]}), &db).is_err());
+    assert_eq!(steps(&s), before);
+}
+
+#[test]
+fn it_needs_a_document() {
+    let mut s = Session::new();
+    assert!(s.execute(COMMAND, &json!({})).is_err());
+}
+
+#[test]
+fn a_locked_layer_takes_no_sheet() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    s.execute("layer.setProps", &json!({"id": layer.0, "locked": true})).unwrap();
+    let before = steps(&s);
+    assert!(s.execute(COMMAND, &json!({"families": ["Inter"]})).is_err());
+    assert_eq!(steps(&s), before);
+}

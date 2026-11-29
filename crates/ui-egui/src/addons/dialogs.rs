@@ -86,8 +86,20 @@ pub(crate) fn open(
     fields: DialogFields,
     build: impl for<'b> Fn(&'b mut DialogFields) -> ParamDialog<'b> + Send + 'static,
 ) -> Result<Value, String> {
+    open_with(app, spec, fields, build, true)
+}
+
+/// [`open`], with the Preview box on at the start when `previewing`, else off.
+pub(crate) fn open_with(
+    app: &mut VectorcraftApp,
+    spec: &'static Spec,
+    fields: DialogFields,
+    build: impl for<'b> Fn(&'b mut DialogFields) -> ParamDialog<'b> + Send + 'static,
+    previewing: bool,
+) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let dialog = HostedParamDialog::new(&ctx, spec.command, fields, build);
+    let dialog = if previewing { dialog } else { dialog.preview_off() };
     let host = app.dialogs().ok_or("no window")?;
     close_open(app);
     let id = dialog.id();
@@ -105,6 +117,7 @@ pub(crate) fn open_from_menu(app: &mut VectorcraftApp, id: &str) -> Option<Resul
         pathtools::bridge::COMMAND => pathtools::bridge::open,
         pathtools::tangent_circle::COMMAND => pathtools::tangent_circle::open,
         typetools::COMMAND => typetools::open,
+        typetools::font_sheet::COMMAND => typetools::font_sheet::open,
         color::legend::COMMAND => color::legend::open,
         color::nearest::COMMAND => color::nearest::open,
         select::COMMAND => select::open,
