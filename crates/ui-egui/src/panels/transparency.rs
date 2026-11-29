@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use craft::behavior::EditPolicy;
 use craft::behavior::IconId;
 use craft::behavior::Mixed;
 use craft::behavior::item_source::keyed;
@@ -78,10 +79,10 @@ pub(crate) fn state(app: &mut VectorcraftApp) -> (TransparencyInfo, Option<Arc<N
     (info, first)
 }
 
-/// Whether the object-only controls apply: while a mask is edited, or when the Appearance panel's
-/// active row is the object itself (a fill or stroke has no mask, isolation or knockout).
+/// Whether the object-only controls apply: while a mask is edited, or when editing a whole object
+/// instead of a dynamic symbol part or an Appearance fill or stroke.
 fn object_controls(app: &VectorcraftApp, editing: bool) -> bool {
-    editing || app.session.appearance_item().is_none()
+    editing || (app.session.appearance_item().is_none() && !app.session.active().is_some_and(|st| st.selection.symbol_part.is_some()))
 }
 
 /// The key of one mask-row thumbnail: the masked object, the background it sits on and which picture it is.
@@ -245,7 +246,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let entries = blend_entries();
     let mut opacity = None;
     Row::new().show(ui, |ui, _| {
-        Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend), &entries).enabled(has).show(ui);
+        Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend).policy(EditPolicy::OnCommit), &entries).enabled(has).show(ui);
         opacity = Some(
             NumberField::new(tl!("Opacity"), Bind::given(op.map(|o| f64::from(o) * 100.0)))
                 .unit_kind(UnitKind::Percent)
@@ -691,5 +692,35 @@ mod tests {
         let undone = undone.expect("the object after Undo");
         assert_eq!((info.opacity, undone.opacity), (Some(100.0), 1.0));
         assert!(Arc::ptr_eq(&undone, &held(&app, n.id)), "the node Undo put back");
+    }
+
+    #[test]
+    fn a_highlighted_blend_mode_applies_only_once_it_is_chosen() {
+        use egui::{Key, Modifiers};
+
+        let mut app = new_app();
+        let id = run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [id]}));
+        let mut panel = Panel::new(app, show);
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            (app.session.transparency_info().blend, app.session.active().unwrap().history.undo.len())
+        };
+        let before = state(&panel);
+        assert_eq!(before.0, Some(vectorcraft_color::BlendMode::Normal));
+        panel.click_role("Blend Mode", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "a highlighted blend mode changes nothing");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "Escape leaves the blend mode as it was");
+        panel.click_role("Blend Mode", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        let (blend, undo) = state(&panel);
+        assert_ne!(blend, before.0, "Enter applies the blend mode");
+        assert_eq!(undo, before.1 + 1, "the choice is one undo step");
     }
 }

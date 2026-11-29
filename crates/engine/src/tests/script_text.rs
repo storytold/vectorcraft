@@ -62,12 +62,16 @@ fn text_frames_add_point_area_and_path_type() {
          var at = d.textFrames.pointText([30, 40]); at.contents = 'At';\
          vc.log(d.textFrames.length); vc.log([area.kind, path.kind, pt.kind]);\
          vc.log(pt.typename); vc.log(pt instanceof TextFrame && pt instanceof PageItem);\
-         vc.log(d.textFrames[0].contents); vc.log(d.textFrames[9] === undefined);\
+         vc.log([d.textFrames[0].contents, d.textFrames[3].contents]); vc.log(d.textFrames[9] === undefined);\
          vc.log(at.orientation); vc.log(d.textFrames.parent.typename);",
     );
     assert_eq!(out[0], json!(4));
     assert_eq!(out[1], json!(["TextType.AREATEXT", "TextType.PATHTEXT", "TextType.POINTTEXT"]));
-    assert_eq!(out[2..], [json!("TextFrame"), json!(true), json!("At"), json!(true), json!("TextOrientation.HORIZONTAL"), json!("Document")]);
+    // Topmost first, as `pageItems` lists them: the newest type, then the area type on the rectangle.
+    assert_eq!(
+        out[2..],
+        [json!("TextFrame"), json!(true), json!(["At", "Area"]), json!(true), json!("TextOrientation.HORIZONTAL"), json!("Document")]
+    );
     assert_eq!(undo_steps(&s), before + 1);
     // A path of another kind, or no path, is refused.
     assert!(failure(&mut s, "app.activeDocument.textFrames.areaText(app.activeDocument.textFrames[0]);").contains("PathItem"));
@@ -172,6 +176,29 @@ fn ranges_made_before_file_revert_go_stale_even_when_the_text_is_the_same() {
     assert_eq!(out[0], json!("one two"), "the reverted file holds the same text");
     assert!(out[1].as_str().is_some_and(|m| m.contains("Stale text range")), "{out:?}");
     assert_eq!(out[2], json!("two"), "a range made after the revert reads the reverted text");
+}
+
+#[test]
+fn a_frame_and_its_ranges_held_across_file_revert_go_stale() {
+    let (mut s, _) = doc_with("one two");
+    let path = std::env::temp_dir().join(format!("vc-text-revert-held-{}.vectorcraft", std::process::id()));
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0], r = t.textRange, w = t.words;\
+         vc.run('shape.rectangle', {x: 1, y: 1, width: 5, height: 5}); vc.run('file.revert', {});\
+         try { vc.log(t.contents); } catch (e) { vc.log(e.message); }\
+         try { vc.log(r.contents); } catch (e) { vc.log(e.message); }\
+         try { vc.log(w.length); } catch (e) { vc.log(e.message); }\
+         var now = app.activeDocument.textFrames[0], r2 = now.textRange;\
+         vc.log(r2.contents); r2.contents = 'three'; vc.log(now.contents);",
+    );
+    let _ = std::fs::remove_file(&path);
+    assert!(out[0].as_str().is_some_and(|m| m.contains("Stale page item")), "{out:?}");
+    assert!(out[1].as_str().is_some_and(|m| m.contains("Stale text range")), "{out:?}");
+    assert!(out[2].as_str().is_some_and(|m| m.contains("Stale text range")), "{out:?}");
+    assert_eq!(out[3], json!("one two"), "a range made after the revert reads the reverted text");
+    assert_eq!(out[4], json!("three"), "a frame found after the revert can be edited");
 }
 
 #[test]
@@ -582,6 +609,30 @@ fn setting_a_ranges_length_moves_its_end_and_leaves_the_text() {
     assert_eq!(undo_steps(&s), before + 1);
 }
 
+/// A length that ends inside a surrogate pair moves the range's end out to the end of the character.
+#[test]
+fn a_length_ending_inside_a_surrogate_pair_keeps_the_character_whole() {
+    let (mut s, _) = doc_with("a\u{1F600}b");
+    let out = log(&mut s, "var r = app.activeDocument.textFrames[0].textRange; r.length = 2; vc.log([r.length, r.end, r.contents]);");
+    assert_eq!(out, vec![json!([3, 3, "a\u{1F600}"])]);
+}
+
+/// `textFrames.removeAll()` deletes nothing when type is on a locked artboard.
+#[test]
+fn remove_all_type_refuses_type_on_a_locked_artboard() {
+    let (mut s, id) = doc_with("kept");
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let steps = undo_steps(&s);
+    let e = failure(&mut s, "app.activeDocument.textFrames.removeAll();");
+    assert!(e.contains(&format!("cannot delete objects on a locked artboard: {}", id.0)), "{e}");
+    assert!(s.active().unwrap().doc.node(id).is_some());
+    assert_eq!(undo_steps(&s), steps);
+}
+
 #[test]
 fn collections_of_text_add_words_characters_and_paragraphs() {
     let cases = [
@@ -612,6 +663,7 @@ fn collections_of_text_add_words_characters_and_paragraphs() {
     let (mut s, id) = doc_with("ab");
     let other = NodeId(s.execute("text.create", &json!({"x": 20, "y": 200, "text": "other", "size": 12})).unwrap()["id"].as_u64().unwrap());
     let before = undo_steps(&s);
+    // `textFrames` lists the topmost first, so the newer "other" is [0].
     let out = log(&mut s, "var n = app.activeDocument.textFrames[0].words.add(''); vc.log([n.length, n.start]);");
     assert_eq!(out, vec![json!([0, 5])]);
     for (call, want) in [
