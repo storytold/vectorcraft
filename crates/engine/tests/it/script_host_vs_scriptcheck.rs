@@ -91,8 +91,9 @@ const INSIDE: &[(&str, &str)] = &[
     ("Application.", "prototype"),
     (
         "Application.prototype.",
-        "activeDocument activeDocument= beep beep= constructor coordinateSystem coordinateSystem= documents executeMenuCommand \
-         getIsFileOpen redraw selection selection= textFonts toString typename",
+        "activeDocument activeDocument= beep beep= constructor coordinateSystem coordinateSystem= documents doScript \
+         executeMenuCommand getIsFileOpen loadAction loadAction= redo redraw selection selection= textFonts toString typename \
+         undo unloadAction unloadAction=",
     ),
     ("DocumentPreset.", "prototype"),
     (
@@ -107,10 +108,10 @@ const INSIDE: &[(&str, &str)] = &[
     ("Document.", "prototype"),
     (
         "Document.prototype.",
-        "activeLayer activeLayer= artboards artboards= brushes close close= constructor convertCoordinate \
+        "activeLayer activeLayer= artboards artboards= brushes characterStyles close close= constructor convertCoordinate \
          documentColorSpace gradients gradients= graphicStyles groupItems groupItems= height layers layers= name pageItems \
-         parent pathItems patterns patterns= rulerOrigin rulerOrigin= rulerUnits saveAs saveAs= selection selection= spots \
-         swatchGroups swatches symbolItems symbols tags textFrames toString typename views width",
+         paragraphStyles parent pathItems patterns patterns= rulerOrigin rulerOrigin= rulerUnits saveAs saveAs= selection \
+         selection= spots stories swatchGroups swatches symbolItems symbols tags textFrames toString typename views width",
     ),
     ("Views.", "prototype"),
     ("Views.prototype.", "constructor index length parent toString typename"),
@@ -216,8 +217,9 @@ const INSIDE: &[(&str, &str)] = &[
     ("ZOrderMethod.", "BRINGFORWARD BRINGTOFRONT SENDBACKWARD SENDTOBACK"),
     (
         "",
-        "CharacterAttributes Characters Justification ParagraphAttributes Paragraphs TextFont TextFonts TextFrame TextFrames \
-         TextOrientation TextRange TextType Words",
+        "CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
+         ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextFont TextFonts TextFrame \
+         TextFrames TextOrientation TextRange TextType Words",
     ),
     ("TextFrames.", "prototype"),
     ("TextFrames.prototype.", "add areaText constructor getByName index length parent pathText pointText removeAll typename"),
@@ -228,20 +230,20 @@ const INSIDE: &[(&str, &str)] = &[
          contents contents= convertAreaObjectToPointObject convertPointObjectToAreaObject createOutline endTValue endTValue= \
          insertionPoints insertionPoints= kind lines lines= matrix matrix= nextFrame nextFrame= opticalAlignment \
          opticalAlignment= orientation orientation= paragraphs previousFrame previousFrame= rowCount rowCount= rowGutter \
-         rowGutter= startTValue startTValue= story story= textPath textPath= textRange textRanges textRanges= textSelection \
+         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textRanges= textSelection \
          textSelection= words",
     ),
     ("TextRange.", "prototype"),
     (
         "TextRange.prototype.",
         "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes characterOffset \
-         characterOffset= characterStyles characterStyles= characters constructor contents contents= deSelect deSelect= \
+         characterOffset= characterStyles characters constructor contents contents= deSelect deSelect= \
          duplicate duplicate= end end= firstLineIndent firstLineIndent= getLocalCharOverridesJSON getLocalCharOverridesJSON= \
          getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength horizontalScale \
          horizontalScale= insertionPoints insertionPoints= justification justification= kerning kerning= leading leading= \
-         leftIndent leftIndent= length length= lines lines= move move= paragraphAttributes paragraphStyles paragraphStyles= \
+         leftIndent leftIndent= length length= lines lines= move move= paragraphAttributes paragraphStyles \
          paragraphs parent remove rightIndent rightIndent= rotation rotation= select select= size size= spaceAfter spaceAfter= \
-         spaceBefore spaceBefore= start start= story story= strikeThrough strikeThrough= textFont textFont= textRanges \
+         spaceBefore spaceBefore= start start= story strikeThrough strikeThrough= textFont textFont= textRanges \
          textRanges= textSelection textSelection= tracking tracking= typename underline underline= verticalScale \
          verticalScale= words",
     ),
@@ -264,6 +266,30 @@ const INSIDE: &[(&str, &str)] = &[
         "constructor firstLineIndent firstLineIndent= justification justification= leftIndent leftIndent= rightIndent \
          rightIndent= spaceAfter spaceAfter= spaceBefore spaceBefore= typename",
     ),
+    ("CharacterStyles.", "prototype"),
+    ("CharacterStyles.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("CharacterStyle.", "prototype"),
+    ("CharacterStyle.prototype.", "applyTo characterAttributes constructor name name= parent remove typename"),
+    ("CharacterStyleAttributes.", "prototype"),
+    (
+        "CharacterStyleAttributes.prototype.",
+        "autoLeading autoLeading= baselineShift baselineShift= constructor horizontalScale horizontalScale= leading leading= \
+         rotation rotation= size size= strikeThrough strikeThrough= textFont textFont= tracking tracking= typename underline \
+         underline= verticalScale verticalScale=",
+    ),
+    ("ParagraphStyles.", "prototype"),
+    ("ParagraphStyles.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("ParagraphStyle.", "prototype"),
+    (
+        "ParagraphStyle.prototype.",
+        "applyTo characterAttributes characterAttributes= constructor name name= paragraphAttributes parent remove typename",
+    ),
+    ("ParagraphStyleAttributes.", "prototype"),
+    (
+        "ParagraphStyleAttributes.prototype.",
+        "constructor firstLineIndent firstLineIndent= justification justification= leftIndent leftIndent= rightIndent \
+         rightIndent= spaceAfter spaceAfter= spaceBefore spaceBefore= typename",
+    ),
     ("TextFonts.", "prototype"),
     ("TextFonts.prototype.", "constructor getByName index length parent typename"),
     ("TextFont.", "prototype"),
@@ -271,6 +297,34 @@ const INSIDE: &[(&str, &str)] = &[
     ("Justification.", "CENTER FULLJUSTIFY FULLJUSTIFYLASTLINECENTER FULLJUSTIFYLASTLINELEFT FULLJUSTIFYLASTLINERIGHT LEFT RIGHT"),
     ("TextOrientation.", "HORIZONTAL VERTICAL"),
     ("TextType.", "AREATEXT PATHTEXT POINTTEXT"),
+    ("", "Stories Story StoryCharacters StoryParagraphs StoryRange StoryWords"),
+    ("Stories.", "prototype"),
+    ("Stories.prototype.", "constructor index length parent typename"),
+    ("Story.", "prototype"),
+    (
+        "Story.prototype.",
+        "characters constructor insertionPoints insertionPoints= length lines lines= paragraphs parent textFrames textRange \
+         textRanges textRanges= textSelection textSelection= typename words",
+    ),
+    ("StoryRange.", "prototype"),
+    (
+        "StoryRange.prototype.",
+        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes \
+         characterAttributes= characterOffset characterOffset= characterStyles characterStyles= characters constructor \
+         contents contents= deSelect deSelect= duplicate duplicate= end end= getLocalCharOverridesJSON \
+         getLocalCharOverridesJSON= getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength \
+         getTextRunLength= horizontalScale horizontalScale= insertionPoints insertionPoints= kerning kerning= leading leading= \
+         length length= lines lines= move move= paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
+         paragraphs parent remove rotation rotation= select select= size size= start start= story strikeThrough \
+         strikeThrough= textFont textFont= textRanges textRanges= textSelection textSelection= tracking tracking= typename \
+         underline underline= verticalScale verticalScale= words",
+    ),
+    ("StoryCharacters.", "prototype"),
+    ("StoryCharacters.prototype.", "constructor length parent typename"),
+    ("StoryWords.", "prototype"),
+    ("StoryWords.prototype.", "constructor length parent typename"),
+    ("StoryParagraphs.", "prototype"),
+    ("StoryParagraphs.prototype.", "constructor length parent typename"),
     // Variables and data sets. `importVariables` reads the library file it is given. `PageItem`'s
     // `visibilityVariable` is in its row above.
     ("", "Dataset Datasets Variable VariableKind Variables"),

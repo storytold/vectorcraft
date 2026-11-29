@@ -40,7 +40,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         app.ui.context_menu_at = Some(at);
     }
     let Some(at) = app.ui.context_menu_at else { return };
-    let nodes = crate::menus::context_items(app);
+    let mut nodes = crate::menus::context_items(app);
+    crate::menus::shown_labels(app, &mut nodes);
     let mut open = true;
     let shown = Menu::new(tl!("Canvas").to_string())
         .opened_by(opener, Trigger::Manual)
