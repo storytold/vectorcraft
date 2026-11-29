@@ -719,8 +719,9 @@ fn tile_size(tile: Rect, width: Option<f64>, height: Option<f64>, proportional: 
     let (w0, h0) = (tile.width(), tile.height());
     let usable = |v: f64| v.is_finite() && v > 0.0;
     match (proportional, width, height) {
-        (true, Some(w), _) if usable(h0 * w / w0) => (w, h0 * w / w0),
-        (true, None, Some(h)) if usable(w0 * h / h0) => (w0 * h / h0, h),
+        // Divide first: `h0 * w` overflows for a large but finite width the quotient keeps.
+        (true, Some(w), _) if usable(h0 * (w / w0)) => (w, h0 * (w / w0)),
+        (true, None, Some(h)) if usable(w0 * (h / h0)) => (w0 * (h / h0), h),
         _ => (width.unwrap_or(w0), height.unwrap_or(h0)),
     }
 }

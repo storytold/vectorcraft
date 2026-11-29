@@ -942,6 +942,10 @@ fn options_proportional_keeps_the_tile_proportions() {
     assert_eq!(size(&s), (8.0, 8.0), "both given without it, both are taken");
     assert!(s.execute("pattern.options", &json!({"name": "Dots", "width": 16, "proportional": "yes"})).is_err());
     assert_eq!(size(&s), (8.0, 8.0));
+    s.execute("pattern.options", &json!({"name": "Dots", "width": 20, "height": 10})).unwrap();
+    s.execute("pattern.options", &json!({"name": "Dots", "width": 1e308, "height": 12, "proportional": true})).unwrap();
+    let (w, h) = size(&s);
+    assert!(w == 1e308 && (w / h - 2.0).abs() < 1e-12, "a large width still wins and keeps the proportions: {w} x {h}");
 }
 
 /// Pattern Options that change nothing record no undo step.
