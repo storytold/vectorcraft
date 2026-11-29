@@ -157,6 +157,53 @@ fn a_swatch_row_drag_reorders_only_its_source_document() {
     assert_eq!(names_of(&panel.app(), None), before_source);
 }
 
+/// Swatch rows held across File › Revert move nothing in the restored swatches, and drop nothing on New Swatch or
+/// Delete Swatch; the same drag started after the revert still moves them.
+#[test]
+fn a_swatch_row_drag_held_across_file_revert_moves_nothing() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag;
+
+    let mut app = app();
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    let folder = vectorcraft_testkit::TempDir::new("swatch-rows-revert");
+    let path = folder.join("drawing.vectorcraft");
+    app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    app.run("shape.ellipse", json!({"x": 20, "y": 20, "width": 20, "height": 20})).unwrap();
+    let stale = rows_drag(&app, "Red", &["Red"]);
+    let before = names_of(&app, None);
+
+    let mut panel = Panel::new(app, show);
+    let drag_red = |panel: &mut Panel| {
+        let red = "Red, #ed1c24";
+        let from = panel.rect(red).center();
+        let to = panel.rect("Green, #39b54a").center();
+        panel.drag_hold_role(red, Role::LIST_ITEM, to - from);
+    };
+    drag_red(&mut panel);
+    assert!(drag::mark(panel.ctx()).is_some(), "the list takes rows of the current contents");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.frame();
+    assert!(drag::mark(panel.ctx()).is_none(), "the list refuses rows of the contents File › Revert replaced");
+    panel.release();
+    assert_eq!(names_of(&panel.app(), None), before, "the stale rows move nothing");
+
+    let restored = doc(&panel.app());
+    let undo = undo_steps(&panel.app());
+    for target in [dnd::FooterTarget::New, dnd::FooterTarget::Delete] {
+        dnd::on_footer_drop(&mut panel.app(), target, &stale);
+        assert_eq!(doc(&panel.app()), restored);
+        assert_eq!(undo_steps(&panel.app()), undo);
+        assert!(!dialog_open(&panel.app(), crate::dialogs::confirm::KIND));
+    }
+
+    drag_red(&mut panel);
+    panel.release();
+    assert_ne!(names_of(&panel.app(), None), before, "a drag started after the revert still moves the rows");
+}
+
 #[test]
 fn a_foreign_swatch_row_payload_cannot_move_or_replace_local_swatches() {
     let mut app = app();
