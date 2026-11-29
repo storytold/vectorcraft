@@ -114,22 +114,32 @@ fn rows() -> Vec<(&'static str, &'static str, &'static str, Value)> {
 
 #[test]
 fn a_3d_row_sets_its_param_previews_and_applies_in_one_step() {
+    // One window serves every row: Cancel, and OK followed by Undo, leave the drawing as the dialog found it, and each
+    // row opens the dialog again over it.
+    let mut shown: Option<ThreeD> = None;
     for (effect, page, key, value) in rows() {
         let name = format!("{effect}.{key}");
         for confirm in [false, true] {
-            let mut h = drawn(SQUARE, effect);
-            let before = source(&h);
+            let p = json!({"effect": effect, "item": null});
+            let h = match shown.as_mut() {
+                Some(h) => {
+                    reopen(h, p);
+                    h
+                }
+                None => shown.insert(opened(app_with(SQUARE), p)),
+            };
+            let before = source(h);
             h.set("__page", json!(page));
             h.set(key, value.clone());
-            assert!(same(&stored(&h, effect)[key], &value), "{name}: the preview follows the row");
+            assert!(same(&stored(h, effect)[key], &value), "{name}: the preview follows the row");
             if confirm {
                 h.ok();
-                assert!(same(&stored(&h, effect)[key], &value), "{name}: OK keeps it");
-                undo(&h);
+                assert!(same(&stored(h, effect)[key], &value), "{name}: OK keeps it");
+                undo(h);
             } else {
                 h.cancel();
             }
-            assert_eq!(doc(&h), before, "{name}: {}", if confirm { "one undo step" } else { "Cancel restores" });
+            assert_eq!(doc(h), before, "{name}: {}", if confirm { "one undo step" } else { "Cancel restores" });
         }
     }
 }
