@@ -1624,6 +1624,21 @@ fn new_target_names_the_constructor_new_was_applied_to() {
     truth("function F() { this.t = new.target; } var B = F.bind(null); new B().t === F");
 }
 
+/// A direct `eval` inside a function reads the function's `new.target`, from an arrow function
+/// and a nested `eval` too; outside a function, and through an indirect `eval`, it is a
+/// `SyntaxError`.
+#[test]
+fn eval_inside_a_function_reads_its_new_target() {
+    truth("function F() { return eval('new.target'); } new F() === F && F() === undefined");
+    truth("function F() { 'use strict'; return eval('new.target'); } new F() === F");
+    truth("function F() { return (() => eval('new.target'))(); } new F() === F");
+    truth("function F() { return eval('eval(\"new.target\")'); } new F() === F");
+    truth("class A { constructor() { this.t = eval('new.target'); } } class B extends A {} new B().t === B");
+    throws("eval('new.target')", "SyntaxError");
+    throws("(() => eval('new.target'))()", "SyntaxError");
+    throws("function F() { return (0, eval)('new.target'); } new F()", "SyntaxError");
+}
+
 #[test]
 fn deep_class_chains_stay_within_the_limits() {
     let src = "var C = class {}; for (var i = 0; i < 2000; i++) { C = class extends C {}; } new C();";
