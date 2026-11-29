@@ -251,12 +251,12 @@ const INSIDE: &[(&str, &str)] = &[
         "StoryRange.prototype.",
         "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes \
          characterAttributes= characterOffset characterOffset= characterStyles characterStyles= characters constructor \
-         contents contents= deSelect deSelect= duplicate duplicate= end end= getLocalCharOverridesJSON \
+         contents contents= deSelect deSelect= duplicate duplicate= end end= fillColor fillColor= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength \
          getTextRunLength= horizontalScale horizontalScale= insertionPoints insertionPoints= kerning kerning= leading leading= \
          length length= lines lines= move move= paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
          paragraphs parent remove rotation rotation= select select= size size= start start= story strikeThrough \
-         strikeThrough= textFont textFont= textRanges textRanges= textSelection textSelection= tracking tracking= typename \
+         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textRanges= textSelection textSelection= tracking tracking= typename \
          underline underline= verticalScale verticalScale= words",
     ),
     ("StoryCharacters.", "prototype"),

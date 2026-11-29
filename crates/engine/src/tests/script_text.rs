@@ -360,7 +360,9 @@ fn text_added_after_a_range_ending_inside_a_character_goes_after_that_character(
          var x = t.characters.add('!', r); vc.log([x.contents, r.contents]);",
     );
     assert_eq!(plain(&s, id), "\u{1F600}!X");
-    assert_eq!(out, vec![json!(["!", "\u{1F600}"])]);
+    // Setting `length` to 1 moves the end out to the end of the emoji, and text added at a range's
+    // end joins the range.
+    assert_eq!(out, vec![json!(["!", "\u{1F600}!"])]);
     // An empty range there sits after the character too, and styling it changes nothing.
     let runs = paints(&s, id);
     let out = log(

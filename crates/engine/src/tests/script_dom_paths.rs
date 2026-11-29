@@ -300,6 +300,190 @@ fn path_point_wrapper_goes_stale_after_remove() {
 }
 
 #[test]
+fn removing_a_point_remaps_selection_and_clears_deleted_geometry() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0]; p.pathPoints[1].selected = PathPointSelection.ANCHORPOINT;\
+         var anchor = p.pathPoints[1].anchor; p.pathPoints[0].remove();\
+         vc.log(p.selectedPathPoints.length); vc.log(p.selectedPathPoints[0].anchor.join() == anchor.join());\
+         vc.log(p.pathPoints[0].selected);",
+    );
+    assert_eq!(out, vec![json!(1), json!(true), json!("PathPointSelection.ANCHORPOINT")]);
+    assert_eq!(selected_anchors(&s, a), Some(vec![(0, 0)]));
+    assert!(s.active().unwrap().selection.contains(b));
+    log(&mut s, "app.activeDocument.pathItems[0].pathPoints[0].remove();");
+    assert!(!s.active().unwrap().selection.contains(a));
+    assert!(s.active().unwrap().selection.contains(b));
+
+    s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 0]], "mode": "set"})).unwrap();
+    log(&mut s, "app.activeDocument.pathItems[0].pathPoints[0].remove();");
+    assert!(!s.active().unwrap().selection.contains(a));
+    assert!(!s.active().unwrap().selection.segments.contains_key(&a));
+
+    let (mut s, a, _) = doc();
+    s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 2]], "mode": "set"})).unwrap();
+    log(&mut s, "app.activeDocument.pathItems[0].pathPoints[0].remove();");
+    assert_eq!(s.active().unwrap().selection.segments.get(&a).unwrap().iter().copied().collect::<Vec<_>>(), vec![(0, 1)]);
+    assert_eq!(selected_anchors(&s, a), Some(vec![(0, 1), (0, 2)]));
+}
+
+#[test]
+fn removing_a_subpaths_last_point_remaps_other_subpaths_and_the_key_anchor() {
+    let (mut s, a, _) = doc();
+    s.execute(
+        "path.setAnchors",
+        &json!({"id": a.0, "subpaths": [
+            {"anchors": [{"x": 0, "y": 0}]},
+            {"anchors": [{"x": 10, "y": 10}, {"x": 20, "y": 20}, {"x": 30, "y": 30}]}
+        ]}),
+    )
+    .unwrap();
+    s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": [[0, 0], [1, 1], [1, 2]]}], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": a.0, "anchor": [1, 2]})).unwrap();
+    log(&mut s, "app.activeDocument.pathItems[0].pathPoints[0].remove();");
+    assert_eq!(selected_anchors(&s, a), Some(vec![(0, 1), (0, 2)]));
+    assert_eq!(s.active().unwrap().selection.key_anchor, Some((a, (0, 2))));
+}
+
+#[test]
+fn locked_guides_refuse_path_edits_and_bulk_removal() {
+    let (mut s, a, _) = doc();
+    log(&mut s, "app.activeDocument.pathItems[0].guides = true;");
+    s.set_guides_locked(true);
+    let (before, steps) = (art(&s), undo_steps(&s));
+    for edit in [
+        "p.pathPoints[0].anchor = [0, 0]",
+        "p.pathPoints[0].remove()",
+        "p.pathPoints.removeAll()",
+        "p.setEntirePath([[0, 0], [1, 1]])",
+        "p.closed = false",
+        "p.translate(1, 0)",
+        "p.filled = false",
+        "p.strokeWidth = 12",
+        "app.activeDocument.pathItems.removeAll()",
+    ] {
+        let out =
+            log(&mut s, &format!("var p = app.activeDocument.pathItems[0]; try {{ {edit}; }} catch (e) {{ vc.log(e.name); vc.log(e.message); }}"));
+        assert_eq!(out.first(), Some(&json!("Error")), "{edit}: {out:?}");
+        assert!(out[1].as_str().unwrap().contains("guides are locked"), "{edit}: {out:?}");
+        assert_eq!((art(&s), undo_steps(&s)), (before.clone(), steps), "{edit}");
+    }
+    assert!(is_guide(&s, a));
+    s.set_guides_locked(false);
+    log(&mut s, "app.activeDocument.pathItems[0].translate(1, 0);");
+    assert_ne!(art(&s), before);
+}
+
+#[test]
+fn document_path_creators_use_the_active_layer_during_isolation() {
+    for create in ["add()", "rectangle(100, 10, 20, 30)", "roundedRectangle(100, 10, 20, 30)", "ellipse()", "polygon()", "star()"] {
+        let (mut s, a, b) = doc();
+        let group = NodeId(s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+        s.execute("object.isolate", &json!({"id": group.0})).unwrap();
+        let layer = s.active().unwrap().active_layer.unwrap();
+        let before = node(&s, group);
+        let selection = s.active().unwrap().selection.clone();
+        let steps = undo_steps(&s);
+        log(&mut s, &format!("app.activeDocument.pathItems.{create};"));
+        let st = s.active().unwrap();
+        let made = st.doc.node(layer).unwrap().children().unwrap().last().unwrap();
+        assert!(matches!(made.kind, NodeKind::Path { .. }), "{create}");
+        assert_eq!(st.doc.parent_of(made.id), Some(layer), "{create}");
+        assert_eq!(node(&s, group), before, "{create}");
+        assert_eq!(st.isolation, Some(group), "{create}");
+        assert_eq!(st.selection, selection, "{create}");
+        assert_eq!(undo_steps(&s), steps + 1, "{create}");
+    }
+}
+
+#[test]
+fn paint_writes_refuse_generated_graph_design_paths() {
+    for (kind, command) in [("column", "graph.column"), ("line", "graph.marker")] {
+        for unpainted in [false, true] {
+            let (mut s, a, _) = doc();
+            if unpainted {
+                s.execute("paint.setFill", &json!({"ids": [a.0], "none": true})).unwrap();
+                s.execute("paint.setStroke", &json!({"ids": [a.0], "none": true})).unwrap();
+            }
+            s.execute("graph.design", &json!({"new": "Square", "ids": [a.0]})).unwrap();
+            let graph = NodeId(
+                s.execute(
+                    "graph.create",
+                    &json!({
+                        "type": kind, "x": 100, "y": 100, "width": 200, "height": 150, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4"
+                    }),
+                )
+                .unwrap()["id"]
+                    .as_u64()
+                    .unwrap(),
+            );
+            s.execute(command, &json!({"id": graph.0, "seriesIndexes": [0], "design": "Square"})).unwrap();
+            let graph_node = node(&s, graph);
+            let series = graph_node.children().unwrap().iter().find(|n| n.extras().series_index == Some(0)).unwrap();
+            let design = series.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Group { .. })).unwrap();
+            let mut paths = Vec::new();
+            design.walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Path { .. }) {
+                    paths.push(n.id);
+                }
+            });
+            let path = paths[0];
+            s.execute("object.setProps", &json!({"ids": [path.0], "name": "generated"})).unwrap();
+            let (before, steps) = (art(&s), undo_steps(&s));
+            for edit in [
+                "p.fillColor = c",
+                "p.strokeColor = c",
+                "p.filled = !p.filled",
+                "p.stroked = !p.stroked",
+                "p.strokeWidth = 12",
+                "p.strokeCap = StrokeCap.ROUNDENDCAP",
+                "p.strokeJoin = StrokeJoin.BEVELENDJOIN",
+                "p.strokeMiterLimit = 22",
+                "p.strokeDashes = [3, 4]",
+            ] {
+                let out = log(
+                    &mut s,
+                    &format!(
+                        "var p = app.activeDocument.pathItems.getByName('generated'), c = new RGBColor(); c.red = 123;\
+                         try {{ {edit}; }} catch (e) {{ vc.log(e.name); vc.log(e.message); }}"
+                    ),
+                );
+                assert_eq!(out.first(), Some(&json!("Error")), "{kind} {unpainted} {edit}: {out:?}");
+                assert!(out[1].as_str().unwrap().contains("did not change the path"), "{kind} {edit}: {out:?}");
+                assert_eq!((art(&s), undo_steps(&s)), (before.clone(), steps), "{kind} {edit}");
+            }
+        }
+    }
+}
+
+#[test]
+fn editing_many_observed_paths_keeps_own_handles_and_invalidates_external_changes() {
+    let (mut s, a, b) = doc();
+    for i in 0..100 {
+        rect(&mut s, f64::from(i), 10.0, 2.0, 2.0);
+    }
+    let out = log(
+        &mut s,
+        &format!(
+            "var ps = app.activeDocument.pathItems, paths = [], points = [], expected = [];\
+             for (var i = 0; i < ps.length; i++) {{ paths.push(ps[i]); points.push(ps[i].pathPoints[0]); }}\
+             for (var i = 0; i < paths.length; i++) {{ paths[i].translate(2, 0); expected.push(points[i].anchor.join()); }}\
+             var valid = true; for (var i = 0; i < points.length; i++) valid = valid && points[i].anchor.join() == expected[i]; vc.log(valid);\
+             vc.run('object.move', {{ids: [{a}], dx: 1, dy: 0}});\
+             try {{ points[100].anchor; }} catch (e) {{ vc.log(e.message); }}\
+             paths[0].translate(1, 0); vc.log(points[101].anchor.join() == expected[101]);\
+             vc.run('object.move', {{ids: [{b}], dx: 1, dy: 0}}); vc.run('edit.undo');\
+             try {{ points[101].anchor; }} catch (e) {{ vc.log(e.message); }}",
+            a = a.0,
+            b = b.0
+        ),
+    );
+    assert_eq!(out, vec![json!(true), json!("Stale path point"), json!(true), json!("Stale path point")]);
+}
+
+#[test]
 fn points_read_before_a_removal_or_replacement_go_stale() {
     let (mut s, _, _) = doc();
     let out = log(
