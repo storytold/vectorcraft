@@ -463,6 +463,10 @@ pub(crate) struct Code {
     pub(crate) generator: bool,
     /// The code is an async function's: a call returns a promise, and it may run [`Op::Await`].
     pub(crate) is_async: bool,
+    /// What `super` and `new.target` may do in eval code a direct `eval` in this code runs: the
+    /// rules of the function's body, of the code around an arrow function, or those eval code was
+    /// read with (ECMA-262 2015 section 18.2.1.1).
+    pub(crate) supers: crate::parser::SuperRules,
 }
 
 /// What [`Op::SetFunctionNameKey`] puts before a computed name: `get ` and `set ` for accessors.

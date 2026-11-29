@@ -394,6 +394,52 @@ fn an_opacity_a_graph_mark_already_has_replaces_the_one_its_series_keeps() {
     assert_eq!(kept(&s), None);
 }
 
+/// A blend mode a graph mark or axis label already has still replaces the blend mode another object
+/// of its series or kind left on the graph, and is refused in a hidden or locked layer.
+#[test]
+fn a_blend_mode_a_graph_mark_or_label_already_has_replaces_the_one_the_graph_keeps() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4";
+    let r = s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let spec = |s: &Session| s.active().unwrap().doc.node(id).unwrap().extras().graph.as_deref().unwrap().clone();
+    let kept_mark = |s: &Session| spec(s).series_paints.first().and_then(|p| p.blend);
+    let kept_label = |s: &Session| spec(s).label_styles.values_rows.as_ref().and_then(|r| r.paint.blend);
+    let graph = s.active().unwrap().doc.node(id).unwrap().clone();
+    let group = graph.children().unwrap().iter().find(|c| c.extras().series_index == Some(0)).unwrap().clone();
+    let marks: Vec<NodeId> = group.children().unwrap().iter().map(|m| m.id).collect();
+    let axes = graph.children().unwrap().iter().find(|c| c.name.as_deref() == Some("Axes")).unwrap().clone();
+    // The value axis numbers come first among the Axes group's labels.
+    let labels: Vec<NodeId> = axes.children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id).collect();
+    s.execute("object.setProps", &json!({"id": marks[0].0, "blend": "Multiply"})).unwrap();
+    s.execute("object.setProps", &json!({"id": labels[0].0, "blend": "Screen"})).unwrap();
+    let both = (Some(vectorcraft_color::BlendMode::Multiply), Some(vectorcraft_color::BlendMode::Screen));
+    assert_eq!((kept_mark(&s), kept_label(&s)), both);
+    s.execute("object.setProps", &json!({"id": marks[1].0, "name": "mark"})).unwrap();
+    s.execute("object.setProps", &json!({"id": labels[1].0, "name": "label"})).unwrap();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    for (on, off) in [
+        (json!({"ids": [layer.0], "visible": false}), json!({"ids": [layer.0], "visible": true})),
+        (json!({"ids": [layer.0], "locked": true}), json!({"ids": [layer.0], "locked": false})),
+    ] {
+        s.execute("object.setProps", &on).unwrap();
+        for name in ["mark", "label"] {
+            let steps = undo_steps(&s);
+            let e = failure(&mut s, &format!("var m = app.activeDocument.pageItems.getByName('{name}'); m.blendingMode = m.blendingMode;"));
+            assert!(e.contains("Cannot edit"), "{on} {name}: {e}");
+            assert_eq!((kept_mark(&s), kept_label(&s)), both, "{on} {name}");
+            assert_eq!(undo_steps(&s), steps, "{on} {name}");
+        }
+        s.execute("object.setProps", &off).unwrap();
+    }
+    log(
+        &mut s,
+        "var p = app.activeDocument.pageItems; p.getByName('mark').blendingMode = BlendModes.NORMAL; p.getByName('label').blendingMode = BlendModes.NORMAL;",
+    );
+    assert_eq!((kept_mark(&s), kept_label(&s)), (None, None));
+}
+
 /// `app.redraw()` returns `undefined` and leaves the art and the undo history as they were.
 #[test]
 fn redraw_returns_and_changes_nothing() {
@@ -429,6 +475,51 @@ fn assigning_the_reported_opacity_changes_nothing() {
     log(&mut s, "app.activeDocument.pageItems[1].opacity = 50.00005;");
     assert!(s.active().unwrap().doc.node(a).unwrap().opacity > before, "the assigned opacity was applied");
     assert_eq!(undo_steps(&s), steps + 1);
+}
+
+/// `blendingMode` reads and sets the object's own blend mode as a `BlendModes` value; the mode it
+/// already has adds no undo step, and any other value throws and changes nothing.
+#[test]
+fn blending_mode_reads_and_sets_the_objects_blend_mode() {
+    let (mut s, a, b) = doc();
+    let blend = |s: &Session, id: NodeId| s.active().unwrap().doc.node(id).unwrap().blend;
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var i = app.activeDocument.pageItems[1]; vc.log(i.blendingMode);\
+         i.blendingMode = BlendModes.MULTIPLY; vc.log(i.blendingMode);\
+         vc.log([i.hasOwnProperty('blendingMode'), BlendModes.SATURATIONBLEND, BlendModes.COLORBLEND]);",
+    );
+    assert_eq!(out[..2], [json!("BlendModes.NORMAL"), json!("BlendModes.MULTIPLY")]);
+    assert_eq!(out[2], json!([true, "BlendModes.SATURATIONBLEND", "BlendModes.COLORBLEND"]));
+    assert_ne!(blend(&s, a), blend(&s, b), "only the assigned object changed");
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step for the run");
+    let (before, steps) = (blend(&s, a), undo_steps(&s));
+    log(&mut s, "var i = app.activeDocument.pageItems[1]; i.blendingMode = BlendModes.MULTIPLY; i.blendingMode = i.blendingMode;");
+    assert_eq!((blend(&s, a), undo_steps(&s)), (before, steps), "the mode the object has adds no step");
+    // Two modes the help page names with a suffix set the modes the Transparency panel calls Color
+    // and Saturation.
+    log(&mut s, "var p = app.activeDocument.pageItems; p[1].blendingMode = BlendModes.COLORBLEND; p[0].blendingMode = BlendModes.SATURATIONBLEND;");
+    assert_eq!((blend(&s, a).label(), blend(&s, b).label()), ("Color", "Saturation"));
+    let (before, steps) = (blend(&s, a), undo_steps(&s));
+    for value in
+        ["'BlendModes.SCREEN '", "'MULTIPLY'", "'Multiply'", "'BlendModes.multiply'", "'BlendModes.NOPE'", "5", "null", "ZOrderMethod.BRINGTOFRONT"]
+    {
+        // The error is caught in the script, so the run does not roll back and the mode read right
+        // after it is the one the setter left.
+        let out = log(
+            &mut s,
+            &format!(
+                "var i = app.activeDocument.pageItems[1], e = '';\
+                 try {{ i.blendingMode = {value}; }} catch (x) {{ e = String(x); }}\
+                 vc.log(e); vc.log(i.blendingMode);"
+            ),
+        );
+        let e = out[0].as_str().unwrap_or_default();
+        assert!(e.contains("blendingMode needs a BlendModes value"), "{value}: {e}");
+        assert_eq!(out[1], json!("BlendModes.COLORBLEND"), "{value}");
+        assert_eq!((blend(&s, a), undo_steps(&s)), (before, steps), "{value}");
+    }
 }
 
 #[test]
@@ -1138,13 +1229,13 @@ fn a_startup_preset_alone_gives_its_first_size() {
 fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     let (mut s, _, _) = doc();
     for source in
-        ["app.activeDocument.pageItems[0].blendingMode;", "app.activeDocument.pageItems[0].uuid = 'x';", "app.activeDocument.pageItems[0].rotate(5);"]
+        ["app.activeDocument.pageItems[0].isIsolated;", "app.activeDocument.pageItems[0].uuid = 'x';", "app.activeDocument.pageItems[0].rotate(5);"]
     {
         assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
     }
     assert!(failure(&mut s, "app.activeDocument.layers = 1;").contains("Document.layers is not available yet"));
     // A deleted item or an earlier run's document is stale first.
-    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.blendingMode;");
+    let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.isIsolated;");
     assert!(e.contains("Stale page item"), "{e}");
     run(&mut s, "#targetengine keep\nvar d = app.activeDocument;").unwrap();
     let e = failure(&mut s, "#targetengine keep\nd.layers;");
@@ -1677,6 +1768,23 @@ fn remove_and_remove_all_refuse_art_on_a_locked_artboard() {
 }
 
 #[test]
+fn text_frames_remove_all_refuses_type_on_a_locked_artboard() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let steps = undo_steps(&s);
+    let e = failure(&mut s, "app.activeDocument.textFrames.removeAll();");
+    assert!(e.contains(&format!("cannot delete objects on a locked artboard: {}", t.0)), "{e}");
+    assert!(s.active().unwrap().doc.node(t).is_some());
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
 fn move_and_duplicate_refuse_art_on_a_locked_artboard() {
     let (mut s, a, b) = doc();
     let lock = |s: &mut Session, locked: bool| {
@@ -1923,7 +2031,7 @@ fn unsupported_members_say_so() {
 
 /// A script that names each visible selected object after its place in `app.selection`, testing
 /// the members it uses with `hasOwnProperty` and `propertyIsEnumerable` first. A member that is not
-/// available yet, such as `blendingMode`, is read only when `hasOwnProperty` reports it, so it is
+/// available yet, such as `isIsolated`, is read only when `hasOwnProperty` reports it, so it is
 /// never read.
 const NAME_PICKED: &str = "\
     var picked = app.selection, k = picked.length, named = 0;\
@@ -1931,7 +2039,7 @@ const NAME_PICKED: &str = "\
     while (k--) {\
         var obj = picked[k];\
         var usable = obj.propertyIsEnumerable('name') && obj.hasOwnProperty('hidden') && !obj.hidden;\
-        if (obj.hasOwnProperty('blendingMode') && obj.blendingMode) usable = false;\
+        if (obj.hasOwnProperty('isIsolated') && obj.isIsolated) usable = false;\
         if (usable) { obj.name = 'picked ' + k; named += 1; }\
     }\
     if (picked.length && named < picked.length) alert('Some objects were skipped.');";
@@ -2010,9 +2118,9 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('blendingMode'), p.hasOwnProperty('rotate'), d.hasOwnProperty('layers'),\
+         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('rotate'), d.hasOwnProperty('layers'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
-         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('blendingMode')]);",
+         vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
     );
     assert_eq!(out[0], json!([true, true, true, true, true, true, true]));
     // Members that are not available yet, unknown names and inherited ones are not the object's own.
@@ -2141,7 +2249,37 @@ fn a_collection_read_with_a_name_gives_the_named_object() {
     assert_eq!(out, vec![json!([true, "n", true, false, true]), json!([true, true, false]), json!(["Not found", "Not found"])]);
 }
 
-/// `opacity`, `hidden`, `locked` and the position and size setters on an object in a hidden or
+/// A collection read with a name that is the text of a number but not an array index, such as `-1`
+/// or `1.5`, gives the object of that name, and `undefined` when nothing has it; array indices stay
+/// positions, and `index` still takes a number as a position.
+#[test]
+fn a_collection_read_with_a_number_name_that_is_not_an_index_gives_the_named_object() {
+    let (mut s, a, b) = doc();
+    s.execute("object.setProps", &json!({"ids": [a.0], "name": "-1"})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [b.0], "name": "NaN"})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pageItems, m = [];\
+         vc.log([p['-1'] === p.getByName('-1'), '-1' in p, p[-1] === p.getByName('-1'), p.NaN === p.getByName('NaN'), 'NaN' in p]);\
+         vc.log([p['1.5'] === undefined, '1.5' in p, p[0].name, p['1'].name]);\
+         try { p.index(-1); } catch (e) { m.push(e.message); }\
+         var t = new DocumentPreset(); t.title = '1.5'; var d = app.documents.addDocument('Print', t);\
+         var ds = app.documents; vc.log([ds['1.5'] === d, '1.5' in ds, ds[1.5] === d, ds['-1'] === undefined, '-1' in ds]);\
+         try { ds.index(1.5); } catch (e) { m.push(e.message); }\
+         vc.log(m);",
+    );
+    assert_eq!(
+        out,
+        vec![
+            json!([true, true, true, true, true]),
+            json!([true, false, "NaN", "-1"]),
+            json!([true, true, true, true, false]),
+            json!(["Not found", "Not found"]),
+        ]
+    );
+}
+
+/// `opacity`, `blendingMode`, `hidden`, `locked` and the position and size setters on an object in a hidden or
 /// locked layer throw and the run changes nothing, while its name and note still change; an object
 /// that is hidden or locked itself takes them.
 #[test]
@@ -2161,6 +2299,7 @@ fn setters_refuse_art_in_a_hidden_or_locked_layer() {
         // `hidden` and `locked` are refused even when the value is the one the object has.
         for set in [
             "opacity = 50",
+            "blendingMode = BlendModes.MULTIPLY",
             "hidden = true",
             "hidden = false",
             "locked = true",
@@ -2182,9 +2321,9 @@ fn setters_refuse_art_in_a_hidden_or_locked_layer() {
         let out = log(
             &mut s,
             "var c = app.activeDocument.pageItems.getByName('closed'); c.note = 'n'; c.name = 'renamed'; c.opacity = c.opacity;\
-             vc.log([c.name, c.note, c.opacity]); c.name = 'closed'; c.note = '';",
+             c.blendingMode = c.blendingMode; vc.log([c.name, c.note, c.opacity, c.blendingMode]); c.name = 'closed'; c.note = '';",
         );
-        assert_eq!(out, vec![json!(["renamed", "n", 100])], "{on}");
+        assert_eq!(out, vec![json!(["renamed", "n", 100, "BlendModes.NORMAL"])], "{on}");
         s.execute("object.setProps", &off).unwrap();
     }
     s.execute("object.setProps", &json!({"ids": [a.0], "locked": true})).unwrap();
@@ -2192,9 +2331,11 @@ fn setters_refuse_art_in_a_hidden_or_locked_layer() {
     let out = log(
         &mut s,
         "var p = app.activeDocument.pageItems; p.getByName('locked').opacity = 50; p.getByName('free').opacity = 40;\
-         vc.log([p.getByName('locked').opacity, p.getByName('free').opacity]);",
+         p.getByName('locked').blendingMode = BlendModes.SCREEN; p.getByName('free').blendingMode = BlendModes.DARKEN;\
+         vc.log([p.getByName('locked').opacity, p.getByName('free').opacity, p.getByName('locked').blendingMode,\
+           p.getByName('free').blendingMode]);",
     );
-    assert_eq!(out, vec![json!([50, 40])]);
+    assert_eq!(out, vec![json!([50, 40, "BlendModes.SCREEN", "BlendModes.DARKEN"])]);
 }
 
 /// `name` takes a number or a Boolean as the text `String` gives it, and nothing else.

@@ -313,6 +313,8 @@ mod tests {
 
     #[test]
     fn gallery_cutout_setting_uses_its_localized_label() {
+        // The Japanese pass measures Cutout in one frame and clicks it in a later one.
+        crate::testing::wait_for_cjk_fonts();
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
         let mut shown_labels = Vec::new();
         for (language, expected) in [("en", "Levels"), ("de", "Stufen"), ("ja", "レベル数")] {
