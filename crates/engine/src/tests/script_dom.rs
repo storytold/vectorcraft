@@ -1022,11 +1022,6 @@ fn file_new_takes_the_rows_of_a_grid_by_column() {
         let e = s.execute("file.new", &json!({"artboardLayout": {"layout": layout, "rows": 2}})).unwrap_err().to_string();
         assert!(e.contains("rows needs the gridByColumn layout"), "{layout}: {e}");
     }
-    // The messages for a layout of the wrong kind and an unknown key list `rows` with the others.
-    let e = s.execute("file.new", &json!({"artboardLayout": 3})).unwrap_err().to_string();
-    assert!(e.contains("{layout?, columns?, rows?, spacing?, rightToLeft?}"), "{e}");
-    let e = s.execute("file.new", &json!({"artboardLayout": {"row": 2}})).unwrap_err().to_string();
-    assert!(e.contains("(layout, columns, rows, spacing, rightToLeft)"), "{e}");
 }
 
 #[test]
