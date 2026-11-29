@@ -103,7 +103,7 @@ fn then(m: Matrix, n: Matrix) -> Matrix {
     ]
 }
 
-/// `x·y + z·w + t`. When both products and the whole sum are finite, and a product at or below the
+/// `x·y + z·w + t`. When the whole sum is below half the largest number, and a product at or below the
 /// smallest normal number is the only term that is not 0, the sum is taken as numbers are.
 /// Otherwise the products are summed past the range of a number and rounded at the end, so a
 /// finite value is not lost to a product too large or too small for a number, or to a sum that
@@ -115,7 +115,7 @@ fn products_sum(x: f64, y: f64, z: f64, w: f64, t: f64) -> f64 {
     let alone = |a: f64, b: f64| (a == 0.0 || b == 0.0) && t == 0.0;
     let plain = p + q;
     let total = plain + t;
-    if total.is_finite() && (!lost(p, x, y) || alone(z, w)) && (!lost(q, z, w) || alone(x, y)) {
+    if total.abs() < f64::MAX / 2.0 && (!lost(p, x, y) || alone(z, w)) && (!lost(q, z, w) || alone(x, y)) {
         return total;
     }
     // Each product is split into its rounded value and the part that rounding drops, both exact.

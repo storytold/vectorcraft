@@ -376,6 +376,8 @@ fn concatenation_rounds_once_at_the_smallest_normal_number_and_the_largest_numbe
     let mut s = Session::new();
     // N·(1 - 2^-53) is N - S/2, which rounds up to N; the exact A is -1.5·S, which rounds to -2·S.
     // MAX - 2^969 + 2^970 rounds to MAX, while adding the rounded MAX - 2^969 and 2^970 overflows.
+    // MAX·(1 - 2^-53) + 2^971 + 2^970 - 2^917 is past the overflow midpoint by 2^917, which rounding
+    // the first product drops.
     let out = log(
         &mut s,
         "function mat(v) { return {mValueA: v[0], mValueB: v[1], mValueC: v[2], mValueD: v[3], mValueTX: v[4], mValueTY: v[5]}; }\
@@ -385,9 +387,12 @@ fn concatenation_rounds_once_at_the_smallest_normal_number_and_the_largest_numbe
          var shift = mat([1, 0, -1, 1, Math.pow(2, 970), 0]);\
          vc.log(app.concatenateMatrix(mat([1, 0, 0, 1, Number.MAX_VALUE, Math.pow(2, 969)]), shift).mValueTX === Number.MAX_VALUE);\
          try { app.concatenateMatrix(mat([1, 0, 0, 1, Number.MAX_VALUE, 0]), shift); vc.log('finite'); }\
+         catch (e) { vc.log(e.name); }\
+         var near = mat([1 - Math.pow(2, -53), 0, 1, 1, Math.pow(2, 970) - Math.pow(2, 917), 0]);\
+         try { app.concatenateMatrix(mat([1, 0, 0, 1, Number.MAX_VALUE, Math.pow(2, 971)]), near); vc.log('finite'); }\
          catch (e) { vc.log(e.name); }",
     );
-    assert_eq!(out, vec![json!(true), json!(true), json!(true), json!("RangeError")]);
+    assert_eq!(out, vec![json!(true), json!(true), json!(true), json!("RangeError"), json!("RangeError")]);
 }
 
 #[test]
