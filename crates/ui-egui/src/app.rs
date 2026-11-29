@@ -361,10 +361,11 @@ impl VectorcraftApp {
     /// Applies the work that finished off the UI thread. It stays pending while a script runs, since
     /// every change to the documents ends in a busy error until the script ends. Plug-in worker runs
     /// are still read then, so Cancel and their time budgets still end them ([`plugin_runs::poll`]).
-    pub(crate) fn poll_finished_work(&mut self) {
+    /// Returns whether plug-in event delivery needs a repaint.
+    pub(crate) fn poll_finished_work(&mut self) -> bool {
         if self.session.script_running() {
             plugin_runs::poll(self);
-            return;
+            return false;
         }
         background::poll(self);
         opening::poll(self);
@@ -372,22 +373,22 @@ impl VectorcraftApp {
         trace_runs::poll(self);
         placing::poll(self);
         retype_runs::poll(self);
-        let _ = self.deliver_plugin_events();
+        self.deliver_plugin_events()
     }
 
     /// Hands the plug-ins that react to events the changes of this frame
     /// ([`vectorcraft_engine::Session::deliver_plugin_events`]). The last warning or error a handler
-    /// wrote, or the last handler failure, shows in the status bar after the plug-in's name. → Whether
-    /// the status bar shows one.
+    /// wrote, or the last handler failure, shows in the status bar after the plug-in's name.
+    /// Returns whether the status bar changed or runnable handlers remain queued.
     fn deliver_plugin_events(&mut self) -> bool {
-        self.session.deliver_plugin_events();
+        let pending = self.session.deliver_plugin_events();
         let shown = self
             .session
             .take_plugin_event_notices()
             .into_iter()
             .rev()
             .find(|n| matches!(n.level, vectorcraft_plugins::LogLevel::Error | vectorcraft_plugins::LogLevel::Warn));
-        let Some(n) = shown else { return false };
+        let Some(n) = shown else { return pending };
         let name = vectorcraft_plugins::permissions::display_text(&n.name, vectorcraft_plugins::permissions::MAX_SHOWN_NAME);
         self.status(format!("{name}: {}", n.text));
         true
@@ -480,6 +481,9 @@ impl VectorcraftApp {
     /// [`Self::tick`]'s work.
     fn tick_frame(&mut self, ctx: &egui::Context) {
         self.ticked_pass = Some(ctx.cumulative_pass_nr());
+        if ctx.current_pass_index() == 0 {
+            self.session.begin_plugin_event_frame();
+        }
         let lang = self.ui_language();
         i18n::set_current(lang);
         // The engine gives new type the Japanese defaults while the UI is in Japanese.
@@ -531,14 +535,13 @@ impl VectorcraftApp {
         let script_was_running = self.session.script_running();
         // Once a frame: work that finishes during a frame's first pass is applied in the next frame, not in a second
         // pass of this one.
-        if ctx.current_pass_index() == 0 {
-            self.poll_finished_work();
+        if ctx.current_pass_index() == 0 && self.poll_finished_work() {
+            ctx.request_repaint();
         }
         crate::script_runs::poll(self);
-        if script_was_running && !self.session.script_running() {
-            // The work that waited for the script, and the plug-in events its changes give, are
-            // taken in the frame it ended in: no repaint is asked for once it has ended.
-            self.poll_finished_work();
+        // Apply the work that waited for the script in the frame it ended in.
+        if script_was_running && !self.session.script_running() && self.poll_finished_work() {
+            ctx.request_repaint();
         }
         // A panel's, a dialog's or the text input's commit journaled in the frame before.
         crate::panels::actions::after_journaled_edit(self);

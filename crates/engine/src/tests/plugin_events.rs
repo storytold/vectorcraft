@@ -46,6 +46,222 @@ fn types(events: &[Value]) -> Vec<&str> {
     events.iter().map(|e| e["type"].as_str().unwrap()).collect()
 }
 
+#[test]
+fn a_headless_gesture_delivers_events_when_its_actions_finish() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let id = "test.events.headless_gesture";
+    for real_time in [true, false] {
+        let mut s = session();
+        s.prefs.real_time_drawing = real_time;
+        install(&mut s, id, r#"["selection.changed"]"#, &["doc.read"], "", tpl::LOG_EVENT, &[]);
+        let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+        s.select_tool("rectangle", view).unwrap();
+        for (kind, x, y) in [(PointerKind::Down, 50.0, 50.0), (PointerKind::Drag, 100.0, 100.0)] {
+            s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+        }
+        assert!(given(&mut s, id).is_empty(), "the drag is still open");
+        s.pointer(&PointerEvent::new(PointerKind::Up, 100.0, 100.0), view).unwrap();
+        let got = given(&mut s, id);
+        assert_eq!(types(&got), ["selection.changed"]);
+        assert_eq!(got[0]["ids"], json!(s.doc().unwrap().selection.objects.iter().map(|id| id.0).collect::<Vec<_>>()));
+        s.deliver_plugin_events();
+        assert!(given(&mut s, id).is_empty(), "the event is delivered once");
+        run(&mut s, "plugin.remove", json!({"id": id}));
+    }
+}
+
+#[test]
+fn a_set_aside_drag_holds_events_and_their_baseline() {
+    use vectorcraft_plugins::events::Event;
+    let id = "test.events.held_drag";
+    let mut s = session();
+    let r = rect(&mut s, 10.0);
+    run(&mut s, "select.none", json!({}));
+    install(&mut s, id, r#"["selection.changed","document.saved"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    let doc = s.doc().unwrap().uid;
+    s.note_plugin_event(Event::DocumentSaved, doc);
+    s.begin_interaction("Move").unwrap();
+    s.active_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+    s.outside_interaction("select.set", &json!({"ids": [r.0]}), |s| {
+        assert!(s.holds_interaction());
+        assert!(s.docs.iter().all(|d| d.interaction.is_none()));
+        s.active_mut().unwrap().selection.objects = vec![r];
+        s.deliver_plugin_events();
+        assert!(given(s, id).is_empty(), "the drag is set aside");
+        Ok(Value::Null)
+    })
+    .unwrap();
+    s.cancel_interaction().unwrap();
+    s.deliver_plugin_events();
+    assert_eq!(types(&given(&mut s, id)), ["document.saved"], "the temporary selection did not advance the baseline");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn batch_steps_compare_new_documents_with_their_initial_state() {
+    let id = "test.events.batch_new";
+    let mut s = session();
+    install(&mut s, id, r#"["selection.changed","document.opened","layer.changed"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    let data = run(&mut s, "document.serialize", json!({}))["dataBase64"].clone();
+    for first in [
+        json!({"command": "file.new", "params": {}}),
+        json!({"command": "document.open", "params": {"name": "batch.vectorcraft", "dataBase64": data}}),
+    ] {
+        let opened = first["command"] == "document.open";
+        run(
+            &mut s,
+            "command.batch",
+            json!({"commands": [first, {"command": "layer.new", "params": {"name": "Notes"}},
+                {"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 10, "height": 10}}]}),
+        );
+        let got = given(&mut s, id);
+        let expected =
+            if opened { vec!["document.opened", "selection.changed", "layer.changed"] } else { vec!["selection.changed", "layer.changed"] };
+        assert_eq!(types(&got), expected);
+        assert!(got.iter().all(|e| e["document"] == s.doc().unwrap().uid));
+        assert!(got.last().unwrap()["reasons"].as_array().unwrap().contains(&json!("added")));
+    }
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn background_installs_record_the_baseline_before_the_next_edit() {
+    let id = "test.events.background_baseline";
+    let folder = crate::tests_links::Folder::new("event-background-baseline");
+    let mut writer = session();
+    writer.attach_plugin_store(folder.0.clone());
+    install(&mut writer, id, r#"["selection.changed"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    assert!(vectorcraft_plugins::registry::remove(id));
+    let mut s = session();
+    let r = rect(&mut s, 10.0);
+    run(&mut s, "select.none", json!({}));
+    s.plugin_event_frames = true;
+    s.load_plugins_in_background(true);
+    s.attach_plugin_store(folder.0.clone());
+    s.finish_plugin_loads();
+    assert!(vectorcraft_plugins::registry::get(id).is_some());
+    assert!(given(&mut s, id).is_empty(), "changes before loading are not replayed");
+    run(&mut s, "select.set", json!({"ids": [r.0]}));
+    s.deliver_plugin_events();
+    assert_eq!(types(&given(&mut s, id)), ["selection.changed"]);
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn background_installs_during_a_drag_record_the_settled_baseline() {
+    let id = "test.events.background_drag_baseline";
+    let folder = crate::tests_links::Folder::new("event-background-drag-baseline");
+    let mut writer = session();
+    writer.attach_plugin_store(folder.0.clone());
+    install(&mut writer, id, r#"["selection.changed"]"#, &["doc.read"], "", tpl::LOG_EVENT, &[]);
+    assert!(vectorcraft_plugins::registry::remove(id));
+    for commit in [false, true] {
+        for tool_actions in [false, true] {
+            for edit_before_delivery in [true, false] {
+                let mut s = session();
+                let r = rect(&mut s, 10.0);
+                run(&mut s, "select.none", json!({}));
+                s.plugin_event_frames = true;
+                s.begin_interaction("Select").unwrap();
+                s.preview("select.set", &json!({"ids": [r.0]})).unwrap();
+                s.load_plugins_in_background(true);
+                s.attach_plugin_store(folder.0.clone());
+                s.finish_plugin_loads();
+                assert!(vectorcraft_plugins::registry::get(id).is_some());
+                assert!(!s.deliver_plugin_events(), "the preview holds delivery");
+                assert!(given(&mut s, id).is_empty());
+                s.in_tool_actions = tool_actions;
+                if commit {
+                    s.commit_interaction().unwrap();
+                } else {
+                    s.cancel_interaction().unwrap();
+                }
+                s.in_tool_actions = false;
+                if !edit_before_delivery {
+                    s.deliver_plugin_events();
+                    assert!(given(&mut s, id).is_empty(), "neither the preview nor its rollback is replayed");
+                }
+                let ids = if commit { vec![] } else { vec![r.0] };
+                run(&mut s, "select.set", json!({"ids": ids}));
+                s.deliver_plugin_events();
+                let got = given(&mut s, id);
+                assert_eq!(types(&got), ["selection.changed"], "commit={commit}, tool_actions={tool_actions}");
+                assert_eq!(got[0]["ids"], json!(ids));
+                assert!(vectorcraft_plugins::registry::remove(id));
+            }
+        }
+    }
+}
+
+#[test]
+fn silent_handlers_report_when_another_frame_is_needed() {
+    use vectorcraft_plugins::events::Event;
+    let id = "test.events.silent_pending";
+    let mut s = session();
+    install(&mut s, id, r#"["document.saved"]"#, &[], "", "(i32.const 0)", &[]);
+    s.plugin_event_frames = true;
+    let doc = s.doc().unwrap().uid;
+    for _ in 0..=crate::plugin_events::MAX_FRAME_HANDLERS {
+        s.note_plugin_event(Event::DocumentSaved, doc);
+    }
+    s.begin_plugin_event_frame();
+    assert!(s.deliver_plugin_events(), "silent handlers still need another frame");
+    assert!(s.take_plugin_event_notices().is_empty());
+    s.begin_plugin_event_frame();
+    assert!(!s.deliver_plugin_events(), "the next frame drains the remaining handler");
+    assert!(s.take_plugin_event_notices().is_empty());
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn deliveries_in_one_frame_share_the_handler_budget() {
+    use vectorcraft_plugins::events::Event;
+    let id = "test.events.shared_frame_budget";
+    let mut s = session();
+    install(&mut s, id, r#"["document.saved"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    s.plugin_event_frames = true;
+    let doc = s.doc().unwrap().uid;
+    for _ in 0..(crate::plugin_events::MAX_FRAME_HANDLERS * 2) {
+        s.note_plugin_event(Event::DocumentSaved, doc);
+    }
+    s.begin_plugin_event_frame();
+    assert!(s.deliver_plugin_events());
+    assert_eq!(given(&mut s, id).len(), crate::plugin_events::MAX_FRAME_HANDLERS);
+    assert!(s.deliver_plugin_events(), "the UI pass still has queued handlers");
+    assert!(given(&mut s, id).is_empty(), "background delivery already used this frame's budget");
+    s.begin_plugin_event_frame();
+    assert!(!s.deliver_plugin_events());
+    assert_eq!(given(&mut s, id).len(), crate::plugin_events::MAX_FRAME_HANDLERS);
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn frame_delivery_bounds_handlers_and_resumes_remaining_recipients() {
+    use vectorcraft_plugins::events::Event;
+    let mut s = session();
+    s.plugin_event_frames = true;
+    let ids: Vec<String> = (0..=crate::plugin_events::MAX_FRAME_HANDLERS).map(|i| format!("test.events.frame_budget_{i}")).collect();
+    for id in &ids {
+        install(&mut s, id, r#"["document.saved"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    }
+    let doc = s.doc().unwrap().uid;
+    s.note_plugin_event(Event::DocumentSaved, doc);
+    s.note_plugin_event(Event::DocumentSaved, doc);
+    let mut delivered = Vec::new();
+    for _ in 0..(ids.len() * 2) {
+        s.begin_plugin_event_frame();
+        s.deliver_plugin_events();
+        let notices: Vec<_> = s.take_plugin_event_notices().into_iter().filter(|n| ids.contains(&n.plugin)).collect();
+        assert!(notices.len() <= crate::plugin_events::MAX_FRAME_HANDLERS);
+        delivered.extend(notices.into_iter().map(|n| n.plugin));
+    }
+    assert_eq!(delivered.len(), ids.len() * 2);
+    for id in &ids {
+        assert_eq!(delivered.iter().filter(|got| *got == id).count(), 2, "{id}");
+        run(&mut s, "plugin.remove", json!({"id": id}));
+    }
+}
+
 /// A selection change, a new layer, a save and an open each reach the plug-in that names them once,
 /// after the change, with the document they happened in; a plug-in that names only `document.saved`
 /// is given only the save.

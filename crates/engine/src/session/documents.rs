@@ -420,10 +420,7 @@ impl Session {
         {
             self.begin_named_undo_group(label);
         }
-        if self.depth == 0 {
-            // Inside a command, this happens once the command has finished.
-            self.plugin_events_see_new_documents();
-        }
+        self.plugin_events_see_new_documents();
         i
     }
 

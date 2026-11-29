@@ -9,10 +9,14 @@
 //!   Changes between two checks are one event: a burst of selection changes is one
 //!   `selection.changed` with the final selection. No check or delivery runs while an interaction
 //!   is open (a drag being previewed); waiting events wait for it to end. A document opened or
-//!   created since the last check is compared with how it was when the command that added it ended
+//!   created since the last check is compared with how it was when it was added
 //!   ([`Session::plugin_events_see_new_documents`]).
+//!   A check after commit or cancel records the settled state for plug-ins installed during the interaction.
 //! - At most [`MAX_PENDING`] events wait; past that the oldest is dropped. An event raised while a
 //!   handler runs waits for the next delivery: handlers never run inside one another.
+//!   A frontend frame runs at most [`MAX_FRAME_HANDLERS`] handlers across all its deliveries,
+//!   after [`Session::begin_plugin_event_frame`] resets the budget. Runnable recipients still
+//!   waiting request another frame through the delivery's return value.
 //! - A handler only reads. The host applies nothing it returns, and it may call only the commands
 //!   in [`super::cmd::plugin_call::EVENT_READS`]; any other call is refused with an error that names
 //!   the event, and what a call changes is put back ([`super::cmd::plugin_call::event_call`]).
@@ -21,7 +25,8 @@
 //!   until the session ends, or until another module is installed under its id.
 //! - When no installed plug-in reacts to events, a check returns before comparing anything.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::Hash;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -34,6 +39,9 @@ use crate::Session;
 
 /// Most events that wait for delivery.
 pub const MAX_PENDING: usize = 32;
+
+/// Most handlers called across all deliveries in one frontend frame.
+pub const MAX_FRAME_HANDLERS: usize = 4;
 
 /// Most notices kept for the frontend to show; older ones are dropped.
 pub const MAX_NOTICES: usize = 64;
@@ -116,6 +124,7 @@ pub struct PluginEvents {
     /// How many events have been queued as their own entry.
     queued: u64,
     dispatching: bool,
+    frame_handlers: usize,
     failures: BTreeMap<String, Failures>,
     notices: VecDeque<Notice>,
     /// The installed plug-ins that react to events, as of a registry revision.
@@ -195,7 +204,7 @@ impl PluginEvents {
 
 /// A layer or sublayer: its id, its parent (`None` at the top), the layer itself without its
 /// contents (for comparing its options) and the ids of the rows directly in it, in order.
-type LayerRow = (NodeId, Option<NodeId>, vectorcraft_doc::Node, Vec<NodeId>);
+type LayerRow<Id = NodeId> = (Id, Option<Id>, vectorcraft_doc::Node, Vec<Id>);
 
 /// Each layer and sublayer of `doc`, in order.
 fn layer_rows(doc: &Document) -> Vec<LayerRow> {
@@ -247,18 +256,28 @@ fn layer_reasons(before: &Arc<Document>, layer_before: Option<NodeId>, after: &A
         return reasons;
     }
     let (old, new) = (layer_rows(before), layer_rows(after));
-    if new.iter().any(|(id, ..)| !old.iter().any(|(o, ..)| o == id)) {
+    reasons.extend(layer_row_reasons(&old, &new, || layers_moved_among_rows(before, &old, after, &new)));
+    reasons
+}
+
+/// Compares layer membership, order and options by id.
+fn layer_row_reasons<Id: Copy + Eq + Hash>(old: &[LayerRow<Id>], new: &[LayerRow<Id>], moved: impl FnOnce() -> bool) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    let old_by_id: HashMap<Id, &LayerRow<Id>> = old.iter().map(|r| (r.0, r)).collect();
+    let new_by_id: HashMap<Id, &LayerRow<Id>> = new.iter().map(|r| (r.0, r)).collect();
+    if new.iter().any(|r| !old_by_id.contains_key(&r.0)) {
         reasons.push("added");
     }
-    if old.iter().any(|(id, ..)| !new.iter().any(|(n, ..)| n == id)) {
+    if old.iter().any(|r| !new_by_id.contains_key(&r.0)) {
         reasons.push("deleted");
     }
-    let kept =
-        |rows: &[LayerRow], other: &[LayerRow]| rows.iter().filter(|r| other.iter().any(|o| o.0 == r.0)).map(|r| (r.0, r.1)).collect::<Vec<_>>();
-    if kept(&old, &new) != kept(&new, &old) || layers_moved_among_rows(before, &old, after, &new) {
+    let kept = |rows: &[LayerRow<Id>], other: &HashMap<Id, &LayerRow<Id>>| {
+        rows.iter().filter(|r| other.contains_key(&r.0)).map(|r| (r.0, r.1)).collect::<Vec<_>>()
+    };
+    if kept(old, &new_by_id) != kept(new, &old_by_id) || moved() {
         reasons.push("reordered");
     }
-    if old.iter().any(|r| new.iter().any(|o| o.0 == r.0 && o.2 != r.2)) {
+    if old.iter().any(|r| new_by_id.get(&r.0).is_some_and(|o| o.2 != r.2)) {
         reasons.push("options");
     }
     reasons
@@ -315,7 +334,7 @@ impl Session {
     /// change may have come before it. A waiting event is no longer for a plug-in that is not
     /// installed now, so a module removed and installed again is not given it. Nothing is compared
     /// while an interaction is open, nor when no plug-in reacts to events.
-    fn check_plugin_events(&mut self) {
+    fn check_plugin_events(&mut self, interaction_ended: bool) {
         let subs = self.plugin_events.subscribers();
         if subs.is_empty() {
             self.plugin_events.seen.clear();
@@ -328,7 +347,7 @@ impl Session {
             p.to.retain(|(r, _)| installed.contains(r));
             !p.to.is_empty()
         });
-        if self.docs.iter().any(|d| d.interaction.is_some()) {
+        if self.holds_interaction() || (self.in_tool_actions && !interaction_ended) || self.docs.iter().any(|d| d.interaction.is_some()) {
             return;
         }
         let mut events = std::mem::take(&mut self.plugin_events);
@@ -359,17 +378,31 @@ impl Session {
         self.plugin_events = events;
     }
 
+    /// Resets the handler budget for a frontend frame. Call once before the frame's deliveries,
+    /// including background work and all UI passes, when [`Session::plugin_event_frames`] is on.
+    pub fn begin_plugin_event_frame(&mut self) {
+        self.plugin_events.frame_handlers = 0;
+    }
+
     /// Checks the open documents for changes ([`Session::check_plugin_events`]) and calls the
     /// handlers of the events waiting, oldest first, one handler at a time. While a handler runs,
     /// this returns at once: what the handler's calls change waits for the next delivery. While an
     /// interaction is open, the events wait for the first delivery after it ends.
-    pub fn deliver_plugin_events(&mut self) {
+    /// A set-aside interaction also holds events. A frontend frame calls at most
+    /// [`MAX_FRAME_HANDLERS`] handlers across all deliveries since [`Session::begin_plugin_event_frame`]
+    /// and keeps the remaining recipients for later frames. Returns whether runnable handlers
+    /// remain queued, so the frontend can request another frame even when no handler wrote a notice.
+    pub fn deliver_plugin_events(&mut self) -> bool {
         if self.plugin_events.dispatching {
-            return;
+            return false;
         }
-        self.check_plugin_events();
-        if self.plugin_events.pending.is_empty() || self.docs.iter().any(|d| d.interaction.is_some()) {
-            return;
+        self.check_plugin_events(false);
+        if self.plugin_events.pending.is_empty()
+            || self.holds_interaction()
+            || self.in_tool_actions
+            || self.docs.iter().any(|d| d.interaction.is_some())
+        {
+            return false;
         }
         let subs = self.plugin_events.subscribers();
         self.plugin_events.dispatching = true;
@@ -381,7 +414,10 @@ impl Session {
         // ([`Session::plugin_events_script_ended`]), also when a frontend delivers between its
         // slices: a run that fails discards the documents it opened.
         let mut held = VecDeque::new();
-        while let Some(p) = self.plugin_events.pending.pop_front() {
+        let mut budget = if self.plugin_event_frames { MAX_FRAME_HANDLERS.saturating_sub(self.plugin_events.frame_handlers) } else { usize::MAX };
+        let waiting = self.plugin_events.pending.len();
+        for _ in 0..waiting {
+            let Some(mut p) = self.plugin_events.pending.pop_front() else { break };
             if p.by_script {
                 held.push_back(p);
                 continue;
@@ -389,11 +425,30 @@ impl Session {
             if !p.event.outlives_document() && !self.docs.iter().any(|d| d.uid == p.document) {
                 continue;
             }
-            for plugin in subs.iter().filter(|s| s.manifest().reacts_to(p.event) && p.is_for(&recipient(s))) {
-                if self.plugin_events.failures_of(plugin).disabled {
+            for plugin in subs.iter().filter(|s| s.manifest().reacts_to(p.event)) {
+                let r = recipient(plugin);
+                if !p.is_for(&r) {
                     continue;
                 }
+                if self.plugin_events.failures_of(plugin).disabled {
+                    p.to.retain(|(to, _)| *to != r);
+                    continue;
+                }
+                if budget == 0 {
+                    break;
+                }
                 self.run_handler(plugin, &p);
+                p.to.retain(|(to, _)| *to != r);
+                budget -= 1;
+                if self.plugin_event_frames {
+                    self.plugin_events.frame_handlers += 1;
+                }
+            }
+            if !p.to.is_empty() {
+                held.push_back(p);
+            }
+            if budget == 0 {
+                break;
             }
         }
         // The held events are older than any a handler's calls queued meanwhile.
@@ -402,6 +457,11 @@ impl Session {
         }
         self.depth = depth;
         self.plugin_events.dispatching = false;
+        self.plugin_events.pending.iter().any(|p| {
+            !p.by_script
+                && (p.event.outlives_document() || self.docs.iter().any(|d| d.uid == p.document))
+                && subs.iter().any(|plugin| p.is_for(&recipient(plugin)) && !self.plugin_event_status(plugin).0)
+        })
     }
 
     /// The JSON event `p` as plug-in `plugin` is given it: the selected object ids of a
@@ -471,8 +531,8 @@ impl Session {
 
     /// Takes each open document the last check didn't see, one opened or created since, as it is
     /// now, so the next check compares it with this state: a change made to it before the next
-    /// delivery gives its event. Called after each top-level command and when a document is added
-    /// outside one. Nothing is kept when no plug-in reacted to events at the last check, nor for a
+    /// delivery gives its event. Called when a document is added and after each top-level command.
+    /// Nothing is kept when no plug-in reacted to events at the last check, nor for a
     /// document in an interaction.
     pub(crate) fn plugin_events_see_new_documents(&mut self) {
         if self.plugin_events.seen_by.is_empty() {
@@ -500,7 +560,15 @@ impl Session {
     /// before the next delivery.
     pub(crate) fn plugins_changed_for_events(&mut self) {
         if !self.plugin_events.dispatching {
-            self.check_plugin_events();
+            self.check_plugin_events(false);
+        }
+    }
+
+    /// Records the settled document state after an interaction ends, including subscribers
+    /// installed during its previews. Tool actions may still be finishing; handlers wait for them.
+    pub(crate) fn plugin_events_interaction_ended(&mut self) {
+        if !self.plugin_events.dispatching {
+            self.check_plugin_events(true);
         }
     }
 
@@ -522,6 +590,40 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_comparison_indexes_ids_instead_of_scanning_each_snapshot() {
+        use std::cell::Cell;
+        use std::hash::Hasher;
+
+        #[derive(Clone, Copy)]
+        struct Counted<'a> {
+            value: u64,
+            comparisons: &'a Cell<usize>,
+        }
+        impl PartialEq for Counted<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.comparisons.set(self.comparisons.get() + 1);
+                self.value == other.value
+            }
+        }
+        impl Eq for Counted<'_> {}
+        impl Hash for Counted<'_> {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.value.hash(state);
+            }
+        }
+
+        let comparisons = Cell::new(0);
+        let doc = Document::new(100.0, 100.0);
+        let node = (*doc.layers[0]).clone();
+        let old: Vec<LayerRow<Counted<'_>>> =
+            (0..1024).map(|value| (Counted { value, comparisons: &comparisons }, None, node.clone(), Vec::new())).collect();
+        let mut new = old.clone();
+        new.last_mut().unwrap().2.name = Some("Notes".into());
+        assert_eq!(layer_row_reasons(&old, &new, || false), ["options"]);
+        assert!(comparisons.get() < old.len() * 32, "{} id comparisons for {} layers", comparisons.get(), old.len());
+    }
 
     /// Waiting selection and layer events of a document merge; each plug-in keeps the reasons of
     /// the changes it was given.

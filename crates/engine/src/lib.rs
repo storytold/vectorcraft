@@ -393,7 +393,8 @@ pub struct Session {
     /// check ([`plugin_events`]).
     pub(crate) plugin_events: plugin_events::PluginEvents,
     /// The frontend delivers plug-in events by the frame ([`Session::deliver_plugin_events`]). Off,
-    /// each top-level command delivers them when it ends.
+    /// each top-level command delivers them when it ends. When on, the frontend calls
+    /// [`Session::begin_plugin_event_frame`] once before each frame's deliveries.
     pub plugin_event_frames: bool,
     /// The warnings of the previews that settling an interaction applied, while a top-level command
     /// or the tool's actions collect them ([`Session::collect_settled_warnings`]).

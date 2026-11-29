@@ -662,6 +662,9 @@ impl Session {
         if let Some(before) = before {
             self.reveal_since(&before);
         }
+        if r.is_ok() {
+            self.plugin_events_interaction_ended();
+        }
         r
     }
 
@@ -794,6 +797,7 @@ impl Session {
         if !used_defaults_only {
             self.inherit_new_art();
         }
+        self.plugin_events_interaction_ended();
         Ok(())
     }
 
