@@ -200,8 +200,8 @@ struct Reading {
     ancestors: Vec<ObjId>,
     path: Vec<Step>,
     function: Rc<str>,
-    /// Objects of host classes are read as [`crate::host_ref`] gives them, and a plain object
-    /// that has [`crate::HOST_REF_KEY`] is refused.
+    /// Objects of host classes are read as [`crate::host_ref`] gives them, a `File` as its path under
+    /// [`crate::FILE_REF_KEY`], and a plain object that has either key is refused.
     hosted: bool,
 }
 
@@ -272,13 +272,11 @@ impl Interp {
         if r.ancestors.len() >= r.limits.depth {
             return Err(self.data_error(r, ErrorType::Range, "is nested too deep"));
         }
-        // A `File` reads as its path ([`crate::FILE_REF_KEY`]).
         if r.hosted
-            && let Some(file) = self.file_ref_of(id)?
+            && let Some(path) = crate::file_classes::file_path(self, id)?
         {
-            let len = crate::file_ref_path(&file).map_or(0, str::len);
-            self.charge_reading(r, len.saturating_mul(3).saturating_add(2))?;
-            return Ok(file);
+            self.charge_reading(r, path.len().saturating_add(16))?;
+            return Ok(Data::Object(vec![(crate::FILE_REF_KEY.to_string(), Data::String(path))]));
         }
         let shape = match &self.object(id)?.class {
             Class::Host(_) if r.hosted => return self.read_host_ref(id, r),

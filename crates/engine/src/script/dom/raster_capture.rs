@@ -34,11 +34,11 @@ use std::rc::Rc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_geom::Rect;
-use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember};
+use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
 
 use super::{
-    Answer, Doc, Host, Link, MAX_LISTED, STALE_ITEM, arg, boolean, command, coordinate, current, frame, given, item_of, item_ref, later, method,
-    named, num, on_doc, text, this_doc, with_doc,
+    Answer, Described, Doc, Host, Link, MAX_LISTED, STALE_ITEM, arg, boolean, class, command, coordinate, current, frame, given, item_of, item_ref,
+    later, method, named, num, on_doc, returns, text, this_doc, with_doc,
 };
 
 /// The lowest resolution the option classes take, in pixels per inch.
@@ -426,8 +426,19 @@ fn doc_image_capture(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The members these add to `Document`.
-pub(super) fn document_members(l: &Link) -> Vec<(String, HostMember)> {
-    let mut members = named(vec![("rasterize", method(l, doc_rasterize)), ("imageCapture", method(l, doc_image_capture))]);
+pub(super) fn document_members(l: &Link) -> Vec<Described> {
+    let mut members = named(vec![
+        (
+            "rasterize",
+            method(l, doc_rasterize),
+            returns("RasterItem", &[("sourceArt", "*"), ("clipBounds", "Array"), ("options", "RasterizeOptions")]),
+        ),
+        (
+            "imageCapture",
+            method(l, doc_image_capture),
+            returns("undefined", &[("imageFile", "File"), ("clipBounds", "Array"), ("options", "ImageCaptureOptions")]),
+        ),
+    ]);
     members.push(later(l, "Document", "windowCapture"));
     members
 }
@@ -479,7 +490,7 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
                 items.extend(starts().into_iter().map(|(k, v)| (k.to_string(), v)));
                 Ok(Data::Object(items))
             });
-            HostClass { name: name.into(), parent: None, members: Vec::new(), index: None, construct: Some(f) }
+            HostClass { construct: Some(f), ..class(name, None, Vec::new(), None) }
         })
         .collect()
 }
