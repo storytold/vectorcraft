@@ -8465,9 +8465,11 @@ A path with only lone anchors selected, and every path with `wholePaths: true`, 
 {"name":"run_command","arguments":{"command":"object.path.simplify","params":{"auto":true}}}
 ```
 
-In the desktop app, Object › Path › Simplify opens the slider (`ui.menuDialog {command: "object.path.simplify"}`,
-dialog `simplifySlider` with field `level`) at the Auto-Simplify level for the selection and previews the result until
-`ui.dialog.confirm`. `ui.simplifyAuto` moves the open slider back to the Auto-Simplify level, and `ui.simplifyMoreOptions`
+In the desktop app, Object › Path › Simplify opens a canvas popover (`ui.menuDialog {command: "object.path.simplify"}`)
+with a slider for `level` (0..100) at the Auto-Simplify level for the selection. The canvas previews the result.
+Enter or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise; Escape restores the paths. `ui.inspect` does not list
+the popover as a dialog, and `ui.dialog.set`, `ui.dialog.confirm` and `ui.dialog.cancel` do not control it.
+`ui.simplifyAuto` moves the open slider back to the Auto-Simplify level, and `ui.simplifyMoreOptions`
 opens the Simplify dialog at the slider's tolerance. When OK confirms the dialog with `retain` ticked, the menu item opens
 the dialog on those settings next time.
 
@@ -8553,9 +8555,10 @@ are VectorCraft's own.
 
 In the desktop app, Object › Path › Smooth, the canvas context menu's Smooth… (listed while the selection holds a
 path) and the Contextual Task Bar's Smooth (with a path selected whole with the Direct Selection tool) open the
-slider (`ui.menuDialog {command: "object.path.smooth"}`, dialog `smoothSlider` with field `level`) at the
-Auto-Smooth level, and the slider previews the result until `ui.dialog.confirm`; `ui.smoothAuto` moves the open
-slider back to the Auto-Smooth level.
+canvas popover (`ui.menuDialog {command: "object.path.smooth"}`) with a slider for `level` (0..100) at the
+Auto-Smooth level. The canvas previews the result. Enter or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise;
+Escape restores the paths. `ui.inspect` does not list the popover as a dialog, and `ui.dialog.set`, `ui.dialog.confirm`
+and `ui.dialog.cancel` do not control it. `ui.smoothAuto` moves the open slider back to the Auto-Smooth level.
 
 ## Circle through two or three points
 

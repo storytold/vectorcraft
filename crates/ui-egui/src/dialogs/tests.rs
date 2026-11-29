@@ -1143,19 +1143,26 @@ fn menu_dialog_params_text_lists_every_command_whose_dialog_it_opens() {
 #[test]
 fn tool_options_opens_the_dialog_keys_its_params_text_names() {
     let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "tool.options").expect("registered").3;
-    for tool in ["rotate", "scale", "reflect", "shear", "selection", "directSelection", "groupSelection", "typeOnPath", "verticalTypeOnPath"] {
-        let mut app = window(VectorcraftApp::new(Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap()["id"].as_u64().unwrap();
-        if tool.ends_with("OnPath") {
-            let text = app.session.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "Along"})).unwrap();
-            app.session.execute("select.set", &json!({"ids": [text["id"]]})).unwrap();
+    for group in ["rotate|scale|reflect|shear", "selection|directSelection|groupSelection", "typeOnPath|verticalTypeOnPath"] {
+        let documented = clause(doc, &format!("{group} → "), &[';']);
+        let keys: Vec<&str> = documented.split('`').skip(1).step_by(2).collect();
+        let tools: Vec<&str> = group.split('|').collect();
+        assert!(keys.len() == 1 || keys.len() == tools.len(), "{group}: the params text must pair tools with dialog keys");
+        for (index, tool) in tools.into_iter().enumerate() {
+            let expected = keys[if keys.len() == 1 { 0 } else { index }];
+            let mut app = window(VectorcraftApp::new(Session::new(), Default::default()));
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap()["id"].as_u64().unwrap();
+            if tool.ends_with("OnPath") {
+                let text = app.session.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "Along"})).unwrap();
+                app.session.execute("select.set", &json!({"ids": [text["id"]]})).unwrap();
+            }
+            app.run("tool.options", json!({"tool": tool})).unwrap_or_else(|e| panic!("{tool}: {e}"));
+            settle(&mut app);
+            let keys = dialog_keys(&app);
+            let key = keys.last().unwrap_or_else(|| panic!("{tool} opens no dialog"));
+            assert_eq!(key, expected, "{tool}: its dialog key differs from the params text");
         }
-        app.run("tool.options", json!({"tool": tool})).unwrap_or_else(|e| panic!("{tool}: {e}"));
-        settle(&mut app);
-        let keys = dialog_keys(&app);
-        let key = keys.last().unwrap_or_else(|| panic!("{tool} opens no dialog"));
-        assert!(doc.contains(&format!("`{key}`")), "{tool} opens `{key}`, which the tool.options params text does not name");
     }
 }
 
