@@ -317,6 +317,14 @@ impl Interp {
                     let fallback = self.intrinsics.object_proto;
                     let proto = self.prototype_from(nt, fallback)?;
                     Value::Object(self.heap.alloc_object(Object::new(Class::Ordinary, Some(proto))))
+                } else if let Some((name, class)) =
+                    intrinsic.filter(|_| subclass).and_then(|p| crate::builtins::collections::constructor_class(self, p))
+                {
+                    let proto = self.prototype_from(nt, intrinsic.unwrap_or(self.intrinsics.object_proto))?;
+                    let held = self.held_bytes;
+                    let r = self.rooted(&[Value::Object(proto)], |i| crate::builtins::collections::construct(i, &args, true, name, class, proto));
+                    self.held_bytes = held;
+                    r?
                 } else if subclass && crate::builtins::binary::defers_prototype(self, intrinsic, &args) {
                     let held = self.held_bytes;
                     let r = crate::builtins::binary::construct_with_target(self, intrinsic, &args, nt);
@@ -361,7 +369,7 @@ impl Interp {
             // object it gives inherits from the class's prototype. The class's other functions are
             // not constructors. A constructor called with `new` cannot wait for its result.
             Some(Func::Data { f: host, name, read: read @ crate::host::ArgRead::Hosted }) if self.is_host_constructor(callee) => {
-                if nt != callee {
+                if nt != callee && self.unwrapped_proxy_target(nt)? != callee {
                     return Err(self.type_error("this built-in cannot be subclassed"));
                 }
                 let was = std::mem::replace(&mut self.constructing, true);

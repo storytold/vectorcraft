@@ -2861,7 +2861,13 @@ proxy in a command's params throws a `TypeError` without running its traps. An e
 `Proxy` and `Reflect` at its first `.js` run and keeps them for later `.jsx` runs.
 An empty-handler proxy forwards construction of built-ins, including `Map` and typed arrays, and reads
 the proxy's `prototype` for the constructed object. `Reflect.construct` also accepts a distinct constructor
-as `newTarget` for `Map`, `Set` and typed arrays and uses its `prototype` for the new object.
+as `newTarget` for `Map`, `Set`, `WeakMap`, `WeakSet` and typed arrays and uses its `prototype` for the new object.
+`Map`, `Set`, `WeakMap` and `WeakSet` initialize iterable arguments through the requested prototype's
+`set` or `add` method. A missing or noncallable adder throws `TypeError` before the iterable is read;
+an omitted or nullish iterable does not require an adder. An adder that throws closes the iterator.
+An empty-handler proxy also forwards construction of host classes. A distinct host subclass remains unsupported
+and throws `TypeError`. In a realm with `Symbol.toStringTag`, `Reflect` has the tag `Reflect`;
+its symbol property is nonwritable, nonenumerable and configurable.
 `ArrayBuffer` and typed arrays constructed from primitive lengths convert the length before reading
 `newTarget.prototype`. `DataView` validates its buffer, byte offset and byte length before reading that prototype.
 A failure during conversion or validation throws before the prototype getter runs. `Reflect.has` and an empty-handler proxy's
@@ -2872,7 +2878,9 @@ and symbol enumeration on a revoked proxy also throw `TypeError`.
 `Reflect.ownKeys` returns string keys only. Ordinary targets list array-index keys in ascending order,
 then other strings in insertion order; an array's `length` precedes its other non-index strings.
 A proxy's `ownKeys` trap determines its key order. A `for-in` loop checks each proxy candidate's descriptor
-when iteration reaches that name. Deleting a binding in a `with` scope calls the proxy's `deleteProperty`
+when iteration reaches that name. An `ownKeys` result is read and its elements are validated before duplicate
+names are rejected; a later getter's exception takes precedence over the duplicate-name error.
+Deleting a binding in a `with` scope calls the proxy's `deleteProperty`
 trap without first calling its `getOwnPropertyDescriptor` trap. Target descriptor values and accessors stay
 reachable during proxy callbacks, including callbacks that revoke a nested target proxy.
 `Reflect.set` and ordinary assignment ignore invalid numeric indices found on a typed-array prototype

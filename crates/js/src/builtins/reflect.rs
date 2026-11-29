@@ -54,7 +54,11 @@ fn reflect_methods(interp: &mut Interp, reflect: ObjId) -> JsResult<()> {
     method(interp, reflect, "ownKeys", own_keys, 1)?;
     method(interp, reflect, "preventExtensions", prevent_extensions, 1)?;
     method(interp, reflect, "set", set, 3)?;
-    method(interp, reflect, "setPrototypeOf", set_prototype_of, 2)
+    method(interp, reflect, "setPrototypeOf", set_prototype_of, 2)?;
+    if let Some(tag) = interp.well_known(|w| &w.to_string_tag) {
+        interp.define_sym(reflect, tag, Prop::Data { value: Value::str("Reflect"), flags: CONFIGURABLE })?;
+    }
+    Ok(())
 }
 
 // ---- Proxy ----

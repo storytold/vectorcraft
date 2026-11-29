@@ -274,6 +274,113 @@ fn an_own_keys_result_is_checked_against_the_target() {
     assert!(e.message.starts_with("RangeError"), "{e:?}");
 }
 
+#[test]
+fn own_keys_reads_and_validates_the_list_before_rejecting_duplicates() {
+    truth(
+        "var reads = 0, marker = {}, result = { length: 3, 0: 'x', 1: 'x' };
+         var p = new Proxy({}, { ownKeys: function () { return result; } });
+         Object.defineProperty(result, '2', { configurable: true, get: function () { reads++; return 'y'; } });
+         var duplicate = type_error(function () { Reflect.ownKeys(p); });
+         Object.defineProperty(result, '2', { configurable: true, get: function () { reads++; throw marker; } });
+         var caught = false;
+         try { Reflect.ownKeys(p); } catch (e) { caught = e === marker; }
+         Object.defineProperty(result, '2', { get: function () { reads++; return 1; } });
+         var invalid = false;
+         try { Reflect.ownKeys(p); } catch (e) { invalid = e instanceof TypeError && e.message.indexOf('not a string') >= 0; }
+         duplicate && caught && invalid && reads === 3",
+    );
+}
+
+#[test]
+fn reflect_has_the_standard_symbol_tag_descriptor() {
+    truth(
+        "var d = Object.getOwnPropertyDescriptor(Reflect, Symbol.toStringTag);
+         var ok = Object.prototype.toString.call(Reflect) === '[object Reflect]' &&
+             d.value === 'Reflect' && !d.writable && !d.enumerable && d.configurable;
+         Reflect[Symbol.toStringTag] = 'Other';
+         ok = ok && Reflect[Symbol.toStringTag] === 'Reflect';
+         ok && delete Reflect[Symbol.toStringTag] && Object.prototype.toString.call(Reflect) === '[object Object]'",
+    );
+}
+
+#[test]
+fn transparent_host_constructor_proxies_forward_construction() {
+    let calls = Rc::new(RefCell::new(0));
+    let count = calls.clone();
+    let make: HostFunction = Rc::new(move |_| {
+        *count.borrow_mut() += 1;
+        Ok(Data::Object(Vec::new()))
+    });
+    let class = crate::HostClass { name: "Preset".into(), parent: None, members: vec![], info: vec![], index: None, construct: Some(make) };
+    let mut realm = es();
+    realm.define_host_classes(vec![class], vec![]).unwrap();
+    assert_eq!(
+        realm.run(&format!(
+            "{PRELUDE}var P = new Proxy(Preset, {{}}), Q = new Proxy(P, {{}});
+             var a = new P(), b = new Q(), c = Reflect.construct(Q, []);
+             function Other() {{}}
+             a instanceof Preset && b instanceof Preset && c instanceof Preset &&
+                 Object.getPrototypeOf(a) === Preset.prototype &&
+                 type_error(function () {{ Reflect.construct(P, [], Other); }}) &&
+                 type_error(function () {{ class Child extends P {{}} new Child(); }})"
+        )),
+        Ok(JsValue::Bool(true))
+    );
+    assert_eq!(*calls.borrow(), 3);
+}
+
+#[test]
+fn reflect_construct_initializes_collections_with_the_new_target_adder() {
+    truth(
+        "[Map, Set, WeakMap, WeakSet].every(function (C) {
+             var pairs = C === Map || C === WeakMap, name = pairs ? 'set' : 'add';
+             var key = {}, calls = 0, receiver, reads = 0;
+             function Custom() {} Custom.prototype = {};
+             Object.defineProperty(Custom.prototype, name, { get: function () {
+                 reads++;
+                 return function (k, v) { calls++; receiver = this; return C.prototype[name].call(this, k, v); };
+             } });
+             var nt = new Proxy(Custom, { get: function (t, k) { return t[k]; } });
+             var made = Reflect.construct(new Proxy(C, {}), [pairs ? [[key, 7]] : [key]], nt);
+             return calls === 1 && reads === 1 && receiver === made && Object.getPrototypeOf(made) === Custom.prototype &&
+                 (pairs ? C.prototype.get.call(made, key) === 7 : C.prototype.has.call(made, key));
+         })",
+    );
+}
+
+#[test]
+fn reflect_construct_rejects_missing_collection_adders_before_reading_the_iterable() {
+    truth(
+        "[Map, Set, WeakMap, WeakSet].every(function (C) {
+             function Custom() {} Custom.prototype = {};
+             var reads = 0, list = {};
+             Object.defineProperty(list, Symbol.iterator, { get: function () { reads++; throw 'iterator'; } });
+             var missing = type_error(function () { Reflect.construct(C, [list], Custom); });
+             Custom.prototype.set = 1; Custom.prototype.add = 1;
+             var invalid = type_error(function () { Reflect.construct(C, [[]], Custom); });
+             return missing && invalid && reads === 0 &&
+                 Object.getPrototypeOf(Reflect.construct(C, [null], Custom)) === Custom.prototype;
+         })",
+    );
+}
+
+#[test]
+fn reflect_construct_closes_the_iterator_when_the_custom_collection_adder_throws() {
+    truth(
+        "[Map, Set, WeakMap, WeakSet].every(function (C) {
+             function Custom() {} var marker = {}, closed = 0, calls = 0;
+             Custom.prototype = { set: function () { throw marker; }, add: function () { throw marker; } };
+             var list = {};
+             list[Symbol.iterator] = function () { return {
+                 next: function () { calls++; return { done: false, value: [{}, 7] }; },
+                 return: function () { closed++; return {}; }
+             }; };
+             try { Reflect.construct(C, [list], Custom); } catch (e) { return e === marker && closed === 1 && calls === 1; }
+             return false;
+         })",
+    );
+}
+
 // ---- limits ----
 
 #[test]

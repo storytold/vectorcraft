@@ -432,17 +432,21 @@ impl Interp {
         }
         let mut keys = Vec::new();
         let mut seen: HashSet<Key> = HashSet::new();
+        let mut duplicate = None;
         for index in 0..n as u32 {
             self.use_fuel()?;
             let v = self.get_from(*list, &index_key(index), result)?;
             let Value::String(s) = v else { return Err(self.invariant("ownKeys", "returned a name that is not a string")) };
             held.add(self, string_bytes(s.len()).saturating_add(2 * KEY_ENTRY_BYTES))?;
             let k = s.flat();
-            if !seen.insert(k.clone()) {
-                let name = String::from_utf16_lossy(&k);
-                return Err(self.invariant("ownKeys", &format!("returned the name '{name}' twice")));
+            if !seen.insert(k.clone()) && duplicate.is_none() {
+                duplicate = Some(k.clone());
             }
             keys.push(k);
+        }
+        if let Some(k) = duplicate {
+            let name = String::from_utf16_lossy(&k);
+            return Err(self.invariant("ownKeys", &format!("returned the name '{name}' twice")));
         }
         Ok(keys)
     }
