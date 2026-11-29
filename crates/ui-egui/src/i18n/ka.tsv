@@ -8902,6 +8902,8 @@ liquify-list-end	{0}, {1}	{0} და {1}
 	Flattener Preset	გაბრტყელების პრესეტი
 	X	X
 	Y	Y
+	Set Length	სიგრძის დაყენება
+	Selection has no length to scale	მონიშნულს არ აქვს მასშტაბირებადი სიგრძე
 	Filter	ფილტრი
 	Clear All	ყველას გასუფთავება
 	By Object	ობიექტის მიხედვით
