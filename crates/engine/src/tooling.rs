@@ -630,6 +630,7 @@ impl Session {
             freeform_point: self.selected_freeform_point(),
             raster_sample: self.prefs.eyedropper.sample_size,
             preview_bounds: self.prefs.use_preview_bounds,
+            scale_strokes: self.prefs.scale_strokes,
             glyph_bounds: self.prefs.type_glyph_bounds,
             preview_memo: Some(&self.preview_memo),
             unit,
@@ -1477,9 +1478,12 @@ impl Session {
         // Global Edit: the objects edited with the selected one are highlighted; before it starts,
         // with the Selection tool, the objects it would take.
         let ge_on = self.active().is_some_and(|d| d.global_edit.is_some());
-        let shown = if ge_on || self.tool.id() == "selection" { crate::cmd::globaledit::highlights(self) } else { vec![] };
-        for (path, color) in shown {
-            v.push(Overlay::Path { path, color, width: 1.0, dashed: false });
+        // One overlay per layer color, sharing the kept outlines.
+        if ge_on || self.tool.id() == "selection" {
+            let shown = crate::cmd::globaledit::highlights(self);
+            for (color, paths) in &shown.groups {
+                v.push(Overlay::Outlines { paths: paths.clone(), color: *color, revision: shown.revision });
+            }
         }
         if let Some((cmd, p)) = deferred_preview {
             v.extend(self.deferred_preview_overlays_from_command(&cmd, &p));
