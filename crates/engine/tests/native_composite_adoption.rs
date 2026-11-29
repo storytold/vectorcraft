@@ -892,6 +892,32 @@ fn native_composite_mapped_symbol_art_shares_only_matching_options() {
             let id = place(&mut session, &path, linked);
             let imported = only_symbol_name(document(&session).node(id).unwrap());
             let expected = if matching_options { symbol } else { alias_symbol.as_str() };
+            // Temporary: compare the real stored candidates before changing the fixture or reuse policy.
+            let canonical_art = |doc: &Document, name: &str| {
+                let definition = doc.symbols.iter().find(|definition| definition.name == name).unwrap();
+                Document::new(0.0, 0.0).reid(&definition.art)
+            };
+            let original_art = canonical_art(&before, symbol);
+            let seeded_art = canonical_art(&before, &alias_symbol);
+            let imported_art = canonical_art(document(&session), &imported);
+            let before_options = Clipboard::from_document(&before).symbol_options;
+            let after_options = Clipboard::from_document(document(&session)).symbol_options;
+            eprintln!(
+                "MAPPED_OPTIONS_DIAGNOSTIC {}",
+                json!({
+                    "linked": linked, "matchingOptions": matching_options,
+                    "originalName": symbol, "seedName": alias_symbol, "importedName": imported,
+                    "seedFamily": alias_family, "importedFamily": symbol_font_family(document(&session), &imported),
+                    "sourceOptions": format!("{source_options:?}"),
+                    "heldOptions": format!("{held_options:?}"),
+                    "seedOptions": format!("{:?}", before_options.get(&alias_symbol)),
+                    "importedOptions": format!("{:?}", after_options.get(&imported)),
+                    "originalEqualsSeed": original_art == seeded_art,
+                    "seedEqualsImported": seeded_art == imported_art,
+                    "originalEqualsImported": original_art == imported_art,
+                    "originalArt": original_art, "seedArt": seeded_art, "importedArt": imported_art
+                })
+            );
             assert_eq!(imported, expected, "matching art must not capture different incoming symbol options");
             assert_eq!(symbol_font_family(document(&session), &imported), alias_family);
             let options = Clipboard::from_document(document(&session)).symbol_options;
