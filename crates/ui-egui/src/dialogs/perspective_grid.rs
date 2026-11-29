@@ -134,6 +134,7 @@ fn open_on(app: &mut VectorcraftApp, def: GridDefinition, mode: GridMode) -> Res
     let dialog = GridDialog::new(
         def,
         mode,
+        app.session.active().map(|st| (st.uid, st.reverts)),
         (general_lengths(app).pixels_per_inch, app.session.prefs.numbers_without_units_are_points),
         app.session.perspective_presets(),
         app.session.new_perspective_preset_name(),
@@ -171,6 +172,8 @@ pub fn open_edit(app: &mut VectorcraftApp, original: Option<&str>, base: &str) -
 pub(super) struct GridDialog {
     id: DialogId,
     mode: GridMode,
+    /// The document and loaded contents whose grid Define Grid edits.
+    source_document: Option<(u64, u64)>,
     draft: GridDraft,
     /// The presets the Preset row offers, as the document and the preferences have them.
     presets: Vec<GridDefinition>,
@@ -190,10 +193,18 @@ pub(super) struct GridDialog {
 }
 
 impl GridDialog {
-    fn new(def: GridDefinition, mode: GridMode, (ppi, bare_points): (f64, bool), presets: Vec<GridDefinition>, new_name: String) -> Self {
+    fn new(
+        def: GridDefinition,
+        mode: GridMode,
+        source_document: Option<(u64, u64)>,
+        (ppi, bare_points): (f64, bool),
+        presets: Vec<GridDefinition>,
+        new_name: String,
+    ) -> Self {
         let mut dialog = GridDialog {
             id: dialog_id(KIND),
             mode,
+            source_document,
             draft: GridDraft { def },
             presets: Vec::new(),
             rows: Vec::new(),
@@ -360,11 +371,12 @@ fn row(ui: &mut egui::Ui, name: &Label, salt: &str, mut body: impl FnMut(&mut eg
     Field::new(name.clone()).id_salt(salt).show(ui, |ui, _| body(ui));
 }
 
-/// A select of `entries` named `name` (an English label), over `value`; `set` takes a pick.
+/// A select of `entries` named `name` (an English label), over `value`; `set` takes the entry chosen, not one only
+/// highlighted.
 fn choose<T: craft::behavior::Value>(ui: &mut egui::Ui, name: &str, salt: &str, entries: &[Entry<T>], value: T, mut set: impl FnMut(T)) {
     let label = word(name);
     row(ui, &label, salt, |ui| {
-        if let Some(picked) = Select::new(label.clone(), Bind::given(value.clone()), entries).show(ui).value().cloned() {
+        if let Some(picked) = Select::new(label.clone(), Bind::given(value.clone()), entries).show(ui).events.committed().cloned() {
             set(picked);
         }
     });
@@ -516,9 +528,16 @@ enum Next {
     Presets(String),
 }
 
-fn file(app: &mut VectorcraftApp, mode: &GridMode, def: &GridDefinition) -> Result<Next, String> {
+fn file(app: &mut VectorcraftApp, mode: &GridMode, source_document: Option<(u64, u64)>, def: &GridDefinition) -> Result<Next, String> {
     let mut params = serde_json::to_value(def).map_err(|e| e.to_string())?;
     if *mode == GridMode::Define {
+        let active = app.session.active().map(|st| (st.uid, st.reverts));
+        if active.map(|(uid, _)| uid) != source_document.map(|(uid, _)| uid) {
+            return Err(tl!("Define Grid can only change the document where it was opened.").to_owned());
+        }
+        if active != source_document {
+            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+        }
         app.run("perspective.grid.define", params)?;
         return Ok(Next::Close);
     }
@@ -546,10 +565,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let filed = dialogs.with(|host| {
         let dialog = host.get_mut::<GridDialog>()?;
         dialog.set_presets(presets, new_name);
-        dialog.held.take().map(|def| (dialog.mode.clone(), def))
+        dialog.held.take().map(|def| (dialog.mode.clone(), dialog.source_document, def))
     });
-    let Some((mode, def)) = filed else { return };
-    let next = file(app, &mode, &def);
+    let Some((mode, source_document, def)) = filed else { return };
+    let next = file(app, &mode, source_document, &def);
     if let Err(why) = &next {
         app.status(why.clone());
     }

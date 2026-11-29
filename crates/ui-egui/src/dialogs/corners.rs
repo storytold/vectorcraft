@@ -1,6 +1,7 @@
 //! Corners: double-clicking a Live Corners widget (or `ui.corners`) sets the corner kind and
-//! radius of a path's corners: those whose widgets show (the Direct-Selected ones, else every
-//! corner). OK runs `object.setLiveShape` for them, one undo step.
+//! radius of a path's corners: the picked ones (the Direct-Selected ones, else every corner), or
+//! the double-clicked widget's corner alone when Direct Selection did not pick it. OK runs
+//! `object.setLiveShape` for them, one undo step.
 //!
 //! Fields: `id`, `corners` (anchor indices of the path with its corners uncut: a rectangle's 0–3
 //! from the top-left clockwise), `kind` ("round", "invertedRound" or "chamfer"), `radii`
@@ -9,6 +10,7 @@
 
 use std::collections::BTreeSet;
 
+use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::{Value, json};
@@ -65,7 +67,9 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let lengths = general_lengths(app);
-    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| dialog(fields.text("radii") == Some("relative"), lengths));
+    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
+        dialog(fields.text("radii") == Some("relative"), lengths).values(Bind::bound(fields))
+    });
     open_held(app, dialog, ok).ok_or("no window")?;
     Ok(Value::Null)
 }
@@ -84,8 +88,11 @@ fn dialog<'a>(relative: bool, lengths: LengthUnits) -> ParamDialog<'a> {
         Param::number("radius", tl!("Radius:"), 0.0, 1.0, 3).length(lengths).bounds(Some(0.0), None)
     };
     let radii = vec![("relative".to_owned(), tl!("Relative").into()), ("absolute".to_owned(), tl!("Absolute").into())];
-    let params =
-        vec![Param::new("kind", tl!("Corner:"), ParamKind::radio(kinds, None)), Param::new("radii", "", ParamKind::radio(radii, None)), radius];
+    let params = vec![
+        Param::new("kind", tl!("Corner:"), ParamKind::radio(kinds, None)),
+        Param::new("radii", "", ParamKind::radio(radii, None)).options_in_row(),
+        radius,
+    ];
     ParamDialog::new(KIND, tl!("Corners"), params)
 }
 
@@ -247,12 +254,12 @@ mod tests {
     #[test]
     fn double_clicking_a_direct_selected_corner_edits_it_alone() {
         let (mut app, id) = app();
-        // Direct Selection picks the bottom-right anchor: only its widget shows.
+        // Direct Selection picks the bottom-right anchor: its widget alone is picked.
         app.run("select.anchors", json!({"id": id, "anchors": [[0, 2]], "mode": "set"})).unwrap();
         app.select_tool("directSelection");
         let view = app.view_info();
         let st = app.session.active().unwrap();
-        let at: Vec<_> = CornerWidgets::of(&st.doc, &st.selection, view.zoom, true).unwrap().visible().collect();
+        let at: Vec<_> = CornerWidgets::of(&st.doc, &st.selection, view.zoom, true).unwrap().visible_on().filter(|w| w.2).map(|w| w.1).collect();
         assert_eq!(at.len(), 1);
         crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::DoubleClick, at[0].x, at[0].y), view);
         assert!(is_open(&app), "Corners opened");
@@ -340,5 +347,41 @@ mod tests {
         assert_eq!(steps(&app), n + 1);
         app.run("edit.undo", json!({})).unwrap();
         assert!(!lc(&app).0, "undo brings back absolute radii");
+    }
+
+    #[test]
+    fn a_live_radius_edit_applies_to_the_corners_that_opened_the_dialog() {
+        use craft::ui::testing::Fixture;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (app, id) = app();
+        let app = Rc::new(RefCell::new(app));
+        let shown = app.clone();
+        let mut fixture = Fixture::new(move |ui| {
+            let mut app = shown.borrow_mut();
+            let dialogs = app.dialogs().unwrap();
+            dialogs.with(|host| host.run(ui));
+            super::super::host::pump(&mut app, ui.ctx());
+        });
+        fixture.room(egui::vec2(880.0, 720.0));
+        let undo = {
+            let mut app = app.borrow_mut();
+            app.ui_ctx = Some(fixture.ctx().clone());
+            app.run("ui.corners", json!({"id": id, "corners": [1, 3]})).unwrap();
+            app.session.active().unwrap().history.undo.len()
+        };
+        fixture.settle();
+        let radius = fixture.by_label("Radius:").or_else(|| fixture.by_label("Radius")).expect("the Corners radius field");
+        fixture.click(&radius).key(egui::Key::A, egui::Modifiers::COMMAND).type_text("12").key(egui::Key::Tab, egui::Modifiers::NONE).settle();
+        let ok = fixture.by_label("OK").expect("the Corners confirmation button");
+        fixture.click(&ok).settle();
+
+        let mut app = app.borrow_mut();
+        assert_eq!(corners(&app, id).0, [0.0, 12.0, 0.0, 12.0], "OK applies the typed radius only to the opening corners");
+        assert!(!is_open(&app));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(corners(&app, id).0, [0.0; 4]);
     }
 }

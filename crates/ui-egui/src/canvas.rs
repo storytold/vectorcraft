@@ -9,6 +9,7 @@ use craft::ui::canvas::{
     canvas_space, tool_pass,
 };
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::primitives::PaintSlot;
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::focus::NudgeMods;
 use craft::ui::style::StyleCx;
@@ -38,7 +39,7 @@ pub(crate) mod panes;
 mod quick_pen_bar;
 mod raster;
 pub(crate) mod rulers;
-mod selection;
+pub(crate) mod selection;
 mod selection_widgets;
 pub(crate) mod task_bar;
 mod tool_adapter;
@@ -73,7 +74,7 @@ pub(crate) fn animated_zoom(p: &vectorcraft_engine::Prefs) -> bool {
 
 /// Whether a 3D effect is edited in its dialog: the selection's marks and widgets give way to the dialog's gizmo.
 pub(crate) fn revolve_editing(app: &VectorcraftApp) -> bool {
-    app.three_d_dialog.is_some()
+    crate::dialogs::three_d::editing_current_drawing(app)
 }
 
 /// The arrows the canvas takes with nothing in the window focused, as it takes every arrow while it has the focus:
@@ -277,7 +278,8 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     pressed
 }
 
-/// The body of the canvas in order: controls that take presses first, the tool host, the picture last.
+/// The body of the canvas in order: controls that take presses first, the tool host, the selection's marks, the
+/// picture last.
 fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: Option<&ToolPass>, win: Win, kind: BodyKind) -> Body {
     let live = kind == BodyKind::Live;
     let presenting = app.ui.screen_mode == 3;
@@ -297,7 +299,10 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: O
         crate::dialogs::simplify_slider::show(app, ui, &space.view);
     }
     guides::show(app, ui, space, win, kind);
-    selection::show(app, ui, space, win, kind);
+    widgets::show_hollow_corners(app, ui, space, kind);
+    // The selection's marks paint here, under the widgets and bars, and are drawn after the tool host has taken this
+    // frame's pointer event, from the document as the event leaves it.
+    let marks = PaintSlot::reserve(ui.painter());
     widgets::show(app, ui, space, win, kind);
     if !presenting && !revolve_editing(app) {
         crate::panels::three_d::handles::show(app, ui, space);
@@ -334,6 +339,9 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: O
             crate::type_editing::show(app, ui);
         }
     }
+    let after = PaintSlot::reserve(ui.painter());
+    selection::show(app, ui, space, win, kind);
+    marks.extend(ui.ctx(), after.take_after(ui.ctx()));
     drops::show(app, ui, win, kind);
     raster::picture(app, ui, space, win, kind);
     out
@@ -388,13 +396,24 @@ fn compass(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<Can
         return None;
     }
     let mut turn = space.view.rotation;
-    let rect = RotateView::compass_rect(ui, space.view.rect);
+    let rect = RotateView::compass_rect(ui, clear_of_scroll_bars(app, ui, space.view.rect));
     RotateView::new(tl!("Rotate View"), Bind::bound(&mut turn), false).show_at(ui, rect);
     (turn != space.view.rotation).then(|| {
         let mut view = space.view;
         view.rotation = turn;
         view
     })
+}
+
+/// `rect` without the strip the vertical scroll bar takes along its right edge (the bar's thickness and its margin,
+/// the sizes `CanvasScrollbars` draws with), in the screen modes that show the scroll bars.
+fn clear_of_scroll_bars(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui::Rect {
+    if app.ui.screen_mode >= 2 {
+        return rect;
+    }
+    let env = Env::of(ui);
+    let strip = env.tokens.size.icon.md + env.tokens.space.gap.tight;
+    egui::Rect::from_min_max(rect.min, egui::pos2((rect.right() - strip).max(rect.left()), rect.bottom()))
 }
 
 /// The scroll bars along the right and bottom edges (Normal and Full Screen with Menu Bar): the view
@@ -411,13 +430,13 @@ fn scroll_bars(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Op
 }
 
 /// The size of the art and the artboards together, and the artboard Fit Artboard shows (the view's,
-/// the first when it has gone).
-pub(crate) fn view_target(app: &VectorcraftApp, win: Win) -> ViewTarget {
+/// the first when it has gone). The size is measured once per document revision ([`VectorcraftApp::content_bounds_of`]).
+pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win) -> ViewTarget {
+    let all = app.content_bounds_of(win.0);
     let (Some(st), Some(view)) = (app.session.documents().get(win.0), doc_windows::view(app, win)) else {
         return ViewTarget::new(Size::new(1.0, 1.0));
     };
-    let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
-    let target = ViewTarget::new(document_size(vectorcraft_geom::union_opt(st.doc.art_bounds(), boards)));
+    let target = ViewTarget::new(document_size(all));
     match st.doc.artboards.get(view.artboard).or(st.doc.artboards.first()) {
         Some(a) => target.artboard(a.rect),
         None => target,

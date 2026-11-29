@@ -1716,6 +1716,7 @@ file-filter	Templates	Modelli
 	Fail	Non superato
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Contrasto minimo WCAG 2.2: testo normale AA 4.5:1 (1.4.3) e AAA 7:1 (1.4.6), testo grande AA 3:1 e AAA 4.5:1, grafica e controlli AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Lo sfondo viene letto al centro della selezione.
+	The closest color that passes {level}: click to apply it.	Il colore più vicino che soddisfa {level}: fai clic per applicarlo.
 	Graphics Processor	Processore grafico
 	Graphics: {adapter}	Scheda grafica: {adapter}
 	Gravity	Gravità
@@ -2691,6 +2692,9 @@ file-filter	Templates	Modelli
 	Only Web Colors	Solo colori web
 	Opacity	Opacità
 	Show Opacity	Mostra opacità
+	Show Hex Field	Mostra campo hex
+	Hex or CSS color	Colore hex o CSS
+	Parse Color	Analizza colore
 	Opacity & Mask Define Knockout Shape	Opacità e maschera definiscono la forma di foratura
 	Opacity Mask	Maschera di opacità
 	Opacity Mask Info	Informazioni maschera di opacità
@@ -4980,12 +4984,20 @@ axis	Both	Entrambi
 	The script asks to read and write a folder you choose, with everything in it.	Lo script chiede di leggere e scrivere una cartella che scegli, con tutto il suo contenuto.
 	Allow Once	Consenti una volta
 	Always Allow This Script	Consenti sempre questo script
+	No script has kept file access.	Nessuno script ha conservato un accesso ai file.
+	Read file	Lettura file
+	Read and write file	Lettura e scrittura file
+	Read and write folder	Lettura e scrittura cartella
+	Revoke	Revoca
+	Revoke removes the access kept for every version of the script. A folder's access covers everything in it.	Revoca rimuove l'accesso conservato per ogni versione dello script. L'accesso a una cartella comprende tutto il suo contenuto.
+@msg	Script file access revoked	Accesso dello script ai file revocato
+@msg	The script file access was already revoked	L'accesso dello script ai file era già stato revocato
 	Deny	Nega
 	A script can change the open documents and can write files through the commands it runs. Run only scripts you trust.	Uno script può modificare i documenti aperti e scrivere file tramite i comandi che esegue. Esegui solo script di cui ti fidi.
 	Do not show this warning again	Non mostrare più questo avviso
 	Stop the script and undo what it did? Then quit again.	Interrompere lo script e annullare ciò che ha fatto? Poi esci di nuovo.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Questo script ha aggiunto moltissimi oggetti. Continuare, oppure interromperlo e annullare ciò che ha fatto?
-@msg	Choose a .js or .jsx script	Scegli uno script .js o .jsx
+@msg	Choose a .js, .mjs or .jsx script	Scegli uno script .js, .mjs o .jsx
 @msg	Ran {name}	{name} eseguito
 @msg	The script was stopped and its changes were undone	Lo script è stato interrotto e le sue modifiche sono state annullate
 @msg	a script is running: stop it or wait for it to finish	è in esecuzione uno script: interrompilo o attendi che finisca
@@ -5145,6 +5157,7 @@ liquify-list-end	{0}, {1}	{0} e {1}
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	`answer` per la finestra di dialogo dei file di uno script deve essere uno tra: once, always, deny, stop
 @msg	choose a file or folder first, or deny	scegli prima un file o una cartella, oppure nega
 @msg	the script file permissions could not be saved: {e}	impossibile salvare i permessi sui file degli script: {e}
+@msg	the script file permissions could not be read: {e}	impossibile leggere i permessi sui file degli script: {e}
 @msg	this script's file access can be allowed only once	l'accesso ai file di questo script può essere consentito solo una volta
 @msg	Only the person at the keyboard can allow a script's file access	Solo la persona alla tastiera può consentire l’accesso ai file di uno script
 @msg	A script is given at most 2,048 files: the files picked after them were left out	Uno script riceve al massimo 2.048 file: i file scelti dopo questi sono stati esclusi
@@ -5285,6 +5298,7 @@ liquify-list-end	{0}, {1}	{0} e {1}
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` deve essere hue, saturation, brightness, red, green o blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` deve essere none, oklch o hsl
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH richiede sRGB come spazio di lavoro RGB
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` deve essere un colore hex (#rgb, #rgba, #rrggbb o #rrggbbaa) o un colore CSS rgb(), hsl() o oklch() di al massimo 48 caratteri
 @msg	`{k}` must be [x, y]	`{k}` deve essere [x, y]
 @msg	`{name}` has no options	`{name}` non ha opzioni
 @msg	`{name}` is a built-in workspace; choose another name	`{name}` è un'area di lavoro integrata; scegli un altro nome
@@ -7052,6 +7066,15 @@ axis	Y Axis	Asse Y
 @msg	a read-only object was left out: return it, as {{"id": …}} alone or as it was given	è stato omesso un oggetto di sola lettura: restituiscilo come {{"id": …}} da solo o così come è stato fornito
 @msg	a string	una stringa
 @msg	a stroke has only `paint`, `width`, `join`, `cap` and `miterLimit`	una traccia ha solo `paint`, `width`, `join`, `cap` e `miterLimit`
+@msg	a painted live effect's piece has only `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` and `effects`	un pezzo di un effetto dinamico di pittura ha solo `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` e `effects`
+@msg	a stroke has only `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` and `effects`	una traccia ha solo `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` e `effects`
+@msg	`appearanceOutput` may only be true	`appearanceOutput` può essere solo true
+@msg	`appearanceOutput` is only for a live effect that declares `paintOutput`, at `api` 3	`appearanceOutput` vale solo per un effetto dinamico che dichiara `paintOutput`, con `api` 3
+@msg	`opacity` must be a number from 0 to 1	`opacity` deve essere un numero da 0 a 1
+@msg	unknown blending mode; `blend` is one of {_1}	metodo di fusione sconosciuto; `blend` è uno di {_1}
+@msg	`effects` must be an array of at most {MAX_LOOK_EFFECTS} records	`effects` deve essere un elenco di al massimo {MAX_LOOK_EFFECTS} record
+@msg	a result carries at most {MAX_RESULT_EFFECTS} effect records	un risultato porta al massimo {MAX_RESULT_EFFECTS} record di effetto
+@msg	this host takes no effects here	questo host qui non accetta effetti
 @msg	a stroke must be {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}	una traccia deve essere {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}
 @msg	an effect must be {{"id", "params"?, "visible"?}}	un effetto deve essere {{"id", "params"?, "visible"?}}
 @msg	an effect on a fill returns only `fills`	un effetto su un riempimento restituisce solo `fills`
@@ -7114,6 +7137,7 @@ axis	Y Axis	Asse Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Installare “{name}”, che chiede queste autorizzazioni?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Nome nel manifest: {name}
 	Version: {version}	Versione: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Installare “{name}” al posto del plug-in con lo stesso ID?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Questo file non è il plug-in installato prima con questo ID. Riceve le impostazioni e la cache conservate per quell’ID.
@@ -7203,6 +7227,21 @@ axis	Y Axis	Asse Y
 @msg	time budget	budget di tempo
 @msg	memory budget (the selection is too large to hand over)	budget di memoria (la selezione è troppo grande per essere passata)
 @msg	output size ({what} is {len} bytes, limit {max})	dimensione dell’output ({what} è di {len} byte, limite {max})
+@msg	{reason} ({id}, {script} line {line}, column {column})	{reason} ({id}, {script} riga {line}, colonna {column})
+@msg	{reason} ({id}, {script})	{reason} ({id}, {script})
+@msg	memory budget	budget di memoria
+@msg	call depth	profondità delle chiamate
+@msg	run(input, params) returned no output object	run(input, params) non ha restituito alcun oggetto di output
+@msg	`runtime` "js" needs `script`: the name of the plug-in's .js file, next to the manifest	`runtime` "js" richiede `script`: il nome del file .js del plug-in, accanto al manifest
+@msg	`script` must be the name of a .js file in the manifest's folder: 1-128 bytes, no folder, no `:`, not starting with `.`	`script` deve essere il nome di un file .js nella cartella del manifest: 1-128 byte, nessuna cartella, nessun `:`, senza iniziare con `.`
+@msg	`source` is the script's text, given only in the JSON that plugin.install's dataBase64 takes: a .vcplugin file names its script in `script`	`source` è il testo dello script, indicato solo nel JSON che riceve il dataBase64 di plugin.install: un file .vcplugin indica il proprio script in `script`
+@msg	a JavaScript plug-in's manifest gives `runtime` "js"	il manifest di un plug-in JavaScript indica `runtime` "js"
+@msg	`runtime` "js" is for an object filter (`kind` "filter"), not `kind` "{kind}"	`runtime` "js" è per un filtro di oggetti (`kind` "filter"), non per `kind` "{kind}"
+@msg	a JavaScript plug-in can't list the permission `{name}`: of the host's permissions it may list `progress`	un plug-in JavaScript non può elencare il permesso `{name}`: dei permessi dell’host può elencare `progress`
+@msg	a WebAssembly module's manifest leaves `runtime` out: "js" is for a JavaScript plug-in	il manifest di un modulo WebAssembly omette `runtime`: "js" è per un plug-in JavaScript
+@msg	a JavaScript plug-in makes no command calls	un plug-in JavaScript non chiama comandi
+@msg	vc.progress(done, total) takes two numbers	vc.progress(done, total) accetta due numeri
+@msg	vc.log(level, text) takes a level, 0 (error), 1 (warning), 2 (information) or 3 (debug), and a string	vc.log(level, text) accetta un livello, 0 (errore), 1 (avviso), 2 (informazione) o 3 (debug), e una stringa
 @msg	the plug-in's grant can't be removed from the plug-in store	il permesso del plug-in non può essere rimosso dall’archivio dei plug-in
 @msg	permission `{shown}` is reserved for a later plug-in API; this host doesn't grant it	l’autorizzazione `{shown}` è riservata a un’API dei plug-in successiva; questo host non la concede
 @msg	unknown permission `{shown}`	autorizzazione sconosciuta `{shown}`
@@ -7212,6 +7251,11 @@ axis	Y Axis	Asse Y
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	a “{name}” non è stata concessa `{p}`, che serve al suo risultato: non è stato modificato nulla
 @msg	a heavy filter runs in the background, so it can't declare `commands`	un filtro pesante viene eseguito in background, quindi non può dichiarare `commands`
 @msg	at most {MAX_COMMANDS} `commands`	al massimo {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` indica al massimo {MAX_LANGUAGES} lingue
+@msg	{at} gives two options the same label	{at} dà la stessa etichetta a due opzioni
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} non è un codice di lingua come `de` o `pt-BR`, o ripete uno indicato prima
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} deve avere 1-{max} caratteri stampabili, senza caratteri di direzione o separatori di riga
+@msg	{at} names or translates something the manifest doesn't declare	{at} nomina o traduce qualcosa che il manifest non dichiara
 @msg	command {name} is declared twice	il comando {name} è dichiarato due volte
 @msg	command {name}: `label` must be 1-64 printable characters	comando {name}: `label` deve avere 1-64 caratteri stampabili
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	comando {name}: usa un id di 1-{MAX_COMMAND_ID} caratteri tra a-z 0-9 _ che inizi con una lettera
@@ -8133,6 +8177,7 @@ breakText	Glyphs	Glifi
 	Place Brush Art	Inserisci grafica del pennello
 	Replace Brush Art	Sostituisci grafica del pennello
 	Replace Pattern Art	Sostituisci grafica del motivo
+	Place Pattern Art	Inserisci grafica del motivo
 	Strokes use this brush. Apply the new art to those strokes, or leave them as they are and add a copy of the brush with the new art?	Alcune tracce usano questo pennello. Applicare la nuova grafica a queste tracce, o lasciarle come sono e aggiungere una copia del pennello con la nuova grafica?
 	Apply to Strokes	Applica alle tracce
 	Leave Strokes	Lascia le tracce
@@ -8202,6 +8247,8 @@ breakText	Glyphs	Glifi
 	Tangent Circle	Cerchio tangente
 	Tangent Circle Tool	Strumento Cerchio tangente
 	No tangent circle here	Nessun cerchio tangente qui
+	Ask For Circle Radius	Chiedi il raggio del cerchio
+	Auto-Update Default	Aggiorna automaticamente il valore predefinito
 	Circle:	Cerchio:
 @msg	`ids` names an object twice	`ids` indica due volte lo stesso oggetto
 @msg	select two or three paths or compound paths	seleziona due o tre tracciati o tracciati composti
@@ -8397,6 +8444,27 @@ breakText	Glyphs	Glifi
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` è un effetto dinamico: applicalo con effect.apply {{"effect": "{_2}"}}
 @msg	the importer returned no objects	il plug-in di importazione non ha restituito alcun oggetto
 @msg	an importer returns `objects` and `warnings`, not `{key}`	un plug-in di importazione restituisce `objects` e `warnings`, non `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` deve elencare indici di oggetti in ordine crescente, ciascuno minore di {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` elenca `{shown}` due volte
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` indica un tipo sconosciuto `{shown}`: usa type, image, layer o artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` richiede il livello API dei plug-in {OUTPUT_KINDS_API}: indica `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` deve essere [width, height]: due numeri interi da 1 a {MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` deve contenere 4 × larghezza × altezza = {want} byte in base64
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` deve essere [x, y, width, height]: numeri finiti entro ±{MAX_COORD}, con larghezza e altezza maggiori di 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` è di {len} byte (limite {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` non deve contenere caratteri di controllo diversi da interruzioni di riga e tabulazioni
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` deve avere 1-{MAX_NAME_CHARS} caratteri, senza caratteri di controllo o di direzione del testo
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` deve essere sei numeri finiti entro ±{MAX_COORD} che non appiattiscano l’oggetto
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` deve contenere da 1 a {max} voci (ne contiene {n})
+@msg	a type fill must be a color or a gradient	il riempimento di un testo deve essere un colore o una sfumatura
+@msg	artboard name `{shown}` is used twice	il nome di tavola da disegno `{shown}` è usato due volte
+@msg	object {k} must be in exactly one layer	l’oggetto {k} deve trovarsi in un solo livello
+@msg	only an importer declares `outputKinds`	solo un plug-in di importazione dichiara `outputKinds`
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	le immagini contengono più di {MAX_PIXEL_BYTES} byte di pixel
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	l’output contiene `{kind}`, che `outputKinds` del plug-in di importazione non elenca
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	il testo contiene più di {MAX_TEXT_TOTAL} byte
+@msg	unknown field `{key}`	campo sconosciuto `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} pixel (limite {MAX_IMAGE_SIDE} pixel per lato)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	il file supera i {MAX_INPUT_BYTES} byte che un plug-in di importazione legge
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	un plug-in di importazione dichiara da 1 a {MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	solo un plug-in di esportazione o di importazione dichiara `extensions`
@@ -8565,7 +8633,7 @@ breakText	Glyphs	Glifi
 @msg	`args` is larger than 1 MiB	`args` supera 1 MiB
 @msg	`path` is empty	`path` è vuoto
 @msg	`installed` takes a `path`, not a `source`	`installed` accetta un `path`, non un `source`
-@msg	`path` must name a .js or .jsx file	`path` deve indicare un file .js o .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` deve indicare un file .js, .mjs o .jsx
 @msg	give exactly one of `path` and `source`	indica esattamente uno tra `path` e `source`
 @msg	`answers` must be a list of answers	`answers` deve essere un elenco di risposte
 @msg	`artboard` must be the index of an artboard of the document	`artboard` deve essere l'indice di una tavola da disegno del documento
@@ -8768,7 +8836,9 @@ breakText	Glyphs	Glifi
 @msg	missing `picks`	`picks` mancante
 @msg	missing `word`	`word` mancante
 @msg	must be an object with `kind` and `value`	deve essere un oggetto con `kind` e `value`
-@msg	must have `kind` alert, confirm or prompt	deve avere `kind` alert, confirm o prompt
+@msg	must have `kind` alert, confirm, prompt or window	deve avere `kind` alert, confirm, prompt o window
+@msg	is a window's answer, whose `value` must be a list of steps	è la risposta di una finestra, il cui `value` deve essere un elenco di passaggi
+@msg	has a step {i} that is not a valid click, change or close	ha un passaggio {i} che non è un clic, una modifica o una chiusura validi
 @msg	must have exactly `kind` and `value`	deve avere esattamente `kind` e `value`
 @msg	needs a closing quote after the name	richiede una virgoletta di chiusura dopo il nome
 @msg	needs a name	richiede un nome
@@ -10508,6 +10578,11 @@ breakText	Glyphs	Glifi
 	No objects are selected.	Nessun oggetto selezionato.
 	Open a document to mark its fold lines.	Apri un documento per segnarne le linee di piega.
 	Remove Fold Line Role	Rimuovi tipo di linea
+	Fold Angle	Angolo di piega
+	Set Fold Angle…	Imposta angolo di piega…
+	Set Fold Angle	Imposta angolo di piega
+	Reset Fold Angle	Reimposta angolo di piega
+@msg	select a crease, partial cut or perforation line that is neither locked nor hidden	seleziona una linea di cordonatura, di taglio parziale o di perforazione che non sia bloccata né nascosta
 # Tool cards (General › Show Tool Cards): one sentence on what each tool does.
 	Shows a card with what a toolbar tool does and what its keys do instead of its tip; it needs Show Tool Tips.	Mostra una scheda con ciò che fanno uno strumento della barra e i suoi tasti al posto della descrizione; richiede Mostra descrizioni comandi.
 	Selects whole objects and groups to move, resize or rotate them.	Seleziona oggetti e gruppi interi per spostarli, ridimensionarli o ruotarli.

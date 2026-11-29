@@ -1088,7 +1088,9 @@
 @msg	more than {MAX_IMPORT} presets	{MAX_IMPORT}-ზე მეტი პრესეტი
 @msg	moved must be [[x,y]…]	moved უნდა იყოს [[x,y]…]
 @msg	must be an object with `kind` and `value`	უნდა იყოს ობიექტი `kind`-ით და `value`-თი
-@msg	must have `kind` alert, confirm or prompt	`kind` უნდა იყოს alert, confirm ან prompt
+@msg	must have `kind` alert, confirm, prompt or window	`kind` უნდა იყოს alert, confirm, prompt ან window
+@msg	is a window's answer, whose `value` must be a list of steps	არის ფანჯრის პასუხი, რომლის `value` უნდა იყოს ნაბიჯების სია
+@msg	has a step {i} that is not a valid click, change or close	შეიცავს ნაბიჯს {i}, რომელიც არ არის სწორი დაწკაპუნება, ცვლილება ან დახურვა
 @msg	must have exactly `kind` and `value`	უნდა ჰქონდეს ზუსტად `kind` და `value`
 @msg	name (a toolbar's name) is required	საჭიროა name (ხელსაწყოთა ზოლის სახელი)
 @msg	name (a toolbar's name) must be a string	name (ხელსაწყოთა ზოლის სახელი) უნდა იყოს სტრიქონი
@@ -2138,7 +2140,7 @@
 @msg	`maxFuel` must be a whole number from 1 to {_1}	`maxFuel` უნდა იყოს მთელი რიცხვი 1-დან {_1}-მდე
 @msg	`max` must be 1 to {MAX_WORDS}	`max` უნდა იყოს 1-დან {MAX_WORDS}-მდე
 @msg	`path` is empty	`path` ცარიელია
-@msg	`path` must name a .js or .jsx file	`path` უნდა მიუთითებდეს .js ან .jsx ფაილს
+@msg	`path` must name a .js, .mjs or .jsx file	`path` უნდა მიუთითებდეს .js, .mjs ან .jsx ფაილს
 @msg	`reference` must be a whole number from 0 to 8	`reference` უნდა იყოს მთელი რიცხვი 0-დან 8-მდე
 @msg	`ringSeed` must be below 2^53, not {r}	`ringSeed` უნდა იყოს 2^53-ზე ნაკლები და არა {r}
 @msg	`source` is the only path, line or label that graph group `target` stands for	`source` ერთადერთი ტრაექტორია, ხაზი ან წარწერაა, რომელსაც დიაგრამის ჯგუფი `target` წარმოადგენს
@@ -2654,6 +2656,9 @@
 	Fill Color	შევსების ფერი
 	Opacity	გაუმჭვირვალობა
 	Show Opacity	გაუმჭვირვალობის ჩვენება
+	Show Hex Field	Hex ველის ჩვენება
+	Hex or CSS color	Hex ან CSS ფერი
+	Parse Color	ფერის გარჩევა
 	Stroke Color	კონტურის ფერი
 	Fill Gradient	შევსების გრადიენტი
 	Stroke Gradient	კონტურის გრადიენტი
@@ -4130,6 +4135,7 @@ digits	Malayalam	მალაიალამური
 	Fail	არ აკმაყოფილებს
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	WCAG 2.2-ის მინიმალური კონტრასტი: ჩვეულებრივი ტექსტი AA 4.5:1 (1.4.3) და AAA 7:1 (1.4.6), დიდი ტექსტი AA 3:1 და AAA 4.5:1, გრაფიკა და მართვის ელემენტები AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	ფონი იკითხება მონიშნულის ცენტრში.
+	The closest color that passes {level}: click to apply it.	უახლოესი ფერი, რომელიც აკმაყოფილებს {level}-ს: დააწკაპუნეთ მის გამოსაყენებლად.
 	Local Libraries	ლოკალური ბიბლიოთეკები
 	Add Content	შიგთავსის დამატება
 	Click to apply to the selected type	დაწკაპეთ მონიშნულ ტექსტზე გამოსაყენებლად
@@ -8403,6 +8409,8 @@ mark-style	Japanese	იაპონური
 	Variation	ვარიაცია
 	VectorCraft Default	VectorCraft-ის ნაგულისხმევი
 	VectorCraft Generic CMYK (SWOP-like)	VectorCraft-ის ზოგადი CMYK (SWOP-ის მსგავსი)
+	VectorCraft Coated CMYK (FOGRA51)	VectorCraft-ის ცარციანი ქაღალდის CMYK (FOGRA51)
+	VectorCraft Uncoated CMYK (FOGRA52)	VectorCraft-ის უცარცო ქაღალდის CMYK (FOGRA52)
 	VectorCraft Swatches (.vcswatches)	VectorCraft-ის ფერის ნიმუშები (.vcswatches)
 	Vertical Area Type	ვერტიკალური არის ტექსტი
 	Vertical Type	ვერტიკალური ტექსტი
@@ -8484,12 +8492,20 @@ imageTrace	Outline	კონტური
 	The script asks to read and write a folder you choose, with everything in it.	სკრიპტი ითხოვს თქვენ მიერ არჩეული საქაღალდისა და მთელი მისი შიგთავსის წაკითხვასა და ჩაწერას.
 	Allow Once	ერთხელ დაშვება
 	Always Allow This Script	ამ სკრიპტის ყოველთვის დაშვება
+	No script has kept file access.	არცერთ სკრიპტს არ აქვს შენახული წვდომა ფაილებზე.
+	Read file	ფაილის წაკითხვა
+	Read and write file	ფაილის წაკითხვა და ჩაწერა
+	Read and write folder	საქაღალდის წაკითხვა და ჩაწერა
+	Revoke	ნებართვის გაუქმება
+	Revoke removes the access kept for every version of the script. A folder's access covers everything in it.	ნებართვის გაუქმება შლის სკრიპტის ყველა ვერსიისთვის შენახულ წვდომას. საქაღალდეზე წვდომა მოიცავს მასში არსებულ ყველაფერს.
+@msg	Script file access revoked	სკრიპტის წვდომა ფაილებზე გაუქმდა
+@msg	The script file access was already revoked	სკრიპტის წვდომა ფაილებზე უკვე გაუქმებული იყო
 	Deny	უარყოფა
 	A script can change the open documents and can write files through the commands it runs. Run only scripts you trust.	სკრიპტს შეუძლია ღია დოკუმენტების შეცვლა და მის მიერ გაშვებული ბრძანებებით ფაილების ჩაწერა. გაუშვით მხოლოდ სანდო სკრიპტები.
 	Do not show this warning again	აღარ აჩვენო ეს გაფრთხილება
 	Stop the script and undo what it did? Then quit again.	შეჩერდეს სკრიპტი და გაუქმდეს მისი ცვლილებები? შემდეგ ხელახლა გამოდით.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	ამ სკრიპტმა ძალიან ბევრი ობიექტი დაამატა. გაგრძელდეს, თუ შეჩერდეს და გაუქმდეს მისი ცვლილებები?
-@msg	Choose a .js or .jsx script	აირჩიეთ .js ან .jsx სკრიპტი
+@msg	Choose a .js, .mjs or .jsx script	აირჩიეთ .js, .mjs ან .jsx სკრიპტი
 @msg	Ran {name}	გაშვებულია: {name}
 @msg	The script was stopped and its changes were undone	სკრიპტი შეჩერდა და მისი ცვლილებები გაუქმდა
 @msg	a script is running: stop it or wait for it to finish	სკრიპტი მუშაობს: შეაჩერეთ ან დაელოდეთ დასრულებას
@@ -8650,6 +8666,7 @@ liquify-list-end	{0}, {1}	{0} და {1}
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	სკრიპტის ფაილის დიალოგისთვის `answer` უნდა იყოს ერთ-ერთი: once, always, deny, stop
 @msg	choose a file or folder first, or deny	ჯერ აირჩიეთ ფაილი ან საქაღალდე, ან უარყავით
 @msg	the script file permissions could not be saved: {e}	სკრიპტების ფაილების ნებართვების შენახვა ვერ მოხერხდა: {e}
+@msg	the script file permissions could not be read: {e}	სკრიპტების ფაილების ნებართვების წაკითხვა ვერ მოხერხდა: {e}
 @msg	this script's file access can be allowed only once	ამ სკრიპტის წვდომა ფაილებზე მხოლოდ ერთხელ შეიძლება დაიშვას
 @msg	Only the person at the keyboard can allow a script's file access	სკრიპტის წვდომას ფაილებზე მხოლოდ კლავიატურასთან მყოფი ადამიანი უშვებს
 @msg	A script is given at most 2,048 files: the files picked after them were left out	სკრიპტი იღებს მაქსიმუმ 2 048 ფაილს: მათ შემდეგ არჩეული ფაილები გამოტოვებულია
@@ -8866,6 +8883,7 @@ liquify-list-end	{0}, {1}	{0} და {1}
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` უნდა იყოს hue, saturation, brightness, red, green ან blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` უნდა იყოს none, oklch ან hsl
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH-ს სამუშაო RGB სივრცედ sRGB სჭირდება
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` უნდა იყოს hex ფერი (#rgb, #rgba, #rrggbb ან #rrggbbaa) ან CSS ფერი rgb(), hsl() ან oklch(), არაუმეტეს 48 სიმბოლოსი
 @msg	this is a PostScript file (an .ai saved in an older format or without PDF compatibility, or an EPS file), not a PDF: File › Open and File › Place read it as EPS	ეს PostScript ფაილია (ძველ ფორმატში ან PDF-თან თავსებადობის გარეშე შენახული .ai, ან EPS ფაილი) და არა PDF: ფაილი › გახსნა და ფაილი › განთავსება მას EPS-ად კითხულობს
 # Upstream sync 2026-10-16 (3): Intertwine, symbol registration, gradient span, data sets, Batch.
 	Intertwine	გადახლართვა
@@ -9535,6 +9553,15 @@ axis	Y Axis	Y ღერძი
 @msg	a read-only object was left out: return it, as {{"id": …}} alone or as it was given	გამოტოვებულია მხოლოდ წასაკითხი ობიექტი: დააბრუნეთ ის მხოლოდ {{"id": …}}-ის სახით ან ისე, როგორც მიიღეთ
 @msg	a string	სტრიქონი
 @msg	a stroke has only `paint`, `width`, `join`, `cap` and `miterLimit`	კონტურს აქვს მხოლოდ `paint`, `width`, `join`, `cap` და `miterLimit`
+@msg	a painted live effect's piece has only `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` and `effects`	მხატვრული ცოცხალი ეფექტის ნაწილს აქვს მხოლოდ `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` და `effects`
+@msg	a stroke has only `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` and `effects`	კონტურს აქვს მხოლოდ `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` და `effects`
+@msg	`appearanceOutput` may only be true	`appearanceOutput` შეიძლება იყოს მხოლოდ true
+@msg	`appearanceOutput` is only for a live effect that declares `paintOutput`, at `api` 3	`appearanceOutput` მხოლოდ ცოცხალი ეფექტისთვისაა, რომელიც აცხადებს `paintOutput`-ს, `api` 3-ზე
+@msg	`opacity` must be a number from 0 to 1	`opacity` უნდა იყოს რიცხვი 0-დან 1-მდე
+@msg	unknown blending mode; `blend` is one of {_1}	შერევის უცნობი რეჟიმი; `blend` არის ერთ-ერთი: {_1}
+@msg	`effects` must be an array of at most {MAX_LOOK_EFFECTS} records	`effects` უნდა იყოს მასივი არაუმეტეს {MAX_LOOK_EFFECTS} ჩანაწერით
+@msg	a result carries at most {MAX_RESULT_EFFECTS} effect records	შედეგი შეიცავს არაუმეტეს {MAX_RESULT_EFFECTS} ეფექტის ჩანაწერს
+@msg	this host takes no effects here	ეს ჰოსტი აქ ეფექტებს არ იღებს
 @msg	a stroke must be {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}	კონტური უნდა იყოს {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}
 @msg	an effect must be {{"id", "params"?, "visible"?}}	ეფექტი უნდა იყოს {{"id", "params"?, "visible"?}}
 @msg	an effect on a fill returns only `fills`	შევსების ეფექტი აბრუნებს მხოლოდ `fills`-ს
@@ -9597,6 +9624,7 @@ axis	Y Axis	Y ღერძი
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	დავაყენოთ „{name}“, რომელიც ამ ნებართვებს ითხოვს?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	სახელი მანიფესტში: {name}
 	Version: {version}	ვერსია: {version}
 	Install “{name}” in place of the plug-in with the same ID?	დავაყენოთ „{name}“ იმავე ID-ის მქონე პლაგინის ნაცვლად?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	ეს ფაილი არ არის ამ ID-ით ადრე დაყენებული პლაგინი. ის მიიღებს ამ ID-სთვის შენახულ პარამეტრებს და ქეშს.
@@ -9686,6 +9714,21 @@ axis	Y Axis	Y ღერძი
 @msg	time budget	დროის ბიუჯეტი
 @msg	memory budget (the selection is too large to hand over)	მეხსიერების ბიუჯეტი (მონიშნული ზედმეტად დიდია გადასაცემად)
 @msg	output size ({what} is {len} bytes, limit {max})	გამოტანის ზომა ({what}: {len} ბაიტი, ლიმიტი {max})
+@msg	{reason} ({id}, {script} line {line}, column {column})	{reason} ({id}, {script}, სტრიქონი {line}, სვეტი {column})
+@msg	{reason} ({id}, {script})	{reason} ({id}, {script})
+@msg	memory budget	მეხსიერების ბიუჯეტი
+@msg	call depth	გამოძახების სიღრმე
+@msg	run(input, params) returned no output object	run(input, params)-მა გამოტანის ობიექტი არ დააბრუნა
+@msg	`runtime` "js" needs `script`: the name of the plug-in's .js file, next to the manifest	`runtime` "js" საჭიროებს `script`-ს: პლაგინის .js ფაილის სახელს მანიფესტის გვერდით
+@msg	`script` must be the name of a .js file in the manifest's folder: 1-128 bytes, no folder, no `:`, not starting with `.`	`script` უნდა იყოს მანიფესტის საქაღალდეში მყოფი .js ფაილის სახელი: 1-128 ბაიტი, საქაღალდის გარეშე, `:` სიმბოლოს გარეშე, `.` სიმბოლოთი არ უნდა იწყებოდეს
+@msg	`source` is the script's text, given only in the JSON that plugin.install's dataBase64 takes: a .vcplugin file names its script in `script`	`source` სკრიპტის ტექსტია და მიეთითება მხოლოდ JSON-ში, რომელსაც plugin.install-ის dataBase64 იღებს: .vcplugin ფაილი თავის სკრიპტს `script` გასაღებში ასახელებს
+@msg	a JavaScript plug-in's manifest gives `runtime` "js"	JavaScript პლაგინის მანიფესტი მიუთითებს `runtime` "js"
+@msg	`runtime` "js" is for an object filter (`kind` "filter"), not `kind` "{kind}"	`runtime` "js" ობიექტების ფილტრისთვისაა (`kind` "filter"), არა `kind` "{kind}" მნიშვნელობისთვის
+@msg	a JavaScript plug-in can't list the permission `{name}`: of the host's permissions it may list `progress`	JavaScript პლაგინს არ შეუძლია ნებართვის `{name}` ჩამოთვლა: ჰოსტის ნებართვებიდან მას შეუძლია ჩამოთვალოს `progress`
+@msg	a WebAssembly module's manifest leaves `runtime` out: "js" is for a JavaScript plug-in	WebAssembly მოდულის მანიფესტი გამოტოვებს `runtime` გასაღებს: "js" JavaScript პლაგინისთვისაა
+@msg	a JavaScript plug-in makes no command calls	JavaScript პლაგინი ბრძანებებს არ იძახებს
+@msg	vc.progress(done, total) takes two numbers	vc.progress(done, total) იღებს ორ რიცხვს
+@msg	vc.log(level, text) takes a level, 0 (error), 1 (warning), 2 (information) or 3 (debug), and a string	vc.log(level, text) იღებს დონეს, 0 (შეცდომა), 1 (გაფრთხილება), 2 (ინფორმაცია) ან 3 (გამართვა), და სტრიქონს
 @msg	the plug-in's grant can't be removed from the plug-in store	პლაგინის ნებართვის წაშლა პლაგინების საცავიდან შეუძლებელია
 @msg	permission `{shown}` is reserved for a later plug-in API; this host doesn't grant it	ნებართვა `{shown}` დაჯავშნილია პლაგინების მომავალი API-სთვის; ეს ჰოსტი მას არ გასცემს
 @msg	unknown permission `{shown}`	უცნობი ნებართვა `{shown}`
@@ -9695,6 +9738,11 @@ axis	Y Axis	Y ღერძი
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	„{name}“-ს არ მიეცა `{p}`, რომელიც მის შედეგს სჭირდება: არაფერი შეცვლილა
 @msg	a heavy filter runs in the background, so it can't declare `commands`	მძიმე ფილტრი ფონურ რეჟიმში მუშაობს, ამიტომ მას არ შეუძლია `commands`-ის გამოცხადება
 @msg	at most {MAX_COMMANDS} `commands`	მაქსიმუმ {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` იძლევა მაქსიმუმ {MAX_LANGUAGES} ენას
+@msg	{at} gives two options the same label	{at} ორ ვარიანტს ერთსა და იმავე წარწერას აძლევს
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} არ არის ენის კოდი, როგორიცაა `de` ან `pt-BR`, ან იმეორებს ადრე მოცემულ კოდს
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} უნდა იყოს 1-{max} დასაბეჭდი სიმბოლო, მიმართულების და ხაზის გამყოფი სიმბოლოების გარეშე
+@msg	{at} names or translates something the manifest doesn't declare	{at} ასახელებს ან თარგმნის რაღაცას, რასაც მანიფესტი არ აცხადებს
 @msg	command {name} is declared twice	ბრძანება {name} ორჯერაა გამოცხადებული
 @msg	command {name}: `label` must be 1-64 printable characters	ბრძანება {name}: `label` უნდა შედგებოდეს 1-64 დასაბეჭდი სიმბოლოსგან
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	ბრძანება {name}: გამოიყენეთ 1-{MAX_COMMAND_ID} სიმბოლოიანი id a-z 0-9 _ სიმბოლოებიდან, რომელიც ასოთი იწყება
@@ -10646,6 +10694,7 @@ breakText	Glyphs	გლიფები
 	Place Brush Art	ფუნჯის ნახატის განთავსება
 	Replace Brush Art	ფუნჯის ნახატის ჩანაცვლება
 	Replace Pattern Art	პატერნის ნახატის ჩანაცვლება
+	Place Pattern Art	პატერნის ნახატის განთავსება
 	Strokes use this brush. Apply the new art to those strokes, or leave them as they are and add a copy of the brush with the new art?	კონტურები იყენებს ამ ფუნჯს. გამოყენებულ იქნას ახალი ნახატი ამ კონტურებზე, თუ დარჩეს ისინი როგორც არის და დაემატოს ფუნჯის ასლი ახალი ნახატით?
 	Apply to Strokes	კონტურებზე გამოყენება
 	Leave Strokes	კონტურების დატოვება
@@ -10715,6 +10764,8 @@ breakText	Glyphs	გლიფები
 	Tangent Circle	მხები წრე
 	Tangent Circle Tool	მხები წრის ხელსაწყო
 	No tangent circle here	აქ მხები წრე არ არის
+	Ask For Circle Radius	წრის რადიუსის კითხვა
+	Auto-Update Default	ნაგულისხმევის ავტომატური განახლება
 	Circle:	წრე:
 @msg	`ids` names an object twice	`ids` ერთსა და იმავე ობიექტს ორჯერ მიუთითებს
 @msg	select two or three paths or compound paths	მონიშნეთ ორი ან სამი ტრაექტორია ან შედგენილი ტრაექტორია
@@ -10991,6 +11042,27 @@ font-script	Japanese	იაპონური
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` ცოცხალი ეფექტია: გამოიყენეთ ის effect.apply {{"effect": "{_2}"}}-ით
 @msg	the importer returned no objects	იმპორტის პლაგინმა ობიექტები არ დააბრუნა
 @msg	an importer returns `objects` and `warnings`, not `{key}`	იმპორტის პლაგინი აბრუნებს `objects`-ს და `warnings`-ს და არა `{key}`-ს
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects`-ში ობიექტების ინდექსები ზრდადი რიგით უნდა იყოს, თითოეული {count}-ზე ნაკლები
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds`-ში `{shown}` ორჯერაა ჩამოთვლილი
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds`-ში უცნობი სახეა `{shown}`: გამოიყენეთ type, image, layer ან artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds`-ს სჭირდება პლაგინის API-ის დონე {OUTPUT_KINDS_API}: მიუთითეთ `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` უნდა იყოს [width, height]: ორი მთელი რიცხვი 1-დან {MAX_IMAGE_SIDE}-მდე
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` უნდა შეიცავდეს 4 × სიგანე × სიმაღლე = {want} ბაიტს base64-ში
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` უნდა იყოს [x, y, width, height]: სასრული რიცხვები ±{MAX_COORD}-ის ფარგლებში, სიგანე და სიმაღლე 0-ზე მეტი
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` არის {len} ბაიტი (ზღვარი {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` არ უნდა შეიცავდეს მართვის სიმბოლოებს, გარდა ხაზის გადატანისა და ტაბულაციისა
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` უნდა იყოს 1-{MAX_NAME_CHARS} სიმბოლო, მართვის და ტექსტის მიმართულების სიმბოლოების გარეშე
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` უნდა იყოს ექვსი სასრული რიცხვი ±{MAX_COORD}-ის ფარგლებში, რომლებიც ობიექტს არ აბრტყელებს
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` უნდა შეიცავდეს 1-დან {max}-მდე ჩანაწერს (შეიცავს {n}-ს)
+@msg	a type fill must be a color or a gradient	ტექსტის შევსება უნდა იყოს ფერი ან გრადიენტი
+@msg	artboard name `{shown}` is used twice	სამუშაო დაფის სახელი `{shown}` ორჯერაა გამოყენებული
+@msg	object {k} must be in exactly one layer	ობიექტი {k} ზუსტად ერთ შრეში უნდა იყოს
+@msg	only an importer declares `outputKinds`	`outputKinds`-ის გამოცხადება მხოლოდ იმპორტის პლაგინს შეუძლია
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	გამოსახულებები {MAX_PIXEL_BYTES} ბაიტზე მეტ პიქსელს შეიცავს
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	გამოტანა შეიცავს `{kind}`-ს, რომელიც იმპორტის პლაგინის `outputKinds`-ში არ არის ჩამოთვლილი
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	ტექსტი {MAX_TEXT_TOTAL} ბაიტზე მეტს შეიცავს
+@msg	unknown field `{key}`	უცნობი ველი `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} პიქსელი (ზღვარი {MAX_IMAGE_SIDE} პიქსელი თითო მხარეს)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	ფაილი აღემატება {MAX_INPUT_BYTES} ბაიტს, რომელსაც იმპორტის პლაგინი კითხულობს
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	იმპორტის პლაგინი აცხადებს 1-დან {MAX_EXTENSIONS}-მდე `extensions`-ს
 @msg	only an exporter or an importer declares `extensions`	`extensions`-ს მხოლოდ ექსპორტის ან იმპორტის პლაგინი აცხადებს
@@ -11149,6 +11221,11 @@ font-script	Japanese	იაპონური
 	No objects are selected.	ობიექტები არ არის მონიშნული.
 	Open a document to mark its fold lines.	გახსენით დოკუმენტი მისი მოკეცვის ხაზების მარკირებისთვის.
 	Remove Fold Line Role	ხაზის ტიპის მოხსნა
+	Fold Angle	მოკეცვის კუთხე
+	Set Fold Angle…	მოკეცვის კუთხის დაყენება…
+	Set Fold Angle	მოკეცვის კუთხის დაყენება
+	Reset Fold Angle	მოკეცვის კუთხის ჩამოყრა
+@msg	select a crease, partial cut or perforation line that is neither locked nor hidden	მონიშნეთ ბიგის, ნაწილობრივი ჭრის ან პერფორაციის ხაზი, რომელიც არც ჩაკეტილია და არც დამალული
 	Check	შემოწმება
 	Check Fold Lines	მოკეცვის ხაზების შემოწმება
 @msg	No cut lines are in the selection.	მონიშვნაში ჭრის ხაზები არ არის.

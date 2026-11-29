@@ -1680,6 +1680,7 @@ file-filter	Templates	範本
 	Fail	未通過
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	WCAG 2.2 最低對比度：一般文字 AA 4.5:1 (1.4.3) 和 AAA 7:1 (1.4.6)，大型文字 AA 3:1 和 AAA 4.5:1，圖形和控制項 AA 3:1 (1.4.11)。
 	The background is read at the center of the selection.	背景在選取範圍的中心讀取。
+	The closest color that passes {level}: click to apply it.	符合 {level} 的最接近顏色：按一下即可套用。
 	Graphics Processor	圖形處理器
 	Graphics: {adapter}	圖形：{adapter}
 	Gravity	重力
@@ -2718,6 +2719,7 @@ file-filter	Templates	範本
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` 必須是 hue、saturation、brightness、red、green 或 blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` 必須是 none、oklch 或 hsl
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH 需要將 sRGB 用作 RGB 工作空間
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` 必須是十六進位顏色 (#rgb、#rgba、#rrggbb 或 #rrggbbaa)，或不超過 48 個字元的 CSS rgb()、hsl() 或 oklch() 顏色
 @msg	`{key}` must be true or false	`{key}` 必須是 true 或 false
 @msg	`top` and `below` can't both be true	`top` 和 `below` 不能同時為 true
 @msg	`select` must be true or false	`select` 必須是 true 或 false
@@ -2806,12 +2808,20 @@ file-filter	Templates	範本
 	The script asks to read and write a folder you choose, with everything in it.	指令碼要求讀寫您選擇的資料夾及其中的所有內容。
 	Allow Once	允許一次
 	Always Allow This Script	一律允許此指令碼
+	No script has kept file access.	沒有指令碼保留檔案存取權。
+	Read file	讀取檔案
+	Read and write file	讀取和寫入檔案
+	Read and write folder	讀取和寫入資料夾
+	Revoke	收回權限
+	Revoke removes the access kept for every version of the script. A folder's access covers everything in it.	「收回權限」會移除為指令碼每個版本保留的存取權。資料夾的存取權包含其中的所有內容。
+@msg	Script file access revoked	已收回指令碼的檔案存取權
+@msg	The script file access was already revoked	指令碼的檔案存取權已被收回
 	Deny	拒絕
 	A script can change the open documents and can write files through the commands it runs. Run only scripts you trust.	指令碼可以變更開啟的文件，並可透過其執行的命令寫入檔案。請只執行您信任的指令碼。
 	Do not show this warning again	不再顯示此警告
 	Stop the script and undo what it did? Then quit again.	要停止指令碼並還原其變更嗎？然後請再次結束。
 	This script has added a great many objects. Continue, or stop it and undo what it did?	此指令碼已新增大量物件。要繼續，還是停止並還原其變更？
-@msg	Choose a .js or .jsx script	請選擇 .js 或 .jsx 指令碼
+@msg	Choose a .js, .mjs or .jsx script	請選擇 .js、.mjs 或 .jsx 指令碼
 @msg	Ran {name}	已執行 {name}
 @msg	The script was stopped and its changes were undone	指令碼已停止，其變更已還原
 @msg	a script is running: stop it or wait for it to finish	指令碼正在執行：請停止它或等待其完成
@@ -2958,7 +2968,7 @@ liquify-list-end	{0}, {1}	{0}和{1}
 @msg	`args` is larger than 1 MiB	`args` 大於 1 MiB
 @msg	`path` is empty	`path` 為空
 @msg	`installed` takes a `path`, not a `source`	`installed` 需要 `path`，而不是 `source`
-@msg	`path` must name a .js or .jsx file	`path` 必須指向 .js 或 .jsx 檔案
+@msg	`path` must name a .js, .mjs or .jsx file	`path` 必須指向 .js、.mjs 或 .jsx 檔案
 @msg	give exactly one of `path` and `source`	`path` 和 `source` 請只提供其中一個
 @msg	Running a script	正在執行指令碼
 @msg	Copied the script report	已複製指令碼報告
@@ -2980,6 +2990,7 @@ liquify-list-end	{0}, {1}	{0}和{1}
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	指令碼檔案對話框的 `answer` 必須是下列之一：once、always、deny、stop
 @msg	choose a file or folder first, or deny	請先選擇檔案或資料夾，或拒絕
 @msg	the script file permissions could not be saved: {e}	無法儲存指令碼的檔案權限：{e}
+@msg	the script file permissions could not be read: {e}	無法讀取指令碼的檔案權限：{e}
 @msg	this script's file access can be allowed only once	此指令碼的檔案存取只能允許一次
 @msg	Only the person at the keyboard can allow a script's file access	只有鍵盤前的人才能允許指令碼存取檔案
 @msg	A script is given at most 2,048 files: the files picked after them were left out	指令碼最多取得 2,048 個檔案：之後選擇的檔案已略去
@@ -3982,6 +3993,9 @@ liquify-list-end	{0}, {1}	{0}和{1}
 	Only Web Colors	僅限網頁色彩
 	Opacity	不透明度
 	Show Opacity	顯示不透明度
+	Show Hex Field	顯示十六進位欄位
+	Hex or CSS color	十六進位或 CSS 顏色
+	Parse Color	剖析顏色
 	Opacity & Mask Define Knockout Shape	不透明度與遮色片定義挖空形狀
 	Opacity Mask	不透明度遮色片
 	Opacity Mask Info	不透明度遮色片資訊
@@ -7083,6 +7097,15 @@ axis	Y Axis	Y 軸
 @msg	a read-only object was left out: return it, as {{"id": …}} alone or as it was given	漏掉了一個唯讀物件：請以單獨的 {{"id": …}} 或原樣傳回它
 @msg	a string	字串
 @msg	a stroke has only `paint`, `width`, `join`, `cap` and `miterLimit`	筆畫只有 `paint`、`width`、`join`、`cap` 和 `miterLimit`
+@msg	a painted live effect's piece has only `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` and `effects`	繪製型即時效果的片段只有 `path`、`fillRule`、`fills`、`strokes`、`opacity`、`blend` 和 `effects`
+@msg	a stroke has only `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` and `effects`	筆畫只有 `paint`、`width`、`join`、`cap`、`miterLimit`、`opacity`、`blend` 和 `effects`
+@msg	`appearanceOutput` may only be true	`appearanceOutput` 只能為 true
+@msg	`appearanceOutput` is only for a live effect that declares `paintOutput`, at `api` 3	`appearanceOutput` 僅適用於宣告了 `paintOutput` 的 `api` 3 即時效果
+@msg	`opacity` must be a number from 0 to 1	`opacity` 必須是 0 到 1 之間的數字
+@msg	unknown blending mode; `blend` is one of {_1}	未知的混合模式；`blend` 是 {_1} 之一
+@msg	`effects` must be an array of at most {MAX_LOOK_EFFECTS} records	`effects` 必須是最多 {MAX_LOOK_EFFECTS} 筆記錄的陣列
+@msg	a result carries at most {MAX_RESULT_EFFECTS} effect records	一個結果最多帶 {MAX_RESULT_EFFECTS} 筆效果記錄
+@msg	this host takes no effects here	此主機不在此處接受效果
 @msg	a stroke must be {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}	筆畫必須是 {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}} 形式
 @msg	an effect must be {{"id", "params"?, "visible"?}}	效果必須是 {{"id", "params"?, "visible"?}} 形式
 @msg	an effect on a fill returns only `fills`	填色上的效果只傳回 `fills`
@@ -7145,6 +7168,7 @@ axis	Y Axis	Y 軸
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	要安裝需要這些權限的「{name}」嗎？
 	ID: {id}	ID：{id}
+	Manifest name: {name}	資訊清單中的名稱：{name}
 	Version: {version}	版本：{version}
 	Install “{name}” in place of the plug-in with the same ID?	要安裝「{name}」來取代具有相同 ID 的增效模組嗎？
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	此檔案不是先前以此 ID 安裝的增效模組。它會取得為該 ID 保存的設定和快取。
@@ -7234,6 +7258,21 @@ axis	Y Axis	Y 軸
 @msg	time budget	時間預算
 @msg	memory budget (the selection is too large to hand over)	記憶體預算（所選內容太大，無法傳遞）
 @msg	output size ({what} is {len} bytes, limit {max})	輸出大小（{what} 為 {len} 位元組，上限 {max}）
+@msg	{reason} ({id}, {script} line {line}, column {column})	{reason}（{id}，{script} 第 {line} 行，第 {column} 欄）
+@msg	{reason} ({id}, {script})	{reason}（{id}，{script}）
+@msg	memory budget	記憶體預算
+@msg	call depth	呼叫深度
+@msg	run(input, params) returned no output object	run(input, params) 未傳回輸出物件
+@msg	`runtime` "js" needs `script`: the name of the plug-in's .js file, next to the manifest	`runtime` "js" 需要 `script`：資訊清單旁增效模組 .js 檔案的名稱
+@msg	`script` must be the name of a .js file in the manifest's folder: 1-128 bytes, no folder, no `:`, not starting with `.`	`script` 必須是資訊清單所在資料夾中 .js 檔案的名稱：1-128 位元組，不含資料夾，不含 `:`，不以 `.` 開頭
+@msg	`source` is the script's text, given only in the JSON that plugin.install's dataBase64 takes: a .vcplugin file names its script in `script`	`source` 是指令碼的文字，只在 plugin.install 的 dataBase64 接受的 JSON 中提供：.vcplugin 檔案在 `script` 中指定其指令碼
+@msg	a JavaScript plug-in's manifest gives `runtime` "js"	JavaScript 增效模組的資訊清單指定 `runtime` "js"
+@msg	`runtime` "js" is for an object filter (`kind` "filter"), not `kind` "{kind}"	`runtime` "js" 用於物件濾鏡（`kind` "filter"），而不是 `kind` "{kind}"
+@msg	a JavaScript plug-in can't list the permission `{name}`: of the host's permissions it may list `progress`	JavaScript 增效模組不能列出權限 `{name}`：在主機的權限中，它可以列出 `progress`
+@msg	a WebAssembly module's manifest leaves `runtime` out: "js" is for a JavaScript plug-in	WebAssembly 模組的資訊清單不填寫 `runtime`："js" 用於 JavaScript 增效模組
+@msg	a JavaScript plug-in makes no command calls	JavaScript 增效模組不呼叫命令
+@msg	vc.progress(done, total) takes two numbers	vc.progress(done, total) 接受兩個數字
+@msg	vc.log(level, text) takes a level, 0 (error), 1 (warning), 2 (information) or 3 (debug), and a string	vc.log(level, text) 接受一個層級（0（錯誤）、1（警告）、2（資訊）或 3（偵錯））和一個字串
 @msg	the plug-in's grant can't be removed from the plug-in store	無法從增效模組存放區移除該增效模組的授權
 @msg	permission `{shown}` is reserved for a later plug-in API; this host doesn't grant it	權限 `{shown}` 保留給日後的增效模組 API；此主機不授予該權限
 @msg	unknown permission `{shown}`	未知權限 `{shown}`
@@ -7243,6 +7282,11 @@ axis	Y Axis	Y 軸
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	「{name}」未獲授予其輸出所需的 `{p}`：未做任何變更
 @msg	a heavy filter runs in the background, so it can't declare `commands`	重型濾鏡在背景執行，因此不能宣告 `commands`
 @msg	at most {MAX_COMMANDS} `commands`	最多 {MAX_COMMANDS} 個 `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` 最多提供 {MAX_LANGUAGES} 種語言
+@msg	{at} gives two options the same label	{at} 為兩個選項提供了相同的標籤
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} 不是 `de` 或 `pt-BR` 這類語言代碼，或重複了前面提供的代碼
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} 必須為 1-{max} 個可列印字元，且不含方向字元或行分隔字元
+@msg	{at} names or translates something the manifest doesn't declare	{at} 指定或翻譯了資訊清單未宣告的內容
 @msg	command {name} is declared twice	指令 {name} 宣告了兩次
 @msg	command {name}: `label` must be 1-64 printable characters	指令 {name}：`label` 必須是 1-64 個可列印字元
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	指令 {name}：請使用由 a-z 0-9 _ 組成、以字母開頭的 1-{MAX_COMMAND_ID} 個字元的 ID
@@ -8163,6 +8207,7 @@ breakText	Glyphs	字符
 	Place Brush Art	置入筆刷圖稿
 	Replace Brush Art	取代筆刷圖稿
 	Replace Pattern Art	取代圖樣圖稿
+	Place Pattern Art	置入圖樣圖稿
 	Strokes use this brush. Apply the new art to those strokes, or leave them as they are and add a copy of the brush with the new art?	有筆畫使用了此筆刷。要將新圖稿套用到這些筆畫，還是保留筆畫不變並加入一個使用新圖稿的筆刷複本？
 	Apply to Strokes	套用至筆畫
 	Leave Strokes	保留筆畫
@@ -8232,6 +8277,8 @@ breakText	Glyphs	字符
 	Tangent Circle	相切圓
 	Tangent Circle Tool	相切圓工具
 	No tangent circle here	此處沒有相切圓
+	Ask For Circle Radius	詢問圓半徑
+	Auto-Update Default	自動更新預設值
 	Circle:	圓：
 @msg	`ids` names an object twice	`ids` 將同一個物件指定了兩次
 @msg	select two or three paths or compound paths	請選取兩個或三個路徑或複合路徑
@@ -8427,6 +8474,27 @@ breakText	Glyphs	字符
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` 是即時效果：請用 effect.apply {{"effect": "{_2}"}} 套用
 @msg	the importer returned no objects	匯入增效模組未傳回任何物件
 @msg	an importer returns `objects` and `warnings`, not `{key}`	匯入增效模組傳回 `objects` 和 `warnings`，不是 `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` 必須依遞增順序列出物件索引，每個都小於 {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` 列出了兩次 `{shown}`
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` 指定了不明的種類 `{shown}`：請使用 type、image、layer 或 artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` 需要增效模組 API 層級 {OUTPUT_KINDS_API}：請指定 `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` 必須是 [width, height]：兩個 1 到 {MAX_IMAGE_SIDE} 的整數
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` 必須以 base64 形式包含 4 × 寬 × 高 = {want} 位元組
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` 必須是 [x, y, width, height]：±{MAX_COORD} 以內的有限數，寬和高大於 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` 有 {len} 位元組 (上限 {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` 不能包含換行和定位字元以外的控制字元
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` 必須為 1-{MAX_NAME_CHARS} 個字元，且不含控制字元或文字方向字元
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` 必須是 ±{MAX_COORD} 以內、不會壓扁物件的六個有限數
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` 必須包含 1 到 {max} 項 (目前有 {n} 項)
+@msg	a type fill must be a color or a gradient	文字的填色必須是顏色或漸層
+@msg	artboard name `{shown}` is used twice	工作區域名稱 `{shown}` 使用了兩次
+@msg	object {k} must be in exactly one layer	物件 {k} 必須剛好位於一個圖層中
+@msg	only an importer declares `outputKinds`	只有匯入增效模組才能宣告 `outputKinds`
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	影像的像素超過 {MAX_PIXEL_BYTES} 位元組
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	輸出包含 `{kind}`，但匯入增效模組的 `outputKinds` 沒有列出
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	文字超過 {MAX_TEXT_TOTAL} 位元組
+@msg	unknown field `{key}`	不明的欄位 `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} 像素 (每邊上限 {MAX_IMAGE_SIDE} 像素)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	檔案超過匯入增效模組讀取的 {MAX_INPUT_BYTES} 位元組
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	匯入增效模組宣告 1 到 {MAX_EXTENSIONS} 個 `extensions`
 @msg	only an exporter or an importer declares `extensions`	只有匯出或匯入增效模組才宣告 `extensions`
@@ -8914,7 +8982,9 @@ breakText	Glyphs	字符
 @msg	missing `picks`	未提供 `picks`
 @msg	missing `word`	未提供 `word`
 @msg	must be an object with `kind` and `value`	必須是包含 `kind` 和 `value` 的物件
-@msg	must have `kind` alert, confirm or prompt	`kind` 必須是 alert、confirm 或 prompt
+@msg	must have `kind` alert, confirm, prompt or window	`kind` 必須是 alert、confirm、prompt 或 window
+@msg	is a window's answer, whose `value` must be a list of steps	是視窗的回答，其 `value` 必須是步驟清單
+@msg	has a step {i} that is not a valid click, change or close	的第 {i} 步不是有效的點按、變更或關閉
 @msg	must have exactly `kind` and `value`	只能有 `kind` 和 `value`
 @msg	needs a closing quote after the name	名稱之後需要結尾引號
 @msg	needs a name	需要名稱
@@ -10523,6 +10593,11 @@ breakText	Glyphs	字符
 	No objects are selected.	未選取任何物件。
 	Open a document to mark its fold lines.	開啟文件以標記其摺線。
 	Remove Fold Line Role	移除線條類型
+	Fold Angle	摺疊角度
+	Set Fold Angle…	設定摺疊角度…
+	Set Fold Angle	設定摺疊角度
+	Reset Fold Angle	重設摺疊角度
+@msg	select a crease, partial cut or perforation line that is neither locked nor hidden	請選取未鎖定且未隱藏的壓痕線、半切線或打孔線
 	Check	檢查
 	Check Fold Lines	檢查摺線
 @msg	No cut lines are in the selection.	選取範圍中沒有切割線。

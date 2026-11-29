@@ -481,6 +481,9 @@
 	Fill Color	Kolor wypełnienia
 	Opacity	Krycie
 	Show Opacity	Pokaż krycie
+	Show Hex Field	Pokaż pole hex
+	Hex or CSS color	Kolor hex lub CSS
+	Parse Color	Analizuj kolor
 	Stroke Color	Kolor obrysu
 	Fill Gradient	Gradient wypełnienia
 	Stroke Gradient	Gradient obrysu
@@ -2106,6 +2109,7 @@ digits	Malayalam	Malajalam
 	Fail	Nie spełnia
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Minimalny kontrast według WCAG 2.2: zwykły tekst AA 4.5:1 (1.4.3) i AAA 7:1 (1.4.6), duży tekst AA 3:1 i AAA 4.5:1, grafika i elementy sterujące AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Tło jest odczytywane na środku zaznaczenia.
+	The closest color that passes {level}: click to apply it.	Najbliższy kolor spełniający {level}: kliknij, aby go zastosować.
 	Local Libraries	Biblioteki lokalne
 	Add Content	Dodaj zawartość
 	Click to apply to the selected type	Kliknij, aby zastosować do zaznaczonego tekstu
@@ -5082,12 +5086,20 @@ imageTrace	Outline	Kontur
 	The script asks to read and write a folder you choose, with everything in it.	Skrypt prosi o odczyt i zapis wybranego przez Ciebie folderu wraz z całą jego zawartością.
 	Allow Once	Zezwól raz
 	Always Allow This Script	Zawsze zezwalaj temu skryptowi
+	No script has kept file access.	Żaden skrypt nie ma zachowanego dostępu do plików.
+	Read file	Odczyt pliku
+	Read and write file	Odczyt i zapis pliku
+	Read and write folder	Odczyt i zapis folderu
+	Revoke	Odwołaj
+	Revoke removes the access kept for every version of the script. A folder's access covers everything in it.	Odwołaj usuwa dostęp zachowany dla każdej wersji skryptu. Dostęp do folderu obejmuje całą jego zawartość.
+@msg	Script file access revoked	Odwołano dostęp skryptu do plików
+@msg	The script file access was already revoked	Dostęp skryptu do plików został już odwołany
 	Deny	Odmów
 	A script can change the open documents and can write files through the commands it runs. Run only scripts you trust.	Skrypt może zmieniać otwarte dokumenty i zapisywać pliki za pomocą wykonywanych poleceń. Uruchamiaj tylko skrypty, którym ufasz.
 	Do not show this warning again	Nie pokazuj więcej tego ostrzeżenia
 	Stop the script and undo what it did? Then quit again.	Zatrzymać skrypt i cofnąć jego zmiany? Następnie zakończ program ponownie.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Ten skrypt dodał bardzo wiele obiektów. Kontynuować, czy zatrzymać go i cofnąć jego zmiany?
-@msg	Choose a .js or .jsx script	Wybierz skrypt .js lub .jsx
+@msg	Choose a .js, .mjs or .jsx script	Wybierz skrypt .js, .mjs lub .jsx
 @msg	Ran {name}	Wykonano: {name}
 @msg	The script was stopped and its changes were undone	Skrypt został zatrzymany, a jego zmiany cofnięte
 @msg	a script is running: stop it or wait for it to finish	skrypt jest uruchomiony: zatrzymaj go lub poczekaj na jego zakończenie
@@ -5247,6 +5259,7 @@ liquify-list-end	{0}, {1}	{0} i {1}
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	`answer` dla okna dialogowego plików skryptu musi być jedną z wartości: once, always, deny, stop
 @msg	choose a file or folder first, or deny	najpierw wybierz plik lub folder albo odmów
 @msg	the script file permissions could not be saved: {e}	nie można zapisać uprawnień skryptów do plików: {e}
+@msg	the script file permissions could not be read: {e}	nie można odczytać uprawnień skryptów do plików: {e}
 @msg	this script's file access can be allowed only once	na dostęp tego skryptu do plików można zezwolić tylko raz
 @msg	Only the person at the keyboard can allow a script's file access	Na dostęp skryptu do plików może zezwolić tylko osoba przy klawiaturze
 @msg	A script is given at most 2,048 files: the files picked after them were left out	Skrypt otrzymuje najwyżej 2 048 plików: pliki wybrane po nich zostały pominięte
@@ -5386,6 +5399,7 @@ liquify-list-end	{0}, {1}	{0} i {1}
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` musi mieć wartość hue, saturation, brightness, red, green lub blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` musi mieć wartość none, oklch lub hsl
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH wymaga sRGB jako roboczej przestrzeni RGB
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` musi być kolorem hex (#rgb, #rgba, #rrggbb lub #rrggbbaa) albo kolorem CSS rgb(), hsl() lub oklch() o długości najwyżej 48 znaków
 @msg	`{k}` must be [x, y]	`{k}` musi mieć postać [x, y]
 @msg	`{name}` has no options	`{name}` nie ma opcji
 @msg	`{name}` is a built-in workspace; choose another name	`{name}` to wbudowany obszar roboczy; wybierz inną nazwę
@@ -7285,6 +7299,15 @@ axis	Y Axis	Oś Y
 @msg	a read-only object was left out: return it, as {{"id": …}} alone or as it was given	pominięto obiekt tylko do odczytu: zwróć go jako samo {{"id": …}} lub w postaci, w jakiej został przekazany
 @msg	a string	ciągiem znaków
 @msg	a stroke has only `paint`, `width`, `join`, `cap` and `miterLimit`	obrys ma tylko `paint`, `width`, `join`, `cap` i `miterLimit`
+@msg	a painted live effect's piece has only `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` and `effects`	element malującego efektu dynamicznego ma tylko `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` i `effects`
+@msg	a stroke has only `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` and `effects`	obrys ma tylko `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` i `effects`
+@msg	`appearanceOutput` may only be true	`appearanceOutput` może mieć tylko wartość true
+@msg	`appearanceOutput` is only for a live effect that declares `paintOutput`, at `api` 3	`appearanceOutput` dotyczy tylko efektu na żywo, który deklaruje `paintOutput`, z `api` 3
+@msg	`opacity` must be a number from 0 to 1	`opacity` musi być liczbą od 0 do 1
+@msg	unknown blending mode; `blend` is one of {_1}	nieznany tryb mieszania; `blend` to jeden z {_1}
+@msg	`effects` must be an array of at most {MAX_LOOK_EFFECTS} records	`effects` musi być tablicą najwyżej {MAX_LOOK_EFFECTS} rekordów
+@msg	a result carries at most {MAX_RESULT_EFFECTS} effect records	wynik zawiera najwyżej {MAX_RESULT_EFFECTS} rekordów efektów
+@msg	this host takes no effects here	ten host nie przyjmuje tu efektów
 @msg	a stroke must be {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}	obrys musi mieć postać {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}
 @msg	an effect must be {{"id", "params"?, "visible"?}}	efekt musi mieć postać {{"id", "params"?, "visible"?}}
 @msg	an effect on a fill returns only `fills`	efekt wypełnienia zwraca tylko `fills`
@@ -7347,6 +7370,7 @@ axis	Y Axis	Oś Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Zainstalować „{name}”, wtyczkę, która prosi o te uprawnienia?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Nazwa w manifeście: {name}
 	Version: {version}	Wersja: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Zainstalować „{name}” zamiast wtyczki o tym samym ID?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Ten plik nie jest wtyczką zainstalowaną wcześniej z tym ID. Otrzyma ustawienia i pamięć podręczną przechowywane dla tego ID.
@@ -7436,6 +7460,21 @@ axis	Y Axis	Oś Y
 @msg	time budget	budżet czasu
 @msg	memory budget (the selection is too large to hand over)	budżet pamięci (zaznaczenie jest zbyt duże, aby je przekazać)
 @msg	output size ({what} is {len} bytes, limit {max})	rozmiar wyjścia ({what} ma {len} bajtów, limit {max})
+@msg	{reason} ({id}, {script} line {line}, column {column})	{reason} ({id}, {script} wiersz {line}, kolumna {column})
+@msg	{reason} ({id}, {script})	{reason} ({id}, {script})
+@msg	memory budget	budżet pamięci
+@msg	call depth	głębokość wywołań
+@msg	run(input, params) returned no output object	run(input, params) nie zwróciła obiektu wyjściowego
+@msg	`runtime` "js" needs `script`: the name of the plug-in's .js file, next to the manifest	`runtime` "js" wymaga `script`: nazwy pliku .js wtyczki obok manifestu
+@msg	`script` must be the name of a .js file in the manifest's folder: 1-128 bytes, no folder, no `:`, not starting with `.`	`script` musi być nazwą pliku .js w folderze manifestu: 1-128 bajtów, bez folderu, bez `:`, nie może zaczynać się od `.`
+@msg	`source` is the script's text, given only in the JSON that plugin.install's dataBase64 takes: a .vcplugin file names its script in `script`	`source` to tekst skryptu, podawany tylko w JSON, który przyjmuje dataBase64 polecenia plugin.install: plik .vcplugin podaje swój skrypt w `script`
+@msg	a JavaScript plug-in's manifest gives `runtime` "js"	manifest wtyczki JavaScript podaje `runtime` "js"
+@msg	`runtime` "js" is for an object filter (`kind` "filter"), not `kind` "{kind}"	`runtime` "js" jest dla filtra obiektów (`kind` "filter"), nie dla `kind` "{kind}"
+@msg	a JavaScript plug-in can't list the permission `{name}`: of the host's permissions it may list `progress`	wtyczka JavaScript nie może wymienić uprawnienia `{name}`: spośród uprawnień hosta może wymienić `progress`
+@msg	a WebAssembly module's manifest leaves `runtime` out: "js" is for a JavaScript plug-in	manifest modułu WebAssembly pomija `runtime`: "js" jest dla wtyczki JavaScript
+@msg	a JavaScript plug-in makes no command calls	wtyczka JavaScript nie wywołuje poleceń
+@msg	vc.progress(done, total) takes two numbers	vc.progress(done, total) przyjmuje dwie liczby
+@msg	vc.log(level, text) takes a level, 0 (error), 1 (warning), 2 (information) or 3 (debug), and a string	vc.log(level, text) przyjmuje poziom, 0 (błąd), 1 (ostrzeżenie), 2 (informacja) lub 3 (debugowanie), oraz ciąg znaków
 @msg	the plug-in's grant can't be removed from the plug-in store	nie można usunąć uprawnienia wtyczki z magazynu wtyczek
 @msg	permission `{shown}` is reserved for a later plug-in API; this host doesn't grant it	uprawnienie `{shown}` jest zarezerwowane dla późniejszego API wtyczek; ten host go nie przyznaje
 @msg	unknown permission `{shown}`	nieznane uprawnienie `{shown}`
@@ -7445,6 +7484,11 @@ axis	Y Axis	Oś Y
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	„{name}” nie otrzymała `{p}`, którego potrzebuje jej wynik: nic nie zmieniono
 @msg	a heavy filter runs in the background, so it can't declare `commands`	ciężki filtr działa w tle, więc nie może deklarować `commands`
 @msg	at most {MAX_COMMANDS} `commands`	najwyżej {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` podaje najwyżej {MAX_LANGUAGES} języków
+@msg	{at} gives two options the same label	{at} nadaje dwóm opcjom tę samą etykietę
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} nie jest kodem języka takim jak `de` czy `pt-BR` albo powtarza kod podany wcześniej
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} musi mieć 1-{max} drukowalnych znaków, bez znaków kierunku tekstu i separatorów wierszy
+@msg	{at} names or translates something the manifest doesn't declare	{at} nazywa lub tłumaczy coś, czego manifest nie deklaruje
 @msg	command {name} is declared twice	polecenie {name} jest zadeklarowane dwa razy
 @msg	command {name}: `label` must be 1-64 printable characters	polecenie {name}: `label` musi mieć 1-64 drukowalnych znaków
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	polecenie {name}: użyj id z 1-{MAX_COMMAND_ID} znaków spośród a-z 0-9 _, zaczynającego się od litery
@@ -8329,6 +8373,7 @@ breakText	Glyphs	Glify
 	Place Brush Art	Umieść kompozycję pędzla
 	Replace Brush Art	Zastąp kompozycję pędzla
 	Replace Pattern Art	Zastąp kompozycję wzorka
+	Place Pattern Art	Umieść kompozycję wzorka
 	Strokes use this brush. Apply the new art to those strokes, or leave them as they are and add a copy of the brush with the new art?	Obrysy używają tego pędzla. Zastosować nową kompozycję do tych obrysów, czy pozostawić je bez zmian i dodać kopię pędzla z nową kompozycją?
 	Apply to Strokes	Zastosuj do obrysów
 	Leave Strokes	Pozostaw obrysy
@@ -8398,6 +8443,8 @@ breakText	Glyphs	Glify
 	Tangent Circle	Okrąg styczny
 	Tangent Circle Tool	Narzędzie Okrąg styczny
 	No tangent circle here	Brak okręgu stycznego w tym miejscu
+	Ask For Circle Radius	Pytaj o promień okręgu
+	Auto-Update Default	Automatycznie aktualizuj wartość domyślną
 	Circle:	Okrąg:
 @msg	`ids` names an object twice	`ids` wskazuje ten sam obiekt dwa razy
 @msg	select two or three paths or compound paths	zaznacz dwie lub trzy ścieżki lub ścieżki złożone
@@ -8593,6 +8640,27 @@ breakText	Glyphs	Glify
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` to efekt na żywo: zastosuj go za pomocą effect.apply {{"effect": "{_2}"}}
 @msg	the importer returned no objects	wtyczka importu nie zwróciła żadnych obiektów
 @msg	an importer returns `objects` and `warnings`, not `{key}`	wtyczka importu zwraca `objects` i `warnings`, a nie `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` musi wymieniać indeksy obiektów w kolejności rosnącej, każdy mniejszy niż {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` wymienia `{shown}` dwa razy
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` podaje nieznany rodzaj `{shown}`: użyj type, image, layer lub artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` wymaga poziomu API wtyczek {OUTPUT_KINDS_API}: podaj `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` musi mieć postać [width, height]: dwie liczby całkowite od 1 do {MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` musi zawierać 4 × szerokość × wysokość = {want} bajtów w base64
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` musi mieć postać [x, y, width, height]: liczby skończone w zakresie ±{MAX_COORD}, szerokość i wysokość większe od 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` ma {len} bajtów (limit {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` nie może zawierać znaków sterujących innych niż podziały wierszy i tabulatory
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` musi mieć 1-{MAX_NAME_CHARS} znaków, bez znaków sterujących i znaków kierunku tekstu
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` musi być sześcioma liczbami skończonymi w zakresie ±{MAX_COORD}, które nie spłaszczają obiektu
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` musi zawierać od 1 do {max} pozycji (zawiera {n})
+@msg	a type fill must be a color or a gradient	wypełnienie tekstu musi być kolorem lub gradientem
+@msg	artboard name `{shown}` is used twice	nazwa obszaru kompozycji `{shown}` jest użyta dwa razy
+@msg	object {k} must be in exactly one layer	obiekt {k} musi być w dokładnie jednej warstwie
+@msg	only an importer declares `outputKinds`	tylko wtyczka importu deklaruje `outputKinds`
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	obrazy zawierają więcej niż {MAX_PIXEL_BYTES} bajtów pikseli
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	wynik zawiera `{kind}`, którego nie wymienia `outputKinds` wtyczki importu
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	tekst zawiera więcej niż {MAX_TEXT_TOTAL} bajtów
+@msg	unknown field `{key}`	nieznane pole `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} pikseli (limit {MAX_IMAGE_SIDE} pikseli na bok)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	plik jest większy niż {MAX_INPUT_BYTES} bajtów, które odczytuje wtyczka importu
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	wtyczka importu deklaruje od 1 do {MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	`extensions` deklaruje tylko wtyczka eksportu lub importu
@@ -8768,7 +8836,7 @@ breakText	Glyphs	Glify
 @msg	`args` is larger than 1 MiB	`args` ma rozmiar większy niż 1 MiB
 @msg	`path` is empty	`path` jest puste
 @msg	`installed` takes a `path`, not a `source`	`installed` przyjmuje `path`, a nie `source`
-@msg	`path` must name a .js or .jsx file	`path` musi wskazywać plik .js lub .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` musi wskazywać plik .js, .mjs lub .jsx
 @msg	give exactly one of `path` and `source`	podaj dokładnie jedno z: `path` i `source`
 @msg	`answers` must be a list of answers	`answers` musi być listą odpowiedzi
 @msg	`artboard` must be the index of an artboard of the document	`artboard` musi być indeksem obszaru kompozycji dokumentu
@@ -8972,7 +9040,9 @@ breakText	Glyphs	Glify
 @msg	missing `picks`	brak `picks`
 @msg	missing `word`	brak `word`
 @msg	must be an object with `kind` and `value`	musi być obiektem z `kind` i `value`
-@msg	must have `kind` alert, confirm or prompt	`kind` musi mieć wartość alert, confirm lub prompt
+@msg	must have `kind` alert, confirm, prompt or window	`kind` musi mieć wartość alert, confirm, prompt lub window
+@msg	is a window's answer, whose `value` must be a list of steps	jest odpowiedzią okna, której `value` musi być listą kroków
+@msg	has a step {i} that is not a valid click, change or close	ma krok {i}, który nie jest prawidłowym kliknięciem, zmianą ani zamknięciem
 @msg	must have exactly `kind` and `value`	musi mieć dokładnie `kind` i `value`
 @msg	needs a closing quote after the name	wymaga zamykającego cudzysłowu po nazwie
 @msg	needs a name	wymaga nazwy
@@ -10697,6 +10767,11 @@ breakText	Glyphs	Glify
 	No objects are selected.	Nie zaznaczono żadnych obiektów.
 	Open a document to mark its fold lines.	Otwórz dokument, aby oznaczyć jego linie zgięcia.
 	Remove Fold Line Role	Usuń rodzaj linii
+	Fold Angle	Kąt zgięcia
+	Set Fold Angle…	Ustaw kąt zgięcia…
+	Set Fold Angle	Ustaw kąt zgięcia
+	Reset Fold Angle	Resetuj kąt zgięcia
+@msg	select a crease, partial cut or perforation line that is neither locked nor hidden	zaznacz linię bigowania, nacięcia lub perforacji, która nie jest zablokowana ani ukryta
 # Tool cards (General › Show Tool Cards): one sentence on what each tool does.
 	Shows a card with what a toolbar tool does and what its keys do instead of its tip; it needs Show Tool Tips.	Zamiast podpowiedzi pokazuje kartę z tym, co robią narzędzie z paska i jego klawisze; wymaga opcji Pokaż podpowiedzi.
 	Selects whole objects and groups to move, resize or rotate them.	Zaznacza całe obiekty i grupy, aby je przesuwać, skalować lub obracać.

@@ -519,6 +519,9 @@
 	Fill Color	Täyttöväri
 	Opacity	Peittävyys
 	Show Opacity	Näytä peittävyys
+	Show Hex Field	Näytä heksakenttä
+	Hex or CSS color	Heksa- tai CSS-väri
+	Parse Color	Jäsennä väri
 	Stroke Color	Viivan väri
 	Fill Gradient	Täytön liukuväri
 	Stroke Gradient	Viivan liukuväri
@@ -663,6 +666,8 @@
 	RGB	RGB
 	sRGB IEC61966-2.1	sRGB IEC61966-2.1
 	VectorCraft Generic CMYK (SWOP-like)	VectorCraftin yleinen CMYK (SWOP-tyyppinen)
+	VectorCraft Coated CMYK (FOGRA51)	VectorCraftin päällystetty CMYK (FOGRA51)
+	VectorCraft Uncoated CMYK (FOGRA52)	VectorCraftin päällystämätön CMYK (FOGRA52)
 	Legacy Macintosh RGB (Gamma 1.8)	Vanha Macintosh RGB (gamma 1.8)
 	Internet Standard RGB (sRGB)	Internetin standardi-RGB (sRGB)
 	Monitor RGB	Näytön RGB
@@ -2147,6 +2152,7 @@ digits	Malayalam	Malajalam
 	Fail	Ei läpäise
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	WCAG 2.2:n vähimmäiskontrastit: tavallinen teksti AA 4.5:1 (1.4.3) ja AAA 7:1 (1.4.6), suuri teksti AA 3:1 ja AAA 4.5:1, grafiikka ja säätimet AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Tausta luetaan valinnan keskeltä.
+	The closest color that passes {level}: click to apply it.	Lähin väri, joka läpäisee tason {level}: käytä sitä napsauttamalla.
 	Local Libraries	Paikalliset kirjastot
 	Add Content	Lisää sisältöä
 	Click to apply to the selected type	Käytä valittuun tekstiin napsauttamalla
@@ -5159,12 +5165,20 @@ imageTrace	Outline	Ääriviiva
 	The script asks to read and write a folder you choose, with everything in it.	Komentosarja pyytää lupaa lukea ja kirjoittaa valitsemasi kansion ja kaiken sen sisällön.
 	Allow Once	Salli kerran
 	Always Allow This Script	Salli tämä komentosarja aina
+	No script has kept file access.	Millään komentosarjalla ei ole tallennettua tiedostojen käyttöoikeutta.
+	Read file	Tiedoston luku
+	Read and write file	Tiedoston luku ja kirjoitus
+	Read and write folder	Kansion luku ja kirjoitus
+	Revoke	Peruuta oikeus
+	Revoke removes the access kept for every version of the script. A folder's access covers everything in it.	Peruuta oikeus poistaa käyttöoikeuden, joka on tallennettu komentosarjan jokaiselle versiolle. Kansion käyttöoikeus kattaa kaiken sen sisällön.
+@msg	Script file access revoked	Komentosarjan tiedostojen käyttöoikeus peruttu
+@msg	The script file access was already revoked	Komentosarjan tiedostojen käyttöoikeus oli jo peruttu
 	Deny	Estä
 	A script can change the open documents and can write files through the commands it runs. Run only scripts you trust.	Komentosarja voi muuttaa avoimia asiakirjoja ja kirjoittaa tiedostoja suorittamillaan komennoilla. Suorita vain komentosarjoja, joihin luotat.
 	Do not show this warning again	Älä näytä tätä varoitusta uudelleen
 	Stop the script and undo what it did? Then quit again.	Pysäytetäänkö komentosarja ja kumotaan sen muutokset? Lopeta sitten uudelleen.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Tämä komentosarja on lisännyt hyvin paljon objekteja. Jatketaanko, vai pysäytetäänkö se ja kumotaan sen muutokset?
-@msg	Choose a .js or .jsx script	Valitse .js- tai .jsx-komentosarja
+@msg	Choose a .js, .mjs or .jsx script	Valitse .js-, .mjs- tai .jsx-komentosarja
 @msg	Ran {name}	Suoritettu: {name}
 @msg	The script was stopped and its changes were undone	Komentosarja pysäytettiin ja sen muutokset kumottiin
 @msg	a script is running: stop it or wait for it to finish	komentosarja on käynnissä: pysäytä se tai odota sen valmistumista
@@ -5326,7 +5340,9 @@ liquify-list-end	{0}, {1}	{0} ja {1}
 @msg	is a confirm's answer, whose `value` must be true or false	on confirm-vastaus, joten sen `value`-arvon on oltava true tai false
 @msg	is longer than 16 KiB	on pidempi kuin 16 KiB
 @msg	is a prompt's answer, whose `value` must be a string or null	on prompt-vastaus, joten sen `value`-arvon on oltava merkkijono tai null
-@msg	must have `kind` alert, confirm or prompt	`kind`-arvon on oltava alert, confirm tai prompt
+@msg	must have `kind` alert, confirm, prompt or window	`kind`-arvon on oltava alert, confirm, prompt tai window
+@msg	is a window's answer, whose `value` must be a list of steps	on ikkunan vastaus, jonka `value`-arvon on oltava luettelo vaiheista
+@msg	has a step {i} that is not a valid click, change or close	sisältää vaiheen {i}, joka ei ole kelvollinen napsautus, muutos tai sulkeminen
 @msg	`answers` is only for a run with nobody to ask: in the app, the person answers each dialog	`answers` on vain ajolle, jossa ei ole ketään kysyttävää: sovelluksessa henkilö vastaa jokaiseen valintaikkunaan
 @msg	`maxFuel` must be a whole number from 1 to {_1}	`maxFuel` on oltava kokonaisluku väliltä 1–{_1}
 @msg	`args{place}` is nested more than 64 levels deep	`args{place}` on sisäkkäin yli 64 tason syvyydellä
@@ -5334,7 +5350,7 @@ liquify-list-end	{0}, {1}	{0} ja {1}
 @msg	`args` is larger than 1 MiB	`args` on suurempi kuin 1 MiB
 @msg	`path` is empty	`path` on tyhjä
 @msg	`installed` takes a `path`, not a `source`	`installed` ottaa `path`-arvon, ei `source`-arvoa
-@msg	`path` must name a .js or .jsx file	`path` on oltava .js- tai .jsx-tiedosto
+@msg	`path` must name a .js, .mjs or .jsx file	`path` on oltava .js-, .mjs- tai .jsx-tiedosto
 @msg	give exactly one of `path` and `source`	anna tasan yksi arvoista `path` ja `source`
 @msg	Running a script	Suoritetaan komentosarjaa
 @msg	Copied the script report	Komentosarjan raportti kopioitiin
@@ -5356,6 +5372,7 @@ liquify-list-end	{0}, {1}	{0} ja {1}
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	komentosarjan tiedostovalintaikkunan `answer`-arvon on oltava jokin seuraavista: once, always, deny, stop
 @msg	choose a file or folder first, or deny	valitse ensin tiedosto tai kansio tai estä
 @msg	the script file permissions could not be saved: {e}	komentosarjojen tiedostolupia ei voitu tallentaa: {e}
+@msg	the script file permissions could not be read: {e}	komentosarjojen tiedostolupia ei voitu lukea: {e}
 @msg	this script's file access can be allowed only once	tämän komentosarjan tiedostojen käytön voi sallia vain kerran
 @msg	Only the person at the keyboard can allow a script's file access	Vain näppäimistön ääressä oleva ihminen voi sallia komentosarjan tiedostojen käytön
 @msg	A script is given at most 2,048 files: the files picked after them were left out	Komentosarja saa enintään 2 048 tiedostoa: niiden jälkeen valitut tiedostot jätettiin pois
@@ -7078,6 +7095,7 @@ mark-style	Japanese	Japanilainen
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel`-arvon on oltava hue, saturation, brightness, red, green tai blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` on oltava none, oklch tai hsl
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH vaatii sRGB:n RGB-työväriavaruudeksi
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` on oltava heksaväri (#rgb, #rgba, #rrggbb tai #rrggbbaa) tai CSS-väri rgb(), hsl() tai oklch(), enintään 48 merkkiä
 @msg	`{key}` must be an array of these names: {_1}	`{key}`-arvon on oltava taulukko, jossa on näitä nimiä: {_1}
 @msg	choose a destination folder	valitse kohdekansio
 @msg	choose a source folder	valitse lähdekansio
@@ -7497,6 +7515,15 @@ axis	Y Axis	Y-akseli
 @msg	a read-only object was left out: return it, as {{"id": …}} alone or as it was given	vain luku -objekti jätettiin pois: palauta se pelkkänä {{"id": …}}-muotona tai sellaisena kuin se annettiin
 @msg	a string	merkkijono
 @msg	a stroke has only `paint`, `width`, `join`, `cap` and `miterLimit`	viivalla on vain `paint`, `width`, `join`, `cap` ja `miterLimit`
+@msg	a painted live effect's piece has only `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` and `effects`	maalaavan live-tehosteen osalla on vain `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` ja `effects`
+@msg	a stroke has only `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` and `effects`	viivalla on vain `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` ja `effects`
+@msg	`appearanceOutput` may only be true	`appearanceOutput` voi olla vain true
+@msg	`appearanceOutput` is only for a live effect that declares `paintOutput`, at `api` 3	`appearanceOutput` on vain reaaliaikaiselle tehosteelle, joka ilmoittaa `paintOutput`-avaimen, tasolla `api` 3
+@msg	`opacity` must be a number from 0 to 1	`opacity` on oltava luku 0:sta 1:een
+@msg	unknown blending mode; `blend` is one of {_1}	tuntematon sekoitustila; `blend` on yksi seuraavista: {_1}
+@msg	`effects` must be an array of at most {MAX_LOOK_EFFECTS} records	`effects` on oltava enintään {MAX_LOOK_EFFECTS} tietueen taulukko
+@msg	a result carries at most {MAX_RESULT_EFFECTS} effect records	tuloksessa on enintään {MAX_RESULT_EFFECTS} tehostetietuetta
+@msg	this host takes no effects here	tämä isäntä ei ota tässä vastaan tehosteita
 @msg	a stroke must be {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}	viivan on oltava muotoa {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}
 @msg	an effect must be {{"id", "params"?, "visible"?}}	tehosteen on oltava muotoa {{"id", "params"?, "visible"?}}
 @msg	an effect on a fill returns only `fills`	täytön tehoste palauttaa vain kentän `fills`
@@ -7559,6 +7586,7 @@ axis	Y Axis	Y-akseli
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Asennetaanko ”{name}”, joka pyytää näitä käyttöoikeuksia?
 	ID: {id}	Tunnus: {id}
+	Manifest name: {name}	Nimi manifestissa: {name}
 	Version: {version}	Versio: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Asennetaanko ”{name}” samaa tunnusta käyttävän laajennuksen tilalle?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Tämä tiedosto ei ole laajennus, joka oli aiemmin asennettu tällä tunnuksella. Se saa tälle tunnukselle säilytetyt asetukset ja välimuistin.
@@ -7648,6 +7676,21 @@ axis	Y Axis	Y-akseli
 @msg	time budget	aikabudjetti
 @msg	memory budget (the selection is too large to hand over)	muistibudjetti (valinta on liian suuri luovutettavaksi)
 @msg	output size ({what} is {len} bytes, limit {max})	tulosteen koko ({what}: {len} tavua, raja {max})
+@msg	{reason} ({id}, {script} line {line}, column {column})	{reason} ({id}, {script} rivi {line}, sarake {column})
+@msg	{reason} ({id}, {script})	{reason} ({id}, {script})
+@msg	memory budget	muistibudjetti
+@msg	call depth	kutsusyvyys
+@msg	run(input, params) returned no output object	run(input, params) ei palauttanut tulosobjektia
+@msg	`runtime` "js" needs `script`: the name of the plug-in's .js file, next to the manifest	`runtime` "js" tarvitsee avaimen `script`: laajennuksen .js-tiedoston nimen manifestin vieressä
+@msg	`script` must be the name of a .js file in the manifest's folder: 1-128 bytes, no folder, no `:`, not starting with `.`	`script` on oltava manifestin kansiossa olevan .js-tiedoston nimi: 1-128 tavua, ei kansiota, ei merkkiä `:`, ei alussa merkkiä `.`
+@msg	`source` is the script's text, given only in the JSON that plugin.install's dataBase64 takes: a .vcplugin file names its script in `script`	`source` on komentosarjan teksti, ja se annetaan vain JSONissa, jonka plugin.install-komennon dataBase64 ottaa: .vcplugin-tiedosto nimeää komentosarjansa avaimessa `script`
+@msg	a JavaScript plug-in's manifest gives `runtime` "js"	JavaScript-laajennuksen manifesti antaa `runtime` "js"
+@msg	`runtime` "js" is for an object filter (`kind` "filter"), not `kind` "{kind}"	`runtime` "js" on objektisuodattimelle (`kind` "filter"), ei arvolle `kind` "{kind}"
+@msg	a JavaScript plug-in can't list the permission `{name}`: of the host's permissions it may list `progress`	JavaScript-laajennus ei voi luetella lupaa `{name}`: isännän luvista se voi luetella luvan `progress`
+@msg	a WebAssembly module's manifest leaves `runtime` out: "js" is for a JavaScript plug-in	WebAssembly-moduulin manifesti jättää avaimen `runtime` pois: "js" on JavaScript-laajennukselle
+@msg	a JavaScript plug-in makes no command calls	JavaScript-laajennus ei kutsu komentoja
+@msg	vc.progress(done, total) takes two numbers	vc.progress(done, total) ottaa kaksi lukua
+@msg	vc.log(level, text) takes a level, 0 (error), 1 (warning), 2 (information) or 3 (debug), and a string	vc.log(level, text) ottaa tason, 0 (virhe), 1 (varoitus), 2 (tieto) tai 3 (virheenjäljitys), ja merkkijonon
 @msg	the plug-in's grant can't be removed from the plug-in store	laajennuksen käyttöoikeutta ei voi poistaa laajennusvarastosta
 @msg	permission `{shown}` is reserved for a later plug-in API; this host doesn't grant it	käyttöoikeus `{shown}` on varattu myöhemmälle laajennus-API:lle; tämä isäntä ei myönnä sitä
 @msg	unknown permission `{shown}`	tuntematon käyttöoikeus `{shown}`
@@ -7657,6 +7700,11 @@ axis	Y Axis	Y-akseli
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	”{name}” ei saanut käyttöoikeutta `{p}`, jota sen tulos tarvitsee: mitään ei muutettu
 @msg	a heavy filter runs in the background, so it can't declare `commands`	raskas suodin suoritetaan taustalla, joten se ei voi määritellä `commands`-kohtaa
 @msg	at most {MAX_COMMANDS} `commands`	enintään {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` antaa enintään {MAX_LANGUAGES} kieltä
+@msg	{at} gives two options the same label	{at} antaa kahdelle vaihtoehdolle saman nimen
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} ei ole kielikoodi kuten `de` tai `pt-BR`, tai toistaa aiemmin annetun koodin
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} saa olla 1-{max} tulostettavaa merkkiä ilman suunta- tai rivinerotinmerkkejä
+@msg	{at} names or translates something the manifest doesn't declare	{at} nimeää tai kääntää jotain, mitä manifesti ei määrittele
 @msg	command {name} is declared twice	komento {name} on määritelty kahdesti
 @msg	command {name}: `label` must be 1-64 printable characters	komento {name}: `label`-kentässä on oltava 1-64 tulostettavaa merkkiä
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	komento {name}: käytä 1-{MAX_COMMAND_ID} merkin tunnusta merkeistä a-z 0-9 _, joka alkaa kirjaimella
@@ -8537,6 +8585,7 @@ breakText	Glyphs	Merkit
 	Place Brush Art	Sijoita siveltimen kuvitus
 	Replace Brush Art	Korvaa siveltimen kuvitus
 	Replace Pattern Art	Korvaa kuvion kuvitus
+	Place Pattern Art	Sijoita kuvion kuvitus
 	Strokes use this brush. Apply the new art to those strokes, or leave them as they are and add a copy of the brush with the new art?	Viivat käyttävät tätä sivellintä. Käytetäänkö uutta kuvitusta näissä viivoissa, vai jätetäänkö ne ennalleen ja lisätään siveltimestä kopio, jossa on uusi kuvitus?
 	Apply to Strokes	Käytä viivoihin
 	Leave Strokes	Jätä viivat ennalleen
@@ -8606,6 +8655,8 @@ breakText	Glyphs	Merkit
 	Tangent Circle	Sivuava ympyrä
 	Tangent Circle Tool	Sivuava ympyrä -työkalu
 	No tangent circle here	Tässä ei ole sivuavaa ympyrää
+	Ask For Circle Radius	Kysy ympyrän säde
+	Auto-Update Default	Päivitä oletus automaattisesti
 	Circle:	Ympyrä:
 @msg	`ids` names an object twice	`ids` mainitsee saman objektin kahdesti
 @msg	select two or three paths or compound paths	valitse kaksi tai kolme polkua tai yhdistelmäpolkua
@@ -8806,6 +8857,27 @@ breakText	Glyphs	Merkit
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` on live-tehoste: käytä sitä komennolla effect.apply {{"effect": "{_2}"}}
 @msg	the importer returned no objects	tuontilaajennus ei palauttanut objekteja
 @msg	an importer returns `objects` and `warnings`, not `{key}`	tuontilaajennus palauttaa `objects` ja `warnings`, ei `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects`-avaimessa on lueteltava objektien indeksit nousevassa järjestyksessä, jokainen pienempi kuin {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` luettelee kohteen `{shown}` kahdesti
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` nimeää tuntemattoman lajin `{shown}`: käytä arvoa type, image, layer tai artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` edellyttää laajennus-API:n tasoa {OUTPUT_KINDS_API}: anna `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` on oltava [width, height]: kaksi kokonaislukua väliltä 1-{MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` on sisällettävä 4 × leveys × korkeus = {want} tavua base64-muodossa
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` on oltava [x, y, width, height]: äärellisiä lukuja välillä ±{MAX_COORD}, leveys ja korkeus yli 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` on {len} tavua (raja {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` ei saa sisältää muita ohjausmerkkejä kuin rivinvaihtoja ja sarkaimia
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` on oltava 1-{MAX_NAME_CHARS} merkkiä ilman ohjausmerkkejä tai tekstin suunnan merkkejä
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` on oltava kuusi äärellistä lukua välillä ±{MAX_COORD}, jotka eivät litistä objektia
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` on sisällettävä 1-{max} merkintää (siinä on {n})
+@msg	a type fill must be a color or a gradient	tekstin täytön on oltava väri tai liukuväri
+@msg	artboard name `{shown}` is used twice	piirtoalustan nimeä `{shown}` käytetään kahdesti
+@msg	object {k} must be in exactly one layer	objektin {k} on oltava täsmälleen yhdellä tasolla
+@msg	only an importer declares `outputKinds`	vain tuontilaajennus voi määrittää `outputKinds`-avaimen
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	kuvissa on yli {MAX_PIXEL_BYTES} tavua pikseleitä
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	tuloste sisältää lajin `{kind}`, jota tuontilaajennuksen `outputKinds` ei luettele
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	tekstissä on yli {MAX_TEXT_TOTAL} tavua
+@msg	unknown field `{key}`	tuntematon kenttä `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} pikseliä (raja {MAX_IMAGE_SIDE} pikseliä sivua kohden)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	tiedosto on suurempi kuin tuontilaajennuksen lukemat {MAX_INPUT_BYTES} tavua
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	tuontilaajennus ilmoittaa 1–{MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	vain vienti- tai tuontilaajennus ilmoittaa `extensions`
@@ -9105,6 +9177,11 @@ breakText	Glyphs	Merkit
 	No objects are selected.	Objekteja ei ole valittu.
 	Open a document to mark its fold lines.	Avaa asiakirja, niin voit merkitä sen taittoviivat.
 	Remove Fold Line Role	Poista viivatyyppi
+	Fold Angle	Taittokulma
+	Set Fold Angle…	Aseta taittokulma…
+	Set Fold Angle	Aseta taittokulma
+	Reset Fold Angle	Palauta taittokulma
+@msg	select a crease, partial cut or perforation line that is neither locked nor hidden	valitse nuuttausviiva, osittainen leikkausviiva tai rei’itysviiva, joka ei ole lukittu eikä piilotettu
 	Check	Tarkista
 	Check Fold Lines	Tarkista taittoviivat
 @msg	No cut lines are in the selection.	Valinnassa ei ole leikkausviivoja.
