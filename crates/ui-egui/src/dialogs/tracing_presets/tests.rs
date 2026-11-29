@@ -72,13 +72,18 @@ fn frame_texts(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<String> {
 
 /// The texts the dialogs paint with where each is drawn and its font, once they have faded in.
 fn frame_runs(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(String, egui::Rect, Option<egui::FontId>)> {
-    fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Rect, Option<egui::FontId>)>) {
+    frame_clipped_runs(app, ctx).into_iter().map(|(text, rect, font, _)| (text, rect, font)).collect()
+}
+
+/// As `frame_runs`, with the clip rectangle each text is painted under.
+fn frame_clipped_runs(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(String, egui::Rect, Option<egui::FontId>, egui::Rect)> {
+    fn walk(s: &egui::Shape, clip: egui::Rect, out: &mut Vec<(String, egui::Rect, Option<egui::FontId>, egui::Rect)>) {
         match s {
             egui::Shape::Text(t) => {
                 let font = t.galley.job.sections.first().map(|section| section.format.font_id.clone());
-                out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()), font));
+                out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()), font, clip));
             }
-            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, out)),
             _ => {}
         }
     }
@@ -90,7 +95,7 @@ fn frame_runs(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(String, egui::R
         let mut out = ctx.run_ui(raw, |ui| dialogs.with(|host| host.run(ui)));
         out.textures_delta.clear();
         texts.clear();
-        out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
+        out.shapes.iter().for_each(|c| walk(&c.shape, c.clip_rect, &mut texts));
     }
     texts
 }
@@ -177,15 +182,17 @@ fn the_editor_labels_its_check_boxes_in_the_control_column() {
     pass(&mut app, &ctx);
     press(&mut app, &ctx, Action::New);
     // The editor paints over the manager, whose summary of the selected preset names the same settings.
-    let all = frame_runs(&app, &ctx);
-    let title = all.iter().rposition(|(s, _, _)| s == "Save Preset").expect("the editor's title");
+    let all = frame_clipped_runs(&app, &ctx);
+    let title = all.iter().rposition(|(s, ..)| s == "Save Preset").expect("the editor's title");
     let runs = &all[title..];
-    let at = |t: &str| runs.iter().find(|(s, _, _)| s == t).map(|(_, r, _)| *r).unwrap_or_else(|| panic!("{t}: {runs:?}"));
-    let (create, fills) = (at("Create:"), at("Fills"));
+    let at = |t: &str| runs.iter().find(|(s, ..)| s == t).map(|(_, r, _, clip)| (*r, *clip)).unwrap_or_else(|| panic!("{t}: {runs:?}"));
+    let ((create, _), (fills, _)) = (at("Create:"), at("Fills"));
     for t in ["Snap Curves To Lines", "Shapes", "Auto Grouping", "Gradients", "Ignore Color"] {
-        let label = at(t);
+        let (label, clip) = at(t);
         assert!(label.left() > create.right(), "{t} sits in the label column: {label:?} beside Create: {create:?}");
         assert!((label.left() - fills.left()).abs() < 1.0, "{t} lines up with Fills: {label:?} {fills:?}");
+        // A label painted outside its clip rectangle is cut off, so the check box shows no name.
+        assert!(clip.contains_rect(label), "{t} is drawn whole inside its clip: {label:?} in {clip:?}");
     }
 }
 
