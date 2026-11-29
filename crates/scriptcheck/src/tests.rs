@@ -2478,3 +2478,25 @@ fn variables_that_settle_over_several_scans_stay_linear() {
     let r = report(&src);
     assert!(r.steps <= 9 * src.len() + 16, "{} steps for {} bytes", r.steps, src.len());
 }
+
+/// A script whose declarations give names values the analysis doesn't read, and whose variables
+/// hold nothing the check knows, is scanned once: a second scan would find the same. The bytes are
+/// the input `any_bytes_are_checked_in_linear_work` shrank to when it found the second scan.
+#[test]
+fn a_script_that_is_only_unsure_is_scanned_once() {
+    let bytes: &[u8] = &[
+        1, 1, 32, 1, 48, 32, 33, 48, 33, 1, 33, 1, 35, 1, 35, 123, 35, 123, 32, 48, 40, 32, 35, 48, 1, 40, 32, 1, 40, 32, 32, 123, 35, 123, 32, 35,
+        32, 1, 35, 48, 58, 40, 40, 48, 91, 9, 32, 92, 124, 32, 27, 33, 33, 48, 58, 124, 33, 124, 32, 48, 41, 32, 32, 41, 32, 41, 93, 32, 32, 32, 32,
+        33, 32, 32, 32, 32, 27, 32, 32, 32, 32, 27, 32, 32, 32, 27, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 92, 117, 9, 1,
+    ];
+    let limits = Limits::default();
+    let mut acc = crate::report::Acc::new(&limits);
+    let (text, _) = decode(bytes);
+    let (text, braced) = analyze::unescaped(text, &mut acc);
+    let declared = analyze::declarations(&text, &mut acc);
+    let scan = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::from([]), &analyze::Known::default(), &mut acc);
+    assert!(scan.known.unsure && scan.known.bound.is_empty() && scan.known.files.is_empty());
+    let r = check("a.jsx", bytes, None, &limits);
+    assert_eq!(r.steps, acc.steps);
+    assert!(r.steps <= 5 * bytes.len() + 16, "{} steps for {} bytes", r.steps, bytes.len());
+}
