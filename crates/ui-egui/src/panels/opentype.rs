@@ -872,7 +872,7 @@ mod tests {
         assert_eq!(text_style(&app).unwrap().0.features, ["smcp"]);
         app.session.execute("select.set", &json!({"ids": []})).unwrap();
         assert!(!menu_rows(&app).iter().any(|row| matches!(row, PanelRow::Submenu(..))), "the submenu is left out with no text selected");
-        assert_eq!(state_of(&app, &CommandRef::new(RESET)), Some(CommandState::new().enabled(false)));
+        assert_eq!(state_of(&app, &CommandRef::new(RESET)), Some(CommandState::new().enabled(false).title("Reset OpenType Features")));
         assert_eq!(run(&mut app, "ui.openType.nothing", &json!({})), None);
     }
 

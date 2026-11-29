@@ -293,7 +293,8 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         states.set(units_ref(units), CommandState::new().checked(panel.options.units == units).title(units.name()));
     }
     let mut options = panel.options.clone();
-    for (name, label) in FLAGS.into_iter().zip([tl!("Absolute Position"), tl!("Width and Height"), tl!("Unnamed Objects"), tl!("Rasterize Unsupported Art")]) {
+    let labels = [tl!("Absolute Position"), tl!("Width and Height"), tl!("Unnamed Objects"), tl!("Rasterize Unsupported Art")];
+    for (name, label) in FLAGS.into_iter().zip(labels) {
         let on = flag_mut(&mut options, name).is_some_and(|on| *on);
         states.set(option_ref(name), CommandState::new().checked(on).title(label));
     }
