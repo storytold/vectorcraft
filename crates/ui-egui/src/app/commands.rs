@@ -15,6 +15,18 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
     }
 }
 
+/// The engine command that a save or an export the app writes itself stands for, which an action
+/// records as ([`vectorcraft_engine::Session::journal_performed`]). `file.save` runs `document.save`,
+/// and `file.export.png` runs `document.export` as PNG.
+fn written_command(id: &str) -> Option<&'static str> {
+    match id {
+        "file.save" => Some("document.save"),
+        "file.export.png" => Some("document.export"),
+        "document.exportSelection" => Some("document.exportSelection"),
+        _ => fileio::SaveMode::of(id).map(fileio::SaveMode::command),
+    }
+}
+
 fn substitute_style_description(font: &Value) -> Option<String> {
     if font["status"] != "substitute" {
         return None;
@@ -159,7 +171,32 @@ impl VectorcraftApp {
         // the view's active artboard.
         io::remember_active_artboard(self);
         let artboards = self.artboard_tool_state();
+        // A save or an export the app writes itself never reaches the engine's journal, so an
+        // action records it here: the check a recorded command gets, then the journal entry.
+        let written = written_command(id);
+        if let Some(engine) = written
+            && let Err(e) = panels::actions::before_recorded_command(self, engine, &params)
+        {
+            self.ui.status = e.clone();
+            return Err(e);
+        }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
+            let r = match written {
+                Some(engine) => {
+                    if r.is_ok() {
+                        let mut step = params.clone();
+                        // The PNG export's format is the engine command's own; the step records it.
+                        if id == "file.export.png"
+                            && let Some(o) = step.as_object_mut()
+                        {
+                            o.insert("format".into(), serde_json::json!("png"));
+                        }
+                        self.session.journal_performed(engine, &step);
+                    }
+                    panels::actions::after_recorded_command(self, r)
+                }
+                None => r,
+            };
             self.ui.recording_base = None;
             self.follow_artboard_tool(artboards);
             return r;

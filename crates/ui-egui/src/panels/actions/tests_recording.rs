@@ -205,3 +205,36 @@ fn an_action_records_a_message_and_shows_it_again_when_played() {
     assert_eq!(app.session.take_toasts(), vec![Toast::new("Step done", Level::Success)]);
     assert_eq!(undo_steps(&app), undo, "a message adds no undo step");
 }
+
+/// An Export As PNG given while an action records is a step of the action that writes the PNG
+/// again when the action plays.
+#[test]
+fn an_export_as_png_while_recording_is_a_recorded_step() {
+    let mut app = app_with_sets();
+    with_files(&mut app, "");
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    let png = std::env::temp_dir().join("vectorcraft-9020-export.png");
+    app.run("file.export.png", json!({"path": png.to_string_lossy()})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let _ = std::fs::remove_file(&png);
+    let steps = set_actions(&app, 0).last().unwrap().steps.clone();
+    assert_eq!(steps, [ActionStep::new("document.export", json!({"path": png.to_string_lossy(), "format": "png"}))]);
+}
+
+/// A save and an export given while an action records are steps of the action, as other commands
+/// are, so that playing the action writes the files again.
+#[test]
+fn saves_and_exports_while_recording_are_recorded_steps() {
+    let mut app = app_with_sets();
+    with_files(&mut app, "");
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    let svg = std::env::temp_dir().join("vectorcraft-9020-export.svg");
+    app.run("file.saveAs", json!({"path": "/docs/Poster.vectorcraft"})).unwrap();
+    app.run("document.export", json!({"path": svg.to_string_lossy(), "format": "svg"})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let _ = std::fs::remove_file(&svg);
+    let steps: Vec<String> = set_actions(&app, 0).last().unwrap().steps.iter().map(|s| s.command.clone()).collect();
+    assert_eq!(steps, ["file.saveAs", "document.export"]);
+}
