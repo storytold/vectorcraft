@@ -39,11 +39,12 @@ jobs:
       dev-strip: true
       # The workspace crates also build without line tables. A panic still names its file and line.
       dev-debug: "0"
-      # Five legs instead of one: shards 1 to 4 each build and run the tests of their own crates,
-      # and shard 5 runs the other `cargo xtask ci` steps (xtask/src/shards.rs). `gate (<os>)`
-      # passes only when all five did. On pushes to main, a `cache warm` leg builds what every
-      # shard builds and saves the dependency cache.
-      test-shards: 5
+      # Six legs instead of one: shards 1 and 2 each build vectorcraft-ui-egui's tests and run
+      # half of them, shards 3 to 5 each build and run the tests of their own crates, and shard 6
+      # runs the other `cargo xtask ci` steps (xtask/src/shards.rs). `gate (<os>)` passes only
+      # when all six did. On pushes to main, a `cache warm` leg builds what every shard builds and
+      # saves the dependency cache.
+      test-shards: 6
       shard-command: cargo xtask ci shard
       warm-command: cargo xtask ci warm
       # The dependency cache also keeps the compiled workspace crates and test executables, so a

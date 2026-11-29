@@ -253,7 +253,7 @@ fn checked_view(app: &VectorcraftApp) -> Vec<&'static str> {
     menu_states(app, &mut states);
     let checked = |view: &str| {
         let row = CommandRef::with_params("ui.panelView", json!({"panel": "symbols", "view": view}));
-        states.get(&row) == Some(&CommandState::new().checked(true))
+        states.get(&row).is_some_and(|s| s.is_enabled() && s.is_checked() == Some(true))
     };
     ["thumbnail", "smallList", "largeList"].into_iter().filter(|&view| checked(view)).collect()
 }
