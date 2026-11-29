@@ -1003,3 +1003,113 @@ fn a_failed_tool_choice_restores_the_brush_key_color_initiator() {
     assert_eq!(app.session.tool_id(), "rectangle", "Cancel must preserve the successful replacement");
     assert_eq!(unchanged(&app), before);
 }
+
+/// The `key` of each dialog `ui.inspect` lists, bottom first.
+fn dialog_keys(app: &VectorcraftApp) -> Vec<String> {
+    let ctx = app.ui_ctx.clone().expect("a window app");
+    let ui = crate::control::inspect(app, &ctx);
+    ui["dialogs"].as_array().into_iter().flatten().filter_map(|d| d["key"].as_str().map(str::to_string)).collect()
+}
+
+/// A drawing every dialog `ui.menuDialog` lists can open on: two artboards and two selected rectangles, the first a
+/// crease, and for `command` a selected envelope when Reset or Envelope Options needs one.
+fn menu_dialog_app(command: &str) -> VectorcraftApp {
+    let mut app = window(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 200, "height": 200, "artboards": 2})).unwrap();
+    let crease = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 10, "width": 60, "height": 20})).unwrap();
+    app.run(crate::addons::packaging::SET_ROLE, json!({"role": "crease", "ids": [crease]})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let envelope = match command {
+        "object.envelope.resetWithWarp" | "object.envelope.options" => Some("object.envelope.makeWithWarp"),
+        "object.envelope.resetWithMesh" => Some("object.envelope.makeWithMesh"),
+        _ => None,
+    };
+    if let Some(make) = envelope {
+        app.session.execute(make, &json!({})).unwrap();
+    }
+    app
+}
+
+/// The part of `doc` after `start`, up to the first of `ends`; empty when `doc` does not have `start`.
+fn clause<'a>(doc: &'a str, start: &str, ends: &[char]) -> &'a str {
+    let Some(at) = doc.find(start) else { return "" };
+    let rest = &doc[at + start.len()..];
+    &rest[..rest.find(ends).unwrap_or(rest.len())]
+}
+
+/// Whether `clause` names command `id` as a word of its own.
+fn names(clause: &str, id: &str) -> bool {
+    clause.split([' ', ',']).any(|word| word == id)
+}
+
+/// Each command `ui.menuDialog`'s params text lists opens the dialog that text names, by the `key` `ui.inspect` and
+/// `ui.dialog` report: the command id unless the text names another key for that command, and no dialog for the
+/// commands the text says show a slider. Every key the text names is one a listed command opens.
+#[test]
+fn menu_dialog_opens_the_dialog_keys_its_params_text_names() {
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.menuDialog").expect("registered").3;
+    let list = doc.strip_prefix("{command: ").and_then(|rest| rest.split_once('}')).expect("a command list").0;
+    let sliders = clause(doc, "not a dialog, for ", &[';']);
+    let mut opened = Vec::new();
+    for id in list.split('|') {
+        let mut app = menu_dialog_app(id);
+        app.run("ui.menuDialog", json!({"command": id})).unwrap_or_else(|e| panic!("{id}: {e}"));
+        settle(&mut app);
+        let keys = dialog_keys(&app);
+        match keys.last() {
+            None => assert!(names(sliders, id), "{id} opens no dialog, and the params text does not say it shows a slider"),
+            Some(key) if key == id => assert!(!names(sliders, id), "{id} opens a dialog, and the params text says it shows a slider"),
+            Some(key) => assert!(
+                names(clause(doc, &format!("`{key}` for "), &[',', ';']), id),
+                "{id} opens `{key}`, which the params text does not name for it"
+            ),
+        }
+        opened.extend(keys);
+    }
+    let except = clause(doc, "is the command id, except ", &[';']);
+    for named in except.split('`').skip(1).step_by(2) {
+        assert!(opened.iter().any(|key| key == named), "the params text names `{named}`, which no listed command opens");
+    }
+    // Simplify opens its dialog, under its command id, once OK in that dialog has kept the settings.
+    let mut app = menu_dialog_app("object.path.simplify");
+    let ctx = app.ui_ctx.clone().expect("a window app");
+    craft::ui::runtime::memory::set_saved_value(&ctx, &super::path_ops::SIMPLIFY_KEY, Some(craft::ui::patterns::form_dialogs::DialogFields::new()));
+    app.run("ui.menuDialog", json!({"command": "object.path.simplify"})).unwrap();
+    settle(&mut app);
+    assert_eq!(dialog_keys(&app), ["object.path.simplify"]);
+}
+
+/// The transform, selection and Type on a Path tools' `tool.options` open dialogs whose `key` its params text names.
+#[test]
+fn tool_options_opens_the_dialog_keys_its_params_text_names() {
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "tool.options").expect("registered").3;
+    for tool in ["rotate", "scale", "reflect", "shear", "selection", "directSelection", "groupSelection", "typeOnPath", "verticalTypeOnPath"] {
+        let mut app = window(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        if tool.ends_with("OnPath") {
+            let text = app.session.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "Along"})).unwrap();
+            app.session.execute("select.set", &json!({"ids": [text["id"]]})).unwrap();
+        }
+        app.run("tool.options", json!({"tool": tool})).unwrap_or_else(|e| panic!("{tool}: {e}"));
+        settle(&mut app);
+        let keys = dialog_keys(&app);
+        let key = keys.last().unwrap_or_else(|| panic!("{tool} opens no dialog"));
+        assert!(doc.contains(&format!("`{key}`")), "{tool} opens `{key}`, which the tool.options params text does not name");
+    }
+}
+
+/// More Options on the Simplify slider opens the dialog whose `key` the ui.simplifyMoreOptions params text names.
+#[test]
+fn simplify_more_options_opens_the_dialog_key_its_params_text_names() {
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.simplifyMoreOptions").expect("registered").3;
+    let mut app = menu_dialog_app("object.path.simplify");
+    app.run("ui.menuDialog", json!({"command": "object.path.simplify"})).unwrap();
+    settle(&mut app);
+    app.run("ui.simplifyMoreOptions", json!({})).unwrap();
+    settle(&mut app);
+    let keys = dialog_keys(&app);
+    let key = keys.last().expect("More Options opens a dialog");
+    assert!(doc.contains(&format!("(dialog `{key}`")), "More Options opens `{key}`, which its params text does not name");
+}
