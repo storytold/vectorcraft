@@ -271,7 +271,7 @@ impl Out {
     }
 
     /// Count a paint's colour model.
-    fn count(&mut self, p: &Paint) {
+    pub(crate) fn count(&mut self, p: &Paint) {
         match p {
             Paint::Solid { color: Color::Cmyk { .. }, swatch: None, .. } => self.cmyk += 1,
             Paint::Solid { color: Color::Rgb { .. }, swatch: None, .. } => self.rgb += 1,

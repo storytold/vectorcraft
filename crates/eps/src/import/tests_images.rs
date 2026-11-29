@@ -388,8 +388,9 @@ fn ccitt_fax_data_in_the_program_ends_at_its_end_of_block() {
         file.extend(fax_data(&rows, k, eol, aligned));
         file.extend_from_slice(b"\ngrestore 1 0 0 setrgbcolor 50 50 10 10 rectfill\nshowpage\n%%EOF\n");
         let r = import(&file).unwrap();
-        let alpha: Vec<bool> = pixels(&r, 70, 7).iter().map(|p| p[3] == 255).collect();
-        assert_eq!(alpha, rows.concat(), "{params}");
+        // Black where it paints, in the grayscale image the fill color colorizes.
+        let painted: Vec<bool> = pixels(&r, 70, 7).iter().map(|p| p[0] == 0).collect();
+        assert_eq!(painted, rows.concat(), "{params}");
         assert!(all(&r.document).iter().any(|n| matches!(n.kind, NodeKind::Path { .. })), "the rectangle after the data is drawn: {params}");
     }
 }
@@ -600,9 +601,9 @@ fn an_image_over_the_pixel_cap_is_read_at_a_lower_resolution() {
     let corner = im.xf * kurbo::Point::new(4500.0, 4000.0);
     let origin = im.xf * kurbo::Point::ZERO;
     assert!(((corner - origin).x.abs() - 90.0).abs() < 1e-6 && ((corner - origin).y.abs() - 80.0).abs() < 1e-6, "{:?}", im.xf);
-    // Left half painted, right half clear.
-    assert_eq!(pixel(&r.document, 100, 2000)[3], 255);
-    assert_eq!(pixel(&r.document, 4400, 2000)[3], 0);
+    // Left half painted (black in the grayscale image the fill color colorizes), right half not.
+    assert_eq!(pixel(&r.document, 100, 2000)[0], 0);
+    assert_eq!(pixel(&r.document, 4400, 2000)[0], 255);
 }
 
 /// An image over the pixel cap whose samples are more data than the reader holds (9500 × 9500
@@ -727,4 +728,68 @@ fn a_jpeg_with_a_huge_header_is_refused_before_it_is_decoded() {
     )))
     .unwrap_err();
     assert!(e.contains("too large"), "{e}");
+}
+
+/// The gray samples of image `n` (a grayscale PNG), row by row.
+fn gray_samples(r: &crate::Imported, n: &Node) -> Vec<u8> {
+    let img = craft_image_codecs::decode(&blob(r, n).bytes).expect("an image");
+    assert_eq!(img.layout(), craft_image_codecs::ChannelLayout::Gray, "a grayscale image");
+    img.into_data()
+}
+
+/// An image mask painted in a solid color comes in as a grayscale image of what it paints (black,
+/// the rest white) colorized by that color, as the PDF and `.ai` readers open one: the paint a fill
+/// in the same color gets, so a spot ink stays a spot ink (at its tint) and the overprint in force
+/// goes with it. It came in as an RGBA image with the color written into its pixels, which Fill
+/// and Recolor Artwork couldn't reach and which printed in process inks.
+#[test]
+fn an_image_mask_comes_in_colorized_by_the_color_that_paints_it() {
+    let spot = "[/Separation (PMS 185 C) /DeviceCMYK {dup 0 exch dup 0.8 mul exch 0 exch}] setcolorspace";
+    let (full, half) = (format!("{spot} 1 setcolor"), format!("{spot} 0.5 setcolor"));
+    for (color, overprint) in [("0 setgray", false), ("1 0 0 setrgbcolor", false), ("0 1 1 0 setcmykcolor", true), (&*full, true), (&*half, false)] {
+        // 8 × 2, its 1 bits painted: 1100 0011 / 0011 1100.
+        let r = read(&format!(
+            "{color} {overprint} setoverprint gsave 10 10 translate 80 20 scale 8 2 true [8 0 0 -2 0 2] <c33c> imagemask grestore \
+             0 0 10 10 rectfill"
+        ));
+        let image = first_image(&r);
+        let rect = all(&r.document).into_iter().find(|n| matches!(n.kind, NodeKind::Path { .. })).expect("the rectangle");
+        assert_eq!(image.extras().colorize.as_deref(), super::tests::fill(&rect), "{color}");
+        assert_eq!(image.extras().colorize_overprint, overprint, "{color}");
+        assert_eq!(gray_samples(&r, &image), [0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 255, 255], "{color}");
+    }
+    let r = read(&format!("{spot} 1 setcolor 8 1 true [8 0 0 1 0 0] <f0> imagemask"));
+    let image = first_image(&r);
+    assert!(matches!(image.extras().colorize.as_deref(), Some(vectorcraft_color::Paint::Solid { swatch: Some(s), .. }) if s == "PMS 185 C"));
+    assert!(r.document.swatch("PMS 185 C").is_some_and(|s| s.spot), "the ink is a spot swatch");
+}
+
+/// An image mask whose Decode array is [1 0] paints its 1 bits; one painted with a pattern, which
+/// isn't a color, still comes in with its pixels black where it paints and clear elsewhere.
+#[test]
+fn an_image_mask_paints_the_bits_its_decode_array_says() {
+    let r = read(
+        "0 1 1 0 setcmykcolor 8 1 scale << /ImageType 1 /Width 8 /Height 1 /BitsPerComponent 1 /ImageMatrix [8 0 0 1 0 0] /Decode [1 0] /DataSource <f0> >> imagemask",
+    );
+    let image = first_image(&r);
+    assert!(image.extras().colorize.is_some());
+    assert_eq!(gray_samples(&r, &image), [0, 0, 0, 0, 255, 255, 255, 255]);
+    let r = read(
+        "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 /PaintProc { pop 1 0 0 setrgbcolor 0 0 2 2 rectfill } >> \
+         matrix makepattern setpattern 8 1 scale 8 1 true [8 0 0 1 0 0] <f0> imagemask",
+    );
+    let image = first_image(&r);
+    assert_eq!(image.extras().colorize, None);
+    assert_eq!(pixels(&r, 8, 1).iter().map(|p| p[3]).collect::<Vec<_>>(), [255, 255, 255, 255, 0, 0, 0, 0]);
+}
+
+/// A 1-bit `image` isn't a mask: its white pixels paint white, so it comes in as it is, opaque
+/// and not colorized.
+#[test]
+fn a_one_bit_image_stays_an_opaque_image() {
+    let r = read("1 0 0 setrgbcolor 8 1 scale 8 1 1 [8 0 0 1 0 0] <f0> image");
+    let image = first_image(&r);
+    assert_eq!(image.extras().colorize, None);
+    let px = pixels(&r, 8, 1);
+    assert_eq!((px[0], px[7]), ([255, 255, 255, 255], [0, 0, 0, 255]));
 }

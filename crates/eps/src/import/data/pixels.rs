@@ -84,6 +84,9 @@ pub(super) struct Pixels {
     pub(super) rgba: Vec<u8>,
     /// A CMYK image's ink amounts: C, M, Y and K bytes a pixel, 0 is no ink.
     pub(super) inks: Option<Vec<u8>>,
+    /// An image mask's solid paint: its pixels are then gray, black where it paints and white
+    /// elsewhere, and the paint colorizes them.
+    pub(super) colorize: Option<vectorcraft_color::Paint>,
     pub(super) matrix: Affine,
 }
 
