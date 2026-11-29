@@ -120,6 +120,8 @@ impl Session {
             proof_setup_saves: 0,
             script_data_dir: None,
             plugin_output: None,
+            plugin_checked: Vec::new(),
+            plugin_calling: None,
             plugin_install_approval: None,
             plugin_grants_from_requests: false,
             recent_urls: vec![],
@@ -189,6 +191,7 @@ impl Session {
             script_high_water: Default::default(),
             script_in_run: false,
             script_unfenced: None,
+            window_views: vec![],
             script_copy_first: cfg!(target_arch = "wasm32"),
         }
     }

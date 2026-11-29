@@ -181,6 +181,34 @@ fn global_edit_starting_closes_the_quick_action_options() {
     assert!(!panel.app().ui.properties_panel.global_edit_open && !panel.shows(&results), "the options stay closed once Global Edit stops");
 }
 
+/// The Global Edit Options are two groups, Match and On Artboards, and the Results line: the On Artboards caption is a
+/// stack gap below the Size option, and the Results line a stack gap below Include Objects On Canvas.
+#[test]
+fn global_edit_options_groups_are_a_stack_gap_apart() {
+    use craft::ui::contract::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let stack = std::rc::Rc::new(std::cell::Cell::new(0.0));
+    let seen = std::rc::Rc::clone(&stack);
+    craft::ui::testing::Fixture::new(move |ui| seen.set(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.stack)).frame(vec![]);
+    let stack = stack.get();
+    assert!(stack > 0.0, "the interface resolved its stack gap");
+    let mut app = new_app();
+    let a = rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+    rect(&mut app, 200.0, 20.0, 40.0, 40.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, super::appearance_section::global_edit_row);
+    panel.click("Global Edit Options");
+    let results = global_edit_results(2);
+    assert!(panel.shows(&results), "the options open");
+    let size = panel.rect_role("Size", Role::CHECK_BOX);
+    let caption = panel.rect_role("On Artboards", Role::LABEL);
+    let canvas = panel.rect_role("Include Objects On Canvas", Role::CHECK_BOX);
+    let line = panel.rect(&results);
+    let (above, below) = (caption.top() - size.bottom(), line.top() - canvas.bottom());
+    assert!(above >= stack - 0.5, "On Artboards is {above} below Size, under the stack gap {stack}");
+    assert!(below >= stack - 0.5, "Results is {below} below the last option, under the stack gap {stack}");
+}
+
 /// The options' Results count is found once per document revision, options and selected
 /// object, not every frame; another selected object or other options find it again.
 #[test]
@@ -1056,6 +1084,37 @@ fn quick_actions_follow_the_selection() {
     }
 }
 
+/// The panel lists the Quick Actions once per change of what they depend on, not in every frame.
+#[test]
+fn quick_actions_are_listed_again_only_after_a_change() {
+    let mut app = new_app();
+    rect(&mut app, 10.0, 10.0, 40.0, 40.0);
+    rect(&mut app, 80.0, 10.0, 40.0, 40.0);
+    let ctx = crate::testing::ui_context();
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0)));
+    let mut time = 0.0;
+    let mut frame = |app: &mut VectorcraftApp| {
+        time += 0.05;
+        crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), screen_rect, ..Default::default() });
+    };
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    let lists = || QUICK_ACTION_LISTS.with(|n| n.get());
+    let shown = |app: &VectorcraftApp| app.ui.properties_panel.quick_actions.as_ref().map(|(_, a)| a.iter().map(|a| a.command).collect::<Vec<_>>());
+    assert!(shown(&app).is_some_and(|a| !a.contains(&"object.group")), "one object selected: no Group");
+    let before = lists();
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(lists() - before, 0, "frames with nothing changed list no Quick Actions");
+    app.run("select.all", json!({})).unwrap();
+    let before = lists();
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(lists() - before, 1, "a new selection lists them once");
+    assert!(shown(&app).is_some_and(|a| a.contains(&"object.group")), "two objects selected: Group");
+}
+
 /// A brushed stroke with a variable width: the Width Profile list lists only Uniform, which removes
 /// the profile.
 #[test]
@@ -1370,6 +1429,32 @@ fn one_effect_has_a_delete_icon_in_appearance() {
     panel.app().run("select.set", json!({"ids": [id, other]})).unwrap();
     panel.frame();
     assert!(!panel.shows(&name), "two objects");
+}
+
+#[test]
+fn properties_remove_effect_requires_the_whole_symbol_instance() {
+    let mut app = new_app();
+    let left = rect(&mut app, 20.0, 20.0, 20.0, 20.0);
+    let right = rect(&mut app, 60.0, 20.0, 20.0, 20.0);
+    let instance = app.run("symbol.new", json!({"type": "dynamic", "ids": [left, right]})).unwrap()["id"].clone();
+    let node = vectorcraft_doc::NodeId(instance.as_u64().unwrap());
+    app.run("effect.apply", json!({"ids": [instance], "effect": "stylize.dropShadow"})).unwrap();
+    app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let effects = |panel: &Panel| panel.app().session.active().unwrap().doc.node(node).unwrap().appearance.effects.len();
+    let depth = undo_depth(&panel.app());
+
+    assert_eq!(effects(&panel), 1);
+    panel.click("Remove Effect");
+    assert_eq!((effects(&panel), undo_depth(&panel.app())), (1, depth), "a part cannot remove the whole instance’s effect");
+    assert!(!panel.enabled("Remove Effect"));
+    assert!(panel.shows("Appearance panel"), "Appearance remains available for inspection");
+
+    panel.app().run("select.set", json!({"ids": [instance]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Remove Effect"));
+    panel.click("Remove Effect");
+    assert_eq!((effects(&panel), undo_depth(&panel.app())), (0, depth + 1));
 }
 
 /// A rectangle at 100, 100, 100 × 60 pt, selected, with `then` run on it, and the Transform
@@ -1873,4 +1958,48 @@ fn type_quick_actions_show_text_commands_and_create_outlines() {
     assert!(crate::panel_docking::visible(&panel.app(), retype), "Retype shows the Retype panel");
     panel.click("Retype");
     assert!(crate::panel_docking::visible(&panel.app(), retype), "a second click leaves it shown");
+}
+
+#[test]
+fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
+    use craft::ui::contract::Role;
+    use vectorcraft_doc::{LiveCorners, NodeId};
+    use vectorcraft_geom::shapes::CornerKind;
+
+    let mut app = new_app();
+    let id = app.run("shape.star", json!({"cx": 200, "cy": 150, "radius1": 80, "radius2": 40})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": id, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(420.0, 920.0));
+    panel.type_into("Corner Radius", "6");
+    let original = panel.app().session.active().unwrap().doc.clone();
+    let original_corners = LiveCorners::of(original.node(NodeId(id)).unwrap()).unwrap();
+    assert_eq!(original_corners.radius(2), 6.0);
+    assert_eq!(original_corners.kind(2), CornerKind::Round);
+    let undo = undo_depth(&panel.app());
+
+    panel.click_role("Corner", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    assert!(panel.app().session.active().unwrap().doc == original, "highlighting a kind leaves the star as it was");
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert!(panel.app().session.active().unwrap().doc == original);
+    assert_eq!(undo_depth(&panel.app()), undo);
+
+    panel.click_role("Corner", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    {
+        let app = panel.app();
+        let doc = &app.session.active().unwrap().doc;
+        let corners = LiveCorners::of(doc.node(NodeId(id)).unwrap()).unwrap();
+        assert_eq!(corners.kind(2), CornerKind::ALL[1]);
+        for corner in [0, 1, 3, 4, 5, 6, 7, 8, 9] {
+            assert_eq!(corners.kind(corner), original_corners.kind(corner));
+        }
+        assert_eq!(corners.radius(2), 6.0);
+        assert_eq!(undo_depth(&app), undo + 1);
+    }
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert!(panel.app().session.active().unwrap().doc == original);
 }
