@@ -360,6 +360,45 @@ fn flood_fill_color_keeps_the_current_fill_in_a_non_srgb_working_space() {
 }
 
 #[test]
+fn flood_fill_layer_name_limit_counts_characters_after_trimming() {
+    let mut app = boards();
+    click(&mut app, "Flood Fill Artboards…");
+    let id = host::dialog_id(&app);
+    host::set(&app, id, "layer", json!("é".repeat(256)));
+    assert!(!host::confirm(&app, id));
+    host::frame(&mut app);
+    assert!(app.any_dialog_open());
+    let name = "é".repeat(255);
+    host::set(&app, id, "layer", json!(format!("  {name}  ")));
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    assert!(!app.any_dialog_open());
+    assert_eq!(layer_names(&app)[0], name);
+}
+
+#[test]
+fn flood_fill_rejects_a_layer_with_a_clipping_mask_and_keeps_the_dialog_open() {
+    let mut app = boards();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let layer = app.session.doc().unwrap().doc.layers[0].id;
+    app.run("layer.clippingMask.toggle", json!({"id": layer.0})).unwrap();
+    assert!(app.session.doc().unwrap().doc.node(layer).unwrap().clips());
+    let name = app.session.doc().unwrap().doc.node(layer).unwrap().name.clone().unwrap();
+    click(&mut app, "Flood Fill Artboards…");
+    let id = host::dialog_id(&app);
+    host::set(&app, id, "layer", json!(format!("  {name}  ")));
+    assert!(!host::confirm(&app, id));
+    host::frame(&mut app);
+    assert!(app.any_dialog_open());
+    assert_eq!(host::read(&app, id, |f| f.text("layer").map(str::to_owned)), Some(format!("  {name}  ")));
+    host::set(&app, id, "layer", json!("Paper"));
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    assert!(!app.any_dialog_open());
+    assert_eq!(layer_names(&app)[0], "Paper");
+}
+
+#[test]
 fn flood_fill_opens_on_color_without_a_fill_and_needs_a_layer_name() {
     let mut app = boards();
     app.run("paint.setFill", json!({"none": true})).unwrap();

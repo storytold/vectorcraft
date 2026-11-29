@@ -52,15 +52,20 @@ pub fn menu() -> Vec<Node> {
 
 /// The rows of the Flood Fill Artboards dialog.
 fn flood_rows() -> Vec<Param> {
-    // Each choice opens on its first option.
-    let choice = |key: &str, label: &'static str, options: [(&str, &'static str); 2]| {
-        let default = options[0].0.to_string();
-        let options = options.iter().map(|&(id, text)| (id.to_string(), tl!(text).into())).collect();
-        Param::new(key, tl!(label), ParamKind::choice(options, Some(default)))
-    };
     vec![
-        choice("artboards", "Artboards:", [("active", "Active Artboard"), ("all", "All Artboards")]),
-        choice("fill", "Fill:", [("current", "Current Fill"), ("color", "Color")]),
+        Param::new(
+            "artboards",
+            tl!("Artboards:"),
+            ParamKind::choice(
+                vec![("active".into(), tl!("Active Artboard").into()), ("all".into(), tl!("All Artboards").into())],
+                Some("active".into()),
+            ),
+        ),
+        Param::new(
+            "fill",
+            tl!("Fill:"),
+            ParamKind::choice(vec![("current".into(), tl!("Current Fill").into()), ("color".into(), tl!("Color").into())], Some("current".into())),
+        ),
         Param::new("color", tl!("Color:"), ParamKind::color(Some(GRAY))).enabled_when("fill", "color"),
         Param::new("layer", tl!("Layer:"), ParamKind::text(FLOOD_LAYER)),
     ]
@@ -100,11 +105,28 @@ pub(crate) fn open_flood_fill(app: &mut VectorcraftApp) -> Result<Value, String>
         ("layer", FieldValue::Text(FLOOD_LAYER.into())),
         ("board", FieldValue::Int(board as i64)),
     ]);
-    super::dialogs::open(app, &FLOOD_SPEC, fields, |fields| {
-        let named = fields.text("layer").is_some_and(|name| !name.trim().is_empty());
+    let mut layer_clips = std::collections::HashMap::new();
+    if let Ok(st) = app.session.doc() {
+        for layer in st.doc.layers.iter().filter(|layer| layer.is_layer()) {
+            if let Some(name) = &layer.name {
+                layer_clips.entry(name.clone()).or_insert_with(|| layer.clips());
+            }
+        }
+    }
+    super::dialogs::open(app, &FLOOD_SPEC, fields, move |fields| {
+        let name = fields.text("layer").unwrap_or_default().trim();
+        let reason = if name.is_empty() {
+            Some(tl!("Name the layer."))
+        } else if name.chars().count() > 255 {
+            Some(tl!("Use at most 255 characters for the layer name."))
+        } else if layer_clips.get(name) == Some(&true) {
+            Some(tl!("The layer holds a clipping mask."))
+        } else {
+            None
+        };
         ParamDialog::new(FLOOD_FILL, tl!("Flood Fill Artboards"), flood_rows())
-            .ok_enabled(named)
-            .ok_reason(tl!("Name the layer.").into())
+            .ok_enabled(reason.is_none())
+            .ok_reason(reason.unwrap_or_default().into())
             .values(Bind::bound(fields))
             .previews(true)
     })

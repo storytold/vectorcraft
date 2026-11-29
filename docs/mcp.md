@@ -17515,12 +17515,13 @@ there is no step. → `{symbols: [name…], ids: [instance id…], skipped: [{la
 each artboard, painted with `color` and no stroke, as one undo step. `artboards` lists artboard indices (the active
 artboard by default), and `all: true` takes every artboard instead; the two can't be given together. `color` takes the
 colors the paint commands take (`#rrggbbaa` and `#rgba` are refused, as is a component too large to be finite); without it the rectangles take the current fill
-(in a preview, the fill the preview began with), and a current fill of None is an error. The rectangles go on top of the top-level layer named `layer` (`Flood Fill` by
-default, at most 255 characters), which is made at the bottom of the layers when the document has none. A layer that
+(in a Flood Fill preview, the fill the preview began with; in a batch step, the live fill after preceding steps), and a current fill of None is an error. The rectangles go on top of the top-level layer named `layer` (`Flood Fill` by
+default, trimmed and nonempty, at most 255 characters after trimming), which is made at the bottom of the layers when the document has none. A destination layer that holds a clipping mask is rejected before any edit. A layer that
 already exists keeps its lock and visibility. The rectangles are selected unless that layer is locked or hidden, and
 the current layer stays as it was. Null and values of the wrong type are errors; the command is refused while an
 opacity mask is edited. The desktop app's Flood Fill Artboards… dialog picks the active artboard or all of them, the
-current fill or a color, and the layer, and previews on the canvas. → `{ids: [rectangle id…], layer, created}`
+current fill or a color, and the layer, and previews on the canvas. The dialog disables OK for an empty or overlong
+trimmed layer name. → `{ids: [rectangle id…], layer, created}`
 
 ```json
 {"name":"run_command","arguments":{"command":"addon.document.floodFillArtboards","params":{}}}

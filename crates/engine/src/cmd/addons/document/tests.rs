@@ -279,6 +279,50 @@ fn flood_fill_reuses_its_layer_and_keeps_its_lock_and_visibility() {
 }
 
 #[test]
+fn flood_fill_in_a_batch_uses_the_fill_set_by_an_earlier_step() {
+    for none in [false, true] {
+        for preview in [false, true] {
+            let mut s = boards();
+            if none {
+                s.execute("paint.setFill", &json!({"none": true})).unwrap();
+            }
+            let green = vectorcraft_color::Paint::solid(vectorcraft_color::Color::from_hex("#00ff00").unwrap());
+            let params = json!({"commands": [
+                {"command": "paint.setFill", "params": {"color": "#00ff00"}},
+                {"command": FLOOD, "params": {}}
+            ]});
+            let r = if preview {
+                s.begin_interaction("Flood Fill Artboards").unwrap();
+                s.preview("command.batch", &params).unwrap();
+                let r = s.preview("command.batch", &params).unwrap();
+                s.commit_interaction().unwrap();
+                r
+            } else {
+                s.execute("command.batch", &params).unwrap()
+            };
+            let id = NodeId(r["results"][1]["ids"][0].as_u64().unwrap());
+            assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint(), green, "initial fill None: {none}, batch preview: {preview}");
+        }
+    }
+}
+
+#[test]
+fn flood_fill_rejects_a_destination_layer_with_a_clipping_mask_without_an_edit() {
+    let mut s = boards();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
+    assert!(s.doc().unwrap().doc.node(layer).unwrap().clips());
+    let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().selection.clone(), s.doc().unwrap().history.undo.len(), s.paint.clone());
+    let error = s.execute(FLOOD, &json!({"layer": "  Layer 1  "})).unwrap_err().to_string();
+    assert!(error.contains("destination layer holds a clipping mask"), "{error}");
+    let st = s.doc().unwrap();
+    assert_eq!(*st.doc, *before.0);
+    assert_eq!(st.selection, before.1);
+    assert_eq!(st.history.undo.len(), before.2);
+    assert_eq!(s.paint, before.3);
+}
+
+#[test]
 fn flood_fill_refuses_bad_params_and_a_none_fill() {
     let mut s = boards();
     let long = "x".repeat(256);

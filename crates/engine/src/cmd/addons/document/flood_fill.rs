@@ -37,9 +37,10 @@ pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> 
         None if all => (0..d.artboards.len()).collect(),
         None => vec![active_artboard(st)],
     };
-    // The current fill is the one an interaction in progress began with: a preview's selected
-    // rectangles may have given their color to the new-art paints since.
-    let current = st.interaction.as_ref().map_or(&s.paint.fill, |it| &it.paint.fill);
+    // In Flood Fill's own preview the current fill is the one the interaction began with: a
+    // preview's selected rectangles may have given their color to the new-art paints since. A
+    // batch step takes the live fill, as the steps before it left it.
+    let current = st.interaction.as_ref().filter(|_| s.previewing && s.batch_stash.is_none()).map_or(&s.paint.fill, |it| &it.paint.fill);
     let fill = match p.get("color") {
         Some(v) => Paint::solid(color_value(v).filter(finite).ok_or_else(|| bad(COMMAND, format!("bad color {v}")))?),
         None => match current {
@@ -60,10 +61,14 @@ pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> 
             name.to_string()
         }
     };
+    let found = d.layers.iter().find(|l| l.is_layer() && l.name.as_deref() == Some(name.as_str()));
+    if found.is_some_and(|l| l.clips()) {
+        return Err(bad(COMMAND, "the destination layer holds a clipping mask"));
+    }
+    let found = found.map(|l| l.id);
     let rects: Vec<_> = boards.iter().filter_map(|i| d.artboards.get(*i).map(|a| a.rect)).collect();
     let look = NewArt::plain(Appearance::basic(fill, Paint::None, 0.0));
     let (layer, created, ids) = s.edit("Flood Fill Artboards", |d, sel| {
-        let found = d.layers.iter().find(|l| l.is_layer() && l.name.as_deref() == Some(name.as_str())).map(|l| l.id);
         let (layer, created) = match found {
             Some(id) => (id, false),
             // A new layer goes below every other, so the rectangles stay behind the art.
