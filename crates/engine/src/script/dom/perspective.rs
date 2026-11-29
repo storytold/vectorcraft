@@ -34,10 +34,12 @@
 //!   files are not available yet.
 
 use serde_json::json;
-use vectorcraft_js::{Data, HostError, HostMember};
+use vectorcraft_js::{Data, HostError};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 
-use super::{Answer, MAX_TEXT_BYTES, arg, get, later, method, named, num, on_doc, startup_preset, text, this_doc, with_doc};
+use super::{
+    Answer, Described, MAX_TEXT_BYTES, arg, get, later, method, named, num, on_doc, returns, startup_preset, text, this_doc, typed, with_doc,
+};
 use crate::script::{Host, Link};
 
 type Result<T> = std::result::Result<T, HostError>;
@@ -84,10 +86,10 @@ fn plane_type(d: &Data) -> Result<Plane> {
     found.map(|(_, p)| *p).ok_or_else(|| HostError::Type("gridPlane must be a PerspectiveGridPlaneType value".into()))
 }
 
-/// The document `this` names and its perspective grid.
+/// The document `this` names and its perspective grid, without the objects attached to it.
 fn grid(h: &Host, a: &[Data]) -> Result<(super::Doc, PerspectiveGrid)> {
     let doc = this_doc(h, a)?;
-    Ok((doc, with_doc(h, doc, |_, st| PerspectiveGrid::effective(&st.doc))))
+    Ok((doc, with_doc(h, doc, |_, st| PerspectiveGrid::current(&st.doc))))
 }
 
 /// `showPerspectiveGrid()`: shows the document's grid (its default one when none was defined).
@@ -248,21 +250,24 @@ fn startup_presets(_: &Host, _: &[Data]) -> Answer {
 }
 
 /// The members this module adds to `Document`'s.
-pub(super) fn document_members(l: &Link) -> Vec<(String, HostMember)> {
+pub(super) fn document_members(l: &Link) -> Vec<Described> {
     let mut m = named(vec![
-        ("showPerspectiveGrid", method(l, show_grid)),
-        ("hidePerspectiveGrid", method(l, hide_grid)),
-        ("getPerspectiveActivePlane", method(l, active_plane)),
-        ("setActivePlane", method(l, set_active_plane)),
-        ("selectPerspectivePreset", method(l, select_preset)),
+        ("showPerspectiveGrid", method(l, show_grid), returns("boolean", &[])),
+        ("hidePerspectiveGrid", method(l, hide_grid), returns("boolean", &[])),
+        ("getPerspectiveActivePlane", method(l, active_plane), returns("PerspectiveGridPlaneType", &[])),
+        ("setActivePlane", method(l, set_active_plane), returns("boolean", &[("gridPlane", "PerspectiveGridPlaneType")])),
+        ("selectPerspectivePreset", method(l, select_preset), returns("boolean", &[("gridType", "PerspectiveGridType"), ("presetName", "string")])),
     ]);
     m.extend(["exportPerspectiveGridPreset", "importPerspectiveGridPreset"].into_iter().map(|n| later(l, "Document", n)));
     m
 }
 
 /// The members this module adds to `Application`'s.
-pub(super) fn application_members(l: &Link) -> Vec<(String, HostMember)> {
-    let mut m = named(vec![("getPresetSettings", method(l, preset_settings)), ("startupPresetsList", get(l, startup_presets))]);
+pub(super) fn application_members(l: &Link) -> Vec<Described> {
+    let mut m = named(vec![
+        ("getPresetSettings", method(l, preset_settings), returns("DocumentPreset", &[("preset", "string")])),
+        ("startupPresetsList", get(l, startup_presets), typed("Array")),
+    ]);
     let missing = ["saveWorkspace", "switchWorkspace", "deleteWorkspace", "resetWorkspace", "loadColorSettings", "showPresets"];
     m.extend(missing.into_iter().map(|n| later(l, "Application", n)));
     m
