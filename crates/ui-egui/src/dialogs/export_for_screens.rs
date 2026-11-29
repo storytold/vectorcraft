@@ -800,6 +800,11 @@ impl Shelf<'_> {
         }
         // A click picks the item it lands on as the lead; the checks alone say which items are selected.
         (lead.lead, lead.anchor) = (selection.lead, selection.anchor);
+        // Space on a selected item flips that item first and then the other selected items to the same value. The
+        // selection here is every checked item, so only the first item's flips are kept.
+        if let Some(&first) = picks.toggled.first() {
+            picks.toggled.retain(|key| *key == first);
+        }
         picks
     }
 }

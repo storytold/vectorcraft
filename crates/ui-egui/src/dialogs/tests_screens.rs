@@ -1734,3 +1734,23 @@ fn the_artboards_sit_in_a_framed_view_as_tall_as_the_pane_and_the_checked_ones_a
         assert_ne!(selected(&nodes), Some(true), "{boards} {view}: an artboard that is not checked is not selected");
     }
 }
+
+/// With two artboards checked, the arrow keys move to a checked one and, a frame later, Space unchecks only that one,
+/// in the grid and in the list.
+#[test]
+fn space_on_a_checked_artboard_flips_only_its_own_check() {
+    for (view, back) in [("grid", egui::Key::ArrowLeft), ("list", egui::Key::ArrowUp)] {
+        let (mut app, _) = app(3, false);
+        let mut w = Window::default();
+        w.names(&mut app);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        set(&mut app, "boards", json!([true, true, false]));
+        w.press(&mut app, "3  Artboard 3", Role::ListItem);
+        assert_eq!(field(&app, "boards"), json!([true, true, false]), "{view}: a click on the third artboard leaves the checks");
+        w.key(&mut app, back);
+        w.run(&mut app, vec![]);
+        w.key(&mut app, egui::Key::Space);
+        assert_eq!(field(&app, "boards"), json!([true, false, false]), "{view}: Space unchecks only the second artboard");
+    }
+}
