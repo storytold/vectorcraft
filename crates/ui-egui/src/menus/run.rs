@@ -738,7 +738,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             // Tab: hide the panels, the toolbars and the Control bar, or show what the last Tab
             // hid; the window's shell applies it in its next pass.
             Some(ctx) => {
-                let hidden = craft::ui::shell::chrome_state(&ctx, egui::ViewportId::ROOT).hidden;
+                let hidden = crate::panel_docking::tab_hidden(app);
                 request_chrome_toggle(&ctx, egui::ViewportId::ROOT, if hidden { ChromeToggle::ShowPanels } else { ChromeToggle::Panels });
                 Ok(json!(hidden))
             }
