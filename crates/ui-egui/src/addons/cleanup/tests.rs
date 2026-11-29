@@ -1,10 +1,8 @@
 use serde_json::json;
 use vectorcraft_engine::Session;
 
-use super::{ID, STATE, check, fix, show};
-use crate::panels::set_pstate;
-use crate::tests_labels::painted_text;
-use crate::{VectorcraftApp, menus};
+use super::{check, current, fix};
+use crate::VectorcraftApp;
 
 /// An app with a rectangle and a stray point (a path of one anchor), nothing selected.
 fn app() -> VectorcraftApp {
@@ -17,51 +15,34 @@ fn app() -> VectorcraftApp {
 }
 
 #[test]
-fn the_plugins_submenu_opens_the_panel_and_lists_the_tools() {
+fn check_lists_what_it_found_and_fix_clears_it() {
     let mut app = app();
-    let entries = menus::menu_entries(&app);
-    let under = |label: &str| entries.iter().find(|e| e.path == ["Object", "Plug-ins", "Artwork Cleanup"] && e.label == label);
-    let item = under("Document Health Check").expect("listed");
-    assert_eq!((item.command.as_deref(), &item.params), (Some("window.panel"), &json!({ "panel": ID })));
-    for (label, id) in [
-        ("Simplify Anchors (Keep Shape)…", "addon.cleanup.simplify"),
-        ("Rejoin Path Pieces…", "addon.cleanup.rejoin"),
-        ("Deep Ungroup…", "addon.cleanup.deepUngroup"),
-        ("Fix All Issues", "addon.cleanup.fix"),
-    ] {
-        assert_eq!(under(label).and_then(|e| e.command.as_deref()), Some(id), "{label}");
-    }
-    // Install Plug-in… still follows.
-    assert!(entries.iter().any(|e| e.path == ["Object", "Plug-ins"] && e.label == "Install Plug-in…"));
-    assert!(!crate::panel_docking::showing(&app.ui, ID));
-    menus::invoke(&mut app, "window.panel", item.params.clone());
-    assert!(crate::panel_docking::showing(&app.ui, ID), "the panel opens");
-    // The tools open their options first, as dialogs.
-    let (target, p) = menus::click_target("Deep Ungroup…", "addon.cleanup.deepUngroup", &json!({"includeClipGroups": false}));
-    assert_eq!((target.as_str(), &p["command"]), ("ui.paramDialog", &json!("addon.cleanup.deepUngroup")));
+    assert!(app.addon_panels.cleanup.is_none(), "nothing is listed before a check");
+    check(&mut app, None);
+    let uid = app.session.active().unwrap().uid;
+    let r = app.addon_panels.cleanup.clone().expect("the check's results");
+    assert_eq!(r.scope, "document");
+    assert_eq!((r.doc, r.rows.as_slice()), (uid, &[("strayPoints".to_string(), "Stray Points".to_string(), 1)][..]));
+
+    // Another document is active: the results are not its own, and come back with the first.
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    assert!(current(&app).is_none(), "another document's results are not shown");
+    assert!(app.session.set_active(0));
+    assert_eq!(current(&app).map(|r| r.doc), Some(uid), "the results stay with their document");
+
+    let steps = app.session.doc().unwrap().history.undo.len();
+    fix(&mut app, vec!["strayPoints".into()]);
+    let after = app.addon_panels.cleanup.clone().expect("the check after the fix");
+    assert!(after.rows.is_empty() && after.status.contains('1'), "{}", after.status);
+    assert_eq!(after.doc, uid);
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1, "one undo step");
 }
 
 #[test]
-fn check_lists_what_it_found_and_fix_clears_it() {
+fn a_fix_with_no_results_does_nothing() {
     let mut app = app();
-    let text = painted_text(&mut app, show);
-    assert!(text.contains("Check Document") && !text.contains("Stray Points"), "{text}");
-    let r = check(&mut app, None);
-    assert_eq!(r.scope, "document");
-    assert_eq!(r.rows, [("strayPoints".to_string(), "Stray Points".to_string(), 1)]);
-    let shown = r.clone();
-    let text = painted_text(&mut app, |app, ui| {
-        set_pstate(ui.ctx(), STATE, shown.clone());
-        show(app, ui);
-    });
-    assert!(text.contains("Stray Points") && text.contains("Fix Selected") && text.contains("Fix All"), "{text}");
     let steps = app.session.doc().unwrap().history.undo.len();
-    let after = fix(&mut app, &r, vec!["strayPoints".into()]);
-    assert!(after.rows.is_empty() && after.status.contains('1'), "{}", after.status);
-    assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1, "one undo step");
-    let text = painted_text(&mut app, |app, ui| {
-        set_pstate(ui.ctx(), STATE, after.clone());
-        show(app, ui);
-    });
-    assert!(text.contains("No issues found."), "{text}");
+    fix(&mut app, vec!["strayPoints".into()]);
+    assert!(app.addon_panels.cleanup.is_none());
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), steps, "nothing was fixed without a check");
 }

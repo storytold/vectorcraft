@@ -69,6 +69,8 @@ pub struct Brackets {
     arc: ArcPath,
     /// [`TextKind::path_span`].
     span: (f64, f64),
+    /// [`TextKind::path_text_start`]: below 0 when the type starts before an open path's start.
+    text_start: f64,
     /// The end bracket was placed (not the end of the path, or once round it).
     end_set: bool,
 }
@@ -88,7 +90,9 @@ impl Brackets {
         if !det.is_finite() || det.abs() < 1e-12 || arc.is_empty() {
             return None;
         }
-        Some(Self { id, xf: t.xf, arc, span: t.kind.path_span()?, end_set: end.is_some() })
+        let span = t.kind.path_span()?;
+        let text_start = t.kind.path_text_start().unwrap_or(span.0);
+        Some(Self { id, xf: t.xf, arc, span, text_start, end_set: end.is_some() })
     }
 
     /// Where bracket `b` stands, as a fraction of the path's length (past 1 round a closed path).
@@ -199,15 +203,23 @@ fn too_many(cx: &ToolContext) -> bool {
     cx.selection.objects.iter().filter(on_path).nth(MAX_OBJECTS).is_some()
 }
 
-/// The selected type on a path's bracket nearest `p` within [`HIT_PX`], and how far it is.
-fn bracket_at(cx: &ToolContext, p: Point) -> Option<(Brackets, Bracket, f64)> {
-    Brackets::of(cx)
-        .into_iter()
-        .filter_map(|b| {
+/// Of the brackets `all`, the one nearest `p` within [`HIT_PX`]: its index in `all`, which bracket
+/// it is, and how far it is.
+fn nearest(cx: &ToolContext, all: &[Brackets], p: Point) -> Option<(usize, Bracket, f64)> {
+    all.iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
             let (which, d) = b.hit(p, cx.zoom, cx.tol(HIT_PX))?;
-            Some((b, which, d))
+            Some((i, which, d))
         })
         .min_by(|a, b| a.2.total_cmp(&b.2))
+}
+
+/// The selected type on a path's bracket nearest `p` within [`HIT_PX`], and how far it is.
+fn bracket_at(cx: &ToolContext, p: Point) -> Option<(Brackets, Bracket, f64)> {
+    let mut all = Brackets::of(cx);
+    let (i, which, d) = nearest(cx, &all, p)?;
+    Some((all.swap_remove(i), which, d))
 }
 
 /// How far (document units) the bracket of the selected type on a path under `p` is from it; None
@@ -229,22 +241,34 @@ pub fn near_bracket(cx: &ToolContext, p: Point) -> bool {
 /// bracket and an in port sit side by side: the nearer takes the press)? For the Selection tool,
 /// which loads text from ports.
 pub fn over_bracket(cx: &ToolContext, p: Point) -> bool {
-    bracket_distance(cx, p).is_some_and(|d| crate::text::port_near(cx, p).is_none_or(|(_, _, port)| d <= port))
+    bracket_distance(cx, p).is_some_and(|d| beats_ports(cx, p, d))
 }
 
-/// The brackets of the selected type on a path, in their layer's colour: the one under `hover`
-/// thicker (the caller passes only a hover that would take the bracket), and while `drag` moves
-/// the centre bracket the line where the type lands.
-pub fn overlays(cx: &ToolContext, hover: Option<Point>, drag: Option<&BracketDrag>) -> Vec<Overlay> {
+/// Does a bracket `d` (document units) from `p` take a press there before any text port, being
+/// at least as near? The Selection tool's rule, which loads text from ports.
+pub fn beats_ports(cx: &ToolContext, p: Point, d: f64) -> bool {
+    crate::text::port_near(cx, p).is_none_or(|(_, _, port)| d <= port)
+}
+
+/// The brackets of the selected type on a path, in their layer's colour: the one nearest `hover`
+/// thicker when `takes(hover, its distance)` says a press there would take it (each tool its own
+/// rule: the Selection tool gives a nearer port the press, Direct Selection has no ports), and
+/// while `drag` moves the centre bracket the line where the type lands. The brackets' geometry is
+/// built once for both the hover and the drawing.
+pub fn overlays(cx: &ToolContext, hover: Option<Point>, takes: impl Fn(Point, f64) -> bool, drag: Option<&BracketDrag>) -> Vec<Overlay> {
     if too_many(cx) {
         return vec![];
     }
+    let all = Brackets::of(cx);
     let hot = match drag {
         Some(d) => Some((d.brackets.id, d.which)),
-        None => hover.and_then(|p| bracket_at(cx, p)).map(|(b, which, _)| (b.id, which)),
+        None => hover.and_then(|p| {
+            let (i, which, d) = nearest(cx, &all, p)?;
+            takes(p, d).then_some((all[i].id, which))
+        }),
     };
     let mut out = vec![];
-    for b in Brackets::of(cx) {
+    for b in &all {
         let color = cx.doc.layer_color(b.id);
         for which in Bracket::ALL {
             let width = if hot == Some((b.id, which)) { HOT_WIDTH } else { WIDTH };
@@ -320,9 +344,17 @@ impl BracketDrag {
         let params = self.params(cx, p, u, cmd);
         if self.which == Bracket::Centre {
             let (s, e) = self.brackets.span;
+            let closed = self.brackets.arc.is_closed();
             self.landing = params["start"].as_f64().map(|start| {
-                // The end the type will have: as proposed, else as far past the start as now.
-                let end = params["end"].as_f64().map_or(start + (e - s), |end| if end < start { end + 1.0 } else { end });
+                // The end the type will have: as proposed; else an open path's end, where type
+                // without an end of its own runs to; else round a closed path, as far past the
+                // start as now.
+                let end = match params["end"].as_f64() {
+                    Some(end) if end < start => end + 1.0,
+                    Some(end) => end,
+                    None if !closed => 1.0,
+                    None => start + (e - s),
+                };
                 (start, end, params.get("flip").is_some())
             });
         }
@@ -352,7 +384,13 @@ impl BracketDrag {
                     d -= d.round();
                 }
                 let place = |x: f64| if closed { x.rem_euclid(1.0) } else { x.clamp(0.0, 1.0) };
-                let start = place(s + d);
+                // Type that starts before an open path's start slides from there, and goes no
+                // further before the path than it was: both brackets stay where they are.
+                let lead = !closed && b.text_start < 0.0;
+                if lead {
+                    d = d.max(0.0);
+                }
+                let start = if lead { (b.text_start + d).min(1.0) } else { place(s + d) };
                 m.insert("start".into(), json!(start));
                 if b.end_set {
                     m.insert("end".into(), json!(if closed { place(e + d) } else { place(e + d).max(start) }));
@@ -420,7 +458,7 @@ mod tests {
         // Drawn over the type's side of the path, 22 px up and 6 px down, with feet pointing into
         // the span: the start one ends in an arrowhead, the end one in a bar; the centre bracket
         // carries a square handle at the top of its stem.
-        let o = overlays(&cx, None, None);
+        let o = overlays(&cx, None, |_, _| true, None);
         assert_eq!(o.len(), 4);
         let color = d.layer_color(id);
         let segments = |o: &Overlay| match o {
@@ -480,13 +518,13 @@ mod tests {
         };
         {
             let cx = cx(&d, &s, &p);
-            assert_eq!(overlays(&cx, None, None).len(), 40_000);
+            assert_eq!(overlays(&cx, None, |_, _| true, None).len(), 40_000);
             assert!(over_bracket(&cx, at) && BracketDrag::hit(&cx, &press).is_some());
             assert_eq!(tools(&cx), vec![(40_000, Cursor::PathBracket); 2]);
         }
         add(&mut d, &mut s, 1);
         let cx = cx(&d, &s, &p);
-        assert!(overlays(&cx, None, None).is_empty());
+        assert!(overlays(&cx, None, |_, _| true, None).is_empty());
         assert!(!over_bracket(&cx, at) && BracketDrag::hit(&cx, &press).is_none());
         for (n, cursor) in tools(&cx) {
             assert_eq!(n, 0);
@@ -563,17 +601,17 @@ mod tests {
         let cx = cx(&d, &s, &p);
         let widths =
             |o: &[Overlay]| o.iter().filter_map(|o| if let Overlay::Path { width, .. } = o { Some(*width) } else { None }).collect::<Vec<_>>();
-        assert_eq!(widths(&overlays(&cx, Some(Point::new(400.0, 290.0)), None)), [WIDTH, WIDTH, HOT_WIDTH, WIDTH]);
-        assert_eq!(widths(&overlays(&cx, Some(Point::new(220.0, 250.0)), None)), [WIDTH; 4]);
+        assert_eq!(widths(&overlays(&cx, Some(Point::new(400.0, 290.0)), |_, _| true, None)), [WIDTH, WIDTH, HOT_WIDTH, WIDTH]);
+        assert_eq!(widths(&overlays(&cx, Some(Point::new(220.0, 250.0)), |_, _| true, None)), [WIDTH; 4]);
         let mut d = BracketDrag::hit(&cx, &PointerEvent::new(PointerKind::Down, 280.0, 295.0)).unwrap();
         d.drag(&cx, Point::new(320.0, 295.0), false);
-        let o = overlays(&cx, None, Some(&d));
+        let o = overlays(&cx, None, |_, _| true, Some(&d));
         assert_eq!(widths(&o), [HOT_WIDTH, WIDTH, WIDTH, HOT_WIDTH, WIDTH], "the centre bracket and its handle stay hot");
         let Some(Overlay::Path { path, dashed: true, .. }) = o.last() else { panic!("a dashed landing line: {o:?}") };
         let b = vectorcraft_geom::kurbo::Shape::bounding_box(path);
         assert!((b.x0 - 200.0).abs() < 1e-6 && (b.x1 - 400.0).abs() < 1e-6 && (b.y0 - 290.0).abs() < 1e-6, "{b:?}");
         d.drag(&cx, Point::new(320.0, 330.0), false);
-        let o = overlays(&cx, None, Some(&d));
+        let o = overlays(&cx, None, |_, _| true, Some(&d));
         let Some(Overlay::Path { path, dashed: false, width, .. }) = o.last() else { panic!("a solid landing line: {o:?}") };
         assert_eq!(*width, HOT_WIDTH);
         assert!(vectorcraft_geom::kurbo::Shape::bounding_box(path).y0 > 300.0, "below the path: it flips");
@@ -712,9 +750,80 @@ mod tests {
         let v = preview(&out);
         let (start, end) = (v["start"].as_f64().unwrap(), v["end"].as_f64().unwrap());
         assert!(start.abs() < 1e-9 && (end - 0.15).abs() < 1e-9, "{v}");
-        let o = overlays(&cx, None, Some(&drag));
+        let o = overlays(&cx, None, |_, _| true, Some(&drag));
         let Some(Overlay::Path { path, .. }) = o.last() else { panic!("{o:?}") };
         let w = vectorcraft_geom::kurbo::Shape::bounding_box(path).width();
         assert!((w - 45.0).abs() < 1.0, "the line is {w} pt long, not the 45 pt the type will take");
+    }
+
+    /// On an open path, type without an end of its own runs to the path's end wherever it starts:
+    /// sliding it back leaves the landing line running to that end, not as far past the new start
+    /// as before.
+    #[test]
+    fn the_landing_line_runs_to_an_open_paths_end_when_the_type_has_no_end() {
+        let (d, id) = doc_with_path_type();
+        let s = selected(id);
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        // The centre bracket stands at x 280, midway between the start (160) and the path's end (400).
+        let mut drag = BracketDrag::hit(&cx, &PointerEvent::new(PointerKind::Down, 280.0, 295.0)).unwrap();
+        let out = drag.drag(&cx, Point::new(250.0, 295.0), false);
+        let v = preview(&out);
+        assert!((v["start"].as_f64().unwrap() - 0.1).abs() < 1e-9 && v.get("end").is_none(), "{v}");
+        let o = overlays(&cx, None, |_, _| true, Some(&drag));
+        let Some(Overlay::Path { path, .. }) = o.last() else { panic!("{o:?}") };
+        let b = vectorcraft_geom::kurbo::Shape::bounding_box(path);
+        assert!((b.x0 - 130.0).abs() < 1e-6 && (b.x1 - 400.0).abs() < 1e-6, "the line runs from the new start to the path's end: {b:?}");
+    }
+
+    /// Type that starts before its open path slides from where it starts, not from the path's start.
+    #[test]
+    fn dragging_the_center_bracket_slides_type_that_starts_before_the_path() {
+        let (mut d, id) = doc_with_path_type();
+        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind)
+            && let TextKind::OnPath { start, .. } = &mut t.kind
+        {
+            *start = -0.25;
+        }
+        let s = selected(id);
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        // The center bracket stands in the middle of the brackets (the start bracket at the path's start).
+        let v = preview(&drag(&cx, Point::new(250.0, 295.0), Point::new(280.0, 295.0), Mods::default())).clone();
+        assert!((v["start"].as_f64().unwrap() + 0.15).abs() < 1e-6, "{v}");
+        // Back past where it started: it stays there, and so does a placed end bracket.
+        let v = preview(&drag(&cx, Point::new(250.0, 295.0), Point::new(150.0, 295.0), Mods::default())).clone();
+        assert!((v["start"].as_f64().unwrap() + 0.25).abs() < 1e-6, "{v}");
+        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind)
+            && let TextKind::OnPath { end, .. } = &mut t.kind
+        {
+            *end = Some(0.5);
+        }
+        let ended = crate::testutil::cx(&d, &s, &p);
+        // The center bracket stands at 0.25 of the path, between the start bracket (0) and the end.
+        let v = preview(&drag(&ended, Point::new(175.0, 295.0), Point::new(130.0, 295.0), Mods::default())).clone();
+        assert!((v["start"].as_f64().unwrap() + 0.25).abs() < 1e-6 && (v["end"].as_f64().unwrap() - 0.5).abs() < 1e-6, "{v}");
+    }
+
+    /// When the pointer leaves the canvas (`hover_ended`), the bracket it hovered draws thin again,
+    /// in the Selection tool and in Direct Selection alike.
+    #[test]
+    fn the_hover_highlight_goes_when_the_hover_ends() {
+        let (d, id) = doc_with_path_type();
+        let s = selected(id);
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let hot = |o: &[Overlay]| o.iter().filter(|o| matches!(o, Overlay::Path { width, .. } if *width == HOT_WIDTH)).count();
+        let over_end = PointerEvent::new(PointerKind::Move, 400.0, 290.0);
+        let mut select = crate::select::SelectionTool::default();
+        select.pointer(&cx, &over_end);
+        assert_eq!(hot(&select.overlays(&cx)), 1, "Selection: the end bracket is hot");
+        select.hover_ended(&cx);
+        assert_eq!(hot(&select.overlays(&cx)), 0, "Selection: the highlight goes with the hover");
+        let mut direct = crate::direct::DirectSelectionTool::new(false);
+        direct.pointer(&cx, &over_end);
+        assert_eq!(hot(&direct.overlays(&cx)), 1, "Direct Selection: the end bracket is hot");
+        direct.hover_ended(&cx);
+        assert_eq!(hot(&direct.overlays(&cx)), 0, "Direct Selection: the highlight goes with the hover");
     }
 }
