@@ -916,7 +916,12 @@ fn draws_nothing(c: char) -> bool {
 /// declined (the message reaches the user). A live effect's other keys don't matter.
 pub fn decode(bytes: &[u8]) -> Result<Vec<OutObject>> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| Error::Output(format!("not JSON: {e}")))?;
-    decode_objects(&v, &[], &HashMap::new(), &[])
+    decode_value(&v)
+}
+
+/// [`decode`] of output already read as JSON.
+pub(crate) fn decode_value(v: &Value) -> Result<Vec<OutObject>> {
+    decode_objects(v, &[], &HashMap::new(), &[])
 }
 
 /// The objects of output `v`, or its decline; entries for `read_only` objects as

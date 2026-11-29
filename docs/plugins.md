@@ -1398,6 +1398,40 @@ For a **live effect**, the geometry of every returned object's `path` (their sub
 object's; the rest is ignored (the object keeps its own appearance). An empty list removes the geometry. A live effect
 that declares `paintOutput` returns painted pieces instead ([below](#painted-live-effects)).
 
+A live effect may also show an **overlay**: lines on the canvas beside its geometry, or instead of it, such as a
+preview of how a machine will work the object (a pen's path, a cutter's passes) or construction lines. They are for
+the eyes only: the canvas draws them above the artwork, and nothing exports, prints, measures or hit-tests them. The
+document doesn't hold them either: they are cached with the effect's result (`vectorcraft_plugins::overlay`). The canvas
+shows those of the frame on screen, from the runs that drawing it made: it never runs a plug-in for them, so a heavy
+document's overlays come with the render worker's frame, as its art does, and an object whose effect is
+[deferred](#live-effects-while-a-document-opens) shows none until the effect runs. They show where the canvas draws
+effects: not in Outline view nor in a layer whose Preview is off, but in a template layer, which stays in Preview,
+unless View › Hide Template hides it. The canvas shows the overlays of effects on paths
+and compound paths; effects on type, groups and symbols draw theirs nowhere yet, and an object with a [painted live
+effect](#painted-live-effects) shows none: its pieces are drawn as objects of their own, and a painted result can't carry an overlay. The cache keeps overlays of at most
+4,000,000 points in all, and starts over past them as it does past 512 results.
+
+```json
+{"objects": [...], "overlay": {"format": "f32-polylines", "data": "<base64>"}}
+```
+
+Without `objects`, the geometry stays as it was. The data is padded base64 (`=` only at its end) of little-endian
+binary, 4 bytes a coordinate:
+
+| Field | Type | Meaning |
+|---|---|---|
+| count | `u32` | lines, at most 100,000 |
+| each line: colour | 4 × `u8` | red, green, blue, alpha, not premultiplied |
+| width | `f32` | in points, 0–1,000; 0 is one pixel wide at any zoom |
+| n | `u32` | points, at least 2 |
+| points | n × 2 × `f32` | x, y in the geometry's coordinates, finite and within ±4,000,000 pt |
+
+An overlay holds at most 1,000,000 points, and nothing may follow its last line. An overlay that breaks a rule fails
+the run as a bad `objects` would: the geometry is drawn unchanged and `plugin.info` says why (`lastError`). The key
+needs no `api` level: hosts from before overlays ignore it, and there an effect that returns an overlay alone fails its
+run, which draws the geometry unchanged too. The canvas draws at most 100,000 points of overlays at a time, as it does
+for selection outlines.
+
 #### Painted live effects
 
 A live effect whose manifest has `"api": 2` and `"paintOutput": true` returns `{"objects": [...]}` too, but each entry
