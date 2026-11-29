@@ -17511,6 +17511,22 @@ there is no step. → `{symbols: [name…], ids: [instance id…], skipped: [{la
 {"name":"run_command","arguments":{"command":"addon.document.symbolsFromLayers","params":{"replace":true}}}
 ```
 
+`addon.document.floodFillArtboards {artboards?, all?, color?, layer?}` adds an editable rectangle exactly the size of
+each artboard, painted with `color` and no stroke, as one undo step. `artboards` lists artboard indices (the active
+artboard by default), and `all: true` takes every artboard instead; the two can't be given together. `color` takes the
+colors the paint commands take (`#rrggbbaa` and `#rgba` are refused); without it the rectangles take the current fill
+(in a preview, the fill the preview began with), and a current fill of None is an error. The rectangles go on top of the top-level layer named `layer` (`Flood Fill` by
+default, at most 255 characters), which is made at the bottom of the layers when the document has none. A layer that
+already exists keeps its lock and visibility. The rectangles are selected unless that layer is locked or hidden, and
+the current layer stays as it was. Null and values of the wrong type are errors; the command is refused while an
+opacity mask is edited. The desktop app's Flood Fill Artboards… dialog picks the active artboard or all of them, the
+current fill or a color, and the layer, and previews on the canvas. → `{ids: [rectangle id…], layer, created}`
+
+```json
+{"name":"run_command","arguments":{"command":"addon.document.floodFillArtboards","params":{}}}
+{"name":"run_command","arguments":{"command":"addon.document.floodFillArtboards","params":{"all":true,"color":"#f4e9d8","layer":"Paper"}}}
+```
+
 ## Packaging Tools add-on
 
 Packaging Tools is a built-in add-on for the dielines of boxes and other folded packaging. Its commands are

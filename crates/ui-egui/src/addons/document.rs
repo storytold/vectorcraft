@@ -3,15 +3,20 @@
 //! each layer's art replaced by an instance). Save a Timestamped Copy of a document never saved
 //! asks for the folder to put it in ([`save_copy`]). Export All Open Documents as PDF or SVG asks
 //! for the folder the copies go in ([`export_all`], #4920). Batch Trace Folder asks for the folder of
-//! images and then the folder the results go in ([`batch_trace`], #4921).
+//! images and then the folder the results go in ([`batch_trace`], #4921). Flood Fill Artboards…
+//! opens a dialog ([`open_flood_fill`]) that previews on the canvas and runs
+//! `addon.document.floodFillArtboards` on OK.
 
 use craft::host::{PickRequest, Picked};
 use craft::menu::Node;
+use craft::ui::contract::Bind;
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamDialog, ParamKind};
 use serde_json::{Value, json};
 
+use super::dialogs::Spec;
 use crate::VectorcraftApp;
 use crate::file_asks::{Owner, ask};
-use crate::menus::{Sep, cp};
+use crate::menus::{Sep, c, cp};
 
 /// Save a Timestamped Copy.
 pub const SAVE_COPY: &str = "addon.document.saveTimestampedCopy";
@@ -21,6 +26,14 @@ pub const EXPORT_ALL: &str = "addon.document.exportAllOpen";
 pub const BATCH_TRACE: &str = "addon.document.batchTraceFolder";
 /// New Symbols from Layers (Convert Layers to Symbols: with their art replaced by instances).
 const SYMBOLS: &str = "addon.document.symbolsFromLayers";
+/// Flood Fill Artboards.
+pub const FLOOD_FILL: &str = "addon.document.floodFillArtboards";
+/// The layer Flood Fill Artboards puts its rectangles on unless another is named.
+const FLOOD_LAYER: &str = "Flood Fill";
+/// The color the Flood Fill Artboards dialog opens with when the current fill is not a solid color.
+const GRAY: [f32; 3] = [0.5, 0.5, 0.5];
+
+static FLOOD_SPEC: Spec = Spec { command: FLOOD_FILL, params: flood_params, found: None };
 
 /// Object › Plug-ins › Document Tools.
 pub fn menu() -> Vec<Node> {
@@ -32,7 +45,71 @@ pub fn menu() -> Vec<Node> {
         Sep,
         cp("New Symbols from Layers", SYMBOLS, json!({})),
         cp("Convert Layers to Symbols", SYMBOLS, json!({ "replace": true })),
+        Sep,
+        c("Flood Fill Artboards…", FLOOD_FILL),
     ]
+}
+
+/// The rows of the Flood Fill Artboards dialog.
+fn flood_rows() -> Vec<Param> {
+    // Each choice opens on its first option.
+    let choice = |key: &str, label: &'static str, options: [(&str, &'static str); 2]| {
+        let default = options[0].0.to_string();
+        let options = options.iter().map(|&(id, text)| (id.to_string(), tl!(text).into())).collect();
+        Param::new(key, tl!(label), ParamKind::choice(options, Some(default)))
+    };
+    vec![
+        choice("artboards", "Artboards:", [("active", "Active Artboard"), ("all", "All Artboards")]),
+        choice("fill", "Fill:", [("current", "Current Fill"), ("color", "Color")]),
+        Param::new("color", tl!("Color:"), ParamKind::color(Some(GRAY))).enabled_when("fill", "color"),
+        Param::new("layer", tl!("Layer:"), ParamKind::text(FLOOD_LAYER)),
+    ]
+}
+
+/// `#rrggbb` of an sRGB color with components from 0 to 1.
+fn hex([r, g, b]: [f32; 3]) -> String {
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b))
+}
+
+/// Flood Fill Artboards' params from the dialog: every artboard or the one the dialog opened on (`board`, kept
+/// out of sight), the color only when Color is picked, and the layer named.
+fn flood_params(fields: &DialogFields) -> Value {
+    let mut p = match fields.text("artboards") {
+        Some("all") => json!({ "all": true }),
+        _ => json!({ "artboards": [fields.int("board").unwrap_or(0)] }),
+    };
+    if fields.text("fill") == Some("color") {
+        p["color"] = json!(hex(fields.color("color").unwrap_or(GRAY)));
+    }
+    p["layer"] = json!(fields.text("layer").unwrap_or(FLOOD_LAYER));
+    p
+}
+
+/// Opens Flood Fill Artboards' dialog on the active artboard and the current fill, or, when there is no fill, on
+/// Color with gray.
+pub(crate) fn open_flood_fill(app: &mut VectorcraftApp) -> Result<Value, String> {
+    let board = app.view().map_or(0, |v| v.artboard);
+    let fill = &app.session.paint.fill;
+    let color = fill.color().map_or(GRAY, |c| {
+        let [r, g, b, _] = c.to_rgba8(1.0);
+        [r, g, b].map(|v| f32::from(v) / 255.0)
+    });
+    let fields = DialogFields::from_pairs([
+        ("artboards", FieldValue::Text("active".into())),
+        ("fill", FieldValue::Text(if fill.is_none() { "color" } else { "current" }.into())),
+        ("color", FieldValue::Color(color)),
+        ("layer", FieldValue::Text(FLOOD_LAYER.into())),
+        ("board", FieldValue::Int(board as i64)),
+    ]);
+    super::dialogs::open(app, &FLOOD_SPEC, fields, |fields| {
+        let named = fields.text("layer").is_some_and(|name| !name.trim().is_empty());
+        ParamDialog::new(FLOOD_FILL, tl!("Flood Fill Artboards"), flood_rows())
+            .ok_enabled(named)
+            .ok_reason(tl!("Name the layer.").into())
+            .values(Bind::bound(fields))
+            .previews(true)
+    })
 }
 
 /// The params as an object, with the picked folder under `key`.

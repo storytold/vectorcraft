@@ -195,6 +195,137 @@ fn the_layers_highlighted_in_the_layers_panel_are_the_default() {
     assert_eq!((r["symbols"].clone(), r["skipped"].as_array().unwrap().len()), (json!(["Icons"]), 1));
 }
 
+const FLOOD: &str = "addon.document.floodFillArtboards";
+
+/// A document of three 100 × 80 artboards with one rectangle on `Layer 1`, and a red fill.
+fn boards() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80, "artboards": 3})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s
+}
+
+/// The children of the layer `id`.
+fn kids(s: &Session, id: u64) -> Vec<std::sync::Arc<vectorcraft_doc::Node>> {
+    s.doc().unwrap().doc.node(NodeId(id)).unwrap().children().unwrap().to_vec()
+}
+
+#[test]
+fn flood_fill_covers_the_active_artboard_on_a_new_layer_at_the_bottom() {
+    let mut s = boards();
+    let (current, steps) = (s.doc().unwrap().active_layer, s.doc().unwrap().history.undo.len());
+    let before = s.doc().unwrap().doc.clone();
+    let second = before.artboards[1].clone();
+    s.doc_mut().unwrap().active_artboard = Some(second.id);
+    let r = s.execute(FLOOD, &json!({})).unwrap();
+    assert_eq!(r["created"], json!(true), "{r}");
+    let st = s.doc().unwrap();
+    let layer = &st.doc.layers[0];
+    assert_eq!((layer.id.0, layer.name.as_deref()), (r["layer"].as_u64().unwrap(), Some("Flood Fill")), "a new layer below the others");
+    assert_eq!(st.doc.layers.len(), 2);
+    let rects = kids(&s, layer.id.0);
+    assert_eq!(rects.len(), 1);
+    let rect = &rects[0];
+    assert_eq!(r["ids"], json!([rect.id.0]));
+    assert_eq!(rect.geometric_bounds(), Some(second.rect), "exactly the active artboard");
+    assert!(matches!(&rect.kind, NodeKind::Path { live: Some(live), .. } if matches!(**live, vectorcraft_doc::LiveShape::Rectangle { .. })));
+    assert_eq!(rect.appearance.fill_paint(), s.paint.fill, "the current fill");
+    assert_eq!(rect.appearance.stroke_paint(), vectorcraft_color::Paint::None, "no stroke");
+    let st = s.doc().unwrap();
+    assert_eq!((st.selection.objects.clone(), st.active_layer), (vec![rect.id], current), "the rectangle is selected; the current layer stays");
+    assert_eq!(st.history.undo.len(), steps + 1, "one undo step");
+    assert_eq!(st.history.undo.last().unwrap().label, "Flood Fill Artboards");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(*s.doc().unwrap().doc, *before, "undo removes the layer and the rectangle");
+}
+
+#[test]
+fn flood_fill_reuses_its_layer_and_keeps_its_lock_and_visibility() {
+    let mut s = boards();
+    let layer = s.execute(FLOOD, &json!({})).unwrap()["layer"].as_u64().unwrap();
+    let first = s.doc().unwrap().doc.layers.iter().find(|l| l.name.as_deref() == Some("Layer 1")).unwrap().id.0;
+    let art = kids(&s, first)[0].id.0;
+    s.execute("select.set", &json!({"ids": [art]})).unwrap();
+    s.execute("layer.setProps", &json!({"id": layer, "locked": true})).unwrap();
+    let selected = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(selected.len(), 1);
+    let r = s.execute(FLOOD, &json!({"all": true, "color": "#00ff00"})).unwrap();
+    assert_eq!((r["created"].clone(), r["layer"].as_u64()), (json!(false), Some(layer)), "{r}");
+    let st = s.doc().unwrap();
+    let node = st.doc.node(NodeId(layer)).unwrap();
+    assert!(node.locked && node.visible, "the layer stays locked");
+    assert_eq!(st.doc.layers.len(), 2, "no second layer");
+    assert_eq!(st.selection.objects, selected, "art on a locked layer is not selected");
+    let rects = kids(&s, layer);
+    let added: Vec<_> = rects[1..].iter().map(|n| n.geometric_bounds().unwrap()).collect();
+    let artboards: Vec<_> = st.doc.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(added, artboards, "one rectangle per artboard, on top of the layer's art");
+    let green = vectorcraft_color::Paint::solid(vectorcraft_color::Color::from_hex("#00ff00").unwrap());
+    assert!(rects[1..].iter().all(|n| n.appearance.fill_paint() == green));
+    // Hidden: the layer stays hidden, and listed artboards are filled once each, in order.
+    s.execute("layer.setProps", &json!({"id": layer, "locked": false, "visible": false})).unwrap();
+    let r = s.execute(FLOOD, &json!({"artboards": [2, 0, 2]})).unwrap();
+    let bounds = |id: &Value| s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().geometric_bounds().unwrap();
+    let new: Vec<_> = r["ids"].as_array().unwrap().iter().map(bounds).collect();
+    assert_eq!(new, [artboards[0], artboards[2]]);
+    assert!(!s.doc().unwrap().doc.node(NodeId(layer)).unwrap().visible);
+    assert_eq!(s.doc().unwrap().selection.objects, selected, "art on a hidden layer is not selected");
+    // A layer named by `layer`, found or made.
+    let r = s.execute(FLOOD, &json!({"layer": "Layer 1", "color": {"c": 0, "m": 0, "y": 0, "k": 50}})).unwrap();
+    assert_eq!((r["created"].clone(), r["layer"].as_u64()), (json!(false), Some(first)));
+    let r = s.execute(FLOOD, &json!({"layer": "  Paper  "})).unwrap();
+    assert_eq!((r["created"].clone(), s.doc().unwrap().doc.layers[0].name.as_deref()), (json!(true), Some("Paper")));
+}
+
+#[test]
+fn flood_fill_refuses_bad_params_and_a_none_fill() {
+    let mut s = boards();
+    let long = "x".repeat(256);
+    for p in [
+        json!({"color": "#ff000080"}),
+        json!({"color": "red-ish"}),
+        json!({"color": null}),
+        json!({"artboards": [3]}),
+        json!({"artboards": []}),
+        json!({"artboards": null}),
+        json!({"artboards": [0.5]}),
+        json!({"all": null}),
+        json!({"all": "yes"}),
+        json!({"all": true, "artboards": [0]}),
+        json!({"layer": ""}),
+        json!({"layer": "   "}),
+        json!({"layer": 5}),
+        json!({"layer": null}),
+        json!({"layer": long}),
+    ] {
+        let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        assert!(s.execute(FLOOD, &p).is_err(), "{p}");
+        assert!(*s.doc().unwrap().doc == *before.0 && s.doc().unwrap().history.undo.len() == before.1, "{p} changed nothing");
+    }
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    let e = s.execute(FLOOD, &json!({})).unwrap_err().to_string();
+    assert!(e.contains("the current fill is None"), "{e}");
+    assert!(s.execute(FLOOD, &json!({"color": "#336699"})).is_ok(), "a given color needs no current fill");
+}
+
+/// With New Art Has Basic Appearance off, a preview in a color selects rectangles whose color the
+/// new-art fill takes; a later preview without `color` still uses the fill the interaction began with.
+#[test]
+fn flood_fill_previews_without_color_use_the_fill_the_interaction_began_with() {
+    let mut s = boards();
+    s.prefs.new_art_basic = false;
+    let red = s.paint.fill.clone();
+    s.begin_interaction("Flood Fill Artboards").unwrap();
+    s.preview(FLOOD, &json!({"color": "#0000ff"})).unwrap();
+    assert_ne!(s.paint.fill, red, "the previewed rectangles gave their color to the new-art fill");
+    let r = s.preview(FLOOD, &json!({})).unwrap();
+    s.commit_interaction().unwrap();
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    let fill = s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint();
+    assert_eq!(fill, red, "the fill the interaction began with, not the previewed color");
+}
+
 /// #4920: Export All Open Documents writes an SVG of each open document; a folder that can't be
 /// written lists every document in `failed`, and either way the active document stays active.
 #[test]

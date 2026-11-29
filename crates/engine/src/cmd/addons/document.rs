@@ -2,10 +2,12 @@
 //! the document named with the date and time through File › Save a Copy's save; New Symbols from
 //! Layers makes a symbol of each layer's art as New Symbol does; Export All Open Documents writes a
 //! copy of every open document to one folder as Save a Copy does (#4920); Batch Trace Folder traces
-//! each image of a folder and saves the results to another ([`batch_trace`], #4921). Its submenu
+//! each image of a folder and saves the results to another ([`batch_trace`], #4921); Flood Fill
+//! Artboards puts an artboard-sized rectangle on a layer of its own ([`flood_fill`]). Its submenu
 //! (Object › Plug-ins › Document Tools) is the UI's.
 
 mod batch_trace;
+mod flood_fill;
 #[cfg(test)]
 mod tests;
 
@@ -59,6 +61,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{layers?: [layer id…] (top-level layers; default: those highlighted in the Layers panel when two or more are, else every one), replace?: bool (false: the art stays; true: each layer's art is replaced by an instance of its symbol in the same place)} make one symbol of each layer's art as symbol.new makes one (registration in the centre), named after the layer (with a number added when a symbol has that name), as one undo step. Layers with no art are skipped, and with replace so are locked layers; with replace the instances are selected → {symbols: [name…], ids: [instance id…] (with replace), skipped: [{layer, name, reason: \"empty\"|\"locked\"}…]}",
             has_doc,
             symbols_from_layers
+        ),
+        cmd!(
+            "addon.document.floodFillArtboards",
+            "Flood Fill Artboards",
+            ["Object", "Plug-ins", "Document Tools"],
+            None,
+            "{artboards?: [index…] (default: the active artboard), all?: bool (true: every artboard; not with artboards), color?: color (\"#rrggbb\", {c,m,y,k}, … as the paint commands take, #rrggbbaa and #rgba refused; default: the current fill, in a preview the one the preview began with, an error when that is None), layer?: name (default: \"Flood Fill\"; at most 255 characters)} add an editable rectangle exactly the size of each artboard, painted with the color and no stroke, on top of the top-level layer of that name, made at the bottom of the layers when there is none. A layer that already exists keeps its lock and visibility; the rectangles are selected unless that layer is locked or hidden, and the current layer stays as it was. One undo step. Every value given is checked: null and values of the wrong type are errors. Refused while an opacity mask is edited → {ids: [rectangle id…], layer: layer id, created: bool (a new layer was made)}",
+            super::super::maskedit::outside_mask_editing,
+            flood_fill::flood_fill_artboards
         ),
     ]
 }

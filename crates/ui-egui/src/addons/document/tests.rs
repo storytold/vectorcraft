@@ -4,6 +4,8 @@ use serde_json::json;
 use vectorcraft_engine::Session;
 
 use super::{BATCH_TRACE, EXPORT_ALL, SAVE_COPY};
+use crate::addons::dialogs::tests as host;
+use crate::tests::panel_harness::Panel as Harness;
 use crate::tests::picks::{poll, scripted};
 use crate::{VectorcraftApp, menus};
 use craft::host::PickKind;
@@ -236,4 +238,110 @@ fn batch_trace_folder_asks_for_both_folders() {
     poll(&mut app, &ctx);
     assert_eq!(picker.requests().len(), asked + 1, "declining the source asks nothing more");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A window, a document of three 100 × 80 artboards with the second active, and a red fill.
+fn boards() -> VectorcraftApp {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 100, "height": 80, "artboards": 3})).unwrap();
+    app.sync_views();
+    if let Some(v) = app.view_mut() {
+        v.artboard = 1;
+    }
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app
+}
+
+/// The names of the document's top-level layers, bottom first.
+fn layer_names(app: &VectorcraftApp) -> Vec<String> {
+    app.session.doc().unwrap().doc.layers.iter().map(|l| l.display_name()).collect()
+}
+
+/// The bounds and fill of each object on the bottom layer.
+fn bottom_art(app: &VectorcraftApp) -> Vec<(vectorcraft_geom::Rect, vectorcraft_color::Paint)> {
+    let doc = &app.session.doc().unwrap().doc;
+    let art = doc.layers[0].children().map(|c| c.to_vec()).unwrap_or_default();
+    art.iter().map(|n| (n.geometric_bounds().unwrap(), n.appearance.fill_paint())).collect()
+}
+
+fn undo_len(app: &VectorcraftApp) -> usize {
+    app.session.doc().unwrap().history.undo.len()
+}
+
+#[test]
+fn flood_fill_typed_layer_name_previews_and_ok_applies_one_step() {
+    let app = boards();
+    let undo = undo_len(&app);
+    let artboard = app.session.doc().unwrap().doc.artboards[1].rect;
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Flood Fill Artboards…");
+    panel.frame();
+    panel.click("Layer");
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text("Paper");
+    panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+    panel.frame();
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::from_hex("#ff0000").unwrap());
+    {
+        let app = panel.app();
+        assert_eq!(layer_names(&app)[0], "Paper", "the preview makes the typed layer at the bottom");
+        assert_eq!(bottom_art(&app), [(artboard, red.clone())], "the active artboard, in the current fill");
+        assert_eq!(undo_len(&app), undo, "the preview is still temporary");
+    }
+    panel.click("OK");
+    panel.frame();
+    let app = panel.app();
+    assert!(!app.any_dialog_open());
+    assert_eq!(layer_names(&app), ["Paper", "Layer 1"]);
+    assert_eq!(bottom_art(&app), [(artboard, red)]);
+    assert_eq!(undo_len(&app), undo + 1, "one undo step");
+    assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Flood Fill Artboards");
+}
+
+#[test]
+fn flood_fill_cancel_rolls_the_preview_back() {
+    let app = boards();
+    let (undo, doc) = (undo_len(&app), app.session.doc().unwrap().doc.clone());
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Flood Fill Artboards…");
+    panel.frame();
+    assert_eq!(layer_names(&panel.app())[0], "Flood Fill", "previewed");
+    panel.click("Cancel");
+    panel.frame();
+    let app = panel.app();
+    assert!(!app.any_dialog_open());
+    assert_eq!((*app.session.doc().unwrap().doc == *doc, undo_len(&app)), (true, undo), "nothing kept");
+}
+
+#[test]
+fn flood_fill_all_artboards_in_a_chosen_color() {
+    let mut app = boards();
+    click(&mut app, "Flood Fill Artboards…");
+    let id = host::dialog_id(&app);
+    host::set(&app, id, "artboards", json!("all"));
+    assert_eq!(host::read(&app, id, |f| f.color("color")), Some([1.0, 0.0, 0.0]), "Color opens on the current fill's color");
+    host::set(&app, id, "fill", json!("color"));
+    host::set(&app, id, "color", json!([0.0, 0.0, 1.0]));
+    let params = host::read(&app, id, super::flood_params);
+    assert_eq!(params, json!({"all": true, "color": "#0000ff", "layer": "Flood Fill"}));
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    let blue = vectorcraft_color::Paint::solid(vectorcraft_color::Color::from_hex("#0000ff").unwrap());
+    let artboards: Vec<_> = app.session.doc().unwrap().doc.artboards.iter().map(|a| (a.rect, blue.clone())).collect();
+    assert_eq!(bottom_art(&app), artboards, "one rectangle per artboard, in the dialog's color");
+}
+
+#[test]
+fn flood_fill_opens_on_color_without_a_fill_and_needs_a_layer_name() {
+    let mut app = boards();
+    app.run("paint.setFill", json!({"none": true})).unwrap();
+    click(&mut app, "Flood Fill Artboards…");
+    let id = host::dialog_id(&app);
+    assert_eq!(host::read(&app, id, |f| f.text("fill").map(str::to_owned)), Some("color".to_owned()));
+    host::set(&app, id, "layer", json!("  "));
+    assert!(!host::confirm(&app, id), "OK is off without a layer name");
+    host::set(&app, id, "layer", json!("Back"));
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    assert_eq!(layer_names(&app)[0], "Back");
 }
