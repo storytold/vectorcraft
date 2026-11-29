@@ -6,6 +6,11 @@ pub use craft_nightly::BuildFlavor;
 
 pub const COMPILED: BuildFlavor = if cfg!(vectorcraft_nightly_v1) { BuildFlavor::NightlyV1 } else { BuildFlavor::Stable };
 
+/// An exact plain version query, before resolving any profile or environment paths.
+pub fn version_query(args: &[std::ffi::OsString]) -> bool {
+    matches!(args, [arg] if arg == "--version" || arg == "-V")
+}
+
 pub fn version(flavor: BuildFlavor, stable: &str) -> String {
     match flavor {
         BuildFlavor::Stable => stable.to_string(),
@@ -15,7 +20,15 @@ pub fn version(flavor: BuildFlavor, stable: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildFlavor, version};
+    use super::{BuildFlavor, version, version_query};
+
+    #[test]
+    fn plain_version_query_is_exact() {
+        assert!(version_query(&["--version".into()]));
+        assert!(version_query(&["-V".into()]));
+        assert!(!version_query(&["--".into(), "--version".into()]));
+        assert!(!version_query(&[]));
+    }
 
     #[test]
     fn version_labels_nightly_without_changing_stable() {

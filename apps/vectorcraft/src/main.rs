@@ -389,23 +389,31 @@ fn report_launch_profile_error(error: &str) {
     eprintln!("VectorCraft launch profile: {error}");
 }
 
+fn write_nightly_version() {
+    use std::io::Write as _;
+    let line = format!("VectorCraft {}\n", build_flavor::version(build_flavor::COMPILED, env!("VECTORCRAFT_BUILT_VERSION")));
+    let _ = std::io::stdout().write_all(line.as_bytes());
+}
+
 /// Selects the immutable launch profile before any startup service or side effect, and returns the
 /// arguments the rest of `main` reads. `None` means the process ends here (`--version` answered).
 fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     // The launch profile is decided before the logger, updates, fonts or any saved state.
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    // A plain nightly version query does not even need the OS home/data root to resolve.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && build_flavor::version_query(&argv) {
+        write_nightly_version();
+        return None;
+    }
     let early = launch_profile::prepare_launch(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
         report_launch_profile_error(&error.to_string());
         std::process::exit(2)
     });
-    // A nightly answers its version before process identity, IPC or any window: plain
-    // `--version`/`-V`, or the Launcher's `--launch-profile nightly-v1 --profile-root <dir>
-    // --version`. `craft_nightly::prepare_launch` skips root preparation for version queries.
+    // A launcher version query also exits before process identity, IPC or any window.
+    // `craft_nightly::prepare_launch` skips root preparation for version queries.
     // A stable build leaves the answer to `read_command_line`, exactly as before.
     if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {
-        use std::io::Write as _;
-        let line = format!("VectorCraft {}\n", build_flavor::version(build_flavor::COMPILED, env!("VECTORCRAFT_BUILT_VERSION")));
-        let _ = std::io::stdout().write_all(line.as_bytes());
+        write_nightly_version();
         return None;
     }
     let nightly = early.profile.is_nightly();
