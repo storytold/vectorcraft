@@ -362,19 +362,10 @@ fn quitting_waits_for_background_saves() {
 
 /// The status bar's texts in one headless frame.
 pub(super) fn status_bar_texts(app: &mut VectorcraftApp) -> Vec<String> {
-    fn texts(s: &egui::Shape, out: &mut Vec<String>) {
-        match s {
-            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-            _ => {}
-        }
-    }
     let ctx = crate::testing::ui_context();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::chrome::status_bar(app, ui));
     out.textures_delta.clear();
-    let mut v = vec![];
-    out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
-    v
+    crate::tests_labels::text_shapes(&out).into_iter().map(|(t, _)| t.galley.text().to_string()).collect()
 }
 
 #[test]

@@ -364,6 +364,12 @@ impl Panel {
         tree.keys().into_iter().any(|key| tree.role_of(key) == Some(Role::STATUS) && tree.name_of(key) == Some(text))
     }
 
+    /// Whether the latest frame shows a node of `role` named `name`, where nodes of other roles share the name.
+    pub(crate) fn shows_role(&self, name: &str, role: craft::ui::contract::Role) -> bool {
+        let tree = self.fixture.tree();
+        self.fixture.by_role(role).into_iter().any(|t| tree.name_of(t.node) == Some(name))
+    }
+
     /// Whether some of the control named `name` can be seen in the latest frame: inside its arena's clip and inside the
     /// window.
     pub(crate) fn in_view(&self, name: &str) -> bool {
@@ -391,14 +397,8 @@ impl Panel {
         let images = paint.textures_delta.set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |delta| (*id, delta.image.clone()))).collect();
         // The test reads the images; no renderer applies them.
         paint.textures_delta.clear();
-        let mut shapes = Vec::new();
-        let mut open: Vec<egui::Shape> = paint.shapes.into_iter().map(|clipped| clipped.shape).collect();
-        while let Some(shape) = open.pop() {
-            match shape {
-                egui::Shape::Vec(nested) => open.extend(nested),
-                shape => shapes.push(shape),
-            }
-        }
+        // Last painted first.
+        let shapes = crate::tests_labels::flat_painted_shapes(&paint.shapes).into_iter().rev().collect();
         (shapes, images)
     }
 

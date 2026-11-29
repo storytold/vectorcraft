@@ -403,6 +403,8 @@ impl Session {
             fuel: super::DEFAULT_FUEL,
             locale,
             answers: Vec::new(),
+            module: false,
+            actions: Vec::new(),
         };
         self.script_palettes.starting = Some(queued);
         let r = self.script_start(request);
