@@ -9,6 +9,102 @@ fn app() -> VectorcraftApp {
     app
 }
 
+#[test]
+fn unchanged_normal_brush_approval_keeps_the_document_and_undo_history_exact() {
+    use crate::tests::panel_harness::Panel;
+
+    for name in ["6 pt. Flat", "Bristle Round", "Confetti", "Arrow", "Diamonds"] {
+        let mut app = app();
+        let params = if name == "Arrow" { json!({"width": 100.25}) } else { json!({}) };
+        // Establish a saved library before testing a normal approval of an existing brush.
+        app.run("brush.options", json!({"name": name, "params": params})).unwrap();
+        let brush = app.run("brush.get", json!({"name": name})).unwrap();
+        let document = app.session.active().unwrap().doc.clone();
+        let revision = app.session.active().unwrap().revision;
+        let undo = app.session.active().unwrap().history.undo.len();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(vec2(1200.0, 1200.0));
+        panel.app().run("ui.brushOptions", json!({"name": name})).unwrap();
+        panel.frame();
+        panel.click("OK");
+        panel.frame();
+        panel.frame();
+        assert!(!is_open(&panel.app()), "the unchanged {name} dialog closes normally");
+        assert_eq!(panel.app().run("brush.get", json!({"name": name})).unwrap(), brush);
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc, document, "unchanged {name} approval preserves the entire stored library");
+        assert_eq!(st.revision, revision);
+        assert_eq!(st.history.undo.len(), undo, "unchanged {name} approval adds no Undo step");
+    }
+}
+
+#[test]
+fn brush_automation_approval_skips_noop_but_saves_changed_options_in_one_step() {
+    let mut app = app();
+    app.run("brush.options", json!({"name": "Arrow", "params": {"width": 100.25}})).unwrap();
+    let original = app.session.active().unwrap().doc.clone();
+    let revision = app.session.active().unwrap().revision;
+    let undo = app.session.active().unwrap().history.undo.len();
+    open(&mut app, "Arrow");
+    confirm(&mut app).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, original);
+    assert_eq!(app.session.active().unwrap().revision, revision);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    for name in [" Arrow ", ""] {
+        open(&mut app, "Arrow");
+        set(&mut app, json!({"name": name}));
+        confirm(&mut app).unwrap();
+        assert_eq!(app.session.active().unwrap().doc, original, "a command-equivalent name does not rewrite the brush");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    }
+    open(&mut app, "Arrow");
+    set(&mut app, json!({"width": 110.25}));
+    confirm(&mut app).unwrap();
+    assert_eq!(app.run("brush.get", json!({"name": "Arrow"})).unwrap()["width"], json!(110.25));
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().doc, original);
+}
+
+#[test]
+fn normal_brush_rename_still_saves_and_a_deleted_brush_still_refuses_approval() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let mut app = app();
+    app.run("brush.options", json!({"name": "Arrow", "params": {}})).unwrap();
+    let original = app.session.active().unwrap().doc.clone();
+    let undo = app.session.active().unwrap().history.undo.len();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+    panel.app().run("ui.brushOptions", json!({"name": "Arrow"})).unwrap();
+    panel.frame();
+    panel.click_role("Name", Role::TEXT_INPUT);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("Renamed Arrow");
+    panel.key(Key::Tab, Modifiers::NONE);
+    panel.click("OK");
+    panel.frame();
+    panel.frame();
+    assert!(!is_open(&panel.app()));
+    assert!(panel.app().run("brush.get", json!({"name": "Renamed Arrow"})).is_ok());
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(panel.app().session.active().unwrap().doc, original);
+
+    open(&mut panel.app(), "Arrow");
+    panel.app().run("brush.delete", json!({"name": "Arrow"})).unwrap();
+    let deleted = panel.app().session.active().unwrap().doc.clone();
+    let undo = panel.app().session.active().unwrap().history.undo.len();
+    assert!(confirm(&mut panel.app()).unwrap_err().contains("no brush named"));
+    assert!(is_open(&panel.app()), "the stale unchanged dialog reports its normal error");
+    assert_eq!(panel.app().session.active().unwrap().doc, deleted);
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+    cancel(&mut panel.app());
+}
+
 fn ctx(app: &VectorcraftApp) -> egui::Context {
     app.ui_ctx.clone().expect("the test app has a context")
 }
@@ -264,6 +360,52 @@ fn canceled_pattern_scale_edits_do_not_reach_the_brush() {
     assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
     panel.app().run("edit.undo", json!({})).unwrap();
     assert_eq!(panel.app().run("brush.get", json!({"name": "Diamonds"})).unwrap(), original);
+}
+
+/// Bristle Brush Options' sliders: a held drag ended with Escape leaves the open dialog's field as it
+/// opened, and OK then leaves the brush as it was; a released drag is kept by OK.
+#[test]
+fn canceled_bristle_slider_drags_do_not_reach_the_brush() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    for (key, label, _) in BRISTLE {
+        let mut app = app();
+        let params = json!({"length": 150.0, "density": 50.0, "thickness": 50.0, "opacity": 50.0, "stiffness": 50.0});
+        app.run("brush.options", json!({"name": "Bristle Round", "params": params})).unwrap();
+        let original = app.run("brush.get", json!({"name": "Bristle Round"})).unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        let mut panel = Panel::new(app, draw_hosted_options);
+        panel.room(egui::vec2(1000.0, 1000.0));
+        open(&mut panel.app(), "Bristle Round");
+        panel.frame();
+        let initial = fields_of(&panel.app()).number(key).unwrap();
+        panel.drag_hold_role(label, Role::SLIDER, egui::vec2(40.0, 0.0));
+        assert_ne!(fields_of(&panel.app()).number(key), Some(initial), "the held drag previews another {key}");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.release();
+        assert!(is_open(&panel.app()));
+        assert_eq!(fields_of(&panel.app()).number(key), Some(initial), "the canceled drag restores the opening {key}");
+        panel.click("OK");
+        panel.frame();
+        assert!(!is_open(&panel.app()));
+        assert_eq!(panel.app().run("brush.get", json!({"name": "Bristle Round"})).unwrap(), original, "OK after a canceled {key} drag");
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+
+        open(&mut panel.app(), "Bristle Round");
+        panel.frame();
+        panel.drag_hold_role(label, Role::SLIDER, egui::vec2(40.0, 0.0));
+        panel.release();
+        let accepted = fields_of(&panel.app()).number(key).unwrap();
+        assert_ne!(accepted, initial);
+        panel.click("OK");
+        panel.frame();
+        assert_eq!(panel.app().run("brush.get", json!({"name": "Bristle Round"})).unwrap()[key], accepted);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(panel.app().run("brush.get", json!({"name": "Bristle Round"})).unwrap(), original);
+    }
 }
 
 /// What a step of the table expects at a JSON pointer of the saved brush.

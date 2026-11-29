@@ -59,7 +59,7 @@ pub(crate) const CONTROL_ROOM: egui::Vec2 = vec2(2200.0, 900.0);
 pub(crate) fn control_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>) -> Vec<(String, Rect)> {
     let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, CONTROL_ROOM)), events, ..Default::default() };
     let out = crate::testing::part_frame(app, ctx, raw, chrome::control_bar);
-    shapes_text(&out.shapes.iter().map(|c| c.shape.clone()).collect::<Vec<_>>())
+    shapes_text(&crate::tests_labels::flat_painted_shapes(&out.shapes))
 }
 
 pub(crate) fn click_control(app: &mut VectorcraftApp, ctx: &egui::Context, at: Pos2) {
@@ -74,7 +74,7 @@ fn canvas_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
     let raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
     let out = crate::testing::part_frame(app, ctx, raw, canvas::show);
-    shapes_text(&out.shapes.iter().map(|c| c.shape.clone()).collect::<Vec<_>>())
+    shapes_text(&crate::tests_labels::flat_painted_shapes(&out.shapes))
 }
 
 fn click_canvas(app: &mut VectorcraftApp, ctx: &egui::Context, at: Pos2, button: PointerButton) -> Vec<(String, Rect)> {
@@ -92,7 +92,7 @@ pub(crate) fn properties_frame(app: &mut VectorcraftApp, width: f32) -> Vec<(Str
         crate::panels::properties::show(app, ui);
     });
     out.textures_delta.clear();
-    shapes_text(&out.shapes.iter().map(|c| c.shape.clone()).collect::<Vec<_>>())
+    shapes_text(&crate::tests_labels::flat_painted_shapes(&out.shapes))
 }
 
 pub(crate) fn has(texts: &[(String, Rect)], label: &str) -> bool {
