@@ -3195,6 +3195,19 @@ fn a_heavy_filter_installs_once_the_user_agrees() {
     assert!(install(&mut s, DESATURATE).get("budget").is_none());
 }
 
+/// The refusal of a heavy filter names it as prompts show text: a right-to-left override in its
+/// name is escaped, so it can't reorder the message around it.
+#[test]
+fn a_heavy_filter_refusal_escapes_its_name() {
+    let mut s = session();
+    // The override as a JSON escape in the manifest.
+    let rlo = format!("\\u{:04X}", 0x202E);
+    let manifest = format!(r#"{{"id":"test.engine.heavy.name","name":"Route{rlo}txt.exe","version":"1","kind":"filter","budget":"heavy"}}"#);
+    let module = wat::parse_str(tpl::spinning(&manifest, 1, r#"{"objects":[]}"#)).unwrap();
+    let e = s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&module)})).unwrap_err().to_string();
+    assert!(e.contains("“Route\\u{202E}txt.exe” asks for a heavy budget"), "{e}");
+}
+
 /// A module that carries its manifest in a `vc_manifest` custom section is inspected and installed
 /// without any of its code running: its start function traps and its `vc_manifest` export loops.
 #[test]
@@ -7267,6 +7280,27 @@ fn placed_plugin_commands_are_listed_in_their_menu() {
         run(&mut s, "plugin.remove", json!({"id": id}));
     }
     assert!(listed(&s, &low(bee)).is_none());
+}
+
+/// `plugin.info`'s `manifest` gives each command's context menus in its `menu`, for a command
+/// placed in another menu and for one listed only in context menus.
+#[test]
+fn plugin_info_gives_a_command_s_context_menus() {
+    let mut s = session();
+    let id = "test.engine.place.context";
+    let commands = json!([
+        {"id": "low", "label": "Low", "menu": {"path": ["Select"], "context": [{"menu": "canvas", "when": "selection"}]}},
+        {"id": "tidy", "label": "Tidy", "menu": {"context": [{"menu": "layers", "when": "layerRow"}]}},
+        {"id": "keep", "label": "Keep"}
+    ]);
+    let manifest = format!(r#"{{"id":"{id}","name":"Ctx","api":2,"version":"1","kind":"filter","commands":{commands}}}"#);
+    install_wat(&mut s, &tpl::returning(&manifest, r#"{"objects":[]}"#));
+    let info = run(&mut s, "plugin.info", json!({"id": id}));
+    let shown = &info["manifest"]["commands"];
+    assert_eq!(shown[0]["menu"], json!({"path": ["Select"], "context": [{"menu": "canvas", "when": "selection"}]}), "{info}");
+    assert_eq!(shown[1]["menu"], json!({"context": [{"menu": "layers", "when": "layerRow"}]}), "{info}");
+    assert!(shown[2].get("menu").is_none(), "{info}");
+    run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
 /// A command run is journaled like any other, so an action records it with its parameters and

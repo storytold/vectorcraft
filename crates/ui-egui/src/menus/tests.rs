@@ -164,6 +164,29 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     assert_eq!(menu.toggled("Pixel Snapping Options…"), None);
 }
 
+/// A key press builds the menus' states again once: the frames after it, with no press, keep them.
+#[test]
+fn a_key_press_rebuilds_the_menus_once() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    let before = app.menus.rebuilds;
+    for _ in 0..3 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(app.menus.rebuilds, before, "idle frames keep the menus");
+    // F20 runs no command and changes nothing the menus show.
+    let press = |pressed| egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    app_frame(&mut app, &ctx, vec![press(true), press(false)]);
+    for _ in 0..4 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(app.menus.rebuilds, before + 1);
+}
+
 #[test]
 fn help_f1_opens_discover_without_a_document() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
@@ -1015,6 +1038,42 @@ fn app_with_a_rectangle() -> VectorcraftApp {
     app.run("file.new", json!({})).unwrap();
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     app
+}
+
+/// The in-window Edit menu draws Undo and Redo with the step's name, as the History panel lists it.
+#[test]
+fn the_edit_menu_draws_undo_and_redo_with_the_step_name() {
+    use crate::tests::panel_harness::Panel;
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut menu = Panel::new(app_with_a_rectangle(), draw);
+    menu.click("Edit");
+    assert!(menu.shows("Undo Rectangle"), "the Undo row names the step");
+    assert!(!menu.shows("Undo"), "no bare Undo row");
+    menu.click("Edit");
+    menu.app().run("edit.undo", json!({})).unwrap();
+    menu.click("Edit");
+    assert!(menu.shows("Redo Rectangle"), "the Redo row names the step");
+}
+
+/// The canvas context menu's Undo and Redo rows name the step, as the Edit menu's do.
+#[test]
+fn the_context_menu_names_the_undo_and_redo_step() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app_with_a_rectangle();
+    let labels = |app: &VectorcraftApp| {
+        let mut nodes = context_items(app);
+        crate::menus::shown_labels(app, &mut nodes);
+        command_rows(&nodes).into_iter().map(|(label, id, _)| (id.to_string(), label.to_string())).collect::<Vec<_>>()
+    };
+    let shown = labels(&app);
+    assert!(shown.contains(&("edit.undo".to_string(), "Undo Rectangle".to_string())), "{shown:?}");
+    app.run("edit.undo", json!({})).unwrap();
+    let shown = labels(&app);
+    assert!(shown.contains(&("edit.redo".to_string(), "Redo Rectangle".to_string())), "{shown:?}");
 }
 
 /// Edit › Undo and Edit › Redo name a step named after a style as the History panel lists it:
