@@ -1941,6 +1941,19 @@ fn the_costliest_inputs_stay_within_five_steps_a_byte() {
     }
 }
 
+/// Unclosed groups and blocks between control characters, ending in an unfinished `\u` escape:
+/// the case the property below found, kept as a fixed input.
+#[test]
+fn unclosed_groups_before_an_unfinished_escape_stay_within_five_steps_a_byte() {
+    let bytes: &[u8] = &[
+        1, 1, 32, 1, 48, 32, 33, 48, 33, 1, 33, 1, 35, 1, 35, 123, 35, 123, 32, 48, 40, 32, 35, 48, 1, 40, 32, 1, 40, 32, 32, 123, 35, 123, 32, 35,
+        32, 1, 35, 48, 58, 40, 40, 48, 91, 9, 32, 92, 124, 32, 27, 33, 33, 48, 58, 124, 33, 124, 32, 48, 41, 32, 32, 41, 32, 41, 93, 32, 32, 32, 32,
+        33, 32, 32, 32, 32, 27, 32, 32, 32, 32, 27, 32, 32, 32, 27, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 92, 117, 9, 1,
+    ];
+    let r = check("a.jsx", bytes, None, &Limits::default());
+    assert!(r.steps <= 5 * bytes.len() + 16, "{} steps for {} bytes", r.steps, bytes.len());
+}
+
 #[test]
 fn lists_stop_at_their_limits_and_echoes_are_cut() {
     let mut s = String::new();

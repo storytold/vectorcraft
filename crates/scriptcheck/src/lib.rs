@@ -240,7 +240,7 @@ fn settle<'l>(
     braced: &[analyze::Braced],
     mut known: analyze::Known,
 ) -> report::Acc<'l> {
-    if known.len() == 0 {
+    if !known.adds_to(declared) {
         return first;
     }
     let entries = pre.limits.entries;

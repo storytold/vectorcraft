@@ -65,6 +65,13 @@ impl Known {
         self.bound.len() + self.files.len().saturating_mul(2).saturating_sub(self.folders.len()) + usize::from(self.unsure)
     }
 
+    /// A scan of the file whose names are `declared` reads something more with what is known than
+    /// with nothing known: [`Known::unsure`] set by the file's own [`Declared::unsure`] changes
+    /// nothing, since that scan is unsure already.
+    pub fn adds_to(&self, declared: &Declared<'_>) -> bool {
+        self.len() > usize::from(self.unsure && declared.unsure)
+    }
+
     /// What `other` adds, up to [`crate::Limits::entries`] names of each kind: a name already
     /// bound keeps its chain. A name that holds a File or Folder object on both sides holds a Folder
     /// object only when both sides say so; otherwise it may hold a File object.
