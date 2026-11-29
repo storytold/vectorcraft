@@ -44,9 +44,9 @@ use super::{
     function, get, handle_of, item_of, method, named, num, on_doc, para_param, para_range, property, range_ref, resolve, span_of, styles_in, text,
     text_of, this_range, typename_of, usize_of, whole_span, with_doc,
 };
-use crate::script::dom::{Described, returns, typed};
 use crate::DocState;
 use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, style_attrs};
+use crate::script::dom::{Described, returns, typed};
 
 /// The error of a style object whose style is gone.
 pub const STALE_STYLE: &str = "Stale style";
