@@ -1,7 +1,7 @@
 //! Direct Selection picks several direction handles and drags them together (`path.moveHandles`).
 
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeId;
+use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::{Session, ViewInfo};
 use vectorcraft_geom::{Anchor, AnchorKind, Point};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
@@ -190,4 +190,23 @@ fn move_handles_checks_its_params() {
     s.execute("path.moveHandles", &json!({"handles": [h(2, "in"), h(2, "in")], "dx": 5, "dy": 0})).unwrap();
     near(anchor(&s, id, 2).h_in, Point::new(305.0, 140.0));
     assert_eq!(undo_len(&s), undo + 1);
+}
+
+/// A move by nothing that makes one path's smooth anchor a corner leaves a listed handle of a live
+/// rectangle, which needs no change, alone: the rectangle stays live.
+#[test]
+fn a_move_by_nothing_leaves_a_live_shape_that_needs_no_change_live() {
+    let (mut s, id) = session();
+    let rect = s.execute("shape.rectangle", &json!({"x": 500, "y": 400, "width": 100, "height": 60})).unwrap();
+    let rect = NodeId(rect["id"].as_u64().unwrap());
+    let live = |s: &Session| matches!(&s.doc().unwrap().doc.node(rect).unwrap().kind, NodeKind::Path { live: Some(_), .. });
+    assert!(live(&s), "shape.rectangle makes a live rectangle");
+    let handles = json!([
+        {"id": id.0, "anchor": 1, "which": "in"},
+        {"id": id.0, "anchor": 1, "which": "out"},
+        {"id": rect.0, "anchor": 0, "which": "out"}
+    ]);
+    s.execute("path.moveHandles", &json!({"handles": handles, "dx": 0, "dy": 0})).unwrap();
+    assert_eq!(anchor(&s, id, 1).kind, AnchorKind::Corner, "both handles listed make the smooth anchor a corner");
+    assert!(live(&s), "the rectangle's listed handle needed no change, so the rectangle stays live");
 }
