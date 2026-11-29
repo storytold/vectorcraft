@@ -364,6 +364,12 @@ impl Panel {
         tree.keys().into_iter().any(|key| tree.role_of(key) == Some(Role::STATUS) && tree.name_of(key) == Some(text))
     }
 
+    /// Whether the latest frame shows a node of `role` named `name`, where nodes of other roles share the name.
+    pub(crate) fn shows_role(&self, name: &str, role: craft::ui::contract::Role) -> bool {
+        let tree = self.fixture.tree();
+        self.fixture.by_role(role).into_iter().any(|t| tree.name_of(t.node) == Some(name))
+    }
+
     /// Whether some of the control named `name` can be seen in the latest frame: inside its arena's clip and inside the
     /// window.
     pub(crate) fn in_view(&self, name: &str) -> bool {
