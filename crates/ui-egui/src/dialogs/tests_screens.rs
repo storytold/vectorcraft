@@ -1670,3 +1670,67 @@ fn the_format_rows_fit_the_right_column_at_the_default_and_least_window_sizes() 
         }
     }
 }
+
+/// The items pane, in the grid and in the list, with one artboard and with many: the artboards sit in a sunken frame
+/// at least one and a half tiles or five rows tall, the view buttons and the prefix sit under the frame, and the checked
+/// artboards are the selected ones.
+#[test]
+fn the_artboards_sit_in_a_framed_view_as_tall_as_the_pane_and_the_checked_ones_are_selected() {
+    for (boards, view) in [(1, "grid"), (1, "list"), (12, "grid"), (12, "list")] {
+        let (mut app, _) = app(boards, false);
+        let mut w = Window::default();
+        w.run(&mut app, vec![]);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        let shown = |w: &mut Window, app: &mut VectorcraftApp| {
+            w.run(app, vec![]);
+            let out = w.run(app, vec![]);
+            let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            (out.shapes, nodes)
+        };
+        let rect = |n: &egui::accesskit::Node| {
+            n.bounds().map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
+        };
+        let (shapes, nodes) = shown(&mut w, &mut app);
+        let find = |label: &str, role: Role| {
+            nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label) && n.role() == role)
+                .and_then(|(_, n)| rect(n))
+                .unwrap_or_else(|| panic!("{view}: no {role:?} {label:?}"))
+        };
+        let pane = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Export for Screens") && matches!(n.role(), Role::ListBox | Role::List))
+            .and_then(|(_, n)| rect(n))
+            .unwrap_or_else(|| panic!("{boards} {view}: no items view"));
+        let clear = find("Clear Selection", Role::Button);
+        let tile = find("1  Artboard 1", Role::ListItem);
+        // The frame: a filled or outlined rectangle that holds the items view.
+        fn rects(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push(r.clone()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, out)),
+                _ => {}
+            }
+        }
+        let mut painted = Vec::new();
+        shapes.iter().for_each(|c| rects(&c.shape, &mut painted));
+        let near: Vec<_> = painted.iter().filter(|r| r.rect.expand(4.0).contains_rect(pane) && pane.expand(4.0).contains_rect(r.rect)).collect();
+        let framed = near.iter().any(|r| r.stroke.width > 0.0 || r.fill.a() > 0);
+        assert!(framed, "{boards} {view}: the items view at {pane:?} has a frame: {near:?}");
+        assert!(clear.top() >= pane.bottom(), "{boards} {view}: Clear Selection {clear:?} is under the items {pane:?}");
+        // One and a half tiles tall in the grid, five rows in the list, whatever the count of artboards.
+        let least = if view == "grid" { 1.5 } else { 5.0 } * tile.height();
+        assert!(pane.height() >= least, "{boards} {view}: the items view {pane:?} is at least {least} tall (an item is {tile:?})");
+        let selected = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)]| {
+            nodes.iter().find(|(_, n)| n.label() == Some("1  Artboard 1") && n.role() == Role::ListItem).and_then(|(_, n)| n.is_selected())
+        };
+        assert_eq!(selected(&nodes), Some(true), "{boards} {view}: the checked artboard is selected");
+        let mut off = vec![true; boards];
+        off[0] = false;
+        set(&mut app, "boards", json!(off));
+        let (_, nodes) = shown(&mut w, &mut app);
+        assert_ne!(selected(&nodes), Some(true), "{boards} {view}: an artboard that is not checked is not selected");
+    }
+}
