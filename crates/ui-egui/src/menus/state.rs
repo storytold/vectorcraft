@@ -153,13 +153,14 @@ pub(super) fn hidden_when_disabled(id: &str) -> bool {
 
 /// Menu items another item stands in for right now: Envelope Distort's Reset with Warp and Reset
 /// with Mesh take the place of Make with Warp and Make with Mesh while an envelope is selected.
-fn swapped_out(app: &VectorcraftApp, id: &str) -> bool {
+/// `why_off` answers [`why_off`] for Release's id.
+fn swapped_out(id: &str, why_off: &mut dyn FnMut(&str) -> Option<Option<String>>) -> bool {
     let reset = match id {
         "object.envelope.makeWithWarp" | "object.envelope.makeWithMesh" => false,
         "object.envelope.resetWithWarp" | "object.envelope.resetWithMesh" => true,
         _ => return false,
     };
-    enabled(app, "object.envelope.release") != reset
+    why_off("object.envelope.release").is_none() != reset
 }
 
 /// Menu items shown only with Preferences › Type › Show East Asian Options on: Type › Composite
@@ -173,16 +174,21 @@ fn east_asian_hidden(app: &VectorcraftApp, id: &str) -> bool {
 /// another stands in for ([`swapped_out`]) or an East Asian item with those options hidden
 /// ([`east_asian_hidden`]).
 pub fn shown_state(app: &VectorcraftApp, id: &str, p: &Value) -> Option<(bool, Option<bool>)> {
-    shown_state_with(app, id, p, &why_off(app, id))
+    shown_state_with(app, id, p, &mut |id| why_off(app, id))
 }
 
-/// [`shown_state`] from `why`, what [`why_off`] answered for `id`: a caller that also writes the reason a dimmed row
-/// gives runs the command's check once.
-pub(crate) fn shown_state_with(app: &VectorcraftApp, id: &str, p: &Value, why: &Option<Option<String>>) -> Option<(bool, Option<bool>)> {
-    let en = why.is_none()
+/// [`shown_state`] with `why_off` answering [`why_off`] for each command id it asks about: a caller that keeps the
+/// answers runs each command's check once.
+pub(crate) fn shown_state_with(
+    app: &VectorcraftApp,
+    id: &str,
+    p: &Value,
+    why_off: &mut dyn FnMut(&str) -> Option<Option<String>>,
+) -> Option<(bool, Option<bool>)> {
+    let en = why_off(id).is_none()
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
-    if (!en && hidden_when_disabled(id)) || swapped_out(app, id) || east_asian_hidden(app, id) {
+    if (!en && hidden_when_disabled(id)) || swapped_out(id, why_off) || east_asian_hidden(app, id) {
         return None;
     }
     Some((en, checked(app, id, p)))
