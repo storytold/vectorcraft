@@ -140,11 +140,18 @@ fn fill_ignores_explicit_counts() {
 }
 
 #[test]
-fn a_pixel_aligned_copy_keeps_the_requested_fractional_gap() {
-    let (mut s, id) = setup();
-    s.execute("object.setPixelAligned", &json!({"ids": [id], "on": true})).unwrap();
-    let r = s.execute(CMD, &json!({"rows": 1, "columns": 3, "gapX": 0.5})).unwrap();
-    let ids: Vec<u64> = r["ids"].as_array().unwrap().iter().map(|i| i.as_u64().unwrap()).collect();
-    assert_eq!(bounds(&s, ids[1]).0, 50.5);
-    assert_eq!(bounds(&s, ids[2]).0, 101.0);
+fn fractional_gaps_are_exact_except_for_pixel_aligned_objects_which_stay_on_the_grid() {
+    let gap = |aligned: bool| {
+        let (mut s, id) = setup();
+        if aligned {
+            s.execute("object.setPixelAligned", &json!({"ids": [id], "on": true})).unwrap();
+        }
+        let r = s.execute(CMD, &json!({"rows": 1, "columns": 2, "gapX": 0.5})).unwrap();
+        let ids: Vec<u64> = r["ids"].as_array().unwrap().iter().map(|i| i.as_u64().unwrap()).collect();
+        let (a, c) = (bounds(&s, ids[0]), bounds(&s, ids[1]));
+        (c.0 - a.2, c.0 - a.0)
+    };
+    assert!((gap(false).0 - 0.5).abs() < 1e-9);
+    let pitch = gap(true).1;
+    assert!((pitch - pitch.round()).abs() < 1e-9);
 }
