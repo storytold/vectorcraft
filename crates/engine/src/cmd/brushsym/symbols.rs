@@ -347,13 +347,8 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
     let dynamic = type_param(p, C)?;
     let pixel = pixel_grid_param(p, C)?;
     let new_name = str_param(p, "newName").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
-    if new_name.is_none() && export.is_none() && reg.is_none() && nine.is_none() && dynamic.is_none() {
-        match pixel {
-            None => return Err(bad(C, "pass newName, registration, exportType, nineSlice, type and/or alignToPixelGrid")),
-            // Align to Pixel Grid alone, already as asked: nothing changes and no undo step is added.
-            Some(on) if on == s.doc()?.doc.symbol_pixel_aligned(&name) => return Ok(options_json(&s.doc()?.doc, &name)),
-            Some(_) => {}
-        }
+    if new_name.is_none() && export.is_none() && reg.is_none() && nine.is_none() && dynamic.is_none() && pixel.is_none() {
+        return Err(bad(C, "pass newName, registration, exportType, nineSlice, type and/or alignToPixelGrid"));
     }
     if let Some(ref n) = new_name
         && n != &name
@@ -362,7 +357,8 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("a symbol named `{n}` already exists")));
     }
     let final_name = new_name.clone().unwrap_or_else(|| name.clone());
-    s.edit("Symbol Options", |d, _| {
+    // Values the symbol already has leave the document as it is, and no undo step is added.
+    crate::cmd::colorcmds::edit_if_changed(s, "Symbol Options", |before, d| {
         if let Some(ref n) = new_name
             && n != &name
         {
@@ -439,7 +435,7 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(on) = pixel {
             d.set_symbol_pixel_aligned(&final_name, on);
         }
-        Ok(())
+        Ok(((), before != &*d))
     })?;
     Ok(options_json(&s.doc()?.doc, &final_name))
 }
@@ -859,7 +855,8 @@ pub(super) fn symbol_replace(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(EngineError::Other("no symbol instances selected".into()));
     }
-    s.edit("Replace Symbol", |d, _| {
+    // Instances that already show the symbol leave the document as it is, and no undo step is added.
+    crate::cmd::colorcmds::edit_if_changed(s, "Replace Symbol", |before, d| {
         let new = natural_size(d, &name);
         for id in &ids {
             let (old, other) = match d.node(*id).map(|n| &n.kind) {
@@ -877,7 +874,7 @@ pub(super) fn symbol_replace(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         fit_overrides(d, &ids);
-        Ok(())
+        Ok(((), ids.iter().any(|id| before.node(*id) != d.node(*id))))
     })?;
     Ok(json!({ "ids": ids_json(&ids) }))
 }
