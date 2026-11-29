@@ -26,7 +26,7 @@
 //! true value for; every entry takes fuel.
 
 use crate::HostItem;
-use crate::builtins::{arg, constructor, data, method, native, pausable_method, put_at};
+use crate::builtins::{accessor_native, arg, constructor, data, method, native, pausable_method, put_at};
 use crate::heap::{CONFIGURABLE, Class, HIDDEN, NativeFn, NativeKind, OBJECT_BYTES, ObjId, Object, PROP_BYTES, Prop, key, string_bytes};
 use crate::interp::{Abrupt, ErrorType, Interp, JsResult, Pause};
 use crate::value::{Value, index_key};
@@ -49,37 +49,8 @@ impl Classes {
     }
 }
 
-/// The one key of the [`crate::Data`] object that stands for a `File` given to or by a member of a
-/// host class ([`crate::HostClass`]), with the file's path in the host's platform form as its value.
-/// A plain object a script made that carries the key is refused.
-pub const FILE_REF_KEY: &str = "\u{0}fileRef";
-
-/// The path of the `File` that `d` stands for ([`FILE_REF_KEY`]).
-pub fn file_ref_path(d: &crate::Data) -> Option<&str> {
-    let crate::Data::Object(items) = d else { return None };
-    match items.as_slice() {
-        [(k, crate::Data::String(path))] if k == FILE_REF_KEY => Some(path),
-        _ => None,
-    }
-}
-
 impl Interp {
-    /// The [`crate::Data`] for `id` when it is a `File` the `File` class made (its prototype is
-    /// `File.prototype` and it holds its path in its [`Class::FsEntry`]), as [`file_ref_path`] reads
-    /// it; `None` for any other object, one made with `Object.create(File.prototype)` included.
-    pub(crate) fn file_ref_of(&self, id: ObjId) -> JsResult<Option<crate::Data>> {
-        let Some(c) = &self.files else { return Ok(None) };
-        let o = self.object(id)?;
-        if o.proto != Some(c.file_proto) {
-            return Ok(None);
-        }
-        Ok(match &o.class {
-            Class::FsEntry(s) => Some(crate::Data::Object(vec![(FILE_REF_KEY.to_string(), crate::Data::String(s.to_rust_string()))])),
-            _ => None,
-        })
-    }
-
-    /// A new `File` for `path`, the path a [`file_ref_path`] value a host function gives back holds.
+    /// A new `File` for `path`, the path a [`crate::file_ref_path`] value a host function gives back holds.
     pub(crate) fn write_file_ref(&mut self, path: &str) -> JsResult<Value> {
         let Some(proto) = self.files.as_ref().map(|c| c.file_proto) else { return Err(self.type_error("File is not available")) };
         instance(self, proto, Value::str(path))
@@ -150,6 +121,20 @@ fn slot(i: &Interp, o: ObjId, name: &str) -> JsResult<Value> {
     })
 }
 
+/// The path of `id` when it is a `File`: an object whose prototype is `File.prototype` and whose
+/// path is in its [`Class::FsEntry`]. `None` for anything else, a `Folder` and an object made with
+/// `Object.create(File.prototype)` included.
+pub(crate) fn file_path(i: &Interp, id: ObjId) -> JsResult<Option<String>> {
+    let Some(c) = &i.files else { return Ok(None) };
+    if i.object(id)?.proto != Some(c.file_proto) {
+        return Ok(None);
+    }
+    Ok(own_path(i, id)?.and_then(|v| match v {
+        Value::String(s) => Some(s.to_rust_string()),
+        _ => None,
+    }))
+}
+
 fn set_slot(i: &mut Interp, o: ObjId, name: &str, value: Value) -> JsResult<()> {
     if let Value::String(s) = &value {
         i.rooted(std::slice::from_ref(&value), |i| i.reserve_heap(PROP_BYTES + string_bytes(s.len())))?;
@@ -191,6 +176,29 @@ fn parse(i: &mut Interp, x: &Value) -> JsResult<Value> {
 fn parse_text(i: &mut Interp, text: Value, platform: bool) -> JsResult<Value> {
     let current = classes(i)?.current;
     host(i, "parse", &[text, current, Value::Bool(platform)])
+}
+
+/// The platform path `x` names, as `File(x).fsName` gives it: for `XMPFile`
+/// ([`crate::xmp_classes`]).
+pub(crate) fn platform_path(i: &mut Interp, x: &Value) -> JsResult<Value> {
+    let p = parse(i, x)?;
+    i.rooted(std::slice::from_ref(&p), |i| field(i, &p, "fs"))
+}
+
+/// Calls the host function `name` with `args`, as `File` and `Folder` call theirs: for `XMPFile`.
+pub(crate) fn call_host(i: &mut Interp, name: &str, args: &[Value]) -> JsResult<Value> {
+    host(i, name, args)
+}
+
+/// The field `name` of a record a host function gave ([`field`]): for `XMPFile`.
+pub(crate) fn record_field(i: &mut Interp, v: &Value, name: &str) -> JsResult<Value> {
+    field(i, v, name)
+}
+
+/// The count of runs the realm has begun since `File` and `Folder` were added, or `None` without
+/// them: an `XMPFile` is open only in the run that opened it.
+pub(crate) fn run_count(i: &Interp) -> Option<f64> {
+    i.files.as_ref().map(|c| c.run)
 }
 
 fn parsed(i: &mut Interp, this: &Value, what: &str, name: &str) -> JsResult<Value> {
@@ -681,6 +689,7 @@ fn ask_pick(i: &mut Interp, kind: &'static str, me: Option<&Value>, prompt: &Val
         args: vec![Value::str(kind), prompt, Value::Bool(multi), start, types],
         keep: vec![Value::Bool(kind == "folder"), me.cloned().unwrap_or(Value::Null), filter.clone()],
         resume: picked,
+        failed: None,
     })
 }
 
@@ -1075,10 +1084,10 @@ places!(
 
 /// Defines the accessor `name` on `on`, not enumerable, as the help pages' objects have them.
 fn accessor(i: &mut Interp, on: ObjId, name: &'static str, get: NativeFn, set: Option<NativeFn>) -> JsResult<()> {
-    let g = native(i, name, get, 0, NativeKind::Plain, false)?;
+    let g = accessor_native(i, "get ", name, get, 0)?;
     i.rooted(&[Value::Object(g)], |i| {
         let s = match set {
-            Some(f) => Some(native(i, name, f, 1, NativeKind::Plain, false)?),
+            Some(f) => Some(accessor_native(i, "set ", name, f, 1)?),
             None => None,
         };
         i.define(on, key(name), Prop::Accessor { get: Some(g), set: s, flags: CONFIGURABLE })
@@ -1152,11 +1161,37 @@ fn folder_members(i: &mut Interp, ctor: ObjId, proto: ObjId) -> JsResult<()> {
 pub(crate) fn reset_current(i: &mut Interp) -> JsResult<()> {
     let Some(c) = i.files.as_mut() else { return Ok(()) };
     c.run += 1.0;
+    i.heap.reset_xmp_files();
     let start = host(i, "current", &[])?;
     if let Some(c) = i.files.as_mut() {
         c.current = start;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod xmp_run_tests {
+    use super::*;
+    use crate::heap::PropMap;
+
+    #[test]
+    fn a_failed_folder_reset_releases_native_xmp_buffers() {
+        let mut interp = Interp::new(crate::Options::default(), crate::Limits::default());
+        let host = interp.heap.alloc_object(Object::new(Class::Ordinary, None));
+        interp.files = Some(Classes { file_proto: host, folder_proto: host, host, current: Value::str("start"), run: 0.0 });
+        let mut fields = PropMap::default();
+        fields.insert(key("__vcXmpPacket"), Value::str("packet"));
+        fields.insert(key("__vcXmpPending"), Value::str("pending"));
+        fields.insert(key("__vcXmpPath"), Value::str("kept.xmp"));
+        let file = interp.heap.alloc_object(Object::new(Class::XmpFile(Box::new(fields)), None));
+        let result = interp.rooted(&[Value::Object(file)], reset_current);
+        assert!(result.is_err(), "the host has no current function");
+        assert_eq!(run_count(&interp), Some(1.0));
+        let Class::XmpFile(fields) = &interp.heap.object(file).unwrap().class else { panic!("native file") };
+        assert!(matches!(fields.get(&key("__vcXmpPacket")), Some(Value::Null)));
+        assert!(matches!(fields.get(&key("__vcXmpPending")), Some(Value::Undefined)));
+        assert!(matches!(fields.get(&key("__vcXmpPath")), Some(Value::String(path)) if path.to_rust_string() == "kept.xmp"));
+    }
 }
 
 /// Adds `File` and `Folder` to the global object, their work done by the host functions in

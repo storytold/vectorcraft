@@ -48,14 +48,11 @@ pub(super) fn window(app: VectorcraftApp) -> Window {
 /// commands the pass fired run as the next frame begins.
 pub(super) fn app_step(h: &mut Window) {
     let ctx = h.ctx.clone();
-    let input = |h: &mut Window| {
-        let app = h.state_mut();
-        app.adopt_context(&ctx);
-        craft::ui::shell::embed::before_input(&ctx, |out| app.frame_input(out));
-    };
-    input(h);
+    let app = h.state_mut();
+    app.adopt_context(&ctx);
+    craft::ui::shell::embed::before_input(&ctx, |out| app.frame_input(out));
     h.step();
-    input(h);
+    crate::testing::run_fired(h.state_mut(), &ctx);
 }
 
 /// Draws a frame of `h` at `time` seconds.
@@ -467,6 +464,445 @@ fn plugin_commands_are_menu_items_and_shortcut_entries() {
     assert!(row(grow).is_none());
 }
 
+/// A filter at API level 2 named `name` whose commands are `commands` (a JSON list).
+fn placing_plugin(id: &str, name: &str, commands: &str) -> String {
+    placing_kind(id, name, "filter", commands)
+}
+
+/// A plug-in of `kind` at API level 2 named `name` whose commands are `commands` (a JSON list).
+fn placing_kind(id: &str, name: &str, kind: &str, commands: &str) -> String {
+    let manifest = format!(r#"{{"id":"{id}","name":"{name}","api":2,"version":"1","kind":"{kind}","commands":{commands}}}"#);
+    vectorcraft_format::base64_encode(&wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap())
+}
+
+/// A command whose manifest's `menu` names another menu is listed there, after the built-in item
+/// `after` names or at the end of the menu, with its plug-in's name after its label, and not in its
+/// plug-in's submenu; one with no `menu` stays there. Commands of two plug-ins at the same spot are
+/// listed in plug-in id order whichever was installed first. Keyboard Shortcuts and the command
+/// palette list it under its menu, and removing its plug-in takes it out of every menu.
+#[test]
+fn a_plugin_command_is_placed_in_the_menu_its_manifest_names() {
+    let mut app = app();
+    let (ant, bee) = ("test.ui.place.ant", "test.ui.place.bee");
+    let low = |id: &str| vectorcraft_engine::cmd::plugin::command_id(id, "low");
+    // Bee is installed first; Ant's id sorts first.
+    let bee_commands = r#"[{"id":"low","label":"Low Area","menu":{"path":["Select"],"after":"Inverse"}},
+        {"id":"tail","label":"Tail","menu":{"path":["Select"],"after":"No Such Item"}}]"#;
+    app.run("plugin.install", json!({"dataBase64": placing_plugin(bee, "Bee", bee_commands)})).unwrap();
+    let ant_commands = r#"[{"id":"low","label":"Low Area","menu":{"path":["Select"],"after":"Inverse…"},"params":{"area":{"type":"number","min":0,"max":100,"default":4}}},
+        {"id":"same","label":"Same Area","menu":{"path":["Select","Same"]}},
+        {"id":"lost","label":"Lost Anchor","menu":{"path":["Select"],"after":"No Such Item"}},
+        {"id":"end","label":"End","menu":{"path":["Select"]}},
+        {"id":"edges","label":"Edges","menu":{"path":["View"],"after":"Show Edges"}},
+        {"id":"stay","label":"Stay"}]"#;
+    app.run("plugin.install", json!({"dataBase64": placing_plugin(ant, "Ant", ant_commands)})).unwrap();
+
+    let entries = menus::menu_entries(&app);
+    let select: Vec<&menus::MenuEntry> = entries.iter().filter(|e| e.path == ["Select"]).collect();
+    let at = |command: &str| select.iter().position(|e| e.command.as_deref() == Some(command));
+    let inverse = at("select.inverse").expect("Inverse is listed");
+    assert_eq!((at(&low(ant)), at(&low(bee))), (Some(inverse + 1), Some(inverse + 2)), "after Inverse, Ant's before Bee's");
+    assert_eq!(select[inverse + 1].label, "Low Area (Ant)…", "the item names its plug-in");
+    assert_eq!(select[inverse + 2].label, "Low Area (Bee)");
+    // An `after` that names no item means the end of the menu, as no `after` does, and the end keeps
+    // plug-in id order and then manifest order too.
+    let command = vectorcraft_engine::cmd::plugin::command_id;
+    let lost = command(ant, "lost");
+    let tail = [at(&lost), at(&command(ant, "end")), at(&command(bee, "tail"))];
+    let n = select.len();
+    assert_eq!(tail, [Some(n - 3), Some(n - 2), Some(n - 1)], "Ant's two, then Bee's, at the end");
+    let same = vectorcraft_engine::cmd::plugin::command_id(ant, "same");
+    assert!(entry(&entries, &["Select", "Same"], "Same Area (Ant)").is_some_and(|e| e.command.as_deref() == Some(same.as_str())));
+    assert!(menus::menu_strings().contains("Same"), "Select › Same is still a built-in submenu");
+    // An item that switches between two labels is matched by either of them.
+    let view: Vec<&menus::MenuEntry> = entries.iter().filter(|e| e.path == ["View"]).collect();
+    let edges = view.iter().position(|e| e.command.as_deref() == Some("view.edges")).expect("Hide Edges is listed");
+    assert_eq!(view.get(edges + 1).and_then(|e| e.command.clone()), Some(command(ant, "edges")), "after the edges toggle");
+
+    // Each placed command is in one menu only; Stay is still in Ant's submenu.
+    for command in [low(ant), low(bee), same.clone(), lost.clone()] {
+        assert_eq!(entries.iter().filter(|e| e.command.as_deref() == Some(command.as_str())).count(), 1, "{command}");
+    }
+    assert!(entry(&entries, &["Object", "Plug-ins", "Ant"], "Stay").is_some());
+    let bee_item = entry(&entries, &["Object", "Plug-ins"], "Bee").expect("Bee is a plain item again: all its commands are placed");
+    assert_eq!(bee_item.command.as_deref(), Some("plugin.dialog"));
+
+    let listed = crate::shortcut_editor::entry(&low(ant)).expect("in Keyboard Shortcuts");
+    assert_eq!((listed.label.as_str(), listed.group.as_str()), ("Low Area (Ant)", "Select"));
+    assert!(crate::palette::items().iter().any(|(name, id)| *id == low(bee) && name.ends_with("Low Area (Bee)")), "in the command palette");
+
+    app.run("plugin.remove", json!({"id": ant})).unwrap();
+    let entries = menus::menu_entries(&app);
+    assert!(entries.iter().all(|e| e.command.as_deref().is_none_or(|c| !c.starts_with("plugin.test.ui.place.ant."))), "Ant's commands are gone");
+    assert!(entries.iter().any(|e| e.path == ["Select"] && e.command.as_deref() == Some(low(bee).as_str())));
+    app.run("plugin.remove", json!({"id": bee})).unwrap();
+    assert!(menus::menu_entries(&app).iter().all(|e| e.command.as_deref() != Some(low(bee).as_str())));
+    assert!(crate::shortcut_editor::entries().iter().all(|e| e.key != low(bee)));
+}
+
+/// Commands placed after an item that switches between two labels are one spot whichever label
+/// their `after` names: they keep manifest order within a plug-in and plug-in id order across
+/// plug-ins.
+#[test]
+fn both_labels_of_a_switching_item_are_one_spot() {
+    let mut app = app();
+    let (ape, bat) = ("test.ui.place.ape", "test.ui.place.bat");
+    let command = vectorcraft_engine::cmd::plugin::command_id;
+    let ape_commands = r#"[{"id":"first","label":"First","menu":{"path":["View"],"after":"Hide Bounding Box"}},
+        {"id":"second","label":"Second","menu":{"path":["View"],"after":"Show Bounding Box"}}]"#;
+    let bat_commands = r#"[{"id":"third","label":"Third","menu":{"path":["View"],"after":"Hide Bounding Box"}}]"#;
+    // Bat is installed first; Ape's id sorts first.
+    app.run("plugin.install", json!({"dataBase64": placing_plugin(bat, "Bat", bat_commands)})).unwrap();
+    app.run("plugin.install", json!({"dataBase64": placing_plugin(ape, "Ape", ape_commands)})).unwrap();
+
+    let entries = menus::menu_entries(&app);
+    let view: Vec<&menus::MenuEntry> = entries.iter().filter(|e| e.path == ["View"]).collect();
+    let toggle = view.iter().position(|e| e.command.as_deref() == Some("view.boundingBox")).expect("Hide Bounding Box is listed");
+    let after: Vec<Option<String>> = (1..=3).map(|i| view.get(toggle + i).and_then(|e| e.command.clone())).collect();
+    assert_eq!(after, [Some(command(ape, "first")), Some(command(ape, "second")), Some(command(bat, "third"))]);
+    for id in [ape, bat] {
+        app.run("plugin.remove", json!({"id": id})).unwrap();
+    }
+}
+
+/// A live effect whose commands are all placed elsewhere is a single item in Effect › Plug-ins. A
+/// filter with the same name placing a command with the same label at the same spot keeps it in its
+/// own submenu, so the menu shows that label once. Replaced by a module whose command has no
+/// `menu`, the effect's command leaves the menu it was placed in and is listed once, in its
+/// submenu.
+#[test]
+fn placed_commands_of_a_live_effect_and_a_clashing_label() {
+    let mut app = app();
+    let (eff, twin) = ("test.ui.place.eff", "test.ui.place.twin");
+    let command = vectorcraft_engine::cmd::plugin::command_id;
+    let placed = r#"[{"id":"low","label":"Low Area","menu":{"path":["Select"],"after":"Inverse"}}]"#;
+    app.run("plugin.install", json!({"dataBase64": placing_kind(eff, "Glow", "effect", placed)})).unwrap();
+    app.run("plugin.install", json!({"dataBase64": placing_plugin(twin, "Glow", placed)})).unwrap();
+
+    let entries = menus::menu_entries(&app);
+    let (low, twin_low) = (command(eff, "low"), command(twin, "low"));
+    let in_select: Vec<&menus::MenuEntry> = entries.iter().filter(|e| e.path == ["Select"] && e.label == "Low Area (Glow)").collect();
+    assert_eq!(in_select.len(), 1, "the label is listed once");
+    assert_eq!(in_select[0].command.as_deref(), Some(low.as_str()), "the plug-in with the lower id takes the spot");
+    let own = entry(&entries, &["Effect", "Plug-ins"], "Glow").expect("the effect is a single item");
+    assert!(own.command.as_deref().is_some_and(|c| !vectorcraft_engine::cmd::plugin::is_command_id(c)), "{:?}", own.command);
+    assert!(entries.iter().all(|e| e.path != ["Effect", "Plug-ins", "Glow"]), "no submenu is left");
+    assert!(entry(&entries, &["Object", "Plug-ins", "Glow"], "Low Area").is_some_and(|e| e.command.as_deref() == Some(twin_low.as_str())));
+    let listed = crate::shortcut_editor::entry(&twin_low).expect("in Keyboard Shortcuts");
+    assert_eq!((listed.label.as_str(), listed.group.as_str()), ("Low Area", "Object › Plug-ins › Glow"));
+
+    // An item whose two labels share no first word is matched by either label too.
+    let global = "test.ui.place.global";
+    let after_stop = r#"[{"id":"next","label":"Next","menu":{"path":["Select"],"after":"Stop Global Edit"}}]"#;
+    app.run("plugin.install", json!({"dataBase64": placing_plugin(global, "Global", after_stop)})).unwrap();
+    let entries = menus::menu_entries(&app);
+    let select: Vec<&menus::MenuEntry> = entries.iter().filter(|e| e.path == ["Select"]).collect();
+    let toggle = select.iter().position(|e| e.command.as_deref() == Some("select.globalEdit")).expect("Start Global Edit is listed");
+    assert_eq!(select.get(toggle + 1).and_then(|e| e.command.clone()), Some(command(global, "next")));
+    app.run("plugin.remove", json!({"id": global})).unwrap();
+
+    let unplaced = placing_kind(eff, "Glow", "effect", r#"[{"id":"low","label":"Low Area"}]"#);
+    app.run("plugin.install", json!({"dataBase64": unplaced, "replace": true})).unwrap();
+    let entries = menus::menu_entries(&app);
+    assert_eq!(entries.iter().filter(|e| e.command.as_deref() == Some(low.as_str())).count(), 1, "listed once");
+    assert!(entry(&entries, &["Effect", "Plug-ins", "Glow"], "Low Area").is_some(), "back in its submenu");
+    assert!(
+        entry(&entries, &["Select"], "Low Area (Glow)").is_some_and(|e| e.command.as_deref() == Some(twin_low.as_str())),
+        "the filter's takes the spot"
+    );
+    for id in [eff, twin] {
+        app.run("plugin.remove", json!({"id": id})).unwrap();
+    }
+}
+
+/// Every menu a manifest's `menu` may name is a built-in menu of the menu bar, so a command placed
+/// there is never left in its plug-in's submenu while Keyboard Shortcuts lists it under that menu.
+#[test]
+fn every_menu_a_plugin_may_name_is_in_the_menu_bar() {
+    fn find<'a>(items: &'a [menus::Node], label: &str) -> Option<&'a [menus::Node]> {
+        items.iter().find_map(|it| match it {
+            menus::Node::Submenu { label: l, children, .. } if l == label => Some(children.as_slice()),
+            _ => None,
+        })
+    }
+    let tree = menus::menu_tree();
+    for place in vectorcraft_plugins::manifest::MENU_PLACES {
+        let (first, rest) = place.split_first().unwrap();
+        let mut menu = tree.iter().find(|(title, _)| title == first).map(|(_, items)| items.as_slice());
+        for segment in rest {
+            menu = menu.and_then(|m| find(m, segment));
+        }
+        assert!(menu.is_some(), "{place:?} is in the menu bar");
+    }
+}
+
+/// Every engine command whose menu item switches between two labels is in the engine's
+/// `SWITCHING_LABELS`, so a placed plug-in command that reads like its other label stays in its
+/// plug-in's submenu without the desktop app too.
+#[test]
+fn engine_commands_with_two_labels_are_known_to_the_engine() {
+    use vectorcraft_engine::cmd::plugin::{SWITCHING_LABELS, other_state};
+    for spec in vectorcraft_engine::cmd::command_specs() {
+        let switches = menus::DYNAMIC_LABELS.contains(&spec.label)
+            && other_state(spec.label).is_some_and(|other| menus::DYNAMIC_LABELS.contains(&other.as_str()));
+        assert_eq!(SWITCHING_LABELS.contains(&spec.label), switches, "{} ({})", spec.id, spec.label);
+    }
+}
+
+/// Every item of a menu a plug-in command may be placed in, other than an engine command of that
+/// menu, is in the engine's `DESKTOP_MENU_ITEMS` with both of its labels, so a placed plug-in
+/// command that reads like it stays in its plug-in's submenu without the desktop app too.
+#[test]
+fn desktop_items_of_placeable_menus_are_known_to_the_engine() {
+    use vectorcraft_engine::cmd::plugin::{DESKTOP_MENU_ITEMS, SWITCHING_LABELS, other_state};
+    let key = |l: &str| l.chars().filter(|ch| ch.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let tree = menus::menu_tree();
+    let mut missing = Vec::new();
+    for place in vectorcraft_plugins::manifest::MENU_PLACES {
+        let (first, rest) = place.split_first().unwrap();
+        let mut items = tree.iter().find(|(title, _)| title == first).map(|(_, items)| items.as_slice()).unwrap();
+        for segment in rest {
+            items = items
+                .iter()
+                .find_map(|it| match it {
+                    menus::Node::Submenu { label, children, .. } if label.as_str() == *segment => Some(children.as_slice()),
+                    _ => None,
+                })
+                .unwrap();
+        }
+        let engine_reads = |label: &str| {
+            vectorcraft_engine::cmd::command_specs().iter().any(|s| {
+                s.menu == *place
+                    && (key(s.label) == key(label)
+                        || SWITCHING_LABELS.contains(&s.label) && other_state(s.label).is_some_and(|o| key(&o) == key(label)))
+            })
+        };
+        for it in items {
+            let label = match it {
+                menus::Node::Item(i) if !menus::lists_plugin(&i.command.id, &i.command.params) => i.label.as_str(),
+                menus::Node::Submenu { label, children, .. } if !menus::holds_plugin_commands(children) => label.as_str(),
+                _ => continue,
+            };
+            let mut labels = vec![label.to_string()];
+            if menus::DYNAMIC_LABELS.contains(&label) {
+                labels.extend(other_state(label));
+            }
+            for l in labels {
+                let known = DESKTOP_MENU_ITEMS.iter().any(|(path, d)| path == place && key(d) == key(&l));
+                if !engine_reads(&l) && !known && !missing.contains(&(place, l.clone())) {
+                    missing.push((place, l));
+                }
+            }
+        }
+    }
+    let rows: Vec<String> = missing.iter().map(|(place, l)| format!("    (&{place:?}, {l:?}),")).collect();
+    assert!(missing.is_empty(), "missing from DESKTOP_MENU_ITEMS:\n{}", rows.join("\n"));
+}
+
+/// A filter at API level 2 named Ctx whose commands are `commands` (a JSON list): each adds a
+/// triangle when it is given an object named Target, and leaves its input as it is otherwise.
+fn context_plugin(id: &str, commands: &str) -> String {
+    let manifest = format!(r#"{{"id":"{id}","name":"Ctx","api":2,"version":"1","kind":"filter","commands":{commands}}}"#);
+    let triangle = r#"{"objects":[{"path":{"subpaths":[{"closed":true,"anchors":[{"p":[0,0]},{"p":[5,0]},{"p":[5,5]}]}]}}]}"#;
+    vectorcraft_format::base64_encode(&wat::parse_str(tpl::when_given(&manifest, tpl::Given::Input, r#""name":"Target""#, triangle)).unwrap())
+}
+
+/// The items of the canvas context menu's Plug-ins submenu: (plug-in, label, command, params).
+fn canvas_plugin_items(app: &VectorcraftApp) -> Vec<(String, String, String, Value)> {
+    let items = menus::context_items(app);
+    let plugins = items.iter().find_map(|it| match it {
+        menus::Node::Submenu { label, children, .. } if label.as_str() == "Plug-ins" => Some(children),
+        _ => None,
+    });
+    let mut out = Vec::new();
+    for p in plugins.into_iter().flatten() {
+        let menus::Node::Submenu { label: name, children, .. } = p else { panic!("a plug-in's group is a submenu: {p:?}") };
+        for c in children {
+            let menus::Node::Item(i) = c else { panic!("a plug-in group holds commands only: {c:?}") };
+            out.push((name.as_str().to_string(), i.label.as_str().to_string(), i.command.id.to_string(), i.command.params.clone()));
+        }
+    }
+    out
+}
+
+/// The plug-in command the open plug-in dialog runs, and the objects it runs on.
+fn dialog_runs(app: &VectorcraftApp) -> Option<(String, Option<Value>)> {
+    app.plugin_dialog.as_ref()?.runs_command().map(|(c, ids)| (c.to_string(), ids.cloned()))
+}
+
+/// A command whose manifest's `menu.context` names the canvas or the Layers panel is listed in that
+/// context menu, in a Plug-ins submenu holding a submenu named after the plug-in; a command without
+/// it is not. An item whose `when` fails is greyed out. Chosen, it runs its command on the
+/// selection (canvas) or on the clicked rows (Layers panel, whatever the selection) as one undo
+/// step named after the command; one with parameters opens its dialog first, and OK runs it on
+/// those objects. Nothing is listed while nothing is selected, and nothing once the plug-in is
+/// removed.
+#[test]
+fn plugin_commands_are_listed_in_the_canvas_and_layers_context_menus() {
+    use dialogs::plugin::{ContextCommand, context_commands};
+    use vectorcraft_plugins::ContextMenu;
+    let mut h = window(app());
+    let id = "test.ui.context";
+    let command = |c: &str| vectorcraft_engine::cmd::plugin::command_id(id, c);
+    let commands = r#"[{"id":"tidy","label":"Tidy","menu":{"context":[{"menu":"canvas"},{"menu":"layers","when":"oneObject"}]}},
+        {"id":"text","label":"Text Only","menu":{"context":[{"menu":"canvas","when":"typeObject"},{"menu":"layers","when":"layerRow"}]}},
+        {"id":"size","label":"Size","menu":{"context":[{"menu":"canvas"},{"menu":"layers"}]},"params":{"by":{"type":"number","min":0,"max":10,"default":2}}},
+        {"id":"plain","label":"Plain"}]"#;
+    let app = h.state_mut();
+    app.run("plugin.install", json!({"dataBase64": context_plugin(id, commands)})).unwrap();
+    let target = red_rect(app);
+    app.run("layer.setProps", json!({"ids": [target.0], "name": "Target"})).unwrap();
+    let other = red_rect(app);
+    let layer = app.session.doc().unwrap().doc.layers[0].id;
+
+    app.run("select.none", json!({})).unwrap();
+    assert!(canvas_plugin_items(app).is_empty(), "nothing selected: no Plug-ins submenu");
+
+    app.run("select.set", json!({"ids": [target.0]})).unwrap();
+    let ids = json!({"ids": [target.0]});
+    let listed = canvas_plugin_items(app);
+    let expected = [("Ctx", "Tidy", command("tidy")), ("Ctx", "Text Only", command("text")), ("Ctx", "Size…", command("size"))];
+    assert_eq!(listed.iter().map(|(p, l, c, _)| (p.as_str(), l.as_str(), c.clone())).collect::<Vec<_>>(), expected);
+    assert!(listed.iter().all(|(.., p)| *p == ids), "{listed:?}");
+    let shown = |app: &VectorcraftApp, c: &str| menus::shown_state(app, c, &ids).map(|(enabled, _)| enabled);
+    assert_eq!((shown(app, &command("tidy")), shown(app, &command("text"))), (Some(true), Some(false)), "no type object is selected");
+    fn rendered_enabled(nodes: &[menus::Node], command: &str) -> Option<bool> {
+        nodes.iter().find_map(|node| match node {
+            menus::Node::Item(item) if item.command.id == command => Some(item.enabled),
+            menus::Node::Submenu { children, .. } => rendered_enabled(children, command),
+            _ => None,
+        })
+    }
+    let rendered = menus::context_items(app);
+    assert_eq!(rendered_enabled(&rendered, &command("tidy")), Some(true));
+    assert_eq!(rendered_enabled(&rendered, &command("text")), Some(false));
+
+    let doc = app.session.doc().unwrap().doc.clone();
+    let rows = |ids: &[u64]| context_commands(ContextMenu::Layers, &doc, ids);
+    let item = |label: &'static str, c: &str, enabled| ContextCommand { label, command: vectorcraft_plugins::registry::intern(&command(c)), enabled };
+    assert_eq!(rows(&[target.0]), vec![("Ctx", vec![item("Tidy", "tidy", true), item("Text Only", "text", false), item("Size…", "size", true)])]);
+    assert_eq!(rows(&[layer.0])[0].1[..2], [item("Tidy", "tidy", false), item("Text Only", "text", true)], "a layer row");
+    assert_eq!(rows(&[target.0, other.0])[0].1[0], item("Tidy", "tidy", false), "two rows are not one object");
+
+    // The canvas item runs on the selection as one undo step.
+    // The plug-in's output, a triangle in place of what it was given, replaces Target only when
+    // Target is what it was given.
+    let undo = app.session.doc().unwrap().history.undo.len();
+    menus::invoke(app, &command("tidy"), ids.clone());
+    let st = app.session.doc().unwrap();
+    assert_eq!((st.history.undo.len(), st.history.undo.last().unwrap().label.as_str()), (undo + 1, "Tidy"));
+    assert!(st.doc.node(target).is_none() && st.doc.node(other).is_some(), "the plug-in was given Target alone");
+    app.run("edit.undo", json!({})).unwrap();
+
+    // Clicking the canvas item of a command with parameters opens the plug-in's own dialog for the
+    // selection, not the generic parameter dialog.
+    let (_, label, c, p) = listed.iter().find(|(_, l, ..)| l == "Size…").unwrap();
+    let (cmd, p) = menus::click_target(label, c, p);
+    assert_eq!(cmd, command("size"), "not the generic parameter dialog");
+    menus::invoke(app, &cmd, p);
+    step(&mut h);
+    assert_eq!(dialog_runs(h.state()), Some((command("size"), Some(json!([target.0])))), "Size opens its dialog from the canvas");
+    answer(&mut h, false);
+
+    // A row's item runs on that row's object, not on the selection; one with parameters asks first.
+    h.state_mut().run("select.set", json!({"ids": [other.0]})).unwrap();
+    let undo = h.state().session.doc().unwrap().history.undo.len();
+    menus::invoke(h.state_mut(), &command("size"), ids.clone());
+    step(&mut h);
+    assert_eq!(dialog_runs(h.state()), Some((command("size"), Some(json!([target.0])))), "Size opens its dialog");
+    answer(&mut h, true);
+    let st = h.state().session.doc().unwrap();
+    assert_eq!((st.history.undo.len(), st.history.undo.last().unwrap().label.as_str()), (undo + 1, "Size"));
+    assert!(st.doc.node(target).is_none() && st.doc.node(other).is_some(), "the plug-in was given the row's object, not the selection");
+
+    let app = h.state_mut();
+    let list = app.run("plugin.list", json!({})).unwrap();
+    let entry = list["plugins"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap().clone();
+    assert_eq!(entry["commands"][0]["menu"], json!({"context": [{"menu": "canvas"}, {"menu": "layers", "when": "oneObject"}]}));
+    assert!(entry["commands"][3].get("menu").is_none(), "Plain lists no menu");
+
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+    assert!(canvas_plugin_items(app).is_empty(), "removed: nothing listed");
+    assert!(rows(&[other.0]).is_empty());
+}
+
+/// A command dialog opened for objects of one document changes no document once another document
+/// is the active one, even one holding an object with the same id: drawn, the dialog closes and
+/// leaves that document's edit in progress, and OK closes it. On its own document, OK runs the
+/// command on those objects.
+#[test]
+fn a_plugin_command_dialog_stays_with_its_document() {
+    let mut h = window(app());
+    let id = "test.ui.context.doc";
+    let size = vectorcraft_engine::cmd::plugin::command_id(id, "size");
+    let commands = r#"[{"id":"size","label":"Size","params":{"by":{"type":"number","min":0,"max":10,"default":2}}}]"#;
+    let app = h.state_mut();
+    app.run("plugin.install", json!({"dataBase64": context_plugin(id, commands)})).unwrap();
+    let target = red_rect(app);
+    app.run("layer.setProps", json!({"ids": [target.0], "name": "Target"})).unwrap();
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let twin = red_rect(app);
+    app.run("layer.setProps", json!({"ids": [twin.0], "name": "Target"})).unwrap();
+    assert_eq!(twin, target, "the second document's object has the first one's id");
+    let ids = json!({"ids": [target.0]});
+    let undos = |app: &VectorcraftApp| app.session.documents().iter().map(|st| st.history.undo.len()).collect::<Vec<_>>();
+    let kept = |app: &VectorcraftApp| app.session.documents().iter().map(|st| st.doc.node(target).is_some()).collect::<Vec<_>>();
+    let before = undos(app);
+    let opened = Some((size.clone(), Some(json!([target.0]))));
+
+    // Drawn while the other document is active, the dialog closes.
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    menus::invoke(app, &size, ids.clone());
+    step(&mut h);
+    assert_eq!(dialog_runs(h.state()), opened);
+    h.state_mut().run("document.activate", json!({"index": 1})).unwrap();
+    h.state_mut().begin_interaction("Edit").unwrap();
+    step(&mut h);
+    assert!(h.state().plugin_dialog.is_none() && top(h.state()).is_none(), "the dialog closes on another document");
+    assert!(h.state().session.in_interaction(), "closing it leaves the other document's edit in progress");
+    h.state_mut().session.cancel_interaction().unwrap();
+    assert_eq!((undos(h.state()), kept(h.state())), (before.clone(), vec![true, true]));
+
+    // OK while the other document is active closes the dialog and changes neither document.
+    h.state_mut().run("document.activate", json!({"index": 0})).unwrap();
+    menus::invoke(h.state_mut(), &size, ids.clone());
+    step(&mut h);
+    assert_eq!(dialog_runs(h.state()), opened);
+    h.state_mut().run("document.activate", json!({"index": 1})).unwrap();
+    answer(&mut h, true);
+    assert!(h.state().plugin_dialog.is_none());
+    assert_eq!((undos(h.state()), kept(h.state())), (before.clone(), vec![true, true]));
+
+    // On its own document, OK runs the command on the objects it opened for.
+    h.state_mut().run("document.activate", json!({"index": 0})).unwrap();
+    menus::invoke(h.state_mut(), &size, ids);
+    step(&mut h);
+    answer(&mut h, true);
+    assert_eq!((undos(h.state()), kept(h.state())), (vec![before[0] + 1, before[1]], vec![false, true]));
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// A command with parameters given params that are neither nothing nor an object of `ids` alone
+/// opens no dialog: they go to the command as they were given, and it changes nothing.
+#[test]
+fn a_plugin_command_given_other_params_opens_no_dialog() {
+    let mut h = window(app());
+    let id = "test.ui.context.params";
+    let size = vectorcraft_engine::cmd::plugin::command_id(id, "size");
+    let commands = r#"[{"id":"size","label":"Size","params":{"by":{"type":"number","min":0,"max":10,"default":2}}}]"#;
+    let app = h.state_mut();
+    app.run("plugin.install", json!({"dataBase64": context_plugin(id, commands)})).unwrap();
+    let target = red_rect(app);
+    let undo = app.session.doc().unwrap().history.undo.len();
+    for p in [json!(5), json!("by"), json!([target.0]), json!({"ids": target.0})] {
+        menus::invoke(h.state_mut(), &size, p.clone());
+        step(&mut h);
+        assert!(h.state().plugin_dialog.is_none(), "{p} opens no dialog");
+        assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo, "{p} changes nothing");
+    }
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// The `grant` and `allowHeavy` that `ui.installPlugin` is given approve nothing: it asks all the
 /// same, and what OK would approve comes from the manifest. A module with nothing to approve
 /// installs without either.
@@ -544,4 +980,48 @@ fn installing_a_plugin_that_reports_progress_says_so() {
     approve(&mut h);
     assert_eq!(vectorcraft_plugins::registry::granted(id).map(|g| g.permissions.len()), Some(2));
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// File › Open of a JavaScript plug-in's `.vcplugin` installs it with the script beside it. Without
+/// a path (the web file picker), the manifest alone is refused, the error says how the script is
+/// given, and nothing is installed.
+#[test]
+fn opening_a_javascript_manifest_installs_it_with_its_script() {
+    let mut app = app();
+    let id = "test.ui.js.open";
+    let dir = std::env::temp_dir().join(format!("vc-ui-js-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = json!({"id": id, "name": "Open JS", "kind": "filter", "runtime": "js", "script": "open.js"}).to_string();
+    let path = dir.join("open.vcplugin");
+    std::fs::write(&path, &manifest).unwrap();
+    std::fs::write(dir.join("open.js"), "function run(input) { return input; }").unwrap();
+    let e = io::open_bytes(&mut app, "open.vcplugin", manifest.as_bytes(), None).unwrap_err();
+    assert!(e.contains(vectorcraft_plugins::js::SOURCE_RULE), "{e}");
+    assert!(vectorcraft_plugins::registry::get(id).is_none());
+    io::open_bytes(&mut app, "open.vcplugin", manifest.as_bytes(), Some(path.display().to_string())).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(vectorcraft_plugins::registry::get(id).and_then(|p| p.script().map(str::to_string)).as_deref(), Some("open.js"));
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// Opening a JavaScript plug-in's `.vcplugin` by its path installs it through `plugin.install
+/// {path}` without the app's file reader reading the manifest first.
+#[test]
+fn opening_a_javascript_manifest_by_path_does_not_read_it_first() {
+    let mut app = app();
+    app.services.read = Some(Box::new(|_: &str| Err("the whole file was read".to_string())));
+    let id = "test.ui.js.open.path";
+    let dir = std::env::temp_dir().join(format!("vc-ui-js-open-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = json!({"id": id, "name": "Open JS by path", "kind": "filter", "runtime": "js", "script": "open.js"}).to_string();
+    let path = dir.join("open.vcplugin");
+    std::fs::write(&path, &manifest).unwrap();
+    std::fs::write(dir.join("open.js"), "function run(input) { return input; }").unwrap();
+    let r = io::open_path(&mut app, &path.display().to_string());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(r, Ok(Value::Null));
+    assert_eq!(vectorcraft_plugins::registry::get(id).and_then(|p| p.script().map(str::to_string)).as_deref(), Some("open.js"));
+    app.run("plugin.remove", json!({"id": id})).unwrap();
 }

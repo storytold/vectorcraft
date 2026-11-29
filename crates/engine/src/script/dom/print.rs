@@ -61,12 +61,12 @@ use std::rc::Rc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms;
-use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, host_ref, host_ref_parts};
+use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, MemberInfo, host_ref, host_ref_parts};
 
 use super::save_open::{exactly, file_path, plain, refused};
 use super::{
-    Answer, Doc, Host, Link, MAX_LISTED, MAX_TEXT_BYTES, arg, command, current, float, get, given, later, method, named, num, on_doc, text, this_doc,
-    whole, with_doc,
+    Answer, Described, Doc, Host, Link, MAX_LISTED, MAX_TEXT_BYTES, arg, command, current, float, get, given, later, method, named, num, on_doc,
+    returns, text, this_doc, typed, whole, with_doc,
 };
 use crate::cmd::flatten::FlattenOptions;
 
@@ -983,15 +983,29 @@ fn app_ppd_files(_: &Host, _: &[Data]) -> Answer {
 }
 
 /// The members these add to `Application`.
-pub(super) fn application_members(l: &Link) -> Vec<(String, HostMember)> {
-    let mut members = named(vec![("printPresetsList", get(l, app_presets)), ("PPDFileList", get(l, app_ppd_files))]);
+pub(super) fn application_members(l: &Link) -> Vec<Described> {
+    let mut members = named(vec![
+        ("printPresetsList", get(l, app_presets), MemberInfo { collection: true, ..typed("string") }),
+        ("PPDFileList", get(l, app_ppd_files), MemberInfo { collection: true, ..typed("PPDFile") }),
+    ]);
     members.push(later(l, "Application", "printerList"));
     members
 }
 
 /// The members these add to `Document`.
-pub(super) fn document_members(l: &Link) -> Vec<(String, HostMember)> {
-    named(vec![("print", method(l, doc_print))])
+pub(super) fn document_members(l: &Link) -> Vec<Described> {
+    named(vec![("print", method(l, doc_print), returns("undefined", &[("options", "PrintOptions")]))])
+}
+
+/// The type `reflect` gives for a property of the kind `kind`.
+fn kind_type(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Bool => "boolean",
+        Kind::Number(..) | Kind::Whole(..) => "number",
+        Kind::Text => "string",
+        Kind::Choice(name, ..) | Kind::Child(name) => name,
+        Kind::File => "File",
+    }
 }
 
 /// The option classes: each `new Name()` gives a new option object with nothing assigned.
@@ -1006,9 +1020,13 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
                 h.charge_call(64)?;
                 create(&h, index)
             });
-            let mut members = vec![("typename".to_string(), super::typename_of(c.name))];
-            members.extend(c.fields.iter().enumerate().map(|(i, field)| (field.name.to_string(), property(link, index, i))));
-            HostClass { name: c.name.into(), parent: None, members, index: None, construct: Some(construct) }
+            let mut members = vec![("typename".to_string(), super::typename_of(c.name), typed("string"))];
+            // `reflect` leaves out a property that is not mapped: it takes only its default.
+            members.extend(c.fields.iter().enumerate().map(|(i, field)| {
+                let info = MemberInfo { unavailable: !field.mapped, ..typed(kind_type(field.kind)) };
+                (field.name.to_string(), property(link, index, i), info)
+            }));
+            HostClass { construct: Some(construct), ..super::class(c.name, None, members, None) }
         })
         .collect()
 }
