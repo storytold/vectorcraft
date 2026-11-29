@@ -3116,8 +3116,9 @@ through `$`:
   stroke options through `stroke.set`, the fill rule through `path.setFillRule`, overprint through
   `object.setOverprint` and the transforms through `object.move`, `object.rotate` and `object.scale`. Changes to the
   points of a path (`closed`, `setEntirePath`, `pathPoints` and each `PathPoint`) are written together with one
-  `path.setAnchors` before the script uses any other member or command, or the points of another path, and when the
-  script ends; a path aligned to the pixel grid, or in an object that is, is written at each change, so its points
+  `path.setAnchors` before the script uses any other member or command, edits the points of another path, or reads
+  the points of another path in the same Objects on Path group, and when the script ends;
+  a path aligned to the pixel grid, or in an object that is, is written at each change, so its points
   read as the grid snaps them.
   `pathPoints`
   (https://ai-scripting.docsforadobe.dev/jsobjref/PathPoints/) has `length`, `[i]`, `index(i)`, `add()` and
@@ -3142,7 +3143,10 @@ through `$`:
   a point of its path (`remove()`, `removeAll()`) or replaced its points (`setEntirePath`), or before anything other
   than the object model changed the path's points (a command run with `vc.run`, such as `path.setAnchors`,
   `object.move` or `edit.undo`); points stay valid through the object model's other changes to the path or to an
-  object that holds it, such as `translate()`. Every point of a path selected as a whole is a selected anchor point,
+  object that holds it, such as `translate()`. An exception applies when editing another path in an Objects on
+  Path group moves a path inside that group. Its existing `PathPoint` handles throw `Stale path point`.
+  Read those points again from `pathPoints`. Reading a path's points first writes any waiting point changes of
+  another path in the same Objects on Path group. Every point of a path selected as a whole is a selected anchor point,
   and the endpoints of selected segments are not; a path in a selected group or compound path is selected as a whole.
   Direction handles are not selected on their own, so assigning `LEFTDIRECTION`, `RIGHTDIRECTION` or `LEFTRIGHTPOINT`
   to `selected` throws an error that says it is not available yet, and so does assigning `NOSELECTION` to a point of a
@@ -3562,7 +3566,7 @@ returns `{stopped}`. `notifications/cancelled` stops a run only while the `tools
 for it, as in a headless server; use `script.stop` for a run the app started. A script cannot run commands that
 change anything outside the documents: `script.*` except `script.check`, `plugin.*`, `prefs.*`, `actionSet.*`,
 `shortcutSet.*`, `help.*`, `print.*`, `library.*`, `importMatches.*`, `edit.undoGroup.*`, `file.recovery.*`,
-`stroke.widthProfile.*`, saving, importing or deleting a preset, `text.addFontFiles`, `text.findFontFiles`,
+`stroke.widthProfile.*`, `proof.*` (Language packs), saving, importing or deleting a preset, `text.addFontFiles`, `text.findFontFiles`,
 `text.rescanFonts`, `links.findFiles`, `file.place.queue`, `color.loadProfile`, `color.removeProfile`, `file.print`,
 `view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
 `view.separationsPreview`. It also cannot run
@@ -13537,7 +13541,7 @@ returns the new value.
 `text.spelling.check {ids?}` lists the words of the document's type that its dictionaries don't know: every
 visible, unlocked type object in paint order, or those in `ids` (and in the groups `ids` names). Each run is checked
 in its Character panel Language (English when it has none) by craft-proof, one paragraph at a time; a language without
-a spelling dictionary marks nothing. English words come from the first dictionary craft-proof finds: a Hunspell
+a spelling dictionary marks nothing (see [Language packs](#language-packs)). English words come from the first dictionary craft-proof finds: a Hunspell
 dictionary in the user's dictionaries folder, the SCOWL dictionary for that English built in from craft-i18n, a
 system Hunspell dictionary, and last the public-domain Moby word list built into craft-proof. Words in capitals, words with digits and web addresses are taken as correct. The result is
 `{words: [{id, start, end, word, lang}], more}`: `start` and `end` are byte offsets in the type object's text, the
@@ -13587,6 +13591,40 @@ A right-click on an underlined word puts at the top of the canvas context menu t
 for it (each a `text.editRange {id, start, end, insert}` item labelled with its word), or No Suggestions, then Ignore
 All (`text.spelling.ignoreAll {word}`) and Add to Dictionary (`text.spelling.addWord {word}`); the context menu's
 entries list them with their params. A right-click on type also has Spelling › Auto Spell Check (`edit.autoSpellCheck`).
+
+### Language packs
+
+Languages other than English are spell-checked, and hyphenated, from **Language packs**: one per language, with its
+Hunspell dictionary, hyphenation patterns and licence texts, published by storytold/craft-i18n (release
+`language-packs-2`, whose `index.json` VectorCraft pins by its sha256). They are installed into the font store folder
+the Craft apps share, so a pack installed in another Craft app is used here too. A language's dictionary is looked up
+in an installed pack, then in the system's Hunspell dictionaries. The desktop app and `vectorcraft-cli` read the
+installed packs; the web app has none, and no `proof.*` commands.
+
+- `proof.packs {refresh?}` lists the packs of the index fetched last (`packs`, each with `locale`, `name`, `size` in
+  bytes, `licence`, `class`, `spelling`, `hyphenation` and `installed`), the packs in use (`installed`), the installs
+  running (`installing`, with bytes `done` of `total`), whether the index is being fetched (`refreshing`), the last
+  failure of each locale (`errors`; `""` is the index fetch), whether downloading is on (`downloads`), a test index
+  used instead of the pinned one (`indexOverride`, from `CRAFT_LANGUAGE_PACK_INDEX`) and whether there is a store to
+  install into (`available`). `refresh: true` fetches the index again.
+- `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
+  doesn't list the locale). Every open document is laid out and checked again with it. `locale` is the pack's tag,
+  like `nl` or `pt-br` (`pt_BR` reads as `pt-br`).
+- `proof.removePack {locale}` removes an installed pack, not while it installs.
+
+Installs and index fetches need downloading on. Only the person using a Craft app turns it on, with their own click
+(the setting is the font store's, shared by the apps): no command turns it on, and until then an install is an error
+that says so. A caller with automation roots (`--automation-read-root`, `--automation-write-root`) can list packs
+but not fetch, install or remove them, since the store is outside its roots. A script cannot run the `proof.*`
+commands at all, since a run's rollback cannot put the store back. In the desktop app installs and fetches
+run in the background: `proof.installPack` returns
+`{locale, started: true}` and `proof.packs` shows the install in `installing`, then in `installed` or `errors`. In
+`vectorcraft-cli` they return once done.
+
+```json
+{"name":"run_command","arguments":{"command":"proof.packs","params":{"refresh":true}}}
+{"name":"run_command","arguments":{"command":"proof.installPack","params":{"locale":"nl"}}}
+```
 
 ## Find and Replace
 
@@ -17535,11 +17573,12 @@ images and patterns keep their colours. → `{changed, swatches: [the document s
 Arrange Tools is a built-in add-on that lays out, swaps, replaces and sizes selected objects: its commands are
 `addon.arrange.*`, and in the desktop app it lives in Object › Plug-ins › Arrange Tools. Each command acts on the
 top-level selected objects and is one undo step; a run that moves nothing makes no step. Places and sizes are measured
-as `object.setBounds` measures them (Use Preview Bounds), except Arrange in Grid, which uses visual bounds.
+as `object.setBounds` measures them (Use Preview Bounds), except Arrange in Grid and Offset Objects, which use visual bounds.
 
 | Command | Parameters (default) | Does |
 |---|---|---|
 | `addon.arrange.grid` | `layout`: `grid`, `row`, `column` (`grid`); `columns`: 1…10000 (⌈√count⌉, never more than the count); `gapX` pt (10), `gapY` pt (`gapX`), each −1000000…1000000; `centerOnArtboard` (false) | Lays the objects out in their stacking order from the back, left to right and top to bottom. Each cell is as wide as the widest object in its column and as tall as the tallest in its row, and each object is centred in its cell. The grid starts at the selection's top-left, or is centred on the artboard under the selection's centre (the first artboard when none is there). → `{count}` |
+| `addon.arrange.offset` | `direction`: `row` (left to right), `column` (top to bottom) (`row`); `gap` pt, −1000000…1000000 (10; negative overlaps the objects); `order`: `stacking` (stacking order from the back), `position` (by left edge in a row, by top edge in a column; equal edges keep their stacking order) (`stacking`); `reverse` (false) | Chains the objects one after another in that order: the first stays where it is, and each later one moves only along the direction so that its left (top) edge is `gap` past the right (bottom) edge of the one before it; its place across the direction stays. Measured by visual bounds, a clipping group by its mask. Needs two objects or more. → `{count}` |
 | `addon.arrange.swap` | `size` (false); `scaleStrokes` (the Scale Strokes & Effects preference) | Swaps the bounds centres of exactly two selected objects (off otherwise); with `size`, each also takes the other's width and height. |
 | `addon.arrange.replace` | `fit`: `keep`, `bounds` (the replaced object's width and height), `proportional` (fits inside them) (`keep`); `scaleStrokes`; `keep` (false) | Puts a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order; the replaced objects are deleted unless `keep` (the copy then goes right above each). Needs two objects or more; the copies are selected. → `{ids}` |
 | `addon.arrange.size` | `width`, `height` pt, 0.001…1000000 (at least one); `proportional` (false: a side not given stays; true: it follows the given one in proportion); `reference` 0…8 (4, the centre); `scaleStrokes` | Gives every selected object that width and height, keeping its reference point in place (the 9-point grid row by row from the top-left). |
@@ -17555,9 +17594,12 @@ Artboards, which sends `all: true`) and a Preview; for Active Artboard it sends 
 dialog opened as `artboard`. Arrange in Grid…, Replace with Top Object…, Set Size of Each…, Randomize Opacity… and Sort Objects… open dialogs
 (`ui.menuDialog {command}`, dialog kinds `arrangeGrid`, `arrangeReplace`, `arrangeSize`, `arrangeOpacity` and `arrangeSort`) whose
 fields are the command's parameters, with Preview (Randomize Opacity's seed, and Sort Objects' `seed`, which is not shown, start new whenever the document has changed); Set Size of Each's `__width` and `__height` say which sizes OK applies.
+Offset Objects… opens one the same way (`ui.menuDialog {command: "addon.arrange.offset"}`), with Direction, Gap, Order
+and Reverse Order.
 
 ```json
 {"name":"run_command","arguments":{"command":"addon.arrange.grid","params":{"columns":4,"gapX":12,"gapY":12}}}
+{"name":"run_command","arguments":{"command":"addon.arrange.offset","params":{"direction":"column","gap":6,"order":"position"}}}
 {"name":"run_command","arguments":{"command":"addon.arrange.replace","params":{"fit":"proportional"}}}
 {"name":"run_command","arguments":{"command":"addon.arrange.size","params":{"width":72,"proportional":true}}}
 {"name":"run_command","arguments":{"command":"addon.arrange.artboardGuides","params":{"offset":-18,"all":true}}}
