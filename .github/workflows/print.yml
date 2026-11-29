@@ -7,9 +7,26 @@ on:
       - "apps/vectorcraft/Cargo.toml"
       - "apps/vectorcraft/src/printing.rs"
       - "apps/vectorcraft/src/printing/**"
+      - "crates/ui-egui/Cargo.toml"
       - "crates/ui-egui/src/print.rs"
       - "crates/ui-egui/src/tests/printps.rs"
       - ".github/workflows/print.yml"
+  # A push to main saves the Windows cache entry that pull requests restore.
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "apps/vectorcraft/Cargo.toml"
+      - "apps/vectorcraft/src/printing.rs"
+      - "apps/vectorcraft/src/printing/**"
+      - "crates/ui-egui/Cargo.toml"
+      - "crates/ui-egui/src/print.rs"
+      - "crates/ui-egui/src/tests/printps.rs"
+      - ".github/workflows/print.yml"
+  # A weekly run on main saves a fresh entry after a new stable Rust changes the cache key.
+  schedule:
+    - cron: "23 6 * * 1"
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,22 +35,31 @@ concurrency:
   group: print-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  # Desktop printing on Windows, through the suite's shared gate. Pull requests restore the cache
-  # but never save one; a manual run on main saves the cache they restore.
+  # Desktop printing on Windows, through the suite's shared gate. Pushes to main, the weekly run and
+  # manual runs on main save the cache; pull requests restore it and never save one.
   windows:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       os: '["windows-2022"]'
-      timeout-minutes: 90
+      # A run that finds no cache builds everything cold, which took 76 to 126 minutes.
+      timeout-minutes: 150
+      # As in ci.yml: test binaries without debug info or symbols, and workspace crates without
+      # line tables. A panic still names its file and line.
+      dev-strip: true
+      dev-debug: "0"
       # As before: printing builds and tests without craft-fonts, nextest or the wasm target.
       craft-fonts-ref: ""
       tools: ""
       targets: ""
-      # A filter that matches nothing still passes, so the printps run fails unless some test ran.
+      # Both test runs select the same two packages, so Cargo resolves features once and the
+      # second run reuses the first run's dependencies. The first runs every test of the app
+      # (`--bin vectorcraft --test it`), the second the UI crate's `tests::printps` tests. A filter
+      # that matches nothing still passes, so the printps run fails unless some test ran.
       command: |
+        set -o pipefail
         cargo clippy --locked -p vectorcraft --all-targets -- -D warnings
-        cargo test --locked -p vectorcraft
+        cargo test --locked -p vectorcraft -p vectorcraft-ui-egui --bin vectorcraft --test it
         log="$RUNNER_TEMP/printps.log"
-        cargo test --locked -p vectorcraft-ui-egui --lib -- tests::printps | tee "$log"
+        cargo test --locked -p vectorcraft -p vectorcraft-ui-egui --lib -- tests::printps | tee "$log"
         grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log" || { echo "::error::tests::printps matched no tests"; exit 1; }
