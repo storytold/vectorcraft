@@ -3070,7 +3070,12 @@ through `$`:
   tab as it was. A command that selects the objects it changes leaves the current layer and the highlighted Layers
   panel rows as they were before the change. A bad value throws an error and changes nothing. An object that was
   deleted, that a named engine kept from an earlier run, or whose document was reverted with `file.revert`, throws
-  `Stale page item`. Layer objects also become stale after their document is reverted. `remove()` on an object that
+  `Stale page item`. Layer objects also become stale after their document is reverted, and so do the `pageItems`,
+  `groupItems` and `compoundPathItems` of a layer or group, the `pathItems` of a compound path (`Stale page item`)
+  and `Artboard` objects (`Stale artboard`); the document's own collections list the reverted document.
+  `removeAll()` on a layer's or group's `pageItems`, `groupItems` or `compoundPathItems`, or on the document's
+  `groupItems` or `compoundPathItems`, throws and deletes nothing when it would delete the clipping path of a group
+  or layer that keeps other objects. `remove()` on an object that
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
   when any object is, throw `cannot delete hidden or locked objects` and delete nothing. `remove()` on an object on
   a locked artboard, and `removeAll()` when any object is on one, throw `cannot delete objects on a locked artboard`
@@ -3162,6 +3167,8 @@ through `$`:
   default: the current layer), on top of its contents or at `index` (0 is the bottom; in a clipping layer or group,
   index 0 puts it directly above the clipping path), as one undo step named Group, and
   gives `{id}`. With `compound: true` it adds an empty compound path instead, as one undo step named Compound Path.
+  An omitted key takes its default (`parent`: the current layer; `index`: on top; `compound`: false).
+  Explicit `null` is refused for `parent`, `index` and `compound`.
   The selection stays as it is. `node.move` also puts a path into a shown, unlocked compound path, where the path
   gives up its own paint (a clip group's or clipping layer's clipping path is refused until its mask is released), and an empty compound path takes the paint the first path that goes in was drawn with. A
   path that `node.move` takes out of a compound path into a layer or a group takes the compound path's paint and pixel
@@ -3408,9 +3415,12 @@ through `$`:
   app passes the Actions panel's actions with their included steps, and a recorded `command.batch` step gives its own
   steps. A step that acts on the active artboard (Paste in Place, in Front and in Back, Align, Distribute Objects and
   Distribute Spacing to the artboard, Select › All on Active Artboard, Edit Symbol, Fit to Artwork Bounds and Fit to
-  Selected Art) and does not name one acts on the active document's active artboard, by the index it had as the run
-  started, which the view keeps: after the script deletes artboards, the artboard now at that index, or the last one
-  past the end. While the Artboard tool has several artboards selected as the run starts, a paste step and a Fit to
+  Selected Art) and does not name one acts on the active document's active artboard. Once the script has called
+  `setActiveArtboardIndex` on that document, it is the artboard the script chose while that artboard exists. If it
+  has been deleted, the step uses the artboard at the index last chosen by the script, or the last artboard past
+  the end. If the script has not chosen an artboard on that document, the step uses the index of its active artboard
+  as the run started: after the script deletes artboards, the artboard now at that index, or the last one past the
+  end. While the Artboard tool has several artboards selected as the run starts, a paste step and a Fit to
   Artwork Bounds step act on those instead, as in the panel's playback. A step of a recorded `command.batch` step that
   names its `artboard` acts on that artboard, or the last one past the end, as `command.batch` gives it. VectorCraft's
   own rules: the action and its set are matched by their exact names, and a name that matches no action or more than

@@ -262,6 +262,51 @@ fn steps_act_on_the_artboard_active_as_they_run() {
     assert_eq!(left(&s), was[0].x0, "a step that names artboard 0 keeps it");
 }
 
+/// After the script makes another artboard active with `setActiveArtboardIndex`, a step that acts
+/// on the active artboard acts on that one.
+#[test]
+fn steps_act_on_the_artboard_the_script_made_active() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points", "artboards": 3})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let was: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    make_active(&mut s, 0);
+    let actions = set(&[("Fit", vec![json!({"command": "artboard.fitToSelection"})])]);
+    log_with(&mut s, "app.activeDocument.artboards.setActiveArtboardIndex(1); app.doScript('Fit', 'Set');", &actions);
+    let now: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(now[0], was[0], "the artboard active as the run started is unchanged");
+    assert_ne!(now[1], was[1], "the artboard the script made active is fitted");
+    // Choosing the artboard that is already active, after an insert moved it, also counts.
+    make_active(&mut s, 0);
+    let was: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    log_with(
+        &mut s,
+        "var b = app.activeDocument.artboards; b.insert([300, 300, 400, 200], 0); b.setActiveArtboardIndex(1); app.doScript('Fit', 'Set');",
+        &actions,
+    );
+    let now: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    assert_ne!(now[1], was[0], "the artboard chosen again is fitted");
+}
+
+#[test]
+fn steps_use_the_chosen_index_when_the_chosen_artboard_is_deleted() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points", "artboards": 3})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let was: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    make_active(&mut s, 2);
+    let actions = set(&[("Fit", vec![json!({"command": "artboard.fitToSelection"})])]);
+    log_with(&mut s, "var b = app.activeDocument.artboards; b.setActiveArtboardIndex(2); b.remove(2); app.doScript('Fit', 'Set');", &actions);
+    let now: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(now.len(), 2);
+    assert_eq!(now[0], was[0], "the first artboard is unchanged");
+    assert_ne!(now[1], was[1], "the last remaining artboard is fitted");
+}
+
 /// A recorded `command.batch` step that names its `artboard` gives it to its steps that name none,
 /// past the last artboard the last one, as `command.batch` does; a step that names its own keeps it.
 #[test]

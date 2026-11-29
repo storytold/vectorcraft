@@ -126,9 +126,8 @@ fn layer_ref(h: &Host, uid: u64, id: NodeId) -> Data {
 
 /// The handle of layer `id` of the document with uid `uid`, as `item_ref` gives it.
 fn layer_handle(h: &Host, uid: u64, id: NodeId) -> [f64; 5] {
-    let reverts = h.session.borrow().documents().iter().find(|d| d.uid == uid).map_or(0, |d| d.reverts);
     let [high, low] = id_parts(id);
-    [float(h.run), float(uid), high, low, float(reverts)]
+    [float(h.run), float(uid), high, low, float(reverts_of(h, uid))]
 }
 
 /// Reads the layer `this` names with `f`.
@@ -488,7 +487,42 @@ fn layer_list(d: &Document, parent: Option<NodeId>) -> Vec<NodeId> {
         None => Some(&d.layers),
         Some(p) => d.children(Some(p)),
     };
+    #[cfg(test)]
+    super::LAYER_SCANS.with(|c| c.set(c.get() + list.map_or(0, |l| l.len() as u64)));
     list.into_iter().flatten().rev().filter(|n| n.is_layer()).map(|n| n.id).collect()
+}
+
+/// A document's uid, the document as it was, the parent a `Layers` object lists (`None`: the top
+/// level) and the layers it listed then.
+pub(super) type LayerList = (u64, Arc<Document>, Option<NodeId>, Rc<Vec<NodeId>>);
+
+/// The layers of `parent` as [`layer_list`] gives them. The last [`ART_LISTS`] lists are kept while
+/// their documents are unchanged, so a loop over `layers[i]` lists the layers once. Each new list
+/// is charged by the objects it looks at.
+fn layers_listed(h: &Host, st: &DocState, parent: Option<NodeId>) -> Result<Rc<Vec<NodeId>>> {
+    {
+        let mut lists = h.dom.layers.borrow_mut();
+        let at = lists.iter().position(|(uid, doc, p, _)| *uid == st.uid && Arc::ptr_eq(doc, &st.doc) && *p == parent);
+        if let Some(at) = at {
+            let list = lists.remove(at);
+            let ids = list.3.clone();
+            lists.push(list);
+            return Ok(ids);
+        }
+    }
+    let looked_at = match parent {
+        None => st.doc.layers.len(),
+        Some(p) => st.doc.children(Some(p)).map_or(0, Vec::len),
+    };
+    h.charge_call(looked_at as u64)?;
+    let ids = Rc::new(layer_list(&st.doc, parent));
+    let mut lists = h.dom.layers.borrow_mut();
+    lists.retain(|(uid, doc, ..)| *uid != st.uid || Arc::ptr_eq(doc, &st.doc));
+    if lists.len() >= ART_LISTS {
+        lists.remove(0);
+    }
+    lists.push((st.uid, st.doc.clone(), parent, ids.clone()));
+    Ok(ids)
 }
 
 fn layers_of(h: &Host, a: &[Data]) -> Answer {
@@ -498,7 +532,7 @@ fn layers_of(h: &Host, a: &[Data]) -> Answer {
 
 fn layers_length(h: &Host, a: &[Data]) -> Answer {
     let (doc, parent) = layers_scope(h, arg(a, 0))?;
-    Ok(num(float(with_doc(h, doc, |_, st| layer_list(&st.doc, parent).len()) as u64)))
+    Ok(num(float(with_doc(h, doc, |_, st| layers_listed(h, st, parent).map(|l| l.len()))? as u64)))
 }
 
 fn layers_parent(h: &Host, a: &[Data]) -> Answer {
@@ -527,14 +561,14 @@ fn layers_at(h: &Host, a: &[Data]) -> Answer {
     }
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
-    Ok(with_doc(h, doc, |_, st| layer_list(&st.doc, parent).get(i).map_or(Data::Undefined, |id| layer_ref(h, st.uid, *id))))
+    with_doc(h, doc, |_, st| Ok(layers_listed(h, st, parent)?.get(i).map_or(Data::Undefined, |id| layer_ref(h, st.uid, *id))))
 }
 
 fn layers_by_name(h: &Host, a: &[Data]) -> Answer {
     let (doc, parent) = layers_scope(h, arg(a, 0))?;
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     with_doc(h, doc, |_, st| {
-        let ids = layer_list(&st.doc, parent);
+        let ids = layers_listed(h, st, parent)?;
         h.charge_call(ids.len() as u64)?;
         let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name.as_str()));
         id.map(|id| layer_ref(h, st.uid, *id)).ok_or_else(|| HostError::Error(NOT_FOUND.into()))
@@ -577,7 +611,7 @@ fn layers_remove_all(h: &Host, a: &[Data]) -> Answer {
     if parent.is_none() {
         return Err(HostError::Error("a document needs at least one layer".into()));
     }
-    let ids = with_doc(h, doc, |_, st| layer_list(&st.doc, parent));
+    let ids = with_doc(h, doc, |_, st| layers_listed(h, st, parent))?;
     if !ids.is_empty() {
         on_doc(h, doc.uid, true, |h| command(h, "layer.delete", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
     }
@@ -592,11 +626,13 @@ fn art_scope(h: &Host, d: &Data, class: &str) -> Result<(Doc, Option<NodeId>)> {
     let Some(handle) = handle_of(d, class) else { return Err(type_error(class)) };
     match handle.as_slice() {
         [run, uid] => Ok((find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?, None)),
-        [run, uid, high, low] => {
+        [run, uid, high, low, reverts] => {
             let doc = find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
             let id = id_of(*high, *low).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+            // A collection read before File › Revert is stale like its container.
             let holds = with_doc(h, doc, |_, st| {
-                st.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. }))
+                whole(*reverts) == Some(st.reverts)
+                    && st.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. }))
             });
             if !holds {
                 return Err(HostError::Error(STALE_ITEM.into()));
@@ -654,12 +690,17 @@ fn art_list(h: &Host, st: &DocState, kind: Kind, container: Option<NodeId>) -> R
 /// The `PageItems` of a layer, group or compound path: a [`super`] `PageItems` object whose handle
 /// names the container.
 pub(super) fn is_scoped(a: &[Data]) -> bool {
-    host_ref_parts(arg(a, 0)).is_some_and(|(c, handle)| c == "PageItems" && handle.len() == 4)
+    host_ref_parts(arg(a, 0)).is_some_and(|(c, handle)| c == "PageItems" && handle.len() == 5)
+}
+
+/// How many times File › Revert has reloaded the document with uid `uid`.
+fn reverts_of(h: &Host, uid: u64) -> u64 {
+    h.session.borrow().documents().iter().find(|d| d.uid == uid).map_or(0, |d| d.reverts)
 }
 
 fn collection(h: &Host, kind: Kind, container: Option<NodeId>, uid: u64) -> Data {
     match container {
-        Some(c) => host_ref(kind.class(), &[float(h.run), float(uid), id_parts(c)[0], id_parts(c)[1]]),
+        Some(c) => host_ref(kind.class(), &[float(h.run), float(uid), id_parts(c)[0], id_parts(c)[1], float(reverts_of(h, uid))]),
         None => host_ref(kind.class(), &[float(h.run), float(uid)]),
     }
 }
@@ -693,6 +734,7 @@ fn art_by_name(h: &Host, a: &[Data], kind: Kind) -> Answer {
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     with_doc(h, doc, |_, st| {
         let ids = art_list(h, st, kind, c)?;
+        h.charge_call(ids.len() as u64)?;
         let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name.as_str()));
         id.map(|id| item_ref(h, st, *id)).ok_or_else(|| HostError::Error(NOT_FOUND.into()))
     })
@@ -715,7 +757,7 @@ fn art_index(h: &Host, a: &[Data], kind: Kind) -> Answer {
 /// `pageItems.removeAll()` is stopped.
 fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
     let (doc, c) = art_scope(h, arg(a, 0), kind.class())?;
-    let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
+    let (ids, refused, on_locked, masks) = with_doc(h, doc, |_, st| {
         let all = art_list(h, st, kind, c)?;
         let d = &st.doc;
         let listed: std::collections::HashSet<NodeId> = all.iter().copied().collect();
@@ -725,7 +767,22 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
         let refused: Vec<u64> = ids.iter().filter(|i| !whole(i)).map(|i| i.0).take(20).collect();
         let locks = d.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        Ok::<_, HostError>((ids, refused, on_locked))
+        // A clipping path whose group or layer keeps other art would leave the next object clipping it.
+        let going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+        let masks: Vec<u64> = ids
+            .iter()
+            .filter(|i| {
+                d.parent_of(**i).and_then(|p| d.node(p)).is_some_and(|p| {
+                    let kids = p.children().map_or(&[][..], Vec::as_slice);
+                    p.clips()
+                        && kids.first().is_some_and(|f| f.id == **i)
+                        && kids.iter().any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
+                })
+            })
+            .map(|i| i.0)
+            .take(20)
+            .collect();
+        Ok::<_, HostError>((ids, refused, on_locked, masks))
     })?;
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
@@ -734,6 +791,12 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
     if !on_locked.is_empty() {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
+    }
+    if !masks.is_empty() {
+        let list = masks.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        return Err(HostError::Error(format!(
+            "cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {list}"
+        )));
     }
     if !ids.is_empty() {
         on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "keepEmpty": true})))?;
@@ -757,6 +820,10 @@ pub(super) fn scoped_at(h: &Host, a: &[Data]) -> Answer {
 
 pub(super) fn scoped_by_name(h: &Host, a: &[Data]) -> Answer {
     art_by_name(h, a, Kind::Any)
+}
+
+pub(super) fn scoped_index(h: &Host, a: &[Data]) -> Answer {
+    art_index(h, a, Kind::Any)
 }
 
 pub(super) fn scoped_remove_all(h: &Host, a: &[Data]) -> Answer {
@@ -1001,15 +1068,17 @@ fn board_index(st: &DocState, id: u32) -> Option<usize> {
 
 fn board_of(h: &Host, d: &Data) -> Result<(Board, usize)> {
     let Some(handle) = handle_of(d, "Artboard") else { return Err(type_error("Artboard")) };
-    let [run, uid, id] = handle.as_slice() else { return Err(type_error("Artboard")) };
+    let [run, uid, id, reverts] = handle.as_slice() else { return Err(type_error("Artboard")) };
     let doc = find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_ARTBOARD.into()))?;
     let id = whole(*id).and_then(|i| u32::try_from(i).ok()).ok_or_else(|| HostError::Error(STALE_ARTBOARD.into()))?;
-    let index = with_doc(h, doc, |_, st| board_index(st, id)).ok_or_else(|| HostError::Error(STALE_ARTBOARD.into()))?;
+    // An artboard read before File › Revert is stale, as the page items read with it are.
+    let index = with_doc(h, doc, |_, st| board_index(st, id).filter(|_| whole(*reverts) == Some(st.reverts)))
+        .ok_or_else(|| HostError::Error(STALE_ARTBOARD.into()))?;
     Ok((Board { doc }, index))
 }
 
 fn board_ref(h: &Host, uid: u64, id: u32) -> Data {
-    host_ref("Artboard", &[float(h.run), float(uid), f64::from(id)])
+    host_ref("Artboard", &[float(h.run), float(uid), f64::from(id), float(reverts_of(h, uid))])
 }
 
 fn this_board(h: &Host, a: &[Data]) -> Result<(Board, usize)> {
@@ -1318,6 +1387,14 @@ fn boards_set_active(h: &Host, a: &[Data]) -> Answer {
         let mut s = h.session.borrow_mut();
         let st = s.document_mut(doc.uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?;
         st.active_artboard = st.doc.artboards.get(i).map(|ab| ab.id);
+    }
+    {
+        let mut chosen = h.dom.chosen_artboards.borrow_mut();
+        if let Some((_, index)) = chosen.iter_mut().find(|(uid, _)| *uid == doc.uid) {
+            *index = i;
+        } else {
+            chosen.push((doc.uid, i));
+        }
     }
     if i != now {
         let mut moved = h.dom.active_artboards.borrow_mut();

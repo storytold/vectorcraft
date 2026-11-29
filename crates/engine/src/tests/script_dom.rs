@@ -1790,6 +1790,25 @@ fn wrappers_go_stale_after_revert() {
     }
 }
 
+/// A layer's or group's collection and an artboard read before File › Revert are stale after it,
+/// while the document's own collections follow the loaded document.
+#[test]
+fn scoped_collections_and_artboards_go_stale_after_revert() {
+    let (mut s, ..) = doc();
+    let folder = vectorcraft_testkit::TempDir::new("script-dom-revert-scoped");
+    let path = folder.join("saved.vectorcraft");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let held = "var d = app.activeDocument, p = d.layers[0].pageItems, g = d.layers[0].groupItems, ab = d.artboards[0], all = d.groupItems;\
+                d.pageItems[0].name = 'changed'; vc.run('file.revert');";
+    for (read, stale) in
+        [("p.length", "Stale page item"), ("g.length", "Stale page item"), ("ab.name", "Stale artboard"), ("ab.name = 'x'", "Stale artboard")]
+    {
+        let source = format!("{held} try {{ {read}; vc.log('ran'); }} catch (e) {{ vc.log(e.message); }}");
+        assert_eq!(log(&mut s, &source), vec![json!(stale)], "{read}");
+    }
+    assert_eq!(log(&mut s, &format!("{held} vc.log(all.length); vc.log(d.artboards[0].name);")), vec![json!(0), json!("Artboard 1")]);
+}
+
 #[test]
 fn remove_all_refuses_locked_art_before_deleting_anything() {
     let (mut s, a, b) = doc();
@@ -2597,6 +2616,59 @@ fn a_compound_paths_path_items_list_the_topmost_path_first() {
     assert_eq!(log(&mut s, source), [json!(30), json!(50)]);
 }
 
+/// `index(i)` on a layer's `pageItems` and a compound path's `pathItems` gives the object `[i]`
+/// gives, and `Not found` past the end.
+#[test]
+fn scoped_collections_index_by_number() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, L = d.layers[0].pageItems, P = d.compoundPathItems[0].pathItems;\
+         vc.log(L.index(0).typename); vc.log(P.index(1).width === P[1].width);",
+    );
+    assert_eq!(out, vec![json!("CompoundPathItem"), json!(true)]);
+    let e = failure(&mut s, "app.activeDocument.compoundPathItems[0].pathItems.index(5);");
+    assert!(e.contains("Not found"), "{e}");
+}
+
+/// Ruler guides left in a clipped layer do not count as other objects: `removeAll()` deletes the
+/// layer's clipping compound path.
+#[test]
+fn scoped_remove_all_deletes_a_clipping_path_beside_ruler_guides() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let cid = s.active().unwrap().doc.parent_of(a).unwrap();
+    let layer = s.active().unwrap().doc.parent_of(cid).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 120})).unwrap();
+    s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
+    run(&mut s, "app.activeDocument.layers[0].compoundPathItems.removeAll();").unwrap();
+    assert!(s.active().unwrap().doc.node(cid).is_none());
+}
+
+/// `removeAll()` refuses to delete the compound path that clips a group while the group keeps
+/// other art, and deletes nothing.
+#[test]
+fn scoped_remove_all_refuses_a_clipping_compound_path() {
+    let (mut s, a, b) = doc();
+    let e = rect(&mut s, 200.0, 100.0, 20.0, 20.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+    let cid = s.active().unwrap().doc.parent_of(a).unwrap();
+    s.execute("select.set", &json!({"ids": [cid.0, e.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    run(&mut s, "app.activeDocument.groupItems[0].clipped = true;").unwrap();
+    let before = format!("{:?}", s.active().unwrap().doc.layers);
+    let steps = undo_steps(&s);
+    let err = failure(&mut s, "app.activeDocument.groupItems[0].compoundPathItems.removeAll();");
+    assert!(err.contains("clipping"), "{err}");
+    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
 /// A path that leaves a compound path for a layer is drawn as it was: it takes the compound
 /// path's paint and pixel alignment, as Release Compound Path gives them.
 #[test]
@@ -2641,6 +2713,29 @@ fn a_path_moved_between_compound_paths_keeps_its_pixel_alignment() {
     assert_eq!(d.parent_of(a), Some(to));
     assert!(d.node(to).unwrap().extras().pixel_aligned);
     assert!(!d.node(a).unwrap().extras().pixel_aligned);
+}
+
+/// A path off the pixel grid that moves into a pixel-aligned compound path is snapped to the grid
+/// with the compound path's other paths.
+#[test]
+fn a_path_moved_into_a_pixel_aligned_compound_path_is_snapped() {
+    let (mut s, a, _) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let to = s.active().unwrap().doc.parent_of(a).unwrap();
+    let r = rect(&mut s, 200.3, 100.3, 20.4, 20.4);
+    s.execute("object.setPixelAligned", &json!({"ids": [r.0], "on": false})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(!s.active().unwrap().doc.node(r).unwrap().extras().pixel_aligned);
+    let before = s.active().unwrap().doc.bounds_of(&[r], false).unwrap();
+    assert!(before.x0.fract().abs() > 0.01, "{before:?}");
+    s.execute("node.move", &json!({"id": r.0, "parent": to.0, "index": 0})).unwrap();
+    let d = &s.active().unwrap().doc;
+    assert!(d.node(to).unwrap().extras().pixel_aligned);
+    let after = d.bounds_of(&[r], false).unwrap();
+    assert!([after.x0, after.y0, after.x1, after.y1].iter().all(|v| (v * 2.0).fract().abs() < 1e-9), "not snapped: {after:?}");
 }
 
 #[test]
@@ -2692,6 +2787,37 @@ fn a_loop_over_groups_and_their_items_lists_each_collection_once() {
     assert_eq!(a["hostCalls"], b["hostCalls"], "{a}\n{b}");
 }
 
+/// A loop over `layers.length` and `layers[i]` lists the layers once while the document is
+/// unchanged, so it looks at each layer a bounded number of times.
+#[test]
+fn a_loop_over_layers_lists_them_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for _ in 0..39 {
+        s.execute("layer.new", &json!({})).unwrap();
+    }
+    let n = s.active().unwrap().doc.layers.len() as u64;
+    crate::script::dom::LAYER_SCANS.with(|c| c.set(0));
+    let out = log(&mut s, "var L = app.activeDocument.layers, n = 0; for (var i = 0; i < L.length; i++) { L[i]; n++; } vc.log(n);");
+    assert_eq!(out, vec![json!(n)]);
+    let scans = crate::script::dom::LAYER_SCANS.with(std::cell::Cell::get);
+    assert!(scans <= 2 * n, "{scans} nodes looked at for {n} layers");
+}
+
+/// Each `getByName` on a layer's `pageItems` is charged to the host budget like one on the
+/// document's `pageItems`, also when the list was already built.
+#[test]
+fn scoped_name_searches_are_charged_each_time() {
+    let (mut s, ..) = doc();
+    let calls = |s: &mut Session, list: &str, k: usize| {
+        let source = format!("var p = {list}; p.length; for (var i = 0; i < {k}; i++) {{ try {{ p.getByName('none'); }} catch (e) {{}} }}");
+        run(s, &source).unwrap()["hostCalls"].as_u64().unwrap()
+    };
+    let doc_cost = calls(&mut s, "app.activeDocument.pageItems", 6) - calls(&mut s, "app.activeDocument.pageItems", 1);
+    let layer_cost = calls(&mut s, "app.activeDocument.layers[0].pageItems", 6) - calls(&mut s, "app.activeDocument.layers[0].pageItems", 1);
+    assert_eq!(layer_cost, doc_cost);
+}
+
 #[test]
 fn group_items_remove_all_refuses_locked_groups() {
     let (mut s, a, b) = doc();
@@ -2718,6 +2844,11 @@ fn new_group_command_checks_its_parent() {
     assert!(s.execute("object.newGroup", &json!({"parent": 999_999})).unwrap_err().to_string().contains("no layer or group"));
     assert!(s.execute("object.newGroup", &json!({"parent": "x"})).unwrap_err().to_string().contains("parent must be"));
     assert!(s.execute("object.newGroup", &json!({"index": -1})).unwrap_err().to_string().contains("index must be"));
+    let groups = s.active().unwrap().doc.layers.len();
+    assert!(s.execute("object.newGroup", &json!({"parent": null})).unwrap_err().to_string().contains("parent must be"));
+    assert!(s.execute("object.newGroup", &json!({"index": null})).unwrap_err().to_string().contains("index must be"));
+    assert!(s.execute("object.newGroup", &json!({"compound": null})).unwrap_err().to_string().contains("compound must be"));
+    assert_eq!(s.active().unwrap().doc.layers.len(), groups);
     s.execute("layer.setProps", &json!({"id": layer.0, "locked": true})).unwrap();
     assert!(s.execute("object.newGroup", &json!({"parent": layer.0})).unwrap_err().to_string().contains("hidden or locked"));
 }
