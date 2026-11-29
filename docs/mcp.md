@@ -2840,7 +2840,16 @@ a trap result that breaks one of the proxy invariants, or any operation on a rev
 proxy in a command's params throws a `TypeError` without running its traps. An engine that `#targetengine` keeps gets
 `Proxy` and `Reflect` at its first `.js` run and keeps them for later `.jsx` runs.
 An empty-handler proxy forwards construction of built-ins, including `Map` and typed arrays, and reads
-the proxy's `prototype` for the constructed object. `Object.freeze`, `Object.seal`, `Object.isFrozen`
+the proxy's `prototype` for the constructed object. `Reflect.construct` also accepts a distinct constructor
+as `newTarget` for `Map`, `Set` and typed arrays and uses its `prototype` for the new object.
+`Reflect.ownKeys` returns string keys only. Ordinary targets list array-index keys in ascending order,
+then other strings in insertion order; an array's `length` precedes its other non-index strings.
+A proxy's `ownKeys` trap determines its key order. A `for-in` loop checks each proxy candidate's descriptor
+when iteration reaches that name. Deleting a binding in a `with` scope calls the proxy's `deleteProperty`
+trap without first calling its `getOwnPropertyDescriptor` trap. Target descriptor values and accessors stay
+reachable during proxy callbacks, including callbacks that revoke a nested target proxy.
+`Reflect.set` and ordinary assignment ignore invalid numeric indices found on a typed-array prototype
+without creating a property on the receiver. `Object.freeze`, `Object.seal`, `Object.isFrozen`
 and `Object.isSealed` throw `TypeError` for a proxy when it or any of its proxy targets has symbol properties.
 `Reflect.set` and a write a proxy forwards return false when the lookup reaches a module namespace
 object before it finds the property. `Reflect.getOwnPropertyDescriptor`

@@ -861,3 +861,117 @@ fn a_super_assignment_runs_the_set_trap_of_a_proxy_on_the_chain() {
          seen.join() === 'x' && !o.hasOwnProperty('x')",
     );
 }
+
+#[test]
+fn reflect_construct_allows_distinct_new_targets_for_collections_and_typed_arrays() {
+    truth(
+        "function Custom() {} Custom.prototype = { custom: true };
+         var m = Reflect.construct(Map, [], Custom), s = Reflect.construct(Set, [], Custom);
+         Map.prototype.set.call(m, 'x', 7); Set.prototype.add.call(s, 8);
+         var u = Reflect.construct(Uint8Array, [2], Custom); u[1] = 9;
+         var proxied = Reflect.construct(new Proxy(Map, {}), [], Custom);
+         Object.getPrototypeOf(m) === Custom.prototype && Map.prototype.get.call(m, 'x') === 7 &&
+             Object.getPrototypeOf(s) === Custom.prototype && Set.prototype.has.call(s, 8) &&
+             Object.getPrototypeOf(u) === Custom.prototype && u[1] === 9 &&
+             Object.getPrototypeOf(proxied) === Custom.prototype &&
+             type_error(function () { class M extends Map {} new M(); }) &&
+             type_error(function () { class U extends Uint8Array {} new U(1); })",
+    );
+}
+
+#[test]
+fn for_in_checks_proxy_descriptors_only_when_each_candidate_is_reached() {
+    truth(
+        "var calls = [], seen = [], first = true;
+         var p = new Proxy({}, {
+             ownKeys: function () { return ['x', 'y']; },
+             getOwnPropertyDescriptor: function (t, k) {
+                 calls.push(k);
+                 if (!first) return undefined;
+                 first = false;
+                 return { value: 1, enumerable: true, configurable: true };
+             }
+         });
+         for (var k in p) { seen.push(k); calls.push('body'); }
+         seen.join() === 'x' && calls.join() === 'x,body,y'",
+    );
+}
+
+#[test]
+fn reflect_own_keys_orders_indices_and_preserves_proxy_trap_order() {
+    truth(
+        "var a = []; a[2] = 2; a[1] = 1; a.label = 'a';
+         var o = {}; o.z = 0; o[10] = 10; o[2] = 2; o['01'] = 1; o['4294967295'] = 3; o.a = 4;
+         var p = new Proxy(a, { ownKeys: function () { return ['label', '2', 'length', '1']; } });
+         Reflect.ownKeys(a).join() === '1,2,length,label' &&
+             Reflect.ownKeys(o).join() === '2,10,z,01,4294967295,a' &&
+             Reflect.ownKeys(new Proxy(a, {})).join() === '1,2,length,label' &&
+             Reflect.ownKeys(p).join() === 'label,2,length,1' &&
+             Reflect.ownKeys(new Proxy(p, {})).join() === 'label,2,length,1'",
+    );
+}
+
+#[test]
+fn deleting_a_with_binding_does_not_read_its_descriptor() {
+    truth(
+        "var deleted = false, result = false;
+         var p = new Proxy({}, {
+             has: function (t, k) { return k === 'x'; },
+             getOwnPropertyDescriptor: function () { throw new Error('descriptor'); },
+             deleteProperty: function (t, k) { deleted = k === 'x'; return true; }
+         });
+         with (p) { result = delete x; }
+         result && deleted",
+    );
+}
+
+#[test]
+fn target_descriptor_values_stay_reachable_after_a_nested_proxy_is_revoked() {
+    use crate::builtins::native;
+    use crate::heap::{HIDDEN, NativeKind, Prop, key};
+    use crate::value::Value;
+
+    fn descriptor_alive(interp: &mut crate::interp::Interp, _: Value, _: &[Value], _: bool) -> crate::interp::JsResult<Value> {
+        let marker = key("savedDescriptorMarker");
+        Ok(Value::Bool(interp.heap.object_ids().iter().any(|&id| interp.heap.object(id).is_some_and(|o| o.props.get(&marker).is_some()))))
+    }
+
+    for field in ["value", "get", "set"] {
+        let mut realm = es();
+        let interp = realm.interp();
+        let probe = native(interp, "descriptorAlive", descriptor_alive, 0, NativeKind::Plain, false).unwrap();
+        interp.define(interp.global, key("descriptorAlive"), Prop::Data { value: Value::Object(probe), flags: HIDDEN }).unwrap();
+        let src = format!(
+            "var pair, alive = false;
+             (function () {{
+                 var saved = function () {{}}; saved.savedDescriptorMarker = true;
+                 var t = {{}}; Object.defineProperty(t, 'x', {{ {field}: saved, configurable: true }});
+                 pair = Proxy.revocable(t, {{ isExtensible: function () {{ pair.revoke(); return true; }} }});
+             }})();
+             var p = new Proxy(pair.proxy, {{ getOwnPropertyDescriptor: function () {{ return {{
+                 get enumerable() {{ var junk = [{{}}, {{}}]; alive = descriptorAlive(); return false; }}, configurable: true
+             }}; }} }});
+             Reflect.getOwnPropertyDescriptor(p, 'x'); alive"
+        );
+        crate::interp::COLLECT_ON_RESERVE.with(|c| c.set(true));
+        let result = realm.run(&src);
+        crate::interp::COLLECT_ON_RESERVE.with(|c| c.set(false));
+        assert_eq!(result, Ok(JsValue::Bool(true)), "{field}");
+        assert!(realm.interp().heap.collections > 0);
+    }
+}
+
+#[test]
+fn typed_array_prototypes_ignore_invalid_numeric_indices_during_assignment() {
+    truth(
+        "var a = new Uint8Array(1), o = Object.create(a), r = {}, converted = false;
+         var value = { valueOf: function () { converted = true; return 9; } };
+         var ok = Reflect.set(o, '2', value) && Reflect.set(o, '-0', 9) && Reflect.set(o, 'NaN', 9) &&
+             Reflect.set(o, 'Infinity', 9) && Reflect.set(o, '0.5', 9) && Reflect.set(o, '2', 9, r);
+         o[3] = 9;
+         ok && !converted && !o.hasOwnProperty('2') && !o.hasOwnProperty('-0') && !o.hasOwnProperty('NaN') &&
+             !o.hasOwnProperty('Infinity') && !o.hasOwnProperty('0.5') && !o.hasOwnProperty('3') && !r.hasOwnProperty('2') &&
+             Reflect.set(o, '0', 7) && o.hasOwnProperty('0') && o[0] === 7 && a[0] === 0 &&
+             Reflect.set(o, 'label', 8) && o.label === 8",
+    );
+}

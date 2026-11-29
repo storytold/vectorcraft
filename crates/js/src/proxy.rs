@@ -19,7 +19,7 @@ use crate::builtins::object::{from_desc, to_desc};
 use crate::heap::{
     CONFIGURABLE, Class, ENUMERABLE, Key, OBJECT_BYTES, OPEN, ObjId, Object, PROP_BYTES, PROXY_BYTES, Prop, ProxyData, WRITABLE, key, string_bytes,
 };
-use crate::interp::{Abrupt, Desc, ErrorType, HeldBytes, Interp, JsResult, KEY_ENTRY_BYTES, Lookup, ProxyCall, merge_desc, same_value};
+use crate::interp::{Abrupt, Desc, ErrorType, HeldBytes, Interp, JsResult, KEY_ENTRY_BYTES, ProxyCall, SetLookup, merge_desc, same_value};
 use crate::value::{Str, Value, index_key};
 
 /// The most names an `ownKeys` trap may give.
@@ -244,6 +244,9 @@ impl Interp {
                 return Err(i.invariant("getOwnPropertyDescriptor", "returned a value that is neither an object nor undefined"));
             }
             let target_prop = i.own_property(target, k)?;
+            if let Some(prop) = &target_prop {
+                i.temp_roots.extend(desc_values(&prop_desc(prop)));
+            }
             if matches!(result, Value::Undefined) {
                 let Some(current) = target_prop else { return Ok(None) };
                 if !current.configurable() {
@@ -403,7 +406,7 @@ impl Interp {
     /// unit of fuel and counts against the heap limit while the list is built.
     pub(crate) fn proxy_own_keys(&mut self, p: ObjId) -> JsResult<Vec<Key>> {
         self.proxy_op(p, "list the properties of", &[], |i, target, handler| {
-            let Some(trap) = i.proxy_trap(handler, "ownKeys")? else { return i.own_keys(target) };
+            let Some(trap) = i.proxy_trap(handler, "ownKeys")? else { return i.ecma_own_keys(target) };
             let result = i.call_trap(&trap, handler, &[Value::Object(target)])?;
             let mut held = HeldBytes::new(i);
             let keys = i.trap_key_list(&result, &mut held)?;
@@ -503,11 +506,13 @@ impl Interp {
                 return Ok(true);
             }
         }
-        let Some(found) = self.lookup_for_set(o, &k)? else { return Ok(false) };
+        let found = self.lookup_for_set(o, &k)?;
         let own = match found {
-            Lookup::Proxy(p) => return self.proxy_set(p, &k, &v, receiver),
-            Lookup::Found(prop) => prop,
-            Lookup::Missing => Prop::Data { value: Value::Undefined, flags: OPEN },
+            SetLookup::ReadOnly => return Ok(false),
+            SetLookup::Ignored => return Ok(true),
+            SetLookup::Proxy(p) => return self.proxy_set(p, &k, &v, receiver),
+            SetLookup::Found(prop) => prop,
+            SetLookup::Missing => Prop::Data { value: Value::Undefined, flags: OPEN },
         };
         match own {
             Prop::Accessor { set: Some(s), .. } => {

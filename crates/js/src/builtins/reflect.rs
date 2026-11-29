@@ -202,7 +202,7 @@ fn is_extensible(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsRe
 /// `Reflect.ownKeys(target)` (section 26.1.10): every own property name, enumerable or not.
 fn own_keys(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let o = target(interp, args, "ownKeys")?;
-    let names = interp.own_keys(o)?;
+    let names = interp.ecma_own_keys(o)?;
     names_array(interp, names)
 }
 

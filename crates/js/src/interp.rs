@@ -1671,7 +1671,7 @@ impl Interp {
                 _ => return internal("not a declarative environment"),
             },
             Resolved::Obj { object, with_this } => {
-                let own = self.get_own_property(object, &name)?.is_some();
+                let own = !with_this && object == self.global && self.get_own_property(object, &name)?.is_some();
                 let deleted = self.delete(object, &name, false)?;
                 // A global variable whose own property is deleted through the global environment
                 // no longer stops a `let` or `const` of its name (ECMA-262 2015 section 8.1.1.4.7).
@@ -1824,21 +1824,21 @@ impl Interp {
         Ok(self.lookup_on(id, k)?.1)
     }
 
-    pub(crate) fn lookup_for_set(&self, id: ObjId, k: &[u16]) -> JsResult<Option<Lookup>> {
+    pub(crate) fn lookup_for_set(&self, id: ObjId, k: &[u16]) -> JsResult<SetLookup> {
         let mut cur = Some(id);
         let mut steps = 0usize;
         while let Some(o) = cur {
             if self.is_proxy(o) {
-                return Ok(Some(Lookup::Proxy(o)));
+                return Ok(SetLookup::Proxy(o));
             }
             if matches!(self.object(o)?.class, Class::ModuleNamespace(_)) {
-                return Ok(None);
+                return Ok(SetLookup::ReadOnly);
             }
             if let Some(p) = self.ordinary_own_property(o, k)? {
-                return Ok(Some(Lookup::Found(p)));
+                return Ok(SetLookup::Found(p));
             }
             if crate::builtins::binary::typed_key(self, o, k).is_some() {
-                break;
+                return Ok(SetLookup::Ignored);
             }
             cur = self.object(o)?.proto;
             steps += 1;
@@ -1846,7 +1846,7 @@ impl Interp {
                 return internal("prototype chain too long");
             }
         }
-        Ok(Some(Lookup::Missing))
+        Ok(SetLookup::Missing)
     }
 
     /// [`Self::lookup`], with the object the search stopped at: the one that has the property, or
@@ -2281,6 +2281,18 @@ impl Interp {
         Ok(out)
     }
 
+    pub(crate) fn ecma_own_keys(&mut self, id: ObjId) -> JsResult<Vec<Key>> {
+        let mut keys = self.own_keys(id)?;
+        if !self.is_proxy(id) {
+            if matches!(self.object(id)?.class, Class::Array { .. }) {
+                let length = keys.pop().ok_or_else(|| Abrupt::Internal("array has no length key".into()))?;
+                keys.insert(0, length);
+            }
+            keys.sort_by_key(|k| array_index(k).map_or((1, 0), |n| (0, n)));
+        }
+        Ok(keys)
+    }
+
     /// Runs `f` with `values` kept reachable for any collection it starts.
     pub(crate) fn rooted<T>(&mut self, values: &[Value], f: impl FnOnce(&mut Self) -> JsResult<T>) -> JsResult<T> {
         let mark = self.temp_roots.len();
@@ -2327,21 +2339,20 @@ impl Interp {
         }
         let proto = self.object(id)?.proto;
         let lookup = match proto {
-            Some(p) => match self.lookup_for_set(p, &k)? {
-                Some(found) => Some(found),
-                None => return self.reject(throw, &k, "a module namespace object is read-only"),
-            },
-            None => None,
+            Some(p) => self.lookup_for_set(p, &k)?,
+            None => SetLookup::Missing,
         };
         let inherited = match lookup {
-            Some(Lookup::Proxy(p)) => {
+            SetLookup::ReadOnly => return self.reject(throw, &k, "a module namespace object is read-only"),
+            SetLookup::Ignored => return Ok(()),
+            SetLookup::Proxy(p) => {
                 if !self.set_with_receiver(p, k.clone(), v, &Value::Object(id))? {
                     return self.reject(throw, &k, "the proxy did not set it");
                 }
                 return Ok(());
             }
-            Some(Lookup::Found(prop)) => Some(prop),
-            Some(Lookup::Missing) | None => None,
+            SetLookup::Found(prop) => Some(prop),
+            SetLookup::Missing => None,
         };
         match inherited {
             Some(Prop::Accessor { set: Some(s), .. }) => return self.call(&Value::Object(s), &Value::Object(id), &[v]).map(drop),
@@ -3192,9 +3203,8 @@ impl Interp {
     }
 
     /// [`Self::enumerable_keys`] after the XML case. A proxy on the chain gives its names with its
-    /// `ownKeys` trap, whether each is enumerable with its `getOwnPropertyDescriptor` trap and the
-    /// next object with its `getPrototypeOf` trap, which `temp_roots[slot]` keeps reachable. A name
-    /// whose descriptor trap gives `undefined` does not hide the same name further up the chain.
+    /// `ownKeys` trap and the next object with its `getPrototypeOf` trap, which
+    /// `temp_roots[slot]` keeps reachable. Descriptors are checked when iteration reaches each name.
     fn enumerable_keys_from(&mut self, id: ObjId, slot: usize) -> JsResult<Vec<Key>> {
         let mut seen = std::collections::HashSet::new();
         let mut held = HeldBytes::new(self);
@@ -3210,12 +3220,9 @@ impl Interp {
                     if seen.contains(&k) {
                         continue;
                     }
-                    let Some(p) = self.get_own_property(o, &k)? else { continue };
                     held.add(self, string_bytes(k.len()).saturating_add(2 * KEY_ENTRY_BYTES))?;
                     seen.insert(k.clone());
-                    if p.enumerable() {
-                        out.push(k);
-                    }
+                    out.push(k);
                 }
                 cur = self.get_prototype_of(o)?;
                 if let Some(root) = self.temp_roots.get_mut(slot) {
@@ -4979,6 +4986,14 @@ pub(crate) enum Lookup {
     Proxy(ObjId),
     /// No object on the chain has the property.
     Missing,
+}
+
+pub(crate) enum SetLookup {
+    Found(Prop),
+    Proxy(ObjId),
+    Missing,
+    ReadOnly,
+    Ignored,
 }
 
 /// What a proxy's [[Call]] or [[Construct]] did.

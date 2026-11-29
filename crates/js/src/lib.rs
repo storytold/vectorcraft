@@ -124,7 +124,9 @@
 //!
 //! With [`Options::es2015`], the realm also has `Proxy`, with `Proxy.revocable`, and `Reflect`, as
 //! ECMAScript 2020 defines them (sections 26.1 and 26.2 and 9.5,
-//! <https://262.ecma-international.org/11.0/>). PROXYKEYS
+//! <https://262.ecma-international.org/11.0/>), with string property names: a trap is given only
+//! string keys, `Reflect.ownKeys` lists only string keys, and a Symbol key read through a proxy
+//! goes to its target without a trap.
 #![forbid(unsafe_code)]
 
 pub mod ast;
