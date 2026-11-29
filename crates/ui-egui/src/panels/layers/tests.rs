@@ -1328,3 +1328,27 @@ fn a_target_circle_drop_after_file_revert_leaves_the_restored_appearance_in_plac
     panel.drag("Target A", "Target B", Modifiers::NONE);
     assert_eq!(fill(&panel.app(), b), red, "a target circle drag started after the revert still moves the appearance");
 }
+
+/// The rows find which nodes hold selected art once per revision: frames that change nothing walk no node for the
+/// selection squares, and a new selection walks the tree once.
+#[test]
+fn idle_frames_walk_no_node_for_the_selection_squares() {
+    use crate::tests::panel_harness::Panel;
+    let visits = || super::rows::HOLDING_VISITS.with(std::cell::Cell::get);
+    let (mut app, [layer, sub, g, b, a, c]) = nested();
+    app.session.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    assert_eq!(squares(&panel.app(), &[layer, sub, g, b, a, c]), (vec![b], vec![layer, sub, g]), "the layers and the group hold B");
+    let before = visits();
+    for _ in 0..10 {
+        panel.frame();
+    }
+    assert_eq!(visits() - before, 0, "frames that change nothing walk no node");
+    panel.app().session.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let before = visits();
+    for _ in 0..5 {
+        panel.frame();
+    }
+    assert!((1..=12).contains(&(visits() - before)), "a new selection walks the tree once: {}", visits() - before);
+}
