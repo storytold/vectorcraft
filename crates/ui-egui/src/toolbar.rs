@@ -456,6 +456,10 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     if app.session.prefs.tool_group_labels {
         rail = rail.captions();
     }
+    // The Tools panel's controls under the tools scroll with them, so a short window shows more tools.
+    if tools_panel {
+        rail = rail.footer_scrolls();
+    }
     if own_bar {
         rail = rail.tear_off().edit_toolbar(tl!("Edit Toolbar"));
     }
