@@ -377,7 +377,7 @@ pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static 
 }
 
 /// The Stroke panel: the weight, the stroke editor (cap, corner, align, dashes), arrowheads, scale, align and the
-/// width profile. The panel's own rows share one label column, so their controls start at one x.
+/// width profile. The panel's rows and the editor's rows share one label column, so their controls start at one x.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
 
@@ -411,7 +411,8 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     let editor = StrokeEditor::new(tl!("Stroke"), Bind::given(style.clone()))
         .sections(StrokeSections::PANEL | StrokeSections::DASH_ALIGN)
         .closed(mixed.can_align)
-        .mixed(&mixed_of(&mixed));
+        .mixed(&mixed_of(&mixed))
+        .host_labels(true);
     let output = editor.show(ui);
     if let (Some(new), Some(field)) = (output.events.landed(), output.field) {
         apply_style(app, &style, new.clone(), field);
