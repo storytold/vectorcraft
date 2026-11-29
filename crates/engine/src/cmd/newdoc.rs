@@ -870,7 +870,14 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     // A preset keeps its name in Recent unless its size changed (turning it doesn't count).
     let sorted = |d: &DocSettings| (d.width.min(d.height), d.width.max(d.height), d.units);
     let size = str_param(p, "preset").map(|_| sorted(&base));
-    let mut settings = base.with_params(p, C)?;
+    let mut params = p.clone();
+    if s.replaying()
+        && let Some(rows) = params.pointer_mut("/artboardLayout/rows")
+        && let Some(value) = rows.as_f64().filter(|r| r.is_finite() && *r >= 1.0)
+    {
+        *rows = json!(value.round().min(MAX_ARTBOARDS as f64) as u32);
+    }
+    let mut settings = base.with_params(&params, C)?;
     if size != Some(sorted(&settings)) {
         settings.name = "Custom".into();
     }

@@ -289,19 +289,11 @@ fn paint_owner<'a>(d: &'a crate::Document, id: NodeId, n: &'a crate::doc::Node) 
     d.parent_of(id).and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }) || p.is_compound_shape()).unwrap_or(n)
 }
 
-/// Runs `f` with the drawing mode set to normal, so that the paths it makes go on top of the active
-/// layer, then puts the drawing mode back.
-fn drawing_normally<T>(h: &super::Host, parent: Option<NodeId>, f: impl FnOnce() -> T) -> T {
-    let kept = std::mem::replace(&mut h.session.borrow_mut().draw_mode, crate::DrawMode::Normal);
-    let isolation = h.session.borrow_mut().active_mut().map(|st| (st.uid, std::mem::replace(&mut st.isolation, parent)));
-    let r = f();
-    if let Some((uid, isolation)) = isolation
-        && let Some(st) = h.session.borrow_mut().document_mut(uid)
-    {
-        st.isolation = isolation;
-    }
-    h.session.borrow_mut().draw_mode = kept;
-    r
+/// Runs a path creation command with its layer placement recorded.
+fn drawing_normally(h: &super::Host, parent: Option<NodeId>, id: &str, params: &Value) -> std::result::Result<(Data, Value), HostError> {
+    let mut params = params.clone();
+    params["onLayer"] = json!(parent.map(|p| p.0));
+    super::command_value(h, id, &params)
 }
 
 /// Runs `id` with `params` and `ids: [item]` (unless `params` names its `ids`) on the item, which
@@ -315,6 +307,9 @@ fn edit_path(h: &super::Host, item: Item, id: &str, mut params: Value) -> std::r
     }
     if let Some(o) = params.as_object_mut() {
         o.entry("ids").or_insert_with(|| json!([item.id.0]));
+        if matches!(id, "paint.setFill" | "paint.setStroke" | "stroke.set") {
+            o.insert("objectOnly".into(), json!(true));
+        }
     }
     let result = keeping_paint(h, || edit_item(h, item, id, &params))?;
     let count = if id == "object.setOverprint" { "changed" } else { "objects" };
@@ -453,7 +448,7 @@ fn made_id(r: &(Data, Value)) -> std::result::Result<NodeId, HostError> {
 fn make(h: &super::Host, doc: Doc, id: &str, params: &Value, reversed: bool) -> Answer {
     let made = on_doc(h, doc.uid, true, |h| {
         let parent = with_doc(h, doc, |_, st| st.current_layer().or_else(|| st.doc.default_layer()));
-        let id = made_id(&drawing_normally(h, parent, || super::command_value(h, id, params))?)?;
+        let id = made_id(&drawing_normally(h, parent, id, params)?)?;
         if reversed {
             command(h, "path.reverse", &json!({"ids": [id.0]}))?;
         }
@@ -613,9 +608,9 @@ fn items_add(h: &super::Host, a: &[Data]) -> Answer {
             ap.fill_paint().is_none() && ap.stroke_paint().is_none()
         };
         let parent = with_doc(h, doc, |_, st| st.current_layer().or_else(|| st.doc.default_layer()));
-        let id = made_id(&drawing_normally(h, parent, || super::command_value(h, "path.create", &json!({"d": ""})))?)?;
+        let id = made_id(&drawing_normally(h, parent, "path.create", &json!({"d": ""}))?)?;
         if unpainted {
-            keeping_paint(h, || command(h, "paint.setStroke", &json!({"none": true, "ids": [id.0]})))?;
+            command(h, "paint.setStroke", &json!({"none": true, "ids": [id.0], "objectOnly": true}))?;
         }
         Ok(id)
     })?;
@@ -640,7 +635,13 @@ fn path_closed(h: &super::Host, a: &[Data]) -> Answer {
 fn path_set_closed(h: &super::Host, a: &[Data]) -> Answer {
     let closed = boolean(arg(a, 1), "closed")?;
     let item = this_path(h, a)?;
-    edit_points(h, item, |subs| subs.iter_mut().for_each(|sp| sp.closed = closed))?;
+    edit_points(h, item, |subs| {
+        if subs.is_empty() && closed {
+            subs.push(SubPath::new(Vec::new(), closed));
+        } else {
+            subs.iter_mut().for_each(|sp| sp.closed = closed);
+        }
+    })?;
     Ok(Data::Undefined)
 }
 
@@ -836,10 +837,10 @@ fn new_art_params(h: &super::Host, item: Item, fill: bool) -> std::result::Resul
             Ok(match linked {
                 true if *tint < 1.0 => json!({"swatch": name, "tint": f64::from(*tint) * 100.0}),
                 true => json!({"swatch": name}),
-                false => json!({"color": colors::param(color)}),
+                false => json!({"color": colors::param(color), "keepModel": true}),
             })
         }
-        Paint::Solid { color, .. } => Ok(json!({"color": colors::param(color)})),
+        Paint::Solid { color, .. } => Ok(json!({"color": colors::param(color), "keepModel": true})),
         Paint::Gradient(g) => {
             let mut g = g.clone();
             if g.geom.is_some() || g.freeform.is_some() {
@@ -1502,12 +1503,18 @@ fn anchor_selected(sel: &crate::doc::Selection, id: NodeId, held: bool, subs: &[
     if held {
         return true;
     }
-    if !sel.contains(id) || sel.segments.contains_key(&id) {
+    if !sel.contains(id) {
         return false;
     }
     match sel.partial(id) {
         None => true,
-        Some(picked) => locate(subs, i).is_some_and(|r| picked.contains(&r)),
+        Some(picked) => locate(subs, i).is_some_and(|(s, j)| {
+            picked.contains(&(s, j))
+                && !sel
+                    .segments
+                    .get(&id)
+                    .is_some_and(|segments| segments.iter().any(|&(sub, at)| sub == s && (at == j || (at + 1) % subs[s].anchors.len() == j)))
+        }),
     }
 }
 
@@ -1592,17 +1599,11 @@ fn path_selected_points(h: &super::Host, a: &[Data]) -> Answer {
     let picked: Vec<usize> = read_path(h, item, |st, _, pd| {
         let sel = &st.selection;
         let held = held_selected(&st.doc, sel, item.id);
-        if !held && (!sel.contains(item.id) || sel.segments.contains_key(&item.id)) {
+        if !held && !sel.contains(item.id) {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        let mut first = 0;
-        for (s, sp) in pd.subpaths.iter().enumerate() {
-            let n = sp.anchors.len();
-            out.extend((0..n).filter(|j| held || sel.partial(item.id).is_none_or(|p| p.contains(&(s, *j)))).map(|j| first + j));
-            first += n;
-        }
-        out
+        let total: usize = pd.subpaths.iter().map(|sp| sp.anchors.len()).sum();
+        (0..total).filter(|&i| anchor_selected(sel, item.id, held, &pd.subpaths, i)).collect()
     })?;
     h.charge_call(picked.len() as u64)?;
     let points = picked.into_iter().map(|i| point_ref(h, item, i)).collect();

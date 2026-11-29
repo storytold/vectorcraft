@@ -1025,6 +1025,22 @@ fn file_new_takes_the_rows_of_a_grid_by_column() {
 }
 
 #[test]
+fn file_new_replays_legacy_fractional_and_large_rows() {
+    for (rows, rounded) in [(3.6, 4), (1001.2, 1000)] {
+        let params = json!({"width": 100, "height": 100, "artboards": 5, "artboardLayout": {"layout": "gridByColumn", "rows": rows}});
+        let mut s = Session::new();
+        assert!(s.execute("file.new", &params).unwrap_err().to_string().contains("rows must be a whole number"));
+        s.replay("file.new", &params).unwrap();
+        let mut expected = Session::new();
+        let mut params = params;
+        params["artboardLayout"]["rows"] = json!(rounded);
+        expected.execute("file.new", &params).unwrap();
+        let boards = |s: &Session| s.active().unwrap().doc.artboards.iter().map(|b| b.rect).collect::<Vec<_>>();
+        assert_eq!(boards(&s), boards(&expected));
+    }
+}
+
+#[test]
 fn a_listed_preset_keeps_more_rows_than_artboards() {
     use crate::cmd::newdoc::{ArtboardLayout, DocSettings};
     let settings = DocSettings { artboards: 2, layout: ArtboardLayout::GridByColumn, ..DocSettings::default() };

@@ -1034,8 +1034,7 @@ fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BT
     }
     let mut members = Members::of(sel);
     for (id, refs) in items {
-        // A segment pick's endpoints aren't selected anchors: start from none of them.
-        let segment_pick = sel.segments.remove(&id).is_some();
+        let endpoints = sel.segments.remove(&id).and_then(|segments| segment_endpoints(d, id, &segments, "select.anchorsMany").ok());
         let all: BTreeSet<AnchorRef> =
             d.node(id).and_then(|n| n.path_data()).map(|p| p.anchors().map(|(s, i, _)| (s, i)).collect()).unwrap_or_default();
         // Anything but a path is selected, toggled or deselected as a whole.
@@ -1049,8 +1048,10 @@ fn select_anchor_items(d: &Document, sel: &mut Selection, items: Vec<(NodeId, BT
         }
         // From the anchors selected now (all of them for a path selected as a whole).
         let now = match sel.partial(id) {
-            _ if segment_pick => BTreeSet::new(),
-            Some(a) => a.clone(),
+            Some(a) => match &endpoints {
+                Some(endpoints) => a.difference(endpoints).copied().collect(),
+                None => a.clone(),
+            },
             None if members.contains(id) => all.clone(),
             None => BTreeSet::new(),
         };

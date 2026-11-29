@@ -49,6 +49,114 @@ fn node(s: &Session, id: NodeId) -> crate::doc::Node {
     s.active().unwrap().doc.node(id).unwrap().clone()
 }
 
+#[test]
+fn path_creation_replays_on_top_of_the_active_layer() {
+    for mode in ["behind", "inside", "isolation"] {
+        for create in ["add()", "rectangle(100, 10, 20, 30)", "roundedRectangle(100, 10, 20, 30)", "ellipse()", "polygon()", "star()"] {
+            let setup = || {
+                let (mut s, a, b) = doc();
+                if mode == "isolation" {
+                    let group = s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap()["id"].clone();
+                    s.execute("object.isolate", &json!({"id": group})).unwrap();
+                } else {
+                    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+                    s.execute("view.drawMode", &json!({"mode": mode})).unwrap();
+                }
+                s
+            };
+            let mut s = setup();
+            let start = s.journal.len();
+            log(&mut s, &format!("app.activeDocument.pathItems.{create};"));
+            let mut replay = setup();
+            for (id, params) in s.journal.since(start) {
+                replay.replay(id, params).unwrap();
+            }
+            assert_eq!(art(&replay), art(&s), "{mode}: {create}");
+            assert_eq!(replay.draw_mode, s.draw_mode);
+            assert_eq!(replay.active().unwrap().isolation, s.active().unwrap().isolation);
+        }
+    }
+}
+
+#[test]
+fn path_paint_edits_replay_without_changing_new_art() {
+    let (mut s, a, _) = doc();
+    let start = s.journal.len();
+    log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0], c = new RGBColor(); c.red = 200; c.green = 10; c.blue = 30;\
+         p.fillColor = c; p.strokeColor = c; p.strokeWidth = 7;\
+         app.activeDocument.pathItems.rectangle(100, 200, 20, 30);",
+    );
+    let (mut replay, _, _) = doc();
+    for (id, params) in s.journal.since(start) {
+        replay.replay(id, params).unwrap();
+    }
+    assert_eq!(node(&replay, a).appearance, node(&s, a).appearance);
+    assert_eq!(art(&replay), art(&s));
+    assert_eq!(replay.paint, s.paint);
+    assert_eq!(replay.fill_active, s.fill_active);
+    assert_eq!(replay.recent_colors, s.recent_colors);
+}
+
+#[test]
+fn mixed_anchor_and_segment_picks_keep_independent_anchors() {
+    for selected in ["ANCHORPOINT", "NOSELECTION"] {
+        let (mut s, a, _) = doc();
+        s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0], [0, 3]]})).unwrap();
+        s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 1]], "mode": "add"})).unwrap();
+        let out = log(
+            &mut s,
+            &format!(
+                "var p = app.activeDocument.pathItems[0]; vc.log(p.pathPoints[0].selected);\
+                 vc.log(p.pathPoints[1].selected); vc.log(p.selectedPathPoints.length);\
+                 p.pathPoints[{}].selected = PathPointSelection.{selected}; vc.log(p.selectedPathPoints.length);",
+                if selected == "ANCHORPOINT" { 1 } else { 3 }
+            ),
+        );
+        assert_eq!(out[..3], [json!("PathPointSelection.ANCHORPOINT"), json!("PathPointSelection.NOSELECTION"), json!(2)]);
+        assert_eq!(out[3], json!(if selected == "ANCHORPOINT" { 3 } else { 1 }));
+        assert!(!s.active().unwrap().selection.segments.contains_key(&a));
+        assert_eq!(selected_anchors(&s, a), Some(if selected == "ANCHORPOINT" { vec![(0, 0), (0, 1), (0, 3)] } else { vec![(0, 0)] }));
+    }
+}
+
+#[test]
+fn an_empty_path_keeps_closed_before_points_are_added() {
+    for add in ["p.pathPoints.add(); p.pathPoints.add();", "p.setEntirePath([[0, 0], [10, 0], [10, 10]]);"] {
+        let (mut s, _, _) = doc();
+        let start = s.journal.len();
+        let out = log(
+            &mut s,
+            &format!("var p = app.activeDocument.pathItems.add(); p.closed = true; vc.log(p.closed); vc.run('select.none'); {add} vc.log(p.closed);"),
+        );
+        assert_eq!(out, [json!(true), json!(true)]);
+        let (mut replay, _, _) = doc();
+        for (id, params) in s.journal.since(start) {
+            replay.replay(id, params).unwrap();
+        }
+        assert_eq!(art(&replay), art(&s));
+    }
+}
+
+#[test]
+fn enabling_path_paint_preserves_the_new_art_color_model() {
+    for fill in [true, false] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+        let a = rect(&mut s, 10.0, 20.0, 30.0, 40.0);
+        let cmd = if fill { "paint.setFill" } else { "paint.setStroke" };
+        s.execute(cmd, &json!({"ids": [a.0], "none": true})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        s.execute(cmd, &json!({"color": "#12ab34", "keepModel": true})).unwrap();
+        let new_art = s.new_art();
+        let want = if fill { new_art.fill_paint() } else { new_art.stroke_paint() };
+        log(&mut s, if fill { "app.activeDocument.pathItems[0].filled = true;" } else { "app.activeDocument.pathItems[0].stroked = true;" });
+        let n = node(&s, a);
+        assert_eq!(if fill { n.appearance.fill_paint() } else { n.appearance.stroke_paint() }, want);
+    }
+}
+
 /// Each number of `v` rounded to 3 decimals, in place.
 fn rounded(v: &Value) -> Value {
     match v {

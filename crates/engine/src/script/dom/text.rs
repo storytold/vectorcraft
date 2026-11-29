@@ -1617,6 +1617,7 @@ fn attr_type(attr: Attr) -> &'static str {
     match attr {
         Attr::AutoLeading | Attr::Underline | Attr::StrikeThrough => "boolean",
         Attr::TextFont => "TextFont",
+        Attr::FillColor | Attr::StrokeColor => "Color",
         _ => "number",
     }
 }

@@ -3124,7 +3124,8 @@ through `$`:
   `verticalScale` (1 to 10000 percent), `rotation` (-360 to 360 degrees), `underline`, `strikeThrough`, `textFont`,
   `fillColor` and `strokeColor` (color objects, as a path takes them; a `NoColor` takes the paint away) and
   `strokeWeight` (0 to 1000 pt) (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterAttributes/), set with
-  `text.setRangeStyle`; sizes are document points, as the Character panel shows them. Paragraph attributes are
+  `text.setRangeStyle`; sizes are document points, as the Character panel shows them. Reflection reports
+  `fillColor` and `strokeColor` as `Color`. Paragraph attributes are
   `justification` (a `Justification` value, set with `text.setStyle`; the Auto alignment new type has reads as `LEFT`,
   or `RIGHT` in a right-to-left paragraph, and setting a value replaces it), `firstLineIndent`, `leftIndent`, `rightIndent`,
   `spaceBefore` and `spaceAfter` (-1296 to 1296 pt, set with `text.setFormat`). `app.textFonts`
@@ -3175,7 +3176,9 @@ through `$`:
   radius = 50, innerRadius = 20, points = 5, reversed?)`, which run `shape.rectangle`, `path.create`,
   `shape.ellipse`, `shape.polygon` and `shape.star` (and `path.reverse` for `reversed`) and paint the new path as new
   art is painted. `add()` and the shape creators put the new path on top of the active layer whatever the drawing
-  mode, which stays as it was. A `PathItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItem/) adds to the page item
+  mode, which stays as it was. These creation commands take `onLayer: layerId` to draw normally on that layer and
+  record this placement for replay. A null `onLayer` draws normally on the active layer.
+  A `PathItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItem/) adds to the page item
   members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise), `length`,
   `guides`, `clipping`, `selectedPathPoints`, `setEntirePath(points)`, `filled`, `fillColor`, `fillOverprint`,
   `stroked`, `strokeColor`, `strokeOverprint`, `strokeWidth`, `strokeCap`, `strokeJoin`, `strokeMiterLimit` (1 to
@@ -3183,8 +3186,11 @@ through `$`:
   (counterclockwise for a positive angle) and `resize(scaleX, scaleY, ..., changeLineWidths?, scaleAbout?)`. The
   geometry changes through `path.setAnchors`, the fill and stroke through `paint.setFill` and `paint.setStroke`, the
   stroke options through `stroke.set`, the fill rule through `path.setFillRule`, overprint through
-  `object.setOverprint` and the transforms through `object.move`, `object.rotate` and `object.scale`. Changes to the
-  points of a path (`closed`, `setEntirePath`, `pathPoints` and each `PathPoint`) are written together with one
+  `object.setOverprint` and the transforms through `object.move`, `object.rotate` and `object.scale`.
+  Script path paint and stroke edits pass `objectOnly: true` with explicit `ids` to keep new-art paint, the active proxy
+  and remembered colors during execution and replay. `paint.setFill`, `paint.setStroke` and `stroke.set` accept
+  this option with `ids` or `id`; it cannot be combined with `defaultsOnly: true`.
+  Changes to the points of a path (`closed`, `setEntirePath`, `pathPoints` and each `PathPoint`) are written together with one
   `path.setAnchors` before the script uses any other member or command, or the points of another path, and when the
   script ends; a path aligned to the pixel grid, or in an object that is, is written at each change, so its points
   read as the grid snaps them.
@@ -3204,7 +3210,8 @@ through `$`:
   the fill or stroke. The enumerations `PointType`, `PathPointSelection`, `StrokeCap`, `StrokeJoin`, `PolarityValues`
   and `Transformation` hold strings such as `"StrokeCap.ROUNDENDCAP"`.
   VectorCraft's own rules: a point's index counts across the path's subpaths; `closed` is true when every subpath is
-  closed, and assigning it opens or closes them all; `setEntirePath` takes at most 100,000 points and gives corner
+  closed, and assigning it opens or closes them all. An empty path keeps an assigned closure state for its first
+  subpath. `setEntirePath` takes at most 100,000 points and gives corner
   points with no handles, keeping the path closed when it was; moving `anchor` leaves its handles where they are, and
   `pointType` changes only the type; `PathPoints.add()` adds a corner point at the last point, or at `[0, 0]`; a point
   whose index is past the end of its path throws `Stale path point`, and so does a point read before the script removed
@@ -3212,7 +3219,8 @@ through `$`:
   than the object model changed the path's points (a command run with `vc.run`, such as `path.setAnchors`,
   `object.move` or `edit.undo`); points stay valid through the object model's other changes to the path or to an
   object that holds it, such as `translate()`. Every point of a path selected as a whole is a selected anchor point,
-  and the endpoints of selected segments are not; a path in a selected group or compound path is selected as a whole.
+  and the endpoints of selected segments are not. Independently selected anchors remain selected alongside segment
+  picks. A path in a selected group or compound path is selected as a whole.
   Direction handles are not selected on their own, so assigning `LEFTDIRECTION`, `RIGHTDIRECTION` or `LEFTRIGHTPOINT`
   to `selected` throws an error that says it is not available yet, and so does assigning `NOSELECTION` to a point of a
   path in a selected group or compound path. Selecting a point of a path with selected segments replaces that path's
@@ -3228,7 +3236,7 @@ through `$`:
   was. Reading `fillColor` or `strokeColor` gives a new object each time, a `GradientColor`, `SpotColor` or `PatternColor` among them (a color linked to a
   global or spot swatch reads as a `SpotColor` with its `tint`); assigning one of those throws an error that says it is not available yet. `filled = true` on a path without a fill gives it the fill new
   art gets (a color, gradient or pattern), or black when new art has none, and `stroked = true` does the same with the
-  stroke; a new-art gradient goes on the bounds of the path, or of the compound path or compound shape whose paint
+  stroke. A copied solid new-art color keeps its color model. A new-art gradient goes on the bounds of the path, or of the compound path or compound shape whose paint
   it shows, and a new-art pattern with a placement of its own, or one missing from the document, throws an error.
   `fillOverprint` and `strokeOverprint` read and change the top fill or stroke only. Sizes and
   radii are finite and not negative, `sides` is a whole number from 3 to 1000, `points` one from 2 to 1000,
@@ -10492,6 +10500,8 @@ the rows give the current number of artboards, and New Document drops the rows w
 `bleed`, `backgroundContents`, `colorMode`, `rasterEffectsPpi` (1 to 2,400; a saved preset's
 value outside that range is read as the nearer end), `previewMode` and `alignNewObjectsToPixelGrid` (see
 [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
+Replaying a saved `file.new` command rounds legacy fractional row counts and caps them at 1000. New calls still
+require whole row counts from 1 to 1000.
 `file.newPresets {category?}` lists the categories and presets (Recent: the last sizes used; Saved: the user's presets,
 kept in the preferences by `file.newPresets.save` and removed by `file.newPresets.delete`). A listed preset can be
 passed straight back to `file.new`. Print presets and sizes without `units` start in `unitsGeneral`; screen presets

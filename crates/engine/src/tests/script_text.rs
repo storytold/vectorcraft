@@ -47,6 +47,17 @@ fn sizes(s: &Session, id: NodeId) -> Vec<(String, f64)> {
 }
 
 #[test]
+fn character_color_attributes_reflect_as_color() {
+    let (mut s, _) = doc_with("color");
+    let out = log(
+        &mut s,
+        "var a = app.activeDocument.textFrames[0].textRange.characterAttributes;\
+         vc.log(a.reflect.find('fillColor').dataType); vc.log(a.reflect.find('strokeColor').dataType);",
+    );
+    assert_eq!(out, [json!("Color"), json!("Color")]);
+}
+
+#[test]
 fn text_frames_add_point_area_and_path_type() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
