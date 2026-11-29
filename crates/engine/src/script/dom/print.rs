@@ -66,13 +66,13 @@ use std::rc::Rc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms;
-use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, host_ref, host_ref_parts};
+use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, MemberInfo, host_ref, host_ref_parts};
 
 use super::super::printing::{MAX_JOB_BYTES, MAX_JOBS, MAX_SHEETS, PreparedPrint, Printers};
 use super::save_open::{exactly, file_path, plain, refused};
 use super::{
-    Answer, Doc, Host, Link, MAX_LISTED, MAX_TEXT_BYTES, arg, command, command_kept, current, float, get, given, later, method, named, num, on_doc,
-    text, this_doc, whole, with_doc,
+    Answer, Described, Doc, Host, Link, MAX_LISTED, MAX_TEXT_BYTES, arg, class, command, command_kept, current, float, get, given, later, method,
+    named, num, on_doc, returns, text, this_doc, typed, whole, with_doc,
 };
 use crate::cmd::flatten::FlattenOptions;
 
@@ -1125,13 +1125,30 @@ fn printer_name(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The members these add to `Application`.
-pub(super) fn application_members(l: &Link) -> Vec<(String, HostMember)> {
-    named(vec![("printPresetsList", get(l, app_presets)), ("PPDFileList", get(l, app_ppd_files)), ("printerList", get(l, app_printers))])
+pub(super) fn application_members(l: &Link) -> Vec<Described> {
+    named(vec![
+        ("printPresetsList", get(l, app_presets), MemberInfo { collection: true, ..typed("string") }),
+        ("PPDFileList", get(l, app_ppd_files), MemberInfo { collection: true, ..typed("PPDFile") }),
+        ("printerList", get(l, app_printers), MemberInfo { collection: true, ..typed(PRINTER) }),
+    ])
 }
 
 /// The members these add to `Document`.
-pub(super) fn document_members(l: &Link) -> Vec<(String, HostMember)> {
-    named(vec![("print", method(l, doc_print))])
+pub(super) fn document_members(l: &Link) -> Vec<Described> {
+    named(vec![("print", method(l, doc_print), returns("undefined", &[("options", "PrintOptions")]))])
+}
+
+/// What `reflect` tells of an option field.
+fn field_info(field: &Field) -> MemberInfo {
+    match field.kind {
+        Kind::Bool => typed("boolean"),
+        Kind::Number(min, max) => MemberInfo { min: Some(min), max: Some(max), ..typed("number") },
+        #[allow(clippy::cast_precision_loss)]
+        Kind::Whole(min, max) => MemberInfo { min: Some(min as f64), max: Some(max as f64), ..typed("number") },
+        Kind::Text => typed("string"),
+        Kind::Choice(name, _, _) | Kind::Child(name) => typed(name),
+        Kind::File => typed("File"),
+    }
 }
 
 /// The option classes: each `new Name()` gives a new option object with nothing assigned. And
@@ -1147,14 +1164,13 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
                 h.charge_call(64)?;
                 create(&h, index)
             });
-            let mut members = vec![("typename".to_string(), super::typename_of(c.name))];
-            members.extend(c.fields.iter().enumerate().map(|(i, field)| (field.name.to_string(), property(link, index, i))));
-            HostClass { name: c.name.into(), parent: None, members, index: None, construct: Some(construct) }
+            let mut members = vec![("typename".to_string(), super::typename_of(c.name), typed("string"))];
+            members.extend(c.fields.iter().enumerate().map(|(i, field)| (field.name.to_string(), property(link, index, i), field_info(field))));
+            HostClass { construct: Some(construct), ..class(c.name, None, members, None) }
         })
         .collect();
-    let mut printer = named(vec![("name", get(link, printer_name))]);
-    printer.insert(0, ("typename".to_string(), super::typename_of(PRINTER)));
+    let mut printer = named(vec![("typename", super::typename_of(PRINTER), typed("string")), ("name", get(link, printer_name), typed("string"))]);
     printer.push(later(link, PRINTER, "printerInfo"));
-    classes.push(HostClass { name: PRINTER.into(), parent: None, members: printer, index: None, construct: None });
+    classes.push(class(PRINTER, None, printer, None));
     classes
 }
