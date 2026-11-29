@@ -57,6 +57,9 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.run(command, json!({})).ok();
     }
     let mut prefs = Vec::new();
+    // Read again after the Units commit above, so the key and `lengths` come from the same General unit.
+    let general = app.session.general_unit();
+    let unit = Unit::ALL.iter().position(|u| *u == general).unwrap_or(usize::MAX);
     let (increment, scale) = (app.session.prefs.keyboard_increment, app.session.prefs.scale_strokes);
     let (bare_points, lengths) = (app.session.prefs.numbers_without_units_are_points, crate::canvas::rulers::general_lengths(app));
     super::section(tl!("Preferences")).show(ui, |ui, _| {
@@ -308,6 +311,31 @@ mod tests {
         }
         // A toggled button animates over the next frames, and a section runs while an animation in it has not ended.
         assert_eq!(per_frame[6..], [0; 6], "idle frames after a command run them no more: {per_frame:?}");
+    }
+
+    /// The frame that picks new units in the Units menu shows the Keyboard Increment in them: the Preferences
+    /// section's key reads the General unit after the pick runs, as its lengths do.
+    #[test]
+    fn the_frame_that_picks_units_shows_the_increment_in_them() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let initial = app.session.general_unit();
+        let mut panel = Panel::new(app, document_sections);
+        panel.room(egui::vec2(400.0, 1000.0));
+        panel.frame();
+        let before = panel.value("Keyboard Increment");
+        panel.click_role("Units", Role::COMBO_BOX);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        let enter =
+            |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        panel.frame_with(vec![enter(true), enter(false)]);
+        assert_ne!(panel.app().session.general_unit(), initial, "Enter applies the chosen unit");
+        let picked = panel.value("Keyboard Increment");
+        panel.frame();
+        let settled = panel.value("Keyboard Increment");
+        assert_ne!(settled, before, "the increment shows in the new unit");
+        assert_eq!(picked, settled, "the frame of the pick already shows the increment in the new unit");
     }
 
     /// The memoized sections still take input: a click on Snap to Grid turns it on, once, and Scale Strokes & Effects
