@@ -10,6 +10,54 @@ use crate::*;
 
 const DENIED: &str = "Script file access denied";
 
+#[cfg(unix)]
+#[test]
+fn save_as_uses_the_scripts_extension_before_following_a_link() {
+    let base = folder("save-link-format");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let target = dir.join("target.vectorcraft");
+    let alias = dir.join("alias.svg");
+    std::fs::write(&target, b"keep").unwrap();
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&alias)));
+    assert!(std::fs::read_to_string(&target).unwrap().contains("<svg"));
+    assert_eq!(s.active().unwrap().format, "svg");
+    let extensionless = dir.join("no-extension");
+    std::os::unix::fs::symlink(&target, &extensionless).unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&extensionless)));
+    assert!(std::fs::read_to_string(&target).unwrap().contains("<svg"));
+    assert_eq!(s.active().unwrap().format, "svg");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_save_rejects_directory_sidecars_before_replacing_the_main_file() {
+    for (format, options) in [("vectorcraft", json!({"separateArtboards": true})), ("eps", json!({"useArtboards": true}))] {
+        let base = folder(&format!("save-directory-{format}"));
+        let mut s = session(&base);
+        let dir = data_folder(&mut s, &base);
+        s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
+        let path = dir.join(format!("art.{format}"));
+        let mut params = options;
+        params["path"] = json!(path.to_string_lossy());
+        params["format"] = json!(format);
+        let saved = s.execute("file.saveAs", &params).unwrap();
+        let sidecar = PathBuf::from(saved["files"].as_array().unwrap().last().unwrap().as_str().unwrap());
+        std::fs::remove_file(&sidecar).unwrap();
+        std::fs::create_dir(&sidecar).unwrap();
+        let marker = sidecar.join("keep");
+        std::fs::write(&marker, b"sidecar").unwrap();
+        std::fs::write(&path, b"main").unwrap();
+        let e = s.execute("file.saveAs", &params).unwrap_err().to_string();
+        assert!(e.contains("is a folder, not a file"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"main");
+        assert_eq!(std::fs::read(&marker).unwrap(), b"sidecar");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
 /// A fresh folder for test `name`, by its real path, with `main` for the script.
 fn folder(name: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("vc-script-save-{name}-{}", std::process::id()));

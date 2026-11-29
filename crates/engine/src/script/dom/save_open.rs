@@ -17,8 +17,9 @@
 //! commands may use.
 //!
 //! VectorCraft's own rules, which the help pages do not state:
-//! - `saveAs` without options saves in the format the path's extension names; it writes the file
-//!   at the path as given. Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
+//! - `saveAs` without options selects the format from the script's file name before resolving
+//!   symbolic links. A name without a recognized extension uses the document's current format.
+//!   Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
 //!   `exportFile` as PNG24, JPEG or SVG use the defaults a new options object of that class holds.
 //!   `exportFile` adds the format's extension unless the name already ends
 //!   with it (`.png`, `.jpg` or `.jpeg`, `.gif`, `.tif` or `.tiff`, `.svg`, `.svgz`), and writes
@@ -616,6 +617,10 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
         } else if !q.is_empty() {
             p.insert("options".into(), Value::Object(q));
         }
+    }
+    if !p.contains_key("format") {
+        let format = crate::cmd::fileio::format_for_name(path).map_or_else(|| super::with_doc(h, doc, |_, st| st.format), |f| f.id);
+        p.insert("format".into(), json!(format));
     }
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
     p.insert("path".into(), json!(plain(real)));

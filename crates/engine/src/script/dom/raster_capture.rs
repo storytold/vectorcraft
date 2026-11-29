@@ -26,6 +26,7 @@
 //!   `matte`, and on white without. `matteColor` is a record with `red`, `green` and `blue` from 0
 //!   to 255. The file is written only where the script's `File` objects may write, and never over
 //!   an open document's file or a file one of them links.
+//!   Source paths outside the automation read roots are excluded before filesystem probes.
 //! - An image of more than 64 megapixels or 32,768 pixels a side throws an error before anything is
 //!   drawn; the resolution is never lowered to make it fit.
 //! - `windowCapture` throws an error that says it is not available yet.
@@ -295,7 +296,12 @@ fn sources_on_disk(h: &Host) -> Vec<Placed> {
         paths.extend(st.path.clone());
         paths.extend(crate::cmd::links::link_read_places(&st.doc, crate::cmd::links::LinkBase::of(st)));
     }
-    paths.iter().filter_map(|p| placed(std::path::Path::new(p))).collect()
+    paths.iter().filter_map(|p| source_place(p)).collect()
+}
+
+fn source_place(path: &str) -> Option<Placed> {
+    crate::file_access::check_read(path).ok()?;
+    placed(std::path::Path::new(path))
 }
 
 /// A file as its folder's real path and its name.
@@ -494,4 +500,25 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
             HostClass { construct: Some(f), ..class(name, None, Vec::new(), None) }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    #[test]
+    fn capture_sources_exclude_files_outside_automation_roots() {
+        let dir = vectorcraft_testkit::TempDir::new("capture-source-roots");
+        let allowed = dir.join("allowed");
+        std::fs::create_dir(&allowed).unwrap();
+        let inside = allowed.join("doc.vectorcraft");
+        let outside = dir.join("linked.png");
+        std::fs::write(&inside, b"document").unwrap();
+        std::fs::write(&outside, b"linked").unwrap();
+        let roots = crate::file_access::AutomationRoots::new(&[&allowed], &[&allowed]).unwrap();
+        crate::file_access::confine(roots.as_ref(), || {
+            assert!(source_place(&inside.to_string_lossy()).is_some());
+            assert!(source_place(&outside.to_string_lossy()).is_none());
+        });
+    }
 }

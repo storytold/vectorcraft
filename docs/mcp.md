@@ -3272,7 +3272,8 @@ through `$`:
   `file` is a `File`. `new IllustratorSaveOptions()`, `new EPSSaveOptions()` and `new PDFSaveOptions()` pick the
   format (https://ai-scripting.docsforadobe.dev/jsobjref/IllustratorSaveOptions/,
   https://ai-scripting.docsforadobe.dev/jsobjref/EPSSaveOptions/, https://ai-scripting.docsforadobe.dev/jsobjref/PDFSaveOptions/);
-  without options the path's extension picks it. Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
+  without options the name supplied by the script picks the format before symbolic links are resolved.
+  A name without a recognized extension uses the document's current format. Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
   `exportFile` as `PNG24`, `JPEG` or `SVG` use the defaults a new options object of that class holds. `saveAs` maps `compressed`, `pdfCompatible`, `embedICCProfile` and
   `compatibility` (`ILLUSTRATOR17` and `ILLUSTRATOR19`) of `.ai`; `cmykPostScript`, `includeDocumentThumbnails`,
   `postScript`, `preview`, `overprint` and `compatibility` of EPS; and `pDFPreset`, `compatibility` (`ACROBAT4` to
@@ -3337,7 +3338,7 @@ through `$`:
   opened for writing is checked, and a path that is an open document's file or a file one of them links throws an
   error, also when that file is missing. The linked files are every place opening the document looks for a link's
   file (its stored path, its relative path from the file the document was read from, and its name in those files' folders), with a DCS
-  image's plate files beside each. Paths rejected by the document's path restrictions are excluded before filesystem
+  image's plate files beside each. Paths rejected by the document's path restrictions or the automation read roots are excluded before filesystem
   probes. The documents count whether they were open when the run started or were
   opened while it was paused. A name that differs from it only in letter case throws the same error in a
   folder whose names ignore case, and in a folder where that cannot be told. An image of more than 64 megapixels or
@@ -12094,6 +12095,8 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
 - `separateArtboards: true` also writes each artboard of `range` (`"1-3, 5"`, default `"all"`) to
   `<name>-<artboard>.<ext>` beside the file: that artboard and the art touching it. The result's `files` lists every
   file written, the master file first (without a path: `files: [{name, dataBase64}]`). 3 artboards give 4 files.
+  The save checks every destination before writing. If any destination is a directory or access is refused,
+  it leaves every file unwritten. The same check applies to EPS saves that write multiple files.
 - `includeLinked: true` keeps linked images' own pixels in the file (they stay linked), not just the previews. Linked
   images in the art of the stored brushes count as those in the layers do, and an image key that the layers or a
   brush's art shows embedded keeps its pixels either way. A `version` older than the current one saves the placed
