@@ -118,6 +118,12 @@ impl Cache {
     pub(super) fn nested_node(&self, id: u64) -> Option<&Arc<vectorcraft_doc::Node>> {
         self.nested.binary_search_by_key(&id, |(n, _)| *n).ok().and_then(|i| self.nested.get(i)).map(|(_, n)| n)
     }
+
+    /// The object of row `id` of `doc`, for its thumbnail: by the layer tree's index, or, for an
+    /// object outside the layer tree, as [`cached`] collected it.
+    pub(super) fn row_node(&self, doc: &vectorcraft_doc::Document, id: NodeId) -> Option<Arc<vectorcraft_doc::Node>> {
+        super::layers::node_arc(doc, id).or_else(|| self.nested_node(id.0).cloned())
+    }
 }
 
 /// What a footer button, a row menu item or a panel menu row does to the selected rows.
@@ -762,9 +768,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let rows: &[Value] = cache.list["links"].as_array().map_or(&[], Vec::as_slice);
     let by_id: HashMap<u64, &Value> = rows.iter().filter_map(|r| Some((r["id"].as_u64()?, r))).collect();
     let row_ids: Vec<u64> = rows.iter().filter_map(|r| r["id"].as_u64()).collect();
-    // `lookup` gives the objects outside the layer tree.
     let thumbs = super::layers::link_thumbnails(ui.ctx());
-    let nodes = super::layers::NodeThumbs::new(&doc, |id| cache.nested_node(id.0).cloned());
+    let nodes = super::layers::NodeThumbs::new(&doc, |id| cache.row_node(&doc, id));
     let (thumbs, nodes) = (&thumbs, &nodes);
     let ppp = ui.ctx().pixels_per_point();
 
