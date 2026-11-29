@@ -353,12 +353,11 @@ fn copy_long_link_value(a: &mut App) {
     assert_eq!(names.len(), 1, "one actual full-name copy readout");
     assert_eq!(names[0].1.description(), Some("Copy"));
     let area = location_node_rect(&names[0].1);
-    let (value, clipped) = out
-        .shapes
-        .iter()
-        .find_map(|s| {
-            let t = text_shape(&s.shape, &name)?;
-            let r = t.galley.rect.translate(t.pos.to_vec2()).intersect(s.clip_rect).intersect(area);
+    let (value, clipped) = visible_paint(&out)
+        .into_iter()
+        .filter(|(t, ..)| t.galley.text() == name)
+        .find_map(|(t, bounds, _)| {
+            let r = bounds.intersect(area);
             r.is_positive().then_some((r, t.galley.elided || r.width() < t.galley.rect.width()))
         })
         .expect("the actual selected image's Link Info Name value");
@@ -636,9 +635,9 @@ fn location_node_rect(node: &egui::accesskit::Node) -> Rect {
 }
 
 fn shortened_location(out: &egui::FullOutput, rect: Rect, full: &str) -> bool {
-    visible_paint(out)
-        .into_iter()
-        .any(|(shape, bounds, center)| rect.contains(center) && bounds.contains(center) && shape.galley.text().contains('…') && shape.galley.text() != full)
+    visible_paint(out).into_iter().any(|(shape, bounds, center)| {
+        rect.contains(center) && bounds.contains(center) && shape.galley.text().contains('…') && shape.galley.text() != full
+    })
 }
 
 #[test]
@@ -725,10 +724,7 @@ fn panel_readout_long_location_fits_and_copies_by_pointer_accessibility_and_keyb
         let (location_id, node) = locations[0];
         let location_rect = location_node_rect(node);
         assert!(body.contains_rect(location_rect), "{locale}: the fitted Location remains inside the panel");
-        assert!(
-            shortened_location(&out, location_rect, location),
-            "{locale}: the long path must actually be shortened on screen"
-        );
+        assert!(shortened_location(&out, location_rect, location), "{locale}: the long path must actually be shortened on screen");
         let buttons: Vec<_> =
             nodes.iter().filter(|(_, n)| n.role() == Role::Button && n.label() == Some(vectorcraft_ui_egui::i18n::t("Copy Location"))).collect();
         assert_eq!(buttons.len(), 1, "{locale}: one named native Copy Location button");

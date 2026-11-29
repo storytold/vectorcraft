@@ -295,18 +295,15 @@ fn checked_artboards_read_as_a_range() {
 
 /// The rect the frame `shapes` paint `texture` over; `None` when none paints it.
 fn painted(shapes: &[egui::epaint::ClippedShape], texture: egui::TextureId) -> Option<egui::Rect> {
-    fn walk(shape: &egui::Shape, texture: egui::TextureId, out: &mut Option<egui::Rect>) {
-        match shape {
-            egui::Shape::Vec(all) => all.iter().for_each(|s| walk(s, texture, out)),
-            egui::Shape::Mesh(mesh) if mesh.texture_id == texture => {
-                let at = mesh.calc_bounds();
-                *out = Some(out.map_or(at, |r| r.union(at)));
-            }
-            _ => {}
+    let mut out: Option<egui::Rect> = None;
+    for (shape, transform, _) in crate::tests_labels::painted_shapes(shapes) {
+        if let egui::Shape::Mesh(mesh) = shape
+            && mesh.texture_id == texture
+        {
+            let at = transform * mesh.calc_bounds();
+            out = Some(out.map_or(at, |r| r.union(at)));
         }
     }
-    let mut out = None;
-    shapes.iter().for_each(|clipped| walk(&clipped.shape, texture, &mut out));
     out
 }
 
@@ -943,14 +940,11 @@ fn a_preset_export_reopens_on_its_rows() {
 }
 
 fn screen_text_at(out: &egui::FullOutput, label: &str) -> egui::Pos2 {
-    fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
-        match shape {
-            egui::Shape::Text(t) if t.galley.text().trim() == label => Some(t.visual_bounding_rect().center()),
-            egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, label)),
-            _ => None,
-        }
-    }
-    out.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("missing {label}: {}", crate::tests_labels::shapes_text(out)))
+    crate::tests_labels::text_shapes(out)
+        .into_iter()
+        .find(|(t, _)| t.galley.text().trim() == label)
+        .map(|(t, transform)| (transform * t.visual_bounding_rect()).center())
+        .unwrap_or_else(|| panic!("missing {label}: {}", crate::tests_labels::shapes_text(out)))
 }
 
 /// First-directory entries of the big-endian TIFF chosen below: tag, type, count, inline value.
