@@ -3124,6 +3124,9 @@ file-filter	Templates	Sablonok
 	Only Web Colors	Csak webes színek
 	Opacity	Átlátszatlanság
 	Show Opacity	Átlátszatlanság megjelenítése
+	Show Hex Field	Hex mező megjelenítése
+	Hex or CSS color	Hex vagy CSS szín
+	Parse Color	Szín értelmezése
 	Opacity & Mask Define Knockout Shape	Az átlátszatlanság és a maszk adja a kiütés alakját
 	Opacity Mask	Átlátszósági maszk
 	Opacity Mask Info	Átlátszósági maszk adatai
@@ -5600,6 +5603,7 @@ imageTrace	Outline	Körvonal
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel`: hue, saturation, brightness, red, green vagy blue kell
 @msg	`sliders` must be none, oklch or hsl	A `sliders` értéke none, oklch vagy hsl lehet
 @msg	OKLCH needs sRGB as the working RGB space	Az OKLCH-hoz sRGB munka-RGB-színtér szükséges
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text`: hex szín (#rgb, #rgba, #rrggbb vagy #rrggbbaa) vagy legfeljebb 48 karakteres CSS rgb(), hsl() vagy oklch() szín kell
 @msg	`{k}` must be [x, y]	`{k}`: [x, y] kell
 @msg	`{name}` has no options	ennek nincsenek beállításai: `{name}`
 @msg	`{name}` is a built-in workspace; choose another name	beépített munkaterület: `{name}`; válassz másik nevet
@@ -7428,6 +7432,15 @@ axis	Y Axis	Y tengely
 @msg	a read-only object was left out: return it, as {{"id": …}} alone or as it was given	kimaradt egy írásvédett objektum: adja vissza önmagában {{"id": …}} formában vagy úgy, ahogy megkapta
 @msg	a string	karakterlánc
 @msg	a stroke has only `paint`, `width`, `join`, `cap` and `miterLimit`	a körvonalnak csak `paint`, `width`, `join`, `cap` és `miterLimit` kulcsa van
+@msg	a painted live effect's piece has only `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` and `effects`	a festő élő effektus darabjának csak `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` és `effects` kulcsa van
+@msg	a stroke has only `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` and `effects`	a körvonalnak csak `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` és `effects` kulcsa van
+@msg	`appearanceOutput` may only be true	Az `appearanceOutput` értéke csak true lehet
+@msg	`appearanceOutput` is only for a live effect that declares `paintOutput`, at `api` 3	az `appearanceOutput` csak `paintOutput` kulcsot megadó élő effektushoz használható, `api` 3 mellett
+@msg	`opacity` must be a number from 0 to 1	az `opacity` értéke 0 és 1 közötti szám kell legyen
+@msg	unknown blending mode; `blend` is one of {_1}	ismeretlen keverési mód; a `blend` értéke ezek egyike: {_1}
+@msg	`effects` must be an array of at most {MAX_LOOK_EFFECTS} records	az `effects` legfeljebb {MAX_LOOK_EFFECTS} bejegyzésből álló tömb lehet
+@msg	a result carries at most {MAX_RESULT_EFFECTS} effect records	egy eredmény legfeljebb {MAX_RESULT_EFFECTS} effektusbejegyzést tartalmazhat
+@msg	this host takes no effects here	ez a gazdagép itt nem fogad effektusokat
 @msg	a stroke must be {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}	a körvonal formája {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}} legyen
 @msg	an effect must be {{"id", "params"?, "visible"?}}	az effektus formája {{"id", "params"?, "visible"?}} legyen
 @msg	an effect on a fill returns only `fills`	a kitöltésen lévő effektus csak `fills` értéket ad vissza
@@ -8484,6 +8497,7 @@ breakText	Glyphs	Glifák
 	Place Brush Art	Ecsetgrafika elhelyezése
 	Replace Brush Art	Ecsetgrafika cseréje
 	Replace Pattern Art	Mintázatgrafika cseréje
+	Place Pattern Art	Mintázatgrafika elhelyezése
 	Strokes use this brush. Apply the new art to those strokes, or leave them as they are and add a copy of the brush with the new art?	Körvonalak használják ezt az ecsetet. Alkalmazod az új grafikát ezekre a körvonalakra, vagy változatlanul hagyod őket, és hozzáadod az ecset egy másolatát az új grafikával?
 	Apply to Strokes	Alkalmazás a körvonalakra
 	Leave Strokes	Körvonalak megtartása
@@ -8553,6 +8567,8 @@ breakText	Glyphs	Glifák
 	Tangent Circle	Érintőkör
 	Tangent Circle Tool	Érintőkör eszköz
 	No tangent circle here	Itt nincs érintőkör
+	Ask For Circle Radius	Kérdés a kör sugaráról
+	Auto-Update Default	Alapértelmezett érték automatikus frissítése
 	Circle:	Kör:
 @msg	`ids` names an object twice	`ids`: egy objektumot kétszer nevez meg
 @msg	select two or three paths or compound paths	jelölj ki két vagy három útvonalat vagy összetett útvonalat
@@ -8748,6 +8764,27 @@ breakText	Glyphs	Glifák
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` élő effektus: alkalmazza az effect.apply {{"effect": "{_2}"}} paranccsal
 @msg	the importer returned no objects	az importáló bővítmény nem adott vissza objektumot
 @msg	an importer returns `objects` and `warnings`, not `{key}`	az importáló bővítmény `objects` és `warnings` értéket ad vissza, nem `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	az `objects` kulcsnak objektumindexeket kell felsorolnia növekvő sorrendben, mindegyik kisebb, mint {count}
+@msg	`outputKinds` lists `{shown}` twice	az `outputKinds` kétszer sorolja fel ezt: `{shown}`
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	az `outputKinds` ismeretlen fajtát ad meg: `{shown}`; használja ezeket: type, image, layer vagy artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	az `outputKinds` használatához {OUTPUT_KINDS_API}. szintű bővítmény-API szükséges: adja meg az `api` {OUTPUT_KINDS_API} értéket
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	a `pixelSize` értéke [width, height] kell legyen: két egész szám 1 és {MAX_IMAGE_SIDE} között
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	a `pixelsBase64` értéknek 4 × szélesség × magasság = {want} bájtot kell tartalmaznia base64 formában
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	a `rect` értéke [x, y, width, height] kell legyen: véges számok ±{MAX_COORD} tartományban, 0-nál nagyobb szélességgel és magassággal
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	a `text` {len} bájt (korlát: {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	a `text` nem tartalmazhat vezérlőkaraktert a sortöréseken és tabulátorokon kívül
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}`: 1-{MAX_NAME_CHARS} karakter kell, vezérlő- és szövegirány-karakterek nélkül
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}`: hat véges szám kell ±{MAX_COORD} tartományban, amely nem lapítja el az objektumot
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}`: 1 és {max} közötti számú bejegyzés kell (jelenleg {n})
+@msg	a type fill must be a color or a gradient	a szöveg kitöltése szín vagy színátmenet lehet
+@msg	artboard name `{shown}` is used twice	a(z) `{shown}` rajztáblanév kétszer szerepel
+@msg	object {k} must be in exactly one layer	a(z) {k}. objektumnak pontosan egy rétegben kell lennie
+@msg	only an importer declares `outputKinds`	`outputKinds` kulcsot csak importáló bővítmény adhat meg
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	a képek több mint {MAX_PIXEL_BYTES} bájtnyi képpontot tartalmaznak
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	a kimenet `{kind}` tartalmat hordoz, amelyet az importáló bővítmény `outputKinds` kulcsa nem sorol fel
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	a szöveg több mint {MAX_TEXT_TOTAL} bájt
+@msg	unknown field `{key}`	ismeretlen mező: `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} képpont (oldalanként legfeljebb {MAX_IMAGE_SIDE} képpont)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	a fájl nagyobb annál a {MAX_INPUT_BYTES} bájtnál, amit egy importáló bővítmény beolvas
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	az importáló bővítmény 1–{MAX_EXTENSIONS} `extensions` értéket ad meg
 @msg	only an exporter or an importer declares `extensions`	csak exportáló vagy importáló bővítmény adhat meg `extensions` értéket
@@ -9859,7 +9896,9 @@ breakText	Glyphs	Glifák
 @msg	more than {MAX_IMPORT} presets	több mint {MAX_IMPORT} előbeállítás
 @msg	moved must be [[x,y]…]	moved: [[x,y]…] kell
 @msg	must be an object with `kind` and `value`	`kind` és `value` kulcsot tartalmazó objektum kell
-@msg	must have `kind` alert, confirm or prompt	a `kind` értéke alert, confirm vagy prompt kell legyen
+@msg	must have `kind` alert, confirm, prompt or window	a `kind` értéke alert, confirm, prompt vagy window kell legyen
+@msg	is a window's answer, whose `value` must be a list of steps	egy ablak válasza, amelynek `value` értéke lépések listája kell legyen
+@msg	has a step {i} that is not a valid click, change or close	{i}. lépése nem érvényes kattintás, módosítás vagy bezárás
 @msg	must have exactly `kind` and `value`	pontosan a `kind` és a `value` kulcsot kell tartalmaznia
 @msg	name (a toolbar's name) is required	name (egy eszköztár neve): kötelező
 @msg	name (a toolbar's name) must be a string	name (egy eszköztár neve): karakterlánc kell

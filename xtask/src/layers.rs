@@ -70,6 +70,8 @@ pub const TABLE: &[(&str, Class)] = &[
     // The macOS Quick Look extensions: the format and the renderer (L3) on a read path the engine's
     // import fuzzing (L5) exercises. Not built for wasm (`wasm_set`).
     ("quicklook", Class::Layer(4)),
+    ("plugin-worker", Class::Exempt),
+    ("thumbnail-handler", Class::Exempt),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).

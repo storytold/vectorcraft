@@ -71,7 +71,8 @@ fn art(app: &mut VectorcraftApp, x: f64, name: Option<&str>) -> Vec<vectorcraft_
 /// New art at `x`, as the canvas drags it.
 fn art_drag(app: &mut VectorcraftApp, x: f64) -> PanelDrag {
     let ids = art(app, x, None);
-    PanelDrag::Art { document: app.session.active().unwrap().uid, ids }
+    let state = app.session.active().unwrap();
+    PanelDrag::Art { document: state.uid, reverts: state.reverts, ids }
 }
 
 fn graphics(app: &mut VectorcraftApp) -> Vec<String> {
@@ -563,6 +564,33 @@ fn menu_rows_and_dialogs_run_library_commands() {
         eprintln!("row: {name}");
         row();
     }
+}
+
+#[test]
+fn a_highlighted_library_becomes_current_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    for name in ["Brand", "House"] {
+        app.run("library.create", json!({"name": name})).unwrap();
+    }
+    let ids: Vec<String> = app.session.libraries.all().iter().map(|(id, _)| id.clone()).collect();
+    app.run("library.setCurrent", json!({"library": ids[0]})).unwrap();
+    let mut panel = Harness::new(app, show);
+    let current = |panel: &Harness| panel.app().session.libraries.current().map(|id| id.to_string());
+    assert_eq!(current(&panel).as_deref(), Some(ids[0].as_str()));
+    panel.click_role("Library", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(current(&panel).as_deref(), Some(ids[0].as_str()), "a highlighted library does not become current");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(current(&panel).as_deref(), Some(ids[0].as_str()), "Escape leaves the current library as it was");
+    panel.click_role("Library", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(current(&panel).as_deref(), Some(ids[1].as_str()), "Enter makes the chosen library current");
 }
 
 /// Export Library… writes the library's file under its name and Import Library… adds it back as a

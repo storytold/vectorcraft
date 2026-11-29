@@ -640,6 +640,12 @@ impl<'a> Facts<'a> {
         ids(&self.rows, |r| r["linked"] == true)
     }
 
+    /// The linked rows Embed and Break Link can act on: images placed from DCS files stay linked,
+    /// as `links.embed` refuses them.
+    fn embeddable(&self) -> Vec<u64> {
+        ids(&self.rows, |r| r["linked"] == true && r["format"] != "DCS")
+    }
+
     fn modified(&self) -> Vec<u64> {
         ids(&self.rows, is_modified)
     }
@@ -674,7 +680,7 @@ fn can(app: &VectorcraftApp, act: Act, f: &Facts, row: Option<&Value>) -> bool {
         Act::GoTo => row.map_or(f.rows.len() == 1, |r| in_canvas(app, r)),
         Act::Update => !f.modified().is_empty(),
         Act::Edit | Act::Reveal => editable,
-        Act::Embed | Act::BreakLink => !f.linked().is_empty(),
+        Act::Embed | Act::BreakLink => !f.embeddable().is_empty(),
         Act::Unembed => can_unembed(app, f.embedded().len()),
         Act::Placement | Act::CopyInfo => any,
     }
@@ -706,8 +712,8 @@ fn act(app: &mut VectorcraftApp, act: Act, target: Option<u64>) {
         }
         Act::Edit => crate::menus::invoke(app, "links.editOriginal", file_arg()),
         Act::Reveal => crate::menus::invoke(app, "links.reveal", file_arg()),
-        Act::Embed => embed_images(app, f.linked()),
-        Act::BreakLink => break_link(app, f.linked()),
+        Act::Embed => embed_images(app, f.embeddable()),
+        Act::BreakLink => break_link(app, f.embeddable()),
         Act::Unembed => match &f.embedded()[..] {
             [] => {}
             [r] => {
@@ -780,8 +786,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             });
         })
         .show(ui, |ui, _| {
-            let empty = if o.show == "all" { tl!("No images") } else { tl!("Nothing matches the Show filter.") };
-            let mut list = List::<u64>::new(tl!("Links")).selection(Bind::bound(&mut selection)).empty(empty).row_menu();
+            // With no rows the body says how to bring an image in, as the other panels' empty states do;
+            // under a Show filter the document can still hold images that the filter hides.
+            if row_ids.is_empty() {
+                let (title, detail) = if o.show == "all" {
+                    (tl!("No images"), tl!("File › Place… brings in an image, linked or embedded."))
+                } else {
+                    (tl!("No matching images"), tl!("Nothing matches the Show filter."))
+                };
+                super::empty_state(ui, "link", title, detail);
+                return;
+            }
+            let mut list = List::<u64>::new(tl!("Links")).selection(Bind::bound(&mut selection)).row_menu();
             if let Some(id) = reveal {
                 list = list.reveal(id);
             }
@@ -911,7 +927,7 @@ fn break_link(app: &mut VectorcraftApp, ids: Vec<u64>) {
 }
 
 /// Embed images `ids` (`links.embed`).
-fn embed_images(app: &mut VectorcraftApp, ids: Vec<u64>) {
+pub(crate) fn embed_images(app: &mut VectorcraftApp, ids: Vec<u64>) {
     let r = app.run("links.embed", json!({ "ids": ids }));
     report(app, r, |v| {
         let missing = v["missing"].as_array().map_or(0, Vec::len);
