@@ -1950,6 +1950,9 @@ impl<'a> FnCompiler<'a> {
                             if eval {
                                 self.uses_arguments = true;
                                 self.uses_this = true;
+                                // The eval code may read `new.target`, even when a later run reads
+                                // scripts as ECMAScript 2015 and this code was read as ES5.1.
+                                self.uses_new_target = true;
                             }
                             if self.has_spread(args) {
                                 self.spread_args(args)?;
