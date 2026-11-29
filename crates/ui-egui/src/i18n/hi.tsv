@@ -2629,6 +2629,7 @@ arrowhead	Feather	पंख
 	Fail	फ़ेल
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	WCAG 2.2 न्यूनतम कंट्रास्ट: सामान्य टेक्स्ट AA 4.5:1 (1.4.3) और AAA 7:1 (1.4.6), बड़ा टेक्स्ट AA 3:1 और AAA 4.5:1, ग्राफ़िक्स और कंट्रोल AA 3:1 (1.4.11)।
 	The background is read at the center of the selection.	पृष्ठभूमि सिलेक्शन के केंद्र पर पढ़ी जाती है।
+	The closest color that passes {level}: click to apply it.	{level} पास करने वाला सबसे नज़दीकी रंग: लागू करने के लिए क्लिक करें।
 	Graphics Processor	ग्राफिक्स प्रोसेसर
 	Graphics: {adapter}	ग्राफिक्स: {adapter}
 	Gravity	ग्रेविटी
@@ -3747,6 +3748,9 @@ arrowhead	Feather	पंख
 	Only Web Colors	केवल वेब रंग
 	Opacity	ओपेसिटी
 	Show Opacity	ओपेसिटी दिखाएँ
+	Show Hex Field	हेक्स फ़ील्ड दिखाएँ
+	Hex or CSS color	हेक्स या CSS रंग
+	Parse Color	रंग पार्स करें
 	Opacity & Mask Define Knockout Shape	ओपेसिटी एंड मास्क डिफ़ाइन नॉकआउट शेप
 	Opacity Mask	ओपेसिटी मास्क
 	Opacity Mask Info	ओपेसिटी मास्क की जानकारी
@@ -6666,6 +6670,7 @@ arrowhead	Feather	पंख
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	"{name}" स्थापित करें, जो ये अनुमतियां मांगता है?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	मैनिफ़ेस्ट में नाम: {name}
 	Version: {version}	संस्करण: {version}
 	Install “{name}” in place of the plug-in with the same ID?	समान ID वाले प्लग-इन की जगह “{name}” इंस्टॉल करें?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	यह फ़ाइल इस ID के साथ पहले इंस्टॉल किया गया प्लग-इन नहीं है। इसे उस ID के लिए रखी गई सेटिंग्स और कैश मिलते हैं।
@@ -6760,6 +6765,11 @@ arrowhead	Feather	पंख
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	“{name}” को `{p}` नहीं दी गई, जो उसके आउटपुट को चाहिए: कुछ नहीं बदला
 @msg	a heavy filter runs in the background, so it can't declare `commands`	भारी फ़िल्टर पृष्ठभूमि में चलता है, इसलिए वह `commands` घोषित नहीं कर सकता
 @msg	at most {MAX_COMMANDS} `commands`	अधिकतम {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` अधिकतम {MAX_LANGUAGES} भाषाएँ देता है
+@msg	{at} gives two options the same label	{at} दो विकल्पों को एक ही लेबल देता है
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} `de` या `pt-BR` जैसा भाषा कोड नहीं है, या पहले दिए गए कोड को दोहराता है
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} में 1-{max} मुद्रण योग्य वर्ण होने चाहिए, दिशा या पंक्ति-विभाजक वर्णों के बिना
+@msg	{at} names or translates something the manifest doesn't declare	{at} ऐसी चीज़ का नाम लेता है या अनुवाद करता है जिसे मैनिफ़ेस्ट घोषित नहीं करता
 @msg	command {name} is declared twice	कमांड {name} दो बार घोषित है
 @msg	command {name}: `label` must be 1-64 printable characters	कमांड {name}: `label` में 1-64 प्रिंट करने योग्य वर्ण होने चाहिए
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	कमांड {name}: a-z 0-9 _ के 1-{MAX_COMMAND_ID} वर्णों वाली ऐसी id इस्तेमाल करें जो अक्षर से शुरू हो
@@ -7192,6 +7202,7 @@ arrowhead	Feather	पंख
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` को hue, saturation, brightness, red, green या blue होना चाहिए
 @msg	`sliders` must be none, oklch or hsl	`sliders` none, oklch या hsl होना चाहिए
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH के लिए वर्किंग RGB स्पेस sRGB होना चाहिए
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` एक हेक्स रंग (#rgb, #rgba, #rrggbb या #rrggbbaa) या अधिकतम 48 वर्णों का CSS rgb(), hsl() या oklch() रंग होना चाहिए
 @msg	`mode` must be one of {_1}	`mode` को {_1} में से एक होना चाहिए
 @msg	`mojikumi` must be "none", "yakumonoHankaku", "gyomatsuYakumonoHankaku", "gyomatsuYakumonoZenkaku", "yakumonoZenkaku" or "lineEndHalf"	`mojikumi` "none", "yakumonoHankaku", "gyomatsuYakumonoHankaku", "gyomatsuYakumonoZenkaku", "yakumonoZenkaku" या "lineEndHalf" होना चाहिए।
 @msg	`name` is empty	`name` खाली है
@@ -7663,7 +7674,7 @@ arrowhead	Feather	पंख
 	Do not show this warning again	यह चेतावनी फिर न दिखाएँ
 	Stop the script and undo what it did? Then quit again.	स्क्रिप्ट रोककर उसके बदलाव पूर्ववत करें? फिर दोबारा बाहर निकलें।
 	This script has added a great many objects. Continue, or stop it and undo what it did?	इस स्क्रिप्ट ने बहुत सारे ऑब्जेक्ट जोड़े हैं। जारी रखें, या इसे रोककर इसके बदलाव पूर्ववत करें?
-@msg	Choose a .js or .jsx script	.js या .jsx स्क्रिप्ट चुनें
+@msg	Choose a .js, .mjs or .jsx script	.js, .mjs या .jsx स्क्रिप्ट चुनें
 @msg	Ran {name}	{name} चलाई गई
 @msg	The script was stopped and its changes were undone	स्क्रिप्ट रोकी गई और उसके बदलाव पूर्ववत किए गए
 @msg	a script is running: stop it or wait for it to finish	एक स्क्रिप्ट चल रही है: उसे रोकें या पूरा होने की प्रतीक्षा करें
@@ -7826,7 +7837,9 @@ liquify-list-end	{0}, {1}	{0} और {1}
 @msg	is a confirm's answer, whose `value` must be true or false	यह confirm का उत्तर है, इसलिए इसका `value` true या false होना चाहिए
 @msg	is longer than 16 KiB	16 KiB से लंबा है
 @msg	is a prompt's answer, whose `value` must be a string or null	यह prompt का उत्तर है, इसलिए इसका `value` स्ट्रिंग या null होना चाहिए
-@msg	must have `kind` alert, confirm or prompt	`kind` alert, confirm या prompt होना चाहिए
+@msg	must have `kind` alert, confirm, prompt or window	`kind` alert, confirm, prompt या window होना चाहिए
+@msg	is a window's answer, whose `value` must be a list of steps	एक window का उत्तर है, जिसका `value` चरणों की सूची होना चाहिए
+@msg	has a step {i} that is not a valid click, change or close	में चरण {i} मान्य क्लिक, बदलाव या बंद करना नहीं है
 @msg	`answers` is only for a run with nobody to ask: in the app, the person answers each dialog	`answers` केवल ऐसे रन के लिए है जिसमें पूछने के लिए कोई नहीं है: ऐप में, व्यक्ति हर डायलॉग का उत्तर देता है
 @msg	`maxFuel` must be a whole number from 1 to {_1}	`maxFuel` 1 से {_1} तक की पूर्ण संख्या होनी चाहिए
 @msg	`args{place}` is nested more than 64 levels deep	`args{place}` 64 से अधिक स्तर गहराई तक नेस्ट किया गया है
@@ -7834,7 +7847,7 @@ liquify-list-end	{0}, {1}	{0} और {1}
 @msg	`args` is larger than 1 MiB	`args` 1 MiB से बड़ा है
 @msg	`path` is empty	`path` खाली है
 @msg	`installed` takes a `path`, not a `source`	`installed` एक `path` लेता है, `source` नहीं
-@msg	`path` must name a .js or .jsx file	`path` में किसी .js या .jsx फ़ाइल का नाम होना चाहिए
+@msg	`path` must name a .js, .mjs or .jsx file	`path` में किसी .js, .mjs या .jsx फ़ाइल का नाम होना चाहिए
 @msg	give exactly one of `path` and `source`	`path` और `source` में से ठीक एक दें
 @msg	Running a script	स्क्रिप्ट चल रही है
 @msg	Copied the script report	Copied स्क्रिप्ट रिपोर्ट
@@ -10232,6 +10245,27 @@ theme	Appearance	अपीयरेंस
 @msg	`{_1}` is an importer: open a file with document.open {{"importer": "{_2}"}}	`{_1}` एक इंपोर्टर है: document.open {{"importer": "{_2}"}} से फ़ाइल खोलें
 @msg	the importer returned no objects	इंपोर्टर ने कोई ऑब्जेक्ट नहीं लौटाया
 @msg	an importer returns `objects` and `warnings`, not `{key}`	इंपोर्टर `objects` और `warnings` लौटाता है, `{key}` नहीं
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` में ऑब्जेक्ट इंडेक्स बढ़ते क्रम में होने चाहिए, हर एक {count} से कम
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` में `{shown}` दो बार सूचीबद्ध है
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` में अज्ञात प्रकार `{shown}` है: type, image, layer या artboard का उपयोग करें
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` के लिए प्लग-इन API स्तर {OUTPUT_KINDS_API} आवश्यक है: `api` {OUTPUT_KINDS_API} दें
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` [width, height] होना चाहिए: 1 से {MAX_IMAGE_SIDE} तक की दो पूर्ण संख्याएँ
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` में base64 के रूप में 4 × चौड़ाई × ऊँचाई = {want} बाइट होने चाहिए
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` [x, y, width, height] होना चाहिए: ±{MAX_COORD} के भीतर सीमित संख्याएँ, चौड़ाई और ऊँचाई 0 से अधिक
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` {len} बाइट का है (सीमा {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` में लाइन ब्रेक और टैब के अलावा कोई नियंत्रण वर्ण नहीं होना चाहिए
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` में 1-{MAX_NAME_CHARS} वर्ण होने चाहिए, नियंत्रण या टेक्स्ट दिशा वर्णों के बिना
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` ±{MAX_COORD} के भीतर छह सीमित संख्याएँ होनी चाहिए जो ऑब्जेक्ट को चपटा न करें
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` में 1 से {max} प्रविष्टियाँ होनी चाहिए (इसमें {n} हैं)
+@msg	a type fill must be a color or a gradient	टेक्स्ट का फ़िल रंग या ग्रेडिएंट होना चाहिए
+@msg	artboard name `{shown}` is used twice	आर्टबोर्ड नाम `{shown}` दो बार उपयोग हुआ है
+@msg	object {k} must be in exactly one layer	ऑब्जेक्ट {k} ठीक एक लेयर में होना चाहिए
+@msg	only an importer declares `outputKinds`	केवल इंपोर्टर `outputKinds` घोषित करता है
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	इमेज में {MAX_PIXEL_BYTES} बाइट से अधिक पिक्सेल हैं
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	आउटपुट में `{kind}` है, जिसे इंपोर्टर का `outputKinds` सूचीबद्ध नहीं करता
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	टेक्स्ट में {MAX_TEXT_TOTAL} बाइट से अधिक है
+@msg	unknown field `{key}`	अज्ञात फ़ील्ड `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} पिक्सेल (हर तरफ़ सीमा {MAX_IMAGE_SIDE} पिक्सेल)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	फ़ाइल उन {MAX_INPUT_BYTES} बाइट्स से बड़ी है जो इंपोर्टर पढ़ता है
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	इंपोर्टर 1 से {MAX_EXTENSIONS} `extensions` घोषित करता है
 @msg	an importer always gets an import's budget: leave `budget` out	इंपोर्टर को हमेशा इंपोर्ट का बजट मिलता है: `budget` छोड़ दें

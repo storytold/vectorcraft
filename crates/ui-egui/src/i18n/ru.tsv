@@ -1701,6 +1701,7 @@ file-filter	Templates	Шаблоны
 	Fail	Не соответствует
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Минимальный контраст по WCAG 2.2: обычный текст AA 4.5:1 (1.4.3) и AAA 7:1 (1.4.6), крупный текст AA 3:1 и AAA 4.5:1, графика и элементы управления AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Фон определяется в центре выделения.
+	The closest color that passes {level}: click to apply it.	Ближайший цвет, соответствующий {level}: щёлкните, чтобы применить его.
 	Graphics Processor	Графический процессор
 	Graphics: {adapter}	Графика: {adapter}
 	Gravity	Гравитация
@@ -2675,6 +2676,9 @@ file-filter	Templates	Шаблоны
 	Only Web Colors	Только web-цвета
 	Opacity	Непрозрачность
 	Show Opacity	Показать непрозрачность
+	Show Hex Field	Показать поле hex
+	Hex or CSS color	Цвет hex или CSS
+	Parse Color	Разобрать цвет
 	Opacity & Mask Define Knockout Shape	Непрозрачность и маска определяют форму вырезания
 	Opacity Mask	Непрозрачная маска
 	Opacity Mask Info	Сведения о непрозрачной маске
@@ -4969,7 +4973,7 @@ axis	Both	Оба
 	Do not show this warning again	Больше не показывать это предупреждение
 	Stop the script and undo what it did? Then quit again.	Остановить скрипт и отменить его изменения? Затем выйдите ещё раз.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Этот скрипт добавил очень много объектов. Продолжить или остановить его и отменить его изменения?
-@msg	Choose a .js or .jsx script	Выберите скрипт .js или .jsx
+@msg	Choose a .js, .mjs or .jsx script	Выберите скрипт .js, .mjs или .jsx
 @msg	Ran {name}	Выполнено: {name}
 @msg	The script was stopped and its changes were undone	Скрипт остановлен, его изменения отменены
 @msg	a script is running: stop it or wait for it to finish	выполняется скрипт: остановите его или дождитесь завершения
@@ -5118,7 +5122,9 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	is a confirm's answer, whose `value` must be true or false	является ответом на confirm, поэтому его `value` должно быть true или false
 @msg	is longer than 16 KiB	длиннее 16 КиБ
 @msg	is a prompt's answer, whose `value` must be a string or null	является ответом на prompt, поэтому его `value` должно быть строкой или null
-@msg	must have `kind` alert, confirm or prompt	должен иметь `kind` alert, confirm или prompt
+@msg	must have `kind` alert, confirm, prompt or window	должен иметь `kind` alert, confirm, prompt или window
+@msg	is a window's answer, whose `value` must be a list of steps	является ответом окна, `value` которого должен быть списком шагов
+@msg	has a step {i} that is not a valid click, change or close	содержит шаг {i}, который не является допустимым щелчком, изменением или закрытием
 @msg	`answers` is only for a run with nobody to ask: in the app, the person answers each dialog	`answers` предназначен только для запуска, в котором некого спросить: в приложении человек сам отвечает на каждое диалоговое окно
 @msg	`maxFuel` must be a whole number from 1 to {_1}	`maxFuel` должен быть целым числом от 1 до {_1}
 @msg	`args{place}` is nested more than 64 levels deep	`args{place}` вложен глубже 64 уровней
@@ -5126,7 +5132,7 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	`args` is larger than 1 MiB	`args` больше 1 МиБ
 @msg	`path` is empty	параметр `path` пуст
 @msg	`installed` takes a `path`, not a `source`	`installed` принимает `path`, а не `source`
-@msg	`path` must name a .js or .jsx file	`path` должен указывать на файл .js или .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` должен указывать на файл .js, .mjs или .jsx
 @msg	give exactly one of `path` and `source`	укажите ровно одно из: `path` и `source`
 @msg	Running a script	Выполняется скрипт
 @msg	Copied the script report	Отчёт о сценарии скопирован
@@ -5289,6 +5295,7 @@ liquify-list-end	{0}, {1}	{0} и {1}
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` должно быть hue, saturation, brightness, red, green или blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` должен быть none, oklch или hsl
 @msg	OKLCH needs sRGB as the working RGB space	Для OKLCH рабочим пространством RGB должно быть sRGB
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` должно быть цветом hex (#rgb, #rgba, #rrggbb или #rrggbbaa) или цветом CSS rgb(), hsl() или oklch() длиной не более 48 символов
 @msg	`{k}` must be [x, y]	`{k}` должно быть [x, y]
 @msg	`{name}` has no options	`{name}` не имеет параметров
 @msg	`{name}` is a built-in workspace; choose another name	`{name}` — встроенная рабочая среда; выберите другое имя
@@ -7132,6 +7139,7 @@ axis	Y Axis	Ось Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Установить «{name}», которому нужны эти разрешения?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Имя в манифесте: {name}
 	Version: {version}	Версия: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Установить «{name}» вместо модуля с тем же ID?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Этот файл не является модулем, установленным ранее с этим ID. Он получит настройки и кэш, сохранённые для этого ID.
@@ -7245,6 +7253,11 @@ axis	Y Axis	Ось Y
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	«{name}» не получил разрешение `{p}`, нужное для его результата: ничего не изменено
 @msg	a heavy filter runs in the background, so it can't declare `commands`	тяжёлый фильтр выполняется в фоне, поэтому не может объявлять `commands`
 @msg	at most {MAX_COMMANDS} `commands`	не более {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` задаёт не более {MAX_LANGUAGES} языков
+@msg	{at} gives two options the same label	{at} даёт двум вариантам одинаковую подпись
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} не является кодом языка вроде `de` или `pt-BR` или повторяет код, заданный ранее
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} должен содержать 1-{max} печатных символов без символов направления текста и разделителей строк
+@msg	{at} names or translates something the manifest doesn't declare	{at} называет или переводит то, что манифест не объявляет
 @msg	command {name} is declared twice	команда {name} объявлена дважды
 @msg	command {name}: `label` must be 1-64 printable characters	команда {name}: `label` должен содержать 1-64 печатаемых символа
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	команда {name}: используйте id из 1-{MAX_COMMAND_ID} символов a-z 0-9 _, начинающийся с буквы
@@ -8875,6 +8888,27 @@ shape	Open	Открытый
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` — динамический эффект: примените его с помощью effect.apply {{"effect": "{_2}"}}
 @msg	the importer returned no objects	модуль импорта не вернул ни одного объекта
 @msg	an importer returns `objects` and `warnings`, not `{key}`	модуль импорта возвращает `objects` и `warnings`, а не `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	в `objects` должны быть индексы объектов по возрастанию, каждый меньше {count}
+@msg	`outputKinds` lists `{shown}` twice	в `outputKinds` `{shown}` указано дважды
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	в `outputKinds` указан неизвестный вид `{shown}`: используйте type, image, layer или artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	для `outputKinds` нужен уровень API плагинов {OUTPUT_KINDS_API}: укажите `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` должно быть [width, height]: два целых числа от 1 до {MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` должно содержать 4 × ширина × высота = {want} байт в base64
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` должно быть [x, y, width, height]: конечные числа в пределах ±{MAX_COORD}, ширина и высота больше 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` занимает {len} байт (предел {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` не должно содержать управляющих символов, кроме разрывов строк и табуляций
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` должно содержать 1-{MAX_NAME_CHARS} символов, без управляющих символов и символов направления текста
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` должно быть шестью конечными числами в пределах ±{MAX_COORD}, которые не сплющивают объект
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` должно содержать от 1 до {max} записей (содержит {n})
+@msg	a type fill must be a color or a gradient	заливка текста должна быть цветом или градиентом
+@msg	artboard name `{shown}` is used twice	имя монтажной области `{shown}` использовано дважды
+@msg	object {k} must be in exactly one layer	объект {k} должен быть ровно в одном слое
+@msg	only an importer declares `outputKinds`	`outputKinds` может объявлять только модуль импорта
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	изображения содержат больше {MAX_PIXEL_BYTES} байт пикселей
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	вывод содержит `{kind}`, которого нет в `outputKinds` модуля импорта
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	текст занимает больше {MAX_TEXT_TOTAL} байт
+@msg	unknown field `{key}`	неизвестное поле `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} пикселей (предел {MAX_IMAGE_SIDE} пикселей на сторону)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	файл больше {MAX_INPUT_BYTES} байт, которые читает модуль импорта
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	модуль импорта объявляет от 1 до {MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	`extensions` объявляет только модуль экспорта или импорта

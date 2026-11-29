@@ -522,6 +522,9 @@
 	Fill Color	Barva výplně
 	Opacity	Krytí
 	Show Opacity	Zobrazit krytí
+	Show Hex Field	Zobrazit pole hex
+	Hex or CSS color	Barva hex nebo CSS
+	Parse Color	Analyzovat barvu
 	Stroke Color	Barva tahu
 	Fill Gradient	Přechod výplně
 	Stroke Gradient	Přechod tahu
@@ -2190,6 +2193,7 @@ digits	Malayalam	Malajálamské
 	Fail	Nevyhovuje
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Minimální kontrast podle WCAG 2.2: normální text AA 4.5:1 (1.4.3) a AAA 7:1 (1.4.6), velký text AA 3:1 a AAA 4.5:1, grafika a ovládací prvky AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Pozadí se čte uprostřed výběru.
+	The closest color that passes {level}: click to apply it.	Nejbližší barva, která splňuje {level}: kliknutím ji použijete.
 	Local Libraries	Místní knihovny
 	Add Content	Přidat obsah
 	Click to apply to the selected type	Kliknutím použijete na vybraný text
@@ -5269,7 +5273,7 @@ imageTrace	Outline	Obrys
 	Do not show this warning again	Toto upozornění již nezobrazovat
 	Stop the script and undo what it did? Then quit again.	Zastavit skript a vrátit jeho změny? Potom aplikaci ukončete znovu.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Tento skript přidal velmi mnoho objektů. Pokračovat, nebo jej zastavit a vrátit jeho změny?
-@msg	Choose a .js or .jsx script	Vyberte skript .js nebo .jsx
+@msg	Choose a .js, .mjs or .jsx script	Vyberte skript .js, .mjs nebo .jsx
 @msg	Ran {name}	Spuštěno: {name}
 @msg	The script was stopped and its changes were undone	Skript byl zastaven a jeho změny byly vráceny
 @msg	a script is running: stop it or wait for it to finish	běží skript: zastavte jej nebo počkejte na jeho dokončení
@@ -5416,7 +5420,7 @@ liquify-list-end	{0}, {1}	{0} a {1}
 @msg	`args` is larger than 1 MiB	`args` je větší než 1 MiB
 @msg	`path` is empty	`path` je prázdný
 @msg	`installed` takes a `path`, not a `source`	`installed` přijímá `path`, ne `source`
-@msg	`path` must name a .js or .jsx file	`path` musí označovat soubor .js nebo .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` musí označovat soubor .js, .mjs nebo .jsx
 @msg	give exactly one of `path` and `source`	zadejte právě jedno z `path` a `source`
 @msg	Running a script	Běží skript
 @msg	Copied the script report	Zpráva o skriptu zkopírována
@@ -5578,6 +5582,7 @@ liquify-list-end	{0}, {1}	{0} a {1}
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` musí být hue, saturation, brightness, red, green nebo blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` musí být none, oklch nebo hsl
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH vyžaduje sRGB jako pracovní prostor RGB
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` musí být barva hex (#rgb, #rgba, #rrggbb nebo #rrggbbaa) nebo barva CSS rgb(), hsl() nebo oklch() o nejvýše 48 znacích
 @msg	`{k}` must be [x, y]	`{k}` musí být [x, y]
 @msg	`{name}` has no options	`{name}` nemá žádné možnosti
 @msg	`{name}` is a built-in workspace; choose another name	`{name}` je vestavěný pracovní prostor; zvolte jiný název
@@ -7512,6 +7517,7 @@ axis	Y Axis	osa Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Nainstalovat „{name}“, který žádá o tato oprávnění?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Název v manifestu: {name}
 	Version: {version}	Verze: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Nainstalovat „{name}“ místo zásuvného modulu se stejným ID?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Tento soubor není zásuvný modul dříve nainstalovaný s tímto ID. Získá nastavení a mezipaměť uchovávané pro toto ID.
@@ -7625,6 +7631,11 @@ axis	Y Axis	osa Y
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	„{name}“ nedostal `{p}`, které jeho výstup potřebuje: nic se nezměnilo
 @msg	a heavy filter runs in the background, so it can't declare `commands`	těžký filtr běží na pozadí, takže nemůže deklarovat `commands`
 @msg	at most {MAX_COMMANDS} `commands`	nejvýše {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` uvádí nejvýše {MAX_LANGUAGES} jazyků
+@msg	{at} gives two options the same label	{at} dává dvěma možnostem stejný popisek
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} není kód jazyka jako `de` nebo `pt-BR`, nebo opakuje kód uvedený dříve
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} musí mít 1-{max} tisknutelných znaků, bez znaků směru textu a oddělovačů řádků
+@msg	{at} names or translates something the manifest doesn't declare	{at} pojmenovává nebo překládá něco, co manifest nedeklaruje
 @msg	command {name} is declared twice	příkaz {name} je deklarován dvakrát
 @msg	command {name}: `label` must be 1-64 printable characters	příkaz {name}: `label` musí mít 1-64 tisknutelných znaků
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	příkaz {name}: použijte id o 1-{MAX_COMMAND_ID} znacích z a-z 0-9 _, které začíná písmenem
@@ -8772,6 +8783,27 @@ breakText	Glyphs	Glyfy
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` je živý efekt: použijte ho pomocí effect.apply {{"effect": "{_2}"}}
 @msg	the importer returned no objects	importní zásuvný modul nevrátil žádné objekty
 @msg	an importer returns `objects` and `warnings`, not `{key}`	importní zásuvný modul vrací `objects` a `warnings`, ne `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` musí uvádět indexy objektů ve vzestupném pořadí, každý menší než {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` uvádí `{shown}` dvakrát
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` uvádí neznámý druh `{shown}`: použijte type, image, layer nebo artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` vyžaduje úroveň API zásuvných modulů {OUTPUT_KINDS_API}: zadejte `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` musí být [width, height]: dvě celá čísla od 1 do {MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` musí obsahovat 4 × šířka × výška = {want} bajtů v kódování base64
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` musí být [x, y, width, height]: konečná čísla v rozsahu ±{MAX_COORD}, šířka a výška větší než 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` má {len} bajtů (limit {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` nesmí obsahovat jiné řídicí znaky než zalomení řádků a tabulátory
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` musí mít 1-{MAX_NAME_CHARS} znaků, bez řídicích znaků a znaků směru textu
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` musí být šest konečných čísel v rozsahu ±{MAX_COORD}, která objekt nezploští
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` musí obsahovat 1 až {max} položek (obsahuje {n})
+@msg	a type fill must be a color or a gradient	výplň textu musí být barva nebo přechod
+@msg	artboard name `{shown}` is used twice	název pracovní plochy `{shown}` je použit dvakrát
+@msg	object {k} must be in exactly one layer	objekt {k} musí být právě v jedné vrstvě
+@msg	only an importer declares `outputKinds`	`outputKinds` deklaruje pouze importní zásuvný modul
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	obrazy obsahují více než {MAX_PIXEL_BYTES} bajtů pixelů
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	výstup obsahuje `{kind}`, který `outputKinds` importního zásuvného modulu neuvádí
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	text obsahuje více než {MAX_TEXT_TOTAL} bajtů
+@msg	unknown field `{key}`	neznámé pole `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} pixelů (limit {MAX_IMAGE_SIDE} pixelů na stranu)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	soubor je větší než {MAX_INPUT_BYTES} bajtů, které importní zásuvný modul čte
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	importní zásuvný modul deklaruje 1 až {MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	`extensions` deklaruje jen exportní nebo importní zásuvný modul
@@ -9999,7 +10031,9 @@ breakText	Glyphs	Glyfy
 @msg	more than {MAX_IMPORT} presets	více než {MAX_IMPORT} přednastavení
 @msg	moved must be [[x,y]…]	moved musí být [[x,y]…]
 @msg	must be an object with `kind` and `value`	musí být objekt s `kind` a `value`
-@msg	must have `kind` alert, confirm or prompt	musí mít `kind` alert, confirm nebo prompt
+@msg	must have `kind` alert, confirm, prompt or window	musí mít `kind` alert, confirm, prompt nebo window
+@msg	is a window's answer, whose `value` must be a list of steps	je odpověď okna, jejíž `value` musí být seznam kroků
+@msg	has a step {i} that is not a valid click, change or close	má krok {i}, který není platné kliknutí, změna ani zavření
 @msg	must have exactly `kind` and `value`	musí mít právě `kind` a `value`
 @msg	name (a toolbar's name) is required	name (název panelu nástrojů) je povinné
 @msg	name (a toolbar's name) must be a string	name (název panelu nástrojů) musí být řetězec

@@ -26,9 +26,10 @@ use crate::ast::BinaryOp;
 use crate::bytecode::{Code, CodeKind, NamePrefix, Op, Source};
 use crate::compiler::{CompileFail, compile_program};
 use crate::heap::{
-    ArgMap, Binding, CONFIGURABLE, Class, ENUMERABLE, ENV_BYTES, Env, EnvId, ForIn, Func, HIDDEN, Heap, Key, NativeKind, OBJECT_BYTES, OPEN, ObjId,
-    Object, PROP_BYTES, Prop, PropMap, ROPE_BYTES, Roots, WRITABLE, code_bytes, key, string_bytes,
+    ArgMap, Binding, CONFIGURABLE, Class, ENUMERABLE, ENV_BYTES, Env, EnvId, ForIn, Func, HIDDEN, Heap, Key, ModuleExports, NativeKind, OBJECT_BYTES,
+    OPEN, ObjId, Object, PROP_BYTES, Prop, PropMap, ROPE_BYTES, Roots, WRITABLE, code_bytes, key, string_bytes,
 };
+use crate::parser::SuperRules;
 use crate::string_builtins::flat_charged;
 use crate::symbol::PropKey;
 use crate::value::{Str, Value, array_index, index_key, number_to_str, string_to_number, to_int32, to_uint32};
@@ -47,9 +48,10 @@ pub(crate) enum Abrupt {
 
 pub(crate) type JsResult<T> = Result<T, Abrupt>;
 
-/// The binding that holds an arrow function's `this` in the environment it closes over. It starts
-/// with a NUL, which no identifier holds.
-const ARROW_THIS: &[u16] = &[0, 0x74, 0x68, 0x69, 0x73];
+/// The binding that holds an arrow function's `this` in the environment it closes over, and a
+/// derived class constructor's `this` in its function environment. It starts with a NUL, which no
+/// identifier holds.
+pub(crate) const ARROW_THIS: &[u16] = &[0, 0x74, 0x68, 0x69, 0x73];
 
 pub(crate) fn internal<T>(message: &str) -> JsResult<T> {
     Err(Abrupt::Internal(message.into()))
@@ -210,14 +212,30 @@ pub(crate) struct Frame {
     /// `with` and catch environments entered and not yet left.
     pub(crate) env_depth: u32,
     pub(crate) this: Value,
+    /// `this` is the binding of the environment chain that an arrow function or a derived class
+    /// constructor reads, not [`Self::this`]: in such code and in the direct eval code it runs.
+    pub(crate) this_in_env: bool,
+    /// The frame is running a class's heritage or computed keys, which are strict mode code
+    /// (ECMA-262 2015 section 10.2.1) inside code that is not.
+    pub(crate) strict_class: bool,
     pub(crate) callee: Option<ObjId>,
     /// The object `new` made, returned unless the function returns an object.
     pub(crate) construct: Option<ObjId>,
+    /// `new.target` of a function that was constructed.
+    pub(crate) new_target: Option<ObjId>,
+    /// The environment of a derived class constructor's `this`, function object and
+    /// `new.target`, which `super(…)` reads.
+    pub(crate) this_env: Option<EnvId>,
     pub(crate) completion: Value,
     /// Returning from this frame returns from the Rust call that pushed it.
     pub(crate) boundary: bool,
     /// The generator object whose body this frame runs, once [`Op::GeneratorStart`] has made it.
     pub(crate) generator: Option<ObjId>,
+    /// The frame runs a module that another module of the same run waits under (ECMA-262 2015
+    /// section 15.2.1.16.5): its completion value is dropped when it returns, and an exception
+    /// that leaves it ends the run at the boundary frame without stopping in the frames between.
+    pub(crate) chained: bool,
+    pub(crate) pending_module: bool,
 }
 
 /// Where the exception being thrown was raised: the code and the instruction.
@@ -231,18 +249,25 @@ pub(crate) type CodeObserver = Rc<dyn Fn(&[u16])>;
 pub(crate) type PausableFn = fn(&mut Interp, Value, &[Value]) -> JsResult<Pause>;
 
 /// What a [`PausableFn`] does with the host's answer: it is given the values it kept and the
-/// answer, and gives the result of its call.
+/// answer, and gives the result of its call. One that puts another [`Pause`] in
+/// [`Interp::again`] makes that host call next, and the call's result is what that pause's
+/// resume function gives.
 pub(crate) type ResumeFn = fn(&mut Interp, &[Value], Value) -> JsResult<Value>;
+
+/// What a [`Pause`] does with its kept values when its host call fails.
+pub(crate) type FailFn = fn(&mut Interp, &[Value]);
 
 /// The host call a [`PausableFn`] makes: the host function `host` with `args`. Its answer goes to
 /// `resume` with `keep`, at once when the host answers at once. When the host waits
 /// ([`crate::HostError::Wait`]), the run pauses at the call, and `resume` runs when the run goes on
 /// after [`crate::Realm::answer`]; a run ended while it waits ([`crate::Realm::end`]) drops it.
+/// When the host call fails, `failed` is given `keep` before the error is thrown at the call.
 pub(crate) struct Pause {
     pub(crate) host: Value,
     pub(crate) args: Vec<Value>,
     pub(crate) keep: Vec<Value>,
     pub(crate) resume: ResumeFn,
+    pub(crate) failed: Option<FailFn>,
 }
 
 /// A [`Pause`] whose host call waits for its answer.
@@ -255,6 +280,7 @@ pub(crate) struct Interp {
     pub(crate) heap: Heap,
     pub(crate) stack: Vec<Value>,
     pub(crate) frames: Vec<Frame>,
+    pending_module_frames: usize,
     /// Values native code holds while it may run JavaScript.
     pub(crate) temp_roots: Vec<Value>,
     /// Environments native code is still building.
@@ -357,6 +383,10 @@ pub(crate) struct Interp {
     /// The built-in that waits with the host's call ([`Pause::Ask`]): it takes the answer before
     /// the next instruction runs.
     pub(crate) resuming: Option<Resumption>,
+    /// The next host call a resume function asks for ([`ResumeFn`]).
+    pub(crate) again: Option<Pause>,
+    /// ScriptUI's `Window` and its controls, when the host added them.
+    pub(crate) script_ui: Option<crate::scriptui::Classes>,
     /// The message of the uncatchable error a host function ended the run with.
     pub(crate) host_abort: Option<String>,
     /// How much a value passed to or from a host function may carry.
@@ -505,14 +535,14 @@ pub(crate) fn random_seed_from(os: Result<u64, getrandom::Error>) -> u64 {
 }
 
 /// The estimated bytes of a binding or property named by `len` code units.
-fn binding_bytes(len: usize) -> usize {
+pub(crate) fn binding_bytes(len: usize) -> usize {
     PROP_BYTES + string_bytes(len)
 }
 
 /// At least the bytes that a function object made from `code` adds to the heap: the function,
 /// its prototype object, their properties and the environment holding a function expression's
 /// own name.
-fn closure_bytes(code: &Code) -> usize {
+pub(crate) fn closure_bytes(code: &Code) -> usize {
     let props = (if code.strict { 5 } else { 3 }) + usize::from(code.own_name.is_some());
     let named = code.self_name.as_ref().map_or(0, |n| ENV_BYTES + binding_bytes(n.len()));
     2 * OBJECT_BYTES + props * binding_bytes("constructor".len()) + named
@@ -538,18 +568,22 @@ fn scope_bytes(code: &Code, i: u32) -> usize {
 }
 
 /// At least the bytes that the `arguments` object of a call with `args` arguments adds to the
-/// heap: the object, an element for each argument and its other properties.
+/// heap: the object, its map of argument names, an element for each argument and its other
+/// properties.
 fn arguments_bytes(args: usize) -> usize {
-    OBJECT_BYTES.saturating_add(args.saturating_add(4).saturating_mul(binding_bytes(10)))
+    let names = crate::heap::ARG_NAME_BYTES.saturating_mul(args);
+    OBJECT_BYTES.saturating_add(names).saturating_add(args.saturating_add(4).saturating_mul(binding_bytes(10)))
 }
 
-/// A call to a function written in JavaScript, ready to enter.
+/// A call to a function written in JavaScript, ready to enter; `new_target` is set when it is
+/// constructed.
 pub(crate) struct Entry {
-    callee: ObjId,
-    code: Rc<Code>,
-    env: EnvId,
-    this: Value,
-    args: Vec<Value>,
+    pub(crate) callee: ObjId,
+    pub(crate) code: Rc<Code>,
+    pub(crate) env: EnvId,
+    pub(crate) this: Value,
+    pub(crate) args: Vec<Value>,
+    pub(crate) new_target: Option<ObjId>,
 }
 
 /// What a call resolved to.
@@ -609,6 +643,7 @@ impl Interp {
             heap,
             stack: Vec::new(),
             frames: Vec::new(),
+            pending_module_frames: 0,
             temp_roots: Vec::new(),
             temp_envs: Vec::new(),
             temp_codes: Vec::new(),
@@ -657,6 +692,8 @@ impl Interp {
             waiting_hosted: false,
             constructing: false,
             resuming: None,
+            again: None,
+            script_ui: None,
             host_abort: None,
             data_limits: crate::DataLimits::default(),
             source_tag: crate::realm::UNKNOWN_SOURCE,
@@ -744,7 +781,7 @@ impl Interp {
         self.frames.last_mut().ok_or_else(|| Abrupt::Internal("no frame".into()))
     }
 
-    fn base(&self) -> usize {
+    pub(crate) fn base(&self) -> usize {
         self.frames.last().map_or(0, |f| f.base)
     }
 
@@ -905,6 +942,7 @@ impl Interp {
         roots.values.extend(self.stack.iter());
         roots.values.extend(self.temp_roots.iter());
         roots.values.extend(self.resuming.iter().flat_map(|r| r.keep.iter()));
+        roots.values.extend(self.again.iter().flat_map(|p| p.keep.iter().chain(p.args.iter()).chain(std::iter::once(&p.host))));
         roots.values.push(&self.last_thrown);
         roots.values.push(&self.last_error);
         roots.values.push(&self.passing);
@@ -914,7 +952,8 @@ impl Interp {
         for f in &self.frames {
             roots.values.push(&f.this);
             roots.values.push(&f.completion);
-            roots.objects.extend(f.callee.iter().chain(f.construct.iter()).chain(f.generator.iter()));
+            roots.objects.extend(f.callee.iter().chain(f.construct.iter()).chain(f.new_target.iter()).chain(f.generator.iter()));
+            roots.envs.extend(f.this_env);
             roots.envs.push(f.env);
             roots.envs.push(f.var_env);
             roots.codes.push(&f.code);
@@ -922,6 +961,7 @@ impl Interp {
         roots.objects.push(self.global);
         roots.objects.extend(self.intrinsics.all());
         roots.objects.extend(self.files.iter().flat_map(crate::file_classes::Classes::objects));
+        roots.objects.extend(self.script_ui.iter().flat_map(crate::scriptui::Classes::objects));
         roots.objects.extend(self.xmp.iter().flat_map(crate::xmp_classes::Classes::objects));
         roots.objects.extend(self.host_classes.iter().flat_map(crate::host_classes::Entry::objects));
         roots.values.extend(self.symbols.root_values());
@@ -999,7 +1039,11 @@ impl Interp {
             self.push(v)?;
             return Ok(None);
         }
+        if self.frames.last().is_some_and(|frame| frame.pending_module) {
+            self.pending_module_frames -= 1;
+        }
         let frame = self.frame_mut()?;
+        frame.pending_module = false;
         let Some(&op) = frame.code.ops.get(frame.pc) else { return internal("ran past the end of the code") };
         frame.pc += 1;
         match op {
@@ -1049,6 +1093,9 @@ impl Interp {
                     frame.env_depth -= 1;
                 }
                 frame.pc = h.target as usize;
+                // A handler of this frame is never inside a class's heritage or keys: they are
+                // expressions, and a function in them runs in a frame of its own.
+                frame.strict_class = false;
                 if self.stack.len() < target_len {
                     return internal("handler stack deeper than the stack");
                 }
@@ -1065,10 +1112,14 @@ impl Interp {
                 }
                 return Ok(());
             }
-            let Some(frame) = self.frames.pop() else { return Err(Abrupt::Throw(v)) };
+            let Some(frame) = self.pop_frame() else { return Err(Abrupt::Throw(v)) };
             self.stack.truncate(frame.base);
             self.end_generator(frame.generator);
-            if frame.boundary {
+            if frame.chained {
+                // The modules under it have not started, so no handler of theirs takes it.
+                self.abort_to_boundary();
+            }
+            if frame.boundary || frame.chained {
                 self.passing = v.clone();
                 return Err(Abrupt::Throw(v));
             }
@@ -1078,11 +1129,24 @@ impl Interp {
     /// Each running frame of script code, outermost first: its code, the index of its next
     /// instruction, and whether it runs a function (not global or eval code).
     pub(crate) fn script_frames(&self) -> impl Iterator<Item = (&Rc<Code>, usize, bool)> {
-        self.frames.iter().map(|f| (&f.code, f.pc, f.callee.is_some()))
+        self.frames.iter().filter(|f| !f.pending_module).map(|f| (&f.code, f.pc, f.callee.is_some()))
+    }
+
+    pub(crate) fn clear_frames(&mut self) {
+        self.frames.clear();
+        self.pending_module_frames = 0;
+    }
+
+    fn pop_frame(&mut self) -> Option<Frame> {
+        let frame = self.frames.pop()?;
+        if frame.pending_module {
+            self.pending_module_frames -= 1;
+        }
+        Some(frame)
     }
 
     fn abort_to_boundary(&mut self) {
-        while let Some(frame) = self.frames.pop() {
+        while let Some(frame) = self.pop_frame() {
             self.stack.truncate(frame.base);
             self.end_generator(frame.generator);
             if frame.boundary {
@@ -1091,14 +1155,28 @@ impl Interp {
         }
     }
 
-    fn return_value(&mut self, v: Value) -> JsResult<Option<Value>> {
+    fn return_value(&mut self, mut v: Value) -> JsResult<Option<Value>> {
+        if let Some(env) = self.frames.last().filter(|f| f.code.derived).and_then(|f| f.this_env) {
+            match self.derived_result(env, v) {
+                Ok(result) => v = result,
+                Err(e) => {
+                    // The error is thrown as the frame returns: from its last instruction, outside
+                    // every handler of its code, and reported at the return.
+                    self.note_site();
+                    if let Some(f) = self.frames.last_mut() {
+                        f.pc = f.code.ops.len();
+                    }
+                    return Err(e);
+                }
+            }
+        }
         // A generator's body that returns ends it, and its caller gets `{ value, done: true }`,
         // made while the frame is still there to fail in.
         let v = match self.frames.last().and_then(|f| f.generator) {
             Some(_) => crate::builtins::iterator::iter_result(self, v, true)?,
             None => v,
         };
-        let Some(frame) = self.frames.pop() else { return internal("return without a frame") };
+        let Some(frame) = self.pop_frame() else { return internal("return without a frame") };
         self.stack.truncate(frame.base);
         self.end_generator(frame.generator);
         // A `return` in a finally block leaves the block, and the value takes its exception's slot.
@@ -1110,6 +1188,9 @@ impl Interp {
         if frame.boundary {
             return Ok(Some(v));
         }
+        if frame.chained {
+            return Ok(None);
+        }
         self.push(v)?;
         Ok(None)
     }
@@ -1119,18 +1200,18 @@ impl Interp {
         Ok(())
     }
 
-    fn name(&self, i: u32) -> JsResult<Key> {
+    pub(crate) fn name(&self, i: u32) -> JsResult<Key> {
         self.frame()?.code.names.get(i as usize).cloned().ok_or_else(|| Abrupt::Internal("name out of range".into()))
     }
 
     pub(crate) fn strict(&self) -> bool {
-        self.frames.last().is_some_and(|f| f.code.strict)
+        self.frames.last().is_some_and(|f| f.code.strict || f.strict_class)
     }
 
     /// Does a property write the running code makes throw when it cannot be made? It does in
     /// strict mode code and in code from a source with [`crate::bytecode::Source::strict_writes`].
     pub(crate) fn strict_writes(&self) -> bool {
-        self.frames.last().is_some_and(|f| f.code.strict || f.code.source.strict_writes)
+        self.frames.last().is_some_and(|f| f.code.strict || f.strict_class || f.code.source.strict_writes)
     }
 
     /// [`crate::bytecode::Source::strict_writes`] for source compiled now: the running code's,
@@ -1154,7 +1235,7 @@ impl Interp {
                 self.push(s.map_or(Value::Undefined, Value::String))
             }
             Op::This => {
-                let this = self.frame()?.this.clone();
+                let this = self.this_value()?;
                 self.push(this)
             }
             Op::Pop => self.pop().map(drop),
@@ -1270,6 +1351,32 @@ impl Interp {
                 self.replace(1, Value::String(s))
             }
             Op::TemplateObject(i) => self.op_template_object(i),
+            Op::Pick(n) => {
+                let v = self.peek(n as usize)?;
+                self.push(v)
+            }
+            Op::ClassStart { ctor, heritage } => self.op_class_start(ctor, heritage),
+            Op::StrictClass(on) => {
+                self.frame_mut()?.strict_class = on;
+                Ok(())
+            }
+            Op::ClassMethod { func, kind, is_static } => self.op_class_method(func, kind, is_static),
+            Op::InitMethod { func, kind, name } => self.op_init_method(func, kind, name),
+            Op::InitMethodKey { func, kind } => self.op_init_method_key(func, kind),
+            Op::SuperRef => self.op_super_ref(),
+            Op::SuperGet => self.op_super_get(false),
+            Op::SuperGetThis => self.op_super_get(true),
+            Op::SuperSet => self.op_super_set(),
+            Op::SuperDup => self.op_dup(3),
+            Op::SuperInc { prefix, dec } => self.op_super_inc(prefix, dec),
+            Op::SuperCtor => self.op_super_ctor(),
+            Op::SuperCall(n) => self.op_super_call(n),
+            Op::SuperCallSpread => {
+                let n = self.unpack_args()?;
+                self.op_super_call(n)
+            }
+            Op::BindThis => self.op_bind_this(),
+            Op::NewTarget => self.op_new_target(),
             Op::GetIterator => self.op_get_iterator(),
             Op::IterStep(t) => self.op_iter_step(t),
             Op::IterValue(n) => self.op_iter_value(n),
@@ -1397,7 +1504,7 @@ impl Interp {
         Ok(Resolved::Unresolved)
     }
 
-    fn binding_value(&self, env: EnvId, name: &[u16]) -> JsResult<Value> {
+    pub(crate) fn binding_value(&self, env: EnvId, name: &[u16]) -> JsResult<Value> {
         match self.heap.env(env) {
             Some(Env::Decl { bindings, .. }) => Ok(bindings.get(name).map_or(Value::Undefined, |b| b.value.clone())),
             _ => internal("not a declarative environment"),
@@ -1410,8 +1517,17 @@ impl Interp {
     }
 
     /// The binding `name` of the declarative environment `env` is in its temporal dead zone.
-    fn uninitialized(&self, env: EnvId, name: &[u16]) -> bool {
+    pub(crate) fn uninitialized(&self, env: EnvId, name: &[u16]) -> bool {
         matches!(self.heap.env(env), Some(Env::Decl { bindings, .. }) if bindings.get(name).is_some_and(|b| b.uninitialized))
+    }
+
+    /// The binding the binding `name` of the declarative environment `env` imports, when it is a
+    /// module's import.
+    fn import_of(&self, env: EnvId, name: &[u16]) -> Option<(EnvId, Key)> {
+        match self.heap.env(env) {
+            Some(Env::Decl { bindings, .. }) => bindings.get(name).and_then(|b| b.import.clone()),
+            _ => None,
+        }
     }
 
     fn not_initialized(&mut self, name: &[u16]) -> Abrupt {
@@ -1426,6 +1542,14 @@ impl Interp {
 
     /// GetValue of a reference whose base was resolved earlier (section 8.7.1).
     fn get_resolved(&mut self, r: Resolved, name: &Key) -> JsResult<(Value, Value)> {
+        if let Resolved::Decl(e) = r
+            && let Some((target, target_name)) = self.import_of(e, name)
+        {
+            if self.uninitialized(target, &target_name) {
+                return Err(self.not_initialized(name));
+            }
+            return Ok((self.binding_value(target, &target_name)?, Value::Undefined));
+        }
         match r {
             Resolved::Decl(e) if self.uninitialized(e, name) => Err(self.not_initialized(name)),
             Resolved::Decl(e) => Ok((self.binding_value(e, name)?, Value::Undefined)),
@@ -1445,6 +1569,12 @@ impl Interp {
     /// PutValue of a reference whose base was resolved earlier (section 8.7.2).
     fn set_resolved(&mut self, r: Resolved, name: &Key, v: Value) -> JsResult<()> {
         let strict = self.strict();
+        if let Resolved::Decl(e) = r
+            && self.import_of(e, name).is_some()
+        {
+            let ident = String::from_utf16_lossy(name);
+            return Err(self.type_error(&format!("assignment to the import '{ident}'")));
+        }
         match r {
             Resolved::Decl(e) if self.uninitialized(e, name) => Err(self.not_initialized(name)),
             Resolved::Decl(e) if matches!(self.heap.env(e), Some(Env::Decl { bindings, .. }) if bindings.get(name).is_some_and(|b| b.constant)) => {
@@ -1522,7 +1652,18 @@ impl Interp {
                 }
                 _ => return internal("not a declarative environment"),
             },
-            Resolved::Obj { object, .. } => self.delete(object, &name, false)?,
+            Resolved::Obj { object, with_this } => {
+                let own = self.get_own_property(object, &name)?.is_some();
+                let deleted = self.delete(object, &name, false)?;
+                // A global variable whose own property is deleted through the global environment
+                // no longer stops a `let` or `const` of its name (ECMA-262 2015 section 8.1.1.4.7).
+                // Deleting the global object's property any other way, as `delete this.x` does,
+                // or deleting a name it only inherits, keeps the record.
+                if own && deleted && !with_this && object == self.global {
+                    self.global_vars.remove(&name);
+                }
+                deleted
+            }
         };
         self.push(Value::Bool(result))
     }
@@ -1639,18 +1780,59 @@ impl Interp {
                     return Ok(crate::builtins::binary::element(self, view, n).map(|v| Prop::Data { value: Value::Number(v), flags: OPEN }));
                 }
             }
+            Class::ModuleNamespace(exports) => {
+                if let Some((env, name)) = exports.binding(k)
+                    && let Some(Prop::Data { flags, .. }) = o.props.get(k)
+                {
+                    return Ok(Some(Prop::Data { value: self.binding_value(*env, name)?, flags: *flags }));
+                }
+            }
             _ => {}
         }
         Ok(o.props.get(k).cloned())
     }
 
+    /// [[GetOwnProperty]] as a script reaches it (`hasOwnProperty`, `Object.keys` and the like):
+    /// [`Self::get_own_property`], except that an export of a module namespace object read before
+    /// its module initialized it is a `ReferenceError` (ECMA-262 2015 section 9.4.6.5).
+    pub(crate) fn own_property(&mut self, id: ObjId, k: &[u16]) -> JsResult<Option<Prop>> {
+        self.check_namespace_export(id, k)?;
+        self.get_own_property(id, k)
+    }
+
+    /// [`Self::own_property`] for a name or a Symbol: [`Self::get_own_pk`], with the same
+    /// `ReferenceError` for a namespace export read before its module initialized it.
+    pub(crate) fn own_pk(&mut self, id: ObjId, k: &PropKey) -> JsResult<Option<Prop>> {
+        if let PropKey::Str(name) = k {
+            self.check_namespace_export(id, name)?;
+        }
+        self.get_own_pk(id, k)
+    }
+
+    /// A `ReferenceError` when `k` is an export of the module namespace object `id` that its module
+    /// has not initialized yet.
+    fn check_namespace_export(&mut self, id: ObjId, k: &[u16]) -> JsResult<()> {
+        if let Some(Class::ModuleNamespace(exports)) = self.heap.object(id).map(|o| &o.class)
+            && let Some((env, name)) = exports.binding(k)
+            && self.uninitialized(*env, name)
+        {
+            return Err(self.not_initialized(k));
+        }
+        Ok(())
+    }
+
     /// [[GetProperty]]: the property found on the object or its prototype chain.
     pub(crate) fn find_property(&self, id: ObjId, k: &[u16]) -> JsResult<Option<Prop>> {
+        Ok(self.find_property_on(id, k)?.map(|(_, p)| p))
+    }
+
+    /// [`Self::find_property`], with the object on the prototype chain that has the property.
+    fn find_property_on(&self, id: ObjId, k: &[u16]) -> JsResult<Option<(ObjId, Prop)>> {
         let mut cur = Some(id);
         let mut steps = 0usize;
         while let Some(o) = cur {
             if let Some(p) = self.get_own_property(o, k)? {
-                return Ok(Some(p));
+                return Ok(Some((o, p)));
             }
             // A typed array's prototypes are not searched for a numeric name (section 9.4.5.4).
             if crate::builtins::binary::typed_key(self, o, k).is_some() {
@@ -1677,7 +1859,14 @@ impl Interp {
         {
             return self.host_index(&f, start, crate::Data::Number(f64::from(i)), false);
         }
-        match self.find_property(start, k)? {
+        let found = self.find_property_on(start, k)?;
+        // A module's export read before the module ran is in its temporal dead zone (ECMA-262
+        // 2015 section 9.4.6.8), whether the read starts at the namespace object or reaches it
+        // through a prototype chain.
+        if let Some((holder, _)) = &found {
+            self.check_namespace_export(*holder, k)?;
+        }
+        match found.map(|(_, p)| p) {
             // A name the object and its prototypes lack is the indexer's answer too.
             None => match self.host_indexer(start)? {
                 Some(f) => self.host_index(&f, start, Self::indexer_key(k), false),
@@ -1693,7 +1882,11 @@ impl Interp {
     /// class: a name the object and its prototypes lack is `undefined`. For names the engine looks
     /// up itself, such as `toJSON`, which a collection's indexer would answer with an error.
     pub(crate) fn get_property_only(&mut self, start: ObjId, k: &[u16], receiver: &Value) -> JsResult<Value> {
-        match self.find_property(start, k)? {
+        let found = self.find_property_on(start, k)?;
+        if let Some((holder, _)) = &found {
+            self.check_namespace_export(*holder, k)?;
+        }
+        match found.map(|(_, p)| p) {
             None | Some(Prop::Accessor { get: None, .. }) => Ok(Value::Undefined),
             Some(Prop::Data { value, .. }) => Ok(value),
             Some(Prop::Accessor { get: Some(g), .. }) => self.call(&Value::Object(g), receiver, &[]),
@@ -1805,8 +1998,24 @@ impl Interp {
                 }
                 Ok(true)
             }
+            Class::ModuleNamespace(_) => self.define_namespace_export(id, &k, desc, throw),
             _ => self.define_ordinary(id, k, desc, throw),
         }
+    }
+
+    /// A module namespace object's [[DefineOwnProperty]] (ECMA-262 2020 section 9.4.6.5): only a
+    /// descriptor that leaves an export as it is (enumerable, writable, not configurable, its
+    /// current value) succeeds.
+    fn define_namespace_export(&mut self, id: ObjId, k: &[u16], desc: &Desc, throw: bool) -> JsResult<bool> {
+        let Some(Prop::Data { value, .. }) = self.own_property(id, k)? else {
+            return self.reject_bool(throw, k, "a module namespace object is not extensible");
+        };
+        let unchanged = desc.configurable != Some(true)
+            && desc.enumerable != Some(false)
+            && !desc.is_accessor()
+            && desc.writable != Some(false)
+            && desc.value.as_ref().is_none_or(|v| same_value(v, &value));
+        if unchanged { Ok(true) } else { self.reject_bool(throw, k, "a module namespace object is read-only") }
     }
 
     pub(crate) fn reject_bool(&mut self, throw: bool, k: &[u16], why: &str) -> JsResult<bool> {
@@ -1981,6 +2190,10 @@ impl Interp {
         if let Some(n) = crate::builtins::binary::typed_key(self, id, &k) {
             return crate::builtins::binary::set_element(self, id, n, &v);
         }
+        // A module namespace object takes no writes (ECMA-262 2015 section 9.4.6.9).
+        if matches!(self.object(id)?.class, Class::ModuleNamespace(_)) {
+            return self.reject(throw, &k, "a module namespace object is read-only");
+        }
         match self.get_own_property(id, &k)? {
             Some(Prop::Data { flags, .. }) => {
                 if flags & WRITABLE == 0 {
@@ -1992,8 +2205,25 @@ impl Interp {
             Some(Prop::Accessor { set: None, .. }) => return self.reject(throw, &k, "it has only a getter"),
             None => {}
         }
-        let proto = self.object(id)?.proto;
-        let inherited = proto.map(|p| self.find_property(p, &k)).transpose()?.flatten();
+        let mut inherited = None;
+        let mut cur = self.object(id)?.proto;
+        let mut steps = 0usize;
+        while let Some(o) = cur {
+            // A write that reaches a module namespace object on the prototype chain is refused
+            // there too: its [[Set]] returns false for every key.
+            if matches!(self.object(o)?.class, Class::ModuleNamespace(_)) {
+                return self.reject(throw, &k, "a module namespace object is read-only");
+            }
+            if let Some(p) = self.get_own_property(o, &k)? {
+                inherited = Some(p);
+                break;
+            }
+            cur = self.object(o)?.proto;
+            steps += 1;
+            if steps > 1_000_000 {
+                return internal("prototype chain too long");
+            }
+        }
         match inherited {
             Some(Prop::Accessor { set: Some(s), .. }) => return self.call(&Value::Object(s), &Value::Object(id), &[v]).map(drop),
             Some(Prop::Accessor { set: None, .. }) => return self.reject(throw, &k, "it has only a getter"),
@@ -2080,12 +2310,6 @@ impl Interp {
         match self.get_own_property(id, k)? {
             None => Ok(true),
             Some(p) if p.configurable() => {
-                // A deleted global variable no longer stops a `let` or `const` of its name
-                // (ECMA-262 2015 section 8.1.1.4.7), and the names kept are never more than the
-                // global object's properties.
-                if id == self.global {
-                    self.global_vars.remove(k);
-                }
                 let o = self.object_mut(id)?;
                 o.props.remove(k);
                 if let Class::Arguments(map) = &mut o.class
@@ -2440,6 +2664,18 @@ impl Interp {
     /// Gives `f` its `name` (ECMA-262 2015 section 9.2.11): not writable, not enumerable,
     /// configurable.
     pub(crate) fn set_function_name(&mut self, f: ObjId, name: Value) -> JsResult<()> {
+        // A class whose static members define `name` keeps that member (section 12.14.4,
+        // step 1.e): its own `name` is no longer the empty string it was made with.
+        let object = self.object(f)?;
+        let class_ctor = matches!(&object.class, Class::Function(Func::Closure { code, .. }) if code.class_ctor);
+        let default = match object.props.get(&key("name")) {
+            None => true,
+            Some(Prop::Data { value: Value::String(s), .. }) => s.len() == 0,
+            Some(_) => false,
+        };
+        if class_ctor && !default {
+            return Ok(());
+        }
         // The empty `name` an ECMAScript 2015 function is made with is replaced in place.
         if !self.object(f)?.props.contains(&key("name")) {
             self.rooted(&[name.clone(), Value::Object(f)], |i| i.reserve_heap(PROP_BYTES + string_bytes("name".len())))?;
@@ -2450,10 +2686,14 @@ impl Interp {
     fn op_closure(&mut self, i: u32) -> JsResult<()> {
         let frame = self.frame()?;
         let (env, this) = (frame.env, frame.this.clone());
+        // In an arrow function or a derived class constructor, and in the direct eval code they
+        // run, `this` is already a binding of the environment chain, which the new function reads
+        // as it is when it runs.
+        let this_bound = frame.this_in_env;
         let Some(code) = frame.code.functions.get(i as usize).cloned() else { return internal("function out of range") };
         // An arrow function keeps the `this` of the code it is made in (ECMA-262 2015 section
         // 14.2.16), in an environment of its own that only the call reads.
-        let env = if code.arrow && code.uses_this {
+        let env = if code.arrow && code.uses_this && !this_bound {
             self.reserve_heap(ENV_BYTES + binding_bytes(ARROW_THIS.len()))?;
             let mut bindings = PropMap::default();
             bindings.insert(Rc::from(ARROW_THIS), Binding::new(this, false, false));
@@ -2478,6 +2718,7 @@ impl Interp {
         let strict = code.strict;
         let arrow = code.arrow;
         let method = code.method;
+        let class_ctor = code.class_ctor;
         let self_name = code.self_name.clone();
         let own_name = code.own_name.clone();
         // With ECMAScript 2015, `length` can be redefined (section 19.2.4.1).
@@ -2500,8 +2741,9 @@ impl Interp {
             return Ok(f);
         }
         // An arrow function, a method and an accessor of ECMAScript 2015 code have no
-        // `prototype` and cannot be constructed (sections 14.2.16 and 14.3.8).
-        if arrow || method {
+        // `prototype` and cannot be constructed (sections 14.2.16 and 14.3.8); a class
+        // constructor gets its `prototype` from the class.
+        if arrow || method || class_ctor {
             return Ok(f);
         }
         let p = self.new_object();
@@ -2519,7 +2761,7 @@ impl Interp {
         Ok(f)
     }
 
-    fn env_insert(&mut self, env: EnvId, name: Key, b: Binding) -> JsResult<()> {
+    pub(crate) fn env_insert(&mut self, env: EnvId, name: Key, b: Binding) -> JsResult<()> {
         let Some(Env::Decl { bindings, .. }) = self.heap.env_mut(env) else { return internal("not a declarative environment") };
         let new = !bindings.contains(&name);
         let name_len = name.len();
@@ -2643,7 +2885,7 @@ impl Interp {
         self.push(v)
     }
 
-    /// Enters the body of a function with default or rest parameters: a variable environment
+    /// Enters the body of a function with default values for its parameters: a variable environment
     /// inside the parameters' one, whose variables start with the value of a parameter of the
     /// same name (ECMA-262 2015 section 9.2.12, step 28), and the body's function declarations
     /// and `let` and `const` names.
@@ -2651,7 +2893,8 @@ impl Interp {
         let frame = self.frame()?;
         let (code, params) = (frame.code.clone(), frame.env);
         // The parameters' values may have filled the room the call reserved, so the body's
-        // environments and declarations are checked against the heap again, together.
+        // environments and declarations are checked against the heap again, together, and each
+        // declaration again just before it is made.
         let top = code.top_scope.map_or(0, |i| scope_bytes(&code, i));
         self.reserve_heap(declaration_bytes(&code).saturating_add(ENV_BYTES).saturating_add(top))?;
         // Each new environment is in the frame, where the collector finds it, before the next
@@ -2665,6 +2908,7 @@ impl Interp {
         for (name, fi) in &code.fun_decls {
             self.use_fuel()?;
             let Some(fcode) = code.functions.get(*fi as usize).cloned() else { return internal("function out of range") };
+            self.reserve_heap(binding_bytes(name.len()).saturating_add(closure_bytes(&fcode)))?;
             let f = self.make_closure(fcode, lex)?;
             self.temp_roots.push(Value::Object(f));
             let r = self.env_insert(var_env, name.clone(), Binding::new(Value::Object(f), true, false));
@@ -2680,6 +2924,9 @@ impl Interp {
                 Some(Env::Decl { bindings, .. }) => bindings.get(v).map_or(Value::Undefined, |b| b.value.clone()),
                 _ => Value::Undefined,
             };
+            // The initial value is reachable from the parameters' environment while the heap is
+            // checked.
+            self.reserve_heap(binding_bytes(v.len()))?;
             self.env_insert(var_env, v.clone(), Binding::new(initial, true, false))?;
         }
         Ok(())
@@ -2849,6 +3096,8 @@ impl Interp {
             // listed or their bytes reserved must not free it.
             let saved = self.temp_roots.len();
             self.temp_roots.push(Value::Object(o));
+            // Listing a namespace object's exports does not read them (ECMA-262 2015 section
+            // 9.4.6.11, [[Enumerate]]), so an export still in its temporal dead zone is listed.
             let keys = self.enumerable_keys(o).and_then(|keys| {
                 let bytes = keys.iter().map(|k| string_bytes(k.len())).sum::<usize>();
                 self.reserve_heap(bytes)?;
@@ -2883,21 +3132,7 @@ impl Interp {
         v.as_object().and_then(|o| self.heap.object(o)).is_some_and(|o| matches!(o.class, Class::Function(_)))
     }
 
-    /// Whether `new` can construct with `v` (section 7.2.4): a function written in JavaScript, a
-    /// built-in constructor, or a bound function whose target is one, as `op_new` accepts.
-    pub(crate) fn is_constructor(&self, v: &Value) -> bool {
-        let mut f = v.as_object();
-        while let Some(o) = f {
-            match self.heap.object(o).map(|o| &o.class) {
-                Some(Class::Function(Func::Closure { .. } | Func::Native { constructor: true, .. })) => return true,
-                Some(Class::Function(Func::Bound { target, .. })) => f = Some(*target),
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    fn func_of(&self, v: &Value) -> Option<Func> {
+    pub(crate) fn func_of(&self, v: &Value) -> Option<Func> {
         match &self.heap.object(v.as_object()?)?.class {
             Class::Function(f) => Some(f.clone()),
             _ => None,
@@ -2910,9 +3145,12 @@ impl Interp {
         loop {
             let Some(func) = self.func_of(&f) else { return Err(self.type_error("the value is not a function")) };
             match func {
+                Func::Closure { code, .. } if code.class_ctor => {
+                    return Err(self.type_error("a class constructor cannot be called without 'new'"));
+                }
                 Func::Closure { code, env } => {
                     let callee = f.as_object().ok_or_else(|| Abrupt::Internal("callee is not an object".into()))?;
-                    return Ok(Prepared::Closure(Entry { callee, code, env, this, args }));
+                    return Ok(Prepared::Closure(Entry { callee, code, env, this, args, new_target: None }));
                 }
                 Func::Native { kind: NativeKind::Resume(mode), .. } => {
                     self.use_fuel()?;
@@ -2974,8 +3212,8 @@ impl Interp {
                     // keeps itself reachable.
                     return Ok(Prepared::Done(self.call_data(&f, &name, &this, &args, &read)?));
                 }
-                Func::Eval { f, end, strict_writes, name } => {
-                    return Ok(Prepared::Done(self.call_evaluator(&f, &end, &strict_writes, &name, &args)?));
+                Func::Eval { f, end, strict_writes, name, site } => {
+                    return Ok(Prepared::Done(self.call_evaluator(&f, &end, &strict_writes, &name, &args, site)?));
                 }
                 Func::Host { f: host, .. } => {
                     let js_args: Vec<crate::JsValue> = args.iter().map(|v| self.to_js_value(v)).collect();
@@ -3055,71 +3293,19 @@ impl Interp {
         let n = argc as usize;
         let start =
             self.stack.len().checked_sub(n + 1).filter(|&s| s >= self.base()).ok_or_else(|| Abrupt::Internal("new below the stack".into()))?;
-        let mut f = self.stack.get(start).cloned().unwrap_or(Value::Undefined);
-        let mut args: Vec<Value> = self.stack.get(start + 1..).map(<[Value]>::to_vec).unwrap_or_default();
-        // A bound function constructs its target with its arguments first (section 15.3.4.5.2);
-        // the bound function on the stack keeps them reachable.
-        while let Some(Func::Bound { target, args: bound_args, .. }) = self.func_of(&f) {
-            self.use_fuel()?;
-            let mut all = bound_args.to_vec();
-            all.append(&mut args);
-            args = all;
-            f = Value::Object(target);
-        }
-        match self.func_of(&f) {
-            Some(Func::Closure { code, .. }) if code.arrow => Err(self.type_error("an arrow function is not a constructor")),
-            Some(Func::Closure { code, .. }) if code.generator => Err(self.type_error("a generator function is not a constructor")),
-            Some(Func::Closure { code, .. }) if code.method => Err(self.type_error("a method is not a constructor")),
-            Some(Func::Closure { code, env }) => {
-                let Some(callee) = f.as_object() else { return internal("callee is not an object") };
-                let proto = match self.get_from(callee, &key("prototype"), &f)? {
-                    Value::Object(p) => p,
-                    _ => self.intrinsics.object_proto,
-                };
-                let obj = self.heap.alloc_object(Object::new(Class::Ordinary, Some(proto)));
-                self.stack.truncate(start);
-                self.enter_function(Entry { callee, code, env, this: Value::Object(obj), args }, Some(obj), false)
-            }
-            Some(Func::Native { f: native, constructor: true, .. }) => {
-                let held = self.held_bytes;
-                let r = native(self, Value::Undefined, &args, true);
-                self.held_bytes = held;
-                let v = r?;
-                self.stack.truncate(start);
-                self.push(v)
-            }
-            // A host class's constructor ([`crate::host_classes`]) gives the object it makes. A plain
-            // object it gives inherits from the class's prototype. The class's other functions are
-            // not constructors. A constructor called with `new` cannot wait for its result.
-            Some(Func::Data { f: host, name, read: read @ crate::host::ArgRead::Hosted })
-                if f.as_object().is_some_and(|o| self.is_host_constructor(o)) =>
-            {
-                let was = std::mem::replace(&mut self.constructing, true);
-                let v = self.call_data(&host, &name, &Value::Undefined, &args, &read);
-                self.constructing = was;
-                let v = v?;
-                if let (Some(callee), Value::Object(o)) = (f.as_object(), &v)
-                    && matches!(self.object(*o)?.class, Class::Ordinary)
-                    && let Some(Prop::Data { value: Value::Object(proto), .. }) = self.find_property(callee, &key("prototype"))?
-                {
-                    self.object_mut(*o)?.proto = Some(proto);
-                }
-                self.stack.truncate(start);
-                self.push(v)
-            }
-            _ => Err(self.type_error("the value is not a constructor")),
-        }
+        let f = self.stack.get(start).cloned().unwrap_or(Value::Undefined);
+        let args: Vec<Value> = self.stack.get(start + 1..).map(<[Value]>::to_vec).unwrap_or_default();
+        self.construct(start, f, args, None)
     }
 
     /// Pushes a frame for a call to a function written in JavaScript, its operands already off
     /// the stack.
-    fn enter_function(&mut self, entry: Entry, construct: Option<ObjId>, boundary: bool) -> JsResult<()> {
-        let Entry { callee, code, env, this, args } = entry;
-        if self.frames.len() >= self.limits.frames {
-            return Err(Abrupt::Limit(LimitKind::Frames));
-        }
+    pub(crate) fn enter_function(&mut self, entry: Entry, construct: Option<ObjId>, boundary: bool) -> JsResult<()> {
+        let Entry { callee, code, env, this, args, new_target } = entry;
+        self.check_frame_room()?;
         let params = code.params.iter().chain(&code.pattern_names).fold(0usize, |total, p| total.saturating_add(binding_bytes(p.len())));
-        let arguments = if code.uses_arguments { arguments_bytes(args.len()) } else { 0 };
+        // An arrow function reads the `arguments` object of the function around it.
+        let arguments = if code.uses_arguments && !code.arrow { arguments_bytes(args.len()) } else { 0 };
         // The array a rest parameter gets: its binding and one property for each extra argument.
         let rest = match &code.rest {
             Some(name) => {
@@ -3128,20 +3314,24 @@ impl Interp {
             }
             None => 0,
         };
-        let need = declaration_bytes(&code).saturating_add(ENV_BYTES).saturating_add(params).saturating_add(arguments).saturating_add(rest);
+        let need = declaration_bytes(&code)
+            .saturating_add(ENV_BYTES)
+            .saturating_add(params)
+            .saturating_add(arguments)
+            .saturating_add(rest)
+            .saturating_add(crate::class_ops::hidden_bytes(&code));
         // The callee, the receiver and the arguments stay reachable until the frame holds them:
         // the reservation and the scopes, functions and objects the call makes can collect.
         let mark = self.temp_roots.len();
         self.temp_roots.push(Value::Object(callee));
         self.temp_roots.push(this.clone());
         self.temp_roots.extend(construct.map(Value::Object));
+        self.temp_roots.extend(new_target.map(Value::Object));
         self.temp_roots.extend(args.iter().cloned());
-        let instantiate = || -> JsResult<(Value, EnvId, EnvId)> {
-            if self.heap.bytes.saturating_add(need) > self.limits.heap_bytes {
-                self.reserve_heap(need)?;
-            }
+        let enter = || -> JsResult<()> {
+            self.reserve_heap(need)?;
             let this = if code.arrow {
-                if code.uses_this { self.binding_value(env, ARROW_THIS)? } else { Value::Undefined }
+                if code.uses_this { self.arrow_this(env) } else { Value::Undefined }
             } else if code.strict {
                 this
             } else {
@@ -3153,33 +3343,40 @@ impl Interp {
             };
             self.temp_roots.push(this.clone());
             let (fenv, var_env) = self.instantiate_function(&code, env, &args, callee)?;
-            Ok((this, fenv, var_env))
+            let this_env = self.function_bindings(&code, var_env, callee, new_target)?;
+            let base = self.stack.len();
+            let this_in_env = code.arrow || code.derived;
+            self.frames.push(Frame {
+                code,
+                pc: 0,
+                base,
+                env: fenv,
+                var_env,
+                env_depth: 0,
+                this,
+                this_in_env,
+                strict_class: false,
+                callee: Some(callee),
+                construct,
+                new_target,
+                this_env,
+                completion: Value::Undefined,
+                boundary,
+                generator: None,
+                chained: false,
+                pending_module: false,
+            });
+            Ok(())
         };
-        let r = instantiate();
+        let r = enter();
         self.temp_roots.truncate(mark);
-        let (this, fenv, var_env) = r?;
-        let base = self.stack.len();
-        self.frames.push(Frame {
-            code,
-            pc: 0,
-            base,
-            env: fenv,
-            var_env,
-            env_depth: 0,
-            this,
-            callee: Some(callee),
-            construct,
-            completion: Value::Undefined,
-            boundary,
-            generator: None,
-        });
-        Ok(())
+        r
     }
 
     /// Declaration binding instantiation for function code (section 10.5). Each parameter and
     /// declaration takes a unit of fuel.
     /// Gives the environment the body runs in and its variable environment. A function with
-    /// default or rest parameters gets its parameters uninitialized, and its code enters the
+    /// default values for its parameters gets its parameters uninitialized, and its code enters the
     /// body's environments with [`Op::BodyEnv`] once they are initialized (ECMA-262 2015 section
     /// 9.2.12).
     fn instantiate_function(&mut self, code: &Rc<Code>, outer: EnvId, args: &[Value], callee: ObjId) -> JsResult<(EnvId, EnvId)> {
@@ -3314,7 +3511,7 @@ impl Interp {
     /// strict mode code in a function with plain parameters (ECMA-262 2015 section 9.2.12).
     fn create_arguments(&mut self, code: &Code, env: EnvId, args: &[Value], callee: ObjId) -> JsResult<ObjId> {
         let mut names = vec![None; args.len()];
-        if !code.strict && !code.param_init {
+        if !code.strict && code.simple_params() {
             let mut mapped = std::collections::HashSet::new();
             for (i, p) in code.params.iter().enumerate().take(args.len()).rev() {
                 if mapped.insert(p.clone())
@@ -3325,12 +3522,15 @@ impl Interp {
             }
         }
         let proto = self.intrinsics.object_proto;
+        let extra = crate::heap::ARG_NAME_BYTES.saturating_mul(names.len());
+        self.reserve_heap(crate::heap::OBJECT_BYTES.saturating_add(extra))?;
         let a = self.heap.alloc_object(Object::new(Class::Arguments(Box::new(ArgMap { env, names })), Some(proto)));
+        self.heap.bytes = self.heap.bytes.saturating_add(extra);
         for (i, v) in args.iter().enumerate() {
             self.define(a, index_key(u32::try_from(i).unwrap_or(u32::MAX)), Prop::Data { value: v.clone(), flags: OPEN })?;
         }
         self.define(a, key("length"), Prop::Data { value: Value::Number(args.len() as f64), flags: HIDDEN })?;
-        if code.strict || code.param_init {
+        if code.strict || !code.simple_params() {
             let thrower = Some(self.intrinsics.throw_type_error);
             for name in ["callee", "caller"] {
                 self.define(a, key(name), Prop::Accessor { get: thrower, set: thrower, flags: 0 })?;
@@ -3345,35 +3545,64 @@ impl Interp {
     /// Makes the host call a [`PausableFn`] gave, whose answer goes to its resume function. A host
     /// function is called as the script's own code calls it, so it may wait; then the resume
     /// function is kept for the answer [`crate::Realm::answer`] gives, and the value that stands
-    /// in for that answer is the call's result for now.
+    /// in for that answer is the call's result for now. A resume function that asks [`Self::again`]
+    /// makes that call next, in this loop, so a built-in may ask any number of times.
     fn ask(&mut self, p: Pause) -> JsResult<Value> {
-        let Pause { host, args, keep, resume } = p;
-        let mark = self.temp_roots.len();
-        self.temp_roots.push(host.clone());
-        self.temp_roots.extend(args.iter().cloned());
-        self.temp_roots.extend(keep.iter().cloned());
-        let was_waiting = self.waiting;
-        let answer = match self.func_of(&host) {
-            Some(Func::Data { f, name, read }) => self.call_data(&f, &name, &Value::Undefined, &args, &read),
-            _ => self.call(&host, &Value::Undefined, &args),
-        };
-        self.temp_roots.truncate(mark);
-        let answer = answer?;
-        let r = Resumption { resume, keep };
-        if self.waiting && !was_waiting {
-            self.resuming = Some(r);
-            return Ok(answer);
+        let mut p = p;
+        loop {
+            let Pause { host, args, keep, resume, failed } = p;
+            let mark = self.temp_roots.len();
+            self.temp_roots.push(host.clone());
+            self.temp_roots.extend(args.iter().cloned());
+            self.temp_roots.extend(keep.iter().cloned());
+            let was_waiting = self.waiting;
+            let answer = match self.func_of(&host) {
+                Some(Func::Data { f, name, read }) => self.call_data(&f, &name, &Value::Undefined, &args, &read),
+                _ => self.call(&host, &Value::Undefined, &args),
+            };
+            if let Err(e) = &answer
+                && let Some(failed) = failed
+            {
+                // The thrown value stays kept from collection while `failed` runs.
+                if let Abrupt::Throw(v) = e {
+                    self.temp_roots.push(v.clone());
+                }
+                failed(self, &keep);
+            }
+            self.temp_roots.truncate(mark);
+            let answer = answer?;
+            let r = Resumption { resume, keep };
+            if self.waiting && !was_waiting {
+                self.resuming = Some(r);
+                return Ok(answer);
+            }
+            let v = self.resume_once(r, answer)?;
+            match self.again.take() {
+                Some(next) => p = next,
+                None => return Ok(v),
+            }
         }
-        self.resume(r, answer)
     }
 
-    /// Gives a [`PausableFn`]'s kept values and the host's `answer` to its resume function.
+    /// Gives a [`PausableFn`]'s kept values and the host's `answer` to its resume function, and
+    /// makes the host call it asks for next, if any.
     fn resume(&mut self, r: Resumption, answer: Value) -> JsResult<Value> {
+        let v = self.resume_once(r, answer)?;
+        match self.again.take() {
+            Some(next) => self.ask(next),
+            None => Ok(v),
+        }
+    }
+
+    fn resume_once(&mut self, r: Resumption, answer: Value) -> JsResult<Value> {
         let mark = self.temp_roots.len();
         self.temp_roots.push(answer.clone());
         self.temp_roots.extend(r.keep.iter().cloned());
         let v = (r.resume)(self, &r.keep, answer);
         self.temp_roots.truncate(mark);
+        if v.is_err() {
+            self.again = None;
+        }
         v
     }
 
@@ -3462,15 +3691,37 @@ impl Interp {
 
     /// [`Interp::compile_source`], with [`crate::bytecode::Source::strict_writes`] set to `writes`.
     pub(crate) fn compile_source_writes(&mut self, units: &[u16], strict: bool, writes: bool, kind: CodeKind) -> Result<Rc<Code>, CompileError> {
+        self.compile_units(units, strict, writes, kind, SuperRules::default())
+    }
+
+    /// [`Interp::compile_source_writes`]; `supers` says what `super` and `new.target` may do at
+    /// the top of the code: what they may do where a direct `eval` is called.
+    fn compile_units(&mut self, units: &[u16], strict: bool, writes: bool, kind: CodeKind, supers: SuperRules) -> Result<Rc<Code>, CompileError> {
         self.source_units = self.source_units.saturating_add(units.len());
         let remaining = self.options.max_source_units.saturating_sub(self.source_units.saturating_sub(units.len()));
         let options = Options { strict, max_source_units: remaining, ..self.options.clone() };
-        let program = crate::parse_utf16(units, &options).map_err(CompileError::Syntax)?;
+        let program = crate::parse_utf16_with_supers(units, &options, supers).map_err(CompileError::Syntax)?;
         let source = Rc::new(Source { lines: program.lines.clone(), text: units.into(), tag: self.source_tag, strict_writes: writes });
         compile_program(&program, &source, kind).map_err(|e| match e {
             CompileFail::Syntax(s) => CompileError::Syntax(s),
             CompileFail::Internal(m) => CompileError::Internal(m),
         })
+    }
+
+    /// Parses and compiles a module's source ([`crate::parse_module`]), counting it against the
+    /// source limit, with [`Self::source_tag`] as its source's tag.
+    pub(crate) fn compile_module_source(&mut self, units: &[u16]) -> Result<(Rc<Code>, crate::ModuleInfo), CompileError> {
+        self.source_units = self.source_units.saturating_add(units.len());
+        let remaining = self.options.max_source_units.saturating_sub(self.source_units.saturating_sub(units.len()));
+        let options = Options { max_source_units: remaining, ..self.options.clone() };
+        let (program, info) = crate::parse_module_utf16(units, &options).map_err(CompileError::Syntax)?;
+        let writes = self.writes_mode();
+        let source = Rc::new(Source { lines: program.lines.clone(), text: units.into(), tag: self.source_tag, strict_writes: writes });
+        let code = crate::compiler::compile_module(&program, &source).map_err(|e| match e {
+            CompileFail::Syntax(s) => CompileError::Syntax(s),
+            CompileFail::Internal(m) => CompileError::Internal(m),
+        })?;
+        Ok((code, info))
     }
 
     /// Turns a compile failure inside a running script into what it throws.
@@ -3492,10 +3743,15 @@ impl Interp {
         self.prepare_source(s.len())?;
         let units = self.flat_reserved(s)?;
         self.observe_code(&units);
-        let code = self.compile_source(&units, strict, CodeKind::Eval).map_err(|e| self.compile_error_to_abrupt(e))?;
+        // The eval code may use `super` and `new.target` as the code that calls it may, and reads
+        // the `new.target` of the function it is in (section 18.2.1.1).
+        let supers = self.frame()?.code.supers;
+        let new_target = if supers.new_target { self.caller_new_target()? } else { None };
+        let writes = self.writes_mode();
+        let code = self.compile_units(&units, strict, writes, CodeKind::Eval, supers).map_err(|e| self.compile_error_to_abrupt(e))?;
         self.charge_code(&code, declaration_bytes(&code).saturating_add(ENV_BYTES))?;
         let frame = self.frame()?;
-        let (caller_env, caller_var_env, this) = (frame.env, frame.var_env, frame.this.clone());
+        let (caller_env, caller_var_env, this, this_in_env) = (frame.env, frame.var_env, frame.this.clone(), frame.this_in_env);
         let (env, var_env) = if code.strict {
             let e = self.heap.alloc_env(Env::Decl { bindings: PropMap::default(), outer: Some(caller_env) });
             (e, e)
@@ -3505,7 +3761,12 @@ impl Interp {
         self.stack.truncate(start);
         self.check_frame_room()?;
         let env = self.instantiate_pending(&code, env, var_env, true)?;
-        self.push_code_frame(code, env, var_env, this, false)
+        self.push_code_frame(code, env, var_env, this, false)?;
+        // The eval code reads `this` the way the code that called it does (section 18.2.1.1).
+        let frame = self.frame_mut()?;
+        frame.this_in_env = this_in_env;
+        frame.new_target = new_target.and_then(|v| v.as_object());
+        Ok(())
     }
 
     /// [`Self::instantiate_global`] with `code` and its environment `env` kept reachable, and the
@@ -3651,7 +3912,7 @@ impl Interp {
 
     /// A [`LimitKind::Frames`] error when no other frame fits under the frame limit.
     fn check_frame_room(&self) -> JsResult<()> {
-        if self.frames.len() >= self.limits.frames {
+        if self.frames.len() - self.pending_module_frames >= self.limits.frames {
             return Err(Abrupt::Limit(LimitKind::Frames));
         }
         Ok(())
@@ -3668,13 +3929,134 @@ impl Interp {
             var_env,
             env_depth: 0,
             this,
+            this_in_env: false,
+            strict_class: false,
             callee: None,
             construct: None,
+            new_target: None,
+            this_env: None,
             completion: Value::Undefined,
             boundary,
             generator: None,
+            chained: false,
+            pending_module: false,
         });
         Ok(())
+    }
+
+    /// Declaration binding instantiation for a module's code (ECMA-262 2015 section 15.2.1.16.4,
+    /// ModuleDeclarationInstantiation, its imports aside): a new environment inside the global
+    /// scope holds its variables and functions, and one inside that its `let` and `const` names,
+    /// uninitialized. → the environment it runs in and the outer one. Both stay in the temporary
+    /// roots for the caller to remove.
+    pub(crate) fn instantiate_module(&mut self, code: &Rc<Code>) -> JsResult<(EnvId, EnvId)> {
+        // The code itself was counted when the module was loaded ([`Self::hold_module_code`]).
+        self.reserve_heap(declaration_bytes(code).saturating_add(ENV_BYTES))?;
+        let scope = self.global_lex;
+        let env = self.heap.alloc_env(Env::Decl { bindings: PropMap::default(), outer: Some(scope) });
+        self.temp_envs.push(env);
+        let lex = self.instantiate_global(code, env, env, true)?;
+        self.temp_envs.push(lex);
+        Ok((lex, env))
+    }
+
+    /// Adds `binding` (an import) to the module environment `env`, which must not have `name`.
+    pub(crate) fn add_import(&mut self, env: EnvId, name: Key, binding: Binding) -> JsResult<()> {
+        self.use_fuel()?;
+        // The binding's value (a namespace object) stays reachable while room is made.
+        self.temp_roots.push(binding.value.clone());
+        let reserved = self.reserve_heap(binding_bytes(name.len()));
+        self.temp_roots.pop();
+        reserved?;
+        self.env_insert(env, name, binding)
+    }
+
+    /// The environment that holds `name` of a module whose code runs in `lex` inside `env`.
+    pub(crate) fn module_binding(&self, lex: EnvId, env: EnvId, name: &[u16]) -> Option<EnvId> {
+        [lex, env].into_iter().find(|e| matches!(self.heap.env(*e), Some(Env::Decl { bindings, .. }) if bindings.contains(name)))
+    }
+
+    /// A module namespace object for the exports `exports`, each `(name, binding)` with the
+    /// binding it reads or, for `None`, the value `fixed` gives. The names must be in code unit
+    /// order and distinct.
+    pub(crate) fn module_namespace(&mut self, exports: Vec<(Key, Option<(EnvId, Key)>)>, fixed: &[(Key, Value)]) -> JsResult<ObjId> {
+        let names = exports.iter().map(|(name, _)| string_bytes(name.len())).sum::<usize>();
+        let bindings = PROP_BYTES.saturating_mul(exports.len());
+        let tag = self.well_known(|symbols| &symbols.to_string_tag);
+        let tagged = if tag.is_some() { PROP_BYTES.saturating_add(string_bytes(6)) } else { 0 };
+        let extra = bindings.saturating_add(names).saturating_add(tagged);
+        self.reserve_heap(OBJECT_BYTES.saturating_add(bindings).saturating_add(extra))?;
+        let mut object = Object::new(Class::ModuleNamespace(Box::default()), None);
+        if let Some(tag) = tag {
+            object.syms.get_or_insert_with(Default::default).insert(tag, Prop::Data { value: Value::str("Module"), flags: 0 });
+        }
+        object.extensible = false;
+        for (name, _) in &exports {
+            self.use_fuel()?;
+            let value = fixed.iter().find(|(k, _)| k == name).map_or(Value::Undefined, |(_, v)| v.clone());
+            object.props.insert(name.clone(), Prop::Data { value, flags: WRITABLE | ENUMERABLE });
+        }
+        object.class = Class::ModuleNamespace(Box::new(ModuleExports { bindings: exports }));
+        let namespace = self.heap.alloc_object(object);
+        self.heap.bytes = self.heap.bytes.saturating_add(extra);
+        Ok(namespace)
+    }
+
+    /// Pushes the frames of a run of modules: `modules` in the order they run, each with its code,
+    /// the environment it runs in and the outer one. The last is the boundary frame, pushed first;
+    /// each of the others is pushed above the one that runs after it, so the first to run is on
+    /// top.
+    pub(crate) fn push_module_frames(&mut self, modules: &[(Rc<Code>, EnvId, EnvId)]) -> JsResult<()> {
+        for (i, (code, env, var_env)) in modules.iter().enumerate().rev() {
+            let last = i + 1 == modules.len();
+            self.push_code_frame(code.clone(), *env, *var_env, Value::Undefined, last)?;
+            if let Some(frame) = self.frames.last_mut() {
+                frame.chained = !last;
+                frame.pending_module = true;
+            }
+            self.pending_module_frames += 1;
+        }
+        Ok(())
+    }
+
+    /// Ends module linking: drops the temporary roots from `mark` on.
+    pub(crate) fn drop_temp_envs(&mut self, mark: usize) {
+        self.temp_envs.truncate(mark);
+    }
+
+    pub(crate) fn temp_envs_mark(&self) -> usize {
+        self.temp_envs.len()
+    }
+
+    /// Counts a loaded module's code against the heap once, when the module is loaded, and keeps
+    /// it reachable until [`Self::drop_temp_codes`] drops it, so a collection while later modules
+    /// load counts it too.
+    pub(crate) fn hold_module_code(&mut self, code: &Rc<Code>) -> JsResult<()> {
+        self.charge_code(code, 0)?;
+        self.temp_codes.push(code.clone());
+        Ok(())
+    }
+
+    pub(crate) fn temp_codes_mark(&self) -> usize {
+        self.temp_codes.len()
+    }
+
+    /// Ends module linking: drops the modules' code held from `mark` on.
+    pub(crate) fn drop_temp_codes(&mut self, mark: usize) {
+        self.temp_codes.truncate(mark);
+    }
+
+    /// Keeps `v` reachable until [`Self::drop_temp_roots`] drops it.
+    pub(crate) fn hold(&mut self, v: Value) {
+        self.temp_roots.push(v);
+    }
+
+    pub(crate) fn temp_roots_mark(&self) -> usize {
+        self.temp_roots.len()
+    }
+
+    pub(crate) fn drop_temp_roots(&mut self, mark: usize) {
+        self.temp_roots.truncate(mark);
     }
 
     /// Declaration binding instantiation for global and eval code (section 10.5). The caller has
@@ -3703,8 +4085,9 @@ impl Interp {
                 self.check_global_vars(code)?;
             }
         }
+        let global_lets = !is_eval && env == self.global_lex;
         let lex = match code.top_scope {
-            _ if !is_eval && env == self.global_lex => {
+            _ if global_lets => {
                 self.declare_global_lexical(code, env)?;
                 env
             }
@@ -3715,9 +4098,24 @@ impl Interp {
         // some of it (a script's names in the global scope were checked with the declarations
         // before they were added). Their environment stays reachable if the check collects.
         self.temp_envs.push(lex);
-        let r = self.reserve_heap(declaration_bytes(code));
+        let r = self.reserve_heap(declaration_bytes(code)).and_then(|()| self.declare_global_functions_and_vars(code, lex, var_env, configurable));
         self.temp_envs.pop();
-        r?;
+        if r.is_err() && global_lets {
+            // A script that stops before it runs, at a limit, leaves none of its `let` and `const`
+            // names behind, so running it again in the same realm does not redeclare them.
+            let lets = code.top_scope.and_then(|i| code.scopes.get(i as usize)).map_or(&[][..], |s| &s.lets);
+            if let Some(Env::Decl { bindings, .. }) = self.heap.env_mut(lex) {
+                for (name, _) in lets {
+                    bindings.remove(name);
+                }
+            }
+        }
+        r.map(|()| lex)
+    }
+
+    /// Declares the functions and variables of global or eval code for
+    /// [`Self::instantiate_global_rooted`], each taking a unit of fuel.
+    fn declare_global_functions_and_vars(&mut self, code: &Rc<Code>, lex: EnvId, var_env: EnvId, configurable: u8) -> JsResult<()> {
         // Functions close over the code's own environment with ES2015's scoping, and over its
         // variable environment otherwise (ECMA-262 5.1 section 13). When that is the global
         // object's, they close over the global scope inside it, which also holds the scripts'
@@ -3742,7 +4140,7 @@ impl Interp {
             self.declare(var_env, v, None, configurable)?;
             self.note_global_var(on_global, v)?;
         }
-        Ok(lex)
+        Ok(())
     }
 
     /// Adds `name`, which global code just declared, to [`Self::global_vars`] when `on_global`
@@ -4073,11 +4471,7 @@ impl Interp {
                 }
                 let Value::Object(o) = b else { return Err(self.type_error("the right side of 'in' is not an object")) };
                 let k = self.to_prop_key(a)?;
-                match &k {
-                    PropKey::Str(name) => self.has_property_indexed(*o, name),
-                    PropKey::Sym(_) => self.has_pk(*o, &k),
-                }
-                .map(Value::Bool)
+                self.has_pk_indexed(*o, &k).map(Value::Bool)
             }
         }
     }

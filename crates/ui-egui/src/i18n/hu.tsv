@@ -2082,6 +2082,7 @@ file-filter	Templates	Sablonok
 	Fail	Nem felel meg
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	WCAG 2.2 szerinti minimális kontraszt: normál szöveg AA 4.5:1 (1.4.3) és AAA 7:1 (1.4.6), nagy szöveg AA 3:1 és AAA 4.5:1, grafikák és vezérlők AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	A háttér színét a kijelölés közepén olvassa le a program.
+	The closest color that passes {level}: click to apply it.	A legközelebbi szín, amely megfelel a(z) {level} szintnek: kattintson az alkalmazásához.
 	Graphics Processor	Grafikus processzor
 	Graphics: {adapter}	Grafika: {adapter}
 	Gravity	Gravitáció
@@ -3123,6 +3124,9 @@ file-filter	Templates	Sablonok
 	Only Web Colors	Csak webes színek
 	Opacity	Átlátszatlanság
 	Show Opacity	Átlátszatlanság megjelenítése
+	Show Hex Field	Hex mező megjelenítése
+	Hex or CSS color	Hex vagy CSS szín
+	Parse Color	Szín értelmezése
 	Opacity & Mask Define Knockout Shape	Az átlátszatlanság és a maszk adja a kiütés alakját
 	Opacity Mask	Átlátszósági maszk
 	Opacity Mask Info	Átlátszósági maszk adatai
@@ -5598,6 +5602,7 @@ imageTrace	Outline	Körvonal
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel`: hue, saturation, brightness, red, green vagy blue kell
 @msg	`sliders` must be none, oklch or hsl	A `sliders` értéke none, oklch vagy hsl lehet
 @msg	OKLCH needs sRGB as the working RGB space	Az OKLCH-hoz sRGB munka-RGB-színtér szükséges
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text`: hex szín (#rgb, #rgba, #rrggbb vagy #rrggbbaa) vagy legfeljebb 48 karakteres CSS rgb(), hsl() vagy oklch() szín kell
 @msg	`{k}` must be [x, y]	`{k}`: [x, y] kell
 @msg	`{name}` has no options	ennek nincsenek beállításai: `{name}`
 @msg	`{name}` is a built-in workspace; choose another name	beépített munkaterület: `{name}`; válassz másik nevet
@@ -5789,7 +5794,7 @@ imageTrace	Outline	Körvonal
 	Do not show this warning again	Ne jelenjen meg többé ez a figyelmeztetés
 	Stop the script and undo what it did? Then quit again.	Leállítja a parancsfájlt, és visszavonja a módosításait? Ezután lépjen ki újra.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Ez a parancsfájl nagyon sok objektumot adott hozzá. Folytatja, vagy leállítja és visszavonja a módosításait?
-@msg	Choose a .js or .jsx script	Válasszon .js vagy .jsx parancsfájlt
+@msg	Choose a .js, .mjs or .jsx script	Válasszon .js, .mjs vagy .jsx parancsfájlt
 @msg	Ran {name}	Lefutott: {name}
 @msg	The script was stopped and its changes were undone	A parancsfájl leállt, a módosításai visszavonva
 @msg	a script is running: stop it or wait for it to finish	egy parancsfájl fut: állítsa le, vagy várja meg, hogy befejeződjön
@@ -5937,7 +5942,7 @@ liquify-list-end	{0}, {1}	{0} és {1}
 @msg	`args` is larger than 1 MiB	`args`: nagyobb 1 MiB-nál
 @msg	`path` is empty	a `path` üres
 @msg	`installed` takes a `path`, not a `source`	az `installed` `path` értéket vár, nem `source` értéket
-@msg	`path` must name a .js or .jsx file	a `path` értékének .js vagy .jsx fájlt kell megadnia
+@msg	`path` must name a .js, .mjs or .jsx file	a `path` értékének .js, .mjs vagy .jsx fájlt kell megadnia
 @msg	give exactly one of `path` and `source`	pontosan egyet adj meg ezek közül: `path`, `source`
 @msg	Running a script	Parancsfájl futtatása
 @msg	Copied the script report	Szkriptjelentés másolva
@@ -7497,6 +7502,7 @@ axis	Y Axis	Y tengely
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Telepíted a(z) „{name}” bővítményt, amely ezeket az engedélyeket kéri?
 	ID: {id}	Azonosító: {id}
+	Manifest name: {name}	Név a manifestben: {name}
 	Version: {version}	Verzió: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Telepíted a(z) „{name}” bővítményt az azonos azonosítójú bővítmény helyére?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Ez a fájl nem az a bővítmény, amely korábban ezzel az azonosítóval volt telepítve. Megkapja az ehhez az azonosítóhoz tárolt beállításokat és gyorsítótárat.
@@ -7610,6 +7616,11 @@ axis	Y Axis	Y tengely
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	a(z) „{name}” nem kapta meg a(z) `{p}` engedélyt, amelyre a kimenetének szüksége van: semmi sem változott
 @msg	a heavy filter runs in the background, so it can't declare `commands`	a nehéz szűrő a háttérben fut, ezért nem deklarálhat `commands` értéket
 @msg	at most {MAX_COMMANDS} `commands`	legfeljebb {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	a `translations` legfeljebb {MAX_LANGUAGES} nyelvet adhat meg
+@msg	{at} gives two options the same label	{at} két lehetőségnek ugyanazt a címkét adja
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} nem olyan nyelvkód, mint a `de` vagy a `pt-BR`, vagy egy korábban megadottat ismétel
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} 1-{max} nyomtatható karakter lehet, irány- és sorelválasztó karakterek nélkül
+@msg	{at} names or translates something the manifest doesn't declare	{at} olyasmit nevez meg vagy fordít, amit a manifest nem deklarál
 @msg	command {name} is declared twice	a(z) {name} parancs kétszer van deklarálva
 @msg	command {name}: `label` must be 1-64 printable characters	{name} parancs: a `label` 1-64 nyomtatható karakter legyen
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	{name} parancs: használj 1-{MAX_COMMAND_ID} karakteres, a-z 0-9 _ karakterekből álló, betűvel kezdődő azonosítót
@@ -8758,6 +8769,27 @@ breakText	Glyphs	Glifák
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` élő effektus: alkalmazza az effect.apply {{"effect": "{_2}"}} paranccsal
 @msg	the importer returned no objects	az importáló bővítmény nem adott vissza objektumot
 @msg	an importer returns `objects` and `warnings`, not `{key}`	az importáló bővítmény `objects` és `warnings` értéket ad vissza, nem `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	az `objects` kulcsnak objektumindexeket kell felsorolnia növekvő sorrendben, mindegyik kisebb, mint {count}
+@msg	`outputKinds` lists `{shown}` twice	az `outputKinds` kétszer sorolja fel ezt: `{shown}`
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	az `outputKinds` ismeretlen fajtát ad meg: `{shown}`; használja ezeket: type, image, layer vagy artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	az `outputKinds` használatához {OUTPUT_KINDS_API}. szintű bővítmény-API szükséges: adja meg az `api` {OUTPUT_KINDS_API} értéket
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	a `pixelSize` értéke [width, height] kell legyen: két egész szám 1 és {MAX_IMAGE_SIDE} között
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	a `pixelsBase64` értéknek 4 × szélesség × magasság = {want} bájtot kell tartalmaznia base64 formában
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	a `rect` értéke [x, y, width, height] kell legyen: véges számok ±{MAX_COORD} tartományban, 0-nál nagyobb szélességgel és magassággal
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	a `text` {len} bájt (korlát: {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	a `text` nem tartalmazhat vezérlőkaraktert a sortöréseken és tabulátorokon kívül
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}`: 1-{MAX_NAME_CHARS} karakter kell, vezérlő- és szövegirány-karakterek nélkül
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}`: hat véges szám kell ±{MAX_COORD} tartományban, amely nem lapítja el az objektumot
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}`: 1 és {max} közötti számú bejegyzés kell (jelenleg {n})
+@msg	a type fill must be a color or a gradient	a szöveg kitöltése szín vagy színátmenet lehet
+@msg	artboard name `{shown}` is used twice	a(z) `{shown}` rajztáblanév kétszer szerepel
+@msg	object {k} must be in exactly one layer	a(z) {k}. objektumnak pontosan egy rétegben kell lennie
+@msg	only an importer declares `outputKinds`	`outputKinds` kulcsot csak importáló bővítmény adhat meg
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	a képek több mint {MAX_PIXEL_BYTES} bájtnyi képpontot tartalmaznak
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	a kimenet `{kind}` tartalmat hordoz, amelyet az importáló bővítmény `outputKinds` kulcsa nem sorol fel
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	a szöveg több mint {MAX_TEXT_TOTAL} bájt
+@msg	unknown field `{key}`	ismeretlen mező: `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} képpont (oldalanként legfeljebb {MAX_IMAGE_SIDE} képpont)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	a fájl nagyobb annál a {MAX_INPUT_BYTES} bájtnál, amit egy importáló bővítmény beolvas
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	az importáló bővítmény 1–{MAX_EXTENSIONS} `extensions` értéket ad meg
 @msg	only an exporter or an importer declares `extensions`	csak exportáló vagy importáló bővítmény adhat meg `extensions` értéket
@@ -9869,7 +9901,9 @@ breakText	Glyphs	Glifák
 @msg	more than {MAX_IMPORT} presets	több mint {MAX_IMPORT} előbeállítás
 @msg	moved must be [[x,y]…]	moved: [[x,y]…] kell
 @msg	must be an object with `kind` and `value`	`kind` és `value` kulcsot tartalmazó objektum kell
-@msg	must have `kind` alert, confirm or prompt	a `kind` értéke alert, confirm vagy prompt kell legyen
+@msg	must have `kind` alert, confirm, prompt or window	a `kind` értéke alert, confirm, prompt vagy window kell legyen
+@msg	is a window's answer, whose `value` must be a list of steps	egy ablak válasza, amelynek `value` értéke lépések listája kell legyen
+@msg	has a step {i} that is not a valid click, change or close	{i}. lépése nem érvényes kattintás, módosítás vagy bezárás
 @msg	must have exactly `kind` and `value`	pontosan a `kind` és a `value` kulcsot kell tartalmaznia
 @msg	name (a toolbar's name) is required	name (egy eszköztár neve): kötelező
 @msg	name (a toolbar's name) must be a string	name (egy eszköztár neve): karakterlánc kell

@@ -111,6 +111,7 @@ impl Session {
             plugin_dir: None,
             plugin_loads: Default::default(),
             plugin_loads_in_background: false,
+            packs_seen: 0,
             scripts_dir: None,
             startup_scripts_dir: None,
             script_listing_clock: Default::default(),
@@ -189,7 +190,9 @@ impl Session {
             startup_loading: None,
             startup_failures: vec![],
             script_high_water: Default::default(),
+            script_style_trail: Default::default(),
             script_in_run: false,
+            window_views: vec![],
             script_copy_first: cfg!(target_arch = "wasm32"),
         }
     }
@@ -357,7 +360,7 @@ impl Session {
     /// [`Session::refresh_text_bounds`] walks them), as a change that is not an edit: a saved
     /// document stays saved, and its undo history keeps its documents as they are. The document is
     /// left as it is when `stale` picks nothing.
-    fn refresh_document_text_bounds(&mut self, index: usize, mut stale: impl FnMut(&TextObject) -> bool) {
+    pub(crate) fn refresh_document_text_bounds(&mut self, index: usize, mut stale: impl FnMut(&TextObject) -> bool) {
         let Some(st) = self.docs.get_mut(index) else { return };
         if !text_trees(&st.doc).any(|n| has_text_where(n, &mut stale)) {
             return;

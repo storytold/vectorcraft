@@ -54,7 +54,7 @@
 @msg	it decompresses to more than {_1} MB	hasil dekompresinya lebih dari {_1} MB
 @msg	its editing data is for a different page	data penyuntingannya untuk halaman lain
 @msg	`fontHeightReference` must be "emBox", "capHeight", "xHeight" or "icfBox"	`fontHeightReference` harus "emBox", "capHeight", "xHeight" atau "icfBox"
-@msg	Choose a .js or .jsx script	Pilih skrip .js atau .jsx
+@msg	Choose a .js, .mjs or .jsx script	Pilih skrip .js, .mjs, atau .jsx
 @msg	Ran {name}	{name} dijalankan
 @msg	The script was stopped and its changes were undone	Skrip dihentikan dan perubahannya dibatalkan
 @msg	a script is running: stop it or wait for it to finish	skrip sedang berjalan: hentikan atau tunggu hingga selesai
@@ -141,7 +141,9 @@
 @msg	is a confirm's answer, whose `value` must be true or false	adalah jawaban confirm, yang `value`-nya harus true atau false
 @msg	is longer than 16 KiB	lebih panjang dari 16 KiB
 @msg	is a prompt's answer, whose `value` must be a string or null	adalah jawaban prompt, yang `value`-nya harus berupa string atau null
-@msg	must have `kind` alert, confirm or prompt	harus memiliki `kind` alert, confirm, atau prompt
+@msg	must have `kind` alert, confirm, prompt or window	harus memiliki `kind` alert, confirm, prompt, atau window
+@msg	is a window's answer, whose `value` must be a list of steps	adalah jawaban jendela, yang `value`-nya harus berupa daftar langkah
+@msg	has a step {i} that is not a valid click, change or close	memiliki langkah {i} yang bukan klik, perubahan, atau penutupan yang valid
 @msg	`answers` is only for a run with nobody to ask: in the app, the person answers each dialog	`answers` hanya untuk proses tanpa orang yang dapat ditanya: di aplikasi, pengguna menjawab setiap dialog
 @msg	`maxFuel` must be a whole number from 1 to {_1}	`maxFuel` harus berupa bilangan bulat dari 1 sampai {_1}
 @msg	`args{place}` is nested more than 64 levels deep	`args{place}` bersarang lebih dari 64 tingkat
@@ -149,7 +151,7 @@
 @msg	`args` is larger than 1 MiB	`args` lebih besar dari 1 MiB
 @msg	`path` is empty	`path` kosong
 @msg	`installed` takes a `path`, not a `source`	`installed` menerima `path`, bukan `source`
-@msg	`path` must name a .js or .jsx file	`path` harus menyebut file .js atau .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` harus menyebut file .js, .mjs, atau .jsx
 @msg	give exactly one of `path` and `source`	berikan tepat satu dari `path` dan `source`
 @msg	[{j}] `{_1}`: {why}	[{j}] `{_1}`: {why}
 @msg	`answers[{i}]` {e}	`answers[{i}]` {e}
@@ -676,6 +678,11 @@
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	“{name}” tidak diberi `{p}`, yang diperlukan keluarannya: tidak ada yang diubah
 @msg	a heavy filter runs in the background, so it can't declare `commands`	filter berat berjalan di latar belakang, sehingga tidak dapat mendeklarasikan `commands`
 @msg	at most {MAX_COMMANDS} `commands`	paling banyak {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` memberikan paling banyak {MAX_LANGUAGES} bahasa
+@msg	{at} gives two options the same label	{at} memberikan label yang sama untuk dua opsi
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} bukan kode bahasa seperti `de` atau `pt-BR`, atau mengulang kode yang diberikan sebelumnya
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} harus berisi 1-{max} karakter yang dapat dicetak, tanpa karakter arah atau pemisah baris
+@msg	{at} names or translates something the manifest doesn't declare	{at} menamai atau menerjemahkan sesuatu yang tidak dideklarasikan manifes
 @msg	command {name} is declared twice	perintah {name} dideklarasikan dua kali
 @msg	command {name}: `label` must be 1-64 printable characters	perintah {name}: `label` harus berupa 1-64 karakter yang dapat dicetak
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	perintah {name}: gunakan id sepanjang 1-{MAX_COMMAND_ID} karakter dari a-z 0-9 _ yang diawali huruf
@@ -730,6 +737,27 @@
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` adalah efek langsung: terapkan dengan effect.apply {{"effect": "{_2}"}}
 @msg	the importer returned no objects	pengimpor tidak mengembalikan objek apa pun
 @msg	an importer returns `objects` and `warnings`, not `{key}`	pengimpor mengembalikan `objects` dan `warnings`, bukan `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` harus mencantumkan indeks objek dalam urutan naik, masing-masing kurang dari {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` mencantumkan `{shown}` dua kali
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` menyebut jenis yang tidak dikenal `{shown}`: gunakan type, image, layer, atau artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` memerlukan API plug-in tingkat {OUTPUT_KINDS_API}: berikan `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` harus berupa [width, height]: dua bilangan bulat dari 1 sampai {MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` harus berisi 4 × lebar × tinggi = {want} byte dalam base64
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` harus berupa [x, y, width, height]: bilangan hingga dalam ±{MAX_COORD}, lebar dan tinggi di atas 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` berukuran {len} byte (batas {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` tidak boleh berisi karakter kontrol selain pemisah baris dan tab
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` harus terdiri dari 1-{MAX_NAME_CHARS} karakter, tanpa karakter kontrol atau karakter arah teks
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` harus berupa enam bilangan hingga dalam ±{MAX_COORD} yang tidak memipihkan objek
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` harus berisi 1 sampai {max} entri (berisi {n})
+@msg	a type fill must be a color or a gradient	isian teks harus berupa warna atau gradien
+@msg	artboard name `{shown}` is used twice	nama artboard `{shown}` digunakan dua kali
+@msg	object {k} must be in exactly one layer	objek {k} harus berada di tepat satu lapisan
+@msg	only an importer declares `outputKinds`	hanya pengimpor yang mendeklarasikan `outputKinds`
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	gambar berisi lebih dari {MAX_PIXEL_BYTES} byte piksel
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	keluaran berisi `{kind}`, yang tidak dicantumkan oleh `outputKinds` pengimpor
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	teks berisi lebih dari {MAX_TEXT_TOTAL} byte
+@msg	unknown field `{key}`	bidang tidak dikenal `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} piksel (batas {MAX_IMAGE_SIDE} piksel per sisi)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	berkas lebih besar dari {MAX_INPUT_BYTES} byte yang dibaca pengimpor
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	pengimpor mendeklarasikan 1 sampai {MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	hanya pengekspor atau pengimpor yang mendeklarasikan `extensions`
@@ -1195,6 +1223,9 @@
 	Fill Color	Warna isian
 	Opacity	Opasitas
 	Show Opacity	Tampilkan opasitas
+	Show Hex Field	Tampilkan bidang hex
+	Hex or CSS color	Warna hex atau CSS
+	Parse Color	Urai warna
 	Stroke Color	Warna stroke
 	Fill Gradient	Gradien isian
 	Stroke Gradient	Gradien stroke
@@ -2710,6 +2741,7 @@ digits	Malayalam	Malayalam
 	Fail	Gagal
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Kontras minimum WCAG 2.2: teks normal AA 4.5:1 (1.4.3) dan AAA 7:1 (1.4.6), teks besar AA 3:1 dan AAA 4.5:1, grafis dan kontrol AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Latar dibaca di tengah seleksi.
+	The closest color that passes {level}: click to apply it.	Warna terdekat yang lolos {level}: klik untuk menerapkannya.
 	Local Libraries	Pustaka lokal
 	Add Content	Tambahkan konten
 	Click to apply to the selected type	Klik untuk menerapkan ke teks terpilih
@@ -7067,6 +7099,7 @@ mark-style	Japanese	Jepang
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` harus hue, saturation, brightness, red, green atau blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` harus none, oklch, atau hsl
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH memerlukan sRGB sebagai ruang RGB kerja
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` harus berupa warna hex (#rgb, #rgba, #rrggbb, atau #rrggbbaa) atau warna CSS rgb(), hsl(), atau oklch() dengan paling banyak 48 karakter
 @msg	the Color Picker is not open	Pemilih Warna tidak terbuka
 @msg	the screen color sampler is already open	pengambil warna layar sudah terbuka
 @msg	this system has no screen color sampler	sistem ini tidak memiliki pengambil warna layar
@@ -7499,6 +7532,7 @@ axis	Y Axis	Sumbu Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Instal “{name}”, yang meminta izin berikut?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Nama di manifes: {name}
 	Version: {version}	Versi: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Instal “{name}” sebagai pengganti plug-in dengan ID yang sama?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	File ini bukan plug-in yang sebelumnya diinstal dengan ID ini. File ini mendapatkan pengaturan dan cache yang disimpan untuk ID tersebut.
@@ -9194,6 +9228,7 @@ file-filter	Applications	Aplikasi
 @msg	the layer effects of {n} layers weren't drawn	efek lapisan dari {n} lapisan tidak digambar
 @msg	the vector masks of 1 layer weren't applied	masker vektor dari 1 lapisan tidak diterapkan
 @msg	the vector masks of {n} layers weren't applied	masker vektor dari {n} lapisan tidak diterapkan
+@msg	give color, none, swatch, gradient or opacity	berikan color, none, swatch, gradient, atau opacity
 @msg	the knockout of 1 layer wasn't applied	knockout dari 1 lapisan tidak diterapkan
 @msg	the knockout of {n} layers wasn't applied	knockout dari {n} lapisan tidak diterapkan
 @msg	1 layer was left out (hidden layers and the layers clipped to them)	1 lapisan tidak disertakan (lapisan tersembunyi dan lapisan yang dikliping padanya)

@@ -40,6 +40,7 @@ use std::rc::Rc;
 use crate::heap::{CONFIGURABLE, Class, ENUMERABLE, Func, Key, ObjId, Object, Prop, key};
 use crate::host::ArgRead;
 use crate::interp::{Abrupt, ErrorType, Interp, JsResult};
+use crate::symbol::PropKey;
 use crate::value::Value;
 use crate::{Data, HostError, HostFunction};
 
@@ -118,12 +119,21 @@ pub(crate) struct HostObj {
     pub(crate) handle: Rc<[f64]>,
 }
 
+/// The estimated bytes an object of a host class holds beyond [`crate::heap::OBJECT_BYTES`] for a
+/// handle of `len` numbers: the handle in its slot and the copy in the realm's index of the objects
+/// scripts hold.
+pub(crate) fn handle_bytes(len: usize) -> usize {
+    len.saturating_mul(2 * std::mem::size_of::<f64>())
+}
+
 /// A class the realm has.
 #[derive(Clone)]
 pub(crate) struct Entry {
     name: Rc<str>,
     proto: ObjId,
     ctor: ObjId,
+    /// Whether the class was registered with a `construct` function, so scripts can construct it.
+    constructible: bool,
     index: Option<HostFunction>,
     /// The class without a parent this class descends from (itself for such a class), as an index
     /// into the realm's classes.
@@ -236,6 +246,22 @@ impl Interp {
         Ok(false)
     }
 
+    /// [`Self::is_host_member`] for a property key. A Symbol names no host member.
+    pub(crate) fn is_host_member_pk(&self, id: ObjId, k: &PropKey) -> JsResult<bool> {
+        match k {
+            PropKey::Str(name) => self.is_host_member(id, name),
+            PropKey::Sym(_) => Ok(false),
+        }
+    }
+
+    /// [`Self::has_property_indexed`] for a property key. A Symbol does not go to the indexer.
+    pub(crate) fn has_pk_indexed(&mut self, id: ObjId, k: &PropKey) -> JsResult<bool> {
+        match k {
+            PropKey::Str(name) => self.has_property_indexed(id, name),
+            PropKey::Sym(_) => self.has_pk(id, k),
+        }
+    }
+
     /// The [`Data`] for the object of a host class `id`, or `None` when it is not one.
     pub(crate) fn host_ref_of(&self, id: ObjId) -> JsResult<Option<Data>> {
         let Class::Host(h) = &self.object(id)?.class else { return Ok(None) };
@@ -244,6 +270,8 @@ impl Interp {
         Ok(Some(host_ref(&name, &h.handle)))
     }
 
+    /// The length of the class name and of the handle of the object of a host class `id`, or `None`
+    /// when it is not one.
     pub(crate) fn host_ref_size(&self, id: ObjId) -> JsResult<Option<(usize, usize)>> {
         let Class::Host(h) = &self.object(id)?.class else { return Ok(None) };
         let name = self.host_classes.get(h.class as usize).map(|e| e.name.len()).ok_or_else(|| Abrupt::Internal("host class out of range".into()))?;
@@ -274,10 +302,12 @@ impl Interp {
             }
             return Ok(Value::Object(id));
         }
-        self.reserve_heap(crate::heap::OBJECT_BYTES)?;
+        let extra = handle_bytes(handle.len());
+        self.reserve_heap(crate::heap::OBJECT_BYTES.saturating_add(extra))?;
         let mut o = Object::new(Class::Host(HostObj { class, handle: handle.into() }), Some(proto));
         o.extensible = false;
         let id = self.heap.alloc_object(o);
+        self.heap.bytes = self.heap.bytes.saturating_add(extra);
         self.host_objects.insert(made, id);
         Ok(Value::Object(id))
     }
@@ -285,6 +315,11 @@ impl Interp {
     /// Whether `id` is the constructor of a host class (its other functions are not constructors).
     pub(crate) fn is_host_constructor(&self, id: ObjId) -> bool {
         self.host_classes.iter().any(|e| e.ctor == id)
+    }
+
+    /// Whether `id` is the constructor of a host class registered with a `construct` function.
+    pub(crate) fn is_constructible_host_class(&self, id: ObjId) -> bool {
+        self.host_classes.iter().any(|e| e.ctor == id && e.constructible)
     }
 
     /// The name of the host class of `id`, when it is an object of a host class.
@@ -436,6 +471,7 @@ fn install_class(i: &mut Interp, class: HostClass) -> JsResult<()> {
         name: class.name.as_str().into(),
         proto,
         ctor,
+        constructible: class.construct.is_some(),
         index: class.index,
         family,
         parent: parent_class,

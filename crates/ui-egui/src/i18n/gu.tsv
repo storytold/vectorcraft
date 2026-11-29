@@ -1742,6 +1742,7 @@
 	Fail	નાપાસ
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	WCAG 2.2 લઘુત્તમ કોન્ટ્રાસ્ટ: સામાન્ય ટેક્સ્ટ AA 4.5:1 (1.4.3) અને AAA 7:1 (1.4.6), મોટું ટેક્સ્ટ AA 3:1 અને AAA 4.5:1, ગ્રાફિક્સ અને નિયંત્રણો AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	પૃષ્ઠભૂમિ પસંદગીના કેન્દ્રમાં વાંચવામાં આવે છે.
+	The closest color that passes {level}: click to apply it.	{level} પાસ કરતો સૌથી નજીકનો રંગ: તેને લાગુ કરવા ક્લિક કરો.
 	Graphics Processor	ગ્રાફિક્સ પ્રોસેસર
 	Graphics: {adapter}	ગ્રાફિક્સ: {adapter}
 	Gravity	ગ્રેવિટી
@@ -1890,6 +1891,7 @@
 	Max Ascender	મહત્તમ એસેન્ડર
 	ICF Top/Right	ICF ઉપર/જમણે
 	ID: {id}	ID: {id}
+	Manifest name: {name}	મેનિફેસ્ટમાં નામ: {name}
 	Identify Objects By	ઑબ્જેક્ટ્સ આ રીતે ઓળખો
 	If a drawing tablet's pen doesn't draw, choose an X11 (XWayland) option.	જો ડ્રોઇંગ ટેબ્લેટની પેન દોરતી ન હોય, તો X11 (XWayland) વિકલ્પ પસંદ કરો.
 	Ignore	અવગણો
@@ -2637,6 +2639,9 @@
 	Only Web Colors	માત્ર વેબ રંગો
 	Opacity	અપારદર્શકતા
 	Show Opacity	અપારદર્શકતા બતાવો
+	Show Hex Field	Hex ફીલ્ડ બતાવો
+	Hex or CSS color	Hex અથવા CSS રંગ
+	Parse Color	રંગ પાર્સ કરો
 	Opacity & Mask Define Knockout Shape	અપારદર્શકતા અને માસ્ક નૉકઆઉટ આકાર વ્યાખ્યાયિત કરે છે
 	Opacity Mask Info	અપારદર્શકતા માસ્ક માહિતી
 	Opacity Mask Options	અપારદર્શકતા માસ્ક વિકલ્પો

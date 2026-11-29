@@ -1944,6 +1944,7 @@ file-filter	Templates	Mẫu
 	Fail	Không đạt
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Độ tương phản tối thiểu theo WCAG 2.2: văn bản thường AA 4.5:1 (1.4.3) và AAA 7:1 (1.4.6), văn bản lớn AA 3:1 và AAA 4.5:1, đồ họa và điều khiển AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Nền được đọc tại tâm vùng chọn.
+	The closest color that passes {level}: click to apply it.	Màu gần nhất đạt {level}: bấm để áp dụng.
 	Graphics Processor	Bộ xử lý đồ họa
 	Graphics: {adapter}	Đồ họa: {adapter}
 	Gravity	Trọng lực
@@ -2948,6 +2949,9 @@ digits	Hindi	Hindi
 	Only Web Colors	Chỉ màu web
 	Opacity	Độ mờ
 	Show Opacity	Hiện độ mờ
+	Show Hex Field	Hiện trường hex
+	Hex or CSS color	Màu hex hoặc CSS
+	Parse Color	Phân tích màu
 	Opacity & Mask Define Knockout Shape	Độ mờ & Mặt nạ xác định hình dạng Knockout
 	Opacity Mask	Mặt nạ độ mờ
 	Opacity Mask Info	Thông tin mặt nạ độ mờ
@@ -5266,6 +5270,7 @@ theme	Appearance	Giao diện
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` phải là hue, saturation, brightness, red, green hoặc blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` phải là none, oklch hoặc hsl
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH cần sRGB làm không gian RGB làm việc
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` phải là màu hex (#rgb, #rgba, #rrggbb hoặc #rrggbbaa) hoặc màu CSS rgb(), hsl() hoặc oklch() dài tối đa 48 ký tự
 @msg	`{k}` must be [x, y]	`{k}` phải là [x, y]
 @msg	`{name}` has no options	`{name}` không có tùy chọn
 @msg	`{name}` is a built-in workspace; choose another name	`{name}` là không gian làm việc tích hợp sẵn; hãy chọn tên khác
@@ -5455,7 +5460,7 @@ theme	Appearance	Giao diện
 	Do not show this warning again	Không hiện lại cảnh báo này
 	Stop the script and undo what it did? Then quit again.	Dừng tập lệnh và hoàn tác những gì nó đã làm? Sau đó hãy thoát lại.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Tập lệnh này đã thêm rất nhiều đối tượng. Tiếp tục, hay dừng lại và hoàn tác những gì nó đã làm?
-@msg	Choose a .js or .jsx script	Chọn một tập lệnh .js hoặc .jsx
+@msg	Choose a .js, .mjs or .jsx script	Chọn một tập lệnh .js, .mjs hoặc .jsx
 @msg	Ran {name}	Đã chạy {name}
 @msg	The script was stopped and its changes were undone	Tập lệnh đã dừng và các thay đổi của nó đã được hoàn tác
 @msg	a script is running: stop it or wait for it to finish	một tập lệnh đang chạy: hãy dừng nó hoặc chờ nó kết thúc
@@ -5617,7 +5622,9 @@ liquify-list-end	{0}, {1}	{0} và {1}
 @msg	is a confirm's answer, whose `value` must be true or false	là câu trả lời cho confirm, nên `value` phải là true hoặc false
 @msg	is longer than 16 KiB	dài hơn 16 KiB
 @msg	is a prompt's answer, whose `value` must be a string or null	là câu trả lời cho prompt, nên `value` phải là chuỗi hoặc null
-@msg	must have `kind` alert, confirm or prompt	phải có `kind` là alert, confirm hoặc prompt
+@msg	must have `kind` alert, confirm, prompt or window	phải có `kind` là alert, confirm, prompt hoặc window
+@msg	is a window's answer, whose `value` must be a list of steps	là câu trả lời của một cửa sổ, có `value` phải là danh sách các bước
+@msg	has a step {i} that is not a valid click, change or close	có bước {i} không phải là một lần nhấp, thay đổi hoặc đóng hợp lệ
 @msg	`answers` is only for a run with nobody to ask: in the app, the person answers each dialog	`answers` chỉ dành cho lần chạy không có ai để hỏi: trong ứng dụng, người dùng trả lời từng hộp thoại
 @msg	`maxFuel` must be a whole number from 1 to {_1}	`maxFuel` phải là số nguyên từ 1 đến {_1}
 @msg	`args{place}` is nested more than 64 levels deep	`args{place}` lồng sâu hơn 64 cấp
@@ -5625,7 +5632,7 @@ liquify-list-end	{0}, {1}	{0} và {1}
 @msg	`args` is larger than 1 MiB	`args` lớn hơn 1 MiB
 @msg	`path` is empty	`path` trống
 @msg	`installed` takes a `path`, not a `source`	`installed` nhận `path`, không nhận `source`
-@msg	`path` must name a .js or .jsx file	`path` phải chỉ đến tệp .js hoặc .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` phải chỉ đến tệp .js, .mjs hoặc .jsx
 @msg	give exactly one of `path` and `source`	hãy cung cấp đúng một trong `path` và `source`
 @msg	Running a script	Đang chạy tập lệnh
 @msg	Copied the script report	Đã sao chép báo cáo script
@@ -7161,6 +7168,7 @@ axis	Y Axis	Trục Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Cài đặt “{name}”, plug-in yêu cầu các quyền này?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Tên trong manifest: {name}
 	Version: {version}	Phiên bản: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Cài đặt “{name}” thay cho plug-in có cùng ID?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Tệp này không phải là plug-in đã cài đặt trước đây với ID này. Tệp sẽ nhận cài đặt và bộ nhớ đệm được lưu cho ID đó.
@@ -7274,6 +7282,11 @@ axis	Y Axis	Trục Y
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	“{name}” chưa được cấp `{p}`, quyền mà đầu ra của nó cần: không có gì thay đổi
 @msg	a heavy filter runs in the background, so it can't declare `commands`	bộ lọc nặng chạy ở chế độ nền nên không thể khai báo `commands`
 @msg	at most {MAX_COMMANDS} `commands`	tối đa {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` chỉ định tối đa {MAX_LANGUAGES} ngôn ngữ
+@msg	{at} gives two options the same label	{at} đặt cùng một nhãn cho hai tùy chọn
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} không phải mã ngôn ngữ như `de` hoặc `pt-BR`, hoặc lặp lại mã đã cho trước đó
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} phải có 1-{max} ký tự in được, không có ký tự định hướng hoặc ký tự phân cách dòng
+@msg	{at} names or translates something the manifest doesn't declare	{at} đặt tên hoặc dịch một thứ mà manifest không khai báo
 @msg	command {name} is declared twice	lệnh {name} được khai báo hai lần
 @msg	command {name}: `label` must be 1-64 printable characters	lệnh {name}: `label` phải có 1-64 ký tự in được
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	lệnh {name}: hãy dùng id gồm 1-{MAX_COMMAND_ID} ký tự từ a-z 0-9 _ và bắt đầu bằng một chữ cái
@@ -8461,6 +8474,27 @@ breakText	Glyphs	Glyph
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` là hiệu ứng trực tiếp: hãy áp dụng bằng effect.apply {{"effect": "{_2}"}}
 @msg	the importer returned no objects	plug-in nhập không trả về đối tượng nào
 @msg	an importer returns `objects` and `warnings`, not `{key}`	plug-in nhập trả về `objects` và `warnings`, không phải `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` phải liệt kê chỉ mục đối tượng theo thứ tự tăng dần, mỗi chỉ mục nhỏ hơn {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` liệt kê `{shown}` hai lần
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` ghi một loại không xác định `{shown}`: hãy dùng type, image, layer hoặc artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` cần API plug-in cấp {OUTPUT_KINDS_API}: hãy đặt `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` phải là [width, height]: hai số nguyên từ 1 đến {MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` phải chứa 4 × rộng × cao = {want} byte dạng base64
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` phải là [x, y, width, height]: các số hữu hạn trong khoảng ±{MAX_COORD}, chiều rộng và chiều cao lớn hơn 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` dài {len} byte (giới hạn {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` không được chứa ký tự điều khiển nào ngoài ngắt dòng và tab
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` phải dài 1-{MAX_NAME_CHARS} ký tự, không có ký tự điều khiển hay ký tự hướng văn bản
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` phải là sáu số hữu hạn trong khoảng ±{MAX_COORD} không làm dẹt đối tượng
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` phải có từ 1 đến {max} mục (hiện có {n})
+@msg	a type fill must be a color or a gradient	màu tô của văn bản phải là một màu hoặc một chuyển sắc
+@msg	artboard name `{shown}` is used twice	tên bảng vẽ `{shown}` được dùng hai lần
+@msg	object {k} must be in exactly one layer	đối tượng {k} phải nằm trong đúng một lớp
+@msg	only an importer declares `outputKinds`	chỉ plug-in nhập mới khai báo `outputKinds`
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	các hình ảnh chứa hơn {MAX_PIXEL_BYTES} byte điểm ảnh
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	đầu ra chứa `{kind}`, mà `outputKinds` của plug-in nhập không liệt kê
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	văn bản chứa hơn {MAX_TEXT_TOTAL} byte
+@msg	unknown field `{key}`	trường không xác định `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} điểm ảnh (giới hạn {MAX_IMAGE_SIDE} điểm ảnh mỗi cạnh)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	tệp lớn hơn {MAX_INPUT_BYTES} byte mà plug-in nhập đọc
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	plug-in nhập khai báo từ 1 đến {MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	chỉ plug-in xuất hoặc nhập mới khai báo `extensions`

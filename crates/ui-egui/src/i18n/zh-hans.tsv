@@ -1644,6 +1644,7 @@ file-filter	Templates	模板
 	Fail	未通过
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	WCAG 2.2 最低对比度：普通文本 AA 4.5:1 (1.4.3) 和 AAA 7:1 (1.4.6)，大号文本 AA 3:1 和 AAA 4.5:1，图形和控件 AA 3:1 (1.4.11)。
 	The background is read at the center of the selection.	背景在所选对象的中心读取。
+	The closest color that passes {level}: click to apply it.	符合 {level} 的最接近颜色：单击即可应用。
 	Gravity	重力
 	Grays	灰度级数
 	Grays and Neutrals	灰色和中性色
@@ -2536,6 +2537,9 @@ file-filter	Templates	模板
 	Only Web Colors	仅 Web 颜色
 	Opacity	不透明度
 	Show Opacity	显示不透明度
+	Show Hex Field	显示十六进制字段
+	Hex or CSS color	十六进制或 CSS 颜色
+	Parse Color	解析颜色
 	Opacity & Mask Define Knockout Shape	不透明度与蒙版定义挖空形状
 	Opacity Mask	不透明度蒙版
 	Opacity Mask Info	不透明度蒙版信息
@@ -5383,6 +5387,7 @@ imageTrace	Outline	轮廓
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` 必须是 hue、saturation、brightness、red、green 或 blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` 必须是 none、oklch 或 hsl
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH 需要将 sRGB 用作 RGB 工作空间
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` 必须是十六进制颜色 (#rgb、#rgba、#rrggbb 或 #rrggbbaa)，或不超过 48 个字符的 CSS rgb()、hsl() 或 oklch() 颜色
 @msg	`{key}` must be true or false	`{key}` 必须是 true 或 false
 @msg	`top` and `below` can't both be true	`top` 和 `below` 不能同时为 true
 @msg	`select` must be true or false	`select` 必须是 true 或 false
@@ -5484,7 +5489,7 @@ imageTrace	Outline	轮廓
 	Do not show this warning again	不再显示此警告
 	Stop the script and undo what it did? Then quit again.	要停止脚本并撤销其更改吗？然后请再次退出。
 	This script has added a great many objects. Continue, or stop it and undo what it did?	此脚本已添加大量对象。要继续，还是停止并撤销其更改？
-@msg	Choose a .js or .jsx script	请选择 .js 或 .jsx 脚本
+@msg	Choose a .js, .mjs or .jsx script	请选择 .js、.mjs 或 .jsx 脚本
 @msg	Ran {name}	已运行 {name}
 @msg	The script was stopped and its changes were undone	脚本已停止，其更改已撤销
 @msg	a script is running: stop it or wait for it to finish	脚本正在运行：请停止它或等待其完成
@@ -7344,6 +7349,7 @@ axis	Y Axis	Y 轴
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	要安装需要这些权限的“{name}”吗？
 	ID: {id}	ID：{id}
+	Manifest name: {name}	清单中的名称：{name}
 	Version: {version}	版本：{version}
 	Install “{name}” in place of the plug-in with the same ID?	要安装“{name}”来替换具有相同 ID 的插件吗？
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	此文件不是之前以此 ID 安装的插件。它将获得为该 ID 保存的设置和缓存。
@@ -7457,6 +7463,11 @@ axis	Y Axis	Y 轴
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	“{name}”未获授予其输出所需的 `{p}`：未作任何更改
 @msg	a heavy filter runs in the background, so it can't declare `commands`	重型滤镜在后台运行，因此不能声明 `commands`
 @msg	at most {MAX_COMMANDS} `commands`	最多 {MAX_COMMANDS} 个 `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` 最多给出 {MAX_LANGUAGES} 种语言
+@msg	{at} gives two options the same label	{at} 为两个选项给出了相同的标签
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} 不是 `de` 或 `pt-BR` 这样的语言代码，或重复了前面给出的代码
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} 必须为 1-{max} 个可打印字符，且不含方向字符或行分隔符
+@msg	{at} names or translates something the manifest doesn't declare	{at} 指定或翻译了清单未声明的内容
 @msg	command {name} is declared twice	命令 {name} 声明了两次
 @msg	command {name}: `label` must be 1-64 printable characters	命令 {name}：`label` 必须是 1-64 个可打印字符
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	命令 {name}：请使用由 a-z 0-9 _ 组成、以字母开头的 1-{MAX_COMMAND_ID} 个字符的 ID
@@ -8641,6 +8652,27 @@ breakText	Glyphs	字形
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` 是实时效果：请用 effect.apply {{"effect": "{_2}"}} 应用
 @msg	the importer returned no objects	导入增效工具未返回任何对象
 @msg	an importer returns `objects` and `warnings`, not `{key}`	导入增效工具返回 `objects` 和 `warnings`，不是 `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` 必须按递增顺序列出对象索引，每个都小于 {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` 列出了两次 `{shown}`
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` 指定了未知类型 `{shown}`：请使用 type、image、layer 或 artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` 需要增效工具 API 级别 {OUTPUT_KINDS_API}：请指定 `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` 必须是 [width, height]：两个 1 到 {MAX_IMAGE_SIDE} 的整数
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` 必须以 base64 形式包含 4 × 宽 × 高 = {want} 字节
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` 必须是 [x, y, width, height]：±{MAX_COORD} 以内的有限数，宽和高大于 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` 有 {len} 字节 (上限 {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` 不能包含换行符和制表符以外的控制字符
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` 必须为 1-{MAX_NAME_CHARS} 个字符，且不含控制字符或文本方向字符
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` 必须是 ±{MAX_COORD} 以内、不会压扁对象的六个有限数
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` 必须包含 1 到 {max} 项 (现有 {n} 项)
+@msg	a type fill must be a color or a gradient	文字的填色必须是颜色或渐变
+@msg	artboard name `{shown}` is used twice	画板名称 `{shown}` 使用了两次
+@msg	object {k} must be in exactly one layer	对象 {k} 必须恰好位于一个图层中
+@msg	only an importer declares `outputKinds`	只有导入增效工具才能声明 `outputKinds`
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	图像的像素超过 {MAX_PIXEL_BYTES} 字节
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	输出包含 `{kind}`，但导入增效工具的 `outputKinds` 没有列出它
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	文字超过 {MAX_TEXT_TOTAL} 字节
+@msg	unknown field `{key}`	未知字段 `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} 像素 (每边上限 {MAX_IMAGE_SIDE} 像素)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	文件超过导入增效工具读取的 {MAX_INPUT_BYTES} 字节
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	导入增效工具声明 1 到 {MAX_EXTENSIONS} 个 `extensions`
 @msg	only an exporter or an importer declares `extensions`	只有导出或导入增效工具才声明 `extensions`
@@ -8812,7 +8844,7 @@ breakText	Glyphs	字形
 @msg	`args` is larger than 1 MiB	`args` 大于 1 MiB
 @msg	`path` is empty	`path` 为空
 @msg	`installed` takes a `path`, not a `source`	`installed` 需要 `path`，而不是 `source`
-@msg	`path` must name a .js or .jsx file	`path` 必须指向 .js 或 .jsx 文件
+@msg	`path` must name a .js, .mjs or .jsx file	`path` 必须指向 .js、.mjs 或 .jsx 文件
 @msg	give exactly one of `path` and `source`	`path` 和 `source` 中必须且只能给出一个
 @msg	`answers` must be a list of answers	`answers` 必须是回答的列表
 @msg	`artboard` must be the index of an artboard of the document	`artboard` 必须是文档中某个画板的索引
@@ -9016,7 +9048,9 @@ breakText	Glyphs	字形
 @msg	missing `picks`	缺少 `picks`
 @msg	missing `word`	缺少 `word`
 @msg	must be an object with `kind` and `value`	必须是包含 `kind` 和 `value` 的对象
-@msg	must have `kind` alert, confirm or prompt	`kind` 必须是 alert、confirm 或 prompt
+@msg	must have `kind` alert, confirm, prompt or window	`kind` 必须是 alert、confirm、prompt 或 window
+@msg	is a window's answer, whose `value` must be a list of steps	是窗口的回答，其 `value` 必须是步骤列表
+@msg	has a step {i} that is not a valid click, change or close	的第 {i} 步不是有效的点击、更改或关闭
 @msg	must have exactly `kind` and `value`	必须只包含 `kind` 和 `value`
 @msg	needs a closing quote after the name	名称后需要右引号
 @msg	needs a name	需要名称

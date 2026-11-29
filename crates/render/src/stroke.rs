@@ -9,17 +9,187 @@ use vectorcraft_geom::BezPath;
 /// Vello flattens the two sides of a filled stroke independently at 0.25 device pixels.
 /// For strokes narrower than four times the raster tolerance, fit and preflatten the
 /// band more tightly. Wider strokes and the document/export geometry are unchanged.
+///
+/// A plain stroke (no dashes, no width profile) along a line with curves is drawn as lines first
+/// ([`thin_line`]) and outlined by [`thin_band`], with one line on each side for each line of the
+/// path. Other thin strokes are fitted and flattened at the fine tolerance.
 pub(crate) fn outline(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) -> BezPath {
     if width >= tol * 4.0 {
         return effects::stroke::line_outline(line, st, width, tol);
     }
     // Closed endpoint rounding must not consume a substantial part of a subpixel band.
     let fine = (tol / 8.0).min(width / 32.0).max(1e-4);
+    if let Some(band) = thin_line(line, st, width).and_then(|lines| thin_band(&lines, st, width, fine)) {
+        return band;
+    }
     let outline = effects::stroke::line_outline(line, st, width, fine);
     let mut flat = BezPath::new();
     // Keep upstream's per-curve work cap for untrusted or extreme coordinates.
     vectorcraft_geom::flatten(outline.iter(), fine, |el| flat.push(el));
     flat
+}
+
+/// The lines a thin stroke's curves are drawn with lie within about this share of its width of the
+/// curve, before their ends are moved out ([`draw_lines`]).
+const THIN_CHORD: f64 = 1.0 / 6.0;
+/// Where two lines of a thin stroke meet at an angle whose sine is at most this, and turn by less
+/// than a right angle, [`thin_band`] offsets both sides to where the two lines' offsets cross,
+/// whatever the stroke's join.
+const THIN_SMOOTH: f64 = 0.8;
+
+/// `line` with all its curves drawn as lines within about [`THIN_CHORD`] of `width` of them, for a
+/// stroke `st` narrower than four raster tolerances ([`outline`]). `None` for a stroke with a width
+/// profile or dashes, for a line with no curves, and when a curve can't be drawn as lines
+/// ([`lines`]).
+fn thin_line(line: &BezPath, st: &StrokeLayer, width: f64) -> Option<BezPath> {
+    if st.profile.is_some() || st.dash.is_some() || !(width > 0.0 && width.is_finite()) {
+        return None;
+    }
+    let lines = lines(line, 0.0, width * THIN_CHORD)?;
+    lines.elements().iter().all(|el| !matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))).then_some(lines)
+}
+
+/// The outline of stroke `st` at `width` along `lines`, a path of lines only ([`thin_line`]), to fill
+/// with the non-zero rule. Each side of each line is offset by half the width. Where two lines meet
+/// at a small angle ([`THIN_SMOOTH`]) both sides go to where the offsets cross; elsewhere the
+/// stroke's join is drawn, and an open subpath ends in the stroke's caps, with round parts drawn as
+/// lines within `fine` of their arcs. `None` when a subpath has fewer than two distinct points or a
+/// point that isn't finite, or is closed and no wider or taller than the stroke: those take
+/// [`effects::stroke::line_outline`].
+fn thin_band(lines: &BezPath, st: &StrokeLayer, width: f64, fine: f64) -> Option<BezPath> {
+    let h = width / 2.0;
+    // The angle between two points of an arc of radius `h` drawn as lines within `fine` of it.
+    let step = 2.0 * (1.0 - (fine / h).min(1.0)).acos().max(1e-3);
+    let mut out = BezPath::new();
+    let mut pts: Vec<Point> = Vec::new();
+    let mut closed = false;
+    let flush = |pts: &mut Vec<Point>, closed: bool, out: &mut BezPath| -> Option<()> {
+        if pts.is_empty() {
+            return Some(());
+        }
+        if closed && pts.len() > 1 && pts.first() == pts.last() {
+            pts.pop();
+        }
+        if pts.len() < 2 || !pts.iter().all(|p| p.is_finite()) {
+            return None;
+        }
+        if closed {
+            let (lo, hi) =
+                pts.iter().fold((pts[0], pts[0]), |(lo, hi), p| (Point::new(lo.x.min(p.x), lo.y.min(p.y)), Point::new(hi.x.max(p.x), hi.y.max(p.y))));
+            if (hi.x - lo.x).min(hi.y - lo.y) <= width {
+                return None;
+            }
+        }
+        band_sub(out, pts, closed, st, h, step);
+        pts.clear();
+        Some(())
+    };
+    for el in lines.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                flush(&mut pts, closed, &mut out)?;
+                closed = false;
+                pts.push(p);
+            }
+            PathEl::LineTo(p) => {
+                if pts.last() != Some(&p) {
+                    pts.push(p);
+                }
+            }
+            PathEl::ClosePath => closed = true,
+            PathEl::QuadTo(..) | PathEl::CurveTo(..) => return None,
+        }
+    }
+    flush(&mut pts, closed, &mut out)?;
+    Some(out)
+}
+
+/// Adds the outline of one subpath with the distinct points `pts` (at least two, the last not
+/// repeating the first when `closed`) to `out`: for an open subpath one contour, its left side,
+/// the end cap, its right side backward and the start cap; for a closed one its left side and its
+/// right side backward, as two contours. `h` is half the width and `step` the angle between the
+/// points of a round join or cap.
+fn band_sub(out: &mut BezPath, pts: &[Point], closed: bool, st: &StrokeLayer, h: f64, step: f64) {
+    use vectorcraft_doc::{LineCap, LineJoin};
+    let n = pts.len();
+    let chords = if closed { n } else { n - 1 };
+    // The direction of line `i` (from point `i` to the next) as a unit vector, and its normal.
+    let dir = |i: usize| (pts[(i + 1) % n] - pts[i % n]).normalize();
+    let norm = |u: Vec2| Vec2::new(-u.y, u.x);
+    // Points on an arc of radius `h` around `c` from `from` to `to` (both of length `h`), turning
+    // by `angle` (positive: from `from` toward its normal), without its first point.
+    let arc = |side: &mut Vec<Point>, c: Point, from: Vec2, angle: f64| {
+        let k = (angle.abs() / step).ceil().max(1.0) as usize;
+        for j in 1..=k {
+            let a = angle * j as f64 / k as f64;
+            let (s, co) = a.sin_cos();
+            side.push(c + Vec2::new(from.x * co - from.y * s, from.x * s + from.y * co));
+        }
+    };
+    let (mut left, mut right) = (Vec::with_capacity(n + 2), Vec::with_capacity(n + 2));
+    let join = |left: &mut Vec<Point>, right: &mut Vec<Point>, p: Point, ua: Vec2, ub: Vec2| {
+        let (na, nb) = (norm(ua) * h, norm(ub) * h);
+        let (cross, dot) = (ua.cross(ub), ua.dot(ub));
+        // Where the offsets of the two lines cross, on the right side; the left one is opposite.
+        let miter = (na + nb) / (1.0 + dot);
+        if dot > 0.0 && cross.abs() <= THIN_SMOOTH {
+            left.push(p - miter);
+            right.push(p + miter);
+            return;
+        }
+        // The outer side of the turn: the left side when the path turns toward its normal.
+        let (outer, inner, sign) = if cross > 0.0 { (left, right, -1.0) } else { (right, left, 1.0) };
+        inner.push(p - na * sign);
+        inner.push(p);
+        inner.push(p - nb * sign);
+        outer.push(p + na * sign);
+        match st.join {
+            LineJoin::Miter if 2.0 < (1.0 + dot) * st.miter_limit.powi(2) => outer.push(p + miter * sign),
+            LineJoin::Round => arc(outer, p, na * sign, cross.atan2(dot)),
+            LineJoin::Miter | LineJoin::Bevel => {}
+        }
+        outer.push(p + nb * sign);
+    };
+    if closed {
+        for (i, &p) in pts.iter().enumerate() {
+            join(&mut left, &mut right, p, dir(i + n - 1), dir(i));
+        }
+        contour(out, left.iter().copied());
+        contour(out, right.iter().rev().copied());
+        return;
+    }
+    let (first, last) = (dir(0), dir(chords - 1));
+    let square = |u: Vec2| if st.cap == LineCap::Square { u * h } else { Vec2::ZERO };
+    left.push(pts[0] - norm(first) * h - square(first));
+    right.push(pts[0] + norm(first) * h - square(first));
+    for (i, &p) in pts.iter().enumerate().take(chords).skip(1) {
+        join(&mut left, &mut right, p, dir(i - 1), dir(i));
+    }
+    let end = pts[n - 1];
+    left.push(end - norm(last) * h + square(last));
+    right.push(end + norm(last) * h + square(last));
+    let mut ring = left;
+    if st.cap == LineCap::Round {
+        arc(&mut ring, end, -norm(last) * h, std::f64::consts::PI);
+        ring.pop();
+    }
+    ring.extend(right.iter().rev().copied());
+    if st.cap == LineCap::Round {
+        arc(&mut ring, pts[0], norm(first) * h, std::f64::consts::PI);
+        ring.pop();
+    }
+    contour(out, ring.into_iter());
+}
+
+/// Adds the closed contour through `pts` to `out`.
+fn contour(out: &mut BezPath, mut pts: impl Iterator<Item = Point>) {
+    if let Some(p) = pts.next() {
+        out.move_to(p);
+        for p in pts {
+            out.line_to(p);
+        }
+        out.close_path();
+    }
 }
 
 /// Strokes at least this many tolerances wide (8 device pixels at a tolerance of 0.25 px) have
@@ -63,7 +233,7 @@ pub(crate) fn wide(outline: BezPath, width: f64, tol: f64) -> BezPath {
     if !(tol > 0.0 && tol.is_finite() && width >= tol * WIDE) {
         return outline;
     }
-    lines(&outline, tol).unwrap_or(outline)
+    lines(&outline, tol * SPAN, tol * CHORD).unwrap_or(outline)
 }
 
 /// One subpath: where it starts, its segments, each with the most steps it is drawn with as lines
@@ -74,11 +244,11 @@ struct Sub {
     closed: bool,
 }
 
-/// `path` with its long curves drawn as lines ([`wide`]); `None` when it has no long curve, would
+/// `path` with its curves whose control points span at least `span` across or down drawn as lines
+/// within about `chord` of them ([`wide`], [`thin_line`]); `None` when it has no such curve, would
 /// take more than [`MAX_LINES`] lines, or does not start each subpath with a move.
-fn lines(path: &BezPath, tol: f64) -> Option<BezPath> {
-    let chord = tol * CHORD;
-    let subs = subpaths(path.elements(), tol, chord)?;
+fn lines(path: &BezPath, span: f64, chord: f64) -> Option<BezPath> {
+    let subs = subpaths(path.elements(), span, chord)?;
     let mut total = 0usize;
     for (_, steps) in subs.iter().flat_map(|s| &s.segs) {
         if *steps > 0 {
@@ -98,7 +268,7 @@ fn lines(path: &BezPath, tol: f64) -> Option<BezPath> {
 /// The subpaths of `els`, each segment with its steps ([`steps`]). A close adds a line back to the
 /// start when the subpath ends elsewhere. `None` when a segment comes before any move or after a
 /// close without a move.
-fn subpaths(els: &[PathEl], tol: f64, chord: f64) -> Option<Vec<Sub>> {
+fn subpaths(els: &[PathEl], span: f64, chord: f64) -> Option<Vec<Sub>> {
     let mut subs: Vec<Sub> = Vec::new();
     for el in els {
         if let PathEl::MoveTo(p) = *el {
@@ -122,7 +292,7 @@ fn subpaths(els: &[PathEl], tol: f64, chord: f64) -> Option<Vec<Sub>> {
                 continue;
             }
         };
-        sub.segs.push((seg, steps(seg, tol, chord)));
+        sub.segs.push((seg, steps(seg, span, chord)));
     }
     Some(subs)
 }
@@ -137,10 +307,10 @@ fn cubic(seg: PathSeg) -> Option<CubicBez> {
 }
 
 /// How many equal steps of its parameter keep the chords of curve `seg` within `chord` of it (by
-/// the second differences of its control points), when its control points span at least [`SPAN`]
-/// times `tol`; 0 for a line, a shorter curve, a curve with a point that isn't finite, and a curve
-/// that would take more than [`MAX_LINES`] steps.
-fn steps(seg: PathSeg, tol: f64, chord: f64) -> usize {
+/// the second differences of its control points), when its control points span at least `min`
+/// across or down; 0 for a line, a shorter curve, a curve with a point that isn't finite, and a
+/// curve that would take more than [`MAX_LINES`] steps.
+fn steps(seg: PathSeg, min: f64, chord: f64) -> usize {
     let Some(c) = cubic(seg) else { return 0 };
     let pts = [c.p0, c.p1, c.p2, c.p3];
     if !pts.iter().all(|p| p.is_finite()) {
@@ -150,7 +320,7 @@ fn steps(seg: PathSeg, tol: f64, chord: f64) -> usize {
         (Point::new(lo.x.min(p.x), lo.y.min(p.y)), Point::new(hi.x.max(p.x), hi.y.max(p.y)))
     });
     let span = (hi.x - lo.x).max(hi.y - lo.y);
-    if !span.is_finite() || span < tol * SPAN {
+    if !span.is_finite() || span < min {
         return 0;
     }
     let second = |a: Point, b: Point, c: Point| (a.to_vec2() - b.to_vec2() * 2.0 + c.to_vec2()).hypot();
@@ -175,13 +345,19 @@ fn end_tangent(c: &CubicBez) -> Option<Vec2> {
 /// How many pieces of a curve [`params`] measures its bending on.
 const SAMPLES: usize = 32;
 
+/// A chord whose curve lies more than this many times `chord` from it ([`off_chord`]) is drawn with
+/// more steps ([`params`]).
+const FIT: f64 = 2.0;
+
 /// The parameters curve `c` has its line ends at, and whether its first and its last step are
 /// halves. Each step holds an equal share of the curve's bending (the integral of the square root
 /// of its curvature along it), and there are as many as keep each chord within about `chord` of the
-/// curve, at most `most` (its equal steps, [`steps`]). The steps are equal when the bending can't
-/// be measured (a cusp, or a point that isn't finite) or is 0. The first or last step is halved
-/// when that end stays on the curve (`pin_start`, `pin_end`); a curve of one step is then drawn
-/// in two halves.
+/// curve, at most `most` (its equal steps, [`steps`]). When the curve between two line ends lies
+/// more than [`FIT`] times `chord` from their chord ([`off_chord`]), as where a curve turns back
+/// within a step, the count doubles, up to `most`; when `most` such steps still don't fit, the
+/// steps are equal. The steps are also equal when the bending can't be measured (a cusp, or a point
+/// that isn't finite) or is 0. The first or last step is halved when that end stays on the curve
+/// (`pin_start`, `pin_end`); a curve of one step is then drawn in two halves.
 fn params(c: &CubicBez, most: usize, chord: f64, pin_start: bool, pin_end: bool) -> (Vec<f64>, (bool, bool)) {
     let (d1, d2) = (c.deriv(), c.deriv().deriv());
     let bend = |u: f64| {
@@ -197,39 +373,109 @@ fn params(c: &CubicBez, most: usize, chord: f64, pin_start: bool, pin_end: bool)
     }
     let total = sums[SAMPLES];
     let most = most.max(1);
-    let n = if total.is_finite() && total > 0.0 { ((total / SAMPLES as f64 / (8.0 * chord).sqrt()).ceil() as usize).clamp(1, most) } else { most };
     // The parameter at which a share `s` (0 to 1) of the bending lies before it.
     let at = |s: f64| -> f64 {
-        if !(total.is_finite() && total > 0.0) {
-            return s;
-        }
         let want = s * total;
         let j = sums.partition_point(|&x| x <= want).clamp(1, SAMPLES);
         let (lo, hi) = (sums[j - 1], sums[j]);
         let part = if hi > lo { ((want - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
         (j as f64 - 1.0 + part) / SAMPLES as f64
     };
-    if n == 1 && (pin_start || pin_end) {
-        return (vec![0.0, at(0.5), 1.0], (true, true));
+    // The line ends of `n` steps, each holding a share `step(s)` of the curve.
+    let cut = |n: usize, step: &dyn Fn(f64) -> f64| -> (Vec<f64>, (bool, bool)) {
+        if n == 1 && (pin_start || pin_end) {
+            return (vec![0.0, step(0.5), 1.0], (true, true));
+        }
+        let h = 1.0 / n as f64;
+        let mut t = Vec::with_capacity(n + 3);
+        t.push(0.0);
+        if pin_start {
+            t.push(step(h / 2.0));
+        }
+        t.extend((1..n).map(|k| step(k as f64 * h)));
+        if pin_end {
+            t.push(step(1.0 - h / 2.0));
+        }
+        t.push(1.0);
+        (t, (pin_start, pin_end))
+    };
+    if total.is_finite() && total > 0.0 {
+        let mut n = ((total / SAMPLES as f64 / (8.0 * chord).sqrt()).ceil() as usize).clamp(1, most);
+        loop {
+            let fit = cut(n, &at);
+            if fit.0.windows(2).all(|w| off_chord(c, w[0], w[1]) <= FIT * chord) {
+                return fit;
+            }
+            if n >= most {
+                break;
+            }
+            n = n.saturating_mul(2).min(most);
+        }
     }
-    let h = 1.0 / n as f64;
-    let mut t = Vec::with_capacity(n + 3);
-    t.push(0.0);
-    if pin_start {
-        t.push(at(h / 2.0));
+    cut(most, &|s| s)
+}
+
+/// How far curve `c` between parameters `a` and `b` lies from the chord between its points there:
+/// the farthest it lies to either side of the chord's line, or before the chord's start or past its
+/// end along it. For a chord of no length, the farthest the curve's control points between `a` and
+/// `b` lie from it.
+fn off_chord(c: &CubicBez, a: f64, b: f64) -> f64 {
+    let (p, q) = (c.eval(a), c.eval(b));
+    let along = q - p;
+    let len = along.hypot();
+    if !(len > 0.0 && len.is_finite()) {
+        let s = c.subsegment(a..b);
+        return [s.p1, s.p2, s.p3].iter().map(|x| (*x - p).hypot()).fold(0.0, f64::max);
     }
-    t.extend((1..n).map(|k| at(k as f64 * h)));
-    if pin_end {
-        t.push(at(1.0 - h / 2.0));
+    let u = along / len;
+    // The derivative, t² k2 + t k1 + k0.
+    let d = c.deriv();
+    let (k2, k1, k0) = (d.p0.to_vec2() - d.p1.to_vec2() * 2.0 + d.p2.to_vec2(), (d.p1 - d.p0) * 2.0, d.p0.to_vec2());
+    let mut far: f64 = 0.0;
+    // Where the curve moves along the chord's line or across it, its distance across it or its
+    // position along it is largest or smallest.
+    for (a2, a1, a0) in [(k2.cross(u), k1.cross(u), k0.cross(u)), (k2.dot(u), k1.dot(u), k0.dot(u))] {
+        for t in roots(a2, a1, a0) {
+            if t > a && t < b {
+                let v = c.eval(t) - p;
+                let ahead = v.dot(u);
+                far = far.max(v.cross(u).abs()).max(-ahead).max(ahead - len);
+            }
+        }
     }
-    t.push(1.0);
-    (t, (pin_start, pin_end))
+    far
+}
+
+/// The real roots of `a2 t² + a1 t + a0`, with NaN in place of a root that doesn't exist (none when
+/// every coefficient is 0).
+fn roots(a2: f64, a1: f64, a0: f64) -> [f64; 2] {
+    if a2 == 0.0 {
+        return [-a0 / a1, f64::NAN];
+    }
+    let disc = a1 * a1 - 4.0 * a2 * a0;
+    if disc < 0.0 {
+        return [f64::NAN; 2];
+    }
+    // The root that adds two numbers of the same sign, and the other from their product.
+    let r = -(a1 + a1.signum() * disc.sqrt()) / 2.0;
+    if r == 0.0 {
+        return [0.0, f64::NAN];
+    }
+    [r / a2, a0 / r]
 }
 
 /// How far the curve `c` lies from the chord between parameters `a` and `b`, at its parameter
-/// midway: the curve's point there minus the chord's middle.
+/// midway: the part across the chord of the curve's point there minus the chord's middle. A chord
+/// of no length keeps the whole difference.
 fn bulge(c: &CubicBez, a: f64, b: f64) -> Vec2 {
-    c.eval((a + b) / 2.0) - c.eval(a).midpoint(c.eval(b))
+    let (p, q) = (c.eval(a), c.eval(b));
+    let gap = c.eval((a + b) / 2.0) - p.midpoint(q);
+    let along = q - p;
+    let len2 = along.hypot2();
+    if !(len2 > 0.0 && len2.is_finite()) {
+        return gap;
+    }
+    gap - along * (gap.dot(along) / len2)
 }
 
 /// A curve of a subpath drawn as lines: the curve, its line ends' parameters, whether its first and

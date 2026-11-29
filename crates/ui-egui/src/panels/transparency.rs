@@ -7,13 +7,15 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use craft::behavior::EditPolicy;
 use craft::behavior::IconId;
 use craft::behavior::Mixed;
 use craft::behavior::item_source::keyed;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, FieldLayout, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
+use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, RowEvent, ThumbSize, ThumbTarget};
 use craft::ui::menu::PanelRow;
@@ -245,16 +247,20 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let entries = blend_entries();
     let mut opacity = None;
     Row::new().show(ui, |ui, _| {
-        Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend), &entries).enabled(has).show(ui);
-        opacity = Some(
-            NumberField::new(tl!("Opacity"), Bind::given(op.map(|o| f64::from(o) * 100.0)))
-                .unit_kind(UnitKind::Percent)
-                .range(0.0..=100.0)
-                .popup_slider(0.0..=100.0)
-                .enabled(has)
-                .show(ui)
-                .edit,
-        );
+        Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend).policy(EditPolicy::OnCommit), &entries).enabled(has).show(ui);
+        opacity = Field::new(tl!("Opacity"))
+            .layout(FieldLayout::Line)
+            .sizing(Sizing::Content)
+            .show(ui, |ui, _| {
+                NumberField::new(tl!("Opacity"), Bind::given(op.map(|o| f64::from(o) * 100.0)))
+                    .unit_kind(UnitKind::Percent)
+                    .range(0.0..=100.0)
+                    .popup_slider(0.0..=100.0)
+                    .enabled(has)
+                    .show(ui)
+                    .edit
+            })
+            .inner;
     });
     if let (Mixed::Same(b), true) = (&shown_blend, shown_blend != blend_before) {
         app.run("transparency.set", json!({"blend": b.label()})).ok();
@@ -493,6 +499,16 @@ mod tests {
     }
 
     #[test]
+    fn opacity_field_has_a_visible_label_before_it() {
+        let mut app = new_app();
+        run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+        let panel = Panel::new(app, show);
+        let field = panel.rect_role("Opacity", Role::SPIN_BUTTON);
+        let labels: Vec<_> = panel.texts().into_iter().filter(|(t, r)| t.trim_end_matches(':') == "Opacity" && r.right() <= field.left()).collect();
+        assert_eq!(labels.len(), 1, "one Opacity label painted before the field at {field:?}: {:?}", panel.texts());
+    }
+
+    #[test]
     fn panel_in_mask_editing_mode_shows_and_edits_the_masked_object() {
         let mut app = new_app();
         let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap();
@@ -691,5 +707,35 @@ mod tests {
         let undone = undone.expect("the object after Undo");
         assert_eq!((info.opacity, undone.opacity), (Some(100.0), 1.0));
         assert!(Arc::ptr_eq(&undone, &held(&app, n.id)), "the node Undo put back");
+    }
+
+    #[test]
+    fn a_highlighted_blend_mode_applies_only_once_it_is_chosen() {
+        use egui::{Key, Modifiers};
+
+        let mut app = new_app();
+        let id = run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [id]}));
+        let mut panel = Panel::new(app, show);
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            (app.session.transparency_info().blend, app.session.active().unwrap().history.undo.len())
+        };
+        let before = state(&panel);
+        assert_eq!(before.0, Some(vectorcraft_color::BlendMode::Normal));
+        panel.click_role("Blend Mode", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "a highlighted blend mode changes nothing");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "Escape leaves the blend mode as it was");
+        panel.click_role("Blend Mode", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        let (blend, undo) = state(&panel);
+        assert_ne!(blend, before.0, "Enter applies the blend mode");
+        assert_eq!(undo, before.1 + 1, "the choice is one undo step");
     }
 }
