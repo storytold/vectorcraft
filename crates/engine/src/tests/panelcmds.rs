@@ -475,6 +475,38 @@ fn duplicate_artboard_copies_its_art() {
     assert_eq!(ids(&s.execute("artboard.duplicate", &json!({"index": 0, "art": true})).unwrap()["ids"]).len(), 1);
 }
 
+#[test]
+fn duplicate_artboard_and_alt_drag_copy_artwork_larger_than_artboard() {
+    let mut s = session();
+    // Default artboard is 800x600 at (0, 0).
+    // An oversized background (900x700 centered at (400, 300), hanging 50pt off all 4 edges, #4479).
+    let bg = s.execute("shape.rectangle", &json!({"x": -50, "y": -50, "width": 900, "height": 700})).unwrap();
+    let bg_id = bg["id"].as_u64().unwrap();
+    // An oversized banner across the artboard with overhang (900x100 at x: -50, y: 100).
+    let banner = s.execute("shape.rectangle", &json!({"x": -50, "y": 100, "width": 900, "height": 100})).unwrap();
+    let banner_id = banner["id"].as_u64().unwrap();
+
+    // 1. Menu duplication (artboard.duplicate with art: true).
+    let dup = s.execute("artboard.duplicate", &json!({"index": 0, "art": true})).unwrap();
+    let dup_copies = ids(&dup["ids"]);
+    assert_eq!(dup_copies.len(), 2, "copies both oversized background and banner artwork: {dup_copies:?}");
+    assert!(!dup_copies.contains(&bg_id) && !dup_copies.contains(&banner_id));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // 2. Alt-drag with Artboard tool (artboard.move with copy: true and moveArt: true).
+    let alt_drag = s.execute("artboard.move", &json!({"index": 0, "dx": 1000, "dy": 0, "copy": true, "moveArt": true})).unwrap();
+    let alt_copies = ids(&alt_drag["moved"]);
+    assert_eq!(alt_copies.len(), 2, "Alt-drag copies both oversized background and banner artwork: {alt_copies:?}");
+    assert!(!alt_copies.contains(&bg_id) && !alt_copies.contains(&banner_id));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // 3. Move artboard with Artboard tool / command (artboard.move with moveArt: true).
+    // Under strict containment (#890 / #1295), overhanging art stays behind during plain move.
+    let moved = s.execute("artboard.move", &json!({"index": 0, "dx": 200, "dy": 100, "moveArt": true})).unwrap();
+    let moved_ids = ids(&moved["moved"]);
+    assert_eq!(moved_ids.len(), 0, "move leaves overhanging artwork behind: {moved_ids:?}");
+}
+
 /// New Artboard and Artboard Options trim the name they are given, as the Artboards panel's rename
 /// does, and a blank name gives the artboard its default name, Artboard N for the Nth artboard.
 #[test]
@@ -492,9 +524,11 @@ fn new_and_renamed_artboards_trim_their_names() {
     assert_eq!(names(&s), ["Back", "Artboard 2", "Artboard 3", "Artboard 4"]);
 }
 
-/// Duplicate, Copy and Cut Artboard and Move Artboard Up/Down fail with `no such artboard` on an
-/// `index` that names no artboard (past the last, negative, fractional, a string or null), and the
-/// artboards, the art and the clipboard stay as they were.
+/// Duplicate, Copy and Cut Artboard and Move Artboard Up/Down fail with `no such artboard` on a
+/// whole-number `index` past the last artboard, with "`index` must be a whole number" on one that
+/// is negative, fractional, a string, true or a list, and with `missing index` on a null one,
+/// instead of acting on the Artboard tool's active artboard. The artboards, the art and the
+/// clipboard stay as they were.
 #[test]
 fn artboard_copies_refuse_an_index_that_names_no_artboard() {
     let mut s = session();
@@ -502,15 +536,111 @@ fn artboard_copies_refuse_an_index_that_names_no_artboard() {
     s.execute("artboard.new", &json!({})).unwrap();
     s.set_tool_options(Some("artboard"), json!({"active": 1}).as_object().unwrap());
     let (was, n) = (boards(&s), s.doc().unwrap().history.undo.len());
-    for index in [json!(99), json!(-1), json!(1.5), json!("1"), serde_json::Value::Null] {
+    let not_whole = Some("`index` must be a whole number");
+    let cases = [
+        (json!(99), None),
+        (json!(u64::MAX), None),
+        (json!(-1), not_whole),
+        (json!(1.5), not_whole),
+        (json!("1"), not_whole),
+        (json!(true), not_whole),
+        (json!([1]), not_whole),
+        (serde_json::Value::Null, Some("missing index")),
+    ];
+    for (index, error) in cases {
         for cmd in ["artboard.duplicate", "artboard.copy", "artboard.cut", "artboard.reorder"] {
             let p = if cmd == "artboard.reorder" { json!({"index": index, "to": 0}) } else { json!({"index": index}) };
-            assert_eq!(s.execute(cmd, &p).unwrap_err().to_string(), "no such artboard", "{cmd} {p}");
+            let want = error.map_or_else(|| "no such artboard".to_string(), |e| format!("invalid parameters for `{cmd}`: {e}"));
+            assert_eq!(s.execute(cmd, &p).unwrap_err().to_string(), want, "{cmd} {p}");
         }
     }
     let st = s.doc().unwrap();
     assert_eq!((boards(&s), st.doc.layers[0].children().unwrap().len(), st.history.undo.len()), (was, 1, n));
     assert!(s.clipboard.nodes.is_empty() && s.clipboard.artboards.is_empty(), "nothing copied");
+}
+
+/// The artboard commands that take `indices` (and `selectedArtboards`, a replay of the journal)
+/// name the fault: a value that is not a list, an empty list and a list with an entry that is not a
+/// whole number each have their own message naming the key, and a whole number past the last
+/// artboard is `no such artboard`, also when another entry is malformed after it. The artboards,
+/// the art, the undo history and the clipboard stay as they were.
+#[test]
+fn artboard_lists_name_the_fault_and_the_key() {
+    let mut s = session();
+    rect(&mut s);
+    s.execute("artboard.new", &json!({})).unwrap();
+    let (was, n) = (boards(&s), s.doc().unwrap().history.undo.len());
+    let cmds = [
+        ("artboard.duplicate", json!({})),
+        ("artboard.copy", json!({})),
+        ("artboard.cut", json!({})),
+        ("artboard.rename", json!({"name": "A"})),
+        ("artboard.switchOrientation", json!({})),
+        ("artboard.delete", json!({})),
+        ("artboard.fitToArt", json!({})),
+        ("artboard.move", json!({"dx": 10, "dy": 0})),
+        ("artboard.align", json!({"horizontal": "left"})),
+    ];
+    for key in ["indices", "selectedArtboards"] {
+        let cases = [
+            (json!(null), format!("`{key}` must be a list of artboard indices")),
+            (json!(1), format!("`{key}` must be a list of artboard indices")),
+            (json!("0,1"), format!("`{key}` must be a list of artboard indices")),
+            (json!([]), format!("`{key}` must be a non-empty list of artboard indices")),
+            (json!([0, -1]), format!("`{key}` must contain whole numbers")),
+            (json!([0, 1.5]), format!("`{key}` must contain whole numbers")),
+            (json!(["1"]), format!("`{key}` must contain whole numbers")),
+            (json!([null]), format!("`{key}` must contain whole numbers")),
+            (json!([9, "1"]), format!("`{key}` must contain whole numbers")),
+            (json!([0, 9]), "no such artboard".to_string()),
+        ];
+        for (cmd, base) in &cmds {
+            if key == "selectedArtboards" && matches!(*cmd, "artboard.delete" | "artboard.fitToArt" | "artboard.move") {
+                continue;
+            }
+            for (value, want) in &cases {
+                let mut p = base.clone();
+                p[key] = value.clone();
+                let want = if want.starts_with('`') { format!("invalid parameters for `{cmd}`: {want}") } else { want.clone() };
+                assert_eq!(s.execute(cmd, &p).unwrap_err().to_string(), want, "{cmd} {p}");
+            }
+        }
+    }
+    let st = s.doc().unwrap();
+    assert_eq!((boards(&s), st.doc.layers[0].children().unwrap().len(), st.history.undo.len()), (was, 1, n));
+    assert!(s.clipboard.nodes.is_empty() && s.clipboard.artboards.is_empty(), "nothing copied");
+}
+
+/// Align, Distribute and Distribute Spacing for artboards name the key that holds a malformed
+/// artboard to align to (`artboard` or `activeArtboard`), not `index`; a null one is left out, and
+/// a whole number past the last artboard is `no such artboard`.
+#[test]
+fn artboard_align_names_the_key_of_a_malformed_reference() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({})).unwrap();
+    s.execute("artboard.new", &json!({})).unwrap();
+    let cmds = [
+        ("artboard.align", json!({"indices": [0, 1, 2], "horizontal": "left", "to": "artboard"})),
+        ("artboard.distribute", json!({"indices": [0, 1, 2], "horizontal": "left", "to": "artboard"})),
+        ("artboard.distributeSpacing", json!({"indices": [0, 1, 2], "to": "artboard"})),
+    ];
+    for (cmd, base) in &cmds {
+        for key in ["artboard", "activeArtboard"] {
+            let (was, n) = (boards(&s), s.doc().unwrap().history.undo.len());
+            for value in [json!(-1), json!(1.5), json!("1"), json!(true)] {
+                let mut p = base.clone();
+                p[key] = value;
+                let want = format!("invalid parameters for `{cmd}`: `{key}` must be a whole number");
+                assert_eq!(s.execute(cmd, &p).unwrap_err().to_string(), want, "{cmd} {p}");
+            }
+            let mut p = base.clone();
+            p[key] = json!(9);
+            assert_eq!(s.execute(cmd, &p).unwrap_err().to_string(), "no such artboard", "{cmd} {p}");
+            assert_eq!((boards(&s), s.doc().unwrap().history.undo.len()), (was, n), "{cmd} {key}: nothing moved");
+            p[key] = json!(null);
+            s.execute(cmd, &p).unwrap();
+        }
+    }
 }
 
 /// Artboard Options, Move Artboard, Duplicate Artboards, Copy Artboard and Cut Artboard refuse an
@@ -867,6 +997,21 @@ fn a_locked_artboard_protects_the_art_on_it() {
     s.execute("select.all", &json!({})).unwrap();
     let tile = selected(&s);
     assert!(!tile.is_empty() && !tile.contains(&a), "{tile:?}");
+}
+
+/// Art on a locked artboard stays unselected when `select.add` adds it after another object.
+#[test]
+fn art_on_a_locked_artboard_added_after_another_object_stays_unselected() {
+    let mut s = session();
+    let a = rect(&mut s);
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 200, "height": 200})).unwrap();
+    let b = NodeId(s.execute("shape.rectangle", &json!({"x": 1010, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    s.execute("artboard.setProps", &json!({"index": 1, "locked": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    for id in [a, b] {
+        s.execute("select.add", &json!({"ids": [id.0]})).unwrap();
+    }
+    assert_eq!(s.doc().unwrap().selection.objects, [a]);
 }
 
 /// New art on a locked artboard stays selected and editable until the selection leaves it: a
@@ -1622,6 +1767,35 @@ fn text_set_format() {
     s.execute("edit.undo", &json!({})).unwrap();
     let NodeKind::Text(t) = node(&s, id).kind else { panic!() };
     assert_eq!(t.para.composer, vectorcraft_doc::Composer::EveryLine);
+}
+
+/// `text.setFormat {composer}` takes the two Middle Eastern & South Asian and the two Standard
+/// composers, each per paragraph and one undo step; any other value is refused and names them all.
+#[test]
+fn text_set_format_takes_the_four_composers() {
+    use vectorcraft_doc::Composer;
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "One\nTwo"})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let composers = |s: &Session| {
+        let NodeKind::Text(t) = node(s, id).kind else { panic!() };
+        [t.para_at(0).composer, t.para_at(1).composer]
+    };
+    assert_eq!(composers(&s), [Composer::EveryLine; 2], "new type is ME&SA Every-line");
+    for (value, want) in [
+        ("singleLine", Composer::SingleLine),
+        ("standardSingleLine", Composer::StandardSingleLine),
+        ("standardEveryLine", Composer::StandardEveryLine),
+        ("everyLine", Composer::EveryLine),
+    ] {
+        s.execute("text.setFormat", &json!({"ids": [id.0], "composer": value, "start": 4, "end": 4})).unwrap();
+        assert_eq!(composers(&s), [Composer::EveryLine, want], "{value}: only the second paragraph");
+    }
+    s.execute("text.setFormat", &json!({"ids": [id.0], "composer": "standardEveryLine"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(composers(&s), [Composer::EveryLine; 2], "one undo step");
+    let e = s.execute("text.setFormat", &json!({"ids": [id.0], "composer": "standard"})).unwrap_err().to_string();
+    assert!(e.contains("standardSingleLine") && e.contains("standardEveryLine"), "{e}");
 }
 
 #[test]

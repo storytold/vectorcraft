@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::breaking::{Metrics, Pen, word_width};
+use super::breaking::{KinsokuRules, Metrics, Pen, word_width};
 use super::flow::line_indents;
 use super::{ParaStyle, SGlyph};
 use crate::composer::{Exhausted, Measure};
@@ -91,8 +91,9 @@ struct Placed<'r> {
 
 /// What a line's placement depends on: its first glyph, whether it is the paragraph's first line,
 /// the pen's cell, baselines, pending space, narrowest word without room and further spans, the
-/// span of the line above and whether the line is past the frame's end.
-type Key = (usize, bool, usize, Option<u64>, Option<u64>, u64, u64, Vec<[u64; 3]>, Option<u64>, bool);
+/// span of the line above, whether the line is past the frame's end, and what the further spans'
+/// band was placed below.
+type Key = (usize, bool, usize, Option<u64>, Option<u64>, u64, u64, Vec<[u64; 3]>, Option<u64>, bool, (Option<u64>, Option<u64>, u64));
 
 fn key(pos: usize, first: bool, pen: &Pen<'_>, span: Option<f64>, past: bool) -> Key {
     (
@@ -106,6 +107,7 @@ fn key(pos: usize, first: bool, pen: &Pen<'_>, span: Option<f64>, past: bool) ->
         pen.queued.iter().map(|&(b, x0, x1)| [b.to_bits(), x0.to_bits(), x1.to_bits()]).collect(),
         span.map(f64::to_bits),
         past,
+        (pen.above.prev.map(f64::to_bits), pen.above.next_top.map(f64::to_bits), pen.above.pending.to_bits()),
     )
 }
 
@@ -276,7 +278,7 @@ fn past_end<'r>(p: &Para<'_>, start: &Start<'r>) -> Option<Placed<'r>> {
 /// frame's end ([`past_end`]) when no frame cell has room for it.
 fn place<'r>(p: &Para<'_>, start: &Start<'r>, m: Metrics) -> Result<Option<Placed<'r>>, Exhausted> {
     let (ind_l, ind_r) = line_indents(p.para, start.first, p.mirror);
-    let word = word_width(p.sg, start.pos, p.line_end, p.para.kinsoku) - (p.start_credit)(start.pos);
+    let word = word_width(p.sg, start.pos, p.line_end, KinsokuRules::of(p.para), p.para.burasagari) - (p.start_credit)(start.pos);
     let mut pen = start.pen.clone();
     loop {
         match pen.place(m, ind_l, ind_r, word) {

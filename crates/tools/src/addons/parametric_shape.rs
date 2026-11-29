@@ -41,6 +41,7 @@ pub fn to_json(s: &ParametricShape) -> Value {
     json!({
         "kind": s.kind.id(), "center": [s.center.x, s.center.y], "width": s.width, "height": s.height,
         "rotation": s.rotation, "count": s.count, "a": s.a, "b": s.b, "radius": s.radius,
+        "sliceStart": s.slice_start, "sliceEnd": s.slice_end,
     })
 }
 
@@ -61,7 +62,16 @@ pub fn apply(mut s: ParametricShape, p: &Value) -> Result<ParametricShape, Strin
         let (x, y) = xy.ok_or("`center` must be [x, y]")?;
         s.center = Point::new(x, y);
     }
-    for (key, slot) in [("width", &mut s.width), ("height", &mut s.height), ("a", &mut s.a), ("b", &mut s.b), ("radius", &mut s.radius)] {
+    let slots = [
+        ("width", &mut s.width),
+        ("height", &mut s.height),
+        ("a", &mut s.a),
+        ("b", &mut s.b),
+        ("radius", &mut s.radius),
+        ("sliceStart", &mut s.slice_start),
+        ("sliceEnd", &mut s.slice_end),
+    ];
+    for (key, slot) in slots {
         if let Some(v) = num(key)? {
             *slot = v;
         }
@@ -326,7 +336,7 @@ impl Tool for ParametricShapeTool {
             self.hover(cx, ev.pos);
         }
         match ev.kind {
-            PointerKind::Move => vec![],
+            PointerKind::Move | PointerKind::TripleClick => vec![],
             PointerKind::Down => {
                 let tol = cx.point_tol();
                 let grip = selected(cx).and_then(|(id, s)| {
@@ -474,6 +484,32 @@ impl Tool for ParametricShapeTool {
         {
             self.next = s;
         }
+    }
+
+    /// The numbers [`Self::options`] shows, each as [`apply`] checks it; null is not a value.
+    fn check_option(&self, key: &str, v: &Value) -> Result<(), String> {
+        if self.options().get(key).is_none() {
+            return Err(crate::option_check::unknown(key));
+        }
+        if v.is_null() {
+            return Err(format!("`{key}` must not be null"));
+        }
+        apply(self.next, &json!({ key: v })).map(|_| ())
+    }
+
+    /// The options together, as [`apply`] takes them: a `kind` given with them sets the kind
+    /// first, and the other values are checked against that kind's ranges.
+    fn check_options(&self, values: &serde_json::Map<String, Value>) -> Result<(), String> {
+        let options = self.options();
+        for (key, v) in values {
+            if options.get(key).is_none() {
+                return Err(crate::option_check::unknown(key));
+            }
+            if v.is_null() {
+                return Err(format!("`{key}` must not be null"));
+            }
+        }
+        apply(self.next, &Value::Object(values.clone())).map(|_| ())
     }
 }
 
