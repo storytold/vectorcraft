@@ -5062,8 +5062,8 @@ already walks Image Trace. Short agent entry points:
   placed at that size, reflected across one axis or not, moves to whole points and goes back to them after every move;
   VectorCraft leaves a scaled, rotated (a half turn included) or sheared instance, and an instance in another symbol's
   art, where it is, snaps the art again after it is edited, and does not count
-  instances in `select.object.notAlignedToPixelGrid`; `alignToPixelGrid` alone with the value the symbol already has
-  adds no undo step),
+  instances in `select.object.notAlignedToPixelGrid`; values the symbol already has, `newName` included, do not change
+  the document or its revision and add no undo step),
   `symbol.place {name?, x?, y?}` (on top of the current layer; in Draw Behind directly below the bottommost selected
   object, beside the compound path that holds it, or at the bottom of the current layer with nothing selected, above
   a clipping path; `symbol.placeFromDocument` and `symbol.addFromLibrary` with `place` stack the instance the same
@@ -5073,7 +5073,8 @@ already walks Image Trace. Short agent entry points:
   undo step, and a symbol with the same name but other art or Symbol Options is added under a free name; an error
   when that document is no longer open; plug-ins cannot call it), `symbol.breakLink {ids?}` (the art keeps the instance's opacity mask and its bounding box, square after
   `object.resetBoundingBox`; a hidden or locked instance's
-  art stays hidden or locked and is not selected), `symbol.replace`,
+  art stays hidden or locked and is not selected), `symbol.replace` (instances that already show the symbol do not
+  change the document or its revision, and add no undo step),
   `symbol.update {name, ids?|id?, keepArt?: false}` (Redefine Symbol: the selection, or `ids`, becomes the symbol's art and an instance
   of it in one undo step; with `keepArt: true` the art stays ordinary art in its place, with its ids, and stays selected
   unless it is hidden or locked, and the result's `id` is null; a `keepArt` other than true or false is an error; art that holds an instance of the symbol (opacity masks included), directly or through the art
@@ -5179,7 +5180,9 @@ already walks Image Trace. Short agent entry points:
   `paint.setFill` and `paint.setStroke` (solid, none, gradient or pattern) and `paint.invert` and `paint.complement`
   on a solid color change that object's fill or stroke for this instance only when `ids`, `id` and `item` are omitted.
   `transparency.set` with opacity and/or blend does the same when `ids`, `id` and `item` are omitted; with `ids` or
-  `id` it edits those objects, so the instance's id changes the instance. `appearance.copyFrom` takes the source's
+  `id` it edits those objects, so the instance's id changes the instance. `transparency.info` without `ids` or `id`
+  reports that object's opacity and blend mode for this instance, with the instance's isolate and knockout values; with
+  the instance's id it reports the instance. `appearance.copyFrom` takes the source's
   fill and stroke (including a gradient or pattern) for this instance only when `ids` is omitted and `reverse`,
   `append` and `defaultsOnly` are false or omitted, and only for each paint the Eyedropper Options pick up and
   apply; a paint disabled in either tree stays as it was. With `ids`, and `reverse` false or omitted, it copies

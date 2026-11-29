@@ -532,14 +532,15 @@ fn labelled_controls(app: &mut VectorcraftApp) -> Vec<(String, egui::Rect)> {
         .collect()
 }
 
-/// The bounds of the control labelled `label` in `controls`, with or without a final colon.
+/// The bounds of the control labelled `label` in `controls`, with or without a final colon. A check box and the text of
+/// its label are two nodes with the same name side by side, so the bounds take in every node so named on the first
+/// one's line.
 fn control(controls: &[(String, egui::Rect)], label: &str) -> egui::Rect {
     let bare = |l: &str| l.trim_end_matches(':').to_string();
-    controls
-        .iter()
-        .find(|(l, _)| bare(l) == bare(label))
-        .map(|(_, r)| *r)
-        .unwrap_or_else(|| panic!("no control labelled {label:?} in {:?}", controls.iter().map(|(l, _)| l).collect::<Vec<_>>()))
+    let named: Vec<egui::Rect> = controls.iter().filter(|(l, _)| bare(l) == bare(label)).map(|(_, r)| *r).collect();
+    let first =
+        *named.first().unwrap_or_else(|| panic!("no control labelled {label:?} in {:?}", controls.iter().map(|(l, _)| l).collect::<Vec<_>>()));
+    named.iter().filter(|r| r.top() < first.bottom() && first.top() < r.bottom()).fold(first, |all, r| all.union(*r))
 }
 
 /// The All and Range radios stand right under the artboard check box, and EPS's Transparent and Opaque radios right

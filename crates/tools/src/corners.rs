@@ -25,8 +25,9 @@ use crate::{Action, Overlay, PointerEvent, ToolContext};
 pub const DIALOG: &str = "corners";
 
 /// Widgets sit at least this far inside their corner along each side of a right angle (screen px;
-/// √2 times it along the bisector, at any angle), further in once the radius is.
-const MIN_INSET_PX: f64 = 10.0;
+/// √2 times it along the bisector, at any angle), further in once the radius is. The canvas draws the
+/// widgets at the framework's `CornerWidgets::INSET`, which the UI's tests hold equal to this value.
+pub const MIN_INSET_PX: f64 = 10.0;
 /// Corners with a side shorter than this on screen (px) hide their widgets.
 const MIN_SIDE_PX: f64 = 3.0 * MIN_INSET_PX;
 
