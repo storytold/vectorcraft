@@ -30,6 +30,7 @@
 //! - A property the help pages list that is not mapped accepts the default its help page gives
 //!   and throws an error that says it is not available yet at any other value.
 //! - `fitToPage` set to true wins over the scale factors and the tiling mode.
+//!   With no scale or tiling assigned, false clears a base fit mode and preserves other base scaling modes.
 //! - With `printAllArtboards` set to false, `artboardRange` picks the artboards; without a range
 //!   every artboard prints. With `printAllArtboards` not assigned, an assigned `artboardRange`
 //!   replaces the range of the settings `print` starts from, which prints when those settings
@@ -241,7 +242,7 @@ const JOB: Class = Class {
     name: "PrintJobOptions",
     fields: &[
         f("artboardRange", Kind::Text, Start::Text("1-")),
-        kept("bitmapResolution", Kind::Number(0.0, f64::MAX), Start::Num(0.0)),
+        kept("bitmapResolution", Kind::Number(0.0, 1_000_000_000.0), Start::Num(0.0)),
         f("collate", Kind::Bool, Start::Bool(false)),
         f("copies", Kind::Whole(1, 999), Start::Num(1.0)),
         f(
@@ -286,11 +287,11 @@ const COORDINATE: Class = Class {
     fields: &[
         f("emulsion", Kind::Bool, Start::Bool(false)),
         f("fitToPage", Kind::Bool, Start::Bool(false)),
-        f("horizontalScale", Kind::Number(1.0, 10_000.0), Start::Num(100.0)),
+        f("horizontalScale", Kind::Number(1.0, MAX_PRINT_SCALE), Start::Num(100.0)),
         f("orientation", choice("PrintOrientation", PRINT_ORIENTATION, PRINT_ORIENTATION), Start::Member("PORTRAIT")),
         f("position", choice("PrintPosition", PRINT_POSITION, PRINT_POSITION), Start::Member("TRANSLATECENTER")),
         f("tiling", choice("PrintTiling", PRINT_TILING, PRINT_TILING), Start::Member("TILESINGLEFULLPAGE")),
-        f("verticalScale", Kind::Number(1.0, 10_000.0), Start::Num(100.0)),
+        f("verticalScale", Kind::Number(1.0, MAX_PRINT_SCALE), Start::Num(100.0)),
     ],
 };
 
@@ -506,6 +507,7 @@ fn property(link: &Link, class: usize, field: usize) -> HostMember {
 /// What a `PrintOptions` asks `file.print` for.
 #[derive(Default)]
 struct Job {
+    clear_fit: bool,
     preset: Option<String>,
     file: Option<Data>,
     level: Option<u64>,
@@ -724,11 +726,12 @@ fn map_coordinate(h: &Host, slot: usize, job: &mut Job) -> std::result::Result<(
         Some(t)
     } else if scaled {
         Some("custom")
-    } else if fit.is_some() || tiling.is_some() {
+    } else if tiling.is_some() {
         Some("none")
     } else {
         None
     };
+    job.clear_fit = fit == Some(false) && scaling.is_none();
     if let Some(scaling) = scaling {
         job.top.insert("scaling".into(), json!(scaling));
     }
@@ -896,20 +899,26 @@ fn doc_print(h: &Host, a: &[Data]) -> Answer {
 /// name (any case) and a paper by its id or label. An empty name, or one with a path separator or
 /// a control character, throws.
 fn check_names(h: &Host, doc: Doc, job: &mut Job) -> std::result::Result<(), HostError> {
-    let (count, saved_ignore) = with_doc(h, doc, |_, st| {
+    let (count, saved_ignore, saved_fit) = with_doc(h, doc, |_, st| {
         let mode = st.doc.print_setup.as_ref().and_then(|v| v.get("artboards")).and_then(Value::as_str);
-        (st.doc.artboards.len(), mode == Some("ignore"))
+        let fit = st.doc.print_setup.as_ref().and_then(|v| v.get("scaling")).and_then(Value::as_str) == Some("fit");
+        (st.doc.artboards.len(), mode == Some("ignore"), fit)
     });
     if let Some(range) = &job.range {
         vectorcraft_doc::range::parse_range(range, count).map_err(|e| HostError::Range(format!("PrintJobOptions.artboardRange: {e}")))?;
     }
     let s = h.session.borrow();
     let mut base_ignore = saved_ignore;
+    let mut base_fit = saved_fit;
     if let Some(name) = job.preset.take() {
         let n = plain_name("PrintOptions.printPreset", "print preset", &name)?;
         let preset = s.print_preset_settings(n).ok_or_else(|| no_such("PrintOptions.printPreset", "print preset", &name))?;
         base_ignore = matches!(preset.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
+        base_fit = matches!(preset.scaling, vectorcraft_pdf::PrintScaling::Fit);
         job.preset = Some(n.to_string());
+    }
+    if job.clear_fit && base_fit {
+        job.top.insert("scaling".into(), json!("none"));
     }
     // An assigned `printArea` prints by artboard when the base settings ignore the artboards: the
     // assigned `artboardRange` when there is one, otherwise every artboard.

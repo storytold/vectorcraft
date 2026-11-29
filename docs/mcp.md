@@ -3004,6 +3004,8 @@ other files through `$`:
   themselves, such as a path's fill, are not defined yet and read as `undefined`.
 - `Document.saveAs(file, options?)` runs `file.saveAs`, and the document then has the new file.
   `Document.exportFile(file, exportType, options?)` runs `document.export` and leaves the document's file as it is.
+  Each method sends command warnings to the Script Console with its name as the prefix: `Document.saveAs: `,
+  `Document.exportFile: ` or `app.open: `. Without options, `saveAs` selects the format from the supplied name before following a link.
   `app.open(file, documentColorSpace?, options?)` runs `document.open` and gives the new `Document`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Document/, https://ai-scripting.docsforadobe.dev/jsobjref/Application/).
   `file` is a `File`. `new IllustratorSaveOptions()`, `new EPSSaveOptions()` and `new PDFSaveOptions()` pick the
@@ -3073,14 +3075,16 @@ other files through `$`:
   from, which prints when those settings print a range. `print` starts from the preset's settings when `printPreset`
   is assigned, otherwise from the document's saved settings. When those settings ignore the artboards, an assigned
   `printArea` prints the artboards an assigned `artboardRange` names, or each artboard without a range. With one of
-  `horizontalScale` and `verticalScale` assigned, the other keeps its value in the settings `print` starts from. `print` throws before anything is written when an assigned `artboardRange` names an
+  `horizontalScale` and `verticalScale` assigned, the other keeps its value in the settings `print` starts from.
+  With no scale or tiling assigned, `fitToPage = false` clears a base fit mode and preserves other base scaling modes.
+  `print` throws before anything is written when an assigned `artboardRange` names an
   artboard the document does not have, also with `printAllArtboards` true, when `printPreset` or `flattenerPreset`
   is not a preset's name (any case), when `colorManagementOptions.name` is not an RGB or CMYK profile's name (any
   case), when `paperOptions.name` is not a paper `file.print` knows, or when it names a paper other than `custom`
   and `width` or `height` is assigned above 0. An assigned name that is empty or only spaces, or holds `/`, `\` or
   a control character (also at either end), throws too, and each checked name is sent without the spaces around it. `printerName` and `PPDName` take only `""`. A listed option that is not mapped, or a value that is not mapped such as
-  `PrintingBounds.ARTWORKBOUNDS`, `INRIPSEPARATION`, `PSLEVEL1` or a scale above 1000, throws an error that says it
-  is not available yet. Each value is checked when it is assigned: a wrong type, a number that is not finite or is
+  `PrintingBounds.ARTWORKBOUNDS`, `INRIPSEPARATION` or `PSLEVEL1`, throws an error that says it
+  is not available yet. Print scale factors must be from 1 to 1000 percent. Each value is checked when it is assigned: a wrong type, a number that is not finite or is
   out of range, a string longer than 4,096 bytes, an option object of the wrong class or from an earlier run, and a
   path given as a string all throw. A run makes at most 256 option objects. Each warning `file.print` gives goes to
   the Script Console as a line that starts with `Document.print: `. `vc.run` still cannot run `file.print` or

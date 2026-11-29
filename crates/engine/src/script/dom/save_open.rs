@@ -31,6 +31,7 @@
 //!   `PDFSaveOptions` option still at a new object's default keeps the preset's value.
 //! - `app.open(file, documentColorSpace?, options?)` takes `options` as a `PDFFileOptions` record:
 //!   an object with `pageToOpen` and `pDFCropToBox`, used for that call only.
+//! - Each method sends command warnings to the Script Console with its name as the prefix.
 //! - `app.userInteractionLevel` starts at `UserInteractionLevel.DISPLAYALERTS` in each run. The
 //!   commands a script runs never show a dialog, so the level does not change what they do, and it
 //!   never allows a file the script's grants do not.
@@ -580,8 +581,8 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
     let given_options = given(arg(a, 2)).filter(|d| !matches!(d, Data::Null));
     // Without options, a path ending in `.ai`, `.eps` or `.pdf` takes the defaults a new options
     // object of that format's class holds.
-    let extension = path.rsplit(['/', '\\']).next().and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase());
-    let by_extension = SAVE_CLASSES.iter().find(|(_, f)| Some(*f) == extension.as_deref()).map(|(c, _)| fresh(c));
+    let named_format = save_format_for_name(path, cfg!(windows)).map(|f| f.id);
+    let by_extension = SAVE_CLASSES.iter().find(|(_, f)| Some(*f) == named_format).map(|(c, _)| fresh(c));
     if let Some(o) = given_options.or(by_extension.as_ref()) {
         let name = typename(o);
         let Some((class, format)) = SAVE_CLASSES.iter().find(|(c, _)| Some(c.name) == name) else {
@@ -595,10 +596,28 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
             p.insert("options".into(), Value::Object(q));
         }
     }
+    if !p.contains_key("format") {
+        let format = named_format.unwrap_or_else(|| super::with_doc(h, doc, |_, st| st.format));
+        p.insert("format".into(), json!(format));
+    }
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
     p.insert("path".into(), json!(plain(real)));
-    exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "file.saveAs", &Value::Object(p))))?;
+    let result = exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "file.saveAs", &Value::Object(p))))?;
+    report_warnings(h, "Document.saveAs", &result);
     Ok(Data::Undefined)
+}
+
+fn save_format_for_name(path: &str, windows: bool) -> Option<&'static crate::cmd::fileio::Format> {
+    let name = if windows { path.rsplit(['/', '\\']).next() } else { path.rsplit('/').next() }.unwrap_or(path);
+    let name = if windows { name.trim_end_matches(['.', ' ']) } else { name };
+    // A name that is only a dot and an extension, such as `.pdf`, picks its format only for the
+    // `.ai`, `.eps` and `.pdf` options classes; any other name takes the usual extension rule.
+    match name.rsplit_once('.') {
+        Some(("", extension)) if SAVE_CLASSES.iter().any(|(_, f)| extension.eq_ignore_ascii_case(f)) => {
+            crate::cmd::fileio::format_for_name(&format!("x.{extension}"))
+        }
+        _ => crate::cmd::fileio::format_for_name(name),
+    }
 }
 
 /// `path` with the extension of `kind` added, unless its name already ends with one of them.
@@ -651,7 +670,8 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
     let named = with_extension(path, &kind, svgz);
     let real = h.disk.borrow().save_target(&named).map_err(|m| refused(m, &named))?;
     p.insert("path".into(), json!(plain(real)));
-    exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "document.export", &Value::Object(p))))?;
+    let result = exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "document.export", &Value::Object(p))))?;
+    report_warnings(h, "Document.exportFile", &result);
     Ok(Data::Undefined)
 }
 
@@ -693,6 +713,7 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
     let real = h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
     p.insert("path".into(), json!(plain(real)));
     let r = exactly(h, || command(h, "document.open", &Value::Object(p)))?;
+    report_warnings(h, "app.open", &r);
     let index = match &r {
         Data::Object(items) => items.iter().find_map(|(k, v)| match (k.as_str(), v) {
             ("index", Data::Number(n)) => whole(*n).and_then(|i| usize::try_from(i).ok()),
@@ -703,6 +724,20 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
     let s = h.session.borrow();
     let st = index.and_then(|i| s.documents().get(i)).or_else(|| s.active()).ok_or_else(|| HostError::Error(NO_ACTIVE_DOCUMENT.into()))?;
     Ok(doc_ref(h, st.uid))
+}
+
+fn report_warnings(h: &Host, method: &str, result: &Data) {
+    let warnings = match result {
+        Data::Object(fields) => fields.iter().find(|(k, _)| k == "warnings").map(|(_, v)| v),
+        _ => None,
+    };
+    if let Some(Data::Array(warnings)) = warnings {
+        for warning in warnings.iter().take(super::MAX_LISTED) {
+            if let Data::String(warning) = warning {
+                super::super::each_line(&format!("{method}: {warning}"), |line, cut| h.line(super::super::console::Entry::Output(line), cut));
+            }
+        }
+    }
 }
 
 fn app_interaction(h: &Host, _: &[Data]) -> Answer {
@@ -744,4 +779,34 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
         HostClass { construct: Some(f), ..class(c.name, None, Vec::new(), None) }
     })
     .collect()
+}
+
+#[cfg(test)]
+mod save_format_tests {
+    use super::save_format_for_name;
+
+    #[test]
+    fn save_as_selects_the_format_from_windows_filename_aliases() {
+        for extension in ["svg", "svgz", "ai", "eps", "pdf"] {
+            for suffix in [".", " ", ". .  ", "..."] {
+                for prefix in ["", "/exports/", "C:\\exports\\"] {
+                    let name = format!("{prefix}drawing.{}{suffix}", extension.to_ascii_uppercase());
+                    assert_eq!(save_format_for_name(&name, true).map(|f| f.id), Some(extension), "{name}");
+                    assert!(save_format_for_name(&name, false).is_none(), "{name}");
+                }
+            }
+        }
+        for name in ["drawing", "drawing. . ", "drawing.svg\t", "drawing.svg\u{a0}", "folder.svg/drawing", "folder.svg\\drawing"] {
+            assert!(save_format_for_name(name, true).is_none(), "{name}");
+        }
+        assert_eq!(save_format_for_name("proof\\.svg", false).map(|f| f.id), Some("svg"));
+        for windows in [false, true] {
+            assert_eq!(save_format_for_name(".pdf", windows).map(|f| f.id), Some("pdf"));
+            assert!(save_format_for_name(".svg", windows).is_none());
+            assert!(save_format_for_name("/exports/.png", windows).is_none());
+            assert_eq!(save_format_for_name("/exports/.eps", windows).map(|f| f.id), Some("eps"));
+            assert_eq!(save_format_for_name("drawing.svg", windows).map(|f| f.id), Some("svg"));
+            assert_eq!(save_format_for_name("drawing.svgz", windows).map(|f| f.id), Some("svgz"));
+        }
+    }
 }

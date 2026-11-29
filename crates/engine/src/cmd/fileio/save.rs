@@ -85,6 +85,7 @@ pub struct SavePlan {
     /// Where to write. `None` when no path is known (never saved, converted from an older version,
     /// restored by Data Recovery, or a format other than the document's own): the caller asks for one or takes the bytes.
     pub path: Option<String>,
+    pub path_given: bool,
     pub format: &'static Format,
     /// The format's options (only those its encoder reads).
     pub options: Map<String, Value>,
@@ -348,7 +349,8 @@ pub fn save_plan(s: &Session, mode: SaveMode, p: &Value) -> Result<SavePlan> {
         }
     }
     let lossy_source = super::lossy_source(st, p);
-    Ok(SavePlan { mode, path, format, options, name, folder, modified, notes, lossy_source, kept })
+    let path_given = str_param(p, "path").is_some_and(|g| !g.is_empty());
+    Ok(SavePlan { mode, path, path_given, format, options, name, folder, modified, notes, lossy_source, kept })
 }
 
 /// The native save options, which a save also takes beside the path.
@@ -1073,11 +1075,15 @@ impl SaveJob {
         // Every path is checked against the file access in force before the first file is
         // written. A refused file goes to `write` first, which refuses it with the error the
         // caller gives (naming the path as the caller does), so none of the files is written.
+        // A permitted target that is not a regular file then stops the save the same way.
         #[cfg(not(target_arch = "wasm32"))]
-        if files.len() > 1
-            && let Some((p, bytes)) = files.iter().find(|(p, _)| super::may_write(p).is_err())
-        {
-            write(p, bytes)?;
+        if files.len() > 1 {
+            if let Some((p, bytes)) = files.iter().find(|(p, _)| super::may_write(p).is_err()) {
+                write(p, bytes)?;
+            }
+            for (p, _) in &files {
+                super::access::regular_write_target(p).map_err(|e| if plan.path_given { e } else { super::access::naming_in_error(e, p) })?;
+            }
         }
         for (i, (p, bytes)) in files.iter().enumerate() {
             if i == 0 {
@@ -1241,7 +1247,7 @@ pub(crate) fn save(s: &mut Session, mode: SaveMode, p: &Value) -> Result<Value> 
     let plan = save_plan(s, mode, p)?;
     let job = save_job(s, plan)?;
     let uid = s.doc()?.uid;
-    let given = str_param(p, "path").is_some_and(|g| !g.is_empty());
+    let given = job.plan.path_given;
     // Without a path, the files written are the document's own file and those beside it.
     let mut write = |path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
         super::write_save_file_with(path, fill).map_err(|e| if given { e } else { super::access::naming_in_error(e, path) })

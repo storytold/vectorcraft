@@ -134,6 +134,50 @@ fn pathless_save_rejection_hides_document_folder() {
 }
 
 #[test]
+fn multi_file_save_directory_errors_hide_paths_the_caller_did_not_give() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let d = dir("multi-file-directory-error");
+    let (inside, outside) = (d.join("in"), d.join("kept-out"));
+    for folder in [&inside, &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let own = path(&outside, "doc.vectorcraft");
+    let saved = s.execute("document.save", &json!({"path": own, "separateArtboards": true})).unwrap();
+    let files: Vec<String> = saved["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect();
+    assert!(files.len() > 1, "{saved}");
+    let primary = std::fs::read(&own).unwrap();
+    rect(&mut s);
+    let write_only = AutomationRoots::new(&[inside.as_path()], &[outside.as_path()]).unwrap();
+    let both = AutomationRoots::new(&[inside.as_path(), outside.as_path()], &[outside.as_path()]).unwrap();
+    for target in [&files[0], &files[1]] {
+        let original = std::fs::read(target).unwrap();
+        std::fs::remove_file(target).unwrap();
+        std::fs::create_dir(target).unwrap();
+        let name = std::path::Path::new(target).file_name().unwrap().to_string_lossy();
+        for (roots, params, shown) in [
+            (&write_only, json!({"separateArtboards": true}), name.as_ref()),
+            (&write_only, json!({"path": null, "separateArtboards": true}), name.as_ref()),
+            (&write_only, json!({"path": own, "separateArtboards": true}), target.as_str()),
+            (&both, json!({"separateArtboards": true}), target.as_str()),
+        ] {
+            let error = confine(roots.as_ref(), || s.execute("document.save", &params)).unwrap_err().to_string();
+            assert_eq!(error, format!("{shown}: not a file"), "{params}");
+            assert!(std::path::Path::new(target).is_dir());
+            if target != &own {
+                assert_eq!(std::fs::read(&own).unwrap(), primary);
+            }
+            assert!(s.doc().unwrap().is_dirty());
+        }
+        std::fs::remove_dir(target).unwrap();
+        std::fs::write(target, original).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
 fn an_svg_path_writes_svg_and_save_writes_it_back() {
     let d = dir("svg");
     let mut s = session();

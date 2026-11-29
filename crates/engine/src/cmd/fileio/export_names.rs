@@ -88,6 +88,7 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
         if files.len() > 1 {
             for (p, _) in &files {
                 super::may_write(p)?;
+                super::access::regular_write_target(p)?;
             }
         }
         for (p, bytes) in &files {

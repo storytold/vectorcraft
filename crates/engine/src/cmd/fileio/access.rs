@@ -268,6 +268,14 @@ pub(crate) fn may_write(path: &str) -> Result<()> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(super) fn regular_write_target(path: &str) -> Result<()> {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Err(EngineError::Other(format!("{path}: not a file")));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
     may_read(path)?;
     // A device or pipe may never end: only a regular file is read to its end.

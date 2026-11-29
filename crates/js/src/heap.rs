@@ -272,6 +272,7 @@ pub(crate) enum Class {
     Xmp(Box<crate::xmp::Meta>),
     /// An object the `XMPFile` constructor made ([`crate::xmp_classes`]).
     XmpFile(Box<PropMap<Value>>),
+    File(Box<PropMap<Value>>),
     /// An object of a class a host defined ([`crate::host_classes`]).
     Host(crate::host_classes::HostObj),
     /// A `UnitValue` object and its measurement ([`crate::unit_value`]).
@@ -578,7 +579,7 @@ impl Class {
             Class::XmlList(_) => "XMLList",
             Class::Namespace(_) => "Namespace",
             Class::QName { .. } => "QName",
-            Class::XmlFilter(_) | Class::Xmp(_) | Class::XmpFile(_) | Class::PromiseRecord(_) => "Object",
+            Class::XmlFilter(_) | Class::Xmp(_) | Class::XmpFile(_) | Class::File(_) | Class::PromiseRecord(_) => "Object",
             Class::Promise(_) => "Promise",
             Class::Math => "Math",
             Class::Json => "JSON",
@@ -1187,7 +1188,7 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
             extra = VIEW_BYTES;
         }
         Class::Xmp(meta) => extra = meta.heap_bytes(),
-        Class::XmpFile(fields) => {
+        Class::XmpFile(fields) | Class::File(fields) => {
             for (name, value) in fields.iter() {
                 strings.add_key(name);
                 mark_value(value, work, strings);

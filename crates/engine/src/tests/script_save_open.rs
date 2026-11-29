@@ -93,6 +93,120 @@ fn save_as_export_file_and_open_write_and_read_where_the_script_may() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[cfg(unix)]
+#[test]
+fn save_as_selects_the_format_before_resolving_a_link() {
+    let base = folder("save-link-format");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    for extension in ["svg", "svgz"] {
+        let target = dir.join(format!("{extension}.vectorcraft"));
+        let link = dir.join(format!("drawing.{extension}"));
+        std::fs::write(&target, "original").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        logged(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&link)));
+        let bytes = std::fs::read(&target).unwrap();
+        if extension == "svgz" {
+            assert!(bytes.starts_with(&[0x1f, 0x8b]));
+        } else {
+            assert!(String::from_utf8(bytes).unwrap().contains("<svg"));
+        }
+    }
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let link = dir.join("drawing");
+    std::fs::write(dir.join("target.svg"), "original").unwrap();
+    std::os::unix::fs::symlink(dir.join("target.svg"), &link).unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&link)));
+    assert_eq!(s.active().unwrap().format, "vectorcraft");
+    assert!(dir.join("target.svg").is_file());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn svg_sidecar_directories_are_refused_before_any_output_changes() {
+    let base = folder("svg-directory");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let pic = base.join("outside/pic.png");
+    std::fs::write(&pic, super::links::png(2, 2, [10, 200, 30])).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("file.place", &json!({"path": pic.to_string_lossy(), "link": false})).unwrap();
+    let svg = dir.join("a.svg");
+    let export = format!("app.activeDocument.exportFile(new File({}), ExportType.SVG);", quoted(&svg));
+    logged(&mut s, &base, &format!("Folder.userData; {export}"));
+    s.execute("file.saveAs", &json!({"path": svg.to_string_lossy(), "format": "svg", "images": "link"})).unwrap();
+    let images: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| *p != svg).collect();
+    assert_eq!(images.len(), 1);
+    let image = &images[0];
+    std::fs::remove_file(image).unwrap();
+    std::fs::create_dir(image).unwrap();
+    for save in [false, true] {
+        std::fs::write(&svg, "original SVG").unwrap();
+        let call = if save { format!("app.activeDocument.saveAs(new File({}));", quoted(&svg)) } else { export.clone() };
+        let error = failure(&mut s, &base, &format!("Folder.userData; {call}"));
+        assert!(error.contains("not a file"), "{call}: {error}");
+        assert_eq!(std::fs::read_to_string(&svg).unwrap(), "original SVG");
+        assert!(image.is_dir());
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn save_export_and_open_report_command_warnings_in_the_console() {
+    let base = folder("command-warnings");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    logged(
+        &mut s,
+        &base,
+        "app.documents.add(DocumentColorSpace.RGB, 100, 100);
+         vc.run('shape.rectangle', {x: 10, y: 10, width: 50, height: 50});
+         vc.run('transparency.set', {opacity: 0.5}); app.activeDocument.pageItems[0].name = 'bad\\u0001name';",
+    );
+    for (command, format, method, call) in [
+        ("file.saveAs", "eps", "Document.saveAs", "app.activeDocument.saveAs(f);"),
+        ("document.export", "svg", "Document.exportFile", "app.activeDocument.exportFile(f, ExportType.SVG);"),
+    ] {
+        let path = dir.join(format!("warnings.{format}"));
+        let want = s.execute(command, &json!({"path": path.to_string_lossy(), "format": format})).unwrap();
+        let warnings: Vec<String> = want["warnings"].as_array().unwrap().iter().map(|w| format!("{method}: {}", w.as_str().unwrap())).collect();
+        assert!(!warnings.is_empty(), "{command}: {want}");
+        let report = run(&mut s, &base, &format!("Folder.userData; var f = new File({}); {call}", quoted(&path))).unwrap();
+        assert_eq!(report["console"]["lines"], json!(warnings));
+    }
+    let svg = dir.join("missing-image.svg");
+    std::fs::write(&svg, "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><image href='missing.png' width='50' height='50'/></svg>")
+        .unwrap();
+    let want = s.execute("document.open", &json!({"path": svg.to_string_lossy()})).unwrap();
+    let warnings: Vec<String> = want["warnings"].as_array().unwrap().iter().map(|w| format!("app.open: {}", w.as_str().unwrap())).collect();
+    assert!(!warnings.is_empty(), "{want}");
+    let report = run(&mut s, &base, &format!("Folder.userData; app.open(new File({}));", quoted(&svg))).unwrap();
+    assert_eq!(report["console"]["lines"], json!(warnings));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_multi_file_save_refuses_a_directory_before_replacing_the_primary_file() {
+    let base = folder("save-directory");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
+    let path = dir.join("drawing.vectorcraft");
+    let saved = s.execute("file.saveAs", &json!({"path": path.to_string_lossy(), "format": "vectorcraft", "separateArtboards": true})).unwrap();
+    let files = saved["files"].as_array().unwrap();
+    assert!(files.len() > 1, "{saved}");
+    let primary = std::fs::read(&path).unwrap();
+    let sidecar = files.iter().map(|v| PathBuf::from(v.as_str().unwrap())).find(|p| *p != path).unwrap();
+    std::fs::remove_file(&sidecar).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    let error = failure(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&path)));
+    assert!(error.contains("not a file"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), primary);
+    assert!(sidecar.is_dir());
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Without options, a save or export writes what an untouched new options object of its class gives.
 #[test]
 fn omitted_options_are_a_new_options_objects_defaults() {
@@ -493,6 +607,23 @@ fn bad_arguments_are_refused_with_an_error() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing was written");
     assert_eq!(s.documents().len(), 1);
     assert_eq!(s.active().unwrap().path, None);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn logging_files_and_folders_reads_only_enumerable_own_properties() {
+    let base = folder("log-file-folder");
+    let mut s = session(&base);
+    let text = "var f = new File('kept.svg'), d = new Folder('kept');\n\
+                vc.log(f); vc.log(d); vc.log([f, {folder: d}]);\n\
+                File.prototype.inherited = 'omit'; Folder.prototype.inherited = 'omit';\n\
+                Object.defineProperty(f, 'hidden', {value: 'omit', enumerable: false});\n\
+                Object.defineProperty(d, 'hidden', {value: 'omit', enumerable: false});\n\
+                f.label = 'drawing'; d.count = 2;\n\
+                vc.log(f); vc.log(d); vc.log([f, {folder: d}]);";
+    let log = logged(&mut s, &base, text);
+    let nested = json!([{"label": "drawing"}, {"folder": {"count": 2}}]);
+    assert_eq!(log, json!([{}, {}, [{}, {"folder": {}}], {"label": "drawing"}, {"count": 2}, nested]));
     let _ = std::fs::remove_dir_all(base);
 }
 

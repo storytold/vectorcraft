@@ -135,6 +135,92 @@ fn print_without_a_file_does_not_print() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn a_print_job_file_can_be_read_and_assigned_to_another_job() {
+    let base = folder("file-getter");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let path = dir.join("proof 100%.pdf");
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var first = new PrintJobOptions(), second = new PrintJobOptions();
+             first.file = new File({}); second.file = first.file;
+             vc.log([second.file instanceof File, second.file.fsName === first.file.fsName]);
+             var o = new PrintOptions(); o.jobOptions = second; app.activeDocument.print(o);",
+            quoted(&path)
+        ),
+    );
+    assert_eq!(out[0], json!([true, true]));
+    assert!(!pages(&path).is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn print_scale_assignment_and_reflection_share_the_supported_range() {
+    let base = folder("scale-range");
+    let mut s = session(&base);
+    let out = logged(
+        &mut s,
+        &base,
+        "var c = new PrintCoordinateOptions();
+         var names = ['horizontalScale', 'verticalScale'];
+         for (var i = 0; i < names.length; i++) {
+             var name = names[i], info = c.reflect.find(name);
+             c[name] = info.max;
+             try { c[name] = info.max + 0.01; vc.log('accepted'); }
+             catch (e) { vc.log([e.name, c[name] === info.max, info.max === 1000]); }
+         }",
+    );
+    assert_eq!(out, json!([["RangeError", true, true], ["RangeError", true, true]]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn disabling_fit_preserves_other_base_scaling_modes() {
+    let base = folder("fit-false");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let boxes = |path: &Path| {
+        let mut boxes = Vec::new();
+        vectorcraft_pdf::import(&std::fs::read(path).unwrap()).unwrap().walk(|node| {
+            if let Some(bounds) = node.path_data().and_then(|p| p.bounds()) {
+                boxes.push(bounds);
+            }
+        });
+        boxes
+    };
+    for mode in ["tileFull", "tileImageable", "custom", "fit"] {
+        let settings = json!({"scaling": mode, "scale": {"width": 500, "height": 500}});
+        s.execute("print.setup", &json!({"settings": settings})).unwrap();
+        s.execute("print.presets.save", &json!({"name": "Base", "settings": settings})).unwrap();
+        let override_settings = if mode == "fit" { json!({"scaling": "none"}) } else { json!({}) };
+        let want = s.execute("file.print", &json!({"settings": override_settings, "path": dir.join("want.pdf").to_string_lossy()})).unwrap();
+        for preset in [false, true] {
+            if preset {
+                s.execute("print.setup", &json!({"settings": {"scaling": "none"}})).unwrap();
+            }
+            let out = dir.join(format!("{mode}-{preset}.pdf"));
+            let select = if preset { "o.printPreset = 'Base';" } else { "" };
+            logged(
+                &mut s,
+                &base,
+                &format!(
+                    "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({});
+                     {select} o.coordinateOptions.fitToPage = false; app.activeDocument.print(o);",
+                    quoted(&out)
+                ),
+            );
+            let expected = boxes(&dir.join("want.pdf"));
+            assert!(!expected.is_empty());
+            assert_eq!(boxes(&out), expected, "{mode}, preset: {preset}");
+            assert_eq!(pages(&out).len() as u64, want["pages"].as_u64().unwrap());
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Bad values throw when they are assigned, and nothing prints.
 #[test]
 fn print_options_refuse_bad_values() {
@@ -149,8 +235,10 @@ fn print_options_refuse_bad_values() {
         ("j.collate = 1;", "TypeError", "collate must be true or false"),
         ("c.horizontalScale = NaN;", "TypeError", "horizontalScale"),
         ("c.horizontalScale = Infinity;", "TypeError", "horizontalScale"),
-        ("c.verticalScale = 20000;", "RangeError", "verticalScale must be from 1 to 10000"),
-        ("c.verticalScale = 0;", "RangeError", "verticalScale must be from 1 to 10000"),
+        ("c.verticalScale = 20000;", "RangeError", "verticalScale must be from 1 to 1000"),
+        ("c.verticalScale = 0;", "RangeError", "verticalScale must be from 1 to 1000"),
+        ("c.horizontalScale = 1000.01;", "RangeError", "horizontalScale must be from 1 to 1000"),
+        ("c.verticalScale = 1000.01;", "RangeError", "verticalScale must be from 1 to 1000"),
         ("m.trimMarksWeight = -1;", "RangeError", "trimMarksWeight must be from 0"),
         ("c.orientation = 'PrintOrientation.SIDEWAYS';", "TypeError", "orientation must be a PrintOrientation value"),
         ("c.orientation = 'PrintTiling.TILEFULLPAGES';", "TypeError", "orientation must be a PrintOrientation value"),
@@ -194,10 +282,7 @@ fn options_that_are_not_available_throw() {
         ("o.paperOptions.offset = 10;", "PrintPaperOptions.offset is not available yet"),
         ("o.postScriptOptions.postScriptLevel = PrinterPostScriptLevelEnum.PSLEVEL1;", "PSLEVEL1 is not available yet"),
         ("o.postScriptOptions.binaryPrinting = true;", "PrintPostScriptOptions.binaryPrinting is not available yet"),
-        (
-            &format!("{file} o.coordinateOptions.horizontalScale = 2000; app.activeDocument.print(o);"),
-            "horizontalScale above 1000 is not available yet",
-        ),
+        (&format!("{file} o.coordinateOptions.horizontalScale = 2000; app.activeDocument.print(o);"), "horizontalScale must be from 1 to 1000"),
     ];
     let prefix = "Folder.userData; var o = new PrintOptions(), j = o.jobOptions;";
     for (case, part) in cases {

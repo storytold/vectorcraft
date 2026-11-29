@@ -282,7 +282,7 @@ impl Interp {
             Class::Host(_) if r.hosted => return self.read_host_ref(id, r),
             Class::Host(_) => return Err(self.data_error(r, ErrorType::Type, "is an object of a host class, not plain data")),
             Class::Array { length, .. } => Shape::Array(*length),
-            Class::Ordinary => {
+            Class::Ordinary | Class::File(_) => {
                 let o = self.object(id)?;
                 if o.props.len() > r.limits.entries {
                     return Err(self.data_error(r, ErrorType::Range, "has too many entries"));
@@ -384,6 +384,10 @@ impl Interp {
             }
             Data::Object(items) if self.write_hosted && matches!(items.as_slice(), [(k, _)] if k == crate::HOST_REF_KEY) => {
                 self.write_host_ref(&Data::Object(items))?
+            }
+            Data::Object(items) if self.write_hosted && matches!(items.as_slice(), [(k, Data::String(_))] if k == crate::FILE_REF_KEY) => {
+                let path = self.write_data(items.into_iter().next().map_or(Data::Undefined, |(_, v)| v), depth + 1, false)?;
+                crate::file_classes::from_path(self, path)?
             }
             Data::Object(items) => self.write_container(items.into_iter().map(|(k, d)| (Slot::Name(k), d)).collect(), false, depth, frozen)?,
         })

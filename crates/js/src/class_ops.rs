@@ -282,7 +282,7 @@ impl Interp {
                 self.constructing = was;
                 let v = v?;
                 if let Value::Object(o) = &v
-                    && matches!(self.object(*o)?.class, Class::Ordinary)
+                    && matches!(self.object(*o)?.class, Class::Ordinary | Class::File(_))
                     && let Some(Prop::Data { value: Value::Object(proto), .. }) = self.find_property(callee, &key("prototype"))?
                 {
                     self.object_mut(*o)?.proto = Some(proto);
