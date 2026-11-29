@@ -2410,6 +2410,9 @@ font-technology	Variable	Değişken
 	Only Web Colors	Yalnızca Web Renkleri
 	Opacity	Opaklık
 	Show Opacity	Opaklığı Göster
+	Show Hex Field	Hex Alanını Göster
+	Hex or CSS color	Hex veya CSS rengi
+	Parse Color	Rengi Ayrıştır
 	Opacity & Mask Define Knockout Shape	Opaklık ve Maske Tanımlama Nakavt Şekli
 	Opacity Mask	Opaklık Maskesi
 	Opacity Mask Info	Opaklık Maskesi Bilgisi
@@ -4985,6 +4988,7 @@ liquify-list-end	{0}, {1}	{0} ve {1}
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` hue, saturation, brightness, red, green veya blue olmalıdır
 @msg	`sliders` must be none, oklch or hsl	`sliders` none, oklch veya hsl olmalıdır
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH, çalışma RGB alanı olarak sRGB gerektirir
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` bir hex rengi (#rgb, #rgba, #rrggbb veya #rrggbbaa) ya da en fazla 48 karakterlik bir CSS rgb(), hsl() veya oklch() rengi olmalıdır
 @msg	`{k}` must be [x, y]	`{k}` [x, y] olmalıdır
 @msg	`{name}` has no options	`{name}`nin seçeneği yok
 @msg	`{name}` is a built-in workspace; choose another name	`{name}` yerleşik bir çalışma alanıdır; başka bir isim seç
@@ -7996,7 +8000,9 @@ axis	Y Axis	Y ekseni
 @msg	missing `picks`	`picks` eksik
 @msg	missing `word`	`word` eksik
 @msg	must be an object with `kind` and `value`	`kind` ve `value` içeren bir nesne olmalıdır
-@msg	must have `kind` alert, confirm or prompt	`kind` değeri alert, confirm veya prompt olmalıdır
+@msg	must have `kind` alert, confirm, prompt or window	`kind` değeri alert, confirm, prompt veya window olmalıdır
+@msg	is a window's answer, whose `value` must be a list of steps	bir pencerenin yanıtıdır ve `value` değeri bir adım listesi olmalıdır
+@msg	has a step {i} that is not a valid click, change or close	içindeki {i}. adım geçerli bir tıklama, değişiklik veya kapatma değil
 @msg	must have exactly `kind` and `value`	yalnızca `kind` ve `value` içermelidir
 @msg	needs a closing quote after the name	addan sonra bir kapanış tırnağı gerekir
 @msg	needs a name	bir ad gerekir
@@ -10664,6 +10670,27 @@ breakText	Glyphs	Glifler
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` canlı bir efekttir: effect.apply {{"effect": "{_2}"}} ile uygulayın
 @msg	the importer returned no objects	içe aktarma eklentisi hiç nesne döndürmedi
 @msg	an importer returns `objects` and `warnings`, not `{key}`	içe aktarma eklentisi `{key}` değil, `objects` ve `warnings` döndürür
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` nesne dizinlerini artan sırada listelemelidir; her biri {count} değerinden küçük olmalıdır
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` `{shown}` değerini iki kez listeliyor
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` bilinmeyen bir tür belirtiyor: `{shown}`; type, image, layer veya artboard kullanın
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` için eklenti API düzeyi {OUTPUT_KINDS_API} gerekir: `api` {OUTPUT_KINDS_API} verin
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` [width, height] olmalıdır: 1 ile {MAX_IMAGE_SIDE} arasında iki tam sayı
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64`, base64 olarak 4 × genişlik × yükseklik = {want} bayt içermelidir
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` [x, y, width, height] olmalıdır: ±{MAX_COORD} içinde sonlu sayılar, genişlik ve yükseklik 0'dan büyük
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` {len} bayt (sınır {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` satır sonları ve sekmeler dışında denetim karakteri içermemelidir
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` denetim veya metin yönü karakterleri olmadan 1-{MAX_NAME_CHARS} karakter olmalıdır
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}`, nesneyi düzleştirmeyen ve ±{MAX_COORD} içinde kalan altı sonlu sayı olmalıdır
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` 1 ile {max} arasında öğe içermelidir ({n} öğe içeriyor)
+@msg	a type fill must be a color or a gradient	metin dolgusu bir renk veya degrade olmalıdır
+@msg	artboard name `{shown}` is used twice	çalışma yüzeyi adı `{shown}` iki kez kullanılmış
+@msg	object {k} must be in exactly one layer	{k} nesnesi tam olarak bir katmanda olmalıdır
+@msg	only an importer declares `outputKinds`	`outputKinds` yalnızca bir içe aktarma eklentisinde bildirilebilir
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	görüntüler {MAX_PIXEL_BYTES} bayttan fazla piksel içeriyor
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	çıktı, içe aktarma eklentisinin `outputKinds` listesinde olmayan `{kind}` içeriyor
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	metin {MAX_TEXT_TOTAL} bayttan fazla
+@msg	unknown field `{key}`	bilinmeyen alan `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} piksel (kenar başına sınır {MAX_IMAGE_SIDE} piksel)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	dosya, içe aktarma eklentisinin okuduğu {MAX_INPUT_BYTES} bayttan büyük
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	içe aktarma eklentisi 1 ile {MAX_EXTENSIONS} arasında `extensions` bildirir
 @msg	only an exporter or an importer declares `extensions`	`extensions` yalnızca dışa veya içe aktarma eklentisi bildirir

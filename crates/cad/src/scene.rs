@@ -561,8 +561,10 @@ impl<'a> Scene<'a> {
             extents: None,
             opacity: 1.0,
             nest: 0,
-            // Tests spend all but a million of it up front.
-            symbol_nodes: if cfg!(test) { vectorcraft_doc::MAX_SYMBOL_NODES - 1_000_000 } else { 0 },
+            #[cfg(test)]
+            symbol_nodes: crate::expansion_test::initial_used(),
+            #[cfg(not(test))]
+            symbol_nodes: 0,
         }
     }
 
@@ -711,7 +713,6 @@ impl<'a> Scene<'a> {
                         }
                         Some(None) => {}
                         None => {
-                            self.symbol_nodes = vectorcraft_doc::MAX_SYMBOL_NODES;
                             self.warn(SYMBOLS_LEFT_OUT);
                         }
                     }
