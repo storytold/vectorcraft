@@ -357,15 +357,11 @@ impl Component for Cells {
 
 /// The marks of node row `n`'s selection square in the panel over `tree`: whether it shows the
 /// full-sized square (the row is selected, or it is a layer or sublayer whose visible, unlocked art
-/// is all selected), and whether it shows the small one (it holds selected art otherwise).
+/// is all selected), and whether it shows the small one (it holds selected art otherwise). It reads
+/// the nodes that hold selected art from the rows, which list them once per revision.
 pub(super) fn square_marks(tree: &DocLayers<'_>, n: &Node) -> (bool, bool) {
     let full = tree.is_selected(n.id) || tree.is_full(n.id);
-    let holds = !full && {
-        let mut any = false;
-        n.walk(&mut |c| any |= c.id != n.id && tree.is_selected(c.id));
-        any
-    };
-    (full, holds)
+    (full, !full && tree.holds_selected(n.id))
 }
 
 /// The cells of row `row` (shown as `info`) of the panel over `tree`.

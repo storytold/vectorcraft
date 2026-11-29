@@ -241,11 +241,13 @@ its variation grid; the panel draws the same grid. `ui.colorGuideOptions` opens 
 as `ui.color_guide` (`variation`, `steps`, `amount`). Save Colors as Swatches runs `swatch.new {colors: [...]}`
 (one swatch per colour, one undo step).
 
-Color Wheel contrast: `color.contrast {color?, against?, opacity?}` answers the WCAG 2 contrast ratio of the active
-proxy's color against the color drawn behind the selection (`against: "below"`, the default) or against a given color,
-with the AA and AAA results for normal text and large text and the AA result for graphics (docs/mcp.md). The Color Wheel panel's Show
-Contrast row shows the same answer for the category picked under Contrast For; `ui.colorWheel {contrast?, contrastFor?,
-contrastBackground?}` sets the row, its category and a pinned background, and `ui.inspect` reports them as
+Color Wheel contrast: `color.contrast {color?, against?, opacity?, for?}` answers the WCAG 2 contrast ratio of the
+active proxy's color against the color drawn behind the selection (`against: "below"`, the default) or against a given
+color, with the AA and AAA results for normal text and large text and the AA result for graphics, and as `fix` the
+closest color of the same hue that meets each level of the category `for` names (docs/mcp.md). The Color Wheel panel's
+Show Contrast row shows the same answer for the category picked under Contrast For, with a chip of the fix color;
+`ui.colorWheel {contrast?, contrastFor?, contrastBackground?}` sets the row, its category and a pinned background, and
+`ui.inspect` reports them as
 `ui.color_wheel`.
 
 Color Guide Limit to Library: `ui.colorGuideLimit {library}` (a swatch library id or name, `"document"` for the
@@ -280,11 +282,11 @@ Color Wheel panel (`window.panel {panel: "colorWheel"}`): a hue ring around a sa
 pick runs the commands the Color panel's sliders run: `paint.setFill` or `paint.setStroke` with `keepModel`,
 `paint.editGradient` for a gradient's selected stop, and `paint.freeform.setPoint` for a freeform gradient's selected
 point (the first stop or point when none is selected). `ui.colorWheel {view?, channel?, sliders?, gamut?, harmony?,
-harmonyRule?, opacity?, vision?}` shows the wheel or the box (a color field with a channel strip at its right), picks the box's
+harmonyRule?, opacity?, hexField?, vision?}` shows the wheel or the box (a color field with a channel strip at its right), picks the box's
 channel, shows OKLCH Sliders, HSL Sliders or neither, grays out the colors the CMYK space cannot print, shows the
 other colors of a harmony rule as markers on the wheel's ring, checks or unchecks Show Opacity (an opacity row under
-the wheel or the box), and shows or hides the color vision row; it returns the settings, and `ui.inspect` reports them
-as `ui.color_wheel`.
+the wheel or the box) and Show Hex Field (a field for a hex or CSS color), and shows or hides the color vision row; it
+returns the settings, and `ui.inspect` reports them as `ui.color_wheel`.
 The key `sliders` takes (`"oklch"`, `"hsl"` or `"none"`; `"oklch"` is an error while the active document's RGB space, its assigned
 profile or else the working RGB space, is not sRGB), and the settings carry it too.
 
@@ -692,7 +694,8 @@ points, one or several, are refused when those points changed since the dialog o
 which of them pair as a discontinuous point) or another document is active.
 
 Corners: double-clicking a Live Corners widget with the Selection or Direct Selection tool, or `ui.corners {id?,
-corners?}`, opens the `corners` dialog for a path's corners (the Direct-Selected ones, else every corner; fields `id`,
+corners?}`, opens the `corners` dialog for a path's corners (the Direct-Selected ones, else every corner; a
+double-click on a Direct Selection widget that is not picked opens it for that widget's corner alone; fields `id`,
 `corners`: anchor indices of the path with its corners uncut, a rectangle's 0–3 clockwise from the top-left, `kind`:
 round, invertedRound or chamfer, `radius` in points; `kind` or `radius` is absent while the corners differ). `ui.dialog.confirm` runs `object.setLiveShape` with them.
 

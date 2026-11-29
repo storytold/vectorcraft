@@ -230,6 +230,11 @@ fn zoom_stops(print: Option<f64>) -> ZoomScheme {
     ZoomScheme::ILLUSTRATOR.with_hundred(zoom_baseline(print))
 }
 
+/// The zoom stops in the percent the status bar shows, lowest first.
+pub fn zoom_stop_percents() -> impl DoubleEndedIterator<Item = f64> {
+    zoom_stops(None).rungs.iter().map(|rung| rung * 100.0)
+}
+
 /// The zoom `z` as the status bar shows it, in percent of [`zoom_baseline`].
 pub fn zoom_display_percent(z: f64, print: Option<f64>) -> f64 {
     zoom_stops(print).percent(z)
@@ -916,8 +921,9 @@ pub struct UiState {
     #[serde(skip)]
     pub(crate) new_swatch: Option<crate::dialogs::new_swatch::Open>,
     /// Color Wheel panel: the wheel or the box, the box's channel, the slider rows, the
-    /// out-of-gamut shading, Show Opacity, Show Contrast, Contrast For and Contrast Background, and
-    /// the color vision row (`ui.colorWheel`, [`crate::panels::color_wheel::deserialize_settings`]).
+    /// out-of-gamut shading, Show Opacity, Show Hex Field, Show Contrast, Contrast For and Contrast
+    /// Background, and the color vision row (`ui.colorWheel`,
+    /// [`crate::panels::color_wheel::deserialize_settings`]).
     #[serde(default, deserialize_with = "crate::panels::color_wheel::deserialize_settings")]
     pub color_wheel: crate::panels::color_wheel::Settings,
     /// Swatches panel: Show Recent Colors in its panel menu, which draws the panel's Recent Colors
