@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Anchors",
             [],
             None,
-            "{dx, dy, patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints)} move direct-selected anchors (whole paths if fully selected); refused while an object of a symbol instance's art is selected",
+            "{dx, dy (a move by 0 changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints)} move direct-selected anchors (whole paths if fully selected); refused while an object of a symbol instance's art is selected",
             has_selection,
             move_anchors
         ),
@@ -53,6 +53,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id, subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, at?: [x,y]} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); independent and symmetric cannot both be true, and link cannot go with either; all default false; with link false, at moves the anchor and both handles before placing the chosen handle",
             has_doc,
             set_handle
+        ),
+        cmd!(
+            "path.moveHandles",
+            "Move Direction Handles",
+            [],
+            None,
+            "{handles: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...], dx, dy, independent?: bool} move several direction handles by (dx, dy) as one undo step; an anchor with one handle listed moves it as path.setHandle does (a smooth anchor turns its other handle in line at its own length), and an anchor with both handles listed moves both and becomes a corner; independent (default false) makes every listed handle's anchor a corner and leaves its other handle; a handle listed twice moves once; a move by 0, 0 changes only the anchors it makes corners, so a live shape with no such anchor stays live and one with such an anchor becomes a plain path, and with none it changes nothing and records no undo step; an empty list, a missing or unknown path, subpath or anchor, or a which other than \"in\" or \"out\" is refused",
+            has_doc,
+            move_handles
         ),
         cmd!(
             "path.moveAnchor",
@@ -68,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Anchors",
             [],
             None,
-            "{id, subpaths: [{anchors: [{x,y,in?,out?}], closed}]} replace a path's geometry",
+            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry",
             has_doc,
             set_anchors
         ),
@@ -262,6 +271,10 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool) -> Result<Value> {
     check_switches(p, &["patterns", "interpolate"], C)?;
     // An object selected in a symbol instance's art stays where the symbol puts it.
     super::edit::refuse_symbol_part(s)?;
+    // A move by 0 changes nothing, and the document and its undo history stay as they are.
+    if d == Vec2::ZERO {
+        return ok();
+    }
     let st = s.doc()?;
     let mut sel = st.selection.clone();
     let (held, bends) = if bend { held_segments(&st.doc, &mut sel, d) } else { (false, vec![]) };
@@ -578,6 +591,83 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
         if symmetric {
             let opposite = a.p - (pos - a.p);
             if out { a.h_in = opposite } else { a.h_out = opposite }
+        }
+        Ok(())
+    })?;
+    ok()
+}
+
+/// `path.moveHandles`: the listed direction handles move by `(dx, dy)` together, as one undo step.
+/// Each anchor with one listed handle places it as `path.setHandle` does; an anchor with both
+/// listed moves both and becomes a corner. A move by nothing, with no anchor to make a corner,
+/// records no undo step.
+fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "path.moveHandles";
+    let list = match p.get("handles") {
+        None | Some(Value::Null) => return Err(bad(C, "missing handles")),
+        Some(v) => v.as_array().ok_or_else(|| bad(C, "`handles` must be an array"))?,
+    };
+    if list.is_empty() {
+        return Err(bad(C, "`handles` is empty"));
+    }
+    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
+    if !(d.x.abs() < 1e9 && d.y.abs() < 1e9) {
+        return Err(bad(C, "dx and dy must be finite"));
+    }
+    let independent = switch_or(p, "independent", false, C)?;
+    if s.script_running() {
+        return Err(EngineError::Busy);
+    }
+    // Each anchor with the sides of it listed: (incoming, outgoing).
+    let mut anchors: BTreeMap<(NodeId, usize, usize), (bool, bool)> = BTreeMap::new();
+    let doc = &s.doc()?.doc;
+    for (i, h) in list.iter().enumerate() {
+        if !h.is_object() {
+            return Err(bad(C, format!("handles[{i}] must be an object")));
+        }
+        let id = object_param(h, "id", C)?.ok_or_else(|| bad(C, format!("handles[{i}]: missing id")))?;
+        let si = usize_opt(h, "subpath", C)?.unwrap_or(0);
+        let ai = index_opt(h, "anchor", C)?.ok_or_else(|| bad(C, format!("handles[{i}]: missing anchor")))?;
+        let out = match str_param(h, "which") {
+            Some("out") => true,
+            Some("in") => false,
+            _ => return Err(bad(C, format!("handles[{i}]: `which` must be \"in\" or \"out\""))),
+        };
+        let n = doc.node(id).ok_or(EngineError::NoNode(id))?;
+        let NodeKind::Path { path, .. } = &n.kind else { return Err(bad(C, format!("handles[{i}]: object {id} is not a path"))) };
+        if path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).is_none() {
+            return Err(bad(C, format!("handles[{i}]: object {id} has no anchor {ai} in subpath {si}")));
+        }
+        let e = anchors.entry((id, si, ai)).or_default();
+        if out { e.1 = true } else { e.0 = true }
+    }
+    // A move by nothing changes only the kind of anchors that become corners: those with both
+    // handles listed, or every listed one with `independent`.
+    // The other anchors are left out, so a live shape that only they lie on is not expanded.
+    if d == Vec2::ZERO {
+        anchors.retain(|&(id, si, ai), &mut (inn, out)| {
+            (independent || (inn && out))
+                && doc
+                    .node(id)
+                    .and_then(|n| n.path_data())
+                    .and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai))
+                    .is_some_and(|a| a.kind != AnchorKind::Corner)
+        });
+        if anchors.is_empty() {
+            return ok();
+        }
+    }
+    s.edit("Reshape", |doc, _| {
+        for (&(id, si, ai), &(inn, out)) in &anchors {
+            let a = path_mut(doc, id)?.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+            if inn && out {
+                a.kind = AnchorKind::Corner;
+                a.h_in += d;
+                a.h_out += d;
+            } else {
+                let h = if out { a.h_out } else { a.h_in };
+                a.set_handle(out, h + d, independent);
+            }
         }
         Ok(())
     })?;
@@ -1502,6 +1592,91 @@ fn join_pair(d: &mut Document, (a, sa): (NodeId, usize), (b, sb): (NodeId, usize
         join_two(d, a, b, (sa, sb), r, join_kind)?;
     }
     Ok(compound_or_self(d, a))
+}
+
+/// An end of an open subpath of an editable path (not a guide) at `at`: the path, the subpath and
+/// whether the end is the subpath's first anchor. In isolation mode (`scope`), only a path inside
+/// the isolated node counts. Among several, one in or inside the selection `selected` comes first,
+/// then the last in paint order.
+pub(super) fn open_end_at(d: &Document, scope: Option<NodeId>, selected: &[NodeId], at: Point) -> Option<(NodeId, usize, bool)> {
+    let editable = d.editable();
+    let mut found: Option<((NodeId, usize, bool), bool)> = None;
+    d.walk(|n| {
+        let NodeKind::Path { path, guide: false, .. } = &n.kind else { return };
+        if !editable(n.id) {
+            return;
+        }
+        let chain = d.ancestry(n.id).unwrap_or_default();
+        if scope.is_some_and(|s| !chain.contains(&s)) {
+            return;
+        }
+        let chosen = chain.iter().any(|id| selected.contains(id));
+        for (si, sp) in path.subpaths.iter().enumerate().filter(|(_, sp)| !sp.closed) {
+            let Some((first, last)) = end_points(sp) else { continue };
+            let end = if last.distance(at) < 1e-6 {
+                false
+            } else if first.distance(at) < 1e-6 {
+                true
+            } else {
+                continue;
+            };
+            if found.is_none_or(|(_, was)| chosen || !was) {
+                found = Some(((n.id, si, end), chosen));
+            }
+        }
+    });
+    found.map(|(end, _)| end)
+}
+
+/// `sp`, an open subpath whose end (its first anchor when `at_first`) lies on an end of `arc`
+/// (its first anchor when `arc_at_start`), with `arc` added there: one subpath running the way
+/// `sp` runs. The anchor where they meet is `sp`'s, with its handle on the arc's side taken from
+/// the arc.
+fn splice(sp: &SubPath, at_first: bool, arc: &SubPath, arc_at_start: bool) -> SubPath {
+    let mut arc = arc.clone();
+    if arc_at_start == at_first {
+        arc.reverse();
+    }
+    let mut out = sp.clone();
+    if at_first {
+        let meet = arc.anchors.pop();
+        if let (Some(meet), Some(first)) = (meet, out.anchors.first_mut()) {
+            first.h_in = meet.h_in;
+        }
+        arc.anchors.extend(out.anchors);
+        out.anchors = arc.anchors;
+    } else {
+        if !arc.anchors.is_empty() {
+            let meet = arc.anchors.remove(0);
+            if let Some(last) = out.anchors.last_mut() {
+                last.h_out = meet.h_out;
+            }
+        }
+        out.anchors.extend(arc.anchors);
+    }
+    out
+}
+
+/// The arc `arc` joined to the open path ends `start` (at its first anchor) and `end` (at its
+/// last), as [`open_end_at`] gives them, at least one of them. The arc joins the path at `start`
+/// first, keeping that path's direction and look, and then, when `end` is an end of another open
+/// subpath, that subpath joins it as Join joins two paths; when `end` is the other end of the same
+/// subpath, the subpath closes. Returns what to select: the joined path, or its compound path.
+pub(super) fn join_arc(d: &mut Document, arc: &SubPath, start: Option<(NodeId, usize, bool)>, end: Option<(NodeId, usize, bool)>) -> Result<NodeId> {
+    let err = || EngineError::Other("join needs open paths".into());
+    let ((id, si, at_first), arc_at_start, rest) = match (start, end) {
+        (Some(s), e) => (s, true, e),
+        (None, Some(e)) => (e, false, None),
+        (None, None) => return Err(err()),
+    };
+    let path = path_mut(d, id)?;
+    let sp = path.subpaths.get_mut(si).filter(|sp| !sp.closed && !sp.anchors.is_empty()).ok_or_else(err)?;
+    *sp = splice(sp, at_first, arc, arc_at_start);
+    match rest {
+        // The arc's far end is the first anchor of the joined subpath when it was added before it.
+        Some((other, osi, other_first)) => join_pair(d, (id, si), (other, osi), (at_first, !other_first), None),
+        None => Ok(compound_or_self(d, id)),
+    }
 }
 
 pub(super) type AnchorTargets = Vec<(NodeId, Vec<(usize, usize)>)>;

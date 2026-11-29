@@ -277,6 +277,49 @@ fn a_library_drop_does_not_collect_unrelated_artwork_after_a_document_switch() {
     assert_eq!(graphics(&mut panel.app()).len(), 1, "artwork from the current document can still be added");
 }
 
+#[test]
+fn a_library_drop_of_a_swatch_row_held_across_file_revert_adds_nothing() {
+    use crate::panel_drag::SwatchRows;
+
+    let mut app = app();
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let name = "Sunset";
+    let gradient = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
+    app.run("swatch.new", json!({"name": name, "gradient": gradient})).unwrap();
+    let folder = vectorcraft_testkit::TempDir::new("library-swatch-drop-revert");
+    let path = folder.join("drawing.vectorcraft");
+    app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    let gradient = json!({"stops": [{"offset": 0, "color": "#00ff00"}, {"offset": 1, "color": "#0000ff"}]});
+    app.run("swatch.edit", json!({"name": name, "paint": {"gradient": gradient}})).unwrap();
+    let state = app.session.active().unwrap();
+    let held = PanelDrag::Paint {
+        paint: state.doc.swatch(name).unwrap().paint.clone(),
+        params: json!({"swatch": name}),
+        rows: Some(SwatchRows {
+            document: state.uid,
+            reverts: state.reverts,
+            grabbed: name.into(),
+            names: vec![name.into()],
+            groups: false,
+            unlinked_process_color: false,
+            held: Default::default(),
+        }),
+        library: None,
+    };
+    app.run("file.revert", json!({"confirmed": true})).unwrap();
+    let state = app.session.active().unwrap();
+    let membership = Membership::of("Brand", app.session.libraries.get("Brand").unwrap(), Some((state.uid, state.reverts)));
+    assert!(membership.landing(&held, None).is_none(), "hover refuses the stale swatch row");
+    let mut panel = Harness::new(app, with_source);
+    panel.frame();
+    let at = panel.rect("This library is empty").center();
+    drop_at(&mut panel, held, at);
+    assert!(panel.app().session.libraries.get("Brand").unwrap().gradients.is_empty(), "release adds no gradient");
+}
+
+#[test]
 fn gradients_and_patterns_come_from_swatches_and_paint_the_selection() {
     let mut app = app();
     app.run("library.create", json!({"name": "Brand"})).unwrap();
@@ -564,6 +607,33 @@ fn menu_rows_and_dialogs_run_library_commands() {
         eprintln!("row: {name}");
         row();
     }
+}
+
+#[test]
+fn a_highlighted_library_becomes_current_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    for name in ["Brand", "House"] {
+        app.run("library.create", json!({"name": name})).unwrap();
+    }
+    let ids: Vec<String> = app.session.libraries.all().iter().map(|(id, _)| id.clone()).collect();
+    app.run("library.setCurrent", json!({"library": ids[0]})).unwrap();
+    let mut panel = Harness::new(app, show);
+    let current = |panel: &Harness| panel.app().session.libraries.current().map(|id| id.to_string());
+    assert_eq!(current(&panel).as_deref(), Some(ids[0].as_str()));
+    panel.click_role("Library", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(current(&panel).as_deref(), Some(ids[0].as_str()), "a highlighted library does not become current");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(current(&panel).as_deref(), Some(ids[0].as_str()), "Escape leaves the current library as it was");
+    panel.click_role("Library", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(current(&panel).as_deref(), Some(ids[1].as_str()), "Enter makes the chosen library current");
 }
 
 /// Export Library… writes the library's file under its name and Import Library… adds it back as a

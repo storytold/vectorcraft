@@ -39,11 +39,12 @@ jobs:
       dev-strip: true
       # The workspace crates also build without line tables. A panic still names its file and line.
       dev-debug: "0"
-      # Five legs instead of one: shards 1 to 4 each build and run the tests of their own crates,
-      # and shard 5 runs the other `cargo xtask ci` steps (xtask/src/shards.rs). `gate (<os>)`
-      # passes only when all five did. On pushes to main, a `cache warm` leg builds what every
-      # shard builds and saves the dependency cache.
-      test-shards: 5
+      # Six legs instead of one: shards 1 and 2 each build vectorcraft-ui-egui's tests and run
+      # half of them, shards 3 to 5 each build and run the tests of their own crates, and shard 6
+      # runs the other `cargo xtask ci` steps (xtask/src/shards.rs). `gate (<os>)` passes only
+      # when all six did. On pushes to main, a `cache warm` leg builds what every shard builds and
+      # saves the dependency cache.
+      test-shards: 6
       shard-command: cargo xtask ci shard
       warm-command: cargo xtask ci warm
       # The dependency cache also keeps the compiled workspace crates and test executables, so a
@@ -89,14 +90,15 @@ jobs:
   # 10 GB cache limit and get the corpus, SonarCloud and Windows ARM64 entries evicted. This deletes
   # the old entries when the `cache warm` leg starts saving (scripts/ci-clear-rolling-cache.py).
   # When the leg fails or is canceled, before its save or during it, this job fails too, so "Re-run
-  # failed jobs" runs it again beside the re-run leg. The script's 160-minute wait starts when the leg
-  # starts, which is after `gate / select legs` and a free runner, so this job's timeout leaves
-  # 40 minutes for that.
+  # failed jobs" runs it again beside the re-run leg. The leg starts after `gate / select legs` and a
+  # free runner: the script fails when the leg has not started within 120 minutes, and then waits
+  # up to 160 minutes from the leg's start. This job's timeout is longer than both together, so the
+  # script reports a leg that starts late with its own error before the job times out.
   cold-cache-clear:
     name: cold cache clear
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 200
+    timeout-minutes: 290
     permissions:
       actions: write
     steps:
