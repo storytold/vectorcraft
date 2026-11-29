@@ -754,12 +754,13 @@ pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let wells = [well(tl!("Fill"), &fill, mixed.0), well(tl!("Stroke"), &stroke, mixed.1).ring(true)];
     let active = if app.session.fill_active { Well::Primary } else { Well::Secondary };
+    let current = app.session.active().map(|st| (st.uid, st.reverts));
     let out = SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
         .swap_button(tl!("Swap Fill and Stroke"))
         .default_button(tl!("Default Fill and Stroke"))
         .popover(false)
         .drags([Some(PanelDrag::paint(fill)), Some(PanelDrag::paint(stroke))])
-        .accepts(move |well, drag| takes_drop(mixed, well, drag))
+        .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current))
         .show(ui);
     proxy_events(app, &out);
     if let Some((well, drag)) = &out.dropped {
@@ -813,7 +814,7 @@ fn drop_paint(app: &mut VectorcraftApp, well: Well, drag: &PanelDrag) {
         app.status(tl!("A linked color swatch can only be applied in its own document."));
         return;
     }
-    if let Some(params) = drag.paint_drop_params(destination) {
+    if let Some(params) = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts))) {
         let cmd = if well == Well::Primary { "paint.setFill" } else { "paint.setStroke" };
         app.run(cmd, params).ok();
     }
@@ -1125,6 +1126,51 @@ mod tests {
         assert_eq!(current_paints(&app).0.color().map(|c| c.to_hex()), Some("#00ff00".into()));
     }
 
+    /// A swatch row held across File › Revert and dropped on a Fill/Stroke well applies nothing to the restored
+    /// drawing; the same drop from the current contents still applies.
+    #[test]
+    fn a_proxy_drop_of_a_swatch_row_held_across_file_revert_applies_nothing() {
+        use crate::panel_drag::SwatchRows;
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        let name = "Held Swatch";
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        app.run("swatch.new", json!({"name": name, "color": "#ff0000"})).unwrap();
+        let folder = vectorcraft_testkit::TempDir::new("proxy-swatch-drop-revert");
+        let path = folder.join("drawing.vectorcraft");
+        app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+        let drag = |app: &VectorcraftApp| {
+            let st = app.session.active().unwrap();
+            let paint = st.doc.swatch(name).unwrap().paint.clone();
+            let rows = SwatchRows {
+                document: st.uid,
+                reverts: st.reverts,
+                grabbed: name.into(),
+                names: vec![name.into()],
+                groups: false,
+                unlinked_process_color: false,
+                held: Default::default(),
+            };
+            PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None }
+        };
+        app.run("swatch.edit", json!({"name": name, "color": "#00ff00"})).unwrap();
+        let held = drag(&app);
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let before = current_paints(&app).0;
+        let undo = app.session.active().unwrap().history.undo.len();
+        drop_paint(&mut app, Well::Primary, &held);
+        assert_eq!(current_paints(&app).0, before, "the stale swatch row paints nothing");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "the stale drop makes no edit");
+
+        let fresh = drag(&app);
+        drop_paint(&mut app, Well::Primary, &fresh);
+        assert_eq!(current_paints(&app).0, app.session.active().unwrap().doc.swatch(name).unwrap().paint, "a fresh drag applies");
+    }
+
     #[test]
     fn proxy_drops_keep_the_dragged_process_color_after_switching_documents() {
         use crate::panel_drag::SwatchRows;
@@ -1138,6 +1184,7 @@ mod tests {
         let paint = source.doc.swatch(name).unwrap().paint.clone();
         let rows = SwatchRows {
             document: source.uid,
+            reverts: source.reverts,
             grabbed: name.into(),
             names: vec![name.into()],
             groups: false,
@@ -1173,6 +1220,7 @@ mod tests {
                 let paint = source.doc.swatch(name).unwrap().paint.clone();
                 let rows = SwatchRows {
                     document: source.uid,
+                    reverts: source.reverts,
                     grabbed: name.into(),
                     names: vec![name.into()],
                     groups: false,
@@ -1241,6 +1289,8 @@ mod tests_color_wheel_box;
 mod tests_color_wheel_contrast;
 #[cfg(test)]
 mod tests_color_wheel_contrast_lines;
+#[cfg(test)]
+mod tests_color_wheel_copy;
 #[cfg(test)]
 mod tests_color_wheel_document_colors;
 #[cfg(test)]

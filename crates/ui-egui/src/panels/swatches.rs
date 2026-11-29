@@ -429,7 +429,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     let state = &mut model.state;
     // The browser fills the room the footer leaves, so the footer stays in view under the swatches. The body can run
     // more than once in a pass, so each run builds its own browser. A list drag is keyed by its browser ID. Each
-    // document has its own browser.
+    // document's contents have their own browser, so rows held across File › Revert are not this list's.
     let mut footed = None;
     let out = Stack::new()
         .label(tl!("Swatches"))
@@ -452,7 +452,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .search(search)
                 .reveal(focus.clone().map(SwatchKey::Swatch))
                 .footer(None);
-            ui.push_id(("swatch-rows", document), |ui| browser.show(ui)).inner
+            ui.push_id(("swatch-rows", document, reverts), |ui| browser.show(ui)).inner
         })
         .inner;
     app.ui.swatches_panel = model;
@@ -806,7 +806,8 @@ struct Footer {
     opts: Option<String>,
     group: Option<String>,
     libraries_open: bool,
-    document: Option<u64>,
+    /// The uid and revert count of the document the panel shows.
+    document: Option<(u64, u64)>,
     /// Whether a drag from the list still has rows the document holds unchanged ([`dnd::follow`]).
     held: bool,
 }
@@ -822,7 +823,7 @@ impl Footer {
         Footer {
             kind: model.kind,
             libraries_open: library_panel::any_open::<SwatchLibraries>(&app.ui),
-            document: app.session.active().map(|state| state.uid),
+            document: app.session.active().map(|state| (state.uid, state.reverts)),
             held,
             sel,
             del,
@@ -836,7 +837,8 @@ impl Footer {
         let icon = |id: &'static str| IconSpec::svg(IconId::new(id));
         let document = self.document;
         let held = self.held;
-        let rows_drag = move |d: &PanelDrag| held && matches!(d, PanelDrag::Paint { rows: Some(rows), .. } if Some(rows.document) == document);
+        let rows_drag =
+            move |d: &PanelDrag| held && matches!(d, PanelDrag::Paint { rows: Some(rows), .. } if Some((rows.document, rows.reverts)) == document);
         let edit = if self.group.is_some() {
             FooterAction::new(icon("palette"), tl!("Edit or Apply Color Group"))
         } else {
