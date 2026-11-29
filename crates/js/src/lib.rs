@@ -220,6 +220,13 @@ pub fn parse_utf16(source: &[u16], options: &Options) -> Result<Program, SyntaxE
     parser::Parser::new(source, options, false)?.parse_program().map(|(program, _)| program)
 }
 
+/// [`parse_utf16`] for code a direct `eval` runs inside a function, where `new.target` is allowed
+/// (ECMA-262 2015 section 18.2.1.1).
+pub(crate) fn parse_utf16_in_function(source: &[u16], options: &Options) -> Result<Program, SyntaxError> {
+    check_length(source.len(), options)?;
+    parser::Parser::new(source, options, false)?.with_new_target().parse_program().map(|(program, _)| program)
+}
+
 /// The tokens of `source`, in order, as the parser reads them: preprocessor lines included, and
 /// each `/` read as division or as the start of a regular expression literal as the grammar
 /// decides. The source must be a valid script.
