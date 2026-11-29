@@ -191,7 +191,7 @@ type Spans = [(usize, usize)];
 #[derive(Default)]
 pub(in crate::script) struct TextState {
     frames: RefCell<HashMap<(u64, u64), Log>>,
-    /// A document's uid, the document, and the ids of its type objects in paint order.
+    /// A document's uid, the document, and the ids of its type objects, topmost first.
     list: RefCell<Option<FrameList>>,
     /// The fonts `app.textFonts` lists, as family and style, read once a run; a font a character
     /// names that is not installed is added at the end.
@@ -334,12 +334,18 @@ fn usize_of(n: f64) -> Option<usize> {
 }
 
 /// A new object of `class` for the span `s..e` of the frame `item` at generation `stamp`. Each
-/// object is numbered, so setting one range's `length` leaves every other range as it is.
+/// object is numbered, so setting one range's `length` leaves every other range as it is. The
+/// first five numbers are the frame's page item handle, so a range goes stale with its frame,
+/// after `file.revert` too.
 fn range_ref(h: &Host, item: Item, s: usize, e: usize, stamp: u64, class: &str) -> Data {
     let [high, low] = id_parts(item.id);
+    let reverts = h.session.borrow().documents().get(item.doc.index).map_or(0, |d| d.reverts);
     let made = &h.dom.text.made;
     made.set(made.get() + 1);
-    host_ref(class, &[float(h.run), float(item.doc.uid), high, low, float(s as u64), float(e as u64), float(stamp), float(made.get())])
+    host_ref(
+        class,
+        &[float(h.run), float(item.doc.uid), high, low, float(reverts), float(s as u64), float(e as u64), float(stamp), float(made.get())],
+    )
 }
 
 /// The span `d` names, when it is an object of one of `classes`.
@@ -350,15 +356,10 @@ fn span_of(h: &Host, d: &Data, classes: &[&str]) -> std::result::Result<Span, Ho
 /// The span `d` names and the number of its object, when it is an object of one of `classes`.
 fn span_and_number(h: &Host, d: &Data, classes: &[&str]) -> std::result::Result<(Span, u64), HostError> {
     let handle = classes.iter().find_map(|c| handle_of(d, c));
-    let Some(&[run, uid, high, low, s, e, stamp, number]) = handle.as_deref() else {
+    let Some(&[run, uid, high, low, reverts, s, e, stamp, number]) = handle.as_deref() else {
         return Err(HostError::Type(format!("this is not a {}", classes.first().copied().unwrap_or("TextRange"))));
     };
-    // A range outlives `file.revert` only to report itself stale through its edit log, so the
-    // frame is looked up at the document's current revert count.
-    let reverts = super::find_doc(h, run, uid)
-        .and_then(|doc| h.session.borrow().documents().get(doc.index).map(|st| st.reverts))
-        .ok_or_else(|| HostError::Error(STALE_RANGE.into()))?;
-    let frame = item_of(h, &host_ref("TextFrame", &[run, uid, high, low, float(reverts)])).map_err(|_| HostError::Error(STALE_RANGE.into()))?;
+    let frame = item_of(h, &host_ref("TextFrame", &[run, uid, high, low, reverts])).map_err(|_| HostError::Error(STALE_RANGE.into()))?;
     let (Some(start), Some(end), Some(stamp), Some(number)) = (usize_of(s), usize_of(e), whole(stamp), whole(number)) else {
         return Err(HostError::Error(STALE_RANGE.into()));
     };
@@ -1228,7 +1229,8 @@ pub(super) fn doc_text_frames(link: &Link) -> HostMember {
     get(link, doc_text_frames_impl)
 }
 
-/// The ids of the document's type objects in paint order, kept while the document is unchanged.
+/// The ids of the document's type objects, topmost first as `pageItems` lists them, kept while the
+/// document is unchanged.
 fn frame_ids(h: &Host, st: &DocState) -> Rc<Vec<NodeId>> {
     if let Some((uid, doc, ids)) = &*h.dom.text.list.borrow()
         && *uid == st.uid
@@ -1671,8 +1673,8 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("paragraphs", get(l, paragraphs), collection("Paragraphs")),
         ("characterAttributes", get(l, character_attributes), typed("CharacterAttributes")),
         ("paragraphAttributes", get(l, paragraph_attributes), typed("ParagraphAttributes")),
-        ("getParagraphLength", method(l, range_paragraph_length), returns("number", &[])),
-        ("getTextRunLength", method(l, range_run_length), returns("number", &[])),
+        ("getParagraphLength", method(l, range_paragraph_length), returns("number", &[("charIndex", "number")])),
+        ("getTextRunLength", method(l, range_run_length), returns("number", &[("charIndex", "number")])),
         ("remove", method(l, range_remove), returns("undefined", &[])),
     ]);
     range.extend(attr_members(l));

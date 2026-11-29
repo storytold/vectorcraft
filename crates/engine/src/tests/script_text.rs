@@ -56,18 +56,22 @@ fn text_frames_add_point_area_and_path_type() {
     let out = log(
         &mut s,
         "var d = app.activeDocument, p = d.pageItems;\
-         var area = d.textFrames.areaText(p[0]); area.contents = 'Area';\
-         var path = d.textFrames.pathText(p[1]); path.contents = 'Path';\
+         var area = d.textFrames.areaText(p[1]); area.contents = 'Area';\
+         var path = d.textFrames.pathText(p[0]); path.contents = 'Path';\
          var pt = d.textFrames.add(); pt.contents = 'Point';\
          var at = d.textFrames.pointText([30, 40]); at.contents = 'At';\
          vc.log(d.textFrames.length); vc.log([area.kind, path.kind, pt.kind]);\
          vc.log(pt.typename); vc.log(pt instanceof TextFrame && pt instanceof PageItem);\
-         vc.log(d.textFrames[0].contents); vc.log(d.textFrames[9] === undefined);\
+         vc.log([d.textFrames[0].contents, d.textFrames[3].contents]); vc.log(d.textFrames[9] === undefined);\
          vc.log(at.orientation); vc.log(d.textFrames.parent.typename);",
     );
     assert_eq!(out[0], json!(4));
     assert_eq!(out[1], json!(["TextType.AREATEXT", "TextType.PATHTEXT", "TextType.POINTTEXT"]));
-    assert_eq!(out[2..], [json!("TextFrame"), json!(true), json!("At"), json!(true), json!("TextOrientation.HORIZONTAL"), json!("Document")]);
+    // Topmost first, as `pageItems` lists them: the newest type, then the area type on the rectangle.
+    assert_eq!(
+        out[2..],
+        [json!("TextFrame"), json!(true), json!(["At", "Area"]), json!(true), json!("TextOrientation.HORIZONTAL"), json!("Document")]
+    );
     assert_eq!(undo_steps(&s), before + 1);
     // A path of another kind, or no path, is refused.
     assert!(failure(&mut s, "app.activeDocument.textFrames.areaText(app.activeDocument.textFrames[0]);").contains("PathItem"));
@@ -172,6 +176,29 @@ fn ranges_made_before_file_revert_go_stale_even_when_the_text_is_the_same() {
     assert_eq!(out[0], json!("one two"), "the reverted file holds the same text");
     assert!(out[1].as_str().is_some_and(|m| m.contains("Stale text range")), "{out:?}");
     assert_eq!(out[2], json!("two"), "a range made after the revert reads the reverted text");
+}
+
+#[test]
+fn a_frame_and_its_ranges_held_across_file_revert_go_stale() {
+    let (mut s, _) = doc_with("one two");
+    let path = std::env::temp_dir().join(format!("vc-text-revert-held-{}.vectorcraft", std::process::id()));
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames[0], r = t.textRange, w = t.words;\
+         vc.run('shape.rectangle', {x: 1, y: 1, width: 5, height: 5}); vc.run('file.revert', {});\
+         try { vc.log(t.contents); } catch (e) { vc.log(e.message); }\
+         try { vc.log(r.contents); } catch (e) { vc.log(e.message); }\
+         try { vc.log(w.length); } catch (e) { vc.log(e.message); }\
+         var now = app.activeDocument.textFrames[0], r2 = now.textRange;\
+         vc.log(r2.contents); r2.contents = 'three'; vc.log(now.contents);",
+    );
+    let _ = std::fs::remove_file(&path);
+    assert!(out[0].as_str().is_some_and(|m| m.contains("Stale page item")), "{out:?}");
+    assert!(out[1].as_str().is_some_and(|m| m.contains("Stale text range")), "{out:?}");
+    assert!(out[2].as_str().is_some_and(|m| m.contains("Stale text range")), "{out:?}");
+    assert_eq!(out[3], json!("one two"), "a range made after the revert reads the reverted text");
+    assert_eq!(out[4], json!("three"), "a frame found after the revert can be edited");
 }
 
 #[test]
@@ -516,6 +543,7 @@ fn collections_of_text_add_words_characters_and_paragraphs() {
     let (mut s, id) = doc_with("ab");
     s.execute("text.create", &json!({"x": 20, "y": 200, "text": "other", "size": 12})).unwrap();
     let before = undo_steps(&s);
+    // `textFrames` lists the topmost first, so the newer "other" is [0].
     let out = log(&mut s, "var n = app.activeDocument.textFrames[0].words.add(''); vc.log([n.length, n.start]);");
     assert_eq!(out, vec![json!([0, 5])]);
     for (call, want) in [
