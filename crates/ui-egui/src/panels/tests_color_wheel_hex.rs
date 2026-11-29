@@ -119,9 +119,9 @@ fn show_hex_field_is_a_setting_of_the_panel() {
     assert!(field(&p).is_none(), "no field while unchecked");
 }
 
-/// An explicit null for any `ui.colorWheel` key but `contrastBackground` (where null unpins the
-/// background) keeps that key's value, as leaving the key out does, and the other keys of the same
-/// call still apply.
+/// An explicit null for any `ui.colorWheel` key keeps that key's value, as leaving the key out does,
+/// and the other keys of the same call still apply. `contrastBackground` is the exception: null
+/// unpins the background.
 #[test]
 fn ui_color_wheel_keeps_a_key_given_as_null() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());

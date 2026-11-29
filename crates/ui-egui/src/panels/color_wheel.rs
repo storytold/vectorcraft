@@ -190,12 +190,6 @@ pub struct Settings {
     pub view: View,
     #[serde(serialize_with = "serialize_channel", deserialize_with = "deserialize_channel")]
     pub channel: Channel,
-    /// Show Opacity: the opacity row under the wheel or the box.
-    #[serde(deserialize_with = "deserialize_flag")]
-    pub opacity: bool,
-    /// Show Hex Field: the field for a hex or CSS color under the wheel or the box.
-    #[serde(deserialize_with = "deserialize_flag")]
-    pub hex_field: bool,
     #[serde(deserialize_with = "deserialize_sliders")]
     pub sliders: Sliders,
     /// Show Out-of-Gamut Colors: gray out the colors the CMYK space cannot print.
@@ -207,6 +201,12 @@ pub struct Settings {
     /// The rule of Show Harmony, one of [`harmony_rules`].
     #[serde(serialize_with = "serialize_rule", deserialize_with = "deserialize_rule")]
     pub harmony_rule: Harmony,
+    /// Show Opacity: the opacity row under the wheel or the box.
+    #[serde(deserialize_with = "deserialize_flag")]
+    pub opacity: bool,
+    /// Show Hex Field: the field for a hex or CSS color under the wheel or the box.
+    #[serde(deserialize_with = "deserialize_flag")]
+    pub hex_field: bool,
     /// Show Contrast: the contrast row under the wheel or the box.
     #[serde(deserialize_with = "deserialize_flag")]
     pub contrast: bool,
@@ -265,12 +265,12 @@ impl Default for Settings {
         Self {
             view: View::default(),
             channel: Channel::default(),
-            opacity: false,
-            hex_field: false,
             sliders: Sliders::default(),
             gamut: false,
             harmony: false,
             harmony_rule: Harmony::Complementary,
+            opacity: false,
+            hex_field: false,
             contrast: false,
             contrast_for: Category::default(),
             contrast_background: None,
@@ -345,15 +345,14 @@ pub fn deserialize_settings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Se
     Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
-/// `ui.colorWheel {view?, channel?, opacity?, hexField?, sliders?, gamut?, harmony?, harmonyRule?,
+/// `ui.colorWheel {view?, channel?, sliders?, gamut?, harmony?, harmonyRule?, opacity?, hexField?,
 /// contrast?, contrastFor?, contrastBackground?, vision?, documentColors?}`: show the wheel or the
-/// box, pick the box's channel, check or uncheck Show Opacity and Show Hex Field, show OKLCH
-/// Sliders, HSL Sliders or neither, show or hide the out-of-gamut shading, show the colors of a
-/// harmony rule on the wheel, set the contrast row, its category and its pinned background
+/// box, pick the box's channel, show OKLCH Sliders, HSL Sliders or neither, show or hide the
+/// out-of-gamut shading, show the colors of a harmony rule on the wheel, check or uncheck Show
+/// Opacity and Show Hex Field, set the contrast row, its category and its pinned background
 /// (`contrastBackground: null` unpins it), and show or hide the color vision row and the Show
-/// Document Colors row. Keys left out keep their values, and so do the other keys when null;
-/// params that are not an object, another key or a value off the list are an error and change
-/// nothing.
+/// Document Colors row. Keys left out keep their values, and so do the other keys when null; params
+/// that are not an object, another key or a value off the list are an error and change nothing.
 /// `sliders: "oklch"` is an error while the active document's RGB space (its assigned profile,
 /// else the working RGB space) is not sRGB. → the settings.
 pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
@@ -367,12 +366,12 @@ pub(crate) fn set(settings: &mut Settings, p: &Value, cms: &Cms) -> Result<(), S
     const KEYS: [&str; 13] = [
         "view",
         "channel",
-        "opacity",
-        "hexField",
         "sliders",
         "gamut",
         "harmony",
         "harmonyRule",
+        "opacity",
+        "hexField",
         "contrast",
         "contrastFor",
         "contrastBackground",
@@ -1134,6 +1133,15 @@ fn recall<T: Clone>(
     kept
 }
 
+/// Move the record in `slot` from owner `was` to owner `now`, when `was` holds it.
+fn rekey<T>(slot: &mut Option<(Owner, [f32; 3], T)>, was: &Owner, now: &Owner) {
+    if let Some((owner, ..)) = slot
+        && owner == was
+    {
+        *owner = now.clone();
+    }
+}
+
 /// The HSB a color shows on the wheel: that of its display sRGB through `cms`.
 pub(crate) fn display_hsb(cms: &Cms, c: &Color) -> [f32; 3] {
     rgb_to_hsb(cms.display_rgb(c))
@@ -1734,38 +1742,7 @@ fn shown_hsb(app: &VectorcraftApp, panel: &mut WheelUi, tgt: &Target, color: Opt
     }
 }
 
-/// Move the HSB, OKLCH and HSL picked last for `was` to `now`: an opacity edit of a gradient stop
-/// or point changes the gradient its owner holds, and the values picked last stay with the new
-/// gradient.
-fn move_memory(panel: &mut WheelUi, was: &Owner, now: &Owner) {
-    if was == now {
-        return;
-    }
-    if let Some((owner, ..)) = &mut panel.hsb
-        && owner == was
-    {
-        *owner = now.clone();
-    }
-    if let Some((owner, ..)) = &mut panel.oklch
-        && owner == was
-    {
-        *owner = now.clone();
-    }
-    if let Some((owner, ..)) = &mut panel.hsl
-        && owner == was
-    {
-        *owner = now.clone();
-    }
-}
-
 fn show_with(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui) {
-    // The stack's gap separates the rows.
-    Stack::new().show(ui, |ui, _| show_rows(app, panel, ui));
-}
-
-/// The panel's rows: the Fill/Stroke proxy beside the box or the wheel, level with its top, then the opacity row,
-/// the hex field, the slider rows, the color vision row and the document colors row that the settings turn on.
-fn show_rows(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui) {
     let tgt = wheel_target(app, ui);
     let color = tgt.color();
     let cms = cms::active();
@@ -1776,28 +1753,36 @@ fn show_rows(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui) {
     let cx = Pick { tgt: &tgt, color, cms: &cms, behind, cmyk_doc, shown: hsb, drawn: None };
     let set = app.ui.color_wheel.clone();
     let now = ui.input(|i| i.time);
+    // The stack's gap separates the rows.
+    Stack::new().show(ui, |ui, _| show_rows(app, panel, ui, &cx, &set, now));
+}
+
+/// The panel's rows: the Fill/Stroke proxy beside the box or the wheel, level with its top, then the opacity row, the
+/// hex field, the slider rows, the contrast row, the color vision row and the document colors row that `set` turns on.
+fn show_rows(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cx: &Pick, set: &Settings, now: f64) {
+    let (cms, behind, cmyk_doc, hsb) = (cx.cms, cx.behind, cx.cmyk_doc, cx.shown);
     let mut picked = Picked::default();
     Grid::new(&BESIDE).cells(CellAlign::Top).show(ui, |ui, _| {
         super::proxy(app, ui);
         match set.view {
             View::Box => {
-                Row::new().fill_width().show(ui, |ui, _| picked = show_box(app, ui, &cx, &set));
+                Row::new().fill_width().show(ui, |ui, _| picked = show_box(app, ui, cx, set));
             }
-            View::Wheel => picked = show_wheel(app, ui, &cx, &set),
+            View::Wheel => picked = show_wheel(app, ui, cx, set),
         }
     });
     // The hex field shows the text of the frame's start, so a text committed when a press on the
     // opacity row takes the focus is kept.
-    let hex = set.hex_field.then(|| hex_shown(app, &tgt, color.as_ref()));
+    let hex = set.hex_field.then(|| hex_shown(app, cx.tgt, cx.color.as_ref()));
     let opacity_edit = if set.opacity {
-        let shown = color.unwrap_or(app.session.last_solid);
-        opacity_row(app, panel, ui, &tgt, &shown, &cms)
+        let shown = cx.color.unwrap_or(app.session.last_solid);
+        opacity_row(app, panel, ui, cx.tgt, &shown, cms)
     } else {
         end_opacity_drag(app, panel);
         None
     };
     let typed = hex.and_then(|hex| {
-        hex_row(app, ui, &tgt, &hex).map(|text| {
+        hex_row(app, ui, cx.tgt, &hex).map(|text| {
             let shown = text.strip_prefix('#').unwrap_or(&text).eq_ignore_ascii_case(&hex);
             (text, shown)
         })
@@ -1808,33 +1793,57 @@ fn show_rows(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui) {
     if let Some((text, shown)) = &typed {
         apply_text(app, ui, text, opacity_edit.is_some(), *shown);
     }
-    let tgt = if typed.is_some() { wheel_target(app, ui) } else { tgt };
+    let after_text;
+    let tgt = if typed.is_some() {
+        after_text = wheel_target(app, ui);
+        &after_text
+    } else {
+        cx.tgt
+    };
     if let Some(edit) = &opacity_edit {
-        let owner = tgt.color().map(|c| (c, Owner::of(app, &tgt, c)));
-        apply_opacity_edit(app, panel, &tgt, edit);
+        let owner = tgt.color().map(|c| (c, Owner::of(app, tgt, c)));
+        apply_opacity_edit(app, panel, tgt, edit);
+        // An opacity edit adds an undo step, and on a gradient stop or point it also changes the
+        // gradient its owner holds. The HSB, HSL and OKLCH picked last stay with the edited paint.
         if let Some((c, was)) = owner {
-            move_memory(panel, &was, &Owner::of(app, &tgt, c));
+            let moved = Owner::of(app, tgt, c);
+            rekey(&mut panel.hsb, &was, &moved);
+            rekey(&mut panel.hsl, &was, &moved);
+            rekey(&mut panel.oklch, &was, &moved);
         }
     }
     let changed = typed.is_some() || opacity_edit.is_some();
-    let tgt = if opacity_edit.is_some() { wheel_target(app, ui) } else { tgt };
-    let color = if changed { tgt.color() } else { color };
+    let after_opacity;
+    let tgt = if opacity_edit.is_some() {
+        after_opacity = wheel_target(app, ui);
+        &after_opacity
+    } else {
+        tgt
+    };
+    let color = if changed { tgt.color() } else { cx.color };
     // After a text that changed the color, a pick sets the components it moved on the color the
     // text applied; a text that left the color as it was keeps the remembered hue.
-    let shown = if changed { shown_hsb(app, panel, &tgt, color, &cms) } else { hsb };
+    let shown = if changed { shown_hsb(app, panel, tgt, color, cms) } else { hsb };
     let drawn = (typed.is_some() && shown != hsb).then_some(hsb);
     let any_pick = picked.marker.is_some() || picked.edits.iter().any(|e| e.events.iter().next().is_some());
-    let cx = Pick { tgt: &tgt, color, cms: &cms, behind, cmyk_doc, shown, drawn };
-    cx.picked(app, panel, picked);
+    let pick = Pick { tgt, color, cms, behind, cmyk_doc, shown, drawn };
+    pick.picked(app, panel, picked);
     // The slider rows show the target as the picks left it.
-    let tgt = if any_pick { wheel_target(app, ui) } else { tgt };
+    let after_pick;
+    let tgt = if any_pick {
+        after_pick = wheel_target(app, ui);
+        &after_pick
+    } else {
+        tgt
+    };
     let color = if any_pick { tgt.color() } else { color };
-    let shown = if any_pick { shown_hsb(app, panel, &tgt, color, &cms) } else { shown };
-    let cx = Pick { tgt: &tgt, color, cms: &cms, behind, cmyk_doc, shown, drawn: None };
+    let shown = if any_pick { shown_hsb(app, panel, tgt, color, cms) } else { shown };
+    let rows = Pick { tgt, color, cms, behind, cmyk_doc, shown, drawn: None };
+    let cx = &rows;
     match set.sliders {
         Sliders::None => {}
-        Sliders::Oklch => oklch_rows(app, panel, ui, &cx),
-        Sliders::Hsl => hsl_rows(app, panel, ui, &cx),
+        Sliders::Oklch => oklch_rows(app, panel, ui, cx),
+        Sliders::Hsl => hsl_rows(app, panel, ui, cx),
     }
     // A row drag whose rows were hidden or replaced (`ui.colorWheel {sliders}`), or turned gray
     // (OKLCH rows after the working RGB space stops being sRGB), reports no release: its preview is
