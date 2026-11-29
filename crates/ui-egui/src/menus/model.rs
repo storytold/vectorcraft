@@ -37,6 +37,12 @@ const TODO_TOOLTIP: &str = "Coming soon — tracked in the parity plan";
 pub(crate) struct Menus {
     key: Option<u64>,
     target: Option<Target>,
+    /// The pass number of the last frame with a pointer button or a key press ([`pressed_pass`]), `None` before the
+    /// first: the `input` of [`state_key`].
+    pressed: Option<u64>,
+    /// How many times [`refresh`] built the model.
+    #[cfg(test)]
+    pub(crate) rebuilds: u64,
     /// The menus as built, before a layout.
     pub(crate) bar: MenuBar,
     /// `bar` laid out for the shell's target: what the in-window bar shows.
@@ -79,8 +85,9 @@ pub(crate) fn translate_label(english: &'static str) -> String {
 /// What the menus' rows depend on, cheaply (no allocation): commands run, the active document,
 /// its revision (edits, selection and view changes), history and clipboard, the filter plug-in that ran last, the language,
 /// shortcuts, plug-ins, the Scripts folder's listing, an open file dialog and the fonts (Type › Font lists the loaded fonts
-/// until the installed ones are scanned, then all of them, #5483). `input` forces a change on frames with a click or
-/// a key press, which covers what the hash doesn't list (panels shown, a tool picked). While an
+/// until the installed ones are scanned, then all of them, #5483). `input`, the pass of the last frame with a pointer
+/// button pressed or released or a key pressed ([`last_press`]), changes once for each, which covers what the hash
+/// doesn't list (panels shown, a tool picked). While an
 /// interaction is open (for example a move, scale or shape drag, a dialog's or the font menu's
 /// preview, or a typing session), the revision, which each of its previews changes, is left out:
 /// the hash changes as the interaction begins and as it ends.
@@ -122,19 +129,34 @@ pub(crate) fn state_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
 /// when the rows' state ([`state_key`]) or the shell's target changed.
 pub(crate) fn refresh(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let target = Target::of_shell(&WindowHost::of(ctx).shell());
-    let key = state_key(app, pressed_pass(ctx));
+    let press = last_press(app, ctx);
+    let key = state_key(app, press);
     if app.menus.key == Some(key) && app.menus.target == Some(target) {
         return;
     }
     rebuild(app, target);
+    #[cfg(test)]
+    {
+        app.menus.rebuilds += 1;
+    }
     app.menus.key = Some(key);
     app.menus.target = Some(target);
 }
 
-/// The frame's pass number when it has a click or a key press: the `input` of [`state_key`].
-pub(crate) fn pressed_pass(ctx: &egui::Context) -> Option<u64> {
-    let pressed = ctx
-        .input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. } | egui::Event::Key { pressed: true, .. })));
+/// The pass number of the last frame with a pointer button pressed or released or a key pressed, the frame `ctx` read
+/// last included: the `input` of [`state_key`]. It stays the same over the frames after that one, so each of them
+/// changes the key once.
+pub(crate) fn last_press(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
+    if let Some(pass) = pressed_pass(ctx) {
+        app.menus.pressed = Some(pass);
+    }
+    app.menus.pressed
+}
+
+/// The frame's pass number when it has a pointer button pressed or released (a click ends at the release) or a key
+/// pressed.
+fn pressed_pass(ctx: &egui::Context) -> Option<u64> {
+    let pressed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. } | egui::Event::Key { pressed: true, .. })));
     pressed.then(|| ctx.cumulative_pass_nr())
 }
 
