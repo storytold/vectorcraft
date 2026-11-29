@@ -874,6 +874,40 @@ fn the_answer_to_a_waiting_member_of_a_host_class_is_an_object_of_its_class() {
     assert_eq!(finish(&mut r, 1_000).0.unwrap(), JsValue::String("true,2,true,false".into()));
 }
 
+/// A realm with the host class `Thing`: `make(n)` gives the `Thing` whose handle is `n` followed by
+/// zeros, `len` numbers in all, and `take()` gives `undefined`; and the global `thing`, the `Thing`
+/// with the handle `[0]`.
+fn with_long_things(r: &mut Realm, len: usize) {
+    let make: HostFunction = Rc::new(move |a| {
+        let mut handle = vec![if let Some(Data::Number(n)) = a.get(1) { *n } else { 0.0 }];
+        handle.resize(len, 0.0);
+        Ok(host_ref("Thing", &handle))
+    });
+    let take: HostFunction = Rc::new(|_| Ok(Data::Undefined));
+    let members = vec![("make".to_string(), HostMember::Method(make)), ("take".to_string(), HostMember::Method(take))];
+    let class = HostClass { name: "Thing".into(), parent: None, members, info: Vec::new(), index: None, construct: None };
+    r.define_host_classes(vec![class], vec![("thing".into(), host_ref("Thing", &[0.0]))]).unwrap();
+}
+
+#[test]
+fn the_handles_of_host_objects_given_to_the_host_count_toward_the_data_limits() {
+    let mut r = realm(100_000_000);
+    with_long_things(&mut r, 1024);
+    // 100 references to an object with a handle of 1,024 numbers are more than 100,000 entries.
+    r.set_data_limits(DataLimits { depth: 64, bytes: 16 << 20, entries: 100_000 });
+    let probe = "var t = thing.make(1), list = []; for (var i = 0; i < 100; i++) list.push(t); var m = 'none'; \
+                 try { thing.take(list); } catch (e) { m = e.name + '|' + e.message; } m";
+    let JsValue::String(out) = r.run(probe).unwrap() else { panic!("not a string") };
+    assert!(out.starts_with("RangeError|") && out.contains("too many entries"), "{out}");
+    // The object a member is called on counts too.
+    r.set_data_limits(DataLimits { depth: 64, bytes: 16 << 20, entries: 1_000 });
+    let probe = "var m = 'none'; try { thing.make(2).take(); } catch (e) { m = e.name + '|' + e.message; } m";
+    let JsValue::String(out) = r.run(probe).unwrap() else { panic!("not a string") };
+    assert!(out.starts_with("RangeError|") && out.contains("too many entries"), "{out}");
+    // Short handles stay within the limits.
+    assert_eq!(r.run("thing.take([thing, thing]) === undefined").unwrap(), JsValue::Bool(true));
+}
+
 #[test]
 fn a_host_class_constructor_called_with_new_cannot_wait() {
     let mut r = realm(1_000_000);

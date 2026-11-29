@@ -721,7 +721,6 @@ saturation and lightness (0 to 100 %) of the color's display sRGB, as CSS Color 
 `color.convert {"color": "#ff0000", "to": "oklch"}` answers the color's OKLCH as `[L %, C, H°]` of its display sRGB.
 A color outside sRGB (a Lab or CMYK color, an RGB color in a wider RGB space, or RGB numbers past 0 to 1) is clipped
 to sRGB first.
-The answer of `ui.colorWheel` and the settings also carry `sliders`.
 
 `ui.colorWheel {"vision": true}` turns on the Color Wheel panel's Show Color Vision Preview, as its panel menu
 does: a row of four chips under the wheel or the box shows the current color through the protanopia, deuteranopia
@@ -755,12 +754,32 @@ angles and `none`, so `calc()`, `var()`, `color-mix()`, relative color syntax an
 errors, as are named colors and the functions and color spaces not listed above (`hwb()`, `lab()`, `oklab()` and
 `color()`). A hex color, `rgb()` and `hsl()` give their numbers as the document's RGB numbers, as
 `#rrggbb` does in every command, and `oklch()` gives its sRGB color, with the chroma lowered to fit sRGB as OKLCH
-Sliders lower it; `oklch()` is an error while the working RGB space is not sRGB. Values are clamped where CSS clamps
+Sliders lower it; `oklch()` is an error while the active document's RGB space (its assigned profile, else the working RGB space) is not sRGB. Values are clamped where CSS clamps
 them when it parses them (red, green and blue to 0 to 255, the alpha to 0 to 1, a negative saturation to 0, OKLCH
 lightness to 0 to 1 and a negative chroma to 0), and an `hsl()` color's red, green or blue outside 0 to 255 is
 clipped. An `hsl()` color whose saturation and lightness are so large that a channel overflows to an infinity is an
 error. `opacity` is the alpha as a percentage, or `null` when the text gives none. Any other text is an error. The
 color parameters of the other commands still refuse `#rrggbbaa` and `#rgba`.
+
+`color.format {"color": "#336699", "opacity": 50, "notation": "rgb"}` answers `{"text": "rgb(51 102 153 / 50%)"}`.
+`notation` is `hex` (`#336699`), `hexAlpha` (`#33669980`, and `#336699ff` at 100 % or without `opacity`), `rgb`, `hsl`
+(`hsl(210 50% 40% / 50%)`), `oklch` (`oklch(49.93% 0.0987 250.43 / 50%)`) or `cmyk` (`C=87 M=61 Y=19 K=0` with the
+default color settings). The CSS forms are space-separated and add ` / opacity%` when the opacity, rounded to two decimal places, is under 100 (`99.999` writes no suffix);
+`hex` and `cmyk` leave the opacity out. Every notation but `cmyk` writes the working RGB numbers, the same numbers
+the Color panel's hex field shows, with lowercase hex digits; `oklch` is an error while the working RGB space is not
+sRGB. `hsl()` and `oklch()` give their numbers to two decimal places (chroma to four), and `oklch()` takes up to two
+more where fewer would read back to another color. `cmyk` is the color in the working CMYK space
+through the color settings, written as a new swatch is named; a CMYK color keeps its own values. `color.parse` reads
+every notation but `cmyk` back to the same `#rrggbb`. `opacity` is 0 to 100, and any other value, or another
+`notation`, is an error.
+
+The Color Wheel panel menu's Copy Color As puts the panel's color on the clipboard as Hex, Hex with Alpha, CSS
+rgb(), CSS hsl(), CSS oklch() or CMYK Values, the six `color.format` notations, with the opacity that Show Opacity
+edits when it has one (whether or not that row shows), and the status bar shows what was copied. Its items are the
+menu commands `ui.colorWheel.copy.hex`, `ui.colorWheel.copy.hexAlpha`, `ui.colorWheel.copy.rgb`,
+`ui.colorWheel.copy.hsl`, `ui.colorWheel.copy.oklch` and `ui.colorWheel.copy.cmyk`, which answer `{text}`, or null without a solid color. They are gray without a solid color, and CSS oklch() is also gray
+while the active document's RGB space is not sRGB. Without a window to copy through, an item puts nothing on the clipboard and
+leaves the status bar as it was, and still answers `{text}`.
 
 In remote desktop mode, `invoke_menu` with `{"command":"ui.sampleScreenColor","params":{}}` shows the system's
 screen color sampler and returns `null` before a color is picked: the system's sampler on macOS, the XDG desktop
@@ -974,7 +993,7 @@ its own. A color for a grayscale or 1-bit image's drawing color creates no fill 
 to a fill row the image has. With New Art Has Basic Appearance off, the next shape copies the first selected object's
 appearance after any command, its opacity included. Without a new paint, `objects` counts only the targets that took the opacity. `paint.proxies` answers it as `fillOpacity` and `strokeOpacity`, from the first selected object that has
 that row (a selected path of a compound path answers with its compound path's row, which the commands edit, and a
-selected Live Paint group answers with its faces' fills and its edges' strokes). It answers null with nothing selected, for an object selected in a symbol instance, while the Live Paint Bucket paints (it is the active tool, or a Cmd+click or an Eyedropper pick works for it),
+selected Live Paint group answers with its faces' fills and its edges' strokes). With a layer targeted, it reads the layer's visible, unlocked art, as the commands do. It answers null with nothing selected, for an object selected in a symbol instance, while the Live Paint Bucket paints (it is the active tool, or a Cmd+click or an Eyedropper pick works for it),
 while the Type tool has characters selected, and when only type characters (which have no opacity of their own) or objects without that
 row are selected. Live effects take the same `item` to apply to one fill or
 stroke instead of the whole object: `run_command effect.apply {"effect": "path.offsetPath", "item": 0}`, and
@@ -2912,8 +2931,12 @@ through `$`:
 - `app` is the application object the help page https://ai-scripting.docsforadobe.dev/jsobjref/Application/
   describes: `app.documents`, `app.activeDocument` (assigning an open document makes it the active one),
   `app.selection` (assigning it sets the active document's selection), `app.coordinateSystem`,
-  `app.redraw()`,
-  `app.getIsFileOpen(path)` and `app.executeMenuCommand(name)`. `executeMenuCommand` runs the command of a menu item
+  `app.redraw()`, `app.undo()`, `app.redo()`,
+  `app.getIsFileOpen(path)` and `app.executeMenuCommand(name)`. `app.redraw()` returns without changing
+  anything. `app.undo()` and `app.redo()` run `edit.undo` and `edit.redo` in the active document and reach
+  only the steps the run made; with no such step they change nothing, and with no document open they throw
+  `No active document` (VectorCraft's own rules). After a run that succeeds, each document that was open
+  before it, is still open and whose content changed has one new undo step. `executeMenuCommand` runs the command of a menu item
   on the active document, as the type definitions at https://www.indesignjs.de/indesignapi/illustrator/illustrator.d.ts
   describe the method, and takes these names from the list at
   https://community.adobe.com/questions-652/a-list-of-illustrator-menu-commands-we-can-call-from-javascript-769510:
@@ -2949,8 +2972,8 @@ through `$`:
   `addDocument` checks the ranges of the values. `documentBleedLink`, `documentBleedOffsetRect` and
   `transparencyGrid` also take `null` and can be assigned, but `addDocument` throws an error that says they are not available yet when
   the preset it is given holds one of them with a value other than `null`, and makes no document. A
-  `presetSettings` that is not a `DocumentPreset` (a plain object such as `{width: 500}` included) throws a
-  `TypeError`. A script's `file.new` reads the profile's file in the profiles folder as the person's does, under the
+  `presetSettings` that is omitted, `undefined` or `null` gives the preset's settings unchanged; any other value
+  that is not a `DocumentPreset` (a plain object such as `{width: 500}` included) throws a `TypeError`. A script's `file.new` reads the profile's file in the profiles folder as the person's does, under the
   automation roots in force; when `file.new` reports a `profileError`, `addDocument` throws an error that names the
   profile and the reason, and makes no document. Each warning from reading the profile's file (a color profile in it
   that cannot be used, for example) goes to the Script Console as a line `addDocument: <warning>`. A `previewMode` of
@@ -6044,7 +6067,8 @@ Their OK runs `brush.new {type, name, params, ids?}`, and Cancel adds no brush.
 `brush.placeArt {name, x?, y?}` places a copy of the art a scatter, art or pattern brush is made of, centered on
 (`x`, `y`) (default: the center of the first artboard), and selects it, in one undo step. The app runs it when a
 brush is dragged from the Brushes panel onto an empty part of the canvas; dropped on a path, a brush is applied to it
-(`brush.apply`). A pattern brush places its tiles left to right, 10 pt apart, in the order side, outer corner, inner
+(`brush.apply`). A brush, graphic style, symbol, swatch or appearance whose drag started before File › Revert is not
+dropped on the restored drawing. A pattern brush places its tiles left to right, 10 pt apart, in the order side, outer corner, inner
 corner, start, end (only the tiles it has art for), each in a group named Side Tile, Outer Corner Tile, Inner Corner
 Tile, Start Tile or End Tile. A tile with a repeat frame has an unpainted rectangle at the back of its group that marks
 the frame. A symbol instance in the art is measured by its symbol's art. A calligraphic or bristle brush is refused
@@ -7192,7 +7216,8 @@ the panel shows) is meant.
 takes them), `fillColor` / `strokeColor` (the first selected object's solid colour, else the default one, or `color`),
 `charStyle` / `paraStyle` (the selected text's attributes). The new item goes into `group` (by default into none) and,
 with `before` or `after` (another item of its kind), just before or after that item, as `library.moveItem` places one;
-art and swatches dropped among the panel's items are added this way. An item the library already has is reported as
+art and swatches dropped among the panel's items are added this way (a swatch dragged before File › Revert of its
+drawing is not added). An item the library already has is reported as
 `existing`, and stays where it is. `library.use {library?, kind, item,
 center?, to?}` uses one: a graphic is placed centred on `center` (pasted with its resources; a swatch name the document
 gives another colour merges into the document's), a colour paints the selection's fill or stroke, and a style is added
@@ -8450,6 +8475,25 @@ the dialog on those settings next time.
 `object.pathfinder.trap` and `addon.contour.set` reject a param of the wrong type, such as `"offset": true`,
 `"joins": 3`, `"rows": "many"` or `"addGuides": "yes"`, and change nothing. A distance still takes a string with a unit
 (`"5 mm"`). `joins` must be `miter`, `round` or `bevel`. Omitting a param or giving null keeps its default.
+
+`object.path.cleanUp` with `hairlineSlivers: true` also removes hairline slivers: closed paths and compound paths with
+a visible fill, no visible stroke and no effect, so thin that no circle `sliverWidth` across fits inside their fill
+(Unpainted Objects covers shapes with no paint). A compound path is measured as one fill, so a compound path with one
+sliver member and one real shape stays. `sliverWidth` is a distance from 0.001 to 3 pt; it defaults to 0.03 mm,
+VectorCraft's own value, and `hairlineSlivers` is off by default. In the desktop app the Clean Up dialog has a Hairline
+Slivers checkbox and a Sliver Width field, shown in the stroke unit, or in points when that unit's field would round
+0.001 pt to 0. `select.object.hairlineSlivers {width?}` (Select › Object › Hairline Slivers…) selects the objects Clean
+Up would remove, only inside the isolated group while one is isolated, and replies `{count, warning?}`. Neither command
+takes hidden or locked objects, objects at 0% opacity or in a group or layer at 0% opacity, objects in template
+layers, art on locked artboards, guides, the clipping paths of groups and layers, what a group or compound path used as
+a clipping path holds, shapes with an effect, or the members of Live Paint groups and other live or generated art. A shape
+that holds a circle 15/16 of the width across is kept too. A shape too complex to measure is kept as well, and so is
+every shape still unmeasured when one run reaches its limit of work; the reply's `warning` says how many there were:
+
+```json
+{"name":"run_command","arguments":{"command":"object.path.cleanUp","params":{"strayPoints":false,"unpaintedObjects":false,"emptyTextPaths":false,"hairlineSlivers":true,"sliverWidth":"0.03 mm"}}}
+{"name":"run_command","arguments":{"command":"select.object.hairlineSlivers","params":{"width":0.1}}}
+```
 
 ## Smooth
 

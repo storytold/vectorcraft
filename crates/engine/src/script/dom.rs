@@ -44,6 +44,9 @@
 //!   the active artboard (`ARTBOARDCOORDINATESYSTEM`), as `app.coordinateSystem` says for the run.
 //! - Enumerated values are strings such as `"ZOrderMethod.BRINGTOFRONT"`.
 //! - `app.activeDocument` with no document open throws `No active document`.
+//! - `app.undo()` and `app.redo()` act on the active document and reach only the steps the run
+//!   made; with no such step they change nothing, and with no document open they throw
+//!   `No active document`.
 //! - Assigning `Document.selection` takes one object, a list of them, `null` or `[]`; every object
 //!   must be one of that document's that can be selected, or nothing changes. `undefined` throws.
 //! - `controlBounds` is the visible bounds, widened to take in the direction points of every path
@@ -825,6 +828,28 @@ fn app_set_active(h: &Host, a: &[Data]) -> Answer {
         command(h, "document.activate", &json!({"index": doc.index}))?;
     }
     Ok(Data::Undefined)
+}
+
+/// `app.undo()` and `app.redo()`: `edit.undo` or `edit.redo` in the active document, which reach
+/// only the steps the run made. With no step to undo or redo they change nothing.
+fn app_history(h: &Host, id: &str, redo: bool) -> Answer {
+    let has_step = {
+        let s = h.session.borrow();
+        let st = s.active().ok_or_else(|| HostError::Error(NO_ACTIVE_DOCUMENT.into()))?;
+        if redo { !st.history.redo.is_empty() } else { !st.history.undo.is_empty() }
+    };
+    if has_step {
+        command(h, id, &json!({}))?;
+    }
+    Ok(Data::Undefined)
+}
+
+fn app_undo(h: &Host, _: &[Data]) -> Answer {
+    app_history(h, "edit.undo", false)
+}
+
+fn app_redo(h: &Host, _: &[Data]) -> Answer {
+    app_history(h, "edit.redo", true)
 }
 
 fn app_selection(h: &Host, _: &[Data]) -> Answer {
@@ -1746,6 +1771,7 @@ fn selection_ids(h: &Host, doc: Doc, v: &Data) -> std::result::Result<Vec<NodeId
         d => vec![d],
     };
     let mut ids: Vec<NodeId> = Vec::with_capacity(list.len());
+    // The ids listed so far; `ids` keeps them in the order they were first listed.
     let mut seen: HashSet<NodeId> = HashSet::with_capacity(list.len());
     // The document is read once for every object: nothing changes it while the list is checked.
     let (d, isolation, guides_locked) = with_doc(h, doc, |s, st| (st.doc.clone(), st.isolation, s.guides_locked()));
@@ -2677,6 +2703,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("coordinateSystem", property(l, app_coords, app_set_coords), typed("CoordinateSystem")),
         ("getIsFileOpen", method(l, app_is_open), returns("boolean", &[("filePath", "string")])),
         ("redraw", method(l, app_redraw), returns("undefined", &[])),
+        ("undo", method(l, app_undo), returns("undefined", &[])),
+        ("redo", method(l, app_redo), returns("undefined", &[])),
         ("executeMenuCommand", method(l, app_menu_command), returns("undefined", &[("menuCommandString", "string")])),
         ("toString", class_text("Application"), returns("string", &[])),
     ]);

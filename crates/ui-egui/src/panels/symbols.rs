@@ -58,6 +58,8 @@ fn thumb_px(size: f32, pixels_per_point: f32) -> u32 {
 pub(crate) struct SymbolKey {
     /// The uid of the document whose Symbols panel showed the symbol.
     pub doc: u64,
+    /// The document's revert count: a drag held across File › Revert names a symbol of contents that are gone.
+    pub reverts: u64,
     /// The symbol's name.
     pub name: String,
 }
@@ -496,6 +498,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
 #[derive(MemoProps)]
 struct SymbolSource<'a> {
     uid: u64,
+    reverts: u64,
     revision: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's symbols are fixed")]
     doc: &'a Document,
@@ -506,7 +509,11 @@ struct SymbolSource<'a> {
 /// The panel's presets: a row per symbol of the document, in its order, each with its thumbnail.
 fn symbol_source(inputs: SymbolSource<'_>) -> PresetSource<'_, SymbolKey> {
     let fns = PresetFns::<SymbolSource<'_>, SymbolKey>::new(|s, _| {
-        s.doc.symbols.iter().map(|sym| PresetRow::item(SymbolKey { doc: s.uid, name: sym.name.clone() }, sym.name.clone(), 0)).collect()
+        s.doc
+            .symbols
+            .iter()
+            .map(|sym| PresetRow::item(SymbolKey { doc: s.uid, reverts: s.reverts, name: sym.name.clone() }, sym.name.clone(), 0))
+            .collect()
     })
     .thumb(|s, cx, rect, info| paint_symbol(cx, rect, s.doc, s.keys, &info.key.name));
     PresetSource::new(inputs, fns)
@@ -540,8 +547,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let marked = marked(app);
     let inst = has_instances_selected(app);
     let linked = linked_symbols(app);
-    let key = |name: &str| SymbolKey { doc: uid, name: name.to_string() };
-    let source = symbol_source(SymbolSource { uid, revision, doc: &doc, keys: &keys });
+    let key = |name: &str| SymbolKey { doc: uid, reverts, name: name.to_string() };
+    let source = symbol_source(SymbolSource { uid, reverts, revision, doc: &doc, keys: &keys });
     // The symbols drawn selected: the ones Select All Unused picked, which further picks change,
     // else the current one.
     let (mut selection, select) = if marked.is_empty() {
@@ -552,8 +559,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (view, zoom) = app.ui.symbols_view.preset();
     let browser_id = ui.make_persistent_id("symbols-browser");
     let list = PresetBrowser::<SymbolKey>::list_id(browser_id);
-    // A symbol dragged from this panel's list, of the document it shows.
-    let ours = move |drag: &ListDrag<SymbolKey>| drag.list == list && drag.grabbed.doc == uid;
+    // A symbol dragged from this panel's list, of the contents of the document it shows.
+    let ours = move |drag: &ListDrag<SymbolKey>| drag.list == list && (drag.grabbed.doc, drag.grabbed.reverts) == (uid, reverts);
     let svg = |name: &'static str| IconSpec::svg(IconId::new(name));
     let actions = [
         FooterAction::new(svg("library"), tl!(SymbolLibraries::MENU))
@@ -656,7 +663,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(out) = footer else { return };
     match &out.dropped {
         Some(dropped) => {
-            let Some(drag) = dropped.payload::<ListDrag<SymbolKey>>() else { return };
+            // A symbol of other contents, another document's or the ones File › Revert replaced, drops nothing.
+            let Some(drag) = dropped.payload::<ListDrag<SymbolKey>>().filter(|drag| ours(drag)) else { return };
             let name = &drag.grabbed.name;
             // A symbol deleted while it was dragged drops nothing.
             if !doc.symbols.iter().any(|s| s.name == *name) {

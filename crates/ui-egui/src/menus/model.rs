@@ -18,7 +18,7 @@ use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 
 use super::labels::holds_plugin_commands;
-use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, shown_label, shown_state, why_off};
+use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, shown_label, shown_state_with, why_off};
 use crate::i18n::LangExt as _;
 use crate::{UiState, VectorcraftApp};
 
@@ -37,6 +37,12 @@ const TODO_TOOLTIP: &str = "Coming soon — tracked in the parity plan";
 pub(crate) struct Menus {
     key: Option<u64>,
     target: Option<Target>,
+    /// The pass number of the last frame with a pointer button or a key press ([`pressed_pass`]), `None` before the
+    /// first: the `input` of [`state_key`].
+    pressed: Option<u64>,
+    /// How many times [`refresh`] built the model.
+    #[cfg(test)]
+    pub(crate) rebuilds: u64,
     /// The menus as built, before a layout.
     pub(crate) bar: MenuBar,
     /// `bar` laid out for the shell's target: what the in-window bar shows.
@@ -79,8 +85,9 @@ pub(crate) fn translate_label(english: &'static str) -> String {
 /// What the menus' rows depend on, cheaply (no allocation): commands run, the active document,
 /// its revision (edits, selection and view changes), history and clipboard, the filter plug-in that ran last, the language,
 /// shortcuts, plug-ins, the Scripts folder's listing, an open file dialog and the fonts (Type › Font lists the loaded fonts
-/// until the installed ones are scanned, then all of them, #5483). `input` forces a change on frames with a click or
-/// a key press, which covers what the hash doesn't list (panels shown, a tool picked). While an
+/// until the installed ones are scanned, then all of them, #5483). `input`, the pass of the last frame with a pointer
+/// button pressed or released or a key pressed ([`last_press`]), changes once for each, which covers what the hash
+/// doesn't list (panels shown, a tool picked). While an
 /// interaction is open (for example a move, scale or shape drag, a dialog's or the font menu's
 /// preview, or a typing session), the revision, which each of its previews changes, is left out:
 /// the hash changes as the interaction begins and as it ends.
@@ -122,19 +129,34 @@ pub(crate) fn state_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
 /// when the rows' state ([`state_key`]) or the shell's target changed.
 pub(crate) fn refresh(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let target = Target::of_shell(&WindowHost::of(ctx).shell());
-    let key = state_key(app, pressed_pass(ctx));
+    let press = last_press(app, ctx);
+    let key = state_key(app, press);
     if app.menus.key == Some(key) && app.menus.target == Some(target) {
         return;
     }
     rebuild(app, target);
+    #[cfg(test)]
+    {
+        app.menus.rebuilds += 1;
+    }
     app.menus.key = Some(key);
     app.menus.target = Some(target);
 }
 
-/// The frame's pass number when it has a click or a key press: the `input` of [`state_key`].
-pub(crate) fn pressed_pass(ctx: &egui::Context) -> Option<u64> {
-    let pressed = ctx
-        .input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. } | egui::Event::Key { pressed: true, .. })));
+/// The pass number of the last frame with a pointer button pressed or released or a key pressed, the frame `ctx` read
+/// last included: the `input` of [`state_key`]. It stays the same over the frames after that one, so each of them
+/// changes the key once.
+pub(crate) fn last_press(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
+    if let Some(pass) = pressed_pass(ctx) {
+        app.menus.pressed = Some(pass);
+    }
+    app.menus.pressed
+}
+
+/// The frame's pass number when it has a pointer button pressed or released (a click ends at the release) or a key
+/// pressed.
+fn pressed_pass(ctx: &egui::Context) -> Option<u64> {
+    let pressed = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. } | egui::Event::Key { pressed: true, .. })));
     pressed.then(|| ctx.cumulative_pass_nr())
 }
 
@@ -424,7 +446,9 @@ fn linked_defaults(command: &CommandRef) -> Option<Vec<Binding>> {
 /// The state of the row `command`, named `label` in the catalog: on or dimmed with its reason, checked, and its title
 /// where the app shows another.
 fn row_state(app: &VectorcraftApp, command: &CommandRef, label: &str) -> CommandState {
-    let (enabled, checked) = shown_state(app, crate::keymap::state_id(command), &command.params).unwrap_or((false, None));
+    let state_id = crate::keymap::state_id(command);
+    let why = why_off(app, state_id);
+    let (enabled, checked) = shown_state_with(app, state_id, &command.params, &why).unwrap_or((false, None));
     let mut state = CommandState::new().enabled(enabled);
     if let Some(on) = checked {
         state = state.checked(on);
@@ -434,7 +458,7 @@ fn row_state(app: &VectorcraftApp, command: &CommandRef, label: &str) -> Command
         state = state.title(shown.clone());
     }
     if !enabled {
-        state = state.hint(off_reason(app, command, &shown));
+        state = state.hint(off_reason_with(app, command, &shown, why));
     }
     state
 }
@@ -442,9 +466,13 @@ fn row_state(app: &VectorcraftApp, command: &CommandRef, label: &str) -> Command
 /// What the dimmed row `command`, named `label`, says in the interface language: the engine's reason, the panels' in
 /// Presentation Mode, else that the command is not available right now.
 pub(crate) fn off_reason(app: &VectorcraftApp, command: &CommandRef, label: &str) -> String {
-    why_off(app, crate::keymap::state_id(command))
-        .flatten()
-        .or_else(|| crate::palette::refusal(app, command).filter(|_| command.id == "window.panel"))
+    off_reason_with(app, command, label, why_off(app, crate::keymap::state_id(command)))
+}
+
+/// [`off_reason`] from `why`, what [`why_off`] answered for the command's state id.
+fn off_reason_with(app: &VectorcraftApp, command: &CommandRef, label: &str, why: Option<Option<String>>) -> String {
+    why.flatten()
+        .or_else(|| if command.id == "window.panel" { crate::palette::refusal(app, command) } else { None })
         .map_or_else(|| crate::i18n::msg(&format!("command `{label}` is not available right now")), |why| crate::i18n::msg(&why))
 }
 
@@ -520,7 +548,8 @@ impl Build<'_> {
             return Some(item);
         }
         let (id, params) = (command.id.as_str(), &command.params);
-        let (enabled, checked) = shown_state(self.app, id, params)?;
+        let why = why_off(self.app, id);
+        let (enabled, checked) = shown_state_with(self.app, id, params, &why)?;
         let title = self.item_title(id, params, &item.label);
         let mut state = CommandState::new().enabled(enabled).title(title.clone());
         if let Some(on) = checked {
@@ -532,7 +561,10 @@ impl Build<'_> {
         } else if enabled {
             None
         } else {
-            Some(off_reason(self.app, &command, &title))
+            // The reason reads the check of the command's state id, which is `id` but for the framework's own rows.
+            let state_id = crate::keymap::state_id(&command);
+            let why = if state_id == id { why } else { why_off(self.app, state_id) };
+            Some(off_reason_with(self.app, &command, &title, why))
         };
         if let Some(tip) = tip {
             state = state.hint(tip.clone());
@@ -624,5 +656,25 @@ mod tests {
         assert_eq!(remade, 0, "11 rebuilds after edits and selection changes made the catalog's rows again");
         assert!(app.menus.states.get(&CommandRef::new("edit.undo")).is_some_and(CommandState::is_enabled), "the states follow the edits");
         assert!(app.menus.states.get(&CommandRef::new("object.group")).is_some_and(CommandState::is_enabled));
+    }
+
+    /// A rebuild asks each dimmed row's command once whether it can run, for its state and its reason together.
+    #[test]
+    fn a_rebuild_checks_each_dimmed_row_once() {
+        let (mut app, ctx) = app_with_document();
+        // `object.group` is a row of the Object menu; `appearance.addFill` is a catalog row only, dimmed with no subject.
+        let ids = ["object.group", "appearance.addFill"];
+        for id in ids {
+            assert!(!app.menus.states.get(&CommandRef::new(id)).is_some_and(CommandState::is_enabled), "{id} is dimmed");
+        }
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        super::super::state::WHY_OFF_ASKED.with_borrow_mut(Vec::clear);
+        refresh(&mut app, &ctx);
+        let asked = super::super::state::WHY_OFF_ASKED.take();
+        for id in ids {
+            assert_eq!(asked.iter().filter(|a| *a == id).count(), 1, "{id}");
+            assert!(app.menus.states.get(&CommandRef::new(id)).is_some_and(|s| !s.is_enabled()), "{id} is still dimmed");
+        }
     }
 }
