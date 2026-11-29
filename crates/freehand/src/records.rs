@@ -268,7 +268,8 @@ fn read_one(x: &mut Ctx<'_, '_>, name: &str) -> Result<Rec, Error> {
         "RadialFillX" => radial_x(x, 0, GradNote::None),
         "NewRadialFill" => radial_x(x, 23, GradNote::None),
         "RadialFill" => radial(x),
-        "NewContourFill" | "ContourFill" => contour(x),
+        "NewContourFill" => contour(x, x.version == 11),
+        "ContourFill" => contour(x, false),
         "MultiColorList" => stops(x),
         "LensFill" => lens(x),
         "PatternFill" => {
@@ -380,6 +381,8 @@ fn read_one(x: &mut Ctx<'_, '_>, name: &str) -> Result<Rec, Error> {
             Ok(Rec::Stroke(StrokeRec { color, dashes: 0, width, arrows: false, patterned: false, postscript: true }))
         }
         "LineTable" => line_table(x),
+        // FreeHand MX stores a separate block of glyph placement metadata for path text.
+        "PathTextLineInfo" if x.version == 11 => skip_rec(x, 46),
         "AGDSelection" => agd_selection(x),
         "Extrusion" => extrusion(x),
         "PathText" => path_text(x),
@@ -909,8 +912,12 @@ fn cone(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let _angle = x.c.fixed()?;
     let _cx = x.c.fixed()?;
     let _cy = x.c.fixed()?;
+    let mx = x.version == 11;
+    if mx {
+        x.c.skip(4)?;
+    }
     let stops = x.c.id()?;
-    x.c.skip(16)?;
+    x.c.skip(if mx { 14 } else { 16 })?;
     Ok(Rec::Fill(FillRec::Linear { c1, c2, angle: 0.0, stops, note: GradNote::Cone }))
 }
 
@@ -936,7 +943,7 @@ fn radial(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     Ok(Rec::Fill(FillRec::Radial { c1, c2, cx, cy, stops: 0, note: GradNote::None }))
 }
 
-fn contour(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
+fn contour(x: &mut Ctx<'_, '_>, mx_layout: bool) -> Result<Rec, Error> {
     if x.version < 10 {
         return Err(crate::unknown_size());
     }
@@ -945,7 +952,9 @@ fn contour(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let cx = x.c.fixed()?;
     let cy = x.c.fixed()?;
     x.c.skip(8)?;
-    x.c.skip(2)?;
+    if !mx_layout {
+        x.c.skip(2)?;
+    }
     let stops = x.c.id()?;
     x.c.skip(2)?;
     let _ = x.c.fixed()?;
@@ -1067,7 +1076,13 @@ fn tint6(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     x.c.skip(2)?;
     let _name = x.c.id()?;
     let rgb = rgb3(x.c)?;
-    x.c.skip(if x.version >= 10 { 28 } else { 26 })?;
+    if x.version == 11 {
+        x.c.skip(6)?;
+        let _base = x.c.id()?;
+        x.c.skip(20)?;
+    } else {
+        x.c.skip(if x.version >= 10 { 28 } else { 26 })?;
+    }
     Ok(Rec::Color(ColorRec::Rgb(rgb.0, rgb.1, rgb.2)))
 }
 
@@ -1447,4 +1462,48 @@ fn path_text(x: &mut Ctx<'_, '_>) -> Result<Rec, Error> {
     let _ = x.c.id()?;
     let _ = x.c.id()?;
     Ok(Rec::None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mx_gradient_records_keep_the_stops_and_next_record_aligned() {
+        for (name, stop_at, size) in [("ConeFill", 20, 36), ("NewContourFill", 20, 36)] {
+            let mut bytes = vec![0; size];
+            bytes[stop_at..stop_at + 2].copy_from_slice(&1u16.to_be_bytes());
+            let mut cursor = Cur::new(&bytes);
+            let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
+            let record = read_one(&mut ctx, name).expect("MX gradient");
+            let stops = match record {
+                Rec::Fill(FillRec::Radial { stops, .. } | FillRec::Linear { stops, .. }) => stops,
+                _ => panic!("expected a gradient"),
+            };
+            assert_eq!(stops, 1, "{name}");
+            assert_eq!(cursor.remaining(), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn mx_tint_with_an_extended_color_id_leaves_the_next_record_aligned() {
+        let mut bytes = vec![0; 16];
+        bytes.extend_from_slice(&[0xff, 0xff, 0xf0, 0x00]);
+        bytes.extend_from_slice(&[0; 20]);
+        bytes.extend_from_slice(&[0, 0, 0, 7]);
+        let mut cursor = Cur::new(&bytes);
+        let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
+        assert!(matches!(read_one(&mut ctx, "TintColor6"), Ok(Rec::Color(ColorRec::Rgb(0.0, 0.0, 0.0)))));
+        assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })));
+    }
+
+    #[test]
+    fn mx_path_text_line_info_leaves_the_next_record_readable() {
+        let mut bytes = vec![0; 46];
+        bytes.extend_from_slice(&[0, 0, 0, 7]);
+        let mut cursor = Cur::new(&bytes);
+        let mut ctx = Ctx { c: &mut cursor, version: 11, limits: &Limits::default(), nodes: 0, items: 0 };
+        assert!(matches!(read_one(&mut ctx, "PathTextLineInfo"), Ok(Rec::None)));
+        assert!(matches!(read_one(&mut ctx, "AttributeHolder"), Ok(Rec::Holder { parent: 0, value: 7 })));
+    }
 }

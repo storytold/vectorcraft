@@ -18,9 +18,8 @@ use crate::records::{self, RawFile};
 pub struct Limits {
     /// Compressed file bytes read from the AGD block.
     pub max_input: usize,
-    /// Decompressed record stream. Also the budget for copies of paragraph text
-    /// while the drawing is built: twice the UTF-8 length of each paragraph, charged
-    /// before the copy.
+    /// Decompressed record stream. Also the budget for expanded paragraph text,
+    /// run metadata and the storage needed to resolve UTF-16 offsets.
     pub max_decompressed: usize,
     pub max_records: usize,
     pub max_dict: usize,
@@ -269,23 +268,31 @@ pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
     Ok(RawFile { version, recs, names: types, block_id, props_id, fallback })
 }
 
-/// The unlisted tail. The three ids and the fallback page maximum sit at fixed offsets
-/// (a 16-bit id, not the escaped form: an escape would overlap the next field).
+/// Document-level references in the unlisted tail use the same encoding as record ids.
 fn read_tail(data: &[u8]) -> (u32, u32, Option<(f64, f64)>) {
-    let u16_at = |off: usize| -> u32 {
-        match (data.get(off), data.get(off + 1)) {
-            (Some(&a), Some(&b)) => u32::from(u16::from_be_bytes([a, b])),
-            _ => 0,
-        }
-    };
-    let fixed_at = |off: usize| -> Option<f64> {
-        let b = data.get(off..off + 4)?;
-        let n = i32::from_be_bytes([*b.first()?, *b.get(1)?, *b.get(2)?, *b.get(3)?]);
-        Some(f64::from(n) / 65536.0)
-    };
-    let fallback = match (fixed_at(0x1A), fixed_at(0x1E)) {
-        (Some(x), Some(y)) if x.is_finite() && y.is_finite() && x > 0.0 && y > 0.0 && x < 1.0e7 && y < 1.0e7 => Some((x, y)),
-        _ => None,
-    };
-    (u16_at(0), u16_at(2), fallback)
+    let mut tail = Cur::new(data);
+    let block = tail.id().unwrap_or_default();
+    let props = tail.id().unwrap_or_default();
+    let fallback = (|| {
+        let _ = tail.id().ok()?;
+        tail.skip(20).ok()?;
+        let width = tail.fixed().ok()?;
+        let height = tail.fixed().ok()?;
+        (width > 0.0 && height > 0.0 && width < 1.0e7 && height < 1.0e7).then_some((width, height))
+    })();
+    (block, props, fallback)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_tail_accepts_extended_root_ids_and_keeps_page_size() {
+        let mut tail = vec![0xff, 0xff, 0xf0, 0x00, 0xff, 0xff, 0xef, 0xff, 0xff, 0xff, 0xef, 0xfe];
+        tail.extend_from_slice(&[0; 20]);
+        tail.extend_from_slice(&(400_i32 << 16).to_be_bytes());
+        tail.extend_from_slice(&(200_i32 << 16).to_be_bytes());
+        assert_eq!(read_tail(&tail), (69_376, 69_377, Some((400.0, 200.0))));
+    }
 }

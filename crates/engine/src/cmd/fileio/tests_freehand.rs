@@ -28,7 +28,10 @@ fn a_synthetic_freehand_file_opens_with_its_page_layer_and_paints() {
                     vectorcraft_color::Paint::Solid { color: vectorcraft_color::Color::Rgb { r, g, b }, .. } if *r > 0.9 && *g < 0.1 && *b < 0.1 => {
                         saw_red = true;
                     }
-                    vectorcraft_color::Paint::Gradient(g) if g.gradient.stops.len() >= 2 => saw_gradient = true,
+                    vectorcraft_color::Paint::Gradient(g) if g.gradient.stops.len() >= 2 => {
+                        assert!(!n.appearance.items.iter().any(|i| matches!(i, vectorcraft_doc::AppearanceItem::Stroke(_))));
+                        saw_gradient = true;
+                    }
                     _ => {}
                 },
                 vectorcraft_doc::AppearanceItem::Stroke(stroke) => {
@@ -44,6 +47,29 @@ fn a_synthetic_freehand_file_opens_with_its_page_layer_and_paints() {
         }
     });
     assert!(saw_red && saw_dash && saw_gradient, "red {saw_red} dash {saw_dash} gradient {saw_gradient}");
+}
+
+#[test]
+fn freehand_paragraphs_stay_in_one_editable_text_box() {
+    use vectorcraft_doc::{NodeKind, TextKind};
+
+    let bytes = vectorcraft_freehand::synth::repeated_paragraph("Two lines", 2);
+    let mut s = Session::new();
+    open_bytes(&mut s, "type.fh8", &bytes, None).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let mut boxes = 0;
+    walk(&doc.layers[0], &mut |n| {
+        if let NodeKind::Text(text) = &n.kind {
+            boxes += 1;
+            let TextKind::Area { frame } = &text.kind else { panic!("expected area text") };
+            let bounds = frame.bounds().unwrap();
+            assert_eq!(bounds.width(), 90.0);
+            assert_eq!(bounds.height(), 60.0);
+            let content: String = text.runs.iter().map(|r| r.text.as_str()).collect();
+            assert_eq!(content, "Two lines\nTwo lines");
+        }
+    });
+    assert_eq!(boxes, 1);
 }
 
 fn walk(n: &vectorcraft_doc::Node, f: &mut impl FnMut(&vectorcraft_doc::Node)) {

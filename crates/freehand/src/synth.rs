@@ -628,7 +628,7 @@ fn tstring(paras: &[u32]) -> Vec<u8> {
 fn text_column(story: u32) -> Vec<u8> {
     let mut w = Buf(Vec::new());
     w.zeros(4);
-    w.u16(0);
+    w.u16(2);
     w.u16(0);
     w.id(0);
     w.id(0);
@@ -636,6 +636,11 @@ fn text_column(story: u32) -> Vec<u8> {
     w.id(0);
     w.id(story);
     w.id(0);
+    for (id, value) in [(0x140C, 90.0), (0x131C, 60.0)] {
+        w.u16(0);
+        w.u16(id);
+        w.fixed(value);
+    }
     w.0
 }
 

@@ -543,8 +543,8 @@ fn repeated_zero_id_lists_spend_the_work_budget() {
     assert_eq!(err.to_string(), "the FreeHand file claims more objects than can be read");
 }
 
-/// One paragraph, named several times. Each copy spends twice its UTF-8 length from the
-/// decompressed-size budget before the string is allocated. A spent budget keeps earlier runs.
+/// One paragraph, named several times. Each instance spends from the text budget
+/// before it is materialized. A spent budget keeps earlier runs.
 #[test]
 fn repeated_paragraphs_stop_at_the_text_budget() {
     let text = "a".repeat(400);

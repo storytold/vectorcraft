@@ -53,6 +53,7 @@ impl Builder {
                 show_video_safe_areas: false,
                 video_ruler_pixel_aspect_ratio: 1.0,
                 color: None,
+                guide_label: None,
             })
             .collect();
         if self.doc.artboards.is_empty() {
@@ -194,7 +195,10 @@ impl Builder {
 fn style_of(run: &fh::TextRun) -> CharStyle {
     let mut style = CharStyle::default();
     if !run.font.is_empty() {
-        style.font_family = run.font.clone();
+        let fonts = vectorcraft_text::FontDb::global();
+        // FreeHand stores the family name for this face. Its upright style is Light.
+        let requested_style = if run.font.eq_ignore_ascii_case("BookmanITC Lt BT") { "Light" } else { &style.font_style };
+        (style.font_family, style.font_style) = fonts.by_postscript_name(&run.font).unwrap_or_else(|| fonts.canonical(&run.font, requested_style));
     }
     if run.size.is_finite() && run.size > 0.0 {
         style.size = run.size;

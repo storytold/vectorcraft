@@ -38,6 +38,7 @@ zero id is no paint. Blends are drawn from the objects already stored, not regen
 Arrowheads are left off: `ArrowPath` has a known size and is a closed cubic, and the description
 does not say how that art is placed, scaled or rotated onto the stroke. Brushes, envelopes,
 perspective, extrusion, shadows, glows and other filters are not applied. Guides are not drawn.
+MX glyph positions stored for text on a path are skipped.
 Records that no layer reaches (unused swatches, a symbol master that is never instanced) are
 not drawn. Sizes that the description does not fix refuse the file instead of guessing.
 
@@ -88,20 +89,20 @@ is not.
 
 ## Provenance and clean-room
 
-FreeHand has no file-format specification we can use, so this reader is built only from a written
-description of the format. FreeHand has been owned by Adobe since 2005, and no fixture was made
-with it.
+FreeHand has no file-format specification we can use. The initial reader was built from a
+written description of the format. Later MX compatibility adjustments were checked by
+inspecting existing files locally. All fixtures checked into this repository are synthetic.
 
 * **No FreeHand or Adobe software.** FreeHand and Adobe applications were never downloaded,
-  installed, run, scripted or disassembled for this work. No file was made with FreeHand. The
-  tests are synthetic files built by the `synth` feature.
+  installed, run, scripted or disassembled to develop the reader. The checked-in tests use
+  synthetic files built by the `synth` feature.
 * **A written description, produced in a separate step.** The container and record layout was
   learned from a written description produced in a separate step from libfreehand (MPL-2.0,
   LibreOffice/DLP, <https://git.libreoffice.org/libfreehand> at
   `85ac573dae4dd4569dc4ad2e12b3a4b80fb4a5c2`) and re-described in our own words before this Rust
   was written. No code was translated or copied.
-* **Checked locally, not committed.** The reader was checked locally against a FreeHand 9 file
-  its owner shared. That file is not in this repository.
+* **Checked locally, not committed.** The reader was checked against a FreeHand 9 file and a
+  collection of MX files their owners supplied for local testing. Those files are not in this repository.
 
 ## Validation
 
@@ -137,9 +138,9 @@ Every size is checked before it is allocated (`Limits`): 64 MiB of input, 256 Mi
 inflated stream is capped before it grows. A child list spends its length from the object
 budget before it is walked, including a zero id and an entry the cycle or depth check then
 skips. A compound path's children spend the same object budget and the same geometry budget
-as any other path, before their points are allocated. Each paragraph spends twice its UTF-8
-length from the decompressed-size budget before that text is copied, and a spent budget keeps
-the runs already read.
+as any other path, before their points are allocated. The text budget covers expanded text,
+run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
+already read.
 Record-graph cycles,
 a symbol whose art contains that symbol, style chains and group nesting stop at 64 levels in
 this crate; the engine then merges anything past its own document depth, the same way it does

@@ -1,7 +1,7 @@
 //! The drawing VectorCraft imports: pages, layers and paths in y-down points, with transforms
 //! already baked in. One FreeHand point is one document point (1/72 inch).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::Error;
 use crate::container::{self, Limits};
@@ -134,29 +134,15 @@ pub fn read(bytes: &[u8], limits: Limits) -> Result<Document, Error> {
 }
 
 fn build(raw: &RawFile, limits: &Limits) -> Result<Document, Error> {
-    let mut b = Builder {
-        raw,
-        depth_cap: u8::try_from(limits.max_depth).unwrap_or(DEPTH).min(DEPTH),
-        // One visit of a record spends one unit. Sharing is not a cycle: the stack has
-        // already dropped a record before its sibling names it again, so a list of the
-        // same child twice would otherwise expand as 2^n. A child list spends its
-        // length before that walk, and compound-path children spend this same budget.
-        budget: limits.max_items,
-        // Copies of paragraph text. A shared text block is charged again each time a
-        // paragraph copies it, before the string is allocated.
-        text_budget: limits.max_decompressed,
-        // Cubic segments still allowed across every path and shape. A shared path
-        // record is charged again each time its geometry is built.
-        geometry: limits.max_geometry,
-        notes: BTreeMap::new(),
-        fill_name: find_str(raw, "fill"),
-        stroke_name: find_str(raw, "stroke"),
-        contents_name: find_str(raw, "contents"),
-        stack: Vec::new(),
-    };
-    let (pages, matrix) = b.pages();
+    let mut b = Builder::new(raw, limits);
+    if raw.names.iter().any(|name| name == "PathTextLineInfo") {
+        b.note_once("placement of text on a path was left out");
+    }
+    let (pages, matrix) = b.pages()?;
+    let ids = b.list(b.block_layers());
+    b.spend_work(ids.len())?;
     let mut layers = Vec::new();
-    for id in b.list(b.block_layers()) {
+    for &id in ids {
         if let Some(layer) = b.layer(id, matrix)? {
             layers.push(layer);
         }
@@ -174,7 +160,7 @@ struct Builder<'a> {
     depth_cap: u8,
     /// Visits of object records still allowed. Starts at `Limits::max_items`.
     budget: usize,
-    /// Bytes still allowed for copies of paragraph text. Starts at `Limits::max_decompressed`.
+    /// Bytes still allowed for expanded text. Starts at `Limits::max_decompressed`.
     text_budget: usize,
     /// Cubic segments still allowed. Starts at `Limits::max_geometry`.
     geometry: usize,
@@ -182,10 +168,36 @@ struct Builder<'a> {
     fill_name: u32,
     stroke_name: u32,
     contents_name: u32,
+    styles: HashMap<u32, (u32, u32, u32)>,
+    text_styles: HashMap<u32, (&'a str, f64, Rgba)>,
     stack: Vec<u32>,
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
+    fn new(raw: &'a RawFile, limits: &Limits) -> Self {
+        Self {
+            raw,
+            depth_cap: u8::try_from(limits.max_depth).unwrap_or(DEPTH).min(DEPTH),
+            // One visit of a record spends one unit. Sharing is not a cycle: the stack has
+            // already dropped a record before its sibling names it again, so a list of the
+            // same child twice would otherwise expand as 2^n. A child list spends its
+            // length before that walk, and compound-path children spend this same budget.
+            budget: limits.max_items,
+            // Expanded text, style runs and scratch storage, charged before allocation.
+            text_budget: limits.max_decompressed,
+            // Cubic segments still allowed across every path and shape. A shared path
+            // record is charged again each time its geometry is built.
+            geometry: limits.max_geometry,
+            notes: BTreeMap::new(),
+            fill_name: find_str(raw, "fill"),
+            stroke_name: find_str(raw, "stroke"),
+            contents_name: find_str(raw, "contents"),
+            styles: HashMap::new(),
+            text_styles: HashMap::new(),
+            stack: Vec::new(),
+        }
+    }
+
     fn note(&mut self, msg: &str) {
         *self.notes.entry(msg.to_string()).or_insert(0) += 1;
     }
@@ -195,9 +207,7 @@ impl Builder<'_> {
         self.notes.entry(msg.to_string()).or_insert(1);
     }
 
-    /// Spend `n` object visits from [`Limits::max_items`].
-    /// A child list spends its length here before the walk. Compound-path children
-    /// spend one unit per node. A group walk also spends one unit in [`Self::one`].
+    /// Charge list entries before traversal and object records before dispatch.
     fn spend_work(&mut self, n: usize) -> Result<(), Error> {
         if n > self.budget {
             return Err("the FreeHand file claims more objects than can be read".into());
@@ -243,21 +253,21 @@ impl Builder<'_> {
             .unwrap_or(0)
     }
 
-    fn list(&self, id: u32) -> Vec<u32> {
+    fn list(&self, id: u32) -> &'a [u32] {
         match self.raw.get(id) {
-            Some(Rec::List { ids, .. }) => ids.clone(),
-            _ => Vec::new(),
+            Some(Rec::List { ids, .. }) => ids,
+            _ => &[],
         }
     }
 
-    fn pages(&mut self) -> (Vec<Page>, Matrix) {
-        let found = self.page_rects();
+    fn pages(&mut self) -> Result<(Vec<Page>, Matrix), Error> {
+        let found = self.page_rects()?;
         let rects = if found.is_empty() { self.fallback_page() } else { found };
         let origin_x = rects.iter().map(|r| r[0]).fold(f64::INFINITY, f64::min);
         let origin_top = rects.iter().map(|r| r[1] + r[3]).fold(f64::NEG_INFINITY, f64::max);
         if !origin_x.is_finite() || !origin_top.is_finite() {
             self.note("no page size was stored; a US Letter page was used");
-            return (vec![Page { x: 0.0, y: 0.0, width: 612.0, height: 792.0 }], [1.0, 0.0, 0.0, 0.0, -1.0, 792.0]);
+            return Ok((vec![Page { x: 0.0, y: 0.0, width: 612.0, height: 792.0 }], [1.0, 0.0, 0.0, 0.0, -1.0, 792.0]));
         }
         let pages = rects
             .iter()
@@ -267,21 +277,23 @@ impl Builder<'_> {
         let matrix = [1.0, 0.0, -origin_x, 0.0, -1.0, origin_top];
         if pages.is_empty() {
             self.note("no page size was stored; a US Letter page was used");
-            (vec![Page { x: 0.0, y: 0.0, width: 612.0, height: 792.0 }], [1.0, 0.0, 0.0, 0.0, -1.0, 792.0])
+            Ok((vec![Page { x: 0.0, y: 0.0, width: 612.0, height: 792.0 }], [1.0, 0.0, 0.0, 0.0, -1.0, 792.0]))
         } else {
-            (pages, matrix)
+            Ok((pages, matrix))
         }
     }
 
     /// Page rectangles in FreeHand y-up points: min x, min y, width, height.
-    fn page_rects(&self) -> Vec<[f64; 4]> {
-        let Some(Rec::Pairs { pairs, .. }) = self.raw.get(self.raw.props_id) else { return Vec::new() };
+    fn page_rects(&mut self) -> Result<Vec<[f64; 4]>, Error> {
+        let Some(Rec::Pairs { pairs, .. }) = self.raw.get(self.raw.props_id) else { return Ok(Vec::new()) };
         let mut out = Vec::new();
         for (name, value) in pairs {
             if self.raw.text(*name) != "pages" {
                 continue;
             }
-            for id in self.list(*value) {
+            let ids = self.list(*value);
+            self.spend_work(ids.len())?;
+            for &id in ids {
                 if let Some(Rec::Props(props)) = self.raw.get(id)
                     && let Some(r) = page_rect(props)
                 {
@@ -289,7 +301,7 @@ impl Builder<'_> {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     fn fallback_page(&mut self) -> Vec<[f64; 4]> {
@@ -312,19 +324,11 @@ impl Builder<'_> {
     }
 
     fn children(&mut self, list: u32, matrix: Matrix) -> Result<Vec<Item>, Error> {
-        let n = match self.raw.get(list) {
-            Some(Rec::List { ids, .. }) => ids.len(),
-            _ => 0,
-        };
-        // Charge every entry before the walk, including zero ids and entries `one`
-        // then skips for a cycle or the depth cap. The ids stay in the record.
-        self.spend_work(n)?;
+        let ids = self.list(list);
+        // Charge also zero ids and entries the cycle or depth check skips.
+        self.spend_work(ids.len())?;
         let mut out = Vec::new();
-        for i in 0..n {
-            let id = match self.raw.get(list) {
-                Some(Rec::List { ids, .. }) => ids.get(i).copied().unwrap_or(0),
-                _ => 0,
-            };
+        for &id in ids {
             out.extend(self.one(id, matrix)?);
         }
         Ok(out)
@@ -338,13 +342,7 @@ impl Builder<'_> {
             self.note("cyclic or deeply nested objects were left out");
             return Ok(Vec::new());
         }
-        // Checked after the cycle test and before dispatch, so a repeated shared record
-        // spends budget and a spent budget does not walk that record's children.
-        if self.budget == 0 {
-            self.note_once("the drawing has more objects than can be read; the rest were left out");
-            return Ok(Vec::new());
-        }
-        self.budget -= 1;
+        self.spend_work(1)?;
         self.stack.push(id);
         let items = self.dispatch(id, matrix);
         self.stack.pop();
@@ -376,7 +374,7 @@ impl Builder<'_> {
                 }
                 Ok(out)
             }
-            Step::Text(text) => Ok(self.text_item(&text, matrix).into_iter().collect()),
+            Step::Text(text) => Ok(self.text_item(text, matrix).into_iter().collect()),
             Step::Image => {
                 self.note("placed images were left out");
                 Ok(Vec::new())
@@ -393,7 +391,7 @@ impl Builder<'_> {
         }
     }
 
-    fn step(&self, id: u32) -> Step {
+    fn step(&self, id: u32) -> Step<'a> {
         match self.raw.get(id) {
             Some(Rec::Group { style, elements, xform, clip, .. }) => {
                 let _ = style;
@@ -404,7 +402,7 @@ impl Builder<'_> {
             Some(Rec::Shape(shape)) => Step::Shape(shape.clone()),
             Some(Rec::SymbolInstance { class, matrix }) => Step::Symbol { class: *class, matrix: *matrix },
             Some(Rec::Blend { lists }) => Step::Blend(*lists),
-            Some(Rec::Text(text)) => Step::Text(text.clone()),
+            Some(Rec::Text(text)) => Step::Text(text),
             Some(Rec::Image) => Step::Image,
             Some(_) if self.raw.name(id) == "Guides" => Step::Guides,
             Some(_) => {
@@ -425,14 +423,12 @@ impl Builder<'_> {
 
     fn compound(&mut self, style: u32, list: u32, matrix: Matrix) -> Result<Option<Item>, Error> {
         let ids = self.list(list);
+        self.spend_work(ids.len())?;
         let mut subpaths = Vec::new();
         let mut even = false;
         let mut paint_style = style;
         let mut used_child = false;
-        for id in ids {
-            // The child is not a call to `one`, so both budgets are charged here, before
-            // the child's points are allocated. A repeated path id is charged every time.
-            self.spend_work(1)?;
+        for &id in ids {
             let (child, closed, even_odd, segs) = match self.raw.get(id) {
                 Some(Rec::Path { style, closed, even_odd, nodes, .. }) => (*style, *closed, *even_odd, segment_count(nodes.len(), *closed)),
                 _ => {
@@ -583,62 +579,76 @@ impl Builder<'_> {
 
     fn runs(&mut self, story: u32, defaults: u32) -> Vec<TextRun> {
         let Some(Rec::Story { paras }) = self.raw.get(story) else { return Vec::new() };
-        let paras = paras.clone();
         let mut out: Vec<TextRun> = Vec::new();
-        for (i, para) in paras.iter().enumerate() {
-            let (block_id, mut runs) = match self.raw.get(*para) {
-                Some(Rec::Paragraph(p)) => (p.block, p.runs.clone()),
-                _ => {
-                    if i > 0
-                        && let Some(last) = out.last_mut()
-                    {
-                        last.text.push('\n');
-                    }
-                    continue;
-                }
-            };
-            // Twice the UTF-8 length: the owned paragraph, and the runs copied from it.
-            // Charged before the copy. A spent budget keeps the runs already made.
-            let block_len = self.raw.text(block_id).len();
-            if !self.spend_text(block_len.saturating_mul(2)) {
+        for (i, &para) in paras.iter().enumerate() {
+            if !self.spend_text(size_of::<u32>() + usize::from(i > 0)) {
                 self.note_once("text expansion exceeded the safety limit");
-                return out;
+                break;
             }
             if i > 0
                 && let Some(last) = out.last_mut()
             {
                 last.text.push('\n');
             }
-            let block = self.raw.text(block_id).to_string();
-            runs.sort_by_key(|(start, _)| *start);
-            if runs.is_empty() {
-                out.push(self.run(&block, defaults));
-                continue;
-            }
-            let units = block.encode_utf16().count();
-            for (n, (start, style)) in runs.iter().enumerate() {
-                let from = usize::from(*start).min(units);
-                let to = runs.get(n + 1).map(|(s, _)| usize::from(*s)).unwrap_or(units).min(units);
-                let text = slice_units(&block, from, to);
-                let mut run = self.run("", if *style == 0 { defaults } else { *style });
-                if run.font.is_empty() {
-                    run = self.run("", defaults);
-                }
-                run.text = text;
-                out.push(run);
+            let Some(Rec::Paragraph(p)) = self.raw.get(para) else { continue };
+            let block = self.raw.text(p.block);
+            let complete = if p.runs.is_empty() {
+                block.is_empty() || self.push_run(&mut out, defaults, block.len(), || block.to_owned())
+            } else {
+                self.styled_runs(&mut out, block, &p.runs, defaults)
+            };
+            if !complete {
+                self.note_once("text expansion exceeded the safety limit");
+                break;
             }
         }
         out
     }
 
-    fn run(&mut self, text: &str, style: u32) -> TextRun {
-        let props = match self.raw.get(style) {
-            Some(Rec::Props(p)) => p.clone(),
-            _ => Vec::new(),
-        };
-        let mut font = prop_text(self.raw, &props, 0x1739);
-        let mut size = prop_num(&props, 0x1734);
-        if let Some(font_id) = prop_ref(&props, 0x16C1)
+    fn styled_runs(&mut self, out: &mut Vec<TextRun>, block: &str, runs: &[(u16, u32)], defaults: u32) -> bool {
+        // UTF-16 offsets are measured in the original paragraph. Encode it only once,
+        // and allow for both the copied run table and the stable sort's scratch space.
+        let scratch = block.len().saturating_mul(size_of::<u16>()).saturating_add(runs.len().saturating_mul(2 * size_of::<(u16, u32)>()));
+        if !self.spend_text(scratch) {
+            return false;
+        }
+        let units: Vec<u16> = block.encode_utf16().collect();
+        let mut runs = runs.to_vec();
+        runs.sort_by_key(|(start, _)| *start);
+        for (i, &(start, style)) in runs.iter().enumerate() {
+            let from = usize::from(start).min(units.len());
+            let to = runs.get(i + 1).map_or(units.len(), |(s, _)| usize::from(*s).min(units.len()));
+            let span = &units[from..to];
+            if !span.is_empty() {
+                let style = if style == 0 { defaults } else { style };
+                // Each UTF-16 unit decodes to at most three UTF-8 bytes, including a
+                // replacement for an unpaired surrogate at a run boundary.
+                if !self.push_run(out, style, span.len().saturating_mul(3), || String::from_utf16_lossy(span)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn push_run(&mut self, out: &mut Vec<TextRun>, style: u32, text_bytes: usize, text: impl FnOnce() -> String) -> bool {
+        let (font, size, color) = self.text_style(style);
+        if !self.spend_text(size_of::<TextRun>().saturating_add(font.len()).saturating_add(text_bytes)) {
+            return false;
+        }
+        out.push(TextRun { text: text(), font: font.to_owned(), size, color });
+        true
+    }
+
+    fn text_style(&mut self, style: u32) -> (&'a str, f64, Rgba) {
+        let black = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        if let Some(&resolved) = self.text_styles.get(&style) {
+            return resolved;
+        }
+        let Some(Rec::Props(props)) = self.raw.get(style) else { return ("Times", 12.0, black) };
+        let mut font = prop_text(self.raw, props, 0x1739);
+        let mut size = prop_num(props, 0x1734);
+        if let Some(font_id) = prop_ref(props, 0x16C1)
             && let Some(Rec::Props(font_props)) = self.raw.get(font_id)
         {
             if font.is_empty() {
@@ -651,13 +661,13 @@ impl Builder<'_> {
                 size = prop_num(font_props, 0x0E24);
             }
         }
-        let color = prop_ref(&props, 0x16B9).and_then(|id| self.rgba(id, 0)).unwrap_or(Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
-        TextRun {
-            text: text.to_string(),
-            font: if font.is_empty() { "Times".into() } else { font },
-            size: size.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(12.0),
-            color,
-        }
+        let resolved = (
+            if font.is_empty() { "Times" } else { font },
+            size.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(12.0),
+            prop_ref(props, 0x16B9).and_then(|id| self.rgba(id, 0)).unwrap_or(black),
+        );
+        self.text_styles.insert(style, resolved);
+        resolved
     }
 
     fn xform(&mut self, id: u32) -> Matrix {
@@ -673,6 +683,12 @@ impl Builder<'_> {
     }
 
     fn styles(&mut self, style: u32) -> (u32, u32, u32) {
+        if self.raw.get(style).is_none() {
+            return (0, 0, 0);
+        }
+        if let Some(&resolved) = self.styles.get(&style) {
+            return resolved;
+        }
         let mut chain = Vec::new();
         let mut id = style;
         while id != 0 && chain.len() < 32 && !chain.contains(&id) {
@@ -685,26 +701,23 @@ impl Builder<'_> {
         let mut contents = 0u32;
         // Each style record is applied once per lookup. A second edge to the same record
         // (two holders of one nested graphic) must not walk it again.
-        let mut seen = Vec::new();
+        let mut seen = HashSet::new();
         for id in chain {
-            self.apply_style(id, &mut fill, &mut stroke, &mut contents, &mut seen);
+            self.apply_style_depth(id, &mut fill, &mut stroke, &mut contents, 0, &mut seen);
         }
-        (fill, stroke, contents)
+        let resolved = (fill, stroke, contents);
+        self.styles.insert(style, resolved);
+        resolved
     }
 
-    fn apply_style(&mut self, id: u32, fill: &mut u32, stroke: &mut u32, contents: &mut u32, seen: &mut Vec<u32>) {
-        self.apply_style_depth(id, fill, stroke, contents, 0, seen);
-    }
-
-    fn apply_style_depth(&mut self, id: u32, fill: &mut u32, stroke: &mut u32, contents: &mut u32, depth: u8, seen: &mut Vec<u32>) {
+    fn apply_style_depth(&mut self, id: u32, fill: &mut u32, stroke: &mut u32, contents: &mut u32, depth: u8, seen: &mut HashSet<u32>) {
         if depth > 32 {
             self.note("cyclic or deeply nested objects were left out");
             return;
         }
-        if seen.contains(&id) {
+        if !seen.insert(id) {
             return;
         }
-        seen.push(id);
         let picked = self.peek_style(id);
         if let Some(attrs) = picked.attrs {
             self.attributes(attrs, fill, stroke, contents, depth, seen);
@@ -754,12 +767,12 @@ impl Builder<'_> {
         }
     }
 
-    fn attributes(&mut self, list: u32, fill: &mut u32, stroke: &mut u32, contents: &mut u32, depth: u8, seen: &mut Vec<u32>) {
+    fn attributes(&mut self, list: u32, fill: &mut u32, stroke: &mut u32, contents: &mut u32, depth: u8, seen: &mut HashSet<u32>) {
         if depth > 32 {
             self.note("cyclic or deeply nested objects were left out");
             return;
         }
-        for id in self.list(list) {
+        for &id in self.list(list) {
             let Some(value) = holder_value(self.raw, id, 0) else { continue };
             match self.raw.get(value) {
                 Some(Rec::Fill(_)) => *fill = value,
@@ -918,21 +931,10 @@ fn rgba(r: f64, g: f64, b: f64, a: f64) -> Rgba {
 }
 
 fn page_rect(props: &[Prop]) -> Option<[f64; 4]> {
-    let mut min_x = None;
-    let mut min_y = None;
-    let mut width = None;
-    let mut height = None;
-    for p in props {
-        let Some(v) = prop_value(p) else { continue };
-        match p.id {
-            0x1C24 | 0x1C7C => min_x = Some(v),
-            0x1C2C | 0x1C84 => min_y = Some(v),
-            0x1C34 => width = Some(v),
-            0x1C3C => height = Some(v),
-            _ => {}
-        }
-    }
-    let (x, y, w, h) = (min_x?, min_y?, width?, height?);
+    let x = prop_num(props, 0x1C24).or_else(|| prop_num(props, 0x1C7C))?;
+    let y = prop_num(props, 0x1C2C).or_else(|| prop_num(props, 0x1C84))?;
+    let w = prop_num(props, 0x1C34)?;
+    let h = prop_num(props, 0x1C3C)?;
     (w > 0.0 && h > 0.0 && w < 1.0e7 && h < 1.0e7).then_some([x, y, w, h])
 }
 
@@ -952,8 +954,8 @@ fn prop_ref(props: &[Prop], id: u16) -> Option<u32> {
     props.iter().rev().find(|p| p.id == id && p.kind == 2).map(|p| p.num)
 }
 
-fn prop_text(raw: &RawFile, props: &[Prop], id: u16) -> String {
-    prop_ref(props, id).map(|n| raw.text(n).to_string()).unwrap_or_default()
+fn prop_text<'a>(raw: &'a RawFile, props: &[Prop], id: u16) -> &'a str {
+    prop_ref(props, id).map(|n| raw.text(n)).unwrap_or_default()
 }
 
 fn parent_of(raw: &RawFile, id: u32) -> u32 {
@@ -1262,25 +1264,18 @@ struct StylePick {
     filter: Option<u32>,
 }
 
-enum Step {
+enum Step<'a> {
     Group { elements: u32, xform: u32, clip: bool },
     Composite { style: u32, elements: u32 },
     Path { style: u32, closed: bool, even_odd: bool },
     Shape(ShapeRec),
     Symbol { class: u32, matrix: Matrix },
     Blend([u32; 3]),
-    Text(crate::records::TextRec),
+    Text(&'a crate::records::TextRec),
     Image,
     Guides,
     Other(String),
     Missing,
-}
-
-fn slice_units(text: &str, from: usize, to: usize) -> String {
-    if to <= from {
-        return String::new();
-    }
-    String::from_utf16_lossy(&text.encode_utf16().skip(from).take(to - from).collect::<Vec<_>>())
 }
 
 impl RawFile {
@@ -1289,5 +1284,40 @@ impl RawFile {
             Some(Rec::Str(s)) => s,
             _ => "",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_origin_prefers_position_over_alternate_coordinates() {
+        let fixed = |id, value: u32| Prop { kind: 0, id, num: value << 16 };
+        let primary = [fixed(0x1C24, 70), fixed(0x1C2C, 90)];
+        let alternate = [fixed(0x1C7C, 10), fixed(0x1C84, 20), fixed(0x1C34, 200), fixed(0x1C3C, 100)];
+        assert_eq!(page_rect(&[primary.as_slice(), alternate.as_slice()].concat()), Some([70.0, 90.0, 200.0, 100.0]));
+        assert_eq!(page_rect(&alternate), Some([10.0, 20.0, 200.0, 100.0]));
+    }
+
+    #[test]
+    fn styled_paragraph_keeps_unicode_and_skips_empty_ranges() {
+        use crate::records::ParaRec;
+        let file = RawFile {
+            version: 11,
+            recs: vec![
+                Rec::Str("a😀bc".into()),
+                Rec::Paragraph(ParaRec { block: 1, runs: vec![(3, 0), (0, 0), (0, 0), (5, 0)] }),
+                Rec::Story { paras: vec![2, 2] },
+            ],
+            names: Vec::new(),
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+        };
+        let limits = Limits::default();
+        let mut builder = Builder::new(&file, &limits);
+        let runs = builder.runs(3, 0);
+        assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["a😀", "bc\n", "a😀", "bc"]);
     }
 }
