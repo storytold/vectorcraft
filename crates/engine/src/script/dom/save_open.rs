@@ -705,6 +705,17 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
         }),
         _ => None,
     };
+    // Each warning from reading the file (content left out, an image that could not be read) goes
+    // to the console, as `addDocument` sends its profile's.
+    if let Data::Object(items) = &r {
+        for (k, v) in items {
+            if let ("warnings", Data::Array(ws)) = (k.as_str(), v) {
+                for w in ws.iter().filter_map(|w| if let Data::String(w) = w { Some(w) } else { None }) {
+                    super::super::each_line(&format!("open: {w}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
+                }
+            }
+        }
+    }
     let s = h.session.borrow();
     let st = index.and_then(|i| s.documents().get(i)).or_else(|| s.active()).ok_or_else(|| HostError::Error(NO_ACTIVE_DOCUMENT.into()))?;
     Ok(doc_ref(h, st.uid))

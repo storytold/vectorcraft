@@ -88,6 +88,9 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
         if files.len() > 1 {
             for (p, _) in &files {
                 super::may_write(p)?;
+                if std::path::Path::new(p.as_str()).is_dir() {
+                    return Err(EngineError::Other(format!("{p}: is a folder, not a file")));
+                }
             }
         }
         for (p, bytes) in &files {

@@ -141,6 +141,66 @@ fn script_rasterize_clip_bounds_cut_the_image() {
     assert_eq!(images(&s), vec![(15, 40)]);
 }
 
+/// A clip rectangle that ends partway through a pixel keeps partial coverage in the image's last
+/// column and row.
+#[test]
+fn script_rasterize_fractional_clip_bounds_stay_inside_the_rectangle() {
+    let (mut s, ..) = doc();
+    log(
+        &mut s,
+        &format!(
+            "{RASTERIZE_A} var o = new RasterizeOptions(); o.resolution = 72; o.transparency = true; d.rasterize(a, [10, 280, 25.5, 240.5], o);"
+        ),
+    );
+    assert_eq!(images(&s), vec![(16, 40)]);
+    let st = s.active().unwrap();
+    let blob = st.doc.images.values().next().unwrap();
+    let pixels = image::load_from_memory(&blob.bytes).unwrap().to_rgba8();
+    assert_eq!(pixels.get_pixel(14, 20)[3], 255);
+    assert!((1..255).contains(&pixels.get_pixel(15, 20)[3]), "the last column keeps only its in-bounds coverage");
+    assert_eq!(pixels.get_pixel(7, 38)[3], 255);
+    assert!((1..255).contains(&pixels.get_pixel(7, 39)[3]), "the last row keeps only its in-bounds coverage");
+}
+
+/// A clip rectangle from a fractional origin that spans whole pixels keeps every one of them,
+/// though the subtraction of its edges is not exact.
+#[test]
+fn script_rasterize_clip_bounds_from_a_fractional_origin_keep_whole_pixels() {
+    for (right, width, partial) in [(10.7, 3, false), (10.75, 4, true)] {
+        let (mut s, ..) = doc();
+        log(
+            &mut s,
+            &format!(
+                "{RASTERIZE_A} var o = new RasterizeOptions(); o.resolution = 720; o.transparency = true; d.rasterize(a, [10.4, 280, {right}, 240], o);"
+            ),
+        );
+        assert_eq!(images(&s), vec![(width, 400)]);
+        let st = s.active().unwrap();
+        let blob = st.doc.images.values().next().unwrap();
+        let pixels = image::load_from_memory(&blob.bytes).unwrap().to_rgba8();
+        let alpha = pixels.get_pixel(width - 1, 200)[3];
+        if partial {
+            assert!((1..255).contains(&alpha), "the last column keeps only its in-bounds coverage");
+        } else {
+            assert_eq!(alpha, 255, "the whole boundary pixel stays opaque");
+        }
+    }
+}
+
+#[test]
+fn script_rasterize_rejects_a_clipping_path() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    // The clipping path is `b`, the topmost of the two.
+    let undo = undo_steps(&s);
+    let e = s.execute("object.rasterize", &json!({"ids": [b.0]})).unwrap_err().to_string();
+    assert!(e.contains("is a clipping path"), "{e}");
+    assert_eq!(undo_steps(&s), undo, "a refused clipping path adds no undo step");
+    s.execute("object.rasterize", &json!({"ids": [a.0]})).unwrap();
+}
+
 #[test]
 fn script_rasterize_disposes_several_sources_in_one_step() {
     let (mut s, a, b) = doc();

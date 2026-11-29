@@ -1476,47 +1476,6 @@ fn document_preset_applies_only_its_given_fields() {
     assert_eq!(s.documents().len(), 2, "a refused preset makes no document");
 }
 
-/// The presets of one run hold at most 4 MB of settings together; a setting that replaces another
-/// gives back what the old value held.
-#[test]
-fn document_preset_settings_are_limited_in_bytes() {
-    let mut s = Session::new();
-    // A title holds at most 4,096 bytes, so 1,005 presets with such a title and their six defaults
-    // hold 4,192,860 bytes, and the next preset's defaults bring that to 4,192,934 of 4,194,304.
-    let out = log(
-        &mut s,
-        "var big = new Array(4097).join('a'), ps = [];\
-         for (var i = 0; i < 1005; i++) { var p = new DocumentPreset(); p.title = big; ps.push(p); }\
-         var q = new DocumentPreset(); ps[0].title = big; vc.log(ps[0].title.length);\
-         try { q.title = big; } catch (e) { vc.log([e.name, e.message]); }\
-         vc.log(q.title === undefined); ps[0].title = 'short'; q.title = big; vc.log(q.title.length);",
-    );
-    assert_eq!(out[0], json!(4096), "a setting assigned again replaces what it held");
-    assert_eq!(out[1], json!(["RangeError", "the DocumentPresets of a script can hold at most 4 MB of settings"]));
-    assert_eq!(out[2], json!(true), "a refused setting is not stored");
-    assert_eq!(out[3], json!(4096), "replacing a setting frees what it held");
-}
-
-/// A new `DocumentPreset`'s default settings count toward the 4 MB, so one that would pass the
-/// limit is refused and leaves the count as it was.
-#[test]
-fn a_new_document_preset_is_refused_past_the_byte_limit() {
-    let mut s = Session::new();
-    // The six defaults hold 74 bytes and a 4,096-byte title 4,098, so 1,005 presets with such a
-    // title and one more with a 1,358-byte title leave 10 bytes of the 4 MB free.
-    let out = log(
-        &mut s,
-        "var big = new Array(4097).join('a');\
-         for (var i = 0; i < 1005; i++) { var f = new DocumentPreset(); f.title = big; }\
-         var p = new DocumentPreset(); p.title = new Array(1359).join('b');\
-         try { new DocumentPreset(); vc.log('made'); } catch (e) { vc.log([e.name, e.message]); }\
-         p.documentBleedLink = true; vc.log(p.documentBleedLink); p.title = 'x'; vc.log(new DocumentPreset().width);",
-    );
-    assert_eq!(out[0], json!(["RangeError", "the DocumentPresets of a script can hold at most 4 MB of settings"]));
-    assert_eq!(out[1], json!(true), "a refused preset adds nothing to the count");
-    assert_eq!(out[2], json!(612), "a preset below the limit is still made");
-}
-
 #[test]
 fn headless_add_document_dialog_fails_without_creating() {
     let mut s = Session::new();
@@ -1563,6 +1522,63 @@ fn add_document_takes_only_a_document_preset() {
     assert!(s.documents().is_empty(), "a refused preset makes no document");
     let out = log(&mut s, "var p = new DocumentPreset(); p.width = 500; vc.log(app.documents.addDocument('Print', p).width);");
     assert_eq!(out, vec![json!(500)]);
+}
+
+#[test]
+fn document_preset_settings_are_limited_in_bytes() {
+    use crate::script::TEST_ENGINE_HEAP;
+    TEST_ENGINE_HEAP.with(|h| h.set(Some(2 << 20)));
+    let mut s = Session::new();
+    let out = log(
+        &mut s,
+        "#targetengine presets\nvar title = 'a'; while (title.length < 4092) title += 'a';\
+         var presets = [];\
+         for (var k = 0; k < 1000; k++) { var p = new DocumentPreset(); p.title = 'old'; presets.push(p); }\
+         var message = '';\
+         try { for (var k = 0; k < presets.length; k++) presets[k].title = title; }\
+         catch (e) { message = e.name + ': ' + e.message; }\
+         vc.log(message); vc.log(k > 0 && k < presets.length); vc.log(presets[k].title);\
+         presets[0].title = 'x'; presets[k].title = title;\
+         vc.log(presets[0].title); vc.log(presets[k].title === title);",
+    );
+    TEST_ENGINE_HEAP.with(|h| h.set(None));
+    assert_eq!(
+        out,
+        vec![
+            json!(format!("RangeError: the DocumentPreset settings would hold more than {} bytes", 2 << 20)),
+            json!(true),
+            json!("old"),
+            json!("x"),
+            json!(true),
+        ]
+    );
+}
+
+#[test]
+fn a_new_document_preset_is_refused_past_the_byte_limit() {
+    use crate::script::TEST_ENGINE_HEAP;
+    let preset_bytes = 6 * std::mem::size_of::<vectorcraft_js::Data>() + "DocumentArtboardLayout.GridByRow".len();
+    TEST_ENGINE_HEAP.with(|h| h.set(Some(2 << 20)));
+    let mut s = Session::new();
+    let out = log(
+        &mut s,
+        &format!(
+            "#targetengine presets\nvar title = 'a'; while (title.length < 4092) title += 'a';\
+             var first = new DocumentPreset(); first.title = title;\
+             try {{ for (var k = 0; k < 2000; k++) {{ var p = new DocumentPreset(); p.title = title; }} }} catch (e) {{}}\
+             var message = '';\
+             try {{ for (var k = 0; k < 10000; k++) new DocumentPreset(); }}\
+             catch (e) {{ message = e.name + ': ' + e.message; }}\
+             vc.log(message); vc.log(k < 10000);\
+             first.title = title.substring({preset_bytes});\
+             vc.log((new DocumentPreset()).width);\
+             var again = ''; try {{ new DocumentPreset(); }} catch (e) {{ again = e.name + ': ' + e.message; }}\
+             vc.log(again);"
+        ),
+    );
+    TEST_ENGINE_HEAP.with(|h| h.set(None));
+    let message = json!(format!("RangeError: the DocumentPreset settings would hold more than {} bytes", 2 << 20));
+    assert_eq!(out, vec![message.clone(), json!(true), json!(612), message]);
 }
 
 #[test]

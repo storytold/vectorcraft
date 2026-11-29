@@ -2868,8 +2868,7 @@ other files through `$`:
   `file.newPresets`, or `Basic CMYK` and `Basic RGB` for no profile), starting from the first preset
   `file.newPresets` lists for that profile, and the settings of a `new DocumentPreset()`
   (https://ai-scripting.docsforadobe.dev/jsobjref/DocumentPreset/) in place of the preset's. A `DocumentPreset`
-  starts with the defaults that page gives. The settings of the `DocumentPreset` objects one run makes hold at most
-  4 MB together, and an assignment past that throws a `RangeError`. Assigning one of its settings checks the value's kind: a value of the
+  starts with the defaults that page gives. Assigning one of its settings checks the value's kind: a value of the
   setting's enumeration, a finite number, a `title` string, `true` or `false` for `documentBleedLink`, or an array
   of four finite numbers for `documentBleedOffsetRect`. Any setting takes `undefined`, which unsets it. A value of
   another kind throws a `TypeError`, a `title` longer than 4096 bytes throws a `RangeError`, and the setting keeps
@@ -11082,8 +11081,9 @@ Threading text from the in and out ports), and the other frames keep the text th
 refuses an image larger than 64 million pixels or longer than 32,768 pixels a side, and the art stays as it was.
 With `ids`, `object.rasterize` rasterizes those objects instead of the selection and leaves the selection as it was,
 without the objects it replaced. An object inside another listed one is left out, as it is from a selection. An id
-listed twice, a layer, a path of a compound path or a part of another object that is not a group, and an object that
-is locked or in a locked layer or group are refused, and nothing changes. `clipBounds: [x0, y0, x1, y1]` (points, y down)
+listed twice, a layer, a path of a compound path or a part of another object that is not a group, a clip group's
+clipping path (give the clip group's id instead), a clipped layer's clipping path, and an object that is locked or
+in a locked layer or group are refused, and nothing changes. `clipBounds: [x0, y0, x1, y1]` (points, y down)
 keeps only the part of the art's area inside that rectangle; a rectangle that misses the art is refused. The result's
 `imageId` is the image, which is `id` itself unless `clippingMask` put the image in a clip group.
 
