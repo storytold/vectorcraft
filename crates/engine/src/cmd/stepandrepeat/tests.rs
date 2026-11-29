@@ -130,3 +130,21 @@ fn rejects_bad_params_and_a_selection_that_does_not_fit() {
     e.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     assert!(e.execute(CMD, &json!({})).is_err());
 }
+
+#[test]
+fn fill_ignores_explicit_counts() {
+    let (mut s, _) = setup();
+    let r = s.execute(CMD, &json!({"fill": true, "rows": 0, "columns": 0, "gap": 3})).unwrap();
+    assert_eq!((r["rows"].clone(), r["columns"].clone()), (json!(9), json!(4)));
+    assert!(s.execute(CMD, &json!({"rows": 0})).is_err());
+}
+
+#[test]
+fn a_pixel_aligned_copy_keeps_the_requested_fractional_gap() {
+    let (mut s, id) = setup();
+    s.execute("object.setPixelAligned", &json!({"ids": [id], "on": true})).unwrap();
+    let r = s.execute(CMD, &json!({"rows": 1, "columns": 3, "gapX": 0.5})).unwrap();
+    let ids: Vec<u64> = r["ids"].as_array().unwrap().iter().map(|i| i.as_u64().unwrap()).collect();
+    assert_eq!(bounds(&s, ids[1]).0, 50.5);
+    assert_eq!(bounds(&s, ids[2]).0, 101.0);
+}

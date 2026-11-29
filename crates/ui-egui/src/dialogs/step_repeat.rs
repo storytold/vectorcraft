@@ -23,18 +23,20 @@ pub(crate) struct Open {
     pub preview: LivePreview,
 }
 
+fn cut_ids(doc: &vectorcraft_doc::Document, selected: &[vectorcraft_doc::NodeId]) -> Vec<(u64, String)> {
+    let mut out = vec![];
+    for id in selected {
+        if let Some(n) = doc.node(*id) {
+            n.walk(&mut |c| out.push((c.id.0, c.display_name())));
+        }
+    }
+    out
+}
+
 fn cut_options(app: &VectorcraftApp) -> Vec<(String, Label)> {
     let mut out = vec![(String::new(), Label::from(tl!("Selection")))];
-    let Some(st) = app.session.active() else { return out };
-    let single = st.selection.objects.len() == 1;
-    for id in &st.selection.objects {
-        let Some(n) = st.doc.node(*id) else { continue };
-        out.push((id.0.to_string(), Label::from(n.display_name())));
-        if single {
-            for c in n.children().into_iter().flatten() {
-                out.push((c.id.0.to_string(), Label::from(c.display_name())));
-            }
-        }
+    if let Some(st) = app.session.active() {
+        out.extend(cut_ids(&st.doc, &st.selection.objects).into_iter().map(|(id, name)| (id.to_string(), Label::from(name))));
     }
     out
 }
@@ -146,5 +148,21 @@ mod tests {
         assert!(params(&f).get("cutId").is_none());
         f.set("cutId", FieldValue::Text("42".into()));
         assert_eq!(params(&f)["cutId"], json!(42));
+    }
+
+    #[test]
+    fn cut_choices_reach_objects_nested_in_groups() {
+        let mut s = vectorcraft_engine::Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let a = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        let b = s.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+        let inner = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let c = s.execute("shape.rectangle", &json!({"x": 40, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [inner, c]})).unwrap();
+        let outer = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let ids: Vec<u64> = cut_ids(doc, &[vectorcraft_doc::NodeId(outer)]).into_iter().map(|(i, _)| i).collect();
+        assert!([outer, inner, a, b, c].iter().all(|i| ids.contains(i)));
     }
 }
