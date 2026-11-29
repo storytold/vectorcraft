@@ -1584,7 +1584,35 @@ impl Interp {
         self.throw(ErrorType::Reference, &format!("{ident} is used before it is initialized"))
     }
 
-    fn get_var(&mut self, name: &Key) -> JsResult<(Value, Value)> {
+    fn get_var(&mut self, name: &Key, xml_method: bool) -> JsResult<(Value, Value)> {
+        if xml_method {
+            let mut cur = Some(self.frame()?.env);
+            while let Some(e) = cur {
+                match self.heap.env(e) {
+                    Some(Env::Decl { bindings, outer }) => {
+                        if bindings.contains(name) {
+                            return self.get_resolved(Resolved::Decl(e), name);
+                        }
+                        cur = *outer;
+                    }
+                    Some(&Env::Obj { object, with_this, outer }) => {
+                        if self.scope_has(object, name)? {
+                            return self.get_resolved(Resolved::Obj { object, with_this }, name);
+                        }
+                        let this = Value::Object(object);
+                        if self.is_xml(&this) {
+                            let f = self.get_from(object, name, &this)?;
+                            if self.is_callable(&f) {
+                                return Ok((f, this));
+                            }
+                        }
+                        cur = outer;
+                    }
+                    None => return internal("environment out of range"),
+                }
+            }
+            return self.get_resolved(Resolved::Unresolved, name);
+        }
         let r = self.resolve(name)?;
         self.get_resolved(r, name)
     }
@@ -1668,14 +1696,7 @@ impl Interp {
 
     fn op_get_var(&mut self, n: u32, with_this: bool) -> JsResult<()> {
         let name = self.name(n)?;
-        if with_this
-            && self.options.e4x
-            && let Some((f, this)) = self.xml_scope_method(&name)?
-        {
-            self.push(f)?;
-            return self.push(this);
-        }
-        let (v, this) = self.get_var(&name)?;
+        let (v, this) = self.get_var(&name, with_this && self.options.e4x)?;
         self.push(v)?;
         if with_this { self.push(this) } else { Ok(()) }
     }

@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use super::{Builder, ELEMENT_BYTES, arg, data, key_of, length_of, method, new_array, new_string, to_integer};
+use super::{Builder, ELEMENT_BYTES, arg, data, key_of, method, new_array, new_string, to_integer};
 use crate::heap::{Class, Key, OBJECT_BYTES, OPEN, ObjId, Object, Prop, key, string_bytes};
 use crate::interp::{Desc, ErrorType, Hint, Interp, JsResult};
 use crate::string_builtins::flat_charged;
@@ -326,6 +326,7 @@ struct Walk {
     name: Key,
     val: Value,
     keys: Vec<Key>,
+    _held_keys: Option<crate::interp::HeldBytes>,
     next: usize,
 }
 
@@ -335,23 +336,35 @@ fn enter(interp: &mut Interp, holder: ObjId, name: Key) -> JsResult<Walk> {
     let val = interp.get_from(holder, &name, &Value::Object(holder))?;
     interp.temp_roots.push(val.clone());
     let mut keys = Vec::new();
+    let mut held_keys = None;
     if let Value::Object(o) = val {
         if interp.is_array(&val)? {
-            let len = length_of(interp, o)?;
-            interp.reserve_heap((len as usize).saturating_mul(crate::heap::PROP_BYTES))?;
+            let len = super::collections::length_of(interp, o)?;
+            if len > (interp.limits.heap_bytes / crate::heap::PROP_BYTES) as u64 {
+                return Err(crate::interp::Abrupt::Limit(crate::LimitKind::Heap));
+            }
+            if len > interp.fuel {
+                return Err(crate::interp::Abrupt::Limit(crate::LimitKind::Fuel));
+            }
+            let mut held = crate::interp::HeldBytes::new(interp);
+            held.add(interp, (len as usize).saturating_mul(crate::heap::PROP_BYTES))?;
+            held_keys = Some(held);
+            keys = Vec::with_capacity(len as usize);
             for i in 0..len {
                 interp.use_fuel()?;
-                keys.push(key_of(f64::from(i)));
+                keys.push(key_of(i as f64));
             }
         } else {
-            for k in interp.own_keys(o)? {
+            let crate::interp::HeldKeys { keys: names, held } = interp.own_keys(o)?;
+            held_keys = Some(held);
+            for k in names {
                 if interp.get_own_property(o, &k)?.is_some_and(|p| p.enumerable()) {
                     keys.push(k);
                 }
             }
         }
     }
-    Ok(Walk { holder, name, val, keys, next: 0 })
+    Ok(Walk { holder, name, val, keys, _held_keys: held_keys, next: 0 })
 }
 
 /// Walks the parsed value bottom-up, calling the reviver for each property and replacing or

@@ -895,36 +895,6 @@ impl Interp {
         }
     }
 
-    /// A method found through an XML value in scope, for a call of a bare name in a filter.
-    pub(crate) fn xml_scope_method(&mut self, name: &Key) -> JsResult<Option<(Value, Value)>> {
-        let mut cur = Some(self.frame()?.env);
-        while let Some(e) = cur {
-            match self.heap.env(e) {
-                Some(Env::Decl { bindings, outer }) => {
-                    if bindings.contains(name) {
-                        return Ok(None);
-                    }
-                    cur = *outer;
-                }
-                Some(&Env::Obj { object, outer, .. }) => {
-                    if self.scope_has(object, name)? {
-                        return Ok(None);
-                    }
-                    let this = Value::Object(object);
-                    if self.is_xml(&this) {
-                        let f = self.get_from(object, name, &this)?;
-                        if self.is_callable(&f) {
-                            return Ok(Some((f, this)));
-                        }
-                    }
-                    cur = outer;
-                }
-                None => return Err(Abrupt::Internal("environment out of range".into())),
-            }
-        }
-        Ok(None)
-    }
-
     pub(crate) fn xml_enumerate(&mut self, id: ObjId) -> JsResult<Vec<Key>> {
         let len = match self.classify(&Value::Object(id)) {
             Xv::List(l) => self.list_len(l)?,

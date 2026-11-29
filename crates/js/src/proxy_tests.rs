@@ -618,6 +618,89 @@ fn typeof_reads_the_binding_a_with_scope_reported_once() {
 }
 
 #[test]
+fn e4x_bare_calls_resolve_proxy_scopes_once() {
+    for present in ["asked++ < 2", "asked++ === 0", "false"] {
+        let mut realm = Realm::with_options(Options { e4x: true, ..es_options() }, Limits::default());
+        let src = format!(
+            "var asked = 0, got = 0, outer = 0, receiver;
+             function method() {{ outer++; return 'outer'; }}
+             var p = new Proxy({{}}, {{
+                 has: function (t, k) {{ return k === 'method' && ({present}); }},
+                 get: function () {{ got++; return function () {{ receiver = this; return 'proxy'; }}; }}
+             }});
+             var result, caught = false;
+             try {{ with (p) {{ result = method(); }} }} catch (e) {{ caught = e instanceof TypeError; }}
+             {expected}",
+            expected = match present {
+                "asked++ < 2" => "result === 'proxy' && receiver === p && asked === 2 && got === 1 && outer === 0 && !caught",
+                "asked++ === 0" => "caught && asked === 2 && got === 0 && outer === 0",
+                _ => "result === 'outer' && got === 0 && outer === 1 && !caught",
+            }
+        );
+        assert_eq!(realm.run(&src), Ok(JsValue::Bool(true)), "{present}");
+    }
+    let mut realm = Realm::with_options(Options { e4x: true, ..es_options() }, Limits::default());
+    assert_eq!(realm.run("var result; with (<root>text</root>) { result = toString(); } result === 'text'"), Ok(JsValue::Bool(true)));
+}
+
+#[test]
+fn concat_proxy_array_lengths_use_to_length() {
+    truth(
+        "var lengths = [-1, -Infinity, NaN, -0, 0.9], reads = 0;
+         var empty = lengths.every(function (length) {
+             var p = new Proxy([7], {
+                 get: function (t, k) { if (k === 'length') return length; reads++; return t[k]; },
+                 has: function () { reads++; return true; }
+             });
+             return [3].concat(new Proxy(p, {}), 9).join() === '3,9';
+         });
+         var p = new Proxy([7, 8], { get: function (t, k) { return k === 'length' ? '1.9' : t[k]; } });
+         empty && reads === 0 && [].concat(p).join() === '7' && Array.prototype.concat.call(p, 9).join() === '7,9'",
+    );
+}
+
+#[test]
+fn reviver_proxy_array_lengths_use_to_length() {
+    truth(
+        "var lengths = [-1, -Infinity, NaN, -0, 0.9, '1.9'];
+         lengths.every(function (length) {
+             var reads = 0, seen = [];
+             var p = new Proxy([7, 8], { get: function (t, k) {
+                 if (k === 'length') return length;
+                 reads++; return t[k];
+             } });
+             var result = JSON.parse('{\"first\":0,\"next\":null}', function (k, v) {
+                 if (k === 'first') this.next = new Proxy(p, {});
+                 seen.push(k); return v;
+             });
+             return result.next !== null && (length === '1.9'
+                 ? reads === 1 && seen.join() === 'first,0,next,'
+                 : reads === 0 && seen.join() === 'first,next,');
+         })",
+    );
+}
+
+#[test]
+fn concat_and_reviver_proxy_lengths_check_limits_before_reading_elements() {
+    for length in ["4294967296", "Infinity"] {
+        let setup = format!(
+            "var p = new Proxy([], {{
+                 get: function (t, k) {{ if (k === 'length') return {length}; throw new Error('element read'); }},
+                 has: function () {{ throw new Error('element checked'); }}
+             }});"
+        );
+        assert_eq!(limit(&format!("{setup} [].concat(p)"), Limits::default()), LimitKind::Fuel);
+        let src = format!("{setup} JSON.parse('{{\"first\":0,\"next\":null}}', function (k, v) {{ if (k === 'first') this.next = p; return v; }})");
+        assert_eq!(limit(&src, Limits::default()), LimitKind::Heap);
+    }
+    let src = "var p = new Proxy([], { get: function (t, k) {
+         if (k === 'length') return 300000; throw new Error('element read');
+     } }); JSON.parse('{\"first\":0,\"next\":null}', function (k, v) { if (k === 'first') this.next = p; return v; })";
+    assert_eq!(limit(src, Limits { fuel: 200_000, ..Limits::default() }), LimitKind::Fuel);
+    type_errors(&["var p = new Proxy([], { get: function () { return Infinity; } }); [0].concat(p)"]);
+}
+
+#[test]
 fn arrays_json_for_in_and_keys_read_a_proxy_through_its_traps() {
     truth(
         "var p = new Proxy([1, 2], {});
@@ -1193,6 +1276,52 @@ fn proxy_key_lists_stay_charged_during_nested_descriptor_callbacks() {
              retained - baseline > 5 * name.length * 2"
         );
         assert_eq!(realm.run(&src), Ok(JsValue::Bool(true)), "{operation}");
+    }
+}
+
+#[test]
+fn reviver_traversal_keys_stay_charged_until_the_frame_is_dropped() {
+    use crate::builtins::native;
+    use crate::heap::{HIDDEN, NativeKind, PROP_BYTES, Prop, key};
+    use crate::value::Value;
+
+    fn live_bytes(interp: &mut crate::interp::Interp, _: Value, _: &[Value], _: bool) -> crate::interp::JsResult<Value> {
+        interp.collect_garbage();
+        Ok(Value::Number(f64::from(u32::try_from(interp.heap.bytes).unwrap())))
+    }
+
+    for array in [false, true] {
+        let mut realm = es();
+        let interp = realm.interp();
+        let probe = native(interp, "liveBytes", live_bytes, 0, NativeKind::Plain, false).unwrap();
+        interp.define(interp.global, key("liveBytes"), Prop::Data { value: Value::Object(probe), flags: HIDDEN }).unwrap();
+        let src = format!(
+            "var name = 'x'; while (name.length < 65536) name += name;
+             var names = [name], hops = 0, retained = 0;
+             var handler = {{
+                 ownKeys: function () {{ return names; }},
+                 getOwnPropertyDescriptor: function () {{ return {{ configurable: true, enumerable: true }}; }},
+                 get: function (t, k) {{
+                     if (k === 'length') return 4096;
+                     if (k !== {first}) return null;
+                     hops++; return hops < 4 ? new Proxy({target}, handler) : null;
+                 }}
+             }};
+             var p = new Proxy({target}, handler), baseline = liveBytes();
+             JSON.parse('{{\"first\":0,\"next\":null}}', function (k, v) {{
+                 if (k === 'first') this.next = p;
+                 if (hops === 4 && retained === 0) retained = liveBytes();
+                 if (k !== 'first' && k !== 'next' && k !== '' && k !== {first}) return undefined;
+                 return v;
+             }});
+             p = null;
+             var released = liveBytes();
+             retained - baseline > {minimum} && released - baseline < {minimum}",
+            first = if array { "'0'" } else { "name" },
+            target = if array { "[]" } else { "{}" },
+            minimum = if array { 3 * 4096 * PROP_BYTES } else { 3 * 65536 * 2 },
+        );
+        assert_eq!(realm.run(&src), Ok(JsValue::Bool(true)), "array: {array}");
     }
 }
 

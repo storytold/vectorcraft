@@ -392,11 +392,20 @@ fn concat(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult
                 // A proxy whose target is an array is spread too (ECMA-262 2020 section 22.1.3.1.1).
                 let spread = if interp.is_array(&e)? { e.as_object() } else { None };
                 let Some(e) = spread else {
+                    if n >= 9_007_199_254_740_991 {
+                        return Err(interp.type_error("concat exceeds the maximum safe length"));
+                    }
                     create_at(interp, a, n as f64, e)?;
                     n += 1;
                     continue;
                 };
-                let len = u64::from(length_of(interp, e)?);
+                let len = super::collections::length_of(interp, e)?;
+                if len > 9_007_199_254_740_991 - n {
+                    return Err(interp.type_error("concat exceeds the maximum safe length"));
+                }
+                if len > interp.fuel && chain(interp, e).is_none() {
+                    return Err(Abrupt::Limit(crate::LimitKind::Fuel));
+                }
                 let mut it = Indices::up(interp, e, 0, len)?;
                 while let Some(k) = it.next(interp)? {
                     if let Some(v) = element(interp, e, k)? {
