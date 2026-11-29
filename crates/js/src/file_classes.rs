@@ -49,29 +49,15 @@ impl Classes {
     }
 }
 
-/// The one key of the [`crate::Data`] object that stands for a `File` given to a member of a host
-/// class ([`crate::HostClass`]), with the file's path in the host's platform form as its value. A
-/// plain object a script made that carries the key is refused.
-pub const FILE_REF_KEY: &str = "\u{0}fileRef";
-
 /// The one key of the [`crate::Data`] object a host gives for a `Folder`, with the folder's path in
 /// the host's platform form as its value. A plain object a script made that carries the key is
 /// refused.
 pub const FOLDER_REF_KEY: &str = "\u{0}folderRef";
 
-/// The path of the `File` that `d` stands for ([`FILE_REF_KEY`]).
-pub fn file_ref_path(d: &crate::Data) -> Option<&str> {
-    let crate::Data::Object(items) = d else { return None };
-    match items.as_slice() {
-        [(k, crate::Data::String(path))] if k == FILE_REF_KEY => Some(path),
-        _ => None,
-    }
-}
-
-/// What a host gives for a `File` at `path`, in the host's platform form: the script receives a
-/// `File` object for it.
+/// What a host gives for a `File` at `path`, in the host's platform form ([`crate::FILE_REF_KEY`]):
+/// the script receives a `File` object for it.
 pub fn file_ref(path: &str) -> crate::Data {
-    crate::Data::Object(vec![(FILE_REF_KEY.to_string(), crate::Data::String(path.to_string()))])
+    crate::Data::Object(vec![(crate::FILE_REF_KEY.to_string(), crate::Data::String(path.to_string()))])
 }
 
 /// What a host gives for a `Folder` at `path`, in the host's platform form: the script receives a
@@ -104,7 +90,7 @@ impl Interp {
         let Some(c) = &self.files else { return Ok(None) };
         let o = self.object(id)?;
         let key = if o.proto == Some(c.file_proto) {
-            FILE_REF_KEY
+            crate::FILE_REF_KEY
         } else if o.proto == Some(c.folder_proto) {
             FOLDER_REF_KEY
         } else {
@@ -735,6 +721,7 @@ fn ask_pick(i: &mut Interp, kind: &'static str, me: Option<&Value>, prompt: &Val
         args: vec![Value::str(kind), prompt, Value::Bool(multi), start, types],
         keep: vec![Value::Bool(kind == "folder"), me.cloned().unwrap_or(Value::Null), filter.clone()],
         resume: picked,
+        failed: None,
     })
 }
 

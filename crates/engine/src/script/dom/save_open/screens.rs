@@ -42,11 +42,11 @@
 use std::rc::Rc;
 
 use serde_json::{Map, Value, json};
-use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember};
+use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
 
 use super::{
-    Answer, Default, Host, Link, MAX_TEXT_BYTES, OptionClass, arg, boolean, builtin_preset_name, current, exactly, file_command, fresh, given,
-    member, method, named, num, on_doc, plain, refused, text, this_doc, typename, whole, whole_in, written_as_range,
+    Answer, Default, Described, Host, Link, MAX_TEXT_BYTES, OptionClass, arg, boolean, builtin_preset_name, current, exactly, file_command, fresh,
+    given, member, method, named, num, on_doc, plain, refused, returns, text, this_doc, typename, whole, whole_in, written_as_range,
 };
 
 /// The enumerations these members use, as `dom`'s are made.
@@ -481,8 +481,21 @@ fn doc_export_for_screens(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The members these add to `Document`.
-pub(super) fn document_members(l: &Link) -> Vec<(String, HostMember)> {
-    named(vec![("exportForScreens", method(l, doc_export_for_screens))])
+pub(super) fn document_members(l: &Link) -> Vec<Described> {
+    named(vec![(
+        "exportForScreens",
+        method(l, doc_export_for_screens),
+        returns(
+            "undefined",
+            &[
+                ("exportFolder", "Folder"),
+                ("targetType", "ExportForScreensType"),
+                ("options", "*"),
+                ("itemToExport", "ExportForScreensItemToExport"),
+                ("fileNamePrefix", "string"),
+            ],
+        ),
+    )])
 }
 
 /// The classes: each `new Name()` gives a record with its `typename` and the defaults its reference
@@ -496,7 +509,7 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
                 current(&l)?.charge_call(64)?;
                 Ok(fresh(c))
             });
-            HostClass { name: c.name.into(), parent: None, members: Vec::new(), index: None, construct: Some(f) }
+            HostClass { name: c.name.into(), parent: None, members: Vec::new(), info: Vec::new(), index: None, construct: Some(f) }
         })
         .collect()
 }

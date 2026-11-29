@@ -79,7 +79,7 @@ pub(crate) const DOM_ROOTS: [&str; 4] = ["app", "activeDocument", "documents", "
 // Document methods that write the file they are given, or files in the folder they are given:
 // https://ai-scripting.docsforadobe.dev/jsobjref/Document/ and
 // https://www.indesignjs.de/indesignapi/illustrator/Document.html (exportForScreens)
-pub(crate) const DOM_FILE_WRITES: &[&str] = &["exportFile", "saveAs", "exportForScreens"];
+pub(crate) const DOM_FILE_WRITES: &[&str] = &["exportFile", "saveAs", "exportForScreens", "exportVariables"];
 
 // The save option of `Document.close` that saves the document to its own file:
 // https://ai-scripting.docsforadobe.dev/jsobjref/Document/ and
@@ -100,8 +100,9 @@ pub(crate) const APP_METHODS: &[&str] = &["executeMenuCommand", "doScript", "loa
 /// Text an action set written out at run time holds.
 pub(crate) const ACTION_TEXT: &str = "/actionCount";
 
-/// Constructors of the language (ECMA-262 3rd edition, section 15) and of E4X (ECMA-357 2nd edition,
-/// section 13), and the platform's own: `new` of these is no document-model type.
+/// Constructors of the language (ECMA-262 3rd edition, section 15, and the collections and binary
+/// data of the 6th edition, sections 22.2 to 24.2) and of E4X (ECMA-357 2nd edition, section 13), and
+/// the platform's own: `new` of these is no document-model type.
 pub(crate) const CONSTRUCTORS: &[&str] = &[
     "Object",
     "Function",
@@ -118,6 +119,21 @@ pub(crate) const CONSTRUCTORS: &[&str] = &[
     "SyntaxError",
     "TypeError",
     "URIError",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "ArrayBuffer",
+    "DataView",
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float32Array",
+    "Float64Array",
     "Namespace",
     "QName",
     "XML",
@@ -189,7 +205,7 @@ features! {
     Notify "notify" Language,
     OperatorOverloading "operatorOverloading" HostOnly,
     Preferences "preferences" Language,
-    Reflection "reflection" HostOnly,
+    Reflection "reflection" Language,
     ScriptuiDialog "scriptui.dialog" Dialogs,
     ScriptuiDrawing "scriptui.drawing" Dialogs,
     ScriptuiPalette "scriptui.palette" HostOnly,
