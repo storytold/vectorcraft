@@ -273,9 +273,9 @@ fn remap_composite_families(
     (staged, changed_symbols)
 }
 
-/// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
-/// `nodes` at the names they got.
-pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
+/// Discover the incoming resource frontier and its composite-font users before planning
+/// names or changing either document. Resource order and the no-composite fast path stay shared.
+fn collect_resources(src: &Document, nodes: &mut [Node]) -> (Used, Vec<Brush>, BTreeSet<String>) {
     let mut used = Used::default();
     let composites = !src.composite_fonts.is_empty();
     let mut families = BTreeSet::new();
@@ -288,7 +288,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             each_mut(n, &mut |node| node_families(node, &mut note_family));
         }
     }
-    let mut src_brushes = vectorcraft_brush::library(src);
+    let src_brushes = vectorcraft_brush::library(src);
     // Symbol, pattern and brush art and tint swatches can use more resources (the lists grow while
     // they are walked).
     let (mut si, mut pi, mut wi, mut bi) = (0, 0, 0, 0);
@@ -320,6 +320,13 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             }
         }
     }
+    (used, src_brushes, families)
+}
+
+/// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
+/// `nodes` at the names they got.
+pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
+    let (used, mut src_brushes, families) = collect_resources(src, nodes);
     let fonts = src.composite_fonts.iter().filter(|font| families.contains(&font.name.to_lowercase())).cloned().collect::<Vec<_>>();
     // All representability/validation errors precede incoming or destination mutation.
     let plan = if fonts.is_empty() { None } else { Some(plan_import(fonts, families, dst, cmd)?) };
