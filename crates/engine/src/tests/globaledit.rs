@@ -120,14 +120,49 @@ fn selecting_one_object_highlights_the_similar_objects_before_global_edit_starts
 }
 
 #[test]
+fn after_an_edit_only_the_changed_objects_are_compared_again_from_scratch() {
+    use crate::cmd::globaledit::{FORMS_MADE, OUTLINES_MADE, highlights};
+    let made = || (FORMS_MADE.with(std::cell::Cell::get), OUTLINES_MADE.with(std::cell::Cell::get));
+    let since = |b: (usize, usize)| {
+        let n = made();
+        (n.0 - b.0, n.1 - b.1)
+    };
+    let mut s = session();
+    let key = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let copies: Vec<NodeId> = (1..40).map(|i| rect(&mut s, 20.0 * f64::from(i % 20), 100.0 + 20.0 * f64::from(i / 20), 10.0, 10.0)).collect();
+    sel(&mut s, &[key]);
+    let before = made();
+    assert_eq!(highlights(&s).len(), 39);
+    assert_eq!(since(before), (40, 39), "the first preview measures each object");
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let before = made();
+    assert_eq!(highlights(&s).len(), 39);
+    assert_eq!(since(before), (1, 0), "the selected object only: the copies are unchanged");
+    sel(&mut s, &[copies[0]]);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 100})).unwrap();
+    sel(&mut s, &[copies[1]]);
+    s.execute("object.move", &json!({"dx": 300, "dy": 0})).unwrap();
+    sel(&mut s, &[copies[2]]);
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    sel(&mut s, &[key]);
+    let before = made();
+    let shown = highlights(&s);
+    assert_eq!(since(before), (4, 2), "the selected object and the three edited copies, two of them still similar");
+    assert_eq!(shown.len(), 38, "the widened copy is another shape; the moved and the enlarged ones still match");
+    let moved = node(&s, copies[1]).stroke_path().unwrap();
+    assert!(shown.groups.iter().flat_map(|(_, paths)| paths.iter()).any(|p| *p == moved), "the moved copy is shown where it is now");
+    s.execute("select.globalEditOptions", &json!({"size": true})).unwrap();
+    assert_eq!(highlights(&s).len(), 37, "with Size, the enlarged copy is left out");
+    assert_eq!(crate::cmd::globaledit::match_count(&s), 38);
+}
+
+#[test]
 fn the_canvas_highlights_similar_objects_before_the_start_with_the_selection_tool_only() {
     let mut s = session();
     let [a, b, ..] = squares(&mut s);
     let outline = node(&s, b).stroke_path().unwrap();
     let shown = |s: &mut Session| {
-        s.overlays(ViewInfo::default())
-            .iter()
-            .any(|o| matches!(o, vectorcraft_tools::Overlay::Path { path, width, .. } if *path == outline && *width == 1.0))
+        s.overlays(ViewInfo::default()).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Outlines { paths, .. } if paths.contains(&outline)))
     };
     sel(&mut s, &[a]);
     s.select_tool("selection", ViewInfo::default()).unwrap();
@@ -136,6 +171,42 @@ fn the_canvas_highlights_similar_objects_before_the_start_with_the_selection_too
     assert!(!shown(&mut s), "not with another tool before Global Edit starts");
     s.execute("select.globalEdit", &json!({})).unwrap();
     assert!(shown(&mut s), "while Global Edit is on, with any tool");
+}
+
+/// Each frame hands the canvas the kept outlines, one overlay per layer color sharing them, with no copy of a path; the
+/// revision changes when the outlines are found again.
+#[test]
+fn every_frame_shares_the_kept_outlines_instead_of_copying_each_one() {
+    use std::sync::Arc;
+    use vectorcraft_tools::Overlay;
+    let outlines = |s: &mut Session| -> Vec<(Arc<[vectorcraft_geom::BezPath]>, u64)> {
+        s.overlays(ViewInfo::default())
+            .into_iter()
+            .filter_map(|o| if let Overlay::Outlines { paths, revision, .. } = o { Some((paths, revision)) } else { None })
+            .collect()
+    };
+    let mut s = session();
+    let key = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    for i in 1..200 {
+        rect(&mut s, 20.0 * f64::from(i % 20), 100.0 + 20.0 * f64::from(i / 20), 10.0, 10.0);
+    }
+    sel(&mut s, &[key]);
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    let first = outlines(&mut s);
+    let [(paths, revision)] = &first[..] else { panic!("one overlay for the one layer color, not one per object: {}", first.len()) };
+    assert_eq!(paths.len(), 199);
+    let second = outlines(&mut s);
+    let [(again, same)] = &second[..] else { panic!("{}", second.len()) };
+    assert!(Arc::ptr_eq(paths, again), "the next frame gets the same outlines, not a copy");
+    assert_eq!(same, revision);
+    s.execute("select.globalEdit", &json!({})).unwrap();
+    let on = outlines(&mut s);
+    let [(members, started)] = &on[..] else { panic!("{}", on.len()) };
+    assert_eq!(members.len(), 199);
+    assert_ne!(started, revision, "outlines found again take a new revision");
+    let next = outlines(&mut s);
+    let [(kept, still)] = &next[..] else { panic!("{}", next.len()) };
+    assert!(Arc::ptr_eq(members, kept) && still == started, "and are kept from frame to frame while Global Edit is on");
 }
 
 #[test]

@@ -1080,11 +1080,10 @@ fn footer_strip_shows_no_rows(h: &mut Harness, case: &str) {
         egui::Shape::Mesh(m) => m.vertices.iter().all(|v| v.color.a() == 0),
         _ => false,
     };
-    let showing: Vec<Rect> = h
-        .shapes
-        .iter()
-        .filter(|c| !transparent(&c.shape))
-        .map(|c| (c.shape.visual_bounding_rect(), c.clip_rect))
+    let showing: Vec<Rect> = crate::tests_labels::painted_shapes(&h.shapes)
+        .into_iter()
+        .filter(|(shape, ..)| !transparent(shape))
+        .map(|(shape, transform, clip)| (transform * shape.visual_bounding_rect(), clip))
         .filter(|(bounds, clip)| {
             let seen = clip.intersect(*bounds).intersect(strip);
             bounds.height() < 60.0 && bounds.top() < footer.top() && seen.is_positive() && seen.height() > 0.5

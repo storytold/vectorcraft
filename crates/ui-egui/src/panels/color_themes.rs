@@ -412,6 +412,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for id in [SAVE, ADD_TO_SWATCHES, EDIT, DELETE] {
         states.set(CommandRef::new(id), CommandState::new().enabled(enabled(app, id)));
     }
+    super::name_rows(states, [(CommandRef::new(SAVE), "Save Theme"), (CommandRef::new(ADD_TO_SWATCHES), "Add to Swatches")]);
     states.set(CommandRef::new(SHOW_FIND), CommandState::new().checked(app.ui.color_themes_panel.show_find));
 }
 
