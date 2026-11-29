@@ -1,3 +1,4 @@
+use craft::ui::contract::Role;
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
@@ -107,6 +108,58 @@ fn real_opacity_edits_drive_validation_confirmation_and_cancel() {
     panel.click("Cancel");
     panel.frame();
     assert!((opacity(&panel, a) - 0.8).abs() < 1e-6 && (opacity(&panel, b) - 0.8).abs() < 1e-6);
+}
+
+/// The objects of the first layer, from the back.
+fn stacking(panel: &Harness) -> Vec<NodeId> {
+    panel.app().session.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect()
+}
+
+#[test]
+fn real_replace_edits_reach_the_preview_and_confirmed_copies() {
+    let (app, a, b) = app();
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Replace with Top Object…");
+    panel.frame();
+    panel.click_role("Size", Role::COMBO_BOX);
+    panel.click("Bounds");
+    panel.click_role("Keep Original", Role::CHECK_BOX);
+    panel.frame();
+    let id = host::dialog_id(&panel.app());
+    let fields = host::read(&panel.app(), id, |f| (f.text("fit").map(str::to_owned), f.bool("keep")));
+    assert_eq!(fields, (Some("bounds".to_owned()), Some(true)));
+    // The copies of the top object: every object other than the two rectangles, with its bounds.
+    let copies = |panel: &Harness| {
+        let ids: Vec<NodeId> = stacking(panel).into_iter().filter(|id| ![a, b].contains(id)).collect();
+        let app = panel.app();
+        ids.into_iter().map(|id| bounds(&app, id)).collect::<Vec<_>>()
+    };
+    let preview = copies(&panel);
+    assert_eq!(preview, vec![bounds(&panel.app(), a)], "one copy, fitted to the kept original's bounds");
+    panel.click("OK");
+    panel.frame();
+    assert_eq!(copies(&panel), preview);
+    assert_eq!(stacking(&panel).len(), 3, "Keep Original leaves the original in place");
+    assert!(!panel.app().any_dialog_open());
+}
+
+#[test]
+fn real_sort_edits_reach_the_preview_and_confirmed_stacking() {
+    let (app, a, b) = app();
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Sort Objects…");
+    panel.frame();
+    assert_eq!(stacking(&panel), vec![a, b], "the smaller area is already at the back");
+    panel.click_role("Order", Role::COMBO_BOX);
+    panel.click("Large to Small");
+    panel.frame();
+    let id = host::dialog_id(&panel.app());
+    assert_eq!(host::read(&panel.app(), id, |f| f.text("order").map(str::to_owned)), Some("descending".to_owned()));
+    assert_eq!(stacking(&panel), vec![b, a], "the preview puts the larger area at the back");
+    panel.click("OK");
+    panel.frame();
+    assert_eq!(stacking(&panel), vec![b, a]);
+    assert!(!panel.app().any_dialog_open());
 }
 
 #[test]
