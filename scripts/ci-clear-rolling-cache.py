@@ -16,8 +16,10 @@ save step started saves nothing: its old entries stay, and this exits 1, so "Re-
 runs it again beside the re-run leg. A save step that is canceled or fails after the old entries
 were deleted leaves no rolling entry, so the next run starts cold, and this exits 1 too. A failure
 in a later post step does not count once the save step has succeeded. This also exits 1 when the
-leg has not started START_SECONDS after this script started, and when the leg has not reached its
-save, or its save has not finished, GIVE_UP_SECONDS after the leg started. An absent warm leg is treated as finished only
+leg has not started START_SECONDS after the last split warm leg completed (or after this script
+started when there are no split legs). The start deadline does not expire while a split leg is
+queued or running. This exits 1 when the leg has not reached its save, or its save has not finished,
+GIVE_UP_SECONDS after the leg started. An absent warm leg is treated as finished only
 when the most recent earlier attempt that lists it reports success and the current attempt lists
 no `cache prune` job, which runs from the start of "Re-run all jobs". Otherwise this keeps polling
 because reusable-workflow dependencies may still be scheduling it.
@@ -33,9 +35,11 @@ import time
 
 REF = 'refs/heads/main'
 WARM_JOB = re.compile(r'^gate / cache warm \(')
+SPLIT_WARM_JOB = re.compile(r'^gate / cache warm \d+/\d+ \(')
 # The jobs the gate's legs need (craft-common-actions .github/workflows/gate.yml): when one of
-# them fails or is canceled, the legs are skipped and no warm leg is listed.
-NEEDED_JOBS = re.compile(r'^gate / (select legs$|build \()')
+# them fails or is canceled, the legs are skipped and no warm leg is listed. With `warm-split` the
+# saving leg also needs every `cache warm <k>/<N>` leg.
+NEEDED_JOBS = re.compile(r'^gate / (select legs$|build \(|cache warm \d+/\d+ \()')
 PRUNE_JOB = 'cache prune'
 ROLLING = '-gate-crates-'
 # The gate-setup action's post step, which saves the dependency cache (craft-common-actions
@@ -46,12 +50,11 @@ PAGE_SIZE = 100
 # Longer than the gate's `timeout-minutes` in ci.yml and timed from the leg's own start, so a cold
 # leg that starts late and runs to its limit still reaches its save before this gives up.
 GIVE_UP_SECONDS = 160 * 60
-# How long the leg may take to start, timed from this script's start: the leg waits for
-# `gate / select legs` and then for a runner, which took 44 minutes on a push to main on
-# 2026-11-28. The `cold-cache-clear` job's `timeout-minutes` in ci.yml is longer than
-# START_SECONDS and GIVE_UP_SECONDS together, so this exits with its own error before the job
-# times out.
-START_SECONDS = 120 * 60
+# How long the saving leg may take to start after the last split warm leg completed, or after
+# this script started when there are no split legs. Queued or running split legs suspend this
+# deadline. The `cold-cache-clear` job's 360-minute timeout in ci.yml can end the wait before
+# this deadline or GIVE_UP_SECONDS expires when split builds or runner waits take too long.
+START_SECONDS = 180 * 60
 STOPPED = ('failure', 'cancelled', 'timed_out')
 # Steps with continue-on-error in craft-common-actions .github/workflows/gate.yml.
 TOLERATED_FAILURES = ('Trim the cache entry to this build',)
@@ -97,16 +100,25 @@ def started_at(job):
     return parse_time(started) if started else None
 
 
+def start_wait_began(jobs, began):
+    """The last split warm completion, the script's start without splits, or None while waiting."""
+    splits = [j for j in jobs if SPLIT_WARM_JOB.match(j['name'])]
+    if not splits:
+        return began
+    if any(j['status'] != 'completed' or not j.get('completed_at') for j in splits):
+        return None
+    return max(parse_time(j['completed_at']) for j in splits)
+
+
 def start_overdue(job, now, began):
-    """True once START_SECONDS have passed since `began` (this script's start) and the warm leg
-    has not started."""
-    return started_at(job) is None and (now - began).total_seconds() > START_SECONDS
+    """True once START_SECONDS have passed since the start wait began and the leg has not started."""
+    return began is not None and started_at(job) is None and (now - began).total_seconds() > START_SECONDS
 
 
 def started_late(job, began):
-    """True when the warm leg started more than START_SECONDS after `began` (this script's start)."""
+    """True when the warm leg started more than START_SECONDS after the start wait began."""
     started = started_at(job)
-    return started is not None and (started - began).total_seconds() > START_SECONDS
+    return began is not None and started is not None and (started - began).total_seconds() > START_SECONDS
 
 
 def gave_up(job, now):
@@ -173,7 +185,8 @@ def main():
     while True:
         jobs = gh(jobs_url) or {}
         job = warm_job(jobs.get('jobs', []))
-        if started_late(job, began):
+        ready = start_wait_began(jobs.get('jobs', []), began)
+        if started_late(job, ready):
             print(f'::error::the cache warm leg did not start within {START_SECONDS // 60} minutes; nothing deleted')
             return 1
         if job and saving(job):
@@ -192,13 +205,14 @@ def main():
                 print('::error::the gate stopped before its cache warm leg started; nothing deleted')
                 return 1
         if job and job['status'] == 'completed':
-            if job.get('conclusion') in STOPPED:
+            # A saving leg skipped because a leg it needs failed (a `cache warm <k>/<N>` leg).
+            if job.get('conclusion') in STOPPED or job.get('conclusion') == 'skipped' and legs_stopped(jobs.get('jobs', [])):
                 print(f'::error::{NO_SAVE}')
                 return 1
             print('the cache warm leg finished without a save step; nothing deleted')
             return
         now = datetime.now(timezone.utc)
-        if start_overdue(job, now, began):
+        if start_overdue(job, now, ready):
             print(f'::error::the cache warm leg did not start within {START_SECONDS // 60} minutes; nothing deleted')
             return 1
         if gave_up(job, now):

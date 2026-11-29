@@ -214,9 +214,48 @@ pub fn run() -> Result<Vec<Shard>, String> {
     Ok(shards)
 }
 
+/// The shard `cargo xtask ci warm` builds alone, as an index into [`GROUPS`], from the gate's
+/// `GATE_SHARD` and `GATE_SHARDS`: `None` (every shard) when neither is set. Setting only one,
+/// a value that is not a number, a count other than the number of shards, or a shard out of range
+/// is an error.
+pub fn warm_only(shard: Option<&str>, count: Option<&str>) -> Result<Option<usize>, String> {
+    let (shard, count) = match (shard, count) {
+        (None, None) => return Ok(None),
+        (Some(shard), Some(count)) => (shard, count),
+        _ => return Err("ci warm: GATE_SHARD and GATE_SHARDS are set together or not at all".into()),
+    };
+    let number =
+        |key: &str, value: &str| -> Result<usize, String> { value.trim().parse().map_err(|_| format!("ci warm: {key} is `{value}`, not a number")) };
+    let (shard, count) = (number("GATE_SHARD", shard)?, number("GATE_SHARDS", count)?);
+    if count != GROUPS.len() {
+        return Err(format!(
+            "ci warm: GATE_SHARDS is {count}, and xtask/src/shards.rs has {} shards (test-shards in .github/workflows/ci.yml)",
+            GROUPS.len()
+        ));
+    }
+    if !(1..=count).contains(&shard) {
+        return Err(format!("ci warm: GATE_SHARD is {shard}, not 1 to {count}"));
+    }
+    Ok(Some(shard - 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_builds_every_shard_unless_the_gate_names_one() {
+        let n = GROUPS.len().to_string();
+        assert_eq!(warm_only(None, None), Ok(None));
+        assert_eq!(warm_only(Some("1"), Some(&n)), Ok(Some(0)));
+        assert_eq!(warm_only(Some(&n), Some(&n)), Ok(Some(GROUPS.len() - 1)));
+        for (shard, count) in [(Some("1"), None), (None, Some(n.as_str())), (Some("0"), Some(n.as_str())), (Some("x"), Some(n.as_str()))] {
+            assert!(warm_only(shard, count).is_err(), "{shard:?} of {count:?}");
+        }
+        let past = (GROUPS.len() + 1).to_string();
+        assert!(warm_only(Some(&past), Some(&n)).is_err());
+        assert!(warm_only(Some("1"), Some(&past)).is_err());
+    }
 
     fn m(name: &str) -> Member {
         Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into() }
