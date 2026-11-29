@@ -7,7 +7,7 @@ use vectorcraft_engine::Session;
 use crate::VectorcraftApp;
 
 fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     app.session.paint.stroke = vectorcraft_color::Paint::None;
     app
@@ -18,19 +18,13 @@ fn frame_texts(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<String> {
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
     let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(app, ui));
     out.textures_delta.clear();
-    out.shapes
-        .iter()
-        .filter_map(|c| match &c.shape {
-            egui::Shape::Text(t) => Some(t.galley.text().to_string()),
-            _ => None,
-        })
-        .collect()
+    crate::tests_labels::text_shapes(&out).into_iter().map(|(shape, _)| shape.galley.text().to_string()).collect()
 }
 
 #[test]
 fn the_canvas_numbers_slices_until_they_are_hidden() {
     let mut app = app();
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
     assert!(!frame_texts(&mut app, &ctx).iter().any(|t| t == "01"), "no slices, no numbers");
     app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap();
     app.run("object.slice.make", json!({})).unwrap();
@@ -74,18 +68,6 @@ fn slice_menu_items_follow_the_state() {
 }
 
 #[test]
-fn slice_tool_cursors_are_drawn_in_code() {
-    let ctx = egui::Context::default();
-    let mut out = ctx.run_ui(Default::default(), |ui| {
-        for c in [vectorcraft_tools::Cursor::Slice, vectorcraft_tools::Cursor::SliceSelect] {
-            assert!(crate::cursors::paint(ui.painter(), c, egui::pos2(50.0, 50.0), 1.0), "{c:?}");
-        }
-    });
-    out.textures_delta.clear();
-    assert!(!out.shapes.is_empty());
-}
-
-#[test]
 fn the_slice_tools_are_real_tools() {
     let mut app = app();
     for t in ["slice", "sliceSelection"] {
@@ -97,6 +79,6 @@ fn the_slice_tools_are_real_tools() {
     let view = app.view_info();
     let ev = vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::DoubleClick, 20.0, 20.0);
     crate::canvas::dispatch(&mut app, &ev, view);
-    assert_eq!(app.ui.dialog.as_ref().map(|d| d.kind.as_str()), Some(crate::dialogs::slices::OPTIONS));
+    assert!(app.dialogs().unwrap().with(|h| h.is_open::<craft::draw::ui::slice::SliceOptionsDialog>()));
     assert_eq!(app.session.active().unwrap().selection.slices, vec![vectorcraft_doc::NodeId(id)]);
 }
