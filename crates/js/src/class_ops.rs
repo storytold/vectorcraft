@@ -331,6 +331,9 @@ impl Interp {
                     self.held_bytes = held;
                     r?
                 } else {
+                    if subclass && name == "Promise" && !args.first().is_some_and(|v| self.is_callable(v)) {
+                        return Err(self.type_error("the Promise executor is not a function"));
+                    }
                     // `Number`, `String`, `Date` and `Function` convert their arguments before
                     // `prototype` is read (sections 20.1.1.1, 21.1.1.1, 20.4.2 and 19.2.1.1.1), so
                     // a conversion that throws reads nothing from `new.target`.

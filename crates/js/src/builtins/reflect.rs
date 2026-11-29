@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use super::object::{from_prop, names_array, to_desc};
-use super::{arg, data, method, native};
+use super::{arg, method, native};
 use crate::heap::{CONFIGURABLE, Class, Func, HIDDEN, NativeKind, OBJECT_BYTES, OPEN, ObjId, Object, Prop, key};
 use crate::interp::{Desc, Interp, JsResult};
 use crate::proxy::desc_values;
@@ -22,7 +22,7 @@ pub(super) fn install(interp: &mut Interp, keep: bool) -> JsResult<()> {
         // Naming a new method can collect, and the constructor is reachable from nowhere else
         // until it is published.
         interp.rooted(&[Value::Object(proxy)], |interp| method(interp, proxy, "revocable", revocable, 2))?;
-        data(interp, global, "Proxy", Value::Object(proxy), HIDDEN)?;
+        interp.define_own_property(global, key("Proxy"), &Desc::data(Value::Object(proxy), HIDDEN), true)?;
     }
     if !(keep && interp.get_own_property(global, &key("Reflect"))?.is_some()) {
         install_reflect(interp)?;
@@ -37,7 +37,7 @@ fn install_reflect(interp: &mut Interp) -> JsResult<()> {
     let object_proto = interp.intrinsics.object_proto;
     let reflect = interp.heap.alloc_object(Object::new(Class::Ordinary, Some(object_proto)));
     interp.rooted(&[Value::Object(reflect)], |interp| reflect_methods(interp, reflect))?;
-    data(interp, global, "Reflect", Value::Object(reflect), HIDDEN)
+    interp.define_own_property(global, key("Reflect"), &Desc::data(Value::Object(reflect), HIDDEN), true).map(|_| ())
 }
 
 /// Defines `Reflect`'s functions on `reflect`, which the caller keeps reachable.

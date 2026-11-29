@@ -112,6 +112,38 @@ fn late_proxy_and_reflect_installation_keeps_their_methods_reachable() {
     assert!(realm.interp().heap.collections > 0);
 }
 
+#[test]
+fn late_proxy_and_reflect_installation_respects_global_extensibility() {
+    for operation in ["preventExtensions", "seal", "freeze"] {
+        for (setup, has_proxy, has_reflect) in
+            [("", false, false), ("var Proxy = 7;", true, false), ("var Reflect = 8;", false, true), ("var Proxy = 7, Reflect = 8;", true, true)]
+        {
+            let mut realm = Realm::new();
+            assert_eq!(realm.run(&format!("{setup} var runs = 0; Object.{operation}(this); 0")), Ok(JsValue::Number(0.0)));
+            realm.set_es2015(true);
+            if has_proxy && has_reflect {
+                assert_eq!(realm.run("Proxy + Reflect"), Ok(JsValue::Number(15.0)));
+            } else {
+                for _ in 0..2 {
+                    let err = realm.run("runs++").unwrap_err();
+                    assert_eq!(err.kind, RunErrorKind::Internal);
+                    assert!(err.message.contains("Proxy and Reflect could not be installed"), "{err:?}");
+                    assert!(err.message.contains("the object is not extensible"), "{err:?}");
+                    let missing = if has_proxy { "Reflect" } else { "Proxy" };
+                    assert!(err.message.contains(missing), "{err:?}");
+                }
+            }
+            realm.set_es2015(false);
+            let check = format!(
+                "runs === 0 && !Object.isExtensible(this) && this.hasOwnProperty('Proxy') === {has_proxy}
+                 && this.hasOwnProperty('Reflect') === {has_reflect}
+                 && (typeof Proxy === 'undefined' || Proxy === 7) && (typeof Reflect === 'undefined' || Reflect === 8)"
+            );
+            assert_eq!(realm.run(&check), Ok(JsValue::Bool(true)), "{operation}: {setup}");
+        }
+    }
+}
+
 // ---- Proxy ----
 
 #[test]
@@ -983,6 +1015,51 @@ fn reflect_construct_allows_distinct_new_targets_for_collections_and_typed_array
              Object.getPrototypeOf(proxied) === Custom.prototype &&
              type_error(function () { class M extends Map {} new M(); }) &&
              type_error(function () { class U extends Uint8Array {} new U(1); })",
+    );
+}
+
+#[test]
+fn for_in_keeps_a_proxy_reachable_after_its_own_keys_trap_detaches_it() {
+    truth_collecting(
+        "var o, reads = 0;
+         o = Object.create(new Proxy({ first: 1, second: 2 }, {
+             ownKeys: function () { Reflect.setPrototypeOf(o, null); return ['first', 'second']; },
+             getPrototypeOf: function () { reads++; return null; }
+         }));
+         var seen = [];
+         for (var k in o) seen.push(k);
+         reads === 1 && seen.length === 0 && Object.getPrototypeOf(o) === null",
+    );
+}
+
+#[test]
+fn reflect_construct_validates_promise_executors_before_reading_the_prototype() {
+    for trap in ["return t[k];", "throw 'prototype read';"] {
+        truth(&format!(
+            "var reads = 0;
+             var nt = new Proxy(function () {{}}, {{ get: function (t, k) {{
+                 if (k === 'prototype') {{ reads++; {trap} }} return t[k];
+             }} }});
+             var invalid = [undefined, null, false, 1, 'executor', {{}}, new Proxy({{}}, {{}})], rejected = 0;
+             for (var i = 0; i < invalid.length; i++) {{
+                 if (type_error(function () {{ Reflect.construct(Promise, [invalid[i]], nt); }})) rejected++;
+             }}
+             rejected === invalid.length && type_error(function () {{ Reflect.construct(Promise, [], nt); }}) && reads === 0"
+        ));
+    }
+    truth_collecting(
+        "var log = [], proto = {};
+         var nt = new Proxy(function () {}, { get: function (t, k) {
+             if (k === 'prototype') { log.push('prototype'); return proto; } return t[k];
+         } });
+         var p = Reflect.construct(Promise, [function (resolve) { log.push('executor'); resolve(7); }], nt);
+         log.join() === 'prototype,executor' && Object.getPrototypeOf(p) === proto",
+    );
+    truth(
+        "var ran = false, marker = {}, caught = false;
+         var nt = new Proxy(function () {}, { get: function (t, k) { if (k === 'prototype') throw marker; return t[k]; } });
+         try { Reflect.construct(Promise, [function () { ran = true; }], nt); } catch (e) { caught = e === marker; }
+         caught && !ran",
     );
 }
 

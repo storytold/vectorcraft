@@ -3245,8 +3245,9 @@ impl Interp {
     }
 
     /// [`Self::enumerable_keys`] after the XML case. A proxy on the chain gives its names with its
-    /// `ownKeys` trap and the next object with its `getPrototypeOf` trap, which
-    /// `temp_roots[slot]` keeps reachable. Descriptors are checked when iteration reaches each name.
+    /// `ownKeys` trap and the next object with its `getPrototypeOf` trap.
+    /// `temp_roots[slot]` roots the current proxy through that lookup, then the returned prototype.
+    /// Descriptors are checked when iteration reaches each name.
     fn enumerable_keys_from(&mut self, id: ObjId, slot: usize) -> JsResult<Vec<Key>> {
         let mut seen = std::collections::HashSet::new();
         let mut held = HeldBytes::new(self);
@@ -3254,6 +3255,9 @@ impl Interp {
         let mut cur = Some(id);
         while let Some(o) = cur {
             if self.is_proxy(o) {
+                if let Some(root) = self.temp_roots.get_mut(slot) {
+                    *root = Value::Object(o);
+                }
                 let keys = self.own_keys(o)?;
                 for k in keys {
                     self.use_fuel()?;
