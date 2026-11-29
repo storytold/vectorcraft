@@ -175,35 +175,44 @@ fn copies(out: &egui::FullOutput) -> Vec<String> {
     out.platform_output.commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(s) = c { Some(s.clone()) } else { None }).collect()
 }
 
-fn text_shape<'a>(shape: &'a Shape, text: &str) -> Option<&'a egui::epaint::TextShape> {
-    match shape {
-        Shape::Text(t) if t.galley.text() == text => Some(t),
-        Shape::Vec(v) => v.iter().rev().find_map(|s| text_shape(s, text)),
-        _ => None,
+fn visible_paint(out: &egui::FullOutput) -> Vec<(&egui::epaint::TextShape, Rect, Pos2)> {
+    use egui::emath::TSTransform;
+
+    fn collect<'a>(shape: &'a Shape, transform: TSTransform, clip: Rect, text: &mut Vec<(&'a egui::epaint::TextShape, Rect, Pos2)>) {
+        match shape {
+            Shape::Text(t) => {
+                let drawn = transform * t.galley.rect.translate(t.pos.to_vec2());
+                let bounds = drawn.intersect(clip);
+                if bounds.is_positive() {
+                    text.push((t, bounds, drawn.center()));
+                }
+            }
+            Shape::Vec(v) => v.iter().for_each(|s| collect(s, transform, clip, text)),
+            Shape::PaintChunk(v) => v.iter().for_each(|s| {
+                collect(&s.shape, transform * s.transform_after_tessellation, clip.intersect(transform * s.clip_rect), text);
+            }),
+            _ => {}
+        }
     }
+
+    let mut text = Vec::new();
+    for s in &out.shapes {
+        collect(&s.shape, s.transform_after_tessellation, s.clip_rect, &mut text);
+    }
+    text
 }
 
 fn painted(out: &egui::FullOutput, text: &str) -> (Rect, bool) {
-    out.shapes
-        .iter()
+    visible_paint(out)
+        .into_iter()
         .rev()
-        .find_map(|s| {
-            let t = text_shape(&s.shape, text)?;
-            let r = t.galley.rect.translate(t.pos.to_vec2());
-            s.clip_rect.intersects(r).then_some((r.intersect(s.clip_rect), t.galley.elided))
-        })
+        .find(|(shape, ..)| shape.galley.text() == text)
+        .map(|(shape, bounds, _)| (bounds, shape.galley.elided))
         .unwrap_or_else(|| panic!("fixture: no visible actual readout {text:?}"))
 }
 
 fn visible_text_count(out: &egui::FullOutput, text: &str) -> usize {
-    fn count(shape: &Shape, clip: Rect, text: &str) -> usize {
-        match shape {
-            Shape::Text(t) if t.galley.text() == text => usize::from(t.galley.rect.translate(t.pos.to_vec2()).intersect(clip).is_positive()),
-            Shape::Vec(v) => v.iter().map(|s| count(s, clip, text)).sum(),
-            _ => 0,
-        }
-    }
-    out.shapes.iter().map(|s| count(&s.shape, s.clip_rect, text)).sum()
+    visible_paint(out).into_iter().filter(|(shape, ..)| shape.galley.text() == text).count()
 }
 
 fn copy_at(a: &mut App, at: Pos2, value: &str) -> egui::FullOutput {
@@ -344,12 +353,11 @@ fn copy_long_link_value(a: &mut App) {
     assert_eq!(names.len(), 1, "one actual full-name copy readout");
     assert_eq!(names[0].1.description(), Some("Copy"));
     let area = location_node_rect(&names[0].1);
-    let (value, clipped) = out
-        .shapes
-        .iter()
-        .find_map(|s| {
-            let t = text_shape(&s.shape, &name)?;
-            let r = t.galley.rect.translate(t.pos.to_vec2()).intersect(s.clip_rect).intersect(area);
+    let (value, clipped) = visible_paint(&out)
+        .into_iter()
+        .filter(|(t, ..)| t.galley.text() == name)
+        .find_map(|(t, bounds, _)| {
+            let r = bounds.intersect(area);
             r.is_positive().then_some((r, t.galley.elided || r.width() < t.galley.rect.width()))
         })
         .expect("the actual selected image's Link Info Name value");
@@ -626,15 +634,10 @@ fn location_node_rect(node: &egui::accesskit::Node) -> Rect {
     Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))
 }
 
-fn shortened_location(shape: &Shape, rect: Rect, full: &str) -> bool {
-    match shape {
-        Shape::Text(t) => {
-            let painted = t.galley.rect.translate(t.pos.to_vec2());
-            rect.contains(painted.center()) && t.galley.text().contains('…') && t.galley.text() != full
-        }
-        Shape::Vec(shapes) => shapes.iter().any(|s| shortened_location(s, rect, full)),
-        _ => false,
-    }
+fn shortened_location(out: &egui::FullOutput, rect: Rect, full: &str) -> bool {
+    visible_paint(out).into_iter().any(|(shape, bounds, center)| {
+        rect.contains(center) && bounds.contains(center) && shape.galley.text().contains('…') && shape.galley.text() != full
+    })
 }
 
 #[test]
@@ -721,10 +724,7 @@ fn panel_readout_long_location_fits_and_copies_by_pointer_accessibility_and_keyb
         let (location_id, node) = locations[0];
         let location_rect = location_node_rect(node);
         assert!(body.contains_rect(location_rect), "{locale}: the fitted Location remains inside the panel");
-        assert!(
-            out.shapes.iter().any(|s| shortened_location(&s.shape, location_rect, location)),
-            "{locale}: the long path must actually be shortened on screen"
-        );
+        assert!(shortened_location(&out, location_rect, location), "{locale}: the long path must actually be shortened on screen");
         let buttons: Vec<_> =
             nodes.iter().filter(|(_, n)| n.role() == Role::Button && n.label() == Some(vectorcraft_ui_egui::i18n::t("Copy Location"))).collect();
         assert_eq!(buttons.len(), 1, "{locale}: one named native Copy Location button");

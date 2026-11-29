@@ -405,15 +405,12 @@ fn compass(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<Can
     })
 }
 
-/// `rect` without the strip the vertical scroll bar takes along its right edge (the bar's thickness and its margin,
-/// the sizes `CanvasScrollbars` draws with), in the screen modes that show the scroll bars.
+/// `rect` without the strips the scroll bars take, in the screen modes that show them ([`scroll_bars`]).
 fn clear_of_scroll_bars(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui::Rect {
     if app.ui.screen_mode >= 2 {
         return rect;
     }
-    let env = Env::of(ui);
-    let strip = env.tokens.size.icon.md + env.tokens.space.gap.tight;
-    egui::Rect::from_min_max(rect.min, egui::pos2((rect.right() - strip).max(rect.left()), rect.bottom()))
+    CanvasScrollbars::clear_of(ui, rect, false, false)
 }
 
 /// The scroll bars along the right and bottom edges (Normal and Full Screen with Menu Bar): the view
