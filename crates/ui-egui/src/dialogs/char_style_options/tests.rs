@@ -157,6 +157,33 @@ fn the_style_preview_stays_in_its_opening_document() {
     assert_eq!(app.session.doc().unwrap().doc, opening);
 }
 
+/// After File > Revert the draft neither previews on nor commits to the restored document, and OK is refused.
+#[test]
+fn style_options_refuse_their_draft_after_file_revert() {
+    let mut app = app();
+    styled(&mut app, json!({"size": 24.0}), "Opening document");
+    let dir = vectorcraft_testkit::TempDir::new("char-style-options-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+    open(&mut app, "Body");
+    set::<Existing>(&app, "name", json!("Revised"));
+    pump(&mut app);
+    assert!(app.session.in_interaction());
+
+    app.run("file.revert", json!({"confirmed": true})).unwrap();
+    let restored = app.session.doc().unwrap().doc.clone();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    set::<Existing>(&app, "size", json!(18));
+    pump(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, restored, "Preview leaves the restored document's Body style unchanged");
+    assert!(!ok::<Existing>(&mut app), "the dialog stays open with the refusal");
+    assert_eq!(app.session.doc().unwrap().doc, restored, "OK leaves the restored document's Body style unchanged");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+    let refusal = with_dialog::<Existing, _>(&app, |host, id| host.held_state(id));
+    assert!(matches!(refusal, Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("document was reverted")));
+}
+
 #[test]
 fn a_style_options_confirmation_stays_in_its_opening_document() {
     let mut app = options_in_the_first_of_two_documents();
@@ -978,6 +1005,46 @@ fn color_and_features_preview_cancel_commit_and_new_style() {
     assert_eq!(def.attrs["features"], json!(["-frac", "-ss02", "ss04"]));
     let vectorcraft_doc::NodeKind::Text(t) = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("text") };
     assert!(t.runs.iter().all(|r| r.style.style_name.as_deref() == Some("Body")));
+}
+
+/// Character Color's Fill and Stroke: a paint highlighted with the arrow keys changes no field and leaves the
+/// document as it was, Escape closes the list with the dialog open and nothing changed, and Enter sets the paint.
+#[test]
+fn a_highlighted_character_color_paint_applies_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    for (name, key) in [("Fill", "fill"), ("Stroke", "stroke")] {
+        let mut app = app();
+        styled(&mut app, json!({"size": 24.0}), "Text");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app(), "Body");
+        set::<Existing>(&panel.app(), "tab", json!("color"));
+        panel.frame();
+        panel.frame();
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            (fields::<Existing>(&app), app.session.doc().unwrap().doc.clone())
+        };
+        let before = state(&panel);
+        panel.click_role(name, Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "a highlighted {name} paint changes nothing");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open::<Existing>(&panel.app()), "Escape closes the {name} list, not the dialog");
+        assert_eq!(state(&panel), before, "Escape leaves {name} as it was");
+        panel.click_role(name, Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open::<Existing>(&panel.app()), "Enter in the {name} list keeps the dialog open");
+        assert_ne!(state(&panel).0[key], before.0[key], "Enter sets the {name} paint");
+    }
 }
 
 /// A size or leading below the minimum is refused by OK and runs no preview.
