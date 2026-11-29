@@ -682,6 +682,94 @@ fn placement_options_dialog_sets_the_options() {
 }
 
 #[test]
+fn placement_options_dialog_keeps_the_links_it_opened_on_when_the_selection_changes() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-selection");
+    let (app, first, _) = app(&dir);
+    let mut app = crate::testing::windowed(app);
+    let c = dir.file("second.png", &png(60, 40));
+    let second = app.run("file.place", json!({"path": c, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+    app.run("links.placementOptions", json!({"ids": [first], "preserve": "fill"})).unwrap();
+    app.run("links.placementOptions", json!({"ids": [second], "preserve": "bounds"})).unwrap();
+    let placement = |app: &mut VectorcraftApp, id: u64| app.run("links.placementOptions", json!({"ids": [id]})).unwrap()["placement"].clone();
+    let second_before = placement(&mut app, second);
+
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({})).unwrap();
+    let open = open_dialogs(&app);
+    assert_eq!(open.len(), 1, "the dialog is open");
+    app.run("select.set", json!({"ids": [second]})).unwrap();
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+
+    assert_eq!(placement(&mut app, second), second_before, "the image selected after the dialog opened keeps its options");
+    assert_eq!(placement(&mut app, first)["preserve"], json!("fit"), "OK applies to the image the dialog opened on");
+}
+
+/// Two linked images, the first with preserve `fill` and the second with `bounds`, in a window.
+fn two_links(dir: &Folder) -> (VectorcraftApp, u64, u64) {
+    let (app, first, _) = app(dir);
+    let mut app = crate::testing::windowed(app);
+    let c = dir.file("second.png", &png(60, 40));
+    let second = app.run("file.place", json!({"path": c, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+    app.run("links.placementOptions", json!({"ids": [first], "preserve": "fill"})).unwrap();
+    app.run("links.placementOptions", json!({"ids": [second], "preserve": "bounds"})).unwrap();
+    (app, first, second)
+}
+
+fn preserve_of(app: &mut VectorcraftApp, id: u64) -> serde_json::Value {
+    app.run("links.placementOptions", json!({"ids": [id]})).unwrap()["placement"]["preserve"].clone()
+}
+
+#[test]
+fn placement_options_dialog_keeps_the_links_it_opened_on_when_the_selection_is_emptied() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-deselect");
+    let (mut app, first, second) = two_links(&dir);
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({})).unwrap();
+    let open = open_dialogs(&app);
+    app.run("select.set", json!({"ids": []})).unwrap();
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+    assert!(open_dialogs(&app).is_empty(), "OK closes the dialog");
+    assert_eq!(preserve_of(&mut app, first), json!("fit"));
+    assert_eq!(preserve_of(&mut app, second), json!("bounds"));
+}
+
+#[test]
+fn placement_options_dialog_changes_nothing_when_a_link_it_opened_on_is_deleted() {
+    use craft::ui::dialog::HeldOk;
+
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-deleted");
+    let (mut app, first, second) = two_links(&dir);
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({})).unwrap();
+    let open = open_dialogs(&app);
+    app.run("edit.clear", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [second]})).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+    let refused = app.dialogs().unwrap().with(|h| matches!(h.held_state(open[0].id), Some(HeldOk::Refused(_))));
+    assert!(refused, "OK is refused and the dialog stays open");
+    assert_eq!(preserve_of(&mut app, second), json!("bounds"), "the selected image keeps its options");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "no undo step");
+}
+
+#[test]
+fn placement_options_dialog_applies_to_the_ids_it_was_given() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-ids");
+    let (mut app, first, second) = two_links(&dir);
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({"ids": [second]})).unwrap();
+    let open = open_dialogs(&app);
+    assert_eq!(open.len(), 1, "the dialog is open");
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+    assert_eq!(preserve_of(&mut app, second), json!("fit"));
+    assert_eq!(preserve_of(&mut app, first), json!("fill"), "the selected image keeps its options");
+}
+
+#[test]
 fn properties_shows_the_selected_image_and_its_link_actions() {
     let dir = Folder::new("props");
     let (mut app, linked, _) = app(&dir);

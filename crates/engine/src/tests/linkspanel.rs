@@ -578,7 +578,10 @@ fn placement_options_read_set_and_round_trip() {
     let mut s = session();
     let id = place(&mut s, &pic);
     run(&mut s, "select.set", json!({"ids": [id.0]}));
-    assert_eq!(run(&mut s, "links.placementOptions", json!({})), json!({"placement": {"preserve": "bounds", "align": "center", "clip": false}}));
+    assert_eq!(
+        run(&mut s, "links.placementOptions", json!({})),
+        json!({"ids": [id.0], "placement": {"preserve": "bounds", "align": "center", "clip": false}})
+    );
     let r = run(&mut s, "links.placementOptions", json!({"preserve": "fill", "align": "topRight", "clip": true}));
     assert_eq!(r, json!({"ids": [id.0], "placement": {"preserve": "fill", "align": "topRight", "clip": true}}));
     assert!(s.execute("links.placementOptions", &json!({"preserve": "stretch"})).is_err());
