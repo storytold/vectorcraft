@@ -1290,7 +1290,7 @@ fn eps_unread_group_uses_printed_page_art() {
 fn eps_unread_object_takes_a_page_image_mask_with_its_ink() {
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &os1_group(&format!("{}\nZZ", square(50, 10))))));
     let page = format!(
-        "{}\n[/Separation (Spot Red) /DeviceCMYK {{dup 0 exch dup 0 exch}}] setcolorspace 1 setcolor true setoverprint\n\
+        "{}\n[/Separation (Spot Red) /DeviceCMYK {{0 exch dup 0}}] setcolorspace 1 setcolor true setoverprint\n\
          gsave 50 10 translate 4 4 scale 4 4 true [4 0 0 4 0 0] <f0f0f0f0> imagemask grestore",
         page_square(10, 10)
     );
