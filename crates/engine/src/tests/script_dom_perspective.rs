@@ -271,33 +271,31 @@ fn get_preset_settings_given_back_to_add_document_makes_the_same_document() {
     s.execute("file.newPresets.save", &json!({"name": "Letter", "artboards": 5, "artboardLayout": layout})).unwrap();
     let out = log(
         &mut s,
-        "var p = app.getPresetSettings('Print'); vc.log(p.artboardRowsOrCols); vc.log(p.units === undefined);\
+        "var p = app.getPresetSettings('Print'); vc.log(p.numArtboards); vc.log(p.units === undefined);\
          function boards(d) { var r = []; for (var i = 0; i < d.artboards.length; i++) r.push(d.artboards[i].artboardRect); return r; }\
          var a = app.documents.addDocument('Print'); var b = app.documents.addDocument('Print', p);\
          vc.log(boards(a)); vc.log(boards(b)); vc.log(a.rulerUnits === b.rulerUnits);",
     );
-    assert_eq!(out[..2], [json!(3), json!(true)]);
+    // A saved preset with the built-in preset's name changes neither the settings nor the document.
+    assert_eq!(out[..2], [json!(1), json!(true)]);
     assert_eq!(out[2], out[3]);
-    assert_eq!(out[2].as_array().map(Vec::len), Some(5));
+    assert_eq!(out[2].as_array().map(Vec::len), Some(1));
     assert_eq!(out[4], json!(true));
-    // Settings a DocumentPreset cannot hold are left out, and addDocument keeps the preset's own.
-    for (artboards, layout, has_count, has_rows) in [
-        (6, json!({"layout": "gridByColumn", "columns": 4}), true, true),
-        (5, json!({"layout": "gridByColumn", "columns": 4, "spacing": 7.3}), true, true),
-        (6, json!({"layout": "gridByColumn", "columns": 3}), true, true),
-        (150, json!({"layout": "gridByRow", "columns": 12}), false, false),
-        (7, json!({"layout": "gridByRow", "columns": 3, "rightToLeft": true}), true, true),
+    for (artboards, layout) in [
+        (6, json!({"layout": "gridByColumn", "columns": 4})),
+        (150, json!({"layout": "gridByRow", "columns": 12})),
+        (7, json!({"layout": "gridByRow", "columns": 3, "rightToLeft": true})),
     ] {
         s.execute("file.newPresets.save", &json!({"name": "Letter", "artboards": artboards, "artboardLayout": layout})).unwrap();
         let out = log(
             &mut s,
-            "var p = app.getPresetSettings('Print'); vc.log(p.numArtboards !== undefined); vc.log(p.artboardRowsOrCols !== undefined);\
+            "var p = app.getPresetSettings('Print'); vc.log(p.numArtboards);\
              function boards(d) { var r = []; for (var i = 0; i < d.artboards.length; i++) r.push(d.artboards[i].artboardRect); return r; }\
              vc.log(boards(app.documents.addDocument('Print'))); vc.log(boards(app.documents.addDocument('Print', p)));",
         );
-        assert_eq!(out[..2], [json!(has_count), json!(has_rows)], "{artboards} {layout}");
-        assert_eq!(out[2].as_array().map(Vec::len), Some(artboards), "{layout}");
-        assert_eq!(out[2], out[3], "{artboards} {layout}");
+        assert_eq!(out[0], json!(1), "{artboards} {layout}");
+        assert_eq!(out[1].as_array().map(Vec::len), Some(1), "{layout}");
+        assert_eq!(out[1], out[2], "{artboards} {layout}");
     }
 }
 
@@ -307,12 +305,14 @@ fn pixel_preview_preset_settings_can_be_given_back_to_add_document() {
     s.execute("file.newPresets.save", &json!({"name": "Letter", "previewMode": "pixel"})).unwrap();
     let out = log(
         &mut s,
-        "var p = app.getPresetSettings('Print'); vc.log(p.previewMode === undefined);\
+        "var p = app.getPresetSettings('Print'); vc.log(p.previewMode);\
          var a = app.documents.addDocument('Print'); var b = app.documents.addDocument('Print', p);\
          vc.log([a.width, a.height, a.documentColorSpace]); vc.log([b.width, b.height, b.documentColorSpace]);",
     );
-    assert_eq!(out[0], json!(true));
+    // The saved preset's Pixel Preview does not replace the built-in preset's preview mode.
+    assert_eq!(out[0], json!("DocumentPreviewMode.DefaultPreview"));
     assert_eq!(out[1], out[2]);
+    assert_eq!(out[1], json!([612, 792, "DocumentColorSpace.CMYK"]));
 }
 
 #[test]

@@ -190,12 +190,13 @@ fn preset_settings(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Range("the startup preset's name is too long".into()));
     }
     let (profile, mode) = startup_preset(name).ok_or_else(|| HostError::Error(format!("no startup preset called {name}")))?;
-    // The settings `documents.addDocument` starts from: the first preset of the profile's category
-    // (found by name, as `file.new` finds it), else New Document's starting settings.
+    // The settings `documents.addDocument` starts from: the first built-in preset of the profile's
+    // category, which a saved preset of the same name does not replace, else New Document's
+    // starting settings.
     let d = {
         let s = h.session.borrow();
         let first = profile.and_then(|n| crate::cmd::newdoc::category(&s, n)?.into_iter().next());
-        first.map_or_else(|| s.default_settings(), |f| crate::cmd::newdoc::find(&s, &f.name).unwrap_or(f))
+        first.unwrap_or_else(|| s.default_settings())
     };
     let cmyk = mode.map_or(d.color_mode == crate::doc::ColorMode::Cmyk, |m| m == "cmyk");
     let layout = match (d.layout, d.right_to_left) {
