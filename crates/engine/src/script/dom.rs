@@ -178,8 +178,9 @@ pub(super) struct State {
     art: RefCell<Vec<layers::ArtList>>,
     /// The uids of the documents whose active artboard `setActiveArtboardIndex` changed.
     pub(super) active_artboards: RefCell<Vec<u64>>,
-    /// Each open document's uid and the index of its active artboard when the run started.
-    pub(super) boards_at_start: Vec<(u64, usize)>,
+    /// Each open document's uid and the index of its active artboard when the run started, and for
+    /// a document the run opened, the index before the run first added an artboard to it.
+    pub(super) boards_at_start: RefCell<Vec<(u64, usize)>>,
     text: text::TextState,
     presets: RefCell<Vec<Vec<(String, Data)>>>,
     preset_bytes: Cell<u64>,
@@ -190,7 +191,11 @@ pub(super) struct State {
 impl State {
     /// The state of a run whose heap is `heap_bytes` and that starts with the documents `docs` open.
     pub(super) fn new(heap_bytes: usize, docs: &[DocState]) -> Self {
-        Self { preset_limit: heap_bytes as u64, boards_at_start: docs.iter().map(|st| (st.uid, active_artboard(st))).collect(), ..Self::default() }
+        Self {
+            preset_limit: heap_bytes as u64,
+            boards_at_start: RefCell::new(docs.iter().map(|st| (st.uid, active_artboard(st))).collect()),
+            ..Self::default()
+        }
     }
 
     /// Whether a call's own savepoint is open: its commands take none of their own.

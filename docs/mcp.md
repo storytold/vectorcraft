@@ -3167,7 +3167,8 @@ through `$`:
   document from that preset starts with, which `addDocument` takes back unchanged. It leaves out `units` when the
   preset's units are not one of the six `RulerUnits` values a new document takes, `rasterResolution` when the
   preset's PPI is not 72, 150 or 300, `numArtboards` and `artboardRowsOrCols` when the preset has more than 100
-  artboards, and `artboardRowsOrCols` alone for a grid by column that no row count lays out the same, so
+  artboards, `previewMode` when the preset uses Pixel Preview, and `artboardRowsOrCols` alone for a grid by
+  column that no row count lays out the same, so
   `addDocument` with the same preset keeps the preset's own. `startupPresetsList` is a read-only array of the
   startup preset names, each of which `addDocument` and `getPresetSettings` take: `Print`, `Web`, `Mobile`,
   `Film & Video`, `Art & Illustration`, `Branding`, `Social`, `Basic CMYK` and `Basic RGB`, in that order, so

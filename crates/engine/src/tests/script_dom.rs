@@ -2383,6 +2383,29 @@ fn a_loop_over_groups_and_their_items_lists_each_collection_once() {
 }
 
 #[test]
+fn scoped_name_lookups_charge_for_every_scan_of_a_cached_list() {
+    for grouped in [false, true] {
+        let (mut s, a, b) = doc();
+        if grouped {
+            s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        let scope = if grouped { "app.activeDocument.groupItems[0]" } else { "app.activeDocument.layers[0]" };
+        run(&mut s, &format!("{scope}.pageItems[0].name = 'target';")).unwrap();
+        let mut costs = Vec::new();
+        for key in ["0", "'target'"] {
+            let mut calls = Vec::new();
+            for lookups in [1, 2] {
+                let r = run(&mut s, &format!("var p = {scope}.pageItems; p.length; for (var i = 0; i < {lookups}; i++) p.index({key});")).unwrap();
+                calls.push(r["hostCalls"].as_u64().unwrap());
+            }
+            costs.push(calls[1] - calls[0]);
+        }
+        assert!(costs[1] > costs[0], "{costs:?}");
+    }
+}
+
+#[test]
 fn group_items_remove_all_refuses_locked_groups() {
     let (mut s, a, b) = doc();
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
@@ -2395,6 +2418,30 @@ fn group_items_remove_all_refuses_locked_groups() {
     run(&mut s, "app.activeDocument.groupItems.removeAll();").unwrap();
     let d = &s.active().unwrap().doc;
     assert!(d.node(NodeId(g)).is_none() && d.node(a).is_none() && d.node(b).is_some());
+}
+
+#[test]
+fn scoped_remove_all_clears_clipping_and_undo_restores_the_mask() {
+    for grouped in [false, true] {
+        let (mut s, a, b) = doc();
+        let container = if grouped {
+            s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+            NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap())
+        } else {
+            s.active().unwrap().doc.layer_containing(a).unwrap()
+        };
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(container).unwrap().set_clips(true);
+        let scope = if grouped { "app.activeDocument.groupItems[0]" } else { "app.activeDocument.layers[0]" };
+        let before = s.active().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        run(&mut s, &format!("var c = {scope}; c.pageItems.removeAll(); c.groupItems.add();")).unwrap();
+        let n = s.active().unwrap().doc.node(container).unwrap();
+        assert!(!n.clips());
+        assert_eq!(n.children().unwrap().len(), 1);
+        assert_eq!(undo_steps(&s), steps + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.active().unwrap().doc, before);
+    }
 }
 
 #[test]
@@ -2508,6 +2555,42 @@ fn the_report_gives_the_active_artboard_the_run_leaves() {
     let active = r["log"][0].clone();
     assert!(active.as_u64().is_some_and(|i| i < 2), "{r}");
     assert_eq!(r["activeArtboards"], json!([{"document": 0, "artboard": active}]));
+}
+
+#[test]
+fn inserting_before_the_default_active_artboard_preserves_its_id_and_origin() {
+    {
+        let (mut s, _, _) = doc();
+        let original = s.active().unwrap().doc.artboards[0].id;
+        assert!(s.active().unwrap().active_artboard.is_none());
+        let r = run(
+            &mut s,
+            "var A = app.activeDocument.artboards; app.coordinateSystem = CoordinateSystem.ARTBOARDCOORDINATESYSTEM;\
+             var before = A[0].artboardRect; A.insert([800, 0, 900, 100], 0);\
+             vc.log(A.getActiveArtboardIndex()); vc.log(before); vc.log(A[1].artboardRect);",
+        )
+        .unwrap();
+        assert_eq!(s.active().unwrap().active_artboard, Some(original));
+        assert_eq!(r["log"][0], 1);
+        assert_eq!(r["log"][1], r["log"][2]);
+        assert_eq!(r["activeArtboards"], json!([{"document": 0, "artboard": 1}]));
+    }
+}
+
+#[test]
+fn the_report_gives_the_active_artboard_shift_in_a_document_created_during_the_run() {
+    let mut s = Session::new();
+    let r = run(
+        &mut s,
+        "var d = app.documents.add(DocumentColorSpace.RGB, 100, 100);\
+         var original = d.artboards[0]; d.artboards.insert([200, 0, 300, -100], 0);\
+         vc.log(d.artboards.getActiveArtboardIndex()); vc.log(d.artboards[1].name === original.name);",
+    )
+    .unwrap();
+    assert_eq!(r["log"], json!([1, true]));
+    assert_eq!(r["activeArtboards"], json!([{"document": 0, "artboard": 1}]));
+    let st = s.active().unwrap();
+    assert_eq!(st.active_artboard, Some(st.doc.artboards[1].id));
 }
 
 #[test]

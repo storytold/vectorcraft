@@ -690,7 +690,9 @@ fn art_by_name(h: &Host, a: &[Data], kind: Kind) -> Answer {
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     with_doc(h, doc, |_, st| {
         let ids = art_list(h, st, kind, c)?;
-        let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name.as_str()));
+        let at = ids.iter().position(|i| st.doc.node(*i).and_then(|n| n.name.as_deref()) == Some(name.as_str()));
+        h.charge_call(at.map_or(ids.len(), |i| i + 1) as u64)?;
+        let id = at.map(|i| &ids[i]);
         id.map(|id| item_ref(h, st, *id)).ok_or_else(|| HostError::Error(NOT_FOUND.into()))
     })
 }
@@ -724,6 +726,18 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
         Ok::<_, HostError>((ids, refused, on_locked))
     })?;
+    // A container whose clipping mask is deleted is no longer clipped, so its next child does not become the mask.
+    let masked: Vec<NodeId> = with_doc(h, doc, |_, st| {
+        let d = &st.doc;
+        Ok::<_, HostError>(
+            ids.iter()
+                .filter_map(|id| {
+                    let p = d.parent_of(*id)?;
+                    d.node(p).filter(|n| n.clips() && n.children().and_then(|c| c.first()).is_some_and(|f| f.id == *id)).map(|_| p)
+                })
+                .collect(),
+        )
+    })?;
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("cannot delete hidden or locked objects: {list}")));
@@ -733,7 +747,12 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
     if !ids.is_empty() {
-        on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+        on_doc(h, doc.uid, true, |h| {
+            for p in &masked {
+                command(h, "layer.clippingMask.toggle", &json!({"id": p.0}))?;
+            }
+            command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}))
+        })?;
     }
     Ok(Data::Undefined)
 }
@@ -1249,8 +1268,21 @@ fn add_board(h: &Host, a: &[Data], at: Option<&Data>) -> Answer {
     if len >= max {
         return Err(HostError::Range(format!("a document has at most {max} artboards")));
     }
+    // A document the run opened is compared from the index it had before its first new artboard.
+    let active = with_doc(h, doc, |_, st| Ok::<_, HostError>(active_artboard(st)))?;
+    {
+        let mut start = h.dom.boards_at_start.borrow_mut();
+        if !start.iter().any(|(uid, _)| *uid == doc.uid) {
+            start.push((doc.uid, active));
+        }
+    }
     let id = super::atomically(h, |h| {
         on_doc(h, doc.uid, true, |h| {
+            {
+                let mut s = h.session.borrow_mut();
+                let st = s.document_mut(doc.uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?;
+                st.active_artboard = st.doc.artboards.get(active_artboard(st)).map(|ab| ab.id);
+            }
             let (_, made) = command_value(h, "artboard.new", &json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height(), "name": name}))?;
             let index = result_id(&made, "index")
                 .and_then(|i| usize::try_from(i).ok())

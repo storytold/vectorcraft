@@ -46,11 +46,13 @@ pub(crate) fn only_grid_view_changed(now: &Document, before: &Document) -> bool 
         return false;
     }
     let mut rest = now.clone();
-    match b {
+    let mut normalized_before = before.clone();
+    PerspectiveGrid::current(before).store(&mut normalized_before);
+    match normalized_before.unknown.get(persp::DOC_KEY) {
         Some(v) => rest.unknown.insert(persp::DOC_KEY.to_string(), v.clone()),
         None => rest.unknown.remove(persp::DOC_KEY),
     };
-    rest == *before
+    rest == normalized_before
 }
 
 /// Change view state of the grid without an undo step.

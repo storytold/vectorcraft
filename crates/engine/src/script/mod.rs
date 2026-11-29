@@ -2606,7 +2606,8 @@ impl Session {
             "hostCalls": host.calls.get(),
         });
         host.more_written(&mut report);
-        if let Some(boards) = dom::layers::active_artboards(&host.dom.active_artboards.borrow(), &host.dom.boards_at_start, self.documents()) {
+        if let Some(boards) = dom::layers::active_artboards(&host.dom.active_artboards.borrow(), &host.dom.boards_at_start.borrow(), self.documents())
+        {
             report["activeArtboards"] = boards;
         }
         let rejections = rejections_report(host, &job.realm);

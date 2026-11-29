@@ -208,9 +208,9 @@ fn preset_settings(h: &Host, a: &[Data]) -> Answer {
         (ArtboardLayout::Row, true) => "RLRow",
     };
     let preview = match d.preview_mode {
-        PreviewMode::Default => "DefaultPreview",
-        PreviewMode::Pixel => "PixelPreview",
-        PreviewMode::Overprint => "OverprintPreview",
+        PreviewMode::Default => Some("DefaultPreview"),
+        PreviewMode::Pixel => None,
+        PreviewMode::Overprint => Some("OverprintPreview"),
     };
     let item = |k: &str, v: Data| (k.to_string(), v);
     let mut out = vec![
@@ -218,9 +218,11 @@ fn preset_settings(h: &Host, a: &[Data]) -> Answer {
         item("artboardSpacing", num(d.spacing)),
         item("colorMode", text(if cmyk { "DocumentColorSpace.CMYK" } else { "DocumentColorSpace.RGB" })),
         item("height", num(d.height)),
-        item("previewMode", text(format!("DocumentPreviewMode.{preview}"))),
         item("width", num(d.width)),
     ];
+    if let Some(preview) = preview {
+        out.push(item("previewMode", text(format!("DocumentPreviewMode.{preview}"))));
+    }
     // The artboard count and `artboardRowsOrCols` are left out when `addDocument` cannot take them
     // back exactly (more than `MAX_ARTBOARDS`, or a grid by column set by its columns that no row
     // count lays out the same), so `addDocument` with the same preset keeps the preset's own.

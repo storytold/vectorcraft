@@ -49,6 +49,31 @@ fn show_and_hide_change_the_view_without_an_undo_step() {
 }
 
 #[test]
+fn grid_view_migrates_legacy_attachments_without_an_undo_step() {
+    use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
+
+    for (call, edit) in [("showPerspectiveGrid", false), ("hidePerspectiveGrid", false), ("showPerspectiveGrid", true), ("hidePerspectiveGrid", true)]
+    {
+        let mut s = doc();
+        let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        let st = s.doc_mut().unwrap();
+        let d = std::sync::Arc::make_mut(&mut st.doc);
+        let mut g = PerspectiveGrid::current(d);
+        g.visible = call == "hidePerspectiveGrid";
+        g.attached.insert(id.0.to_string(), Plane::Right);
+        d.unknown.insert(persp::DOC_KEY.into(), serde_json::to_value(&g).unwrap());
+        let before = undo_steps(&s);
+        let draw = if edit { "vc.run('shape.rectangle', {x: 50, y: 50, width: 10, height: 10});" } else { "" };
+        run(&mut s, &format!("app.activeDocument.{call}(); {draw}")).unwrap();
+        assert_eq!(undo_steps(&s), before + usize::from(edit));
+        let d = &s.active().unwrap().doc;
+        assert_eq!(PerspectiveGrid::current(d).attachment_of(d, id), Some((Plane::Right, 0.0)));
+        assert!(d.node(id).unwrap().extras().perspective.is_some());
+    }
+}
+
+#[test]
 fn grid_view_commands_in_a_run_add_no_undo_step_but_an_edit_still_does() {
     let mut s = doc();
     let before = undo_steps(&s);
@@ -274,6 +299,20 @@ fn get_preset_settings_given_back_to_add_document_makes_the_same_document() {
         assert_eq!(out[2].as_array().map(Vec::len), Some(artboards), "{layout}");
         assert_eq!(out[2], out[3], "{artboards} {layout}");
     }
+}
+
+#[test]
+fn pixel_preview_preset_settings_can_be_given_back_to_add_document() {
+    let mut s = Session::new();
+    s.execute("file.newPresets.save", &json!({"name": "Letter", "previewMode": "pixel"})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.getPresetSettings('Print'); vc.log(p.previewMode === undefined);\
+         var a = app.documents.addDocument('Print'); var b = app.documents.addDocument('Print', p);\
+         vc.log([a.width, a.height, a.documentColorSpace]); vc.log([b.width, b.height, b.documentColorSpace]);",
+    );
+    assert_eq!(out[0], json!(true));
+    assert_eq!(out[1], out[2]);
 }
 
 #[test]
