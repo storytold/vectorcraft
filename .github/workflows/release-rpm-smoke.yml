@@ -11,13 +11,14 @@ on:
     paths:
       - .github/workflows/release-rpm-smoke.yml
       - .github/scripts/release-rpm-smoke.py
+      - .github/scripts/tests/test_release_rpm_smoke.py
 
-permissions:
-  contents: read
-  actions: read
+permissions: {}
 
 jobs:
   source:
+    permissions:
+      actions: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -43,6 +44,9 @@ jobs:
           echo '::error::No release run has both Linux package artifacts available'
           exit 1
   smoke:
+    permissions:
+      contents: read
+      actions: read
     needs: source
     timeout-minutes: 25
     strategy:
