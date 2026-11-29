@@ -887,9 +887,10 @@ fn an_array_method_visits_every_element_after_its_object_takes_a_class_with_an_i
         ("0".to_string(), HostMember::Get(zero)),
         ("upgrade".to_string(), HostMember::Method(upgrade)),
     ];
-    let base = HostClass { name: "Base".into(), parent: None, members, index: None, construct: None };
+    let base = HostClass { name: "Base".into(), parent: None, members, info: Vec::new(), index: None, construct: None };
     let index: HostFunction = Rc::new(|a| Ok(a.get(1).cloned().unwrap_or(Data::Undefined)));
-    let indexed = HostClass { name: "Indexed".into(), parent: Some("Base".into()), members: Vec::new(), index: Some(index), construct: None };
+    let indexed =
+        HostClass { name: "Indexed".into(), parent: Some("Base".into()), members: Vec::new(), info: Vec::new(), index: Some(index), construct: None };
     r.define_host_classes(vec![base, indexed], vec![("list".into(), host_ref("Base", &[1.0]))]).unwrap();
     let out = r
         .run("var n = 0; Array.prototype.forEach.call(list, function () { if (n === 0) list.upgrade(); n++; }); [list instanceof Indexed, n].join()")
