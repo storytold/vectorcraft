@@ -815,8 +815,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(TabCloseLook::Glyph);
     // A collapsed panel column's icon groups stand apart by a hairline, as production drew them.
     root.values.set(IconGroupSeparator::Rule);
-    // New Document's preset cards show blank paper on a flat card, as production drew them.
-    root.values.set(PresetCardLook::Page);
+    // New Document's preset cards show blank paper on a card that rests on a tile, as production drew them.
+    root.values.set(PresetCardLook::PageTile);
     // A bare Tab on the canvas, or with nothing focused, toggles the panels (`window.dock`) instead of moving focus.
     root.tab_toggles_chrome = true;
     // Escape in a text field gives up its focus, reverting any typing, so the next keys are the window's.
