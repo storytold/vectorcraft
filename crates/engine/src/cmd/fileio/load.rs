@@ -818,7 +818,7 @@ pub fn read_for_open_asking(
         (linked_pages(name, bytes, path.as_deref(), &opts)?, None)
     } else {
         match super::importer::pick(name, bytes, p)? {
-            Some(plugin) => (super::importer::load(name, bytes, &plugin, p)?, None),
+            Some(plugin) => (super::importer::load(name, bytes, &plugin, p)?, opts.color_mode),
             // The color mode `p` asks for converts the colors after the policies did, through the
             // profiles the document keeps.
             None => (load_with(name, bytes, &LoadOptions { color_mode: None, ..opts.clone() })?, opts.color_mode),
@@ -1096,6 +1096,12 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
             source(p, "document.open")?
         }
     };
+    if crate::file_access::in_script_command() && ["page", "cropTo"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        let pdf = detect(src.name, &src.bytes).is_some_and(|f| matches!(f.id, "pdf" | "ai" | "ait")) && !vectorcraft_pdf::is_postscript(&src.bytes);
+        if !pdf {
+            return Err(bad("document.open", "PDF open options require a PDF file"));
+        }
+    }
     // A relative path is the file in the working directory: its folder is where relative links
     // are found (a bare file name has no folder of its own).
     let path = src.path.map(super::absolute_path);

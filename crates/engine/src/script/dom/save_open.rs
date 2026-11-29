@@ -43,7 +43,8 @@
 //! - `Document.path` is a `Folder` for the folder of the document's file. A document that has no
 //!   file has a `fullName` of a `File` for its name in `Folder.current` and a `path` of `""`.
 //!   `fullName` and `path` of a document whose file the automation read roots do not allow throw
-//!   `Script file access denied`. Setting `Document.saved` runs `document.setSaved`.
+//!   `Script file access denied`. Changing `Document.saved` runs `document.setSaved`.
+//!   Assigning its current value runs no command.
 //! - `Document.close` with unsaved changes closes without them with
 //!   `SaveOptions.DONOTSAVECHANGES`, and saves them to the document's file first with
 //!   `SaveOptions.SAVECHANGES`, which throws for a document that has no file (a converted or
@@ -52,6 +53,9 @@
 //! - `app.open(file, documentColorSpace?, options?)` takes `options` as a `PDFFileOptions` record:
 //!   an object with `pageToOpen` and `pDFCropToBox`, used for that call only. Any other property
 //!   but `typename` and `parent` throws the same error, unless it is `undefined`.
+//!   Page and crop options require PDF content, including PDF-compatible `.ai` and `.ait` files.
+//!   Built-in file reads by script commands reject files over 8 MiB and cap the read at 8 MiB plus one byte.
+//! - Optional arguments use defaults when omitted or `undefined`; explicit `null` throws a type error.
 //! - `app.userInteractionLevel` starts at `UserInteractionLevel.DISPLAYALERTS` in each run. The
 //!   commands a script runs never show a dialog, so the level does not change what they do, and it
 //!   never allows a file the script's grants do not.
@@ -696,7 +700,7 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
     let doc = this_doc(h, a)?;
     let path = file_path(arg(a, 1), "saveAs")?;
     let mut p = Map::new();
-    let given_options = given(arg(a, 2)).filter(|d| !matches!(d, Data::Null));
+    let given_options = given(arg(a, 2));
     // Without options, a path ending in `.ai`, `.eps` or `.pdf` takes the defaults a new options
     // object of that format's class holds.
     let extension = path.rsplit(['/', '\\']).next().and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase());
@@ -718,6 +722,9 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
         } else if !q.is_empty() {
             p.insert("options".into(), Value::Object(q));
         }
+    } else {
+        let format = crate::cmd::fileio::format_for_name(path).map_or_else(|| super::with_doc(h, doc, |_, st| st.format), |f| f.id);
+        p.insert("format".into(), json!(format));
     }
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
     p.insert("path".into(), json!(plain(real)));
@@ -742,7 +749,7 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
     let path = file_path(arg(a, 1), "exportFile")?;
     let kind = export_kind(arg(a, 2))?;
     // Without options, an export takes the defaults a new options object of its class holds.
-    let mut p = match given(arg(a, 3)).filter(|d| !matches!(d, Data::Null)) {
+    let mut p = match given(arg(a, 3)) {
         None => match kind.options {
             Some(class) => options_params(class, &fresh(class))?,
             None => Map::new(),
@@ -784,11 +791,11 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
 fn app_open(h: &Host, a: &[Data]) -> Answer {
     let path = file_path(arg(a, 1), "open")?;
     let mut p = Map::new();
-    if let Some(d) = given(arg(a, 2)).filter(|d| !matches!(d, Data::Null)) {
+    if let Some(d) = given(arg(a, 2)) {
         let mode = if member(d, "DocumentColorSpace", &["CMYK", "RGB"], "documentColorSpace")? == "RGB" { "rgb" } else { "cmyk" };
         p.insert("colorMode".into(), json!(mode));
     }
-    if let Some(o) = given(arg(a, 3)).filter(|d| !matches!(d, Data::Null)) {
+    if let Some(o) = given(arg(a, 3)) {
         let Data::Object(items) = o else { return Err(HostError::Type("open's options must be a PDFFileOptions record".into())) };
         if typename(o).is_some_and(|t| t != "PDFFileOptions") {
             return Err(HostError::Type("open's options must be a PDFFileOptions record".into()));
@@ -819,8 +826,11 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
             }
         }
     }
-    let real = h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
-    p.insert("path".into(), json!(plain(real)));
+    if p.contains_key("cropTo") {
+        p.insert("editingData".into(), json!(false));
+    }
+    h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
+    p.insert("path".into(), json!(plain(std::path::PathBuf::from(path))));
     let r = exactly(h, || command(h, "document.open", &Value::Object(p)))?;
     let index = match &r {
         Data::Object(items) => items.iter().find_map(|(k, v)| match (k.as_str(), v) {
@@ -837,12 +847,23 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
 /// The document's file, `None` for a document that has none, or `Script file access denied` with
 /// the document's name when the automation read roots do not allow the file to be named
 /// ([`crate::file_access::check_read`]), as `app.getIsFileOpen` reads them.
-fn shown_file(st: &crate::DocState) -> std::result::Result<Option<&str>, HostError> {
-    match st.path.as_deref() {
+fn shown_file(st: &crate::DocState) -> std::result::Result<Option<String>, HostError> {
+    let path = st.path.as_deref().map(absolute_file).transpose()?;
+    match path.as_deref() {
         Some(p) if crate::file_access::check_read(p).is_err() => {
             Err(HostError::Error(format!("{}: {}", super::super::files::ACCESS_DENIED, st.title())))
         }
-        p => Ok(p),
+        _ => Ok(path),
+    }
+}
+
+fn absolute_file(path: &str) -> std::result::Result<String, HostError> {
+    let path = std::path::Path::new(path);
+    if path.is_absolute() {
+        Ok(path.to_string_lossy().into_owned())
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| HostError::Error(e.to_string()))?;
+        Ok(cwd.join(path).to_string_lossy().into_owned())
     }
 }
 
@@ -852,7 +873,7 @@ fn doc_full_name(h: &Host, a: &[Data]) -> Answer {
     let doc = this_doc(h, a)?;
     super::with_doc(h, doc, |_, st| {
         Ok(match shown_file(st)? {
-            Some(p) => vectorcraft_js::file_ref(p),
+            Some(p) => vectorcraft_js::file_ref(&p),
             None => vectorcraft_js::file_ref(&st.title()),
         })
     })
@@ -864,7 +885,7 @@ fn doc_path(h: &Host, a: &[Data]) -> Answer {
     let doc = this_doc(h, a)?;
     let folder = super::with_doc(h, doc, |_, st| {
         Ok(shown_file(st)?.and_then(|p| {
-            let parent = std::path::Path::new(p).parent()?.to_string_lossy().into_owned();
+            let parent = std::path::Path::new(&p).parent()?.to_string_lossy().into_owned();
             (!parent.is_empty()).then_some(parent)
         }))
     })?;
@@ -882,6 +903,9 @@ fn doc_saved(h: &Host, a: &[Data]) -> Answer {
 fn doc_set_saved(h: &Host, a: &[Data]) -> Answer {
     let doc = this_doc(h, a)?;
     let saved = boolean(arg(a, 1), "Document.saved")?;
+    if saved == super::with_doc(h, doc, |_, st| !st.is_dirty()) {
+        return Ok(Data::Undefined);
+    }
     command(h, "document.setSaved", &json!({"index": doc.index, "saved": saved}))?;
     Ok(Data::Undefined)
 }
@@ -897,19 +921,23 @@ const NO_FILE_TO_SAVE: &str =
     "the document has unsaved changes and no file to save them to: save it with saveAs first, or close with SaveOptions.DONOTSAVECHANGES";
 
 /// The error `close(SaveOptions.SAVECHANGES)` gives for a document with unsaved changes whose
-/// last save named some of its artboards: saving with those options again could leave changes out.
+/// save would keep only some of its artboards.
 const SAVES_SOME_ARTBOARDS: &str =
-    "the document was last saved with some of its artboards named: save it with saveAs first, or close with SaveOptions.DONOTSAVECHANGES";
+    "the save would keep only some of its artboards: save it with saveAs first, or close with SaveOptions.DONOTSAVECHANGES";
 
-/// Whether the options `st` was last saved with name artboards (`artboard`, `artboards`, or a
-/// `range` other than all of them), so that a save with them may write only some of the artboards.
+/// Whether saving `st` with its remembered options would omit artboards.
 fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
-    let options = crate::cmd::fileio::remembered_save_options(st);
-    crate::cmd::fileio::ARTBOARD_PARAMS.iter().any(|k| match options.get(*k) {
-        None | Some(Value::Null) => false,
-        Some(Value::String(r)) if *k == "range" => !(r.trim().is_empty() || r.trim().eq_ignore_ascii_case("all")),
-        Some(_) => true,
-    })
+    let options = Value::Object(crate::cmd::fileio::remembered_save_options(st));
+    if matches!(st.format, "svg" | "svgz") && crate::cmd::fileio::svg_lost_artboards_warning(&st.doc, &options, st.format).is_some() {
+        return true;
+    }
+    let count = st.doc.artboards.len();
+    let pick = serde_json::from_value::<crate::cmd::fileio::ArtboardPick>(options);
+    match pick.map_err(|e| e.to_string()).and_then(|p| p.resolve(count)) {
+        Ok(None) => false,
+        Ok(Some(indices)) => (0..count).any(|i| !indices.contains(&i)),
+        Err(_) => true,
+    }
 }
 
 /// `document.close(saveOptions?)`: `file.close` of the document. A document without unsaved
@@ -918,12 +946,12 @@ fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
 /// `file.saveAs` in the format the document was last saved in, after the write-access check `saveAs` makes of
 /// the path, and then closes it, and throws [`NO_FILE_TO_SAVE`]
 /// for a document that has no file, a converted or recovered one included, and
-/// [`SAVES_SOME_ARTBOARDS`] before writing when the document's last save named some of its artboards; and
+/// [`SAVES_SOME_ARTBOARDS`] before writing when the save would omit artboards; and
 /// `SaveOptions.PROMPTTOSAVECHANGES`, the default, throws [`UNSAVED_CHANGES`], since a script
 /// cannot show the prompt.
 fn doc_close(h: &Host, a: &[Data]) -> Answer {
     let doc = this_doc(h, a)?;
-    let how = match given(arg(a, 1)).filter(|d| !matches!(d, Data::Null)) {
+    let how = match given(arg(a, 1)) {
         Some(d) => member(d, "SaveOptions", &["DONOTSAVECHANGES", "PROMPTTOSAVECHANGES", "SAVECHANGES"], "saveOptions")?,
         None => "PROMPTTOSAVECHANGES",
     };
@@ -933,7 +961,7 @@ fn doc_close(h: &Host, a: &[Data]) -> Answer {
         match how {
             "DONOTSAVECHANGES" => {}
             "SAVECHANGES" => {
-                let path = file.ok_or_else(|| HostError::Error(NO_FILE_TO_SAVE.into()))?;
+                let path = absolute_file(&file.ok_or_else(|| HostError::Error(NO_FILE_TO_SAVE.into()))?)?;
                 if picked {
                     return Err(HostError::Error(SAVES_SOME_ARTBOARDS.into()));
                 }
@@ -974,7 +1002,7 @@ pub(super) fn document_members(l: &Link) -> Vec<Described> {
         ("saveAs", method(l, doc_save_as), returns("undefined", &[("saveIn", "File"), ("options", "*")])),
         ("exportFile", method(l, doc_export_file), returns("undefined", &[("exportFile", "File"), ("exportFormat", "ExportType"), ("options", "*")])),
         ("fullName", get(l, doc_full_name), typed("File")),
-        ("path", get(l, doc_path), typed("File")),
+        ("path", get(l, doc_path), typed("Folder|string")),
         ("saved", property(l, doc_saved, doc_set_saved), typed("boolean")),
         ("close", method(l, doc_close), returns("undefined", &[("saveOptions", "SaveOptions")])),
     ])

@@ -2751,9 +2751,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("toString", method(l, doc_to_string), returns("string", &[])),
     ]);
     document.extend(
-        ["layers", "artboards", "pathItems", "groupItems", "swatches", "symbols", "activeLayer"]
-            .into_iter()
-            .map(|m| later(l, "Document", m)),
+        ["layers", "artboards", "pathItems", "groupItems", "swatches", "symbols", "activeLayer"].into_iter().map(|m| later(l, "Document", m)),
     );
     document.extend(save_open::document_members(l));
     document.extend(variables::document_members(l));

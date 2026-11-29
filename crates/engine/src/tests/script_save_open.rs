@@ -93,6 +93,92 @@ fn save_as_export_file_and_open_write_and_read_where_the_script_may() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn relative_saved_paths_use_the_process_working_directory() {
+    let cwd = crate::cmd::findfiles::plain(std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap());
+    let relative_base = PathBuf::from(format!("vc-script-relative-save-{}", std::process::id()));
+    let base = cwd.join(&relative_base);
+    std::fs::create_dir_all(base.join("main")).unwrap();
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let file = dir.join("relative.svg");
+    let relative = file.strip_prefix(&cwd).unwrap();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("file.saveAs", &json!({"path": relative.to_string_lossy()})).unwrap();
+    let before = std::fs::read(&file).unwrap();
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; Folder.current = new Folder({main}); var d = app.activeDocument;\n\
+             vc.log([d.fullName.fsName === new File({file}).fsName, d.path.fsName === new Folder({dir}).fsName]);\n\
+             vc.run('shape.rectangle', {{x: 10, y: 10, width: 50, height: 20}});\n\
+             d.close(SaveOptions.SAVECHANGES); vc.log(app.documents.length);",
+            main = quoted(&base.join("main")),
+            file = quoted(&file),
+            dir = quoted(&dir),
+        ),
+    );
+    assert_eq!(out, json!([[true, true], 0]));
+    assert_ne!(std::fs::read(&file).unwrap(), before);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_as_uses_the_link_name_extension_for_the_encoder() {
+    let base = folder("linkformat");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let target = dir.join("drawing.vectorcraft");
+    std::fs::write(&target, b"").unwrap();
+    std::os::unix::fs::symlink(&target, dir.join("drawing.svg")).unwrap();
+    s.execute("file.new", &json!({})).unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&dir.join("drawing.svg"))));
+    assert!(std::fs::read_to_string(&target).unwrap().contains("<svg"));
+    assert_eq!(s.active().unwrap().format, "svg");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn save_as_template_preserves_the_document_file_and_saved_state() {
+    let base = folder("templatecopy");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var d = app.documents.add(); d.saveAs(new File({dir} + '/drawing.svg'));\n\
+             var original = d.fullName.fsName;\n\
+             d.saveAs(new File({dir} + '/clean.vctemplate')); vc.log([d.fullName.fsName === original, d.saved]);\n\
+             vc.run('shape.rectangle', {{x: 10, y: 10, width: 50, height: 20}});\n\
+             d.saveAs(new File({dir} + '/dirty.vctemplate')); vc.log([d.fullName.fsName === original, d.saved]);",
+            dir = quoted(&dir),
+        ),
+    );
+    assert_eq!(out, json!([[true, true], [true, false]]));
+    assert!(dir.join("clean.vctemplate").is_file());
+    assert!(dir.join("dirty.vctemplate").is_file());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[test]
+fn open_uses_the_requested_symlink_filename() {
+    let base = folder("openlinkname");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let target = dir.join("drawing.vectorcraft");
+    let link = dir.join("drawing.svg");
+    std::fs::write(&target, b"<svg xmlns='http://www.w3.org/2000/svg' width='100' height='50'/>").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let out = logged(&mut s, &base, &format!("Folder.userData; var d = app.open(new File({})); vc.log([d.name, d.fullName.name]);", quoted(&link)));
+    assert_eq!(out, json!([["drawing.svg", "drawing.svg"]]));
+    assert_eq!(s.active().unwrap().format, "svg");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Without options, a save or export writes what an untouched new options object of its class gives.
 #[test]
 fn omitted_options_are_a_new_options_objects_defaults() {
@@ -633,6 +719,121 @@ fn open_takes_the_page_and_crop_box_of_its_options() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn crop_only_options_apply_to_an_editable_pdf() {
+    let base = folder("pdfcroponly");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let pdf = dir.join("editable.pdf");
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    s.execute(
+        "file.saveAs",
+        &json!({"path": pdf.to_string_lossy(), "preserveEditing": true,
+            "bleed": {"useDocument": false, "top": 10, "bottom": 10, "left": 10, "right": 10}}),
+    )
+    .unwrap();
+    assert!(vectorcraft_pdf::editing(&std::fs::read(&pdf).unwrap()).is_some_and(|e| e.intact));
+    logged(&mut s, &base, &format!("Folder.userData; app.open(new File({}));", quoted(&pdf)));
+    let original = s.active().unwrap().doc.artboards[0].rect;
+    logged(&mut s, &base, &format!("Folder.userData; app.open(new File({}), undefined, {{pDFCropToBox: PDFBoxType.PDFMEDIABOX}});", quoted(&pdf)));
+    let cropped = s.active().unwrap().doc.artboards[0].rect;
+    assert!(cropped.width() > original.width() && cropped.height() > original.height());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn script_document_open_rejects_files_over_the_read_limit() {
+    let base = folder("openreadlimit");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let file = dir.join("large.svg");
+    std::fs::write(&file, b"<svg xmlns='http://www.w3.org/2000/svg' width='100' height='50'/>").unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.open(new File({}));", quoted(&file)));
+    let count = s.documents().len();
+    std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(crate::cmd::fileio::SCRIPT_OPEN_MAX_BYTES as u64 + 1).unwrap();
+    let e = failure(&mut s, &base, &format!("Folder.userData; app.open(new File({}));", quoted(&file)));
+    assert!(e.contains(crate::cmd::fileio::SCRIPT_OPEN_TOO_LARGE), "{e}");
+    assert_eq!(s.documents().len(), count);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn pdf_open_options_reject_other_detected_formats() {
+    let base = folder("pdfoptionsformat");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    let native = dir.join("native.pdf");
+    s.execute("file.saveAs", &json!({"path": native.to_string_lossy(), "format": "vectorcraft"})).unwrap();
+    let svg = dir.join("drawing.pdf");
+    std::fs::write(&svg, b"<svg xmlns='http://www.w3.org/2000/svg' width='100' height='50'/>").unwrap();
+    let count = s.documents().len();
+    let uid = s.active().unwrap().uid;
+    for file in [&native, &svg] {
+        for options in ["{pageToOpen: 2}", "{pDFCropToBox: PDFBoxType.PDFMEDIABOX}"] {
+            let script = format!("Folder.userData; app.open(new File({}), undefined, {options});", quoted(file));
+            let e = failure(&mut s, &base, &script);
+            assert!(e.contains("PDF open options require a PDF file"), "{e}");
+            assert_eq!(s.documents().len(), count);
+            assert_eq!(s.active().unwrap().uid, uid);
+        }
+    }
+    let pdf = dir.join("actual.svg");
+    s.execute("file.saveCopy", &json!({"path": pdf.to_string_lossy(), "format": "pdf"})).unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.open(new File({}), undefined, {{pageToOpen: 1}});", quoted(&pdf)));
+    assert_eq!(s.documents().len(), count + 1);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn script_document_open_treats_null_pdf_options_as_omitted() {
+    let base = folder("nullpdfdefaults");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({})).unwrap();
+    for extension in ["svg", "vectorcraft"] {
+        let file = dir.join(format!("drawing.{extension}"));
+        s.execute("file.saveAs", &json!({"path": file.to_string_lossy()})).unwrap();
+        for options in ["page: null", "cropTo: null", "page: null, cropTo: null"] {
+            let count = s.documents().len();
+            logged(&mut s, &base, &format!("Folder.userData; vc.run('document.open', {{path: {}, {options}}});", quoted(&file)));
+            assert_eq!(s.documents().len(), count + 1, "{extension}: {options}");
+            assert_eq!(s.active().unwrap().doc.artboards.len(), 1);
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn explicit_null_options_do_not_save_export_open_or_close() {
+    let base = folder("nulloptions");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    let file = dir.join("existing.svg");
+    let original = b"<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'/>";
+    std::fs::write(&file, original).unwrap();
+    let f = format!("new File({})", quoted(&file));
+    for call in [
+        format!("app.activeDocument.saveAs({f}, null);"),
+        format!("app.activeDocument.exportFile({f}, ExportType.SVG, null);"),
+        format!("app.open({f}, null);"),
+        format!("app.open({f}, undefined, null);"),
+        "app.activeDocument.close(null);".into(),
+    ] {
+        let e = failure(&mut s, &base, &format!("Folder.userData; {call}"));
+        assert!(e.contains("TypeError"), "{call}: {e}");
+        assert_eq!(std::fs::read(&file).unwrap(), original, "{call}");
+        assert_eq!(s.documents().len(), 1, "{call}");
+        assert!(!s.active().unwrap().is_dirty(), "{call}");
+    }
+    logged(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs({f}, undefined);"));
+    assert_ne!(std::fs::read(&file).unwrap(), original);
+    logged(&mut s, &base, "Folder.userData; app.activeDocument.close(undefined);");
+    assert!(s.documents().is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `fullName` and `path` name the document's file and folder once it has one, `saved` follows its
 /// changes, and `close` with `SaveOptions.DONOTSAVECHANGES` closes it.
 #[test]
@@ -765,6 +966,109 @@ fn closing_with_save_changes_refuses_a_save_of_some_artboards() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn closing_with_save_changes_accepts_a_range_covering_all_current_artboards() {
+    let base = folder("closefullrange");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    for (name, range, boards) in [("one", "1", 1), ("two", "1-2", 2)] {
+        let file = dir.join(format!("{name}.pdf"));
+        s.execute("file.new", &json!({"width": 100, "height": 50, "artboards": boards})).unwrap();
+        logged(
+            &mut s,
+            &base,
+            &format!(
+                "Folder.userData; var d = app.activeDocument, o = new PDFSaveOptions(); o.artboardRange = '{range}';\n\
+                 d.saveAs(new File({}), o);",
+                quoted(&file),
+            ),
+        );
+        let before = std::fs::read(&file).unwrap();
+        logged(
+            &mut s,
+            &base,
+            "Folder.userData; vc.run('shape.rectangle', {x: 10, y: 10, width: 5, height: 5}); app.activeDocument.close(SaveOptions.SAVECHANGES);",
+        );
+        assert!(s.documents().is_empty());
+        assert_ne!(std::fs::read(&file).unwrap(), before);
+    }
+    s.execute("file.new", &json!({})).unwrap();
+    logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var o = new PDFSaveOptions(); o.artboardRange = '1'; app.activeDocument.saveAs(new File({}), o);\n\
+             vc.run('artboard.new', {{x: 300, y: 0, width: 60, height: 80}});",
+            quoted(&dir.join("grown.pdf")),
+        ),
+    );
+    let before = std::fs::read(dir.join("grown.pdf")).unwrap();
+    let e = failure(&mut s, &base, "Folder.userData; app.activeDocument.close(SaveOptions.SAVECHANGES);");
+    assert!(e.contains("some of its artboards"), "{e}");
+    assert_eq!(s.documents().len(), 1);
+    assert_eq!(std::fs::read(dir.join("grown.pdf")).unwrap(), before);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn closing_with_save_changes_refuses_svg_artboard_loss_before_writing() {
+    let base = folder("closesvgboards");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    for extension in ["svg", "svgz"] {
+        for preserve in [false, true] {
+            let file = dir.join(format!("drawing-{preserve}.{extension}"));
+            let path = quoted(&file);
+            let save = if preserve {
+                format!("vc.run('file.saveAs', {{path: {path}, preserveEditing: true}});")
+            } else {
+                format!("d.saveAs(new File({path}));")
+            };
+            logged(&mut s, &base, &format!("Folder.userData; var d = app.documents.add(DocumentColorSpace.RGB, 100, 50); {save}"));
+            let before = std::fs::read(&file).unwrap();
+            logged(&mut s, &base, "Folder.userData; vc.run('artboard.new', {x: 300, y: 0, width: 60, height: 80});");
+            let uid = s.active().unwrap().uid;
+            if preserve {
+                logged(&mut s, &base, "Folder.userData; app.activeDocument.close(SaveOptions.SAVECHANGES);");
+                assert!(s.documents().is_empty());
+                assert_ne!(std::fs::read(&file).unwrap(), before);
+                logged(&mut s, &base, &format!("Folder.userData; app.open(new File({path}));"));
+                assert_eq!(s.active().unwrap().doc.artboards.len(), 2);
+            } else {
+                let e = failure(&mut s, &base, "Folder.userData; app.activeDocument.close(SaveOptions.SAVECHANGES);");
+                assert!(e.contains("some of its artboards"), "{extension}: {e}");
+                assert_eq!(s.documents().len(), 1);
+                assert_eq!(s.active().unwrap().uid, uid);
+                assert_eq!(s.active().unwrap().doc.artboards.len(), 2);
+                assert!(s.active().unwrap().is_dirty());
+                assert_eq!(std::fs::read(&file).unwrap(), before);
+            }
+            logged(&mut s, &base, "Folder.userData; app.activeDocument.close(SaveOptions.DONOTSAVECHANGES);");
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn document_path_reflection_describes_folders_and_unsaved_strings() {
+    let base = folder("pathreflection");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var d = app.documents.add();\n\
+             vc.log([d.reflect.find('path').dataType, d.path === '']);\n\
+             d.saveAs(new File({})); vc.log([d.reflect.find('path').dataType, d.path instanceof Folder ? 'Folder' : typeof d.path]);\n\
+             vc.log([d.path instanceof Folder, d.path.fsName]);",
+            quoted(&dir.join("saved.svg")),
+        ),
+    );
+    assert_eq!(out, json!([["Folder|string", true], ["Folder|string", "Folder"], [true, dir.to_string_lossy()]]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Setting `Document.saved` records the document's saved state without saving it: `true` lets
 /// `close()` close a document with edits, and `false` makes an untouched one ask.
 #[test]
@@ -791,6 +1095,24 @@ fn setting_saved_records_the_saved_state() {
     assert_eq!(out[5][1], json!(1), "a document set as unsaved stays open");
     assert!(out[6].as_str().unwrap().contains("true or false"), "{}", out[6]);
     assert!(s.active().unwrap().is_dirty(), "the state stays after the run");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn unchanged_saved_assignments_do_not_record_commands() {
+    let base = folder("savednoop");
+    let mut s = session(&base);
+    let out = logged(
+        &mut s,
+        &base,
+        "var d = app.documents.add(DocumentColorSpace.RGB, 200, 100);\n\
+         d.saved = d.saved; d.saved = true; vc.log(d.saved);\n\
+         d.saved = false; d.saved = d.saved; d.saved = false; vc.log(d.saved);\n\
+         d.saved = true; d.saved = d.saved; vc.log(d.saved);",
+    );
+    assert_eq!(out, json!([true, false, true]));
+    let changes: Vec<_> = s.journal.iter().filter(|(id, _)| id == "document.setSaved").map(|(_, p)| p["saved"].clone()).collect();
+    assert_eq!(changes, [json!(false), json!(true)]);
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -828,6 +1150,35 @@ fn full_name_and_path_leave_out_a_file_outside_the_read_roots() {
     assert!(e.contains(DENIED) && !e.contains("outside"), "SAVECHANGES does not write a file the script may not: {e}");
     assert_eq!(std::fs::read(&file).unwrap(), before, "the file is left as it was");
     assert_eq!(s.documents().len(), 1, "the document stays open");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn implicit_multifile_save_redacts_preflight_refusals_before_writing() {
+    let base = folder("savepreflight");
+    let mut s = session(&base);
+    let hidden = base.join("private-save-directory");
+    std::fs::create_dir_all(&hidden).unwrap();
+    let path = hidden.join("drawing.vectorcraft");
+    s.execute("file.new", &json!({"artboards": 2})).unwrap();
+    let saved = s.execute("document.save", &json!({"path": path.to_string_lossy(), "separateArtboards": true})).unwrap();
+    let files: Vec<_> = saved["files"].as_array().unwrap().iter().map(|p| PathBuf::from(p.as_str().unwrap())).collect();
+    assert!(files.len() > 1);
+    let before: Vec<_> = files.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 5, "height": 5})).unwrap();
+    let main = base.join("main");
+    let roots = crate::file_access::AutomationRoots::new(&[&main], &[&main]).unwrap().unwrap();
+    let e = crate::file_access::confine(Some(&roots), || s.execute("document.save", &json!({}))).unwrap_err().to_string();
+    assert!(e.contains("automation path rejected"), "{e}");
+    assert!(!e.contains("private-save-directory"), "{e}");
+    assert!(!e.contains(path.to_string_lossy().as_ref()), "{e}");
+    assert!(s.active().unwrap().is_dirty());
+    for (file, bytes) in files.iter().zip(before) {
+        assert_eq!(std::fs::read(file).unwrap(), bytes);
+    }
+    let explicit =
+        crate::file_access::confine(Some(&roots), || s.execute("document.save", &json!({"path": path.to_string_lossy()}))).unwrap_err().to_string();
+    assert!(explicit.contains(path.to_string_lossy().as_ref()), "{explicit}");
     let _ = std::fs::remove_dir_all(base);
 }
 

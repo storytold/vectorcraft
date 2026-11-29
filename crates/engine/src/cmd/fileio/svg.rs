@@ -172,7 +172,7 @@ pub(super) fn drawn<'a>(doc: &'a Document, p: &Value) -> Option<Vec<Cow<'a, Docu
 /// What a save of `doc` as SVG (format `label`) with options `p` loses of several artboards: the
 /// file is one artboard and reopens as one, unless it carries the native document (Preserve
 /// Editing Capabilities).
-pub(super) fn lost_artboards_warning(doc: &Document, p: &Value, label: &str) -> Option<String> {
+pub(crate) fn lost_artboards_warning(doc: &Document, p: &Value, label: &str) -> Option<String> {
     let n = doc.artboards.len();
     let preserved = plan(doc, p).is_ok_and(|(opts, ..)| opts.preserve_editing);
     (n > 1 && !preserved).then(|| {

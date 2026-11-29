@@ -573,6 +573,19 @@ fn export_variables_in_brackets_writes_a_file() {
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[3, 4][..])]);
 }
 
+#[test]
+fn evaluated_code_keeps_warnings_for_rebound_writer_receivers() {
+    for call in ["local.exportVariables(f);", "local['exportVariables'](f);", "local.saveAs(f);", "local['exportFile'](f);"] {
+        let r = report(&format!(
+            "var local = {{exportVariables: function () {{}}, saveAs: function () {{}}, exportFile: function () {{}}}};\n\
+             eval('local = app.activeDocument');\n{call}\n"
+        ));
+        assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3][..]), "{call}");
+        let written = r.outside.iter().find(|o| o.id == "filesWritten");
+        assert_eq!(written.map(|o| o.lines.as_slice()), Some(&[3][..]), "{call}");
+    }
+}
+
 /// `SaveOptions.SAVECHANGES` makes a document's `close` save it to its own file, read directly, in
 /// brackets, as a string or through a variable; closing without it, and the other save options,
 /// write nothing.
@@ -590,6 +603,24 @@ fn closing_with_save_changes_writes_a_file() {
     ));
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 5, 7][..]));
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[4, 5, 7][..])]);
+}
+
+#[test]
+fn unrelated_save_changes_properties_and_strings_do_not_report_writes() {
+    let r = report(concat!(
+        "var a = other.SAVECHANGES;\n",
+        "var b = other['SAVECHANGES'];\n",
+        "app.activeDocument.close('SAVECHANGES');\n",
+        "var c = holder.SaveOptions.SAVECHANGES;\n",
+        "var d = holder.SaveOptions['SAVECHANGES'];\n",
+        "var e = 'SAVECHANGES';\n",
+        "var key = SaveOptions['SAVECHANGES' + suffix];\n",
+        "var f = SaveOptions.SAVECHANGES;\n",
+        "var g = SaveOptions['SAVECHANGES'];\n",
+        "var h = 'SaveOptions.SAVECHANGES';\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[8, 9, 10][..]));
+    assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[8, 9, 10][..])]);
 }
 
 /// `saveAs` and `exportFile` called with their names as string literals in brackets write the file
@@ -712,6 +743,27 @@ fn a_function_read_earlier_that_assigns_the_variable_keeps_save_as_writing() {
         "g.saveAs(f);\n",
     ));
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 7][..]));
+}
+
+#[test]
+fn captured_reassignments_keep_save_as_writing_after_a_later_initializer() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "function outer() {\n",
+        "  function choose() { d = app.activeDocument; }\n",
+        "  var d = {saveAs: function () {}};\n",
+        "  choose(); d.saveAs(f);\n",
+        "  function bump() { e++; }\n",
+        "  var e = {saveAs: function () {}};\n",
+        "  bump(); e.saveAs(f);\n",
+        "  function own() { var g; g = app.activeDocument; }\n",
+        "  var g = {saveAs: function () {}};\n",
+        "  own(); g.saveAs(f);\n",
+        "}\n",
+        "outer();\n",
+    ));
+    assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[5, 8][..])]);
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5, 8][..]));
 }
 
 /// Assigning a property of `this`, the global object in the global code and in a function called

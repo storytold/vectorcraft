@@ -602,6 +602,7 @@ pub struct SaveJob {
     stamped: Option<i64>,
     /// The artboards also saved to files of their own (`separateArtboards`).
     boards: Vec<usize>,
+    redact_paths: bool,
 }
 
 /// Writes the file at a path with what the filler it is given writes into it
@@ -963,7 +964,7 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     };
     super::check_linked_scripts(cmd, plan.format.id, st, &checked)?;
     super::access::check_native_images(cmd, plan.format.id, &st.doc, crate::cmd::links::LinkBase::of(st), &checked)?;
-    Ok(SaveJob { plan, doc, params, snapshot, source: st.doc.clone(), stamped, boards })
+    Ok(SaveJob { plan, doc, params, snapshot, source: st.doc.clone(), stamped, boards, redact_paths: false })
 }
 
 impl SaveJob {
@@ -1076,7 +1077,9 @@ impl SaveJob {
         // the writers that check it give.
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1
-            && let Some(refused) = files.iter().find_map(|(p, _)| super::may_write(p).err())
+            && let Some(refused) = files
+                .iter()
+                .find_map(|(p, _)| super::may_write(p).err().map(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e }))
         {
             return Err(refused);
         }
@@ -1240,9 +1243,10 @@ pub fn save_with(s: &mut Session, plan: SavePlan, write: impl FnMut(&str, &[u8])
 /// A save command: plan, then write with the file system (a native file as it is encoded).
 pub(crate) fn save(s: &mut Session, mode: SaveMode, p: &Value) -> Result<Value> {
     let plan = save_plan(s, mode, p)?;
-    let job = save_job(s, plan)?;
+    let mut job = save_job(s, plan)?;
     let uid = s.doc()?.uid;
     let given = str_param(p, "path").is_some_and(|g| !g.is_empty());
+    job.redact_paths = !given;
     // Without a path, the files written are the document's own file and those beside it.
     let mut write = |path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
         super::write_save_file_with(path, fill).map_err(|e| if given { e } else { super::access::naming_in_error(e, path) })

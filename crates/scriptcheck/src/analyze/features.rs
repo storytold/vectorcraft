@@ -208,7 +208,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             } else if of(catalog::FOLDER) && catalog::FOLDER_PLACES.contains(&n) {
                 self.acc.feature(FeatureId::FilePlaces, line);
             }
-            if n == catalog::SAVE_CHANGES {
+            if n == catalog::SAVE_CHANGES && of(catalog::SAVE_OPTIONS) {
                 self.save_changes(line);
             }
             if n == catalog::ON_DRAW {
@@ -283,6 +283,13 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             "]" if is(h1, "[") && h0.is_some_and(|s| s.kind == T::Str) => {
                 let name = h0.map(|s| unquote(s.text, 16)).unwrap_or_default();
                 self.setter(&name, h2, h3, line);
+                if name == catalog::SAVE_CHANGES
+                    && word(h2, catalog::SAVE_OPTIONS)
+                    && !member_mark(h3)
+                    && !self.own_names.contains(catalog::SAVE_OPTIONS)
+                {
+                    self.save_changes(line);
+                }
             }
             // `local['saveAs']`: what the object before the bracket defines, for a call that may follow.
             "[" => self.index_receiver = self.writer_bits(h0, h1),
@@ -364,7 +371,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// 0 for anything else. A receiver the check does not follow may be a document.
     fn writer_bits(&self, receiver: Option<Sig<'s>>, before: Option<Sig<'s>>) -> u8 {
         match receiver {
-            Some(r) if r.kind == T::Ident && !member_mark(before) => self.writers.get(r.text).copied().unwrap_or(0),
+            Some(r) if !self.unsure && r.kind == T::Ident && !member_mark(before) => self.writers.get(r.text).copied().unwrap_or(0),
             _ => 0,
         }
     }
@@ -447,11 +454,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         if t.text.contains(catalog::ACTION_TEXT) {
             self.acc.feature(FeatureId::Actions, line);
         }
-        // `SaveOptions['SAVECHANGES']`, or the value written as the string `"SaveOptions.SAVECHANGES"`.
+        // The value written as the string `"SaveOptions.SAVECHANGES"`.
         let value = unquote(t.text, 32);
-        if value == catalog::SAVE_CHANGES
-            || value.strip_prefix(catalog::SAVE_OPTIONS).and_then(|r| r.strip_prefix('.')) == Some(catalog::SAVE_CHANGES)
-        {
+        if value.strip_prefix(catalog::SAVE_OPTIONS).and_then(|r| r.strip_prefix('.')) == Some(catalog::SAVE_CHANGES) {
             self.save_changes(line);
         }
         let compares = h0.is_some_and(|s| s.kind == T::Punct && matches!(s.text, "==" | "===" | "!=" | "!=="));

@@ -1474,10 +1474,10 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
     }
 
-    /// Whether `name` is declared in a function body this token is inside (`var name`, `function
+    /// Whether `name` is declared in the innermost function body (`var name`, `function
     /// name`, a parameter).
     fn declared_in_body(&self, name: &str) -> bool {
-        self.scopes.iter().any(|s| s.saved.get(name).is_some_and(|v| v.local))
+        self.scopes.last().is_some_and(|s| s.saved.get(name).is_some_and(|v| v.local))
     }
 
     /// `t` in an object literal assigned to a variable, `before` the bracket depth before `t`: a single
