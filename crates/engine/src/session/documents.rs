@@ -191,6 +191,7 @@ impl Session {
             script_high_water: Default::default(),
             script_in_run: false,
             script_palettes: Default::default(),
+            window_views: vec![],
             script_copy_first: cfg!(target_arch = "wasm32"),
         }
     }

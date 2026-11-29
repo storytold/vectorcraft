@@ -4,12 +4,20 @@
 //!
 //! `new Window("dialog"[, title, bounds, properties])` makes a dialog, with or without `new`, and
 //! `new Window("palette", ...)` a palette, once the host's `palette` allows it. A window of type
-//! `window`, and a resource specification in place of the type, throw an `Error` that says they are
-//! not available yet. `add(type[, bounds, text, properties])` adds a
+//! `window` throws an `Error` that says it is not available yet.
+//! `new Window` and `add` also take a resource specification in place of the type, as the help
+//! page <https://extendscript.docsforadobe.dev/user-interface-tools/resource-specifications/>
+//! describes it (read by [`crate::scriptui_resource`]), and then read no other argument: the
+//! window or control is made with the creation properties given in `properties`. Then, in order,
+//! each control listed in its braces is added to it through `add`, with `add`'s limits, and
+//! assigned to the container's property of that name, a list's `items` gives its item texts as
+//! `add`'s third argument does, and each other value is assigned to the property of its name. A
+//! malformed specification throws a `SyntaxError`. `add(type[, bounds, text, properties])` adds a
 //! control to a dialog, a palette, a `group` or a `panel` and returns it: `statictext`, `edittext`, `button`,
 //! `checkbox`, `radiobutton`, `dropdownlist`, `listbox` (whose third argument is an array of item
 //! texts), `slider` (third to fifth: value, minimum, maximum) and `progressbar` (value, maximum).
-//! The other documented control types throw an `Error` that says they are not available yet. A
+//! The other documented control types throw an `Error` that says they are not available yet, and
+//! `show()` throws one for an `edittext` whose `properties` have `noecho`. A
 //! group takes its creation properties as the third argument (or the fourth when the third is not
 //! an object), and a list takes them there in place of its items, with the items in
 //! `properties.items`. A list's `add("item", text)` adds an item, `find(text)` finds one and
@@ -72,16 +80,18 @@
 //! container that holds it; it is read with a loop, and a dialog with more than [`MAX_CONTROLS`]
 //! controls, nested more than [`MAX_DEPTH`] deep, with more than [`MAX_ITEMS`] list items, or with a
 //! text longer than [`MAX_TEXT_BYTES`] throws a `RangeError`. These and [`MAX_LISTENERS`] are
-//! VectorCraft's own limits. A getter that changes a list's items after the list was read makes
-//! `show()` read the dialog again, and a list that changes again throws an `Error`. A `text` getter
+//! VectorCraft's own limits. A getter that changes a list's items or an item's text after the list
+//! was read, or adds or removes a control after the dialog's controls were read, makes `show()`
+//! read the dialog again, and a dialog that changes again throws an `Error`. A `text` getter
 //! that changes a list or a container while `remove(text)` looks for an item or a control makes
 //! `remove` throw an `Error`.
 
 use crate::HostItem;
 use crate::builtins::{arg, constructor, data, method, native, pausable_method};
-use crate::heap::{Class, ENUMERABLE, HIDDEN, NativeKind, OBJECT_BYTES, OPEN, ObjId, Object, PROP_BYTES, Prop, key};
+use crate::heap::{Class, ENUMERABLE, HIDDEN, NativeKind, OBJECT_BYTES, OPEN, ObjId, Object, PROP_BYTES, Prop, key, string_bytes};
 use crate::host::Data;
 use crate::interp::{Abrupt, ErrorType, Interp, JsResult, Pause};
+use crate::scriptui_resource::{self, Fault, Res, Spec};
 use crate::value::{Value, index_key};
 
 /// The most controls a dialog holds, its groups and panels included.
@@ -111,6 +121,9 @@ const COUNT: &str = "__vcCount";
 const ITEM_COUNT: &str = "__vcItemCount";
 const CLOSING: &str = "__vcClosing";
 const ITEMS: &str = "__vcItems";
+/// How many times a list's items have been replaced, which tells a list from one whose items were
+/// removed and added again with the same texts.
+const ITEMS_REV: &str = "__vcItemsRev";
 const SELECTION: &str = "__vcSelection";
 const LIST: &str = "__vcList";
 const PALETTE_ID: &str = "__vcPaletteId";
@@ -123,12 +136,14 @@ const VALUE: &str = "__vcValue";
 const LISTENERS: &str = "__vcListeners";
 const STOPPED: &str = "__vcStopped";
 const ID: &str = "__vcId";
+/// The number of listeners an element has had registered, which numbers each registration.
+const REGISTERED: &str = "__vcRegistered";
 
 /// The longest array an element keeps in a slot: a list's items, a container's controls, its
-/// listeners (three values each), and the elements of a description.
+/// listeners (four values each), and the elements of a description.
 const LIST_CAP: u32 = {
     let most = if MAX_ITEMS > MAX_CONTROLS + 1 { MAX_ITEMS } else { MAX_CONTROLS + 1 };
-    let most = if most > 3 * MAX_LISTENERS { most } else { 3 * MAX_LISTENERS };
+    let most = if most > 4 * MAX_LISTENERS { most } else { 4 * MAX_LISTENERS };
     most as u32
 };
 
@@ -249,6 +264,21 @@ fn set_slot(i: &mut Interp, o: ObjId, name: &str, value: Value) -> JsResult<()> 
     i.define(o, key(name), Prop::Data { value, flags: 0 })
 }
 
+/// Gives the list `o` the array `kept` as its items and counts the replacement ([`ITEMS_REV`]).
+fn set_items(i: &mut Interp, o: ObjId, kept: ObjId) -> JsResult<()> {
+    let rev = number_slot(i, o, ITEMS_REV)? + 1.0;
+    // The array stays kept from collection while the revision's slot reserves room.
+    i.rooted(&[Value::Object(kept)], |i| set_slot(i, o, ITEMS_REV, Value::Number(rev)))?;
+    set_slot(i, o, ITEMS, Value::Object(kept))
+}
+
+/// The writes that give the list `o` the array `kept` as its items and `copy` as the array a script
+/// can change, counting the replacement ([`ITEMS_REV`]), for [`write_all`].
+fn item_writes(i: &Interp, o: ObjId, kept: Value, copy: Value) -> JsResult<[Write<'static>; 3]> {
+    let rev = number_slot(i, o, ITEMS_REV)? + 1.0;
+    Ok([(o, ITEMS_REV, Value::Number(rev), 0), (o, ITEMS, kept, 0), (o, "items", copy, OPEN)])
+}
+
 /// Sets the property `name` of `o` that a script can change.
 fn set_open(i: &mut Interp, o: ObjId, name: &str, value: Value) -> JsResult<()> {
     i.rooted(std::slice::from_ref(&value), |i| i.reserve_heap(PROP_BYTES))?;
@@ -350,19 +380,46 @@ fn list(i: &mut Interp, items: &[Value], open: bool) -> JsResult<ObjId> {
     Ok(a)
 }
 
-/// Adds `v` to the end of the list in `o`'s slot `name`, and puts a copy a script can change in
-/// its property `public`.
-fn append(i: &mut Interp, o: ObjId, name: &str, public: &str, v: Value) -> JsResult<()> {
+/// A write of `value` to the property of an object with a name and flags, made by [`write_all`].
+type Write<'a> = (ObjId, &'a str, Value, u8);
+
+/// Makes `writes` in order, after checking once that the heap has room for the properties they
+/// add, so a run that ends here (out of memory) makes none of them.
+fn write_all(i: &mut Interp, writes: Vec<Write<'_>>) -> JsResult<()> {
+    let values: Vec<Value> = writes.iter().map(|(_, _, v, _)| v.clone()).collect();
+    i.rooted(&values, |i| {
+        // The heap grows only by the properties a write adds.
+        let mut growth = 0;
+        for (at, name, _, _) in &writes {
+            if !i.object(*at)?.props.contains(&key(name)) {
+                growth += PROP_BYTES + string_bytes(name.len());
+            }
+        }
+        i.reserve_heap(growth)?;
+        for (at, name, value, flags) in writes {
+            i.define(at, key(name), Prop::Data { value, flags })?;
+        }
+        Ok(())
+    })
+}
+
+/// Adds `v` to the end of the list in `o`'s slot `name`, puts a copy a script can change in its
+/// property `public`, and makes the writes in `more` with them. Both arrays are made before the
+/// first write, so a run that ends here leaves the lists and `more`'s properties as they were.
+fn append<'a>(i: &mut Interp, o: ObjId, name: &'a str, public: &'a str, v: Value, more: Vec<Write<'a>>) -> JsResult<()> {
     let mut items = match object_slot(i, o, name)? {
         Some(a) => list_values(i, a)?,
         None => Vec::new(),
     };
     items.push(v);
     i.rooted(&items.clone(), |i| {
-        let kept = list(i, &items, false)?;
-        set_slot(i, o, name, Value::Object(kept))?;
-        let copy = list(i, &items, true)?;
-        set_open(i, o, public, Value::Object(copy))
+        let kept = Value::Object(list(i, &items, false)?);
+        i.rooted(std::slice::from_ref(&kept), |i| {
+            let copy = Value::Object(list(i, &items, true)?);
+            let mut writes = vec![(o, name, kept.clone(), 0), (o, public, copy, OPEN)];
+            writes.extend(more);
+            write_all(i, writes)
+        })
     })
 }
 
@@ -463,10 +520,8 @@ fn dimension(i: &mut Interp, width: f64, height: f64) -> JsResult<Value> {
 /// `new Window(type[, title, bounds, properties])`.
 fn window_ctor(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let kind = i.to_str(&arg(args, 0))?.to_rust_string();
-    if kind.contains('{') {
-        return Err(error(i, "Window: resource specifications are not available yet; build the dialog with add()"));
-    }
-    let lower = kind.to_lowercase();
+    let spec = if is_resource(&kind) { Some(resource(i, &kind, "Window")?) } else { None };
+    let lower = spec.as_ref().map_or(kind.as_str(), |s| s.class.as_str()).to_lowercase();
     if lower == "window" {
         return Err(error(i, "Window: a window of type window is not available yet; use dialog or palette"));
     }
@@ -484,13 +539,142 @@ fn window_ctor(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Va
     let proto = classes(i)?.window_proto;
     let mark = i.temp_roots.len();
     let r = (|| {
-        let o = new_element(i, proto, ty, None, None, 0, [&arg(args, 2), &arg(args, 1), &arg(args, 3)])?;
+        // A resource specification gives everything; the other arguments are not read.
+        let o = match &spec {
+            Some(spec) => {
+                let creation = creation_properties(i, spec)?;
+                new_element(i, proto, ty, None, None, 0, [&Value::Undefined, &Value::Undefined, &creation])?
+            }
+            None => new_element(i, proto, ty, None, None, 0, [&arg(args, 2), &arg(args, 1), &arg(args, 3)])?,
+        };
         set_slot(i, o, COUNT, Value::Number(0.0))?;
         set_slot(i, o, ITEM_COUNT, Value::Number(0.0))?;
+        if let Some(spec) = &spec {
+            apply_resource(i, o, spec, false)?;
+        }
         Ok(Value::Object(o))
     })();
     i.temp_roots.truncate(mark);
     r
+}
+
+/// Is the type `text` a resource specification: a type with braces, or a name before a `:`? A type
+/// name alone is not.
+fn is_resource(text: &str) -> bool {
+    text.contains('{') || text.contains(':')
+}
+
+/// The resource specification `text` given to `what`, or a `SyntaxError` or `RangeError` naming
+/// `what`.
+fn resource(i: &mut Interp, text: &str, what: &str) -> JsResult<Spec> {
+    match scriptui_resource::parse(text) {
+        Ok(spec) => Ok(spec),
+        Err(Fault::Syntax(m)) => Err(i.throw(ErrorType::Syntax, &format!("{what}: {m}"))),
+        Err(Fault::Limit(m)) => Err(range(i, &format!("{what}: {m}"))),
+    }
+}
+
+/// The value of a resource specification's `properties`, its creation properties, kept in the
+/// temporary roots; `undefined` when it has none.
+fn creation_properties(i: &mut Interp, spec: &Spec) -> JsResult<Value> {
+    let Some((_, v)) = spec.props.iter().rev().find(|(name, _)| name == "properties") else { return Ok(Value::Undefined) };
+    if matches!(v, Res::Control(_)) {
+        return Err(i.type_error("properties: give the creation properties as an object"));
+    }
+    let v = resource_value(i, v)?;
+    i.temp_roots.push(v.clone());
+    Ok(v)
+}
+
+/// A new value for the resource value `v`, built in the temporary roots.
+fn resource_value(i: &mut Interp, v: &Res) -> JsResult<Value> {
+    Ok(match v {
+        Res::Null => Value::Null,
+        Res::Bool(b) => Value::Bool(*b),
+        Res::Number(n) => Value::Number(*n),
+        Res::String(s) => Value::str(s),
+        Res::Array(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let v = resource_value(i, item)?;
+                i.temp_roots.push(v.clone());
+                values.push(v);
+            }
+            let a = list(i, &values, true)?;
+            i.temp_roots.push(Value::Object(a));
+            Value::Object(a)
+        }
+        Res::Object(props) => {
+            i.reserve_heap(OBJECT_BYTES)?;
+            let o = i.new_object();
+            i.temp_roots.push(Value::Object(o));
+            for (name, v) in props {
+                let v = resource_value(i, v)?;
+                set_open(i, o, name, v)?;
+            }
+            Value::Object(o)
+        }
+        Res::Control(_) => return Err(i.type_error("a control is not a value")),
+    })
+}
+
+/// Adds the control `spec` describes to the container `parent`, as `add` does, with the controls
+/// and properties it lists.
+fn add_resource(i: &mut Interp, parent: ObjId, spec: &Spec) -> JsResult<Value> {
+    let creation = creation_properties(i, spec)?;
+    // `add` reads a slider's and a progress bar's later arguments as numbers; their creation
+    // properties are set after `add` makes them.
+    let class = spec.class.to_lowercase();
+    let numeric = matches!(class.as_str(), "slider" | "progressbar");
+    // A list's `items` gives its item texts, as `add`'s third argument does.
+    let list_kind = matches!(class.as_str(), "dropdownlist" | "listbox");
+    let items = match spec.props.iter().rev().find(|(name, _)| name == "items") {
+        // Only an array is item texts; `add` would read an object third as creation properties.
+        Some((_, Res::Null)) if list_kind => Value::Undefined,
+        Some((_, v)) if list_kind && !matches!(v, Res::Array(_)) => {
+            return Err(i.type_error("items: give a list's items as an array"));
+        }
+        Some((_, v)) if list_kind => {
+            let v = resource_value(i, v)?;
+            i.temp_roots.push(v.clone());
+            v
+        }
+        _ => Value::Undefined,
+    };
+    let args = if numeric { vec![Value::str(&spec.class)] } else { vec![Value::str(&spec.class), Value::Undefined, items, creation.clone()] };
+    let c = add(i, Value::Object(parent), &args, false)?;
+    i.temp_roots.push(c.clone());
+    let Some(o) = c.as_object() else { return Err(Abrupt::Internal("add gave no control".into())) };
+    if numeric && creation.as_object().is_some() {
+        set_open(i, o, "properties", creation.clone())?;
+        let name = i.get_value(&creation, &key("name"))?;
+        let name = text_arg(i, &name)?;
+        set_open(i, o, "name", name)?;
+        let alignment = i.get_value(&creation, &key("alignment"))?;
+        if !matches!(alignment, Value::Undefined) {
+            set_open(i, o, "alignment", alignment)?;
+        }
+    }
+    apply_resource(i, o, spec, list_kind)?;
+    Ok(c)
+}
+
+/// Sets the properties `spec` lists on the element `o`, in order, leaving out `properties`, and
+/// `items` for a list (`list`): a control is added to `o` and assigned to `o`'s property of that
+/// name, and any other value is assigned to the property of its name.
+fn apply_resource(i: &mut Interp, o: ObjId, spec: &Spec, list: bool) -> JsResult<()> {
+    for (name, v) in &spec.props {
+        if name == "properties" || (list && name == "items") {
+            continue;
+        }
+        let value = match v {
+            Res::Control(child) => add_resource(i, o, child)?,
+            v => resource_value(i, v)?,
+        };
+        i.temp_roots.push(value.clone());
+        i.put(o, key(name), value, true)?;
+    }
+    Ok(())
 }
 
 fn number_arg(i: &mut Interp, v: &Value, what: &str) -> JsResult<f64> {
@@ -519,8 +703,12 @@ fn add(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> 
     if !is_container(&kind) {
         return Err(error(i, &format!("add: a {kind} holds no controls")));
     }
-    if ty.contains('{') {
-        return Err(error(i, "add: resource specifications are not available yet; add each control by its type"));
+    if is_resource(&ty) {
+        let spec = resource(i, &ty, "add")?;
+        let mark = i.temp_roots.len();
+        let r = add_resource(i, o, &spec);
+        i.temp_roots.truncate(mark);
+        return r;
     }
     let ty = ty.to_lowercase();
     if LATER.contains(&ty.as_str()) {
@@ -588,7 +776,7 @@ fn add(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> 
             }
             "dropdownlist" | "listbox" => {
                 let kept = list(i, &[], false)?;
-                set_slot(i, c, ITEMS, Value::Object(kept))?;
+                set_items(i, c, kept)?;
                 set_slot(i, c, SELECTION, Value::Number(-1.0))?;
                 let items = list(i, &[], true)?;
                 set_open(i, c, "items", Value::Object(items))?;
@@ -610,20 +798,25 @@ fn add(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> 
                     if length > MAX_ITEMS.saturating_sub(number_slot(i, win, ITEM_COUNT)? as usize) {
                         return Err(range(i, &format!("add: a dialog's lists hold at most {MAX_ITEMS} items in all")));
                     }
-                    let values = list_values(i, a)?;
-                    i.temp_roots.extend(values.iter().cloned());
-                    for item in &values {
-                        let text = text_arg(i, item)?;
-                        new_item(i, c, text)?;
-                        staged += 1;
+                    // Each item is read as a script reads it, so an index getter gives its value.
+                    let mut texts = Vec::with_capacity(length);
+                    for n in 0..length {
+                        let n = u32::try_from(n).map_err(|_| Abrupt::Internal("a list is too long".into()))?;
+                        let item = i.get_value(&Value::Object(a), &index_key(n))?;
+                        i.temp_roots.push(item.clone());
+                        let text = text_arg(i, &item)?;
+                        i.temp_roots.push(text.clone());
+                        texts.push(text);
                     }
+                    staged = new_items(i, c, &texts)?;
                 }
                 _ => return Err(i.type_error("add: give a list's items as an array")),
             }
         }
         // A getter or a conversion above may have added controls or items itself, or removed the
-        // container from its dialog.
-        window_of(i, o, "add")?;
+        // container from its dialog. An object made to look like a container is not in the dialog,
+        // so it charges nothing to the dialog's controls.
+        window_in(i, o, "add")?;
         let count = number_slot(i, win, COUNT)?;
         if count as usize >= MAX_CONTROLS {
             return Err(range(i, &format!("add: a dialog can hold at most {MAX_CONTROLS} controls")));
@@ -632,9 +825,8 @@ fn add(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> 
         if items as usize + staged > MAX_ITEMS {
             return Err(range(i, &format!("add: a dialog's lists hold at most {MAX_ITEMS} items in all")));
         }
-        append(i, o, KIDS, "children", Value::Object(c))?;
-        set_slot(i, win, COUNT, Value::Number(count + 1.0))?;
-        set_slot(i, win, ITEM_COUNT, Value::Number(items + staged as f64))?;
+        let counts = vec![(win, COUNT, Value::Number(count + 1.0), 0), (win, ITEM_COUNT, Value::Number(items + staged as f64), 0)];
+        append(i, o, KIDS, "children", Value::Object(c), counts)?;
         // The host's copy of a shown palette keeps each control's place in the list, which events
         // name it by.
         update_palette(i, win)?;
@@ -649,19 +841,17 @@ fn add_item(i: &mut Interp, o: ObjId, text: &Value) -> JsResult<Value> {
     // The conversion runs first: it may add or remove items itself.
     let text = text_arg(i, text)?;
     i.rooted(std::slice::from_ref(&text), |i| {
-        let win = window_of(i, o, "add")?;
+        let win = window_in(i, o, "add")?;
         let count = number_slot(i, win, ITEM_COUNT)?;
         if count as usize >= MAX_ITEMS {
             return Err(range(i, &format!("add: a dialog's lists hold at most {MAX_ITEMS} items in all")));
         }
-        let item = new_item(i, o, text.clone())?;
-        i.rooted(std::slice::from_ref(&item), |i| set_slot(i, win, ITEM_COUNT, Value::Number(count + 1.0)))?;
-        Ok(item)
+        new_item(i, o, text.clone(), vec![(win, ITEM_COUNT, Value::Number(count + 1.0), 0)])
     })
 }
 
-/// Adds an item with `text` to the end of the list `o`, without counting it in the dialog's items.
-fn new_item(i: &mut Interp, o: ObjId, text: Value) -> JsResult<Value> {
+/// Adds an item with `text` to the end of the list `o`, making the writes in `more` with it.
+fn new_item(i: &mut Interp, o: ObjId, text: Value, more: Vec<Write<'_>>) -> JsResult<Value> {
     let proto = classes(i)?.item_proto;
     i.rooted(std::slice::from_ref(&text), |i| {
         i.reserve_heap(OBJECT_BYTES.saturating_add(PROP_BYTES.saturating_mul(4)))?;
@@ -669,11 +859,38 @@ fn new_item(i: &mut Interp, o: ObjId, text: Value) -> JsResult<Value> {
         i.rooted(&[Value::Object(item)], |i| {
             set_slot(i, item, LIST, Value::Object(o))?;
             set_open(i, item, "text", text.clone())?;
-            append(i, o, ITEMS, "items", Value::Object(item))?;
-            bump_revision(i, o)?;
+            let mut more = more;
+            more.push((o, REVISION, Value::Number(number_slot(i, o, REVISION)? + 1.0), 0));
+            append(i, o, ITEMS, "items", Value::Object(item), more)?;
             Ok(Value::Object(item))
         })
     })
+}
+
+/// Gives the new list `o`, which has no items yet, an item for each of `texts`, building its
+/// arrays of items once, without counting them in the dialog's items. → how many were added.
+fn new_items(i: &mut Interp, o: ObjId, texts: &[Value]) -> JsResult<usize> {
+    let proto = classes(i)?.item_proto;
+    let mark = i.temp_roots.len();
+    let r = (|| {
+        let mut items = Vec::with_capacity(texts.len());
+        for text in texts {
+            i.reserve_heap(OBJECT_BYTES.saturating_add(PROP_BYTES.saturating_mul(4)))?;
+            let item = i.heap.alloc_object(Object::new(Class::Ordinary, Some(proto)));
+            i.temp_roots.push(Value::Object(item));
+            set_slot(i, item, LIST, Value::Object(o))?;
+            set_open(i, item, "text", text.clone())?;
+            items.push(Value::Object(item));
+        }
+        let kept = list(i, &items, false)?;
+        i.temp_roots.push(Value::Object(kept));
+        set_items(i, o, kept)?;
+        let copy = list(i, &items, true)?;
+        set_open(i, o, "items", Value::Object(copy))?;
+        Ok(items.len())
+    })();
+    i.temp_roots.truncate(mark);
+    r
 }
 
 fn list_of(i: &mut Interp, this: &Value, what: &str) -> JsResult<ObjId> {
@@ -762,20 +979,18 @@ fn remove_all(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Val
     let win = window_in(i, o, "removeAll")?;
     let n = items_of(i, o)?.len() as f64;
     let count = number_slot(i, win, ITEM_COUNT)?;
-    set_slot(i, win, ITEM_COUNT, Value::Number((count - n).max(0.0)))?;
-    let kept = list(i, &[], false)?;
-    set_slot(i, o, ITEMS, Value::Object(kept))?;
-    let items = list(i, &[], true)?;
-    set_open(i, o, "items", Value::Object(items))?;
-    set_slot(i, o, SELECTION, Value::Number(-1.0))?;
-    bump_revision(i, o)?;
+    // Both empty arrays are made before the first write, so a run that ends here leaves the list
+    // and the dialog's count of items as they were.
+    let kept = Value::Object(list(i, &[], false)?);
+    i.rooted(std::slice::from_ref(&kept), |i| {
+        let items = Value::Object(list(i, &[], true)?);
+        let mut writes = vec![(win, ITEM_COUNT, Value::Number((count - n).max(0.0)), 0)];
+        writes.extend(item_writes(i, o, kept.clone(), items)?);
+        writes.push((o, SELECTION, Value::Number(-1.0), 0));
+        writes.push((o, REVISION, Value::Number(number_slot(i, o, REVISION)? + 1.0), 0));
+        write_all(i, writes)
+    })?;
     Ok(Value::Undefined)
-}
-
-/// Counts a change of the list `o`'s items ([`REVISION`]).
-fn bump_revision(i: &mut Interp, o: ObjId) -> JsResult<()> {
-    let r = number_slot(i, o, REVISION)?;
-    set_slot(i, o, REVISION, Value::Number(r + 1.0))
 }
 
 fn kids_of(i: &Interp, o: ObjId) -> JsResult<Vec<Value>> {
@@ -789,17 +1004,50 @@ fn kids_of(i: &Interp, o: ObjId) -> JsResult<Vec<Value>> {
 fn find_element(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let (o, _) = element(i, &this, "findElement")?;
     let want = i.to_str(&arg(args, 0))?;
-    let mut stack: Vec<Value> = kids_of(i, o)?.into_iter().rev().collect();
-    while let Some(v) = stack.pop() {
-        i.use_fuel()?;
-        let Some(c) = v.as_object() else { continue };
-        let name = i.get_value(&v, &key("name"))?;
-        if matches!(&name, Value::String(s) if *s == want) {
-            return Ok(v);
+    let mark = i.temp_roots.len();
+    let r = (|| {
+        // The controls still to look at stay rooted while a `name` getter runs, and each one is
+        // looked at only while the element still holds it.
+        let mut stack: Vec<Value> = kids_of(i, o)?.into_iter().rev().collect();
+        i.temp_roots.extend(stack.iter().cloned());
+        while let Some(v) = stack.pop() {
+            i.use_fuel()?;
+            let Some(c) = v.as_object() else { continue };
+            if !holds(i, o, c)? {
+                continue;
+            }
+            let name = i.get_value(&v, &key("name"))?;
+            if !holds(i, o, c)? {
+                continue;
+            }
+            if matches!(&name, Value::String(s) if *s == want) {
+                return Ok(v);
+            }
+            let kids = kids_of(i, c)?;
+            i.temp_roots.extend(kids.iter().cloned());
+            stack.extend(kids.into_iter().rev());
         }
-        stack.extend(kids_of(i, c)?.into_iter().rev());
+        Ok(Value::Null)
+    })();
+    i.temp_roots.truncate(mark);
+    r
+}
+
+/// Does the element `top` hold the control `c`: does each container from `c`'s up to `top` hold
+/// the one below?
+fn holds(i: &Interp, top: ObjId, c: ObjId) -> JsResult<bool> {
+    let mut at = c;
+    for _ in 0..=MAX_DEPTH {
+        let Some(p) = object_slot(i, at, PARENT)? else { return Ok(false) };
+        if !kids_of(i, p)?.iter().any(|k| same(k, &Value::Object(at))) {
+            return Ok(false);
+        }
+        if p == top {
+            return Ok(true);
+        }
+        at = p;
     }
-    Ok(Value::Null)
+    Ok(false)
 }
 
 /// Calls the element's handler `name` when it has one. → its result, or `None` without one.
@@ -855,17 +1103,26 @@ fn radio_set(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<V
     Ok(Value::Undefined)
 }
 
-/// The listeners registered on `o`: each event type, handler and capture flag.
-fn listeners_of(i: &Interp, o: ObjId) -> JsResult<Vec<(Value, Value, bool)>> {
+/// A listener registered on an element: its event type, handler, capture flag and registration
+/// number.
+type Listener = (Value, Value, bool, f64);
+
+/// The listeners registered on `o`, in the order they were added.
+fn listeners_of(i: &Interp, o: ObjId) -> JsResult<Vec<Listener>> {
     let flat = match object_slot(i, o, LISTENERS)? {
         Some(a) => list_values(i, a)?,
         None => Vec::new(),
     };
-    Ok(flat.as_chunks::<3>().0.iter().map(|[t, f, c]| (t.clone(), f.clone(), c.truthy())).collect())
+    Ok(flat
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|[t, f, c, n]| (t.clone(), f.clone(), c.truthy(), if let Value::Number(n) = n { *n } else { 0.0 }))
+        .collect())
 }
 
-fn set_listeners(i: &mut Interp, o: ObjId, all: &[(Value, Value, bool)]) -> JsResult<()> {
-    let flat: Vec<Value> = all.iter().flat_map(|(t, f, c)| [t.clone(), f.clone(), Value::Bool(*c)]).collect();
+fn set_listeners(i: &mut Interp, o: ObjId, all: &[Listener]) -> JsResult<()> {
+    let flat: Vec<Value> = all.iter().flat_map(|(t, f, c, n)| [t.clone(), f.clone(), Value::Bool(*c), Value::Number(*n)]).collect();
     i.rooted(&flat.clone(), |i| {
         let kept = list(i, &flat, false)?;
         set_slot(i, o, LISTENERS, Value::Object(kept))
@@ -902,11 +1159,15 @@ fn add_event_listener(i: &mut Interp, this: Value, args: &[Value], _: bool) -> J
     }
     let capture = arg(args, 2).truthy();
     let mut all = listeners_of(i, o)?;
-    if !all.iter().any(|(t, g, c)| is_type(t, ty) && same(g, &f) && *c == capture) {
+    if !all.iter().any(|(t, g, c, _)| is_type(t, ty) && same(g, &f) && *c == capture) {
         if all.len() >= MAX_LISTENERS {
             return Err(range(i, &format!("addEventListener: a window or control takes at most {MAX_LISTENERS} listeners")));
         }
-        all.push((Value::str(ty), f, capture));
+        // A listener removed and added again is a new registration, which an event already
+        // running does not reach.
+        let n = number_slot(i, o, REGISTERED)? + 1.0;
+        set_slot(i, o, REGISTERED, Value::Number(n))?;
+        all.push((Value::str(ty), f, capture, n));
         set_listeners(i, o, &all)?;
     }
     Ok(Value::Undefined)
@@ -920,7 +1181,7 @@ fn remove_event_listener(i: &mut Interp, this: Value, args: &[Value], _: bool) -
     let capture = arg(args, 2).truthy();
     let mut all = listeners_of(i, o)?;
     let before = all.len();
-    all.retain(|(t, g, c)| !(is_type(t, ty) && same(g, &f) && *c == capture));
+    all.retain(|(t, g, c, _)| !(is_type(t, ty) && same(g, &f) && *c == capture));
     if all.len() != before {
         set_listeners(i, o, &all)?;
     }
@@ -939,15 +1200,16 @@ fn event_stop(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Val
 }
 
 /// Runs the listeners for `ty` on `at` (only those for `capture` unless it is `None`), with `event`,
-/// in the order they were added. A listener that an earlier one removed does not run, and none
-/// runs once the palette of `taker` no longer takes the event. → whether it had any; `None` when
-/// the palette stopped taking the event.
-fn run_listeners(i: &mut Interp, at: ObjId, ty: &str, capture: Option<bool>, (event, phase): (ObjId, f64), taker: Taker) -> JsResult<Option<bool>> {
-    let wanted = |i: &Interp| -> JsResult<Vec<(Value, bool)>> {
+/// in the order they were added. A listener that an earlier one removed does not run, even when
+/// it was added again, and neither does one registered after `cutoff`, the last registration on
+/// `at` when the event started. None runs once the palette of `taker` no longer takes the event.
+/// → whether it had any; `None` when the palette stopped taking the event.
+fn run_listeners(i: &mut Interp, at: ObjId, ty: &str, capture: Option<bool>, (event, phase, cutoff): (ObjId, f64, f64), taker: Taker) -> JsResult<Option<bool>> {
+    let wanted = |i: &Interp| -> JsResult<Vec<(Value, f64)>> {
         Ok(listeners_of(i, at)?
             .into_iter()
-            .filter(|(t, _, c)| is_type(t, ty) && capture.is_none_or(|want| *c == want))
-            .map(|(_, f, c)| (f, c))
+            .filter(|(t, _, c, n)| is_type(t, ty) && capture.is_none_or(|want| *c == want) && *n <= cutoff)
+            .map(|(_, f, _, n)| (f, n))
             .collect())
     };
     let first = wanted(i)?;
@@ -958,8 +1220,8 @@ fn run_listeners(i: &mut Interp, at: ObjId, ty: &str, capture: Option<bool>, (ev
     i.rooted(&functions, |i| {
         set_open(i, event, "currentTarget", Value::Object(at))?;
         set_open(i, event, "eventPhase", Value::Number(phase))?;
-        for (f, c) in &first {
-            if !wanted(i)?.iter().any(|(g, d)| same(g, f) && d == c) {
+        for (f, n) in &first {
+            if !wanted(i)?.iter().any(|(_, m)| m == n) {
                 continue;
             }
             if !takes(i, taker)? {
@@ -1046,11 +1308,15 @@ fn run_event(i: &mut Interp, event: ObjId, target: ObjId, above: &[ObjId], ty: &
         set_open(i, event, "cancelable", Value::Bool(false))?;
         set_open(i, event, "detail", Value::Number(if ty == "click" { 1.0 } else { 0.0 }))?;
         let stopped = |i: &Interp| -> JsResult<bool> { Ok(slot(i, event, STOPPED)?.truthy()) };
-        for p in above.iter().rev() {
+        // A listener registered once the event started does not hear it, in any phase.
+        let cutoff = |i: &Interp, o: ObjId| number_slot(i, o, REGISTERED);
+        let target_cutoff = cutoff(i, target)?;
+        let cutoffs = above.iter().map(|p| cutoff(i, *p)).collect::<JsResult<Vec<f64>>>()?;
+        for (p, n) in above.iter().zip(&cutoffs).rev() {
             if !containers_above(i, target)?.contains(p) {
                 continue;
             }
-            if run_listeners(i, *p, ty, Some(true), (event, 1.0), taker)?.is_none() {
+            if run_listeners(i, *p, ty, Some(true), (event, 1.0, *n), taker)?.is_none() {
                 return Ok(None);
             }
             if stopped(i)? {
@@ -1072,13 +1338,13 @@ fn run_event(i: &mut Interp, event: ObjId, target: ObjId, above: &[ObjId], ty: &
         if !takes(i, taker)? {
             return Ok(None);
         }
-        let Some(heard) = run_listeners(i, target, ty, None, (event, 2.0), taker)? else { return Ok(None) };
+        let Some(heard) = run_listeners(i, target, ty, None, (event, 2.0, target_cutoff), taker)? else { return Ok(None) };
         if bubbles && !stopped(i)? {
-            for p in above {
+            for (p, n) in above.iter().zip(&cutoffs) {
                 if !containers_above(i, target)?.contains(p) {
                     continue;
                 }
-                if run_listeners(i, *p, ty, Some(false), (event, 3.0), taker)?.is_none() {
+                if run_listeners(i, *p, ty, Some(false), (event, 3.0, *n), taker)?.is_none() {
                     return Ok(None);
                 }
                 if stopped(i)? {
@@ -1176,14 +1442,15 @@ fn own_kids(i: &Interp, o: ObjId) -> JsResult<Vec<Value>> {
     Ok(own)
 }
 
-/// The controls in `c` and in the containers it holds, `c` included, and their list items.
-fn subtree_counts(i: &mut Interp, c: &Value) -> JsResult<(f64, f64)> {
-    let (mut controls, mut items) = (0.0, 0.0);
+/// The controls in `c` and in the containers it holds, `c` included, and the number of their list
+/// items.
+fn subtree(i: &mut Interp, c: &Value) -> JsResult<(Vec<ObjId>, f64)> {
+    let (mut controls, mut items) = (Vec::new(), 0.0);
     let mut stack = vec![c.clone()];
     while let Some(v) = stack.pop() {
         i.use_fuel()?;
         let Some(o) = v.as_object() else { continue };
-        controls += 1.0;
+        controls.push(o);
         items += items_of(i, o)?.len() as f64;
         stack.extend(own_kids(i, o)?);
     }
@@ -1206,20 +1473,25 @@ fn remove(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Valu
         let win = window_in(i, o, "remove")?;
         let Some(at) = at else { return Ok(Value::Undefined) };
         items.remove(at);
-        i.rooted(&items.clone(), |i| {
-            let kept = list(i, &items, false)?;
-            set_slot(i, o, ITEMS, Value::Object(kept))?;
-            let copy = list(i, &items, true)?;
-            set_open(i, o, "items", Value::Object(copy))
-        })?;
         let count = number_slot(i, win, ITEM_COUNT)?;
-        set_slot(i, win, ITEM_COUNT, Value::Number((count - 1.0).max(0.0)))?;
-        match selection_index(i, o)? {
-            Some(n) if n == at => set_slot(i, o, SELECTION, Value::Number(-1.0))?,
-            Some(n) if n > at => set_slot(i, o, SELECTION, Value::Number((n - 1) as f64))?,
-            _ => {}
-        }
-        bump_revision(i, o)?;
+        let selection = match selection_index(i, o)? {
+            Some(n) if n == at => Some(-1.0),
+            Some(n) if n > at => Some((n - 1) as f64),
+            _ => None,
+        };
+        // Both arrays are made before the first write, so a run that ends here leaves the list,
+        // its selection and the dialog's count of items as they were.
+        i.rooted(&items.clone(), |i| {
+            let kept = Value::Object(list(i, &items, false)?);
+            i.rooted(std::slice::from_ref(&kept), |i| {
+                let copy = Value::Object(list(i, &items, true)?);
+                let mut writes = item_writes(i, o, kept.clone(), copy)?.to_vec();
+                writes.push((win, ITEM_COUNT, Value::Number((count - 1.0).max(0.0)), 0));
+                writes.extend(selection.map(|n| (o, SELECTION, Value::Number(n), 0)));
+                writes.push((o, REVISION, Value::Number(number_slot(i, o, REVISION)? + 1.0), 0));
+                write_all(i, writes)
+            })
+        })?;
         update_palette(i, win)?;
         return Ok(Value::Undefined);
     }
@@ -1238,19 +1510,41 @@ fn remove(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Valu
         return Err(i.type_error("remove: this is not a ScriptUI window or control"));
     }
     let gone = kids.remove(at);
-    i.rooted(std::slice::from_ref(&gone), |i| {
-        i.rooted(&kids.clone(), |i| {
-            let kept = list(i, &kids, false)?;
-            set_slot(i, o, KIDS, Value::Object(kept))?;
-            let copy = list(i, &kids, true)?;
-            set_open(i, o, "children", Value::Object(copy))
-        })?;
-        let (controls, items) = subtree_counts(i, &gone)?;
-        let count = number_slot(i, win, COUNT)?;
-        set_slot(i, win, COUNT, Value::Number((count - controls).max(0.0)))?;
-        let total = number_slot(i, win, ITEM_COUNT)?;
-        set_slot(i, win, ITEM_COUNT, Value::Number((total - items).max(0.0)))?;
-        detach(i, &gone)
+    let Some(root) = gone.as_object() else { return Ok(Value::Undefined) };
+    let mut keep = kids.clone();
+    keep.push(gone);
+    i.rooted(&keep, |i| {
+        // Everything that can fail runs before the first change, so a run that ends here (out of
+        // fuel or memory) leaves the container, the dialog's counts and the control as they were.
+        let (controls, items) = subtree(i, &keep[keep.len() - 1])?;
+        let kept = Value::Object(list(i, &kids, false)?);
+        i.rooted(std::slice::from_ref(&kept), |i| {
+            let copy = Value::Object(list(i, &kids, true)?);
+            i.rooted(std::slice::from_ref(&copy), |i| {
+                let count = number_slot(i, win, COUNT)?;
+                let total = number_slot(i, win, ITEM_COUNT)?;
+                let mut writes = vec![
+                    (o, KIDS, kept.clone(), 0),
+                    (o, "children", copy.clone(), OPEN),
+                    (win, COUNT, Value::Number((count - controls.len() as f64).max(0.0)), 0),
+                    (win, ITEM_COUNT, Value::Number((total - items).max(0.0)), 0),
+                ];
+                writes.extend(detached(root, &controls));
+                // The heap grows only by the properties a write adds, so the room for them is
+                // checked once, before the first write.
+                let mut growth = 0;
+                for (at, name, _, _) in &writes {
+                    if !i.object(*at)?.props.contains(&key(name)) {
+                        growth += PROP_BYTES + string_bytes(name.len());
+                    }
+                }
+                i.reserve_heap(growth)?;
+                for (at, name, value, flags) in writes {
+                    i.define(at, key(name), Prop::Data { value, flags })?;
+                }
+                Ok(())
+            })
+        })
     })?;
     // The host's copy of a shown palette keeps each control's place in the list, which events name
     // it by.
@@ -1258,21 +1552,18 @@ fn remove(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Valu
     Ok(Value::Undefined)
 }
 
-/// Takes the control `c`, removed from its container, out of the dialog: it has no container,
-/// and neither it nor the controls it holds belong to the dialog any longer, so their `window` is
-/// `null`.
-fn detach(i: &mut Interp, c: &Value) -> JsResult<()> {
-    let Some(root) = c.as_object() else { return Ok(()) };
-    let mut stack = vec![c.clone()];
-    while let Some(v) = stack.pop() {
-        i.use_fuel()?;
-        let Some(o) = v.as_object() else { continue };
-        stack.extend(own_kids(i, o)?);
-        set_slot(i, o, WINDOW, Value::Null)?;
-        set_open(i, o, "window", Value::Null)?;
+/// The writes that take the control `root`, removed from its container, out of the dialog: it has
+/// no container, and neither it nor `controls`, the controls it holds, belong to the dialog any
+/// longer, so their `window` is `null`.
+fn detached(root: ObjId, controls: &[ObjId]) -> Vec<(ObjId, &'static str, Value, u8)> {
+    let mut writes = Vec::with_capacity(2 * controls.len() + 2);
+    for &o in controls {
+        writes.push((o, WINDOW, Value::Null, 0));
+        writes.push((o, "window", Value::Null, OPEN));
     }
-    set_slot(i, root, PARENT, Value::Null)?;
-    set_open(i, root, "parent", Value::Null)
+    writes.push((root, PARENT, Value::Null, 0));
+    writes.push((root, "parent", Value::Null, OPEN));
+    writes
 }
 
 fn control_show(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
@@ -1309,7 +1600,7 @@ fn close(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value
     };
     if palette {
         close_palette(i, o)?;
-    } else if classes(i)?.showing == Some(o) && !slot(i, o, IN_CLOSE)?.truthy() {
+    } else if classes(i)?.showing == Some(o) {
         set_slot(i, o, CLOSING, Value::Number(result))?;
     }
     Ok(Value::Undefined)
@@ -1622,7 +1913,13 @@ fn show(i: &mut Interp, this: Value, _: &[Value]) -> JsResult<Pause> {
             return Err(e);
         }
     };
-    let open = host_fn(i, "open")?;
+    let open = match host_fn(i, "open") {
+        Ok(open) => open,
+        Err(e) => {
+            set_showing(i, None);
+            return Err(e);
+        }
+    };
     Ok(Pause {
         host: open,
         args: vec![desc],
@@ -1653,13 +1950,18 @@ fn finish(i: &mut Interp, win: ObjId, result: f64) -> JsResult<Value> {
     Ok(Value::Number(result))
 }
 
-/// Runs `onClose`, during which a `close()` of the same window does nothing. → false when it
-/// returned `false`.
+/// Runs `onClose`, during which a `close()` of the same palette does nothing. → false when it
+/// returned `false`. A `close()` of a dialog that `onClose` calls belongs to the close it decides
+/// on, so after `false` the dialog waits for the next event.
 fn may_close(i: &mut Interp, win: ObjId) -> JsResult<bool> {
     set_slot(i, win, IN_CLOSE, Value::Bool(true))?;
     let ran = handler(i, win, "onClose");
     set_slot(i, win, IN_CLOSE, Value::Undefined)?;
-    Ok(!matches!(ran?, Some(Value::Bool(false))))
+    let closes = !matches!(ran?, Some(Value::Bool(false)));
+    if !closes {
+        set_slot(i, win, CLOSING, Value::Undefined)?;
+    }
+    Ok(closes)
 }
 
 /// Closes the dialog when a handler asked to, or asks the host's `wait` what happens next.
@@ -1674,6 +1976,10 @@ fn next(i: &mut Interp, win: ObjId) -> JsResult<Value> {
             continue;
         }
         let (desc, nodes, def, cancel, lists) = describe(i, win)?;
+        // A getter that `describe` ran may have closed the dialog.
+        if matches!(slot(i, win, CLOSING)?, Value::Number(_)) {
+            continue;
+        }
         let wait = host_fn(i, "wait")?;
         i.again = Some(Pause {
             host: wait,
@@ -1689,8 +1995,16 @@ fn next(i: &mut Interp, win: ObjId) -> JsResult<Value> {
 /// Runs `r`; when it fails, the dialog is no longer showing.
 fn guarded(i: &mut Interp, keep: &[Value], r: impl FnOnce(&mut Interp) -> JsResult<Value>) -> JsResult<Value> {
     let v = r(i);
-    if v.is_err() {
+    if let Err(e) = &v {
+        // The thrown value stays kept from collection while `failed` runs.
+        let thrown = match e {
+            Abrupt::Throw(t) => vec![t.clone()],
+            _ => Vec::new(),
+        };
+        let mark = i.temp_roots.len();
+        i.temp_roots.extend(thrown);
         failed(i, keep);
+        i.temp_roots.truncate(mark);
     }
     v
 }
@@ -1945,8 +2259,9 @@ fn margins(i: &mut Interp, v: &Value) -> JsResult<Data> {
 /// The dialog's description: its elements in order, each after the container that holds it, as
 /// [`Data`] for the host's `open` and `wait`, with the elements in that order, and the indices of
 /// its default and cancel elements (-1 for none), and each element's array of list items as it
-/// was described (`undefined` for an element that is not a list). When a getter changes a list
-/// after it was read, the dialog is read again once; a list that changes again throws an `Error`.
+/// was described (`undefined` for an element that is not a list). When a getter changes a list or
+/// a list item's text, or adds or removes a control, after it was read, the dialog is read again
+/// once; a dialog that changes again throws an `Error`.
 fn describe(i: &mut Interp, win: ObjId) -> JsResult<Described> {
     for _ in 0..2 {
         let mark = i.temp_roots.len();
@@ -1956,16 +2271,38 @@ fn describe(i: &mut Interp, win: ObjId) -> JsResult<Described> {
             return Ok(d);
         }
     }
-    Err(error(i, "show: a list's items changed while the dialog was read"))
+    Err(error(i, "show: a list's items or a container's controls changed while the dialog was read"))
 }
 
 /// A description, the elements in its order, the default and cancel elements, and the lists' items.
 type Described = (Value, ObjId, f64, f64, ObjId);
 
-/// Has each list in `order` the array of items it had when it was described?
-fn lists_unchanged(i: &Interp, order: &[(ObjId, String, f64)], snapshot: &[Value]) -> JsResult<bool> {
-    for ((o, ..), kept) in order.iter().zip(snapshot) {
-        if !matches!(kept, Value::Undefined) && !same(&slot(i, *o, ITEMS)?, kept) {
+/// Has each list in `order` the array of items and the selection it had when it was described?
+fn lists_unchanged(i: &Interp, order: &[(ObjId, String, f64)], snapshot: &[Value], selections: &[f64]) -> JsResult<bool> {
+    for (((o, ..), kept), sel) in order.iter().zip(snapshot).zip(selections) {
+        if !matches!(kept, Value::Undefined) && (!same(&slot(i, *o, ITEMS)?, kept) || number_slot(i, *o, SELECTION)? != *sel) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Has each list item in `texts` the text it had when it was read?
+fn texts_unchanged(i: &Interp, texts: &[(ObjId, Value)]) -> JsResult<bool> {
+    for (item, read) in texts {
+        match i.get_own_property(*item, &key("text"))? {
+            Some(Prop::Data { value, .. }) if crate::interp::same_value(&value, read) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// Has each element in `order` the array of controls it had when the dialog was read?
+fn tree_unchanged(i: &Interp, order: &[(ObjId, String, f64)], tree: &[Value]) -> JsResult<bool> {
+    for ((o, ..), kept) in order.iter().zip(tree) {
+        let now = slot(i, *o, KIDS)?;
+        if !(same(&now, kept) || matches!((&now, kept), (Value::Undefined, Value::Undefined))) {
             return Ok(false);
         }
     }
@@ -1974,6 +2311,7 @@ fn lists_unchanged(i: &Interp, order: &[(ObjId, String, f64)], snapshot: &[Value
 
 fn describe_rooted(i: &mut Interp, win: ObjId) -> JsResult<Option<Described>> {
     let mut order: Vec<(ObjId, String, f64)> = Vec::new();
+    let mut tree = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut stack: Vec<(Value, f64, usize)> = vec![(Value::Object(win), -1.0, 0)];
     while let Some((v, parent, depth)) = stack.pop() {
@@ -1990,6 +2328,11 @@ fn describe_rooted(i: &mut Interp, win: ObjId) -> JsResult<Option<Described>> {
         }
         let index = order.len() as f64;
         order.push((o, kind, parent));
+        // Each container's array of controls as it is read; a change to it means a later getter
+        // added or removed a control.
+        let held = slot(i, o, KIDS)?;
+        i.temp_roots.push(held.clone());
+        tree.push(held);
         for kid in kids_of(i, o)?.into_iter().rev() {
             stack.push((kid, index, depth + 1));
         }
@@ -2001,9 +2344,16 @@ fn describe_rooted(i: &mut Interp, win: ObjId) -> JsResult<Option<Described>> {
     let mut items_total = 0usize;
     // Each list's array of items as it is read; a change to it means a later getter changed the list.
     let mut snapshot = Vec::with_capacity(order.len());
+    // Each list's selection as it is read; a later getter may change it.
+    let mut selections = Vec::with_capacity(order.len());
+    // Whether each element, in `order`, is enabled and visible with the containers above it.
+    let mut live: Vec<(bool, bool)> = Vec::with_capacity(order.len());
+    // Each list item's own text as it was read.
+    let mut item_texts: Vec<(ObjId, Value)> = Vec::new();
     for (o, kind, parent) in &order {
         let o = *o;
         let mut listed = Value::Undefined;
+        let mut selected = -1.0;
         let name_v = get(i, o, "name")?;
         let name = text_of(i, &name_v, "a control's name")?;
         let text_v = get(i, o, "text")?;
@@ -2017,9 +2367,14 @@ fn describe_rooted(i: &mut Interp, win: ObjId) -> JsResult<Option<Described>> {
             ("name".into(), Data::String(name.clone())),
             ("text".into(), Data::String(text.clone())),
         ];
-        names.push((kind.clone(), name, text));
         let enabled = get(i, o, "enabled")?.truthy();
         let visible = get(i, o, "visible")?.truthy();
+        // A control is enabled and visible only while every container above it is.
+        let (above_enabled, above_visible) = if *parent >= 0.0 { live.get(*parent as usize).copied().unwrap_or((true, true)) } else { (true, true) };
+        live.push((enabled && above_enabled, visible && above_visible));
+        // Enter and Escape click a button found by its name or text only when it can be clicked.
+        let clickable = kind == "button" && enabled && visible && above_enabled && above_visible;
+        names.push((clickable, name, text));
         d.push(("enabled".into(), Data::Bool(enabled)));
         d.push(("visible".into(), Data::Bool(visible)));
         // A value a getter gives is kept from collection while its own properties are read.
@@ -2037,6 +2392,13 @@ fn describe_rooted(i: &mut Interp, win: ObjId) -> JsResult<Option<Described>> {
         }
         let a = get_kept(i, o, "alignment")?;
         d.push(("alignment".into(), alignment(i, &a)?));
+        // The characters a text field or static text reserves room for in its width.
+        if matches!(kind.as_str(), "edittext" | "statictext") {
+            let n = get(i, o, "characters")?;
+            if !matches!(n, Value::Undefined | Value::Null) {
+                d.push(("characters".into(), Data::Number(number_arg(i, &n, "show: a control's characters")?)));
+            }
+        }
         if is_container(kind) {
             let orientation = get(i, o, "orientation")?;
             d.push(("orientation".into(), Data::String(text_of(i, &orientation, "an orientation")?.to_lowercase())));
@@ -2062,6 +2424,10 @@ fn describe_rooted(i: &mut Interp, win: ObjId) -> JsResult<Option<Described>> {
                     Value::Object(_) => (i.get_value(&props, &key("multiline"))?.truthy(), i.get_value(&props, &key("readonly"))?.truthy()),
                     _ => (false, false),
                 };
+                // The dialog cannot hide what is typed, so a field meant to hide it is refused before it shows.
+                if props.as_object().is_some() && i.get_value(&props, &key("noecho"))?.truthy() {
+                    return Err(error(i, "show: an edit field that hides its text (noecho) is not available yet"));
+                }
                 d.push(("multiline".into(), Data::Bool(multiline)));
                 d.push(("readonly".into(), Data::Bool(readonly)));
             }
@@ -2077,9 +2443,19 @@ fn describe_rooted(i: &mut Interp, win: ObjId) -> JsResult<Option<Described>> {
                 let mut texts = Vec::with_capacity(items.len());
                 for item in &items {
                     let t = i.get_value(item, &key("text"))?;
+                    // The text as the item holds it; a later getter that changes it changes the list.
+                    if let Some(at) = item.as_object()
+                        && let Some(Prop::Data { value, .. }) = i.get_own_property(at, &key("text"))?
+                    {
+                        i.temp_roots.push(value.clone());
+                        item_texts.push((at, value));
+                    }
                     texts.push(Data::String(text_of(i, &t, "a list item's text")?));
                 }
                 d.push(("items".into(), Data::Array(texts)));
+                d.push(("itemsRevision".into(), Data::Number(number_slot(i, o, ITEMS_REV)?)));
+                // The item texts' getters ran above, so the selection is read after them.
+                selected = number_slot(i, o, SELECTION)?;
                 let sel = selection_index(i, o)?.filter(|n| *n < items.len());
                 d.push(("selection".into(), sel.map_or(Data::Null, |n| Data::Number(n as f64))));
                 d.push(("revision".into(), Data::Number(number_slot(i, o, REVISION)?)));
@@ -2088,6 +2464,7 @@ fn describe_rooted(i: &mut Interp, win: ObjId) -> JsResult<Option<Described>> {
         }
         nodes.push(Data::Object(d));
         snapshot.push(listed);
+        selections.push(selected);
     }
     let target = |i: &mut Interp, name: &str, word: &str| -> JsResult<f64> {
         let given = get(i, win, name)?;
@@ -2097,12 +2474,12 @@ fn describe_rooted(i: &mut Interp, win: ObjId) -> JsResult<Option<Described>> {
         if !matches!(given, Value::Undefined | Value::Null) {
             return Ok(-1.0);
         }
-        let button = |by_name: bool| names.iter().position(|(k, n, t)| k == "button" && (if by_name { n } else { t }).to_lowercase() == word);
+        let button = |by_name: bool| names.iter().position(|(c, n, t)| *c && (if by_name { n } else { t }).to_lowercase() == word);
         Ok(button(true).or_else(|| button(false)).map_or(-1.0, |n| n as f64))
     };
     let def = target(i, "defaultElement", "ok")?;
     let cancel = target(i, "cancelElement", "cancel")?;
-    if !lists_unchanged(i, &order, &snapshot)? {
+    if !lists_unchanged(i, &order, &snapshot, &selections)? || !tree_unchanged(i, &order, &tree)? || !texts_unchanged(i, &item_texts)? {
         return Ok(None);
     }
     let desc = Data::Object(vec![

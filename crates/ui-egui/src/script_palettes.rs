@@ -100,10 +100,22 @@ impl StackDialog for PaletteWindow {
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<()>> {
         let heading = script_window::heading(&self.palette.dialog);
         let PaletteWindow { palette, drafts, given, open } = self;
-        let mut events = Vec::new();
-        let shown = Dialog::new(heading).modeless().initial_focus(Initial::Keep).opened(Bind::bound(open)).show(ui, |ui, _| {
-            events = script_window::controls(ui, &palette.dialog, drafts, true).events;
-        });
+        let (palette, drafts_now) = (&*palette, &*drafts);
+        // The body can run twice in a pass (measure, then paint), so the last run's report is
+        // applied after the container.
+        let shown = Dialog::new(heading)
+            .modeless()
+            .initial_focus(Initial::Keep)
+            .opened(Bind::bound(open))
+            .show(ui, |ui, _| script_window::controls(ui, &palette.dialog, drafts_now, true));
+        let pass = shown.inner.unwrap_or_default();
+        for (id, draft) in pass.drafts {
+            match draft {
+                Some(text) => drafts.insert(id, text),
+                None => drafts.remove(&id),
+            };
+        }
+        let events = pass.events;
         given.extend(events.iter().filter_map(|e| script_window::queued(&palette.dialog, e)));
         // The close box gives the script the close; the palette stays open until the script closes
         // it.

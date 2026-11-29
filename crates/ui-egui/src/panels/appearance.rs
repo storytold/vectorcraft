@@ -30,10 +30,10 @@ use craft::ui::contract::{
     Bind, CollectionEvent, CollectionResponse, ColumnSpec, FieldLabelRole, ItemCx, ListDrag, MemoProps, PopupKind, Props as _, ReorderMove,
     ReorderRule, Show as _, ShowCollection as _, ShowContainer as _, SideLabel, ToggleColumn, Trigger, clicked,
 };
-use craft::ui::display::{Picture, Shade, Text};
+use craft::ui::display::{Elide, Picture, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
-use craft::ui::list::{List, ListRow, RowDragSpot, RowEvent, RowInk, ThumbAspect, ThumbSize, ThumbTarget, ToggleCell};
+use craft::ui::list::{List, ListRow, RowDragSpot, RowEvent, RowInk, ThumbAspect, ThumbSize, ThumbTarget, ToggleCell, TreeLeaves};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamRows};
 use craft::ui::patterns::presets::{
@@ -403,6 +403,9 @@ const SWATCH_COLUMNS: u16 = 12;
 const SWATCH_ROWS: u16 = 12;
 /// The width and height of a stroke row's profile picture, as its aspect.
 const PROFILE_ASPECT: (u16, u16) = (14, 5);
+/// The most characters of a stroke's notes that set the notes' column width on every fill and stroke row; longer notes
+/// are cut at the end and show whole in a tooltip.
+const NOTES_SAMPLE_CHARS: usize = 16;
 
 /// The eye column.
 const EYE: ColumnKey = ColumnKey::new("eye");
@@ -543,6 +546,9 @@ fn show_list(
     let mut list = List::new(tl!("Appearance"))
         .id(list_id)
         .tree(true)
+        // The top-level rows without a disclosure (Opacity, an object's effects) keep its column, so their labels
+        // start where the Stroke and Fill labels do.
+        .tree_leaves(TreeLeaves::Aligned)
         .columns(columns)
         .deletable(true)
         .selection(Bind::bound(selection))
@@ -806,7 +812,9 @@ fn object_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
     };
     let row = row.thumb(ThumbSize::Small, move |painter, rect| paint_preview::paint_rect(painter, rect, &fill));
     match cx.node.filter(|_| cx.mix.is_none()).zip(cx.app.session.active()) {
-        Some((n, st)) => row.part_drag(RowDragSpot::Thumb(ThumbTarget::First), PanelDrag::Appearance { document: st.uid, source: n.id }),
+        Some((n, st)) => {
+            row.part_drag(RowDragSpot::Thumb(ThumbTarget::First), PanelDrag::Appearance { document: st.uid, reverts: st.reverts, source: n.id })
+        }
         None => row,
     }
 }
@@ -825,21 +833,36 @@ fn item_row<'r>(cx: &'r RowCx<'_>, key: RowKey, i: usize) -> ListRow<'r> {
         link_output(cx.pass, key),
     );
     // The first trailing part added is the outermost: the profile closes the row, the swatch sits
-    // nearest the label.
-    if let AppearanceItem::Stroke(st) = it {
-        if let Some(points) = st.profile.as_ref().filter(|p| p.preset_id() != Some("uniform")).map(|p| p.points.clone()) {
-            let aspect = ThumbAspect::new(PROFILE_ASPECT.0, PROFILE_ASPECT.1);
-            let profile = Picture::painter(Label::Empty, aspect, move |painter, rect| stroke::paint_profile(painter, rect, Some(points.as_slice())));
+    // nearest the label. Every fill and stroke row of the stack takes the same room for the profile, the notes and the
+    // weight, kept empty where the row has none, so all their swatches stand in one column.
+    let (any_profile, widest_notes) = trailing_room(stack.map_or(&[], |ap| ap.items.as_slice()));
+    let stroke_layer = match it {
+        AppearanceItem::Stroke(st) => Some(st),
+        _ => None,
+    };
+    match stroke_layer.and_then(shown_profile) {
+        Some(points) => {
+            let profile =
+                Picture::painter(Label::Empty, profile_aspect(), move |painter, rect| stroke::paint_profile(painter, rect, Some(points.as_slice())));
             row = row.trailing_field(profile, |_| {});
         }
-        if let Some(notes) = stroke_notes(st) {
-            row = row.trailing_field(Text::new(notes).shade(Shade::Muted), |_| {});
-        }
+        None if any_profile => row = row.trailing_space(Picture::painter(Label::Empty, profile_aspect(), |_, _| {})),
+        None => {}
+    }
+    if let Some(widest) = widest_notes {
+        row = match stroke_layer.and_then(stroke_notes) {
+            Some(notes) => row.trailing_field(Text::new(notes).shade(Shade::Muted).sample(widest).elide(Elide::End), |_| {}),
+            None => row.trailing_space(Text::new(Label::Empty).shade(Shade::Muted).sample(widest)),
+        };
+    }
+    if let Some(st) = stroke_layer {
         let target = if new_art { WeightTarget::Shown } else { WeightTarget::Item(i) };
         let pass = cx.pass;
         row = row.trailing_field(stroke::weight_number(cx.app, Some(st.width)), move |out| {
             pass.borrow_mut().acts.push(Act::Weight(target, Box::new(out)))
         });
+    } else {
+        row = row.trailing_space(stroke::weight_number(cx.app, None));
     }
     let painted = if new_art { Painted::NewArt { fill } } else { Painted::Item(i) };
     let pass = cx.pass;
@@ -870,6 +893,31 @@ fn stroke_notes(st: &vectorcraft_doc::StrokeLayer) -> Option<String> {
     let dashed = st.dash.as_ref().is_some_and(|d| d.is_dashed()).then_some(tl!("Dashed"));
     let notes: Vec<&str> = st.brush.as_deref().into_iter().chain(dashed).collect();
     (!notes.is_empty()).then(|| notes.join(", "))
+}
+
+/// The points of a stroke's width profile, when it has one other than Uniform, which its row draws.
+fn shown_profile(st: &vectorcraft_doc::StrokeLayer) -> Option<Vec<(f64, f64, f64)>> {
+    st.profile.as_ref().filter(|p| p.preset_id() != Some("uniform")).map(|p| p.points.clone())
+}
+
+/// The shape of a stroke row's profile picture.
+fn profile_aspect() -> ThumbAspect {
+    ThumbAspect::new(PROFILE_ASPECT.0, PROFILE_ASPECT.1)
+}
+
+/// The trailing room every fill and stroke row of `items` keeps before its weight: whether a stroke there shows a
+/// profile, and the longest of the strokes' notes, up to [`NOTES_SAMPLE_CHARS`] characters, which sets the notes' width
+/// on every row.
+fn trailing_room(items: &[AppearanceItem]) -> (bool, Option<String>) {
+    let strokes = || {
+        items.iter().filter_map(|it| match it {
+            AppearanceItem::Stroke(st) => Some(st),
+            _ => None,
+        })
+    };
+    let any_profile = strokes().any(|st| shown_profile(st).is_some());
+    let widest = strokes().filter_map(stroke_notes).max_by_key(|notes| notes.chars().count());
+    (any_profile, widest.map(|notes| notes.chars().take(NOTES_SAMPLE_CHARS).collect()))
 }
 
 /// An Opacity row: of the object or, under it, of a fill/stroke. "Opacity:" opens the

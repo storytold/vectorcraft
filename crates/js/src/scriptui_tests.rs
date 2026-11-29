@@ -233,8 +233,10 @@ fn a_dialog_can_be_shown_again_after_it_closed() {
 fn types_that_are_not_available_yet_throw_errors_that_say_so() {
     for (source, want) in [
         ("new Window('window')", "Window: a window of type window is not available yet; use dialog or palette"),
+        ("new Window('window { b: Button {} }')", "Window: a window of type window is not available yet; use dialog or palette"),
         ("new Window('palette')", "Window: this host shows no palettes"),
-        ("new Window('dialog { b: Button {} }')", "Window: resource specifications are not available yet; build the dialog with add()"),
+        ("new Window('palette { b: Button {} }')", "Window: this host shows no palettes"),
+        ("new Window('dialog').add('p: TabbedPanel {}')", "add: the control type tabbedpanel is not available yet"),
         ("new Window('dialog').add('tabbedpanel')", "add: the control type tabbedpanel is not available yet"),
         ("new Window('dialog').add('wobble')", "add: there is no control type wobble"),
         ("new Window('dialog').add('button').add('button')", "add: a button holds no controls"),
@@ -247,6 +249,141 @@ fn types_that_are_not_available_yet_throw_errors_that_say_so() {
         let e = r.run(&format!("try {{ {source}; 'made' }} catch (e) {{ e.message }}")).unwrap();
         assert_eq!(e, JsValue::String(want.into()), "{source}");
     }
+}
+
+/// A dialog built from a resource specification: 0 is the dialog, 1 the panel, 2 its group, 3 the
+/// static text, 4 the edit field, 5 the button group, 6 OK and 7 Cancel.
+const RESOURCE_FORM: &str = r#"
+    var w = new Window("dialog { text: 'Form', ignored: 1, \
+        msg: Panel { orientation: 'column', alignChildren: ['right', 'top'], text: 'Messages', \
+            title: Group { st: StaticText { text: 'Title:' }, et: EditText { text: 'Sample', characters: 35 } } \
+        } \
+        buttons: Group { \
+            ok: Button { text: 'Build', properties: {name: 'ok'} }, \
+            no: Button { text: 'Cancel', properties: {name: 'cancel'} } \
+        } \
+    }", "not read", [0, 0, 10, 10]);
+"#;
+
+#[test]
+fn a_resource_specification_builds_the_controls_it_names() {
+    let (mut r, seen, _) = realm(vec![change(4, Data::String("typed".into())), click(6)]);
+    let rest = r#"
+        var t = w.msg.title;
+        var shape = [w.text, w.bounds === undefined, w.children.length, w.msg.type, w.msg.text, w.msg.orientation, w.msg.alignChildren.join(),
+            t.parent === w.msg, t.st.type, t.st.text, t.et.type, t.et.characters, w.buttons.ok.name, w.buttons.no.name, w.ignored].join('|');
+        var p = w.add("more: Panel { text: 'More', e: EditText { properties: {multiline: true}, text: 'x' }, l: DropDownList { properties: {items: ['a', 'b']} } }");
+        var added = [p.parent === w, w.more === undefined, p.e.properties.multiline, p.l.items.length, p.l.items[1].text].join('|');
+        p.parent.remove(p);
+        [shape, added, w.show(), t.et.text].join('#')
+    "#;
+    let source = format!("{RESOURCE_FORM} {rest}");
+    assert_eq!(
+        r.run(&source).unwrap(),
+        JsValue::String(
+            "Form|true|2|panel|Messages|column|right,top|true|statictext|Title:|edittext|35|ok|cancel|1#true|true|true|2|b#1#typed".into()
+        )
+    );
+    let seen = seen.borrow();
+    assert_eq!(nodes(&seen.descriptions[0]).len(), 8, "the dialog lists the controls the specification names");
+}
+
+#[test]
+fn a_resource_slider_and_progress_bar_take_their_creation_properties_and_values() {
+    let (mut r, _, _) = realm(Vec::new());
+    let source = "var w = new Window(\"dialog { \
+        s: Slider { properties: {name: 'size'}, minvalue: 2, maxvalue: 20, value: 7 }, \
+        p: ProgressBar { properties: {name: 'done', alignment: 'fill'}, maxvalue: 50, value: 5 } }\"); \
+        [w.s.name, w.s.minvalue, w.s.maxvalue, w.s.value, w.findElement('size') === w.s, w.p.name, w.p.alignment, w.p.maxvalue, w.p.value].join('|')";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("size|2|20|7|true|done|fill|50|5".into()));
+}
+
+#[test]
+fn a_resource_list_s_items_are_the_items_the_dialog_shows() {
+    let (mut r, _, _) = realm(vec![change(1, Data::Number(2.0)), click(2)]);
+    let source = "var w = new Window(\"dialog { l: DropDownList { items: ['a', 'b', 'c'], selection: 1 }, ok: Button { text: 'OK' } }\"); \
+        var before = [w.l.items.length, w.l.selection.text].join(); [before, w.show(), w.l.selection.text].join('|')";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("3,b|1|c".into()));
+    let (mut r, _, _) = realm(Vec::new());
+    let both =
+        r.run("try { new Window(\"dialog { l: ListBox { items: ['a'], properties: {items: ['b']} } }\"); 'made' } catch (e) { e.name }").unwrap();
+    assert_eq!(both, JsValue::String("TypeError".into()), "items given both ways");
+    let object = r
+        .run("try { new Window(\"dialog { l: ListBox { items: {}, properties: {name: 'choices'} } }\"); 'made' } catch (e) { e.name + ': ' + e.message }")
+        .unwrap();
+    assert_eq!(object, JsValue::String("TypeError: items: give a list's items as an array".into()), "an object is not item texts");
+    let none = r
+        .run("var n = new Window(\"dialog { l: ListBox { items: null, properties: {name: 'choices'} } }\"); [n.l.items.length, n.l.name].join()")
+        .unwrap();
+    assert_eq!(none, JsValue::String("0,choices".into()));
+}
+
+#[test]
+fn an_edit_field_s_and_a_static_text_s_characters_reach_the_description() {
+    let (mut r, seen, _) = realm(vec![close()]);
+    r.run("var w = new Window(\"dialog { e: EditText { text: 'Sample', characters: 35 }, s: StaticText { text: 'Hi' } }\"); w.show()").unwrap();
+    let first = nodes(&seen.borrow().descriptions[0]);
+    assert_eq!(field(&first[1], "characters"), &Data::Number(35.0));
+    assert_eq!(field(&first[2], "characters"), &Data::Undefined, "a control without characters gives none");
+}
+
+#[test]
+fn a_malformed_resource_specification_throws_a_syntax_error() {
+    for source in [
+        "new Window('dialog { b: Button { text: } }')",
+        "new Window('dialog { b: Button {} ')",
+        "new Window('dialog {} trailing')",
+        "new Window('dialog').add('g: Group { v: orange }')",
+        "new Window('dialog').add('g: Group { o: { b: Button {} } }')",
+        "new Window('dialog').add('g: Group')",
+        "new Window('main: Dialog')",
+    ] {
+        let (mut r, _, _) = realm(Vec::new());
+        let e = r.run(&format!("try {{ {source}; 'made' }} catch (e) {{ e.name }}")).unwrap();
+        assert_eq!(e, JsValue::String("SyntaxError".into()), "{source}");
+    }
+    let (mut r, _, _) = realm(Vec::new());
+    let unknown = r.run("try { new Window('dialog { b: Wobble {} }'); 'made' } catch (e) { e.message }").unwrap();
+    assert_eq!(unknown, JsValue::String("add: there is no control type wobble".into()));
+}
+
+#[test]
+fn a_resource_specification_keeps_to_the_dialog_limits() {
+    let (mut r, _, _) = realm(Vec::new());
+    let many = r
+        .run(&format!(
+            "var s = 'dialog {{'; for (var i = 0; i <= {}; i++) s += ' b' + i + ': Button {{}}'; s += ' }}'; \
+             try {{ new Window(s); 'made' }} catch (e) {{ e.name }}",
+            scriptui::MAX_CONTROLS
+        ))
+        .unwrap();
+    assert_eq!(many, JsValue::String("RangeError".into()));
+    let fits = r
+        .run(&format!(
+            "var s = 'dialog {{'; for (var i = 0; i < {}; i++) s += ' b' + i + ': Button {{}}'; s += ' }}'; new Window(s).children.length",
+            scriptui::MAX_CONTROLS
+        ))
+        .unwrap();
+    assert_eq!(fits, JsValue::Number(scriptui::MAX_CONTROLS as f64));
+    let added = r
+        .run(&format!(
+            "var w = new Window('dialog'); for (var i = 0; i < {}; i++) w.add('button'); \
+             var e = ''; try {{ w.add('g: Group {{ a: Button {{}}, b: Button {{}} }}'); }} catch (x) {{ e = x.name; }} [e, w.children.length].join()",
+            scriptui::MAX_CONTROLS - 2
+        ))
+        .unwrap();
+    assert_eq!(added, JsValue::String(format!("RangeError,{}", scriptui::MAX_CONTROLS - 1)), "the group took a place before its second button");
+    let kept =
+        r.run("var g = w.children[w.children.length - 1]; [g.type, g.children.length, g.a === g.children[0], g.b === undefined].join()").unwrap();
+    assert_eq!(kept, JsValue::String("group,1,true,true".into()), "the first button stays in the group");
+    let nested = |depth: usize| {
+        format!(
+            "var s = ''; for (var d = 0; d < {depth}; d++) s += 'g: Group {{ '; for (d = 0; d < {depth}; d++) s += '}} '; \
+             try {{ var c = new Window('dialog {{ ' + s + '}}'); while (c.g) c = c.g; 'made ' + c.type }} catch (e) {{ e.name }}"
+        )
+    };
+    assert_eq!(r.run(&nested(scriptui::MAX_DEPTH)).unwrap(), JsValue::String("made group".into()));
+    assert_eq!(r.run(&nested(scriptui::MAX_DEPTH + 1)).unwrap(), JsValue::String("RangeError".into()));
 }
 
 #[test]
@@ -341,7 +478,128 @@ fn a_list_a_later_getter_changes_is_described_as_the_person_picks_from_it() {
     let source = "var w = new Window('dialog'); var l = w.add('listbox', undefined, ['A']); var b = w.add('button', undefined, 'OK'); \
         Object.defineProperty(b, 'text', {get: function () { l.removeAll(); l.add('item', 'B'); return 'OK'; }}); \
         try { w.show(); } catch (e) { e.message }";
-    assert_eq!(r.run(source).unwrap(), JsValue::String("show: a list's items changed while the dialog was read".into()));
+    assert_eq!(r.run(source).unwrap(), JsValue::String("show: a list's items or a container's controls changed while the dialog was read".into()));
+}
+
+#[test]
+fn a_list_item_text_a_later_getter_changes_is_described_as_the_person_picks_from_it() {
+    let (mut r, seen, _) = realm(vec![change(1, Data::Number(0.0)), click(2)]);
+    let source = "var w = new Window('dialog'); var l = w.add('listbox', undefined, ['A']); var b = w.add('button', undefined, 'OK'); \
+        var swapped = false; Object.defineProperty(b, 'text', {get: function () { if (!swapped) { swapped = true; l.items[0].text = 'B'; } return 'OK'; }}); \
+        var picked = ''; l.onChange = function () { picked = l.selection.text; }; w.show(); picked";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("B".into()));
+    let seen = seen.borrow();
+    assert_eq!(
+        field(&nodes(&seen.descriptions[0])[1], "items"),
+        &Data::Array(vec![Data::String("B".into())]),
+        "the description shows the text the item has"
+    );
+    let (mut r, _, _) = realm(Vec::new());
+    let source = "var w = new Window('dialog'); var l = w.add('listbox', undefined, ['A']); var b = w.add('button', undefined, 'OK'); var n = 0; \
+        Object.defineProperty(b, 'text', {get: function () { l.items[0].text = 'T' + n++; return 'OK'; }}); \
+        try { w.show(); } catch (e) { e.message }";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("show: a list's items or a container's controls changed while the dialog was read".into()));
+}
+
+#[test]
+fn a_control_a_later_getter_removes_is_not_in_the_description() {
+    let (mut r, seen, _) = realm(vec![click(1)]);
+    let source = "var w = new Window('dialog'); var ok = w.add('button', undefined, 'OK'); var b = w.add('button', undefined, 'Go'); \
+        var gone = false; Object.defineProperty(b, 'text', {get: function () { if (!gone) { gone = true; w.remove(ok); } return 'Go'; }}); \
+        var went = 0; b.onClick = function () { went++; w.close(5); }; ok.onClick = function () { went = -1; }; [w.show(), went].join()";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("5,1".into()), "the click at index 1 reaches Go, which the dialog still holds");
+    let seen = seen.borrow();
+    let first = nodes(&seen.descriptions[0]);
+    assert_eq!(first.len(), 2, "the removed OK button is not described");
+    assert_eq!(field(&first[1], "text"), &Data::String("Go".into()));
+    let (mut r, _, _) = realm(Vec::new());
+    let source = "var w = new Window('dialog'); var b = w.add('button', undefined, 'Go'); \
+        Object.defineProperty(b, 'text', {get: function () { w.add('statictext', undefined, 'more'); return 'Go'; }}); \
+        try { w.show(); } catch (e) { e.message }";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("show: a list's items or a container's controls changed while the dialog was read".into()));
+}
+
+#[test]
+fn a_list_s_initial_items_are_read_through_their_getters() {
+    let (mut r, seen, _) = realm(vec![close()]);
+    let source = "var a = ['x']; Object.defineProperty(a, 0, {get: function () { return 'A'; }}); \
+        var w = new Window('dialog'); w.add('listbox', undefined, a); w.show()";
+    assert_eq!(r.run(source).unwrap(), JsValue::Number(0.0));
+    let seen = seen.borrow();
+    assert_eq!(field(&nodes(&seen.descriptions[0])[1], "items"), &Data::Array(vec![Data::String("A".into())]));
+}
+
+#[test]
+fn an_object_made_to_look_like_a_container_charges_nothing_to_the_dialog() {
+    let (mut r, _, _) = realm(Vec::new());
+    let source = format!(
+        "var w = new Window('dialog'); var fake = {{__vcKind: 'group', __vcWindow: w, __vcDepth: 0, __vcKids: []}}; \
+         fake.add = w.add; var e = ''; try {{ fake.add('button'); }} catch (x) {{ e = x.name; }} \
+         var l = w.add('listbox'); var fl = {{__vcKind: 'listbox', __vcWindow: w, __vcItems: []}}; fl.add = l.add; \
+         var f = ''; try {{ fl.add('item', 'A'); }} catch (x) {{ f = x.name; }} \
+         for (var n = 1; n < {}; n++) w.add('statictext'); [e, f, w.children.length].join()",
+        scriptui::MAX_CONTROLS
+    );
+    assert_eq!(r.run(&source).unwrap(), JsValue::String(format!("TypeError,TypeError,{}", scriptui::MAX_CONTROLS)));
+}
+
+#[test]
+fn find_element_skips_a_control_a_name_getter_removes() {
+    let (mut r, _, _) = realm(Vec::new());
+    let source = "function heavy() { var junk = []; for (var k = 0; k < 50000; k++) junk.push({}); } \
+        var w = new Window('dialog'); var a = w.add('button'); var b = w.add('button', undefined, 'B', {name: 'b'}); \
+        Object.defineProperty(a, 'name', {get: function () { w.remove(b); b = null; heavy(); return 'a'; }}); \
+        String(w.findElement('b'))";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("null".into()));
+}
+
+#[test]
+fn a_close_that_on_close_asks_for_is_part_of_the_close_it_refuses() {
+    let (mut r, _, _) = realm(vec![close(), click(1)]);
+    let source = "var w = new Window('dialog'); w.add('button', undefined, 'OK'); var asked = 0; \
+        w.onClose = function () { asked++; if (asked == 1) { w.close(7); return false; } }; [w.show(), asked].join()";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("1,2".into()), "the refused close waits for the click on OK");
+}
+
+#[test]
+fn a_hidden_or_disabled_ok_button_is_not_the_default_found_by_its_text() {
+    let (mut r, seen, _) = realm(vec![close()]);
+    let source = "var w = new Window('dialog'); w.add('button', undefined, 'OK').enabled = false; w.add('button', undefined, 'OK').visible = false; \
+        w.add('button', undefined, 'OK'); w.show()";
+    assert_eq!(r.run(source).unwrap(), JsValue::Number(0.0));
+    assert_eq!(field(&seen.borrow().descriptions[0], "defaultElement"), &Data::Number(3.0), "the OK button that can be clicked is the default");
+}
+
+#[test]
+fn an_ok_button_in_a_hidden_or_disabled_group_is_not_the_default_found_by_its_text() {
+    let (mut r, seen, _) = realm(vec![close()]);
+    let source = "var w = new Window('dialog'); var off = w.add('group'); off.enabled = false; off.add('button', undefined, 'OK'); \
+        var hid = w.add('group'); hid.visible = false; hid.add('group').add('button', undefined, 'Cancel'); \
+        w.add('button', undefined, 'OK'); w.add('button', undefined, 'Cancel'); w.show()";
+    assert_eq!(r.run(source).unwrap(), JsValue::Number(0.0));
+    let described = &seen.borrow().descriptions[0];
+    assert_eq!(field(described, "defaultElement"), &Data::Number(6.0), "the OK button outside the disabled group is the default");
+    assert_eq!(field(described, "cancelElement"), &Data::Number(7.0), "the Cancel button outside the hidden group is the cancel element");
+}
+
+#[test]
+fn an_ok_or_cancel_button_in_a_hidden_or_disabled_group_is_not_found_by_its_text() {
+    let (mut r, seen, _) = realm(vec![close()]);
+    let source = "var w = new Window('dialog'); var g = w.add('group'); g.add('button', undefined, 'OK'); g.add('button', undefined, 'Cancel'); \
+        g.visible = false; var h = w.add('panel'); h.add('group').add('button', undefined, 'OK'); h.enabled = false; \
+        w.add('button', undefined, 'OK'); w.add('button', undefined, 'Cancel'); w.show()";
+    assert_eq!(r.run(source).unwrap(), JsValue::Number(0.0));
+    let seen = seen.borrow();
+    assert_eq!(field(&seen.descriptions[0], "defaultElement"), &Data::Number(7.0), "the OK button outside the groups is the default");
+    assert_eq!(field(&seen.descriptions[0], "cancelElement"), &Data::Number(8.0), "the Cancel button outside the group is the cancel button");
+}
+
+#[test]
+fn an_edit_field_that_hides_its_text_is_refused_when_shown() {
+    let (mut r, seen, _) = realm(Vec::new());
+    let source = "var w = new Window('dialog'); w.add('edittext', undefined, 'secret', {noecho: true}); try { w.show(); } catch (e) { e.message }";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("show: an edit field that hides its text (noecho) is not available yet".into()));
+    assert!(seen.borrow().descriptions.is_empty(), "the dialog never opens");
 }
 
 #[test]
@@ -1027,6 +1285,96 @@ fn a_removed_control_leaves_its_dialog() {
 }
 
 #[test]
+fn a_remove_that_runs_out_of_fuel_leaves_the_dialog_as_it_was() {
+    let (mut r, _, _) = realm(Vec::new());
+    r.run("var w = new Window('dialog'); var g = w.add('group'); for (var n = 0; n < 300; n++) g.add('button');").unwrap();
+    let mut failed = 0;
+    for fuel in 1..20_000 {
+        r.set_limits(Limits { fuel, ..Limits::default() });
+        if r.run("w.remove(g);").is_ok() {
+            break;
+        }
+        r.set_limits(Limits { fuel: 10_000_000, ..Limits::default() });
+        let state = r.run("[w.children.length, g.parent === w, g.window === w, g.children[299].window === w].join()").unwrap();
+        // The run may end after remove returned, with the group already removed.
+        if state == JsValue::String("0,false,false,false".into()) {
+            break;
+        }
+        failed += 1;
+        assert_eq!(state, JsValue::String("1,true,true,true".into()), "a remove that ended at fuel {fuel} changed the dialog");
+    }
+    assert!(failed > 300, "the runs ended inside remove's walk of the group ({failed})");
+    r.set_limits(Limits { fuel: 10_000_000, ..Limits::default() });
+    let v = r
+        .run(
+            "var added = 0; try { while (true) { w.add('button'); added++; } } catch (e) {} [w.children.length, g.parent, g.window, added].join('|')",
+        )
+        .unwrap();
+    assert_eq!(v, JsValue::String("512|||512".into()), "the removed group's controls are counted off the dialog once");
+}
+
+/// Runs `op` after `setup` with each heap limit from the bytes `setup` left up to past what `op`
+/// adds, and after each run that ended at the limit, gives `check` the realm without a limit and
+/// what its host was given.
+fn at_each_heap_limit(setup: &str, op: &str, check: impl Fn(&mut Realm, &RefCell<Seen>, u64)) {
+    let ready = || {
+        let (mut r, seen, _) = realm(vec![close(); 4]);
+        r.run(setup).unwrap();
+        r.collect_garbage();
+        (r, seen)
+    };
+    let (mut r, _) = ready();
+    let before = r.interp().heap.bytes;
+    r.run(op).unwrap();
+    let added = r.interp().heap.bytes.saturating_sub(before) as u64;
+    let mut ended = 0;
+    for extra in 0..added + 64 {
+        let (mut r, seen) = ready();
+        let limit = r.interp().heap.bytes + extra as usize;
+        r.set_limits(Limits { fuel: 10_000_000, heap_bytes: limit, ..Limits::default() });
+        let e = match r.run(op) {
+            Ok(_) => break,
+            Err(e) => e,
+        };
+        assert_eq!(e.kind, RunErrorKind::Limit(LimitKind::Heap), "{op} at {extra}: {e:?}");
+        ended += 1;
+        r.set_limits(Limits { fuel: 10_000_000, ..Limits::default() });
+        check(&mut r, &seen, extra);
+    }
+    assert!(ended > 0, "{op} ended at the heap limit");
+}
+
+#[test]
+fn an_add_or_a_remove_that_ends_at_the_heap_limit_leaves_the_dialog_as_it_was() {
+    let list = "var w = new Window('dialog'); var l = w.add('listbox', undefined, ['a', 'b', 'c']); l.selection = 2;";
+    for op in ["w.add('button')", "l.add('item', 'd')", "l.remove(0)", "l.removeAll()"] {
+        let check = |r: &mut Realm, seen: &RefCell<Seen>, extra: u64| {
+            // What the script reads, and what `show()` describes from the dialog's own arrays.
+            let read = r.run("var d = []; for (var k = 0; k < l.items.length; k++) d.push(l.items[k].text); [w.children.length, d.join(' '), l.selection.index].join()");
+            assert_eq!(read, Ok(JsValue::String("1,a b c,2".into())), "{op} ended at {extra} bytes and changed what the script reads");
+            let at = seen.borrow().descriptions.len();
+            r.run("w.show()").unwrap();
+            let shown = nodes(&seen.borrow().descriptions[at]);
+            let items = Data::Array(["a", "b", "c"].iter().map(|t| Data::String((*t).into())).collect());
+            assert_eq!(
+                (shown.len(), field(&shown[1], "items"), field(&shown[1], "selection")),
+                (2, &items, &Data::Number(2.0)),
+                "{op} ended at {extra} bytes and changed the dialog"
+            );
+        };
+        at_each_heap_limit(list, op, check);
+    }
+    // A removeAll that ends at the limit leaves the dialog's count of items as it was, so a full
+    // dialog takes no more items.
+    let full =
+        format!("var w = new Window('dialog'); var l = w.add('listbox', undefined, new Array({}).join('x,').split(','));", scriptui::MAX_ITEMS);
+    at_each_heap_limit(&full, "l.removeAll()", |r, _, extra| {
+        let more = r.run("try { l.add('item', 'y'); 'added' } catch (e) { e.name }");
+        assert_eq!(more, Ok(JsValue::String("RangeError".into())), "removeAll ended at {extra} bytes and miscounted the items");
+    });
+}
+
+#[test]
 fn a_text_getter_that_changes_a_list_while_remove_looks_it_up_makes_remove_throw() {
     let (mut r, _, _) = realm(Vec::new());
     let v = r
@@ -1064,6 +1412,69 @@ fn a_listener_removed_by_an_earlier_one_in_the_same_event_does_not_run() {
         )
         .unwrap();
     assert_eq!(v, JsValue::String("1".into()));
+}
+
+#[test]
+fn a_listener_removed_and_added_again_in_the_same_event_does_not_run_in_it() {
+    let (mut r, _, _) = realm(Vec::new());
+    let v = r
+        .run(
+            "var w = new Window('dialog'); var b = w.add('button'); var ran = []; var once = true; function second() { ran.push(2); } \
+             b.addEventListener('click', function () { ran.push(1); if (once) { once = false; b.removeEventListener('click', second); b.addEventListener('click', second); } }); \
+             b.addEventListener('click', second); b.notify('onClick'); b.notify('onClick'); ran.join(',')",
+        )
+        .unwrap();
+    assert_eq!(v, JsValue::String("1,1,2".into()), "the second registration runs from the next event on");
+}
+
+#[test]
+fn a_listener_a_capturing_container_registers_again_does_not_run_in_the_same_event() {
+    let (mut r, _, _) = realm(Vec::new());
+    let v = r
+        .run(
+            "var w = new Window('dialog'); var b = w.add('button'); var ran = []; var once = true; function own() { ran.push(2); } \
+             w.addEventListener('click', function () { ran.push(1); if (once) { once = false; b.removeEventListener('click', own); b.addEventListener('click', own); } }, true); \
+             b.addEventListener('click', own); b.notify('onClick'); b.notify('onClick'); ran.join(',')",
+        )
+        .unwrap();
+    assert_eq!(v, JsValue::String("1,1,2".into()), "the new registration runs from the next event on");
+}
+
+#[test]
+fn a_close_a_getter_asks_for_while_the_dialog_is_read_again_ends_show() {
+    let (mut r, seen, _) = realm(vec![click(1)]);
+    let source = "var w = new Window('dialog'); var b = w.add('button', undefined, 'Go'); var armed = false; \
+        b.onClick = function () { armed = true; }; \
+        Object.defineProperty(b, 'text', {get: function () { if (armed) { armed = false; w.close(7); } return 'Go'; }}); w.show()";
+    assert_eq!(r.run(source).unwrap(), JsValue::Number(7.0));
+    assert_eq!(seen.borrow().ends, vec![(7.0, true)]);
+}
+
+#[test]
+fn a_list_replaced_with_the_same_texts_is_described_with_a_new_revision() {
+    let (mut r, seen, _) = realm(vec![click(2), close()]);
+    let source = "var w = new Window('dialog'); var l = w.add('listbox', undefined, ['a', 'b']); var go = w.add('button', undefined, 'Go'); \
+        go.onClick = function () { l.remove(1); l.add('item', 'b'); }; w.show()";
+    r.run(source).unwrap();
+    let seen = seen.borrow();
+    let revision = |at: usize| field(&nodes(&seen.descriptions[at])[1], "itemsRevision").clone();
+    // `open` and the first `wait` see the dialog as the person does; the second `wait` sees it after the handler.
+    assert_eq!(field(&nodes(&seen.descriptions[2])[1], "items"), field(&nodes(&seen.descriptions[1])[1], "items"), "the same texts");
+    assert_ne!(revision(1), revision(2), "a replacement item is not the one the person saw");
+}
+
+#[test]
+fn a_selection_a_later_getter_changes_is_described_as_it_is() {
+    let (mut r, seen, _) = realm(vec![click(2)]);
+    let source = "var w = new Window('dialog'); var l = w.add('listbox', undefined, ['A', 'B']); var b = w.add('button', undefined, 'OK'); \
+        var moved = false; Object.defineProperty(b, 'text', {get: function () { if (!moved) { moved = true; l.selection = 1; } return 'OK'; }}); w.show()";
+    assert_eq!(r.run(source).unwrap(), JsValue::Number(1.0));
+    assert_eq!(field(&nodes(&seen.borrow().descriptions[0])[1], "selection"), &Data::Number(1.0), "the description shows the selection as it is");
+    let (mut r, _, _) = realm(Vec::new());
+    let source = "var w = new Window('dialog'); var l = w.add('listbox', undefined, ['A', 'B']); var b = w.add('button', undefined, 'OK'); \
+        var reads = 0; Object.defineProperty(b, 'text', {get: function () { reads++; l.selection = reads % 2; return 'OK'; }}); \
+        try { w.show(); } catch (e) { e.message }";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("show: a list's items or a container's controls changed while the dialog was read".into()));
 }
 
 #[test]

@@ -158,7 +158,7 @@ fn escape_keeps_the_dialog_open_until_the_script_closes_it() {
     type_text(&app, 1, "typed");
     script_window::cancel(&mut app).unwrap();
     assert!(is_open::<ScriptWindow>(&app), "the dialog stays open");
-    assert_eq!(queued(&app), vec![Queued::Close], "with the close after the typed text");
+    assert_eq!(queued(&app), vec![Queued::Cancel], "with the cancel, which has no button to click and closes, after the typed text");
     assert!(until_window(&mut app), "the script takes the text and waits again");
     assert_eq!(app.session.script_window().unwrap().nodes[1].text, "typed");
     step(&mut app, Vec::new());
@@ -291,6 +291,27 @@ fn quitting_while_a_handler_runs_keeps_the_events_still_queued() {
 }
 
 #[test]
+fn a_question_open_over_the_dialog_keeps_its_queued_click_until_it_is_answered() {
+    let mut app = app();
+    start(&mut app, &format!("{DRAW} {FORM} vc.log(w.show());"));
+    assert!(until_window(&mut app));
+    with_window(&app, |d| d.queue(&UiEvent::Click(3))).unwrap();
+    crate::dialogs::script_run::ask_to_close(&mut app);
+    assert!(is_open::<CloseQuestion>(&app));
+    for _ in 0..3 {
+        pump(&mut app);
+        script_runs::poll(&mut app);
+    }
+    assert!(matches!(queued(&app).as_slice(), [Queued::Click(_)]), "the click waits under the question");
+    assert!(app.session.script_window().is_some(), "the run still waits at the dialog");
+    cancel_close_question(&mut app);
+    assert!(until_window(&mut app), "the dialog shows again");
+    step(&mut app, Vec::new());
+    assert!(!until_window(&mut app), "the queued click on OK closes the dialog");
+    assert_eq!(log(&app), json!([1]));
+}
+
+#[test]
 fn a_click_from_ui_dialog_confirm_gives_the_typed_text_first() {
     let mut app = app();
     start(&mut app, &format!("{FORM} vc.log([w.show(), name.text]);"));
@@ -365,15 +386,22 @@ fn a_typed_text_the_script_refuses_stays_in_its_field_after_it_loses_the_focus()
     assert!(!until_window(&mut app));
 }
 
-/// One pass of the dialog host with accessibility on. → the nodes it reports.
-fn access_nodes(app: &VectorcraftApp) -> Vec<(egui::accesskit::NodeId, egui::accesskit::Node)> {
+/// One pass of the dialog host with accessibility on, drawn as part of the window. → what the pass
+/// gave.
+fn access_frame(app: &mut VectorcraftApp) -> egui::FullOutput {
     let ctx = app.ui_ctx.clone().unwrap();
     ctx.enable_accesskit();
-    let dialogs = app.dialogs().unwrap();
     let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
-    let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| dialogs.with(|host| host.run(ui)));
-    out.textures_delta.clear();
-    out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
+    crate::testing::part_frame(app, &ctx, egui::RawInput { screen_rect, ..Default::default() }, |app, ui| {
+        if let Some(dialogs) = app.dialogs() {
+            dialogs.with(|host| host.run(ui));
+        }
+    })
+}
+
+/// One pass of the dialog host with accessibility on. → the nodes it reports.
+fn access_nodes(app: &mut VectorcraftApp) -> Vec<(egui::accesskit::NodeId, egui::accesskit::Node)> {
+    access_frame(app).platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default()
 }
 
 #[test]
@@ -382,8 +410,8 @@ fn a_typed_text_the_script_refuses_stays_in_its_field_when_a_click_on_a_button_t
     start(&mut app, "var w = new Window('dialog'); w.add('edittext', undefined, 'a'); w.add('button', undefined, 'OK'); vc.log(w.show());");
     assert!(until_window(&mut app));
     step(&mut app, Vec::new());
-    access_nodes(&app);
-    let nodes = access_nodes(&app);
+    access_nodes(&mut app);
+    let nodes = access_nodes(&mut app);
     let center = |found: Option<&egui::accesskit::Node>, what: &str| {
         let b = found.and_then(egui::accesskit::Node::bounds).unwrap_or_else(|| panic!("no {what}"));
         egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5)
@@ -409,6 +437,58 @@ fn a_typed_text_the_script_refuses_stays_in_its_field_when_a_click_on_a_button_t
     assert!(queued(&app).is_empty(), "nothing is queued");
     assert!(app.ui.status.contains("16 KiB"), "the error is in the status bar: {}", app.ui.status);
     assert!(app.session.script_window().is_some(), "the script still waits");
+    app.session.script_request_stop();
+    assert!(!until_window(&mut app));
+}
+
+#[test]
+fn screen_readers_read_a_group_by_its_name() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var g = w.add('group', undefined, {name: 'opts'}); g.add('checkbox', undefined, 'Bold'); vc.log(w.show());",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    access_nodes(&mut app);
+    let nodes = access_nodes(&mut app);
+    let group = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::Group && n.label() == Some("opts"));
+    let (group, _) = group.unwrap_or_else(|| panic!("the group is in the accessibility tree"));
+    let bold = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some("Bold"));
+    let (bold, _) = bold.unwrap_or_else(|| panic!("no Bold check box"));
+    let parent_of = |id: egui::accesskit::NodeId| nodes.iter().find(|(_, n)| n.children().contains(&id)).map(|(p, _)| *p);
+    let mut at = Some(*bold);
+    let mut inside = false;
+    for _ in 0..16 {
+        at = at.and_then(parent_of);
+        if at == Some(*group) {
+            inside = true;
+            break;
+        }
+    }
+    assert!(inside, "the check box is inside the group in the accessibility tree");
+    app.session.script_request_stop();
+    assert!(!until_window(&mut app));
+}
+
+#[test]
+fn an_edit_field_takes_at_most_its_draft_limit_while_it_is_typed() {
+    let mut app = app();
+    start(&mut app, "var w = new Window('dialog'); w.add('edittext', undefined, ''); w.add('button', undefined, 'OK'); vc.log(w.show());");
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    access_nodes(&mut app);
+    let nodes = access_nodes(&mut app);
+    let b = nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::TextInput).and_then(egui::accesskit::Node::bounds);
+    let b = b.unwrap_or_else(|| panic!("no edit field"));
+    let at = egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    step(&mut app, vec![egui::Event::PointerMoved(at)]);
+    step(&mut app, vec![button(true)]);
+    step(&mut app, vec![button(false)]);
+    step(&mut app, vec![egui::Event::Paste("x".repeat(script_window::DRAFT_CHARS + 100))]);
+    let typed_now = typed(&app, 1).expect("the pasted text is kept while the field has the focus");
+    assert_eq!(typed_now.chars().count(), script_window::DRAFT_CHARS, "the draft stops at its limit");
     app.session.script_request_stop();
     assert!(!until_window(&mut app));
 }
@@ -696,6 +776,26 @@ fn a_queued_list_change_is_dropped_after_a_handler_removes_an_item() {
 }
 
 #[test]
+fn a_queued_list_change_is_dropped_after_a_handler_replaces_the_item_with_one_of_the_same_text() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var rm = w.add('button', undefined, 'Replace'); var l = w.add('listbox', undefined, ['a', 'b', 'c']); \
+         rm.onClick = function () { l.remove(2); l.add('item', 'c'); }; vc.log([w.show(), l.selection === null]);",
+    );
+    assert!(until_window(&mut app));
+    give(&mut app, json!({"event": "click", "control": "Replace"})).unwrap();
+    with_window(&app, |d| d.queue(&UiEvent::Change(2, UiValue::Index(Some(2))))).unwrap();
+    assert!(until_window(&mut app), "the script runs the handler and waits again");
+    step(&mut app, Vec::new());
+    assert!(queued(&app).is_empty(), "the change chose the item that was replaced, so it is dropped");
+    assert_eq!(app.session.script_window().unwrap().nodes[2].selection, None);
+    give(&mut app, json!({"event": "close"})).unwrap();
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([[0, true]]));
+}
+
+#[test]
 fn cancel_on_the_quit_question_does_not_show_a_dialog_whose_show_ended() {
     let mut app = app();
     start(
@@ -805,8 +905,8 @@ fn a_title_a_handler_changes_and_a_list_box_reach_the_dialog() {
     give(&mut app, json!({"event": "click", "control": "Rename"})).unwrap();
     assert!(until_window(&mut app));
     assert_eq!(title(&app), "Renamed", "the heading follows the handler's title");
-    access_nodes(&app);
-    let nodes = access_nodes(&app);
+    access_nodes(&mut app);
+    let nodes = access_nodes(&mut app);
     let list = nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::ListBox && n.label() == Some("Fruit:"));
     assert!(list, "screen readers read the list box by its prompt");
     let pear = nodes.iter().any(|(_, n)| n.label() == Some("pear") && n.is_selected() == Some(true));
@@ -830,12 +930,7 @@ fn an_arrow_key_and_a_click_in_a_list_box_give_the_script_the_change() {
     let mut on_list = false;
     for _ in 0..8 {
         step(&mut app, vec![key(egui::Key::Tab)]);
-        let ctx = app.ui_ctx.clone().unwrap();
-        ctx.enable_accesskit();
-        let dialogs = app.dialogs().unwrap();
-        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| dialogs.with(|host| host.run(ui)));
-        out.textures_delta.clear();
+        let out = access_frame(&mut app);
         on_list = out.platform_output.accesskit_update.is_some_and(|u| {
             u.nodes.iter().any(|(id, n)| *id == u.focus && matches!(n.role(), egui::accesskit::Role::ListBox | egui::accesskit::Role::ListItem))
         });
@@ -847,16 +942,20 @@ fn an_arrow_key_and_a_click_in_a_list_box_give_the_script_the_change() {
     step(&mut app, vec![key(egui::Key::ArrowDown)]);
     assert!(until_window(&mut app), "the change handler runs and the dialog waits again");
     step(&mut app, Vec::new());
-    access_nodes(&app);
-    let nodes = access_nodes(&app);
-    let b = nodes
-        .iter()
-        .map(|(_, n)| n)
-        .find(|n| n.role() == egui::accesskit::Role::ListItem && n.label() == Some("plum"))
-        .and_then(egui::accesskit::Node::bounds)
-        .unwrap_or_else(|| panic!("no plum row"));
-    // The top half of the row: the OK button below the list starts in the row's lower half.
-    let at = egui::pos2((b.x0 + b.x1) as f32 * 0.5, b.y0 as f32 + 4.0);
+    access_nodes(&mut app);
+    let nodes = access_nodes(&mut app);
+    let bounds = |role: egui::accesskit::Role, label: Option<&str>| {
+        nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == role && (label.is_none() || n.label() == label))
+            .and_then(egui::accesskit::Node::bounds)
+            .unwrap_or_else(|| panic!("no {role:?} {label:?}"))
+    };
+    let (list, ok) = (bounds(egui::accesskit::Role::ListBox, None), bounds(egui::accesskit::Role::Button, Some("OK")));
+    assert!(list.y1 <= ok.y0, "the list box ends above the OK button below it: {list:?} {ok:?}");
+    let b = bounds(egui::accesskit::Role::ListItem, Some("apple"));
+    let at = egui::pos2((b.x0 + b.x1) as f32 * 0.5, ((b.y0 + b.y1) * 0.5) as f32);
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     step(&mut app, vec![egui::Event::PointerMoved(at)]);
     step(&mut app, vec![button(true)]);
@@ -864,7 +963,189 @@ fn an_arrow_key_and_a_click_in_a_list_box_give_the_script_the_change() {
     assert!(until_window(&mut app), "the change handler runs again");
     give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
     assert!(!until_window(&mut app));
-    assert_eq!(log(&app), json!([[1, [1, 2]]]), "the arrow key picked pear, the click picked plum, and the script was told each time");
+    assert_eq!(log(&app), json!([[1, [1, 0]]]), "the arrow key picked pear, the click picked apple, and the script was told each time");
+}
+
+#[test]
+fn a_click_on_a_list_box_row_gives_the_list_the_keyboard_focus() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var l = w.add('listbox', undefined, ['apple', 'pear', 'plum']); l.selection = 0; \
+         var picked = []; l.onChange = function () { picked.push(l.selection.index); }; \
+         w.add('button', undefined, 'OK'); vc.log([w.show(), picked]);",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    access_nodes(&mut app);
+    let nodes = access_nodes(&mut app);
+    let b = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.role() == egui::accesskit::Role::ListItem && n.label() == Some("pear"))
+        .and_then(egui::accesskit::Node::bounds)
+        .unwrap_or_else(|| panic!("no pear row"));
+    let at = egui::pos2((b.x0 + b.x1) as f32 * 0.5, ((b.y0 + b.y1) * 0.5) as f32);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    step(&mut app, vec![egui::Event::PointerMoved(at)]);
+    step(&mut app, vec![button(true)]);
+    step(&mut app, vec![button(false)]);
+    assert!(until_window(&mut app), "the change handler runs");
+    step(&mut app, vec![key(egui::Key::ArrowDown)]);
+    assert!(until_window(&mut app), "the change handler runs again");
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([[1, [1, 2]]]), "the click picked pear, and the arrow key went on from it to plum");
+}
+
+#[test]
+fn controls_are_drawn_at_the_size_the_script_gave_them() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); w.add('button', undefined, 'Wide').preferredSize = [240, 60]; var e = w.add('edittext', undefined, 'a'); \
+         e.preferredSize = [200, -1]; w.add('checkbox', undefined, 'Remember the size'); w.add('button', undefined, 'OK'); vc.log(w.show());",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    access_nodes(&mut app);
+    let nodes = access_nodes(&mut app);
+    let bounds = |role: egui::accesskit::Role, label: Option<&str>| {
+        nodes
+            .iter()
+            .map(|(_, n)| n)
+            .find(|n| n.role() == role && (label.is_none() || n.label() == label))
+            .and_then(egui::accesskit::Node::bounds)
+            .unwrap_or_else(|| panic!("no {role:?} {label:?}"))
+    };
+    let w = app.session.script_window().unwrap();
+    // The field is the text input named for screen readers; the editor inside its padding is a text
+    // input too, and the update lists the two in no fixed order.
+    let (wide, ok, field) = (
+        bounds(egui::accesskit::Role::Button, Some("Wide")),
+        bounds(egui::accesskit::Role::Button, Some("OK")),
+        bounds(egui::accesskit::Role::TextInput, Some("Text")),
+    );
+    assert!(wide.width() > ok.width() && wide.height() > ok.height(), "the wide button is larger than OK: {wide:?} {ok:?}");
+    assert!((wide.width() - f64::from(w.nodes[1].rect.w)).abs() < 1.0, "the wide button is as wide as its preferred size: {wide:?}");
+    assert!((field.width() - f64::from(w.nodes[2].rect.w)).abs() < 1.0, "the field is as wide as its preferred size: {field:?}");
+    let (check, caption) = (bounds(egui::accesskit::Role::CheckBox, None), bounds(egui::accesskit::Role::Label, Some("Remember the size")));
+    assert!(
+        caption.x0 >= check.x1 && caption.y0 < check.y1 && caption.y1 > check.y0,
+        "the check box shows its text after the box: {check:?} {caption:?}"
+    );
+    app.session.script_request_stop();
+    assert!(!until_window(&mut app));
+}
+
+#[test]
+fn the_run_asks_its_question_over_the_dialog_only_while_no_popup_is_open_over_it() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); w.add('statictext', undefined, 'Size:'); w.add('dropdownlist', undefined, ['small', 'large']); \
+         w.add('button', undefined, 'OK'); vc.log(w.show());",
+    );
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    assert!(crate::dialogs::script_run::can_ask(&app), "the question can open over the dialog alone");
+    access_nodes(&mut app);
+    let nodes = access_nodes(&mut app);
+    let b = nodes
+        .iter()
+        .map(|(_, n)| n)
+        .find(|n| n.role() == egui::accesskit::Role::ComboBox && n.label() == Some("Size:"))
+        .and_then(egui::accesskit::Node::bounds)
+        .unwrap_or_else(|| panic!("no drop-down list"));
+    let at = egui::pos2((b.x0 + b.x1) as f32 * 0.5, ((b.y0 + b.y1) * 0.5) as f32);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    step(&mut app, vec![egui::Event::PointerMoved(at)]);
+    step(&mut app, vec![button(true)]);
+    step(&mut app, vec![button(false)]);
+    step(&mut app, Vec::new());
+    assert!(script_window::is_top(&app), "no dialog is open over it");
+    assert!(!crate::dialogs::script_run::can_ask(&app), "the drop-down list's popup is open over the dialog");
+    step(&mut app, vec![key(egui::Key::Escape)]);
+    step(&mut app, Vec::new());
+    assert!(crate::dialogs::script_run::can_ask(&app), "the popup closed");
+    app.session.script_request_stop();
+    assert!(!until_window(&mut app));
+}
+
+#[test]
+fn queued_events_wait_while_the_quit_question_is_open_over_the_dialog() {
+    let mut app = app();
+    start(&mut app, &format!("{FORM} vc.log([w.show(), name.text]);"));
+    assert!(until_window(&mut app));
+    with_window(&app, |d| d.queue(&UiEvent::Click(3))).unwrap();
+    crate::dialogs::script_run::ask_to_close(&mut app);
+    assert!(is_open::<CloseQuestion>(&app));
+    for _ in 0..4 {
+        step(&mut app, Vec::new());
+        script_runs::poll(&mut app);
+    }
+    assert!(app.session.script_running(), "the run waits while the question is open");
+    assert_eq!(queued(&app).len(), 1, "the click stays queued");
+    cancel_close_question(&mut app);
+    step(&mut app, Vec::new());
+    assert!(!until_window(&mut app), "the queued click on OK closes the dialog once the question is answered");
+    assert_eq!(log(&app), json!([[1, "first"]]));
+}
+
+#[test]
+fn ui_dialog_requests_on_the_script_dialog_are_checked_as_on_other_dialogs() {
+    let mut app = app();
+    start(&mut app, &format!("{FORM} vc.log([w.show(), name.text]);"));
+    assert!(until_window(&mut app));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let run = |app: &mut VectorcraftApp, method: &str, params: Value| {
+        let (req, _) = ControlRequest::new(method, params);
+        let Reply::Done(r) = crate::control::handle(app, &ctx, &req) else { panic!("{method}: not done") };
+        r
+    };
+    run(&mut app, "ui.dialog.set", json!({"field": "event", "value": "close"}));
+    // Confirm and cancel take only the dialog, and give nothing when asked with more.
+    let r = run(&mut app, "ui.dialog.confirm", json!({"field": "event", "value": "click"}));
+    assert_eq!(r["ok"], false, "{r}");
+    let r = run(&mut app, "ui.dialog.cancel", json!({"value": 1}));
+    assert_eq!(r["ok"], false, "{r}");
+    // A set names a field, or an action.
+    let r = run(&mut app, "ui.dialog.set", json!({}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(app.session.script_window().is_some(), "the refused requests gave the script nothing");
+    // A set answers with the dialog it set.
+    let r = run(&mut app, "ui.dialog.set", json!({"field": "event", "value": "close"}));
+    assert_eq!(r["result"]["key"], KIND, "{r}");
+    assert_eq!(r["result"]["fields"]["event"], "close", "{r}");
+    // A dialog open over it takes its answer first.
+    crate::dialogs::script_run::ask_to_close(&mut app);
+    let id = open_id(&app, KIND).value().to_string();
+    let r = run(&mut app, "ui.dialog.confirm", json!({"dialog": id}));
+    assert_eq!(r["ok"], false, "{r}");
+    let r = run(&mut app, "ui.dialog.set", json!({"dialog": id, "action": "confirm"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(app.session.script_window().is_some(), "the script still waits at its dialog");
+    cancel_close_question(&mut app);
+    let r = run(&mut app, "ui.dialog.confirm", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([[0, "first"]]));
+}
+
+#[test]
+fn a_cancel_after_a_typed_text_clicks_the_cancel_button_the_dialog_has_when_its_turn_comes() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var e = w.add('edittext', undefined, 'a'); var c = w.add('button', undefined, 'Cancel'); \
+         e.onChange = function () { c.enabled = false; }; vc.log([w.show(), e.text]);",
+    );
+    assert!(until_window(&mut app));
+    type_text(&app, 1, "typed");
+    script_window::cancel(&mut app).unwrap();
+    assert_eq!(queued(&app), vec![Queued::Cancel], "the cancel waits for the typed text");
+    run_to_end(&mut app);
+    assert_eq!(log(&app), json!([[0, "typed"]]), "the disabled Cancel button is passed over for the close box");
 }
 
 #[test]
@@ -875,12 +1156,7 @@ fn enter_with_the_focus_on_a_slider_clicks_the_default_button() {
     let mut on_slider = false;
     for _ in 0..8 {
         step(&mut app, vec![key(egui::Key::Tab)]);
-        let ctx = app.ui_ctx.clone().unwrap();
-        ctx.enable_accesskit();
-        let dialogs = app.dialogs().unwrap();
-        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| dialogs.with(|host| host.run(ui)));
-        out.textures_delta.clear();
+        let out = access_frame(&mut app);
         on_slider = out
             .platform_output
             .accesskit_update
@@ -916,7 +1192,7 @@ fn stop_ends_the_run() {
     start(&mut app, &format!("{DRAW} {FORM} w.show();"));
     assert!(until_window(&mut app));
     step(&mut app, Vec::new());
-    let nodes = access_nodes(&app);
+    let nodes = access_nodes(&mut app);
     let stop = nodes.iter().map(|(_, n)| n).find(|n| n.role() == egui::accesskit::Role::Button && n.label() == Some("Stop"));
     let b = stop.and_then(egui::accesskit::Node::bounds).expect("a Stop button");
     let at = egui::pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
@@ -944,4 +1220,59 @@ fn a_large_dialog_draws_in_a_small_window() {
     give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
     assert!(!until_window(&mut app));
     assert_eq!(log(&app), json!([1]));
+}
+
+#[test]
+fn a_close_closes_the_dialog_after_a_click_on_a_control_it_lacks() {
+    let mut app = app();
+    start(&mut app, &format!("{FORM} vc.log(w.show());"));
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    assert!(give(&mut app, json!({"event": "click", "control": "missing"})).is_err());
+    // Only `event` changes; `control` still names the missing control.
+    let id = open_id(&app, KIND);
+    with_host(&app, |host, ctx| host.set_json_field(ctx, id, "event", json!("close"))).unwrap().unwrap();
+    script_window::confirm(&mut app).unwrap();
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([0]));
+}
+
+#[test]
+fn a_cancel_while_a_handler_runs_reaches_the_dialog_s_next_wait() {
+    let mut app = app();
+    start(&mut app, &format!("{FORM} vc.log([w.show(), name.text]);"));
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    give(&mut app, json!({"event": "click", "control": "Bold"})).unwrap();
+    assert!(app.session.script_window().is_none(), "the click's handler has not run yet");
+    script_window::cancel(&mut app).unwrap();
+    assert_eq!(queued(&app), vec![Queued::Cancel]);
+    assert!(until_window(&mut app));
+    step(&mut app, Vec::new());
+    assert!(!until_window(&mut app), "the queued cancel clicks Cancel");
+    assert_eq!(log(&app), json!([[2, "clicked"]]));
+}
+
+#[test]
+fn a_queued_text_the_script_refuses_goes_back_in_its_field() {
+    let mut app = app();
+    start(
+        &mut app,
+        "var w = new Window('dialog'); var name = w.add('edittext', undefined, 'first', {name: 'name'}); \
+         var lock = w.add('checkbox', undefined, 'Lock'); lock.onClick = function () { name.enabled = false; }; \
+         w.add('button', undefined, 'OK'); vc.log([w.show(), name.text]);",
+    );
+    assert!(until_window(&mut app));
+    with_window(&app, |d| {
+        d.queue(&UiEvent::Click(2));
+        d.queue(&UiEvent::Change(1, UiValue::Text("Ann".into())));
+    })
+    .unwrap();
+    step(&mut app, Vec::new());
+    assert!(until_window(&mut app), "the click's handler disabled the field");
+    step(&mut app, Vec::new());
+    assert_eq!(typed(&app, 1).as_deref(), Some("Ann"), "the refused text stays in its field");
+    give(&mut app, json!({"event": "click", "control": "OK"})).unwrap();
+    assert!(!until_window(&mut app));
+    assert_eq!(log(&app), json!([[1, "first"]]));
 }

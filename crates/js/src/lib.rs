@@ -56,14 +56,14 @@
 //! `new` (sections 12.2.5 and 12.3.6.1), `for … of` loops (section 13.7.5), array and object
 //! destructuring in declarations, assignments, parameters and `catch` clauses (sections 12.15.5
 //! and 13.3.3), shorthand and computed property names, methods and `__proto__: value` in object
-//! literals (sections 12.2.6, 14.3 and B.3.1), and the `name` property of functions (section
-//! 9.2.11).
+//! literals (sections 12.2.6, 14.3 and B.3.1), classes with `extends`, `super` and `new.target`
+//! (sections 14.5, 12.3.5 and 12.3.8), and the `name` property of functions (section 9.2.11).
 //! Spread, `for … of` and array patterns use the iterator protocol of the 11th edition
 //! (<https://262.ecma-international.org/11.0/>, section 7.4), and a loop or pattern left early
 //! closes its iterator. In a realm made without the option and later given it with
 //! [`Realm::set_es2015`], which has no `Symbol.iterator`, they walk arrays and `arguments` objects
 //! by index and strings by code point, and throw a `TypeError` for other values.
-//! Object rest properties (`{ a, ...rest }`), classes and modules stay syntax errors.
+//! Object rest properties (`{ a, ...rest }`) and modules stay syntax errors.
 //!
 //! With [`Options::es2015`], the parser and the realm also have generators (ECMA-262 11th edition,
 //! sections 14.4 and 25.4): `function*` declarations and expressions, `*name() {…}` methods in
@@ -103,10 +103,13 @@
 //! entries added while it runs; `WeakMap` and `WeakSet` (23.3 and 23.4), whose entries the
 //! collector removes once their keys are unreachable; and `ArrayBuffer`, `DataView` and the nine
 //! typed arrays (24.1, 24.2 and 22.2). `keys`, `values` and `entries` give iterator objects with
-//! a `next` method. Until the language has iterators, the collection constructors and
-//! `%TypedArray%.from` read an array, a string (by code point) or an object with a `length`, by
-//! index. A typed array constructor reads an array or an object with a `length` the same way, and
-//! converts a first argument that is not an object to a length. A buffer longer than the heap
+//! a `next` method, and `Map`, `Set` and the typed arrays are iterable. The collection
+//! constructors read their argument through its `@@iterator` method (sections 23.1.1.1 to
+//! 23.4.1.1), so an object without one is a `TypeError`, and a `Map` entry that is not an object
+//! is a `TypeError` too. A typed array constructor given an object that is not a buffer or a typed
+//! array, and `%TypedArray%.from`, read a source with an `@@iterator` method through its iterator
+//! and any other source as an array-like object, by index (sections 22.2.1.4 and 22.2.2.1). A
+//! typed array constructor converts a first argument that is not an object to a length. A buffer longer than the heap
 //! limit is a `RangeError`, and its bytes are checked against the heap before they are allocated.
 #![forbid(unsafe_code)]
 
@@ -114,6 +117,7 @@ pub mod ast;
 mod builtins;
 mod bytecode;
 mod chars;
+mod class_ops;
 mod compiler;
 mod date_builtins;
 mod error;
@@ -134,6 +138,7 @@ mod regexp;
 mod regexp_builtins;
 mod regexp_vm;
 pub mod scriptui;
+mod scriptui_resource;
 mod string_builtins;
 mod symbol;
 mod token;
@@ -146,9 +151,9 @@ mod xmp_classes;
 mod xpath;
 
 pub use ast::{
-    AssignOp, Ast, BinaryOp, Binding, CatchClause, Expr, ExprId, ForInTarget, ForInit, Function, FunctionId, FunctionKind, LexKind, LogicalOp, Name,
-    Program, Property, PropertyKey, PropertyValue, Stmt, StmtId, SwitchCase, TemplatePiece, UnaryOp, UpdateOp, VarDecl, XmlNamePart, XmlPart,
-    XmlQualifier,
+    AssignOp, Ast, BinaryOp, Binding, CatchClause, ClassDef, ClassElement, ClassKey, Expr, ExprId, ForInTarget, ForInit, Function, FunctionId,
+    FunctionKind, LexKind, LogicalOp, MethodKind, Name, Program, Property, PropertyKey, PropertyValue, Stmt, StmtId, SwitchCase, TemplatePiece,
+    UnaryOp, UpdateOp, VarDecl, XmlNamePart, XmlPart, XmlQualifier,
 };
 pub use builtins::extensions::Localization;
 pub use error::{SyntaxError, TOO_DEEP, TOO_LONG};
@@ -179,9 +184,10 @@ pub struct Options {
     pub e4x: bool,
     /// Read and run the ECMAScript 2015 forms this engine has: `let` and `const`, arrow functions,
     /// template literals (tagged ones included), default and rest parameters, spread in array
-    /// literals, calls and `new`, `for … of`, array and object destructuring, and shorthand and
-    /// computed property names, and from ECMAScript 2020 optional chains (`a?.b`, `a?.[k]`,
-    /// `f?.()`) and `??`. Off, they are syntax errors and the language is ES5.1's. Code a
+    /// literals, calls and `new`, `for … of`, array and object destructuring, shorthand and
+    /// computed property names, methods in object literals, and classes with `super` and
+    /// `new.target`, and from ECMAScript 2020 optional chains (`a?.b`, `a?.[k]`, `f?.()`) and
+    /// `??`. Off, they are syntax errors and the language is ES5.1's. Code a
     /// script evaluates at run time (`eval`, `Function`) is read the way the realm reads scripts.
     /// A realm made with it on also has the later editions' built-ins this engine has: `Symbol`
     /// with Symbol-keyed properties, the iterators of arrays, strings and `arguments` objects,
@@ -214,6 +220,13 @@ pub fn parse(source: &str, options: &Options) -> Result<Program, SyntaxError> {
 pub fn parse_utf16(source: &[u16], options: &Options) -> Result<Program, SyntaxError> {
     check_length(source.len(), options)?;
     parser::Parser::new(source, options, false)?.parse_program().map(|(program, _)| program)
+}
+
+/// [`parse_utf16`] for code a direct `eval` runs inside a function, where `new.target` is allowed
+/// (ECMA-262 2015 section 18.2.1.1).
+pub(crate) fn parse_utf16_in_function(source: &[u16], options: &Options) -> Result<Program, SyntaxError> {
+    check_length(source.len(), options)?;
+    parser::Parser::new(source, options, false)?.with_new_target().parse_program().map(|(program, _)| program)
 }
 
 /// The tokens of `source`, in order, as the parser reads them: preprocessor lines included, and
