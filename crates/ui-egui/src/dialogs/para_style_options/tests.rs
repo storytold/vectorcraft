@@ -574,6 +574,8 @@ fn clear_all_tabs_can_be_clicked_in_a_narrow_viewport() {
         for _ in 0..5 {
             frame(&mut app, vec![]);
         }
+        // The dialog's first frames measure it before its body runs; the Tabs pane picked before them stays shown.
+        assert_eq!(fields(&app)["tab"], json!("tabs"), "the dialog left Tabs in its first frames at {width} points");
         let out = frame(&mut app, vec![]);
         let nodes = out.platform_output.accesskit_update.unwrap().nodes;
         let clear = nodes
