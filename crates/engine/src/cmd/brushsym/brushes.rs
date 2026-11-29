@@ -214,12 +214,8 @@ fn rename_brush_strokes(d: &mut Document, lib: &mut [Brush], from: &str, to: Opt
     }
 }
 
-/// Stores `lib` and applies `renames` as one undo step named `label`. A `lib` equal to the
-/// document's library, with no renames, leaves the document and its undo history as they are.
+/// Stores `lib` and applies `renames` as one undo step named `label`.
 fn save_library(s: &mut Session, label: &str, mut lib: Vec<Brush>, renames: &[(String, Option<String>)]) -> Result<()> {
-    if renames.is_empty() && lib == brush::library(&s.doc()?.doc) {
-        return Ok(());
-    }
     s.edit(label, |d, _| {
         for (from, to) in renames {
             rename_brush_strokes(d, &mut lib, from, to.as_deref());
@@ -509,8 +505,13 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
         v["name"] = json!(name);
     }
     v["type"] = json!(lib[i].kind.type_id());
-    lib[i] = parse_brush(C, v)?;
-    let out = lib[i].name.clone();
+    let edited = parse_brush(C, v)?;
+    let out = edited.name.clone();
+    // Options that leave the brush as it is change nothing and add no undo step.
+    if new_name.is_none() && edited == lib[i] {
+        return Ok(json!({ "name": out }));
+    }
+    lib[i] = edited;
     let rename = new_name.map(|nn| (name, Some(nn)));
     save_library(s, "Brush Options", lib, rename.as_slice())?;
     Ok(json!({ "name": out }))
