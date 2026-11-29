@@ -124,6 +124,8 @@ Ranked; detail in [docs/roadmap.md](docs/roadmap.md) and [docs/gaps.md](docs/gap
 
 ## Progress log
 
+- Path Length panel (Window › Path Length, `object.setLength`, #1277): the selection's total path length (every path in a compound path's or a group's subtree summed), editable to uniformly scale the selection about its centre to a new length. Illustrator's Document Info shows a path's length read-only; VectorCraft makes it an editable field. Beyond parity, not scored; headline numbers unchanged.
+
 - 2026-11-20: Color conversion indexes global swatch bases and linked-paint lookups (#8804); scores, estimates and measured budgets unchanged.
 
 - 2026-11-18: Built-in symbol library Media Controls: adds a seventh procedural symbol library (Window › Symbol Libraries, the Symbols panel's Symbol Libraries Menu) containing six original vector symbols (Play, Pause, Stop, Skip Next, Shuffle, Repeat) generated in code without default 9-slice guides (part of Gap 5). Headline numbers unchanged.
