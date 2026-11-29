@@ -44,6 +44,9 @@
 //!   the active artboard (`ARTBOARDCOORDINATESYSTEM`), as `app.coordinateSystem` says for the run.
 //! - Enumerated values are strings such as `"ZOrderMethod.BRINGTOFRONT"`.
 //! - `app.activeDocument` with no document open throws `No active document`.
+//! - `app.undo()` and `app.redo()` act on the active document and reach only the steps the run
+//!   made; with no such step they change nothing, and with no document open they throw
+//!   `No active document`.
 //! - Assigning `Document.selection` takes one object, a list of them, `null` or `[]`; every object
 //!   must be one of that document's that can be selected, or nothing changes. `undefined` throws.
 //! - `controlBounds` is the visible bounds, widened to take in the direction points of every path
@@ -108,6 +111,13 @@ pub(super) fn after_command(h: &Host, before: Option<(u64, Vec<crate::doc::DataS
     variables::after_command(h, before);
 }
 
+mod colors;
+mod defaults;
+mod paths;
+
+#[cfg(test)]
+pub(crate) use paths::POINT_LOOKS;
+
 /// The error for a member read or called with no document open.
 pub const NO_ACTIVE_DOCUMENT: &str = "No active document";
 /// The error for an object that was deleted, or that came from an earlier run.
@@ -158,14 +168,38 @@ const ARTBOARD_COORDS: &str = "CoordinateSystem.ARTBOARDCOORDINATESYSTEM";
 
 /// What the object model keeps for one run: its coordinate system, the lists of page items and the
 /// answers of which objects are on a locked artboard for the last [`ITEM_LISTS`] documents read,
-/// each kept while its document is unchanged, whether a call's own savepoint ([`atomically`]) is
-/// open, the settings of each `DocumentPreset` the run made, with the size of the values they hold
-/// now and the most they may hold (the run's heap), and the `Variable` and `Dataset` objects it
-/// gave out.
+/// each kept while its document is unchanged, the lists of paths, the point changes of a path not
+/// written yet, how many times each path's points went stale and each path as the run last saw its
+/// points, whether a call's own savepoint ([`atomically`]) is open, the settings of each
+/// `DocumentPreset` the run made, with the size of the values they hold now and the most they may
+/// hold (the run's heap), and the `Variable` and `Dataset` objects it gave out.
 #[derive(Default)]
 pub(super) struct State {
     coords: Cell<Coords>,
     items: RefCell<Vec<ItemList>>,
+    /// The last list of each document's paths ([`paths`]), kept while that document is unchanged.
+    paths: RefCell<Vec<ItemList>>,
+    /// A path and its subpaths with the point changes the run has made to it and not written yet
+    /// ([`flush`]).
+    pending: RefCell<Option<(Item, Vec<vectorcraft_geom::path::SubPath>)>>,
+    /// The index of the first point of each subpath of the path whose points the run read last,
+    /// and what they were counted from ([`paths`]).
+    point_starts: RefCell<Option<(paths::Counted, Rc<Vec<usize>>)>>,
+    /// How many times the points the run read of each path went stale, by document uid and path id
+    /// ([`paths`]).
+    point_cuts: RefCell<std::collections::HashMap<(u64, u64), u64>>,
+    /// Each path whose points the run read, as the run last saw it, by document uid and then path
+    /// id ([`paths`]).
+    point_nodes: RefCell<std::collections::HashMap<u64, std::collections::HashMap<u64, Arc<crate::doc::Node>>>>,
+    /// The path whose points the object model is writing with `path.setAnchors`, the only path
+    /// that command changes ([`paths`]).
+    one_path: Cell<Option<Item>>,
+    /// Each document, by uid, as it was when the run last looked at all the paths in it whose
+    /// points it read ([`paths`]).
+    point_docs: RefCell<std::collections::HashMap<u64, Arc<Document>>>,
+    /// The item the object model is changing ([`edit_item`]), whose points stay valid through the
+    /// change.
+    editing: Cell<Option<Item>>,
     locked: RefCell<Vec<LockedList>>,
     saving: Cell<bool>,
     text: text::TextState,
@@ -196,24 +230,47 @@ fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostE
         return f(h);
     }
     let save = Savepoint::take(&mut h.session.borrow_mut(), "edit.duplicate");
+    let styles = text::styles::mark(h);
     let mark = h.growth_mark();
     h.dom.saving.set(true);
     let r = f(h);
     h.dom.saving.set(false);
-    let mut s = h.session.borrow_mut();
-    if r.is_ok() {
-        save.keep(&mut s);
-    } else {
+    {
+        let mut s = h.session.borrow_mut();
+        if r.is_ok() {
+            save.keep(&mut s);
+            return r;
+        }
         h.put_growth_back(mark);
         if !save.restore(&mut s) {
             return Err(HostError::Abort(HISTORY_LOST.to_string()));
         }
     }
+    // Style objects are put back with the documents.
+    text::styles::put_back(h, styles);
     r
 }
 
 /// A document's uid, the document as it was, and the ids of its page items then.
 type ItemList = (u64, Arc<Document>, Rc<Vec<NodeId>>);
+
+/// The most documents whose lists [`State`] keeps at once, the least recently listed going first.
+const KEPT_LISTS: usize = 8;
+
+/// The list kept in `lists` for the document `st`, while that document is unchanged.
+fn kept_list(lists: &RefCell<Vec<ItemList>>, st: &DocState) -> Option<Rc<Vec<NodeId>>> {
+    lists.borrow().iter().find(|(uid, doc, _)| *uid == st.uid && Arc::ptr_eq(doc, &st.doc)).map(|(_, _, ids)| ids.clone())
+}
+
+/// Keeps `ids` in `lists` as the list of the document `st`, in place of the one it had.
+fn keep_list(lists: &RefCell<Vec<ItemList>>, st: &DocState, ids: &Rc<Vec<NodeId>>) {
+    let mut l = lists.borrow_mut();
+    l.retain(|(uid, ..)| *uid != st.uid);
+    if l.len() >= KEPT_LISTS {
+        l.remove(0);
+    }
+    l.push((st.uid, st.doc.clone(), ids.clone()));
+}
 
 /// A document's uid, the document and its new art ([`Document::new_art`]) as they were, and for
 /// each object of a layer or sublayer asked about then, whether it was on a locked artboard.
@@ -271,13 +328,38 @@ type Answer = std::result::Result<Data, HostError>;
 /// A member function: the run's host and the call's arguments, `this` first.
 type Member = fn(&Host, &[Data]) -> Answer;
 
+/// A member function that first writes the point changes waiting in [`State`] ([`flush`]).
 fn function(link: &Link, f: Member) -> HostFunction {
+    call(link, f, true)
+}
+
+/// A member function of the points of a path, which reads and adds to the point changes waiting in
+/// [`State`] instead of writing them first.
+fn point_function(link: &Link, f: Member) -> HostFunction {
+    call(link, f, false)
+}
+
+fn call(link: &Link, f: Member, flushing: bool) -> HostFunction {
     let l = link.clone();
     Rc::new(move |a: Vec<Data>| {
         let h = current(&l)?;
         h.charge_call(16 + a.iter().map(data_size).sum::<u64>())?;
+        if flushing {
+            flush(&h)?;
+        }
         f(&h, &a)
     })
+}
+
+/// Writes the point changes of a path that wait in [`State`] with one command ([`paths::flush`]).
+pub(super) fn flush(h: &Host) -> std::result::Result<(), HostError> {
+    paths::flush(h)
+}
+
+/// Notes the changes a command made to the points of the paths the run has read
+/// ([`paths::see_all_points`]).
+pub(super) fn see_points(h: &Host) {
+    paths::see_all_points(h)
 }
 
 fn get(link: &Link, f: Member) -> HostMember {
@@ -292,8 +374,21 @@ fn method(link: &Link, f: Member) -> HostMember {
     HostMember::Method(function(link, f))
 }
 
+/// [`get`], [`property`] and [`method`] for a member of the points of a path ([`point_function`]).
+fn point_get(link: &Link, f: Member) -> HostMember {
+    HostMember::Get(point_function(link, f))
+}
+
+fn point_property(link: &Link, g: Member, s: Member) -> HostMember {
+    HostMember::Property { get: point_function(link, g), set: point_function(link, s) }
+}
+
+fn point_method(link: &Link, f: Member) -> HostMember {
+    HostMember::Method(point_function(link, f))
+}
+
 /// A member of a class with what `reflect` tells of it.
-type Described = (String, HostMember, MemberInfo);
+pub(super) type Described = (String, HostMember, MemberInfo);
 
 /// A property's or a method's result's type for `reflect`.
 fn typed(data_type: &str) -> MemberInfo {
@@ -301,15 +396,16 @@ fn typed(data_type: &str) -> MemberInfo {
 }
 
 /// A method's result's type and its arguments' names and types, for `reflect`.
-fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo {
+pub(super) fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo {
     let arguments = arguments.iter().map(|(n, t)| ArgInfo { name: (*n).into(), data_type: (*t).into(), ..ArgInfo::default() }).collect();
     MemberInfo { arguments, ..typed(data_type) }
 }
 
 /// A member the help pages list that is not available yet: reading or assigning it throws, after
-/// the check that a document, page item or text range `this` is still there. `hasOwnProperty` is
-/// false for it, so a script that checks for the member first skips it, and `reflect` leaves it out.
-fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
+/// the check that a document, page item, path point or text range `this` is still there.
+/// `hasOwnProperty` is false for it, so a script that checks for the member first skips it, and
+/// `reflect` leaves it out.
+pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
     let message = format!("{class}.{name} is not available yet");
     let l = link.clone();
     let f: HostFunction = Rc::new(move |a: Vec<Data>| {
@@ -319,8 +415,11 @@ fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
             "Document" => {
                 doc_of(&h, arg(&a, 0), "Document")?;
             }
-            "PageItem" | "TextFrame" => {
+            "PageItem" | "PathItem" | "TextFrame" => {
                 item_of(&h, arg(&a, 0))?;
+            }
+            "PathPoint" => {
+                paths::this_point(&h, &a)?;
             }
             "TextRange" => {
                 text::check_range(&h, arg(&a, 0))?;
@@ -571,7 +670,7 @@ struct Frame {
 }
 
 /// The index of the active artboard of `st`, as the view keeps it.
-fn active_artboard(st: &DocState) -> usize {
+pub(super) fn active_artboard(st: &DocState) -> usize {
     let index_of = |id: u32| st.doc.artboards.iter().position(|a| a.id == id);
     st.active_artboard.and_then(index_of).or_else(|| st.doc.opened_artboard.and_then(index_of)).unwrap_or(0)
 }
@@ -648,6 +747,12 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
         return Ok(());
     }
     let partial = |id: &NodeId| before.anchors.contains_key(id) || before.segments.contains_key(id);
+    // Anchors and segments the change removed (a path opened or given fewer points) are left out.
+    let left = |id: &NodeId, p: usize, test: &dyn Fn(&vectorcraft_geom::path::SubPath) -> bool| {
+        doc.node(*id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.get(p).is_some_and(test))
+    };
+    let anchor_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| k < sp.anchors.len());
+    let segment_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| sp.has_segment(k, true));
     let kept: Vec<NodeId> = before.objects.iter().copied().filter(keep).collect();
     if kept.is_empty() {
         command(h, "select.none", &json!({}))?;
@@ -660,7 +765,7 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
             .iter()
             .map(|i| {
                 let anchors: Vec<[usize; 2]> = match before.anchors.get(i) {
-                    Some(a) => a.iter().map(|(p, k)| [*p, *k]).collect(),
+                    Some(a) => a.iter().filter(|(p, k)| anchor_left(i, *p, *k)).map(|(p, k)| [*p, *k]).collect(),
                     // A path with only segments selected gets them back below, with no anchors.
                     None if before.segments.contains_key(i) => Vec::new(),
                     None => doc.node(*i).and_then(|n| n.path_data()).map(|p| p.anchors().map(|(s, k, _)| [s, k]).collect()).unwrap_or_default(),
@@ -671,7 +776,10 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
         command(h, "select.anchorsMany", &json!({"items": items, "mode": "set"}))?;
     }
     for (i, segments) in before.segments.iter().filter(|(i, _)| keep(i)) {
-        let segments: Vec<[usize; 2]> = segments.iter().map(|(p, k)| [*p, *k]).collect();
+        let segments: Vec<[usize; 2]> = segments.iter().filter(|(p, k)| segment_left(i, *p, *k)).map(|(p, k)| [*p, *k]).collect();
+        if segments.is_empty() {
+            continue;
+        }
         command(h, "select.segments", &json!({"id": i.0, "segments": segments, "mode": "add"}))?;
     }
     let guides: Vec<NodeId> = doc.ruler_guides().into_iter().filter_map(|g| g.id).collect();
@@ -786,9 +894,20 @@ fn on_doc<T>(
     Ok(v)
 }
 
-/// Runs `id` with `params` on the item's document, its selection kept.
+/// Marks stale the style objects whose styles a command the run ran removed or renamed.
+pub(super) fn after_kept_command(h: &Host) {
+    text::styles::after_command(h);
+}
+
+/// Runs `id` with `params` on the item's document, its selection kept, as one change: when the
+/// selection cannot be put back, the edit is undone too. The points the run read of the item's
+/// paths stay valid through the change ([`paths::see_all_points`]).
 fn edit_item(h: &Host, item: Item, id: &str, params: &Value) -> std::result::Result<Data, HostError> {
-    on_doc(h, item.doc.uid, true, |h| command(h, id, params))
+    paths::see_all_points(h);
+    let kept = h.dom.editing.replace(Some(item));
+    let r = atomically(h, |h| on_doc(h, item.doc.uid, true, |h| command(h, id, params)));
+    h.dom.editing.set(kept);
+    r
 }
 
 /// Reads the document of `doc` with `f`.
@@ -815,6 +934,28 @@ fn app_set_active(h: &Host, a: &[Data]) -> Answer {
         command(h, "document.activate", &json!({"index": doc.index}))?;
     }
     Ok(Data::Undefined)
+}
+
+/// `app.undo()` and `app.redo()`: `edit.undo` or `edit.redo` in the active document, which reach
+/// only the steps the run made. With no step to undo or redo they change nothing.
+fn app_history(h: &Host, id: &str, redo: bool) -> Answer {
+    let has_step = {
+        let s = h.session.borrow();
+        let st = s.active().ok_or_else(|| HostError::Error(NO_ACTIVE_DOCUMENT.into()))?;
+        if redo { !st.history.redo.is_empty() } else { !st.history.undo.is_empty() }
+    };
+    if has_step {
+        command(h, id, &json!({}))?;
+    }
+    Ok(Data::Undefined)
+}
+
+fn app_undo(h: &Host, _: &[Data]) -> Answer {
+    app_history(h, "edit.undo", false)
+}
+
+fn app_redo(h: &Host, _: &[Data]) -> Answer {
+    app_history(h, "edit.redo", true)
 }
 
 fn app_selection(h: &Host, _: &[Data]) -> Answer {
@@ -1173,6 +1314,22 @@ fn startup_preset(name: &str) -> Option<(Option<&'static str>, Option<&'static s
     })
 }
 
+/// The `file.newPresets` fields `addDocument` gives `file.new`: those of the profile's first
+/// built-in preset with `presetSettings` over them.
+const BUILT_IN_SETTINGS: &[&str] = &[
+    "width",
+    "height",
+    "units",
+    "artboards",
+    "artboardLayout",
+    "bleed",
+    "backgroundContents",
+    "colorMode",
+    "rasterEffectsPpi",
+    "previewMode",
+    "alignNewObjectsToPixelGrid",
+];
+
 /// `documents.addDocument(startupPreset, presetSettings?, showOptionsDialog?)`: a new document from
 /// the New Document profile `startupPreset` names, with the settings `presetSettings` gives in
 /// place of the profile's.
@@ -1219,15 +1376,25 @@ fn docs_add_document(h: &Host, a: &[Data]) -> Answer {
         Some(Data::Bool(true)) => return Err(HostError::Error(DIALOG_UNAVAILABLE.into())),
         Some(_) => return Err(HostError::Type("showOptionsDialog must be true or false".into())),
     }
-    // The document starts from the first preset of the profile's category (Print: Letter).
-    let first = profile.and_then(|n| crate::cmd::newdoc::category(&h.session.borrow(), n)?.into_iter().next());
-    if let Some(first) = first {
-        p.insert("preset".into(), json!(first.name));
-    }
-    p.insert("profile".into(), profile.map_or(Value::Null, |n| json!(n)));
     if let Some(m) = mode {
         p.entry("colorMode").or_insert_with(|| json!(m));
     }
+    // The document starts from the first built-in preset of the profile's category (Print:
+    // Letter) with `presetSettings` over it, given in full so that a saved preset of the same name
+    // does not stand in for it. Settings the built-in preset refuses are an error.
+    let first = profile.and_then(|n| crate::cmd::newdoc::category(&h.session.borrow(), n)?.into_iter().next());
+    if let Some(first) = first {
+        p.insert("preset".into(), json!(first.name));
+        let full = first.with_params(&Value::Object(p.clone()), "file.new").map_err(|e| HostError::Error(e.to_string()))?;
+        if let Value::Object(settings) = full.to_json() {
+            for key in BUILT_IN_SETTINGS {
+                if let Some(v) = settings.get(*key) {
+                    p.insert((*key).into(), v.clone());
+                }
+            }
+        }
+    }
+    p.insert("profile".into(), profile.map_or(Value::Null, |n| json!(n)));
     // A profile whose file could not be read throws, and the document `file.new` made with the
     // defaults is put back, with the Recent sizes as they were.
     atomically(h, |h| {
@@ -1736,6 +1903,7 @@ fn selection_ids(h: &Host, doc: Doc, v: &Data) -> std::result::Result<Vec<NodeId
         d => vec![d],
     };
     let mut ids: Vec<NodeId> = Vec::with_capacity(list.len());
+    // The ids listed so far; `ids` keeps them in the order they were first listed.
     let mut seen: HashSet<NodeId> = HashSet::with_capacity(list.len());
     // The document is read once for every object: nothing changes it while the list is checked.
     let (d, isolation, guides_locked) = with_doc(h, doc, |s, st| (st.doc.clone(), st.isolation, s.guides_locked()));
@@ -2318,7 +2486,7 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The error of `remove()` and `removeAll()` for an object on a locked artboard.
-const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
+pub(super) const ON_LOCKED_ARTBOARD: &str = "cannot delete objects on a locked artboard";
 
 /// The error of `move` and `duplicate` given an object of another document.
 pub const CROSS_DOCUMENT: &str = "Cross-document placement is not available";
@@ -2645,6 +2813,7 @@ pub(super) fn install(realm: &mut Realm, link: &Link) -> std::result::Result<(),
     let blend_modes = BLEND_MODES.iter().map(|(m, _)| (m.to_string(), HostItem::Value(text(format!("BlendModes.{m}"))))).collect();
     realm.define_host_object("BlendModes", blend_modes)?;
     variables::define_enums(realm)?;
+    paths::install_enums(realm)?;
     realm.define_host_classes(classes(link), vec![("app".into(), host_ref("Application", &[]))])?;
     let l = link;
     // The application's members a script may name without `app.`, assigned as `app.<member>` is.
@@ -2667,11 +2836,14 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("coordinateSystem", property(l, app_coords, app_set_coords), typed("CoordinateSystem")),
         ("getIsFileOpen", method(l, app_is_open), returns("boolean", &[("filePath", "string")])),
         ("redraw", method(l, app_redraw), returns("undefined", &[])),
+        ("undo", method(l, app_undo), returns("undefined", &[])),
+        ("redo", method(l, app_redo), returns("undefined", &[])),
         ("executeMenuCommand", method(l, app_menu_command), returns("undefined", &[("menuCommandString", "string")])),
         ("toString", class_text("Application"), returns("string", &[])),
     ]);
     application.push(("textFonts".into(), text::app_text_fonts(l), MemberInfo { collection: true, ..typed("TextFonts") }));
     application.push(later(l, "Application", "beep"));
+    application.extend(super::actions::app_members(l));
     let preset = {
         let l = link.clone();
         let f: HostFunction = Rc::new(move |_: Vec<Data>| {
@@ -2739,15 +2911,17 @@ fn classes(link: &Link) -> Vec<HostClass> {
             returns("Array", &[("point", "Array"), ("source", "CoordinateSystem"), ("destination", "CoordinateSystem")]),
         ),
         ("pageItems", get(l, doc_page_items), MemberInfo { collection: true, ..typed("PageItems") }),
+        ("pathItems", get(l, paths::doc_path_items), MemberInfo { collection: true, ..typed("PathItems") }),
         ("textFrames", text::doc_text_frames(l), MemberInfo { collection: true, ..typed("TextFrames") }),
+        ("stories", text::threads::doc_stories(l), MemberInfo { collection: true, ..typed("Stories") }),
         ("selection", property(l, doc_selection, doc_set_selection), typed("*")),
         ("views", get(l, doc_views), MemberInfo { collection: true, ..typed("Views") }),
         ("toString", method(l, doc_to_string), returns("string", &[])),
     ]);
+    document.extend(defaults::document_members(l));
+    document.extend(text::styles::doc_members(l));
     document.extend(
-        ["layers", "artboards", "pathItems", "groupItems", "swatches", "symbols", "activeLayer", "saveAs", "close"]
-            .into_iter()
-            .map(|m| later(l, "Document", m)),
+        ["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer", "saveAs", "close"].into_iter().map(|m| later(l, "Document", m)),
     );
     document.extend(variables::document_members(l));
     document.push(("tags".into(), get(l, tags::doc_tags), MemberInfo { collection: true, ..typed("Tags") }));
@@ -2848,7 +3022,15 @@ fn classes(link: &Link) -> Vec<HostClass> {
     );
     page_item.extend(variables::page_item_members(l));
     classes.push(class("PageItem", None, page_item, None));
-    classes.extend(ITEM_CLASSES.iter().filter(|c| **c != "TextFrame").map(|c| class(c, Some("PageItem"), variables::item_members(l, c), None)));
+    classes.extend(ITEM_CLASSES.iter().filter(|c| **c != "TextFrame").map(|c| {
+        let mut members = variables::item_members(l, c);
+        if *c == "PathItem" {
+            members.extend(paths::path_item_members(l));
+        }
+        class(c, Some("PageItem"), members, None)
+    }));
+    classes.extend(paths::classes(l));
+    classes.extend(colors::classes(l));
     classes.extend(text::classes(l));
     classes.extend(variables::classes(l));
     classes.push(class(

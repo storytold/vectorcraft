@@ -321,14 +321,7 @@ fn the_controls_under_the_tools_share_a_line_under_a_rule() {
     let proxy = named_rect(&nodes, "Fill and Stroke");
     let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 2000.0)));
     let out = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { time: Some(1.0), screen_rect, ..Default::default() });
-    let mut flat = Vec::new();
-    let mut stack: Vec<egui::Shape> = out.shapes.into_iter().map(|clipped| clipped.shape).collect();
-    while let Some(shape) = stack.pop() {
-        match shape {
-            egui::Shape::Vec(inner) => stack.extend(inner),
-            shape => flat.push(shape),
-        }
-    }
+    let flat = crate::tests_labels::flat_painted_shapes(&out.shapes);
     // A rule is a thin horizontal line or bar across most of the rail's width, between the tools and the controls.
     let between = |y: f32| y > last.bottom() && y < proxy.top();
     let across = |left: f32, right: f32| right - left >= last.width() * 0.75 && left < last.right() && right > last.left();
@@ -581,4 +574,33 @@ fn the_rail_builds_its_slots_only_when_its_tool_groups_change() {
     assert_eq!(built() - before, advanced, "the Advanced toolbar's slots are built once");
     let kept = app.dock_rt.rail_models.get(&Owner::Tools.panel()).map(|model| model.slots.len());
     assert_eq!(kept, Some(advanced), "the rail shows the Advanced toolbar's slots");
+}
+
+/// A window too short for the tools shows the rail's scroll bar with the pointer away from the rail: a narrow bar,
+/// several times taller than wide, inside the rail's end edge. A window tall enough for every tool shows none.
+#[test]
+fn a_short_tools_rail_shows_its_scroll_bar_at_rest() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
+    let bars = |app: &mut VectorcraftApp, t0: f64, height: f32| {
+        let nodes = settled(app, &ctx, t0, height);
+        let rail = nodes.iter().find(|n| n.role() == Role::Toolbar && n.label() == Some("Tools")).and_then(bounds).expect("the rail is drawn");
+        let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, height)));
+        let out = crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(t0 + 0.2), screen_rect, ..Default::default() });
+        let mut found = 0;
+        for shape in crate::tests_labels::flat_painted_shapes(&out.shapes) {
+            if let egui::Shape::Rect(r) = shape {
+                let b = r.rect;
+                let narrow = b.width() > 0.0 && b.width() <= rail.width() * 0.25 && b.height() >= b.width() * 3.0;
+                let at_end = rail.expand(0.5).contains_rect(b) && b.center().x > rail.center().x;
+                if narrow && at_end {
+                    found += 1;
+                }
+            }
+        }
+        found
+    };
+    assert!(bars(&mut app, 0.0, 400.0) > 0, "a short rail shows its scroll bar with the pointer away");
+    assert_eq!(bars(&mut app, 10.0, 2000.0), 0, "a rail with room for every tool shows no scroll bar");
 }
