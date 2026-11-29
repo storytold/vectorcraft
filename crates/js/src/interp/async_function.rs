@@ -168,6 +168,8 @@ impl Interp {
             generator: None,
             async_promise: Some(a.promise),
             annex_off: Vec::new(),
+            chained: false,
+            pending_module: false,
         });
         Ok(())
     }

@@ -307,6 +307,8 @@ impl Interp {
             generator: Some(generator),
             async_promise: None,
             annex_off: Vec::new(),
+            chained: false,
+            pending_module: false,
         });
         Ok(())
     }

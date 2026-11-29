@@ -18,7 +18,7 @@ use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 
 use super::labels::holds_plugin_commands;
-use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, shown_label, shown_state, why_off};
+use super::{Listed, PLACEHOLDER, TODO, display_label, menu_tree_named, plugin_revision, shown_label, shown_state_with, why_off};
 use crate::i18n::LangExt as _;
 use crate::{UiState, VectorcraftApp};
 
@@ -424,7 +424,9 @@ fn linked_defaults(command: &CommandRef) -> Option<Vec<Binding>> {
 /// The state of the row `command`, named `label` in the catalog: on or dimmed with its reason, checked, and its title
 /// where the app shows another.
 fn row_state(app: &VectorcraftApp, command: &CommandRef, label: &str) -> CommandState {
-    let (enabled, checked) = shown_state(app, crate::keymap::state_id(command), &command.params).unwrap_or((false, None));
+    let state_id = crate::keymap::state_id(command);
+    let why = why_off(app, state_id);
+    let (enabled, checked) = shown_state_with(app, state_id, &command.params, &why).unwrap_or((false, None));
     let mut state = CommandState::new().enabled(enabled);
     if let Some(on) = checked {
         state = state.checked(on);
@@ -434,7 +436,7 @@ fn row_state(app: &VectorcraftApp, command: &CommandRef, label: &str) -> Command
         state = state.title(shown.clone());
     }
     if !enabled {
-        state = state.hint(off_reason(app, command, &shown));
+        state = state.hint(off_reason_with(app, command, &shown, why));
     }
     state
 }
@@ -442,9 +444,13 @@ fn row_state(app: &VectorcraftApp, command: &CommandRef, label: &str) -> Command
 /// What the dimmed row `command`, named `label`, says in the interface language: the engine's reason, the panels' in
 /// Presentation Mode, else that the command is not available right now.
 pub(crate) fn off_reason(app: &VectorcraftApp, command: &CommandRef, label: &str) -> String {
-    why_off(app, crate::keymap::state_id(command))
-        .flatten()
-        .or_else(|| crate::palette::refusal(app, command).filter(|_| command.id == "window.panel"))
+    off_reason_with(app, command, label, why_off(app, crate::keymap::state_id(command)))
+}
+
+/// [`off_reason`] from `why`, what [`why_off`] answered for the command's state id.
+fn off_reason_with(app: &VectorcraftApp, command: &CommandRef, label: &str, why: Option<Option<String>>) -> String {
+    why.flatten()
+        .or_else(|| if command.id == "window.panel" { crate::palette::refusal(app, command) } else { None })
         .map_or_else(|| crate::i18n::msg(&format!("command `{label}` is not available right now")), |why| crate::i18n::msg(&why))
 }
 
@@ -520,8 +526,10 @@ impl Build<'_> {
             return Some(item);
         }
         let (id, params) = (command.id.as_str(), &command.params);
-        let (enabled, checked) = shown_state(self.app, id, params)?;
-        let mut state = CommandState::new().enabled(enabled).title(self.item_title(id, params, &item.label));
+        let why = why_off(self.app, id);
+        let (enabled, checked) = shown_state_with(self.app, id, params, &why)?;
+        let title = self.item_title(id, params, &item.label);
+        let mut state = CommandState::new().enabled(enabled).title(title.clone());
         if let Some(on) = checked {
             state = state.checked(on);
         }
@@ -531,7 +539,10 @@ impl Build<'_> {
         } else if enabled {
             None
         } else {
-            Some(off_reason(self.app, &command, &self.item_title(id, params, &item.label)))
+            // The reason reads the check of the command's state id, which is `id` but for the framework's own rows.
+            let state_id = crate::keymap::state_id(&command);
+            let why = if state_id == id { why } else { why_off(self.app, state_id) };
+            Some(off_reason_with(self.app, &command, &title, why))
         };
         if let Some(tip) = tip {
             state = state.hint(tip.clone());
@@ -541,6 +552,12 @@ impl Build<'_> {
         }
         self.states.set(command.clone(), state);
         self.refs.push((command.clone(), item.label.clone(), checked.is_some()));
+        // The bar draws a row's own label, not its state's title, so a row named after the app's state (Undo
+        // Rectangle, Last Effect: Drop Shadow) takes that name as its label, keeping the English one for its letter.
+        if title != item.label {
+            item.english.get_or_insert_with(|| item.label.clone());
+            item.label = title;
+        }
         Some(self.decorate(item, id, params))
     }
 
@@ -617,5 +634,25 @@ mod tests {
         assert_eq!(remade, 0, "11 rebuilds after edits and selection changes made the catalog's rows again");
         assert!(app.menus.states.get(&CommandRef::new("edit.undo")).is_some_and(CommandState::is_enabled), "the states follow the edits");
         assert!(app.menus.states.get(&CommandRef::new("object.group")).is_some_and(CommandState::is_enabled));
+    }
+
+    /// A rebuild asks each dimmed row's command once whether it can run, for its state and its reason together.
+    #[test]
+    fn a_rebuild_checks_each_dimmed_row_once() {
+        let (mut app, ctx) = app_with_document();
+        // `object.group` is a row of the Object menu; `appearance.addFill` is a catalog row only, dimmed with no subject.
+        let ids = ["object.group", "appearance.addFill"];
+        for id in ids {
+            assert!(!app.menus.states.get(&CommandRef::new(id)).is_some_and(CommandState::is_enabled), "{id} is dimmed");
+        }
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        super::super::state::WHY_OFF_ASKED.with_borrow_mut(Vec::clear);
+        refresh(&mut app, &ctx);
+        let asked = super::super::state::WHY_OFF_ASKED.take();
+        for id in ids {
+            assert_eq!(asked.iter().filter(|a| *a == id).count(), 1, "{id}");
+            assert!(app.menus.states.get(&CommandRef::new(id)).is_some_and(|s| !s.is_enabled()), "{id} is still dimmed");
+        }
     }
 }
