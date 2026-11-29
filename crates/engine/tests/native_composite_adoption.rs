@@ -925,9 +925,7 @@ fn assert_native_source_font_geometry(path: &Path, incoming: &CompositeFont) {
             } else {
                 ordinary_destination_width = Some(kept_width);
             }
-            let reply = session
-                .execute("file.place", &json!({"path": path, "link": linked, "crop": "bounding", "at": [30, 25]}))
-                .unwrap();
+            let reply = session.execute("file.place", &json!({"path": path, "link": linked, "crop": "bounding", "at": [30, 25]})).unwrap();
             assert_eq!(reply["linked"], linked);
             let id = NodeId(reply["ids"][0].as_u64().unwrap());
             if linked {
