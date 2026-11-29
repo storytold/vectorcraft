@@ -56,6 +56,7 @@ jobs:
             [ -S /tmp/.X11-unix/X99 ] && break
             sleep 1
           done
+          [ -S /tmp/.X11-unix/X99 ]
           case "$DISTRO" in
             fedora) image=fedora:latest ;;
             rocky) image=rockylinux:10 ;;
@@ -63,7 +64,7 @@ jobs:
           esac
           docker pull "$image"
           docker image inspect "$image" --format '{{json .RepoDigests}}' > results/container-digest.json
-          docker run --rm --name rpm-smoke -e DISTRO -e DISPLAY=:99 -e LIBGL_ALWAYS_SOFTWARE=1 \
+          docker run --rm --ipc=host --name rpm-smoke -e DISTRO -e DISPLAY=:99 -e LIBGL_ALWAYS_SOFTWARE=1 \
             -v /tmp/.X11-unix:/tmp/.X11-unix:ro -v "$PWD/packages:/packages:ro" \
             -v "$PWD/results:/results" -v "$PWD/.github/scripts:/checks:ro" "$image" bash -euc '
               cat /etc/os-release > /results/os-release.txt
