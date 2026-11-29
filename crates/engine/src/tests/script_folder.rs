@@ -377,6 +377,7 @@ fn an_installed_run_reads_its_includes_in_the_folder_its_read_found() {
         locale: "en_US".into(),
         answers: Vec::new(),
         module: false,
+        actions: Vec::new(),
     };
     s.script_start(request).unwrap();
     assert_eq!(s.script_run_to_end().unwrap()["log"], json!([1]));

@@ -1227,6 +1227,8 @@ mod tests_color_wheel_box;
 #[cfg(test)]
 mod tests_color_wheel_contrast;
 #[cfg(test)]
+mod tests_color_wheel_contrast_lines;
+#[cfg(test)]
 mod tests_color_wheel_document_colors;
 #[cfg(test)]
 mod tests_color_wheel_gamut;
@@ -1254,6 +1256,8 @@ mod tests_links;
 mod tests_maskview;
 #[cfg(test)]
 mod tests_panel_rows;
+#[cfg(test)]
+mod tests_panel_spacing;
 #[cfg(test)]
 mod tests_script_console;
 #[cfg(test)]

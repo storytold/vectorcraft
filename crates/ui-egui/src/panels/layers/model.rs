@@ -193,6 +193,9 @@ pub(super) struct LayerRows {
     /// and not empty.
     #[plain_data(assume = "node ids are integers")]
     full: HashSet<NodeId>,
+    /// The nodes that hold a selected object below them ([`super::rows::holding`]).
+    #[plain_data(assume = "node ids are integers")]
+    holding: HashSet<NodeId>,
     /// The selected blends, in selection order.
     #[plain_data(assume = "node ids are integers")]
     blends: Vec<NodeId>,
@@ -252,6 +255,7 @@ impl LayerRows {
             ruler,
             guide_rows,
             full: super::rows::full_layers(doc, &selected),
+            holding: super::rows::holding(doc, &selected),
             selected,
             blends: blends.collect(),
             root: st.isolation.and_then(|i| isolated_root(doc, i)).map(|(n, ..)| n.id),
@@ -308,6 +312,11 @@ impl LayerRows {
     /// empty.
     pub(super) fn is_full(&self, id: NodeId) -> bool {
         self.full.contains(&id)
+    }
+
+    /// Whether node `id` holds a selected object below it.
+    pub(super) fn holds_selected(&self, id: NodeId) -> bool {
+        self.holding.contains(&id)
     }
 
     /// The node ids a row menu's command acts on: every highlighted row when the menu's row is one of

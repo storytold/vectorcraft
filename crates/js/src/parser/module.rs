@@ -91,7 +91,8 @@ impl Parser<'_> {
         if let Some(tokens) = &mut self.tokens {
             tokens.push(self.tok.clone());
         }
-        let program = Program { ast: self.ast, body, strict: true, directives: self.directives, lines: self.lines, es2015: self.es2015 };
+        let program =
+            Program { ast: self.ast, body, strict: true, directives: self.directives, lines: self.lines, es2015: self.es2015, supers: self.supers };
         Ok((program, info, self.tokens.unwrap_or_default()))
     }
 
