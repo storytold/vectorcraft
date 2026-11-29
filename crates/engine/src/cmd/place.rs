@@ -763,15 +763,27 @@ impl Session {
         if self.doc()?.uid != read.job.doc {
             return Err(bad(PLACE, NOT_ACTIVE));
         }
+        if let Some(old) = read.job.old {
+            // Keep the asynchronous target check against the drawing currently on show.
+            if self.doc()?.doc.node(old) != read.job.replaced.as_ref() {
+                return Err(bad(PLACE, "replace: the object to replace was changed or deleted"));
+            }
+        }
         let params = read.job.params.clone();
+        // Provisional reselection and placement are one outside command. Deferring their
+        // notifications must not make an asynchronous handoff part of an unrelated tool drag.
+        if self.depth == 0 && !self.previewing && !self.in_tool_actions {
+            self.command_with_settled_warnings(|s| s.outside_interaction(PLACE, &params, |s| s.place_read_handoff(read, &params)))
+        } else {
+            self.place_read_handoff(read, &params)
+        }
+    }
+
+    fn place_read_handoff(&mut self, read: PlaceRead, params: &Value) -> Result<Value> {
         let mut rollback = None;
         let mut reselect = None;
         if let Some(old) = read.job.old {
             let st = self.doc()?;
-            // Retain the existing asynchronous target checks unchanged.
-            if st.doc.node(old) != read.job.replaced.as_ref() {
-                return Err(bad(PLACE, "replace: the object to replace was changed or deleted"));
-            }
             if st.selection.objects != [old] || st.selection.symbol_part.is_some() {
                 // Adoption may now fail. Its provisional selection must not escape that error.
                 rollback = Some((
@@ -798,7 +810,7 @@ impl Session {
                 self.execute("select.set", &json!({ "ids": [old.0] }))?;
             }
             self.place_hand_off = Some(read);
-            self.execute(PLACE, &params)
+            self.execute(PLACE, params)
         })();
         self.place_hand_off = None;
         if let Some((active, before, paint, fill_active, pending, appearance, paint_docs, journal, held)) = rollback {

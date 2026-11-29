@@ -223,40 +223,247 @@ fn brush_art(b: &mut Brush) -> Vec<&mut Node> {
     }
 }
 
+/// Apply the final resource-name plan to one incoming reference.
+fn rename_ref(r: Ref<'_>, maps: [&Renames; 5]) {
+    let (map, key) = match r {
+        Ref::Image(key) => (maps[0], key),
+        Ref::Symbol(key) => (maps[1], key),
+        Ref::Pattern(key) => (maps[2], key),
+        Ref::Brush(key) => (maps[3], key),
+        Ref::Swatch(link) => {
+            if let Some((new, _)) = link.as_deref().and_then(|key| maps[4].get(key)) {
+                *link = new.clone();
+            }
+            return;
+        }
+    };
+    if let Some((Some(new), _)) = map.get(key.as_str()) {
+        *key = new.clone();
+    }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum ResourceKind {
+    Symbol,
+    Pattern,
+    Brush,
+}
+
+type ResourceKey = (ResourceKind, String);
+
+/// A source definition's dependencies whose planned names have not been finalized yet.
+fn pending_dependencies(
+    key: &ResourceKey,
+    src: &Document,
+    brushes: &[Brush],
+    pending: &BTreeSet<ResourceKey>,
+) -> BTreeSet<ResourceKey> {
+    let mut dependencies = BTreeSet::new();
+    let mut note = |r: Ref<'_>| {
+        let key = match r {
+            Ref::Symbol(name) => (ResourceKind::Symbol, name.clone()),
+            Ref::Pattern(name) => (ResourceKind::Pattern, name.clone()),
+            Ref::Brush(name) => (ResourceKind::Brush, name.clone()),
+            Ref::Image(_) | Ref::Swatch(_) => return,
+        };
+        if pending.contains(&key) {
+            dependencies.insert(key);
+        }
+    };
+    match key.0 {
+        ResourceKind::Symbol => {
+            if let Some(symbol) = src.symbols.iter().find(|symbol| symbol.name == key.1) {
+                refs(&mut (*symbol.art).clone(), &mut note);
+            }
+        }
+        ResourceKind::Pattern => {
+            if let Some(pattern) = src.pattern(&key.1) {
+                for art in &pattern.art {
+                    refs(&mut (**art).clone(), &mut note);
+                }
+            }
+        }
+        ResourceKind::Brush => {
+            if let Some(mut brush) = brushes.iter().find(|brush| brush.name == key.1).cloned() {
+                for art in brush_art(&mut brush) {
+                    refs(art, &mut note);
+                }
+            }
+        }
+    }
+    dependencies
+}
+
+/// Prefer the original name, then only canonical numbered variants from `unique_name`.
+/// A free original name keeps its planned copy; another incoming name is never stolen.
+fn matching_name<T>(
+    base: &str,
+    definitions: &[T],
+    used: &[String],
+    name: impl Fn(&T) -> &str,
+    same: impl Fn(&T) -> bool,
+) -> Option<String> {
+    let original = definitions.iter().find(|definition| name(definition) == base)?;
+    if same(original) {
+        return Some(base.to_string());
+    }
+    let prefix = format!("{base} ");
+    let mut seen = BTreeSet::new();
+    let mut aliases: Vec<_> = definitions
+        .iter()
+        .filter_map(|definition| {
+            let candidate = name(definition);
+            // Match the first definition, as the document name lookups do.
+            if !seen.insert(candidate.to_string()) {
+                return None;
+            }
+            let suffix = candidate.strip_prefix(&prefix)?;
+            if suffix.starts_with('0') || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let number = suffix.parse::<u64>().ok()?;
+            (number >= 2 && !used.iter().any(|used| used == candidate)).then_some((number, definition))
+        })
+        .collect();
+    aliases.sort_unstable_by_key(|(number, _)| *number);
+    aliases.into_iter().find_map(|(_, definition)| same(definition).then(|| name(definition).to_string()))
+}
+
+/// Compare final incoming content, not the original references or destination's resource name.
+fn reusable_name(
+    key: &ResourceKey,
+    dst: &Document,
+    src: &Document,
+    src_brushes: &[Brush],
+    dst_brushes: &[Brush],
+    used: &Used,
+    maps: [&Renames; 5],
+) -> Option<String> {
+    match key.0 {
+        ResourceKind::Symbol => {
+            let source = src.symbols.iter().find(|symbol| symbol.name == key.1)?;
+            let mut incoming = source.clone();
+            refs(Arc::make_mut(&mut incoming.art), &mut |r| rename_ref(r, maps));
+            matching_name(&key.1, &dst.symbols, &used.symbols, |symbol| &symbol.name, |candidate| {
+                let mut normalized = candidate.clone();
+                normalized.name = incoming.name.clone();
+                same_symbol(dst, &normalized, &incoming)
+                    && SymbolOptions::of(dst, &candidate.name) == SymbolOptions::of(src, &source.name)
+            })
+        }
+        ResourceKind::Pattern => {
+            let mut incoming = src.pattern(&key.1)?.clone();
+            for art in &mut incoming.art {
+                refs(Arc::make_mut(art), &mut |r| rename_ref(r, maps));
+            }
+            matching_name(&key.1, &dst.patterns, &used.patterns, |pattern| &pattern.name, |candidate| {
+                let mut normalized = candidate.clone();
+                normalized.name = incoming.name.clone();
+                same_pattern(dst, &normalized, &incoming)
+            })
+        }
+        ResourceKind::Brush => {
+            let mut incoming = src_brushes.iter().find(|brush| brush.name == key.1)?.clone();
+            for art in brush_art(&mut incoming) {
+                refs(art, &mut |r| rename_ref(r, maps));
+                *art = canon(dst, art);
+            }
+            matching_name(&key.1, dst_brushes, &used.brushes, |brush| &brush.name, |candidate| {
+                let mut normalized = candidate.clone();
+                normalized.name = incoming.name.clone();
+                for art in brush_art(&mut normalized) {
+                    *art = canon(dst, art);
+                }
+                normalized == incoming
+            })
+        }
+    }
+}
+
+/// Finalize each copied definition only after its copied dependencies. Each key/edge is
+/// processed once; a cycle (and its unresolved parents) conservatively keeps the planned copies.
+fn reuse_remapped_resources(
+    dst: &Document,
+    src: &Document,
+    src_brushes: &[Brush],
+    dst_brushes: &[Brush],
+    used: &Used,
+    fixed: [&Renames; 2],
+    changing: [&mut Renames; 3],
+) {
+    let [symbols, patterns, brushes] = changing;
+    let mut pending = BTreeSet::new();
+    for (kind, map) in [
+        (ResourceKind::Symbol, &*symbols),
+        (ResourceKind::Pattern, &*patterns),
+        (ResourceKind::Brush, &*brushes),
+    ] {
+        pending.extend(map.iter().filter(|(_, (_, copy))| *copy).map(|(name, _)| (kind, name.clone())));
+    }
+    let mut waiting = BTreeMap::new();
+    let mut parents: BTreeMap<ResourceKey, Vec<ResourceKey>> = BTreeMap::new();
+    let mut ready = BTreeSet::new();
+    for key in &pending {
+        let dependencies = pending_dependencies(key, src, src_brushes, &pending);
+        if dependencies.is_empty() {
+            ready.insert(key.clone());
+        }
+        waiting.insert(key.clone(), dependencies.len());
+        for dependency in dependencies {
+            parents.entry(dependency).or_default().push(key.clone());
+        }
+    }
+    while let Some(key) = ready.pop_first() {
+        let maps = [fixed[0], &*symbols, &*patterns, &*brushes, fixed[1]];
+        if let Some(name) = reusable_name(&key, dst, src, src_brushes, dst_brushes, used, maps) {
+            let map = match key.0 {
+                ResourceKind::Symbol => &mut *symbols,
+                ResourceKind::Pattern => &mut *patterns,
+                ResourceKind::Brush => &mut *brushes,
+            };
+            map.insert(key.1.clone(), (Some(name), false));
+        }
+        for parent in parents.remove(&key).into_iter().flatten() {
+            if let Some(count) = waiting.get_mut(&parent) {
+                *count -= 1;
+                if *count == 0 {
+                    ready.insert(parent);
+                }
+            }
+        }
+    }
+}
+
 /// Remap only incoming users before resource equality decides whether to share or copy.
-/// A symbol whose new font alias forces a copy keeps its existing pixel/export options.
+/// Report actual family renaming so only that case needs the alias reuse phase.
 fn remap_composite_families(
     src: &Document,
     nodes: &mut [Node],
     used: &Used,
     brushes: &mut [Brush],
     plan: &CompositeImport,
-) -> (Document, BTreeSet<String>) {
+) -> (Document, bool) {
     let mut staged = src.clone();
+    let mut aliased = false;
     for node in nodes.iter_mut() {
         each_mut(node, &mut |node| {
             node_families(node, &mut |family| {
-                plan.rename(family);
+                aliased |= plan.rename(family);
             });
         });
     }
-    let mut changed_symbols = BTreeSet::new();
     for symbol in staged.symbols.iter_mut().filter(|symbol| used.symbols.contains(&symbol.name)) {
-        let mut changed = false;
         each_mut(Arc::make_mut(&mut symbol.art), &mut |node| {
             node_families(node, &mut |family| {
-                changed |= plan.rename(family);
+                aliased |= plan.rename(family);
             });
         });
-        if changed {
-            changed_symbols.insert(symbol.name.clone());
-        }
     }
     for pattern in staged.patterns.iter_mut().filter(|pattern| used.patterns.contains(&pattern.name)) {
         for art in &mut pattern.art {
             each_mut(Arc::make_mut(art), &mut |node| {
                 node_families(node, &mut |family| {
-                    plan.rename(family);
+                    aliased |= plan.rename(family);
                 });
             });
         }
@@ -265,12 +472,12 @@ fn remap_composite_families(
         for art in brush_art(brush) {
             each_mut(art, &mut |node| {
                 node_families(node, &mut |family| {
-                    plan.rename(family);
+                    aliased |= plan.rename(family);
                 });
             });
         }
     }
-    (staged, changed_symbols)
+    (staged, aliased)
 }
 
 /// Discover the incoming resource frontier and its composite-font users before planning
@@ -331,9 +538,9 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     // All representability/validation errors precede incoming or destination mutation.
     let plan = if fonts.is_empty() { None } else { Some(plan_import(fonts, families, dst, cmd)?) };
     let staged;
-    let mut changed_symbols = BTreeSet::new();
+    let mut aliased = false;
     let src = if let Some(plan) = &plan {
-        (staged, changed_symbols) = remap_composite_families(src, nodes, &used, &mut src_brushes, plan);
+        (staged, aliased) = remap_composite_families(src, nodes, &used, &mut src_brushes, plan);
         &staged
     } else {
         src
@@ -412,26 +619,14 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         unshare(&mut brushes, &bru, &used.brushes, |c| dst_brushes.iter().any(|b| b.name == c));
     }
 
+    if aliased {
+        reuse_remapped_resources(dst, src, &src_brushes, &dst_brushes, &used, [&images, &swatches], [&mut symbols, &mut patterns, &mut brushes]);
+    }
+
     if let Some(plan) = plan {
         dst.composite_fonts = plan.combined.into();
     }
-    let mut rename = |r: Ref| {
-        let (map, k) = match r {
-            Ref::Image(k) => (&images, k),
-            Ref::Symbol(k) => (&symbols, k),
-            Ref::Pattern(k) => (&patterns, k),
-            Ref::Brush(k) => (&brushes, k),
-            Ref::Swatch(link) => {
-                if let Some((new, _)) = link.as_deref().and_then(|k| swatches.get(k)) {
-                    *link = new.clone();
-                }
-                return;
-            }
-        };
-        if let Some((Some(new), _)) = map.get(k.as_str()) {
-            *k = new.clone();
-        }
-    };
+    let mut rename = |r: Ref| rename_ref(r, [&images, &symbols, &patterns, &brushes, &swatches]);
     for n in nodes.iter_mut() {
         refs(n, &mut rename);
     }
@@ -460,9 +655,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             // The art takes ids of `dst`: those of `src` may name objects of `dst` already.
             def.art = Arc::new(dst.reid(&def.art));
             dst.symbols.push(def);
-            if changed_symbols.contains(old) {
-                SymbolOptions::of(src, old).give(dst, new);
-            }
+            SymbolOptions::of(src, old).give(dst, new);
         }
     }
     for (old, new) in copies(&patterns) {
