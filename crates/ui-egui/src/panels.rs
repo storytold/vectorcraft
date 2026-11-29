@@ -964,7 +964,11 @@ pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params:
         if phase == Live::Released
             && let Err(e) = app.session.commit_interaction()
         {
-            app.ui.status = e.to_string();
+            let msg = e.to_string();
+            if msg.contains("The requested transformation would move objects completely off the drawing area") {
+                crate::dialogs::confirm::tell(app, &msg, "");
+            }
+            app.ui.status = msg;
         }
         app.sync_views();
     } else if phase == Live::Released {

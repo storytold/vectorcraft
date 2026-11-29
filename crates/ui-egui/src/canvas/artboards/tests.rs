@@ -225,3 +225,41 @@ fn the_transparency_grid_follows_each_document_and_the_view_menu_label() {
     app.run("document.activate", json!({"index": 1})).unwrap();
     assert!(shows_transparency_grid(app.session.active().unwrap()));
 }
+
+#[test]
+fn drawing_area_bounds_and_void_quads() {
+    let app = app_with(1);
+    let st = app.session.active().unwrap();
+    let da = st.doc.drawing_area();
+    assert_eq!(da.width(), 16_383.0);
+    assert_eq!(da.height(), 16_383.0);
+
+    // 1. At normal zoom centered on artboard, the view (800x600 pt) is inside the drawing area:
+    let normal_view = app.view().unwrap().canvas(app.ui_scaling(), egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+    let void_at_normal = Pasteboard::quads(&normal_view, &[PageFrame::new(da)], &[]);
+    assert!(void_at_normal.is_empty(), "inside drawing area: no void should be visible");
+
+    // 2. Zoomed out so the visible area extends far past 16,383 pt:
+    let mut zoomed_out_cv = normal_view;
+    zoomed_out_cv.zoom = 0.01;
+    let void_zoomed_out = Pasteboard::quads(&zoomed_out_cv, &[PageFrame::new(da)], &[]);
+    assert!(!void_zoomed_out.is_empty(), "zoomed out: void quads must cover the pasteboard outside drawing area");
+
+    let covers = |p: Point| {
+        let s = zoomed_out_cv.to_screen(p);
+        void_zoomed_out.iter().any(|q| {
+            let (lo, hi) = (
+                q.iter().fold(egui::Pos2::new(f32::MAX, f32::MAX), |a, pt| a.min(*pt)),
+                q.iter().fold(egui::Pos2::new(f32::MIN, f32::MIN), |a, pt| a.max(*pt)),
+            );
+            s.x >= lo.x && s.x <= hi.x && s.y >= lo.y && s.y <= hi.y
+        })
+    };
+
+    // Point on the artboard (100, 100) must NOT be in the void:
+    assert!(!covers(Point::new(100.0, 100.0)), "artboard must not be covered by void");
+    // Point inside the drawing area (4000, 4000) must NOT be in the void:
+    assert!(!covers(Point::new(4000.0, 4000.0)), "drawing area canvas must not be covered by void");
+    // Point outside the 16,383 pt drawing area (e.g. 15,000, 15,000) MUST be in the void:
+    assert!(covers(Point::new(15_000.0, 15_000.0)), "point outside 16,383 pt must be covered by void");
+}

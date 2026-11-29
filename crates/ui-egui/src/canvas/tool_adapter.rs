@@ -857,7 +857,13 @@ pub fn apply_requests(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Ve
             }
             crate::panels::actions::after_journaled_edit(app);
         }
-        Err(e) => app.status(e.to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("The requested transformation would move objects completely off the drawing area") {
+                crate::dialogs::confirm::tell(app, &msg, "");
+            }
+            app.status(msg);
+        }
     }
 }
 

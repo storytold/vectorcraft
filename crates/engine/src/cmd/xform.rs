@@ -685,6 +685,12 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
     if !copy {
         super::panelcmds::refuse_locked(&s.doc()?.doc, &indices)?;
     }
+    for &i in &indices {
+        let a = s.doc()?.doc.artboards.get(i).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
+        if !s.doc()?.doc.artboard_fits_drawing_area(a.rect + dv) {
+            return Err(bad("artboard.move", "An artboard cannot be positioned outside the canvas area"));
+        }
+    }
     // Each artboard's art, an object counted once (artboards can overlap).
     let mut arts: Vec<(usize, Vec<NodeId>)> = vec![];
     for &i in &indices {

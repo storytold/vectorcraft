@@ -171,6 +171,9 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     let r = app.run(id, p);
     app.placing.for_user = false;
     if let Err(e) = r {
+        if e.contains("The requested transformation would move objects completely off the drawing area") {
+            crate::dialogs::confirm::tell(app, &e, "");
+        }
         app.status(e);
     } else if matches!(id, "object.pattern.make" | "object.pattern.edit") {
         app.ui.open_panel = Some("patternOptions".into());

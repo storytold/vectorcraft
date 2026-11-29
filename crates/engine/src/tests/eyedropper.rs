@@ -450,9 +450,9 @@ fn paragraph_only_pick_rejects_out_of_bounds_explicit_target() {
     let saved = id_of(s.execute("text.create", &json!({"x": 40, "y": 40, "text": "Saved", "color": "#0000ff"})).unwrap());
     let src = id_of(s.execute("text.create", &json!({"x": 100, "y": 100, "text": "Source", "color": "#ff0000"})).unwrap());
     s.execute("text.setStyle", &json!({"justify": "left"})).unwrap();
-    let dst = id_of(s.execute("text.create", &json!({"x": 100, "y": 200, "text": "WWWW", "size": 16})).unwrap());
+    let dst = id_of(s.execute("text.create", &json!({"x": MAX_COORD - 200.0, "y": 200, "text": "WWWW", "size": 16})).unwrap());
     s.execute("text.setStyle", &json!({"justify": "right"})).unwrap();
-    s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, MAX_COORD - 101.0, 0]})).unwrap();
+    s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 199.0, 0]})).unwrap();
     s.execute("select.none", &json!({})).unwrap();
     s.execute("appearance.copyFrom", &json!({"source": saved.0, "ids": []})).unwrap();
     let doc = s.doc().unwrap().doc.clone();

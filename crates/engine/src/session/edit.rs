@@ -564,6 +564,7 @@ impl Session {
             copies: None,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
+            rejected: None,
         });
         Ok(())
     }
@@ -648,9 +649,16 @@ impl Session {
             it.active_appearance_item =
                 (before_item != after_item).then_some(crate::interaction::PreviewAppearanceItem { before: before_item, after: after_item });
             it.used_defaults_only |= ran_defaults_only;
-            // A failed preview leaves the document at the snapshot, so nothing is left to commit
-            // (not even an earlier successful preview, which the reset above already undid).
-            it.preview = r.is_ok().then(|| (cmd.to_string(), params));
+            // A failed preview leaves the document at the snapshot; if it was rejected for leaving
+            // the drawing area, record the error so committing the drag alerts the user instead of
+            // silently dropping it. Other preview failures leave commit_interaction returning Ok.
+            if r.is_ok() {
+                it.preview = Some((cmd.to_string(), params));
+                it.rejected = None;
+            } else {
+                it.preview = None;
+                it.rejected = r.as_ref().err().map(|e| e.to_string()).filter(|m| m == crate::interaction::OFF_DRAWING_AREA_ERR);
+            }
             if it.color_mode_paints.is_some() {
                 it.preview_paint = batch_paint.clone();
             }
@@ -684,6 +692,9 @@ impl Session {
         let paint = self.paint.clone();
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
+        if let Some(err) = it.rejected.take() {
+            return Err(EngineError::Other(err));
+        }
         let Some(preview) = it.preview.take() else { return Ok(()) };
         if let Some((_, after)) = &mut it.color_mode_paints {
             after.clone_from(&paint);
