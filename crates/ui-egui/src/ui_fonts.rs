@@ -41,7 +41,7 @@ impl FontSelection {
 }
 
 fn font_selection_id() -> egui::Id {
-    egui::Id::new("vectorcraft-interface-font-selection")
+    egui::Id::unique("vectorcraft-interface-font-selection")
 }
 
 /// Builds the shell's initial font configuration and keeps its language and font fetcher with
