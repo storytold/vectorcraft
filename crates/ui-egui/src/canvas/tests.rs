@@ -303,7 +303,22 @@ fn press(at: Pos2, pressed: bool) -> egui::Event {
 /// object has after that frame's event, and none at the corner it had before it.
 #[test]
 fn a_selection_drag_draws_its_marks_in_the_frame_the_pointer_moves() {
+    selection_drag_marks_follow(drag_app());
+}
+
+/// With Show Bounding Box While Moving and Drawing on, a Selection tool drag draws the bounding box and its handles in
+/// the frame the pointer moves: at the corner the object has after that frame's event, and none at the corner it had
+/// before it.
+#[test]
+fn a_selection_drag_draws_its_bounding_box_in_the_frame_the_pointer_moves() {
     let mut app = drag_app();
+    app.session.prefs.bounding_box_while_moving_and_drawing = true;
+    selection_drag_marks_follow(app);
+}
+
+/// Drags a selected rectangle with the Selection tool in six frames and checks each frame that moved it: a mark at
+/// its corner after the frame's event, none at its corner before.
+fn selection_drag_marks_follow(mut app: VectorcraftApp) {
     let id = app.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap();
     app.select_tool("selection");
     app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
@@ -331,6 +346,30 @@ fn a_selection_drag_draws_its_marks_in_the_frame_the_pointer_moves() {
         assert!(!near(before), "move {i}: no mark at the corner before it, {before:?}");
     }
     assert!(moved >= 4, "the drag moves the object: {moved} frames");
+}
+
+/// With one rectangle selected, the canvas outlines its copies, which Start Global Edit would take, at their corners.
+#[test]
+fn the_canvas_outlines_the_objects_global_edit_would_take() {
+    let mut app = drag_app();
+    let rect = |app: &mut VectorcraftApp, x: f64| {
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap()
+    };
+    let key = rect(&mut app, 20.0);
+    let copies = [rect(&mut app, 120.0), rect(&mut app, 220.0)];
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [key]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let xf = app.canvas_view().unwrap();
+    let points = painted_points(&mut app, &ctx, vec![]);
+    for id in copies {
+        let b = app.session.active().unwrap().doc.bounds_of(&[vectorcraft_doc::NodeId(id)], false).unwrap();
+        for corner in [Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)] {
+            let at = xf.to_screen(corner);
+            assert!(points.iter().any(|p| p.distance(at) < 1.0), "copy {id} is outlined at {at:?}");
+        }
+    }
 }
 
 /// A Pen drag draws the handle it pulls out in the frame the pointer moves: its end at that frame's pointer, and
@@ -956,17 +995,10 @@ fn shapes(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<Shape> {
     shapes
 }
 
-/// The shapes of a frame's output, `Shape::Vec`s flattened: the canvas's picture slot holds the art's.
+/// The shapes of a frame's output, `Shape::Vec`s and retained paint chunks flattened: the canvas's
+/// picture slot holds the art's.
 fn flat_shapes(clipped: Vec<egui::epaint::ClippedShape>) -> Vec<Shape> {
-    fn flat(s: Shape, out: &mut Vec<Shape>) {
-        match s {
-            Shape::Vec(v) => v.into_iter().for_each(|s| flat(s, out)),
-            s => out.push(s),
-        }
-    }
-    let mut v = vec![];
-    clipped.into_iter().for_each(|c| flat(c.shape, &mut v));
-    v
+    crate::tests_labels::flat_painted_shapes(&clipped)
 }
 
 /// One headless canvas frame → the shapes drawn ([`flat_shapes`]) and the textures uploaded by it
@@ -4840,6 +4872,25 @@ fn a_flip_during_a_press_waits_for_the_release() {
     assert_eq!(app.session.journal.last().unwrap().0, "path.freehand", "the stroke ends with the Paintbrush");
     frame(&mut app, &ctx, vec![]);
     assert_eq!(app.session.tool_id(), "eraser", "the frame after the release");
+}
+
+/// A selected Hand tracks its drag in the framework, outside the document tool's grab.
+#[test]
+fn turning_the_pen_during_a_hand_drag_waits_for_release() {
+    let (mut app, stylus, ctx) = pen_app();
+    app.select_tool("hand");
+    let at = app.canvas_view().unwrap().rect.center();
+    let to = at + egui::vec2(30.0, 20.0);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    stylus.set(tip(0.5));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), button(at, true)]);
+    stylus.set(eraser_end(0.5));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(to)]);
+    assert_eq!(app.session.tool_id(), "hand");
+    frame(&mut app, &ctx, vec![button(to, false)]);
+    assert_eq!(app.session.tool_id(), "hand");
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.tool_id(), "eraser");
 }
 
 /// #764: a tool chosen while the eraser end stands in (the toolbar and shortcuts call

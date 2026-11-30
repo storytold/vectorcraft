@@ -15,18 +15,10 @@ fn app_with(n: usize) -> VectorcraftApp {
 
 /// One headless frame of the canvas panel's body (the tabs and the canvas or panes) on a
 /// 1200 × 800 window, then the floating document windows, which egui draws inside the window, run
-/// as the hosts run a frame → the shapes it drew, `Shape::Vec`s flattened.
+/// as the hosts run a frame → the shapes it drew, `Shape::Vec`s and retained paint chunks flattened.
 fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<Shape> {
-    fn flat(s: Shape, out: &mut Vec<Shape>) {
-        match s {
-            Shape::Vec(v) => v.into_iter().for_each(|s| flat(s, out)),
-            s => out.push(s),
-        }
-    }
     let out = run_frame(app, ctx, events);
-    let mut shapes = vec![];
-    out.shapes.into_iter().for_each(|c| flat(c.shape, &mut shapes));
-    shapes
+    crate::tests_labels::flat_painted_shapes(&out.shapes)
 }
 
 /// One headless frame of the canvas panel's body and the floating document windows on a 1200 ×
