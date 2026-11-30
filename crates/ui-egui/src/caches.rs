@@ -64,6 +64,10 @@ pub struct CanvasCache {
     /// version of the document's content and of the available fonts: the dialog reads them every
     /// frame.
     pub find_font: Option<FindFontCache>,
+    /// The missing fonts of each document whose Missing Fonts dialog waits to open, for a version of
+    /// the document's content and of the available fonts: the frame that checks whether a dialog
+    /// waits and the frame's pump that opens it read the same list.
+    pub missing_fonts: Vec<MissingFontsCache>,
     /// The marks Type → Show Hidden Characters drew on each text object in the last frame. A frame
     /// that does not draw them drops them ([`canvas::show`]).
     pub hidden_chars: canvas::marks::HiddenChars,
@@ -251,6 +255,15 @@ pub struct FindFontCache {
     pub key: FontsKey,
     pub fonts: std::sync::Arc<Vec<serde_json::Value>>,
     pub missing: Option<bool>,
+}
+
+/// [`CanvasCache::missing_fonts`]: a document's `text.missingFonts` rows
+/// ([`vectorcraft_engine::cmd::fontfiles::missing_font_rows`]).
+#[derive(Clone, Debug)]
+pub struct MissingFontsCache {
+    /// The document and the content and fonts the rows were worked out from.
+    pub key: FontsKey,
+    pub fonts: Vec<serde_json::Value>,
 }
 
 /// A document's uid, a version of its content (compared by identity) and the font database's
