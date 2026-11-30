@@ -114,7 +114,7 @@ pub(crate) fn family_picker<'a>(
         .filters(filters)
         .sets(sets)
         .scripts(&FontScript::ALL)
-        .filter_layout(FilterLayout::Chips)
+        .filter_layout(FilterLayout::Toolbar)
 }
 
 /// What one pass of a picker reads of the app, for a host that has no `app` while it draws (a dialog).
