@@ -32,9 +32,10 @@
 //!   corpora, environment variables, the platform or a child process;
 //! * `ignore-without-reason`: `#[ignore]` with no `= "reason"`;
 //! * `env-gate-unset`: `env::var("NAME")` in a test where no CI workflow, the shared gate or the
-//!   file itself sets `NAME`; workflow mapping keys and `NAME=` assignments count, but comments
-//!   and variable reads do not;
-//! * `sleep`: `thread::sleep` in test code;
+//!   file's code sets `NAME`; workflow mapping keys and `NAME=` assignments count, but comments,
+//!   string literals, `echo` or `printf` output that is not written to `$GITHUB_ENV`, and variable
+//!   reads do not;
+//! * `sleep`: `thread::sleep` in test code, or a bare `sleep(…)` in a file that imports it;
 //! * `reads-source`: test code that reads Rust source (`include_str!` of a `.rs` file, or a walk
 //!   that keeps files ending in `.rs`), outside the source audits in [`SOURCE_AUDITS`].
 //!
@@ -42,8 +43,8 @@
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]`, or a test function.
 //!
 //! An asserting helper is a function or macro in the crate's test code (or in `crates/testkit`)
-//! that asserts, panics or calls one that does, or a call whose name starts with `assert`,
-//! `check`, `verify`, `ensure` or `expect_`.
+//! that asserts, panics or calls one that does (every one of that name, when there are several),
+//! or a call whose name starts with `assert`, `check`, `verify`, `ensure` or `expect_`.
 //!
 //! `// test-lint: allow <rule> <reason>` exempts the line it is on and the line below it; for the
 //! rules about a whole test it can be on any line from the line above the test attribute to the
@@ -185,8 +186,9 @@ pub struct Hit {
     pub note: String,
     /// The first and last line of what the hit covers: the test, from its attribute to its closing
     /// brace, for a rule about a whole test or `all-unguarded`, through the second operand for
-    /// `self-compare`, else `line`. This span controls changed-line detection; `all-unguarded`
-    /// and `self-compare` exemptions still apply only near `line`.
+    /// `self-compare`, through the variable's name for `env-gate-unset`, else `line`. This span
+    /// controls changed-line detection; `all-unguarded` and `self-compare` exemptions still apply
+    /// only near `line`.
     pub first: usize,
     pub last: usize,
 }
@@ -385,7 +387,7 @@ fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTre
         &["-c", "core.quotepath=off", "diff", "-U0", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", base, "--", "*.rs"],
     )?;
     let mut out = parse_diff(&diff);
-    for path in git(root, &["-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard", "--", "*.rs"])?.lines() {
+    for path in git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", "*.rs"])?.split('\0').filter(|p| !p.is_empty()) {
         out.insert(path.to_owned(), None);
     }
     Ok(out)
@@ -404,7 +406,7 @@ fn parse_diff(diff: &str) -> BTreeMap<String, Option<BTreeSet<usize>>> {
         } else if header && line.starts_with("new file mode") {
             new_file = true;
         } else if let Some(path) = line.strip_prefix("+++ ").filter(|_| header) {
-            current = path.strip_prefix("b/").map(str::to_owned);
+            current = patch_path(path).and_then(|p| p.strip_prefix("b/").map(str::to_owned));
             if let Some(p) = &current {
                 out.insert(p.clone(), if new_file { None } else { Some(BTreeSet::new()) });
             }
@@ -420,6 +422,41 @@ fn parse_diff(diff: &str) -> BTreeMap<String, Option<BTreeSet<usize>>> {
         }
     }
     out
+}
+
+/// The path in a `+++ ` label: git ends a label that contains a space with a tab, and writes a
+/// path with a quote, a backslash or a control character as a C-style quoted string.
+fn patch_path(label: &str) -> Option<String> {
+    let label = label.strip_suffix('\t').unwrap_or(label);
+    let Some(quoted) = label.strip_prefix('"') else { return Some(label.to_owned()) };
+    let body = quoted.strip_suffix('"')?.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(body.len()), 0);
+    while i < body.len() {
+        if body[i] != b'\\' {
+            out.push(body[i]);
+            i += 1;
+            continue;
+        }
+        let c = *body.get(i + 1)?;
+        let octal = body.get(i + 1..i + 4).filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        if let Some(digits) = octal {
+            out.push(digits.iter().fold(0u8, |n, d| n.wrapping_mul(8).wrapping_add(d - b'0')));
+            i += 4;
+            continue;
+        }
+        out.push(match c {
+            b'a' => 7,
+            b'b' => 8,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => b'\r',
+            other => other,
+        });
+        i += 2;
+    }
+    String::from_utf8(out).ok()
 }
 
 /// `(start, count)` of the new side of a hunk header's `-a,b +c,d @@`. A pure deletion has count 0
@@ -459,10 +496,18 @@ fn upper_words(text: &str) -> impl Iterator<Item = String> + '_ {
             let name = line[..at].rsplit(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')).next().unwrap_or_default();
             let from = at - name.len();
             let boundary = from == 0 || line.as_bytes().get(from - 1).is_some_and(|c| c.is_ascii_whitespace() || matches!(c, b'\'' | b'"' | b';'));
-            (boundary && env_assignment_name(name) && !line[at + 1..].starts_with(['=', '>'])).then(|| name.to_owned())
+            (boundary && env_assignment_name(name) && !line[at + 1..].starts_with(['=', '>']) && !printed(line, from)).then(|| name.to_owned())
         });
         mapping.map(|(name, _)| name.to_owned()).into_iter().chain(assignments)
     })
+}
+
+/// Whether the text at `from` is an argument of `echo` or `printf` in its shell command, on a line
+/// that does not write to `$GITHUB_ENV`.
+fn printed(line: &str, from: usize) -> bool {
+    let command = line[..from].rsplit([';', '&', '|']).next().unwrap_or_default().as_bytes();
+    let prints = ["echo", "printf"].iter().any(|w| !words(command, w.as_bytes(), 0, command.len()).is_empty());
+    prints && !line.contains("GITHUB_ENV")
 }
 
 fn env_assignment_name(name: &str) -> bool {
@@ -511,11 +556,6 @@ fn mask(src: &str) -> Vec<u8> {
 /// [`mask`], keeping comments when `comments` is false.
 fn mask_with(src: &str, comments: bool) -> Vec<u8> {
     mask_parts(src, comments, true)
-}
-
-/// Blanks comments while keeping code and literal contents at the same byte offsets.
-fn mask_comments(src: &str) -> Vec<u8> {
-    mask_parts(src, true, false)
 }
 
 /// Blanks the selected comments and literal contents, preserving line breaks and literal quotes.
@@ -769,6 +809,11 @@ fn tests_in(m: &[u8]) -> Vec<TestFn> {
 
 /// The function an attribute at `attr` (ending at `from`) belongs to.
 fn fn_after(m: &[u8], attr: usize, from: usize) -> Option<TestFn> {
+    // The attribute's arguments, and the attributes after it, can hold `;` (`#[test_case(1; "one")]`).
+    let mut from = from.max(matching(m, attr + 1)? + 1);
+    while m[skip_ws(m, from)..].starts_with(b"#[") {
+        from = matching(m, skip_ws(m, from) + 1)? + 1;
+    }
     let limit = (from + 800).min(m.len());
     let fn_at = *words(m, b"fn", from, limit).first()?;
     if m[from..fn_at].iter().any(|&c| c == b'{' || c == b';') {
@@ -785,7 +830,11 @@ fn fn_after(m: &[u8], attr: usize, from: usize) -> Option<TestFn> {
     }
     let close = matching(m, open)?;
     // The item starts after the previous item or block opening; comments before it are masked.
-    let item = m[..attr].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+    // Inner attributes (`#![…]`) there belong to the enclosing module or crate.
+    let mut item = m[..attr].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+    while m[skip_ws(m, item)..].starts_with(b"#![") && skip_ws(m, item) < attr {
+        item = matching(m, skip_ws(m, item) + 2)? + 1;
+    }
     let attr = skip_ws(m, item).min(attr);
     Some(TestFn { name: String::from_utf8_lossy(&m[name_start..name_end]).into_owned(), attr, fn_at, open, close })
 }
@@ -960,12 +1009,22 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
 /// The crate whose test helpers every crate can call.
 const TESTKIT: &str = "crates/testkit";
 
-/// The names among `defs` that check something, directly or through another of `defs`.
+/// The names among `defs` that check something, directly or through another of `defs`. Calls do
+/// not say which of several functions with one name they reach, so a name counts only when every
+/// definition with that name checks.
 fn checking<'a>(defs: impl Iterator<Item = &'a Def> + Clone) -> HashSet<String> {
-    let mut known: HashSet<String> = defs.clone().filter(|d| d.1).map(|d| d.0.clone()).collect();
+    let mut by_name: HashMap<&str, Vec<&Def>> = HashMap::new();
+    for d in defs {
+        by_name.entry(d.0.as_str()).or_default().push(d);
+    }
+    let mut known: HashSet<String> = HashSet::new();
     loop {
-        let more: Vec<String> =
-            defs.clone().filter(|d| !known.contains(&d.0) && d.2.iter().any(|c| known.contains(c))).map(|d| d.0.clone()).collect();
+        let checks = |d: &Def| d.1 || d.2.iter().any(|c| known.contains(c));
+        let more: Vec<String> = by_name
+            .iter()
+            .filter(|(name, same)| !known.contains(**name) && same.iter().all(|d| checks(d)))
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
         if more.is_empty() {
             return known;
         }
@@ -2074,13 +2133,12 @@ fn exit_status_only(v: &View) -> Option<Hit> {
     Some(v.whole(Rule::ExitStatusOnly, "runs a process and checks only its exit status".into()))
 }
 
-/// Blanks stream method names that configure a process with `Stdio` in whitespace-free text.
+/// Blanks the names of builder calls that set a process's streams (`.stdout(…)`, whatever the
+/// argument) in whitespace-free text. Reads of the output fields (`out.stdout`) stay.
 fn strip_stream_configuration(body: &mut [u8]) {
     for stream in ["stdout", "stderr", "stdin"] {
         for at in words(body, stream.as_bytes(), 0, body.len()) {
-            let rest = &body[at + stream.len()..];
-            let config = rest.starts_with(b"(Stdio::") || rest.starts_with(b"(std::process::Stdio::");
-            if body[..at].ends_with(b".") && config {
+            if body[..at].ends_with(b".") && body[at + stream.len()..].starts_with(b"(") {
                 blank(body, at, at + stream.len());
             }
         }
@@ -2205,7 +2263,9 @@ fn opens_closure_or_fn(m: &[u8], open: usize, brace: usize) -> bool {
     let head = String::from_utf8_lossy(&head[start..]).into_owned();
     let head = head.trim_end();
     let closure = head.ends_with('|') || head.rfind("->").is_some_and(|p| head[..p].trim_end().ends_with('|'));
-    closure || !words(head.as_bytes(), b"fn", 0, head.len()).is_empty()
+    let block = head.strip_suffix("move").unwrap_or(head).trim_end();
+    let future = block.ends_with("async") && !block[..block.len() - "async".len()].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    closure || future || !words(head.as_bytes(), b"fn", 0, head.len()).is_empty()
 }
 
 /// Whether the return at `at..end` is not a silent skip on a value: the block it ends asserts
@@ -2239,24 +2299,50 @@ fn env_gates(v: &View, ctx: &Ctx) -> Vec<Hit> {
         if !m[..at].ends_with(b"env::") {
             continue;
         }
-        let Some(name) = env_name(m, src, at) else { continue };
+        let Some((name, end)) = env_name(m, src, at) else { continue };
         if ctx.ci_env.contains(&name) || set_by_system(&name) {
             continue;
         }
-        // The whole file is masked and searched only for a name that CI and the system leave unset.
-        let file = norm(&mask_comments(&String::from_utf8_lossy(src)));
-        let set_here = file.contains(&format!(".env(\"{name}\""))
-            || file.contains(&format!("=\"{name}\";"))
-            || file.match_indices(&format!("set_var(\"{name}\"")).any(|(at, _)| at == 0 || !is_ident(file.as_bytes()[at - 1]));
-        if !set_here {
-            out.push(v.hit(at, Rule::EnvGateUnset, format!("reads {name}, which no CI leg sets")));
+        if !set_in_file(m, src, &name) {
+            // The hit sits on `var`; its span reaches the name, which can be on a later line.
+            let mut hit = v.hit(at, Rule::EnvGateUnset, format!("reads {name}, which no CI leg sets"));
+            hit.last = v.file.lines.of(end);
+            out.push(hit);
         }
     }
     out
 }
 
-/// The literal name in `env::var("NAME")` whose `var` is at `at`.
-fn env_name(m: &[u8], src: &[u8], at: usize) -> Option<String> {
+/// Whether the file's code (masked `m`, outside comments and literals) sets `name`: `.env("NAME", …)`,
+/// `set_var("NAME", …)`, or a constant `= "NAME";`. The name is read from the source.
+fn set_in_file(m: &[u8], src: &[u8], name: &str) -> bool {
+    let call = |word: &[u8], method: bool| {
+        words(m, word, 0, m.len()).into_iter().any(|at| {
+            let dot = m[..at].trim_ascii_end().ends_with(b".");
+            (dot || !method) && env_name(m, src, at).is_some_and(|(n, _)| n == name)
+        })
+    };
+    let constant = find_all(src, name.as_bytes()).any(|p| {
+        let (open, close) = (p.wrapping_sub(1), p + name.len());
+        let (Some(b'"'), Some(b'"')) = (m.get(open), m.get(close)) else { return false };
+        m[..open].trim_ascii_end().ends_with(b"=") && m.get(skip_ws(m, close + 1)) == Some(&b';')
+    });
+    call(b"env", true) || call(b"set_var", false) || constant
+}
+
+/// Every start of `needle` in `hay`.
+fn find_all<'a>(hay: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = find(hay, needle, from)?;
+        from = at + 1;
+        Some(at)
+    })
+}
+
+/// The literal name in `env::var("NAME")` whose `var` is at `at`, and the offset of its closing
+/// quote.
+fn env_name(m: &[u8], src: &[u8], at: usize) -> Option<(String, usize)> {
     let open = skip_ws(m, at + m[at..].iter().take_while(|&&c| is_ident(c)).count());
     if m.get(open) != Some(&b'(') {
         return None;
@@ -2267,7 +2353,7 @@ fn env_name(m: &[u8], src: &[u8], at: usize) -> Option<String> {
     }
     let end = string_end(src, quote + 1).saturating_sub(1);
     let name = std::str::from_utf8(&src[quote + 1..end]).ok()?;
-    (!name.is_empty() && name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')).then(|| name.to_owned())
+    (!name.is_empty() && name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')).then(|| (name.to_owned(), end))
 }
 
 fn ignore_hits(file: &File) -> Vec<Hit> {
@@ -2311,16 +2397,24 @@ fn ignore_reason(src: &[u8]) -> Option<&[u8]> {
 
 fn sleep_hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
+    // A bare `sleep(…)` counts only where a `use` brings in `thread::sleep`.
+    let imported = words(m, b"use", 0, m.len()).into_iter().any(|u| {
+        let item = norm(&m[u..statement_end(m, u)]);
+        item.contains("thread::sleep")
+            || item.split_once("thread::{").is_some_and(|(_, list)| !words(list.as_bytes(), b"sleep", 0, list.len()).is_empty())
+    });
     words(m, b"sleep", 0, m.len())
         .into_iter()
         .filter(|&at| {
-            if !in_regions(&file.regions, at) {
+            if !in_regions(&file.regions, at) || m.get(skip_ws(m, at + "sleep".len())) != Some(&b'(') {
                 return false;
             }
-            let before = m[..at].iter().rposition(|c| !c.is_ascii_whitespace());
-            let method = before.is_some_and(|b| m[b] == b'.');
-            let definition = m[..at].trim_ascii_end().ends_with(b"fn");
-            !method && !definition && m.get(skip_ws(m, at + "sleep".len())) == Some(&b'(')
+            let before = m[..at].trim_ascii_end();
+            let path = before.strip_suffix(b"::").map(<[u8]>::trim_ascii_end);
+            match path {
+                Some(p) => p.ends_with(b"thread") && !p.ends_with(b"_thread"),
+                None => imported && !before.ends_with(b".") && !before.ends_with(b"fn"),
+            }
         })
         .map(|at| file.hit(at, Rule::Sleep, file.test_at(at), "sleeps in test code".into()))
         .collect()
@@ -2337,7 +2431,10 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
             let open = skip_ws(m, at + word.len() + usize::from(m.get(at + word.len()) == Some(&b'!')));
             let Some(close) = (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten() else { continue };
             let arg = norm(&file.src[open + 1..close]);
-            let rs = if word == b"ends_with" { arg == "\".rs\"" } else { arg.ends_with(".rs\"") };
+            // An ordinary or raw string literal: `".rs"`, `r".rs"`, `r#"…/lib.rs"#`.
+            let raw = arg.strip_prefix('r').map(|a| a.trim_matches('#')).filter(|a| a.starts_with('"'));
+            let literal = raw.unwrap_or(&arg);
+            let rs = if word == b"ends_with" { literal == "\".rs\"" } else { arg.trim_end_matches('#').ends_with(".rs\"") };
             if rs {
                 out.push(file.hit(at, Rule::ReadsSource, file.test_at(at), note.into()));
             }
@@ -3335,7 +3432,7 @@ mod tests {
             assert_eq!(hits(&src.replacen("MY_SAMPLES", "OTHER_SAMPLES", 1)), [(4, "env-gate-unset")], "{setter}");
         }
         let src = "let a = \"https://host/*path*/\"; /* removed */ let b = r#\"// kept /* kept */\"#; // removed\nlet c = '/';";
-        let masked = String::from_utf8(mask_comments(src)).unwrap();
+        let masked = String::from_utf8(mask_parts(src, true, false)).unwrap();
         assert!(masked.contains("\"https://host/*path*/\""));
         assert!(masked.contains("r#\"// kept /* kept */\"#"));
         assert!(masked.contains("let c = '/';"));
@@ -3526,5 +3623,110 @@ mod tests {
             let ctx = Ctx { helpers: HashMap::new(), ci_env: upper_words(workflow).collect() };
             assert_eq!(hits_in("crates/x/src/tests.rs", src, &ctx), [], "{workflow}");
         }
+    }
+
+    #[test]
+    fn printed_workflow_assignments_do_not_count() {
+        for line in
+            ["run: echo \"MY_SAMPLES=fixtures\"", "  echo MY_SAMPLES=fixtures", "  printf 'MY_SAMPLES=x\\n'", "  true && echo \"MY_SAMPLES=x\""]
+        {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), Vec::<String>::new(), "{line}");
+        }
+        for line in ["  echo hi; MY_SAMPLES=x cargo test", "  printf 'MY_SAMPLES=x\\n' >> \"$GITHUB_ENV\""] {
+            assert_eq!(upper_words(line).collect::<Vec<_>>(), ["MY_SAMPLES"], "{line}");
+        }
+    }
+
+    #[test]
+    fn patch_labels_are_decoded_before_filtering() {
+        let diff = "diff --git a/crates/x/tests/two words.rs b/crates/x/tests/two words.rs\n--- a/crates/x/tests/two words.rs\t\n+++ b/crates/x/tests/two words.rs\t\n@@ -1 +1 @@\n-a\n+b\ndiff --git \"a/crates/x/tests/q\\\"t.rs\" \"b/crates/x/tests/q\\\"t.rs\"\n--- \"a/crates/x/tests/q\\\"t.rs\"\n+++ \"b/crates/x/tests/q\\\"t.rs\"\n@@ -2 +2 @@\n-a\n+b\ndiff --git \"a/crates/x/tests/caf\\303\\251.rs\" \"b/crates/x/tests/caf\\303\\251.rs\"\n--- \"a/crates/x/tests/caf\\303\\251.rs\"\n+++ \"b/crates/x/tests/caf\\303\\251.rs\"\n@@ -3 +3 @@\n-a\n+b\n";
+        let got = parse_diff(diff);
+        assert_eq!(got.get("crates/x/tests/two words.rs"), Some(&Some([1].into_iter().collect())), "{got:?}");
+        assert_eq!(got.get("crates/x/tests/q\"t.rs"), Some(&Some([2].into_iter().collect())), "{got:?}");
+        assert_eq!(got.get("crates/x/tests/caf\u{e9}.rs"), Some(&Some([3].into_iter().collect())), "{got:?}");
+        assert!(got.keys().all(|p| is_scanned(p)), "{got:?}");
+    }
+
+    #[test]
+    fn test_case_arguments_and_inner_attributes_do_not_hide_tests() {
+        let cases = "#[test_case(1; \"one\")]\n#[test_case(2; \"two\")]\nfn t(n: u8) {}\n";
+        assert_eq!(hits(cases), [(3, "no-assertion")]);
+        let inner = "#![allow(dead_code)]\n\n#[should_panic]\n#[test]\nfn t() {\n    f();\n}\n#[test]\nfn u() {\n    g();\n}\n";
+        let found = lint_file("crates/x/src/tests.rs", &inner.replace("#[should_panic]\n", ""), &ctx());
+        assert_eq!(found.iter().map(|h| (h.first, h.last)).collect::<Vec<_>>(), [(3, 6), (7, 10)], "{found:?}");
+        assert_eq!(hits(inner), [(9, "no-assertion")], "#[should_panic] before #[test] still belongs to the test");
+    }
+
+    #[test]
+    fn helpers_with_a_shared_name_count_only_when_each_asserts() {
+        let src = "mod a {\n    pub fn exercise() { assert_eq!(f(), 1); }\n}\nmod b {\n    pub fn exercise() { f(); }\n}\n#[test]\nfn t() {\n    b::exercise();\n}\n";
+        let helpers = asserting_helpers(&[("crates/x/tests/it.rs".to_owned(), src.to_owned())]);
+        assert!(!helpers["crates/x"].contains("exercise"), "{helpers:?}");
+        assert_eq!(hits_in("crates/x/tests/it.rs", src, &Ctx { helpers, ci_env: HashSet::new() }), [(8, "no-assertion")]);
+        let both = src.replace("{ f(); }", "{ assert!(f()); }");
+        let helpers = asserting_helpers(&[("crates/x/tests/it.rs".to_owned(), both.clone())]);
+        assert_eq!(hits_in("crates/x/tests/it.rs", &both, &Ctx { helpers, ci_env: HashSet::new() }), []);
+    }
+
+    #[test]
+    fn a_changed_collection_loses_its_equality_guard() {
+        let src = "#[test]\nfn t() {\n    let mut xs = f();\n    assert_eq!(xs, vec![1]);\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
+        assert_eq!(hits(src), []);
+        for change in ["xs.clear();", "xs.retain(|x| *x > 5);", "xs = vec![];"] {
+            let changed = src.replace("\n    assert!", &format!("\n    {change}\n    assert!"));
+            assert_eq!(hits(&changed), [(6, "all-unguarded")], "{change}");
+        }
+    }
+
+    #[test]
+    fn stream_redirection_to_any_target_is_configuration() {
+        let bad = "#[test]\nfn t() {\n    let status = Command::new(bin()).stdout(file).stderr(log.try_clone().unwrap()).status().unwrap();\n    assert!(status.success());\n}\n";
+        assert_eq!(hits(bad), [(2, "exit-status-only")]);
+        let good = bad.replace("    assert!", "    assert_eq!(fs::read(path).unwrap(), b\"ok\");\n    assert!");
+        assert_eq!(hits(&good), []);
+    }
+
+    #[test]
+    fn async_blocks_end_their_own_returns() {
+        let src = "#[test]\nfn t() {\n    block_on(async { if missing() { return; } work().await; });\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits(src), []);
+        assert_eq!(hits(&src.replace("async {", "async move {")), []);
+        let own = "#[tokio::test]\nasync fn t() {\n    if missing() { return; }\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits(own), [(3, "early-return")], "a return from the test's own body");
+    }
+
+    #[test]
+    fn env_setters_in_literals_do_not_count_and_spans_reach_the_name() {
+        let src = "#[test]\nfn t() {\n    let _example = r#\"cmd.env(\"MY_SAMPLES\", dir)\"#;\n    let dir = std::env::var(\"MY_SAMPLES\");\n    assert_eq!(f(dir), 3);\n}\n";
+        assert_eq!(hits(src), [(4, "env-gate-unset")]);
+        let constant = "const X: &str = r#\"= \"MY_SAMPLES\";\"#;\n#[test]\nfn t() {\n    let dir = std::env::var(\"MY_SAMPLES\");\n    assert_eq!(f(dir), 3);\n}\n";
+        assert_eq!(hits(constant), [(4, "env-gate-unset")]);
+        let multiline = "#[test]\nfn t() {\n    let dir = std::env::var(\n        \"MY_SAMPLES\",\n    );\n    assert_eq!(f(dir), 3);\n}\n";
+        let found = lint_file("crates/x/src/tests.rs", multiline, &ctx());
+        assert_eq!(found.iter().map(|h| (h.rule, h.line, h.first, h.last)).collect::<Vec<_>>(), [(Rule::EnvGateUnset, 3, 3, 4)]);
+        assert!(touches(&found[0], Some(&[4].into_iter().collect())), "a change to the name alone");
+    }
+
+    #[test]
+    fn sleep_needs_the_thread_function() {
+        let local = "fn sleep() -> u8 { 42 }\n#[test]\nfn t() {\n    assert_eq!(sleep(), 42);\n}\n";
+        assert_eq!(hits(local), []);
+        for import in ["use std::thread::sleep;", "use std::thread::{self, sleep};"] {
+            let src = format!("{import}\n#[test]\nfn t() {{\n    sleep(D);\n    assert_eq!(f(), 42);\n}}\n");
+            assert_eq!(hits(&src), [(4, "sleep")], "{import}");
+        }
+        assert_eq!(hits("#[test]\nfn t() {\n    std :: thread :: sleep(D);\n    assert_eq!(f(), 1);\n}\n"), [(3, "sleep")]);
+    }
+
+    #[test]
+    fn raw_include_str_paths_are_checked() {
+        for literal in ["r\"../lib.rs\"", "r#\"../lib.rs\"#", "r##\"../lib.rs\"##"] {
+            let src = format!("#[test]\nfn t() {{\n    let src = include_str!({literal});\n    assert_eq!(src.len(), 1);\n}}\n");
+            assert_eq!(hits(&src), [(3, "reads-source")], "{literal}");
+            assert_eq!(hits(&src.replace(".rs", ".svg")), [], "{literal} with a fixture");
+            assert_eq!(hits_in(SOURCE_AUDITS[0], &src, &ctx()), [], "{literal} in an audit");
+        }
+        let walk = "#[test]\nfn t() {\n    let n = files().filter(|p| p.ends_with(r#\".rs\"#)).count();\n    assert_eq!(n, 4);\n}\n";
+        assert_eq!(hits(walk), [(3, "reads-source")]);
     }
 }
