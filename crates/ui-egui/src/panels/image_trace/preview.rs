@@ -251,7 +251,8 @@ mod tests {
     use serde_json::json;
 
     fn request(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, params: &Value) {
-        let _ = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| update(app, ui.ctx(), Some(params.clone())));
+        let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| update(app, ui.ctx(), Some(params.clone())));
+        out.textures_delta.clear();
     }
 
     #[test]
