@@ -274,6 +274,21 @@ pub(crate) struct Pause {
 pub(crate) struct Resumption {
     resume: ResumeFn,
     keep: Vec<Value>,
+    /// Runs when the answer cannot be read, so the resume function never gets it.
+    failed: Option<FailFn>,
+}
+
+impl Resumption {
+    /// The built-in does not get the host's answer: its failure function runs with its kept
+    /// values, which `thrown` is kept from collection with.
+    pub(crate) fn fail(self, interp: &mut Interp, thrown: &Value) {
+        let Some(failed) = self.failed else { return };
+        let mark = interp.temp_roots.len();
+        interp.temp_roots.extend(self.keep.iter().cloned());
+        interp.temp_roots.push(thrown.clone());
+        failed(interp, &self.keep);
+        interp.temp_roots.truncate(mark);
+    }
 }
 
 pub(crate) struct Interp {
@@ -378,6 +393,10 @@ pub(crate) struct Interp {
     /// The call that waits is a member of a host class ([`crate::host::ArgRead::Hosted`]): its
     /// answer is read as such a member's result is ([`Interp::write_hosted`]).
     pub(crate) waiting_hosted: bool,
+    /// The answer to the call that waited could not be read as a value
+    /// ([`crate::Realm::answer`]): the value on top of the stack is the exception, which the next
+    /// step throws at that call.
+    pub(crate) answer_throws: bool,
     /// A host class's constructor runs with `new`: it may not wait for its result.
     pub(crate) constructing: bool,
     /// The built-in that waits with the host's call ([`Pause::Ask`]): it takes the answer before
@@ -690,6 +709,7 @@ impl Interp {
             can_wait: Rc::default(),
             waiting: false,
             waiting_hosted: false,
+            answer_throws: false,
             constructing: false,
             resuming: None,
             again: None,
@@ -1031,6 +1051,11 @@ impl Interp {
 
     fn step(&mut self) -> JsResult<Option<Value>> {
         self.tick()?;
+        // An answer that could not be read is thrown at the call that waited for it.
+        if std::mem::take(&mut self.answer_throws) {
+            let thrown = self.pop()?;
+            return Err(Abrupt::Throw(thrown));
+        }
         // A built-in that waited for the host takes the answer on top of the stack before the
         // instruction after its call runs; what it throws is thrown at that call.
         if let Some(r) = self.resuming.take() {
@@ -3571,7 +3596,7 @@ impl Interp {
             }
             self.temp_roots.truncate(mark);
             let answer = answer?;
-            let r = Resumption { resume, keep };
+            let r = Resumption { resume, keep, failed };
             if self.waiting && !was_waiting {
                 self.resuming = Some(r);
                 return Ok(answer);

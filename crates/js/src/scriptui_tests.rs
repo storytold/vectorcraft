@@ -229,6 +229,32 @@ fn a_dialog_can_be_shown_again_after_it_closed() {
     assert_eq!(r.run(&format!("{FORM} [w.show(), w.show()].join()")).unwrap(), JsValue::String("1,2".into()));
 }
 
+/// An event the host gives a waiting `show()` that cannot be read is thrown at `show()`, and the
+/// dialog is no longer showing, so it can be shown again.
+#[test]
+fn an_event_that_cannot_be_read_ends_show_and_the_dialog_can_show_again() {
+    let (mut r, seen, _) = realm(Vec::new());
+    r.set_data_limits(DataLimits { depth: 8, bytes: 16 << 20, entries: 1_000 });
+    let mut nested = Data::Null;
+    for _ in 0..20 {
+        nested = Data::Array(vec![nested]);
+    }
+    r.start("var w = new Window('dialog'), m = 'none'; try { w.show(); } catch (e) { m = e.name; } m + '|' + w.show()").unwrap();
+    assert_eq!(r.advance(100_000).unwrap(), Progress::Paused);
+    assert!(r.waits());
+    r.answer(nested).unwrap();
+    assert_eq!(seen.borrow().ends, vec![(0.0, false)], "show ended without its result");
+    assert_eq!(r.advance(100_000).unwrap(), Progress::Paused);
+    assert!(r.waits(), "the second show waits for its event");
+    r.answer(close()).unwrap();
+    let mut out = r.advance(100_000).unwrap();
+    while out == Progress::Paused {
+        out = r.advance(100_000).unwrap();
+    }
+    assert_eq!(out, Progress::Done(JsValue::String("RangeError|0".into())));
+    assert_eq!(seen.borrow().ends, vec![(0.0, false), (0.0, true)]);
+}
+
 #[test]
 fn types_that_are_not_available_yet_throw_errors_that_say_so() {
     for (source, want) in [

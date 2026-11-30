@@ -874,6 +874,29 @@ fn the_answer_to_a_waiting_member_of_a_host_class_is_an_object_of_its_class() {
     assert_eq!(finish(&mut r, 1_000).0.unwrap(), JsValue::String("true,2,true,false".into()));
 }
 
+/// An answer that cannot be read as a value, for a global function or a member of a host class,
+/// is thrown at the call that waited, where the script catches it, and the run goes on.
+#[test]
+fn an_answer_that_cannot_be_read_is_thrown_at_the_waiting_call() {
+    let mut nested = Data::Null;
+    for _ in 0..20 {
+        nested = Data::Array(vec![nested]);
+    }
+    for call in ["ask('x')", "thing.fetch()"] {
+        let source = format!("var m = 'none'; try {{ {call}; }} catch (e) {{ m = e.name + '|' + e.message; }} m + '|after'");
+        let mut r = realm(1_000_000);
+        with_ask(&mut r);
+        with_thing(&mut r, None);
+        r.set_data_limits(DataLimits { depth: 8, bytes: 16 << 20, entries: 1_000 });
+        r.start(&source).unwrap();
+        assert_eq!(r.advance(1_000).unwrap(), Progress::Paused);
+        assert!(r.waits());
+        r.answer(nested.clone()).unwrap();
+        let JsValue::String(out) = finish(&mut r, 1_000).0.unwrap() else { panic!("{call}: not a string") };
+        assert!(out.starts_with("RangeError|") && out.contains("nested too deep") && out.ends_with("|after"), "{call}: {out}");
+    }
+}
+
 /// A realm with the host class `Thing`: `make(n)` gives the `Thing` whose handle is `n` followed by
 /// zeros, `len` numbers in all, and `take()` gives `undefined`; and the global `thing`, the `Thing`
 /// with the handle `[0]`.
