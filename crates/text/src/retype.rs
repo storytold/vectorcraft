@@ -502,6 +502,21 @@ impl RetypeIndex {
     /// all (ranking a glyph by proportion counts as one per contour and one more); once they are
     /// spent, the glyphs not yet ranked or compared are left out.
     pub fn near_matches(&self, shape: &BezPath, tolerance: f64) -> Vec<GlyphMatch> {
+        self.near_matches_among(shape, tolerance, None)
+    }
+
+    /// [`Self::near_matches`] among the glyphs of the indexed face with id `face` alone: the 256
+    /// of its glyphs closest to `shape` in proportion, which the glyphs of the other faces cannot
+    /// crowd out. Empty when the index does not hold that face.
+    pub fn near_matches_in(&self, shape: &BezPath, tolerance: f64, face: u32) -> Vec<GlyphMatch> {
+        match self.faces.iter().position(|f| f.id() == face) {
+            Some(i) => self.near_matches_among(shape, tolerance, Some(i)),
+            None => vec![],
+        }
+    }
+
+    /// [`Self::near_matches`], among the glyphs of face `only` (an index into `faces`) when given.
+    fn near_matches_among(&self, shape: &BezPath, tolerance: f64, only: Option<usize>) -> Vec<GlyphMatch> {
         // NaN too.
         if tolerance.is_nan() || tolerance <= 0.0 {
             return vec![];
@@ -528,7 +543,7 @@ impl RetypeIndex {
                 Err(now) => seen = now,
             }
         };
-        let near = self.ranked_near(&s, &mut work);
+        let near = self.ranked_near(&s, only, &mut work);
         for (_, e) in near {
             if work == 0 {
                 break;
@@ -572,8 +587,8 @@ impl RetypeIndex {
     /// proportion, at most [`NEAR_FITS`], closest first: their spread-to-length ratio, and the
     /// share of the length each contour has, longest first. Ranking a glyph takes one comparison
     /// per contour, and one more, from `work`; once it is spent, the glyphs not yet ranked are
-    /// left out.
-    fn ranked_near(&self, s: &Signature, work: &mut u64) -> Vec<(f64, &Entry)> {
+    /// left out. With `only`, the glyphs of that face (an index into `faces`) alone.
+    fn ranked_near(&self, s: &Signature, only: Option<usize>, work: &mut u64) -> Vec<(f64, &Entry)> {
         let Some(list) = self.buckets.get(&s.contours) else { return vec![] };
         let lo = s.invariant * (1.0 - NEAR_INVARIANT_SLACK);
         let hi = s.invariant * (1.0 + NEAR_INVARIANT_SLACK);
@@ -597,6 +612,9 @@ impl RetypeIndex {
         let cost = s.contours as u64 + 1;
         let mut near: Vec<(f64, &Entry)> = vec![];
         for e in list.iter().skip(start).filter_map(|i| self.entries.get(*i)).take_while(|e| e.sig.invariant <= hi) {
+            if only.is_some_and(|f| e.face != f) {
+                continue;
+            }
             let Some(left) = work.checked_sub(cost) else { break };
             *work = left;
             near.push((apart(e), e));
@@ -2107,6 +2125,33 @@ mod tests {
     }
 
     #[test]
+    fn near_matches_in_one_face_find_its_glyphs_however_many_faces_are_drawn_alike() {
+        // Source Sans 3 Regular last, after 95 copies of it under other names: every face has
+        // several glyphs drawn as the period, far more than the 256 near matching fits in all.
+        let db = FontDb::with_font_dirs(vec![]);
+        for i in 0..MAX_FACES - 1 {
+            let family = format!("Crowd {i} Sans");
+            let postscript = format!("Crowd{i}Sans-Regular");
+            db.add_font(crate::test_fonts::named_copy(false, (&family, "Regular", "Version 1.000", &postscript)).unwrap());
+        }
+        let mut faces: Vec<Arc<FontFace>> = (0..MAX_FACES - 1).map(|i| db.face(&format!("Crowd {i} Sans"), "Regular").unwrap()).collect();
+        let source = db.face("Source Sans 3", "Regular").unwrap();
+        faces.push(source.clone());
+        let gid = source.mapped_chars().iter().find(|(c, _)| *c == '.').map(|(_, g)| *g).unwrap();
+        let period = Affine::translate((100.0, 200.0)) * Affine::scale(0.04) * db.outline_uncached(&source, gid);
+        let simple = simplified(&period, 0.05);
+        let index = RetypeIndex::build_near(&db, faces.clone(), &BTreeSet::new(), &[near_key(&simple).unwrap()]);
+        for face in [&faces[0], &source] {
+            let found = index.near_matches_in(&simple, 0.02, face.id());
+            assert!(found.iter().all(|m| m.face.id() == face.id()), "{}", face.family);
+            assert!(found.iter().any(|m| m.ch == '.') && found.len() <= MAX_CANDIDATES, "{}: {} matches", face.family, found.len());
+        }
+        // A face the index does not hold has no matches.
+        let other = db.face("Inter", "Regular").unwrap();
+        assert!(index.near_matches_in(&simple, 0.02, other.id()).is_empty());
+    }
+
+    #[test]
     fn a_face_past_its_near_share_keeps_the_glyphs_closest_to_the_shapes() {
         // One glyph of the face is indexed for near matching: the one closest to a simplified o,
         // whatever comes before the o in glyph order.
@@ -2377,12 +2422,12 @@ mod tests {
         let index = RetypeIndex::build_near(db, [face], &BTreeSet::new(), &[near_key(&shape).unwrap()]);
         let s = near_signature(&shape).unwrap();
         let mut all = u64::MAX;
-        let ranked = index.ranked_near(&s, &mut all).len();
+        let ranked = index.ranked_near(&s, None, &mut all).len();
         assert!(ranked >= 1, "the o is ranked");
         assert_eq!(u64::MAX - all, ranked as u64 * 3, "each glyph of two contours takes three");
         // Enough to rank one glyph of two contours and nothing more.
         let mut work = 4;
-        assert_eq!(index.ranked_near(&s, &mut work).len(), 1);
+        assert_eq!(index.ranked_near(&s, None, &mut work).len(), 1);
         assert_eq!(work, 1);
     }
 

@@ -102,10 +102,12 @@ fn a_mark_in_one_font_starts_its_line_as_another_fonts_character() {
     use vectorcraft_text::test_fonts::{SPACING_COMMA_FAMILY, spacing_comma_font};
     // The comma below of Source Sans 3 is only marks there, and a modifier letter in this face.
     vectorcraft_text::FontDb::global().add_font(spacing_comma_font().unwrap());
+    // Named, so it is among the fonts compared first, however many faces are loaded before it.
+    let fonts = json!([SPACING_COMMA_FAMILY]);
     let mut s = session();
     let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "\u{326}", "size": 40, "font": "Source Sans 3", "style": "Regular"}));
     s.execute("select.set", &json!({"ids": [g]})).unwrap();
-    let r = s.execute("type.retype", &json!({})).unwrap();
+    let r = s.execute("type.retype", &json!({"fonts": fonts})).unwrap();
     assert_eq!(r["texts"], json!(["\u{2bb}"]), "{r}");
     assert_eq!(r["fonts"][0]["family"], json!(SPACING_COMMA_FAMILY), "{r}");
     // After a base, it joins the line as the mark; moved off its base, the split leaves it first,
@@ -115,7 +117,7 @@ fn a_mark_in_one_font_starts_its_line_as_another_fonts_character() {
     s.execute("select.set", &json!({"ids": [mark]})).unwrap();
     s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
     s.execute("select.set", &json!({"ids": [g]})).unwrap();
-    let r = s.execute("type.retype", &json!({})).unwrap();
+    let r = s.execute("type.retype", &json!({"fonts": fonts})).unwrap();
     assert_eq!((&r["texts"], &r["unmatched"]), (&json!(["x", "\u{2bb}", "yz"]), &json!([])), "{r}");
     assert_eq!(r["fonts"][1]["family"], json!(SPACING_COMMA_FAMILY), "{r}");
 }
@@ -1918,16 +1920,24 @@ fn lines_in(s: &Session, g: u64) -> Vec<super::Line> {
     lines_in_family(s, g, None)
 }
 
-/// [`lines_in`] with the face of the first glyph's match in `family` when given.
+/// [`lines_in`] with the face of the first glyph's match in `family` when given. The family is
+/// compared first, as `type.retype`'s `fonts` puts it, so the faces loaded before it cannot leave it
+/// out of the fonts Retype compares.
 fn lines_in_family(s: &Session, g: u64, family: Option<&str>) -> Vec<super::Line> {
     let d = &s.doc().unwrap().doc;
     let (mut barrier, mut truncated, mut pieces) = (true, false, vec![]);
     super::collect(d.node(NodeId(g)).unwrap(), d.parent_of(NodeId(g)), 0, &mut barrier, &mut truncated, &mut pieces);
     let db = vectorcraft_text::FontDb::global();
     let wanted = pieces.iter().filter_map(|pc| vectorcraft_text::retype::shape_key(&pc.path)).collect();
-    let index = super::RetypeIndex::build(db, super::candidate_faces(db, d, &[]), &wanted);
+    let fonts: Vec<String> = family.into_iter().map(str::to_string).collect();
+    let index = super::RetypeIndex::build(db, super::candidate_faces(db, d, &fonts), &wanted);
     let first = index.matches(&pieces[0].path);
-    let face = first.iter().find(|m| family.is_none_or(|f| m.face.family == f)).unwrap_or(&first[0]).face.id();
+    let face = match family {
+        Some(f) => first.iter().find(|m| m.face.family == f).unwrap_or_else(|| panic!("the first glyph matches no glyph of {f}")),
+        None => &first[0],
+    }
+    .face
+    .id();
     let mut lines: Vec<super::Line> = vec![];
     for pc in &pieces {
         let cands: Vec<_> = index.matches(&pc.path).into_iter().filter(|m| m.face.id() == face).collect();
