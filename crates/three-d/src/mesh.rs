@@ -128,7 +128,39 @@ pub fn extrude_mesh(path: &PathData, rule: FillRule, bounds: Rect, options: Extr
 
 /// Rotate's plane ([`crate::plane`]) as a mesh.
 pub fn plane_mesh(path: &PathData, rule: FillRule, bounds: Rect, view: View) -> Result<Mesh, String> {
-    plane_faces(path, rule, bounds, view, Keep::Faces).and_then(|(_, faces, _)| mesh(&faces?))
+    plane_meshed(path, rule, bounds, view).map(|(mesh, _)| mesh)
+}
+
+/// [`plane_mesh`] with the projection its faces are drawn with ([`MeshProjection`]).
+pub fn plane_meshed(path: &PathData, rule: FillRule, bounds: Rect, view: View) -> Result<(Mesh, Option<MeshProjection>), String> {
+    let (_, faces, projection) = plane_faces(path, rule, bounds, view, Keep::Faces)?;
+    Ok((mesh(&faces?)?, projection.map(MeshProjection::of)))
+}
+
+/// Where the points of a mesh land on the page, as the effect projects the faces it draws: the
+/// page point the mesh's origin draws at, and the eye's distance in front of it (`None` without
+/// perspective). A point `z` in front of the origin is scaled by `eye / (eye − z)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshProjection {
+    pub origin: Point,
+    pub eye: Option<f64>,
+}
+
+impl MeshProjection {
+    pub(crate) fn of(p: crate::shadow::Projection) -> Self {
+        Self { origin: p.origin, eye: p.eye }
+    }
+
+    /// The page point mesh point `p` (x right, y up, z toward the viewer) draws at.
+    pub fn project(&self, p: [f64; 3]) -> Point {
+        let f = crate::perspective_scale(self.eye, p[2]);
+        Point::new(self.origin.x + p[0] * f, self.origin.y - p[1] * f)
+    }
+}
+
+/// The projection Revolve's mesh ([`revolve_mesh`]) of a profile with bounds `bounds` is drawn with.
+pub fn revolve_mesh_projection(bounds: Rect, options: Revolve) -> MeshProjection {
+    MeshProjection::of(crate::revolve_projection(bounds, options.sanitized()))
 }
 
 /// Inflate's solids for several shapes of one object ([`crate::inflate_together`]) as meshes, one
@@ -150,12 +182,13 @@ pub struct MeshedSolid {
     pub facets: Vec<Facet>,
     /// The faces before projection, or the error the mesh alone gives when there are too many.
     faces: Result<Vec<Face3>, String>,
+    projection: Option<MeshProjection>,
 }
 
 /// A solid with no facets and an empty mesh.
 impl Default for MeshedSolid {
     fn default() -> Self {
-        Self { facets: vec![], faces: Ok(vec![]) }
+        Self { facets: vec![], faces: Ok(vec![]), projection: None }
     }
 }
 
@@ -164,12 +197,22 @@ impl MeshedSolid {
     pub fn mesh(&self) -> Result<Mesh, String> {
         mesh(self.faces.as_ref().map_err(String::clone)?)
     }
+
+    /// The projection the solid's facets are drawn with, which takes its mesh's points to the page;
+    /// `None` for a solid with no faces.
+    pub fn projection(&self) -> Option<MeshProjection> {
+        self.projection
+    }
 }
 
 /// Extrude & Bevel's solid ([`crate::extrude`]) and its mesh ([`extrude_mesh`]) from one build. An
 /// error where [`crate::extrude`] gives one.
 pub fn extrude_meshed(path: &PathData, rule: FillRule, bounds: Rect, options: Extrude, view: View) -> Result<MeshedSolid, String> {
-    extrude_faces(path, rule, bounds, options, view, Keep::Both).map(|(facets, faces, _)| MeshedSolid { facets, faces })
+    extrude_faces(path, rule, bounds, options, view, Keep::Both).map(|(facets, faces, projection)| MeshedSolid {
+        facets,
+        faces,
+        projection: projection.map(MeshProjection::of),
+    })
 }
 
 /// Inflate's solids for several shapes of one object ([`crate::inflate_each`]) and their meshes
@@ -181,7 +224,8 @@ pub fn inflate_meshed(
     options: Inflate,
     view: View,
 ) -> impl Iterator<Item = Result<MeshedSolid, String>> + use<> {
-    inflate_faces(shapes, bounds, options, view, Keep::Both).map(|r| r.map(|(facets, faces, _)| MeshedSolid { facets, faces }))
+    inflate_faces(shapes, bounds, options, view, Keep::Both)
+        .map(|r| r.map(|(facets, faces, projection)| MeshedSolid { facets, faces, projection: projection.map(MeshProjection::of) }))
 }
 
 /// Revolve's surface ([`crate::revolve`]) as a mesh. As the effect draws it, a sweep of less than

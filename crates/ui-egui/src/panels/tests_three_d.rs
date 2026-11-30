@@ -207,6 +207,37 @@ fn render_settings_wireframe_turns_the_mode_on_and_off_for_the_selection() {
     assert!(!painted_text(&mut app, show).contains("Render Settings"));
 }
 
+/// Render Settings › Rendered and its qualities: each sets `render` on the selection in one undo
+/// step, and turning Wireframe on keeps the chosen quality.
+#[test]
+fn render_settings_rendered_sets_the_mode_and_quality() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    let render = |app: &VectorcraftApp| target(app).unwrap().params.get("render").cloned().unwrap_or(Value::Null);
+    let history = undo_len(&app);
+    super::set_render(&mut app, "rendered", None);
+    assert_eq!(undo_len(&app), history + 1);
+    assert_eq!(render(&app)["mode"], "rendered");
+    super::set_render(&mut app, "rendered", Some("high"));
+    assert_eq!((render(&app)["mode"].as_str(), render(&app)["quality"].as_str()), (Some("rendered"), Some("high")));
+    super::set_wireframe(&mut app, true);
+    assert_eq!((render(&app)["mode"].as_str(), render(&app)["quality"].as_str()), (Some("wireframe"), Some("high")));
+    assert!(painted_text(&mut app, show).contains("Render Settings"));
+    // Each selected object keeps its own other render settings.
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"render": {"mode": "shaded", "background": "white"}}})).unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    super::set_render(&mut app, "rendered", Some("low"));
+    let of = |app: &VectorcraftApp, id: u64| {
+        let n = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+        n.appearance.effects[0].params["render"].clone()
+    };
+    assert_eq!(of(&app, a), json!({"mode": "rendered", "quality": "low"}));
+    assert_eq!(of(&app, b), json!({"mode": "rendered", "quality": "low", "background": "white"}));
+}
+
 #[test]
 fn a_drag_previews_and_records_one_undo_step_when_released() {
     let mut app = app();
@@ -1529,4 +1560,25 @@ fn the_materials_sliders_commit_typing_dragging_and_resetting() {
         assert_eq!(after["roughness"], 1.0);
         assert_eq!(after["metallic"], before["metallic"]);
     }
+}
+
+#[test]
+fn rendered_warning_reaches_the_status_bar() {
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run(
+        "paint.setFill",
+        json!({"gradient": {"kind": "linear", "stops": [
+            {"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}
+        ]}}),
+    )
+    .unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    super::set_render(&mut app, "rendered", None);
+    assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
+    app.ui.status.clear();
+    super::set_render(&mut app, "rendered", Some("low"));
+    assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
 }

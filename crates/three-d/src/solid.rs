@@ -93,6 +93,11 @@ impl View {
         view.lights.map_or(view.light_color != [1.0; 3], |lights| lights.iter().any(|light| light.color != [1.0; 3]))
     }
 
+    /// The directional lights the view shades with ([`Revolve::active_lights`]).
+    pub fn active_lights(self) -> Vec<crate::Light> {
+        self.revolve().active_lights()
+    }
+
     /// Whether the view shades with a material other than [`crate::Material::DEFAULT`], which also
     /// needs RGB shading: its highlight ([`Facet::highlight`]) and a metal's tint.
     pub fn shades_material(self) -> bool {

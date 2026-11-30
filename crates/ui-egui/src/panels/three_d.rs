@@ -235,6 +235,12 @@ pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase:
                     params.insert(vectorcraft_effects::MATERIAL.into(), Value::Object(material));
                 }
             }
+            // The edited render fields go into each target's own render settings.
+            if let Some(Value::Object(edited)) = params.get(vectorcraft_effects::RENDER) {
+                let mut render = render_of(t);
+                render.extend(edited.iter().map(|(k, v)| (k.clone(), v.clone())));
+                params.insert(vectorcraft_effects::RENDER.into(), Value::Object(render));
+            }
             (!params.is_empty())
                 .then(|| json!({"command": "effect.setParams", "params": {"ids": [id], "index": t.index, "item": t.item, "params": params}}))
         })
@@ -463,31 +469,79 @@ fn takes_render(id: &str) -> bool {
 }
 
 /// Is target `t`'s 3D effect drawn as a wireframe (`render.mode` is `wireframe`)?
+#[cfg(test)]
 pub(crate) fn wireframe_on(t: &Target) -> bool {
     let p = vectorcraft_effects::merged_params(&t.effect, &t.params);
     p.get(vectorcraft_effects::RENDER).and_then(|r| r.get("mode")).and_then(Value::as_str) == Some("wireframe")
 }
 
+/// Target `t`'s 3D effect's render settings (`render`), empty when it has none.
+fn render_of(t: &Target) -> Map<String, Value> {
+    let p = vectorcraft_effects::merged_params(&t.effect, &t.params);
+    p.get(vectorcraft_effects::RENDER).and_then(Value::as_object).cloned().unwrap_or_default()
+}
+
 /// The Render Settings menu at the top of the panel: Wireframe, checked while the first selected
-/// object's 3D effect draws the edges of its faces. Choosing it turns wireframe on or off for every
-/// selected object's 3D effect ([`set_wireframe`]).
+/// object's 3D effect draws the edges of its faces; Rendered, checked while it draws an image of
+/// the lit solid; and the rendered image's Low, Medium and High quality. Choosing Wireframe or
+/// Rendered turns that mode on or off, and choosing a quality renders at it ([`set_render`]), for
+/// every selected object's 3D effect.
 fn render_settings(app: &mut VectorcraftApp, ui: &mut Ui, t: &Target) {
-    let on = wireframe_on(t);
+    let render = render_of(t);
+    let mode = render.get("mode").and_then(Value::as_str).unwrap_or("shaded");
+    let quality = render.get("quality").and_then(Value::as_str).unwrap_or("medium");
+    let rendered = mode == "rendered";
     let opener = Button::new(tl!("Render Settings")).show(ui);
-    let entries = [Entry::new((), tl!("Wireframe")).checked(on)];
-    if Menu::new(tl!("Render Settings")).values().opened_by(&opener, Trigger::Press).pick(ui, &entries).picked.is_some() {
-        set_wireframe(app, !on);
+    let entries = [
+        Entry::new(0usize, tl!("Wireframe")).checked(mode == "wireframe"),
+        Entry::new(1, tl!("Rendered")).checked(rendered),
+        Entry::new(2, tl!("Low Quality")).checked(rendered && quality == "low"),
+        Entry::new(3, tl!("Medium Quality")).checked(rendered && quality == "medium"),
+        Entry::new(4, tl!("High Quality")).checked(rendered && quality == "high"),
+    ];
+    let picked = Menu::new(tl!("Render Settings")).values().opened_by(&opener, Trigger::Press).pick(ui, &entries).picked;
+    match picked {
+        Some(0) => set_render(app, if mode == "wireframe" { "shaded" } else { "wireframe" }, None),
+        Some(1) => set_render(app, if rendered { "shaded" } else { "rendered" }, None),
+        Some(k @ 2..=4) => set_render(app, "rendered", vectorcraft_effects::RENDER_QUALITIES.get(k - 2).copied()),
+        _ => {}
     }
 }
 
 /// Render Settings › Wireframe: sets `render.mode` of each selected object's 3D effect to
-/// `wireframe` (`on`) or `shaded`, as one undo step (`effect.setParams`). Objects whose effect does
-/// not take render settings are left as they are.
+/// `wireframe` (`on`) or `shaded` ([`set_render`]).
+#[cfg(test)]
 pub(crate) fn set_wireframe(app: &mut VectorcraftApp, on: bool) {
+    set_render(app, if on { "wireframe" } else { "shaded" }, None);
+}
+
+/// Sets `render.mode` and, when given, `render.quality` of each selected object's 3D effect, as one
+/// undo step (`effect.setParams`); each object keeps its other render settings. Objects whose
+/// effect does not take render settings are left as they are.
+pub(crate) fn set_render(app: &mut VectorcraftApp, mode: &str, quality: Option<&str>) {
     finish(app);
+    let mut render = Map::new();
+    render.insert("mode".into(), json!(mode));
+    if let Some(quality) = quality {
+        render.insert("quality".into(), json!(quality));
+    }
     let mut changed = Map::new();
-    changed.insert(vectorcraft_effects::RENDER.into(), json!({"mode": if on { "wireframe" } else { "shaded" }}));
+    changed.insert(vectorcraft_effects::RENDER.into(), Value::Object(render));
     send(app, changed, Live::Released);
+    if mode == "rendered"
+        && let Some(st) = app.session.active()
+        && let Some(message) = st
+            .selection
+            .objects
+            .iter()
+            .filter_map(|id| st.doc.node(*id))
+            .filter(|n| {
+                find(n).is_some_and(|t| vectorcraft_effects::default_params(&t.effect).is_some_and(|p| p.get(vectorcraft_effects::RENDER).is_some()))
+            })
+            .find_map(|n| vectorcraft_effects::rendered_warning(&st.doc, n))
+    {
+        app.ui.status = message;
+    }
 }
 
 /// Runs what a click in the Materials page's Graphics asked for: maps the graphic onto the selected

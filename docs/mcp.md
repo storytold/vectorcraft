@@ -6441,8 +6441,9 @@ a hard shadow as a path and turns a blurred one into an image. Extrude & Bevel (
 
 ## 3D render mode
 
-Revolve, Extrude & Bevel, Inflate and Rotate take `render`, an object whose `mode` is `"shaded"` (the default) or
-`"wireframe"` (**Window › 3D and Materials** › Render Settings › Wireframe), set with `effect.apply` or
+Revolve, Extrude & Bevel, Inflate and Rotate take `render`, an object whose `mode` is `"shaded"` (the default),
+`"wireframe"` (**Window › 3D and Materials** › Render Settings › Wireframe) or `"rendered"` (Render Settings ›
+Rendered), set with `effect.apply` or
 `effect.setParams` in one undo step. In wireframe mode the effect stays live and draws the edges of the faces it
 builds instead of its shaded surface: each edge once, in the paths [Expand as Wireframes](#expand-as-wireframes)
 gives for the 3D effect, with a 0.5 pt black stroke, round joins and no fill (VectorCraft's own choice), and no shadow or graphics.
@@ -6451,13 +6452,22 @@ object's own opacity, blending mode and opacity mask apply to them as a whole.
 Geometry effects after the 3D effect reshape the drawn edges. Expand as Wireframes reshapes each face before it
 joins the edges, so with such an effect its paths can differ from the drawn ones. The mode is saved in the native file, SVG and PDF exports
 draw the edges, and `effect.expandAppearance` keeps them as paths. Past 1,000,000 edges the source path is drawn, as
-it is for a solid past its limits. A `render` that is not an object, a key other than `mode`, another mode, and
-`render` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic) are refused before the document
-changes. In wireframe mode the graphics' art is not checked against the graphics limits, so art too complex for the
-shaded surface does not refuse the wireframe. See [three-d.md](three-d.md#3d-and-materials-panel).
+it is for a solid past its limits. In rendered mode the effect draws its solid as one image with a depth buffer, lit
+by every light, with the shadows each light casts on the solid, over the effect's shadow. `render` then also takes
+`quality` (`"low"`, `"medium"` or `"high"`: 1, 2 × 2 or 3 × 3 samples a pixel, default `"medium"`, VectorCraft's own
+values), `resolution` (`null` for Document Raster Effects Settings › Resolution, the default, or 1..2400 ppi) and
+`background` (`"transparent"`, the default, or `"white"`). A quality whose samples would pass 16,777,216 pixels
+takes fewer, and an image past that limit at one sample a pixel draws the shaded faces, as do solids painted with
+a gradient, a pattern, graphics, an opacity below 100% or a blending mode other than Normal. The status bar and
+the command result's `warning` field report when the shaded faces are drawn instead. A `render` that is not an
+object, another key, another value, and `render` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic)
+are refused before the document changes. In wireframe mode the graphics' art is not checked against the graphics
+limits, so art too complex for the shaded surface does not refuse the wireframe. See
+[three-d.md](three-d.md#3d-and-materials-panel).
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"render":{"mode":"wireframe"}}}}}
+{"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"render":{"mode":"rendered","quality":"high","background":"white"}}}}}
 ```
 
 ## 3D material

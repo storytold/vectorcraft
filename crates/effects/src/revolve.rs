@@ -845,7 +845,7 @@ pub fn revolve_art(n: &Node) -> Option<Node> {
 /// or in a group, revolve the art they show ([`resolve_for`]). `None` too when that art can't be
 /// resolved.
 pub fn revolve_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    art(doc, n, false)
+    art_reporting(doc, n, false, false, &mut None)
 }
 
 /// [`expand_revolve_art_in`] without a document.
@@ -857,7 +857,7 @@ pub(crate) fn expand_revolve_art(n: &Node) -> Option<Node> {
 /// Revolve's own Expand Appearance path, with the symbols of `doc` ([`revolve_art_in`]). The shared
 /// command and UI remain unchanged.
 pub(crate) fn expand_revolve_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    art(doc, n, true)
+    art_reporting(doc, n, true, false, &mut None)
 }
 
 /// The surfaces [`revolve_art`] draws, as meshes ([`crate::three_d_meshes`]): with the effect on
@@ -918,8 +918,9 @@ fn surface_meshes(
     graphics: bool,
 ) -> Result<Vec<crate::SolidMesh>, String> {
     let material = crate::solids::material::of(&fx.id, &merged_params(&fx.id, &fx.params));
+    let projection = Some(vectorcraft_three_d::revolve_mesh_projection(b, options));
     surface_meshes_of(path, rule, b, fx, options, (paint, opacity, member), graphics)
-        .map(|meshes| meshes.into_iter().map(|m| crate::SolidMesh { material, ..m }).collect())
+        .map(|meshes| meshes.into_iter().map(|m| crate::SolidMesh { material, projection, ..m }).collect())
 }
 
 /// [`surface_meshes`] in the default material.
@@ -1083,13 +1084,13 @@ fn group_meshes(n: &Node, total: &mut usize, limit: usize) -> Result<Vec<crate::
     Ok(out)
 }
 
-fn art(doc: Option<&Document>, n: &Node, expand: bool) -> Option<Node> {
+pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, check_only: bool, warning: &mut Option<String>) -> Option<Node> {
     if !has_revolve(n) {
         return None;
     }
     let n = &*resolve_for(doc, n, "Revolve", false).ok()?;
     if is_container(n) {
-        return group_art(doc, n, expand);
+        return group_art(doc, n, expand, check_only, warning);
     }
     let (path, rule) = profile(n)?;
     let ctx = GeomContext::of(n);
@@ -1103,7 +1104,31 @@ fn art(doc: Option<&Document>, n: &Node, expand: bool) -> Option<Node> {
         let paints = solid_paints(n);
         let item = surface_item(&paints)?;
         let expand = expand && !n.appearance.effects.iter().skip(index + 1).any(|e| e.visible && is_geometry(&e.id));
-        if crate::solids::renders_wireframe(fx) {
+        let p = merged_params(&fx.id, &fx.params);
+        // Rendered, the surface's image over its shadow; the shaded faces when it can't be made.
+        let image = crate::render_settings(&fx.id, &p).and_then(|settings| {
+            let result = if crate::mapped_graphics(&p).is_empty() && crate::solids::rendered::takes([item], false) {
+                let b = path.bounds()?;
+                let (paint, opacity, _) = paint_of(item);
+                surface_meshes(&path, rule, b, fx, rule_options(fx, rule), (&paint, opacity, 1.0), true).and_then(|meshes| {
+                    crate::solids::rendered::art(doc, n.id, &crate::solids::rendered::lighting(&fx.id, &p), &meshes, settings, check_only)
+                })
+            } else {
+                Err(crate::solids::rendered::OPAQUE_ONLY.into())
+            };
+            crate::solids::rendered::reported(result, warning)
+        });
+        if check_only {
+            return None;
+        }
+        if let Some(image) = image {
+            if let Some(b) = path.bounds()
+                && let Some(shadow) = shadow_of(n.id, fx, &path, item, b, rule_options(fx, rule), None).ok()?
+            {
+                children.push(Arc::new(shadow));
+            }
+            children.push(image);
+        } else if crate::solids::renders_wireframe(fx) {
             // In wireframe mode the edges of the faces, with no shadow.
             children.push(wire_art(n.id, [(&path, rule)], path.bounds()?, fx, fx_options(fx))?);
         } else {
@@ -1132,6 +1157,12 @@ fn art(doc: Option<&Document>, n: &Node, expand: bool) -> Option<Node> {
         for (original, item) in originals.into_iter().zip(&items) {
             if let Some(index) = item.effects().iter().position(|e| e.visible && is_revolve(&e.id)) {
                 let fx = item.effects().get(index)?;
+                if crate::renders_image(fx) {
+                    warning.get_or_insert_with(|| crate::solids::rendered::OBJECTS_ONLY.into());
+                }
+                if check_only {
+                    continue;
+                }
                 let p = geometry(&path, item.effects().get(..index)?, &ctx.item(original));
                 let expand = expand && !item.effects().iter().skip(index + 1).any(|e| e.visible && is_geometry(&e.id));
                 if crate::solids::renders_wireframe(fx) {
@@ -1284,9 +1315,15 @@ pub(crate) fn overlaps(a: Rect, b: Rect) -> bool {
 /// [`art`] of group or layer `n`: every member swept about one axis on the bounds of all of them,
 /// each in its own paint. Every member's faces are drawn in one back-to-front order. `None` when
 /// the effect is only on the group's own fills or strokes or when its members can't be revolved.
-fn group_art(doc: Option<&Document>, n: &Node, expand: bool) -> Option<Node> {
+fn group_art(doc: Option<&Document>, n: &Node, expand: bool, check_only: bool, warning: &mut Option<String>) -> Option<Node> {
     let index = n.appearance.effects.iter().position(|e| e.visible && is_revolve(&e.id))?;
     let fx = n.appearance.effects.get(index)?;
+    if crate::renders_image(fx) {
+        warning.get_or_insert_with(|| crate::solids::rendered::OBJECTS_ONLY.into());
+    }
+    if check_only {
+        return None;
+    }
     let mut shapes = members(n, "").ok()?;
     reshape_members(n, n.appearance.effects.get(..index)?, &mut shapes);
     let b = union_bounds(&shapes)?;

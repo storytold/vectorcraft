@@ -181,3 +181,26 @@ fn warps_keep_the_map_their_version_names() {
     }
     assert_eq!(node(&s, id).appearance.effects.len(), 2);
 }
+
+#[test]
+fn rendered_warning_is_in_effect_command_results() {
+    let (mut s, _) = session_with_rect();
+    run(
+        &mut s,
+        "paint.setFill",
+        json!({"gradient": {"kind": "linear", "stops": [
+            {"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}
+        ]}}),
+    );
+    let warning = vectorcraft_render::effects::rendered::OPAQUE_ONLY;
+    let applied = run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"render": {"mode": "rendered"}}}));
+    assert_eq!(applied["warning"], warning);
+    let shaded = run(&mut s, "effect.setParams", json!({"index": 0, "item": null, "params": {"render": {"mode": "shaded"}}}));
+    assert!(shaded.get("warning").is_none());
+    let params = json!({"index": 0, "item": null, "params": {"render": {"mode": "rendered"}}});
+    assert_eq!(run(&mut s, "effect.setParams", params.clone())["warning"], warning);
+    assert_eq!(run(&mut s, "effect.setParams", params)["warning"], warning, "unchanged settings still report the fallback");
+    run(&mut s, "paint.setFill", json!({"color": "#338ad6"}));
+    let plain = run(&mut s, "effect.setParams", json!({"index": 0, "item": null, "params": {"render": {"mode": "rendered", "quality": "low"}}}));
+    assert!(plain.get("warning").is_none());
+}

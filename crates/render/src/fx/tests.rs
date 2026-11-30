@@ -2231,3 +2231,34 @@ fn geometry_effects_work_from_bounds_that_hold_lone_anchors() {
         }
     }
 }
+
+#[test]
+fn rendered_art_follows_document_raster_resolution() {
+    let mut d = Document::new(200.0, 200.0);
+    d.raster_effects_ppi = 36.0;
+    let mut n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(50.0, 50.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    n.appearance.effects.push(crate::effects::new_effect("threeD.extrude", &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+    let n = Arc::new(n);
+    let mut renderer = Renderer::new();
+    let image_width = |art: &Node| {
+        let mut width = 0;
+        art.walk(&mut |n| {
+            if let vectorcraft_doc::NodeKind::Image(image) = &n.kind {
+                width = image.width;
+            }
+        });
+        width
+    };
+    let before = renderer.fx_art(&d.symbol_boxes(), &n, true);
+    d.raster_effects_ppi = 144.0;
+    renderer.stamp += 1;
+    let measured = renderer.measured_fx_art(&d.symbol_boxes(), &n);
+    let after = renderer.fx_art(&d.symbol_boxes(), &n, true);
+    assert!(image_width(&before) > 0);
+    assert!(image_width(&after) > image_width(&before));
+    assert!(Arc::ptr_eq(&measured, &after));
+}

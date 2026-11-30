@@ -41,7 +41,12 @@ pub use vectorcraft_three_d::SurfaceKind;
 pub(crate) mod shadow;
 
 pub(crate) mod wireframe;
-pub use wireframe::{RENDER, RENDER_MODES, renders_wireframe, three_d_wireframe_in};
+pub use wireframe::{
+    RENDER, RENDER_BACKGROUNDS, RENDER_MODES, RENDER_QUALITIES, RenderSettings, render_settings, renders_image, renders_wireframe,
+    three_d_wireframe_in,
+};
+
+pub mod rendered;
 
 pub(crate) mod material;
 pub use material::MATERIAL;
@@ -2036,12 +2041,38 @@ type ShadowAndSurfaces = (Vec<Arc<Node>>, Vec<Arc<Node>>);
 /// ([`masked`]). The art comes in two parts: the effect's shadow ([`cast_shadow`], none with it
 /// off), cast from the faces the solids drawn kept ([`cast_built`]), to be drawn behind every
 /// surface of the object, and the surfaces.
-fn art_for(doc: Option<&Document>, n: &Node, fx: &Effect, shapes: &[Profile]) -> Option<ShadowAndSurfaces> {
+fn art_for(
+    doc: Option<&Document>,
+    n: &Node,
+    fx: &Effect,
+    shapes: &[Profile],
+    check_only: bool,
+    warning: &mut Option<String>,
+) -> Option<ShadowAndSurfaces> {
+    if check_only && !crate::renders_image(fx) {
+        return Some((vec![], vec![]));
+    }
     // In wireframe mode the effect draws the edges of the faces it builds, with no shadow.
     if wireframe::renders_wireframe(fx) {
         return Some((vec![], wireframe::wire_surfaces(n.id, fx, shapes)?));
     }
     let p = crate::merged_params(&fx.id, &fx.params);
+    // Rendered, the solids' image over the effect's shadow; the shaded faces when it can't be made.
+    if let Some(settings) = wireframe::render_settings(&fx.id, &p) {
+        let image = if mapped_graphics(&p).is_empty() && rendered::takes(shapes.iter().flat_map(|s| &s.items), has_masks(shapes)) {
+            meshes_for(fx, shapes, &mut 0, MAX_MESH_TRIANGLES)
+                .and_then(|meshes| rendered::art(doc, n.id, &rendered::lighting(&fx.id, &p), &meshes, settings, check_only))
+        } else {
+            Err(rendered::OPAQUE_ONLY.into())
+        };
+        let image = rendered::reported(image, warning);
+        if check_only {
+            return Some((vec![], vec![]));
+        }
+        if let Some(image) = image {
+            return Some((shadow_for(n.id, fx, shapes).ok()?, vec![image]));
+        }
+    }
     let cast = casts_shadow(&fx.id, &p);
     let (art, built) = surfaces_for(doc, n, fx, shapes, cast)?;
     // A shadow past the limits draws the source path, as a solid past them does; commands report
@@ -2806,12 +2837,16 @@ pub fn solid_art(n: &Node) -> Option<Node> {
 /// or in a group, build from the art they show ([`resolve`]). `None` too when that art can't be
 /// resolved.
 pub fn solid_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    solid_art_reporting(doc, n, false, &mut None)
+}
+
+pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, check_only: bool, warning: &mut Option<String>) -> Option<Node> {
     if !has_solid(n) {
         return None;
     }
     let n = &*resolve(doc, n, "").ok()?;
     if is_container(n) {
-        return group_solid_art(doc, n);
+        return group_solid_art(doc, n, check_only, warning);
     }
     let (path, rule) = profile(n)?;
     let ctx = GeomContext::of(n);
@@ -2820,7 +2855,7 @@ pub fn solid_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let remaining: Vec<Effect>;
     if let Some((index, fx)) = solid(&n.appearance.effects) {
         let path = geometry(&path, n.appearance.effects.get(..index)?, &ctx);
-        let (shadow, surfaces) = art_for(doc, n, fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }])?;
+        let (shadow, surfaces) = art_for(doc, n, fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }], check_only, warning)?;
         children.extend(shadow.into_iter().chain(surfaces));
         // Later geometry effects act on the projected art as a whole.
         remaining = past_effect(&n.appearance.effects, index);
@@ -2836,7 +2871,8 @@ pub fn solid_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
         for (source, item) in sources.into_iter().zip(&paints) {
             if let Some((index, fx)) = solid(item.effects()) {
                 let p = geometry(&path, item.effects().get(..index)?, &ctx.item(source.unwrap_or(item)));
-                let (shadow, surfaces) = art_for(doc, n, fx, &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }])?;
+                let (shadow, surfaces) =
+                    art_for(doc, n, fx, &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }], check_only, warning)?;
                 let later: Vec<Effect> = item.effects().iter().skip(index + 1).filter(|e| !is_three_d(&e.id)).cloned().collect();
                 let with_later = |mut art: Arc<Node>| {
                     Arc::make_mut(&mut art).appearance.effects = later.clone();
@@ -2865,11 +2901,11 @@ pub fn solid_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// geometry effects before it reshape the members, those after it bend the result as a whole; the
 /// group's own fills and strokes are not drawn. `None` when the effect is only on one of the
 /// group's own fills or strokes, or when its members can't become solids.
-fn group_solid_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
+fn group_solid_art(doc: Option<&Document>, n: &Node, check_only: bool, warning: &mut Option<String>) -> Option<Node> {
     let (index, fx) = solid(&n.appearance.effects)?;
     let mut shapes = members(n, "").ok()?;
     reshape_members(n, n.appearance.effects.get(..index)?, &mut shapes);
-    let (shadow, surfaces) = art_for(doc, n, fx, &shapes)?;
+    let (shadow, surfaces) = art_for(doc, n, fx, &shapes, check_only, warning)?;
     let children = shadow.into_iter().chain(surfaces).collect();
     let remaining = past_effect(&n.appearance.effects, index);
     let mut art = n.clone();
@@ -3178,12 +3214,15 @@ pub struct SolidMesh {
     /// The surface's Roughness and Metallic ([`MATERIAL`]); [`vectorcraft_three_d::Material::DEFAULT`]
     /// for the 3D (Classic) effects.
     pub material: vectorcraft_three_d::Material,
+    /// The projection that takes the mesh's points to where the effect draws them on the page;
+    /// `None` when it is not known.
+    pub projection: Option<vectorcraft_three_d::MeshProjection>,
 }
 
 impl SolidMesh {
-    /// A mesh painted `color`, with no graphics, in the default material.
+    /// A mesh painted `color`, with no graphics, in the default material, with no projection.
     pub fn plain(mesh: Mesh, color: [f32; 4]) -> Self {
-        Self { mesh, color, graphics: None, material: vectorcraft_three_d::Material::DEFAULT }
+        Self { mesh, color, graphics: None, material: vectorcraft_three_d::Material::DEFAULT, projection: None }
     }
 }
 
@@ -3288,17 +3327,17 @@ fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize) 
     let material = material::of(&fx.id, &p);
     let mut out = vec![];
     // A solid's parts with and without graphics count together against the limit.
-    let mut keep = |out: &mut Vec<SolidMesh>, mesh: Mesh, (paint, opacity): (&Paint, f32), bounds: Rect| {
+    let mut keep = |out: &mut Vec<SolidMesh>, (mesh, projection): (Mesh, _), (paint, opacity): (&Paint, f32), bounds: Rect| {
         split_graphics(&fx.id, &p, bounds, mesh, (mesh_color(paint, opacity), opacity))
             .into_iter()
-            .try_for_each(|part| keep_mesh(out, total, SolidMesh { material, ..part }, limit))
+            .try_for_each(|part| keep_mesh(out, total, SolidMesh { material, projection, ..part }, limit))
     };
     if is_plane(&fx.id) {
         for s in shapes {
             for item in &s.items {
                 let (paint, opacity, _) = paint_of(item, s.opacity);
                 let (area, rule) = region(&s.path, s.rule, item);
-                keep(&mut out, vectorcraft_three_d::plane_mesh(&area, rule, b, view)?, (&paint, opacity), b)?;
+                keep(&mut out, vectorcraft_three_d::plane_meshed(&area, rule, b, view)?, (&paint, opacity), b)?;
             }
         }
         return Ok(out);
@@ -3335,7 +3374,7 @@ fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize) 
         match solid.mesh() {
             Ok(mesh) => {
                 let (paint, opacity, _) = paint_of(item, *member);
-                keep(&mut out, mesh, (&paint, opacity), bounds)?;
+                keep(&mut out, (mesh, solid.projection()), (&paint, opacity), bounds)?;
             }
             Err(_) if matches!(item, AppearanceItem::Stroke(_)) => {}
             Err(e) => return Err(e),
