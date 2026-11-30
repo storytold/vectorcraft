@@ -563,9 +563,24 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
         let items: Vec<Value> = kept
             .iter()
             .map(|i| {
-                let anchors: Vec<[usize; 2]> = match before.anchors.get(i) {
-                    Some(a) => a.iter().map(|(p, k)| [*p, *k]).collect(),
-                    None => doc.node(*i).and_then(|n| n.path_data()).map(|p| p.anchors().map(|(s, k, _)| [s, k]).collect()).unwrap_or_default(),
+                // A path with only segments selected gets the anchors at their ends here, which
+                // keeps its place in the selection, and the segments below.
+                let anchors: Vec<[usize; 2]> = match (before.anchors.get(i), before.segments.get(i)) {
+                    (Some(a), _) => a.iter().map(|(p, k)| [*p, *k]).collect(),
+                    (None, Some(segments)) => {
+                        let all: std::collections::BTreeSet<[usize; 2]> =
+                            doc.node(*i).and_then(|n| n.path_data()).map(|p| p.anchors().map(|(s, k, _)| [s, k]).collect()).unwrap_or_default();
+                        let mut ends = std::collections::BTreeSet::new();
+                        for &(p, k) in segments {
+                            // The last segment of a closed subpath ends at its first anchor.
+                            let next = if all.contains(&[p, k + 1]) { [p, k + 1] } else { [p, 0] };
+                            ends.extend([[p, k], next].into_iter().filter(|a| all.contains(a)));
+                        }
+                        ends.into_iter().collect()
+                    }
+                    (None, None) => {
+                        doc.node(*i).and_then(|n| n.path_data()).map(|p| p.anchors().map(|(s, k, _)| [s, k]).collect()).unwrap_or_default()
+                    }
                 };
                 json!({"id": i.0, "anchors": anchors})
             })

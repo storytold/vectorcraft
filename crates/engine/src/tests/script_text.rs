@@ -301,8 +301,13 @@ fn auto_leading_reads_the_paragraph_of_the_range_inside_one_run() {
 fn a_font_that_missing_glyph_protection_keeps_off_some_characters_throws() {
     let (from, to, c) = ("Source Sans 3", "JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
-    let covers = |f: &str| db.face(f, "Regular").is_some_and(|face| face.covers(c));
-    if !covers(from) || covers(to) {
+    // Both faces ship in assets/fonts: with the bundled fonts the test fails when either one is
+    // missing, and without them it is skipped. A lookup that falls back to another face counts
+    // as missing.
+    let regular = |family: &str| db.face(family, "Regular").filter(|f| f.family == family && f.style == "Regular");
+    let faces = regular(from).zip(regular(to));
+    assert!(faces.is_some() || !cfg!(feature = "bundled-fonts"), "{from} Regular or {to} Regular is not available");
+    if !faces.is_some_and(|(source, dest)| source.covers(c) && !dest.covers(c)) {
         return; // Installed fonts of these names cover other characters.
     }
     let mut s = Session::new();
@@ -500,6 +505,11 @@ fn collections_of_text_add_words_characters_and_paragraphs() {
         ("t.words.add('x', t.words[0], ElementPlacement.INSIDE)", "insertionLocation must be"),
         ("t.words.add('x', app.activeDocument.textFrames[0])", "same text frame"),
         ("t.words.add('x', 5)", "relativeObject must be a TextRange or a TextFrame"),
+        // A range of a frame that is gone stays stale rather than of the wrong type.
+        (
+            "var o = app.activeDocument.textFrames[0].characters[0]; app.activeDocument.textFrames[0].remove(); t.words.add('x', o)",
+            "Stale text range",
+        ),
     ] {
         let e = failure(&mut s, &format!("var t = app.activeDocument.textFrames[1]; {call};"));
         assert!(e.contains(want), "{call}: {e}");

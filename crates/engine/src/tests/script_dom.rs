@@ -306,6 +306,19 @@ fn an_opacity_close_to_the_current_one_is_set() {
     assert_eq!(out, vec![json!(50.0001)]);
 }
 
+/// A layer opacity near the one the layer has, but not the one it reports, is set.
+#[test]
+fn a_layer_opacity_close_to_the_current_one_is_set() {
+    let (mut s, _, _) = doc();
+    let out = log(&mut s, "var l = app.activeDocument.layers[0]; l.opacity = 50; l.opacity = 50.00009; vc.log(l.opacity);");
+    assert_eq!(out, vec![json!(50.0001)]);
+    // The same number again stores as the opacity the layer has, and runs no command.
+    let sets = |s: &Session| s.journal.iter().filter(|(id, _)| id == "object.setProps").count();
+    let before = sets(&s);
+    log(&mut s, "app.activeDocument.layers[0].opacity = 50.00009;");
+    assert_eq!(sets(&s), before);
+}
+
 #[test]
 fn selection_assignment_is_atomic_across_invalid_items() {
     let (mut s, a, b) = doc();
@@ -313,6 +326,18 @@ fn selection_assignment_is_atomic_across_invalid_items() {
     let e = failure(&mut s, "var p = app.activeDocument.pageItems; app.activeDocument.selection = [p[0], p[1]];");
     assert!(e.contains("Cannot select PathItem"), "{e}");
     assert!(s.active().unwrap().selection.objects.is_empty());
+    // In either order, the refused assignment leaves nothing selected while the script runs.
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, p = d.pageItems;\
+         function pick(list) { var m = ''; try { d.selection = list; } catch (e) { m = e.message; } vc.log([m, d.selection === null]); }\
+         pick([p[0], p[1]]); pick([p[1], p[0]]);",
+    );
+    assert_eq!(out.len(), 2);
+    for o in &out {
+        assert!(o[0].as_str().is_some_and(|m| m.contains("Cannot select PathItem")), "{o}");
+        assert_eq!(o[1], json!(true), "{o}");
+    }
     s.execute("object.setProps", &json!({"ids": [b.0], "locked": false})).unwrap();
     let out = log(
         &mut s,
@@ -698,6 +723,26 @@ fn an_edit_keeps_direct_selected_anchors() {
     assert_eq!(s.active().unwrap().selection.anchors, before.anchors);
     assert_eq!(s.active().unwrap().selection.objects, before.objects);
     assert!(s.journal.iter().any(|(id, _)| id == "select.anchorsMany"), "the journal holds the restore");
+}
+
+/// A path saved with selected segments and no anchor entry gets its segments back, and only the
+/// anchors at their ends.
+#[test]
+fn an_edit_gives_a_path_with_only_segments_no_other_anchors() {
+    let (mut s, a, b) = doc();
+    s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 1]], "mode": "set"})).unwrap();
+    let ends = s.active().unwrap().selection.anchors.get(&a).cloned();
+    assert_eq!(ends.as_ref().map(|e| e.len()), Some(2));
+    s.execute("select.add", &json!({"ids": [b.0]})).unwrap();
+    s.active_mut().unwrap().selection.anchors.remove(&a);
+    let before = s.active().unwrap().selection.clone();
+    assert!(before.segments.contains_key(&a) && !before.anchors.contains_key(&a));
+    log(&mut s, "var p = app.activeDocument.pageItems; p[1].duplicate(); p[1].zOrder(ZOrderMethod.SENDTOBACK);");
+    assert!(s.journal.iter().any(|(id, _)| id == "select.anchorsMany"), "the journal holds the restore");
+    let sel = &s.active().unwrap().selection;
+    assert_eq!(sel.anchors.get(&a), ends.as_ref());
+    assert_eq!(sel.segments.get(&a), before.segments.get(&a));
+    assert_eq!(sel.objects, before.objects, "the path keeps its place in the selection");
 }
 
 #[test]

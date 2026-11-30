@@ -973,7 +973,7 @@ impl Interp {
 
     /// Finds the handler for an exception: in the top frame, or in the frames below it up to the
     /// boundary frame. Returns the exception when no handler takes it before the boundary frame.
-    fn unwind(&mut self, v: Value) -> JsResult<()> {
+    pub(crate) fn unwind(&mut self, v: Value) -> JsResult<()> {
         self.note_site();
         let passed = matches!((&v, std::mem::replace(&mut self.passing, Value::Undefined)), (Value::Object(a), Value::Object(b)) if *a == b);
         if !passed

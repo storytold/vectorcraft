@@ -790,7 +790,11 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
         let target = if handle_of(rel, "TextFrame").is_some() {
             whole_span(h, item_of(h, rel)?)?.1
         } else {
-            span_of(h, rel, &["TextRange"]).map_err(|_| HostError::Type("relativeObject must be a TextRange or a TextFrame".into()))?
+            // A range of a removed frame keeps its own error.
+            span_of(h, rel, &["TextRange"]).map_err(|e| match e {
+                HostError::Error(m) if m == STALE_RANGE => HostError::Error(m),
+                _ => HostError::Type("relativeObject must be a TextRange or a TextFrame".into()),
+            })?
         };
         if target.item.doc.uid != r.item.doc.uid || target.item.id != r.item.id {
             return Err(HostError::Error("relativeObject must be text of the same text frame".into()));

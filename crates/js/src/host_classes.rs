@@ -20,7 +20,7 @@
 
 use std::rc::Rc;
 
-use crate::heap::{Class, Func, ObjId, Object, Prop, key};
+use crate::heap::{Class, Func, Key, ObjId, Object, Prop, key};
 use crate::host::ArgRead;
 use crate::interp::{Abrupt, ErrorType, Interp, JsResult};
 use crate::value::Value;
@@ -131,6 +131,12 @@ impl Interp {
         Ok(Some(host_ref(&name, &h.handle)))
     }
 
+    /// The length in UTF-16 units of the name of host class `class`, or 0 when there is no such
+    /// class.
+    pub(crate) fn host_class_name_len(&self, class: u32) -> usize {
+        self.host_classes.get(class as usize).map_or(0, |e| e.name.encode_utf16().count())
+    }
+
     /// The object of a host class that `d`, which a host function gave, stands for.
     pub(crate) fn write_host_ref(&mut self, d: &Data) -> JsResult<Value> {
         let Some((name, handle)) = host_ref_parts(d) else {
@@ -178,10 +184,16 @@ impl Interp {
 
     /// `object[index]` of an object of a host class, which its class's indexer `f` answers.
     pub(crate) fn host_index(&mut self, f: &HostFunction, id: ObjId, index: u32) -> JsResult<Value> {
+        let d = self.host_index_data(f, id, index)?;
+        self.write_hosted(d)
+    }
+
+    /// The indexer's answer for `index` as it gave it, before any object is made of it.
+    fn host_index_data(&mut self, f: &HostFunction, id: ObjId, index: u32) -> JsResult<Data> {
         self.use_fuel()?;
-        let Some(this) = self.host_ref_of(id)? else { return Ok(Value::Undefined) };
+        let Some(this) = self.host_ref_of(id)? else { return Ok(Data::Undefined) };
         match f(vec![this, Data::Number(f64::from(index))]) {
-            Ok(d) => self.write_hosted(d),
+            Ok(d) => Ok(d),
             Err(HostError::Wait) => Err(Abrupt::Internal("a host class's indexer waited for its result".into())),
             Err(e) => Err(self.host_error(e)?),
         }
@@ -193,13 +205,38 @@ impl Interp {
         if let Some(i) = crate::value::array_index(k)
             && let Some(f) = self.host_indexer(id)?
         {
-            return Ok(!matches!(self.host_index(&f, id, i)?, Value::Undefined));
+            // Only whether the answer is `undefined` counts, so no object is made of it.
+            return Ok(!matches!(self.host_index_data(&f, id, i)?, Data::Undefined));
         }
         self.has_property(id, k)
     }
 
     /// `d` as a JavaScript value, the objects of host classes in it made from their [`host_ref`].
     pub(crate) fn write_hosted(&mut self, d: Data) -> JsResult<Value> {
+        // References and limits are checked before any objects are made.
+        let mut pending = vec![(&d, 0)];
+        while let Some((item, depth)) = pending.pop() {
+            self.check_write_depth(depth)?;
+            match item {
+                Data::Object(items) if matches!(items.as_slice(), [(k, _)] if k == HOST_REF_KEY) => {
+                    let Some((name, _)) = host_ref_parts(item) else {
+                        return Err(self.throw(ErrorType::Type, "a host value names an object of a host class wrongly"));
+                    };
+                    if !self.host_classes.iter().any(|e| &*e.name == name) {
+                        return Err(self.throw(ErrorType::Type, &format!("a host value names the unknown class {name}")));
+                    }
+                }
+                Data::Object(items) => {
+                    self.check_write_entries(items.len())?;
+                    pending.extend(items.iter().rev().map(|(_, v)| (v, depth + 1)));
+                }
+                Data::Array(list) => {
+                    self.check_write_entries(list.len())?;
+                    pending.extend(list.iter().rev().map(|v| (v, depth + 1)));
+                }
+                _ => {}
+            }
+        }
         let was = std::mem::replace(&mut self.write_hosted, true);
         let r = self.write_data(d, 0, false);
         self.write_hosted = was;
@@ -207,23 +244,158 @@ impl Interp {
     }
 }
 
-/// Adds `classes` and the global objects `instances`, each made from the [`host_ref`] given.
+/// Adds `classes` and the global objects `instances`, each made from the [`host_ref`] given. The
+/// whole batch is checked and its heap reserved first; when a later step fails, the classes it
+/// added are taken out again, each global it wrote gets its earlier property back in its place,
+/// and each earlier object of a host class it made one of a new class gets its class back, so a
+/// corrected batch can be given next.
 pub(crate) fn install(i: &mut Interp, classes: Vec<HostClass>, instances: Vec<(String, Data)>) -> JsResult<()> {
+    check_batch(i, &classes, &instances)?;
+    let bytes = batch_bytes(i.object(i.global)?, &classes, &instances);
+    i.reserve_heap(bytes)?;
+    let count = i.host_classes.len();
+    let made: Vec<(ObjId, u32, Option<ObjId>)> = i
+        .host_objects
+        .values()
+        .filter_map(|&id| match i.heap.object(id) {
+            Some(Object { class: Class::Host(h), proto, .. }) => Some((id, h.class, *proto)),
+            _ => None,
+        })
+        .collect();
+    let mut globals: Vec<(Key, Option<Prop>)> = Vec::new();
+    // The properties a batch replaces stay reachable until it is known whether they come back.
+    let mark = i.temp_roots.len();
+    let r = install_all(i, classes, instances, &mut globals);
+    i.temp_roots.truncate(mark);
+    if r.is_err() {
+        i.host_classes.truncate(count);
+        let global = i.global;
+        if let Ok(o) = i.object_mut(global) {
+            for (k, before) in globals.into_iter().rev() {
+                match before {
+                    Some(p) => {
+                        if let Some(now) = o.props.get_mut(&k) {
+                            *now = p;
+                        } else {
+                            o.props.insert(k, p);
+                        }
+                    }
+                    None => {
+                        o.props.remove(&k);
+                    }
+                }
+            }
+        }
+        for (id, class, proto) in made {
+            if let Ok(o) = i.object_mut(id)
+                && let Class::Host(h) = &mut o.class
+            {
+                h.class = class;
+                o.proto = proto;
+            }
+        }
+        let heap = &i.heap;
+        i.host_objects.retain(|_, id| matches!(heap.object(*id).map(|o| &o.class), Some(Class::Host(h)) if (h.class as usize) < count));
+    }
+    r
+}
+
+/// The global property `name` as it is before the batch writes it, its values kept reachable.
+fn global_before(i: &mut Interp, name: &str) -> JsResult<(Key, Option<Prop>)> {
+    let k = key(name);
+    let before = i.object(i.global)?.props.get(&k).cloned();
+    match &before {
+        Some(Prop::Data { value, .. }) => i.temp_roots.push(value.clone()),
+        Some(Prop::Accessor { get, set, .. }) => i.temp_roots.extend(get.iter().chain(set.iter()).map(|f| Value::Object(*f))),
+        _ => {}
+    }
+    Ok((k, before))
+}
+
+fn install_all(i: &mut Interp, classes: Vec<HostClass>, instances: Vec<(String, Data)>, globals: &mut Vec<(Key, Option<Prop>)>) -> JsResult<()> {
     for class in classes {
+        globals.push(global_before(i, &class.name)?);
         install_class(i, class)?;
     }
     for (name, d) in instances {
         let v = i.write_hosted(d)?;
+        let mark = i.temp_roots.len();
+        i.temp_roots.push(v.clone());
+        // The value is made and must fit, and so must its global property when the name is new.
+        let bytes = if i.object(i.global)?.props.contains(&key(&name)) { 0 } else { prop_bytes(&name) };
+        let room = i.reserve_heap(bytes);
+        i.temp_roots.truncate(mark);
+        room?;
+        globals.push(global_before(i, &name)?);
         let global = i.global;
         i.define(global, key(&name), Prop::Data { value: v, flags: 0 })?;
     }
     Ok(())
 }
 
-fn install_class(i: &mut Interp, class: HostClass) -> JsResult<()> {
-    if i.host_classes.iter().any(|e| *e.name == *class.name) {
-        return Err(i.throw(ErrorType::Type, &format!("the host class {} is defined twice", class.name)));
+/// The heap bytes of a property named `name`.
+fn prop_bytes(name: &str) -> usize {
+    crate::heap::PROP_BYTES.saturating_add(crate::heap::string_bytes(name.encode_utf16().count()))
+}
+
+/// Throws the error the first part of a batch that cannot be added gives: a class name defined
+/// before or twice in the batch, a parent defined neither before nor earlier in the batch, or an
+/// instance that names a class defined neither before nor in the batch. An instance that cannot
+/// fail then does not change an object of an earlier batch's family before a later one fails.
+fn check_batch(i: &mut Interp, classes: &[HostClass], instances: &[(String, Data)]) -> JsResult<()> {
+    let mut names: Vec<&str> = Vec::new();
+    let known: Vec<String> = i.host_classes.iter().map(|e| e.name.to_string()).collect();
+    for class in classes {
+        if known.contains(&class.name) || names.contains(&class.name.as_str()) {
+            return Err(i.throw(ErrorType::Type, &format!("the host class {} is defined twice", class.name)));
+        }
+        if let Some(p) = &class.parent
+            && !known.contains(p)
+            && !names.contains(&p.as_str())
+        {
+            return Err(i.throw(ErrorType::Type, &format!("the host class {p} is not defined")));
+        }
+        names.push(&class.name);
     }
+    for (_, d) in instances {
+        if let Some((class, _)) = host_ref_parts(d)
+            && !known.iter().any(|k| k == class)
+            && !names.contains(&class)
+        {
+            return Err(i.throw(ErrorType::Type, &format!("a host value names the unknown class {class}")));
+        }
+    }
+    Ok(())
+}
+
+/// The heap bytes the classes of a batch and the global properties of its instances take: each
+/// class's prototype and constructor, their properties, its member functions and its global.
+fn batch_bytes(global: &Object, classes: &[HostClass], instances: &[(String, Data)]) -> usize {
+    use crate::heap::{OBJECT_BYTES, PROP_BYTES, string_bytes};
+    let prop = |name: &str| PROP_BYTES.saturating_add(string_bytes(name.encode_utf16().count()));
+    let mut names = std::collections::HashSet::new();
+    let mut global_prop = |name: &str| {
+        if global.props.contains(&key(name)) || !names.insert(name.to_string()) { 0 } else { prop(name) }
+    };
+    let classes = classes.iter().fold(0usize, |sum, c| {
+        // A prototype property key is charged once: a repeated member name, or one named
+        // `constructor`, replaces the property and only its functions take more heap.
+        let mut keys = std::collections::HashSet::from(["constructor"]);
+        let members = c.members.iter().fold(0usize, |m, (name, member)| {
+            let functions = if matches!(member, HostMember::Property { .. }) { 2 } else { 1 };
+            let key = if keys.insert(name.as_str()) { prop(name) } else { 0 };
+            m.saturating_add(key).saturating_add(OBJECT_BYTES.saturating_mul(functions))
+        });
+        sum.saturating_add(OBJECT_BYTES.saturating_mul(2))
+            .saturating_add(prop("prototype"))
+            .saturating_add(prop("constructor"))
+            .saturating_add(global_prop(&c.name))
+            .saturating_add(members)
+    });
+    instances.iter().fold(classes, |sum, (name, _)| sum.saturating_add(global_prop(name)))
+}
+
+fn install_class(i: &mut Interp, class: HostClass) -> JsResult<()> {
     let own = u32::try_from(i.host_classes.len()).unwrap_or(u32::MAX);
     let (parent, family) = match &class.parent {
         None => (i.intrinsics.object_proto, own),

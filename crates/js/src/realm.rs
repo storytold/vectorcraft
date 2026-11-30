@@ -450,10 +450,21 @@ impl Realm {
         let hosted = std::mem::take(&mut interp.waiting_hosted);
         // The value on top of the stack stood in for the result.
         let written = if hosted { interp.write_hosted(d) } else { interp.write_data(d, 0, false) };
-        let r = written.and_then(|v| {
-            interp.stack.pop();
-            interp.push(v)
-        });
+        let r = match written {
+            Ok(v) => {
+                interp.stack.pop();
+                interp.push(v)
+            }
+            // An exception from making the answer, such as a reference to an unknown class, is
+            // thrown at the waiting call, where the script can catch it. A built-in that made the
+            // call does not go on with it.
+            Err(Abrupt::Throw(v)) => {
+                interp.resuming = None;
+                interp.stack.pop();
+                interp.unwind(v)
+            }
+            Err(e) => Err(e),
+        };
         match r {
             Ok(()) => Ok(()),
             Err(e) => self.outcome(Err(e)).map(drop),

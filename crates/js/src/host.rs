@@ -240,6 +240,21 @@ impl Interp {
         Ok(())
     }
 
+    /// The [`crate::host_ref`] of the object of a host class `id`, its class name and handle
+    /// charged to `r` as a string and an array of numbers are.
+    fn read_host_ref(&mut self, id: ObjId, r: &mut Reading) -> JsResult<Data> {
+        // The charges come from the object itself, so a reference past the limits is not copied.
+        let (class, parts) = match &self.object(id)?.class {
+            Class::Host(h) => (self.host_class_name_len(h.class), h.handle.len()),
+            _ => return Err(Abrupt::Internal("host object without a class".into())),
+        };
+        let key_bytes = crate::HOST_REF_KEY.len().saturating_mul(3).saturating_add(8);
+        let bytes = class.saturating_mul(3).saturating_add(2).saturating_add(parts.saturating_mul(8)).saturating_add(key_bytes);
+        self.charge_entries(r, parts.saturating_add(2))?;
+        self.charge_reading(r, bytes)?;
+        self.host_ref_of(id)?.ok_or_else(|| Abrupt::Internal("host object without a class".into()))
+    }
+
     fn read_data(&mut self, v: &Value, r: &mut Reading) -> JsResult<Data> {
         match v {
             Value::Undefined => Ok(Data::Undefined),
@@ -266,7 +281,7 @@ impl Interp {
         }
         let shape = match &self.object(id)?.class {
             Class::Host(_) if r.hosted => {
-                return self.host_ref_of(id)?.ok_or_else(|| Abrupt::Internal("host object without a class".into()));
+                return self.read_host_ref(id, r);
             }
             Class::Host(_) => return Err(self.data_error(r, ErrorType::Type, "is an object of a host class, not plain data")),
             Class::Array { length, .. } => Shape::Array(*length),
@@ -342,12 +357,28 @@ impl Interp {
         Ok(Data::Object(out))
     }
 
-    /// A host value as a JavaScript value, `frozen` when a script may not change it. A value
-    /// deeper or longer than the limits throws a `RangeError`.
-    pub(crate) fn write_data(&mut self, d: Data, depth: usize, frozen: bool) -> JsResult<Value> {
+    /// Throws the `RangeError` [`Self::write_data`] gives for a host value nested `depth` deep
+    /// when that is past the limit.
+    pub(crate) fn check_write_depth(&mut self, depth: usize) -> JsResult<()> {
         if depth > self.data_limits.depth {
             return Err(self.throw(ErrorType::Range, "a host value is nested too deep"));
         }
+        Ok(())
+    }
+
+    /// Throws the `RangeError` [`Self::write_data`] gives for an array or object of `entries`
+    /// entries when that is past the limit.
+    pub(crate) fn check_write_entries(&mut self, entries: usize) -> JsResult<()> {
+        if entries > self.data_limits.entries {
+            return Err(self.throw(ErrorType::Range, "a host value has too many entries"));
+        }
+        Ok(())
+    }
+
+    /// A host value as a JavaScript value, `frozen` when a script may not change it. A value
+    /// deeper or longer than the limits throws a `RangeError`.
+    pub(crate) fn write_data(&mut self, d: Data, depth: usize, frozen: bool) -> JsResult<Value> {
+        self.check_write_depth(depth)?;
         Ok(match d {
             Data::Undefined => Value::Undefined,
             Data::Null => Value::Null,
@@ -370,9 +401,7 @@ impl Interp {
     }
 
     fn write_container(&mut self, items: Vec<(Slot, Data)>, array: bool, depth: usize, frozen: bool) -> JsResult<Value> {
-        if items.len() > self.data_limits.entries {
-            return Err(self.throw(ErrorType::Range, "a host value has too many entries"));
-        }
+        self.check_write_entries(items.len())?;
         let flags = if frozen { ENUMERABLE } else { crate::heap::OPEN };
         self.reserve_heap(OBJECT_BYTES.saturating_add(PROP_BYTES.saturating_mul(items.len())))?;
         let id = if array {
@@ -407,16 +436,9 @@ impl Interp {
     pub(crate) fn call_data(&mut self, f: &crate::heap::DataFn, name: &Rc<str>, this: &Value, args: &[Value], how: &ArgRead) -> JsResult<Value> {
         let data = match how {
             ArgRead::Site => site_data(self.call_site()),
-            ArgRead::Hosted => {
-                let this = match this {
-                    Value::Object(o) => self.host_ref_of(*o)?.unwrap_or(Data::Undefined),
-                    _ => Data::Undefined,
-                };
-                let mut data = vec![this];
-                data.extend(self.read_args(name, args, how)?);
-                data
-            }
-            _ => self.read_args(name, args, how)?,
+            // The receiver comes first, charged to the same limits as the arguments.
+            ArgRead::Hosted => self.read_args(name, args, how, Some(this))?,
+            _ => self.read_args(name, args, how, None)?,
         };
         // Only the script's own code, in a run that can pause, can wait for a result, and a host
         // class's constructor called with `new` cannot.
@@ -463,7 +485,7 @@ impl Interp {
         name: &Rc<str>,
         args: &[Value],
     ) -> JsResult<Value> {
-        let data = self.read_args(name, args, &ArgRead::Data)?;
+        let data = self.read_args(name, args, &ArgRead::Data, None)?;
         let source = match f(data) {
             Ok(Data::String(source)) => source,
             Ok(d) => return self.write_data(d, 0, false),
@@ -505,8 +527,10 @@ impl Interp {
         r
     }
 
-    /// The arguments of host function `name` as [`Data`], read as `how` says.
-    fn read_args(&mut self, name: &Rc<str>, args: &[Value], how: &ArgRead) -> JsResult<Vec<Data>> {
+    /// The arguments of host function `name` as [`Data`], read as `how` says. With `this`, the
+    /// list starts with the receiver: its [`crate::host_ref`] when it is an object of a host class,
+    /// otherwise `undefined`.
+    fn read_args(&mut self, name: &Rc<str>, args: &[Value], how: &ArgRead, this: Option<&Value>) -> JsResult<Vec<Data>> {
         let mut reading = Reading {
             limits: self.data_limits,
             bytes: 0,
@@ -520,7 +544,14 @@ impl Interp {
             ArgRead::Each(list) => args.get(..list.len().min(args.len())).unwrap_or(args),
             _ => args,
         };
-        let mut data = Vec::with_capacity(args.len());
+        let mut data = Vec::with_capacity(args.len().saturating_add(1));
+        if let Some(this) = this {
+            let receiver = match this {
+                Value::Object(o) if matches!(self.object(*o)?.class, Class::Host(_)) => self.read_host_ref(*o, &mut reading)?,
+                _ => Data::Undefined,
+            };
+            data.push(receiver);
+        }
         // A conversion can run the script's own `toString`, which may collect garbage.
         let mark = self.temp_roots.len();
         if !matches!(how, ArgRead::Data | ArgRead::Frozen | ArgRead::Hosted) {

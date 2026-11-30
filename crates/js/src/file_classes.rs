@@ -1260,6 +1260,18 @@ mod tests {
         assert!(e.message.contains("is not a File or a Folder"), "{e:?}");
     }
 
+    /// An answer that cannot be made into a value is thrown at the dialog's call, and the dialog
+    /// does not go on with it.
+    #[test]
+    fn an_answer_past_the_crossing_limits_is_thrown_at_the_dialog() {
+        let (mut r, _) = dialog_realm();
+        r.set_data_limits(crate::DataLimits { depth: 8, bytes: 1_000, entries: 2 });
+        r.start("var m; try { File.openDialog('Pick', '', true); m = 'went on'; } catch (e) { m = e.name; } m").unwrap();
+        assert_eq!(until_wait(&mut r), None);
+        r.answer(Data::Array((0..5).map(|n| Data::String(format!("/f{n}"))).collect())).unwrap();
+        assert_eq!(until_wait(&mut r), Some(JsValue::String("RangeError".into())));
+    }
+
     #[test]
     fn a_dialog_in_a_function_or_a_loop_resumes_where_it_was_called() {
         let (mut r, asked) = dialog_realm();
