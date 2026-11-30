@@ -157,8 +157,16 @@ fn pump_commit(app: &mut VectorcraftApp) {
                 app.status("The document was reverted. Reopen this dialog to continue.");
             } else if !on_document {
                 app.status("The add-on settings apply only to the drawing where the dialog opened.");
-            } else if let Err(error) = preview.commit(app, spec.command, (spec.params)(&result.fields)) {
-                app.status(error);
+            } else {
+                let params = (spec.params)(&result.fields);
+                let answer = if spec.command == super::select::points_only::COMMAND {
+                    preview.commit_selection(app, spec.command, params)
+                } else {
+                    preview.commit(app, spec.command, params)
+                };
+                if let Err(error) = answer {
+                    app.status(error);
+                }
             }
         }
         Some(None) => {

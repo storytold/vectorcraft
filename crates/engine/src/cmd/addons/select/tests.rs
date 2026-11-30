@@ -427,6 +427,44 @@ mod edit_points_only {
     }
 
     #[test]
+    fn explicit_anchor_picks_override_group_expansion_in_either_order() {
+        for group_first in [true, false] {
+            let (mut s, a, b) = two();
+            s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+            let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            s.select(|_, sel| {
+                sel.set(if group_first { vec![group, a] } else { vec![a, group] });
+                sel.anchors.insert(a, refs(&[(0, 0)]));
+            })
+            .unwrap();
+            let before = s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().clone();
+            assert_eq!(s.execute(C, &json!({})).unwrap(), json!({"changed": true, "count": 2, "points": 5}));
+            assert_eq!(s.doc().unwrap().selection.anchors[&a], refs(&[(0, 0)]));
+            s.execute("object.move", &json!({"dx": 10, "dy": 20})).unwrap();
+            let after = s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap();
+            for ((_, i, old), (_, _, new)) in before.anchors().zip(after.anchors()) {
+                if i == 0 {
+                    assert_ne!(new.p, old.p);
+                } else {
+                    assert_eq!(new.p, old.p, "unselected anchors stay in place");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whole_paths_keep_object_transforms_and_stroke_scaling() {
+        let (mut s, a, _) = two();
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+        let before = s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width();
+        s.execute(C, &json!({})).unwrap();
+        assert!(!s.doc().unwrap().selection.anchors.contains_key(&a));
+        s.execute("object.transform", &json!({"matrix": [2, 0, 0, 2, 0, 0], "strokes": true})).unwrap();
+        assert!(s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width() > before);
+    }
+
+    #[test]
     fn groups_and_compound_paths_give_way_to_their_paths_and_other_objects_leave() {
         let (mut s, a, b) = two();
         let c = rect(&mut s, 200.0, 10.0, 20.0, 20.0);
@@ -487,7 +525,13 @@ mod edit_points_only {
         let e = s.execute(C, &json!({})).unwrap_err().to_string();
         assert!(e.contains("no anchor points are selected"), "{e}");
         assert_eq!(s.doc().unwrap().selection, before);
-        for p in [json!({"segmentEnds": "yes"}), json!({"segmentEnds": 1}), json!({"segmentEnds": [true]}), json!({"segmentEnd": true})] {
+        for p in [
+            json!({"segmentEnds": null}),
+            json!({"segmentEnds": "yes"}),
+            json!({"segmentEnds": 1}),
+            json!({"segmentEnds": [true]}),
+            json!({"segmentEnd": true}),
+        ] {
             s.execute("select.anchors", &json!({"id": b.0, "anchors": [[0, 0]]})).unwrap();
             s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 0]], "mode": "add"})).unwrap();
             let before = s.doc().unwrap().selection.clone();

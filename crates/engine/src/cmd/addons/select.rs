@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Points Only",
             ["Object", "Plug-ins", "Selection Tools"],
             None,
-            "{segmentEnds?: false (true: the points at the ends of each selected segment stay selected, as anchor points)} narrow the selection to the anchor points selected in it, so that a move or transform that follows acts on those points alone: a path with selected anchor points keeps them; a path with selected segments drops the segments and keeps its other selected anchor points, and the points at the segments' ends leave the selection unless segmentEnds is true; a path selected whole keeps all its points; a group or compound path selected whole gives way to the paths inside it, each selected whole, leaving out hidden and locked ones, a Shaper Group's original shapes and, while guides are locked, paths made into guides; type, images, symbols, meshes and other objects without anchor points, and ruler guides, leave the selection. With nothing selected, or no anchor point left to keep, it is an error that leaves the selection as it was. Only the selection changes, not the document, so there is nothing to undo → {changed (false when the selection already held only anchor points), count (the paths left selected), points (the anchor points selected on them)}",
+            "{segmentEnds?: false (true: the points at the ends of each selected segment stay selected, as anchor points; any non-boolean value, including null, is an error)} narrow the selection to paths and their selected anchor points: a path with selected anchor points keeps them; a path with selected segments drops the segments and keeps its other selected anchor points, and the points at the segments' ends leave the selection unless segmentEnds is true; a path selected whole stays selected whole and still receives object transforms, including stroke and effect scaling when enabled; a group or compound path selected whole gives way to the paths inside it, each selected whole unless it has an explicit anchor pick, leaving out hidden and locked ones, a Shaper Group's original shapes and, while guides are locked, paths made into guides; explicit anchor picks take precedence regardless of selection order; type, images, symbols, meshes and other objects without anchor points, and ruler guides, leave the selection. With nothing selected, or no anchor point left to keep, it is an error that leaves the selection as it was. The command does not add an undo step → {changed (false when the selection already held only anchor points), count (the paths left selected), points (the anchor points selected on them)}",
             has_doc,
             edit_points_only
         ),
@@ -242,7 +242,10 @@ fn paths_inside<'a>(n: &'a Node, guides_locked: bool, out: &mut Vec<&'a Node>) {
 /// `addon.select.editPointsOnly`: narrow the selection to the anchor points selected in it.
 fn edit_points_only(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.select.editPointsOnly";
-    let keep_ends = switch_or(p, "segmentEnds", false, C)?;
+    let keep_ends = match p.get("segmentEnds") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| bad(C, "`segmentEnds` must be true or false"))?,
+    };
     let guides_locked = s.menu.guides_locked;
     let st = s.doc()?;
     let (doc, sel) = (&st.doc, &st.selection);
@@ -278,6 +281,9 @@ fn edit_points_only(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut inside = vec![];
                 paths_inside(n, guides_locked, &mut inside);
                 for c in inside {
+                    if sel.objects.contains(&c.id) && sel.anchors.contains_key(&c.id) {
+                        continue;
+                    }
                     if seen.insert(c.id) {
                         kept.push((c.id, c.path_data().map_or(0, |path| path.anchors().count()), None));
                     }

@@ -56,6 +56,32 @@ fn the_dialog_previews_keeps_on_ok_and_takes_the_segment_ends_from_the_keyboard(
 }
 
 #[test]
+fn ok_drops_puppet_pins_without_an_undo_step() {
+    for previewing in [true, false] {
+        let (mut app, a, b) = app();
+        app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+        app.run("object.group", json!({})).unwrap();
+        app.run("object.puppetWarp", json!({"pins": [[35, 35]], "moved": [[35, 35]], "rest": true})).unwrap();
+        assert!(app.session.doc().unwrap().doc.puppet.is_some());
+        let undo = app.session.doc().unwrap().history.undo.len();
+        host::open_item(&mut app, "Selection Tools", "Edit Points Only…");
+        let id = host::dialog_id(&app);
+        if previewing {
+            host::frame(&mut app);
+            assert!(app.session.doc().unwrap().doc.puppet.is_none());
+        }
+        assert!(host::confirm(&app, id));
+        host::frame(&mut app);
+        assert!(!app.any_dialog_open());
+        let st = app.session.doc().unwrap();
+        assert!(st.doc.puppet.is_none());
+        assert_eq!(st.selection.objects, vec![a, b]);
+        assert!(!app.session.in_interaction());
+        assert_eq!(st.history.undo.len(), undo, "pin cleanup does not add an undo step");
+    }
+}
+
+#[test]
 fn cancel_puts_the_selection_back() {
     let (app, _, b) = app();
     let before = app.session.doc().unwrap().selection.clone();
