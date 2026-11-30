@@ -279,6 +279,66 @@ fn flood_fill_reuses_its_layer_and_keeps_its_lock_and_visibility() {
 }
 
 #[test]
+fn flood_fill_preserves_selection_on_an_unlocked_template_layer() {
+    let mut s = boards();
+    let art = s.doc().unwrap().selection.objects[0];
+    let layer = s.execute("layer.new", &json!({"name": "Paper"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setProps", &json!({"id": layer, "template": true, "locked": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    let st = s.doc().unwrap();
+    let selected = st.selection.clone();
+    assert!(!selected.objects.is_empty());
+    let r = s.execute(FLOOD, &json!({"layer": "Paper", "all": true})).unwrap();
+    let st = s.doc().unwrap();
+    let node = st.doc.node(NodeId(layer)).unwrap();
+    assert!(node.is_template() && node.visible && !node.locked);
+    assert_eq!(r["created"], json!(false));
+    assert_eq!(r["layer"].as_u64(), Some(layer));
+    assert_eq!(kids(&s, layer).len(), st.doc.artboards.len());
+    assert_eq!(st.selection, selected);
+}
+
+#[test]
+fn flood_fill_converts_explicit_rgb_to_cmyk_like_set_fill() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let expected = s.paint.fill.clone();
+    assert!(matches!(expected.color(), Some(vectorcraft_color::Color::Cmyk { .. })));
+    for color in [json!("#ff0000"), json!([1.0, 0.0, 0.0])] {
+        let r = s.execute(FLOOD, &json!({"color": color})).unwrap();
+        let id = NodeId(r["ids"][0].as_u64().unwrap());
+        let fill = s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint();
+        assert_eq!(fill, expected);
+    }
+}
+
+#[test]
+fn flood_fill_refuses_isolation_without_an_edit_and_is_disabled() {
+    let mut s = boards();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.isolate", &json!({"id": group})).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!(st.isolation, Some(NodeId(group)));
+    let before = (st.doc.clone(), st.selection.clone(), st.history.undo.len(), s.paint.clone());
+    let info = crate::find_command(FLOOD).unwrap().info(&s);
+    assert!(!info.enabled);
+    assert!(info.disabled_reason.unwrap().contains("exit isolation mode"));
+    for params in [json!({}), json!({"layer": "Layer 1"}), json!({"layer": "Paper", "all": true})] {
+        let error = super::flood_fill::flood_fill_artboards(&mut s, &params).unwrap_err().to_string();
+        assert!(error.contains("exit isolation mode"), "{error}");
+        let error = s.execute(FLOOD, &params).unwrap_err().to_string();
+        assert!(error.contains("exit isolation mode"), "{error}");
+        let st = s.doc().unwrap();
+        assert_eq!(*st.doc, *before.0);
+        assert_eq!(st.selection, before.1);
+        assert_eq!(st.history.undo.len(), before.2);
+        assert_eq!(s.paint, before.3);
+        assert_eq!(st.isolation, Some(NodeId(group)));
+    }
+}
+
+#[test]
 fn flood_fill_in_a_batch_uses_the_fill_set_by_an_earlier_step() {
     for none in [false, true] {
         for preview in [false, true] {

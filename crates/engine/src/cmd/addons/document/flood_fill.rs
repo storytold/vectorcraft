@@ -30,6 +30,9 @@ pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> 
     if d.pattern_edit.is_some() {
         return Err(bad(COMMAND, "finish editing the pattern before filling artboards"));
     }
+    if st.isolation.is_some() {
+        return Err(bad(COMMAND, "exit isolation mode before filling artboards"));
+    }
     if d.artboards.is_empty() {
         return Err(bad(COMMAND, "the document has no artboards"));
     }
@@ -48,7 +51,10 @@ pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> 
     // batch step takes the live fill, as the steps before it left it.
     let current = st.interaction.as_ref().filter(|_| s.previewing && s.batch_stash.is_none()).map_or(&s.paint.fill, |it| &it.paint.fill);
     let fill = match p.get("color") {
-        Some(v) => Paint::solid(color_value(v).filter(finite).ok_or_else(|| bad(COMMAND, format!("bad color {v}")))?),
+        Some(v) => {
+            let color = color_value(v).filter(finite).ok_or_else(|| bad(COMMAND, format!("bad color {v}")))?;
+            Paint::solid(super::super::super::paint::new_color(s, p, color))
+        }
         None => match current {
             Paint::None => return Err(bad(COMMAND, "the current fill is None: pick a fill or give `color`")),
             paint => paint.clone(),
@@ -99,9 +105,8 @@ pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> 
             look.apply(d, &mut n);
             ids.push(d.insert(Some(layer), usize::MAX, n)?);
         }
-        // A reused layer keeps its lock and visibility; the rectangles on a locked or hidden one are
-        // not selected.
-        if d.node(layer).is_some_and(|l| l.visible && !l.locked) {
+        // Rectangles on a locked, hidden or template layer are not selected.
+        if d.node(layer).is_some_and(|l| l.visible && !l.locked && !l.is_template()) {
             sel.set(ids.iter().copied());
         }
         Ok((layer, created, ids))
