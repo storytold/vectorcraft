@@ -1,5 +1,6 @@
 //! Coherent, coalesced two-mode canvas frames on one persistent thumbnail worker.
 
+use craft::platform::clock::monotonic_ms;
 use egui::{TextureHandle, TextureOptions};
 use vectorcraft_render::{RenderOptions, Rendered, Renderer};
 
@@ -277,10 +278,10 @@ impl SplitCache {
         }
         let sequence = self.next_sequence();
         let renderer = self.renderer.get_or_insert_with(Renderer::new);
-        let t0 = crate::now_ms();
+        let t0 = monotonic_ms();
         request.placed_generation = vectorcraft_render::placed_document::generation();
         let images = request.jobs.each_ref().map(|job| render(renderer, job));
-        self.publish(ctx, request, images, crate::now_ms() - t0, sequence);
+        self.publish(ctx, request, images, monotonic_ms() - t0, sequence);
     }
 
     /// Keep a slow coherent pair for reprojection while only its camera is moving, as the
