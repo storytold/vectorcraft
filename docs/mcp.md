@@ -2719,9 +2719,9 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
 
 - `needs` lists what the script needs from the app that runs it: `language` (the script language's own objects,
   syntax and directives, such as `$`, `alert`, `UnitValue`, `reflect`, the XML object and E4X, `#target` and
-  `#targetengine`), `dom` (the reference app's document model), `files`, `menuCommands`, `dialogs`, and `hostOnly`
-  (features only the reference app has: palettes, BridgeTalk, sockets, native code, XMP, operator overloading,
-  actions and `selectTool`).
+  `#targetengine`), `dom` (the reference app's document model, `app.selectTool` included), `files`, `menuCommands`,
+  `dialogs`, and `hostOnly` (features only the reference app has: palettes, BridgeTalk, sockets, native code, XMP,
+  operator overloading and actions).
 - `directives` lists the `#include`, `#includepath`, `#script`, `#strict`, `#target` and `#targetengine` lines,
   and `targets` splits each `#target` line's application specifier into `app`, `instance`, `version` and
   `locale`. A directive is read where it starts a line, written `#name` or `//@name`.
@@ -2932,7 +2932,7 @@ through `$`:
   describes: `app.documents`, `app.activeDocument` (assigning an open document makes it the active one),
   `app.selection` (assigning it sets the active document's selection), `app.coordinateSystem`,
   `app.redraw()`, `app.undo()`, `app.redo()`,
-  `app.getIsFileOpen(path)` and `app.executeMenuCommand(name)`. `app.redraw()` returns without changing
+  `app.getIsFileOpen(path)`, `app.selectTool(name)` and `app.executeMenuCommand(name)`. `app.redraw()` returns without changing
   anything. `app.undo()` and `app.redo()` run `edit.undo` and `edit.redo` in the active document and reach
   only the steps the run made; with no such step they change nothing, and with no document open they throw
   `No active document` (VectorCraft's own rules). After a run that succeeds, each document that was open
@@ -2954,7 +2954,13 @@ through `$`:
   assigning `activeDocument` or `selection` without `app.` assigns the application's member. A top-level
   `var selection = ...` does the same and does not make a variable of the script. An assignment to `documents`
   leaves its value unchanged. Outside strict mode the assignment is ignored, and in strict mode code
-  (`'use strict'`) or with `#strict on` it throws a `TypeError`. `app.documents`
+  (`'use strict'`) or with `#strict on` it throws a `TypeError`. `selectTool`
+  (https://community.adobe.com/questions-652/what-s-new-in-illustrator-scripting-cc2020-769942) takes a tool's id
+  (`pen`), its label (`Pen Tool`) or a tool name in the form that thread lists, returns `true`, and makes the tool it
+  names the current tool when the run ends without an error; the tool chosen last in a run is the one that counts,
+  and a run that fails leaves the tool as it was. A name no tool has throws `No tool is named "<name>"`, a name that
+  is not a string throws a `TypeError`, and a name of more than 4,096 bytes throws a `RangeError`. Which tool each
+  name in that thread chooses is VectorCraft's own reading; names with no VectorCraft tool throw. `app.documents`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Documents/) has `length`, `[i]`, `index(key)`, `getByName(name)`
   and `add(colorSpace?, width?, height?, numArtBoards?, artboardLayout?, artboardSpacing?, artboardRowsOrCols?)`,
   which runs `file.new` (`artboardRowsOrCols` is the number of rows for `GridByCol` and `RLGridByCol`, and of
@@ -3116,8 +3122,9 @@ through `$`:
   stroke options through `stroke.set`, the fill rule through `path.setFillRule`, overprint through
   `object.setOverprint` and the transforms through `object.move`, `object.rotate` and `object.scale`. Changes to the
   points of a path (`closed`, `setEntirePath`, `pathPoints` and each `PathPoint`) are written together with one
-  `path.setAnchors` before the script uses any other member or command, or the points of another path, and when the
-  script ends; a path aligned to the pixel grid, or in an object that is, is written at each change, so its points
+  `path.setAnchors` before the script uses any other member or command, edits the points of another path, or reads
+  the points of another path in the same Objects on Path group, and when the script ends;
+  a path aligned to the pixel grid, or in an object that is, is written at each change, so its points
   read as the grid snaps them.
   `pathPoints`
   (https://ai-scripting.docsforadobe.dev/jsobjref/PathPoints/) has `length`, `[i]`, `index(i)`, `add()` and
@@ -3142,7 +3149,10 @@ through `$`:
   a point of its path (`remove()`, `removeAll()`) or replaced its points (`setEntirePath`), or before anything other
   than the object model changed the path's points (a command run with `vc.run`, such as `path.setAnchors`,
   `object.move` or `edit.undo`); points stay valid through the object model's other changes to the path or to an
-  object that holds it, such as `translate()`. Every point of a path selected as a whole is a selected anchor point,
+  object that holds it, such as `translate()`. An exception applies when editing another path in an Objects on
+  Path group moves a path inside that group. Its existing `PathPoint` handles throw `Stale path point`.
+  Read those points again from `pathPoints`. Reading a path's points first writes any waiting point changes of
+  another path in the same Objects on Path group. Every point of a path selected as a whole is a selected anchor point,
   and the endpoints of selected segments are not; a path in a selected group or compound path is selected as a whole.
   Direction handles are not selected on their own, so assigning `LEFTDIRECTION`, `RIGHTDIRECTION` or `LEFTRIGHTPOINT`
   to `selected` throws an error that says it is not available yet, and so does assigning `NOSELECTION` to a point of a
@@ -3561,7 +3571,7 @@ returns `{stopped}`. `notifications/cancelled` stops a run only while the `tools
 for it, as in a headless server; use `script.stop` for a run the app started. A script cannot run commands that
 change anything outside the documents: `script.*` except `script.check`, `plugin.*`, `prefs.*`, `actionSet.*`,
 `shortcutSet.*`, `help.*`, `print.*`, `library.*`, `importMatches.*`, `edit.undoGroup.*`, `file.recovery.*`,
-`stroke.widthProfile.*`, saving, importing or deleting a preset, `text.addFontFiles`, `text.findFontFiles`,
+`stroke.widthProfile.*`, `proof.*` (Language packs), saving, importing or deleting a preset, `text.addFontFiles`, `text.findFontFiles`,
 `text.rescanFonts`, `links.findFiles`, `file.place.queue`, `color.loadProfile`, `color.removeProfile`, `file.print`,
 `view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
 `view.separationsPreview`. It also cannot run
@@ -5276,7 +5286,10 @@ already walks Image Trace. Short agent entry points:
   `brush.new` or `brush.options` without a `key` takes the color that the art's fills and strokes use most (on a tie,
   the one found first), or black when they use no solid color. `brush.options` changes only the fields of
   `colorization` and of an art brush's `scale` that `params` gives, so `{colorization: {method: "hueShift"}}` keeps a
-  Hue Shift brush's key. A scatter brush's `hue_jitter` (0 to 180 degrees, VectorCraft's own range; 0, the
+  Hue Shift brush's key. A `brush.options` whose `params` and `newName` leave the brush as it is, and a
+  `brush.apply` of the current brush whose paths' top strokes already have the brush, paint, a width above 0 and no
+  settings of their own, do not change the document or its revision and record no undo step. `brush.apply` clears the own settings
+  (`brush.objectOptions`) of each path's top stroke, and clearing them is one undo step; lower strokes keep theirs. A scatter brush's `hue_jitter` (0 to 180 degrees, VectorCraft's own range; 0, the
   default, leaves every copy's colors as the colorization gives them) turns the hue of each copy's solid fills and
   strokes, its type's characters included, by that copy's own amount between minus and plus that many degrees. The
   turn comes after the colorization: with None it turns the art's own colors, with Tints and Tints and Shades the
@@ -12486,7 +12499,9 @@ Open Location after Export run these two (sub-folders sort the pictures; `assets
 folder itself), and its Format Settings… opens Export for Screens on the first row's format
 settings. `document.exportForScreens {assets: [id…]}` does the same with its own params
 (the dialog's Assets tab). An asset's crop, and the crop of `export` with `selection: true`, is the bounds the
-renderer measures for what the art draws, its effects included.
+renderer measures for what the art draws, its effects included. In the panel, Export Settings takes at most half the
+panel's height and scrolls on its own, so every format row can be reached in a short panel while Export and the footer
+bar stay in place.
 
 ```json
 {"name":"run_command","arguments":{"command":"assets.add","params":{"multiple":true}}}
@@ -13536,7 +13551,7 @@ returns the new value.
 `text.spelling.check {ids?}` lists the words of the document's type that its dictionaries don't know: every
 visible, unlocked type object in paint order, or those in `ids` (and in the groups `ids` names). Each run is checked
 in its Character panel Language (English when it has none) by craft-proof, one paragraph at a time; a language without
-a spelling dictionary marks nothing. English words come from the first dictionary craft-proof finds: a Hunspell
+a spelling dictionary marks nothing (see [Language packs](#language-packs)). English words come from the first dictionary craft-proof finds: a Hunspell
 dictionary in the user's dictionaries folder, the SCOWL dictionary for that English built in from craft-i18n, a
 system Hunspell dictionary, and last the public-domain Moby word list built into craft-proof. Words in capitals, words with digits and web addresses are taken as correct. The result is
 `{words: [{id, start, end, word, lang}], more}`: `start` and `end` are byte offsets in the type object's text, the
@@ -13586,6 +13601,40 @@ A right-click on an underlined word puts at the top of the canvas context menu t
 for it (each a `text.editRange {id, start, end, insert}` item labelled with its word), or No Suggestions, then Ignore
 All (`text.spelling.ignoreAll {word}`) and Add to Dictionary (`text.spelling.addWord {word}`); the context menu's
 entries list them with their params. A right-click on type also has Spelling › Auto Spell Check (`edit.autoSpellCheck`).
+
+### Language packs
+
+Languages other than English are spell-checked, and hyphenated, from **Language packs**: one per language, with its
+Hunspell dictionary, hyphenation patterns and licence texts, published by storytold/craft-i18n (release
+`language-packs-2`, whose `index.json` VectorCraft pins by its sha256). They are installed into the font store folder
+the Craft apps share, so a pack installed in another Craft app is used here too. A language's dictionary is looked up
+in an installed pack, then in the system's Hunspell dictionaries. The desktop app and `vectorcraft-cli` read the
+installed packs; the web app has none, and no `proof.*` commands.
+
+- `proof.packs {refresh?}` lists the packs of the index fetched last (`packs`, each with `locale`, `name`, `size` in
+  bytes, `licence`, `class`, `spelling`, `hyphenation` and `installed`), the packs in use (`installed`), the installs
+  running (`installing`, with bytes `done` of `total`), whether the index is being fetched (`refreshing`), the last
+  failure of each locale (`errors`; `""` is the index fetch), whether downloading is on (`downloads`), a test index
+  used instead of the pinned one (`indexOverride`, from `CRAFT_LANGUAGE_PACK_INDEX`) and whether there is a store to
+  install into (`available`). `refresh: true` fetches the index again.
+- `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
+  doesn't list the locale). Every open document is laid out and checked again with it. `locale` is the pack's tag,
+  like `nl` or `pt-br` (`pt_BR` reads as `pt-br`).
+- `proof.removePack {locale}` removes an installed pack, not while it installs.
+
+Installs and index fetches need downloading on. Only the person using a Craft app turns it on, with their own click
+(the setting is the font store's, shared by the apps): no command turns it on, and until then an install is an error
+that says so. A caller with automation roots (`--automation-read-root`, `--automation-write-root`) can list packs
+but not fetch, install or remove them, since the store is outside its roots. A script cannot run the `proof.*`
+commands at all, since a run's rollback cannot put the store back. In the desktop app installs and fetches
+run in the background: `proof.installPack` returns
+`{locale, started: true}` and `proof.packs` shows the install in `installing`, then in `installed` or `errors`. In
+`vectorcraft-cli` they return once done.
+
+```json
+{"name":"run_command","arguments":{"command":"proof.packs","params":{"refresh":true}}}
+{"name":"run_command","arguments":{"command":"proof.installPack","params":{"locale":"nl"}}}
+```
 
 ## Find and Replace
 
@@ -15687,10 +15736,12 @@ a flare into a plain group of its parts. The document saves a flare's settings. 
 The Shape Builder tool's options are its Shape Builder Tool Options (dialog `shapeBuilderOptions`):
 `openFilledAsClosed` (on: a filled open path bounds a region as if an invisible edge closed it; a path counts as
 filled when any of its fill rows is shown, painted and above 0% opacity, whichever row is on top; off: it cuts regions
-as an unfilled path does), `pickColorFrom` (`artwork`, the default: a merged shape takes the appearance, opacity and
-blending mode of the front-most selected object under the drag's first point, else of the one under its last point,
-else of the front-most selected object; `swatches`: the current fill, and the Left and Right arrow keys without
-Shift, Alt or Cmd/Ctrl step the current fill through the document's color swatches), `cursorSwatchPreview` (off; with `swatches`, chips above the
+as an unfilled path does), `pickColorFrom` (`swatches`, the default: a merged shape fills with the current fill, and
+the Left and Right arrow keys without Shift, Alt or Cmd/Ctrl step the current fill through the document's color
+swatches; `artwork`: a merged shape takes the appearance, opacity and blending mode of the front-most selected object
+under the drag's first point, else of the one under its last point, else of the front-most selected object; a
+`pickColorFrom` saved with the preferences is kept, except that preferences saved by an earlier version, without
+`toolSettingsVersion`, read a saved `artwork` as `swatches` once; preferences saved without one take `swatches`), `cursorSwatchPreview` (off; with `swatches`, chips above the
 pointer show the current fill and the swatches before and after it), `selection` (`freeform`, the default, or
 `straightLine`: a drag touches what the line from its first point to the pointer crosses), `highlightFill` (on by
 default; when it is off, merge mode shades no regions), `gapDetection` (off) with `gapLength` (pt, 0 to 72; 3), `clickStrokeSplitsPath` (In Merge Mode,
@@ -17534,14 +17585,16 @@ images and patterns keep their colours. → `{changed, swatches: [the document s
 Arrange Tools is a built-in add-on that lays out, swaps, replaces and sizes selected objects: its commands are
 `addon.arrange.*`, and in the desktop app it lives in Object › Plug-ins › Arrange Tools. Each command acts on the
 top-level selected objects and is one undo step; a run that moves nothing makes no step. Places and sizes are measured
-as `object.setBounds` measures them (Use Preview Bounds), except Arrange in Grid, which uses visual bounds.
+as `object.setBounds` measures them (Use Preview Bounds), except Arrange in Grid and Offset Objects, which use visual bounds.
 
 | Command | Parameters (default) | Does |
 |---|---|---|
 | `addon.arrange.grid` | `layout`: `grid`, `row`, `column` (`grid`); `columns`: 1…10000 (⌈√count⌉, never more than the count); `gapX` pt (10), `gapY` pt (`gapX`), each −1000000…1000000; `centerOnArtboard` (false) | Lays the objects out in their stacking order from the back, left to right and top to bottom. Each cell is as wide as the widest object in its column and as tall as the tallest in its row, and each object is centred in its cell. The grid starts at the selection's top-left, or is centred on the artboard under the selection's centre (the first artboard when none is there). → `{count}` |
+| `addon.arrange.offset` | `direction`: `row` (left to right), `column` (top to bottom) (`row`); `gap` pt, −1000000…1000000 (10; negative overlaps the objects); `order`: `stacking` (stacking order from the back), `position` (by left edge in a row, by top edge in a column; equal edges keep their stacking order) (`stacking`); `reverse` (false) | Chains the objects one after another in that order: the first stays where it is, and each later one moves only along the direction so that its left (top) edge is `gap` past the right (bottom) edge of the one before it; its place across the direction stays. Measured by visual bounds, a clipping group by its mask. Needs two objects or more. → `{count}` |
 | `addon.arrange.swap` | `size` (false); `scaleStrokes` (the Scale Strokes & Effects preference) | Swaps the bounds centres of exactly two selected objects (off otherwise); with `size`, each also takes the other's width and height. |
 | `addon.arrange.replace` | `fit`: `keep`, `bounds` (the replaced object's width and height), `proportional` (fits inside them) (`keep`); `scaleStrokes`; `keep` (false) | Puts a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order; the replaced objects are deleted unless `keep` (the copy then goes right above each). Needs two objects or more; the copies are selected. → `{ids}` |
 | `addon.arrange.size` | `width`, `height` pt, 0.001…1000000 (at least one); `proportional` (false: a side not given stays; true: it follows the given one in proportion); `reference` 0…8 (4, the centre); `scaleStrokes` | Gives every selected object that width and height, keeping its reference point in place (the 9-point grid row by row from the top-left). |
+| `addon.arrange.match` | `source`: `key` (the key object, `select.key`), `top` (the frontmost selected object), `bottom` (the backmost) (the key object when the selection has one, else `top`); `size`: `none`, `width` (the height follows in proportion), `height` (the width follows in proportion), `both` (`none`); `rotate` (false); `stacking` (false); `reference` 0…8 (4, the center); `scaleStrokes`; `patterns` (the Transform Pattern Tiles preference); at least one of `size`, `rotate` and `stacking` | Makes the other selected objects (at most 20000) match the source, which stays as it is. `size` gives each one the source's width, height or both, measured in each object's own bounding-box frame; `rotate` turns each one to the source's bounding-box angle; both keep each object's reference point in place. `stacking` puts the others directly above the source, in its layer or group, in the order they had. `source: "key"` without a key object, and a `size` that takes a width or a height the source or a target does not have, and a `stacking` match that would move a clipping path, are refused. To match places, use `object.align {to: "key"}`. → `{source, count}` |
 | `addon.arrange.groupOverlapping` | none | Groups the selected objects (at most 20000) wherever their visual bounds overlap or touch, chains included: when A overlaps B and B overlaps C, all three go in one group. Only objects in the same layer or group are grouped together; objects that overlap nothing stay as they are. Each new group goes where its frontmost member was in the stacking order, and the groups and the objects left alone stay selected; with nothing overlapping it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
 | `addon.arrange.randomizeOpacity` | `min`, `max` % 0…100 (30, 100; `min` not more than `max`); `seed` whole number (0); `ids` (the selection) | Gives each selected object its own opacity (the object opacity the Transparency panel sets), picked at random and evenly from `min` to `max`; the same seed, objects and range give the same opacities. Groups take one opacity of their own; the objects inside keep theirs. A run that changes no opacity, such as `min` and `max` both at the opacity every object has, records no undo step. → `{count}` |
 | `addon.arrange.sort` | `by`, `apply`: `width`, `height`, `area` (width × height), `x` (left edge), `y` (top edge), `opacity` (%), `stacking` (stacking order from the back) (`area`, `stacking`); `order`: `ascending` (small to large), `descending` (large to small), `random` (`ascending`); `distribute` (false); `seed` whole number (0, for `random`); `scaleStrokes`; `ids` (the selection) | Sorts the selected objects (at most 20000) by `by` and gives them the values of `apply` in that order: the first gets the smallest value. Without `distribute` the objects trade the values they have; with it the values step evenly from the smallest to the largest. A width, height or area changes about each object's centre (an area in proportion), a place moves the top-left corner. Stacking order always trades places, and only among objects in the same layer or group. Needs two objects or more. → `{count}` |
@@ -17551,11 +17604,18 @@ active view so the selection's visual bounds fill the window with a margin, as `
 and fails with nothing selected. Arrange in Grid…, Replace with Top Object…, Set Size of Each…, Randomize Opacity… and Sort Objects… open dialogs
 (`ui.menuDialog {command}`, dialog kinds `arrangeGrid`, `arrangeReplace`, `arrangeSize`, `arrangeOpacity` and `arrangeSort`) whose
 fields are the command's parameters, with Preview (Randomize Opacity's seed, and Sort Objects' `seed`, which is not shown, start new whenever the document has changed); Set Size of Each's `__width` and `__height` say which sizes OK applies.
+Match Objects… opens a dialog of its own in the same way, keyed by its command, whose fields are the command's
+parameters, with Preview; it opens on the key object when the selection has one, else on the top object, and OK is
+off while nothing is chosen to match or the source is the key object and there is none.
+Offset Objects… opens one the same way (`ui.menuDialog {command: "addon.arrange.offset"}`), with Direction, Gap, Order
+and Reverse Order.
 
 ```json
 {"name":"run_command","arguments":{"command":"addon.arrange.grid","params":{"columns":4,"gapX":12,"gapY":12}}}
+{"name":"run_command","arguments":{"command":"addon.arrange.offset","params":{"direction":"column","gap":6,"order":"position"}}}
 {"name":"run_command","arguments":{"command":"addon.arrange.replace","params":{"fit":"proportional"}}}
 {"name":"run_command","arguments":{"command":"addon.arrange.size","params":{"width":72,"proportional":true}}}
+{"name":"run_command","arguments":{"command":"addon.arrange.match","params":{"source":"key","size":"both","rotate":true}}}
 ```
 
 ## Document Tools add-on

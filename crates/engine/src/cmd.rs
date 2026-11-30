@@ -65,6 +65,8 @@ pub(crate) mod objects_on_path;
 mod opacitymask;
 mod overprint;
 pub mod package;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod packs;
 mod paint;
 mod panelcmds;
 pub mod params;
@@ -109,6 +111,7 @@ mod textedit;
 
 pub use textedit::effective_kerning;
 mod retype;
+mod stepandrepeat;
 pub mod textstyles;
 pub(crate) mod textwrap;
 pub(crate) mod threads;
@@ -325,6 +328,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(layerpanel::specs());
         v.extend(draw2::specs());
         v.extend(xform::specs());
+        v.extend(stepandrepeat::specs());
         v.extend(effectcmd::specs());
         v.extend(bevels::specs());
         v.extend(wireframe::specs());
@@ -382,6 +386,9 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(tags::specs());
         v.extend(interactivity::specs());
         v.extend(spelling::specs());
+        // Language packs need a font store, which the web build has none of.
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(packs::specs());
         v.extend(svgfilter::specs());
         v.extend(newart::specs());
         v.extend(colortheme::specs());
@@ -869,6 +876,9 @@ pub(crate) use vectorcraft_doc::range::parse_range;
 /// What the fill and stroke proxies read from the selected objects, kept with the selection
 /// ([`crate::doc_state::SelectionRecord`]).
 pub(crate) use paint::SelectionPaints;
+/// The faces and edges of Live Paint groups among objects that count with their group
+/// ([`crate::DocState::live_paint_covered_kept`] keeps an empty answer).
+pub(crate) use paint::live_paint_covered;
 #[cfg(test)]
 pub(crate) use paint::{PAINTS_READ, WEIGHTS_READ};
 
