@@ -18,7 +18,7 @@ pub const COMMAND: &str = "addon.type.fontSheet";
 const SAMPLE: &str = "The quick brown fox jumps over the lazy dog";
 
 /// How the dialog's values reach the command.
-pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None };
+pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None, pin_opening_artboard: true };
 
 /// The command's parameters from the dialog's fields; an empty filter sets every family.
 pub(crate) fn params(fields: &DialogFields) -> Value {

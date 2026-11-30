@@ -51,6 +51,7 @@ impl Session {
             active: None,
             prefs: Prefs::default(),
             caps_lock: false,
+            artboard_deletion_guard: None,
             paint: PaintDefaults::default(),
             fill_active: true,
             clipboard: Clipboard::default(),

@@ -68,11 +68,11 @@ pub fn menu() -> Vec<Node> {
     ]
 }
 
-static GRID_SPEC: Spec = Spec { command: GRID, params: grid_params, found: None };
-static REPLACE_SPEC: Spec = Spec { command: REPLACE, params: replace_params, found: None };
-static SIZE_SPEC: Spec = Spec { command: SIZE, params: size_params, found: None };
-static OPACITY_SPEC: Spec = Spec { command: OPACITY, params: opacity_params, found: None };
-static SORT_SPEC: Spec = Spec { command: SORT, params: sort_params, found: None };
+static GRID_SPEC: Spec = Spec { command: GRID, params: grid_params, found: None, pin_opening_artboard: false };
+static REPLACE_SPEC: Spec = Spec { command: REPLACE, params: replace_params, found: None, pin_opening_artboard: false };
+static SIZE_SPEC: Spec = Spec { command: SIZE, params: size_params, found: None, pin_opening_artboard: false };
+static OPACITY_SPEC: Spec = Spec { command: OPACITY, params: opacity_params, found: None, pin_opening_artboard: false };
+static SORT_SPEC: Spec = Spec { command: SORT, params: sort_params, found: None, pin_opening_artboard: false };
 
 /// The dialog over `rows`, titled by the heading of `command`.
 fn dialog<'a>(command: &str, rows: Vec<Param>) -> ParamDialog<'a> {

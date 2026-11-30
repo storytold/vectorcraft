@@ -226,6 +226,155 @@ fn fonts_that_do_not_load_are_left_out_and_named() {
     assert_eq!(steps(&s), before);
 }
 
+/// Where the ink of `t` starts and ends down the page.
+fn ink_rows(t: &TextObject) -> (f64, f64) {
+    let (_, y) = origin(t);
+    let b = vectorcraft_text::layout(FontDb::global(), t).ink_bounds().unwrap();
+    (y + b.y0, y + b.y1)
+}
+
+/// A composite font whose Roman part sets the sample at four times its size gets rows as tall as
+/// its laid-out ink: the first entry stays inside the margin, the second starts below the first,
+/// and each sample starts below its own label.
+#[test]
+fn rows_fit_the_laid_out_ink_of_a_composite_font() {
+    let mut s = session();
+    let big = |name: &str| json!({"name": name, "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Inter", "size": 400}}});
+    s.execute("type.compositeFonts.set", &json!({"fonts": [big("CF Sheet Big A"), big("CF Sheet Big B")]})).unwrap();
+    let p = json!({"families": ["CF Sheet Big A", "CF Sheet Big B"], "columns": 1, "size": 12, "gap": 10, "margin": 20, "text": "Hamburg"});
+    let r = s.execute(COMMAND, &p).unwrap();
+    assert_eq!((&r["count"], &r["skipped"]), (&json!(2), &json!([])), "{r}");
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    let e = entries(&group(&s, &r));
+    let ((top0, bottom0), (top1, _)) = (ink_rows(&e[0].1), ink_rows(&e[1].1));
+    assert!(top0 >= board.y0 + 20.0 - 1e-6, "the first entry reaches into the margin: {top0}");
+    assert!(top1 >= bottom0 - 1e-6, "the second entry overlaps the first: {top1} < {bottom0}");
+    for (name, t) in &e {
+        let mut label = t.clone();
+        label.runs.truncate(1);
+        let mut sample = t.clone();
+        sample.runs.remove(0);
+        let (y0, y1) = (t.cached_baselines[0].0.y, t.cached_baselines[1].0.y);
+        let label_bottom = y0 + vectorcraft_text::layout(FontDb::global(), &label).ink_bounds().unwrap().y1;
+        let sample_top = y1 + vectorcraft_text::layout(FontDb::global(), &sample).ink_bounds().unwrap().y0;
+        assert!(sample_top >= label_bottom - 1e-6, "{name}: the sample reaches into its label: {sample_top} < {label_bottom}");
+    }
+}
+
+/// A composite font whose part setting the sample names a font that doesn't load is left out and
+/// named, as a family that doesn't load is.
+#[test]
+fn a_composite_font_with_a_missing_part_is_left_out() {
+    let mut s = session();
+    let font = json!({"name": "CF Sheet Gone", "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "No Such Sheet Font"}}});
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font]})).unwrap();
+    let r = s.execute(COMMAND, &json!({"families": ["CF Sheet Gone", "Inter"], "text": "Hamburg"})).unwrap();
+    assert_eq!(r["skipped"], json!(["CF Sheet Gone"]), "{r}");
+    assert_eq!(r["count"], 1);
+    assert_eq!(entries(&group(&s, &r)).iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Inter"]);
+}
+
+#[test]
+fn a_composite_font_with_an_unavailable_part_style_is_left_out() {
+    let mut s = session();
+    let font = json!({
+        "name": "CF Sheet Missing Style",
+        "parts": {
+            "kanji": {"font": "Source Sans 3"},
+            "roman": {"font": "Inter", "style": "No Such Sheet Style"}
+        }
+    });
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font]})).unwrap();
+    let coverage = FontDb::global().composite_coverage("CF Sheet Missing Style", &["Hamburg"]).unwrap();
+    assert_eq!(coverage.status, vectorcraft_text::FontMatch::Style);
+    let r = s.execute(COMMAND, &json!({"families": ["CF Sheet Missing Style", "Inter"], "text": "Hamburg"})).unwrap();
+    assert_eq!(r["skipped"], json!(["CF Sheet Missing Style"]));
+    assert_eq!(r["count"], 1);
+    assert_eq!(r["warning"], "1 font(s) could not be loaded and were left out: CF Sheet Missing Style");
+    assert_eq!(entries(&group(&s, &r)).iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Inter"]);
+    let before = (s.doc().unwrap().doc.clone(), steps(&s));
+    assert!(s.execute(COMMAND, &json!({"families": ["CF Sheet Missing Style"], "text": "Hamburg"})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before.0);
+    assert_eq!(steps(&s), before.1);
+}
+
+#[test]
+fn labels_without_overlap_need_no_additional_layouts() {
+    use vectorcraft_text::test_fonts::{ink_work_on_this_thread, layouts_on_this_thread};
+
+    let mut counts = vec![];
+    for labels in [false, true] {
+        let mut s = session();
+        let before = layouts_on_this_thread();
+        let ink_before = ink_work_on_this_thread();
+        let r = s.execute(COMMAND, &json!({"families": BUNDLED, "text": "Hamburg", "labels": labels})).unwrap();
+        let ink_after = ink_work_on_this_thread();
+        counts.push(layouts_on_this_thread() - before);
+        assert_eq!(r["count"], BUNDLED.len());
+        let mut outlines = 0;
+        for (_, t) in entries(&group(&s, &r)) {
+            assert!(t.cached_ink.unwrap().1.is_some());
+            assert_eq!(t.cached_baselines.len(), if labels { 2 } else { 1 });
+            let layout = vectorcraft_text::layout(FontDb::global(), &t);
+            outlines += layout.glyphs.iter().chain(&layout.ruby).filter(|glyph| !glyph.outline.elements().is_empty()).count() as u64;
+            assert_eq!(t.cached_ink.unwrap().1, vectorcraft_render::effects::preview::laid_out_ink(&layout, &t));
+        }
+        assert_eq!(ink_after.0 - ink_before.0, outlines, "each glyph outline is measured once");
+        assert_eq!(ink_after.1 - ink_before.1, BUNDLED.len() as u64, "decorations are measured once per entry");
+    }
+    assert!(counts[0] > 0);
+    assert_eq!(counts[1], counts[0], "labels that fit must not cause separate label and sample layouts");
+}
+
+#[test]
+fn reused_font_sheet_ink_includes_decorations_and_handles_blank_runs() {
+    use vectorcraft_doc::{CharStyle, TextRun};
+
+    for text in ["Hamburg", " "] {
+        for labels in [false, true] {
+            let style = CharStyle { font_family: "Inter".into(), size: 12.0, underline: true, strikethrough: true, ..Default::default() };
+            let sample = TextRun::new(text, style.clone());
+            let (first, more) = if labels { (TextRun::new("Font\n", style), Some(sample)) } else { (sample, None) };
+            let t = super::laid_out(first, more, false);
+            let layout = vectorcraft_text::layout(FontDb::global(), &t);
+            let bars = vectorcraft_text::decorations(&layout, FontDb::global(), &t);
+            assert!(!bars.is_empty(), "the entry includes underline and strikethrough bars");
+            let ink = t.cached_ink.unwrap().1;
+            assert_eq!(ink, vectorcraft_render::effects::preview::laid_out_ink(&layout, &t));
+            let ink = ink.unwrap();
+            for (_, bar) in bars {
+                let bounds = vectorcraft_geom::Shape::bounding_box(&bar);
+                assert!(ink.x0 <= bounds.x0 && ink.y0 <= bounds.y0 && ink.x1 >= bounds.x1 && ink.y1 >= bounds.y1);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_artboard_deletion_guard_checks_the_document_and_artboard_ids() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"artboards": 3})).unwrap();
+    let state = s.doc().unwrap();
+    let document = (state.uid, state.reverts);
+    let artboard = state.doc.artboards[1].id;
+    s.artboard_deletion_guard = Some(crate::ArtboardDeletionGuard { document, artboard, message: "The artboard is in use.".into() });
+    s.execute("artboard.delete", &json!({"index": 0})).unwrap();
+    let before = (s.doc().unwrap().doc.clone(), steps(&s));
+    for params in [json!({"index": 0}), json!({"indices": [1, 0]})] {
+        let error = s.execute("artboard.delete", &params).unwrap_err();
+        assert_eq!(error.to_string(), "The artboard is in use.");
+        assert_eq!(s.doc().unwrap().doc, before.0);
+        assert_eq!(steps(&s), before.1);
+    }
+    s.execute("file.new", &json!({"artboards": 2})).unwrap();
+    s.execute("artboard.delete", &json!({"index": 1})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 1, "another document is not protected");
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.doc_mut().unwrap().reverts += 1;
+    s.execute("artboard.delete", &json!({"index": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 1, "a reverted drawing is not protected");
+}
+
 #[test]
 fn it_needs_a_document() {
     let mut s = Session::new();

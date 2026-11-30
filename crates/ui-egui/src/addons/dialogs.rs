@@ -27,6 +27,7 @@ pub(crate) struct Spec {
     pub params: fn(&DialogFields) -> Value,
     /// Receives the answer of each preview run (or its error), to show it in the dialog.
     pub found: Option<Found>,
+    pub pin_opening_artboard: bool,
 }
 
 /// The add-on dialog open now and the live preview it drives; one at a time, since a preview owns the document.
@@ -34,6 +35,8 @@ pub(crate) struct Spec {
 pub(crate) struct AddonDialogs {
     open: Option<Open>,
     preview: LivePreview,
+    /// Preview and OK are running with the dialog's opening artboard.
+    pub(crate) using_opening_artboard: bool,
     /// The open Tangent Circle Tool radius dialog.
     pub(crate) tangent_radius: Option<super::pathtools::tangent_circle_radius::Open>,
 }
@@ -44,6 +47,8 @@ struct Open {
     spec: &'static Spec,
     /// The opening document's uid and revert count: File › Revert keeps the uid but replaces the drawing.
     document: Option<(u64, u64)>,
+    /// The view's active artboard when the dialog opened.
+    artboard: Option<u32>,
 }
 
 impl Open {
@@ -60,6 +65,40 @@ impl Open {
 /// The active document's uid and revert count.
 fn active_document(app: &VectorcraftApp) -> Option<(u64, u64)> {
     app.session.active().map(|state| (state.uid, state.reverts))
+}
+
+/// Runs the open dialog's command with its opening artboard, then restores the saved artboard.
+pub(crate) fn with_opening_artboard<T>(app: &mut VectorcraftApp, command: &str, run: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
+    let saved =
+        app.addon_dialogs.open.filter(|open| open.spec.pin_opening_artboard && open.spec.command == command && open.on_document(app)).and_then(
+            |open| {
+                let state = app.session.active_mut()?;
+                let saved = (state.uid, state.active_artboard);
+                state.active_artboard = open.artboard;
+                Some(saved)
+            },
+        );
+    let using_opening_artboard = app.addon_dialogs.using_opening_artboard;
+    if saved.is_some() {
+        app.addon_dialogs.using_opening_artboard = true;
+    }
+    let answer = run(app);
+    app.addon_dialogs.using_opening_artboard = using_opening_artboard;
+    if let Some((uid, artboard)) = saved
+        && let Some(state) = app.session.document_mut(uid)
+    {
+        state.active_artboard = artboard;
+    }
+    answer
+}
+
+pub(crate) fn artboard_deletion_guard(app: &VectorcraftApp) -> Option<vectorcraft_engine::ArtboardDeletionGuard> {
+    let open = app.addon_dialogs.open.filter(|open| open.spec.pin_opening_artboard)?;
+    Some(vectorcraft_engine::ArtboardDeletionGuard {
+        document: open.document?,
+        artboard: open.artboard?,
+        message: tl!("Close Create Font Sheet before deleting its opening artboard.").to_owned(),
+    })
 }
 
 /// Closes the open add-on dialog without an answer and rolls its preview back.
@@ -102,9 +141,11 @@ pub(crate) fn open_with(
     let dialog = if previewing { dialog } else { dialog.preview_off() };
     let host = app.dialogs().ok_or("no window")?;
     close_open(app);
+    crate::io::remember_active_artboard(app);
+    let artboard = app.session.active().and_then(|state| state.active_artboard);
     let id = dialog.id();
     host.with(|h| h.open(dialog));
-    app.addon_dialogs.open = Some(Open { id, spec, document: active_document(app) });
+    app.addon_dialogs.open = Some(Open { id, spec, document: active_document(app), artboard });
     Ok(json!({ "dialog": spec.command }))
 }
 
@@ -142,12 +183,22 @@ fn pump_commit(app: &mut VectorcraftApp) {
     let Some(host) = app.dialogs() else { return };
     let Open { id, spec, .. } = open;
     let on_document = open.on_document(app);
+    let missing_artboard = spec.pin_opening_artboard
+        && on_document
+        && open.artboard.is_some_and(|id| app.session.active().is_some_and(|state| !state.doc.artboards.iter().any(|artboard| artboard.id == id)));
     if !on_document {
         // Switching drawings already ends the old preview. Discard its bookkeeping without touching the other drawing.
         app.addon_dialogs.preview = LivePreview::default();
     }
     let live = host.with(|h| h.get_mut_by_id::<HostedParamDialog>(id).map(|d| (d.is_previewing(), (spec.params)(d.fields()))));
-    if on_document && let Some((previewing, params)) = &live {
+    if missing_artboard {
+        mem::take(&mut app.addon_dialogs.preview).cancel(app);
+        app.status(tl!("The opening artboard was deleted. Reopen this dialog to continue."));
+    }
+    if on_document
+        && !missing_artboard
+        && let Some((previewing, params)) = &live
+    {
         let mut preview = mem::take(&mut app.addon_dialogs.preview);
         let label = vectorcraft_engine::find_command(spec.command).map_or(spec.command, |command| command.label);
         let answer = preview.run(app, *previewing, label, spec.command, params);
@@ -162,16 +213,22 @@ fn pump_commit(app: &mut VectorcraftApp) {
     }
     match host.with(|h| h.take_by_id::<HostedParamDialog>(id)).map(DialogResult::ok) {
         Some(Some(result)) => {
-            app.addon_dialogs.open = None;
             let preview = mem::take(&mut app.addon_dialogs.preview);
             // The dialog is closed already, so a refusal can only go to the status line.
             if open.reverted(app) {
-                app.status("The document was reverted. Reopen this dialog to continue.");
+                app.status(tl!("The document was reverted. Reopen this dialog to continue."));
             } else if !on_document {
-                app.status("The add-on settings apply only to the drawing where the dialog opened.");
-            } else if let Err(error) = preview.commit(app, spec.command, (spec.params)(&result.fields)) {
-                app.status(error);
+                app.status(tl!("The add-on settings apply only to the drawing where the dialog opened."));
+            } else if missing_artboard {
+                preview.cancel(app);
+                app.status(tl!("The opening artboard was deleted. Reopen this dialog to continue."));
+            } else {
+                let answer = preview.commit(app, spec.command, (spec.params)(&result.fields));
+                if let Err(error) = answer {
+                    app.status(error);
+                }
             }
+            app.addon_dialogs.open = None;
         }
         Some(None) => {
             app.addon_dialogs.open = None;

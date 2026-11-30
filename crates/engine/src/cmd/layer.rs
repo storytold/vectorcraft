@@ -1155,6 +1155,12 @@ fn artboard_new(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn artboard_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let indices = super::panelcmds::artboard_indices(&s.doc()?.doc, p, "artboard.delete")?;
+    if let Some(guard) = &s.artboard_deletion_guard {
+        let state = s.doc()?;
+        if (state.uid, state.reverts) == guard.document && indices.iter().any(|&index| state.doc.artboards[index].id == guard.artboard) {
+            return Err(EngineError::Other(guard.message.clone()));
+        }
+    }
     super::panelcmds::refuse_locked(&s.doc()?.doc, &indices)?;
     s.edit("Delete Artboard", |d, sel| remove_artboards(d, sel, &indices))?;
     ok()

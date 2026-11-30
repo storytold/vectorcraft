@@ -17995,10 +17995,14 @@ the fonts can be compared on the artboard or printed.
   612 × 792 pt page at the origin and adds no artboards.
 - **Fonts that don't load:** a family whose font can't be loaded (text in it would be drawn in the fallback font), or
   with `allStyles` a style that can't (it would be drawn in the family's closest style), is left out, listed in
-  `skipped` and named in `warning`, which the status bar shows.
-- The sheet is one group named Font Sheet, in the current layer, made in one undo step and selected. Nothing changes,
-  and an error is returned, when no family matches, when there would be more than 5000 entries, when no font loads,
-  when the margin, gap and columns leave no room for one entry, or when the current layer is locked or hidden.
+  `skipped` and named in `warning`, which the status bar shows. A composite font is left out the same way when a part
+  that sets the sample text names a font or style that can't be loaded.
+- Each row is as tall as the tallest laid-out entry needs, so a composite font whose part enlarges or raises the
+  sample does not overlap the entry above it or reach into the margin.
+- The sheet is one group named Font Sheet, made in one undo step and selected. It goes where new art goes: the current
+  layer, or, when that layer is locked or hidden, the topmost layer that is shown and unlocked. Nothing changes, and an
+  error is returned, when no family matches, when there would be more than 5000 entries, when no font loads, when the
+  margin, gap and columns leave no room for one entry, or when no layer is shown and unlocked.
 
 | Parameter | Values (default) |
 |---|---|

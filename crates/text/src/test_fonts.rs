@@ -29,6 +29,20 @@ pub(crate) fn keeps_shape_plans() -> bool {
 std::thread_local! {
     /// How many layouts this thread has started ([`layouts_on_this_thread`]).
     static LAYOUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static INK_OUTLINES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DECORATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn count_ink_outline() {
+    INK_OUTLINES.with(|n| n.set(n.get() + 1));
+}
+
+pub(crate) fn count_decorations() {
+    DECORATIONS.with(|n| n.set(n.get() + 1));
+}
+
+pub fn ink_work_on_this_thread() -> (u64, u64) {
+    (INK_OUTLINES.with(std::cell::Cell::get), DECORATIONS.with(std::cell::Cell::get))
 }
 
 pub(crate) fn count_layout() {

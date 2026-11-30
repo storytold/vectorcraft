@@ -20,7 +20,7 @@ const MAX_CIRCLES: u64 = 64;
 const RADIUS: f64 = 36.0;
 
 /// How the dialog's values reach the command; the preview's answer says how many circles were found.
-pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: Some(found) };
+pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: Some(found), pin_opening_artboard: false };
 
 /// The circle number the choice holds (an option id): 0 is every circle, `k` the k-th, counted from 1.
 fn circle(fields: &DialogFields) -> u64 {

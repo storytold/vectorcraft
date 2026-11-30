@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind, TextObject, TextRun};
-use vectorcraft_geom::{Point, Rect};
-use vectorcraft_text::FontDb;
+use vectorcraft_geom::{Affine, Point, Rect, Shape};
+use vectorcraft_text::{FontDb, FontMatch};
 
 use super::super::super::create::{new_type_para, new_type_style};
 use super::super::super::typecmd::refresh_bounds;
@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Create Font Sheet",
         ["Object", "Plug-ins", "Type Tools"],
         None,
-        "{text?: one line of sample text of at most 1000 characters without line or paragraph breaks or other control characters (\"The quick brown fox jumps over the lazy dog\"), size?: pt 1..1296 (12), filter?: text (only the families whose name contains it, in any case; empty: every family), families?: [family name…] (instead of filter: these families, in this order; each must be available and named once), allStyles?: false (true: one entry for each style of each family; false: the family's Regular, else its closest style), labels?: true (each entry starts with a line naming its font, at the sample's size up to 9 pt, in the document's normal type font), columns?: 1..50 (2), gap?: pt 0..1000 (12, between entries and between columns), margin?: pt 0..1000 (36, inside each page), newArtboards?: true (false: the pages after the first are laid out in the same places without artboards)} set the sample text once in every family the font menus list (the bundled, added and installed fonts), as point type labeled with the font's name, flowed down the columns of the active artboard (inset by `margin`) and on to new artboards of the same size to the right of the rightmost artboard when it fills, as one group named Font Sheet in the current layer, in one undo step; the group is selected. A sample wider than its column runs on past it. A family whose font can't be loaded, or with allStyles a style that can't, is left out, listed in `skipped` and named in `warning`. An error, with nothing changed, when no font matches, when there are more than 5000 entries, when no font loads, or when the margin, gap and columns leave no room for an entry → {id, count, skipped: [family, or family and style…], artboards: [index…] (the artboards added), warning?}",
+        "{text?: one line of sample text of at most 1000 characters without line or paragraph breaks or other control characters (\"The quick brown fox jumps over the lazy dog\"), size?: pt 1..1296 (12), filter?: text (only the families whose name contains it, in any case; empty: every family), families?: [family name…] (instead of filter: these families, in this order; each must be available and named once), allStyles?: false (true: one entry for each style of each family; false: the family's Regular, else its closest style), labels?: true (each entry starts with a line naming its font, at the sample's size up to 9 pt, in the document's normal type font), columns?: 1..50 (2), gap?: pt 0..1000 (12, between entries and between columns), margin?: pt 0..1000 (36, inside each page), newArtboards?: true (false: the pages after the first are laid out in the same places without artboards)} set the sample text once in every family the font menus list (the bundled, added and installed fonts), as point type labeled with the font's name, flowed down the columns of the active artboard (inset by `margin`) and on to new artboards of the same size to the right of the rightmost artboard when it fills, as one group named Font Sheet in the current layer (else the topmost layer shown and unlocked), in one undo step; the group is selected. Each row is as tall as the tallest laid-out entry. A sample wider than its column runs on past it. A family whose font can't be loaded, or with allStyles a style that can't, or a composite font with a part setting the sample whose font or style can't, is left out, listed in `skipped` and named in `warning`. An error, with nothing changed, when no font matches, when there are more than 5000 entries, when no font loads, or when the margin, gap and columns leave no room for an entry → {id, count, skipped: [family, or family and style…], artboards: [index…] (the artboards added), warning?}",
         has_doc,
         font_sheet
     )]
@@ -159,34 +159,32 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
         }
     }
 
-    // Each page's layout: the label and sample sizes, an entry's height with the gap below it, and
-    // the rows and column width that fit inside the margin.
     let label = size.min(LABEL_SIZE);
-    let pitch = if labels { label } else { 0.0 } + size * 1.5 + gap;
     let st = s.doc()?;
     let d = &st.doc;
     let active = active_artboard(st);
     let template = d.artboards.get(active).cloned();
     let page = template.as_ref().map_or(LETTER, |a| a.rect);
-    let (inner_w, inner_h) = (page.width() - 2.0 * margin, page.height() - 2.0 * margin);
-    let column_w = (inner_w - gap * (columns - 1) as f64) / columns as f64;
-    if column_w <= 0.0 || inner_h < pitch - gap {
-        return Err(bad(C, "the margin, gap and columns leave no room for a font on the artboard"));
-    }
-    let rows = (((inner_h + gap) / pitch).floor() as usize).max(1);
-    let per_page = rows * columns;
     let right = d.artboards.iter().map(|a| a.rect.x1).fold(page.x1, f64::max);
-    // Where page `k` starts: the active artboard, then to the right of every artboard.
-    let page_x = |k: usize| if k == 0 { page.x0 } else { right + ARTBOARD_GAP + (k - 1) as f64 * (page.width() + ARTBOARD_GAP) };
     let system_layout = d.setup.system_layout;
     let parent = st.target_parent()?;
+    // An entry's first baseline is at least one line's size below its top, and the entry at least
+    // this tall; the fonts are only laid out when the page has room for that.
+    let (least_above, least_height) = (if labels { label } else { size }, if labels { label } else { 0.0 } + size * 1.5);
+    let (inner_w, inner_h) = (page.width() - 2.0 * margin, page.height() - 2.0 * margin);
+    let column_w = (inner_w - gap * (columns - 1) as f64) / columns as f64;
+    let no_room = || bad(C, "the margin, gap and columns leave no room for a font on the artboard");
+    if column_w <= 0.0 || inner_h < least_height {
+        return Err(no_room());
+    }
 
     let label_style = {
         let mut style = new_type_style(s, &json!({ "size": label }), C)?;
         style.leading = Some(label * 1.2);
         style
     };
-    let mut entries: Vec<(String, TextObject)> = Vec::with_capacity(fonts.len());
+    // Each entry laid out at the origin, and how far its laid-out ink reaches above and below its first baseline.
+    let mut laid: Vec<(String, TextObject, (f64, f64))> = Vec::with_capacity(fonts.len());
     let mut skipped: Vec<String> = vec![];
     let composites = db.composite_font_names();
     for (family, style) in fonts {
@@ -197,34 +195,53 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
             None => family.clone(),
         };
         // A font that doesn't load is drawn in the fallback font, and a style that doesn't in the
-        // family's closest style: either is left out.
+        // family's closest style: either is left out. A composite font is left out when a part
+        // that sets the sample names a font or style that doesn't load.
         let composite = composites.iter().any(|c| c.eq_ignore_ascii_case(&family));
-        let wanted = db.canonical(&family, "").0;
-        let loads = db
-            .face(&sample.font_family, &sample.font_style)
-            .is_some_and(|face| face.family.eq_ignore_ascii_case(&wanted) && style.as_ref().is_none_or(|st| face.style.eq_ignore_ascii_case(st)));
-        if !composite && !loads {
+        let loads = if composite {
+            db.composite_coverage(&family, &[text.as_str()]).is_some_and(|c| c.status == FontMatch::Exact)
+        } else {
+            let wanted = db.canonical(&family, "").0;
+            db.face(&sample.font_family, &sample.font_style)
+                .is_some_and(|face| face.family.eq_ignore_ascii_case(&wanted) && style.as_ref().is_none_or(|st| face.style.eq_ignore_ascii_case(st)))
+        };
+        if !loads {
             skipped.push(name);
             continue;
         }
-        let i = entries.len();
+        let (first, more) = if labels {
+            (TextRun::new(format!("{name}\n"), label_style.clone()), Some(TextRun::new(text.clone(), sample)))
+        } else {
+            (TextRun::new(text.clone(), sample), None)
+        };
+        let t = laid_out(first, more, system_layout);
+        let extent = ink_extent(&t);
+        laid.push((name, t, extent));
+    }
+    if laid.is_empty() {
+        return Err(bad(C, "none of the fonts could be loaded"));
+    }
+
+    // Each page's layout: each entry's first baseline as far below its top as its ink reaches above
+    // it, a row as tall as the tallest entry with the gap below it, and the rows that fit inside the margin.
+    let height = laid.iter().map(|(.., (a, b))| a.max(least_above) + b).fold(least_height, f64::max);
+    let pitch = height + gap;
+    if inner_h < height {
+        return Err(no_room());
+    }
+    let rows = (((inner_h + gap) / pitch).floor() as usize).max(1);
+    let per_page = rows * columns;
+    // Where page `k` starts: the active artboard, then to the right of every artboard.
+    let page_x = |k: usize| if k == 0 { page.x0 } else { right + ARTBOARD_GAP + (k - 1) as f64 * (page.width() + ARTBOARD_GAP) };
+    let mut entries: Vec<(String, TextObject)> = Vec::with_capacity(laid.len());
+    for (i, (name, mut t, (above, _))) in laid.into_iter().enumerate() {
         let (k, j) = (i / per_page, i % per_page);
         let (col, row) = (j / rows, j % rows);
         let x = page_x(k) + margin + col as f64 * (column_w + gap);
-        let top = page.y0 + margin + row as f64 * pitch;
-        // The origin is the first baseline: one line's size below the entry's top.
-        let baseline = top + if labels { label } else { size };
-        let mut t = TextObject::point(Point::new(x, baseline), &text, sample.clone());
-        if labels {
-            t.runs = vec![TextRun::new(format!("{name}\n"), label_style.clone()), TextRun::new(text.clone(), sample)];
-        }
-        t.para = new_type_para();
-        t.system_layout = system_layout;
-        refresh_bounds(&mut t);
+        let baseline = page.y0 + margin + row as f64 * pitch + above.max(least_above);
+        // The layout is in text space, so moving the type keeps it.
+        t.xf = Affine::translate((x, baseline));
         entries.push((name, t));
-    }
-    if entries.is_empty() {
-        return Err(bad(C, "none of the fonts could be loaded"));
     }
     let count = entries.len();
     let pages = count.div_ceil(per_page);
@@ -263,6 +280,44 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
         out["warning"] = json!(warning);
     }
     Ok(out)
+}
+
+/// Point type set in `first` and then `more`, with its first baseline at the origin, laid out.
+fn laid_out(first: TextRun, more: Option<TextRun>, system_layout: bool) -> TextObject {
+    let mut t = TextObject::point(Point::ZERO, "", first.style.clone());
+    t.runs = std::iter::once(first).chain(more).collect();
+    t.para = new_type_para();
+    t.system_layout = system_layout;
+    t.normalize_paras();
+    let layout = vectorcraft_text::layout(FontDb::global(), &t);
+    t.cached_bounds = Some(layout.bounds);
+    t.cached_baselines = layout.baselines();
+    let mut ink = layout.run_ink_bounds.clone();
+    for (run, bar) in vectorcraft_text::decorations(&layout, FontDb::global(), &t) {
+        if let Some(bounds) = ink.get_mut(run) {
+            let bar = bar.bounding_box();
+            *bounds = Some(bounds.map_or(bar, |bounds| bounds.union(bar)));
+        }
+    }
+    t.cached_ink = Some((layout.bounds, ink.iter().copied().flatten().reduce(|a, b| a.union(b))));
+    if t.runs.len() == 2
+        && let (Some(label), Some(sample)) = (ink[0], ink[1])
+    {
+        let overlap = label.y1 - sample.y0;
+        if overlap > 0.0
+            && let Some(run) = t.runs.get_mut(1)
+        {
+            run.style.leading = Some(run.style.leading.unwrap_or(run.style.size * 1.2) + overlap);
+            refresh_bounds(&mut t);
+        }
+    }
+    t
+}
+
+/// How far the ink of laid-out type `t` reaches above and below its first baseline, underline and
+/// strikethrough bars included; none when nothing draws.
+fn ink_extent(t: &TextObject) -> (f64, f64) {
+    t.cached_ink.and_then(|(_, ink)| ink).map_or((0.0, 0.0), |b| ((-b.y0).max(0.0), b.y1.max(0.0)))
 }
 
 /// The warning a sheet that left fonts out gives, naming the first few.
