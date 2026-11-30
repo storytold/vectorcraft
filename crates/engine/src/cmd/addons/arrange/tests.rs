@@ -634,6 +634,58 @@ fn group_rows_refuses_explicitly_selected_live_blend_keys() {
 }
 
 #[test]
+fn group_rows_refuses_explicitly_selected_shaper_children() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let b = rect(&mut s, 50.0, 0.0, 100.0, 100.0);
+    select(&mut s, &[a, b]);
+    let shaper = NodeId(s.execute("shaper.scribble", &json!({"points": [[25, 25], [125, 25]]})).unwrap()["id"].as_u64().unwrap());
+    let members = children(&s, shaper);
+    assert!(members.len() >= 2);
+    let sources = members[0];
+    let face = s
+        .doc()
+        .unwrap()
+        .doc
+        .node(shaper)
+        .unwrap()
+        .children()
+        .unwrap()
+        .iter()
+        .find(|n| n.name.as_deref().is_some_and(|name| name.starts_with(vectorcraft_doc::shaper::FILL_PREFIX)))
+        .unwrap()
+        .id;
+    let c = rect(&mut s, 200.0, 0.0, 20.0, 20.0);
+    let d = rect(&mut s, 230.0, 0.0, 20.0, 20.0);
+    for direction in ["row", "column"] {
+        select(&mut s, &[sources, face]);
+        refuses(&mut s, "addon.arrange.groupRows", &[json!({"direction": direction})]);
+        select(&mut s, &[sources, face, c, d]);
+        refuses(&mut s, "addon.arrange.groupRows", &[json!({"direction": direction})]);
+        assert_eq!(children(&s, shaper), members);
+    }
+}
+
+#[test]
+fn group_rows_refuses_explicitly_selected_live_compound_shape_operands() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 30.0, 30.0);
+    let b = rect(&mut s, 10.0, 0.0, 30.0, 30.0);
+    select(&mut s, &[a, b]);
+    s.execute("object.compoundShape.make", &json!({"mode": "subtract"})).unwrap();
+    let shape = s.doc().unwrap().selection.objects[0];
+    let c = rect(&mut s, 200.0, 0.0, 20.0, 20.0);
+    let d = rect(&mut s, 230.0, 0.0, 20.0, 20.0);
+    for direction in ["row", "column"] {
+        select(&mut s, &[a, b]);
+        refuses(&mut s, "addon.arrange.groupRows", &[json!({"direction": direction})]);
+        select(&mut s, &[a, b, c, d]);
+        refuses(&mut s, "addon.arrange.groupRows", &[json!({"direction": direction})]);
+        assert_eq!(children(&s, shape), [a, b]);
+    }
+}
+
+#[test]
 fn group_rows_skips_explicitly_selected_locked_and_hidden_objects() {
     for command in ["object.lock", "object.hide"] {
         let mut s = session();
@@ -715,6 +767,49 @@ fn group_rows_is_off_with_one_object_skips_locked_ones_and_refuses_bad_params() 
     assert_eq!(groups.len(), 1);
     assert_eq!(children(&s, groups[0]), [a, c], "the locked object stays out");
     assert_eq!(s.doc().unwrap().doc.parent_of(b), Some(s.doc().unwrap().doc.layers[0].id));
+}
+
+#[test]
+fn group_rows_refuses_non_object_params_without_an_edit() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    let b = rect(&mut s, 30.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, b]);
+    let selection = s.doc().unwrap().selection.objects.clone();
+    refuses(&mut s, "addon.arrange.groupRows", &[json!([]), json!(["row"]), json!("row"), json!(true), json!(3)]);
+    assert_eq!(s.doc().unwrap().selection.objects, selection);
+}
+
+#[test]
+fn group_rows_reads_the_symbol_index_once_for_all_members() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Node, NodeKind, Symbol};
+    use vectorcraft_geom::Affine;
+
+    let mut d = Document::new(400.0, 300.0);
+    for i in 0..200 {
+        let art = Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        d.symbols.push(Symbol { dynamic: false, name: format!("Mark {i}"), art: Arc::new(art) });
+    }
+    let layer = d.layers[0].id;
+    let ids: Vec<_> = (0..8)
+        .map(|i| {
+            let xf = Affine::translate((0.0, f64::from(i) * 20.0));
+            let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: format!("Mark {i}"), xf });
+            d.insert(Some(layer), usize::MAX, n).unwrap()
+        })
+        .collect();
+    let symbol_count = d.symbols.len();
+    let mut s = Session::new();
+    s.add_document(d, None);
+    select(&mut s, &ids);
+    let n = steps(&s);
+    let before = vectorcraft_doc::symbols_read();
+    let r = s.execute("addon.arrange.groupRows", &json!({})).unwrap();
+    let read = vectorcraft_doc::symbols_read() - before;
+    assert!(read <= symbol_count, "{read} symbols read, {symbol_count} in the document");
+    assert_eq!((r["grouped"].clone(), steps(&s)), (json!(0), n));
+    assert_eq!(layer_children(&s), ids);
 }
 
 #[test]

@@ -104,7 +104,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group by Row",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{direction?: \"row\" (objects whose vertical extents overlap) | \"column\" (objects whose horizontal extents overlap) (\"row\" when omitted; null is invalid)} group the selected objects (the top-level ones, at most 20000) into one group for each row (column), as one undo step. An object joins a row when its visual bounds overlap the row's extent across it. Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, and clipping masks stay in place. The command rejects selections of editable objects whose parent is neither a layer nor a group, including live blend keys. An object alone in its row stays as it is, and each new group goes where its frontmost member was in the stacking order; the new groups (top to bottom, or left to right) and the objects left alone stay selected. A run with no row of two or more objects makes no step → {groups: [id…], grouped (how many objects went into groups)}",
+            "{direction?: \"row\" (objects whose vertical extents overlap) | \"column\" (objects whose horizontal extents overlap) (\"row\" when omitted; null is invalid)} group the selected objects (the top-level ones, at most 20000) into one group for each row (column), as one undo step. Parameters must be an object. An object joins a row when its visual bounds overlap the row's extent across it. Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, and clipping masks stay in place. The command rejects selections of editable objects whose parent is neither a layer nor a group, including live blend keys, and direct children of Shaper groups or live compound shapes. An object alone in its row stays as it is, and each new group goes where its frontmost member was in the stacking order; the new groups (top to bottom, or left to right) and the objects left alone stay selected. A run with no row of two or more objects makes no step → {groups: [id…], grouped (how many objects went into groups)}",
             has_multi,
             group_rows
         ),
@@ -457,6 +457,9 @@ fn rows_of<K: Eq + std::hash::Hash + Copy>(items: &[(K, (f64, f64))]) -> Vec<Vec
 
 fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.groupRows";
+    if !p.is_object() {
+        return Err(bad(C, "parameters must be an object"));
+    }
     if p.get("direction").is_some_and(Value::is_null) {
         return Err(bad(C, "`direction` must be row or column"));
     }
@@ -471,12 +474,15 @@ fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
         roots.iter().copied().filter(|id| editable(*id)).collect()
     };
     for id in &editable_roots {
-        if d.parent_of(*id).and_then(|parent| d.node(parent)).is_some_and(|n| !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })) {
-            return Err(bad(C, "selected objects must be in a layer or group"));
+        if d.parent_of(*id).and_then(|parent| d.node(parent)).is_some_and(|n| {
+            !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || n.is_compound_shape() || n.extras().shaper.is_some()
+        }) {
+            return Err(bad(C, "selected objects must be in a layer or group without live structural roles"));
         }
     }
     // Each object's row key (its parent and its artboard) and its extent across the rows.
     type Keyed = ((Option<NodeId>, usize), (f64, f64));
+    let symbols = d.symbol_boxes();
     let items: Vec<(NodeId, Keyed)> = editable_roots
         .iter()
         .filter_map(|id| {
@@ -487,7 +493,7 @@ fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
             {
                 return None;
             }
-            let b = effects::preview::bounds_of(d, &[*id], true)?;
+            let b = effects::preview::visual_bounds(&symbols.unmeasured(), d.node(*id)?)?;
             let extent = if rows { (b.y0, b.y1) } else { (b.x0, b.x1) };
             Some((*id, ((parent, d.artboard_for_bounds(b)?), extent)))
         })
