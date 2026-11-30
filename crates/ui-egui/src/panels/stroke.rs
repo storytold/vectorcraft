@@ -135,6 +135,13 @@ fn arrow_name(a: Option<&Arrowhead>) -> String {
     }
 }
 
+/// The name the closed arrowhead select shows for `a` when its list does not hold it: the head's own name, or
+/// Custom when that name is blank.
+fn unlisted_arrow_name(a: Option<&Arrowhead>) -> String {
+    let name = arrow_name(a);
+    if name.trim().is_empty() { tl!("Custom").to_owned() } else { name }
+}
+
 /// A built-in arrowhead's name `label` in the interface language. Its `arrowhead` row comes first,
 /// so a name that is also an effect's (Feather) can be translated for each one.
 pub(crate) fn builtin_arrow_name(label: &str) -> &str {
@@ -445,11 +452,13 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>) {
         Grid::new(&ARROWHEAD_COLUMNS).sizing(Sizing::FillWidth).show(ui, |ui, _| {
             for (head, start, label, key) in &heads {
                 let (start, key) = (*start, *key);
-                let out = Select::new(*label, Bind::given(head.clone()), &entries)
+                let select = Select::new(*label, Bind::given(head.clone()), &entries)
                     .picture(move |a, cx, rect| arrow_thumb(cx, rect, a.as_ref(), start))
                     .picture_only()
-                    .picture_aspect(ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1))
-                    .show(ui);
+                    .picture_aspect(ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1));
+                // A head outside the list (one an opened file brought) is drawn and named on the face, not listed.
+                let listed = entries.iter().any(|entry| entry.value() == Some(head));
+                let out = if listed { select } else { select.unlisted_label(unlisted_arrow_name(head.as_ref())) }.show(ui);
                 // A custom head goes with its art, as document.inspect reports it.
                 if let Some(a) = out.events.landed() {
                     set(app, json!({ key: a }));
@@ -781,8 +790,9 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
 
 /// The Profile select (Stroke panel, Properties panel, Control bar): each row shows its silhouette, the stroke's own
 /// profile is picked, the built-in profiles come first and then the saved ones. While the strokes draw with a brush
-/// ([`brush_keeps_size`]) the select is disabled and says why; it opens no list while every one is uniform, and only
-/// the Uniform row, which removes the profiles, while one has a profile.
+/// ([`brush_keeps_size`]) the select says why; it is disabled while every one is uniform, and opens only the Uniform
+/// row, which removes the profiles, while one has a profile. A profile no row shows is named on the closed face
+/// (its row's name, or Custom for an unsaved one) without being added to the list.
 pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
     let shown = current_stroke(app);
     let cur = shown.as_ref().and_then(|s| s.profile.as_ref());
@@ -803,9 +813,24 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         entries.push(Entry::new(e.id.to_string(), super::label_or_name(e.label, e.built_in).to_string()));
         shapes.push((e.id.to_string(), silhouette(e.points).map(<[_]>::to_vec)));
     }
-    let tip = TooltipSpec::new(tl!("Variable Width Profile"))
-        .disabled_text(tl!("The stroke's brush keeps its own size, so a width profile does not change it. Remove the brush to use a profile."));
-    let out = Select::new(tl!("Profile"), Bind::given(picked), &entries)
+    let brush_tip = tl!("The stroke's brush keeps its own size, so a width profile does not change it. Remove the brush to use a profile.");
+    // While a brush keeps the size of a profiled stroke the select stays on, to its Uniform row, and still says why.
+    let tip = TooltipSpec::new(if brushed == Some(true) { brush_tip } else { tl!("Variable Width Profile") }).disabled_text(brush_tip);
+    // A profile no row shows (an unsaved one, or a listed one the brushed list leaves out) is drawn and named on the
+    // face under the empty id, without a row of its own.
+    let unlisted = match cur {
+        Some(profile) if picked.is_empty() => {
+            shapes.push((String::new(), silhouette(&profile.points).map(<[_]>::to_vec)));
+            Some(app.session.profile_entry(Some(profile)).map_or(tl!("Custom"), |e| super::label_or_name(e.label, e.built_in)).to_owned())
+        }
+        _ => None,
+    };
+    let select = Select::new(tl!("Profile"), Bind::given(picked), &entries);
+    let select = match unlisted {
+        Some(label) => select.unlisted_label(label),
+        None => select,
+    };
+    let out = select
         .picture(|id: &String, cx, rect| {
             if let Some((_, points)) = shapes.iter().find(|(i, _)| i == id) {
                 paint_profile(cx, rect, points.as_deref());
@@ -894,6 +919,65 @@ mod tests {
         assert_eq!(current_stroke(&app).unwrap(), before);
         app.run("edit.redo", json!({})).unwrap();
         assert_eq!(current_stroke(&app).unwrap(), after);
+    }
+
+    /// The Profile and arrowhead selects name a current value that is none of their choices on the closed face, and
+    /// the open list keeps only the choices.
+    #[test]
+    fn stroke_selects_name_a_current_value_outside_their_choices() {
+        use craft::ui::contract::Role;
+        use vectorcraft_doc::CustomArrowhead;
+        use vectorcraft_geom::{PathData, Point, SubPath};
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let path = app.run("shape.line", json!({"x1": 10, "y1": 50, "x2": 90, "y2": 50})).unwrap();
+        let outline = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)], true));
+        let imported = |name: &str| Arrowhead::Custom(std::sync::Arc::new(CustomArrowhead::new(name.into(), outline.clone())));
+        app.run("stroke.set", json!({"weight": 6, "startArrow": imported("Imported Wedge")})).unwrap();
+        app.run("stroke.widthProfile.set", json!({"ids": [path["id"]], "points": [[0, 1, 1], [0.5, 2, 3], [1, 1, 1]]})).unwrap();
+        let before = current_stroke(&app).unwrap();
+
+        let mut panel = Panel::new(app, show);
+        let face = |panel: &Panel, name| panel.value_role(name, Role::COMBO_BOX);
+        assert_eq!(face(&panel, tl!("Profile")).as_deref(), Some(tl!("Custom")), "an unsaved profile is named on the face");
+        assert_eq!(face(&panel, tl!("Start arrowhead")).as_deref(), Some("Imported Wedge"), "an imported head is named on the face");
+        panel.click(tl!("Start arrowhead"));
+        assert!(!panel.shows("Imported Wedge"), "the imported head is not added to the choices");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        panel.click(tl!("Profile"));
+        assert!(panel.shows(tl!("Uniform")) && panel.shows(tl!("Lens")), "the open list keeps its choices");
+        assert!(!panel.shows(tl!("Custom")), "the unsaved profile is not added to the choices");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(current_stroke(&panel.app()).unwrap(), before, "opening and closing the lists changes nothing");
+
+        panel.app().run("stroke.set", json!({"startArrow": imported(" ")})).unwrap();
+        panel.frame();
+        assert_eq!(face(&panel, tl!("Start arrowhead")).as_deref(), Some(tl!("Custom")), "a head with a blank name reads Custom");
+    }
+
+    /// While a brush keeps the stroke's size, the Profile list offers only Uniform: the face still names the stroke's
+    /// listed profile, and the control says why the profile has no effect.
+    #[test]
+    fn a_brushed_stroke_names_its_profile_outside_the_uniform_choice() {
+        use craft::ui::contract::Role;
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let path = app.run("shape.line", json!({"x1": 10, "y1": 50, "x2": 90, "y2": 50})).unwrap();
+        app.run("stroke.set", json!({"weight": 4, "profile": "lens"})).unwrap();
+        app.run("brush.apply", json!({"ids": [path["id"]], "name": "3 pt. Round"})).unwrap();
+
+        let mut panel = Panel::new(app, show);
+        assert_eq!(panel.value_role(tl!("Profile"), Role::COMBO_BOX).as_deref(), Some(tl!("Lens")), "the face names the profile");
+        assert!(
+            panel.description(tl!("Profile")).is_some_and(|text| text.contains("keeps its own size")),
+            "the enabled select says the brush ignores the profile"
+        );
+        panel.click(tl!("Profile"));
+        assert!(panel.shows(tl!("Uniform")));
+        assert!(!panel.shows(tl!("Lens")), "a brushed stroke offers only Uniform");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
     }
 
     /// #909: a profile many times the stroke's weight (made with the Width tool) draws inside its
