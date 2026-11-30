@@ -89,7 +89,9 @@ fn actions_play_on_the_artboard_active_when_they_play() {
         app.ui.actions.push(Action { set, ..Action::new(name, steps) }).unwrap();
         set_actions(app, 0).len() - 1
     };
+    app.view_mut().unwrap().artboard = 1;
     app.run("edit.copy", json!({})).unwrap();
+    app.view_mut().unwrap().artboard = 0;
     let align = record(&mut app, "Align Left", "object.align", json!({"horizontal": "left", "to": "artboard"}));
     assert_eq!(bounds(&app, &[rect]).x0, boards[0].x0, "aligned to artboard 0 while recording");
     let paste = record(&mut app, "Paste in Place", "edit.pasteInPlace", json!({}));
