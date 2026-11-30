@@ -184,7 +184,7 @@ fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
                 app.run("ui.shortcutImportDialog", json!({"name": "Set.kys", "dataBase64": data})).unwrap();
             },
             &["Import as New Set", "Cancel Import"],
-            &["1 item not matched"],
+            &["Acme Undo"],
             &[(600.0, true), (400.0, true), (300.0, false)],
         ),
         (
