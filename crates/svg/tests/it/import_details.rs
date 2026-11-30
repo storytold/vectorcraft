@@ -898,7 +898,7 @@ fn past_the_element_limit(err: &SvgError) -> bool {
     let most = vectorcraft_svg::MAX_NODES.min(999_999);
     match *err {
         SvgError::TooLarge(n) => n == most,
-        SvgError::TooLargeForMemory(n, _) => n < most,
+        SvgError::TooLargeForMemory(n, _) => n < most && n == vectorcraft_svg::max_elements(),
         _ => false,
     }
 }
@@ -938,7 +938,11 @@ fn svg_images_share_the_element_limit() {
     assert_ne!(chain, unshown);
     let image = image_of("image/svg+xml", &unshown);
     let rect = r#"<rect width="1" height="1"/>"#;
-    assert!(import_with(&svg(&format!("{rect}{image}")), &ImportOptions::default()).is_ok());
+    // One image fits, unless this machine's memory has room for fewer elements than it makes.
+    match import_with(&svg(&format!("{rect}{image}")), &ImportOptions::default()) {
+        Ok(_) => {}
+        Err(err) => assert!(vectorcraft_svg::max_elements() < 700_000 && past_the_element_limit(&err), "{err:?}"),
+    }
     let err = import_with(&svg(&format!("{rect}{}", image.repeat(2))), &ImportOptions::default()).unwrap_err();
     assert!(past_the_element_limit(&err), "{err:?}");
 }

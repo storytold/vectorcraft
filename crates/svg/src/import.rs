@@ -28,6 +28,11 @@ pub(crate) use fx::BLEND;
 /// expansion bombs (#3564).
 pub const MAX_NODES: usize = if cfg!(target_arch = "wasm32") { 500_000 } else { 2_000_000 };
 
+/// Most elements an SVG may expand to on this machine, its memory considered (#10165).
+pub fn max_elements() -> usize {
+    budget::max_elements() as usize
+}
+
 mod convert;
 mod importer;
 mod layers;
