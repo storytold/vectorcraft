@@ -617,6 +617,135 @@ fn group_rows_keeps_clipping_masks_first_in_groups_and_layers() {
 }
 
 #[test]
+fn group_rows_leaves_selected_layers_and_sublayers_in_place() {
+    for sublayers in [false, true] {
+        let mut s = session();
+        let parent = s.doc().unwrap().doc.layers[0].id;
+        let mut layers = vec![];
+        for _ in 0..2 {
+            let command = if sublayers { "layer.newSublayer" } else { "layer.new" };
+            let params = if sublayers { json!({"parent": parent.0}) } else { json!({"top": true}) };
+            let layer = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+            rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+            layers.push(layer);
+        }
+        s.execute("layer.setCurrent", &json!({"id": parent.0})).unwrap();
+        let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+        let b = rect(&mut s, 15.0, 15.0, 20.0, 20.0);
+        for direction in ["row", "column"] {
+            select(&mut s, &layers);
+            let before = s.doc().unwrap().doc.clone();
+            let n = steps(&s);
+            let r = s.execute("addon.arrange.groupRows", &json!({"direction": direction})).unwrap();
+            assert_eq!(r["grouped"], json!(0), "layers must not become ordinary group members");
+            assert_eq!(steps(&s), n);
+            assert!(*s.doc().unwrap().doc == *before);
+            select(&mut s, &[layers[0], layers[1], a, b]);
+            let r = s.execute("addon.arrange.groupRows", &json!({"direction": direction})).unwrap();
+            assert_eq!(r["grouped"], json!(2));
+            let groups = ids_of(&r["groups"]);
+            assert_eq!(children(&s, groups[0]), [a, b]);
+            for layer in &layers {
+                assert_eq!(s.doc().unwrap().doc.parent_of(*layer), sublayers.then_some(parent));
+                assert!(s.doc().unwrap().selection.objects.contains(layer));
+            }
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(*s.doc().unwrap().doc == *before);
+        }
+    }
+}
+
+#[test]
+fn group_rows_refuses_objects_without_a_parent() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let b = rect(&mut s, 15.0, 15.0, 20.0, 20.0);
+    s.edit("Set root objects", |d, _| {
+        for id in [a, b] {
+            let node = d.remove(id)?;
+            d.layers.push(node);
+        }
+        Ok(())
+    })
+    .unwrap();
+    select(&mut s, &[a, b]);
+    refuses(&mut s, "addon.arrange.groupRows", &[json!({"direction": "row"}), json!({"direction": "column"})]);
+}
+
+fn refuse_row_parts_and_group_whole(s: &mut Session, group: NodeId, parts: &[Vec<NodeId>]) {
+    let center = bounds(s, group).center();
+    let a = rect(s, center.x - 10.0, center.y - 10.0, 20.0, 20.0);
+    let b = rect(s, center.x - 5.0, center.y - 5.0, 20.0, 20.0);
+    let members = children(s, group);
+    for direction in ["row", "column"] {
+        for selected in parts {
+            select(s, selected);
+            let selection = s.doc().unwrap().selection.clone();
+            refuses(s, "addon.arrange.groupRows", &[json!({"direction": direction})]);
+            assert_eq!(s.doc().unwrap().selection, selection);
+            let mut mixed = selected.clone();
+            mixed.extend([a, b]);
+            select(s, &mixed);
+            refuses(s, "addon.arrange.groupRows", &[json!({"direction": direction})]);
+            assert_eq!(children(s, group), members);
+        }
+        select(s, &[group, a, b]);
+        let before = s.doc().unwrap().doc.clone();
+        let n = steps(s);
+        let r = s.execute("addon.arrange.groupRows", &json!({"direction": direction})).unwrap();
+        assert_eq!(r["grouped"], json!(3));
+        let groups = ids_of(&r["groups"]);
+        assert_eq!(children(s, groups[0]), [group, a, b]);
+        assert_eq!(children(s, group), members);
+        assert_eq!(steps(s), n + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(*s.doc().unwrap().doc == *before);
+    }
+}
+
+#[test]
+fn group_rows_refuses_objects_on_path_children_but_groups_the_whole_group() {
+    let mut s = session();
+    let path = rect(&mut s, 20.0, 20.0, 100.0, 100.0);
+    let member = rect(&mut s, 30.0, 30.0, 20.0, 20.0);
+    let group = NodeId(s.execute("object.objectsOnPath.attach", &json!({"path": path.0, "ids": [member.0]})).unwrap()["id"].as_u64().unwrap());
+    refuse_row_parts_and_group_whole(&mut s, group, &[vec![path, member]]);
+    assert!(s.doc().unwrap().doc.node(group).unwrap().extras().objects_on_path.is_some());
+}
+
+#[test]
+fn group_rows_refuses_live_paint_faces_and_edges_but_groups_the_whole_group() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let b = rect(&mut s, 50.0, 0.0, 100.0, 100.0);
+    select(&mut s, &[a, b]);
+    let group = NodeId(s.execute("livePaint.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let node = s.doc().unwrap().doc.node(group).unwrap();
+    let faces: Vec<_> = vectorcraft_tools::builder::faces(node).iter().map(|n| n.id).collect();
+    let edges: Vec<_> = vectorcraft_tools::builder::edges(node).iter().map(|n| n.id).collect();
+    assert!(faces.len() >= 2);
+    assert!(edges.len() >= 2);
+    refuse_row_parts_and_group_whole(&mut s, group, &[faces.clone(), edges.clone()]);
+    let node = s.doc().unwrap().doc.node(group).unwrap();
+    assert_eq!(vectorcraft_tools::builder::faces(node).iter().map(|n| n.id).collect::<Vec<_>>(), faces);
+    assert_eq!(vectorcraft_tools::builder::edges(node).iter().map(|n| n.id).collect::<Vec<_>>(), edges);
+}
+
+#[test]
+fn group_rows_refuses_live_graph_descendants_but_groups_the_whole_graph() {
+    let mut s = session();
+    let params = json!({"type": "column", "x": 20, "y": 20, "width": 200, "height": 200, "csv": ",Series\nA,3\nB,5"});
+    let graph = NodeId(s.execute("graph.create", &params).unwrap()["id"].as_u64().unwrap());
+    let node = s.doc().unwrap().doc.node(graph).unwrap();
+    let series = node.children().unwrap().iter().find(|n| n.extras().series_index == Some(0)).unwrap();
+    let marks: Vec<_> = series.children().unwrap().iter().take(2).map(|n| n.id).collect();
+    assert_eq!(marks.len(), 2);
+    let direct = children(&s, graph);
+    refuse_row_parts_and_group_whole(&mut s, graph, &[marks, direct]);
+    assert!(s.doc().unwrap().doc.node(graph).unwrap().extras().graph.is_some());
+}
+
+#[test]
 fn group_rows_refuses_explicitly_selected_live_blend_keys() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);

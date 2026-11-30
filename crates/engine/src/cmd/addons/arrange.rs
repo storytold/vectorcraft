@@ -104,7 +104,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group by Row",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{direction?: \"row\" (objects whose vertical extents overlap) | \"column\" (objects whose horizontal extents overlap) (\"row\" when omitted; null is invalid)} group the selected objects (the top-level ones, at most 20000) into one group for each row (column), as one undo step. Parameters must be an object. An object joins a row when its visual bounds overlap the row's extent across it. Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, and clipping masks stay in place. The command rejects selections of editable objects whose parent is neither a layer nor a group, including live blend keys, and direct children of Shaper groups or live compound shapes. An object alone in its row stays as it is, and each new group goes where its frontmost member was in the stacking order; the new groups (top to bottom, or left to right) and the objects left alone stay selected. A run with no row of two or more objects makes no step → {groups: [id…], grouped (how many objects went into groups)}",
+            "{direction?: \"row\" (objects whose vertical extents overlap) | \"column\" (objects whose horizontal extents overlap) (\"row\" when omitted; null is invalid)} group the selected objects (the top-level ones, at most 20000) into one group for each row (column), as one undo step. Parameters must be an object. An object joins a row when its visual bounds overlap the row's extent across it. Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is, and each new group goes where its frontmost member was in the stacking order; the new groups (top to bottom, or left to right) and the objects left alone stay selected. A run with no row of two or more objects makes no step → {groups: [id…], grouped (how many objects went into groups)}",
             has_multi,
             group_rows
         ),
@@ -471,26 +471,33 @@ fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let editable_roots: Vec<_> = {
         let editable = d.editable();
-        roots.iter().copied().filter(|id| editable(*id)).collect()
+        roots.iter().copied().filter(|id| editable(*id) && d.node(*id).is_some_and(|n| !n.is_layer())).collect()
     };
     for id in &editable_roots {
-        if d.parent_of(*id).and_then(|parent| d.node(parent)).is_some_and(|n| {
-            !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || n.is_compound_shape() || n.extras().shaper.is_some()
-        }) {
+        let parent = d.parent_of(*id);
+        let valid_parent = parent.and_then(|parent| d.node(parent)).is_some_and(|n| {
+            matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
+                && !n.is_compound_shape()
+                && n.extras().shaper.is_none()
+                && n.extras().objects_on_path.is_none()
+                && !vectorcraft_tools::builder::is_live_paint(n)
+        });
+        let in_graph = parent
+            .and_then(|parent| d.ancestry(parent))
+            .is_some_and(|ancestors| ancestors.iter().any(|ancestor| d.node(*ancestor).is_some_and(|n| n.extras().graph.is_some())));
+        if !valid_parent || in_graph {
             return Err(bad(C, "selected objects must be in a layer or group without live structural roles"));
         }
     }
     // Each object's row key (its parent and its artboard) and its extent across the rows.
-    type Keyed = ((Option<NodeId>, usize), (f64, f64));
+    type Keyed = ((NodeId, usize), (f64, f64));
     let symbols = d.symbol_boxes();
     let items: Vec<(NodeId, Keyed)> = editable_roots
         .iter()
         .filter_map(|id| {
-            let parent = d.parent_of(*id);
-            if parent
-                .and_then(|parent| d.node(parent))
-                .is_some_and(|n| n.clips() && n.children().and_then(|c| c.first()).is_some_and(|c| c.id == *id))
-            {
+            let parent = d.parent_of(*id)?;
+            let container = d.node(parent)?;
+            if container.clips() && container.children().and_then(|c| c.first()).is_some_and(|c| c.id == *id) {
                 return None;
             }
             let b = effects::preview::visual_bounds(&symbols.unmeasured(), d.node(*id)?)?;
@@ -500,7 +507,9 @@ fn group_rows(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let keyed: Vec<_> = items.iter().map(|(_, k)| *k).collect();
     let sets: Vec<Vec<NodeId>> = rows_of(&keyed).into_iter().map(|set| set.iter().filter_map(|i| Some(items.get(*i)?.0)).collect()).collect();
-    group_each(s, if rows { "Group by Row" } else { "Group by Column" }, &roots, sets)
+    let mut selection = roots;
+    selection.extend(s.doc()?.selection.objects.iter().copied().filter(|id| d.node(*id).is_some_and(|n| n.is_layer())));
+    group_each(s, if rows { "Group by Row" } else { "Group by Column" }, &selection, sets)
 }
 
 /// Put each of `sets` (two or more of the selected top-level objects `roots`, each in stacking order) into a
