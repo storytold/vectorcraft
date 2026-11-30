@@ -57,7 +57,7 @@ try:
     engine("tool.select",tool="selection")
     send("tool")
     tool=call("ui.inspect",{})["tool"]
-    print("Control key R selected:",tool,flush=True)
+    print("Control key M selected:",tool,flush=True)
     if tool != "rectangle":
         raise RuntimeError("OS key input did not reach the app; no Undo result can be inferred")
     made=engine("shape.rectangle",x=20,y=20,width=60,height=50)["id"]
