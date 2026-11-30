@@ -226,20 +226,23 @@ fn settle(app: &mut VectorcraftApp) {
 /// last pass left it, and Presentation Mode is off? With no window yet nothing hides them.
 pub(crate) fn panels_shown(app: &VectorcraftApp) -> bool {
     let chrome = app.ui_ctx.as_ref().map(|ctx| chrome_state(ctx, egui::ViewportId::ROOT)).unwrap_or_default();
-    !chrome.hidden && !chrome.panels_hidden && app.ui.screen_mode < 3
+    !chrome.hidden && !chrome.chrome_hidden && !chrome.panels_hidden && app.ui.screen_mode < 3
 }
 
 /// Whether Tab hides the main window's panels, toolbars and Control bar (Shift+Tab leaves the
 /// toolbars).
 pub(crate) fn tab_hidden(app: &VectorcraftApp) -> bool {
-    app.ui_ctx.as_ref().is_some_and(|ctx| chrome_state(ctx, egui::ViewportId::ROOT).hidden)
+    app.ui_ctx.as_ref().is_some_and(|ctx| {
+        let chrome = chrome_state(ctx, egui::ViewportId::ROOT);
+        chrome.hidden || chrome.chrome_hidden
+    })
 }
 
 /// Ends Tab and Shift+Tab hiding the panels in the main window; nothing while they show.
 pub(crate) fn show_panels(app: &VectorcraftApp) {
     let Some(ctx) = &app.ui_ctx else { return };
     let chrome = chrome_state(ctx, egui::ViewportId::ROOT);
-    if chrome.hidden || chrome.panels_hidden {
+    if chrome.hidden || chrome.chrome_hidden || chrome.panels_hidden {
         request_chrome_toggle(ctx, egui::ViewportId::ROOT, ChromeToggle::ShowPanels);
     }
 }
@@ -1261,6 +1264,10 @@ impl DockPanels<String> for Panels<'_> {
         // A rail shares its column with nothing, so its group is the rail alone. Its view draws
         // the Edit Toolbar drawer while the drawer targets it.
         let owner = panels.iter().find_map(|p| rail_owner(&self.app.ui, p))?;
+        // A floating toolbar's OS window runs a pass of its own, as a floating panel's does.
+        if matches!(at, GroupAt::Show(_)) && ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+            crate::shortcuts::leave_to_labels(self.app, ui.ctx());
+        }
         Some(crate::toolbar::rail_view(self.app, ui, owner, at, cx))
     }
 

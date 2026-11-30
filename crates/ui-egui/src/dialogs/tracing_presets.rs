@@ -164,8 +164,10 @@ impl StackDialog for Manager {
                     // PLAN: the rows components take no `enabled` prop; the scope's `Ui` is disabled for them.
                     ui.scope(|ui| {
                         ui.disable();
-                        rows::main_rows(ui, &mut params, data, RowsHost::Dialog);
-                        rows::advanced_rows(ui, &mut params, data, RowsHost::Dialog, None);
+                        rows::settings_group(ui, |ui| {
+                            rows::main_rows(ui, &mut params, data, RowsHost::Dialog);
+                            rows::advanced_rows(ui, &mut params, data, RowsHost::Dialog, None);
+                        });
                     });
                     if builtin {
                         Text::new(tl!("Built-in presets don't change: New makes a copy you can edit."))
@@ -472,9 +474,11 @@ fn build(data: Arc<RowsData>) -> impl for<'b> Fn(&'b mut DialogFields) -> ParamD
                 _ => json!({}),
             };
             let shown = ui.scope(|ui| {
-                let main = rows::main_rows(ui, &mut params, &data, RowsHost::Dialog);
-                let advanced = rows::advanced_rows(ui, &mut params, &data, RowsHost::Dialog, None);
-                main.changed || advanced.changed
+                rows::settings_group(ui, |ui| {
+                    let main = rows::main_rows(ui, &mut params, &data, RowsHost::Dialog);
+                    let advanced = rows::advanced_rows(ui, &mut params, &data, RowsHost::Dialog, None);
+                    main.changed || advanced.changed
+                })
             });
             if shown.inner {
                 fields.set("params", FieldValue::Json(params));

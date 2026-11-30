@@ -134,13 +134,16 @@ impl VectorcraftApp {
                 print_tiling: None,
                 live_paint_gaps: None,
                 find_font: None,
+                missing_fonts: vec![],
                 hidden_chars: Default::default(),
                 spelling: Default::default(),
                 text_nodes: Default::default(),
                 momentary: None,
+                hand: None,
                 selection_box: None,
                 selection_bounds: None,
-                content_bounds: None,
+                selection_marks: None,
+                content_bounds: Vec::new(),
                 variable_rows: None,
                 three_d_exportable: None,
                 pixel_aligned: None,
@@ -148,6 +151,7 @@ impl VectorcraftApp {
                 plugin_keys: Default::default(),
                 placed_keys: Default::default(),
                 view_moved: None,
+                hover_cursor: None,
                 hover_object: None,
                 grab: None,
                 carry_target: None,
@@ -275,6 +279,8 @@ impl VectorcraftApp {
             #[cfg(test)]
             now_override: None,
             #[cfg(test)]
+            clock_origin: craft::ui::runtime::motion::now(),
+            #[cfg(test)]
             fail_next_tool_choice: None,
             held_tool: Vec::new(),
         }
@@ -340,10 +346,23 @@ impl VectorcraftApp {
         now_secs()
     }
 
+    /// The app's clock as an instant, which the control channel times requests and captures with:
+    /// [`motion::now`](craft::ui::runtime::motion::now), or `now_override` seconds after the app was
+    /// made when a test set it.
+    pub(crate) fn instant(&self) -> craft::ui::runtime::motion::Instant {
+        #[cfg(test)]
+        if let Some(now) = self.now_override {
+            return self.clock_origin + std::time::Duration::from_secs_f64(now.max(0.0));
+        }
+        craft::ui::runtime::motion::now()
+    }
+
     /// Applies the work that finished off the UI thread. It stays pending while a script runs, since
-    /// every change to the documents ends in a busy error until the script ends.
+    /// every change to the documents ends in a busy error until the script ends. Plug-in worker runs
+    /// are still read then, so Cancel and their time budgets still end them ([`plugin_runs::poll`]).
     pub(crate) fn poll_finished_work(&mut self) {
         if self.session.script_running() {
+            plugin_runs::poll(self);
             return;
         }
         background::poll(self);
@@ -387,6 +406,7 @@ impl VectorcraftApp {
         }
         font_menu::end_previews(self, &out.ended_previews);
         edits::end_removed(self, &out.removed_gestures);
+        dialogs::three_d::sync_graphics_source(self);
         let lang = self.ui_language();
         if self.host.lang() != lang {
             self.host = Arc::new(self.host.with_lang(lang));
@@ -515,7 +535,7 @@ impl VectorcraftApp {
         crate::addons::select::link_status::refresh(self, now);
         if !self.background.jobs.is_empty()
             || !self.opening.pending.is_empty()
-            || !self.plugin_runs.running.is_empty()
+            || plugin_runs::any_pending(self)
             || !self.placing.pending.is_empty()
             || !self.trace_runs.running.is_empty()
             || self.retype_runs.running.is_some()
@@ -535,6 +555,11 @@ impl VectorcraftApp {
         // what waits for them. They install after the control requests are drained, so the frame
         // after the last one opens the files held for them (the desktop app does that before this
         // pass) before a control request waiting for them runs.
+        // A Language pack installed or removed lays the documents out again; while one downloads
+        // the host keeps coming back to look.
+        if self.session.poll_language_packs() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -652,17 +677,29 @@ impl VectorcraftApp {
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
         let window_title = chrome::window_title(self);
         let shown = AppShell::new(WindowKey::main())
-            .title_bar_if(true, chrome::app_bar)
-            .options_bar(self.ui.control_bar, |ui, _cx, app: &mut VectorcraftApp| {
-                chrome::control_bar(app, ui);
-            })
+            .title_bar_if(true, |_| None, chrome::app_bar)
+            .options_bar(
+                self.ui.control_bar,
+                |_| None,
+                |ui, _cx, app: &mut VectorcraftApp| {
+                    chrome::control_bar(app, ui);
+                },
+            )
             .options_place(Bind::bound(&mut control_bar_place))
-            .status(self.ui.status_bar, |ui, _cx, app: &mut VectorcraftApp| {
-                chrome::status_bar(app, ui);
-            })
-            .bottom(Slot::new(chrome::HINT_SLOT).visible(self.ui.help_bar), |ui, _cx, app: &mut VectorcraftApp| {
-                chrome::hint_bar(app, ui);
-            })
+            .status(
+                self.ui.status_bar,
+                |_| None,
+                |ui, _cx, app: &mut VectorcraftApp| {
+                    chrome::status_bar(app, ui);
+                },
+            )
+            .bottom(
+                Slot::new(chrome::HINT_SLOT).visible(self.ui.help_bar),
+                |_| None,
+                |ui, _cx, app: &mut VectorcraftApp| {
+                    chrome::hint_bar(app, ui);
+                },
+            )
             .window_title(window_title)
             .screen_mode(Bind::given(given))
             .allow_reveal(!self.ui.presenting())
@@ -779,8 +816,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(TabCloseLook::Glyph);
     // A collapsed panel column's icon groups stand apart by a hairline, as production drew them.
     root.values.set(IconGroupSeparator::Rule);
-    // New Document's preset cards show blank paper on a flat card, as production drew them.
-    root.values.set(PresetCardLook::Page);
+    // New Document's preset cards show blank paper on a card that rests on a tile, as production drew them.
+    root.values.set(PresetCardLook::PageTile);
     // A bare Tab on the canvas, or with nothing focused, toggles the panels (`window.dock`) instead of moving focus.
     root.tab_toggles_chrome = true;
     // Escape in a text field gives up its focus, reverting any typing, so the next keys are the window's.

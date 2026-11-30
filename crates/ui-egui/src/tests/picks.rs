@@ -261,19 +261,13 @@ fn frame(
     events: Vec<egui::Event>,
     draw: &impl Fn(&mut VectorcraftApp, &mut egui::Ui),
 ) -> Vec<(String, Rect)> {
-    fn texts(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-        match s {
-            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-            _ => {}
-        }
-    }
     let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(SCREEN.0, SCREEN.1))), events, ..Default::default() };
     // With the app's frame input, as the window's frames have it: its host carries the file service a dialog picks with.
     let out = crate::testing::part_frame(app, ctx, raw, |app, ui| draw(app, ui));
-    let mut v = vec![];
-    out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
-    v
+    crate::tests_labels::text_shapes(&out)
+        .into_iter()
+        .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
+        .collect()
 }
 
 /// Where text `label` was drawn (menu items pad theirs).
