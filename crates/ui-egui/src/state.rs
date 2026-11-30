@@ -230,6 +230,11 @@ fn zoom_stops(print: Option<f64>) -> ZoomScheme {
     ZoomScheme::ILLUSTRATOR.with_hundred(zoom_baseline(print))
 }
 
+/// The zoom stops in the percent the status bar shows, lowest first.
+pub fn zoom_stop_percents() -> impl DoubleEndedIterator<Item = f64> {
+    zoom_stops(None).rungs.iter().map(|rung| rung * 100.0)
+}
+
 /// The zoom `z` as the status bar shows it, in percent of [`zoom_baseline`].
 pub fn zoom_display_percent(z: f64, print: Option<f64>) -> f64 {
     zoom_stops(print).percent(z)
@@ -485,6 +490,15 @@ pub struct ContextSpelling {
     pub suggestions: Vec<String>,
 }
 
+/// The main window as saved in the UI preferences through 0.24.1. Positions are desktop pixels.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct LegacyWindow {
+    pub pos: Option<[i32; 2]>,
+    pub size: [f32; 2],
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 /// Two states are equal when they save the same: the settings store writes only a changed saved form,
 /// and the panels' session state is no change to save.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -495,6 +509,9 @@ pub struct UiState {
     /// it is never written back.
     #[serde(rename = "language", skip_serializing)]
     pub legacy_language: Option<String>,
+    /// Used until the shared window store has recorded the main window.
+    #[serde(rename = "window", skip_serializing)]
+    pub legacy_window: Option<LegacyWindow>,
     pub brightness: Brightness,
     /// The panel arrangement: docks, floating windows, closed panels and where each goes back. One
     /// `Arc` the dock area keeps across frames; writers change it through `Arc::make_mut`.
@@ -1443,6 +1460,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             legacy_language: None,
+            legacy_window: None,
             brightness: Brightness::MediumDark,
             dock_workspace: std::sync::Arc::new(crate::panel_docking::default_workspace(&[])),
             tools_last_used: Default::default(),
