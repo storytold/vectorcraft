@@ -118,6 +118,7 @@ mod livecorners;
 mod maskview;
 pub(super) mod menucmds;
 mod mesh_picks;
+mod moved;
 mod nativefile;
 mod newart;
 mod newdoc;
@@ -128,6 +129,8 @@ mod outlineobject;
 pub(super) mod outlinestroke;
 mod overprint;
 mod package;
+#[cfg(not(target_arch = "wasm32"))]
+mod packs;
 mod paintopacity;
 mod paintproxy;
 mod panelcmds;

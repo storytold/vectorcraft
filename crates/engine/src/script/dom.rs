@@ -49,6 +49,9 @@
 //!   `No active document`.
 //! - Assigning `Document.selection` takes one object, a list of them, `null` or `[]`; every object
 //!   must be one of that document's that can be selected, or nothing changes. `undefined` throws.
+//! - `app.selectTool(name)` takes a tool's id, its label, or a name of the list cited at
+//!   [`TOOL_NAME_PREFIX`], and the tool becomes the current tool when the run ends without an
+//!   error. A run that fails leaves the tool as it was.
 //! - `controlBounds` is the visible bounds, widened to take in the direction points of every path
 //!   in the object.
 //! - `Document.views` holds the document's drawn windows ([`crate::Session::window_views`]),
@@ -174,7 +177,8 @@ const ARTBOARD_COORDS: &str = "CoordinateSystem.ARTBOARDCOORDINATESYSTEM";
 /// written yet, how many times each path's points went stale and each path as the run last saw its
 /// points, whether a call's own savepoint ([`atomically`]) is open, the settings of each
 /// `DocumentPreset` the run made, with the size of the values they hold now and the most they may
-/// hold (the run's heap), and the `Variable` and `Dataset` objects it gave out.
+/// hold (the run's heap), the `Variable` and `Dataset` objects it gave out, and the tool
+/// `app.selectTool` chose last.
 #[derive(Default)]
 pub(super) struct State {
     coords: Cell<Coords>,
@@ -217,6 +221,7 @@ pub(super) struct State {
     preset_bytes: Cell<u64>,
     preset_limit: u64,
     vars: variables::Handles,
+    tool: Cell<Option<&'static str>>,
 }
 
 impl State {
@@ -232,6 +237,12 @@ impl State {
     /// Whether a call's own savepoint is open: its commands take none of their own.
     pub(super) fn saving(&self) -> bool {
         self.saving.get()
+    }
+
+    /// The id of the tool `app.selectTool` chose last in the run, which becomes the current tool
+    /// when the run ends without an error.
+    pub(super) fn chosen_tool(&self) -> Option<&'static str> {
+        self.tool.get()
     }
 }
 
@@ -861,7 +872,9 @@ fn restore_layer(h: &Host, uid: u64, layer: Option<NodeId>, rows: &[NodeId]) -> 
 /// commands changed it (commands given ids select them first), direct-selected anchors, segments,
 /// ruler guides, slices, the key, a Layers panel target and an object chosen inside a dynamic
 /// symbol instance or an Objects on Path group included, less the objects that are now deleted,
-/// hidden or locked.
+/// hidden or locked. `f`'s commands and the steps that put things back succeed or fail together
+/// ([`atomically`]): when putting back the selection, the layer or the active document fails, `f`'s
+/// changes are undone as well.
 fn on_doc<T>(
     h: &Host,
     uid: u64,
@@ -874,6 +887,17 @@ fn on_doc<T>(
 /// [`on_doc`] for a command that makes a layer current on purpose: with `keep_layer` false the
 /// layer the command made current stays current.
 fn on_doc_layer<T>(
+    h: &Host,
+    uid: u64,
+    keep_selection: bool,
+    keep_layer: bool,
+    f: impl FnOnce(&Host) -> std::result::Result<T, HostError>,
+) -> std::result::Result<T, HostError> {
+    atomically(h, |h| on_doc_steps(h, uid, keep_selection, keep_layer, f))
+}
+
+/// The steps of [`on_doc_layer`].
+fn on_doc_steps<T>(
     h: &Host,
     uid: u64,
     keep_selection: bool,
@@ -1048,6 +1072,69 @@ fn app_is_open(h: &Host, a: &[Data]) -> Answer {
     let s = h.session.borrow();
     let open = s.documents().iter().filter_map(|d| d.path.as_deref()).any(|p| path_key(p) == key && crate::file_access::check_read(p).is_ok());
     Ok(Data::Bool(open))
+}
+
+/// The start of the tool names that scripts pass to `app.selectTool`, as the list at
+/// <https://community.adobe.com/questions-652/what-s-new-in-illustrator-scripting-cc2020-769942> gives them.
+const TOOL_NAME_PREFIX: &str = "Adobe "; // brand-ok: the start of the tool names scripts pass
+
+/// The names on that list, without [`TOOL_NAME_PREFIX`], whose words differ from the label of the
+/// VectorCraft tool they choose, with that tool's id. Names whose words are a VectorCraft tool's
+/// label (`Pen Tool`) choose that tool without a row here. The pairs are VectorCraft's own.
+const TOOL_NAMES: &[(&str, &str)] = &[
+    ("Select Tool", "selection"),
+    ("Direct Select Tool", "directSelection"),
+    ("Direct Object Select Tool", "groupSelection"),
+    ("Direct Lasso Tool", "lasso"),
+    ("Path Type Tool", "typeOnPath"),
+    ("Vertical Path Type Tool", "verticalTypeOnPath"),
+    ("Line Tool", "lineSegment"),
+    ("Shape Construction Regular Polygon Tool", "polygon"),
+    ("Shape Construction Star Tool", "star"),
+    ("Shape Construction Spiral Tool", "spiral"),
+    ("Brush Tool", "paintbrush"),
+    ("Freehand Tool", "pencil"),
+    ("Freehand Smooth Tool", "smooth"),
+    ("Freehand Erase Tool", "pathEraser"),
+    ("Corner Join Tool", "join"),
+    ("Knife Tool", "knife"),
+    ("New Twirl Tool", "twirl"),
+    ("Cyrstallize Tool", "crystallize"),
+    ("Planar Paintbucket Tool", "livePaintBucket"),
+    ("Planar Face Select Tool", "livePaintSelection"),
+    ("Mesh Editing Tool", "mesh"),
+    ("Gradient Vector Tool", "gradient"),
+    ("Crop Tool", "artboard"),
+    ("Slice Select Tool", "sliceSelection"),
+    ("Scroll Tool", "hand"),
+    ("Page Tool", "printTiling"),
+];
+
+/// The id of the tool `name` names: a tool's id (`pen`), its label (`Pen Tool`), or a name of the
+/// list [`TOOL_NAME_PREFIX`] cites.
+fn tool_named(name: &str) -> Option<&'static str> {
+    let tools = || vectorcraft_tools::catalog::all_tools();
+    if let Some(t) = tools().find(|t| t.id == name || t.label == name) {
+        return Some(t.id);
+    }
+    let rest = name.strip_prefix(TOOL_NAME_PREFIX)?;
+    if let Some((_, id)) = TOOL_NAMES.iter().find(|(n, _)| *n == rest) {
+        return vectorcraft_tools::tool_info(id).map(|t| t.id);
+    }
+    tools().find(|t| t.label == rest).map(|t| t.id)
+}
+
+/// `app.selectTool(name)`: chooses the tool `name` names ([`tool_named`]) and gives `true`. The
+/// tool becomes the current tool when the run ends without an error, as a choice on the toolbar
+/// does; the tool chosen last in a run is the one that counts. A name no tool has throws.
+fn app_select_tool(h: &Host, a: &[Data]) -> Answer {
+    let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("selectTool needs a tool name, as a string".into())) };
+    if name.len() > MAX_TEXT_BYTES {
+        return Err(HostError::Range("the tool name is too long".into()));
+    }
+    let id = tool_named(name).ok_or_else(|| HostError::Error(format!("No tool is named \"{name}\"")))?;
+    h.dom.tool.set(Some(id));
+    Ok(Data::Bool(true))
 }
 
 /// The menu command strings `app.executeMenuCommand` takes, each with the command it runs. The
@@ -2211,6 +2298,7 @@ fn text_arg(v: &Data, what: &str) -> std::result::Result<String, HostError> {
 
 /// `name = value`: a number or a Boolean becomes the text `String(value)` gives.
 fn item_set_name(h: &Host, a: &[Data]) -> Answer {
+    this_item(h, a)?;
     let name = &text_arg(arg(a, 1), "name")?;
     if name.len() > MAX_TEXT_BYTES {
         return Err(HostError::Range("the name is too long".into()));
@@ -2229,11 +2317,11 @@ fn item_note(h: &Host, a: &[Data]) -> Answer {
 /// `note = text`: the Attributes panel's note, set with `attributes.set`, which trims it. A number
 /// or a Boolean becomes the text `String(value)` gives.
 fn item_set_note(h: &Host, a: &[Data]) -> Answer {
+    let item = this_item(h, a)?;
     let note = &text_arg(arg(a, 1), "note")?;
     if note.len() > MAX_TEXT_BYTES {
         return Err(HostError::Range("the note is too long".into()));
     }
-    let item = this_item(h, a)?;
     let same = with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(|n| note_of(n) == note.trim()));
     if !same {
         edit_item(h, item, "attributes.set", &json!({"ids": [item.id.0], "note": note}))?;
@@ -2267,8 +2355,9 @@ fn item_hidden(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn item_set_hidden(h: &Host, a: &[Data]) -> Answer {
+    let item = this_item(h, a)?;
     let hidden = boolean(arg(a, 1), "hidden")?;
-    refuse_protected_edit(h, this_item(h, a)?)?;
+    refuse_protected_edit(h, item)?;
     set_props(h, a, |n| n.visible != hidden, json!({"visible": !hidden}))
 }
 
@@ -2277,8 +2366,9 @@ fn item_locked(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn item_set_locked(h: &Host, a: &[Data]) -> Answer {
+    let item = this_item(h, a)?;
     let locked = boolean(arg(a, 1), "locked")?;
-    refuse_protected_edit(h, this_item(h, a)?)?;
+    refuse_protected_edit(h, item)?;
     set_props(h, a, |n| n.locked == locked, json!({"locked": locked}))
 }
 
@@ -2287,16 +2377,16 @@ fn item_opacity(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn item_set_opacity(h: &Host, a: &[Data]) -> Answer {
+    let item = this_item(h, a)?;
     let v = number(arg(a, 1), "opacity")?;
     if !(0.0..=100.0).contains(&v) {
         return Err(HostError::Range("opacity must be from 0 to 100".into()));
     }
-    // A value the getter reports for the item's opacity sends the opacity it has, and
-    // `object.setProps` finds the no-op itself: an opacity a graph mark or label already has still
-    // replaces the one the graph keeps for its series or kind.
+    // A value the getter reports for the item's opacity runs no command, unless the item is a graph
+    // mark or label whose graph keeps another opacity for its series or kind: then the opacity the
+    // item has is sent, and replaces the one the graph keeps.
     // The opacity the item already has may be assigned while its layer is hidden or locked, unless
     // it would still replace the opacity a graph keeps for the item's series or kind.
-    let item = this_item(h, a)?;
     let (now, keeps_other) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
         // Only the exact number the getter reports counts as the same opacity.
@@ -2308,7 +2398,7 @@ fn item_set_opacity(h: &Host, a: &[Data]) -> Answer {
     if now.is_none() || keeps_other {
         refuse_protected_edit(h, item)?;
     }
-    set_props(h, a, |_| false, json!({"opacity": now.unwrap_or(v)}))
+    set_props(h, a, |_| now.is_some() && !keeps_other, json!({"opacity": now.unwrap_or(v)}))
 }
 
 /// The members of `BlendModes` with the blend mode each one names.
@@ -2342,12 +2432,12 @@ fn item_blending_mode(h: &Host, a: &[Data]) -> Answer {
 /// The mode the object already has may be assigned while its layer is hidden or locked, unless it
 /// would still replace the blend mode a graph keeps for the item's series or kind.
 fn item_set_blending_mode(h: &Host, a: &[Data]) -> Answer {
+    let item = this_item(h, a)?;
     let mode = match arg(a, 1) {
         Data::String(s) => s.strip_prefix("BlendModes.").and_then(|m| BLEND_MODES.iter().find(|(name, _)| *name == m)).map(|(_, mode)| *mode),
         _ => None,
     };
     let mode = mode.ok_or_else(|| HostError::Type("blendingMode needs a BlendModes value".into()))?;
-    let item = this_item(h, a)?;
     let (same, keeps_other) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
         let same = d.node(item.id).is_some_and(|n| n.blend == mode);
@@ -2474,16 +2564,19 @@ fn move_to(h: &Host, a: &[Data], x: Option<f64>, y: Option<f64>) -> Answer {
 }
 
 fn item_set_position(h: &Host, a: &[Data]) -> Answer {
+    this_item(h, a)?;
     let p = point(arg(a, 1), "position")?;
     move_to(h, a, Some(p[0]), Some(p[1]))
 }
 
 fn item_set_left(h: &Host, a: &[Data]) -> Answer {
+    this_item(h, a)?;
     let x = coordinate(arg(a, 1), "left")?;
     move_to(h, a, Some(x), None)
 }
 
 fn item_set_top(h: &Host, a: &[Data]) -> Answer {
+    this_item(h, a)?;
     let y = coordinate(arg(a, 1), "top")?;
     move_to(h, a, None, Some(y))
 }
@@ -2492,12 +2585,12 @@ fn item_set_top(h: &Host, a: &[Data]) -> Answer {
 /// or tall, so the page-aligned bounds that `width` and `height` read have that size, rotated
 /// objects included.
 fn resize(h: &Host, a: &[Data], width: bool) -> Answer {
+    let item = this_item(h, a)?;
     let what = if width { "width" } else { "height" };
     let size = number(arg(a, 1), what)?;
     if size <= 0.0 || size > MAX_SIZE {
         return Err(HostError::Range(format!("{what} must be more than 0 and at most 3999856 points")));
     }
-    let item = this_item(h, a)?;
     refuse_protected_edit(h, item)?;
     selection_ids(h, item.doc, arg(a, 0))?;
     let (Some(r), _) = item_rect(h, item, false)? else { return Ok(Data::Undefined) };
@@ -2894,6 +2987,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("coordinateSystem", property(l, app_coords, app_set_coords), typed("CoordinateSystem")),
         ("getIsFileOpen", method(l, app_is_open), returns("boolean", &[("filePath", "string")])),
         ("redraw", method(l, app_redraw), returns("undefined", &[])),
+        ("selectTool", method(l, app_select_tool), returns("boolean", &[("toolName", "string")])),
         ("undo", method(l, app_undo), returns("undefined", &[])),
         ("redo", method(l, app_redo), returns("undefined", &[])),
         ("executeMenuCommand", method(l, app_menu_command), returns("undefined", &[("menuCommandString", "string")])),

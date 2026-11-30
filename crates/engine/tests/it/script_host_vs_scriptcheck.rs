@@ -95,8 +95,8 @@ const INSIDE: &[(&str, &str)] = &[
         "activeDocument activeDocument= beep beep= constructor coordinateSystem coordinateSystem= deleteWorkspace \
          deleteWorkspace= documents doScript executeMenuCommand getIsFileOpen getPresetSettings loadAction loadAction= \
          loadColorSettings loadColorSettings= redo redraw resetWorkspace resetWorkspace= saveWorkspace saveWorkspace= \
-         selection selection= showPresets showPresets= startupPresetsList switchWorkspace switchWorkspace= textFonts \
-         toString typename undo unloadAction unloadAction=",
+         selection selection= selectTool showPresets showPresets= startupPresetsList switchWorkspace switchWorkspace= \
+         textFonts toString typename undo unloadAction unloadAction=",
     ),
     ("DocumentPreset.", "prototype"),
     (
