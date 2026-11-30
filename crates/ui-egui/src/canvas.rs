@@ -145,7 +145,7 @@ struct Body {
     /// A view a compass or scroll bar edit made this pass.
     edited: Option<CanvasView>,
     /// The Quick Pen tool took this pass's wheel for its arc size ([`quick_pen_wheel::arc_size`]).
-    arc_turn: bool,
+    arc_view: Option<CanvasView>,
 }
 
 /// Window `win`'s document in the framework canvas, filling the rest of `ui`. True when the canvas
@@ -211,6 +211,7 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     // cursors the tools are told about.
     let precise = app.precise_cursors() != host_caps_lock;
     let prefs = &app.session.prefs;
+    let before_wheel = cv;
     let mut canvas = Canvas::new("Document")
         .id(canvas_id(win))
         .view(Bind::bound(&mut cv))
@@ -235,12 +236,21 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
         if let Some(mut space) = canvas_space(&env.env) {
             let mut pass = tool_pass(&env.env);
             let bar_paint = PaintSlot::reserve(ui.painter());
+            let mut arc_view = space.target();
+            if space.wheel().is_some_and(|w| !w.claimed && quick_pen_wheel::control_turn(app, &w)) {
+                arc_view.zoom = before_wheel.zoom;
+                arc_view.center = before_wheel.center;
+                arc_view.rotation = before_wheel.rotation;
+                for request in &queued {
+                    request.command().apply(&mut arc_view, &target, Some(&layers), ppp, &scheme);
+                }
+            }
             let arc_turn = if kind == BodyKind::Live && app.ui.screen_mode < 3 {
                 let mut bar_space = space;
                 if space.wheel().is_some_and(|w| w.claimed || quick_pen_wheel::control_turn(app, &w)) {
-                    bar_space.set_view(given);
+                    bar_space.set_view(arc_view);
                 }
-                let bar = quick_pen_bar::quick_pen_bar(app, ui, &bar_space);
+                let bar = with_canvas_space(ui, bar_space, |ui| quick_pen_bar::quick_pen_bar(app, ui, &bar_space));
                 quick_pen_wheel::arc_size(app, ui.ctx(), &space, bar)
             } else {
                 false
@@ -249,14 +259,14 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
             // The framework settles wheel navigation before the body. A claimed share uses the
             // saved view for the controls, painting and tool host, including its first pass.
             if arc_turn {
-                space.set_view(given);
+                space.set_view(arc_view);
                 if let Some(pass) = pass.as_mut() {
                     pass.space = Some(space);
-                    pass.view = Some(given);
+                    pass.view = Some(arc_view);
                 }
             }
             body = with_canvas_space(ui, space, |ui| show_body(app, ui, &space, pass.as_ref(), win, kind, bar_shapes));
-            body.arc_turn = arc_turn;
+            body.arc_view = arc_turn.then_some(arc_view);
         }
     });
     let output = shown.output;
@@ -269,7 +279,7 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
         rulers::apply(app, ui, out);
     }
     let pressed = matches!(output.press.phase, PressPhase::Down { .. });
-    let Body { reply, context_at, context_key, edited, arc_turn } = body;
+    let Body { reply, context_at, context_key, edited, arc_view } = body;
     let request = reply
         .as_ref()
         .and_then(|r| r.context.as_ref())
@@ -277,13 +287,11 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
         .or(context_at.map(|at| context_menu::Request { at, key: context_key }));
     let jumped = edited.is_some();
     // Presentation Mode keeps its view through a drag of the middle button, which the canvas pans on its own, and a
-    // wheel turn the Quick Pen tool takes for its arc size keeps the view the pass began with.
+    // wheel turn the Quick Pen tool takes for its arc size leaves other view requests in place.
     let view_now = if presenting && ui.input(|i| i.pointer.middle_down()) {
         given
-    } else if arc_turn {
-        edited.unwrap_or(given)
     } else {
-        edited.or(reply.and_then(|r| r.view)).or(output.view).unwrap_or(cv)
+        edited.or(reply.and_then(|r| r.view)).or(arc_view).or(output.view).unwrap_or(cv)
     };
     if let Some(view) = doc_windows::view_mut(app, win) {
         view.set_canvas(&view_now, scaling);

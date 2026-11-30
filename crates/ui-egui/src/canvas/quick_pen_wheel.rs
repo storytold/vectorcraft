@@ -69,7 +69,9 @@ fn fine(wheel: &Wheel, lines: f32) -> bool {
 pub(super) fn control_turn(app: &VectorcraftApp, wheel: &Wheel) -> bool {
     let line = crate::app::view::navigation(&app.session.prefs).wheel_line.max(1.0);
     let mods = if fine(wheel, lines(wheel, line)) { wheel.held } else { wheel.mods };
-    ctrl_alone(mods, crate::keymap::platform())
+    let scrolling =
+        (wheel.scroll.is_finite() && wheel.scroll != egui::Vec2::ZERO) || (wheel.zoom_lines.is_finite() && wheel.zoom_lines != egui::Vec2::ZERO);
+    ctrl_alone(mods, crate::keymap::platform()) && (wheel.claimed || scrolling)
 }
 
 /// Whole lines in `v`, toward zero, with [`LINE_SLACK`] for rounding.
@@ -119,10 +121,11 @@ pub(super) fn arc_size(app: &mut VectorcraftApp, ctx: &egui::Context, space: &Ca
     let muted = w.modal || app_modal;
     let line = crate::app::view::navigation(&app.session.prefs).wheel_line.max(1.0);
     let over_bar = w.at.zip(bar).is_some_and(|(at, bar)| bar.contains(at));
+    let over_content = w.at.is_some_and(|at| space.view.rect.contains(at));
     let quick_pen = app.session.tool_id() == vectorcraft_tools::quickpen::ID;
     let mut taken = w.claimed;
     let mut runs = 0.0;
-    if quick_pen && !muted && !over_bar && control_turn(app, &w) {
+    if quick_pen && !muted && !over_bar && over_content && control_turn(app, &w) {
         let mut rest = w.claimed_spent.x;
         let made = steps(&w, line, &mut rest);
         // A share of a gesture another scroller owns cannot be claimed; the tool still takes it, as the

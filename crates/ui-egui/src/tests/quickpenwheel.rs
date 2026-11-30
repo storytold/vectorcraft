@@ -2,6 +2,7 @@
 //! is; the arc size commands step it as `[` and `]` do.
 
 use craft::behavior::CanvasView;
+use craft::ui::canvas::{ViewCommands, ViewRequest};
 use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, Pos2, TouchPhase, vec2};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
@@ -138,6 +139,7 @@ fn ctrl_wheel_changes_the_arc_size_and_not_the_view() {
 #[test]
 fn the_first_ctrl_wheel_frame_keeps_the_view_and_pointer() {
     let mut app = app();
+    app.ui.view.rulers = true;
     on_canvas(&mut app, |rig| {
         rig.fx.settle();
         let at = center(rig) + vec2(80.0, 40.0);
@@ -151,8 +153,81 @@ fn the_first_ctrl_wheel_frame_keeps_the_view_and_pointer() {
         assert_eq!(arc_size(rig), 195.0);
         assert_eq!(view(rig).zoom, still.zoom, "the first share keeps the zoom");
         assert_eq!(view(rig).center, still.center, "the first share keeps the pan");
+        assert_eq!(view(rig).rect, still.rect, "the content stays inside the rulers");
         assert_eq!(craft::ui::canvas::ToolHost::shown_space(rig.fx.ctx(), id).unwrap().view, shown, "the tool host sees the saved view");
         assert_eq!(rig.app().hover_doc, Some(point), "the tool host uses the saved view in the same frame");
+    });
+}
+
+#[test]
+fn a_queued_fit_survives_the_first_ctrl_wheel_frame() {
+    let mut app = app();
+    app.session.prefs.animated_zoom = false;
+    on_canvas(&mut app, |rig| {
+        rig.fx.settle();
+        let fitted = view(rig);
+        rig.app().run("view.zoomIn", json!({})).unwrap();
+        rig.fx.settle();
+        assert_ne!(view(rig).zoom, fitted.zoom);
+        rig.fx.frame(vec![Event::PointerMoved(center(rig))]);
+        rig.app().request_view(ViewRequest::Command(ViewCommands::FitArtboard), None);
+        rig.fx.frame(vec![notch(1.0, ctrl())]);
+        assert_eq!(arc_size(rig), 195.0);
+        assert_eq!(view(rig), fitted, "the queued fit reaches the stored view in the same frame");
+    });
+}
+
+#[test]
+fn the_toolbar_keeps_its_anchor_on_the_first_ctrl_wheel_frame() {
+    let mut app = app();
+    on_canvas(&mut app, |rig| {
+        rig.fx.settle();
+        click_doc(rig, 100.0, 150.0);
+        rig.fx.settle();
+        let bar = rig.target("Quick Pen").unwrap().rect;
+        rig.fx.frame(vec![Event::PointerMoved(center(rig) + vec2(-120.0, -80.0))]);
+        rig.fx.frame(vec![notch(1.0, ctrl())]);
+        assert_eq!(arc_size(rig), 195.0);
+        assert_eq!(rig.target("Quick Pen").unwrap().rect, bar, "the toolbar maps its anchor through the saved space");
+    });
+}
+
+#[test]
+fn a_claimed_wheel_makes_no_step_outside_the_content() {
+    let mut app = app();
+    app.ui.view.rulers = true;
+    on_canvas(&mut app, |rig| {
+        rig.fx.settle();
+        rig.fx.frame(vec![Event::PointerMoved(center(rig))]);
+        let still = view(rig);
+        rig.fx.frame(vec![notch(1.0, ctrl())]);
+        assert_eq!(arc_size(rig), 195.0);
+        let outside = egui::pos2(still.rect.left() - 1.0, still.rect.center().y);
+        rig.fx.frame(vec![Event::PointerMoved(outside)]);
+        rig.fx.frame(vec![notch(1.0, ctrl())]);
+        assert_eq!(arc_size(rig), 195.0, "a share over a ruler makes no step");
+        assert_eq!(view(rig), still, "the claimed gesture still keeps the view");
+        rig.fx.frame(vec![Event::PointerMoved(center(rig))]);
+        rig.fx.frame(vec![notch(1.0, ctrl())]);
+        assert_eq!(arc_size(rig), 210.0, "the gesture resumes inside the content");
+    });
+}
+
+#[test]
+fn a_native_pinch_with_control_zooms_the_view() {
+    let mut app = app();
+    on_canvas(&mut app, |rig| {
+        rig.fx.settle();
+        rig.fx.hold(ctrl());
+        rig.fx.frame(vec![Event::PointerMoved(center(rig))]);
+        let still = view(rig);
+        rig.fx.frame(vec![Event::Zoom(1.25)]);
+        assert!(view(rig).zoom > still.zoom, "a native pinch keeps its zoom");
+        assert_eq!(arc_size(rig), 180.0);
+        let zoomed = view(rig);
+        rig.fx.frame(vec![Event::Zoom(1.25)]);
+        assert!(view(rig).zoom > zoomed.zoom, "the pinch was not claimed as an arc gesture");
+        rig.fx.hold(Modifiers::NONE);
     });
 }
 
