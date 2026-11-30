@@ -947,7 +947,8 @@ fn on_doc_steps<T>(
                     && !before.segments.get(&id).is_some_and(|g| g.iter().any(segment_left));
                 if reopened && reshaped != Some(id) {
                     // Segment k of a subpath of n anchors ends at anchors k and (k + 1) mod n.
-                    let len = |p: usize| old.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(p)).map_or(1, |sp| sp.anchors.len().max(1));
+                    let len =
+                        |p: usize| old.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(p)).map_or(1, |sp| sp.anchors.len().max(1));
                     let ends: HashSet<(usize, usize)> =
                         before.segments.remove(&id).into_iter().flatten().flat_map(|(p, k)| [(p, k), (p, (k + 1) % len(p))]).collect();
                     if let Some(kept) = before.anchors.get_mut(&id) {
