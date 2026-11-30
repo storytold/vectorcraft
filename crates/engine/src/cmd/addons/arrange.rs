@@ -1,8 +1,10 @@
 //! Arrange Tools (`addon.arrange.*`), a built-in add-on: Arrange in Grid lays the selected objects
-//! out in rows and columns, a row or a column; Swap Objects swaps the places (and sizes) of two;
+//! out in rows and columns, a row or a column; Offset Objects chains them one after another in a
+//! row or a column with a set gap, the first staying in place; Swap Objects swaps the places (and sizes) of two;
 //! Replace with Top Object puts a copy of the topmost selected object in place of each of the
 //! others; and Set Size of Each gives every selected object an exact width and height. Places and
-//! sizes are measured and set as `object.setBounds` does. Group Overlapping Objects groups the
+//! sizes are measured and set as `object.setBounds` does. Match Objects gives the other selected
+//! objects the size, bounding-box angle and stacking place of one of them. Group Overlapping Objects groups the
 //! objects whose visual bounds overlap, Randomize Opacity gives each selected object a random
 //! opacity, and Sort Objects sorts the selected objects by one attribute and gives them another in
 //! that order. Its submenu (Object › Plug-ins › Arrange Tools), its dialogs and Zoom to Selection
@@ -17,7 +19,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
 use vectorcraft_doc::{Node, NodeId, OrientedBox};
-use vectorcraft_geom::{Affine, Point, Rect};
+use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 use vectorcraft_render::effects;
 
 use super::super::appearance::series_children_in_paint_order;
@@ -53,6 +55,15 @@ pub fn specs() -> Vec<CommandSpec> {
             grid
         ),
         cmd!(
+            "addon.arrange.offset",
+            "Offset Objects",
+            ["Object", "Plug-ins", "Arrange Tools"],
+            None,
+            "{direction?: \"row\" (left to right) | \"column\" (top to bottom) (\"row\"), gap?: pt −1000000..1000000 (10; negative: the objects overlap), order?: \"stacking\" (stacking order, from the back) | \"position\" (by left edge in a row, by top edge in a column; equal edges keep their stacking order) (\"stacking\"), reverse?: false (true: the order runs the other way)} chain the selected objects (the top-level ones) one after another in that order, as one undo step: the first stays where it is, and each later one moves only along the direction, so that its left (top) edge is `gap` past the right (bottom) edge of the one before it; its place across the direction stays. Everything is measured by visual bounds (strokes and effects as drawn; a clipping group by its mask). A run that moves nothing makes no step → {count}",
+            has_multi,
+            offset
+        ),
+        cmd!(
             "addon.arrange.swap",
             "Swap Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
@@ -78,6 +89,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{width?: pt, height?: pt (at least one; each 0.001..1000000), proportional?: false (with only one of them given, the other follows in proportion; else it stays), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the centre: the point of each object that stays put), scaleStrokes?: the Scale Strokes & Effects preference} give each selected object (the top-level ones) that width and height, measured as object.setBounds measures them (Use Preview Bounds), as one undo step → {count}",
             has_selection,
             size
+        ),
+        cmd!(
+            "addon.arrange.match",
+            "Match Objects",
+            ["Object", "Plug-ins", "Arrange Tools"],
+            None,
+            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle, measured counter-clockwise, turning the shorter way, at most 180°), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame, and a size that a target has no width or height to take is refused, as is a stacking match that would move a clipping path; to match places, use object.align {to: \"key\"} → {source, count}",
+            has_multi,
+            match_objects
         ),
         cmd!(
             "addon.arrange.groupOverlapping",
@@ -167,6 +187,14 @@ fn transform_each(s: &mut Session, label: &str, strokes: bool, xfs: &[(NodeId, A
     })
 }
 
+/// The `scaleStrokes` param, else the Scale Strokes & Effects preference. The value joins the
+/// command's journal entry, so replaying it scales the same way whatever the preference is then.
+fn scale_strokes(s: &mut Session, p: &Value, cmd: &str) -> Result<bool> {
+    let on = switch_or(p, "scaleStrokes", s.prefs.scale_strokes, cmd)?;
+    s.note_journal("scaleStrokes", json!(on));
+    Ok(on)
+}
+
 /// The box of object `id` as `object.setBounds` measures it.
 fn box_of(s: &Session, id: NodeId) -> Result<OrientedBox> {
     s.transform_box(&[id]).ok_or_else(|| EngineError::Other("no bounds".into()))
@@ -228,10 +256,46 @@ fn grid(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "count": n }))
 }
 
+fn offset(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "addon.arrange.offset";
+    let row = choice(p, C, "direction", &["row", "column"])?.unwrap_or("row") == "row";
+    let gap = number_in(p, "gap", 10.0, (-LIMIT, LIMIT), C)?;
+    let by_position = choice(p, C, "order", &["stacking", "position"])?.unwrap_or("stacking") == "position";
+    let reverse = switch_or(p, "reverse", false, C)?;
+    let roots = selected_roots(s)?;
+    let d = &s.doc()?.doc;
+    // The objects in stacking order from the back, each with its leading and trailing edge along the direction.
+    let mut items: Vec<(NodeId, f64, f64)> = roots
+        .iter()
+        .filter_map(|id| {
+            let b = effects::preview::bounds_of(d, &[*id], true)?;
+            Some(if row { (*id, b.x0, b.x1) } else { (*id, b.y0, b.y1) })
+        })
+        .collect();
+    if by_position {
+        items.sort_by(|a, b| a.1.total_cmp(&b.1));
+    }
+    if reverse {
+        items.reverse();
+    }
+    // The first stays; each later one starts `gap` past where the one before it now ends.
+    let mut end: Option<f64> = None;
+    let xfs: Vec<(NodeId, Affine)> = items
+        .iter()
+        .map(|&(id, start, finish)| {
+            let shift = end.map_or(0.0, |e| e + gap - start);
+            end = Some(finish + shift);
+            (id, Affine::translate(if row { Vec2::new(shift, 0.0) } else { Vec2::new(0.0, shift) }))
+        })
+        .collect();
+    transform_each(s, "Offset Objects", false, &xfs)?;
+    Ok(json!({ "count": items.len() }))
+}
+
 fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.swap";
     let size = switch_or(p, "size", false, C)?;
-    let strokes = switch_or(p, "scaleStrokes", s.prefs.scale_strokes, C)?;
+    let strokes = scale_strokes(s, p, C)?;
     let roots = selected_roots(s)?;
     let &[a, b] = roots.as_slice() else { return Err(bad(C, "select exactly two objects")) };
     let (ba, bb) = (box_of(s, a)?, box_of(s, b)?);
@@ -244,7 +308,7 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
 fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.replace";
     let fit = choice(p, C, "fit", &["keep", "bounds", "proportional"])?.unwrap_or("keep");
-    let strokes = switch_or(p, "scaleStrokes", s.prefs.scale_strokes, C)?;
+    let strokes = scale_strokes(s, p, C)?;
     let keep = switch_or(p, "keep", false, C)?;
     let roots = selected_roots(s)?;
     let Some((&top, others)) = roots.split_last().filter(|(_, others)| !others.is_empty()) else {
@@ -295,7 +359,7 @@ fn size(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let proportional = switch_or(p, "proportional", false, C)?;
     let reference = whole_in(p, "reference", (0, 8), C)?.unwrap_or(4);
-    let strokes = switch_or(p, "scaleStrokes", s.prefs.scale_strokes, C)?;
+    let strokes = scale_strokes(s, p, C)?;
     let mut q = json!({ "reference": reference, "strokes": strokes, "proportional": proportional && (width.is_none() || height.is_none()) });
     if let Some(w) = width {
         q["width"] = json!(w);
@@ -311,6 +375,158 @@ fn size(s: &mut Session, p: &Value) -> Result<Value> {
     }
     transform_each(s, "Set Size of Each", strokes, &xfs)?;
     Ok(json!({ "count": xfs.len() }))
+}
+
+/// The source Match Objects matches `roots` (the selected roots, in stacking order) to, from its
+/// `source` param: the selected root that is the key object or holds it, the frontmost or the backmost.
+fn match_source(s: &Session, p: &Value, roots: &[NodeId], cmd: &str) -> Result<NodeId> {
+    let st = s.doc()?;
+    let key = st.selection.key.and_then(|k| st.doc.ancestry(k)).and_then(|up| roots.iter().copied().find(|id| up.contains(id)));
+    let picked = match choice(p, cmd, "source", &["key", "top", "bottom"])? {
+        Some("key") => Some(key.ok_or_else(|| bad(cmd, "no key object: set one with select.key"))?),
+        Some("bottom") => roots.first().copied(),
+        Some(_) => roots.last().copied(),
+        None => key.or_else(|| roots.last().copied()),
+    };
+    picked.ok_or_else(|| bad(cmd, "select at least two objects"))
+}
+
+/// Whether `targets` (in stacking order) are directly above `source` in its layer or group, in that order.
+fn stacked_above(d: &vectorcraft_doc::Document, source: NodeId, targets: &[NodeId]) -> bool {
+    let paths = d.index_paths(targets.iter().copied().chain([source]));
+    let Some((&at, up)) = paths.get(&source).and_then(|p| p.split_last()) else { return false };
+    targets.iter().enumerate().all(|(i, id)| paths.get(id).and_then(|p| p.split_last()) == Some((&(at + 1 + i), up)))
+}
+
+fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "addon.arrange.match";
+    let size = choice(p, C, "size", &["none", "width", "height", "both"])?.unwrap_or("none");
+    let rotate = switch_or(p, "rotate", false, C)?;
+    let stacking = switch_or(p, "stacking", false, C)?;
+    let reference = whole_in(p, "reference", (0, 8), C)?.unwrap_or(4);
+    let strokes = scale_strokes(s, p, C)?;
+    let patterns = switch_or(p, "patterns", s.prefs.transform_pattern_tiles, C)?;
+    if size == "none" && !rotate && !stacking {
+        return Err(bad(C, "give `size`, `rotate` or `stacking`"));
+    }
+    let roots = selected_roots(s)?;
+    if roots.len() > MAX_OBJECTS {
+        return Err(bad(C, "too many objects selected (at most 20000)"));
+    }
+    let source = match_source(s, p, &roots, C)?;
+    let targets: Vec<NodeId> = roots.iter().copied().filter(|id| *id != source).collect();
+    if targets.is_empty() {
+        return Err(bad(C, "select at least two objects"));
+    }
+    // Only sizing measures the source; a stacking or rotate match doesn't need its bounds.
+    let (w, h) = if size == "none" {
+        (0.0, 0.0)
+    } else {
+        let sb = box_of(s, source)?;
+        (sb.rect.width(), sb.rect.height())
+    };
+    let wanted = match size {
+        "width" if w < LEAST => return Err(bad(C, "the source object has no width")),
+        "height" if h < LEAST => return Err(bad(C, "the source object has no height")),
+        "both" if w < LEAST || h < LEAST => return Err(bad(C, "the source object has no width or no height")),
+        "width" => Some(json!({ "width": w, "proportional": true })),
+        "height" => Some(json!({ "height": h, "proportional": true })),
+        "both" => Some(json!({ "width": w, "height": h })),
+        _ => None,
+    };
+    let angle = s.doc()?.doc.bbox_angle(&[source]);
+    let mut xfs = Vec::with_capacity(targets.len());
+    for &id in &targets {
+        let turn = if rotate { vectorcraft_geom::normalize_deg(angle - s.doc()?.doc.bbox_angle(&[id])) } else { 0.0 };
+        let Some(b) = s.transform_box(&[id]) else {
+            if wanted.is_some() {
+                return Err(bad(C, format!("object {} has no bounds to size", id.0)));
+            }
+            if turn.abs() > 1e-9 {
+                return Err(bad(C, format!("object {} has no bounds to rotate", id.0)));
+            }
+            continue;
+        };
+        let mut xf = Affine::IDENTITY;
+        if let Some(q) = &wanted {
+            let mut q = q.clone();
+            q["reference"] = json!(reference);
+            q["strokes"] = json!(strokes);
+            xf = object_bounds_transform(s, &q, id)?;
+        }
+        if turn.abs() > 1e-9 {
+            // Rotation uses the reference point that sizing keeps in place.
+            let at = b.to_doc() * vectorcraft_geom::reference_point(b.rect, reference as usize);
+            xf = Affine::rotate_about(-turn.to_radians(), at) * xf;
+        }
+        if wanted.is_some() {
+            let sc = scaling(s, &json!({ "strokes": strokes }));
+            let d = &s.doc()?.doc;
+            let symbols = d.symbol_boxes();
+            let measure = |xf| {
+                d.node(id).and_then(|n| {
+                    let mut n = n.clone();
+                    transform_node(&mut n, xf, sc, true);
+                    let frame = OrientedBox { angle: n.bbox_angle, rect: Rect::ZERO };
+                    effects::preview::bounds_in_with(&symbols, &n, frame.to_doc().inverse(), s.bounds_measure())
+                })
+            };
+            let misses = |measured: Option<Rect>| {
+                measured.is_none_or(|r| match size {
+                    "width" => (r.width() - w).abs() > 1e-6,
+                    "height" => (r.height() - h).abs() > 1e-6,
+                    _ => (r.width() - w).abs() > 1e-6 || (r.height() - h).abs() > 1e-6,
+                })
+            };
+            // The sized and turned object, measured in its final frame, must have the size asked for.
+            if misses(measure(xf)) {
+                return Err(bad(C, format!("object {} can't take the requested size", id.0)));
+            }
+        }
+        xfs.push((id, xf));
+    }
+    let still = |xf: &Affine| xf.as_coeffs().iter().zip(Affine::IDENTITY.as_coeffs()).all(|(a, b)| (a - b).abs() <= 1e-9);
+    xfs.retain(|(_, xf)| !still(xf));
+    let restack = stacking && !stacked_above(&s.doc()?.doc, source, &targets);
+    let (mut placed, mut left) = (vec![], vec![]);
+    if restack {
+        let d = &s.doc()?.doc;
+        // In a clip group or a clipping layer the bottom child is the clipping path: it stays there.
+        let is_clip =
+            |id: &NodeId| d.position(*id).is_some_and(|(_, idx, _)| idx == 0) && d.parent_of(*id).and_then(|p| d.node(p)).is_some_and(Node::clips);
+        if targets.iter().any(is_clip) {
+            return Err(bad(C, "a clipping path can't change its place in the stacking order"));
+        }
+        let parent = d.parent_of(source);
+        if let Some(what) = targets.iter().filter_map(|id| d.node(*id)).find_map(|n| crate::cmd::intertwine::refused_in(d, parent, n)) {
+            return Err(bad(C, format!("{what} can't be intertwined")));
+        }
+        placed = targets.iter().map(|i| (*i, d.parent_of(*i))).collect::<Vec<(NodeId, Option<NodeId>)>>();
+        left = crate::cmd::intertwine::groups_of(d, &targets);
+    }
+    let count = json!({ "source": source.0, "count": targets.len() });
+    if xfs.is_empty() && !restack {
+        return Ok(count);
+    }
+    let q = json!({ "strokes": strokes, "patterns": patterns });
+    let ids: Vec<NodeId> = xfs.iter().map(|(id, _)| *id).collect();
+    let mut sc = scaling(s, &q);
+    sc.patterns = transform_patterns(s, &q, &ids)?;
+    s.edit("Match Objects", |d, _| {
+        for (id, xf) in &xfs {
+            if let Some(n) = d.node_mut(*id) {
+                transform_node(n, *xf, sc, true);
+            }
+        }
+        if restack {
+            let moved = d.remove_many(&targets)?;
+            d.insert_beside(vec![(source, moved.into_iter().map(Arc::unwrap_or_clone).collect())], false)?;
+            // Targets moved out of an Intertwine group leave it as ordinary art.
+            crate::cmd::intertwine::settle_members(d, &placed, &left)?;
+        }
+        Ok(())
+    })?;
+    Ok(count)
 }
 
 /// The sets of two or more of `items` (each in the order given) whose rects overlap or touch,
@@ -459,7 +675,7 @@ fn sort(s: &mut Session, p: &Value) -> Result<Value> {
     let order = choice(p, C, "order", &["ascending", "descending", "random"])?.unwrap_or("ascending");
     let distribute = switch_or(p, "distribute", false, C)?;
     let mut rng = Rng::new(whole_or(p, "seed", 0, C)?);
-    let strokes = switch_or(p, "scaleStrokes", s.prefs.scale_strokes, C)?;
+    let strokes = scale_strokes(s, p, C)?;
     let ids = checked_ids_or_selection(s, p, C)?;
     if ids.len() > MAX_OBJECTS {
         return Err(bad(C, "too many objects selected (at most 20000)"));

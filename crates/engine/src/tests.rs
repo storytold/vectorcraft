@@ -128,6 +128,8 @@ mod outlineobject;
 pub(super) mod outlinestroke;
 mod overprint;
 mod package;
+#[cfg(not(target_arch = "wasm32"))]
+mod packs;
 mod paintopacity;
 mod paintproxy;
 mod panelcmds;
@@ -180,6 +182,8 @@ mod script_console;
 mod script_dialogs;
 mod script_dollar;
 mod script_dom;
+mod script_dom_defaults;
+mod script_dom_paths;
 mod script_engines;
 mod script_folder;
 mod script_include;
