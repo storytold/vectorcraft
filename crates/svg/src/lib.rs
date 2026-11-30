@@ -363,6 +363,10 @@ pub enum SvgError {
     /// nested-image expansion bombs, #3564).
     #[error("the SVG expands to more than {0} objects")]
     TooLarge(usize),
+    /// The SVG expands to more objects (the first number) than this machine's memory, or the
+    /// process's memory limit (the second number, in MB), has room to read (#10165).
+    #[error("the SVG expands to more than {0} objects, more than the {1} MB of memory available has room for")]
+    TooLargeForMemory(usize, u64),
     /// The SVG expands to more nested SVG images than the reader takes (a guard against
     /// nested-image expansion bombs, #3564).
     #[error("the SVG expands to more than {0} nested SVG images")]
