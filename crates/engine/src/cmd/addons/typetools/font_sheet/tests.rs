@@ -168,6 +168,8 @@ fn bad_params_are_refused_without_a_change() {
         json!({"families": ["No Such Family Anywhere"]}),
         json!({"families": [""]}),
         json!({"families": ["Inter"], "filter": "Inter"}),
+        json!({"families": ["Inter"], "filter": ""}),
+        json!({"families": ["Inter"], "filter": "  "}),
         json!({"labels": "yes"}),
         json!({"allStyles": 1}),
         json!({"newArtboards": "no"}),
@@ -373,6 +375,30 @@ fn an_artboard_deletion_guard_checks_the_document_and_artboard_ids() {
     s.doc_mut().unwrap().reverts += 1;
     s.execute("artboard.delete", &json!({"index": 0})).unwrap();
     assert_eq!(s.doc().unwrap().doc.artboards.len(), 1, "a reverted drawing is not protected");
+}
+
+/// Cut Artboard, Delete Empty Artboards and Artwork Cleanup's Empty Artboards keep the guarded artboard too.
+#[test]
+fn an_artboard_deletion_guard_covers_every_command_that_deletes_artboards() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"artboards": 3})).unwrap();
+    let state = s.doc().unwrap();
+    let document = (state.uid, state.reverts);
+    let artboard = state.doc.artboards[1].id;
+    s.artboard_deletion_guard = Some(crate::ArtboardDeletionGuard { document, artboard, message: "The artboard is in use.".into() });
+    let before = (s.doc().unwrap().doc.clone(), steps(&s));
+    for (command, params) in [
+        ("artboard.cut", json!({"index": 1})),
+        ("artboard.deleteEmpty", json!({})),
+        ("addon.cleanup.fix", json!({"kinds": ["emptyArtboards"], "scope": "document"})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err();
+        assert_eq!(error.to_string(), "The artboard is in use.", "{command}");
+        assert_eq!(s.doc().unwrap().doc, before.0, "{command}");
+        assert_eq!(steps(&s), before.1, "{command}");
+    }
+    s.execute("artboard.cut", &json!({"index": 2})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 2, "another artboard is cut");
 }
 
 #[test]
