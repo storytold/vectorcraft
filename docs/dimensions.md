@@ -93,8 +93,8 @@ The **Dimension Tool** is in the Modify section of the toolbar. Its strip offers
   The
   [linear dimensions help](https://helpx.adobe.com/illustrator/desktop/measure-and-align/plot-and-measure/plot-linear-dimensions-of-objects.html)
   describes plotting an object's horizontal and vertical dimensions by holding Alt
-  (Option on macOS) over its path. With Alt held, hovering a path shows a box through the path's
-  outermost points, as a Smart Guide when Smart Guides are on and in the tool's own color when
+  (Option on macOS) over its path. With Alt held, hovering a path shows the box the path's strokes
+  paint (described below), as a Smart Guide when Smart Guides are on and in the tool's own color when
   they are off, with its width and height beside the pointer when Measurement Labels are on.
   Clicking the path, then moving and clicking, places a dimension of the whole path; dragging out
   from the path places it on release. The rest is VectorCraft's own rule. With

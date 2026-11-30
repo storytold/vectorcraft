@@ -177,7 +177,8 @@ fn orientation_at(a: Point, b: Point, p: Point) -> Orientation {
         .map_or(Orientation::Aligned, |(_, orientation)| orientation)
 }
 
-/// The box through a path's outermost points ([`whole_ends`]): left, top, right and bottom.
+/// The box through a path's outermost points moved out to its strokes ([`whole_ends`]): left, top,
+/// right and bottom.
 fn extent_box([(left, right), (top, bottom)]: [(Point, Point); 2]) -> Rect {
     Rect::new(left.x, top.y, right.x, bottom.y)
 }
@@ -2875,7 +2876,7 @@ mod tests {
         }
     }
 
-    /// With Alt held, hovering a path shows the box through its outermost points as a Smart Guide,
+    /// With Alt held, hovering a path shows the box its strokes paint as a Smart Guide,
     /// and a click starts placing a dimension of the whole path: above or below it, its width;
     /// beside it, its height. A drag places it on release. Without Alt the same click picks a point.
     #[test]
