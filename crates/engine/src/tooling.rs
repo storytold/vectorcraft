@@ -671,6 +671,10 @@ impl Session {
             spacing_guides: self.prefs.spacing_guides,
             distance_guides: self.prefs.distance_guides,
             snap_to_last_location: self.prefs.snap_to_last_location,
+            snap_scope: vectorcraft_tools::guides::SnapScope {
+                artboard: (self.prefs.snap_active_artboard_only && view.artboard < st.doc.artboards.len()).then_some(view.artboard),
+                isolated: if self.prefs.snap_isolated_group_only { vectorcraft_tools::ordinary_isolation(&st.doc, st.isolation) } else { None },
+            },
             snapping_tolerance: self.prefs.snapping_tolerance,
             construction_angles: if self.prefs.construction_guides {
                 vectorcraft_tools::guides::construction_angles(&self.prefs.construction_angles)

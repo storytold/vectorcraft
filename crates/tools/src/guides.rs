@@ -30,7 +30,7 @@ pub use snap::{
 };
 pub(crate) use snap::{SnapSettings, hold_on_path};
 use targets::Kind;
-pub use targets::Targets;
+pub use targets::{SnapArt, SnapScope, Targets};
 #[cfg(test)]
 use targets::{lines_near, object_boxes};
 
