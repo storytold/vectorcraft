@@ -629,6 +629,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     // the release, and a pointer over another window for the pointer to come in.
     if ui.ctx().current_pass_index() == 0
         && app.canvas.grab.is_none()
+        && !ToolHost::in_gesture(ui.ctx(), pass.id)
         && ui.input(|i| i.pointer.has_pointer())
         && crate::stylus::sync_eraser_tool(app)
     {
