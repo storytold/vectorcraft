@@ -439,12 +439,14 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     let located = locate::wanted(&app.ui, &home);
     let holds = |tool: &str| model.slots.iter().any(|slot| slot.tools.iter().any(|t| t.id == tool));
     let reveal = matches!(at, GroupAt::Show(_)).then(|| locate::take_reveal(&mut app.ui, &home, holds)).flatten();
-    // The current tool in production's pressed fill, with no accent edge.
+    // The current tool in production's pressed fill, with no accent edge. A rail too short for its tools shows its
+    // scroll bar with the pointer away too, so the hidden tools can be found.
     let mut rail = ToolRail::new(tl!("Tools"), &model.slots, &current, &model.last_used)
         .opens(opens)
         .tips(&cards)
         .active_look(ActiveLook::Pressed)
-        .density(rail_density(app, &owner));
+        .density(rail_density(app, &owner))
+        .bar_at_rest();
     if let Some(tool) = &located {
         rail = rail.mark(tool);
     }
@@ -453,6 +455,10 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     }
     if app.session.prefs.tool_group_labels {
         rail = rail.captions();
+    }
+    // The Tools panel's controls under the tools scroll with them, so a short window shows more tools.
+    if tools_panel {
+        rail = rail.footer_scrolls();
     }
     if own_bar {
         rail = rail.tear_off().edit_toolbar(tl!("Edit Toolbar"));
@@ -766,11 +772,11 @@ fn quad_bounds(quad: &[Point; 4]) -> vectorcraft_geom::Rect {
 /// The Fill/Stroke proxy, Color/Gradient/None, the drawing modes and screen mode under the rail's
 /// tools: in two columns the three drawing modes show, in one only the current one, which cycles
 /// them. A row the rail is too narrow for goes on in the next line. The All Tools drawer's Show
-/// section hides any of them. A rule above them parts them from the tools, which scroll above it in a short rail.
+/// section hides any of them. The rail draws the rule that parts them from the tools, and they scroll with the tools
+/// in a short rail.
 fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     let two = footer.columns > 1;
     let show = app.ui.toolbar_show;
-    Divider::horizontal().show(ui);
     if show.fill_stroke {
         crate::panels::proxy(app, ui);
     }

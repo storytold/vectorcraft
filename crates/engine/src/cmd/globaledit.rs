@@ -91,6 +91,8 @@
 //! deselects it as before), Global Edit ends when fewer than two members are left, and leaving
 //! one out is not an undo step.
 
+use std::sync::Arc;
+
 use serde::Serialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Scaling, Shared, StrokeLayer};
@@ -192,6 +194,51 @@ impl Options {
 /// Outlines with their layer colours ([`highlights`]).
 pub type Outlines = Vec<(BezPath, [u8; 3])>;
 
+/// The outlines [`highlights`] gives the canvas, grouped by layer color. The canvas asks every frame and gets the same
+/// allocation back until the outlines are found again.
+#[derive(Debug, Default, PartialEq)]
+pub struct Highlights {
+    /// A number given to each set of outlines when it is found, and never to another set: the canvas keeps the lines
+    /// it stroked for these outlines while the number stays the same.
+    pub revision: u64,
+    /// The outlines in each layer color, the colors in the order of their first outline.
+    pub groups: Vec<([u8; 3], std::sync::Arc<[BezPath]>)>,
+}
+
+/// The [`Highlights::revision`] the next set of outlines takes.
+static NEXT_HIGHLIGHTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// [`Highlights`] with no outline, shared so the frames that show none allocate nothing.
+static NO_HIGHLIGHTS: std::sync::LazyLock<std::sync::Arc<Highlights>> = std::sync::LazyLock::new(Default::default);
+
+impl Highlights {
+    /// `outlines` grouped by color, under a new revision.
+    fn new(outlines: Outlines) -> std::sync::Arc<Self> {
+        if outlines.is_empty() {
+            return NO_HIGHLIGHTS.clone();
+        }
+        let mut groups: Vec<([u8; 3], Vec<BezPath>)> = vec![];
+        for (path, color) in outlines {
+            match groups.iter_mut().find(|(c, _)| *c == color) {
+                Some((_, paths)) => paths.push(path),
+                None => groups.push((color, vec![path])),
+            }
+        }
+        let revision = NEXT_HIGHLIGHTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::sync::Arc::new(Highlights { revision, groups: groups.into_iter().map(|(c, paths)| (c, paths.into())).collect() })
+    }
+
+    /// How many outlines there are, in every color.
+    pub fn len(&self) -> usize {
+        self.groups.iter().map(|(_, paths)| paths.len()).sum()
+    }
+
+    /// Whether there is no outline.
+    pub fn is_empty(&self) -> bool {
+        self.groups.iter().all(|(_, paths)| paths.is_empty())
+    }
+}
+
 /// A Global Edit in progress (per document; not saved, not an undo step).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlobalEdit {
@@ -200,7 +247,7 @@ pub struct GlobalEdit {
     /// outline onto its own.
     pub members: Vec<(NodeId, Affine)>,
     /// [`highlights`] as of a document revision: the canvas asks every frame.
-    outlines: std::cell::RefCell<Option<(u64, Outlines)>>,
+    outlines: std::cell::RefCell<Option<(u64, std::sync::Arc<Highlights>)>>,
 }
 
 /// An outline reduced to its form: the anchors and handles placed in a unit box, with what tells
@@ -214,8 +261,18 @@ struct Form {
     frame: Affine,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times [`Form::of`] reduced an object to its form on this thread.
+    pub(crate) static FORMS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many times [`outlines`] made the outline of a highlighted object on this thread.
+    pub(crate) static OUTLINES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Form {
     fn of(n: &Node) -> Option<Self> {
+        #[cfg(test)]
+        FORMS_MADE.with(|c| c.set(c.get() + 1));
         let mut f = Self { tag: vec![], symbols: vec![], points: vec![], frame: Affine::IDENTITY };
         f.add(n, 0)?;
         let first = *f.points.first()?;
@@ -450,8 +507,8 @@ fn matches(s: &Session, o: &Options) -> Result<Vec<(NodeId, Affine)>> {
         ),
     };
     let on = |r: Rect, b: Rect| b.intersect(r).area() > 0.0 || vectorcraft_doc::artboard_holds(r, b.center());
-    let in_scope = |n: &Node| {
-        let Some(b) = n.geometric_bounds_with(&symbols) else { return false };
+    let in_scope = |b: Option<Rect>| {
+        let Some(b) = b else { return false };
         if !d.artboards.iter().any(|a| on(a.rect, b)) {
             return o.include_canvas;
         }
@@ -459,14 +516,16 @@ fn matches(s: &Session, o: &Options) -> Result<Vec<(NodeId, Affine)>> {
     };
     // A copy that lies the same way has the size of the selected object when their boxes are as
     // wide and as high; a turned copy, when the transform that lays the object on it doesn't scale.
-    let same_size = |n: &Node, xf: Affine, turned: bool| {
+    let same_size = |b: Option<Rect>, xf: Affine, turned: bool| {
         if turned {
             close(xf.determinant().abs().sqrt(), 1.0)
         } else {
-            matches!((key_size, size(n)), (Some((w, h)), Some((w2, h2))) if close(w, w2) && close(h, h2))
+            matches!((key_size, b), (Some((w, h)), Some(b)) if close(w, b.width()) && close(h, b.height()))
         }
     };
     let mut out = vec![(*id, Affine::IDENTITY)];
+    let mut cache = st.global_edit_forms.0.borrow_mut();
+    let mut pass = cache.forms.pass();
     super::select::walk_selectable(d, st.isolation, |n| {
         if n.id == *id || out.len() >= MAX_MEMBERS {
             return false;
@@ -482,19 +541,132 @@ fn matches(s: &Session, o: &Options) -> Result<Vec<(NodeId, Affine)>> {
             _ => false,
         };
         // The object count first: it turns most objects down before their form is made.
-        if n.children().map(Vec::len) == count
-            && let Some((xf, turned)) = Form::of(n).and_then(|f| form.onto(&f)).filter(|_| supported(n))
-            && (!o.size || same_size(n, xf, turned))
-            && (!o.appearance || same_look(key, n))
-            && in_scope(n)
-        {
-            out.push((n.id, xf));
-            // A group taken is taken whole, as compound paths, symbol instances and the others are.
-            return false;
+        if n.children().map(Vec::len) != count {
+            return look_in;
+        }
+        let seen = pass.get(n, || Seen { form: Form::of(n).filter(|_| supported(n)), bounds: None });
+        if let Some((xf, turned)) = seen.form.as_ref().and_then(|f| form.onto(f)) {
+            let b = seen.bounds(n, &symbols);
+            if (!o.size || same_size(b, xf, turned)) && (!o.appearance || same_look(key, n)) && in_scope(b) {
+                out.push((n.id, xf));
+                // A group taken is taken whole, as compound paths, symbol instances and the others are.
+                return false;
+            }
         }
         look_in
     });
+    cache.forms.end(pass, d);
     Ok(out)
+}
+
+/// What [`matches`] and [`outlines`] found for each object they looked at, kept from one call to
+/// the next so that after an edit only the objects the edit replaced are measured again. A clone
+/// starts empty.
+#[derive(Default)]
+pub struct FormCache(std::cell::RefCell<FormCacheInner>);
+
+#[derive(Default)]
+struct FormCacheInner {
+    forms: ByNode<Seen>,
+    /// The outline of each highlighted object, or `None` when it has none and its box is shown.
+    outlines: ByNode<Option<BezPath>>,
+}
+
+/// An object as [`matches`] found it.
+struct Seen {
+    /// Its form, or `None` when Global Edit doesn't support it.
+    form: Option<Form>,
+    /// Its geometric bounds, once measured; not kept for an object with symbol instances, whose
+    /// bounds follow the symbols' art.
+    bounds: Option<Option<Rect>>,
+}
+
+impl Seen {
+    fn bounds(&mut self, n: &Node, symbols: &vectorcraft_doc::SymbolBoxes<'_>) -> Option<Rect> {
+        if self.form.as_ref().is_some_and(|f| !f.symbols.is_empty()) {
+            return n.geometric_bounds_with(symbols);
+        }
+        *self.bounds.get_or_insert_with(|| n.geometric_bounds_with(symbols))
+    }
+}
+
+/// Values found for nodes of a document, by node address. The layers they were found in are held,
+/// which keeps every node in them alive and unchanged (an edit replaces each node it changes), so
+/// no other node can have that address while its entry is here.
+struct ByNode<T> {
+    layers: Vec<Arc<Node>>,
+    values: ByAddress<T>,
+}
+
+impl<T> Default for ByNode<T> {
+    fn default() -> Self {
+        Self { layers: vec![], values: ByAddress::default() }
+    }
+}
+
+/// Values by node address.
+type ByAddress<T> = std::collections::HashMap<usize, T, std::hash::BuildHasherDefault<AddressHasher>>;
+
+/// Hashes a node address: a multiply that spreads its bits, with the high half folded into the low
+/// half (addresses are aligned, so their low bits are always the same).
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl std::hash::Hasher for AddressHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        let x = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = x ^ (x >> 32);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// One walk of a document: the values it asks for, taken from the ones kept or found anew.
+struct Pass<T> {
+    old: ByAddress<T>,
+    new: ByAddress<T>,
+}
+
+impl<T> Pass<T> {
+    fn get(&mut self, n: &Node, find: impl FnOnce() -> T) -> &mut T {
+        let at = std::ptr::from_ref(n) as usize;
+        let old = &mut self.old;
+        self.new.entry(at).or_insert_with(|| old.remove(&at).unwrap_or_else(find))
+    }
+}
+
+impl<T> ByNode<T> {
+    fn pass(&mut self) -> Pass<T> {
+        let old = std::mem::take(&mut self.values);
+        Pass { new: ByAddress::with_capacity_and_hasher(old.len(), Default::default()), old }
+    }
+
+    /// Keep the values `pass` asked for, found in `d`.
+    fn end(&mut self, pass: Pass<T>, d: &Document) {
+        self.values = pass.new;
+        self.layers.clone_from(&d.layers);
+    }
+}
+
+impl Clone for FormCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for FormCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let c = self.0.borrow();
+        f.debug_struct("FormCache").field("forms", &c.forms.values.len()).field("outlines", &c.outlines.values.len()).finish()
+    }
 }
 
 fn can_toggle(s: &Session) -> std::result::Result<(), String> {
@@ -890,31 +1062,31 @@ fn keep_series_changes(before: &Document, d: &mut Document, edited: &[NodeId]) {
 /// highlights them while Global Edit is on. While it is off, with one supported object selected,
 /// they are the outlines of the objects Start Global Edit would take with the Global Edit Options
 /// ([`similar`]).
-pub fn highlights(s: &Session) -> Outlines {
-    let Some(st) = s.active() else { return vec![] };
+pub fn highlights(s: &Session) -> std::sync::Arc<Highlights> {
+    let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
     let Some(ge) = &st.global_edit else { return similar(s) };
     if let Some((rev, out)) = &*ge.outlines.borrow()
         && *rev == st.revision
     {
         return out.clone();
     }
-    let out = outlines(st, &ge.members);
+    let out = Highlights::new(outlines(st, &ge.members));
     *ge.outlines.borrow_mut() = Some((st.revision, out.clone()));
     out
 }
 
 /// [`similar`]'s outlines as of a document revision and the options they were found with.
-pub type SimilarCache = std::cell::RefCell<Option<(u64, Options, Outlines)>>;
+pub type SimilarCache = std::cell::RefCell<Option<(u64, Options, std::sync::Arc<Highlights>)>>;
 
 /// Before Global Edit starts: with one supported object selected, the outlines of the other
 /// objects Start Global Edit would take now with the session's Global Edit Options, so the canvas
 /// shows them as soon as the object is selected. None while an interaction (a drag) is in
 /// progress, or when fewer than two objects would be taken. Kept per document revision and
 /// options, as finding them walks the whole document.
-pub fn similar(s: &Session) -> Outlines {
-    let Some(st) = s.active() else { return vec![] };
+pub fn similar(s: &Session) -> std::sync::Arc<Highlights> {
+    let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
     if st.global_edit.is_some() || st.interaction.is_some() || st.selection.objects.len() != 1 {
-        return vec![];
+        return NO_HIGHLIGHTS.clone();
     }
     let o = &s.global_edit_options;
     if let Some((rev, opts, out)) = &*st.similar_outlines.borrow()
@@ -923,10 +1095,10 @@ pub fn similar(s: &Session) -> Outlines {
     {
         return out.clone();
     }
-    let out = match matches(s, o) {
+    let out = Highlights::new(match matches(s, o) {
         Ok(m) if m.len() >= 2 => outlines(st, &m),
         _ => vec![],
-    };
+    });
     *st.similar_outlines.borrow_mut() = Some((st.revision, o.clone(), out.clone()));
     out
 }
@@ -935,20 +1107,45 @@ pub fn similar(s: &Session) -> Outlines {
 /// selected object, in their layer's color.
 fn outlines(st: &crate::DocState, members: &[(NodeId, Affine)]) -> Outlines {
     let symbols = st.doc.symbol_boxes();
-    members
+    let mut cache = st.global_edit_forms.0.borrow_mut();
+    let mut pass = cache.outlines.pass();
+    let out = members
         .iter()
         .filter_map(|(id, _)| {
-            let n = st.doc.node(*id).filter(|n| !holds(n, &st.selection.objects))?;
-            if st.doc.ancestry(*id).is_some_and(|a| a.iter().any(|p| st.selection.objects.contains(p))) {
-                return None;
+            // One look-up of the object's place, then down through its layers and groups: none of
+            // them may be selected, and the innermost layer gives the color.
+            let (mut nodes, mut found, mut layer) = (&st.doc.layers, None, None);
+            for i in st.doc.index_path(*id)? {
+                let c: &Node = nodes.get(i)?;
+                if st.selection.objects.contains(&c.id) {
+                    return None;
+                }
+                if c.is_layer() {
+                    layer = Some(c);
+                }
+                if let Some(ch) = c.children() {
+                    nodes = ch;
+                }
+                found = Some(c);
             }
-            let path = match n.stroke_path() {
-                Some(p) => p,
+            let n = found.filter(|n| n.id == *id && !holds(n, &st.selection.objects))?;
+            let color = match layer.map(|l| &l.kind) {
+                Some(NodeKind::Layer { color, .. }) => color.rgb(),
+                _ => vectorcraft_doc::LAYER_COLORS[0].1,
+            };
+            let path = match pass.get(n, || {
+                #[cfg(test)]
+                OUTLINES_MADE.with(|c| c.set(c.get() + 1));
+                n.stroke_path()
+            }) {
+                Some(p) => p.clone(),
                 None => n.geometric_bounds_with(&symbols)?.to_path(0.1),
             };
-            Some((path, st.doc.layer_color(*id)))
+            Some((path, color))
         })
-        .collect()
+        .collect();
+    cache.outlines.end(pass, &st.doc);
+    out
 }
 
 #[cfg(test)]

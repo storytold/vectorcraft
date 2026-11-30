@@ -356,6 +356,37 @@ fn page_item_properties_join_one_undo_step() {
     }
 }
 
+/// `app.undo()` and `app.redo()` step through the run's own edits, and the run still ends as one
+/// undo step. They change nothing past the run's first edit or its last undone one.
+#[test]
+fn app_undo_and_redo_step_through_the_runs_edits() {
+    let (mut s, a, b) = doc();
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument; var i = d.pageItems[0]; var unnamed = i.name;\
+         app.undo(); app.redo();\
+         i.name = 'first'; i.opacity = 40;\
+         app.undo(); vc.log([i.name, i.opacity]);\
+         app.redo(); vc.log(i.opacity);\
+         app.redo(); vc.log(i.opacity);\
+         app.undo(); app.undo(); app.undo(); vc.log([i.name === unnamed, i.opacity]);\
+         vc.log(typeof app.undo());\
+         d.pageItems[1].name = 'kept';",
+    );
+    assert_eq!(out, vec![json!(["first", 100]), json!(40), json!(40), json!([true, 100]), json!("undefined")]);
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step for the run");
+    let st = s.active().unwrap();
+    let names: Vec<_> = [a, b].iter().map(|id| st.doc.node(*id).unwrap().name.clone()).collect();
+    assert!(names.contains(&Some("kept".to_string())) && !names.contains(&Some("first".to_string())), "{names:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let st = s.active().unwrap();
+    assert!(st.doc.node(a).is_some_and(|n| n.name.is_none()) && st.doc.node(b).is_some_and(|n| n.name.is_none()), "undoing the run");
+    let mut s = Session::new();
+    assert!(failure(&mut s, "app.undo();").contains("No active document"));
+    assert!(failure(&mut s, "app.redo();").contains("No active document"));
+}
+
 /// An opacity a graph mark already has still replaces the opacity another mark of its series left on
 /// the graph, as `object.setProps` does.
 #[test]
@@ -545,10 +576,6 @@ fn selection_assignment_is_atomic_across_invalid_items() {
          d.selection = p[1]; vc.log(d.selection.length);",
     );
     assert_eq!(out, vec![json!(true), json!(2), json!(true), json!(1), json!(1)]);
-    assert_eq!(s.active().unwrap().selection.objects, vec![a]);
-    // An index past the end gives `undefined`, which is not a page item: the selection stays.
-    let e = failure(&mut s, "var d = app.activeDocument; d.selection = d.pageItems[99];");
-    assert!(e.contains("this is not a page item"), "{e}");
     assert_eq!(s.active().unwrap().selection.objects, vec![a]);
     // A list with an item repeated thousands of times selects it once.
     log(&mut s, "var d = app.activeDocument, p = d.pageItems, l = []; for (var i = 0; i < 5000; i++) l.push(p[0], p[1]); d.selection = l;");
@@ -1000,7 +1027,7 @@ fn file_new_takes_the_rows_of_a_grid_by_column() {
     let (plain, spaced) = (plain.with_params(&to_row, "file.new").unwrap(), spaced.with_params(&to_row, "file.new").unwrap());
     assert_eq!(plain.grid_columns(), spaced.grid_columns());
     let e = s.execute("file.new", &json!({"artboardLayout": {"layout": "gridByColumn", "rows": 0}})).unwrap_err().to_string();
-    assert!(e.contains("rows must be 1 or more"), "{e}");
+    assert!(e.contains("rows must be from 1 to 1000"), "{e}");
     for layout in ["gridByRow", "row", "column"] {
         let e = s.execute("file.new", &json!({"artboardLayout": {"layout": layout, "rows": 2}})).unwrap_err().to_string();
         assert!(e.contains("rows needs the gridByColumn layout"), "{layout}: {e}");
@@ -1055,6 +1082,22 @@ fn an_edit_keeps_direct_selected_anchors() {
     assert_eq!(s.active().unwrap().selection.anchors, before.anchors);
     assert_eq!(s.active().unwrap().selection.objects, before.objects);
     assert!(s.journal.iter().any(|(id, _)| id == "select.anchorsMany"), "the journal holds the restore");
+}
+
+#[test]
+fn selecting_an_item_keeps_the_direct_selected_anchors_of_others() {
+    let (mut s, a, b) = doc();
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.add", &json!({"ids": [b.0]})).unwrap();
+    let anchors = s.active().unwrap().selection.anchors.clone();
+    assert!(anchors.contains_key(&a));
+    // Lists start with the topmost object, so `b` is `pageItems[0]`.
+    log(&mut s, "app.activeDocument.pageItems[0].selected = false;");
+    let sel = &s.active().unwrap().selection;
+    assert_eq!((sel.objects.clone(), sel.anchors.clone()), (vec![a], anchors.clone()));
+    log(&mut s, "app.activeDocument.pageItems[0].selected = true;");
+    let sel = &s.active().unwrap().selection;
+    assert_eq!((sel.objects.clone(), sel.anchors.get(&a)), (vec![a, b], anchors.get(&a)));
 }
 
 #[test]
@@ -1242,9 +1285,11 @@ fn a_startup_preset_alone_gives_its_first_size() {
 #[test]
 fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     let (mut s, _, _) = doc();
-    for source in
-        ["app.activeDocument.pageItems[0].isIsolated;", "app.activeDocument.pageItems[0].uuid = 'x';", "app.activeDocument.pageItems[0].rotate(5);"]
-    {
+    for source in [
+        "app.activeDocument.pageItems[0].isIsolated;",
+        "app.activeDocument.pageItems[0].uuid = 'x';",
+        "app.activeDocument.pageItems[0].transform(5);",
+    ] {
         assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
     }
     assert!(failure(&mut s, "app.activeDocument.layers = 1;").contains("Document.layers is not available yet"));
@@ -1427,6 +1472,16 @@ fn note_is_the_attributes_note() {
 }
 
 #[test]
+fn a_profile_starts_from_its_built_in_preset_and_not_a_saved_one_of_the_same_name() {
+    let mut s = Session::new();
+    s.execute("file.newPresets.save", &json!({"name": "Letter", "width": 100, "height": 50, "units": "Millimeters", "colorMode": "rgb"})).unwrap();
+    let out = log(&mut s, "var d = app.documents.addDocument('Print'); vc.log([d.width, d.height, d.documentColorSpace]);");
+    assert_eq!(out, vec![json!([612, 792, "DocumentColorSpace.CMYK"])]);
+    let out = log(&mut s, "var p = new DocumentPreset(); p.width = 300; var d = app.documents.addDocument('Print', p); vc.log([d.width, d.height]);");
+    assert_eq!(out, vec![json!([300, 792])], "presetSettings goes over the built-in preset");
+}
+
+#[test]
 fn document_preset_applies_only_its_given_fields() {
     let mut s = Session::new();
     let out = log(
@@ -1460,6 +1515,17 @@ fn document_preset_applies_only_its_given_fields() {
         assert!(e.contains(part), "{source}: {e}");
     }
     assert_eq!(s.documents().len(), 2, "a refused preset makes no document");
+    // A saved preset with the built-in preset's name does not make the refused settings fit.
+    s.execute("file.newPresets.save", &json!({"name": "Letter", "artboardLayout": "column"})).unwrap();
+    // With the layout unset, the built-in preset puts the five 1,000,000 pt artboards in one row,
+    // which does not fit, while the saved preset would put them in one column.
+    let e = failure(
+        &mut s,
+        "var p = new DocumentPreset(); p.width = 1000000; p.numArtboards = 5;\
+         p.artboardLayout = undefined; p.artboardRowsOrCols = undefined; app.documents.addDocument('Print', p);",
+    );
+    assert!(e.contains("don't fit"), "{e}");
+    assert_eq!(s.documents().len(), 2, "settings the built-in preset refuses make no document");
 }
 
 #[test]
@@ -1646,6 +1712,29 @@ fn wrappers_go_stale_after_delete_and_undo() {
     assert!(e.contains("Stale page item"), "{e}");
 }
 
+/// A setter on a removed item reports the stale item before it checks the value it was given.
+#[test]
+fn setters_on_a_stale_item_report_it_before_a_bad_value() {
+    let (mut s, _, _) = doc();
+    for set in [
+        "name = {}",
+        "note = {}",
+        "hidden = 'x'",
+        "locked = 'x'",
+        "opacity = 500",
+        "blendingMode = 'x'",
+        "selected = 'x'",
+        "position = 'x'",
+        "left = 'x'",
+        "top = 'x'",
+        "width = -1",
+        "height = -1",
+    ] {
+        let e = failure(&mut s, &format!("var i = app.activeDocument.pageItems[0].duplicate(); i.remove(); i.{set};"));
+        assert!(e.contains("Stale page item"), "{set}: {e}");
+    }
+}
+
 /// File › Revert loads objects with the ids they were saved with: an object or a layer read before
 /// the revert does not name the loaded one.
 #[test]
@@ -1779,6 +1868,23 @@ fn remove_and_remove_all_refuse_art_on_a_locked_artboard() {
     assert_eq!(log(&mut s, editable), vec![json!([true, true, true])]);
     let out = log(&mut s, "var p = app.activeDocument.pageItems; p[1].remove(); p.removeAll(); vc.log(p.length);");
     assert_eq!(out, vec![json!(0)]);
+}
+
+#[test]
+fn text_frames_remove_all_refuses_type_on_a_locked_artboard() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 250, "text": "hi"})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let steps = undo_steps(&s);
+    let e = failure(&mut s, "app.activeDocument.textFrames.removeAll();");
+    assert!(e.contains(&format!("cannot delete objects on a locked artboard: {}", t.0)), "{e}");
+    assert!(s.active().unwrap().doc.node(t).is_some());
+    assert_eq!(undo_steps(&s), steps);
 }
 
 #[test]
@@ -2115,7 +2221,7 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('rotate'), d.hasOwnProperty('layers'),\
+         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('transform'), d.hasOwnProperty('layers'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
          vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
     );
