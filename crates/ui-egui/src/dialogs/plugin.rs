@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft::menu::Node;
-use craft::ui::contract::Show as _;
+use craft::ui::contract::{Bind, Show as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, Prompt, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog};
@@ -564,7 +564,7 @@ fn build(key: &'static str, m: Manifest, all: Arc<[Param]>, look: Look) -> impl 
             rows.push(Param::read_only_text("description", "", look.description.clone()).full_width());
         }
         rows.extend(all.iter().filter(|p| shown.contains(p.key.as_str())).cloned());
-        let mut dialog = ParamDialog::new(key, look.heading(), Cow::Owned(rows)).previews(look.previews);
+        let mut dialog = ParamDialog::new(key, look.heading(), Cow::Owned(rows)).values(Bind::bound(fields)).previews(look.previews);
         if let Some(ok) = look.ok {
             dialog = dialog.ok_label(ok.into());
         }
