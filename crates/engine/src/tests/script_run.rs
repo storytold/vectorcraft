@@ -5,7 +5,7 @@ use std::cell::Cell;
 
 use serde_json::{Value, json};
 
-use crate::script::{PANIC_IN_SLICE, TEST_GROWTH, TEST_RESULT_BYTES};
+use crate::script::{PANIC_IN_SLICE, TEST_GROWTH, TEST_GROWTH_BYTES, TEST_RESULT_BYTES};
 use crate::*;
 
 fn rect(x: i64) -> Value {
@@ -165,7 +165,9 @@ fn an_error_names_the_script_its_place_and_kind() {
     assert_eq!(e, "t.js: line 2, column 3: TypeError: no (thrown)");
     let e = run(&mut s, "var = 1;").unwrap_err().to_string();
     assert!(e.starts_with("t.js: line 1,") && e.ends_with("(syntax)"), "{e}");
-    assert!(run(&mut s, "app.activeDocument;").unwrap_err().to_string().contains("`vc`"));
+    assert!(run(&mut s, "new BridgeTalk();").unwrap_err().to_string().contains("`vc`"));
+    // The application's members need no `app.`, so naming one alone is not an error.
+    assert_eq!(run(&mut s, "activeDocument;").unwrap()["ok"], true);
     assert!(run(&mut s, "#targetengine 9x\n1").unwrap_err().to_string().contains("#targetengine needs a name of letters, digits and _"));
     assert_eq!(s.script_report().unwrap()["line"], 1);
 }
@@ -180,7 +182,7 @@ fn failed_script_report_keeps_message_and_adds_origin() {
         ("throw new Error('invalid array length');", "thrown", "Error: invalid array length", "script"),
         ("throw new RangeError('invalid array length');", "thrown", "RangeError: invalid array length", "script"),
         ("throw 'invalid array length';", "thrown", "invalid array length", "script"),
-        ("throw 'ReferenceError: app is not defined';", "thrown", "ReferenceError: app is not defined", "script"),
+        ("throw 'ReferenceError: BridgeTalk is not defined';", "thrown", "ReferenceError: BridgeTalk is not defined", "script"),
         ("try { new Array(-1); } catch (e) { throw new Error(e.message); }", "thrown", "Error: invalid array length", "script"),
         ("new Array(-1);", "thrown", "RangeError: invalid array length", "built-in"),
         ("try { new Array(-1); } catch (e) { throw e; }", "thrown", "RangeError: invalid array length", "built-in"),
@@ -204,7 +206,7 @@ fn failed_script_report_keeps_message_and_adds_origin() {
         assert_eq!(error, Some(json!(format!("t.js:{line}:{column}: {message}"))), "{source}");
     }
     // The app's own reference error names the `vc` object; the same text a script threw does not.
-    run(&mut s, "app.activeDocument;").unwrap_err();
+    run(&mut s, "new BridgeTalk();").unwrap_err();
     assert!(s.script_report().unwrap()["message"].as_str().unwrap().contains("`vc`"));
     assert_eq!(s.script_report().unwrap()["messageOrigin"], "built-in");
     // An error in code `eval` compiled keeps where its message came from.
@@ -326,8 +328,45 @@ fn a_js_script_reads_ecmascript_2015_and_a_jsx_script_does_not() {
     assert_eq!(modern["log"], json!([2]), "{modern}");
     let legacy = s.execute("script.run", &path(&write("third.jsx", "#targetengine kept\nvc.log(k2);\nconst c = 1;")));
     assert!(legacy.unwrap_err().to_string().contains("SyntaxError"));
-    let legacy = s.execute("script.run", &path(&write("fourth.jsx", "#targetengine kept\nvc.log(k2 + kept);"))).unwrap();
-    assert_eq!(legacy["log"], json!([3]), "{legacy}");
+    let fourth = "#targetengine kept\nvc.log(k2 + kept);\ntry { eval('let x = 1'); } catch (e) { vc.log(e.name); }";
+    let legacy = s.execute("script.run", &path(&write("fourth.jsx", fourth))).unwrap();
+    assert_eq!(legacy["log"], json!([3, "SyntaxError"]), "{legacy}");
+    // `for`-`of` and destructuring, in a new engine and in one a `.jsx` script made.
+    let loops = "var s = 0;\nfor (const [a, { b = 1 }] of [[1, {}], [2, { b: 3 }]]) s += a + b;\nvar { p, q: [r] } = { p: 4, q: [5] };\nvc.log(s);\nvc.log(p + r);\nvc.log(typeof Symbol);";
+    let r = s.execute("script.run", &path(&write("loops.js", loops))).unwrap();
+    assert_eq!(r["log"], json!([7, 9, "function"]), "{r}");
+    let kept = s
+        .execute("script.run", &path(&write("fifth.js", "#targetengine kept\nfor (const [i, ...j] of [[kept, 'x', 'y']]) vc.log(i + j.join(''));")))
+        .unwrap();
+    assert_eq!(kept["log"], json!(["1xy"]), "{kept}");
+    let e = s.execute("script.run", &path(&write("pattern.jsx", "var [a] = [1];"))).unwrap_err().to_string();
+    assert!(e.contains("SyntaxError"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_js_script_reads_object_literal_extensions_and_function_names_and_a_jsx_script_does_not() {
+    let dir = fresh_folder("es2015-objects");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let mut s = two_docs();
+    let path = |p: &str| json!({"path": p});
+    let modern = "var k = 'b';\nvar a = 1;\nvar o = { a, [k + 1]: 2, m() { return 3; }, f: () => 4 };\n\
+                  vc.log(o.a + o.b1 + o.m() + o.f());\nvc.log(o.m.name + ',' + o.f.name + ',' + o.f.bind().name + ',' + Math.max.name);\n";
+    let r = s.execute("script.run", &path(&write("objects.js", modern))).unwrap();
+    assert_eq!(r["log"], json!([10, "m,f,bound f,max"]), "{r}");
+    for (name, text) in [("short.jsx", "var a = 1; var o = { a };"), ("computed.jsx", "var o = { ['b']: 1 };"), ("method.jsx", "var o = { m() {} };")]
+    {
+        let e = s.execute("script.run", &path(&write(name, text))).unwrap_err().to_string();
+        assert!(e.contains("SyntaxError"), "{name}: {e}");
+    }
+    let legacy = s.execute("script.run", &path(&write("names.jsx", "var f = function () {};\nvc.log(f.hasOwnProperty('name'));"))).unwrap();
+    assert_eq!(legacy["log"], json!([false]), "{legacy}");
+    // Script text given without a file keeps the ExtendScript language.
+    assert!(run(&mut s, "var a = 1; var o = { a };").unwrap_err().to_string().contains("SyntaxError"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -351,6 +390,90 @@ fn a_js_script_reads_optional_chains_and_coalescing_and_a_jsx_script_does_not() 
     }
     // Script text given without a file keeps the ExtendScript language.
     assert!(run(&mut s, "vc.log(null ?? 1);").unwrap_err().to_string().contains("SyntaxError"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_js_script_runs_generators_and_a_jsx_script_does_not_read_them() {
+    let dir = fresh_folder("generators");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let mut s = two_docs();
+    let path = |p: &str| json!({"path": p});
+    let source = "function* ids(n) { for (let i = 0; i < n; i++) yield `id${i}`; }\n\
+                  function* all() { yield* ids(2); yield* [vc.document ? 'doc' : 'none']; return 'end'; }\n\
+                  const it = all(); let s;\nwhile (!(s = it.next()).done) vc.log(s.value);\nvc.log(s.value);\n";
+    let r = s.execute("script.run", &path(&write("gen.js", source))).unwrap();
+    assert_eq!(r["log"], json!(["id0", "id1", "doc", "end"]), "{r}");
+    let e = s.execute("script.run", &path(&write("gen.jsx", "function* g() {}"))).unwrap_err().to_string();
+    assert!(e.contains("SyntaxError"), "{e}");
+    // `yield` stays a name in a `.jsx` script.
+    let r = s.execute("script.run", &path(&write("name.jsx", "var yield = 4; vc.log(yield);"))).unwrap();
+    assert_eq!(r["log"], json!([4]), "{r}");
+    // An engine a `.jsx` run made has no generator built-ins for a later `.js` run.
+    s.execute("script.run", &path(&write("keep.jsx", "#targetengine genkept\nvar a = 1;"))).unwrap();
+    let e = s.execute("script.run", &path(&write("keep.js", "#targetengine genkept\nfunction* g() {}\ng();"))).unwrap_err().to_string();
+    assert!(e.contains("TypeError"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn every_script_reads_e4x_and_has_the_xml_objects() {
+    let dir = fresh_folder("e4x");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let mut s = two_docs();
+    let path = |p: &str| json!({"path": p});
+    // Script text: literals, selectors, for each and the four constructors.
+    let text = "var x = <list><item id=\"a\">1</item><item id=\"b\">2</item></list>;\n\
+                vc.log(x.item.length() + ' ' + x.item.(@id == 'b').toString() + ' ' + x..item[0].@id);\n\
+                var sum = 0; for each (var i in x.item) sum += Number(i); vc.log(sum);\n\
+                vc.log(new XML('<a><b/></a>').b.length() + new XMLList('<c/><c/>').length());\n\
+                vc.log(new Namespace('p', 'urn:p').prefix + ' ' + new QName('urn:q', 'n').localName + ' ' + isXMLName('ok'));\n\
+                vc.log(typeof setDefaultXMLNamespace + ' ' + (1 < 2));\n";
+    let r = run(&mut s, text).unwrap();
+    assert_eq!(r["log"], json!(["2 2 a", 3, 3, "p n true", "function true"]), "{r}");
+    // A .js file, a file it includes, eval, Function and $.evalFile read XML as well.
+    write("lib.jsxinc", "var fromLib = <lib n=\"7\"/>.@n.toString();\n");
+    write("more.jsx", "<m>{fromLib}</m>.toString();\n");
+    let modern = "#include \"lib.jsxinc\"\nlet tag = <t>{fromLib}</t>;\nvc.log(tag.toString());\n\
+                  vc.log(eval('<e>5</e>').toString());\nvc.log(new Function('return <f>6</f>.toString()')());\n\
+                  vc.log($.evalFile(File($.fileName).parent + '/more.jsx'));\n";
+    let r = s.execute("script.run", &path(&write("modern.js", modern))).unwrap();
+    assert_eq!(r["log"], json!(["7", "5", "6", "7"]), "{r}");
+    // A named engine first made by a .js run gives a later .jsx run the XML objects too.
+    s.execute("script.run", &path(&write("first.js", "#targetengine xmlkept\nlet k = 1;"))).unwrap();
+    let later = s.execute("script.run", &path(&write("second.jsx", "#targetengine xmlkept\nvc.log(XML('<k>2</k>').toString());"))).unwrap();
+    assert_eq!(later["log"], json!(["2"]), "{later}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_js_script_defines_classes_and_a_jsx_script_cannot() {
+    let dir = fresh_folder("es2015-classes");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let mut s = two_docs();
+    let path = |p: &str| json!({"path": p});
+    let modern = "class Shape { constructor(n) { this.n = n; } sides() { return this.n; } }\n\
+                  class Square extends Shape { constructor() { super(4); } sides() { return super.sides() * 10; } }\n\
+                  vc.log(new Square().sides());\nvc.log(eval('class E {} typeof E'));\n";
+    let r = s.execute("script.run", &path(&write("shapes.js", modern))).unwrap();
+    assert_eq!(r["log"], json!([40, "function"]), "{r}");
+    for (name, text) in [("legacy.jsx", "class A {}"), ("object.jsx", "var o = { m() {} };")] {
+        let e = s.execute("script.run", &path(&write(name, text))).unwrap_err().to_string();
+        assert!(e.contains("SyntaxError"), "{name}: {e}");
+    }
+    assert!(run(&mut s, "var C = class {};").unwrap_err().to_string().contains("SyntaxError"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1245,6 +1368,54 @@ fn a_person_can_let_a_growing_run_go_on_or_stop_it() {
     assert!(!s.script_waiting());
     assert!(s.script_pump().unwrap().is_err());
     TEST_GROWTH.with(|g| g.set(None));
+    assert_eq!(state(&s), before);
+}
+
+#[test]
+fn point_changes_written_as_the_script_ends_wait_for_the_growth_answer() {
+    // The point change waits in the object model until the script ends.
+    let source = "app.activeDocument.pathItems[0].pathPoints[0].anchor = [3, -4];";
+    let mut s = two_docs();
+    let start = s.documents()[1].doc.clone();
+    assert_eq!(run(&mut s, source).unwrap()["ok"], true);
+    let added = start.retained_bytes_each(&s.documents()[1].doc).1 as u64;
+    assert!(added >= 3, "{added}");
+    // The change goes past this allowance and stays within twice it.
+    TEST_GROWTH_BYTES.with(|g| g.set(Some(added * 2 / 3)));
+    let run_to_the_question = |s: &mut Session| {
+        s.script_frames = true;
+        run(s, source).unwrap();
+        for _ in 0..1_000 {
+            if s.script_waiting() {
+                break;
+            }
+            assert!(s.script_pump().is_none());
+        }
+        assert!(s.script_waiting());
+        assert!(s.script_pump().is_none());
+        assert!(s.script_running());
+    };
+    let mut s = two_docs();
+    let before = state(&s);
+    let undo = s.documents()[1].history.undo.len();
+    run_to_the_question(&mut s);
+    assert_eq!(state(&s), before);
+    s.script_continue();
+    assert!(!s.script_waiting());
+    let done = s.script_pump().expect("the run ends once it may go on");
+    assert_eq!(done.unwrap()["ok"], true);
+    assert_eq!(s.documents()[1].history.undo.len(), undo + 1);
+    assert_ne!(state(&s), before);
+
+    let mut s = two_docs();
+    let before = state(&s);
+    run_to_the_question(&mut s);
+    assert_eq!(s.execute("script.stop", &json!({})).unwrap()["stopped"], true);
+    let ended = s.script_pump().expect("a stopped run ends");
+    TEST_GROWTH_BYTES.with(|g| g.set(None));
+    assert!(ended.is_err());
+    assert_eq!(s.script_report().unwrap()["kind"], "stopped");
+    assert!(!s.script_running());
     assert_eq!(state(&s), before);
 }
 

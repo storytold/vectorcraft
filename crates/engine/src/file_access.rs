@@ -207,9 +207,16 @@ pub fn unconfined<T>(f: impl FnOnce() -> T) -> T {
     with_gate_reads_exempt(true, || with_scope(Some(Scope::Unconfined), f))
 }
 
+/// Run `f`, a read of a file in one of the app's own folders, with reads exempt from the gate of
+/// the script command this thread runs. Unlike [`unconfined`], the roots in force still apply.
+pub(crate) fn app_folder_read<T>(f: impl FnOnce() -> T) -> T {
+    with_gate_reads_exempt(true, f)
+}
+
 thread_local! {
     /// Are reads on this thread exempt from the gate of the script command it runs? Only inside an
-    /// [`unconfined`] entered after the gate was put in force ([`with_script_gate`]).
+    /// [`unconfined`] or an [`app_folder_read`] entered after the gate was put in force
+    /// ([`with_script_gate`]).
     static GATE_READS_EXEMPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -227,6 +234,14 @@ fn with_gate_reads_exempt<T>(exempt: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// `scope`, or for a thread without one, the `process` roots in force now (none: unconfined).
+fn resolved(scope: Option<Scope>, process: Option<&Arc<AutomationRoots>>) -> Scope {
+    scope.unwrap_or_else(|| match process {
+        Some(r) => Scope::Confined(r.clone()),
+        None => Scope::Unconfined,
+    })
+}
+
 /// This thread's scope, with the gate of the script command it runs, to carry to work it hands to
 /// another thread ([`ScopeHandle::run`]).
 #[derive(Clone, Debug)]
@@ -236,6 +251,15 @@ impl ScopeHandle {
     /// The scope of the calling thread.
     pub fn capture() -> Self {
         Self(SCOPE.with(|s| s.borrow().clone()), GATE.with(|g| g.borrow().clone()), GATE_READS_EXEMPT.with(std::cell::Cell::get))
+    }
+
+    /// [`ScopeHandle::capture`], except that a thread with no scope of its own takes the process's
+    /// roots as they are now ([`confine_process`]): work captured before the process is confined
+    /// stays unconfined on the thread that runs it, as it would have been had it run on the calling
+    /// thread at once.
+    pub fn capture_now() -> Self {
+        let scope = resolved(SCOPE.with(|s| s.borrow().clone()), PROCESS.get());
+        Self(Some(scope), GATE.with(|g| g.borrow().clone()), GATE_READS_EXEMPT.with(std::cell::Cell::get))
     }
 
     /// Run `f` in the captured scope.
@@ -338,7 +362,8 @@ impl ScriptGate {
         ScriptGate { also: Some(also), ..self.clone() }
     }
 
-    fn check(&self, path: &str, access: Access) -> Result<(), String> {
+    /// May `path` be read (or written) through this gate?
+    pub(crate) fn check(&self, path: &str, access: Access) -> Result<(), String> {
         if let Some(also) = &self.also {
             also.check(path, access)?;
         }
@@ -690,6 +715,15 @@ impl ScriptScope {
 
     /// The real path of the file at `path` and its first `max` bytes, at most.
     pub(crate) fn read(&self, path: &Path, max: usize) -> Result<(PathBuf, Vec<u8>), ScriptRead> {
+        match self.read_unless(path, max, |_| false)? {
+            (real, Some(bytes)) => Ok((real, bytes)),
+            (_, None) => Err(ScriptRead::Failed("the file was not read".to_string())),
+        }
+    }
+
+    /// [`ScriptScope::read`], except that a file whose real path `known` accepts is not opened:
+    /// → its real path and no bytes.
+    pub(crate) fn read_unless(&self, path: &Path, max: usize, known: impl Fn(&Path) -> bool) -> Result<(PathBuf, Option<Vec<u8>>), ScriptRead> {
         use std::io::Read;
         if self.is_empty() || Self::refused_by_name(path) || check_read(&path.to_string_lossy()).is_err() {
             return Err(ScriptRead::Refused);
@@ -704,6 +738,9 @@ impl ScriptScope {
         };
         if !self.allows(&real) {
             return Err(ScriptRead::Refused);
+        }
+        if known(&real) {
+            return Ok((real, None));
         }
         let file = std::fs::File::open(&real).map_err(|e| ScriptRead::Failed(e.to_string()))?;
         let meta = file.metadata().map_err(|e| ScriptRead::Failed(e.to_string()))?;
@@ -722,7 +759,7 @@ impl ScriptScope {
         if std::fs::canonicalize(path).ok().as_ref() != Some(&real) {
             return Err(ScriptRead::Refused);
         }
-        Ok((real, bytes))
+        Ok((real, Some(bytes)))
     }
 
     /// The first granted folder, as people read it (`None` for a script given as text).
@@ -939,6 +976,21 @@ mod tests {
 
     fn s(p: PathBuf) -> String {
         p.to_string_lossy().into_owned()
+    }
+
+    /// A file the caller already has is not opened: its size is not checked and no byte is read.
+    #[test]
+    fn a_known_script_file_is_not_read_again() {
+        let (base, _) = folders("known");
+        std::fs::write(base.join("in/big.js"), "x".repeat(64)).unwrap();
+        let scope = ScriptScope::of_folder(&base.join("in"));
+        let path = base.join("in/big.js");
+        assert_eq!(scope.read(&path, 16).map(|(_, b)| b.len()), Err(ScriptRead::TooLarge));
+        let real = std::fs::canonicalize(&path).unwrap();
+        assert_eq!(scope.read_unless(&path, 16, |r| r == real), Ok((real.clone(), None)));
+        assert_eq!(scope.read_unless(&path, 64, |_| false).map(|(_, b)| b.map(|b| b.len())), Ok(Some(64)));
+        assert_eq!(scope.read_unless(&base.join("outside/secret.svg"), 64, |_| true), Err(ScriptRead::Refused));
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// The roots both grant: the deeper of two nested roots, nothing for roots apart, and a kind
@@ -1324,6 +1376,24 @@ mod tests {
         assert!(r.is_err());
         assert_eq!(check_read(&outside), Ok(()), "restored after a panic");
         assert_eq!(confine(None, || check_read(&outside)), Ok(()));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Work captured with [`ScopeHandle::capture_now`] before the process is confined stays
+    /// unconfined when it runs after; work captured with [`ScopeHandle::capture`] is confined then.
+    #[test]
+    fn a_scope_captured_now_stays_unconfined_after_the_process_is_confined() {
+        if !crate::tests::in_own_process("file_access::tests::a_scope_captured_now_stays_unconfined_after_the_process_is_confined") {
+            return;
+        }
+        let (base, roots) = folders("captured-process");
+        let outside = s(base.join("outside/secret.svg"));
+        let (now, plain) = std::thread::spawn(|| (ScopeHandle::capture_now(), ScopeHandle::capture())).join().unwrap();
+        assert!(confine_process(roots));
+        assert_eq!(now.run(|| check_read(&outside)), Ok(()), "captured now, before the process was confined");
+        assert!(plain.run(|| check_read(&outside)).is_err(), "captured plainly, run after the process was confined");
+        let later = std::thread::spawn(ScopeHandle::capture_now).join().unwrap();
+        assert!(later.run(|| check_read(&outside)).is_err(), "captured now, after the process was confined");
         let _ = std::fs::remove_dir_all(base);
     }
 

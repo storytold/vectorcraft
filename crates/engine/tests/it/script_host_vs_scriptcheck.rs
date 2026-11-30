@@ -2,8 +2,8 @@
 //! the tables below, and each name that reaches outside the document has the `outside` id
 //! `script.check` (`vectorcraft-scriptcheck`) gives it. The names are read from a run: the own
 //! properties of the global object, of each object or function it holds and of each function's
-//! `prototype`, with a setter listed again as `name=`. The names a plain `vectorcraft_js::Realm` also
-//! has are the language's, which reach files and other apps only through the host; `eval` and
+//! `prototype`, with a setter listed again as `name=`. The names a plain `vectorcraft_js::Realm` with
+//! E4X also has are the language's, which reach files and other apps only through the host; `eval` and
 //! `Function` still have rows, since they run code the checker can't read. A name the host adds
 //! without a row fails the test.
 
@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 
 use serde_json::json;
 use vectorcraft_engine::Session;
-use vectorcraft_js::{DirectiveName, JsValue, Realm};
+use vectorcraft_js::{DirectiveName, JsValue, Options, Realm};
 use vectorcraft_scriptcheck::{Limits, check};
 
 /// The names that reach outside the document: each with a script that uses it and the `outside` id
@@ -37,18 +37,25 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
     ("Folder.prototype.remove", "var d = new Folder(p); d.remove();", "filesWritten"),
     ("Folder.prototype.rename", "var d = new Folder(p); d.rename(q);", "filesWritten"),
     ("Folder.prototype.execute", "var d = new Folder(p); d.execute();", "filesOpened"),
+    ("Document.prototype.exportVariables", "app.activeDocument.exportVariables(f);", "filesWritten"),
+    ("ExternalObject", "var lib = new ExternalObject(n);", "nativeCode"),
 ];
 
 /// The names the host adds that stay inside the document and the run, by the object that has them.
-/// Reading a file or a folder, a file dialog and a message to the person do not change anything
-/// outside it.
+/// Reading a file or a folder, a file dialog, a message to the person and a ScriptUI dialog do not
+/// change anything outside it. The document model (`app`, its classes and the enumerations) acts on
+/// the open documents; `Document.saveAs` and `close` throw "not available yet".
 const INSIDE: &[(&str, &str)] = &[
-    ("", "$ File Folder UnitValue alert confirm localize prompt toSource"),
-    ("Object.prototype.", "toSource"),
+    ("", "$ File Folder UnitValue Window alert confirm localize prompt toSource"),
+    ("Window.", "alert confirm length prompt prototype"),
+    ("Window.prototype.", "add addEventListener center close constructor findElement hide remove removeEventListener show"),
+    ("Object.prototype.", "reflect toSource"),
     ("UnitValue.", "baseUnit baseUnit= length prototype"),
     ("UnitValue.prototype.", "as baseUnit baseUnit= constructor convert toString type type= value value="),
     ("localize.", "length"),
     ("toSource.", "length"),
+    ("ExternalObject.", "length prototype search"),
+    ("ExternalObject.prototype.", "constructor terminate"),
     (
         "$.",
         "about appEncoding appEncoding= bp build buildDate colorPicker decimalPoint engineName error fileName flags \
@@ -72,7 +79,245 @@ const INSIDE: &[(&str, &str)] = &[
         "absoluteURI alias changePath constructor created displayName error error= exists fsName fullName getFiles \
          getRelativeURI localizedName modified name parent path relativeURI resolve selectDlg toString",
     ),
+    (
+        "",
+        "activeDocument activeDocument= app Application BlendModes CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace \
+         DocumentPreset DocumentPresetType DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents \
+         Documents ElementPlacement Layer PageItem PageItems PathItem PathItems PathPoint PathPointSelection PathPoints PointType \
+         PolarityValues RulerUnits ScreenMode selection selection= StrokeCap StrokeJoin Tag Tags Transformation View Views \
+         ZOrderMethod",
+    ),
+    ("Application.", "prototype"),
+    (
+        "Application.prototype.",
+        "activeDocument activeDocument= beep beep= constructor coordinateSystem coordinateSystem= documents doScript \
+         executeMenuCommand getIsFileOpen loadAction loadAction= redo redraw selection selection= textFonts toString typename \
+         undo unloadAction unloadAction=",
+    ),
+    ("DocumentPreset.", "prototype"),
+    (
+        "DocumentPreset.prototype.",
+        "artboardLayout artboardLayout= artboardRowsOrCols artboardRowsOrCols= artboardSpacing artboardSpacing= colorMode \
+         colorMode= constructor documentBleedLink documentBleedLink= documentBleedOffsetRect documentBleedOffsetRect= height \
+         height= numArtboards numArtboards= previewMode previewMode= rasterResolution rasterResolution= title title= \
+         toString transparencyGrid transparencyGrid= typename units units= width width=",
+    ),
+    ("Documents.", "prototype"),
+    ("Documents.prototype.", "add addDocument constructor getByName index length parent toString typename"),
+    ("Document.", "prototype"),
+    (
+        "Document.prototype.",
+        "activeLayer activeLayer= artboards artboards= characterStyles close close= constructor convertCoordinate \
+         defaultFillColor defaultFillColor= defaultFillOverprint defaultFillOverprint= defaultFilled defaultFilled= \
+         defaultStrokeCap defaultStrokeCap= defaultStrokeColor defaultStrokeColor= defaultStrokeDashOffset \
+         defaultStrokeDashOffset= defaultStrokeDashes defaultStrokeDashes= defaultStrokeJoin defaultStrokeJoin= \
+         defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
+         defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace groupItems \
+         groupItems= height layers layers= name pageItems paragraphStyles parent pathItems rulerOrigin \
+         rulerOrigin= rulerUnits saveAs saveAs= scaleFactor selection selection= stories swatches swatches= \
+         symbols symbols= tags textFrames toString typename views width",
+    ),
+    ("Views.", "prototype"),
+    ("Views.prototype.", "constructor index length parent toString typename"),
+    ("View.", "prototype"),
+    ("View.prototype.", "bounds centerPoint centerPoint= constructor parent screenMode screenMode= toString typename zoom zoom="),
+    ("Layer.", "prototype"),
+    ("Layer.prototype.", "constructor name toString typename"),
+    ("PageItems.", "prototype"),
+    ("PageItems.prototype.", "constructor getByName index length parent removeAll toString typename"),
+    ("PageItem.", "prototype"),
+    (
+        "PageItem.prototype.",
+        "artworkKnockout artworkKnockout= blendingMode blendingMode= bringInPerspective bringInPerspective= constructor \
+         controlBounds duplicate editable geometricBounds height height= hidden hidden= isIsolated isIsolated= layer layer= \
+         left left= locked locked= move name name= note note= opacity opacity= parent pixelAligned pixelAligned= position \
+         position= remove resize resize= rotate rotate= selected selected= sliced sliced= tags toString top top= transform \
+         transform= translate translate= typename uRL uRL= uuid uuid= visibilityVariable visibilityVariable= visibleBounds \
+         width width= wrapInside wrapInside= wrapOffset wrapOffset= wrapped wrapped= zOrder zOrderPosition",
+    ),
+    ("PathItems.", "prototype"),
+    ("PathItems.prototype.", "add constructor ellipse getByName index length parent polygon rectangle removeAll roundedRectangle star typename"),
+    ("PathItem.", "prototype"),
+    (
+        "PathItem.prototype.",
+        "area clipping closed closed= constructor evenodd evenodd= fillColor fillColor= fillOverprint fillOverprint= filled \
+         filled= guides guides= length pathPoints polarity polarity= resize resolution resolution= rotate selectedPathPoints \
+         setEntirePath strokeCap strokeCap= strokeColor strokeColor= strokeDashOffset strokeDashOffset= \
+         strokeDashes strokeDashes= strokeJoin strokeJoin= strokeMiterLimit strokeMiterLimit= strokeOverprint strokeOverprint= \
+         strokeWidth strokeWidth= stroked stroked= translate",
+    ),
+    ("PathPoints.", "prototype"),
+    ("PathPoints.prototype.", "add constructor index length parent removeAll typename"),
+    ("PathPoint.", "prototype"),
+    (
+        "PathPoint.prototype.",
+        "anchor anchor= constructor leftDirection leftDirection= parent pointType pointType= remove rightDirection \
+         rightDirection= selected selected= typename",
+    ),
+    ("Tags.", "prototype"),
+    ("Tags.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Tag.", "prototype"),
+    ("Tag.prototype.", "constructor name name= parent remove typename value value="),
+    (
+        "BlendModes.",
+        "COLORBLEND COLORBURN COLORDODGE DARKEN DIFFERENCE EXCLUSION HARDLIGHT HUE LIGHTEN LUMINOSITY MULTIPLY NORMAL \
+         OVERLAY SATURATIONBLEND SCREEN SOFTLIGHT",
+    ),
+    ("CoordinateSystem.", "ARTBOARDCOORDINATESYSTEM DOCUMENTCOORDINATESYSTEM"),
+    ("DocumentArtboardLayout.", "Column GridByCol GridByRow RLGridByCol RLGridByRow RLRow Row"),
+    ("DocumentColorSpace.", "CMYK RGB"),
+    ("DocumentPresetType.", "BasicCMYK BasicRGB Mobile Print Video Web"),
+    ("DocumentPreviewMode.", "DefaultPreview OverprintPreview PixelPreview"),
+    ("DocumentRasterResolution.", "HighResolution MediumResolution ScreenResolution"),
+    (
+        "DocumentTransparencyGrid.",
+        "TransparencyGridBlue TransparencyGridDark TransparencyGridGreen TransparencyGridLight TransparencyGridMedium \
+         TransparencyGridNone TransparencyGridOrange TransparencyGridPurple TransparencyGridRed",
+    ),
+    ("ElementPlacement.", "INSIDE PLACEAFTER PLACEATBEGINNING PLACEATEND PLACEBEFORE"),
+    ("PathPointSelection.", "ANCHORPOINT LEFTDIRECTION LEFTRIGHTPOINT NOSELECTION RIGHTDIRECTION"),
+    ("PointType.", "CORNER SMOOTH"),
+    ("PolarityValues.", "NEGATIVE POSITIVE"),
+    ("RulerUnits.", "Centimeters Inches Millimeters Picas Pixels Points Qs Unknown"),
+    ("ScreenMode.", "DESKTOP FULLSCREEN MULTIWINDOW"),
+    ("StrokeCap.", "BUTTENDCAP PROJECTINGENDCAP ROUNDENDCAP"),
+    ("StrokeJoin.", "BEVELENDJOIN MITERENDJOIN ROUNDENDJOIN"),
+    ("Transformation.", "BOTTOM BOTTOMLEFT BOTTOMRIGHT CENTER DOCUMENTORIGIN LEFT RIGHT TOP TOPLEFT TOPRIGHT"),
+    ("ZOrderMethod.", "BRINGFORWARD BRINGTOFRONT SENDBACKWARD SENDTOBACK"),
+    (
+        "",
+        "CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
+         ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextFont TextFonts TextFrame \
+         TextFrames TextOrientation TextRange TextType Words",
+    ),
+    ("TextFrames.", "prototype"),
+    ("TextFrames.prototype.", "add areaText constructor getByName index length parent pathText pointText removeAll typename"),
+    ("TextFrame.", "prototype"),
+    (
+        "TextFrame.prototype.",
+        "anchor anchor= antialias antialias= characters columnCount columnCount= columnGutter columnGutter= constructor \
+         contents contents= convertAreaObjectToPointObject convertPointObjectToAreaObject createOutline endTValue endTValue= \
+         insertionPoints insertionPoints= kind lines lines= matrix matrix= nextFrame nextFrame= opticalAlignment \
+         opticalAlignment= orientation orientation= paragraphs previousFrame previousFrame= rowCount rowCount= rowGutter \
+         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textRanges= textSelection \
+         textSelection= words",
+    ),
+    ("TextRange.", "prototype"),
+    (
+        "TextRange.prototype.",
+        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes characterOffset \
+         characterOffset= characterStyles characters constructor contents contents= deSelect deSelect= \
+         duplicate duplicate= end end= firstLineIndent firstLineIndent= getLocalCharOverridesJSON getLocalCharOverridesJSON= \
+         getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength horizontalScale \
+         horizontalScale= insertionPoints insertionPoints= justification justification= kerning kerning= leading leading= \
+         leftIndent leftIndent= length length= lines lines= move move= paragraphAttributes paragraphStyles \
+         paragraphs parent remove rightIndent rightIndent= rotation rotation= select select= size size= spaceAfter spaceAfter= \
+         spaceBefore spaceBefore= start start= story strikeThrough strikeThrough= textFont textFont= textRanges \
+         textRanges= textSelection textSelection= tracking tracking= typename underline underline= verticalScale \
+         verticalScale= words",
+    ),
+    ("Characters.", "prototype"),
+    ("Characters.prototype.", "add addBefore constructor length parent typename"),
+    ("Words.", "prototype"),
+    ("Words.prototype.", "add addBefore constructor length parent typename"),
+    ("Paragraphs.", "prototype"),
+    ("Paragraphs.prototype.", "add addBefore constructor length parent typename"),
+    ("CharacterAttributes.", "prototype"),
+    (
+        "CharacterAttributes.prototype.",
+        "autoLeading autoLeading= baselineShift baselineShift= constructor horizontalScale horizontalScale= leading leading= \
+         rotation rotation= size size= strikeThrough strikeThrough= textFont textFont= tracking tracking= typename underline \
+         underline= verticalScale verticalScale=",
+    ),
+    ("ParagraphAttributes.", "prototype"),
+    (
+        "ParagraphAttributes.prototype.",
+        "constructor firstLineIndent firstLineIndent= justification justification= leftIndent leftIndent= rightIndent \
+         rightIndent= spaceAfter spaceAfter= spaceBefore spaceBefore= typename",
+    ),
+    ("CharacterStyles.", "prototype"),
+    ("CharacterStyles.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("CharacterStyle.", "prototype"),
+    ("CharacterStyle.prototype.", "applyTo characterAttributes constructor name name= parent remove typename"),
+    ("CharacterStyleAttributes.", "prototype"),
+    (
+        "CharacterStyleAttributes.prototype.",
+        "autoLeading autoLeading= baselineShift baselineShift= constructor horizontalScale horizontalScale= leading leading= \
+         rotation rotation= size size= strikeThrough strikeThrough= textFont textFont= tracking tracking= typename underline \
+         underline= verticalScale verticalScale=",
+    ),
+    ("ParagraphStyles.", "prototype"),
+    ("ParagraphStyles.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("ParagraphStyle.", "prototype"),
+    (
+        "ParagraphStyle.prototype.",
+        "applyTo characterAttributes characterAttributes= constructor name name= paragraphAttributes parent remove typename",
+    ),
+    ("ParagraphStyleAttributes.", "prototype"),
+    (
+        "ParagraphStyleAttributes.prototype.",
+        "constructor firstLineIndent firstLineIndent= justification justification= leftIndent leftIndent= rightIndent \
+         rightIndent= spaceAfter spaceAfter= spaceBefore spaceBefore= typename",
+    ),
+    ("TextFonts.", "prototype"),
+    ("TextFonts.prototype.", "constructor getByName index length parent typename"),
+    ("TextFont.", "prototype"),
+    ("TextFont.prototype.", "constructor family name parent style typename"),
+    ("Justification.", "CENTER FULLJUSTIFY FULLJUSTIFYLASTLINECENTER FULLJUSTIFYLASTLINELEFT FULLJUSTIFYLASTLINERIGHT LEFT RIGHT"),
+    ("TextOrientation.", "HORIZONTAL VERTICAL"),
+    ("TextType.", "AREATEXT PATHTEXT POINTTEXT"),
+    ("", "Stories Story StoryCharacters StoryParagraphs StoryRange StoryWords"),
+    ("Stories.", "prototype"),
+    ("Stories.prototype.", "constructor index length parent typename"),
+    ("Story.", "prototype"),
+    (
+        "Story.prototype.",
+        "characters constructor insertionPoints insertionPoints= length lines lines= paragraphs parent textFrames textRange \
+         textRanges textRanges= textSelection textSelection= typename words",
+    ),
+    ("StoryRange.", "prototype"),
+    (
+        "StoryRange.prototype.",
+        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes \
+         characterAttributes= characterOffset characterOffset= characterStyles characterStyles= characters constructor \
+         contents contents= deSelect deSelect= duplicate duplicate= end end= getLocalCharOverridesJSON \
+         getLocalCharOverridesJSON= getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength \
+         getTextRunLength= horizontalScale horizontalScale= insertionPoints insertionPoints= kerning kerning= leading leading= \
+         length length= lines lines= move move= paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
+         paragraphs parent remove rotation rotation= select select= size size= start start= story strikeThrough \
+         strikeThrough= textFont textFont= textRanges textRanges= textSelection textSelection= tracking tracking= typename \
+         underline underline= verticalScale verticalScale= words",
+    ),
+    ("StoryCharacters.", "prototype"),
+    ("StoryCharacters.prototype.", "constructor length parent typename"),
+    ("StoryWords.", "prototype"),
+    ("StoryWords.prototype.", "constructor length parent typename"),
+    ("StoryParagraphs.", "prototype"),
+    ("StoryParagraphs.prototype.", "constructor length parent typename"),
+    // Variables and data sets. `importVariables` reads the library file it is given. `PageItem`'s
+    // `visibilityVariable` is in its row above.
+    ("", "Dataset Datasets Variable VariableKind Variables"),
+    ("VariableKind.", "GRAPH IMAGE TEXTUAL Unknown VISIBILITY"),
+    ("Variables.", "prototype"),
+    ("Variables.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Variable.", "prototype"),
+    ("Variable.prototype.", "constructor kind kind= name name= pageItems parent remove typename"),
+    ("Datasets.", "prototype"),
+    ("Datasets.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Dataset.", "prototype"),
+    ("Dataset.prototype.", "constructor display name name= parent remove typename update"),
+    ("Document.prototype.", "activeDataset activeDataset= dataSets importVariables variables variablesLocked variablesLocked="),
+    ("GraphItem.prototype.", "contentVariable contentVariable="),
+    ("PlacedItem.prototype.", "contentVariable contentVariable="),
+    ("RasterItem.prototype.", "contentVariable contentVariable="),
+    ("TextFrame.prototype.", "contentVariable contentVariable="),
 ];
+
+/// The classes the host adds with nothing but a prototype and its constructor: the page item types
+/// other than `PathItem`, and the color classes.
+const BARE_CLASSES: &str = "BlendItem CMYKColor CompoundPathItem EnvelopeItem GradientColor GraphItem GrayColor GroupItem \
+     IntertwineItem LabColor MeshItem NoColor PatternColor PlacedDocumentItem PlacedItem RGBColor RasterItem RepeatItem SpotColor \
+     SymbolItem cmykColor";
 
 /// The name the checker does not read, which also stands for its members: `vc` is VectorCraft's
 /// own API, and what `vc.run` does depends on the command it runs.
@@ -93,6 +338,9 @@ const LIST: &str = r#"(function () {
     var globals = Object.getOwnPropertyNames(g);
     add(g, "");
     for (var i = 0; i < globals.length; i++) {
+        // A global with a getter, such as `activeDocument`, is not read: it throws with no document open.
+        var gd = Object.getOwnPropertyDescriptor(g, globals[i]);
+        if (gd && gd.get) continue;
         var v = g[globals[i]];
         if (v !== null && (typeof v == "object" || typeof v == "function")) {
             add(v, globals[i] + ".");
@@ -110,9 +358,9 @@ fn host_names() -> BTreeSet<String> {
     text.lines().map(str::to_string).collect()
 }
 
-/// The names a plain JavaScript engine has.
+/// The names a plain JavaScript engine with E4X has.
 fn language_names() -> BTreeSet<String> {
-    match Realm::new().run(LIST) {
+    match Realm::with_options(Options { e4x: true, ..Options::default() }, vectorcraft_js::Limits::default()).run(LIST) {
         Ok(JsValue::String(text)) => text.lines().map(str::to_string).collect(),
         other => panic!("no list: {other:?}"),
     }
@@ -120,7 +368,8 @@ fn language_names() -> BTreeSet<String> {
 
 fn table_names() -> BTreeSet<String> {
     let inside = INSIDE.iter().flat_map(|(prefix, names)| names.split_whitespace().map(move |n| format!("{prefix}{n}")));
-    OUTSIDE.iter().map(|(n, ..)| n.to_string()).chain(inside).chain([NOT_CHECKED.to_string()]).collect()
+    let bare = BARE_CLASSES.split_whitespace().flat_map(|c| [c.to_string(), format!("{c}.prototype"), format!("{c}.prototype.constructor")]);
+    OUTSIDE.iter().map(|(n, ..)| n.to_string()).chain(inside).chain(bare).chain([NOT_CHECKED.to_string()]).collect()
 }
 
 #[test]

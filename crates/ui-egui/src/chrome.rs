@@ -6,11 +6,11 @@ use std::cell::RefCell;
 use craft::behavior::IconId;
 use craft::menu::MenuBarUi;
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
-use craft::ui::contract::{Bind, BodyCx, Props, Show, ShowContainer};
+use craft::ui::contract::{Bind, BodyCx, Gap, Props, Show, ShowContainer};
 use craft::ui::display::Picture;
 use craft::ui::layout_components::Row;
 use craft::ui::primitives::IconSpec;
-use craft::ui::runtime::windows::WindowHost;
+use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::shell::{Frame, Title, TitleBar};
 use craft::ui::style::{SurfaceKind, Variant};
 use egui::Ui;
@@ -114,17 +114,20 @@ fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
 }
 
 /// The end of the bar: each ranked control in a row of its own, which the fitted title bar gives up whole, lowest rank
-/// first, before the menus narrow.
+/// first, before the menus narrow. The controls are `space.gap.item` apart, the gap between neighboring controls in a
+/// bar.
 fn trailing(ui: &mut Ui, app: &mut VectorcraftApp) {
     let safe = vectorcraft_plugins::safe_mode::active();
-    for t in Trailing::SHOWN.into_iter().filter(|t| safe || *t != Trailing::Safe) {
-        match t.rank() {
-            Some(rank) => {
-                Row::new().fit_rank(rank).show(ui, |ui, _| t.show(app, ui));
+    Row::new().gap(Gap::Item).show(ui, |ui, _| {
+        for t in Trailing::SHOWN.into_iter().filter(|t| safe || *t != Trailing::Safe) {
+            match t.rank() {
+                Some(rank) => {
+                    Row::new().fit_rank(rank).show(ui, |ui, _| t.show(app, ui));
+                }
+                None => t.show(app, ui),
             }
-            None => t.show(app, ui),
         }
-    }
+    });
 }
 
 /// The application bar, the body of the shell's title bar: brand mark, Home and menus, then Discord,
@@ -137,22 +140,37 @@ pub fn app_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut VectorcraftApp) {
     // Both closures need the app; the bar runs them one after the other.
     let start = |ui: &mut Ui, _: &mut BodyCx<'_>| leading(ui, &mut app.borrow_mut());
     let end = |ui: &mut Ui, _: &mut BodyCx<'_>| trailing(ui, &mut app.borrow_mut());
-    let _ = if titled {
-        TitleBar::new().surface(SurfaceKind::Background).show_titled(ui, Title::new(tl!("VectorCraft")), start, end)
+    // A nightly's window and Dock entry carry its own name, so they never read as the stable app's.
+    let title = if crate::os_window::stable_services_allowed() { tl!("VectorCraft") } else { crate::os_window::name() };
+    let out = if titled {
+        TitleBar::new().surface(SurfaceKind::Background).show_titled(ui, Title::new(title), start, end)
     } else {
         TitleBar::new().surface(SurfaceKind::Background).show_fitted(ui, start, end)
     };
+    // The title bar reports a caption Close click in its output and never acts on it. The window host sends the close,
+    // and a close of the main window goes through the app's close guard, so the unsaved-changes prompt runs as it does
+    // for an OS close.
+    if out.close_requested {
+        let ctx = ui.ctx().clone();
+        WindowHost::of(&ctx).act(ctx.viewport_id(), WindowAction::Close);
+    }
 }
 
 /// The OS window title: the active document's name suffixed with the app name (a `*` prefix
 /// marks unsaved changes, like the `*` in the document tabs), or just the app name with no
-/// document open; in Safe Mode, followed by "(Safe Mode)".
+/// document open; in Safe Mode, followed by "(Safe Mode)". The app name is the build's own
+/// ([`crate::os_window::name`]): a nightly's window is not the stable app's.
 pub fn window_title(app: &VectorcraftApp) -> String {
+    window_title_named(app, crate::os_window::name())
+}
+
+/// [`window_title`] with the app name given, so both channels' titles can be read in one build.
+fn window_title_named(app: &VectorcraftApp, app_name: &str) -> String {
     let title = app
         .session
         .active()
-        .map(|d| format!("{}{} \u{2014} VectorCraft", if d.is_dirty() { "*" } else { "" }, d.title()))
-        .unwrap_or_else(|| "VectorCraft".into());
+        .map(|d| format!("{}{} \u{2014} {app_name}", if d.is_dirty() { "*" } else { "" }, d.title()))
+        .unwrap_or_else(|| app_name.to_string());
     if vectorcraft_plugins::safe_mode::active() { format!("{title} ({})", tl!("Safe Mode")) } else { title }
 }
 
