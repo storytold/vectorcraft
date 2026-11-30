@@ -2240,6 +2240,53 @@ fn ai_variable_bindings_bind_the_objects_they_name() {
     assert!(!r.warnings.iter().any(|w| w.contains("variable library")), "{:?}", r.warnings);
 }
 
+/// A text variable bound to a story by the story's own XML id (`AI11_StoryUID` in the text object's
+/// `/StoryDictionary`, not the object's `AI10_ArtUID`) binds the type made from that story, also
+/// when the story is written twice, plainly and on `%_` lines, and leaves no note.
+#[test]
+fn a_text_variable_bound_to_its_story_binds_the_type() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let declare = |name: &str, id: &str| {
+        let docref = format!("/XMLUIDREF : ({id}) ;");
+        let attributes = [("trait", XmlValue::Str("textcontent")), ("varName", XmlValue::Unicode(name)), ("docRef", XmlValue::Raw(&docref))];
+        xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])
+    };
+    let declared = vec![declare("v_name", "story_x5F_1"), declare("v_number", "story_x5F_2")];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let with_story = |story: u32, uid: &str| {
+        text_object(story).replace(
+            "2 /TextAntialiasing ,",
+            &format!("/Dictionary :\n/XMLUID : ({uid}) ; (AI11_StoryUID) ,\n; /StoryDictionary ,\n2 /TextAntialiasing ,"),
+        )
+    };
+    // Each story is also written on `%_` lines, before the plain copy for one and after it for the
+    // other: the commented copy goes, and the story's id names the plain one.
+    let commented = |text: String| text.lines().map(|l| format!("%_{l}\n")).collect::<String>();
+    let spare = format!(
+        "{}{}{}{}{}{}",
+        commented(with_story(0, "story_x5F_1")),
+        with_story(0, "story_x5F_1"),
+        named("art_x5F_1"),
+        with_story(1, "story_x5F_2"),
+        named("art_x5F_2"),
+        commented(with_story(1, "story_x5F_2"))
+    );
+    let doc = text_document(&[("Name\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("23\r", 0, (8200.0, 8150.0), (0.0, 0.0), 0.0)]);
+    // A layer that shows and doesn't print, which the page doesn't draw: the type is made from the text document.
+    let spare = layer("Spare", true, &spare).replace("1 1 1 1 0 0 1 0 79", "1 1 1 0 0 0 1 0 79");
+    let art = native_with_text(&(library + &layer("Back", true, &square(10, 10)) + &spare), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    assert_eq!(names(&r.document), ["Back", "Spare"], "{:?}", r.warnings);
+    let types: Vec<vectorcraft_doc::NodeId> =
+        r.document.layers[1].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id).collect();
+    assert_eq!(types.len(), 2, "{:?}", r.warnings);
+    let vars = &r.document.variables;
+    assert_eq!(vars.objects_of("v_name"), [types[0]], "{:?}", r.warnings);
+    assert_eq!(vars.objects_of("v_number"), [types[1]], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w.contains("variable bindings")), "{:?}", r.warnings);
+}
+
 /// An EPS whose editing data can't be used, a palette with no layers among others, comes in as its
 /// page with the swatches and color groups of that palette in place of the defaults.
 #[test]
