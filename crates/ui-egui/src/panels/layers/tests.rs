@@ -1352,3 +1352,78 @@ fn idle_frames_walk_no_node_for_the_selection_squares() {
     }
     assert!((1..=12).contains(&(visits() - before)), "a new selection walks the tree once: {}", visits() - before);
 }
+
+/// A selection change keeps the panel's display order: no row is asked for the rows inside it. Closing a row, Show
+/// Layers Only and an edit build the order again, and the rows follow.
+#[test]
+fn a_selection_change_keeps_the_display_order() {
+    use crate::tests::panel_harness::Panel;
+    let calls = || super::model::CHILDREN_CALLS.with(std::cell::Cell::get);
+    let (mut app, [_, sub, _, b, a, c]) = nested();
+    for (id, name) in [(sub, "Sub"), (b, "B"), (a, "A"), (c, "C")] {
+        name_row(&mut app, id, name);
+    }
+    app.session.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    let before = calls();
+    panel.app().session.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    for _ in 0..3 {
+        panel.frame();
+    }
+    assert_eq!(calls() - before, 0, "a selection change asks no row for its rows");
+    assert!(panel.shows("A") && panel.shows("B"), "the rows stay");
+
+    expand(&mut panel.app(), &json!({"ids": [sub.0], "open": false})).unwrap();
+    let before = calls();
+    panel.frame();
+    panel.frame();
+    assert!(calls() > before, "closing a row builds the order again");
+    assert!(!panel.shows("A") && panel.shows("Sub") && panel.shows("C"), "the closed sublayer's rows are gone");
+
+    panel.app().ui.layers_panel.layers_only = true;
+    panel.frame();
+    panel.frame();
+    assert!(!panel.shows("C") && panel.shows("Sub"), "Show Layers Only leaves the objects out");
+
+    panel.app().ui.layers_panel.layers_only = false;
+    panel.app().session.execute("object.isolate", &json!({"id": sub.0})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(panel.shows("Sub") && !panel.shows("C"), "isolation mode lists only the isolated sublayer");
+    panel.app().session.execute("object.exitIsolation", &json!({})).unwrap();
+    expand(&mut panel.app(), &json!({"ids": [sub.0], "open": true})).unwrap();
+    let made = panel.app().session.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 10, "height": 10})).unwrap();
+    let d = NodeId(made["id"].as_u64().unwrap());
+    name_row(&mut panel.app(), d, "D");
+    panel.frame();
+    panel.frame();
+    assert!(panel.shows("D") && panel.shows("C"), "an edit lists the new object");
+}
+
+/// The order revision stays through a selection change and moves with the document, the open rows, Show Layers Only
+/// and isolation mode.
+#[test]
+fn the_order_revision_follows_what_the_display_order_reads() {
+    let order = |app: &VectorcraftApp| LayerRows::new(app, app.session.active().unwrap()).order_revision();
+    let (mut app, [_, sub, g, b, a, _]) = nested();
+    let first = order(&app);
+    assert!(first.is_some(), "the rows report an order revision");
+    app.session.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    assert_eq!(order(&app), first, "a selection change keeps it");
+    app.session.execute("object.isolate", &json!({"id": sub.0})).unwrap();
+    let isolated = order(&app);
+    assert_ne!(isolated, first, "isolation mode moves it");
+    app.session.execute("object.exitIsolation", &json!({})).unwrap();
+    let left = order(&app);
+    assert_ne!(left, isolated, "leaving isolation mode moves it");
+    app.ui.layers_panel.layers_only = true;
+    assert_ne!(order(&app), left, "Show Layers Only moves it");
+    app.ui.layers_panel.layers_only = false;
+    assert_eq!(order(&app), left, "and turning it off gives it back");
+    expand(&mut app, &json!({"ids": [g.0], "open": false})).unwrap();
+    let closed = order(&app);
+    assert_ne!(closed, left, "closing a row moves it");
+    name_row(&mut app, a, "A");
+    assert_ne!(order(&app), closed, "an edit moves it");
+}
