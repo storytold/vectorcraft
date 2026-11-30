@@ -1630,9 +1630,8 @@ fn the_swatch_libraries_menu_fits_its_rows_like_a_library_panels_menu() {
 fn idle_frames_replay_the_swatch_rows() {
     use crate::tests::panel_harness::Panel;
     use craft::ui::testing::{MemoRun, last_frame_memo_runs};
-    let runs = |panel: &Panel| {
-        last_frame_memo_runs(panel.ctx()).iter().filter(|(name, _, run)| name.contains("ListProps") && *run == MemoRun::Ran).count()
-    };
+    let runs =
+        |panel: &Panel| last_frame_memo_runs(panel.ctx()).iter().filter(|(name, _, run)| name.contains("ListProps") && *run == MemoRun::Ran).count();
     let idle = |panel: &mut Panel, after: &str| {
         panel.frame();
         panel.frame();
