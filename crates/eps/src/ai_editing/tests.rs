@@ -1822,7 +1822,7 @@ fn a_pattern_fill_of_art_far_from_its_tile_writes_only_the_tiles_it_shows() {
     };
     let (near, far) = (program_for(0.0), program_for(-2000.0));
     let images = |p: &[u8]| p.windows(16).filter(|w| *w == b"%AI5_BeginRaster").count();
-    assert!(images(&near) > 0);
+    assert!(images(&near) > 0 && images(&far) > 0, "{} images vs {}", images(&far), images(&near));
     assert!(images(&far) <= 2 * images(&near), "{} images vs {}", images(&far), images(&near));
 }
 
