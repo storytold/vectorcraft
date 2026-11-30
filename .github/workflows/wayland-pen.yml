@@ -1,0 +1,31 @@
+name: Wayland Pen cursor GUI
+on:
+  push:
+    branches: [qa/wayland-pen-0251]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  cursor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install compositor and VectorCraft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: 0.25.0
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y grim sway python3-pil wlrctl
+          gh release download "v$VERSION" -p "*-linux-x86_64.deb" -D "$RUNNER_TEMP/bundle"
+          sudo apt-get install -y "$RUNNER_TEMP"/bundle/*.deb
+      - name: Capture Pen pointer on the canvas
+        run: dbus-run-session -- bash .github/qa/wayland-pen.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wayland-pen-captures
+          path: /tmp/pen-qa/*

@@ -1,0 +1,56 @@
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import time
+from PIL import Image, ImageChops
+
+directory = Path("/tmp/pen-qa")
+for attempt in range(120):
+    try:
+        connection = socket.create_connection(("127.0.0.1", 48572), timeout=2)
+        break
+    except OSError:
+        time.sleep(0.5)
+else:
+    raise RuntimeError("VectorCraft control endpoint did not start")
+
+with connection, connection.makefile("rwb") as stream:
+    connection.settimeout(30)
+    def call(method, **params):
+        stream.write((json.dumps(dict(id=1, method=method, params=params))+"\n").encode())
+        stream.flush()
+        response = json.loads(stream.readline())
+        assert response["ok"], response
+        return response["result"]
+
+    call("auth", token=os.environ["VECTORCRAFT_CONTROL_TOKEN"])
+    call("engine.execute", command="file.new", params=dict(width=500, height=400))
+    call("engine.execute", command="tool.select", params=dict(tool="pen"))
+    time.sleep(1)
+    view = call("ui.inspect")
+    tree = json.loads(subprocess.check_output(["swaymsg","-rt","get_tree"]))
+    def windows(node):
+        if node.get("app_id"):
+            yield node
+        for child in node.get("nodes",[]) + node.get("floating_nodes",[]):
+            yield from windows(child)
+    window, = [w for w in windows(tree) if "vectorcraft" in w["app_id"].lower()]
+    assert window["focused"] and window["shell"] == "xdg_shell", window
+    a, b, width, height = view["canvasRect"]
+    extent = window["rect"]
+    x = round(extent["x"] + (a + width/2)*extent["width"]/view["window"][0])
+    y = round(extent["y"] + (b + height/2)*extent["height"]/view["window"][1])
+    subprocess.run(["swaymsg","seat","seat0","cursor","set",str(x),str(y)],check=True)
+    time.sleep(1)
+    for filename, extra in [("without",[]),("with",["-c"])]:
+        subprocess.run(["grim",*extra,str(directory/(filename+".png"))],check=True)
+    base, shown = [Image.open(directory/(n+".png")).convert("RGB") for n in ("without","with")]
+    area = (x-70,y-70,x+70,y+70)
+    delta = ImageChops.difference(shown.crop(area),base.crop(area))
+    bounds = delta.getbbox()
+    assert bounds, ("composited cursor missing", x, y, view["canvasRect"])
+    pointer = shown.crop(area).crop(bounds)
+    pointer.resize((pointer.width*8,pointer.height*8),Image.Resampling.NEAREST).save(directory/"nib.png")
+    print("Composited cursor size:",pointer.size,"at",x,y, flush=True)
