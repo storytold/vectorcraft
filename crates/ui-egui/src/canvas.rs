@@ -278,8 +278,8 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     pressed
 }
 
-/// The body of the canvas in order: controls that take presses first, the tool host, the selection's marks, the
-/// picture last.
+/// The body of the canvas in order: controls that take presses first, the tool host, the selection's marks and the
+/// widgets that take no press, the picture last.
 fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: Option<&ToolPass>, win: Win, kind: BodyKind) -> Body {
     let live = kind == BodyKind::Live;
     let presenting = app.ui.screen_mode == 3;
@@ -299,11 +299,12 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: O
         crate::dialogs::simplify_slider::show(app, ui, &space.view);
     }
     guides::show(app, ui, space, win, kind);
-    widgets::show_hollow_corners(app, ui, space, kind);
-    // The selection's marks paint here, under the widgets and bars, and are drawn after the tool host has taken this
+    // The hollow corners, the selection's marks and the bounding box with the shape widgets paint here, in that order,
+    // under the 3D handles and the bars. They take no press, so they are drawn after the tool host has taken this
     // frame's pointer event, from the document as the event leaves it.
+    let hollow = PaintSlot::reserve(ui.painter());
     let marks = PaintSlot::reserve(ui.painter());
-    widgets::show(app, ui, space, win, kind);
+    let boxes = PaintSlot::reserve(ui.painter());
     if !presenting && !revolve_editing(app) {
         crate::panels::three_d::handles::show(app, ui, space);
     }
@@ -340,8 +341,17 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: O
         }
     }
     let after = PaintSlot::reserve(ui.painter());
+    widgets::show_hollow_corners(app, ui, space, kind);
+    let hollow_shapes = after.take_after(ui.ctx());
+    let after = PaintSlot::reserve(ui.painter());
     selection::show(app, ui, space, win, kind);
-    marks.extend(ui.ctx(), after.take_after(ui.ctx()));
+    let mark_shapes = after.take_after(ui.ctx());
+    let after = PaintSlot::reserve(ui.painter());
+    widgets::show(app, ui, space, win, kind);
+    let box_shapes = after.take_after(ui.ctx());
+    hollow.extend(ui.ctx(), hollow_shapes);
+    marks.extend(ui.ctx(), mark_shapes);
+    boxes.extend(ui.ctx(), box_shapes);
     drops::show(app, ui, win, kind);
     raster::picture(app, ui, space, win, kind);
     out
