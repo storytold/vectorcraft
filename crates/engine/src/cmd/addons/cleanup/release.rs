@@ -27,7 +27,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Release All Containers…",
         ["Object", "Plug-ins", "Artwork Cleanup"],
         None,
-        "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), ids?: [id…] (the objects, groups and layers to release in, instead of `scope`; duplicate ids are an error), groups?: bool (true: groups are ungrouped), clipGroups?: bool (true: clipping groups are ungrouped and layers stop clipping unless they clip artwork on a locked artboard, their released clipping paths kept as plain paths), compoundPaths?: bool (true: compound paths, and paths of several subpaths, become one path per subpath); at least one of the three; defaults apply only to omitted values, and explicit null values are errors} take apart every container of the kinds asked for, at every level of nesting, as one undo step when one goes; layers stay; each object keeps the opacity of the groups and compound paths it was in, and a compound path's paths take its paint; objects with an opacity mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups, Image Trace objects, paths with Live Corners, blends, envelopes, repeats, intertwines and other live objects stay whole, including directly selected or named descendants; the entire clipping mask subtree of a clipping group or layer that stays is left as it is, including directly selected or named descendants; from the selection or the document, locked and hidden objects, and objects on a locked artboard, stay whole; named by `ids`, locked and hidden ones are taken apart too (their objects become locked or hidden as they were), but not those on a locked artboard; the selection keeps what it held, each object taken apart replaced by what it left, locked and hidden objects left out → {scope (\"selection\", \"document\" or \"ids\"), ids (the objects selected), groups, clipGroups, compoundPaths (how many of each were released)}",
+        "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), ids?: [id…] (the objects, groups and layers to release in, instead of `scope`; duplicate ids are an error), groups?: bool (true: groups are ungrouped), clipGroups?: bool (true: clipping groups are ungrouped and layers stop clipping unless their clipping path or clipped artwork overlaps a locked artboard, their released clipping paths kept as plain paths), compoundPaths?: bool (true: compound paths, and paths of several subpaths, become one path per subpath); at least one of the three true; `scope` and the three are never null} take apart every container of the kinds asked for, at every level of nesting, as one undo step when one goes; layers stay; each object keeps the opacity of the groups and compound paths it was in, and a compound path's paths take its paint; objects with live effects on their appearance or fill and stroke rows, objects with an opacity mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups, Image Trace objects, paths with Live Corners, blends, envelopes, repeats, intertwines and other live objects stay whole, including directly selected or named descendants; the entire clipping mask subtree of a clipping group or layer that stays is left as it is, including directly selected or named descendants; from the selection or the document, locked and hidden objects, and objects on a locked artboard, stay whole; named by `ids`, locked and hidden ones are taken apart too (their objects become locked or hidden as they were), but not those on a locked artboard; the selection keeps what it held, each object taken apart replaced by what it left, locked and hidden objects left out → {scope (\"selection\", \"document\" or \"ids\"), ids (the objects selected), groups, clipGroups, compoundPaths (how many of each were released)}",
         has_doc,
         release_all
     )]
@@ -66,12 +66,14 @@ struct Release<'a> {
 /// Whether `n` stays whole whatever is asked: a live object kept as a group or compound path
 /// (a compound shape, Live Paint group, graph, dimension, flare, Objects on Path, generated art,
 /// Shaper Group, Image Trace object, a clipping path's painted pieces), a path with Live Corners,
-/// whose parts would lose their editable corners, or one with an opacity mask, whose contents
-/// would lose what it does to them.
+/// whose parts would lose their editable corners, or one with an opacity mask or live effects
+/// on its appearance or fill and stroke rows.
 fn live(n: &Node) -> bool {
     let x = n.extras();
     matches!(&n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. })
         || matches!(&n.kind, NodeKind::Path { live: Some(l), .. } if matches!(**l, LiveShape::Path { .. }))
+        || !n.appearance.effects.is_empty()
+        || n.appearance.items.iter().any(|item| !item.effects().is_empty())
         || x.mask.is_some()
         || x.shaper.is_some()
         || x.trace.is_some()
@@ -210,7 +212,7 @@ impl Release<'_> {
         }
         let before = self.total();
         let mut clips = n.clips();
-        if clips && n.is_layer() && self.kinds.clips && !n.children().is_some_and(|children| children.iter().skip(1).any(|c| self.holds_art(c))) {
+        if clips && n.is_layer() && self.kinds.clips && !n.children().is_some_and(|children| children.iter().any(|c| self.holds_art(c))) {
             self.counts[1] += 1;
             let n = Arc::make_mut(&mut n);
             n.set_clips(false);
@@ -288,7 +290,7 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("scope").is_some_and(|v| !matches!(v.as_str(), Some("selection" | "document"))) {
         return Err(bad(COMMAND, "`scope` must be \"selection\" or \"document\""));
     }
-    if let Some(ids) = p.get("ids") {
+    if let Some(ids) = p.get("ids").filter(|v| !v.is_null()) {
         let ids = ids.as_array().ok_or_else(|| bad(COMMAND, "`ids` must be an array of non-negative integer object ids"))?;
         let mut seen = HashSet::new();
         for id in ids {

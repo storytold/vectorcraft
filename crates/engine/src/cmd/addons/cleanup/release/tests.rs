@@ -402,6 +402,49 @@ fn release_all_keeps_a_directly_named_descendant_of_a_live_object() {
 }
 
 #[test]
+fn release_all_keeps_appearance_effects_and_directly_targeted_descendants() {
+    for item in [None, Some(0), Some(1)] {
+        let mut s = session();
+        let a = rect(&mut s, 10.0, 10.0);
+        let b = rect(&mut s, 15.0, 15.0);
+        let inner = compound(&mut s, &[a, b]);
+        let c = rect(&mut s, 20.0, 20.0);
+        select(&mut s, &[inner, c]);
+        let applied = s.execute("effect.apply", &json!({"effect": "pathfinder.add"})).unwrap();
+        assert_eq!(applied["grouped"], true);
+        let live = selected(&s)[0];
+        assert!(matches!(node(&s, live).unwrap().kind, NodeKind::Group { clip: false, .. }));
+        assert!(!node(&s, live).unwrap().is_compound_shape());
+        assert_eq!(node(&s, live).unwrap().appearance.effects[0].id, "pathfinder.add");
+        if let Some(item) = item {
+            change(&mut s, live, |n| {
+                let effects = n.appearance.effects.clone();
+                *n.appearance = red();
+                *n.appearance.effects_mut(Some(item)).unwrap() = effects;
+            });
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        for (target, params) in [
+            (live, json!({})),
+            (live, json!({"scope": "document"})),
+            (live, json!({"ids": [live.0]})),
+            (inner, json!({})),
+            (inner, json!({"ids": [inner.0]})),
+        ] {
+            select(&mut s, &[target]);
+            let r = s.execute(C, &params).unwrap();
+            assert_eq!(counts(&r), (0, 0, 0), "{item:?}: {params}: {r}");
+            assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc));
+            assert_eq!(selected(&s), [target]);
+            assert_eq!(undo_steps(&s), steps);
+            assert_eq!(s.doc().unwrap().doc.parent_of(inner), Some(live));
+            assert_eq!(s.doc().unwrap().doc.parent_of(a), Some(inner));
+        }
+    }
+}
+
+#[test]
 fn release_all_keeps_a_layer_mask_over_locked_artboard_artwork() {
     for named in [false, true] {
         let mut s = session();
@@ -428,6 +471,40 @@ fn release_all_keeps_a_layer_mask_over_locked_artboard_artwork() {
         assert!(node(&s, layer_id).unwrap().clips());
         assert!(matches!(node(&s, mask).unwrap().kind, NodeKind::Path { clipping: true, .. }));
         assert_eq!(layer(&s, 0), [mask, art, outside]);
+        assert!(node(&s, g).is_none());
+    }
+}
+
+#[test]
+fn release_all_keeps_a_layer_mask_that_alone_overlaps_a_locked_artboard() {
+    for named in [false, true] {
+        let mut s = session();
+        let mask = rect(&mut s, 0.0, 0.0);
+        let outside = rect(&mut s, 500.0, 10.0);
+        let g = group(&mut s, &[outside]);
+        let layer_id = s.doc().unwrap().doc.layers[0].id;
+        change(&mut s, layer_id, |n| n.set_clips(true));
+        change(&mut s, mask, |n| {
+            if let NodeKind::Path { clipping, .. } = &mut n.kind {
+                *clipping = true;
+            }
+        });
+        select(&mut s, &[]);
+        s.edit("Lock Artboard", |d, _| {
+            d.artboards[0].locked = true;
+            Ok(())
+        })
+        .unwrap();
+        let original_mask = s.doc().unwrap().doc.node_arc(mask).unwrap().clone();
+        let steps = undo_steps(&s);
+        let p = if named { json!({"ids": [layer_id.0]}) } else { json!({"scope": "document"}) };
+        let r = s.execute(C, &p).unwrap();
+        assert_eq!(counts(&r), (1, 0, 0), "{p}: {r}");
+        assert_eq!(undo_steps(&s), steps + 1);
+        assert!(node(&s, layer_id).unwrap().clips());
+        assert!(matches!(node(&s, mask).unwrap().kind, NodeKind::Path { clipping: true, .. }));
+        assert!(std::sync::Arc::ptr_eq(&original_mask, s.doc().unwrap().doc.node_arc(mask).unwrap()));
+        assert_eq!(layer(&s, 0), [mask, outside]);
         assert!(node(&s, g).is_none());
     }
 }
@@ -560,7 +637,7 @@ fn release_all_rejects_null_options_without_editing_artwork() {
         select(&mut s, &selection);
         let before = s.doc().unwrap().doc.clone();
         let steps = undo_steps(&s);
-        for key in ["ids", "scope", "groups", "clipGroups", "compoundPaths"] {
+        for key in ["scope", "groups", "clipGroups", "compoundPaths"] {
             let mut p = json!({});
             p[key] = Value::Null;
             let error = s.execute(C, &p).unwrap_err();
