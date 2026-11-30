@@ -2253,8 +2253,10 @@ fn a_script_loads_no_plugin_from_outside_its_folder_through_a_name_that_is_not_t
         std::fs::write(outside.join(file), wat::parse_str(src).unwrap()).unwrap();
         match std::os::unix::fs::symlink(outside.join(file), inside.join(std::ffi::OsStr::from_bytes(link))) {
             Ok(()) => links += 1,
-            // APFS refuses a name that isn't valid UTF-8, so on macOS only the text name is made.
-            Err(e) if cfg!(target_os = "macos") && std::str::from_utf8(link).is_err() => eprintln!("{link:?} not made: {e}"),
+            // APFS refuses a name that isn't valid UTF-8 with EILSEQ (92 on macOS), so on macOS only the text name is made.
+            Err(e) if cfg!(target_os = "macos") && std::str::from_utf8(link).is_err() && e.raw_os_error() == Some(92) => {
+                eprintln!("{link:?} not made: {e}")
+            }
             Err(e) => panic!("{e}"),
         }
     }
