@@ -190,7 +190,7 @@ fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
         (
             "Transform Each",
             |app| crate::menus::invoke(app, "object.transformEach", json!({})),
-            &["OK", "Cancel"],
+            &["OK", "Cancel", "Copy"],
             &["Horizontal:"],
             &[(200.0, true), (150.0, true), (120.0, true), (90.0, false)],
         ),
