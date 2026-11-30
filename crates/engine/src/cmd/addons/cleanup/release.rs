@@ -27,7 +27,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Release All Containers…",
         ["Object", "Plug-ins", "Artwork Cleanup"],
         None,
-        "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), ids?: [id…] (the objects, groups and layers to release in, instead of `scope`), groups?: bool (true: groups are ungrouped), clipGroups?: bool (true: clipping groups are ungrouped and layers stop clipping unless they clip artwork on a locked artboard, their released clipping paths kept as plain paths), compoundPaths?: bool (true: compound paths, and paths of several subpaths, become one path per subpath); at least one of the three} take apart every container of the kinds asked for, at every level of nesting, as one undo step when one goes; layers stay; each object keeps the opacity of the groups and compound paths it was in, and a compound path's paths take its paint; objects with an opacity mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups, Image Trace objects, paths with Live Corners, blends, envelopes and other live objects stay whole, and the clipping path of a clipping group or layer that stays is left as it is, also when it is selected or named itself; from the selection or the document, locked and hidden objects, and objects on a locked artboard, stay whole; named by `ids`, locked and hidden ones are taken apart too (their objects become locked or hidden as they were), but not those on a locked artboard; the selection keeps what it held, each object taken apart replaced by what it left, locked and hidden objects left out → {scope (\"selection\", \"document\" or \"ids\"), ids (the objects selected), groups, clipGroups, compoundPaths (how many of each were released)}",
+        "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), ids?: [id…] (the objects, groups and layers to release in, instead of `scope`; duplicate ids are an error), groups?: bool (true: groups are ungrouped), clipGroups?: bool (true: clipping groups are ungrouped and layers stop clipping unless they clip artwork on a locked artboard, their released clipping paths kept as plain paths), compoundPaths?: bool (true: compound paths, and paths of several subpaths, become one path per subpath); at least one of the three; defaults apply only to omitted values, and explicit null values are errors} take apart every container of the kinds asked for, at every level of nesting, as one undo step when one goes; layers stay; each object keeps the opacity of the groups and compound paths it was in, and a compound path's paths take its paint; objects with an opacity mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups, Image Trace objects, paths with Live Corners, blends, envelopes, repeats, intertwines and other live objects stay whole, including directly selected or named descendants; the entire clipping mask subtree of a clipping group or layer that stays is left as it is, including directly selected or named descendants; from the selection or the document, locked and hidden objects, and objects on a locked artboard, stay whole; named by `ids`, locked and hidden ones are taken apart too (their objects become locked or hidden as they were), but not those on a locked artboard; the selection keeps what it held, each object taken apart replaced by what it left, locked and hidden objects left out → {scope (\"selection\", \"document\" or \"ids\"), ids (the objects selected), groups, clipGroups, compoundPaths (how many of each were released)}",
         has_doc,
         release_all
     )]
@@ -70,7 +70,8 @@ struct Release<'a> {
 /// would lose what it does to them.
 fn live(n: &Node) -> bool {
     let x = n.extras();
-    matches!(&n.kind, NodeKind::Path { live: Some(l), .. } if matches!(**l, LiveShape::Path { .. }))
+    matches!(&n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. })
+        || matches!(&n.kind, NodeKind::Path { live: Some(l), .. } if matches!(**l, LiveShape::Path { .. }))
         || x.mask.is_some()
         || x.shaper.is_some()
         || x.trace.is_some()
@@ -266,12 +267,37 @@ impl Release<'_> {
     }
 }
 
-/// Whether `id` is the clipping path of the clipping group or layer it is in.
-fn clips_its_parent(d: &Document, id: NodeId) -> bool {
-    d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == id))
+/// Whether `id` is in the clipping mask subtree of a clipping group or layer.
+fn in_clipping_mask(d: &Document, id: NodeId) -> bool {
+    d.ancestry(id).is_some_and(|chain| {
+        chain
+            .windows(2)
+            .any(|pair| d.node(pair[0]).is_some_and(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == pair[1])))
+    })
 }
 
 fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
+    if !p.is_object() {
+        return Err(bad(COMMAND, "parameters must be an object"));
+    }
+    for key in ["groups", "clipGroups", "compoundPaths"] {
+        if p.get(key).is_some_and(|v| !v.is_boolean()) {
+            return Err(bad(COMMAND, format!("`{key}` must be true or false")));
+        }
+    }
+    if p.get("scope").is_some_and(|v| !matches!(v.as_str(), Some("selection" | "document"))) {
+        return Err(bad(COMMAND, "`scope` must be \"selection\" or \"document\""));
+    }
+    if let Some(ids) = p.get("ids") {
+        let ids = ids.as_array().ok_or_else(|| bad(COMMAND, "`ids` must be an array of non-negative integer object ids"))?;
+        let mut seen = HashSet::new();
+        for id in ids {
+            let id = id.as_u64().ok_or_else(|| bad(COMMAND, "`ids` must contain non-negative integer object ids"))?;
+            if !seen.insert(id) {
+                return Err(bad(COMMAND, format!("duplicate object id {id} in `ids`")));
+            }
+        }
+    }
     let kinds = Kinds {
         groups: switch_or(p, "groups", true, COMMAND)?,
         clips: switch_or(p, "clipGroups", true, COMMAND)?,
@@ -281,7 +307,7 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(COMMAND, "`groups`, `clipGroups` and `compoundPaths` are all false: there is nothing to release"));
     }
     let named = named(p);
-    if named && p.get("scope").is_some_and(|v| !v.is_null()) {
+    if named && p.get("scope").is_some() {
         return Err(bad(COMMAND, "give `scope` or `ids`, not both"));
     }
     let (roots, name) = if named {
@@ -313,11 +339,10 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
     let mut run = Release { kinds, named, held: &held, counts: [0; 3], made: 0, left: HashMap::new() };
     let mut items = vec![];
     for id in roots {
-        // A clipping path picked inside the clipping group or layer it clips stays as it is, as it
-        // does when that group or layer is released in.
+        // Direct targets inside a live object or clipping mask stay whole.
         let protected =
             d.ancestry(id).is_some_and(|chain| chain.iter().take(chain.len().saturating_sub(1)).filter_map(|id| d.node(*id)).any(|n| run.keeps(n)));
-        if clips_its_parent(&d, id) || protected {
+        if in_clipping_mask(&d, id) || protected {
             continue;
         }
         let Some(n) = d.node_arc(id).cloned() else { continue };

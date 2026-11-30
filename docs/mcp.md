@@ -16585,14 +16585,16 @@ locked group becomes locked. Locked and hidden objects stay locked or hidden and
 Release All Containers…) takes apart every container at every level of nesting as one undo step, so that only the
 objects they held are left. `scope` is `"selection"` or `"document"`; by default it is the selection, or the document
 while nothing is selected. `ids` names the objects, groups and layers to release in instead of `scope`; giving both is
-an error. `groups` ungroups groups, `clipGroups` ungroups clipping groups and makes layers stop clipping unless they
+an error. Duplicate IDs are an error. Defaults apply only to omitted values; explicit null values are errors.
+`groups` ungroups groups, `clipGroups` ungroups clipping groups and makes layers stop clipping unless they
 clip artwork on a locked artboard (released clipping paths stay as plain paths), and `compoundPaths` turns compound
 paths, and paths of several subpaths, into one path per subpath. Each is true by default, and at least one must be true.
 Layers stay. Objects keep the opacity of
 the groups and compound paths they were in, and the paths of a compound path take its paint. Objects with an opacity
 mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups,
-Image Trace objects, paths with Live Corners, blends, envelopes and other live objects stay whole, and the clipping
-path of a clipping group or layer that stays is left as it is, also when it is selected or named itself. From the selection or the document, locked and hidden objects
+Image Trace objects, paths with Live Corners, blends, envelopes, repeats, intertwines and other live objects stay whole,
+including directly selected or named descendants. The entire clipping mask subtree of a clipping group or layer that
+stays is left as it is, including directly selected or named descendants. From the selection or the document, locked and hidden objects
 and objects on a locked artboard stay whole. With `ids`, the locked and hidden containers it names, or that are in what
 it names, are taken apart too and their objects become locked or hidden as the containers were, but containers on a
 locked artboard stay whole. The selection keeps what it held, with each object taken apart replaced by the objects

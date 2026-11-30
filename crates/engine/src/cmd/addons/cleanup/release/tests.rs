@@ -493,6 +493,104 @@ fn release_all_keeps_selection_details_for_untouched_artwork() {
 }
 
 #[test]
+fn release_all_keeps_a_directly_named_blend_key() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0);
+    let b = rect(&mut s, 40.0, 10.0);
+    let key = group(&mut s, &[a, b]);
+    let c = rect(&mut s, 100.0, 10.0);
+    select(&mut s, &[key, c]);
+    let blend = id_of(&s.execute("object.blend.make", &json!({})).unwrap());
+    assert_eq!(s.doc().unwrap().doc.parent_of(key), Some(blend));
+    let before = s.doc().unwrap().doc.clone();
+    let selection = selected(&s);
+    let steps = undo_steps(&s);
+    let r = s.execute(C, &json!({"ids": [key.0]})).unwrap();
+    assert_eq!(counts(&r), (0, 0, 0));
+    assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc));
+    assert_eq!(selected(&s), selection);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
+fn release_all_keeps_a_direct_target_inside_a_compound_clipping_mask() {
+    for clipping_layer in [false, true] {
+        let mut s = session();
+        let art = rect(&mut s, 10.0, 10.0);
+        let a = rect(&mut s, 5.0, 5.0);
+        let b = rect(&mut s, 8.0, 8.0);
+        change(&mut s, a, |n| {
+            if let NodeKind::Path { path, live, .. } = &mut n.kind {
+                path.subpaths.push(path.subpaths[0].clone());
+                *live = None;
+            }
+        });
+        let mask = compound(&mut s, &[a, b]);
+        let container = if clipping_layer {
+            let id = s.doc().unwrap().doc.layers[0].id;
+            change(&mut s, id, |n| {
+                n.children_mut().unwrap().swap(0, 1);
+                n.set_clips(true);
+            });
+            id
+        } else {
+            clip_group(&mut s, &[art, mask])
+        };
+        assert_eq!(node(&s, container).unwrap().children().unwrap()[0].id, mask);
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        for named in [false, true] {
+            select(&mut s, &[a]);
+            let p = if named { json!({"ids": [a.0]}) } else { json!({"clipGroups": false}) };
+            let r = s.execute(C, &p).unwrap();
+            assert_eq!(counts(&r), (0, 0, 0), "{p}");
+            assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc));
+            assert_eq!(selected(&s), [a]);
+            assert_eq!(undo_steps(&s), steps);
+        }
+    }
+}
+
+#[test]
+fn release_all_rejects_null_options_without_editing_artwork() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0);
+    let g = group(&mut s, &[a]);
+    for selection in [vec![], vec![g]] {
+        select(&mut s, &selection);
+        let before = s.doc().unwrap().doc.clone();
+        let steps = undo_steps(&s);
+        for key in ["ids", "scope", "groups", "clipGroups", "compoundPaths"] {
+            let mut p = json!({});
+            p[key] = Value::Null;
+            let error = s.execute(C, &p).unwrap_err();
+            assert!(matches!(error, crate::EngineError::BadParams { ref cmd, .. } if cmd == C), "{p}: {error}");
+            assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc));
+            assert_eq!(selected(&s), selection);
+            assert_eq!(undo_steps(&s), steps);
+        }
+    }
+}
+
+#[test]
+fn release_all_rejects_duplicate_ids_before_traversal() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0);
+    let g = group(&mut s, &[a]);
+    let b = rect(&mut s, 50.0, 10.0);
+    select(&mut s, &[g]);
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    for ids in [vec![g.0, g.0], vec![b.0, b.0], vec![g.0, a.0, a.0]] {
+        let error = s.execute(C, &json!({"ids": ids})).unwrap_err();
+        assert!(matches!(error, crate::EngineError::BadParams { ref cmd, ref msg } if cmd == C && msg.contains("duplicate")), "{error}");
+        assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc));
+        assert_eq!(selected(&s), [g]);
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
+#[test]
 fn release_all_refuses_bad_params() {
     let mut s = session();
     let a = rect(&mut s, 10.0, 10.0);
