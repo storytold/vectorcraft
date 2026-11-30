@@ -474,9 +474,8 @@ impl Disk {
     /// person gave the open documents, `documents`, and the files it may only read because the documents open when
     /// the run began link to them, `linked`, but not the files its `File` objects hold open for writing.
     pub(crate) fn gate(&self, documents: Vec<String>, linked: crate::file_access::LinkedFiles) -> crate::file_access::ScriptGate {
-        // A save, export or open of a `File` the script names reads and writes as its `File` would;
-        // the linked files stay readable, so the art that shows them still draws.
-        let documents = if self.exact { Vec::new() } else { documents };
+        // A save, export or open of a `File` the script names reads and writes as its `File` would.
+        let (documents, linked) = if self.exact { (Vec::new(), Default::default()) } else { (documents, linked) };
         let held = self.open.values().filter_map(|o| o.target.clone()).collect();
         crate::file_access::ScriptGate { read: self.scope.clone(), write: self.writes.clone(), documents, held, linked, also: None }
     }

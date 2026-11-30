@@ -3022,11 +3022,10 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     document.extend(defaults::document_members(l));
     document.extend(text::styles::doc_members(l));
-    document
-        .extend(["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer", "close"].into_iter().map(|m| later(l, "Document", m)));
+    document.extend(["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer"].into_iter().map(|m| later(l, "Document", m)));
+    document.extend(save_open::document_members(l));
     document.extend(variables::document_members(l));
     document.push(("tags".into(), get(l, tags::doc_tags), MemberInfo { collection: true, ..typed("Tags") }));
-    document.extend(save_open::document_members(l));
     document.extend(raster_capture::document_members(l));
     classes.push(class("Document", None, document, None));
     classes.push(class(
