@@ -117,6 +117,10 @@ pub(super) fn update(app: &mut VectorcraftApp, ctx: &egui::Context, params: Opti
     let now = ctx.input(|i| i.time);
     let preview = &mut app.trace_preview;
     if !preview.request.as_ref().is_some_and(|r| r.source == source && r.params == params) {
+        if redraw_for_view(preview, &app.session, &source, &params) {
+            repaint(ctx);
+            return;
+        }
         let replaced = preview.clear();
         preview.generation = preview.generation.wrapping_add(1);
         preview.request = Some(Request { source, params, begin_at: Some(now + SETTLE_SECS) });
@@ -134,6 +138,27 @@ pub(super) fn update(app: &mut VectorcraftApp, ctx: &egui::Context, params: Opti
             start(app, ctx, run);
         }
     }
+}
+
+/// View changes describe how to draw the same paths. Keep the computed result and retain
+/// the new command params so Trace applies it using the view shown here.
+fn redraw_for_view(preview: &mut Preview, session: &vectorcraft_engine::Session, source: &Source, params: &Value) -> bool {
+    let (Some(request), Some(artwork)) = (&mut preview.request, &mut preview.artwork) else { return false };
+    if &request.source != source {
+        return false;
+    }
+    let (Some(mut revised), Some(view)) = (request.params.as_object().cloned(), params.get("view")) else { return false };
+    revised.insert("view".into(), view.clone());
+    if params.as_object() != Some(&revised) {
+        return false;
+    }
+    let Ok(run) = TraceRun::prepare(session, "imageTrace.make", params) else { return false };
+    let Ok(doc) = run.preview_document(session, &artwork.traced) else { return false };
+    artwork.doc = Arc::new(doc);
+    artwork.run = run;
+    request.params = params.clone();
+    preview.generation = preview.generation.wrapping_add(1);
+    true
 }
 
 pub(crate) fn cancel_for(app: &mut VectorcraftApp, doc: u64, target: NodeId) {
@@ -268,5 +293,36 @@ mod tests {
         let shown = app.trace_preview.artwork.as_ref().expect("the replacement can start after the old result");
         assert_eq!(shown.run.target(), second);
         assert!(Arc::ptr_eq(&before, &app.session.active().unwrap().doc));
+    }
+
+    #[test]
+    fn changing_the_preview_view_reuses_the_trace_and_commits_the_new_view() {
+        let mut app = traced_app();
+        app.run("imageTrace.release", json!({})).unwrap();
+        let source = Source::current(&app).unwrap().object.2;
+        let undo = app.session.active().unwrap().history.undo.len();
+        let ctx = crate::testing::ui_context();
+        let params = json!({"preset": "Default", "view": "tracingResult"});
+        request(&mut app, &ctx, 0.0, &params);
+        request(&mut app, &ctx, 1.0, &params);
+        assert!(app.trace_preview.artwork.is_some());
+        let generation = app.trace_preview.generation;
+
+        // If a View change triggers a new trace, it now starts a background job.
+        app.trace_runs.off_the_ui_thread = true;
+        let params = json!({"preset": "Default", "view": "outlines"});
+        request(&mut app, &ctx, 2.0, &params);
+        request(&mut app, &ctx, 3.0, &params);
+        assert!(app.trace_preview.pending.is_none());
+        assert_ne!(app.trace_preview.generation, generation);
+        let preview = app.trace_preview.artwork.as_ref().expect("the finished trace is still available").doc.clone();
+        let result = commit(&mut app, &params).unwrap().unwrap();
+        let group = NodeId(result["id"].as_u64().unwrap());
+        let st = app.session.active().unwrap();
+        assert_eq!(st.history.undo.len(), undo + 1);
+        assert_eq!(st.doc.node(group), preview.node(group));
+        assert_eq!(st.doc.node(group).unwrap().trace_view(), vectorcraft_doc::TraceView::Outlines);
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(matches!(app.session.active().unwrap().doc.node(source).unwrap().kind, NodeKind::Image(_)));
     }
 }
