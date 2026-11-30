@@ -1484,6 +1484,32 @@ fn row_context_menu_pick_from_swatches_and_limit_to_library() {
     }
 }
 
+/// A Color Picker opened for a row answers nothing when `ui.dialog.set` changed the rows while it
+/// was open: OK leaves the row now at its index, and that row's swatch, as they are.
+#[test]
+fn a_picker_answer_skips_a_row_that_changed_while_it_was_open() {
+    let mut r = edit(&["#ff0000", "#0000ff"]);
+    let at = marker(&r, 0);
+    right_click(&mut r, at);
+    tap(&mut r, "Color Picker");
+    let (id, key, _) = picker(&r).expect("the marker's Color Picker opens the picker");
+    assert_eq!(key, "0");
+    r.host(|host, ctx| host.set_json_field(ctx, id, "color", json!("#00ff00"))).unwrap().unwrap();
+    let params = json!({"dialog": id.value().to_string()});
+    let check = |r: &Recolor| r.host(|host, _| dialogs::color_picker::check_confirm(&r.app(), host, &params)).unwrap();
+    assert_eq!(check(&r), Ok(()), "an unchanged row takes the answer");
+    let mut swapped = field(&r, "rows");
+    swapped.as_array_mut().unwrap().swap(0, 1);
+    put(&mut r, "rows", swapped.clone());
+    let refused = check(&r).expect_err("ui.dialog.confirm refuses the stale answer");
+    assert!(refused.contains("rows changed"), "{refused}");
+    r.host(|host, ctx| host.confirm_by_id(ctx, id));
+    r.settled();
+    assert!(picker(&r).is_none() && r.is_open(), "back on Recolor Artwork");
+    assert_eq!(field(&r, "rows"), swapped, "neither row takes the answer");
+    assert!(r.app().ui.status.contains("rows changed"), "{}", r.app().ui.status);
+}
+
 /// A Color Picker opened over the dialog, on its color models, has the Color Swatches button that
 /// switches it to the swatches.
 #[test]

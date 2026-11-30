@@ -1863,6 +1863,19 @@ pub(super) fn answer_swatch(dialogs: &craft::ui::shell::WindowDialogs, parent: D
     });
 }
 
+/// Row `key` of Recolor Artwork `parent`, every field of it, or `None` when `parent` is not Recolor
+/// Artwork or has no such row. A Color Picker opened for the row answers it only while this is unchanged.
+pub(super) fn row_identity(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, key: &str) -> Option<Value> {
+    dialogs.with(|host| row_identity_in(host, parent, key))
+}
+
+/// [`row_identity`] on the dialog host itself.
+pub(super) fn row_identity_in(host: &craft::ui::dialog::DialogHost, parent: DialogId, key: &str) -> Option<Value> {
+    let row: usize = key.parse().ok()?;
+    let d = host.get_by_id::<RecolorDialog>(parent)?;
+    rows(&d.fields).into_iter().nth(row)
+}
+
 /// Whether `parent` is the Recolor Artwork dialog.
 pub(super) fn is_recolor(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId) -> bool {
     dialogs.with(|host| host.get_by_id::<RecolorDialog>(parent).is_some())

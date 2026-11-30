@@ -85,6 +85,9 @@ pub(crate) struct Open {
     pub preview: LivePreview,
     /// What its Color Swatches view listed when it opened, over Recolor Artwork; empty otherwise.
     pub view: ViewSwatches,
+    /// The Recolor Artwork row it opened for, as its `from` colors and its `to` color; `None`
+    /// otherwise. OK answers nothing when the row at its key no longer matches.
+    pub row: Option<Value>,
 }
 
 /// The records of the colour area's open dialogs: one holder, so the app has one field for them.
@@ -300,8 +303,26 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     };
     // OK with the artboard's color (or the white that stands in for none) unchanged keeps the artboard as it is.
     let keep = artboard.is_some() && p.get("color").is_none();
-    app.color_dialogs.pickers.push(Open { id, target, start, keep, preview: LivePreview::default(), view: Vec::new() });
+    app.color_dialogs.pickers.push(Open { id, target, start, keep, preview: LivePreview::default(), view: Vec::new(), row: None });
     Ok(Value::Null)
+}
+
+/// The reason `ui.dialog.confirm` with `params` fails, when it would confirm a picker whose Recolor
+/// Artwork row changed since the picker opened (OK would then answer nothing). The picker stays open.
+pub(crate) fn check_confirm(app: &VectorcraftApp, host: &craft::ui::dialog::DialogHost, params: &Value) -> Result<(), String> {
+    let Ok(id) = craft::automation::dialogs::dialog_id(host, params) else { return Ok(()) };
+    let Some(open) = app.color_dialogs.pickers.iter().find(|open| open.id == id) else { return Ok(()) };
+    if let (Target::Answer { parent, key }, Some(row)) = (&open.target, &open.row)
+        && super::recolor::row_identity_in(host, *parent, key).as_ref() != Some(row)
+    {
+        return Err(rows_changed());
+    }
+    Ok(())
+}
+
+/// Why a picker's OK answers nothing over Recolor Artwork.
+fn rows_changed() -> String {
+    tl!("The Recolor Artwork rows changed while the Color Picker was open").to_string()
 }
 
 /// Once per frame (after the shell pass): opens a picker for each dialog's colour request, previews
@@ -326,6 +347,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             .gamut(gamut(app))
             .working_rgb(WorkingRgb)
             .swatch_view(swatches);
+        let row = super::recolor::row_identity(&dialogs, parent, &key);
         let id = dialogs.with(|h| h.open_child(child, parent));
         // Over Recolor Artwork, the swatches view shows the library that Limit to Library limits to.
         if let Some(i) = library
@@ -346,6 +368,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             keep: false,
             preview: LivePreview::default(),
             view,
+            row,
         });
     }
     let busy = app.screen_pick.busy();
@@ -402,6 +425,11 @@ fn finish(
     let preview = std::mem::take(&mut open.preview);
     match (result, &open.target) {
         (Some(DialogResult::Ok(r)), Target::Answer { parent, key }) => {
+            // A row that the dialog's rows changed under (`ui.dialog.set`) takes no answer.
+            if open.row.is_some() && super::recolor::row_identity(dialogs, *parent, key) != open.row {
+                app.status(rows_changed());
+                return;
+            }
             // Over Recolor Artwork, a colour picked from a swatch carries the swatch to the row.
             if let Some(swatch) = r.swatch.and_then(|p| picked_row_swatch(app, &open.view, p))
                 && super::recolor::is_recolor(dialogs, *parent)
