@@ -357,7 +357,9 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
             if selection.key_anchor.is_some_and(|(id, (s, i))| id == item.id && !subs.get(s).is_some_and(|sp| i < sp.anchors.len())) {
                 selection.key_anchor = None;
             }
-            if selection.anchors.get(&item.id).is_some_and(|a| a.is_empty()) || subs.iter().all(|sp| sp.anchors.is_empty()) {
+            if (selection.contains(item.id) || selection.anchors.contains_key(&item.id) || selection.segments.contains_key(&item.id))
+                && (selection.anchors.get(&item.id).is_some_and(|a| a.is_empty()) || subs.iter().all(|sp| sp.anchors.is_empty()))
+            {
                 selection.remove(item.id);
             }
         }

@@ -519,6 +519,16 @@ fn removing_the_last_selected_point_of_a_path_keeps_the_current_layer() {
 }
 
 #[test]
+fn emptying_an_unselected_path_keeps_the_targeted_layer() {
+    let (mut s, a, _) = doc();
+    let layer = NodeId(s.execute("layer.new", &json!({"name": "Empty"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("layer.target", &json!({"id": layer.0})).unwrap();
+    assert!(!s.active().unwrap().selection.contains(a));
+    log(&mut s, "app.activeDocument.pathItems[0].pathPoints.removeAll();");
+    assert_eq!(s.active().unwrap().selection.target, Some(layer));
+}
+
+#[test]
 fn point_selection_reads_flush_removed_closing_segments() {
     for segments in [json!([[0, 3]]), json!([[0, 1], [0, 3]])] {
         let (mut s, a, _) = doc();
