@@ -743,7 +743,9 @@ mod tests {
 
     /// A new window keymap with nothing else changed (the framework builds the first one after the first frame's
     /// menus) sets the panel rows' shortcuts from it, in the bar and in the laid-out bar, without building the menus
-    /// again.
+    /// again. The menus are also built again when a process-wide catalog changes, so the fonts and plug-ins are held
+    /// steady against tests running alongside, and the steps run again on a new app, at most 20 times, until the
+    /// other catalogs held still through them.
     #[test]
     fn a_new_keymap_alone_sets_the_shortcuts_without_a_rebuild() {
         fn clear(nodes: &mut [Node]) {
@@ -761,28 +763,52 @@ mod tests {
                 .filter(|it| it.command.id == "window.panel" && it.command.params["toggle"] == true && it.shortcut.is_some())
                 .count()
         }
-        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
-        app.run("file.new", json!({})).unwrap();
-        let ctx = crate::testing::ui_context();
-        for _ in 0..2 {
-            crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
-        }
-        let shown = panel_chords(&app.menus.bar);
+        let fonts = vectorcraft_text::FontDb::global();
+        let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
+        let catalogs = || {
+            (
+                crate::menus::plugin_revision(),
+                fonts.generation(),
+                fonts.installed_fonts_ready(),
+                crate::scripts_menu::revision(),
+                crate::dialogs::proof_setup::saved_revision(),
+            )
+        };
+        let run = || {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+            app.run("file.new", json!({})).unwrap();
+            let ctx = crate::testing::ui_context();
+            for _ in 0..2 {
+                crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+            }
+            let shown = panel_chords(&app.menus.bar);
+            // The menus as a refresh before the window's keymap leaves them.
+            app.menus.keymap = None;
+            for menu in &mut app.menus.bar.menus {
+                clear(&mut menu.children);
+            }
+            app.menus.laid.edit(|laid| laid.menus.iter_mut().for_each(|menu| clear(&mut menu.children)));
+            let (rebuilds, refreshes) = (app.menus.rebuilds, app.menus.shortcut_refreshes);
+            refresh(&mut app, &ctx);
+            let first = (app.menus.rebuilds - rebuilds, app.menus.shortcut_refreshes - refreshes);
+            let chords = (panel_chords(&app.menus.bar), panel_chords(&app.menus.laid));
+            refresh(&mut app, &ctx);
+            let second = (app.menus.rebuilds - rebuilds, app.menus.shortcut_refreshes - refreshes);
+            (shown, first, chords, second)
+        };
+        let (shown, first, chords, second) = (0..20)
+            .find_map(|_| {
+                let before = catalogs();
+                let out = run();
+                (catalogs() == before).then_some(out)
+            })
+            .unwrap_or_else(|| panic!("tests running alongside kept changing the font and plug-in catalogs"));
         assert!(shown > 0, "the panel rows show their shortcuts' chords");
-        // The menus as a refresh before the window's keymap leaves them.
-        app.menus.keymap = None;
-        for menu in &mut app.menus.bar.menus {
-            clear(&mut menu.children);
-        }
-        app.menus.laid.edit(|laid| laid.menus.iter_mut().for_each(|menu| clear(&mut menu.children)));
-        let (rebuilds, refreshes) = (app.menus.rebuilds, app.menus.shortcut_refreshes);
-        refresh(&mut app, &ctx);
-        assert_eq!(app.menus.rebuilds, rebuilds, "a new keymap alone does not build the menus again");
-        assert_eq!(app.menus.shortcut_refreshes, refreshes + 1, "the new keymap sets the shortcuts");
-        assert_eq!(panel_chords(&app.menus.bar), shown, "the panel rows show their chords again");
-        assert_eq!(panel_chords(&app.menus.laid), shown, "the laid-out bar shows them too");
-        refresh(&mut app, &ctx);
-        assert_eq!((app.menus.rebuilds, app.menus.shortcut_refreshes), (rebuilds, refreshes + 1), "the same keymap sets nothing again");
+        assert_eq!(first.0, 0, "a new keymap alone does not build the menus again");
+        assert_eq!(first.1, 1, "the new keymap sets the shortcuts");
+        assert_eq!(chords.0, shown, "the panel rows show their chords again");
+        assert_eq!(chords.1, shown, "the laid-out bar shows them too");
+        assert_eq!(second, (0, 1), "the same keymap sets nothing again");
     }
 
     /// A rebuild runs the check of a command that many rows share once: Effect's dialogs, Window's panels, the
