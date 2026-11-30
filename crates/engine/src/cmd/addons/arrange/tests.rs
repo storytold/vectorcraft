@@ -577,6 +577,44 @@ fn replays_the_stroke_scaling_it_ran_with(cmd: &str, p: Value) {
     assert!((weight(&s) - 4.0).abs() < 1e-9, "{cmd} replayed: {}", weight(&s));
 }
 
+/// Running `cmd` with Scale Corners on doubles the 2 pt corner radius of a 10 pt rounded square,
+/// and replaying its journal entry after the preference is turned off scales the corners the same way.
+fn replays_the_corner_scaling_it_ran_with(cmd: &str, p: Value) {
+    let mut s = session();
+    let a = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10, "radius": 2})).unwrap()["id"].as_u64().unwrap());
+    let b = rect(&mut s, 100.0, 0.0, 20.0, 20.0);
+    let radius = |s: &Session| match s.doc().unwrap().doc.node(a).unwrap().live_shape() {
+        Some(vectorcraft_doc::LiveShape::Rectangle { radii, xf, .. }) => radii[0] * xf.as_coeffs()[0],
+        _ => panic!("not a live rectangle"),
+    };
+    select(&mut s, &[a, b]);
+    s.execute("prefs.set", &json!({"key": "scaleCorners", "value": true})).unwrap();
+    s.execute(cmd, &p).unwrap();
+    assert!((radius(&s) - 4.0).abs() < 1e-9, "{cmd}: {}", radius(&s));
+    let (id, q) = s.journal.last().unwrap().clone();
+    assert_eq!(id, cmd);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("prefs.set", &json!({"key": "scaleCorners", "value": false})).unwrap();
+    select(&mut s, &[a, b]);
+    s.replay(&id, &q).unwrap();
+    assert!((radius(&s) - 4.0).abs() < 1e-9, "{cmd} replayed: {}", radius(&s));
+}
+
+#[test]
+fn match_replays_with_the_corner_scaling_it_ran_with() {
+    replays_the_corner_scaling_it_ran_with("addon.arrange.match", json!({"size": "both"}));
+}
+
+#[test]
+fn set_size_of_each_replays_with_the_corner_scaling_it_ran_with() {
+    replays_the_corner_scaling_it_ran_with("addon.arrange.size", json!({"width": 20, "height": 20}));
+}
+
+#[test]
+fn swap_replays_with_the_corner_scaling_it_ran_with() {
+    replays_the_corner_scaling_it_ran_with("addon.arrange.swap", json!({"size": true}));
+}
+
 #[test]
 fn match_stacking_leaves_a_clipping_path_in_place() {
     let mut s = session();
