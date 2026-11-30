@@ -1192,4 +1192,56 @@ mod tests {
         assert!(lengths("select.object.hairlineSlivers").contains(&"width"));
         assert_eq!(length_range("object.path.cleanUp", "sliverWidth"), Some(vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE));
     }
+
+    /// The dialogs `ui.inspect` lists, by kind.
+    fn inspected_kinds(app: &VectorcraftApp) -> Vec<Value> {
+        let dialogs = app.dialogs().unwrap().with(|host| craft::automation::dialogs::inspect(host));
+        dialogs.as_array().unwrap().iter().map(|d| d["kind"].clone()).collect()
+    }
+
+    /// `ui.paramDialog` without a command it can open, or with a label or params of the wrong type, is an error that
+    /// opens no dialog and leaves the dialog already open in place.
+    #[test]
+    fn param_dialog_refuses_a_missing_empty_or_unknown_command() {
+        let mut app = windowed();
+        let refused = [
+            (json!({}), "missing `command`"),
+            (json!({"command": null, "params": {}}), "missing `command`"),
+            (json!({"command": "", "params": {}}), "`command` must name a command"),
+            (json!({"command": 5, "params": {}}), "`command` must be a string"),
+            (json!({"command": "no.such", "params": {}}), "unknown command `no.such`"),
+            (json!({"command": "gradient.presets.save", "label": 7, "params": {"name": "a"}}), "`label` must be a string"),
+            (json!({"command": "gradient.presets.save", "params": ["a"]}), "`params` must be an object"),
+            (json!({"command": "edit.findReplace", "params": "a"}), "`params` must be an object"),
+        ];
+        for (params, want) in &refused {
+            let e = app.run("ui.paramDialog", params.clone()).unwrap_err();
+            assert!(e.contains(want), "{params}: {e}");
+            assert!(app.command_dialog.open.is_none(), "{params}: no dialog opens");
+            assert_eq!(inspected_kinds(&app), Vec::<Value>::new(), "{params}: ui.inspect lists no dialog");
+        }
+        app.run("ui.paramDialog", json!({"command": "gradient.presets.save", "label": "Gradient Preset", "params": {"name": "a"}})).unwrap();
+        pump(&mut app);
+        let (id, kinds) = (id_of(&app), inspected_kinds(&app));
+        assert_eq!(kinds.len(), 1, "{kinds:?}");
+        for (params, want) in &refused {
+            let e = app.run("ui.paramDialog", params.clone()).unwrap_err();
+            assert!(e.contains(want), "{params}: {e}");
+            assert_eq!(id_of(&app), id, "{params}: the open dialog stays");
+            assert_eq!(inspected_kinds(&app), kinds, "{params}: ui.inspect lists the same dialog");
+        }
+    }
+
+    /// `tool.options` without a tool, or with one that is not a string, is an error that names the parameter.
+    #[test]
+    fn tool_options_refuses_a_missing_or_wrongly_typed_tool() {
+        let mut app = windowed();
+        for (params, want) in
+            [(json!({}), "missing `tool`"), (json!({"tool": null}), "missing `tool`"), (json!({"tool": 3}), "`tool` must be a string")]
+        {
+            let e = app.run("tool.options", params.clone()).unwrap_err();
+            assert!(e.contains(want), "{params}: {e}");
+            assert_eq!(inspected_kinds(&app), Vec::<Value>::new(), "{params}: ui.inspect lists no dialog");
+        }
+    }
 }
