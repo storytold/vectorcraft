@@ -600,9 +600,9 @@ fn check_solids(id: &str, p: &Value, shapes: &[Profile]) -> Result<(), String> {
     }
     let (parts, bounds) = solid_parts(shapes, b);
     if !cast {
-        return built_solids(id, p, &parts, bounds, MAX_OBJECT_FACES).try_for_each(|r| r.map(|_| ()));
+        return built_solids(id, p, &parts, bounds, object_face_limit()).try_for_each(|r| r.map(|_| ()));
     }
-    let built = built_solids_cast(id, p, &parts, bounds, MAX_OBJECT_FACES, true, false, None)
+    let built = built_solids_cast(id, p, &parts, bounds, object_face_limit(), true, false, None)
         .map(|r| r.map(|solid| solid.and_then(|(_, faces)| faces)))
         .collect::<Result<Vec<_>, String>>()?;
     cast_built(id, p, shapes, built).map(|_| ())
@@ -1025,13 +1025,30 @@ thread_local! {
     /// [`built_solids`] have built on this thread, for the tests. The solids built to cast a shadow
     /// ([`cast_shadow`]) count too.
     static SOLID_GEOMETRY_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The limit [`object_face_limit`] gives on this thread: [`MAX_OBJECT_FACES`] unless a test sets
+    /// a lower one, so that a test of the limit builds small solids.
+    pub(crate) static OBJECT_FACE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_OBJECT_FACES) };
+}
+
+/// Most faces the Extrude & Bevel or Inflate solids of one effect on one object keep together:
+/// [`MAX_OBJECT_FACES`].
+#[cfg(not(test))]
+fn object_face_limit() -> usize {
+    MAX_OBJECT_FACES
+}
+
+/// Most faces the Extrude & Bevel or Inflate solids of one effect on one object keep together:
+/// [`MAX_OBJECT_FACES`], or the lower limit a test set in [`OBJECT_FACE_LIMIT`].
+#[cfg(test)]
+fn object_face_limit() -> usize {
+    OBJECT_FACE_LIMIT.with(std::cell::Cell::get)
 }
 
 /// The solids Extrude & Bevel (Classic included) or Inflate `id` with parameters `p` builds from
 /// `parts` ([`solid_parts`]) about `bounds`, one result for each part in order, each built only as
 /// the iterator reaches it. A stroke's solid past its own limits is `None` (left out of the art, its
 /// faces not counted); a fill's is an error. The faces of the solids kept count together: once they
-/// pass `limit` ([`MAX_OBJECT_FACES`] for the art) the result is an error, and
+/// pass `limit` ([`object_face_limit`] for the art) the result is an error, and
 /// no later part is built. An error ends the iterator.
 fn built_solids<'a>(
     id: &'a str,
@@ -1211,7 +1228,7 @@ fn rects_overlap(a: Rect, b: Rect) -> bool {
 
 /// How many faces [`cut_stroke_faces`] may add to solids painted by `items` that hold `faces` faces
 /// and whose paint copies take `paint_bytes` so far: as many as keep the faces within
-/// [`MAX_OBJECT_FACES`] and the copies within the allowance, each added face counted as
+/// [`object_face_limit`] and the copies within the allowance, each added face counted as
 /// [`MAX_FACET_COPIES`] copies of the costliest stroke's paint.
 fn cut_room<'a>(items: impl Iterator<Item = &'a AppearanceItem>, faces: usize, paint_bytes: usize) -> usize {
     let per_face = items
@@ -1225,7 +1242,7 @@ fn cut_room<'a>(items: impl Iterator<Item = &'a AppearanceItem>, faces: usize, p
         .unwrap_or(0)
         .max(1);
     let affordable = crate::revolve::MAX_PAINT_COPIES.saturating_sub(paint_bytes) / per_face;
-    MAX_OBJECT_FACES.saturating_sub(faces).min(affordable)
+    object_face_limit().saturating_sub(faces).min(affordable)
 }
 
 /// In `solids`, each solid's part ([`Paints`]), its shape's index and its faces, cut each face of a
@@ -2403,7 +2420,7 @@ fn surfaces_with(
     let map_art = MapArt::of(doc, &fx.id, &p).filter(|_| fx.id == CLASSIC_EXTRUDE);
     let mut layouts: Vec<SolidLayout> = vec![];
     let mut surfaces_before = 0usize;
-    let made = built_solids_cast(&fx.id, &p, &parts, bounds, MAX_OBJECT_FACES, cast, membrane, carrier);
+    let made = built_solids_cast(&fx.id, &p, &parts, bounds, object_face_limit(), cast, membrane, carrier);
     for (k, ((item, opacity, area, rule, scopes, member), f)) in parts.iter().zip(made).enumerate() {
         let item: &AppearanceItem = item;
         let layout = map_art.as_ref().map(|_| {
@@ -2471,7 +2488,7 @@ fn surfaces_with(
     if solids.iter().any(|s| ordered(s.4)) {
         // A stroke face that passes through a fill wall or another stroke's face is cut where it
         // does. The pieces count against the limits as the faces did: cutting stops before the
-        // faces pass MAX_OBJECT_FACES or their paint copies pass the allowance, so an effect that
+        // faces pass object_face_limit() or their paint copies pass the allowance, so an effect that
         // draws uncut still draws.
         let counts: Vec<usize> = solids.iter().map(|(.., f, _)| f.len()).collect();
         let room = cut_room(solids.iter().map(|(item, ..)| *item), counts.iter().sum(), paint_bytes);
@@ -2940,7 +2957,7 @@ fn frame_of(doc: Option<&Document>, n: &Node, item: Option<usize>, pick: &Pick<'
         // their handles. A stroke left out places none of its own. When a fill's solid can't be
         // built, or the solids together pass the limit, the art draws its source and no piece
         // places a handle.
-        let built: Vec<Facet> = built_solids_cast(INFLATE, &p, &parts, bounds, MAX_OBJECT_FACES, false, true, None)
+        let built: Vec<Facet> = built_solids_cast(INFLATE, &p, &parts, bounds, object_face_limit(), false, true, None)
             .collect::<Result<Vec<_>, String>>()
             .map(|solids| solids.into_iter().flatten().flat_map(|(f, _)| f).collect())
             .unwrap_or_default();
@@ -3065,7 +3082,7 @@ pub fn map_surfaces_at(doc: Option<&Document>, n: &Node, item: Option<usize>, in
         let surfaces = vectorcraft_three_d::extrude_surfaces(area, *rule, bounds, options).unwrap_or_default();
         let facets = vectorcraft_three_d::extrude(area, *rule, bounds, options, view).unwrap_or_default();
         kept = kept.saturating_add(facets.len());
-        if kept > MAX_OBJECT_FACES {
+        if kept > object_face_limit() {
             return None;
         }
         listed(&surfaces, &facets, &mut out);
@@ -3309,7 +3326,7 @@ fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize) 
             Err(e) => return Err(e),
         };
         kept = kept.saturating_add(solid.facets.len());
-        if kept > MAX_OBJECT_FACES {
+        if kept > object_face_limit() {
             return Err(vectorcraft_three_d::TOO_COMPLEX_SOLID.to_string());
         }
         match solid.mesh() {

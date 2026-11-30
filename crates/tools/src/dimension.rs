@@ -42,35 +42,37 @@ impl Kind {
 }
 
 /// What the pointer is over. `Extent` is a path hovered with Alt held: its overall width or height,
-/// with `preview` (Use Preview Bounds on) to the outside of its strokes.
+/// to the outside of its strokes.
 #[derive(Clone, Debug, PartialEq)]
 enum Target {
     Segment(SegmentRef),
     Corner { first: SegmentRef, second: SegmentRef, at: Point },
     Radial { source: DimensionSource, center: Point, radius: f64 },
-    Extent { node: NodeId, preview: bool },
+    Extent { node: NodeId },
 }
 
-/// A path, whether its points are moved out to its strokes, and the document its outermost points
-/// ([`whole_ends`]) were read from ([`whole_box_source`]).
-type WholeBoxKey = (NodeId, bool, (u64, u64, usize));
+/// A path and the document its outermost points ([`whole_ends`]) were read from
+/// ([`whole_box_source`]).
+type WholeBoxKey = (NodeId, (u64, u64, usize));
 
 /// The key of a path's outermost points ([`WholeBoxKey`]), with the points.
 type WholeBox = (WholeBoxKey, Option<[(Point, Point); 2]>);
 
 /// The document a path's box is read from, with what identifies it: while an interaction is in
 /// progress, the document as it began; otherwise the document `cx` shows, at its revision.
-fn whole_box_source<'a>(cx: &ToolContext<'a>, node: NodeId, preview: bool) -> (&'a vectorcraft_doc::Document, WholeBoxKey) {
+fn whole_box_source<'a>(cx: &ToolContext<'a>, node: NodeId) -> (&'a vectorcraft_doc::Document, WholeBoxKey) {
     match cx.interaction_doc {
-        Some(began) => (began, (node, preview, (cx.revision.0, 0, std::ptr::from_ref(began).addr()))),
-        None => (cx.doc, (node, preview, (cx.revision.0, cx.revision.1, 0))),
+        Some(began) => (began, (node, (cx.revision.0, 0, std::ptr::from_ref(began).addr()))),
+        None => (cx.doc, (node, (cx.revision.0, cx.revision.1, 0))),
     }
 }
 
-/// The outermost points a dimension of the whole path `node` measures: [`dimension::extents`], or
-/// with `preview` [`dimension::preview_extents`], moved out to the outside of the path's strokes.
-fn whole_ends(doc: &vectorcraft_doc::Document, node: NodeId, preview: bool) -> Option<[(Point, Point); 2]> {
-    if preview { dimension::preview_extents(doc, node) } else { dimension::extents(doc, node) }
+/// The outermost points a dimension the tool places on the whole path `node` measures
+/// ([`dimension::preview_extents`]): moved out to the outside of the path's strokes, whether Use
+/// Preview Bounds is on or off. The dimension records `"preview": true`, so it measures to there
+/// after later edits too.
+fn whole_ends(doc: &vectorcraft_doc::Document, node: NodeId) -> Option<[(Point, Point); 2]> {
+    dimension::preview_extents(doc, node)
 }
 
 #[derive(Default)]
@@ -175,7 +177,8 @@ fn orientation_at(a: Point, b: Point, p: Point) -> Orientation {
         .map_or(Orientation::Aligned, |(_, orientation)| orientation)
 }
 
-/// The box through a path's outermost points ([`whole_ends`]): left, top, right and bottom.
+/// The box through a path's outermost points moved out to its strokes ([`whole_ends`]): left, top,
+/// right and bottom.
 fn extent_box([(left, right), (top, bottom)]: [(Point, Point); 2]) -> Rect {
     Rect::new(left.x, top.y, right.x, bottom.y)
 }
@@ -1045,23 +1048,23 @@ impl DimensionTool {
     /// document changes. While an interaction is in progress they are read from the document as
     /// the interaction began, which each preview starts again from (as the levels in
     /// [`Self::preview`] are), so the previews themselves do not make the tool read the path again.
-    fn whole_box(&mut self, cx: &ToolContext, node: NodeId, preview: bool) -> Option<[(Point, Point); 2]> {
-        let (from, key) = whole_box_source(cx, node, preview);
+    fn whole_box(&mut self, cx: &ToolContext, node: NodeId) -> Option<[(Point, Point); 2]> {
+        let (from, key) = whole_box_source(cx, node);
         if let Some((kept, ends)) = self.whole_box
             && kept == key
         {
             return ends;
         }
-        let ends = whole_ends(from, node, preview);
+        let ends = whole_ends(from, node);
         self.whole_box = Some((key, ends));
         ends
     }
     /// What the pointer at `p` is over. A Linear path hovered with `alt` held, before any point
-    /// is picked, is the whole path: with Use Preview Bounds on, to the outside of its strokes.
+    /// is picked, is the whole path, to the outside of its strokes.
     fn target(&self, cx: &ToolContext, p: Point, alt: bool) -> Option<Target> {
         let edge = pick(cx, p)?;
         match self.kind {
-            Kind::Linear if alt && self.points.is_empty() => Some(Target::Extent { node: edge.node, preview: cx.preview_bounds }),
+            Kind::Linear if alt && self.points.is_empty() => Some(Target::Extent { node: edge.node }),
             Kind::Linear => Some(Target::Segment(edge)),
             Kind::Angular => {
                 let (anchor, at) = anchor_near(cx, &edge, p)?;
@@ -1113,8 +1116,8 @@ impl DimensionTool {
                 let mode = if p.distance(*center) >= *radius { DimensionMode::Radius } else { DimensionMode::Diameter };
                 self.recipe(mode, *center, p, Point::ZERO, Some(source.clone()))
             }
-            Target::Extent { node, preview } => {
-                let source = DimensionSource::Extent { node: *node, preview: *preview };
+            Target::Extent { node } => {
+                let source = DimensionSource::Extent { node: *node, preview: true };
                 let mut d = self.recipe(DimensionMode::Linear, Point::ZERO, Point::new(1.0, 0.0), Point::ZERO, Some(source));
                 d.orientation = Orientation::Horizontal;
                 d
@@ -1139,7 +1142,7 @@ impl DimensionTool {
         }
         self.level_guide = None;
         let whole = match self.pending.as_ref().and_then(|d| d.source.as_ref()) {
-            Some(DimensionSource::Extent { node, preview }) => Some(self.whole_box(cx, *node, *preview)),
+            Some(DimensionSource::Extent { node, .. }) => Some(self.whole_box(cx, *node)),
             _ => None,
         };
         let Some(d) = &mut self.pending else { return vec![] };
@@ -1408,8 +1411,8 @@ impl Tool for DimensionTool {
                 }
                 self.hover = self.target(cx, ev.pos, ev.mods.alt);
                 let whole = match self.hover {
-                    Some(Target::Extent { node, preview }) => {
-                        self.whole_box(cx, node, preview);
+                    Some(Target::Extent { node }) => {
+                        self.whole_box(cx, node);
                         true
                     }
                     _ => false,
@@ -1562,15 +1565,14 @@ impl Tool for DimensionTool {
                         out.push(Overlay::Line { a: *center, b: *center + toward / toward.hypot() * *radius, color, dashed: true });
                     }
                 }
-                Some(Target::Extent { node, preview }) => {
-                    // The box through the path's outermost points (with Use Preview Bounds on, out
-                    // to its strokes): a Smart Guide, or with Smart Guides off a line in the
-                    // tool's own color. Read again when the path changed since the pointer last
-                    // moved.
-                    let (from, at) = whole_box_source(cx, *node, *preview);
+                Some(Target::Extent { node }) => {
+                    // The box through the path's outermost points, out to its strokes: a Smart
+                    // Guide, or with Smart Guides off a line in the tool's own color. Read again
+                    // when the path changed since the pointer last moved.
+                    let (from, at) = whole_box_source(cx, *node);
                     let b = match self.whole_box {
                         Some((key, ends)) if key == at => ends,
-                        _ => whole_ends(from, *node, *preview),
+                        _ => whole_ends(from, *node),
                     }
                     .map(extent_box);
                     if let Some(b) = b {
@@ -2874,7 +2876,7 @@ mod tests {
         }
     }
 
-    /// With Alt held, hovering a path shows the box through its outermost points as a Smart Guide,
+    /// With Alt held, hovering a path shows the box its strokes paint as a Smart Guide,
     /// and a click starts placing a dimension of the whole path: above or below it, its width;
     /// beside it, its height. A drag places it on release. Without Alt the same click picks a point.
     #[test]
@@ -2890,7 +2892,7 @@ mod tests {
         };
         let mut t = DimensionTool::default();
         t.pointer(&c, &held(PointerKind::Move, 150.0, 100.0));
-        assert_eq!(t.hover, Some(Target::Extent { node: id, preview: false }));
+        assert_eq!(t.hover, Some(Target::Extent { node: id }));
         assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Line { color, .. } if *color == c.smart_guide_color)));
         // With Smart Guides off the box is not a Smart Guide, and at a high zoom the size stays by
         // the pointer.
@@ -2907,7 +2909,7 @@ mod tests {
         t.pointer(&c, &held(PointerKind::Up, 150.0, 100.0));
         assert!(t.pending.is_some() && t.points.is_empty());
         let above = preview(t.pointer(&c, &PointerEvent::new(PointerKind::Move, 150.0, 60.0)));
-        assert_eq!(above["source"], json!({"kind":"extent","node":id}));
+        assert_eq!(above["source"], json!({"kind":"extent","node":id,"preview":true}));
         assert_eq!(above["orientation"], json!("horizontal"));
         // Past a corner, the side the pointer is farther out on decides.
         let corner = preview(t.pointer(&c, &PointerEvent::new(PointerKind::Move, 280.0, 70.0)));
@@ -2954,29 +2956,28 @@ mod tests {
         assert!(o.iter().any(near), "{o:?}");
     }
 
-    /// With Use Preview Bounds on, the box Alt shows over a stroked path reaches the outside of its
-    /// stroke, and the dimension of the whole path it places measures to there, as W and H do; it
-    /// keeps doing so after the art changes (`"preview": true`). With the preference off, the box
-    /// and the dimension go through the outermost points.
+    /// With Use Preview Bounds on or off, the box Alt shows over a stroked path reaches the outside
+    /// of its stroke, and the dimension of the whole path it places measures to there; it keeps
+    /// doing so after the art changes (`"preview": true`).
     #[test]
-    fn with_preview_bounds_an_alt_placed_dimension_measures_the_outside_of_the_stroke() {
+    fn an_alt_placed_dimension_measures_the_outside_of_the_stroke_with_preview_bounds_on_or_off() {
         let (d, id) = doc_with_rect();
         let (s, p) = (Selection::default(), paint());
         let held = |kind, x: f64, y: f64| PointerEvent::new(kind, x, y).with_mods(Mods { alt: true, ..Mods::default() });
         let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
-        for (preview, (left, right)) in [(true, (99.5, 200.5)), (false, (100.0, 200.0))] {
+        let (left, right) = (99.5, 200.5);
+        for preview in [true, false] {
             let c = ToolContext { preview_bounds: preview, ..cx(&d, &s, &p) };
             let mut t = DimensionTool::default();
             t.pointer(&c, &held(PointerKind::Move, 150.0, 100.0));
-            assert_eq!(t.hover, Some(Target::Extent { node: id, preview }));
+            assert_eq!(t.hover, Some(Target::Extent { node: id }));
             let xs: Vec<f64> = t.overlays(&c).iter().filter_map(|o| if let Overlay::Line { a, .. } = o { Some(a.x) } else { None }).collect();
             assert!(xs.iter().any(|x| near(*x, left)) && xs.iter().any(|x| near(*x, right)), "preview {preview}: {xs:?}");
             t.pointer(&c, &held(PointerKind::Down, 150.0, 100.0));
             t.pointer(&c, &held(PointerKind::Up, 150.0, 100.0));
             let acts = t.pointer(&c, &PointerEvent::new(PointerKind::Move, 150.0, 60.0));
             let Some(Action::Preview(_, params)) = acts.last() else { panic!("{acts:?}") };
-            let source = if preview { json!({"kind":"extent","node":id,"preview":true}) } else { json!({"kind":"extent","node":id}) };
-            assert_eq!(params["source"], source);
+            assert_eq!(params["source"], json!({"kind":"extent","node":id,"preview":true}), "preview {preview}");
             let (a, b) = (params["a"][0].as_f64().unwrap_or(f64::NAN), params["b"][0].as_f64().unwrap_or(f64::NAN));
             assert!(near(a, left) && near(b, right), "preview {preview}: {a} to {b}");
         }
