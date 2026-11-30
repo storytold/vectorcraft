@@ -823,7 +823,7 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
             None => button,
         };
         // Small in two columns, where the three sit side by side in the rail's width.
-        let button = if two { button.size(ControlSize::Sm) } else { button };
+        let button = if two { button.size(ControlSize::Sm).glyphs(craft::ui::style::GlyphRole::Tool) } else { button };
         button.show(ui).clicked()
     };
     let mut run = None;
