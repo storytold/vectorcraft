@@ -103,13 +103,19 @@ mod text;
 mod variables;
 
 #[cfg(test)]
-pub(crate) use paths::POINT_LOOKS;
+pub(crate) use paths::{PATH_LISTS, POINT_LOOKS};
 
+pub(super) use resources::{Kind as ResourceKind, gone as resources_gone, held as holds_resources};
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
+
+/// Resources a command's steps removed or renamed (a document's uid, the kind and the name), and
+/// the names the steps compared.
+type GoneResources = (HashSet<(u64, ResourceKind, String)>, u64);
 
 /// What [`after_command`] compares with, taken before each command a script runs
 /// ([`variables::before_command`]).
 pub(super) fn before_command(h: &Host, id: &str) -> Option<(u64, Vec<crate::doc::DataSet>)> {
+    *h.dom.resources_gone.borrow_mut() = Default::default();
     variables::before_command(h, id)
 }
 
@@ -183,6 +189,9 @@ pub(super) struct State {
     /// A path and its subpaths with the point changes the run has made to it and not written yet
     /// ([`flush`]).
     pending: RefCell<Option<(Item, Vec<vectorcraft_geom::path::SubPath>)>>,
+    /// The paths with no points, by document uid, revert count and id, that a script set `closed`
+    /// on: the points `setEntirePath` gives them later make a closed path.
+    pub(super) closed_empty: RefCell<HashSet<(u64, u64, NodeId)>>,
     /// The index of the first point of each subpath of the path whose points the run read last,
     /// and what they were counted from ([`paths`]).
     point_starts: RefCell<Option<(paths::Counted, Rc<Vec<usize>>)>>,
@@ -202,6 +211,10 @@ pub(super) struct State {
     /// change.
     editing: Cell<Option<Item>>,
     locked: RefCell<Vec<LockedList>>,
+    /// The resources the steps of the last kept command removed or renamed, and how many names
+    /// the steps compared, which the next [`forget_removed`] marks stale and charges. Each command
+    /// clears it first ([`before_command`]).
+    resources_gone: RefCell<GoneResources>,
     /// The swatches, symbols, styles and brushes the run's objects name ([`resources`]).
     resources: RefCell<resources::Table>,
     saving: Cell<bool>,
@@ -906,7 +919,22 @@ fn on_doc<T>(
 
 /// Marks stale the style objects whose styles a command the run ran removed or renamed.
 pub(super) fn after_kept_command(h: &Host) {
+    paths::forget_closed_empty(h);
+    let taken = {
+        let mut s = h.session.borrow_mut();
+        let trail = &mut s.script_style_trail;
+        (std::mem::take(&mut trail.resources_gone), std::mem::take(&mut trail.resources_scanned))
+    };
+    *h.dom.resources_gone.borrow_mut() = taken;
     text::styles::after_command(h);
+}
+
+/// After a command that is not kept: the resource names its steps compared are charged with the
+/// next [`forget_removed`], and the resources they removed are not marked stale.
+pub(super) fn keep_scanned(h: &Host) {
+    let scanned = std::mem::take(&mut h.session.borrow_mut().script_style_trail.resources_scanned);
+    let mut gone = h.dom.resources_gone.borrow_mut();
+    gone.1 = gone.1.saturating_add(scanned);
 }
 
 /// Runs `id` with `params` on the item's document, its selection kept, as one change: when the
@@ -2926,7 +2954,6 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("textFrames", text::doc_text_frames(l), MemberInfo { collection: true, ..typed("TextFrames") }),
         ("stories", text::threads::doc_stories(l), MemberInfo { collection: true, ..typed("Stories") }),
         ("selection", property(l, doc_selection, doc_set_selection), typed("*")),
-        ("pathItems", get(l, paths::doc_path_items), MemberInfo { collection: true, ..typed("PathItems") }),
         ("views", get(l, doc_views), MemberInfo { collection: true, ..typed("Views") }),
         ("toString", method(l, doc_to_string), returns("string", &[])),
     ]);

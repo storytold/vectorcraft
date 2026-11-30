@@ -156,7 +156,7 @@ const INSIDE: &[(&str, &str)] = &[
          rightDirection= selected selected= typename",
     ),
     ("Swatches.", "prototype"),
-    ("Swatches.prototype.", "add constructor getByName getSelected index length parent removeAll typename"),
+    ("Swatches.prototype.", "add constructor getByName getSelected getSelected= index length parent removeAll typename"),
     ("Swatch.", "prototype"),
     ("Swatch.prototype.", "color color= constructor name name= parent remove typename"),
     ("Spots.", "prototype"),

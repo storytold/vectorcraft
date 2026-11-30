@@ -55,7 +55,7 @@ fn swatches_are_live_and_keep_reserved_entries() {
         &mut s,
         "var w = app.activeDocument.swatches; vc.log(w.length); vc.log(w.typename); vc.log(w.parent.typename);\
          vc.log(w[0].name); vc.log(w[1].name); vc.log(w[1].typename); vc.log(w[w.length] === undefined);\
-         vc.log(w.getByName('Black').color.typename); vc.log(w.getSelected().length);",
+         vc.log(w.getByName('Black').color.typename); try { w.getSelected(); } catch (e) { vc.log(e.message); }",
     );
     assert_eq!(
         out,
@@ -68,7 +68,7 @@ fn swatches_are_live_and_keep_reserved_entries() {
             json!("Swatch"),
             json!(true),
             json!("RGBColor"),
-            json!(0)
+            json!("Swatches.getSelected is not available yet")
         ]
     );
     let out = log(
@@ -123,11 +123,129 @@ fn resource_objects_go_stale_after_remove_and_follow_renames() {
             "var w = app.activeDocument.swatches.getByName('Lime'); vc.run('swatch.delete', {name: 'Lime'}); vc.run('swatch.new', {name: 'Lime', color: '#00ff00'}); w.name;",
             "Stale Swatch",
         ),
+        (
+            "var w = app.activeDocument.swatches.getByName('Yellow'); vc.run('command.batch', {commands: [\
+             {command: 'swatch.delete', params: {name: 'Yellow'}}, {command: 'swatch.new', params: {name: 'Yellow', color: '#ffff00'}}]}); w.name;",
+            "Stale Swatch",
+        ),
+        (
+            "var g = app.activeDocument.graphicStyles.getByName('Default Graphic Style'); vc.run('command.batch', {commands: [\
+             {command: 'graphicStyle.rename', params: {name: g.name, to: 'X'}}, {command: 'graphicStyle.rename', params: {name: 'X', to: g.name}}]}); g.name;",
+            "Stale GraphicStyle",
+        ),
     ];
     for (script, message) in cases {
         let e = failure(&mut s, script);
         assert!(e.contains(message), "{script}: {e}");
     }
+}
+
+#[test]
+fn a_spot_object_goes_stale_when_a_batch_makes_its_swatch_process_and_back() {
+    let (mut s, _) = doc();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#204080", "spot": true})).unwrap();
+    let toggle = "vc.run('command.batch', {commands: [{command: 'swatch.edit', params: {name: 'Ink', spot: false}},\
+                  {command: 'swatch.edit', params: {name: 'Ink', spot: true}}]});";
+    let e = failure(&mut s, &format!("var p = app.activeDocument.spots.getByName('Ink'); {toggle} p.name;"));
+    assert!(e.contains("Stale Spot"), "{e}");
+    let out = log(&mut s, &format!("var w = app.activeDocument.swatches.getByName('Ink'); {toggle} vc.log(w.name);"));
+    assert_eq!(out, vec![json!("Ink")], "the swatch object stays live");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn action_steps_finalize_resource_removals_before_the_next_step() {
+    let (mut s, _) = doc();
+    s.execute("dataset.new", &json!({"name": "Row"})).unwrap();
+    let actions = json!([{"set": "Set", "name": "Replace", "steps": [
+        {"command": "action.batch", "params": {"source": "datasets", "commands": [
+            {"command": "swatch.delete", "params": {"name": "Yellow"}},
+            {"command": "swatch.new", "params": {"name": "Yellow", "color": "#ffff00"}}
+        ]}},
+        {"command": "select.none"}
+    ]}]);
+    let source = "var w = app.activeDocument.swatches.getByName('Yellow'); app.doScript('Replace', 'Set');\
+                  try { vc.log(w.name); } catch (e) { vc.log(e.message); }\
+                  vc.log(app.activeDocument.swatches.getByName('Yellow').name);";
+    let r = s.execute("script.run", &json!({"source": source, "name": "t.js", "actions": actions})).unwrap();
+    let out = r["log"].as_array().unwrap();
+    assert!(out[0].as_str().unwrap().contains("Stale Swatch"), "{r}");
+    assert_eq!(out[1], json!("Yellow"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_dataset_row_keeps_restored_resource_handles_live() {
+    for change in ["{command: 'swatch.delete', params: {name: 'Yellow'}}", "{command: 'swatch.edit', params: {name: 'Yellow', newName: 'Ink'}}"] {
+        let (mut s, _) = doc();
+        s.execute("dataset.new", &json!({"name": "Row"})).unwrap();
+        let out = log(
+            &mut s,
+            &format!(
+                "var w = app.activeDocument.swatches.getByName('Yellow');\
+                 var r = vc.run('action.batch', {{source: 'datasets', commands: [{change},\
+                 {{command: 'swatch.edit', params: {{name: 'No such swatch', color: '#000000'}}}}]}});\
+                 vc.log(r.failed); vc.log(w.name);"
+            ),
+        );
+        assert_eq!(out, vec![json!(1), json!("Yellow")], "{change}");
+    }
+}
+
+#[test]
+fn listing_spots_is_charged_for_every_swatch_it_looks_at() {
+    let (mut s, _) = doc();
+    for i in 0..300 {
+        s.execute("swatch.new", &json!({"name": format!("P{i}"), "color": "#336699"})).unwrap();
+    }
+    let source = "var d = app.activeDocument; for (var i = 0; i < 100; i++) d.spots.length;";
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(20_000)));
+    let r = run(&mut s, source);
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    let e = r.map(|r| panic!("100 listings of 300 process swatches ran: {r}")).unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "{e}");
+}
+
+#[test]
+fn a_batch_that_fails_is_charged_for_the_swatches_its_steps_compared() {
+    let (mut s, _) = doc();
+    for i in 0..1000 {
+        s.execute("swatch.new", &json!({"name": format!("P{i}"), "color": "#336699"})).unwrap();
+    }
+    let source = "var d = app.activeDocument, w = d.swatches.getByName('P0'); for (var i = 0; i < 30; i++) {\
+                  try { vc.run('command.batch', {commands: [{command: 'swatch.edit', params: {name: 'P1', color: i % 2 ? '#112233' : '#445566'}},\
+                  {command: 'swatch.edit', params: {name: 'No such swatch', color: '#000000'}}]}); } catch (e) {} }";
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(20_000)));
+    let r = run(&mut s, source);
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    let e = r.map(|r| panic!("30 failed batches over 1000 swatches ran: {r}")).unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "{e}");
+    let source = "var w = app.activeDocument.swatches.getByName('P0');\
+                  vc.run('command.batch', {commands: [{command: 'swatch.edit', params: {name: 'P1', color: '#112233'}},\
+                  {command: 'swatch.edit', params: {name: 'No such swatch', color: '#000000'}}]});";
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(3000)));
+    let r = run(&mut s, source);
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    let e = r.map(|r| panic!("a failed batch over 1000 swatches ran: {r}")).unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "the scan budget error takes precedence over the missing swatch: {e}");
+}
+
+#[test]
+fn the_artwork_symbol_class_leaves_the_built_in_symbol() {
+    let (mut s, _) = doc();
+    // A `.js` file runs as ECMAScript 2015, which has the built-in `Symbol`.
+    let dir = std::env::temp_dir().join(format!("vc-script-symbol-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("t.js");
+    std::fs::write(
+        &path,
+        "var d = app.activeDocument, m = d.symbols.add(d.pathItems[0]);\
+         vc.log(typeof Symbol()); vc.log(typeof Symbol.iterator); vc.log(m.typename); vc.log(d.symbols.getByName(m.name).typename);",
+    )
+    .unwrap();
+    let r = s.execute("script.run", &json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(r.unwrap()["log"], json!(["symbol", "symbol", "Symbol", "Symbol"]));
 }
 
 #[test]
@@ -248,8 +366,17 @@ fn a_spot_keeps_an_rgb_color_in_a_cmyk_document() {
         assert_eq!(undo_steps(&s), steps, "assigning {name} the color it has records no step");
     }
     let what = "app.activeDocument.swatches.getByName('Leaf')";
+    let paint = |s: &Session| s.active().unwrap().doc.swatch("Leaf").map(|w| w.paint.clone());
+    let before = paint(&s);
+    let steps = undo_steps(&s);
     log(&mut s, &assign(what));
     assert!(!rgb(&s, "Leaf"), "a process swatch stores the RGB color as CMYK in the CMYK document");
+    assert_ne!(paint(&s), before, "the first assignment changes Leaf");
+    assert!(
+        matches!(paint(&s), Some(vectorcraft_color::Paint::Solid { color: vectorcraft_color::Color::Cmyk { .. }, .. })),
+        "Leaf holds a CMYK color"
+    );
+    assert_eq!(undo_steps(&s), steps + 1, "the first assignment records one step");
     let steps = undo_steps(&s);
     log(&mut s, &assign(what));
     assert_eq!(undo_steps(&s), steps, "assigning Leaf the RGB color it was given records no step");

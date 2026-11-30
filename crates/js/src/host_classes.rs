@@ -479,8 +479,13 @@ fn install_class(i: &mut Interp, class: HostClass) -> JsResult<()> {
         unavailable: Rc::new(names(unavailable)),
         members,
     });
+    // The host class named `Symbol` keeps the built-in `Symbol` global. Its objects use the host prototype.
     let global = i.global;
-    i.define(global, key(&class.name), Prop::Data { value: Value::Object(ctor), flags: crate::heap::HIDDEN })
+    let name = key(&class.name);
+    if class.name == "Symbol" && i.get_own_property(global, &name)?.is_some() {
+        return Ok(());
+    }
+    i.define(global, name, Prop::Data { value: Value::Object(ctor), flags: crate::heap::HIDDEN })
 }
 
 /// The members of `class` as `reflect` lists them, each with its [`HostClass::info`] entry. → the

@@ -1319,7 +1319,7 @@ fn note_ids(s: &mut Session) {
 /// it, for a result that cannot cross to the script.
 fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value, u64, u64, Option<Savepoint>)> {
     raise_ids(s);
-    s.script_style_trail = StyleTrail::start(s);
+    s.script_style_trail = StyleTrail::start(s, dom::holds_resources(host), host.dom.closed_empty.borrow().clone());
     let mutating = waits_for_tool_edit(id);
     // Inside an object-model call's own savepoint ([`dom`]), that savepoint puts a failure back.
     let save = (mutating && !host.dom.saving()).then(|| Savepoint::take(s, id));
@@ -1367,7 +1367,7 @@ fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value
             Ok((v, objects, bytes, save))
         }
         Err(e) => {
-            s.script_style_trail = StyleTrail::default();
+            s.script_style_trail = StyleTrail { resources_scanned: s.script_style_trail.resources_scanned, ..Default::default() };
             if let Some(save) = save
                 && !save.restore(s)
             {
@@ -1393,9 +1393,8 @@ fn vc_run(host: &Rc<Host>, args: Vec<Data>) -> std::result::Result<Data, HostErr
     host.charge_call(bytes)?;
     bump(&host.counts.vc_run);
     let r = command(host, &id, &params);
-    let forgot = dom::forget_removed(host);
-    let data = r?;
-    forgot.map(|()| data)
+    dom::forget_removed(host)?;
+    r
 }
 
 /// Runs command `id` for the script as `vc.run` does, its call already charged: it joins the run's
@@ -1416,6 +1415,10 @@ fn command_value(host: &Host, id: &str, params: &Value) -> std::result::Result<(
         let mut s = session.borrow_mut();
         step(&mut s, host, id, params)
     };
+    // The resource names a failed command's steps compared are still charged ([`dom::forget_removed`]).
+    if r.is_err() {
+        dom::keep_scanned(host);
+    }
     // Only commands that exist are timed, so the table holds at most one row per command.
     if let (Some(started), Some(spec)) = (started, crate::find_command(id)) {
         let nanos = started.elapsed().as_nanos();
@@ -1456,6 +1459,7 @@ fn command_value(host: &Host, id: &str, params: &Value) -> std::result::Result<(
         dom::see_points(host);
         dom::after_kept_command(host);
     } else {
+        dom::keep_scanned(host);
         session.borrow_mut().script_style_trail = StyleTrail::default();
     }
     crossed.map(|data| (data, value))
@@ -1468,19 +1472,30 @@ pub(crate) type StyleLists =
 /// What the steps of a command a script runs did to the documents' style lists
 /// ([`note_style_lists`]): each open document's lists as the last step left them, the styles a step
 /// removed or renamed (a document's uid, whether it is a paragraph style, and the name), and the
-/// documents a step reverted.
-#[derive(Default)]
+/// documents a step reverted. It also holds each open document as the last step left it, and the
+/// swatches, symbols, graphic styles and brushes a step removed or renamed.
+#[derive(Clone, Default)]
 pub(crate) struct StyleTrail {
     lists: Vec<StyleLists>,
     pub(crate) gone: std::collections::HashSet<(u64, bool, String)>,
     pub(crate) reverted: Vec<u64>,
+    /// Whether the run holds resource objects, so that the steps note what they remove.
+    watch_resources: bool,
+    docs: Vec<(u64, Arc<crate::Document>)>,
+    pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceKind, String)>,
+    /// The resource names the steps compared, charged to the run with the check that follows.
+    pub(crate) resources_scanned: u64,
+    closed_empty: std::collections::HashSet<(u64, u64, NodeId)>,
+    pub(in crate::script) paths_with_points: std::collections::HashSet<(u64, u64, NodeId)>,
 }
 
 impl StyleTrail {
-    /// A trail that starts from the documents' style lists now.
-    fn start(s: &Session) -> Self {
+    /// A trail that starts from the documents' style lists now, and from the documents themselves
+    /// when `watch_resources`.
+    fn start(s: &Session, watch_resources: bool, closed_empty: std::collections::HashSet<(u64, u64, NodeId)>) -> Self {
         let lists = s.docs.iter().map(|st| (st.uid, st.reverts, st.doc.char_styles.clone(), st.doc.para_styles.clone())).collect();
-        StyleTrail { lists, ..Default::default() }
+        let docs = if watch_resources { s.docs.iter().map(|st| (st.uid, st.doc.clone())).collect() } else { Vec::new() };
+        StyleTrail { lists, docs, watch_resources, closed_empty, ..Default::default() }
     }
 }
 
@@ -1490,6 +1505,17 @@ impl StyleTrail {
 /// document's lists, however many steps change them.
 pub(crate) fn note_style_lists(s: &mut Session) {
     let trail = &mut s.script_style_trail;
+    for &(uid, reverts, id) in &trail.closed_empty {
+        if s.docs
+            .iter()
+            .find(|st| st.uid == uid && st.reverts == reverts)
+            .and_then(|st| st.doc.node(id))
+            .and_then(|n| n.path_data())
+            .is_some_and(|pd| !pd.subpaths.is_empty())
+        {
+            trail.paths_with_points.insert((uid, reverts, id));
+        }
+    }
     trail.lists.retain(|(uid, ..)| s.docs.iter().any(|d| d.uid == *uid));
     for st in &s.docs {
         let (c, p) = (&st.doc.char_styles, &st.doc.para_styles);
@@ -1513,6 +1539,24 @@ pub(crate) fn note_style_lists(s: &mut Session) {
             }
         }
         *last = (st.uid, st.reverts, c.clone(), p.clone());
+    }
+    if !trail.watch_resources {
+        return;
+    }
+    trail.docs.retain(|(uid, _)| s.docs.iter().any(|d| d.uid == *uid));
+    for st in &s.docs {
+        let Some(last) = trail.docs.iter_mut().find(|(uid, _)| *uid == st.uid) else {
+            trail.docs.push((st.uid, st.doc.clone()));
+            continue;
+        };
+        if !Arc::ptr_eq(&last.1, &st.doc) {
+            let (gone, scanned) = dom::resources_gone(&last.1, &st.doc);
+            trail.resources_scanned = trail.resources_scanned.saturating_add(scanned);
+            for (kind, name) in gone {
+                trail.resources_gone.insert((st.uid, kind, name));
+            }
+            last.1 = st.doc.clone();
+        }
     }
 }
 

@@ -25,6 +25,31 @@ fn non_finite_indexer_keys_reach_the_host_unchanged() {
 }
 
 #[test]
+fn a_host_class_named_like_a_built_in_global_leaves_the_built_in() {
+    let mut r = Realm::with_options(Options { es2015: true, ..Options::default() }, Limits { fuel: 10_000_000, ..Limits::default() });
+    let name: HostFunction = Rc::new(|_| Ok(Data::String("art".into())));
+    let class = HostClass {
+        name: "Symbol".into(),
+        parent: None,
+        members: vec![("name".into(), HostMember::Get(name))],
+        info: Vec::new(),
+        index: None,
+        construct: None,
+    };
+    r.define_host_classes(vec![class], vec![("it".into(), host_ref("Symbol", &[1.0]))]).unwrap();
+    let source = "[typeof Symbol(), typeof Symbol.iterator, it.name, it instanceof Symbol].join('|')";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("symbol|symbol|art|false".into()));
+}
+
+#[test]
+fn a_host_class_replaces_an_existing_global_other_than_symbol() {
+    let mut r = realm(1_000_000);
+    let class = HostClass { name: "Math".into(), parent: None, members: vec![], info: Vec::new(), index: None, construct: None };
+    r.define_host_classes(vec![class], vec![("it".into(), host_ref("Math", &[1.0]))]).unwrap();
+    assert_eq!(r.run("it instanceof Math && it.constructor === Math").unwrap(), JsValue::Bool(true));
+}
+
+#[test]
 fn host_receivers_obey_limits_lowered_after_the_object_was_created() {
     for limits in [DataLimits { depth: 64, bytes: 1_000, entries: 2 }, DataLimits { depth: 64, bytes: 1, entries: 100 }] {
         for expression in ["it[0]", "0 in it", "it.method()", "it.take(it)"] {

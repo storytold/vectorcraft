@@ -28,8 +28,8 @@
 //!   the same order. `swatchGroups` lists the color groups only.
 //! - `swatches.add()` saves the current fill (a color, gradient or pattern) as a swatch, or black
 //!   when the fill is None; `spots.add()` saves the current fill, in the document's color space
-//!   unless it is Lab, or black when it is not a solid color, as a spot color. `getSelected()` gives
-//!   `[]`, since a script has no Swatches panel selection.
+//!   unless it is Lab, or black when it is not a solid color, as a spot color. `getSelected()` throws
+//!   that it is not available, since the engine does not hold the Swatches panel's selection.
 //! - None and Registration cannot be renamed, recolored, grouped or removed, and `removeAll()`
 //!   keeps them. The Default Graphic Style cannot be renamed or removed, and
 //!   `graphicStyles.removeAll()` keeps it.
@@ -62,6 +62,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_color::swatch::{self, Swatch};
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::Shared;
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref};
 
 use super::{
@@ -78,7 +79,7 @@ pub const MAX_SLOTS: usize = 100_000;
 
 /// The kinds of resource object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Kind {
+pub(in crate::script) enum Kind {
     Swatch,
     Spot,
     Group,
@@ -162,7 +163,7 @@ impl Table {
                 }
                 kept
             });
-            work += present.values().map(|p| p.len() as u64).sum::<u64>();
+            work += present.iter().map(|(k, p)| scanned(st.map(|st| &*st.doc), *k, p.len())).sum::<u64>();
             match st {
                 Some(st) => self.checked.insert(*uid, st.doc.clone()),
                 None => self.checked.remove(uid),
@@ -221,14 +222,63 @@ impl Table {
             }
         }
     }
+
+    /// The resource `name` of `kind` is gone: for a spot, the spot objects alone, since a swatch
+    /// that stops being a spot is still a swatch; for any other kind its whole family.
+    fn remove_kind(&mut self, uid: u64, kind: Kind, name: &str) {
+        if kind != Kind::Spot {
+            return self.remove(uid, kind, name);
+        }
+        let Some(held) = self.index.get_mut(&uid) else { return };
+        if let Some(i) = held.remove(&(kind, name.to_string())) {
+            self.slots[i].2 = None;
+        }
+    }
 }
 
-/// After a `vc.run` command: the objects whose resource the command removed or renamed go stale.
-/// The slots and names the check compares are charged to the run.
+/// The swatches, spots, color groups, symbols, graphic styles and brushes `old` has and `new` does
+/// not, each with its kind, and how many names were compared. Only the lists that changed are
+/// compared. A swatch that stops being a spot is listed as a spot alone.
+pub(in crate::script) fn gone(old: &Document, new: &Document) -> (Vec<(Kind, String)>, u64) {
+    let changed = |kind: Kind| match kind {
+        Kind::Swatch | Kind::Spot => !Shared::ptr_eq(&old.swatches, &new.swatches) || !Shared::ptr_eq(&old.swatch_groups, &new.swatch_groups),
+        Kind::Group => !Shared::ptr_eq(&old.swatch_groups, &new.swatch_groups),
+        Kind::Symbol => old.symbols.len() != new.symbols.len() || old.symbols.iter().zip(&new.symbols).any(|(a, b)| a.name != b.name),
+        Kind::Style => !Shared::ptr_eq(&old.graphic_styles, &new.graphic_styles),
+        Kind::Brush => {
+            !Shared::ptr_eq(&old.unknown, &new.unknown) && old.unknown.get(vectorcraft_brush::DOC_KEY) != new.unknown.get(vectorcraft_brush::DOC_KEY)
+        }
+    };
+    let mut out = Vec::new();
+    // Telling whether the symbol names changed compares them one by one.
+    let mut work = old.symbols.len().min(new.symbols.len()) as u64;
+    for kind in KINDS.into_iter().filter(|k| changed(*k)) {
+        let now: HashSet<String> = names(new, kind).into_iter().collect();
+        let was = names(old, kind);
+        work += scanned(Some(new), kind, now.len()) + scanned(Some(old), kind, was.len());
+        out.extend(was.into_iter().filter(|n| !now.contains(n)).map(|n| (kind, n)));
+    }
+    (out, work)
+}
+
+/// Whether the run holds any swatch, symbol, style or brush object, so that the steps of a batch
+/// need to note what they remove ([`gone`]).
+pub(in crate::script) fn held(h: &Host) -> bool {
+    !h.dom.resources.borrow().index.is_empty()
+}
+
+/// After a `vc.run` command: the objects whose resource the command removed or renamed go stale,
+/// including a resource a step of a batch removed or renamed and a later step made again under
+/// its name. The slots and names the check compares are charged to the run.
 pub(super) fn forget_removed(h: &Host) -> std::result::Result<(), HostError> {
+    let (gone, scanned) = std::mem::take(&mut *h.dom.resources_gone.borrow_mut());
     let work = {
         let s = h.session.borrow();
-        h.dom.resources.borrow_mut().forget(s.documents())
+        let mut table = h.dom.resources.borrow_mut();
+        for (uid, kind, name) in &gone {
+            table.remove_kind(*uid, *kind, name);
+        }
+        table.forget(s.documents()) + gone.len() as u64 + scanned
     };
     if work > 0 {
         h.charge_call(work)?;
@@ -279,15 +329,21 @@ fn name_arg(d: &Data, what: &str) -> std::result::Result<String, HostError> {
 
 /// The swatches in panel order, each with its color group.
 fn all_swatches(d: &Document) -> Vec<(&Swatch, Option<&str>)> {
+    swatches_in_order(d).collect()
+}
+
+/// [`all_swatches`], one at a time.
+fn swatches_in_order(d: &Document) -> impl Iterator<Item = (&Swatch, Option<&str>)> {
     let none = d.swatches.iter().take_while(|w| w.paint.is_none()).count();
     let (specials, rest) = d.swatches.split_at(none);
     let ungrouped = specials.iter().chain([swatch::registration()]).chain(rest).map(|w| (w, None));
     let grouped = d.swatch_groups.iter().flat_map(|g| g.swatches.iter().map(|w| (w, Some(g.name.as_str()))));
-    ungrouped.chain(grouped).collect()
+    ungrouped.chain(grouped)
 }
 
+/// The swatch `name`, looked up in panel order; the lookup stops at the match.
 fn find_swatch<'a>(d: &'a Document, name: &str) -> Option<(&'a Swatch, Option<&'a str>)> {
-    all_swatches(d).into_iter().find(|(w, _)| w.name == name)
+    swatches_in_order(d).find(|(w, _)| w.name == name)
 }
 
 /// Whether `spots` lists `w`: a spot color, or Registration.
@@ -371,9 +427,23 @@ fn coll_doc(h: &Host, a: &[Data], kind: Kind) -> std::result::Result<Doc, HostEr
 /// The names of the collection `this`, charged to the run.
 fn coll_names(h: &Host, a: &[Data], kind: Kind) -> std::result::Result<(Doc, Vec<String>), HostError> {
     let doc = coll_doc(h, a, kind)?;
-    let list = with_doc(h, doc, |_, st| names(&st.doc, kind));
-    h.charge_call(list.len() as u64)?;
+    let (list, work) = with_doc(h, doc, |_, st| {
+        let list = names(&st.doc, kind);
+        let work = scanned(Some(&st.doc), kind, list.len());
+        (list, work)
+    });
+    h.charge_call(work)?;
     Ok((doc, list))
+}
+
+/// How many records listing the `found` names of `kind` in `d` looked at: every swatch for the
+/// spots, which are picked out of the swatches, and the names themselves otherwise.
+fn scanned(d: Option<&Document>, kind: Kind, found: usize) -> u64 {
+    let n = match (kind, d) {
+        (Kind::Spot, Some(d)) => swatches_in_order(d).count().max(found),
+        _ => found,
+    };
+    n as u64
 }
 
 fn coll_length(h: &Host, kind: Kind, a: &[Data]) -> Answer {
@@ -516,11 +586,6 @@ fn groups_add(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     let r = run_on(h, doc, "swatch.newGroup", &json!({}))?;
     let name = result_name(&r, "name")?;
     resource_ref(h, doc.uid, Kind::Group, &name)
-}
-
-fn swatches_selected(h: &Host, kind: Kind, a: &[Data]) -> Answer {
-    coll_doc(h, a, kind)?;
-    Ok(Data::Array(Vec::new()))
 }
 
 /// The registration point index of a `SymbolRegistrationPoint` value, 4 (the center) when left out.
@@ -1133,7 +1198,8 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         match kind {
             Kind::Swatch => {
                 m.push(("add".into(), kmethod(l, kind, swatches_add), returns(one, &[])));
-                m.push(("getSelected".into(), kmethod(l, kind, swatches_selected), returns("Array", &[])));
+                // The engine does not hold the Swatches panel's selection.
+                m.push(later(l, "Swatches", "getSelected"));
             }
             Kind::Spot => m.push(("add".into(), kmethod(l, kind, spots_add), returns(one, &[]))),
             Kind::Group => m.push(("add".into(), kmethod(l, kind, groups_add), returns(one, &[]))),
