@@ -3971,6 +3971,42 @@ fn images_come_back_with_their_pixels_and_places() {
     assert_eq!(lines(&back).len(), lines(&doc).len(), "{:?}", lines(&back));
 }
 
+#[test]
+fn a_pattern_raster_is_saved_about_the_canvas_origin() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let xf = Affine::new([2.0, 1.0, -1.0, 3.0, 5.0, 7.0]);
+    let art = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), xf, None);
+    let mut pattern = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(art)]);
+    pattern.tile = Rect::new(0.0, 0.0, 16.0, 16.0);
+    doc.patterns.push(pattern);
+    let filled = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(40.0, 40.0, 100.0, 80.0)),
+        Appearance::basic(Paint::Pattern { pattern: "Pic".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+    );
+    doc.insert(Some(layer), usize::MAX, filled).unwrap();
+
+    let text = program_shown(&doc);
+    let template = text.lines().find_map(|line| line.strip_prefix("%AI3_TemplateBox: ")).unwrap();
+    let coords: Vec<f64> = template.split_whitespace().map(|v| v.parse().unwrap()).collect();
+    let origin_x = 8191.5 - (coords[0] + coords[2]) / 2.0;
+    let origin_y = 8191.5 + (coords[1] + coords[3]) / 2.0;
+    let matrix = format!("[2 -1 1 3 {} {}]", 5.0 - origin_x, origin_y - 7.0);
+    let (_, tile) = text.split_once("%AI3_BeginPattern: (Pic)").unwrap();
+    let (tile, _) = tile.split_once("%AI3_EndPattern").unwrap();
+    assert!(tile.contains(&format!("{matrix} 3 2 0 Xh")), "{tile}");
+    assert!(tile.contains(&format!("{matrix} 0 0 3 2 3 2 8 3")), "{tile}");
+
+    let back = read_back(&doc);
+    let mut want = vec![];
+    pictures(&doc, &doc.pattern("Pic").unwrap().art, "", &mut want);
+    let mut got = vec![];
+    pictures(&back, &back.pattern("Pic").unwrap().art, "", &mut got);
+    assert_eq!(want.len(), 1);
+    assert_eq!(got, want);
+}
+
 /// An image whose opacity defines the knockout shape comes back with it, embedded or linked. The
 /// image after it and their layer do not take it.
 #[test]

@@ -80,7 +80,11 @@ impl<'a> Reader<'a> {
                 return Ok(());
             }
             if let Some(v) = bytes.strip_prefix(b"%Creator:") {
-                self.symbols_own_size = v.trim_ascii() == crate::ai_editing::CREATOR_TEXT.as_bytes();
+                self.own_editing_data = v.trim_ascii() == crate::ai_editing::CREATOR_TEXT.as_bytes();
+                return Ok(());
+            }
+            if bytes == crate::ai_editing::PATTERN_RASTER_CANVAS.as_bytes() {
+                self.pattern_rasters_use_canvas_origin = true;
                 return Ok(());
             }
             if bytes == b"%EndComments" {
@@ -394,6 +398,7 @@ impl<'a> Reader<'a> {
         sub.names = super::obj::Names::new(self.names.encoding);
         sub.subreader_depth = self.subreader_depth + 1;
         sub.pattern = Some(PatternHead::default());
+        sub.pattern_rasters_use_canvas_origin = !self.own_editing_data || self.pattern_rasters_use_canvas_origin;
         // The gradients and art styles defined so far and the names given, lent (and the gradients
         // it defines kept).
         sub.gradients = std::mem::take(&mut self.gradients);
