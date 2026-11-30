@@ -12,7 +12,7 @@ use craft::ui::buttons::IconButton;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, Entry, FieldLabelRole, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, TooltipSpec};
 use craft::ui::display::Divider;
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Grid, Row};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::PanelRow;
@@ -301,10 +301,19 @@ static BLANK_WEIGHT_STOPS: [f64; 2] = [0.25, 0.5];
 /// 0 pt); Shift or Page steps the grid by ten.
 // PLAN: the sheet names `NumberField<'static, f64>`; `NumberField::length` takes `Option<f64>`.
 pub(crate) fn weight_number(app: &VectorcraftApp, weight: Option<f64>) -> NumberField<'static> {
+    let field = steps_weight(app, weight);
+    match weight_ladder(app) {
+        Some(l) => field.presets(&l.rows),
+        None => field,
+    }
+}
+
+/// [`weight_number`] without the presets list: a plain step still stops at each preset.
+pub(crate) fn steps_weight(app: &VectorcraftApp, weight: Option<f64>) -> NumberField<'static> {
     let unit = app.session.stroke_unit();
     let lengths =
         crate::fields::bare_points(LengthUnits::new(UnitKind::Points, shown_kind(unit), 72.0), app.session.prefs.numbers_without_units_are_points);
-    let ladder = LADDERS.iter().find(|(u, _)| *u == unit).or_else(|| LADDERS.iter().find(|(u, _)| *u == Unit::Points)).map(|(_, l)| l);
+    let ladder = weight_ladder(app);
     let field =
         NumberField::length(tl!("Weight"), Bind::given(weight), lengths).range(0.0..=1000.0).step_arrows(StepArrows::Leading).scrub_by_label();
     // The stepper steps the number the field shows; the ladders are in points.
@@ -315,10 +324,16 @@ pub(crate) fn weight_number(app: &VectorcraftApp, weight: Option<f64>) -> Number
     match ladder {
         // A blank weight (the selected objects differ) steps in points from 0.25 pt, whatever the unit's ladder: up
         // gives 0.5 pt, down 0 pt (#5349).
-        Some(l) if weight.is_none() => field.presets(&l.rows).stepper(in_points(&BLANK_WEIGHT_STOPS, true)),
-        Some(l) => field.presets(&l.rows).stepper(in_points(&l.stops, false)),
+        Some(_) if weight.is_none() => field.stepper(in_points(&BLANK_WEIGHT_STOPS, true)),
+        Some(l) => field.stepper(in_points(&l.stops, false)),
         None => field,
     }
+}
+
+/// The ladder of the stroke unit the session shows, or of points.
+fn weight_ladder(app: &VectorcraftApp) -> Option<&'static Ladder> {
+    let unit = app.session.stroke_unit();
+    LADDERS.iter().find(|(u, _)| *u == unit).or_else(|| LADDERS.iter().find(|(u, _)| *u == Unit::Points)).map(|(_, l)| l)
 }
 
 /// Sends a weight edit of `out` to `target`: a scrub or slider drag is one undo step, a typed, stepped or picked
@@ -362,10 +377,27 @@ pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static 
 }
 
 /// The Stroke panel: the weight, the stroke editor (cap, corner, align, dashes), arrowheads, scale, align and the
-/// width profile.
+/// width profile. The panel's rows and the editor's rows share one label column, so their controls start at one x.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
 
+    // VectorCraft's catalog calls the editor's "Miter limit" field "Miter Limit". The words are set outside the
+    // group, whose measuring run may not set them.
+    let word = craft::i18n::Word::keyed("strokeEditor.miterLimit", "Miter limit");
+    let lang = app.ui_language();
+    let translated = crate::i18n::tr(lang, "Miter Limit");
+    let group = |app: &mut VectorcraftApp, ui: &mut Ui| {
+        FieldGroup::new(tl!("Stroke Options")).show(ui, |ui, _| rows(app, ui));
+    };
+    if translated != "Miter Limit" && crate::i18n::tr_id(lang, word.id, word.english) == word.english {
+        with_env(ui, |env| env.words = Some(WordsOverride::Overlay(WordRows::new().row(word, translated))), |ui| group(app, ui));
+    } else {
+        group(app, ui);
+    }
+}
+
+/// The rows of [`show`].
+fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     let st = current_stroke(app);
     let mixed = stroke_mixed(app, ui.ctx());
     let weight = shown_weight(app, st.as_ref(), &mixed);
@@ -379,16 +411,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let editor = StrokeEditor::new(tl!("Stroke"), Bind::given(style.clone()))
         .sections(StrokeSections::PANEL | StrokeSections::DASH_ALIGN)
         .closed(mixed.can_align)
-        .mixed(&mixed_of(&mixed));
-    // VectorCraft's catalog calls this field "Miter Limit".
-    let word = craft::i18n::Word::keyed("strokeEditor.miterLimit", "Miter limit");
-    let lang = app.ui_language();
-    let translated = crate::i18n::tr(lang, "Miter Limit");
-    let output = if translated != "Miter Limit" && crate::i18n::tr_id(lang, word.id, word.english) == word.english {
-        with_env(ui, |env| env.words = Some(WordsOverride::Overlay(WordRows::new().row(word, translated))), |ui| editor.show(ui))
-    } else {
-        editor.show(ui)
-    };
+        .mixed(&mixed_of(&mixed))
+        .host_labels(true);
+    let output = editor.show(ui);
     if let (Some(new), Some(field)) = (output.events.landed(), output.field) {
         apply_style(app, &style, new.clone(), field);
     }

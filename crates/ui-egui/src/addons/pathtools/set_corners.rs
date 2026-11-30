@@ -3,6 +3,7 @@
 //! previews on the canvas and runs `addon.pathtools.cornerSet` on OK, one undo step. It opens on
 //! the Corner Tool's radius and kind, every corner angle (0° to 180°).
 
+use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::UnitKind;
 use serde_json::{Value, json};
@@ -64,7 +65,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             Param::number("minAngle", tl!("Angle:"), *ANGLES.start(), 1.0, 1).unit(UnitKind::Degrees).bounds(Some(*ANGLES.start()), Some(max)),
             Param::number("maxAngle", tl!("to"), *ANGLES.end(), 1.0, 1).unit(UnitKind::Degrees).bounds(Some(min), Some(*ANGLES.end())),
         ];
-        ParamDialog::new(COMMAND, tl!("Set Corners"), rows).previews(true)
+        ParamDialog::new(COMMAND, tl!("Set Corners"), rows).values(Bind::bound(fields)).previews(true)
     })
 }
 
@@ -74,7 +75,8 @@ mod tests {
     use vectorcraft_doc::{LiveCorners, NodeId};
     use vectorcraft_engine::Session;
 
-    use crate::addons::dialogs::tests::{cancel, confirm, dialog_id, frame, set};
+    use crate::addons::dialogs::tests::{cancel, confirm, dialog_id, frame, read, set};
+    use crate::tests::panel_harness::Panel as Harness;
     use crate::{VectorcraftApp, menus};
 
     /// The anchor indices of `id`'s uncut outline with a corner drawn.
@@ -140,5 +142,43 @@ mod tests {
         frame(&mut app);
         assert_eq!(app.session.doc().unwrap().history.undo.len(), n + 1);
         assert_eq!(cut(&app, id), vec![0, 1, 3]);
+    }
+
+    /// The radius drawn at anchor `k` of `id`.
+    fn radius(app: &VectorcraftApp, id: u64, k: usize) -> f64 {
+        let doc = &app.session.doc().unwrap().doc;
+        LiveCorners::of(doc.node(NodeId(id)).unwrap()).unwrap().drawn_radius(k)
+    }
+
+    /// Replaces a numeric field's text and commits it by moving focus, without confirming the dialog.
+    fn type_number(panel: &mut Harness, label: &str, text: &str) {
+        panel.click(label);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(text);
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        panel.frame();
+    }
+
+    #[test]
+    fn typed_set_corners_edits_reach_the_preview_and_the_confirmed_corners() {
+        // A house: square corners at 0, 1 and 3, the roof's 135° corners at 2 and 4.
+        let (app, id) = selected_path(json!([{"x": 0, "y": 0}, {"x": 100, "y": 0}, {"x": 100, "y": 100}, {"x": 50, "y": 150}, {"x": 0, "y": 100}]));
+        let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+        menus::invoke(&mut panel.app(), super::COMMAND, json!({}));
+        panel.frame();
+        type_number(&mut panel, "Radius", "7");
+        type_number(&mut panel, "Angle", "120");
+        let dialog = dialog_id(&panel.app());
+        assert_eq!(read(&panel.app(), dialog, |f| (f.number("radius"), f.number("minAngle"))), (Some(7.0), Some(120.0)));
+        assert_eq!(cut(&panel.app(), id), vec![2, 4], "the typed angle range previewed");
+        assert_eq!(radius(&panel.app(), id, 2), 7.0, "the typed radius previewed");
+        let n = panel.app().session.doc().unwrap().history.undo.len();
+        panel.click("OK");
+        panel.frame();
+        let app = panel.app();
+        assert!(!app.any_dialog_open());
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), n + 1);
+        assert_eq!(cut(&app, id), vec![2, 4]);
+        assert_eq!(radius(&app, id, 4), 7.0);
     }
 }
