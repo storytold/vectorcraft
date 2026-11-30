@@ -17,10 +17,22 @@ pub(super) fn monitor_layout(window: &Window) -> (Vec<Monitor>, Option<usize>) {
             let size = handle.size();
             let size = [size.width, size.height];
             let pos = handle.position();
-            Monitor::new(MonitorKey::new(handle.name().unwrap_or_default(), size), [pos.x, pos.y], size, handle.scale_factor() as f32)
+            let monitor = Monitor::new(MonitorKey::new(handle.name().unwrap_or_default(), size), [pos.x, pos.y], size, handle.scale_factor() as f32);
+            #[cfg(windows)]
+            let monitor = windows_work_area(monitor, pos.x, pos.y);
+            monitor
         })
         .collect();
     (monitors, home)
+}
+
+#[cfg(windows)]
+fn windows_work_area(monitor: Monitor, x: i32, y: i32) -> Monitor {
+    use winsafe::{HMONITOR, POINT, co};
+    let Ok(info) = HMONITOR::MonitorFromPoint(POINT { x, y }, co::MONITOR::DEFAULTTONULL).GetMonitorInfo() else { return monitor };
+    let work = info.rcWork;
+    let (Ok(width), Ok(height)) = (u32::try_from(work.right - work.left), u32::try_from(work.bottom - work.top)) else { return monitor };
+    monitor.with_work_px([work.left, work.top], [width, height])
 }
 
 pub(super) struct DesktopWindows {
