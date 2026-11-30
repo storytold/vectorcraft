@@ -76,5 +76,43 @@ try:
     restored=exists()
     print("Signed app",tag,"OS Cmd+Z removed rectangle:",undone,"Cmd+Shift+Z restored:",restored,flush=True)
     assert undone and restored
+    if tag == "v0.25.1":
+        item=engine("text.create",x=60,y=120,text="Validate font selection",font="Arial")
+        engine("select.set",ids=[item["id"]])
+        time.sleep(.5)
+        combo=call("ui.find",dict(name="Font Family"))
+        x,y,w,h=combo["rect"]
+        call("ui.click",dict(x=x+w-7,y=y+h/2))
+        time.sleep(.5)
+        families=engine("text.fontList")["families"]
+        window_height=call("ui.inspect",{})["window"][1]
+        def visible_rows():
+            found=[]
+            for family in families[:55]:
+                try:
+                    row=call("ui.find",dict(name=family,role="TreeItem",index=0))
+                except RuntimeError:
+                    continue
+                x,y,w,h=row["rect"]
+                if w>30 and h>8 and 0 < y+h < window_height:
+                    found.append(row)
+                    if len(found)==5:
+                        break
+            return found
+        rows=visible_rows()
+        print("Mac font rows visible at once:",[(row["name"],row["rect"]) for row in rows],flush=True)
+        assert len({row["rect"][1] for row in rows}) >= 4, "Font list is still cramped"
+        row=next(r for r in rows if r["name"]!="Arial")
+        x,y,w,h=row["rect"]
+        at=dict(x=x+w/2,y=y+h/2)
+        call("ui.move",at)
+        time.sleep(.3)
+        call("ui.click",at)
+        call("ui.move",dict(x=20,y=100))
+        time.sleep(.5)
+        selected=call("ui.find",dict(name="Font Family"))["value"]
+        fonts=engine("document.info",category="fonts")["fonts"]
+        print("Clicked font",row["name"],"persisted as",selected,fonts,flush=True)
+        assert selected==row["name"] and any(f.startswith(selected) for f in fonts)
 finally:
     p.terminate()
