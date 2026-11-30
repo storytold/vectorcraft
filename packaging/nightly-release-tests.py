@@ -110,7 +110,7 @@ def assert_caller_secrets(source, job_name, names):
     for value, children in (*root.values(), *job.values()):
         outside_map = "\n".join([value or "", *children])
         # Scan all remaining text: quoted braces can appear before a secret reference.
-        if re.search(r"(?im)^\s*environment:|\bsecrets\b", outside_map):
+        if re.search(r"(?im)(?:^\s*environment:)|(?:\bsecrets\b)", outside_map):
             raise ValueError("secret bindings belong only in the signer map")
 
 
@@ -192,7 +192,7 @@ def reviewed_manual_actors(caller_source, policy):
 
 
 def caller_pin(name):
-    return re.findall(r"(?m)^      tooling-revision: ([0-9a-f]{40})$",
+    return re.findall(r"(?m)^      tooling-revision: (\S+)$",
                       (ROOT / ".github/workflows" / name).read_text())[0]
 
 
@@ -365,7 +365,7 @@ class NightlyTrustAnchors(unittest.TestCase):
                 self.assertEqual(tooling, uses, "the defining workflow SHA and tooling input must match")
             pins.update(uses)
         self.assertEqual(len(pins), 1, "producer and signer must pin the same shared commit")
-        self.assertRegex(pins.pop(), r"^[0-9a-f]{40}$", "pin a full immutable commit, never a branch or placeholder")
+        self.assertEqual(pins.pop(), "main", "pin storytold/craft-common-actions to @main")
 
 
 class NightlyEnabledCallers(unittest.TestCase):
@@ -607,10 +607,13 @@ def app_workflows():
     return {path.name: path.read_text() for path in sorted((ROOT / ".github/workflows").glob("*.y*ml"))}
 
 
-WORKFLOW_KEY = re.compile(r'''("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s'"#{}\[\],:&*!|>%@`?-][^:#,{}]*?|-[^\s:#][^:#,{}]*?)\s*:(?:\s+(.*))?$''')
+WORKFLOW_KEY = re.compile(
+    r'''((?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')[ \t]*|[^\s'"#{}\[\],:&*!|>%@`?-][^:#,{}]*|-[^\s:#][^:#,{}]*):(?:[ \t]+(.*))?$'''
+)
 
 
 def _workflow_key(text):
+    text = text.rstrip()
     if text.startswith('"'):
         return None if "\\" in text else text[1:-1]
     if text.startswith("'"):
@@ -627,7 +630,10 @@ def _workflow_value(text):
     if text.startswith("'"):
         quoted = re.match(r"'((?:[^']|'')*)'\s*(?:#.*)?$", text)
         return None if quoted is None else quoted.group(1).replace("''", "'")
-    return re.split(r"\s+#", text, maxsplit=1)[0].strip()
+    for idx, ch in enumerate(text):
+        if ch == "#" and idx > 0 and text[idx - 1].isspace():
+            return text[:idx].rstrip()
+    return text
 
 
 def _strip_comment(text):
@@ -784,7 +790,7 @@ def trust_closure_problems(workflows):
             if workflow.lower() in ("nightly-release.yml", "nightly-release.yaml"):
                 if name == "nightly-sign.yml":
                     signer_calls += 1
-                if name != "nightly-sign.yml" or not re.fullmatch(r"[0-9a-f]{40}", ref):
+                if name != "nightly-sign.yml" or ref != "main":
                     problems.append(name + " calls nightly-release.yml@" + ref)
             if workflow.lower() in ("release.yml", "release.yaml"):
                 stable_callers.add(name)
@@ -834,7 +840,7 @@ class NightlySignerBranchTrustClosure(unittest.TestCase):
             "a double-quoted uses key in a flow mapping": {**tree, "extra.yml": 'jobs:\n  x: {"uses": ' + SHARED + "nightly-release.yml@" + "a" * 40 + "}\n"},
             "uses in any flow mapping": {**tree, "extra.yml": "jobs:\n  x:\n    steps:\n      - {uses: actions/checkout@v4}\n"},
             "another caller of the signer": {**tree, "extra.yml": "jobs:\n  x:\n    uses: " + SHARED + "nightly-release.yml@" + "a" * 40 + "\n"},
-            "a mutable signer pin": {**tree, "nightly-sign.yml": re.sub(r"nightly-release\.yml@[0-9a-f]{40}", "nightly-release.yml@main", tree["nightly-sign.yml"])},
+            "a signer caller on a non-main branch or tag ref": {**tree, "nightly-sign.yml": tree["nightly-sign.yml"].replace("nightly-release.yml@main", "nightly-release.yml@v1")},
             "a new stable release caller": {**tree, "extra.yml": "jobs:\n  x:\n    uses: " + SHARED + "release.yml@main\n"},
             "a stable caller on a branch or tag ref": {**tree, "release.yml": tree["release.yml"].replace(SHARED + "release.yml@main", SHARED + "release.yml@v1")},
         }

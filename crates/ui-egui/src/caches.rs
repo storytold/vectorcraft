@@ -64,6 +64,10 @@ pub struct CanvasCache {
     /// version of the document's content and of the available fonts: the dialog reads them every
     /// frame.
     pub find_font: Option<FindFontCache>,
+    /// The missing fonts of each document whose Missing Fonts dialog waits to open, for a version of
+    /// the document's content and of the available fonts: the frame that checks whether a dialog
+    /// waits and the frame's pump that opens it read the same list.
+    pub missing_fonts: Vec<MissingFontsCache>,
     /// The marks Type → Show Hidden Characters drew on each text object in the last frame. A frame
     /// that does not draw them drops them ([`canvas::show`]).
     pub hidden_chars: canvas::marks::HiddenChars,
@@ -82,8 +86,10 @@ pub struct CanvasCache {
     pub selection_box: Option<((u64, u64, vectorcraft_effects::preview::Measure), Option<vectorcraft_doc::OrientedBox>)>,
     /// [`VectorcraftApp::selection_bounds`] for (document uid, revision).
     pub selection_bounds: Option<((u64, u64), Option<vectorcraft_geom::Rect>)>,
-    /// [`VectorcraftApp::content_bounds`] for (document uid, revision).
-    pub content_bounds: Option<((u64, u64), Option<vectorcraft_geom::Rect>)>,
+    /// The selection's outlines, anchors and dots the canvas drew last ([`canvas::selection::SelectionMarks`]).
+    pub(crate) selection_marks: Option<canvas::selection::SelectionMarks>,
+    /// [`VectorcraftApp::content_bounds_of`] for (document uid, revision), one entry for each open document.
+    pub content_bounds: Vec<((u64, u64), Option<vectorcraft_geom::Rect>)>,
     /// Whether the 3D and Materials panel's Export 3D Object button is available (a selected
     /// object has a 3D effect that `assets.add3D` exports) for (document uid, revision).
     pub three_d_exportable: Option<((u64, u64), bool)>,
@@ -101,6 +107,9 @@ pub struct CanvasCache {
     /// The view the canvas last drew and when it last changed (egui's input time): while it moves,
     /// the canvas doesn't hit-test the art under the pointer ([`canvas::hover_wait`], #2452).
     pub view_moved: Option<(canvas::ViewKey, f64)>,
+    /// The cursor the active tool last gave over the canvas, with the tool and the modifier keys
+    /// it was for: kept while the view moves.
+    pub hover_cursor: Option<(&'static str, vectorcraft_tools::Mods, vectorcraft_tools::Cursor)>,
     /// The object the Eyedropper's click at the pointer would act on, which Object Highlighting
     /// outlines, with what it was found for: finding it again, which can sample a color, waits
     /// until one of those changes.
@@ -246,6 +255,15 @@ pub struct FindFontCache {
     pub key: FontsKey,
     pub fonts: std::sync::Arc<Vec<serde_json::Value>>,
     pub missing: Option<bool>,
+}
+
+/// [`CanvasCache::missing_fonts`]: a document's `text.missingFonts` rows
+/// ([`vectorcraft_engine::cmd::fontfiles::missing_font_rows`]).
+#[derive(Clone, Debug)]
+pub struct MissingFontsCache {
+    /// The document and the content and fonts the rows were worked out from.
+    pub key: FontsKey,
+    pub fonts: Vec<serde_json::Value>,
 }
 
 /// A document's uid, a version of its content (compared by identity) and the font database's

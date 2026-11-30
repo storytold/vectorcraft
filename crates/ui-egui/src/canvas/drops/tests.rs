@@ -68,7 +68,7 @@ fn a_foreign_graphic_style_drop_does_not_apply_a_style_with_the_same_name() {
     let before = fill(&app);
     let history = undo_len(&app);
     let at = Point::new(250.0, 70.0);
-    let payload = Payload::Style(StyleDrag { document, name: "Shared name".into() });
+    let payload = Payload::Style(StyleDrag { document, reverts: 0, name: "Shared name".into() });
     for operation in [DropOperation::Move, DropOperation::Copy] {
         drop_at(&mut app, payload.clone(), at, operation).unwrap();
         assert_eq!(fill(&app), before);
@@ -135,7 +135,7 @@ fn a_drop_runs_the_effect_of_its_payload() {
     assert_eq!(app.session.active().unwrap().selection.objects, [a], "the selection stays");
     let st = app.session.active().unwrap();
     let name = st.doc.graphic_styles[2].name.clone();
-    let style = Payload::Style(StyleDrag { document: st.uid, name: name.clone() });
+    let style = Payload::Style(StyleDrag { document: st.uid, reverts: st.reverts, name: name.clone() });
     drop_at(&mut app, style.clone(), on_b, Move).unwrap();
     let st = app.session.active().unwrap();
     assert_eq!(st.doc.node(b).unwrap().extras().graphic_style, st.doc.graphic_style(&name).map(|g| g.id));
@@ -165,7 +165,7 @@ fn a_drop_runs_the_effect_of_its_payload() {
     let path = NodeId(app.run("path.create", json!({"anchors": [{"x": 50, "y": 200}, {"x": 350, "y": 200}]})).unwrap()["id"].as_u64().unwrap());
     let brush_of = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(path).unwrap().appearance.stroke().and_then(|s| s.brush.clone());
     let uid = app.session.active().unwrap().uid;
-    let brush = |name: &str| Payload::Brush(BrushKey { doc: uid, name: name.into(), group: false });
+    let brush = |name: &str| Payload::Brush(BrushKey { doc: uid, reverts: 0, name: name.into(), group: false });
     let library = |kind: &str, id: &str, name: &str| {
         Payload::Library(LibraryKey { panel: library_panel::panel_id(kind, id), name: name.into(), folder: false })
     };
@@ -200,7 +200,7 @@ fn a_drop_runs_the_effect_of_its_payload() {
     drop_at(&mut app, library(SymbolLibraries::KIND, "basic-shapes", "Star"), on_b, Move).unwrap();
     assert_eq!(undo_len(&app), n + 1, "a library symbol is added and placed in one step");
     symbol_at(&app, on_b);
-    drop_at(&mut app, Payload::Symbol(SymbolKey { doc: uid, name: "Star".into() }), empty, Move).unwrap();
+    drop_at(&mut app, Payload::Symbol(SymbolKey { doc: uid, reverts: 0, name: "Star".into() }), empty, Move).unwrap();
     symbol_at(&app, empty);
 }
 
@@ -215,8 +215,13 @@ fn a_brush_with_art_dropped_inside_a_fill_with_path_only_places_nothing() {
     app.run("prefs.set", json!({"key": "objectSelectionByPathOnly", "value": true})).unwrap();
     let uid = app.session.active().unwrap().uid;
     let n = undo_len(&app);
-    drop_at(&mut app, Payload::Brush(BrushKey { doc: uid, name: "Arrow".into(), group: false }), Point::new(300.0, 240.0), DropOperation::Move)
-        .unwrap();
+    drop_at(
+        &mut app,
+        Payload::Brush(BrushKey { doc: uid, reverts: 0, name: "Arrow".into(), group: false }),
+        Point::new(300.0, 240.0),
+        DropOperation::Move,
+    )
+    .unwrap();
     assert_eq!(undo_len(&app), n, "{}", app.ui.status);
 }
 
@@ -233,7 +238,15 @@ fn a_pattern_swatch_dropped_off_the_art_places_a_copy_of_its_tile_art_there() {
     app.run("select.none", json!({})).unwrap();
     let document = app.session.active().unwrap().uid;
     let swatch = |name: &str, paint: Paint| {
-        let rows = SwatchRows { document, grabbed: name.into(), names: vec![name.into()], groups: false, unlinked_process_color: false };
+        let rows = SwatchRows {
+            document,
+            reverts: 0,
+            grabbed: name.into(),
+            names: vec![name.into()],
+            groups: false,
+            unlinked_process_color: false,
+            held: Default::default(),
+        };
         Payload::Panel(PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None })
     };
     let pattern = swatch("Checks", vectorcraft_doc::pattern::pattern_paint("Checks"));
@@ -281,7 +294,7 @@ fn a_foreign_brush_drop_never_applies_or_places_a_same_named_brush() {
     let before = brush_of(&app);
     assert!(before.is_none());
     let history = undo_len(&app);
-    let payload = Payload::Brush(BrushKey { doc: document, name: "Shared Brush".into(), group: false });
+    let payload = Payload::Brush(BrushKey { doc: document, reverts: 0, name: "Shared Brush".into(), group: false });
     drop_at(&mut app, payload.clone(), Point::new(200.0, 200.0), DropOperation::Move).unwrap();
     assert_eq!(brush_of(&app), before, "the foreign drop leaves the path's stroke alone");
     drop_at(&mut app, payload, Point::new(200.0, 260.0), DropOperation::Move).unwrap();
@@ -301,7 +314,7 @@ fn a_symbol_from_another_document_is_added_and_placed_in_one_step() {
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     let ctx = crate::testing::ui_context();
     frame(&mut app, &ctx, vec![]);
-    let key = |doc| Payload::Symbol(SymbolKey { doc, name: "Leaf".into() });
+    let key = |doc| Payload::Symbol(SymbolKey { doc, reverts: 0, name: "Leaf".into() });
     let at = Point::new(250.0, 180.0);
     let n = undo_len(&app);
     drop_at(&mut app, key(source), at, DropOperation::Move).unwrap();
@@ -329,7 +342,15 @@ fn a_process_swatch_canvas_drop_keeps_its_color_in_another_document() {
     app.run("swatch.new", json!({"name": name, "color": "#ff0000"})).unwrap();
     let source = app.session.active().unwrap();
     let paint = source.doc.swatch(name).unwrap().paint.clone();
-    let rows = SwatchRows { document: source.uid, grabbed: name.into(), names: vec![name.into()], groups: false, unlinked_process_color: true };
+    let rows = SwatchRows {
+        document: source.uid,
+        reverts: source.reverts,
+        grabbed: name.into(),
+        names: vec![name.into()],
+        groups: false,
+        unlinked_process_color: true,
+        held: Default::default(),
+    };
     let payload = PanelDrag::Paint { paint: paint.clone(), params: json!({"swatch": name}), rows: Some(rows), library: None };
 
     let local_target = add_target(&mut app);
@@ -719,4 +740,83 @@ fn an_appearance_drop_after_file_revert_leaves_the_restored_object_unchanged() {
     hold(&mut panel);
     panel.release();
     assert_eq!(fill(&panel.app()), red, "a drag started after the revert copies the appearance");
+}
+
+/// A graphic style, brush or symbol held across File › Revert, released on art on the canvas, makes no edit to the
+/// restored contents, both where the canvas takes the drop and where the drop is applied. The same drag started after
+/// the revert still applies or places it.
+#[test]
+fn a_style_brush_or_symbol_held_across_file_revert_is_not_dropped_on_the_canvas() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::runtime::drag;
+
+    fn beside_canvas(app: &mut VectorcraftApp, ui: &mut egui::Ui, panel: fn(&mut VectorcraftApp, &mut egui::Ui)) {
+        app.sync_views();
+        egui::Panel::top("source panel").exact_size(220.0).show(ui, |ui| panel(app, ui));
+        canvas::show(app, ui);
+    }
+    fn styles(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        beside_canvas(app, ui, crate::panels::graphic_styles::show);
+    }
+    fn brushes(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        beside_canvas(app, ui, crate::panels::brushes::show);
+    }
+    fn symbols(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        beside_canvas(app, ui, crate::panels::symbols::show);
+    }
+
+    type Show = fn(&mut VectorcraftApp, &mut egui::Ui);
+    let panels: [(&str, Show); 3] = [("style", styles), ("brush", brushes), ("symbol", symbols)];
+    for (kind, show) in panels {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 30})).unwrap();
+        app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
+        match kind {
+            "style" => app.run("graphicStyle.new", json!({"name": "Held"})).map(drop),
+            "brush" => app
+                .run("brush.new", json!({"name": "Held", "type": "art"}))
+                .and_then(|_| app.run("brush.setCurrent", json!({"name": null})).map(drop)),
+            _ => app.run("symbol.new", json!({"name": "Held"})).map(drop),
+        }
+        .unwrap();
+        app.run("path.create", json!({"anchors": [{"x": 200, "y": 150}, {"x": 380, "y": 150}]})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        let folder = vectorcraft_testkit::TempDir::new("canvas-panel-item-drop-revert");
+        let path = folder.join("drawing.vectorcraft");
+        app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+        app.run("shape.ellipse", json!({"x": 20, "y": 250, "width": 20, "height": 20})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+
+        let mut panel = Panel::new(app, show);
+        let hold = |panel: &mut Panel| {
+            let from = panel.rect("Held").center();
+            let to = panel.app().canvas_view().unwrap().to_screen(Point::new(290.0, 150.0));
+            panel.drag_hold_between(from, to);
+        };
+        hold(&mut panel);
+        assert!(drag::mark(panel.ctx()).is_some(), "{kind}: the canvas takes it from the current contents");
+        let opening = panel.app().session.active().map(|st| (st.uid, st.reverts)).unwrap();
+        panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+        panel.frame();
+        assert_eq!(panel.app().session.active().map(|st| (st.uid, st.reverts)), Some((opening.0, opening.1 + 1)));
+        let history = undo_len(&panel.app());
+        assert!(drag::mark(panel.ctx()).is_none(), "{kind}: the canvas refuses it once the contents it came from are gone");
+        panel.release();
+        assert_eq!(undo_len(&panel.app()), history, "{kind}: the stale drop makes no edit");
+
+        let stale = match kind {
+            "style" => Payload::Style(StyleDrag { document: opening.0, reverts: opening.1, name: "Held".into() }),
+            "brush" => Payload::Brush(BrushKey { doc: opening.0, reverts: opening.1, name: "Held".into(), group: false }),
+            _ => Payload::Symbol(SymbolKey { doc: opening.0, reverts: opening.1, name: "Held".into() }),
+        };
+        drop_at(&mut panel.app(), stale, Point::new(290.0, 150.0), DropOperation::Move).unwrap();
+        assert_eq!(undo_len(&panel.app()), history, "{kind}: a stale payload that reaches the drop is not applied");
+
+        hold(&mut panel);
+        panel.release();
+        assert_eq!(undo_len(&panel.app()), history + 1, "{kind}: a drag started after the revert is still dropped");
+    }
 }
