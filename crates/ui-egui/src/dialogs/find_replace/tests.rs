@@ -443,3 +443,28 @@ fn edit_find_next_starts_at_the_first_restored_match_with_that_frame_selected() 
     assert_eq!(selected(&p), vec![first]);
     assert_eq!(undo_steps(&p), before);
 }
+
+/// `ui.findAndReplace` and `ui.paramDialog` with edit.findReplace open the dialog that `ui.inspect` lists with key null
+/// and the fields the params text names, as both params texts say.
+#[test]
+fn params_texts_match_what_ui_inspect_lists() {
+    const FIELDS: [&str; 7] = ["find", "replace", "matchCase", "wholeWord", "backwards", "hiddenLayers", "lockedLayers"];
+    let doc = |command: &str| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == command).expect("registered").3;
+    for (command, params) in [("ui.findAndReplace", json!({})), ("ui.paramDialog", json!({"command": super::COMMAND, "params": {}}))] {
+        let mut app = crate::testing::windowed(app_with(&["alpha"]).0);
+        app.run(command, params).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let ui = crate::control::inspect(&app, &ctx);
+        let entry = ui["dialogs"].as_array().and_then(|d| d.last()).cloned().expect("a dialog");
+        assert!(entry["key"].is_null(), "{command}: {entry}");
+        assert!(doc(command).contains("with key null"), "{command} opens a dialog with key null, which its params text does not say");
+        for field in FIELDS {
+            assert!(entry["fields"].get(field).is_some(), "{command}: ui.inspect does not list `{field}`");
+        }
+    }
+    let named = doc("ui.paramDialog");
+    for field in FIELDS {
+        assert!(named.contains(field), "the params text of ui.paramDialog does not name `{field}`");
+    }
+    assert!(!named.contains("and action"), "the params text of ui.paramDialog names an `action` field that ui.inspect does not list");
+}
