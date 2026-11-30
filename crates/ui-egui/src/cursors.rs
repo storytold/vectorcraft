@@ -71,7 +71,7 @@ fn badged(badge: CursorBadge) -> cb::Cursor {
     PaintedCursor::badged(CursorIcon::Default, badge).into()
 }
 
-/// The rotate pointer beside a box, at `octant` from the box's centre (0 up, clockwise in 45° steps).
+/// The rotate pointer beside a box, at `octant` from the box's centre (0 up, clockwise in 45Â° steps).
 /// Its arc bends round the corner it is at, so it opens toward the centre: opposite the octant.
 fn turn_toward(octant: u8) -> cb::Cursor {
     let angle = f32::from(octant % 8) * std::f32::consts::FRAC_PI_4;
@@ -196,7 +196,7 @@ pub(crate) fn request_busy(app: &crate::VectorcraftApp, ctx: &egui::Context) {
 
 /// Every cursor with a look: its own, or the one it borrows.
 #[cfg(test)]
-const GLYPHS: [Cursor; 99] = [
+const GLYPHS: [Cursor; 100] = [
     Cursor::Hand,
     Cursor::HandGrab,
     Cursor::ZoomIn,
