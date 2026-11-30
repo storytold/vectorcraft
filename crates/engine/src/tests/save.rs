@@ -217,6 +217,34 @@ fn refused_multi_file_save_never_calls_the_writer() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A save of several files into a folder that may not be read fails as a write there fails, with
+/// READ_ONLY_LOCATION, and not because the files' real paths could not be compared.
+#[cfg(unix)]
+#[test]
+fn a_multi_file_save_into_a_locked_folder_is_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = dir("locked-multi");
+    let locked = d.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let own = path(&locked, "doc.vectorcraft");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Where permissions don't hold (root), the folder reads as any other.
+    let enforced = std::fs::read_dir(&locked).is_err();
+    let r = s.execute("document.save", &json!({"path": own, "separateArtboards": true}));
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if enforced {
+        let e = r.unwrap_err();
+        assert!(matches!(e, EngineError::ReadOnlyLocation(_)), "{e}");
+        assert!(std::fs::read_dir(&locked).unwrap().next().is_none());
+    } else {
+        assert!(r.is_ok(), "{r:?}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 #[test]
 fn an_svg_path_writes_svg_and_save_writes_it_back() {
     let d = dir("svg");

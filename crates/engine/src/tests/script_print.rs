@@ -26,13 +26,49 @@ fn postscript_suffix_recognizes_windows_filename_aliases() {
     assert!(postscript_name("proof.ps", false));
 }
 
+/// A test's folder, removed when the test ends, also when an assertion fails.
+struct Workspace(PathBuf);
+
+impl std::ops::Deref for Workspace {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Workspace {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A fresh folder for test `name`, by its real path, with `main` for the script.
-fn folder(name: &str) -> PathBuf {
+fn folder(name: &str) -> Workspace {
     let base = std::env::temp_dir().join(format!("vc-script-print-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
-    std::fs::canonicalize(&base).unwrap()
+    Workspace(std::fs::canonicalize(&base).unwrap())
+}
+
+#[test]
+fn a_workspace_is_removed_when_its_test_panics() {
+    let base = folder("removed-on-panic");
+    let path = base.to_path_buf();
+    assert!(
+        std::panic::catch_unwind(move || {
+            let _held = base;
+            panic!("a failed assertion");
+        })
+        .is_err()
+    );
+    assert!(!path.exists());
 }
 
 /// A session whose scripts keep their data folders in `base/settings/Script Data`, with a

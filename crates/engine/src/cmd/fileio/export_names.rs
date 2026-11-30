@@ -110,11 +110,14 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
     Ok(merge(out, extra))
 }
 
+/// An error when two of `paths` are the same file. A path whose real path cannot be found (a folder
+/// that may not be read, a link that leads nowhere) is compared as written, and its write then
+/// reports its own error.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn distinct_write_targets<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let mut targets = std::collections::HashSet::new();
     for path in paths {
-        let real = crate::file_access::resolve(path).map_err(EngineError::Other)?;
+        let real = crate::file_access::resolve(path).or_else(|_| std::path::absolute(path)).unwrap_or_else(|_| std::path::PathBuf::from(path));
         if !targets.insert(real) {
             return Err(EngineError::Other("output destinations resolve to the same file".into()));
         }
