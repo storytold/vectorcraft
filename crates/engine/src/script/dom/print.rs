@@ -892,7 +892,7 @@ fn doc_print(h: &Host, a: &[Data]) -> Answer {
     // The format follows the name `jobOptions.file` gives, not the real path a link leads to.
     let postscript = job.level.is_some() || crate::cmd::fileio::extension(path) == "ps";
     p.insert("format".into(), json!(if postscript { "postscript" } else { "pdf" }));
-    p.insert("path".into(), json!(plain(real)));
+    p.insert("path".into(), json!(plain(real)?));
     let printed = exactly(h, || on_doc(h, doc.uid, false, |h| unfenced(h, PRINT, || command(h, PRINT, &Value::Object(p)))))?;
     // What the job lost or how its options apply: one Script Console line each.
     let warnings = match &printed {

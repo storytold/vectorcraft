@@ -49,16 +49,36 @@ impl Classes {
     }
 }
 
+/// The one key of the [`crate::Data`] object a host gives for a `Folder`, with the folder's path in
+/// the host's platform form as its value. A plain object a script made that carries the key is
+/// refused.
+pub const FOLDER_REF_KEY: &str = "\u{0}folderRef";
+
+/// What a host gives for a `File` at `path`, in the host's platform form ([`crate::FILE_REF_KEY`]):
+/// the script receives a `File` object for it.
+pub fn file_ref(path: &str) -> crate::Data {
+    crate::Data::Object(vec![(crate::FILE_REF_KEY.to_string(), crate::Data::String(path.to_string()))])
+}
+
+/// What a host gives for a `Folder` at `path`, in the host's platform form: the script receives a
+/// `Folder` object for it.
+pub fn folder_ref(path: &str) -> crate::Data {
+    crate::Data::Object(vec![(FOLDER_REF_KEY.to_string(), crate::Data::String(path.to_string()))])
+}
+
 impl Interp {
-    /// A new `File` for `path`, the path a [`crate::file_ref_path`] value a host function gives back
-    /// holds.
-    pub(crate) fn write_file_ref(&mut self, path: &str) -> JsResult<Value> {
-        let Some(proto) = self.files.as_ref().map(|c| c.file_proto) else { return Err(self.type_error("File is not available")) };
-        // The path's string is charged to the heap, as a string the host gives back is.
-        let bytes = string_bytes(path.encode_utf16().count());
-        self.reserve_heap(bytes)?;
-        self.heap.bytes = self.heap.bytes.saturating_add(bytes);
-        instance(self, proto, Value::str(path))
+    /// A new `File` (or, with `folder`, a `Folder`) for `path`, a path in the host's platform form
+    /// that a host gave ([`file_ref`], [`folder_ref`]). The host's `parse` reads it from
+    /// `Folder.current`, as it reads the path of `new File()`, so a relative path names a file there.
+    pub(crate) fn write_fs_ref(&mut self, path: &str, folder: bool) -> JsResult<Value> {
+        let c = classes(self)?;
+        let proto = if folder { c.folder_proto } else { c.file_proto };
+        let text = Value::str(path);
+        let fs = self.rooted(std::slice::from_ref(&text), |i| {
+            let p = parse_text(i, text.clone(), true)?;
+            i.rooted(std::slice::from_ref(&p), |i| field(i, &p, "fs"))
+        })?;
+        instance(self, proto, fs)
     }
 }
 
@@ -126,8 +146,8 @@ fn slot(i: &Interp, o: ObjId, name: &str) -> JsResult<Value> {
     })
 }
 
-/// The path of `id` when it is a `File`: an object whose prototype is `File.prototype` and whose
-/// path is in its internal slot ([`Class::FsEntry`]). `None` for anything else, a `Folder` and an
+/// The path of `id` when it is a `File` the `File` class made: its prototype is `File.prototype`
+/// and it holds its path in its [`Class::FsEntry`]. `None` for anything else, a `Folder` and an
 /// object made with `Object.create(File.prototype)` included.
 pub(crate) fn file_path(i: &Interp, id: ObjId) -> JsResult<Option<String>> {
     let Some(c) = &i.files else { return Ok(None) };
@@ -1196,19 +1216,6 @@ mod xmp_run_tests {
         assert!(matches!(fields.get(&key("__vcXmpPacket")), Some(Value::Null)));
         assert!(matches!(fields.get(&key("__vcXmpPending")), Some(Value::Undefined)));
         assert!(matches!(fields.get(&key("__vcXmpPath")), Some(Value::String(path)) if path.to_rust_string() == "kept.xmp"));
-    }
-
-    #[test]
-    fn a_file_the_host_gives_back_charges_its_path_to_the_heap() {
-        let mut interp = Interp::new(crate::Options::default(), crate::Limits::default());
-        let host = interp.heap.alloc_object(Object::new(Class::Ordinary, None));
-        interp.files = Some(Classes { file_proto: host, folder_proto: host, host, current: Value::str("start"), run: 0.0 });
-        let path = format!("/{}", "p".repeat(100_000));
-        let before = interp.heap.bytes;
-        let file = interp.rooted(&[Value::Object(host)], |i| i.write_file_ref(&path)).unwrap();
-        assert!(matches!(file, Value::Object(_)));
-        let added = interp.heap.bytes - before;
-        assert!(added >= string_bytes(path.len()), "the path's {} bytes are charged: {added}", string_bytes(path.len()));
     }
 }
 

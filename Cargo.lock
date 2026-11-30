@@ -9049,6 +9049,7 @@ dependencies = [
  "vectorcraft-effects",
  "vectorcraft-geom 0.25.1",
  "vectorcraft-pathops 0.25.1",
+ "vectorcraft-render",
  "vectorcraft-testkit",
  "vectorcraft-text",
 ]
