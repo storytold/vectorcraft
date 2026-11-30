@@ -640,8 +640,12 @@ impl Build<'_> {
             state = state.checked(on);
         }
         let mut item = item;
-        let tip = if id == "ui.expandDialog" && vectorcraft_engine::cmd::expand::has_appearance(&self.app.session) {
-            Some(crate::i18n::tr(self.lang, crate::dialogs::expand::appearance_first()).to_string())
+        // Expand… dimmed for appearance attributes says so in its tooltip; `why` holds what its check found, kept from
+        // the state above.
+        let appearance_first = crate::dialogs::expand::appearance_first();
+        let why = if id == "ui.expandDialog" { self.checks.why_off(self.app, id) } else { None };
+        let tip = if why.as_ref().is_some_and(|w| w.as_deref() == Some(appearance_first)) {
+            Some(crate::i18n::tr(self.lang, appearance_first).to_string())
         } else if enabled {
             None
         } else {
@@ -846,5 +850,31 @@ mod tests {
             assert_eq!(asked.iter().filter(|a| *a == id).count(), 1, "{id}");
             assert!(app.menus.states.get(&CommandRef::new(id)).is_some_and(|s| !s.is_enabled()), "{id} is still dimmed");
         }
+    }
+
+    /// A rebuild walks the selection's appearance once for Object › Expand…, for its state and its tooltip together.
+    #[test]
+    fn a_rebuild_walks_the_appearance_once_for_expand() {
+        let (mut app, ctx) = app_with_document();
+        let expand = CommandRef::new("ui.expandDialog");
+        let tooltip = |app: &VectorcraftApp| app.menus.bar.items().into_iter().find(|it| it.command == expand).and_then(|it| it.tooltip.clone());
+        let walks = |app: &mut VectorcraftApp| {
+            super::super::state::APPEARANCE_WALKS.set(0);
+            refresh(app, &ctx);
+            super::super::state::APPEARANCE_WALKS.get()
+        };
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        assert_eq!(walks(&mut app), 1, "a plain rectangle");
+        assert!(app.menus.states.get(&expand).is_some_and(CommandState::is_enabled));
+        assert_eq!(tooltip(&app), None);
+        app.run("appearance.addFill", json!({})).unwrap();
+        assert_eq!(walks(&mut app), 1, "two fills");
+        assert!(app.menus.states.get(&expand).is_some_and(|s| !s.is_enabled()));
+        assert_eq!(tooltip(&app).as_deref(), Some(crate::dialogs::expand::appearance_first()));
+        app.run("select.none", json!({})).unwrap();
+        assert_eq!(walks(&mut app), 0, "nothing selected");
+        // Dimmed with nothing selected, the row keeps the general reason as its tooltip, as before.
+        let tip = tooltip(&app);
+        assert!(tip.as_deref().is_some_and(|t| t != crate::dialogs::expand::appearance_first()), "{tip:?}");
     }
 }

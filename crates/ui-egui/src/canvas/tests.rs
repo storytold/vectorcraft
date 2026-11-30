@@ -426,6 +426,23 @@ fn a_click_activates_its_artboard_and_paste_in_place_goes_onto_it() {
     assert_eq!((b.x0, b.y0), (boards[2].x0 + 10.0, boards[2].y0 + 15.0));
 }
 
+/// Copy uses the active board as its origin even when selected art lies on a different board.
+#[test]
+fn copy_and_paste_use_the_active_source_and_destination_artboards() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 3})).unwrap();
+    let boards: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let origin = Point::new(boards[1].x0 + 10.0, boards[1].y0 + 15.0);
+    app.run("shape.rectangle", json!({"x": origin.x, "y": origin.y, "width": 20, "height": 20})).unwrap();
+    app.views[0].artboard = 0;
+    app.run("edit.copy", json!({})).unwrap();
+    app.views[0].artboard = 2;
+    let pasted = app.run("edit.pasteInPlace", json!({})).unwrap();
+    let id = vectorcraft_doc::NodeId(pasted["ids"][0].as_u64().unwrap());
+    let bounds = app.session.active().unwrap().doc.bounds_of(&[id], false).unwrap();
+    assert_eq!(bounds.origin(), origin + (boards[2].origin() - boards[0].origin()));
+}
+
 /// A Shift-click with the Selection tool on an empty spot inside an artboard makes it the active
 /// one and keeps the selection, and Align to Artboard then aligns the objects to it unless the
 /// call names another artboard.
@@ -4924,6 +4941,25 @@ fn a_flip_during_a_press_waits_for_the_release() {
     assert_eq!(app.session.journal.last().unwrap().0, "path.freehand", "the stroke ends with the Paintbrush");
     frame(&mut app, &ctx, vec![]);
     assert_eq!(app.session.tool_id(), "eraser", "the frame after the release");
+}
+
+/// A selected Hand tracks its drag in the framework, outside the document tool's grab.
+#[test]
+fn turning_the_pen_during_a_hand_drag_waits_for_release() {
+    let (mut app, stylus, ctx) = pen_app();
+    app.select_tool("hand");
+    let at = app.canvas_view().unwrap().rect.center();
+    let to = at + egui::vec2(30.0, 20.0);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    stylus.set(tip(0.5));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), button(at, true)]);
+    stylus.set(eraser_end(0.5));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(to)]);
+    assert_eq!(app.session.tool_id(), "hand");
+    frame(&mut app, &ctx, vec![button(to, false)]);
+    assert_eq!(app.session.tool_id(), "hand");
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.tool_id(), "eraser");
 }
 
 /// #764: a tool chosen while the eraser end stands in (the toolbar and shortcuts call
