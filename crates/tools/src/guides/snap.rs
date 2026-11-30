@@ -413,12 +413,13 @@ pub(crate) struct SnapSettings {
     alignment_lines: bool,
     tolerances: [f64; 2],
     angles: &'static [f64],
+    scope: super::SnapScope,
 }
 
 impl SnapSettings {
     pub(crate) fn of(cx: &ToolContext) -> Self {
-        let SnapKey { screen, view, snap_to_glyph, style, tolerances, .. } = SnapKey::of(cx, &[]);
-        Self { screen, zoom: cx.zoom, view, snap_to_glyph, alignment_lines: style.lines, tolerances, angles: cx.construction_angles }
+        let SnapKey { screen, view, snap_to_glyph, style, tolerances, scope, .. } = SnapKey::of(cx, &[]);
+        Self { screen, zoom: cx.zoom, view, snap_to_glyph, alignment_lines: style.lines, tolerances, angles: cx.construction_angles, scope }
     }
 }
 

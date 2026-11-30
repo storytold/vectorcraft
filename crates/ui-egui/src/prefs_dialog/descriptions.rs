@@ -233,7 +233,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("snapPerpendicular", "Snaps the end of a line segment so that it meets a nearby straight segment at a right angle."),
     (
         "snapActiveArtboardOnly",
-        "Points and moved art snap only to art that touches the active artboard, and to no other artboard; ruler guides and the grid still snap.",
+        "Points and moved art snap only to art whose bounds touch the active artboard, and to no other artboard; ruler guides and the grid still snap.",
     ),
     (
         "snapIsolatedGroupOnly",

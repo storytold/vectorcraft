@@ -10136,8 +10136,9 @@ Guides change where a snapped point lands:
   the move snaps to the grid or to whole pixels instead. A value that is not a boolean is refused.
 - `snapActiveArtboardOnly` (Snap Only to the Active Artboard, off by default): with Smart Guides on, moved,
   resized and drawn points snap only to art whose bounds touch the view's active artboard (`ViewInfo.artboard`; on
-  its edge counts), and of the artboards only to that one. Ruler guides, the grid and pixels still snap, and an
-  artboard dragged with the Artboard tool still lines up with the others. Which art counts and that guides and the
+  its edge counts), and of the artboards only to that one. Ruler guides, the grid and pixels still snap, the path
+  being drawn or reshaped still snaps to its own anchors, an artboard dragged with the Artboard tool still lines up
+  with the others, and pattern, opacity mask and symbol editing modes are not limited. Which art counts and that guides and the
   grid are not limited are VectorCraft's own choices. A value that is not a boolean is refused.
 - `snapIsolatedGroupOnly` (Snap Only Inside the Isolated Group, off by default): in isolation mode (`object.isolate`),
   points snap only to the art inside the isolated group, layer or object; ruler guides, the grid and pixels still
