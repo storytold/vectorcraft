@@ -314,6 +314,22 @@ fn flood_fill_converts_explicit_rgb_to_cmyk_like_set_fill() {
 }
 
 #[test]
+fn flood_fill_keep_model_keeps_explicit_rgb_in_a_cmyk_document() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+    let r = s.execute(FLOOD, &json!({"color": "#ff0000", "keepModel": true})).unwrap();
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    let fill = s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint();
+    assert!(matches!(fill.color(), Some(vectorcraft_color::Color::Rgb { .. })), "{fill:?}");
+    let undo = s.doc().unwrap().history.undo.len();
+    for bad in [json!("yes"), json!(null)] {
+        let error = s.execute(FLOOD, &json!({"color": "#ff0000", "keepModel": bad})).unwrap_err().to_string();
+        assert!(error.contains("keepModel"), "{error}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    }
+}
+
+#[test]
 fn flood_fill_refuses_isolation_without_an_edit_and_is_disabled() {
     let mut s = boards();
     let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
@@ -561,11 +577,9 @@ fn paint_preview_replacement_from_an_empty_selection_uses_the_starting_defaults(
 
 #[test]
 fn paint_previews_from_an_empty_selection_restore_defaults_on_cancel() {
-    for (command, params) in [
-        ("paint.swap", json!({})),
-        ("paint.setFill", json!({"color": "#0000ff"})),
-        ("paint.setStroke", json!({"color": "#0000ff"})),
-    ] {
+    for (command, params) in
+        [("paint.swap", json!({})), ("paint.setFill", json!({"color": "#0000ff"})), ("paint.setStroke", json!({"color": "#0000ff"}))]
+    {
         let mut s = boards();
         s.prefs.new_art_basic = false;
         s.execute("select.none", &json!({})).unwrap();

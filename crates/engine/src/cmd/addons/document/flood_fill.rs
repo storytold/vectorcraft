@@ -20,7 +20,7 @@ const LAYER: &str = "Flood Fill";
 /// The longest layer name taken, in characters.
 const MAX_NAME: usize = 255;
 
-/// `{artboards?, all?, color?, layer?}`: see the command's params text in [`super::specs`].
+/// `{artboards?, all?, color?, keepModel?, layer?}`: see the command's params text in [`super::specs`].
 pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let d = &st.doc;
@@ -36,6 +36,10 @@ pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> 
     if d.artboards.is_empty() {
         return Err(bad(COMMAND, "the document has no artboards"));
     }
+    if p.get("keepModel").is_some_and(Value::is_null) {
+        return Err(bad(COMMAND, "`keepModel` must be true or false"));
+    }
+    super::super::super::paint::check_keep_model(p, COMMAND)?;
     let all = match p.get("all") {
         None => false,
         Some(v) => v.as_bool().ok_or_else(|| bad(COMMAND, "`all` must be true or false"))?,
