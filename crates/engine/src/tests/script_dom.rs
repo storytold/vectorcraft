@@ -1382,6 +1382,18 @@ fn a_document_preset_is_an_instance_of_its_class() {
     assert_eq!(out, vec![json!(true), json!("DocumentPreset"), json!(612)]);
 }
 
+/// A preset kept from an earlier run throws from `typename` and `toString()` as it does from its
+/// settings.
+#[test]
+fn a_document_preset_from_an_earlier_run_throws_from_typename_and_to_string() {
+    let mut s = Session::new();
+    run(&mut s, "#targetengine keep\nvar p = new DocumentPreset();").unwrap();
+    for member in ["p.width", "p.typename", "p.toString()", "String(p)"] {
+        let e = failure(&mut s, &format!("#targetengine keep\n{member};"));
+        assert!(e.contains("TypeError") && e.contains("not a DocumentPreset"), "{member}: {e}");
+    }
+}
+
 /// The values the presets hold count against the run's heap, a value assigned again in place of
 /// the one before it.
 #[test]
@@ -1557,6 +1569,23 @@ fn headless_add_document_dialog_fails_without_creating() {
     let out = log(&mut s, "vc.log(app.documents.addDocument('Web', undefined, false).typename);");
     assert_eq!(out, vec![json!("Document")]);
     assert_eq!(s.documents().len(), 1);
+}
+
+/// `addDocumentNoUI(startupPreset)` makes the document `addDocument(startupPreset)` makes, and
+/// ignores the arguments after the preset's name.
+#[test]
+fn add_document_no_ui_makes_the_startup_presets_document() {
+    let mut s = Session::new();
+    let out = log(
+        &mut s,
+        "var a = app.documents.addDocument('Web'); var p = new DocumentPreset(); p.width = 333;\
+         var b = app.documents.addDocumentNoUI('Web', p, true);\
+         vc.log([b.typename, b.width === a.width, b.height === a.height, b.width === 333, app.documents.length]);",
+    );
+    assert_eq!(out, vec![json!(["Document", true, true, false, 2])]);
+    let e = failure(&mut s, "app.documents.addDocumentNoUI('No Such Preset');");
+    assert!(e.contains("no startup preset called No Such Preset"), "{e}");
+    assert_eq!(s.documents().len(), 2);
 }
 
 #[test]
@@ -2044,6 +2073,21 @@ fn get_is_file_open_cannot_probe_outside_script_scope() {
         assert!(failure(&mut s, &format!("app.getIsFileOpen('{bad}');")).contains("cannot check"), "{bad}");
     }
     assert!(failure(&mut s, "app.getIsFileOpen(new Array(5000).join('a'));").contains("too long"));
+}
+
+/// Outside Windows a `\` is part of a file name: `<dir>/a\b.svg` is not the open `<dir>/a/b.svg`.
+#[test]
+fn get_is_file_open_keeps_a_backslash_in_a_unix_file_name() {
+    let (mut s, _, _) = doc();
+    let fixture = vectorcraft_testkit::TempDir::new("script-file-open-backslash");
+    let dir = fixture.join("a");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("b.svg");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let same = serde_json::to_string(&path.to_string_lossy()).unwrap();
+    let backslash = serde_json::to_string(&format!("{}\\b.svg", dir.to_string_lossy())).unwrap();
+    let out = log(&mut s, &format!("vc.log(app.getIsFileOpen({same})); vc.log(app.getIsFileOpen({backslash}));"));
+    assert_eq!(out, vec![json!(true), json!(cfg!(windows))]);
 }
 
 #[test]

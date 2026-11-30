@@ -2990,7 +2990,10 @@ through `$`:
   profile and the reason, and makes no document. Each warning from reading the profile's file (a color profile in it
   that cannot be used, for example) goes to the Script Console as a line `addDocument: <warning>`. A `previewMode` of
   `DocumentPreviewMode.PixelPreview` throws an error that says it is not available yet, and no document is made.
-  `showOptionsDialog` true throws `Dialog unavailable` with no document made. A `Document` (https://ai-scripting.docsforadobe.dev/jsobjref/Document/) has `name`,
+  `showOptionsDialog` true throws `Dialog unavailable` with no document made. `addDocumentNoUI(startupPreset)`
+  makes the document `addDocument(startupPreset)` makes and ignores any further arguments. A `DocumentPreset` kept
+  from an earlier run (with `#targetengine`) throws a `TypeError` when its settings are read or assigned and when its `typename`
+  or `toString()` is read. A `Document` (https://ai-scripting.docsforadobe.dev/jsobjref/Document/) has `name`,
   `width`, `height`, `rulerUnits`, `documentColorSpace`, `rulerOrigin`, `convertCoordinate(point, source,
   destination)`, `pageItems`, `selection` and `views`. `views` (https://ai-scripting.docsforadobe.dev/jsobjref/Views/)
   lists each window, tab, or tiled pane the desktop app has drawn for the document, in view-number order. Each view
@@ -3093,7 +3096,9 @@ through `$`:
   nothing changed. While View › Guides › Lock Guides is on, a path made into a guide cannot be selected this way or
   with `selected`. Assigning a page item's `selected` leaves the direct-selected anchors and segments of the other
   selected objects selected. `getIsFileOpen` compares the path with the open documents' files as text (in a Windows path,
-  letter case is ignored and `\` matches `/`) and does not resolve the path it is given. A document counts only when
+  letter case is ignored and `\` matches `/`) and does not resolve the path it is given. On Windows every path is a
+  Windows path; on macOS and Linux only a path that starts with a drive letter is, and in the others `\` is a
+  character of a file name. A document counts only when
   the automation read roots allow its file, and that check can look the document's file up on disk. A path with
   `..`, a network path, a NUL character or more than 4,096 bytes throws an error. `app.redraw()` returns `undefined`
   and does not change the documents or add an undo step. In the app, the documents are drawn as they were before the
