@@ -121,6 +121,7 @@ fn placed(info: &SlotInfo, story: &Story, mut node: Node, template: (f64, f64), 
     story.place_first_line(&mut node, info.frame, template, to_doc);
     frame_text_from_art(info, &mut node, &mut region);
     story.flip_on_path(&mut node, info.frame);
+    story.space_on_path(&mut node, info.frame, to_doc);
     (node, region)
 }
 

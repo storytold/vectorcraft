@@ -298,8 +298,12 @@ struct PathFrame {
     /// Key 0: the type is flipped across its path. The frame's path runs as it did before the flip,
     /// from the start of its range.
     flip: bool,
-    /// Key 4 (key 18 keeps the same number): the Spacing option, in the text document's units; 0
-    /// where the frame leaves it out.
+    /// Key 4 (key 18 keeps the same number), in the text document's units; 0 where the frame
+    /// leaves it out. It is what the file spaces type on a path round curves by (see
+    /// [`Story::space_on_path`]). In the files read so far it is a whole number that is mostly the
+    /// line's ascent at baseline alignment (its layout's key 14, rounded), though not always (a line
+    /// set larger since keeps its number): whether it is Type on a Path Options › Spacing isn't
+    /// known.
     spacing: f64,
 }
 
@@ -499,7 +503,8 @@ pub(super) struct Story {
     /// applies. Empty when the story has none.
     kerns: Vec<(usize, Option<f64>)>,
     /// Type on a path: the spacing its first frame's layout implies ([`path_spacing`]); `None` where
-    /// the layout keeps no glyph positions to measure it from ([`options_spacing`] gives it then).
+    /// the layout keeps no glyph positions to measure it from ([`Story::space_on_path`] gives it
+    /// then).
     path_spacing: Option<f64>,
     /// Vertical type (Type › Type Orientation › Vertical): its lines are columns, from right to
     /// left. Its layout's lines run down from the anchor, each column further left.
@@ -1181,59 +1186,64 @@ fn has_glyph_positions(f: &Val) -> bool {
     found.iter().any(|g| g.get("21").is_some())
 }
 
-/// The spacing (in the text engine's model, see [`path_spacing`]) of Rainbow type on a path aligned
-/// by its baseline whose layout keeps no glyph positions, from the frame's Spacing option and which
-/// side of `path` (text space, as it runs before any flip) the glyphs stand on. Files that keep the
-/// positions show how the option spaces the glyphs: their fitted spacing is a fifth of the option
-/// where the path turns away from the glyphs' tops (type round the outside of a curve), and half of
-/// it where the path turns towards their tops (type hanging under an arc or round the inside of a
-/// circle). The side is how the whole path turns, as type on a circle or an arc has it; a flip
-/// turns the glyphs over to the other side. 0 for other effects and alignments, a path that doesn't
-/// turn, or a frame without the option.
-fn options_spacing(options: &PathFrame, path: &PathData) -> f64 {
-    if options.effect != PathEffect::Rainbow || options.align != PathAlign::Baseline || options.spacing == 0.0 {
-        return 0.0;
-    }
-    let turn = net_turn(&path.to_bezpath()) * if options.flip { -1.0 } else { 1.0 };
-    // A turn of less than a tenth of a degree is a straight path, where spacing changes nothing.
-    if turn > 1e-3 {
-        options.spacing * 0.2
-    } else if turn < -1e-3 {
-        options.spacing * 0.5
-    } else {
-        0.0
-    }
-}
-
-/// How far `path` turns along its length, each subpath from its start to its end (round to its
-/// start when it is closed), in radians: positive where it turns from x towards y, as the text
-/// engine measures a turn away from the glyphs' tops.
-fn net_turn(path: &BezPath) -> f64 {
-    let mut total = 0.0;
+/// How far `path` turns between `from` and `to` (fractions of its length, `to` up to 2 round a
+/// closed path, as [`TextKind::path_span`] gives them), in radians: positive where it turns from x
+/// towards y, as the text engine measures a turn away from the glyphs' tops. Only its first subpath
+/// is measured, the one type on a path runs along.
+fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
     let mut points: Vec<Point> = vec![];
-    let mut closed = false;
-    let mut sum = |points: &mut Vec<Point>, closed: bool| {
-        if closed && let Some(first) = points.first().copied() {
-            points.push(first);
-            if let Some(second) = points.get(1).copied() {
-                points.push(second);
+    // Whether the first subpath is closed, and whether it has ended (closed, or another began).
+    let (mut closed, mut ended) = (false, false);
+    kurbo::flatten(path.iter(), 0.1, |el| match el {
+        _ if ended => {}
+        kurbo::PathEl::MoveTo(p) => {
+            ended = !points.is_empty();
+            if !ended {
+                points.push(p);
             }
         }
-        let steps: Vec<kurbo::Vec2> = points.windows(2).map(|w| w[1] - w[0]).filter(|d| d.hypot() > 1e-9).collect();
-        total += steps.windows(2).map(|w| w[0].cross(w[1]).atan2(w[0].dot(w[1]))).sum::<f64>();
-        points.clear();
-    };
-    kurbo::flatten(path.iter(), 0.1, |el| match el {
-        kurbo::PathEl::MoveTo(p) => {
-            sum(&mut points, closed);
-            closed = false;
-            points.push(p);
-        }
         kurbo::PathEl::LineTo(p) => points.push(p),
-        kurbo::PathEl::ClosePath => closed = true,
+        kurbo::PathEl::ClosePath => (closed, ended) = (true, true),
         _ => {}
     });
-    sum(&mut points, closed);
+    // A subpath that ends where it starts runs round as a closed one does.
+    let span: f64 = points.windows(2).map(|w| (w[1] - w[0]).hypot()).sum();
+    if let (Some(first), Some(last)) = (points.first().copied(), points.last().copied()) {
+        closed |= points.len() > 2 && (last - first).hypot() <= span * 1e-7;
+        if closed {
+            points.push(first);
+        }
+    }
+    // Each step of the outline. Steps too short to have a direction (a closed path's end drawn back
+    // onto its start, then closed) are left out.
+    let steps: Vec<kurbo::Vec2> = points.windows(2).map(|w| w[1] - w[0]).filter(|d| d.hypot() > 1e-9_f64.max(span * 1e-7)).collect();
+    let length: f64 = steps.iter().map(|d| d.hypot()).sum();
+    if !(length.is_finite() && length > 1e-9) {
+        return 0.0;
+    }
+    let (from, to) = (from * length, to * length);
+    let laps = if closed { 2 } else { 1 };
+    let mut total = 0.0;
+    let mut at = 0.0;
+    for _ in 0..laps {
+        for (i, d) in steps.iter().enumerate() {
+            // The turn into step `i`, where it starts; round a closed path, from the last step.
+            let before = if i > 0 {
+                steps.get(i - 1)
+            } else if closed {
+                steps.last()
+            } else {
+                None
+            };
+            if let Some(b) = before
+                && at >= from
+                && at < to
+            {
+                total += b.cross(*d).atan2(b.dot(*d));
+            }
+            at += d.hypot();
+        }
+    }
     if total.is_finite() { total } else { 0.0 }
 }
 
@@ -1453,11 +1463,8 @@ impl Story {
         if paras.len() > 1 && paras.iter().any(|p| *p != t.para) {
             t.paras = paras;
         }
-        if let (TextKind::OnPath { path, .. }, Some(FrameKind::OnPath { options, .. })) = (&kind, self.frames.get(frame))
-            && !threaded
-        {
-            let spacing = self.path_spacing.unwrap_or_else(|| if self.vertical { 0.0 } else { options_spacing(options, path) });
-            t.path_spacing = spacing * scale;
+        if matches!(kind, TextKind::OnPath { .. }) && !threaded {
+            t.path_spacing = self.path_spacing.unwrap_or(0.0) * scale;
         }
         // Each frame of a thread keeps its own options.
         match self.frames.get(frame) {
@@ -1483,6 +1490,38 @@ impl Story {
         {
             t.flip_on_path();
         }
+    }
+
+    /// Spaces type on a path (`node`, made from frame `frame` and placed on the path it ends up with,
+    /// flipped or not) whose first frame's layout keeps no glyph positions, by the number its frame's
+    /// options keep at key 4 ([`PathFrame::spacing`]). Files that keep the positions show how that
+    /// number spaces the glyphs: their fitted spacing is a fifth of it where the path turns away from
+    /// the glyphs' tops (type round the outside of a curve), and half of it where the path turns
+    /// towards them (type hanging under an arc or round the inside of a circle), for Rainbow type
+    /// aligned by its baseline. The side is how the path turns under the stretch between its
+    /// brackets. Other effects and alignments, vertical type, a frame without the number, a path that
+    /// doesn't turn there, and a layout with positions (its fit is already the spacing) are left as
+    /// they are.
+    pub(super) fn space_on_path(&self, node: &mut Node, frame: usize, to_doc: Affine) {
+        let Some(FrameKind::OnPath { options, .. }) = self.frames.get(frame) else { return };
+        if frame > 0 || self.path_spacing.is_some() || self.vertical {
+            return;
+        }
+        if options.effect != PathEffect::Rainbow || options.align != PathAlign::Baseline || options.spacing == 0.0 {
+            return;
+        }
+        let NodeKind::Text(t) = &mut node.kind else { return };
+        let (TextKind::OnPath { path, .. }, Some((from, to))) = (&t.kind, t.kind.path_span()) else { return };
+        let turn = turn_under(&path.to_bezpath(), from, to);
+        // Less than a tenth of a degree is a straight stretch, where spacing changes nothing.
+        let share = if turn > 1e-3 {
+            0.2
+        } else if turn < -1e-3 {
+            0.5
+        } else {
+            return;
+        };
+        t.path_spacing = options.spacing * share * art_scale(to_doc);
     }
 
     /// Area type that the file lays lines out in, in a frame too short for its first line as it is
@@ -2479,6 +2518,50 @@ mod tests {
         let NodeKind::Text(t) = node.kind else { panic!("not type") };
         let (a, b) = t.kind.path_span().unwrap();
         (*t, b - a)
+    }
+
+    /// How a path turns under a stretch of it: round a circle clockwise on the page (y down) by a
+    /// full turn one way, drawn the other way round the other way; a straight line not at all; an S
+    /// one way under its first half and the other under its second; a closed path's stretch past its
+    /// start counted once.
+    #[test]
+    fn a_path_turns_as_it_runs_under_a_stretch_of_it() {
+        use std::f64::consts::{PI, TAU};
+        let circle = |clockwise: bool| {
+            let mut p = kurbo::Shape::to_path(&kurbo::Circle::new((0.0, 0.0), 50.0), 1e-3);
+            if !clockwise {
+                p = p.reverse_subpaths();
+            }
+            p
+        };
+        let (cw, ccw) = (circle(true), circle(false));
+        let whole_cw = turn_under(&cw, 0.0, 1.0);
+        assert!((whole_cw.abs() - TAU).abs() < 0.01, "{whole_cw}");
+        assert!((turn_under(&ccw, 0.0, 1.0) + whole_cw).abs() < 0.01);
+        // A quarter of it, and a quarter across its start, give or take a step of its flattened
+        // outline (the turn is counted where the steps meet).
+        let step = TAU / 16.0;
+        assert!((turn_under(&cw, 0.25, 0.5) - whole_cw / 4.0).abs() < step, "{}", turn_under(&cw, 0.25, 0.5));
+        assert!((turn_under(&cw, 0.875, 1.125) - whole_cw / 4.0).abs() < step, "{}", turn_under(&cw, 0.875, 1.125));
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((100.0, 0.0));
+        assert_eq!(turn_under(&line, 0.0, 1.0), 0.0);
+        // An S: a half circle bending one way, then one bending the other.
+        let mut s = BezPath::new();
+        s.move_to((0.0, 0.0));
+        kurbo::Arc::new((50.0, 0.0), (50.0, 50.0), PI, PI, 0.0).to_cubic_beziers(1e-3, |a, b, c| s.curve_to(a, b, c));
+        kurbo::Arc::new((150.0, 0.0), (50.0, 50.0), PI, -PI, 0.0).to_cubic_beziers(1e-3, |a, b, c| s.curve_to(a, b, c));
+        let (first, second) = (turn_under(&s, 0.0, 0.5), turn_under(&s, 0.5, 1.0));
+        assert!(first.abs() > 3.0 && second.abs() > 3.0 && first.signum() != second.signum(), "{first} {second}");
+        assert!(turn_under(&s, 0.0, 1.0).abs() < first.abs());
+        // Nothing but a point, and a second subpath after the first, measure only what they can.
+        let mut dot = BezPath::new();
+        dot.move_to((5.0, 5.0));
+        assert_eq!(turn_under(&dot, 0.0, 1.0), 0.0);
+        let mut two = cw.clone();
+        two.extend(line.iter());
+        assert!((turn_under(&two, 0.0, 1.0) - whole_cw).abs() < 0.01);
     }
 
     /// Key 11's codes for the effect and the alignment, each read on its own. The defaults are the
