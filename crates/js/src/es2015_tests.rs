@@ -311,7 +311,7 @@ fn eval_without_the_option_cannot_redeclare_an_earlier_runs_let() {
     realm.set_es2015(false);
     for src in ["eval('var x = 2')", "eval('function x() {}')", "(0, eval)('var x = 2')"] {
         let r = realm.run(src);
-        assert!(matches!(&r, Err(RunError { message, .. }) if message.starts_with("SyntaxError")), "{src}: {r:?}");
+        assert!(is_thrown(&r, "SyntaxError"), "{src}: {r:?}");
     }
     assert_eq!(realm.run("x === 1 && !this.hasOwnProperty('x')"), Ok(JsValue::Bool(true)));
     // A name no `let` holds is still declared.

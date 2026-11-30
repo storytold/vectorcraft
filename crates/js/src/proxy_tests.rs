@@ -318,7 +318,7 @@ fn own_keys_reads_and_validates_the_list_before_rejecting_duplicates() {
          try { Reflect.ownKeys(p); } catch (e) { caught = e === marker; }
          Object.defineProperty(result, '2', { get: function () { reads++; return 1; } });
          var invalid = false;
-         try { Reflect.ownKeys(p); } catch (e) { invalid = e instanceof TypeError && e.message.indexOf('not a string') >= 0; }
+         try { Reflect.ownKeys(p); } catch (e) { invalid = e instanceof TypeError && e.message.indexOf('neither a string nor a Symbol') >= 0; }
          duplicate && caught && invalid && reads === 3",
     );
 }
@@ -949,24 +949,183 @@ fn transparent_builtin_constructors_read_the_proxy_new_target_prototype() {
 }
 
 #[test]
-fn proxy_integrity_operations_reject_symbol_properties() {
+fn proxy_integrity_operations_reach_the_targets_symbol_properties() {
     truth(
         "var s = Symbol('x'), t = {}; t[s] = 1;
          var p = new Proxy(new Proxy(t, {}), {});
-         var freeze = type_error(function () { Object.freeze(p); });
-         var seal = type_error(function () { Object.seal(p); });
-         var extensible = Object.isExtensible(t);
-         Object.preventExtensions(t);
-         freeze && seal && extensible && type_error(function () { Object.isFrozen(p); }) &&
-             type_error(function () { Object.isSealed(p); }) && Object.getOwnPropertyDescriptor(t, s).writable",
+         var before = Object.isSealed(p);
+         Object.freeze(p);
+         var d = Object.getOwnPropertyDescriptor(t, s);
+         !before && Object.isFrozen(p) && Object.isSealed(p) && !d.writable && !d.configurable && t[s] === 1",
     );
     truth(
-        "var p = new Proxy({}, {}); p[Symbol('x')] = 1;
-         type_error(function () { Object.freeze(p); }) && type_error(function () { Object.isFrozen(p); })",
+        "var s = Symbol('x'), p = new Proxy({}, {}); p[s] = 1;
+         Object.seal(p);
+         var d = Object.getOwnPropertyDescriptor(p, s);
+         Object.isSealed(p) && !Object.isFrozen(p) && d.writable && !d.configurable",
     );
+}
+
+#[test]
+fn symbol_keys_on_a_proxy_reach_its_target_without_traps() {
     truth(
-        "var p = new Proxy({}, { ownKeys: function () { p[Symbol('x')] = 1; return []; } });
-         type_error(function () { Object.freeze(p); })",
+        "var s = Symbol('s'), t = {}; t[s] = 1;
+         var p = new Proxy(t, {});
+         var syms = Object.getOwnPropertySymbols(p), d = Reflect.getOwnPropertyDescriptor(p, s);
+         p[s] = 2;
+         var other = Symbol('other'); p[other] = 3;
+         Object.defineProperty(p, Symbol.iterator, { value: 4, configurable: true });
+         var deleted = delete p[other];
+         syms.length === 1 && syms[0] === s && d.value === 1 && t[s] === 2 && p[s] === 2 && s in p &&
+             deleted && !(other in t) && t[Symbol.iterator] === 4 &&
+             Object.getOwnPropertySymbols(p).length === 2 && Reflect.ownKeys(p)[1] === Symbol.iterator",
+    );
+    // A write through a proxy keeps the target's read-only and getter-only properties.
+    truth(
+        "var s = Symbol('s'), g = Symbol('g'), t = {};
+         Object.defineProperty(t, s, { value: 1, writable: false, configurable: true });
+         Object.defineProperty(t, g, { get: function () { return 5; }, configurable: true });
+         var p = new Proxy(t, {}); p[s] = 2; p[g] = 6;
+         t[s] === 1 && t[g] === 5 && !Reflect.set(p, s, 2) && !Reflect.set(p, g, 6) &&
+             type_error(function () { 'use strict'; p[s] = 2; })",
+    );
+    // An object that inherits from a proxy sets its own property through the proxy's [[Set]].
+    truth(
+        "var s = Symbol('s'), t = {}, child = Object.create(new Proxy(t, {}));
+         child[s] = 1;
+         Object.getOwnPropertySymbols(child).length === 1 && !(s in t) && child[s] === 1",
+    );
+}
+
+#[test]
+fn symbol_keys_on_a_proxy_run_its_traps() {
+    truth(
+        "var s = Symbol('s'), log = [];
+         var p = new Proxy({}, {
+             get: function (t, k, r) { log.push('get'); return k === s ? 'from trap' : undefined; },
+             has: function (t, k) { log.push('has'); return k === s; },
+             set: function (t, k, v) { log.push('set'); return k === s; },
+             deleteProperty: function (t, k) { log.push('delete'); return k === s; },
+             defineProperty: function (t, k, d) { log.push('define'); return k === s; },
+             getOwnPropertyDescriptor: function (t, k) { log.push('gopd'); return undefined; }
+         });
+         var child = Object.create(p);
+         var read = p[s] === 'from trap' && child[s] === 'from trap' && s in p && s in child;
+         p[s] = 1;
+         var set = Reflect.set(p, s, 1) && !Reflect.set(p, Symbol('x'), 1);
+         var del = delete p[s] && Reflect.deleteProperty(p, s);
+         var def = Reflect.defineProperty(p, s, { value: 1, configurable: true });
+         var gopd = Reflect.getOwnPropertyDescriptor(p, s) === undefined;
+         read && set && del && def && gopd &&
+             log.join() === 'get,get,has,has,set,set,set,delete,delete,define,gopd'",
+    );
+    // A `super` write with a Symbol key that reaches a proxy is its [[Set]], with `this` as the
+    // receiver; the descriptor trap does not run.
+    truth(
+        "var s = Symbol('s'), seen = null;
+         var proto = new Proxy({}, {
+             set: function (t, k, v, r) { seen = [k, v, r]; return true; },
+             getOwnPropertyDescriptor: function () { throw 'descriptor'; }
+         });
+         class C { write() { super[s] = 3; } }
+         Object.setPrototypeOf(C.prototype, proto);
+         var o = new C();
+         o.write();
+         seen[0] === s && seen[1] === 3 && seen[2] === o",
+    );
+    // A Symbol write on a primitive whose prototype chain reaches a proxy is the proxy's [[Set]],
+    // with the primitive as the receiver.
+    truth(
+        "var s = Symbol('s'), seen = null;
+         Object.setPrototypeOf(Number.prototype, new Proxy({}, {
+             set: function (t, k, v, r) { seen = [k, v, r]; return true; },
+             getOwnPropertyDescriptor: function () { throw 'descriptor'; }
+         }));
+         (1)[s] = 2;
+         seen[0] === s && seen[1] === 2 && seen[2] === 1",
+    );
+    // An outer proxy checks its trap's keys against an inner proxy target's keys in that
+    // target's trap order.
+    truth(
+        "var s = Symbol('s'), order = [];
+         var inner = new Proxy({}, {
+             ownKeys: function () { return [s, 'x']; },
+             getOwnPropertyDescriptor: function (t, k) { order.push(k); return undefined; }
+         });
+         var outer = new Proxy(inner, { ownKeys: function () { return []; } });
+         Reflect.ownKeys(outer);
+         order.length === 2 && order[0] === s && order[1] === 'x'",
+    );
+    // A trap that breaks an invariant for a Symbol key is a TypeError.
+    type_errors(&[
+        "var s = Symbol('s'), t = {}; Object.defineProperty(t, s, { value: 1 });
+         var p = new Proxy(t, { get: function () { return 2; } }); p[s];",
+        "var s = Symbol('s'), t = {}; Object.defineProperty(t, s, { value: 1 });
+         var p = new Proxy(t, { has: function () { return false; } }); s in p;",
+    ]);
+}
+
+#[test]
+fn own_keys_traps_give_symbols_and_are_checked_against_the_targets_symbols() {
+    truth(
+        "var s = Symbol('s'), u = Symbol('s');
+         var p = new Proxy({}, { ownKeys: function () { return [s, 'a', u]; } });
+         var keys = Reflect.ownKeys(p), syms = Object.getOwnPropertySymbols(p);
+         keys.length === 3 && keys[0] === s && keys[1] === 'a' && keys[2] === u &&
+             syms.length === 2 && syms[0] === s && Object.getOwnPropertyNames(p).length === 1",
+    );
+    // `Object.defineProperties` reads the descriptors in the trap's order.
+    truth(
+        "var s = Symbol('s'), order = [];
+         var source = new Proxy({ a: {}, [s]: {} }, {
+             ownKeys: function () { return [s, 'a']; },
+             getOwnPropertyDescriptor: function (t, k) { order.push(k); return Reflect.getOwnPropertyDescriptor(t, k); }
+         });
+         Object.defineProperties({}, source);
+         order.length === 2 && order[0] === s && order[1] === 'a'",
+    );
+    type_errors(&[
+        // The same Symbol twice.
+        "var s = Symbol('s'); var p = new Proxy({}, { ownKeys: function () { return [s, s]; } }); Reflect.ownKeys(p);",
+        // A value that is neither a string nor a Symbol.
+        "var p = new Proxy({}, { ownKeys: function () { return [1]; } }); Reflect.ownKeys(p);",
+        // A non-configurable Symbol of the target left out.
+        "var s = Symbol('s'), t = {}; Object.defineProperty(t, s, { value: 1 });
+         var p = new Proxy(t, { ownKeys: function () { return []; } }); Reflect.ownKeys(p);",
+        // A Symbol of a non-extensible target left out.
+        "var s = Symbol('s'), t = {}; t[s] = 1; Object.preventExtensions(t);
+         var p = new Proxy(t, { ownKeys: function () { return []; } }); Reflect.ownKeys(p);",
+        // A Symbol a non-extensible target does not have.
+        "var t = Object.preventExtensions({});
+         var p = new Proxy(t, { ownKeys: function () { return [Symbol('s')]; } }); Reflect.ownKeys(p);",
+    ]);
+    // The target's non-configurable Symbol, given back, passes.
+    truth(
+        "var s = Symbol('s'), t = {}; Object.defineProperty(t, s, { value: 1 });
+         var p = new Proxy(t, { ownKeys: function () { return [s]; } });
+         Reflect.ownKeys(p)[0] === s",
+    );
+}
+
+#[test]
+fn a_revoked_proxy_is_neither_a_target_nor_a_handler() {
+    type_errors(&[
+        "var r = Proxy.revocable({}, {}); r.revoke(); new Proxy(r.proxy, {});",
+        "var r = Proxy.revocable({}, {}); r.revoke(); new Proxy({}, r.proxy);",
+        "var r = Proxy.revocable({}, {}); r.revoke(); Proxy.revocable(r.proxy, {});",
+        "var r = Proxy.revocable({}, {}); r.revoke(); Proxy.revocable({}, r.proxy);",
+    ]);
+    // A proxy that is not revoked is still a valid target and handler.
+    truth("var p = new Proxy({ x: 1 }, {}); new Proxy(p, new Proxy({}, {})).x === 1");
+}
+
+#[test]
+fn a_typed_array_receiver_converts_the_value_for_an_index_it_lacks() {
+    truth(
+        "var a = new Uint8Array(1), reads = 0, v = { valueOf: function () { reads++; return 1; } };
+         var set = Reflect.set(Object.create(a), '2', v, a);
+         var other = {}, ignored = Reflect.set(Object.create(a), '2', v, other);
+         set && reads === 1 && ignored && reads === 1 && !('2' in other) && a.length === 1",
     );
 }
 
@@ -1410,6 +1569,75 @@ fn proxy_key_lists_stay_charged_during_nested_descriptor_callbacks() {
         );
         assert_eq!(realm.run(&src), Ok(JsValue::Bool(true)), "{operation}");
     }
+}
+
+#[test]
+fn symbol_keys_stay_counted_when_descriptor_traps_delete_the_target_properties() {
+    use crate::builtins::native;
+    use crate::heap::{HIDDEN, NativeKind, Prop, key};
+    use crate::value::Value;
+
+    fn live_bytes(interp: &mut crate::interp::Interp, _: Value, _: &[Value], _: bool) -> crate::interp::JsResult<Value> {
+        interp.collect_garbage();
+        Ok(Value::Number(f64::from(u32::try_from(interp.heap.bytes).unwrap())))
+    }
+
+    for operation in ["Object.freeze(p)", "Object.isFrozen(p)", "Object.isSealed(p)"] {
+        let mut realm = es();
+        realm.define_function("makeSymbol", |_| Ok(JsValue::Symbol(Some("x".repeat(65536)))));
+        let interp = realm.interp();
+        let probe = native(interp, "liveBytes", live_bytes, 0, NativeKind::Plain, false).unwrap();
+        interp.define(interp.global, key("liveBytes"), Prop::Data { value: Value::Object(probe), flags: HIDDEN }).unwrap();
+        let src = format!(
+            "var t = {{}}, retained = 0, cleared = false;
+             t[makeSymbol()] = 1; t[makeSymbol()] = 2;
+             Object.preventExtensions(t);
+             function clear() {{ Object.getOwnPropertySymbols(t).forEach(function (s) {{ delete t[s]; }}); }}
+             var p = new Proxy(t, {{ getOwnPropertyDescriptor: function () {{
+                 if (!cleared) {{ clear(); cleared = true; }}
+                 retained = liveBytes(); return undefined;
+             }} }});
+             var baseline = liveBytes();
+             {operation};
+             cleared && retained > baseline - 65536 && liveBytes() < retained - 65536"
+        );
+        assert_eq!(realm.run(&src), Ok(JsValue::Bool(true)), "{operation}");
+    }
+}
+
+#[test]
+fn forwarded_symbol_key_lists_stay_charged_until_released() {
+    use crate::builtins::native;
+    use crate::heap::{HIDDEN, NativeKind, Prop, key};
+    use crate::interp::KEY_ENTRY_BYTES;
+    use crate::value::Value;
+
+    fn check_list(interp: &mut crate::interp::Interp, _: Value, args: &[Value], _: bool) -> crate::interp::JsResult<Value> {
+        let Value::Object(o) = args[0] else { panic!("expected an object") };
+        interp.collect_garbage();
+        let before = interp.heap.bytes;
+        let keys = interp.own_keys_and_symbols(o)?;
+        assert!(!keys.syms.is_empty());
+        interp.collect_garbage();
+        let retained = interp.heap.bytes;
+        assert!(retained >= before + keys.syms.len() * KEY_ENTRY_BYTES);
+        drop(keys);
+        interp.collect_garbage();
+        assert!(interp.heap.bytes < retained);
+        Ok(Value::Bool(true))
+    }
+
+    let mut realm = es();
+    let interp = realm.interp();
+    let probe = native(interp, "checkList", check_list, 1, NativeKind::Plain, false).unwrap();
+    interp.define(interp.global, key("checkList"), Prop::Data { value: Value::Object(probe), flags: HIDDEN }).unwrap();
+    assert_eq!(
+        realm.run(
+            "var t = {}; t[Symbol('a')] = 1; t[Symbol('b')] = 2;
+             checkList(t) && checkList(new Proxy(t, {})) && checkList(new Proxy(new Proxy(t, {}), {}))"
+        ),
+        Ok(JsValue::Bool(true))
+    );
 }
 
 #[test]

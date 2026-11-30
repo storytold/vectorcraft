@@ -2854,7 +2854,7 @@ throws a `TypeError`, since that engine was made without the ECMAScript 2015 bui
 an engine that `#targetengine` keeps reads each run the way that run's script does. A `.js` script, a `.mjs` file,
 and a run with `module: true` also have the
 globals `Proxy`, with `Proxy.revocable`, and `Reflect` (https://262.ecma-international.org/11.0/, sections 9.5, 26.1
-and 26.2), with string property names. A trap is a script call: it takes fuel and counts against the limit on nested calls.
+and 26.2), with string and Symbol property keys. A trap is a script call: it takes fuel and counts against the limit on nested calls.
 The copy of the property name it is given, key lists retained by enumeration callers, and the names retained during
 a `for-in` prototype walk count against the heap limit. A trap result that breaks one of the proxy invariants,
 or any operation on a revoked proxy, throws a `TypeError`. A
@@ -2896,9 +2896,15 @@ when reading its value; a binding removed between those checks does not select a
 The legacy `Object.prototype.reflect` getter throws `TypeError` for a proxy receiver without enumerating
 its properties or calling descriptor traps. Symbol property reads, writes, deletion, descriptor operations
 and symbol enumeration on a revoked proxy also throw `TypeError`.
-`Reflect.ownKeys` returns string keys only. Ordinary targets list array-index keys in ascending order,
-then other strings in insertion order; an array's `length` precedes its other non-index strings.
-A proxy's `ownKeys` trap determines its key order. A `for-in` prototype walk keeps the current proxy reachable
+A Symbol key on a proxy goes through the same traps as a string key (`get`, `set`, `has`, `deleteProperty`,
+`defineProperty` and `getOwnPropertyDescriptor`), which receive the Symbol itself; without a trap the operation
+reaches the target. `Reflect`'s functions take Symbol keys too.
+For an ordinary object, `Reflect.ownKeys` returns the string keys, then the Symbols in insertion order. Ordinary
+targets list array-index keys in ascending order, then other strings in insertion order; an array's `length` precedes
+its other non-index strings. A proxy's `ownKeys` trap determines its key order, with strings and Symbols mixed as the
+trap gives them. The trap may return strings and Symbols; any other value, or
+the same key twice (two Symbols are the same key only when they are the same Symbol), throws `TypeError`, and the
+result is checked against the target's non-configurable keys of both kinds. A `for-in` prototype walk keeps the current proxy reachable
 through key collection and its `getPrototypeOf` call, even if `ownKeys` removes it from the receiver's prototype chain.
 A `for-in` loop checks each proxy candidate's descriptor
 when iteration reaches that name. An `ownKeys` result is read and its elements are validated before duplicate
@@ -2907,8 +2913,9 @@ Deleting a binding in a `with` scope calls the proxy's `deleteProperty`
 trap without first calling its `getOwnPropertyDescriptor` trap. Target descriptor values and accessors stay
 reachable during proxy callbacks, including callbacks that revoke a nested target proxy.
 `Reflect.set` and ordinary assignment ignore invalid numeric indices found on a typed-array prototype
-without creating a property on the receiver. `Object.freeze`, `Object.seal`, `Object.isFrozen`
-and `Object.isSealed` throw `TypeError` for a proxy when it or any of its proxy targets has symbol properties.
+without creating a property on the receiver; when that typed array is the receiver, the value is converted to a
+number first. `Object.freeze`, `Object.seal`, `Object.isFrozen` and `Object.isSealed` include a proxy's Symbol
+keys. `new Proxy` and `Proxy.revocable` throw `TypeError` when the target or the handler is a revoked proxy.
 `Reflect.set` and a write a proxy forwards return false when the lookup reaches a module namespace
 object before it finds the property. `Reflect.getOwnPropertyDescriptor`
 and forwarded proxy descriptors throw `ReferenceError` for an uninitialized namespace export. Proxy invariant

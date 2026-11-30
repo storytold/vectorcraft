@@ -577,7 +577,7 @@ impl Interp {
     }
 
     /// The key as text for a message.
-    fn pk_name(&mut self, k: &PropKey) -> JsResult<String> {
+    pub(crate) fn pk_name(&mut self, k: &PropKey) -> JsResult<String> {
         match k {
             PropKey::Str(name) => Ok(String::from_utf16_lossy(name)),
             PropKey::Sym(s) => self.sym_name(s),
@@ -635,7 +635,16 @@ impl Interp {
                 crate::interp::Lookup::Found(prop) => Some(prop),
                 crate::interp::Lookup::Missing => None,
             },
-            PropKey::Sym(s) => self.find_sym(proto, s)?,
+            PropKey::Sym(s) => match self.sym_holder(proto, s)? {
+                Some((p, None)) => {
+                    if !self.set_sym_with_receiver(p, s.clone(), v, receiver)? {
+                        return self.super_reject(throw, &k, "the proxy did not set it");
+                    }
+                    return Ok(());
+                }
+                Some((_, prop)) => prop,
+                None => None,
+            },
         };
         let why = match inherited {
             Some(Prop::Accessor { set: Some(s), .. }) => return self.call(&Value::Object(s), receiver, &[v]).map(drop),

@@ -355,7 +355,7 @@ fn enter(interp: &mut Interp, holder: ObjId, name: Key) -> JsResult<Walk> {
                 keys.push(key_of(i as f64));
             }
         } else {
-            let crate::interp::HeldKeys { keys: names, held } = interp.own_keys(o)?;
+            let crate::interp::HeldKeys { keys: names, held, .. } = interp.own_keys(o)?;
             held_keys = Some(held);
             for k in names {
                 if interp.get_own_property(o, &k)?.is_some_and(|p| p.enumerable()) {
@@ -671,7 +671,7 @@ fn open(interp: &mut Interp, settings: &Settings, w: &mut Writer, o: ObjId) -> J
     } else if let Some(list) = &settings.properties {
         list.clone()
     } else {
-        let crate::interp::HeldKeys { keys: names, held } = interp.own_keys(o)?;
+        let crate::interp::HeldKeys { keys: names, held, .. } = interp.own_keys(o)?;
         held_keys = Some(held);
         let mut keys = Vec::new();
         for k in names {

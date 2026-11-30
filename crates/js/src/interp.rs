@@ -485,7 +485,22 @@ impl Drop for HeldBytes {
 
 pub(crate) struct HeldKeys {
     pub(crate) keys: Vec<Key>,
+    /// The Symbols, when the list was asked for with them: empty otherwise.
+    pub(crate) syms: Vec<crate::symbol::Sym>,
+    /// Both kinds of key in the order a proxy's `ownKeys` trap gave them; `None` for a list
+    /// whose names come before its Symbols.
+    pub(crate) ordered: Option<Vec<PropKey>>,
     pub(crate) held: HeldBytes,
+}
+
+impl HeldKeys {
+    /// Every key of both kinds, in the trap's order or with the names first, and what keeps them
+    /// counted.
+    pub(crate) fn into_prop_keys(self) -> (Vec<PropKey>, HeldBytes) {
+        let HeldKeys { keys, syms, ordered, held } = self;
+        let all = ordered.unwrap_or_else(|| keys.into_iter().map(PropKey::Str).chain(syms.into_iter().map(PropKey::Sym)).collect());
+        (all, held)
+    }
 }
 
 impl std::ops::Deref for HeldKeys {
@@ -1804,7 +1819,7 @@ impl Interp {
     /// [[GetOwnProperty]] (section 8.12.1), through a proxy's trap when `id` is a proxy.
     pub(crate) fn get_own_property(&mut self, id: ObjId, k: &Key) -> JsResult<Option<Prop>> {
         if self.is_proxy(id) {
-            return self.proxy_get_own_property(id, k);
+            return self.proxy_get_own_property(id, &PropKey::Str(k.clone()));
         }
         self.ordinary_own_property(id, k)
     }
@@ -1899,8 +1914,8 @@ impl Interp {
             if let Some(p) = self.ordinary_own_property(o, k)? {
                 return Ok(SetLookup::Found(p));
             }
-            if crate::builtins::binary::typed_key(self, o, k).is_some() {
-                return Ok(SetLookup::Ignored);
+            if let Some(n) = crate::builtins::binary::typed_key(self, o, k) {
+                return Ok(SetLookup::TypedArray(o, n));
             }
             cur = self.object(o)?.proto;
             steps += 1;
@@ -2009,7 +2024,7 @@ impl Interp {
         match self.lookup(id, k)? {
             Lookup::Found(_) => Ok(true),
             Lookup::Missing => Ok(false),
-            Lookup::Proxy(p) => self.proxy_has(p, k),
+            Lookup::Proxy(p) => self.proxy_has(p, &PropKey::Str(k.clone())),
         }
     }
 
@@ -2038,7 +2053,7 @@ impl Interp {
             Lookup::Found(Prop::Accessor { get: None, .. }) => Ok(Value::Undefined),
             Lookup::Found(Prop::Data { value, .. }) => Ok(value),
             Lookup::Found(Prop::Accessor { get: Some(g), .. }) => self.call(&Value::Object(g), receiver, &[]),
-            Lookup::Proxy(p) => self.proxy_get(p, k, receiver, true),
+            Lookup::Proxy(p) => self.proxy_get(p, &PropKey::Str(k.clone()), receiver, true),
         }
     }
 
@@ -2054,7 +2069,7 @@ impl Interp {
             Lookup::Missing | Lookup::Found(Prop::Accessor { get: None, .. }) => Ok(Value::Undefined),
             Lookup::Found(Prop::Data { value, .. }) => Ok(value),
             Lookup::Found(Prop::Accessor { get: Some(g), .. }) => self.call(&Value::Object(g), receiver, &[]),
-            Lookup::Proxy(p) => self.proxy_get(p, k, receiver, false),
+            Lookup::Proxy(p) => self.proxy_get(p, &PropKey::Str(k.clone()), receiver, false),
         }
     }
 
@@ -2121,7 +2136,7 @@ impl Interp {
     /// `throw` a rejection throws a `TypeError` instead.
     pub(crate) fn define_own_property(&mut self, id: ObjId, k: Key, desc: &Desc, throw: bool) -> JsResult<bool> {
         if self.is_proxy(id) {
-            let defined = self.proxy_define_own_property(id, &k, desc)?;
+            let defined = self.proxy_define_own_property(id, &PropKey::Str(k.clone()), desc)?;
             if !defined {
                 return self.reject_bool(throw, &k, "the proxy's defineProperty trap returned false");
             }
@@ -2341,7 +2356,7 @@ impl Interp {
         if is_array {
             out.push(key("length"));
         }
-        Ok(HeldKeys { keys: out, held })
+        Ok(HeldKeys { keys: out, syms: Vec::new(), ordered: None, held })
     }
 
     pub(crate) fn ecma_own_keys(&mut self, id: ObjId) -> JsResult<HeldKeys> {
@@ -2407,7 +2422,7 @@ impl Interp {
         };
         let inherited = match lookup {
             SetLookup::ReadOnly => return self.reject(throw, &k, "a module namespace object is read-only"),
-            SetLookup::Ignored => return Ok(()),
+            SetLookup::TypedArray(..) => return Ok(()),
             SetLookup::Proxy(p) => {
                 if !self.set_with_receiver(p, k.clone(), v, &Value::Object(id))? {
                     return self.reject(throw, &k, "the proxy did not set it");
@@ -2489,7 +2504,7 @@ impl Interp {
     /// [[Delete]] (section 8.12.7).
     pub(crate) fn delete(&mut self, id: ObjId, k: &Key, throw: bool) -> JsResult<bool> {
         if self.is_proxy(id) {
-            let deleted = self.proxy_delete(id, k)?;
+            let deleted = self.proxy_delete(id, &PropKey::Str(k.clone()))?;
             if !deleted && throw {
                 let key = String::from_utf16_lossy(k);
                 return Err(self.type_error(&format!("cannot delete property '{key}': the proxy's deleteProperty trap returned false")));
@@ -5058,7 +5073,9 @@ pub(crate) enum SetLookup {
     Proxy(ObjId),
     Missing,
     ReadOnly,
-    Ignored,
+    /// A typed array on the chain with a numeric name it has no element for: the write is
+    /// ignored, after converting the value when the typed array is the receiver.
+    TypedArray(ObjId, f64),
 }
 
 /// What a proxy's [[Call]] or [[Construct]] did.
