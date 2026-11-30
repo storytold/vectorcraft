@@ -88,7 +88,9 @@
 //! committed, which can fail and keep the dialog open.
 //!
 //! Fields (`ui.dialog.set`): `rows` ([{from: [keys], to: key, exclude?, tint?: percent of a spot
-//! color, added?}]; a row with no current colors, `from: []`, recolors no art, and with `added: true`
+//! color, added?, swatch?: {name, library} of the global or spot swatch the Color Picker's
+//! swatches gave the new color, which links the row's art to it}]; a row with no current colors,
+//! `from: []`, recolors no art, and with `added: true`
 //! (a color the Add Color tool added) adds its new color to the color group; `to: null`, no new color;
 //! `base: true`, the base color, else the first color the Edit tab shows; `tie: n` on a marker and
 //! `follows: n` on a color added on its line, which moves with it; the dialog sends `recolor.apply`
@@ -898,6 +900,12 @@ fn reread_rows(app: &mut VectorcraftApp, d: &mut Fields, old: &[Value], before: 
             Some(o) => {
                 r["to"] = o["to"].clone();
                 r["exclude"] = json!(excluded(o));
+                // Art the save left as it was keeps the swatch picked for its row, at its tint.
+                for k in ["tint", SWATCH] {
+                    if let (Some(v), Some(r)) = (o.get(k), r.as_object_mut()) {
+                        r.insert(k.into(), v.clone());
+                    }
+                }
             }
             None => {
                 r["to"] = first;
@@ -922,11 +930,19 @@ fn bake_adjust(app: &VectorcraftApp, d: &mut Fields) {
         return;
     }
     let mut rs = rows(d);
+    let suppresses_links = d.str("limitTo").is_empty();
     for r in &mut rs {
         if to_color(r).is_some()
             && let Some(c) = group_colors(app, d, std::iter::once(&*r)).into_iter().next()
         {
             r["to"] = c;
+        }
+        if suppresses_links
+            && swatch_ref(r).is_some()
+            && let Some(o) = r.as_object_mut()
+        {
+            o.remove(SWATCH);
+            o.remove("tint");
         }
     }
     d.fields.insert("rows".into(), Value::Array(rs));
@@ -1080,7 +1096,7 @@ const MAX_PICKS: usize = 256;
 
 /// With Limit to Library, the rows' new colours snap to the library's nearest colours.
 fn snap(app: &VectorcraftApp, d: &Fields, rows: &mut [Value]) {
-    let Some(palette) = Some(d.str("limitTo")).filter(|l| !l.is_empty()).and_then(|l| swatchlib::limit_palette(&app.session, &l)) else { return };
+    let Some(palette) = Some(d.str("limitTo")).filter(|l| !l.is_empty()).and_then(|l| limit_palette_before_preview(app, &l)) else { return };
     for r in rows {
         if let Some(c) = to_color(r) {
             r["to"] = key(&palette.nearest(c));
@@ -1107,18 +1123,23 @@ fn set_to(row: &mut Value, c: &Color) {
     if let Some(r) = row.as_object_mut() {
         r.remove("tint");
         r.remove("model");
+        r.remove(SWATCH);
     }
 }
 
+/// A row's `swatch`: the swatch its new color was picked from (`recolor.apply`'s row `swatch`).
+const SWATCH: &str = "swatch";
+
 /// Give each row of `rows` whose current colors and new color are those of the same row of
-/// `before` that row's tint and model again, when it has none: a change that snaps back to the
-/// same new color keeps the tint of it and the model a slider edit gave it.
+/// `before` that row's tint, model and swatch again, when it has none: a change that snaps back to
+/// the same new color keeps the tint of it, the model a slider edit gave it and the swatch it was
+/// picked from.
 fn keep_tints(before: &[Value], rows: &mut [Value]) {
     for (r, b) in rows.iter_mut().zip(before) {
-        if r["from"] != b["from"] || r["to"] != b["to"] {
+        if r["from"] != b["from"] || to_color(r).map(|c| ColorKey::of(&c)) != to_color(b).map(|c| ColorKey::of(&c)) {
             continue;
         }
-        for k in ["tint", "model"] {
+        for k in ["tint", "model", SWATCH] {
             if r.get(k).is_none()
                 && let Some(v) = b.get(k)
             {
@@ -1216,7 +1237,7 @@ fn apply_params(d: &Fields) -> Value {
     });
     // A row edited with the sliders carries `model: "new"`: its art takes the mode they showed. The
     // Edit tab's own marks (the base color, colors tied to a marker) stay in the dialog.
-    let map: Vec<Value> = rs.iter().map(without_marks).collect();
+    let map: Vec<Value> = if d.bool("__art") { rs.iter().map(without_marks).collect() } else { Vec::new() };
     let mut p = json!({"map": map, "method": d.str("method"), "limitTo": d.str("limitTo")});
     // The Global Adjust amounts, kept while the sliders show another mode; at 0% they are left out.
     let values = adjust_values(d);
@@ -1506,10 +1527,11 @@ struct RowFeed {
 }
 
 impl RowFeed {
-    fn of(app: &VectorcraftApp, d: &Fields, row: &Value) -> RowFeed {
+    fn of(app: &VectorcraftApp, d: &Fields, links: &RowLinks, row: &Value) -> RowFeed {
         let to = to_color(row);
-        let spot = to.filter(|_| d.bool("__art")).and_then(|c| spot_of(app, d, &c));
-        RowFeed { shown: new_shown(app, d, row), linked: linked(app, to.unwrap_or_default()), spot }
+        let spot = to.filter(|_| d.bool("__art")).and_then(|c| linked_spot(app, d, links, row, &c));
+        let color = spot.as_ref().and_then(|w| w.paint.color()).or(to).unwrap_or_default();
+        RowFeed { shown: new_shown(app, d, links, row), linked: linked(app, color), spot: spot.map(|w| w.name) }
     }
 }
 
@@ -1533,6 +1555,7 @@ struct Feed {
 impl Feed {
     fn of(app: &VectorcraftApp, d: &Fields) -> Feed {
         let libraries = library_choices(app);
+        let links = RowLinks::new(app, d);
         Feed {
             // The colour libraries follow None and the document's swatches.
             first_library: libraries.get(2).map(|(k, _)| k.clone()),
@@ -1540,7 +1563,7 @@ impl Feed {
             groups: doc_groups(app),
             other_paints: other_paint_groups(app),
             previewing: app.session.in_interaction(),
-            rows: rows(d).iter().map(|r| RowFeed::of(app, d, r)).collect(),
+            rows: rows(d).iter().map(|r| RowFeed::of(app, d, &links, r)).collect(),
         }
     }
 }
@@ -1721,7 +1744,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             // A colour picked as RGB keeps the model of the row's new colour (CMYK in a CMYK document).
             let picked = Color::rgb(c.r, c.g, c.b);
             let was = rows(&d.fields).get(row).and_then(to_color);
-            with_new_color(app, d, row, was.map_or(picked, |was| keep_model(was, picked)));
+            let in_model = was.map_or(picked, |was| keep_model(was, picked));
+            // A colour picked from a global or spot swatch is that swatch, in its own colour model; one
+            // picked from another swatch takes the row's swatch away.
+            match d.picked_swatch.take().filter(|(r, _)| *r == row) {
+                Some((_, Some((swatch, c)))) => with_new_swatch(app, d, row, c, Some(swatch)),
+                Some((_, None)) => with_new_swatch(app, d, row, in_model, None),
+                None => with_new_color(app, d, row, in_model),
+            }
         }
     });
     let Some(mut work) = dialogs.with(|host| host.get_mut_by_id::<RecolorDialog>(id).map(RecolorDialog::take_work)) else { return };
@@ -1795,6 +1825,61 @@ pub(super) fn with_new_color(app: &VectorcraftApp, d: &mut RecolorDialog, i: usi
     }
 }
 
+/// Row `i`'s new colour set to colour `c` of a swatch picked from the Color Picker's swatches: for a
+/// global or spot swatch, `swatch` (`{name, library}`), which the row keeps, so `recolor.apply` links
+/// its art to it, unless Limit to Library snaps the colour to another one (colours compare as
+/// [`ColorKey`]s, as the row holds them); for another swatch, `None`, which takes away a swatch picked
+/// for the row before, and without Limit to Library the tint it gave.
+pub(super) fn with_new_swatch(app: &VectorcraftApp, d: &mut RecolorDialog, i: usize, c: Color, swatch: Option<Value>) {
+    with_new_color(app, d, i, c);
+    let keeps_tint = !d.fields.str("limitTo").is_empty();
+    let mut rs = rows(&d.fields);
+    let Some(r) = rs.get_mut(i) else { return };
+    match swatch.filter(|_| d.fields.bool("__art")) {
+        Some(w) if to_color(r).is_some_and(|t| ColorKey::of(&t) == ColorKey::of(&c)) => r[SWATCH] = w,
+        Some(_) => return,
+        None => {
+            let Some(o) = r.as_object_mut() else { return };
+            if o.remove(SWATCH).is_none() {
+                return;
+            }
+            if !keeps_tint {
+                o.remove("tint");
+            }
+        }
+    }
+    d.fields.fields.insert("rows".into(), Value::Array(rs));
+}
+
+/// The swatch the Color Picker's OK for row `key` of Recolor Artwork `parent` was picked from:
+/// `Some((swatch, color))` for a global or spot swatch (`{name, library}` and its colour), `None`
+/// for another swatch. The pump gives it to the row with the answered colour.
+pub(super) fn answer_swatch(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, key: &str, swatch: Option<(Value, Color)>) {
+    let Ok(row) = key.parse() else { return };
+    dialogs.with(|host| {
+        if let Some(d) = host.get_mut_by_id::<RecolorDialog>(parent) {
+            d.picked_swatch = Some((row, swatch));
+        }
+    });
+}
+
+/// Whether `parent` is the Recolor Artwork dialog.
+pub(super) fn is_recolor(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId) -> bool {
+    dialogs.with(|host| host.get_by_id::<RecolorDialog>(parent).is_some())
+}
+
+/// Row `key`'s `swatch` (`name`, library key) of Recolor Artwork `parent` and its new color, which
+/// a Color Picker reopened over the row marks as picked while the swatch has that color.
+pub(super) fn row_swatch_of(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, key: &str) -> Option<(String, String, Color)> {
+    let row: usize = key.parse().ok()?;
+    dialogs.with(|host| {
+        let d = host.get_by_id::<RecolorDialog>(parent)?;
+        let r = rows(&d.fields).into_iter().nth(row)?;
+        let to = to_color(&r)?;
+        swatch_ref(&r).map(|(n, l)| (n.to_string(), l.to_string(), to))
+    })
+}
+
 /// OK: keep the previewed recolour as one undo step (or apply it, e.g. to a colour group only; or
 /// save colours opened alone as a new colour group). The dialog closes once this answers `Ok`; an
 /// `Err` keeps it open with the reason.
@@ -1821,7 +1906,9 @@ fn confirm(app: &mut VectorcraftApp, fields: &Fields) -> Result<(), String> {
         }
         r?;
     }
+    let missing = if d.bool("__newGroup") { Vec::new() } else { swatches_not_found(app, &d) };
     let preview = app.color_dialogs.recolor.as_mut().map(Open::take_preview).unwrap_or_default();
+    let status_sets = app.ui.status_sets;
     let committed = if d.bool("__newGroup") {
         let colors = group_colors(app, &d, rows(&d).iter().filter(|r| in_group(r) && to_color(r).is_some()));
         preview.commit(app, "swatch.newGroup", json!({"name": d.str("groupName"), "colors": colors, "keepModel": true}))
@@ -1830,6 +1917,14 @@ fn confirm(app: &mut VectorcraftApp, fields: &Fields) -> Result<(), String> {
     };
     committed?;
     app.color_dialogs.recolor = None;
+    // A row's swatch that is no longer there links nothing: its art took the row's color alone.
+    if !missing.is_empty() {
+        let names = missing.join(", ");
+        let note = crate::i18n::fmt(tl!("Recolored without linking to swatches that are gone: {names}"), &[("names", &names)]);
+        // A warning the commit showed (locked or hidden art left as it was) stays beside it.
+        let shown = if app.ui.status_sets != status_sets && !app.ui.status.is_empty() { format!("{} {note}", app.ui.status) } else { note };
+        app.status(shown);
+    }
     // The Preserve checkboxes (shown with art) open as confirmed here next time (#2960).
     if d.bool("__art") {
         app.ui.recolor_preserve =
@@ -1860,6 +1955,9 @@ pub(crate) struct RecolorDialog {
     color_request: Option<ColorRequest>,
     /// The row and colour the picker answered, until the pump gives the row that colour.
     picked: Option<(usize, Srgba)>,
+    /// The row and the swatch the picker's colour was picked from ([`answer_swatch`]), until the pump
+    /// gives the row that colour.
+    picked_swatch: Option<(usize, Option<(Value, Color)>)>,
     /// The Color Theme Picker's canvas tool, which the canvas runs while the picker is on.
     theme_tool: edit_tab::ThemePickTool,
 }
@@ -1878,6 +1976,7 @@ impl RecolorDialog {
             row_menu: None,
             color_request: None,
             picked: None,
+            picked_swatch: None,
             theme_tool: edit_tab::ThemePickTool::default(),
         }
     }
@@ -2499,13 +2598,17 @@ fn spot_tinted(app: &VectorcraftApp, c: Color, t: f32) -> Color {
 
 /// The color row `row`'s new color chip shows: what the art takes, at the row's tint (a spot color
 /// of the library as [`spot_tinted`] shows it).
-fn new_shown(app: &VectorcraftApp, d: &Fields, row: &Value) -> Color {
+fn new_shown(app: &VectorcraftApp, d: &Fields, links: &RowLinks, row: &Value) -> Color {
     let to = to_color(row).unwrap_or_default();
-    // Only a Lab spot color can show another color; the library lookup is skipped for the rest.
-    if matches!(to, Color::Lab { .. }) && d.bool("__art") && spot_of(app, d, &to).is_some() {
-        spot_tinted(app, to, row_tint(row))
+    if d.bool("__art")
+        && let Some(c) = linked_spot(app, d, links, row, &to).and_then(|w| w.paint.color())
+    {
+        spot_tinted(app, c, row_tint(row))
+    } else if row_tint(row) < 1.0 && tint_applies(app, d, links, row, &to) {
+        links.effective_color(&to).tinted(row_tint(row))
     } else {
-        to.tinted(row_tint(row))
+        // The swatch the tint was for no longer links the art, which takes the full color.
+        links.effective_color(&to)
     }
 }
 
@@ -2582,15 +2685,178 @@ fn track(mode: ColorPanelMode, comps: &[f32], n: usize, lo: f64, hi: f64) -> Vec
         .collect()
 }
 
-/// The name of the library swatch (Limit to Library) that `recolor.apply` gives new color `c`, when
-/// it is a spot color: the first swatch of the library color nearest `c`.
-fn spot_of(app: &VectorcraftApp, d: &Fields, c: &Color) -> Option<String> {
-    let lib = d.str("limitTo");
-    if lib.is_empty() {
+/// What decides how `recolor.apply` links the art of the rows to swatches, read once for all rows:
+/// Limit to Library's palette and color swatches, the Global Adjust, and the names of the color
+/// group's global swatches that OK's rewrite gives another color ([`rewritten_to_another`]).
+struct RowLinks {
+    library: Option<(vectorcraft_color::recolor::Palette, Vec<vectorcraft_color::swatch::Swatch>)>,
+    adjust: GlobalAdjust,
+    rewritten: Vec<String>,
+}
+
+impl RowLinks {
+    fn new(app: &VectorcraftApp, d: &Fields) -> Self {
+        let lib = d.str("limitTo");
+        let library = if lib.is_empty() { None } else { limit_palette_before_preview(app, &lib).zip(limit_swatches(app, &lib)) };
+        let rewritten = rewritten_to_another(app, d, library.as_ref().map(|(palette, _)| palette));
+        Self { library, adjust: global_adjust(adjust_values(d)), rewritten }
+    }
+
+    fn effective_color(&self, c: &Color) -> Color {
+        self.library.as_ref().map_or(*c, |(palette, _)| palette.nearest(self.adjust.apply(*c)))
+    }
+
+    /// The library swatch (Limit to Library) that `recolor.apply` gives new color `c`: the first
+    /// swatch of the library color nearest `c` after the Global Adjust.
+    fn library_swatch(&self, c: &Color) -> Option<&vectorcraft_color::swatch::Swatch> {
+        let (_, swatches) = self.library.as_ref()?;
+        let near = self.effective_color(c);
+        swatches.iter().find(|w| w.paint.color() == Some(near))
+    }
+}
+
+/// The document as it was before the preview, which `recolor.apply` runs on.
+fn doc_before_preview(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Document> {
+    let st = app.session.active()?;
+    Some(st.interaction.as_ref().map_or(&st.doc, |it| &it.doc))
+}
+
+/// Limit to Library's palette for `lib`, as [`swatchlib::limit_palette`] gives it, with the
+/// document's swatches read as they were before the preview.
+fn limit_palette_before_preview(app: &VectorcraftApp, lib: &str) -> Option<vectorcraft_color::recolor::Palette> {
+    if lib != swatchlib::DOCUMENT_SWATCHES {
+        return swatchlib::limit_palette(&app.session, lib);
+    }
+    let doc = doc_before_preview(app)?;
+    Some(vectorcraft_color::recolor::Palette::new(doc.swatches_iter().filter_map(|w| w.paint.color())))
+}
+
+/// The color swatches of Limit to Library's `lib`, as [`swatchlib::library_swatches`] gives them,
+/// with the document's swatches read as they were before the preview.
+fn limit_swatches(app: &VectorcraftApp, lib: &str) -> Option<Vec<vectorcraft_color::swatch::Swatch>> {
+    if lib != swatchlib::DOCUMENT_SWATCHES {
+        return swatchlib::library_swatches(&app.session, lib);
+    }
+    let doc = doc_before_preview(app)?;
+    Some(doc.swatches_iter().filter(|w| matches!(w.paint, vectorcraft_color::Paint::Solid { swatch: None, .. })).cloned().collect())
+}
+
+/// The spot swatch the art of `row`, with new color `c`, links to: Limit to Library's
+/// swatch of that color when the library has one (a process swatch there links nothing, and the
+/// row's own `swatch` is not used, as in `recolor.apply`), else the row's own spot swatch.
+fn linked_spot(app: &VectorcraftApp, d: &Fields, links: &RowLinks, row: &Value, c: &Color) -> Option<vectorcraft_color::swatch::Swatch> {
+    match links.library_swatch(c) {
+        Some(w) => (w.spot && !link_rewritten(app, links, w)).then(|| w.clone()),
+        None => own_spot(app, d, links, row, &links.effective_color(c)),
+    }
+}
+
+/// The spot swatch `row`'s new color `c` was picked from (its `swatch`), while that
+/// swatch has color `c`, no Global Adjust applies without Limit to Library and OK's rewrite of the
+/// color group gives it no other color ([`link_rewritten`]), as `recolor.apply` reads it.
+fn own_spot(app: &VectorcraftApp, d: &Fields, links: &RowLinks, row: &Value, c: &Color) -> Option<vectorcraft_color::swatch::Swatch> {
+    if d.str("limitTo").is_empty() && !global_adjust(adjust_values(d)).is_identity() {
         return None;
     }
-    let near = swatchlib::limit_palette(&app.session, &lib)?.nearest(*c);
-    swatchlib::library_swatches(&app.session, &lib)?.into_iter().find(|w| w.paint.color() == Some(near)).filter(|w| w.spot).map(|w| w.name)
+    row_swatch(app, row, c).filter(|w| w.spot && !link_rewritten(app, links, w))
+}
+
+/// Whether the art `recolor.apply` links to swatch `w` (a library's or the document's) links nothing
+/// because OK's rewrite of the color group gives it another color: `w` joins the document under its
+/// own name only when the document's swatch of that name has its paint, Global and spot, and is
+/// added under a free name otherwise, which no swatch of the group has.
+fn link_rewritten(app: &VectorcraftApp, links: &RowLinks, w: &vectorcraft_color::swatch::Swatch) -> bool {
+    if !links.rewritten.contains(&w.name) {
+        return false;
+    }
+    let Some(doc) = doc_before_preview(app) else { return false };
+    doc.swatch(&w.name).is_some_and(|x| x.paint == w.paint && x.global == w.global && x.spot == w.spot)
+}
+
+/// The names of the color group's global swatches that OK's rewrite (`groupColors` of
+/// [`apply_params`]) gives a color other than their own, as `recolor.apply` reads it: each color
+/// takes the Global Adjust and, with Limit to Library, the library's nearest color (`palette`);
+/// `"keep"` and a removed color give none. Art whose row picked such a swatch links nothing.
+fn rewritten_to_another(app: &VectorcraftApp, d: &Fields, palette: Option<&vectorcraft_color::recolor::Palette>) -> Vec<String> {
+    let p = apply_params(d);
+    let (Some(group), Some(colors)) = (p["group"].as_str(), p["groupColors"].as_array()) else { return Vec::new() };
+    let Some(doc) = doc_before_preview(app) else { return Vec::new() };
+    let adjust = global_adjust(adjust_values(d));
+    let Some(g) = doc.swatch_groups.iter().find(|g| g.name == group) else { return Vec::new() };
+    g.swatches
+        .iter()
+        .filter_map(|w| Some((w, w.paint.color()?)))
+        .zip(colors)
+        .filter(|((w, own), v)| {
+            let new = color_value(v).filter(|_| v.as_str() != Some("keep")).map(|c| adjust.apply(c));
+            let new = new.map(|c| palette.map_or(c, |pl| pl.nearest(c)));
+            w.global && !w.is_reserved() && new.is_some_and(|c| doc.linked_color(c, w.spot) != doc.linked_color(*own, w.spot))
+        })
+        .map(|((w, _), _)| w.name.clone())
+        .collect()
+}
+
+/// The name and library key of `row`'s `swatch` when it is `{name, library?}` with a name, as
+/// `recolor.apply` reads it.
+fn swatch_ref(row: &Value) -> Option<(&str, &str)> {
+    let w = row.get(SWATCH)?;
+    let name = w.get("name")?.as_str().filter(|n| !n.is_empty())?;
+    let library = match w.get("library") {
+        None | Some(Value::Null) => swatchlib::DOCUMENT_SWATCHES,
+        Some(l) => l.as_str().filter(|l| !l.is_empty())?,
+    };
+    Some((name, library))
+}
+
+/// The swatch `row`'s `swatch` names, with color `c` (as a color key), when it is a global or spot
+/// swatch; `None` when it is a process swatch or not there (deleted since the pick). Of several
+/// swatches with that name, the first with that color counts, as `recolor.apply` finds it. The
+/// document's swatches are read as they were before the preview, which `recolor.apply` runs on.
+fn row_swatch(app: &VectorcraftApp, row: &Value, c: &Color) -> Option<vectorcraft_color::swatch::Swatch> {
+    let (name, lib) = swatch_ref(row)?;
+    let fits = |s: &&vectorcraft_color::swatch::Swatch| {
+        s.name == name
+            && matches!(s.paint, vectorcraft_color::Paint::Solid { swatch: None, .. })
+            && s.paint.color().is_some_and(|w| ColorKey::of(&w) == ColorKey::of(c))
+    };
+    let found = if lib == swatchlib::DOCUMENT_SWATCHES {
+        doc_before_preview(app)?.swatches_iter().find(fits).cloned()
+    } else {
+        let (_, l) = swatchlib::library(&app.session, lib)?;
+        l.swatches.iter().chain(l.groups.iter().flat_map(|g| g.swatches.iter())).find(fits).cloned()
+    };
+    found.filter(|s| s.global || s.spot)
+}
+
+/// The names of the rows' `swatch` that are not there, as `recolor.apply`'s `swatchesNotFound`
+/// gives them: their art links nothing. Rows that recolor nothing are left out.
+fn swatches_not_found(app: &VectorcraftApp, d: &Fields) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for r in rows(d).iter().filter(|r| !excluded(r) && !no_current(r) && to_color(r).is_some()) {
+        let Some((name, lib)) = swatch_ref(r) else { continue };
+        let there = limit_swatches(app, lib).is_some_and(|l| l.iter().any(|w| w.name == name));
+        if !there && !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// Whether the new color chip shows `row`'s tint: with Limit to Library unless the library's swatch
+/// of `c` is a process swatch or one OK's rewrite of the color group gives another color ([`link_rewritten`]), when the
+/// row has no `swatch`, or when its `swatch` links the art ([`row_swatch`], with no Global Adjust,
+/// and not [`link_rewritten`]). A row whose `swatch` links nothing recolors its art with the full
+/// color.
+fn tint_applies(app: &VectorcraftApp, d: &Fields, links: &RowLinks, row: &Value, c: &Color) -> bool {
+    if !d.str("limitTo").is_empty() {
+        // A process swatch of the library links nothing, so no tint applies to it.
+        return match links.library_swatch(c) {
+            Some(w) => (w.global || w.spot) && !link_rewritten(app, links, w),
+            None => swatch_ref(row).is_none_or(|_| row_swatch(app, row, &links.effective_color(c)).is_some_and(|w| !link_rewritten(app, links, &w))),
+        };
+    }
+    swatch_ref(row)
+        .is_none_or(|_| global_adjust(adjust_values(d)).is_identity() && row_swatch(app, row, c).is_some_and(|w| !link_rewritten(app, links, &w)))
 }
 
 /// The mode the sliders show new color `c` in, `None` for Tint: the mode picked in the menu, else
@@ -3027,6 +3293,7 @@ fn remove_color(rows: &mut Vec<Value>, i: usize, base: Option<usize>, keep: bool
         if let Some(r) = rows[i].as_object_mut() {
             r.remove("tint");
             r.remove("model");
+            r.remove(SWATCH);
         }
         return Some(base.unwrap_or(0));
     }
@@ -4149,6 +4416,7 @@ mod tests {
         assert!(fewer[0].get(BASE).is_none(), "rows of another count take no marks");
         let mut d = Fields::new(json!({}));
         d.fields.insert("rows".into(), json!(before));
+        d.fields.insert("__art".into(), json!(true));
         assert!(apply_params(&d)["map"].as_array().unwrap().iter().all(|x| x.get(BASE).is_none()));
     }
 
@@ -4257,6 +4525,97 @@ mod tests {
         assert!(rc.rows()[0].get("tint").is_none(), "{:?}", rc.rows());
     }
 
+    /// A new color written another way but with the same color key keeps the row's swatch and
+    /// tint; another color drops them.
+    #[test]
+    fn an_equivalent_picked_color_keeps_the_swatch_and_tint() {
+        let mut rc = opened(app(100), json!({"colors": ["#ff0000"]}));
+        let swatch = json!({"name": "Red Ink", "library": "document"});
+        rc.set("rows", json!([{"from": ["rgb 255 0 0"], "to": "#ff0000", "swatch": swatch, "tint": 40.0}])).unwrap();
+        rc.with_dialog(|app, d| with_new_color(app, d, 0, Color::rgb(1.0, 0.0, 0.0))).unwrap();
+        assert_eq!(rc.rows()[0]["to"], json!("rgb 255 0 0"));
+        assert_eq!(rc.rows()[0][SWATCH], swatch);
+        assert_eq!(rc.rows()[0]["tint"], json!(40.0));
+        rc.with_dialog(|app, d| with_new_color(app, d, 0, Color::rgb(0.0, 1.0, 0.0))).unwrap();
+        assert!(rc.rows()[0].get(SWATCH).is_none() && rc.rows()[0].get("tint").is_none());
+
+        let before = vec![json!({"from": ["rgb 255 0 0"], "to": "#ff0000", "swatch": swatch, "tint": 40.0})];
+        let mut changed = vec![json!({"from": ["rgb 0 0 255"], "to": "rgb 255 0 0"})];
+        keep_tints(&before, &mut changed);
+        assert!(changed[0].get(SWATCH).is_none() && changed[0].get("tint").is_none());
+    }
+
+    /// With Limit to Library, a Global Adjust that moves a row to another spot swatch gives the
+    /// chip and the Tint ramp that swatch's color.
+    #[test]
+    fn an_adjusted_library_spot_supplies_the_chip_and_tint_ramp() {
+        let mut rc = gray_with_ink(json!([{"from": ["rgb 128 128 128"], "to": "cmyk 0 100 0 0", "tint": 40.0}]));
+        rc.set("preview", json!(false)).unwrap();
+        rc.settled();
+        let dark = Color::cmyk(0.0, 1.0, 0.0, 0.5);
+        rc.app().run("swatch.new", json!({"name": "Dark Ink", "color": "cmyk 0 100 0 50", "spot": true})).unwrap();
+        let mut d = rc.fields();
+        d.fields.insert("limitTo".into(), json!("document"));
+        let app = rc.app();
+        let row = &super::rows(&d)[0];
+        let before = RowFeed::of(&app, &d, &RowLinks::new(&app, &d), row);
+        assert_eq!(before.spot.as_deref(), Some("Ink"));
+        d.fields.insert("globalAdjust".into(), json!({"brightness": -50.0}));
+        let after = RowFeed::of(&app, &d, &RowLinks::new(&app, &d), row);
+        assert_eq!(after.spot.as_deref(), Some("Dark Ink"));
+        assert_eq!(after.linked, linked(&app, dark));
+        assert_eq!(after.shown, after.linked.tinted(row_tint(row)));
+        assert_ne!(after.linked, before.linked);
+        assert_ne!(after.shown, before.shown);
+    }
+
+    #[test]
+    fn a_picked_spot_fallback_uses_the_adjusted_snapped_color() {
+        for picked_snapped in [false, true] {
+            let mut rc = gray_with_ink(json!([{"from": ["rgb 128 128 128"], "to": "cmyk 0 100 0 0", "tint": 40.0}]));
+            rc.set("preview", json!(false)).unwrap();
+            rc.settled();
+            let mut d = rc.fields();
+            let mut app = rc.app();
+            app.run("swatch.new", json!({"name": "Light Ink", "color": "cmyk 0 50 0 0", "spot": true})).unwrap();
+            let mut tint = app.session.doc().unwrap().doc.swatch("Light Ink").unwrap().clone();
+            let data = app.run("swatch.library.save", json!({"names": ["Light Ink"], "name": "Light Inks"})).unwrap()["data"].clone();
+            let lib = app.run("swatch.library.load", json!({"data": data, "name": "light.vcswatches"})).unwrap()["library"].clone();
+            app.run("swatch.delete", json!({"names": ["Light Ink"]})).unwrap();
+            let snapped = Color::cmyk(0.0, 0.5, 0.0, 0.0);
+            tint.name = "Palette Tint".into();
+            tint.paint = vectorcraft_color::Paint::Solid { color: snapped, swatch: Some("Ink".into()), tint: 0.5 };
+            std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).swatches.push(tint);
+            d.fields.insert("limitTo".into(), json!("document"));
+            d.fields.insert("globalAdjust".into(), json!({"saturation": -50.0}));
+            let mut rs = super::rows(&d);
+            rs[0][SWATCH] = if picked_snapped { json!({"name": "Light Ink", "library": lib}) } else { json!({"name": "Ink", "library": "document"}) };
+            d.fields.insert("rows".into(), json!(rs));
+            let links = RowLinks::new(&app, &d);
+            assert!(links.library_swatch(&to_color(&rs[0]).unwrap()).is_none());
+            let feed = RowFeed::of(&app, &d, &links, &rs[0]);
+            assert_eq!(feed.spot.as_deref(), picked_snapped.then_some("Light Ink"));
+            let expected = if picked_snapped { spot_tinted(&app, snapped, row_tint(&rs[0])) } else { snapped };
+            assert_eq!(feed.shown, expected, "picked_snapped={picked_snapped}");
+            if picked_snapped {
+                assert_eq!(feed.linked, linked(&app, snapped));
+            }
+            app.session.execute(CMD, &apply_params(&d)).unwrap();
+            let doc = &app.session.doc().unwrap().doc;
+            let id = doc.layers.iter().filter_map(|l| l.children()).flatten().next().unwrap().id;
+            match doc.node(id).unwrap().appearance.fill_paint() {
+                vectorcraft_color::Paint::Solid { color, swatch, tint } => {
+                    assert_eq!(swatch.as_deref(), picked_snapped.then_some("Light Ink"));
+                    assert_eq!(color.to_hex(), expected.to_hex());
+                    if picked_snapped {
+                        assert!((tint - row_tint(&rs[0])).abs() < 1e-4);
+                    }
+                }
+                paint => panic!("{paint:?}"),
+            }
+        }
+    }
+
     /// With the Spot Colors options on CMYK values, a row whose new color is a Lab spot color of the
     /// library shows the art's color at its tint: the working-CMYK equivalent with its inks scaled.
     #[test]
@@ -4282,7 +4641,151 @@ mod tests {
         let app = rc.app();
         let cmyk = app.session.doc().unwrap().doc.linked_color(c, true);
         assert!(matches!(cmyk, Color::Cmyk { .. }), "{cmyk:?}");
-        assert_eq!(new_shown(&app, &d, &rs[0]), cmyk.tinted(0.5));
+        assert_eq!(new_shown(&app, &d, &RowLinks::new(&app, &d), &rs[0]), cmyk.tinted(0.5));
+    }
+
+    /// Row `i` of `d` as the dialog shows it: the spot swatch its Tint slider is for, and its chip.
+    fn row_shown(app: &VectorcraftApp, d: &Fields, i: usize) -> (Option<String>, Color) {
+        let f = RowFeed::of(app, d, &RowLinks::new(app, d), &super::rows(d)[i]);
+        (f.spot, f.shown)
+    }
+
+    /// Recolor Artwork over one gray square, its row set to `rows`, with a spot swatch Ink of
+    /// magenta in the document.
+    fn gray_with_ink(rows: Value) -> Recolor {
+        let mut app = app(100);
+        app.run("swatch.new", json!({"name": "Ink", "color": "cmyk 0 100 0 0", "spot": true})).unwrap();
+        square(&mut app, 10.0, "#808080");
+        app.run("select.all", json!({})).unwrap();
+        let mut rc = opened(app, json!({"colors": 1}));
+        rc.settled();
+        rc.set("rows", rows).unwrap();
+        rc.settled();
+        rc
+    }
+
+    /// A spot swatch picked for a row with no Limit to Library gives the row the swatch and the
+    /// sliders its Tint; another new color drops the swatch, and a Global Adjust, under which
+    /// `recolor.apply` does not use the swatch, shows the color modes instead of Tint.
+    #[test]
+    fn a_picked_spot_swatch_gives_its_row_the_tint_slider() {
+        let rc = gray_with_ink(json!([{"from": ["rgb 128 128 128"], "to": "rgb 128 128 128"}]));
+        let ink = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+        rc.with_dialog(|app, d| with_new_swatch(app, d, 0, ink, Some(json!({"name": "Ink", "library": "document"})))).unwrap();
+        let picked = rc.fields();
+        let app = rc.app();
+        assert_eq!(super::rows(&picked)[0][SWATCH], json!({"name": "Ink", "library": "document"}));
+        assert_eq!(row_shown(&app, &picked, 0).0.as_deref(), Some("Ink"), "the Tint slider");
+        drop(app);
+        rc.with_dialog(|app, d| with_new_color(app, d, 0, Color::rgb(0.0, 1.0, 0.0))).unwrap();
+        assert!(rc.rows()[0].get(SWATCH).is_none(), "{:?}", rc.rows());
+        let mut adjusted = picked;
+        adjusted.fields.insert("globalAdjust".into(), json!({"saturation": 20.0, "brightness": 0.0, "temperature": 0.0, "luminosity": 0.0}));
+        assert_eq!(row_shown(&rc.app(), &adjusted, 0).0, None, "no Tint under a Global Adjust");
+    }
+
+    /// A row's chip shows its tint while its picked swatch links the art, also while a preview
+    /// changes that swatch; once the swatch is deleted the chip shows the full color the art takes
+    /// and OK recolors with it. A process swatch picked in its place takes the row's swatch and tint
+    /// away.
+    #[test]
+    fn a_picked_swatch_that_is_gone_links_nothing() {
+        let ink = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+        let rows = json!([{"from": ["rgb 128 128 128"], "to": "cmyk 0 100 0 0", "swatch": {"name": "Ink", "library": "document"}, "tint": 40.0}]);
+        let mut rc = gray_with_ink(rows.clone());
+        let picked = rc.fields();
+        let tinted = row_shown(&rc.app(), &picked, 0).1;
+        assert!(tinted != ink && tinted.to_rgb()[1] > ink.to_rgb()[1], "the chip at 40%: {tinted:?}");
+        // A process swatch of the same color picked for the row.
+        rc.with_dialog(|app, d| with_new_swatch(app, d, 0, ink, None)).unwrap();
+        let r = &rc.rows()[0];
+        assert!(r.get(SWATCH).is_none() && r.get("tint").is_none(), "{r}");
+        rc.set("rows", rows).unwrap();
+        rc.settled();
+        let picked = rc.fields();
+        {
+            // A preview that gives the swatch another color: the row still links to it.
+            let mut app = rc.app();
+            let _ = app.session.cancel_interaction();
+            app.session.begin_interaction("Swatch Options").unwrap();
+            app.session.preview("swatch.edit", &json!({"name": "Ink", "color": "cmyk 100 0 0 0"})).unwrap();
+            assert_eq!(row_shown(&app, &picked, 0), (Some("Ink".into()), tinted), "the swatch as it was before the preview");
+            let _ = app.session.cancel_interaction();
+            app.run("swatch.delete", json!({"names": ["Ink"]})).unwrap();
+            assert_eq!(row_shown(&app, &picked, 0), (None, ink), "no Tint slider, and the full color the art takes");
+            let r = app.session.execute(CMD, &apply_params(&picked)).unwrap();
+            assert_eq!(r["swatchesNotFound"], json!(["Ink"]), "{r}");
+            let doc = &app.session.doc().unwrap().doc;
+            let id = doc.layers.iter().filter_map(|l| l.children()).flatten().next().unwrap().id;
+            match doc.node(id).unwrap().appearance.fill_paint() {
+                vectorcraft_color::Paint::Solid { color, swatch, .. } => {
+                    assert_eq!(swatch, None, "no link");
+                    let [r, g, b] = color.to_rgb();
+                    assert!(r > 0.9 && g < 0.1 && b > 0.4, "the full ink, not a 40% tint or the gray: {color:?}");
+                }
+                p => panic!("{p:?}"),
+            }
+        }
+    }
+
+    /// OK with a row whose picked swatch was deleted recolors its art with the row's color and says
+    /// on the status line that it linked nothing to that swatch.
+    #[test]
+    fn ok_names_a_picked_swatch_that_is_gone() {
+        let mut rc = gray_with_ink(json!([{"from": ["rgb 128 128 128"], "to": "cmyk 0 100 0 0", "swatch": {"name": "Ink", "library": "document"}}]));
+        rc.set("preview", json!(false)).unwrap();
+        rc.settled();
+        rc.app().run("swatch.delete", json!({"names": ["Ink"]})).unwrap();
+        rc.settled();
+        rc.confirm().unwrap();
+        let status = rc.app().ui.status.clone();
+        assert!(status.contains("Ink"), "the status names the swatch: {status:?}");
+    }
+
+    /// A missing swatch of a row with no current colors is not reported: no art links to it.
+    #[test]
+    fn missing_swatches_of_rows_without_current_colors_are_not_reported() {
+        let rc = gray_with_ink(json!([
+            {"from": ["rgb 128 128 128"], "to": "cmyk 0 100 0 0", "swatch": {"name": "Missing Ink", "library": "document"}},
+            {"from": [], "to": "cmyk 0 100 0 0", "swatch": {"name": "Unused Ink", "library": "document"}},
+            {"from": [], "to": "cmyk 0 100 0 0", "swatch": {"name": "Added Ink", "library": "document"}, "added": true},
+        ]));
+        let mut d = rc.fields();
+        assert_eq!(swatches_not_found(&rc.app(), &d), vec!["Missing Ink"]);
+        d.fields.insert("rows".into(), json!([{"from": [], "to": "cmyk 0 100 0 0", "swatch": {"name": "Unused Ink"}}]));
+        assert!(swatches_not_found(&rc.app(), &d).is_empty());
+    }
+
+    /// A row picked from a spot swatch of the color group shows Tint and its tint on the chip while
+    /// OK leaves the swatch its color, and no Tint and the full color once OK gives the swatch
+    /// another color, as `recolor.apply` then gives the art.
+    #[test]
+    fn a_picked_swatch_the_group_rewrites_shows_the_full_color() {
+        let mut app = app(100);
+        app.run("swatch.new", json!({"name": "Ink", "color": "cmyk 0 100 0 0", "spot": true})).unwrap();
+        app.run("swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink"]})).unwrap();
+        square(&mut app, 10.0, "cmyk 0 100 0 0");
+        square(&mut app, 40.0, "#808080");
+        app.run("select.all", json!({})).unwrap();
+        let mut rc = opened(app, json!({"group": "Inks"}));
+        rc.settled();
+        let ink = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+        let rows = |first: &str| {
+            json!([
+                {"from": ["cmyk 0 100 0 0"], "to": first},
+                {"from": ["rgb 128 128 128"], "to": "cmyk 0 100 0 0", "swatch": {"name": "Ink", "library": "document"}, "tint": 40.0},
+            ])
+        };
+        rc.set("rows", rows("cmyk 0 100 0 0")).unwrap();
+        rc.settled();
+        let fields = rc.fields();
+        let (spot, shown) = row_shown(&rc.app(), &fields, 1);
+        assert_eq!(spot.as_deref(), Some("Ink"), "Ink keeps its color");
+        assert_ne!(shown, ink, "the chip at 40%");
+        rc.set("rows", rows("rgb 0 255 0")).unwrap();
+        rc.settled();
+        let fields = rc.fields();
+        assert_eq!(row_shown(&rc.app(), &fields, 1), (None, ink), "no Tint slider and the full color once Ink takes green");
     }
 
     /// The new colors of the rows.
