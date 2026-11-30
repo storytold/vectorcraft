@@ -986,6 +986,8 @@ Cmd+Alt+/ runs `appearance.addStroke` (`press_key {key: "/", mods: {cmd: true, a
 `item` to edit one of them; `run_command appearance.setActiveItem {"index": n}` makes that row the target of later
 calls that omit `item` (as clicking the row in the Appearance panel does) until the selection changes; the proxy of
 its kind (`paint.proxies`) and the Gradient tool's annotator then show that row.
+An `appearance.setActiveItem` call made outside a drag's preview keeps its selected row, including an explicit
+`index: null`, when the preview is replaced or canceled.
 `inspect_document` reports it as `paint.appearanceItem`. `paint.setFill` and `paint.setStroke` also take `opacity`
 (0 to 100, a percentage as in `transparency.set`), which sets the opacity of the fill or stroke row they paint, with
 or without a new paint, as one undo step. An opacity that no target takes is an error and also leaves the paint
@@ -17473,6 +17475,31 @@ The status bar says what was selected and what was left out, e.g. "Selected 9 mi
 locked". Select by Link Status… lists every image and placed document with its name, status and format, searches by
 name and filters by status (Show), chooses rows with checkboxes (All / None act on the rows shown), and on Select
 selects the rows chosen, zooming to them when Zoom to Selection is on (the default).
+
+`addon.select.editPointsOnly {segmentEnds?}` (Edit Points Only…) narrows the selection to paths and their selected
+anchor points. A path with selected anchor points keeps them.
+A path with selected segments drops the segments and keeps its other selected anchor points; the points at the ends of
+the segments leave the selection unless `segmentEnds` is `true` (default `false`), which keeps them as selected anchor
+points. A path selected whole stays selected whole and still receives object transforms, including stroke and effect
+scaling when enabled. A group or compound path selected whole is replaced by the paths
+inside it, each selected whole unless it has an explicit anchor pick. Explicit anchor picks take precedence regardless
+of selection order. The command leaves out hidden and locked paths, a Shaper Group's original shapes and, while
+guides are locked, paths made into guides. Type,
+images, symbols, meshes and other objects without anchor points, and ruler guides, leave the selection. The command
+does not add an undo step. It returns `{changed, count, points}`: `changed` is `false` when the
+selection already held only anchor points, `count` is the number of paths left selected and `points` the number of
+anchor points selected on them. Nothing selected, no anchor point left to keep ("no anchor points are selected"), or a
+`segmentEnds` that is not `true` or `false` (including `null`) is an error, and the selection is left as it was.
+
+```json
+{"name":"run_command","arguments":{"command":"addon.select.editPointsOnly","params":{"segmentEnds":false}}}
+```
+
+In the desktop app, Object › Plug-ins › Selection Tools › Edit Points Only… opens a dialog with Keep Ends of Selected
+Segments (off). With Preview on, the canvas shows the narrowed selection; OK keeps it and Cancel puts the selection
+back.
+After a failed preview, a successful preview or OK clears the dialog's error only if that error is still the current
+status message. Messages from other commands stay displayed.
 
 ### Vector Halftone (live)
 
