@@ -814,8 +814,9 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
     Some(r)
 }
 
-/// `ui.paramDialog`: the parameter dialog of `command`. A missing, empty or unknown `command`, a `label` that is not a
-/// string and `params` that are not an object are errors, and no dialog opens or closes.
+/// `ui.paramDialog`: the parameter dialog of `command`. A missing, empty or unknown `command`, a `label` that is
+/// neither a string nor null and `params` that are neither an object nor null are errors, and no dialog opens or closes.
+/// A null `label` or `params` is treated as omitted.
 fn param_dialog(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let cmd = match p.get("command") {
         None | Some(Value::Null) => return Err("missing `command`".into()),
