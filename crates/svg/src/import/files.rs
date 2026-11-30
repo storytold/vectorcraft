@@ -478,7 +478,7 @@ impl Files {
         // reads it ([`Files::svg_tree`]), which then refuses one past the limits, within what the
         // linked SVG files measured before it left: past it, its links aren't read, and the
         // selector tests it made still count.
-        let (result, tests) = budget::check_spending(&xml, budget::Cost::LIMITS.less(reading.measured), left);
+        let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(reading.measured), left);
         match result {
             Ok(cost) => reading.measured = reading.measured.add(cost),
             Err(e) => {
@@ -593,13 +593,13 @@ impl Files {
     }
 
     /// What usvg makes of the SVG holding the images ([`budget::check`]): its images make at most
-    /// what is left of [`budget::Cost::LIMITS`].
+    /// what is left of [`budget::Cost::limits()`].
     pub(in crate::import) fn spent_by_svg(&self, spent: budget::Cost) {
         self.set_spent(spent);
     }
 
     fn spent(&self) -> budget::Cost {
-        self.spent.lock().map(|s| *s).unwrap_or(budget::Cost::LIMITS)
+        self.spent.lock().map(|s| *s).unwrap_or(budget::Cost::limits())
     }
 
     fn set_spent(&self, spent: budget::Cost) {
@@ -807,7 +807,7 @@ impl Files {
         // with theirs while usvg reads it, and only when it decodes. Too deep, it is left out;
         // past the other limits, the whole SVG is refused.
         let spent = self.spent();
-        let cost = match budget::check(&xml, budget::Cost::LIMITS.less(spent), left) {
+        let cost = match budget::check(&xml, budget::Cost::limits().less(spent), left) {
             Ok(cost) => cost,
             Err(SvgError::TooDeep(_)) => return leave_out(&self.too_deep, true),
             Err(e) => {
