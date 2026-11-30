@@ -226,11 +226,10 @@ pub(super) fn view_at(app: &VectorcraftApp, ctx: &egui::Context, at: Option<Pos2
         }
     } else if enabled(app)
         && let (Some(v), Some(canvas), Some(at)) = (app.view(), app.canvas_view(), at)
+        && clips(canvas.rect, v.split)[1].contains(at)
     {
-        if clips(canvas.rect, v.split)[1].contains(at) {
-            view.outline = v.split.comparison == SplitMode::Outline;
-            view.pixel_preview = v.split.comparison == SplitMode::PixelPreview;
-        }
+        view.outline = v.split.comparison == SplitMode::Outline;
+        view.pixel_preview = v.split.comparison == SplitMode::PixelPreview;
     }
     view
 }
