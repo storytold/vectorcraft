@@ -1231,7 +1231,7 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
         .filters(Bind::bound(&mut app.ui.font_filters))
         .sets(&sets)
         .scripts(&FontScript::ALL)
-        .filter_layout(FilterLayout::Chips);
+        .filter_layout(FilterLayout::Toolbar);
     if let Some(text) = &sample {
         source = source.preview_text(text);
     }
