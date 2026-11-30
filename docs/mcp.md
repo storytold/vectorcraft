@@ -8841,9 +8841,12 @@ tool edit, then returns false, changing nothing more, when the Quick Pen tool is
 scroll on a touchpad over the canvas (the Control key on macOS too) changes the arc size as well, as
 [Quick Pen tool keyboard shortcuts](https://helpx.adobe.com/illustrator/web/add-and-edit-artwork/draw-and-edit-paths/quick-pen-tool-keyboard-shortcuts.html)
 lists: the touchpad makes one step for each wheel line of its motion, and motion that goes on after the fingers lift
-makes none. A mouse wheel turned with Ctrl over the canvas does the same, one step for each wheel event (one per
-notch). Up makes the arc size larger and down smaller, sideways motion makes no step, and the view does not zoom or
-scroll for the rest of that wheel turn. During a drag, C, `[` `]` and the wheel change the sharp-corner arc being
+makes none. A mouse wheel turned with Ctrl over the canvas does the same, one step for each net whole wheel line
+reported by the canvas framework, with at least one step for a nonzero share. The framework sums events within a
+frame, so opposite notches cancel and their order is unavailable. Up makes the arc size larger and down smaller.
+Sideways motion makes no step, except when Ctrl on Windows or Linux makes the framework report it as zoom motion.
+The view does not zoom or scroll for the rest of that wheel turn. During a drag,
+C, `[` `]` and the wheel change the sharp-corner arc being
 dragged, and Alt switches its action. A dragged piece ends where the press is let go. A click on the first point
 closes the path, and a click on an end of an open path goes on drawing from that end. Escape or Enter ends the path,
 and so does an edit made to it by another command. An edit made by another command during a drag, to the path or to other art, also ends the path: the edit
@@ -8852,7 +8855,7 @@ command edits the document adds no piece, and the edit stays. The path's points 
 preview shows the piece the next click adds. Points snap to Smart Guides. Each piece is one undo step, together with the
 flips and size changes made during its drag, and each flip or size change made between presses is one undo step. The
 arc size of 180°, its 15° steps, the side an arc bulges to, what C, `[` `]` and the wheel do during a drag, Enter
-ending the path, the mouse wheel changing the arc size, and the wheel's step per event or wheel line and its direction are
+ending the path, the mouse wheel changing the arc size, and the wheel's step per net wheel line and its direction are
 VectorCraft's own rules. The tool keeps `action` and `turn` with the preferences
 (`tool.setOption {tool: "quickPen", key, value}`).
 

@@ -4,7 +4,7 @@
 //! and on macOS alike
 //! ([Quick Pen tool keyboard shortcuts](https://helpx.adobe.com/illustrator/web/add-and-edit-artwork/draw-and-edit-paths/quick-pen-tool-keyboard-shortcuts.html)).
 //! VectorCraft's own rules: a mouse wheel turned with Ctrl does the same; a mouse wheel makes one
-//! step of 15°, as `[` and `]` do, for each notch (each whole wheel line, at least one for each share
+//! step of 15°, as `[` and `]` do, for each net whole wheel line (at least one for each nonzero share
 //! of wheel motion the canvas reads), and a touchpad makes one step for each wheel line of its
 //! gesture's motion; up makes the arc larger and down smaller, and sideways motion makes no step
 //! (with Ctrl on Windows and Linux, where the wheel reaches the canvas as a zoom, sideways motion
@@ -39,6 +39,9 @@ fn ctrl_alone(m: Mods, os: Platform) -> bool {
 /// lines in `zoom_lines`; sideways motion there adds to up and down, as egui's zoom factor does.
 /// Points of a touchpad or a browser are lines of `line` points.
 fn lines(wheel: &Wheel, line: f32) -> f32 {
+    // Wheel exposes only the share's signed totals, without individual events or separate up/down
+    // counts. Opposite notches in one pass cancel; their order and steps at the arc limits cannot
+    // be recovered. Count the net lines the framework reports.
     let d = if wheel.zoom_lines != egui::Vec2::ZERO {
         wheel.zoom_lines.x + wheel.zoom_lines.y
     } else if wheel.scroll.y != 0.0 {
@@ -61,6 +64,12 @@ fn fine(wheel: &Wheel, lines: f32) -> bool {
         WheelSource::Unknown => (lines - lines.round()).abs() >= LINE_SLACK,
         _ => false,
     }
+}
+
+pub(super) fn control_turn(app: &VectorcraftApp, wheel: &Wheel) -> bool {
+    let line = crate::app::view::navigation(&app.session.prefs).wheel_line.max(1.0);
+    let mods = if fine(wheel, lines(wheel, line)) { wheel.held } else { wheel.mods };
+    ctrl_alone(mods, crate::keymap::platform())
 }
 
 /// Whole lines in `v`, toward zero, with [`LINE_SLACK`] for rounding.
@@ -109,12 +118,11 @@ pub(super) fn arc_size(app: &mut VectorcraftApp, ctx: &egui::Context, space: &Ca
     }
     let muted = w.modal || app_modal;
     let line = crate::app::view::navigation(&app.session.prefs).wheel_line.max(1.0);
-    let mods = if fine(&w, lines(&w, line)) { w.held } else { w.mods };
     let over_bar = w.at.zip(bar).is_some_and(|(at, bar)| bar.contains(at));
     let quick_pen = app.session.tool_id() == vectorcraft_tools::quickpen::ID;
     let mut taken = w.claimed;
     let mut runs = 0.0;
-    if quick_pen && !muted && !over_bar && ctrl_alone(mods, crate::keymap::platform()) {
+    if quick_pen && !muted && !over_bar && control_turn(app, &w) {
         let mut rest = w.claimed_spent.x;
         let made = steps(&w, line, &mut rest);
         // A share of a gesture another scroller owns cannot be claimed; the tool still takes it, as the

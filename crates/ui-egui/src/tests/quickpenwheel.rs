@@ -134,6 +134,51 @@ fn ctrl_wheel_changes_the_arc_size_and_not_the_view() {
     });
 }
 
+/// The first claimed share keeps both the stored view and the tool host's document point.
+#[test]
+fn the_first_ctrl_wheel_frame_keeps_the_view_and_pointer() {
+    let mut app = app();
+    on_canvas(&mut app, |rig| {
+        rig.fx.settle();
+        let at = center(rig) + vec2(80.0, 40.0);
+        rig.fx.frame(vec![Event::PointerMoved(at)]);
+        let still = view(rig);
+        let point = rig.app().hover_doc.expect("the pointer is over the canvas");
+        let win = crate::doc_windows::current(&rig.app()).unwrap();
+        let id = crate::canvas::canvas_id(win);
+        let shown = craft::ui::canvas::ToolHost::shown_space(rig.fx.ctx(), id).unwrap().view;
+        rig.fx.frame(vec![notch(1.0, ctrl())]);
+        assert_eq!(arc_size(rig), 195.0);
+        assert_eq!(view(rig).zoom, still.zoom, "the first share keeps the zoom");
+        assert_eq!(view(rig).center, still.center, "the first share keeps the pan");
+        assert_eq!(craft::ui::canvas::ToolHost::shown_space(rig.fx.ctx(), id).unwrap().view, shown, "the tool host sees the saved view");
+        assert_eq!(rig.app().hover_doc, Some(point), "the tool host uses the saved view in the same frame");
+    });
+}
+
+/// Opposite notches in one frame use the framework's net lines and keep the tool host's view.
+#[test]
+fn opposite_notches_use_the_frameworks_reported_net_motion() {
+    let mut app = app();
+    on_canvas(&mut app, |rig| {
+        rig.fx.settle();
+        rig.fx.frame(vec![Event::PointerMoved(center(rig) + vec2(80.0, 40.0))]);
+        let win = crate::doc_windows::current(&rig.app()).unwrap();
+        let id = crate::canvas::canvas_id(win);
+        let shown = craft::ui::canvas::ToolHost::shown_space(rig.fx.ctx(), id).unwrap().view;
+        for (start, notches, expected) in
+            [(345, vec![1.0, -1.0], 345.0), (345, vec![1.0, 1.0, -1.0], 345.0), (180, vec![1.0, -1.0], 180.0), (180, vec![1.0, 1.0, -1.0], 195.0)]
+        {
+            rig.app().run("tool.setOption", json!({"key": "turn", "value": start})).unwrap();
+            rig.fx.frame(notches.into_iter().map(|dy| notch(dy, ctrl())).collect());
+            assert_eq!(arc_size(rig), expected, "the framework reports net lines, including at the arc limit");
+            assert_eq!(craft::ui::canvas::ToolHost::shown_space(rig.fx.ctx(), id).unwrap().view, shown, "mixed notches keep the tool host's view");
+            rig.fx.advance(1.5);
+            rig.fx.frame(vec![]);
+        }
+    });
+}
+
 /// A touchpad steps once per wheel line of motion: half a line makes no step, the second half of the
 /// same gesture makes one, and momentum after it makes none (egui reports momentum on macOS). Half a
 /// line in a later turn does not add to the half before it.

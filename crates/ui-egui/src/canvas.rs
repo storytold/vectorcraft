@@ -6,7 +6,7 @@ use craft::behavior::{CanvasView, PressPhase};
 use craft::keymap::Mods;
 use craft::ui::canvas::{
     Canvas, CanvasScrollbars, CanvasSpace, ContextSource, RotateView, ToolHostResponse, ToolPass, ViewCommands, ViewRequest, ViewTarget,
-    canvas_space, tool_pass,
+    canvas_space, tool_pass, with_canvas_space,
 };
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::primitives::PaintSlot;
@@ -232,8 +232,31 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     };
     let mut body = Body::default();
     let shown = canvas.show(ui, |ui, env| {
-        if let Some(space) = canvas_space(&env.env) {
-            body = show_body(app, ui, &space, tool_pass(&env.env).as_ref(), win, kind);
+        if let Some(mut space) = canvas_space(&env.env) {
+            let mut pass = tool_pass(&env.env);
+            let bar_paint = PaintSlot::reserve(ui.painter());
+            let arc_turn = if kind == BodyKind::Live && app.ui.screen_mode < 3 {
+                let mut bar_space = space;
+                if space.wheel().is_some_and(|w| w.claimed || quick_pen_wheel::control_turn(app, &w)) {
+                    bar_space.set_view(given);
+                }
+                let bar = quick_pen_bar::quick_pen_bar(app, ui, &bar_space);
+                quick_pen_wheel::arc_size(app, ui.ctx(), &space, bar)
+            } else {
+                false
+            };
+            let bar_shapes = bar_paint.take_after(ui.ctx());
+            // The framework settles wheel navigation before the body. A claimed share uses the
+            // saved view for the controls, painting and tool host, including its first pass.
+            if arc_turn {
+                space.set_view(given);
+                if let Some(pass) = pass.as_mut() {
+                    pass.space = Some(space);
+                    pass.view = Some(given);
+                }
+            }
+            body = with_canvas_space(ui, space, |ui| show_body(app, ui, &space, pass.as_ref(), win, kind, bar_shapes));
+            body.arc_turn = arc_turn;
         }
     });
     let output = shown.output;
@@ -289,7 +312,15 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
 
 /// The body of the canvas in order: controls that take presses first, the tool host, the selection's marks, the
 /// picture last.
-fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: Option<&ToolPass>, win: Win, kind: BodyKind) -> Body {
+fn show_body(
+    app: &mut VectorcraftApp,
+    ui: &mut Ui,
+    space: &CanvasSpace,
+    pass: Option<&ToolPass>,
+    win: Win,
+    kind: BodyKind,
+    bar_shapes: Vec<egui::Shape>,
+) -> Body {
     let live = kind == BodyKind::Live;
     let presenting = app.ui.screen_mode == 3;
     let background = space.background();
@@ -327,9 +358,7 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: O
             // The bars give way to a drag, not to a click.
             let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.is_decidedly_dragging());
             let task_bar = (app.ui.task_bar && !revolve_editing(app) && !strip && !dragging).then(|| task_bar::task_bar(app, ui, space)).flatten();
-            let bar = quick_pen_bar::quick_pen_bar(app, ui, space);
-            // A Ctrl-wheel turn with the Quick Pen tool changes its arc size; the view stays as it was before the pass.
-            out.arc_turn = quick_pen_wheel::arc_size(app, ui.ctx(), space, bar);
+            PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);
             contour_bar::contour_bar(app, ui, space);
             // After the task bar, which the row of character alternates keeps clear of.
             alternates_bar::alternates_bar(app, ui, space, task_bar);
