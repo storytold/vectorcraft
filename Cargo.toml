@@ -53,6 +53,8 @@ craft = { git = "https://github.com/storytold/craft-libs", rev = "891f4060c4aefe
 craft-color-ui = { git = "https://github.com/storytold/craft-libs", rev = "891f4060c4aefe2679a65afc9e76bb5ce345de31" }
 craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "891f4060c4aefe2679a65afc9e76bb5ce345de31" }
 craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "891f4060c4aefe2679a65afc9e76bb5ce345de31" }
+# Nightly profile isolation, launch protocol, and security fence.
+craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "891f4060c4aefe2679a65afc9e76bb5ce345de31" }
 # internal
 vectorcraft-geom = { path = "crates/geom" }
 vectorcraft-color = { path = "crates/color" }

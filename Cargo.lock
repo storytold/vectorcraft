@@ -1812,6 +1812,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-nightly"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=891f4060c4aefe2679a65afc9e76bb5ce345de31#891f4060c4aefe2679a65afc9e76bb5ce345de31"
+dependencies = [
+ "uds_windows",
+ "winsafe",
+]
+
+[[package]]
 name = "craft-pages"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=891f4060c4aefe2679a65afc9e76bb5ce345de31#891f4060c4aefe2679a65afc9e76bb5ce345de31"
@@ -8519,6 +8528,7 @@ dependencies = [
  "chrono",
  "clipboard-win",
  "craft",
+ "craft-nightly",
  "eframe",
  "egui",
  "egui_extras",
