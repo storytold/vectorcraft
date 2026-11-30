@@ -28,7 +28,12 @@ int main(int argc, char **argv) {
     zwlr_virtual_pointer_v1_motion_absolute(pointer, 1, atoi(argv[1]), atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
     zwlr_virtual_pointer_v1_frame(pointer);
     wl_display_roundtrip(display);
-    getchar();
+    int x, y;
+    while (scanf("%d %d", &x, &y) == 2) {
+        zwlr_virtual_pointer_v1_motion_absolute(pointer, 2, x, y, atoi(argv[3]), atoi(argv[4]));
+        zwlr_virtual_pointer_v1_frame(pointer);
+        wl_display_roundtrip(display);
+    }
     wl_display_disconnect(display);
     return 0;
 }

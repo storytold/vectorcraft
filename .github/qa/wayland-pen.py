@@ -47,10 +47,18 @@ with connection, connection.makefile("rwb") as stream:
     for filename, extra in [("without",[]),("with",["-c"])]:
         subprocess.run(["grim",*extra,str(directory/(filename+".png"))],check=True)
     base, shown = [Image.open(directory/(n+".png")).convert("RGB") for n in ("without","with")]
+    pointer_process.stdin.write(f"{x+180} {y}\n".encode())
+    pointer_process.stdin.flush()
+    time.sleep(1)
+    subprocess.run(["grim","-c",str(directory/"away.png")],check=True)
     area = (x-70,y-70,x+70,y+70)
     delta = ImageChops.difference(shown.crop(area),base.crop(area))
     bounds = delta.getbbox()
-    assert bounds, ("composited cursor missing", x, y, view["canvasRect"])
+    if bounds is None:
+        away = Image.open(directory/"away.png").convert("RGB")
+        bounds = ImageChops.difference(shown.crop(area),away.crop(area)).getbbox()
+        print("Pointer is painted by the application", flush=True)
+    assert bounds, ("moving the seat pointer changed no pixels", x, y, view["canvasRect"], subprocess.check_output(["swaymsg","-rt","get_seats"]).decode())
     pointer = shown.crop(area).crop(bounds)
     pointer.resize((pointer.width*8,pointer.height*8),Image.Resampling.NEAREST).save(directory/"nib.png")
     pointer_process.stdin.close()
