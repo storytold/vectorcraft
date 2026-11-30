@@ -399,6 +399,21 @@ fn a_compound_path_the_bridged_circles_leave_empty_goes() {
 }
 
 #[test]
+fn a_selected_group_of_grouped_circles_keeps_only_the_outlines_group() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let ga = make(&mut s, "object.group", &[a]);
+    let gb = make(&mut s, "object.group", &[b]);
+    let outer = make(&mut s, "object.group", &[ga, gb]);
+    select(&mut s, &[outer]);
+    s.execute(BRIDGE, &json!({})).unwrap();
+    assert_eq!(top_level(&s), [outer]);
+    assert_eq!(inside(&s, outer), [gb], "the lower circle's group goes, the outline's stays");
+    assert_eq!(inside(&s, gb), [b]);
+}
+
+#[test]
 fn layers_and_sublayers_the_bridged_circles_leave_empty_stay() {
     let mut s = session();
     let a = circle(&mut s, 100.0, 100.0, 20.0);
