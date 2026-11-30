@@ -185,11 +185,12 @@ pub(crate) fn heading(cx: &EffectCx) -> String {
 }
 
 /// The effect's name in the UI language as the Effect menu shows it ([`crate::i18n::effect_name`]).
-/// A plug-in effect's name is shown as it is.
+/// A plug-in effect's name is the plug-in's in the UI language
+/// ([`super::plugin::effect_name`]).
 pub(crate) fn label(id: &str) -> String {
     let name = vectorcraft_effects::effect_info(id).map(|i| i.label.trim_end_matches('…').to_string()).unwrap_or_else(|| id.to_string());
     if vectorcraft_plugins::effect::plugin_id(id).is_some() {
-        return name;
+        return super::plugin::effect_name(id).unwrap_or(name);
     }
     crate::i18n::effect_name(crate::i18n::current(), id).unwrap_or(name)
 }
@@ -313,6 +314,8 @@ mod tests {
 
     #[test]
     fn gallery_cutout_setting_uses_its_localized_label() {
+        // The Japanese pass measures Cutout in one frame and clicks it in a later one.
+        crate::testing::wait_for_cjk_fonts();
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
         let mut shown_labels = Vec::new();
         for (language, expected) in [("en", "Levels"), ("de", "Stufen"), ("ja", "レベル数")] {

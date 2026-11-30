@@ -37,13 +37,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_js::{Data, HostClass, HostError, HostMember, host_ref, host_ref_parts};
+use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, host_ref, host_ref_parts};
 
 use super::{
-    Answer, Doc, Item, MAX_LISTED, MAX_TEXT_BYTES, NOT_FOUND, ON_LOCKED_ARTBOARD, Placement, STALE_DOCUMENT, STALE_ITEM, active_artboard, arg,
-    boolean, class_text, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, id_parts, item_of,
-    item_ref, later, method, named, named_text, num, number, on_doc, on_doc_layer, page_items, placement_of, property, text, typename, whole,
-    with_doc,
+    Answer, Described, Doc, Item, MAX_LISTED, MAX_TEXT_BYTES, NOT_FOUND, ON_LOCKED_ARTBOARD, Placement, STALE_DOCUMENT, STALE_ITEM, active_artboard,
+    arg, boolean, class_text, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, id_parts, item_of,
+    item_ref, later, method, named, named_text, num, number, on_doc, on_doc_layer, page_items, placement_of, property, returns, text, typed,
+    typename, whole, with_doc,
 };
 use crate::script::{Host, Link};
 use crate::{DocState, Document, NodeId, NodeKind};
@@ -101,9 +101,16 @@ fn result_id(v: &Value, key: &str) -> Option<u64> {
 /// The layer `d` names, which must still be a layer of its document.
 pub(super) fn layer_of(h: &Host, d: &Data) -> Result<(Doc, NodeId)> {
     let Some(handle) = handle_of(d, "Layer") else { return Err(type_error("Layer")) };
-    let [run, uid, high, low] = handle.as_slice() else { return Err(type_error("Layer")) };
+    let [run, uid, high, low, _] = handle.as_slice() else { return Err(type_error("Layer")) };
     let doc = find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_LAYER.into()))?;
-    let id = id_of(*high, *low).ok_or_else(|| HostError::Error(STALE_LAYER.into()))?;
+    id_of(*high, *low).ok_or_else(|| HostError::Error(STALE_LAYER.into()))?;
+    // A layer read before its document was reverted is stale as the page items read then are.
+    let (doc, id) = super::node_of(h, &handle).filter(|(d, _)| d.uid == doc.uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+    held_layer(h, doc, id)
+}
+
+/// The layer `id` of `doc`, which must still be a layer of the document.
+fn held_layer(h: &Host, doc: Doc, id: NodeId) -> Result<(Doc, NodeId)> {
     let ok = with_doc(h, doc, |_, st| st.doc.node(id).is_some_and(crate::doc::Node::is_layer));
     if !ok {
         return Err(HostError::Error(STALE_LAYER.into()));
@@ -116,8 +123,11 @@ fn this_layer(h: &Host, a: &[Data]) -> Result<(Doc, NodeId)> {
 }
 
 pub(super) fn layer_ref(h: &Host, uid: u64, id: NodeId) -> Data {
-    let [high, low] = id_parts(id);
-    host_ref("Layer", &[float(h.run), float(uid), high, low])
+    let s = h.session.borrow();
+    match s.documents().iter().find(|d| d.uid == uid) {
+        Some(st) => host_ref("Layer", &super::node_handle(h, st, id)),
+        None => Data::Null,
+    }
 }
 
 /// Reads the layer `this` names with `f`.
@@ -467,7 +477,9 @@ fn layers_scope(h: &Host, d: &Data) -> Result<(Doc, Option<NodeId>)> {
     match handle.as_slice() {
         [run, uid] => Ok((find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?, None)),
         [run, uid, high, low] => {
-            let (doc, id) = layer_of(h, &host_ref("Layer", &[*run, *uid, *high, *low]))?;
+            let doc = find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_LAYER.into()))?;
+            let id = id_of(*high, *low).ok_or_else(|| HostError::Error(STALE_LAYER.into()))?;
+            let (doc, id) = held_layer(h, doc, id)?;
             Ok((doc, Some(id)))
         }
         _ => Err(type_error("Layers")),
@@ -957,25 +969,30 @@ fn group_set_clipped(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The members `layers.rs` adds to `PageItem`'s.
-pub(super) fn page_item_members(l: &Link) -> Vec<(String, HostMember)> {
-    named(vec![("layer", get(l, item_layer))])
+pub(super) fn page_item_members(l: &Link) -> Vec<Described> {
+    named(vec![("layer", get(l, item_layer), typed("Layer"))])
+}
+
+/// A collection member's type for `reflect`.
+fn listed(data_type: &str) -> MemberInfo {
+    MemberInfo { collection: true, ..typed(data_type) }
 }
 
 /// The members a page item class adds to `PageItem`'s.
-pub(super) fn members(class: &str, l: &Link) -> Vec<(String, HostMember)> {
+pub(super) fn members(class: &str, l: &Link) -> Vec<Described> {
     match class {
         "GroupItem" => {
             let mut m = named(vec![
-                ("clipped", property(l, group_clipped, group_set_clipped)),
-                ("pageItems", get(l, held_page_items)),
-                ("groupItems", get(l, held_groups)),
-                ("compoundPathItems", get(l, held_compounds)),
-                ("pathItems", get(l, held_paths)),
+                ("clipped", property(l, group_clipped, group_set_clipped), typed("boolean")),
+                ("pageItems", get(l, held_page_items), listed("PageItems")),
+                ("groupItems", get(l, held_groups), listed("GroupItems")),
+                ("compoundPathItems", get(l, held_compounds), listed("CompoundPathItems")),
+                ("pathItems", get(l, held_paths), listed("PathItems")),
             ]);
             m.extend(["textFrames", "symbolItems", "placedItems", "rasterItems"].map(|m| later(l, "GroupItem", m)));
             m
         }
-        "CompoundPathItem" => named(vec![("pathItems", get(l, compound_paths))]),
+        "CompoundPathItem" => named(vec![("pathItems", get(l, compound_paths), listed("PathItems"))]),
         _ => Vec::new(),
     }
 }
@@ -1012,13 +1029,13 @@ fn doc_artboards(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The members `layers.rs` adds to `Document`'s.
-pub(super) fn document_members(l: &Link) -> Vec<(String, HostMember)> {
+pub(super) fn document_members(l: &Link) -> Vec<Described> {
     named(vec![
-        ("layers", get(l, doc_layers)),
-        ("activeLayer", property(l, doc_active_layer, doc_set_active_layer)),
-        ("groupItems", get(l, held_groups)),
-        ("compoundPathItems", get(l, held_compounds)),
-        ("artboards", get(l, doc_artboards)),
+        ("layers", get(l, doc_layers), listed("Layers")),
+        ("activeLayer", property(l, doc_active_layer, doc_set_active_layer), typed("Layer")),
+        ("groupItems", get(l, held_groups), listed("GroupItems")),
+        ("compoundPathItems", get(l, held_compounds), listed("CompoundPathItems")),
+        ("artboards", get(l, doc_artboards), listed("Artboards")),
     ])
 }
 
@@ -1384,28 +1401,28 @@ pub(crate) fn active_artboards(moved: &[u64], start: &[(u64, usize)], docs: &[Do
 pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     let class = super::class;
     let mut layer = named(vec![
-        ("typename", get(l, layer_typename)),
-        ("name", property(l, layer_name, layer_set_name)),
-        ("visible", property(l, layer_visible, layer_set_visible)),
-        ("locked", property(l, layer_locked, layer_set_locked)),
-        ("printable", property(l, layer_printable, layer_set_printable)),
-        ("preview", property(l, layer_preview, layer_set_preview)),
-        ("dimPlacedImages", property(l, layer_dim, layer_set_dim)),
-        ("opacity", property(l, layer_opacity, layer_set_opacity)),
-        ("color", property(l, layer_color, layer_set_color)),
-        ("parent", get(l, layer_parent)),
-        ("layers", get(l, layers_of)),
-        ("pageItems", get(l, held_page_items)),
-        ("groupItems", get(l, held_groups)),
-        ("compoundPathItems", get(l, held_compounds)),
-        ("pathItems", get(l, held_paths)),
-        ("zOrderPosition", get(l, layer_z_position)),
-        ("hasSelectedArtwork", property(l, layer_has_selected, layer_set_has_selected)),
-        ("isIsolated", get(l, layer_is_isolated)),
-        ("move", method(l, layer_move)),
-        ("remove", method(l, layer_remove)),
-        ("zOrder", method(l, layer_z_order)),
-        ("toString", method(l, layer_to_string)),
+        ("typename", get(l, layer_typename), typed("string")),
+        ("name", property(l, layer_name, layer_set_name), typed("string")),
+        ("visible", property(l, layer_visible, layer_set_visible), typed("boolean")),
+        ("locked", property(l, layer_locked, layer_set_locked), typed("boolean")),
+        ("printable", property(l, layer_printable, layer_set_printable), typed("boolean")),
+        ("preview", property(l, layer_preview, layer_set_preview), typed("boolean")),
+        ("dimPlacedImages", property(l, layer_dim, layer_set_dim), typed("boolean")),
+        ("opacity", property(l, layer_opacity, layer_set_opacity), MemberInfo { min: Some(0.0), max: Some(100.0), ..typed("number") }),
+        ("color", property(l, layer_color, layer_set_color), typed("RGBColor")),
+        ("parent", get(l, layer_parent), typed("*")),
+        ("layers", get(l, layers_of), listed("Layers")),
+        ("pageItems", get(l, held_page_items), listed("PageItems")),
+        ("groupItems", get(l, held_groups), listed("GroupItems")),
+        ("compoundPathItems", get(l, held_compounds), listed("CompoundPathItems")),
+        ("pathItems", get(l, held_paths), listed("PathItems")),
+        ("zOrderPosition", get(l, layer_z_position), typed("number")),
+        ("hasSelectedArtwork", property(l, layer_has_selected, layer_set_has_selected), typed("boolean")),
+        ("isIsolated", get(l, layer_is_isolated), typed("boolean")),
+        ("move", method(l, layer_move), returns("Layer", &[("relativeObject", "*"), ("insertionLocation", "ElementPlacement")])),
+        ("remove", method(l, layer_remove), returns("undefined", &[])),
+        ("zOrder", method(l, layer_z_order), returns("undefined", &[("zOrderCmd", "ZOrderMethod")])),
+        ("toString", method(l, layer_to_string), returns("string", &[])),
     ]);
     layer.extend(
         ["textFrames", "symbolItems", "placedItems", "rasterItems", "blendingMode", "artworkKnockout", "sliced"].map(|m| later(l, "Layer", m)),
@@ -1416,14 +1433,14 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "Layers",
             None,
             named(vec![
-                ("typename", get(l, layers_typename)),
-                ("length", get(l, layers_length)),
-                ("parent", get(l, layers_parent)),
-                ("index", method(l, layers_index)),
-                ("getByName", method(l, layers_by_name)),
-                ("add", method(l, layers_add)),
-                ("removeAll", method(l, layers_remove_all)),
-                ("toString", class_text("Layers")),
+                ("typename", get(l, layers_typename), typed("string")),
+                ("length", get(l, layers_length), typed("number")),
+                ("parent", get(l, layers_parent), typed("*")),
+                ("index", method(l, layers_index), returns("Layer", &[("itemKey", "*")])),
+                ("getByName", method(l, layers_by_name), returns("Layer", &[("name", "string")])),
+                ("add", method(l, layers_add), returns("Layer", &[])),
+                ("removeAll", method(l, layers_remove_all), returns("undefined", &[])),
+                ("toString", class_text("Layers"), returns("string", &[])),
             ]),
             Some(super::function(l, layers_at)),
         ),
@@ -1432,14 +1449,14 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             None,
             {
                 let mut m = named(vec![
-                    ("typename", get(l, groups_typename)),
-                    ("length", get(l, groups_length)),
-                    ("parent", get(l, groups_parent)),
-                    ("index", method(l, groups_index)),
-                    ("getByName", method(l, groups_by_name)),
-                    ("add", method(l, groups_add)),
-                    ("removeAll", method(l, groups_remove_all)),
-                    ("toString", class_text("GroupItems")),
+                    ("typename", get(l, groups_typename), typed("string")),
+                    ("length", get(l, groups_length), typed("number")),
+                    ("parent", get(l, groups_parent), typed("*")),
+                    ("index", method(l, groups_index), returns("GroupItem", &[("itemKey", "*")])),
+                    ("getByName", method(l, groups_by_name), returns("GroupItem", &[("name", "string")])),
+                    ("add", method(l, groups_add), returns("GroupItem", &[])),
+                    ("removeAll", method(l, groups_remove_all), returns("undefined", &[])),
+                    ("toString", class_text("GroupItems"), returns("string", &[])),
                 ]);
                 m.push(later(l, "GroupItems", "createFromFile"));
                 m
@@ -1450,14 +1467,14 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "CompoundPathItems",
             None,
             named(vec![
-                ("typename", get(l, compounds_typename)),
-                ("length", get(l, compounds_length)),
-                ("parent", get(l, compounds_parent)),
-                ("index", method(l, compounds_index)),
-                ("getByName", method(l, compounds_by_name)),
-                ("add", method(l, compounds_add)),
-                ("removeAll", method(l, compounds_remove_all)),
-                ("toString", class_text("CompoundPathItems")),
+                ("typename", get(l, compounds_typename), typed("string")),
+                ("length", get(l, compounds_length), typed("number")),
+                ("parent", get(l, compounds_parent), typed("*")),
+                ("index", method(l, compounds_index), returns("CompoundPathItem", &[("itemKey", "*")])),
+                ("getByName", method(l, compounds_by_name), returns("CompoundPathItem", &[("name", "string")])),
+                ("add", method(l, compounds_add), returns("CompoundPathItem", &[])),
+                ("removeAll", method(l, compounds_remove_all), returns("undefined", &[])),
+                ("toString", class_text("CompoundPathItems"), returns("string", &[])),
             ]),
             Some(super::function(l, compounds_at)),
         ),
@@ -1465,17 +1482,17 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "Artboard",
             None,
             named(vec![
-                ("typename", get(l, board_typename)),
-                ("artboardRect", property(l, board_rect, board_set_rect)),
-                ("name", property(l, board_name, board_set_name)),
-                ("parent", get(l, board_parent)),
-                ("rulerOrigin", property(l, board_ruler_origin, board_set_ruler_origin)),
-                ("rulerPAR", property(l, board_par, board_set_par)),
-                ("showCenter", property(l, board_center, board_set_center)),
-                ("showCrossHairs", property(l, board_cross_hairs, board_set_cross_hairs)),
-                ("showSafeAreas", property(l, board_safe_areas, board_set_safe_areas)),
-                ("remove", method(l, board_remove)),
-                ("toString", method(l, board_to_string)),
+                ("typename", get(l, board_typename), typed("string")),
+                ("artboardRect", property(l, board_rect, board_set_rect), typed("Array")),
+                ("name", property(l, board_name, board_set_name), typed("string")),
+                ("parent", get(l, board_parent), typed("Document")),
+                ("rulerOrigin", property(l, board_ruler_origin, board_set_ruler_origin), typed("Array")),
+                ("rulerPAR", property(l, board_par, board_set_par), MemberInfo { min: Some(0.1), max: Some(10.0), ..typed("number") }),
+                ("showCenter", property(l, board_center, board_set_center), typed("boolean")),
+                ("showCrossHairs", property(l, board_cross_hairs, board_set_cross_hairs), typed("boolean")),
+                ("showSafeAreas", property(l, board_safe_areas, board_set_safe_areas), typed("boolean")),
+                ("remove", method(l, board_remove), returns("undefined", &[])),
+                ("toString", method(l, board_to_string), returns("string", &[])),
             ]),
             None,
         ),
@@ -1483,17 +1500,17 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "Artboards",
             None,
             named(vec![
-                ("typename", get(l, boards_typename)),
-                ("length", get(l, boards_length)),
-                ("parent", get(l, boards_parent)),
-                ("index", method(l, boards_index)),
-                ("getByName", method(l, boards_by_name)),
-                ("add", method(l, boards_add)),
-                ("insert", method(l, boards_insert)),
-                ("remove", method(l, boards_remove)),
-                ("getActiveArtboardIndex", method(l, boards_active)),
-                ("setActiveArtboardIndex", method(l, boards_set_active)),
-                ("toString", class_text("Artboards")),
+                ("typename", get(l, boards_typename), typed("string")),
+                ("length", get(l, boards_length), typed("number")),
+                ("parent", get(l, boards_parent), typed("Document")),
+                ("index", method(l, boards_index), returns("Artboard", &[("itemKey", "*")])),
+                ("getByName", method(l, boards_by_name), returns("Artboard", &[("name", "string")])),
+                ("add", method(l, boards_add), returns("Artboard", &[("artboardRect", "Array")])),
+                ("insert", method(l, boards_insert), returns("Artboard", &[("artboardRect", "Array"), ("index", "number")])),
+                ("remove", method(l, boards_remove), returns("undefined", &[("index", "number")])),
+                ("getActiveArtboardIndex", method(l, boards_active), returns("number", &[])),
+                ("setActiveArtboardIndex", method(l, boards_set_active), returns("undefined", &[("index", "number")])),
+                ("toString", class_text("Artboards"), returns("string", &[])),
             ]),
             Some(super::function(l, boards_at)),
         ),

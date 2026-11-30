@@ -416,3 +416,76 @@ fn the_blob_brush_size_offers_the_stylus_wheel() {
     let text = shown_text(&mut app);
     assert!(text.contains("Stylus Wheel"), "it shows again on the next open: {text}");
 }
+
+/// The Fidelity the open Tool Options dialog holds, `None` once it is closed.
+fn draft_fidelity(panel: &crate::tests::panel_harness::Panel) -> Option<f64> {
+    panel.app().dialogs().and_then(|d| d.with(|host| host.get::<HostedParamDialog>().and_then(|dialog| dialog.fields().number("fidelity"))))
+}
+
+/// The Smooth tool's Fidelity slider and field: a drag or a typed value that Escape cancels leaves the dialog's Fidelity
+/// and the tool's as they were; a finished drag or a typed value left with Tab sets the dialog's, and OK sets the tool's.
+#[test]
+fn a_canceled_fidelity_drag_or_typed_value_leaves_the_dialog_and_the_tool() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers, vec2};
+    let mut app = app();
+    app.run("tool.setOption", json!({"tool": "smooth", "values": {"fidelity": 2.5}})).unwrap();
+    let original = app.session.tool_options_of("smooth");
+    let document = app.session.active().unwrap().doc.clone();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1000.0, 1200.0));
+    crate::toolbar::open_options(&mut panel.app(), "smooth").unwrap();
+    panel.frame();
+    assert_eq!(draft_fidelity(&panel), Some(2.5));
+
+    // On the track, above the Accurate and Smooth marks.
+    let track = |panel: &crate::tests::panel_harness::Panel| {
+        let r = panel.rect_role("Fidelity", Role::SLIDER);
+        egui::pos2(r.center().x, r.top() + 5.0)
+    };
+    let from = track(&panel);
+    panel.drag_hold_between(from, from + vec2(60.0, 0.0));
+    assert_ne!(draft_fidelity(&panel), Some(2.5), "the dialog's Fidelity follows the drag");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.release();
+    assert_eq!(draft_fidelity(&panel), Some(2.5), "Escape puts back the Fidelity from before the drag");
+
+    panel.click_role("Fidelity", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("7");
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("smooth"), original, "the canceled typed value leaves the tool");
+    if draft_fidelity(&panel).is_none() {
+        crate::toolbar::open_options(&mut panel.app(), "smooth").unwrap();
+        panel.frame();
+    }
+    assert_eq!(draft_fidelity(&panel), Some(2.5), "the dialog shows the Fidelity from before the typing");
+
+    let from = track(&panel);
+    panel.drag_hold_between(from, from + vec2(60.0, 0.0));
+    panel.release();
+    let dragged = draft_fidelity(&panel).unwrap();
+    assert!(dragged > 2.5, "a finished drag sets the dialog's Fidelity: {dragged}");
+    assert_eq!(dragged, fidelity_round(dragged), "to the slider's step");
+    panel.click_role("Fidelity", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("7");
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(draft_fidelity(&panel), Some(7.0), "a typed value left with Tab sets the dialog's Fidelity");
+    assert_eq!(panel.app().session.tool_options_of("smooth"), original, "the tool keeps its Fidelity until OK");
+    panel.click("OK");
+    panel.frame();
+    assert_eq!(draft_fidelity(&panel), None, "OK closes the dialog");
+    assert_eq!(panel.app().session.tool_options_of("smooth")["fidelity"].as_f64(), Some(7.0));
+    assert_eq!(panel.app().session.active().unwrap().doc, document);
+
+    panel.app().run("tool.setOption", json!({"tool": "smooth", "values": {"fidelity": 50}})).unwrap();
+    crate::toolbar::open_options(&mut panel.app(), "smooth").unwrap();
+    panel.frame();
+    let from = track(&panel);
+    panel.drag_hold_between(from, from - vec2(60.0, 0.0));
+    assert!(draft_fidelity(&panel).is_some_and(|x| x <= FIDELITY_MAX), "the drag runs along the slider");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.release();
+    assert_eq!(draft_fidelity(&panel), Some(50.0), "Escape puts back a Fidelity above the slider's end");
+}

@@ -127,7 +127,7 @@ pub(crate) fn strips_follow(app: &mut VectorcraftApp, owner: &Owner, shown: bool
 
 /// The Basic toolbar: (category, slots); each slot is a flyout group (first = default).
 pub const BASIC: &[(&str, &[&[&str]])] = &[
-    ("Select", &[&["selection"], &["directSelection", "groupSelection"], &["lasso", "enclosingLasso", "magicWand"]]),
+    ("Select", &[&["selection"], &["directSelection", "groupSelection"], &["lasso", "enclosingLasso", "polygonalLasso", "magicWand"]]),
     (
         "Shapes",
         &[
@@ -184,7 +184,15 @@ pub(crate) fn slots(app: &VectorcraftApp) -> Vec<(Option<&'static str>, Vec<&'st
 /// The slot a group of tools is in the rail's last-used memory: the index of its first tool in the
 /// catalog, which stays put while the user edits the toolbar.
 pub(crate) fn slot_id(first: &str) -> SlotId {
-    vectorcraft_tools::catalog::all_tools().position(|t| t.id == first).and_then(|i| SlotId::try_from(i).ok()).unwrap_or(SlotId::MAX)
+    static IDS: std::sync::OnceLock<std::collections::HashMap<&'static str, SlotId>> = std::sync::OnceLock::new();
+    let ids = IDS.get_or_init(|| {
+        let mut ids = std::collections::HashMap::new();
+        for (i, tool) in vectorcraft_tools::catalog::all_tools().enumerate() {
+            ids.entry(tool.id).or_insert_with(|| SlotId::try_from(i).unwrap_or(SlotId::MAX));
+        }
+        ids
+    });
+    ids.get(first).copied().unwrap_or(SlotId::MAX)
 }
 
 /// A rail tool that selects `id`: the tool's command in the catalog, which gives the button its name, its icon and
@@ -196,6 +204,8 @@ pub(crate) fn rail_tool(id: &str) -> RailTool<String> {
 /// The rail's slots for `slots`: a category's first slot carries its caption, and its last ends the
 /// group.
 pub(crate) fn rail_slots(slots: &[(Option<&'static str>, Vec<&'static str>)]) -> Vec<ToolSlot<String>> {
+    #[cfg(test)]
+    SLOT_BUILDS.with(|n| n.set(n.get() + slots.len()));
     slots
         .iter()
         .enumerate()
@@ -344,19 +354,54 @@ pub(crate) fn rail_view(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at:
     height
 }
 
+/// The tool groups a rail's slots are built from, with the language their captions are in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SlotSource {
+    /// A strip's slots hold one tool each.
+    strip: bool,
+    /// The UI language.
+    lang: crate::i18n::Lang,
+    /// Each slot's caption and tools.
+    groups: Vec<(Option<&'static str>, Vec<&'static str>)>,
+}
+
+impl SlotSource {
+    /// The rail's slots for these groups.
+    fn slots(&self) -> Vec<ToolSlot<String>> {
+        if !self.strip {
+            return rail_slots(&self.groups);
+        }
+        #[cfg(test)]
+        SLOT_BUILDS.with(|n| n.set(n.get() + self.groups.len()));
+        self.groups.iter().flat_map(|(_, tools)| tools).map(|tool| ToolSlot::new(slot_id(tool), vec![rail_tool(tool)])).collect()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many rail slots this thread has built.
+    pub(crate) static SLOT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What a rail reads across passes: its slots and the tools they showed last, each edited only when
-/// it changed, so a pass where neither changed reads neither.
+/// it changed, so a pass where neither changed reads neither. The slots are built again only when
+/// the groups they come from change.
 #[derive(Default)]
 pub(crate) struct RailModel {
+    source: Option<SlotSource>,
     slots: Tracked<Vec<ToolSlot<String>>>,
     last_used: Tracked<LastUsed<String>>,
 }
 
 impl RailModel {
-    /// Brings the model up to `slots` and `last_used`.
-    fn refresh(&mut self, slots: Vec<ToolSlot<String>>, last_used: LastUsed<String>) {
-        if *self.slots != slots {
-            self.slots.edit(|kept| *kept = slots);
+    /// Brings the model up to `source` and `last_used`.
+    fn refresh(&mut self, source: SlotSource, last_used: LastUsed<String>) {
+        if self.source.as_ref() != Some(&source) {
+            let slots = source.slots();
+            if *self.slots != slots {
+                self.slots.edit(|kept| *kept = slots);
+            }
+            self.source = Some(source);
         }
         if *self.last_used != last_used {
             self.last_used.edit(|kept| *kept = last_used);
@@ -366,21 +411,22 @@ impl RailModel {
 
 /// [`rail_view`] over `model`, the rail's own.
 fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, model: &mut RailModel) -> f32 {
-    let (slots, last_used) = match &owner {
-        Owner::Tools => (rail_slots(&slots(app)), app.ui.tools_last_used.clone()),
+    let lang = crate::i18n::current();
+    let (source, last_used) = match &owner {
+        Owner::Tools => (SlotSource { strip: false, lang, groups: slots(app) }, app.ui.tools_last_used.clone()),
         Owner::Toolbar(id) => {
             let Some(bar) = bar_of(&app.ui, *id) else { return 0.0 };
-            let groups: Vec<_> = groups_of(app, &owner).into_iter().map(|g| (None, g)).collect();
-            (rail_slots(&groups), bar.last_used.clone())
+            let groups = groups_of(app, &owner).into_iter().map(|g| (None, g)).collect();
+            (SlotSource { strip: false, lang, groups }, bar.last_used.clone())
         }
         // One slot per tool, so a strip has no flyouts. A group no longer in the toolbar draws
         // nothing; `keep_strips` closes its panel.
         Owner::Strip(parent, first) => {
-            let tools = strip_tools(app, parent, first);
-            (tools.iter().map(|tool| ToolSlot::new(slot_id(tool), vec![rail_tool(tool)])).collect(), Default::default())
+            let groups = vec![(None, strip_tools(app, parent, first))];
+            (SlotSource { strip: true, lang, groups }, Default::default())
         }
     };
-    model.refresh(slots, last_used);
+    model.refresh(source, last_used);
     let current = app.session.tool_id().to_string();
     // PLAN: the sheet's `Cards<'a> { app }` cannot be held beside the footer's `&mut app`; Cards copies the two prefs.
     let cards = card::Cards::new(app);
@@ -393,12 +439,14 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     let located = locate::wanted(&app.ui, &home);
     let holds = |tool: &str| model.slots.iter().any(|slot| slot.tools.iter().any(|t| t.id == tool));
     let reveal = matches!(at, GroupAt::Show(_)).then(|| locate::take_reveal(&mut app.ui, &home, holds)).flatten();
-    // The current tool in production's pressed fill, with no accent edge.
+    // The current tool in production's pressed fill, with no accent edge. A rail too short for its tools shows its
+    // scroll bar with the pointer away too, so the hidden tools can be found.
     let mut rail = ToolRail::new(tl!("Tools"), &model.slots, &current, &model.last_used)
         .opens(opens)
         .tips(&cards)
         .active_look(ActiveLook::Pressed)
-        .density(rail_density(app, &owner));
+        .density(rail_density(app, &owner))
+        .bar_at_rest();
     if let Some(tool) = &located {
         rail = rail.mark(tool);
     }
@@ -407,6 +455,10 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     }
     if app.session.prefs.tool_group_labels {
         rail = rail.captions();
+    }
+    // The Tools panel's controls under the tools scroll with them, so a short window shows more tools.
+    if tools_panel {
+        rail = rail.footer_scrolls();
     }
     if own_bar {
         rail = rail.tear_off().edit_toolbar(tl!("Edit Toolbar"));
@@ -599,7 +651,9 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         let entries: Vec<Entry<&'static str>> = choices.iter().map(|&(value, name)| Entry::new(value, tl!(name))).collect();
         let current = opts[key].as_str().and_then(|v| choices.iter().find(|(value, _)| *value == v)).map(|(value, _)| *value);
         let picked = Field::new(tl!(label))
-            .show(ui, |ui, _| Select::new(tl!(label), Bind::given(current.map_or(Mixed::Mixed, Mixed::Same)), &entries).show(ui).value().copied())
+            .show(ui, |ui, _| {
+                Select::new(tl!(label), Bind::given(current.map_or(Mixed::Mixed, Mixed::Same)), &entries).show(ui).events.committed().copied()
+            })
             .inner
             .flatten();
         if let Some(value) = picked {
@@ -645,7 +699,7 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let label = |v: f64| crate::i18n::fmt(tl!("{n} ppi"), &[("n", &format!("{}", (v * 100.0).round() / 100.0))]);
     let choices: Vec<Entry<f64>> = PPI_CHOICES.iter().map(|&v| Entry::new(v, label(v)).enabled(v <= max + 1e-6)).collect();
     Field::new(tl!("PPI")).show(ui, |ui, _| {
-        if let Some(v) = Select::new(tl!("PPI"), Bind::given(ppi), &choices).placeholder(label(ppi)).show(ui).value().copied() {
+        if let Some(v) = Select::new(tl!("PPI"), Bind::given(ppi), &choices).placeholder(label(ppi)).show(ui).events.committed().copied() {
             edits.push(("ppi", json!(v)));
         }
         // An image's own resolution above the limit (a linked image's, or one past 2400 ppi) still
@@ -718,7 +772,8 @@ fn quad_bounds(quad: &[Point; 4]) -> vectorcraft_geom::Rect {
 /// The Fill/Stroke proxy, Color/Gradient/None, the drawing modes and screen mode under the rail's
 /// tools: in two columns the three drawing modes show, in one only the current one, which cycles
 /// them. A row the rail is too narrow for goes on in the next line. The All Tools drawer's Show
-/// section hides any of them.
+/// section hides any of them. The rail draws the rule that parts them from the tools, and they scroll with the tools
+/// in a short rail.
 fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     let two = footer.columns > 1;
     let show = app.ui.toolbar_show;
@@ -734,7 +789,8 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
         ];
         let fallback = crate::panels::srgba(&app.session.last_solid);
         let mut clicked = None;
-        Row::new().wrap(true).show(ui, |ui, _| {
+        // A tight gap apart, as the drawing modes, so the three share one line in a one-column rail.
+        Row::new().gap(Gap::Tight).wrap(true).show(ui, |ui, _| {
             for (label, cmd, paint) in &chips {
                 let shown = Mixed::Same(well_paint(paint, &|_| None));
                 let out =
