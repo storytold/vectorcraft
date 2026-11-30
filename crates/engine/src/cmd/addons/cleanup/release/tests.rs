@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, LiveShape, Node, NodeId, NodeKind};
 
 use crate::Session;
 
@@ -210,6 +210,37 @@ fn release_all_splits_paths_of_several_subpaths() {
     assert!(left.iter().all(|id| plain(&s, *id)));
     assert_eq!(selected(&s), left);
     assert_eq!(node(&s, left[1]).unwrap().appearance, node(&s, a).unwrap().appearance, "each part keeps the path's paint");
+}
+
+#[test]
+fn release_all_keeps_a_path_of_several_subpaths_with_live_corners_whole() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0);
+    let b = rect(&mut s, 40.0, 10.0);
+    let plain_path = rect(&mut s, 80.0, 10.0);
+    let second = node(&s, b).unwrap().path_data().unwrap().subpaths[0].clone();
+    for id in [a, plain_path] {
+        let second = second.clone();
+        change(&mut s, id, |n| {
+            if let NodeKind::Path { path, live, .. } = &mut n.kind {
+                path.subpaths.push(second);
+                *live = None;
+            }
+        });
+    }
+    change(&mut s, a, |n| {
+        if let NodeKind::Path { path, live, .. } = &mut n.kind {
+            let base = path.clone();
+            *live = Some(Box::new(LiveShape::Path { base, radii: vec![4.0], kinds: vec![], radii_relative: false }));
+        }
+    });
+    s.edit("t", |d, _| Ok(d.remove_many(&[b])?)).unwrap();
+    select(&mut s, &[a, plain_path]);
+    let r = s.execute(C, &json!({})).unwrap();
+    assert_eq!(counts(&r), (0, 0, 1), "only the plain path is split: {r}");
+    let kept = node(&s, a).unwrap();
+    assert!(matches!(kept.kind, NodeKind::Path { live: Some(_), ref path, .. } if path.subpaths.len() == 2), "Live Corners stay");
+    assert_eq!(layer(&s, 0).len(), 3);
 }
 
 #[test]

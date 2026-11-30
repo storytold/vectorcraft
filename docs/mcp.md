@@ -16590,8 +16590,8 @@ clipping paths stay as plain paths), and `compoundPaths` turns compound paths, a
 path per subpath. Each is true by default, and at least one must be true. Layers stay. Objects keep the opacity of
 the groups and compound paths they were in, and the paths of a compound path take its paint. Objects with an opacity
 mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups,
-Image Trace objects, blends, envelopes and other live objects stay whole, and the clipping path of a clipping group or
-layer that stays is left as it is, also when it is selected or named itself. From the selection or the document, locked and hidden objects
+Image Trace objects, paths with Live Corners, blends, envelopes and other live objects stay whole, and the clipping
+path of a clipping group or layer that stays is left as it is, also when it is selected or named itself. From the selection or the document, locked and hidden objects
 and objects on a locked artboard stay whole. With `ids`, the locked and hidden containers it names, or that are in what
 it names, are taken apart too and their objects become locked or hidden as the containers were, but containers on a
 locked artboard stay whole. The selection keeps what it held, with each object taken apart replaced by the objects

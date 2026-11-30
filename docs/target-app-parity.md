@@ -2998,9 +2998,10 @@ alike in being hidden and in being locked, and the objects of a group Deep Ungro
 state. Tests: `simplify_named_locked_and_hidden_paths`, `deep_ungroup_named_locked_and_hidden_groups` and
 `rejoin_named_locked_and_hidden_pieces` in `cmd::addons::cleanup::tests`.
 
-Release All Containers… (`addon.cleanup.releaseAll`) takes apart every group, clipping group and compound path in the
-selection, the objects named or the whole document, at every level of nesting, as one undo step; layers stay and stop
-clipping, and paths of several subpaths split into one path per subpath. Its dialog previews on the canvas and picks
+Release All Containers… (`addon.cleanup.releaseAll`) takes apart the groups, clipping groups and compound paths of the
+kinds asked for in the selection, the objects named or the whole document, at every level of nesting, as one undo step;
+layers stay, and stop clipping when clipping groups are released; paths of several subpaths split into one path per
+subpath. Objects with an opacity mask, live objects and paths with Live Corners stay whole. Its dialog previews on the canvas and picks
 where to release and which kinds (VectorCraft's own tool). Tests: `cmd::addons::cleanup::release::tests` in
 `vectorcraft-engine` and `addons::cleanup::release::tests` in `vectorcraft-ui-egui`.
 
