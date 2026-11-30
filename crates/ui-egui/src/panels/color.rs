@@ -314,14 +314,14 @@ fn target(app: &VectorcraftApp, ui: &Ui) -> Target {
     target_with(app, super::active_mixed(app, ui.ctx()))
 }
 
-/// Whether the active proxy is "?", read from the session (the panel reads its per-frame cache).
+/// Whether the active proxy is "?", from the proxies' cache ([`super::mixed_paints_now`]).
 fn mixed_now(app: &VectorcraftApp) -> bool {
-    let (fill, stroke) = app.session.proxy_mixed();
+    let (fill, stroke) = super::mixed_paints_now(app);
     if app.session.fill_active { fill } else { stroke }
 }
 
 /// [`target`] with `mixed` for a "?" active proxy: the panel reads it from its per-frame cache,
-/// `ui.colorPanel` from the session.
+/// `ui.colorPanel` and the panel menus through [`mixed_now`].
 fn target_with(app: &VectorcraftApp, mixed: bool) -> Target {
     if mixed {
         return Target::Paint(None, None);
@@ -440,7 +440,7 @@ pub(crate) fn apply_output(app: &mut VectorcraftApp, out: &ColorPanelOutput) {
     apply_with(app, &tgt, out);
 }
 
-/// [`target`] with the session's "?" state, for callers without the panel's pass.
+/// [`target`] with the "?" state of [`mixed_now`], for callers without the panel's pass.
 pub(crate) fn target_now(app: &VectorcraftApp) -> Target {
     target_with(app, mixed_now(app))
 }
@@ -616,8 +616,9 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 /// The checks, titles and enabled states of [`menu_rows`]: the mode the panel shows is checked, and
 /// the rows that need a colour are off without one.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
-    let tgt = target_now(app);
-    let has_color = tgt.color().is_some() || mixed_now(app);
+    let mixed = mixed_now(app);
+    let tgt = target_with(app, mixed);
+    let has_color = tgt.color().is_some() || mixed;
     for (command, state) in ColorPanelMenu::states(LAYOUT, &app.ui.color_panel, &shown(app, &tgt), has_color) {
         let state = if command == ColorPanelCommand::NewSwatch && !crate::menus::enabled(app, "swatch.new") { state.enabled(false) } else { state };
         states.set(command, state);

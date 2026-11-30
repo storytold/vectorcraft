@@ -104,6 +104,7 @@ vectorcraft-testkit = { workspace = true }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
+vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 wat = { workspace = true }
 
 [build-dependencies]

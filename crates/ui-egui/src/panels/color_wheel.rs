@@ -618,14 +618,15 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 /// without a solid color, and CSS oklch() also while the active document's RGB space is not sRGB.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let srgb = cms::active().rgb_is_srgb();
-    for item in items(&app.ui.color_wheel, srgb, target_now(app).color()) {
+    let color = target_now(app).color();
+    for item in items(&app.ui.color_wheel, srgb, color) {
         let mut state = CommandState::new().title(item.label).enabled(item.enabled).checked(item.checked);
         if let Some(hint) = item.hint {
             state = state.hint(hint);
         }
         states.set(CommandRef::new(row_id(&item.id)), state);
     }
-    let has_color = target_now(app).color().is_some();
+    let has_color = color.is_some();
     for (notation, label) in copy_notations() {
         let oklch = notation == "oklch";
         let mut state = CommandState::new().title(label.to_string()).enabled(has_color && (srgb || !oklch));
