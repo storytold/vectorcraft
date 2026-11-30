@@ -98,8 +98,8 @@ const INSIDE: &[(&str, &str)] = &[
         "Application.prototype.",
         "activeDocument activeDocument= beep beep= constructor coordinateSystem coordinateSystem= documents doScript \
          executeMenuCommand getIsFileOpen loadAction loadAction= open PPDFileList printPresetsList printerList printerList= \
-         redo redraw selection selection= textFonts toString typename undo unloadAction unloadAction= userInteractionLevel \
-         userInteractionLevel=",
+         redo redraw selection selection= selectTool textFonts toString typename undo unloadAction unloadAction= \
+         userInteractionLevel userInteractionLevel=",
     ),
     ("DocumentPreset.", "prototype"),
     (
