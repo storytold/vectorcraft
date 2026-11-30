@@ -394,32 +394,34 @@ impl Session {
         // A change the command made to the new-art paints stays when the next preview or a cancel
         // puts back the paints the interaction began with (the Live Paint Bucket's colors); the
         // parts it left alone keep the interaction's. The pattern lists every field, so a field
-        // added to `PaintDefaults` does not compile until it is handled here.
+        // added to `PaintDefaults` does not compile until it is handled here. The paints a preview
+        // took its new-art paints over from take the change as well.
         let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, inherited } = &self.paint;
-        let start = &mut it.paint;
-        if *fill != paint.fill {
-            start.fill.clone_from(fill);
-        }
-        if *stroke != paint.stroke {
-            start.stroke.clone_from(stroke);
-        }
-        if *stroke_width != paint.stroke_width {
-            start.stroke_width = *stroke_width;
-        }
-        if *appearance != paint.appearance {
-            start.appearance.clone_from(appearance);
-        }
-        if *opacity != paint.opacity {
-            start.opacity = *opacity;
-        }
-        if *blend != paint.blend {
-            start.blend = *blend;
-        }
-        if *style != paint.style {
-            start.style.clone_from(style);
-        }
-        if *inherited != paint.inherited {
-            start.inherited = *inherited;
+        for start in std::iter::once(&mut it.paint).chain(it.inherited_preview_paint.as_mut()) {
+            if *fill != paint.fill {
+                start.fill.clone_from(fill);
+            }
+            if *stroke != paint.stroke {
+                start.stroke.clone_from(stroke);
+            }
+            if *stroke_width != paint.stroke_width {
+                start.stroke_width = *stroke_width;
+            }
+            if *appearance != paint.appearance {
+                start.appearance.clone_from(appearance);
+            }
+            if *opacity != paint.opacity {
+                start.opacity = *opacity;
+            }
+            if *blend != paint.blend {
+                start.blend = *blend;
+            }
+            if *style != paint.style {
+                start.style.clone_from(style);
+            }
+            if *inherited != paint.inherited {
+                start.inherited = *inherited;
+            }
         }
         let active = self.active().is_some_and(|d| d.uid == uid);
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
@@ -550,7 +552,7 @@ impl Session {
             paint,
             used_defaults_only: false,
             preserve_paint_on_cancel: false,
-            inherited_preview_paint: false,
+            inherited_preview_paint: None,
             preview_paint: None,
             color_mode_paints: None,
             tool_paints: false,
@@ -580,7 +582,7 @@ impl Session {
         // `defaultsOnly: true`, and one after it.
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
         let new_art_basic = self.prefs.new_art_basic;
-        let (paint, restore_paint) = {
+        let (paint, restore_paint, inherited) = {
             let menu = self.menu.clone();
             let st = self.doc_mut()?;
             let Some(it) = &mut st.interaction else { return Err(EngineError::Other("no interaction in progress".into())) };
@@ -602,10 +604,11 @@ impl Session {
                 || it.used_defaults_only
                 || it.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
                 || it.color_mode_paints.is_some()
-                || it.inherited_preview_paint
                 || (!new_art_basic && it.selection.is_empty() && it.preview.is_some() && cmd.starts_with("paint."));
             let paint = it.paint.clone();
-            it.inherited_preview_paint = false;
+            // A preview that took the new-art paints from the art it drew puts back the paints it
+            // started from, which an earlier paint preview may have set.
+            let inherited = it.inherited_preview_paint.take();
             it.preview_paint = None;
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
@@ -622,10 +625,12 @@ impl Session {
             // undone with it.
             st.restore_isolation(isolation, &undone);
             cmd::globaledit::follow_history(st);
-            (paint, restore_paint)
+            (paint, restore_paint, inherited)
         };
         if restore_paint {
             self.paint = paint.clone();
+        } else if let Some(before) = &inherited {
+            self.paint.clone_from(before);
         }
         self.pending_paint = None;
         // The previous preview's Assign Profile is undone with it.
@@ -651,6 +656,10 @@ impl Session {
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
             it.preview = r.is_ok().then(|| (cmd.to_string(), params));
+            // After a failed preview a cancel still puts back the paints the interaction began with.
+            if r.is_err() && !restore_paint && it.inherited_preview_paint.is_none() {
+                it.inherited_preview_paint.clone_from(&inherited);
+            }
             if it.color_mode_paints.is_some() {
                 it.preview_paint = batch_paint.clone();
             }
@@ -677,6 +686,15 @@ impl Session {
         self.decoded_images.empty();
         self.put_back_interaction();
         if let Some(paint) = self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.preview_paint.clone()) {
+            self.paint = paint;
+        }
+        // A failed last preview leaves nothing to commit, so the paints an earlier preview set go too.
+        if let Some(paint) = self
+            .active()
+            .and_then(|st| st.interaction.as_ref())
+            .filter(|it| it.preview.is_none() && it.inherited_preview_paint.is_some())
+            .map(|it| it.paint.clone())
+        {
             self.paint = paint;
         }
         self.remember_pending_paint();
@@ -788,7 +806,7 @@ impl Session {
                     || it.preserve_paint_on_cancel
                     || it.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
                     || it.color_mode_paints.is_some()
-                    || it.inherited_preview_paint
+                    || it.inherited_preview_paint.is_some()
                     || (!self.prefs.new_art_basic && it.preview.is_some() && it.selection.is_empty())
             })
             .map(|it| it.paint.clone())

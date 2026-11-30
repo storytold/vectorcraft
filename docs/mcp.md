@@ -17528,7 +17528,8 @@ The desktop app's Flood Fill Artboards… dialog picks the active artboard or al
 current fill or a color, and the layer, and previews on the canvas. The dialog disables OK for an empty or overlong
 trimmed layer name, a destination layer that holds a clipping mask, or Current Fill when there is no current fill.
 Color opens on the current fill's color; for an RGB current fill, while that color is left unchanged, the dialog sends
-the fill's own working RGB components, also those outside the sRGB gamut.
+the fill's own working RGB components, also those outside the sRGB gamut, with `keepModel: true`, so the fill stays RGB
+in a CMYK document.
 → `{ids: [rectangle id…], layer, created}`
 
 ```json

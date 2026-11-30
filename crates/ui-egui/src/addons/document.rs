@@ -88,11 +88,17 @@ fn flood_params(fields: &DialogFields) -> Value {
     if fields.text("fill") == Some("color") {
         let picked = fields.color("color").unwrap_or(GRAY);
         // The opening fill, while its shown color is unchanged, keeps its own working components, also
-        // those outside the displayable sRGB range.
+        // those outside the displayable sRGB range, and stays RGB in a CMYK document.
         let start = (fields.color("startShown") == Some(picked))
             .then(|| fields.text("startColor").and_then(|t| serde_json::from_str::<Value>(t).ok()))
             .flatten();
-        p["color"] = start.unwrap_or_else(|| working_rgb(picked));
+        match start {
+            Some(start) => {
+                p["color"] = start;
+                p["keepModel"] = json!(true);
+            }
+            None => p["color"] = working_rgb(picked),
+        }
     }
     p["layer"] = json!(fields.text("layer").unwrap_or(FLOOD_LAYER));
     p

@@ -23,8 +23,9 @@ pub struct Interaction {
     /// A Flood Fill Artboards preview ran: a cancel puts `paint` back and does not take the
     /// selection's appearance as the new-art paints.
     pub(crate) preserve_paint_on_cancel: bool,
-    /// The preview inherited new-art paints from a selection absent at interaction start.
-    pub(crate) inherited_preview_paint: bool,
+    /// The preview inherited new-art paints from a selection absent at interaction start: the
+    /// new-art paints from before that, which the next preview starts from.
+    pub(crate) inherited_preview_paint: Option<vectorcraft_tools::PaintDefaults>,
     /// An accepted batch preview uses these final paints after changing the document color mode.
     pub(crate) preview_paint: Option<vectorcraft_tools::PaintDefaults>,
     /// Conversion of new-art paints waits until a color-mode preview is accepted.

@@ -379,6 +379,26 @@ fn flood_fill_color_keeps_an_out_of_srgb_current_fill() {
     });
 }
 
+/// In a CMYK document, an RGB current fill kept by picking Color without editing it stays RGB.
+#[test]
+fn flood_fill_color_keeps_an_rgb_current_fill_in_a_cmyk_document() {
+    use vectorcraft_color::Color;
+    let mut app = boards();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.setFill", json!({"color": [0.6, 0.5, 0.4], "keepModel": true})).unwrap();
+    click(&mut app, "Flood Fill Artboards…");
+    let id = host::dialog_id(&app);
+    host::set(&app, id, "fill", json!("color"));
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    let art = bottom_art(&app);
+    assert_eq!(art.len(), 1);
+    let Some(Color::Rgb { r, g, b }) = art[0].1.color() else { panic!("an RGB fill: {:?}", art[0].1) };
+    for (got, want) in [(r, 0.6), (g, 0.5), (b, 0.4)] {
+        assert!((got - want).abs() < 1e-3, "{:?} is the current fill [0.6, 0.5, 0.4]", [r, g, b]);
+    }
+}
+
 #[test]
 fn flood_fill_layer_name_limit_counts_characters_after_trimming() {
     let mut app = boards();

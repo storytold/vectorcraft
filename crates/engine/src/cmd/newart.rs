@@ -236,10 +236,12 @@ impl Session {
             return;
         }
         if self.previewing
-            && let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
-            && it.selection.is_empty()
+            && self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.selection.is_empty() && it.inherited_preview_paint.is_none())
         {
-            it.inherited_preview_paint = true;
+            let before = self.paint.clone();
+            if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+                it.inherited_preview_paint = Some(before);
+            }
         }
         let NewArtSource { appearance, opacity, blend, style, .. } = source;
         let kept_fill = fill.then(|| self.paint.fill.clone());

@@ -644,6 +644,67 @@ fn flood_fill_previews_without_color_use_the_fill_the_interaction_began_with() {
     assert_eq!(fill, red, "the fill the interaction began with, not the previewed color");
 }
 
+/// With New Art Has Basic Appearance off and nothing selected, rectangle previews that follow a fill
+/// preview each draw with that preview's fill, not the fill the interaction began with.
+#[test]
+fn rectangle_previews_after_a_fill_preview_keep_its_fill() {
+    let mut s = boards();
+    s.prefs.new_art_basic = false;
+    s.execute("select.none", &json!({})).unwrap();
+    let red = s.paint.fill.clone();
+    s.begin_interaction("Rectangle").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+    let blue = s.paint.fill.clone();
+    assert_ne!(blue, red);
+    for n in 0..2 {
+        let r = s.preview("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let id = NodeId(r["id"].as_u64().unwrap());
+        let fill = s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint();
+        assert_eq!(fill, blue, "rectangle preview {n} draws with the previewed fill");
+    }
+    s.commit_interaction().unwrap();
+}
+
+/// A cancel or a commit after a fill preview, a rectangle preview and a failed rectangle preview
+/// puts back the fill the interaction began with.
+#[test]
+fn cancel_or_commit_after_a_failed_rectangle_preview_restores_the_starting_fill() {
+    for commit in [false, true] {
+        let mut s = boards();
+        s.prefs.new_art_basic = false;
+        s.execute("select.none", &json!({})).unwrap();
+        let before = s.paint.clone();
+        s.begin_interaction("Rectangle").unwrap();
+        s.preview("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+        s.preview("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        assert!(s.preview("shape.rectangle", &json!({"x": 10, "y": 10, "width": "wide", "height": 20})).is_err());
+        if commit {
+            s.commit_interaction().unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        assert_eq!(s.paint, before, "commit {commit}");
+    }
+}
+
+/// A failed fill preview after a fill preview and a rectangle preview leaves the starting fill for
+/// the next rectangle preview.
+#[test]
+fn rectangle_preview_after_a_failed_fill_preview_uses_the_starting_fill() {
+    let mut s = boards();
+    s.prefs.new_art_basic = false;
+    s.execute("select.none", &json!({})).unwrap();
+    let red = s.paint.fill.clone();
+    s.begin_interaction("Rectangle").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+    s.preview("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    assert!(s.preview("paint.setFill", &json!({"color": "not a color"})).is_err());
+    let r = s.preview("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint(), red);
+    s.cancel_interaction().unwrap();
+}
+
 #[test]
 fn paint_swap_previews_from_an_empty_selection_commit_one_swap() {
     let mut s = boards();
