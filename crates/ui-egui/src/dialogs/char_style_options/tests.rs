@@ -1007,6 +1007,46 @@ fn color_and_features_preview_cancel_commit_and_new_style() {
     assert!(t.runs.iter().all(|r| r.style.style_name.as_deref() == Some("Body")));
 }
 
+/// Character Color's Fill and Stroke: a paint highlighted with the arrow keys changes no field and leaves the
+/// document as it was, Escape closes the list with the dialog open and nothing changed, and Enter sets the paint.
+#[test]
+fn a_highlighted_character_color_paint_applies_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    for (name, key) in [("Fill", "fill"), ("Stroke", "stroke")] {
+        let mut app = app();
+        styled(&mut app, json!({"size": 24.0}), "Text");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app(), "Body");
+        set::<Existing>(&panel.app(), "tab", json!("color"));
+        panel.frame();
+        panel.frame();
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            (fields::<Existing>(&app), app.session.doc().unwrap().doc.clone())
+        };
+        let before = state(&panel);
+        panel.click_role(name, Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "a highlighted {name} paint changes nothing");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open::<Existing>(&panel.app()), "Escape closes the {name} list, not the dialog");
+        assert_eq!(state(&panel), before, "Escape leaves {name} as it was");
+        panel.click_role(name, Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open::<Existing>(&panel.app()), "Enter in the {name} list keeps the dialog open");
+        assert_ne!(state(&panel).0[key], before.0[key], "Enter sets the {name} paint");
+    }
+}
+
 /// A size or leading below the minimum is refused by OK and runs no preview.
 #[test]
 fn size_and_leading_below_minimum_do_not_preview_or_commit() {
@@ -1037,6 +1077,38 @@ fn new_character_style_refuses_size_and_leading_errors_at_ok() {
         assert!(is_open::<Fresh>(&app), "{key} dialog stays open");
         assert_eq!(app.session.doc().unwrap().doc.char_styles.len(), styles, "{key} style count");
     }
+}
+
+/// Character Style Options and New Character Style opened on a tab other than General still show that tab after
+/// their first frames, which measure the dialog before its body runs.
+#[test]
+fn a_style_dialog_opened_on_a_later_tab_keeps_it_through_its_first_frames() {
+    use egui::{Pos2, RawInput, Rect, vec2};
+
+    let mut app = app();
+    app.run("charStyle.new", json!({"name": "Body", "attrs": {}})).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
+    let mut time = 0.0;
+    let mut frame = |app: &mut VectorcraftApp| {
+        time += 0.25;
+        crate::testing::app_frame(app, &ctx, RawInput { time: Some(time), screen_rect: Some(screen), ..Default::default() });
+    };
+    frame(&mut app);
+    open(&mut app, "Body");
+    set::<Existing>(&app, "tab", json!("advanced"));
+    for _ in 0..5 {
+        frame(&mut app);
+    }
+    assert_eq!(fields::<Existing>(&app)["tab"], json!("advanced"), "Character Style Options left Advanced Character Formats");
+    cancel::<Existing>(&mut app);
+
+    app.run("ui.newCharStyle", json!({})).unwrap();
+    set::<Fresh>(&app, "tab", json!("color"));
+    for _ in 0..5 {
+        frame(&mut app);
+    }
+    assert_eq!(fields::<Fresh>(&app)["tab"], json!("color"), "New Character Style left Character Color");
 }
 
 #[test]

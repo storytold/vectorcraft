@@ -601,6 +601,35 @@ fn a_lower_heap_limit_applies_to_what_is_already_live() {
 }
 
 #[test]
+fn each_arguments_objects_name_map_counts_toward_the_heap() {
+    let mut realm = Realm::new();
+    realm.run("function f() { return arguments; }").unwrap();
+    // The growth from 100 objects to 200, each with its elements deleted, so the script's own code
+    // and strings cancel out and only the map of argument names stays.
+    let mut per_hundred = |len: usize| {
+        let mut grown = |count: usize| {
+            realm.run("var kept = []; var a = null;").unwrap();
+            let before = realm.collect_garbage();
+            let src = format!(
+                "var args = []; for (var j = 0; j < {len}; j++) args[j] = 0; \
+                 for (var i = 0; i < {count}; i++) {{ var a = f.apply(null, args); \
+                 for (var j = 0; j < {len}; j++) delete a[j]; kept.push(a); }} args = null;"
+            );
+            realm.run(&src).unwrap();
+            realm.collect_garbage() - before
+        };
+        grown(200) - grown(100)
+    };
+    // The first runs also leave bindings and names the later ones reuse.
+    per_hundred(1);
+    let short = per_hundred(1);
+    let long = per_hundred(65);
+    // The longer runs also keep up to a property's worth more per object besides the names.
+    let names = 100 * 64 * crate::heap::ARG_NAME_BYTES;
+    assert!((names..names + 100 * crate::heap::PROP_BYTES).contains(&(long - short)), "{} of {names}", long - short);
+}
+
+#[test]
 fn apply_keeps_its_arguments_alive_while_a_native_function_runs() {
     // The first argument's toString makes 20,000 objects, more than a 1 MiB heap holds, so a
     // collection runs before it returns. The second argument is reachable only from the list
@@ -1011,11 +1040,15 @@ fn code(ops: Vec<Op>) -> Code {
         arrow: false,
         uses_this: false,
         param_init: false,
+        class_ctor: false,
+        derived: false,
+        uses_new_target: false,
         pattern_names: Vec::new(),
         es2015: false,
         own_name: None,
         method: false,
         generator: false,
+        supers: crate::parser::SuperRules::default(),
     }
 }
 

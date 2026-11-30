@@ -173,7 +173,15 @@ fn east_asian_hidden(app: &VectorcraftApp, id: &str) -> bool {
 /// another stands in for ([`swapped_out`]) or an East Asian item with those options hidden
 /// ([`east_asian_hidden`]).
 pub fn shown_state(app: &VectorcraftApp, id: &str, p: &Value) -> Option<(bool, Option<bool>)> {
-    let en = enabled(app, id) && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p));
+    shown_state_with(app, id, p, &why_off(app, id))
+}
+
+/// [`shown_state`] from `why`, what [`why_off`] answered for `id`: a caller that also writes the reason a dimmed row
+/// gives runs the command's check once.
+pub(crate) fn shown_state_with(app: &VectorcraftApp, id: &str, p: &Value, why: &Option<Option<String>>) -> Option<(bool, Option<bool>)> {
+    let en = why.is_none()
+        && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
+        && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
     if (!en && hidden_when_disabled(id)) || swapped_out(app, id) || east_asian_hidden(app, id) {
         return None;
     }
@@ -250,11 +258,19 @@ pub fn enabled(app: &VectorcraftApp, id: &str) -> bool {
     why_off(app, id).is_none()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The ids [`why_off`] was asked about on this thread, in order.
+    pub(crate) static WHY_OFF_ASKED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Why command `id` can't run now ([`enabled`]): `None` while it can, else `Some` with the
 /// engine's reason when the engine's check of an engine command fails, and with the reason of
 /// [`crate::panels::align::why_off`] for an Align panel button. The engine's check runs at most
 /// once.
 pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> {
+    #[cfg(test)]
+    WHY_OFF_ASKED.with_borrow_mut(|asked| asked.push(id.to_string()));
     if waits_for_ime(app, id) {
         return Some(None);
     }
@@ -403,6 +419,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         "view.guides" | "view.grid" => !app.ui.view.trim_view,
         "view.refreshMonitorProfile" => app.session.prefs.monitor_profile_display && app.display_profile.has_reader(),
         "plugin.dialog" => app.session.active().is_some(),
+        crate::dialogs::plugin::EDIT_COMMAND => crate::dialogs::plugin::one_generated_selected(app),
         // A filter may take no objects and add new ones, so no selection is needed.
         crate::dialogs::plugin::APPLY_LAST | crate::dialogs::plugin::LAST => {
             app.session.active().is_some() && crate::dialogs::plugin::last_filter(app).is_some()
