@@ -3292,13 +3292,6 @@ struct StyleFace {
 /// The Style field of the settled bar. `textures` holds the textures the frames uploaded since the fixture began
 /// recording; the uploads of these frames are applied to it.
 fn style_face(bar: &mut Shown, textures: &mut std::collections::HashMap<egui::TextureId, egui::ColorImage>) -> StyleFace {
-    fn flat(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
-        if let egui::Shape::Vec(shapes) = shape {
-            shapes.into_iter().for_each(|s| flat(s, out));
-        } else {
-            out.push(shape);
-        }
-    }
     let field = bar.settle().named("Graphic Styles").rect;
     let mut paint = bar.fixture.take_paint().expect("the fixture records what it paints");
     for (id, delta) in paint.textures_delta.set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |delta| (id, delta))) {
@@ -3320,10 +3313,7 @@ fn style_face(bar: &mut Shown, textures: &mut std::collections::HashMap<egui::Te
     }
     // The uploads are applied to `textures`, not to a renderer.
     paint.textures_delta.clear();
-    let mut shapes = Vec::new();
-    for clipped in std::mem::take(&mut paint.shapes) {
-        flat(clipped.shape, &mut shapes);
-    }
+    let shapes = crate::tests_labels::flat_painted_shapes(&paint.shapes);
     let mut face = StyleFace { field, pictures: Vec::new(), fills: Vec::new() };
     for shape in shapes {
         match shape {
