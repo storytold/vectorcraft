@@ -99,7 +99,7 @@ pub(crate) fn canvas_id(win: Win) -> egui::Id {
 
 /// Paint the current window's document canvas, or the Home screen, or an empty window.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    split::suspend(app,ui.ctx());
+    split::suspend(app, ui.ctx());
     // A press in the frame that ends a stale pick is the pick's, not the restored tool's, whichever of the frame's
     // passes the tool host gives it in.
     let ended = crate::panels::image_trace::refresh_ignore_sampler(app);
@@ -287,7 +287,9 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: O
     let live = kind == BodyKind::Live;
     let presenting = app.ui.screen_mode == 3;
     let background = space.background();
-    if live { split::control(app,ui,space,win); }
+    if live {
+        split::control(app, ui, space, win);
+    }
     let mut out = Body {
         context_at: artboards::show(app, ui, space, win, kind).map(|p| space.view.to_screen(p)),
         context_key: background.context.is_none() && background.context_key,
@@ -348,7 +350,11 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: O
     paint_into(ui, marks, |ui| selection::show(app, ui, space, win, kind));
     paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
     drops::show(app, ui, win, kind);
-    if live && split::enabled(app) { split::draw_art(app,ui,space); } else { raster::picture(app, ui, space, win, kind); }
+    if live && split::enabled(app) {
+        split::draw_art(app, ui, space);
+    } else {
+        raster::picture(app, ui, space, win, kind);
+    }
     out
 }
 
@@ -382,7 +388,7 @@ fn find_shown_tool(app: &mut VectorcraftApp, ctx: &egui::Context, space: &Canvas
     let held = held_mods(ctx);
     let named = app.session.shown_tool_id(&held);
     let at = ctx.input(|i| i.pointer.hover_pos()).filter(|p| space.view.rect.contains(*p)).map(|p| space.view.to_doc(p));
-    let view = split::view_at(app,ctx,ctx.input(|i|i.pointer.hover_pos()));
+    let view = split::view_at(app, ctx, ctx.input(|i| i.pointer.hover_pos()));
     app.session.hover_tool_at(at, &held, view);
     // The status bar and the help bar are drawn before the canvas: when the tool they name changes with this
     // frame's pointer, they are drawn again.
@@ -397,8 +403,9 @@ fn grids(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, win: Win) {
     if let Some((grid, in_back)) = app.session.documents().get(win.0).and_then(|st| grid::document_grid(app, st)) {
         let _ = if in_back { grid.picture() } else { grid }.show_at(ui, space.view.rect);
     }
-    if split::enabled(app) { split::pixel_grids(app,ui,space,win); }
-    else if let Some(grid) = grid::pixel_grid(app, app.print_ppi_of(Some(win))) {
+    if split::enabled(app) {
+        split::pixel_grids(app, ui, space, win);
+    } else if let Some(grid) = grid::pixel_grid(app, app.print_ppi_of(Some(win))) {
         let _ = grid.show_at(ui, space.view.rect);
     }
 }

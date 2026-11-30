@@ -308,12 +308,14 @@ impl SplitCache {
         if sequence <= self.shown_sequence || !self.context.as_ref().is_some_and(|current| current.same_context(&request.identity)) {
             return;
         }
-        if request.identity.keys.iter().any(|key|key.color != super::raster::color_key()) || placed_changed(
-            &request.jobs[0].doc,
-            request.placed_generation,
-            vectorcraft_render::placed_document::generation(),
-            vectorcraft_render::placed_document::made_between,
-        ) {
+        if request.identity.keys.iter().any(|key| key.color != super::raster::color_key())
+            || placed_changed(
+                &request.jobs[0].doc,
+                request.placed_generation,
+                vectorcraft_render::placed_document::generation(),
+                vectorcraft_render::placed_document::made_between,
+            )
+        {
             // Neither side is uploaded. Keep the last coherent pair and ask for a fresh request.
             ctx.request_repaint();
             return;

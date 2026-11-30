@@ -2,11 +2,15 @@
 // Integration assertions may panic. No graphics device or host window is opened.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::HashMap;
-use std::{cell::RefCell,rc::Rc,ops::{Deref,DerefMut}};
 use craft::behavior::CanvasView;
-use craft::ui::{testing::Fixture,runtime::frame::take_output};
+use craft::ui::{runtime::frame::take_output, testing::Fixture};
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
+use std::{
+    cell::RefCell,
+    ops::{Deref, DerefMut},
+    rc::Rc,
+};
 
 use egui::{Color32, ColorImage, Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, TextureId, pos2, vec2};
 use serde_json::{Value, json};
@@ -230,8 +234,17 @@ impl Uploads {
 }
 
 struct AppSlot(Option<VectorcraftApp>);
-impl Deref for AppSlot {type Target=VectorcraftApp;fn deref(&self)->&Self::Target {self.0.as_ref().expect("app is outside its frame")}}
-impl DerefMut for AppSlot {fn deref_mut(&mut self)->&mut Self::Target {self.0.as_mut().expect("app is outside its frame")}}
+impl Deref for AppSlot {
+    type Target = VectorcraftApp;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("app is outside its frame")
+    }
+}
+impl DerefMut for AppSlot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("app is outside its frame")
+    }
+}
 
 struct Scene {
     app: AppSlot,
@@ -277,37 +290,50 @@ impl Scene {
         v.fitted = true;
         v.center = Point::new(160.0, 120.0);
         v.zoom = 1.5;
-        let bridge:Rc<RefCell<Option<VectorcraftApp>>>=Rc::default();
-        let in_frame=bridge.clone();
-        let mut fixture=Fixture::new(move |ui| {
-            let mut slot=in_frame.borrow_mut();
-            let app=slot.as_mut().expect("the scene lent its app to the native frame");
+        let bridge: Rc<RefCell<Option<VectorcraftApp>>> = Rc::default();
+        let in_frame = bridge.clone();
+        let mut fixture = Fixture::new(move |ui| {
+            let mut slot = in_frame.borrow_mut();
+            let app = slot.as_mut().expect("the scene lent its app to the native frame");
             app.tick(ui.ctx());
             app.ui(ui);
-            let _=app.frame_input(take_output(ui.ctx()));
+            let _ = app.frame_input(take_output(ui.ctx()));
         });
         fixture.record_paint();
-        let ctx=fixture.ctx().clone();
+        let ctx = fixture.ctx().clone();
         app.adopt_context(&ctx);
-        Self { app:AppSlot(Some(app)), fixture,bridge,clock:0.0,ctx,output:Default::default(),uploaded:Default::default(),size:vec2(1000.0,700.0),time:0.0,rectangle }
+        Self {
+            app: AppSlot(Some(app)),
+            fixture,
+            bridge,
+            clock: 0.0,
+            ctx,
+            output: Default::default(),
+            uploaded: Default::default(),
+            size: vec2(1000.0, 700.0),
+            time: 0.0,
+            rectangle,
+        }
     }
 
     fn frame(&mut self, events: Vec<Event>) {
-        self.time+=1.0/60.0;
-        let mut raw=egui::RawInput {events,..Default::default()};
-        self.app.raw_input(&self.ctx,&mut raw);
-        let input=self.app.frame_input(take_output(&self.ctx));
-        self.fixture.root(input.root).commands(input.commands).room(self.size).advance((self.time-self.clock).max(0.0));
-        if let Some(host)=input.host {self.fixture.host(host);}
-        self.clock=self.time;
-        *self.bridge.borrow_mut()=self.app.0.take();
+        self.time += 1.0 / 60.0;
+        let mut raw = egui::RawInput { events, ..Default::default() };
+        self.app.raw_input(&self.ctx, &mut raw);
+        let input = self.app.frame_input(take_output(&self.ctx));
+        self.fixture.root(input.root).commands(input.commands).room(self.size).advance((self.time - self.clock).max(0.0));
+        if let Some(host) = input.host {
+            self.fixture.host(host);
+        }
+        self.clock = self.time;
+        *self.bridge.borrow_mut() = self.app.0.take();
         // Production raw-input preprocessing, then one OS batch through the native H0 queue and its release pass.
         self.fixture.frame_through(raw.events);
-        self.app.0=self.bridge.borrow_mut().take();
-        let mut output=self.fixture.take_paint().expect("the native fixture records real shapes and every texture delta");
-        self.uploaded.apply(&self.ctx,&output.textures_delta);
+        self.app.0 = self.bridge.borrow_mut().take();
+        let mut output = self.fixture.take_paint().expect("the native fixture records real shapes and every texture delta");
+        self.uploaded.apply(&self.ctx, &output.textures_delta);
         output.textures_delta.clear();
-        self.output=output;
+        self.output = output;
     }
 
     fn idle(&mut self) {
@@ -327,7 +353,7 @@ impl Scene {
         self.app.canvas_view().unwrap().rect
     }
     fn xf(&self) -> CanvasView {
-        self.app.view().unwrap().canvas(self.ctx.zoom_factor(),self.rect())
+        self.app.view().unwrap().canvas(self.ctx.zoom_factor(), self.rect())
     }
     fn screen(&self, p: Point) -> Pos2 {
         self.xf().to_screen(p)
@@ -337,7 +363,7 @@ impl Scene {
     }
 
     fn first_artboard_name(&self) -> Pos2 {
-        let label=format!("01 - {}",self.app.session.active().unwrap().doc.artboards[0].name);
+        let label = format!("01 - {}", self.app.session.active().unwrap().doc.artboards[0].name);
         self.fixture.by_label(&label).expect("the actual native artboard-name control is shown").center()
     }
 
@@ -1200,8 +1226,8 @@ synchronous_test!(review_4625287680_divider_escape_owns_bound_command_and_repeat
 
 impl Scene {
     fn review8211_materials_frame(&mut self, events: Vec<Event>) {
-        if vectorcraft_ui_egui::menus::checked(&self.app,"window.panel",&json!({"panel":"threeD"})) != Some(true) {
-            self.app.run("window.panel",json!({"panel":"threeD"})).unwrap();
+        if vectorcraft_ui_egui::menus::checked(&self.app, "window.panel", &json!({"panel":"threeD"})) != Some(true) {
+            self.app.run("window.panel", json!({"panel":"threeD"})).unwrap();
         }
         self.frame(events);
     }
@@ -2440,7 +2466,7 @@ fn review_598046_pan_final_up_then_handle(expected: Option<((Point, f64, f64), P
     let expected_graphics = {
         // The separate-frame camera supplies the real final coordinate mapping for both variants.
         let xf = vectorcraft_ui_egui::state::View { center: camera.0, zoom: camera.1, rotation: camera.2, ..*s.app.view().unwrap() }
-            .canvas(s.ctx.zoom_factor(),s.rect());
+            .canvas(s.ctx.zoom_factor(), s.rect());
         let doc = &s.app.session.active().unwrap().doc;
         let node = doc.node(s.rectangle).unwrap();
         let frame = vectorcraft_effects::graphic_frame_at(Some(doc), node, None, 0).unwrap();
@@ -2749,7 +2775,6 @@ synchronous_test!(review_598151_animated_zoom_owned_excursion_is_not_a_click, {
     review_598151_scrub_out_and_back(false, true);
     review_598151_scrub_out_and_back(true, false);
 });
-
 
 fn review_599336_name_mapped_scene() -> (Scene, Pos2, Pos2) {
     let (mut s, _) = review8211_mapped_scene();
@@ -3356,40 +3381,54 @@ synchronous_test!(review_599512_completed_divider_keeps_later_middle_pan, {
 });
 
 /// The ordinary stroke must finish before the later divider press, even when the OS batches them.
-fn review_599512_paintbrush_before_divider(coalesced:bool) -> Value {
-    let mut s=Scene::new();
+fn review_599512_paintbrush_before_divider(coalesced: bool) -> Value {
+    let mut s = Scene::new();
     s.enable();
-    s.app.run("select.set",json!({"ids":[]})).unwrap();
-    s.app.run("paint.setStroke",json!({"color":"#183f89"})).unwrap();
+    s.app.run("select.set", json!({"ids":[]})).unwrap();
+    s.app.run("paint.setStroke", json!({"color":"#183f89"})).unwrap();
     s.app.select_tool("paintbrush");
     s.idle();
-    let before=s.app.session.active().unwrap().doc.clone();
-    let history=s.app.session.active().unwrap().history.undo.len();
-    let camera=review_597943_camera(&s);
-    let start=s.screen(Point::new(35.0,80.0));
-    let middle=s.screen(Point::new(75.0,90.0));
-    let end=s.screen(Point::new(115.0,100.0));
-    let seam=s.point_on_divider();
-    assert!(s.rect().contains(start)&&s.rect().contains(end));
-    assert!((start.x-seam.x).abs()>12.0&&(end.x-seam.x).abs()>12.0);
-    let events=vec![Event::PointerMoved(start),review_597489_primary(start,true),Event::PointerMoved(middle),Event::PointerMoved(end),review_597489_primary(end,false),Event::PointerMoved(seam),review_597489_primary(seam,true)];
-    if coalesced {s.frame(events);} else {for event in events {s.frame(vec![event]);}}
-    let stroke=s.snapshot();
-    assert_ne!(s.app.session.active().unwrap().doc,before,"the completed real Paintbrush stroke survives admission of the seam press");
-    assert_eq!(s.app.session.active().unwrap().history.undo.len(),history+1,"the stroke commits exactly once");
-    let moved=pos2(s.rect().left()+s.rect().width()*0.72,seam.y);
+    let before = s.app.session.active().unwrap().doc.clone();
+    let history = s.app.session.active().unwrap().history.undo.len();
+    let camera = review_597943_camera(&s);
+    let start = s.screen(Point::new(35.0, 80.0));
+    let middle = s.screen(Point::new(75.0, 90.0));
+    let end = s.screen(Point::new(115.0, 100.0));
+    let seam = s.point_on_divider();
+    assert!(s.rect().contains(start) && s.rect().contains(end));
+    assert!((start.x - seam.x).abs() > 12.0 && (end.x - seam.x).abs() > 12.0);
+    let events = vec![
+        Event::PointerMoved(start),
+        review_597489_primary(start, true),
+        Event::PointerMoved(middle),
+        Event::PointerMoved(end),
+        review_597489_primary(end, false),
+        Event::PointerMoved(seam),
+        review_597489_primary(seam, true),
+    ];
+    if coalesced {
+        s.frame(events);
+    } else {
+        for event in events {
+            s.frame(vec![event]);
+        }
+    }
+    let stroke = s.snapshot();
+    assert_ne!(s.app.session.active().unwrap().doc, before, "the completed real Paintbrush stroke survives admission of the seam press");
+    assert_eq!(s.app.session.active().unwrap().history.undo.len(), history + 1, "the stroke commits exactly once");
+    let moved = pos2(s.rect().left() + s.rect().width() * 0.72, seam.y);
     s.frame(vec![Event::PointerMoved(moved)]);
-    s.release(moved,PointerButton::Primary);
-    assert!((s.fraction()-0.72).abs()<1e-6,"the later real divider press owns its following movement");
-    assert_eq!(s.snapshot(),stroke,"the divider cannot edit the completed stroke or add history");
-    review_597943_camera_eq(&s,camera);
-    s.app.run("edit.undo",json!({})).unwrap();
-    assert_eq!(s.app.session.active().unwrap().doc,before,"one Undo restores the whole original document");
+    s.release(moved, PointerButton::Primary);
+    assert!((s.fraction() - 0.72).abs() < 1e-6, "the later real divider press owns its following movement");
+    assert_eq!(s.snapshot(), stroke, "the divider cannot edit the completed stroke or add history");
+    review_597943_camera_eq(&s, camera);
+    s.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(s.app.session.active().unwrap().doc, before, "one Undo restores the whole original document");
     stroke
 }
 synchronous_test!(review_599512_completed_paintbrush_stroke_precedes_divider_admission, {
-    let _globals=Globals::new();
-    let separate=review_599512_paintbrush_before_divider(false);
-    let batched=review_599512_paintbrush_before_divider(true);
-    assert_eq!(batched,separate,"native queued input preserves the same stroke, selection and history as separate frames");
+    let _globals = Globals::new();
+    let separate = review_599512_paintbrush_before_divider(false);
+    let batched = review_599512_paintbrush_before_divider(true);
+    assert_eq!(batched, separate, "native queued input preserves the same stroke, selection and history as separate frames");
 });

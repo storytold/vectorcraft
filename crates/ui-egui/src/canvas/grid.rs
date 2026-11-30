@@ -48,10 +48,10 @@ pub(super) fn grid_look(prefs: &vectorcraft_engine::Prefs) -> (GridLine, Color32
 /// counts it, with `print` screen points to an inch at 100% ([`crate::state::print_ppi`]; its
 /// `min_zoom` is the device zoom, as the view's).
 pub(super) fn pixel_grid(app: &VectorcraftApp, print: Option<f64>) -> Option<CanvasGrid> {
-    pixel_grid_mode(app,print,app.ui.view.pixel_preview)
+    pixel_grid_mode(app, print, app.ui.view.pixel_preview)
 }
 
-pub(super) fn pixel_grid_mode(app: &VectorcraftApp, print: Option<f64>, pixel:bool) -> Option<CanvasGrid> {
+pub(super) fn pixel_grid_mode(app: &VectorcraftApp, print: Option<f64>, pixel: bool) -> Option<CanvasGrid> {
     if app.ui.screen_mode >= 3 || !pixel || !app.session.prefs.show_pixel_grid {
         return None;
     }
