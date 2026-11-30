@@ -267,6 +267,30 @@ mod tests {
         Panel::new(app, show)
     }
 
+    #[test]
+    fn scrolling_a_short_docked_form_reaches_its_last_action() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("object.pattern.make", json!({"name": "Dots"})).unwrap();
+        let mut panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, "patternOptions"));
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0));
+        panel.room(viewport.size());
+        panel.frame();
+        panel.frame();
+        let before = panel.rect("Done");
+        assert!(before.center().y > viewport.bottom(), "Done starts at {before:?} in {viewport:?}");
+        for _ in 0..20 {
+            panel.scroll_at(egui::pos2(30.0, 30.0), -120.0);
+            panel.advance(0.2);
+            panel.frame();
+        }
+        let after = panel.rect("Done");
+        assert!(viewport.contains(after.center()), "Done moved from {before:?} to {after:?} in {viewport:?}");
+        panel.click("Done");
+        assert!(editing(&panel.app()).is_none());
+    }
+
     /// Shift+Enter in the Name field renames the pattern and keeps the field active; Enter then
     /// renames it again and ends the editing.
     #[test]
@@ -308,5 +332,45 @@ mod tests {
         assert_eq!(panel.app().session.active().unwrap().uid, source);
         assert_eq!(panel.value("Name").as_deref(), Some("Dots"));
         assert!(panel.app().session.active().unwrap().doc.pattern("Dots").is_some());
+    }
+
+    /// The tile's width and height of the pattern "Dots".
+    fn tile_size(panel: &Panel) -> (f64, f64) {
+        let app = panel.app();
+        let tile = &app.session.active().unwrap().doc.pattern("Dots").unwrap().tile;
+        (tile.width(), tile.height())
+    }
+
+    /// With the Width field focused, a wheel notch steps it only while the pointer is over it: over another control,
+    /// or over the unfocused Height field, the wheel scrolls the panel and the tile keeps its size.
+    #[test]
+    fn the_wheel_steps_the_focused_number_field_only_under_the_pointer() {
+        use craft::ui::contract::Role;
+        let mut panel = editing_panel();
+        panel.room(egui::vec2(220.0, 320.0));
+        panel.frame();
+        assert_eq!(tile_size(&panel), (10.0, 10.0));
+        panel.click_role("Width", Role::SPIN_BUTTON);
+        assert!(panel.focused("Width"), "the click focuses Width");
+
+        // One notch at `at`, then the frame after the wheel gesture's gap, which ends the gesture.
+        let notch = |panel: &mut Panel, at: egui::Pos2| {
+            panel.scroll_at(at, -30.0);
+            panel.advance(1.0);
+            panel.frame();
+        };
+
+        let check = panel.rect("Size Tile to Art").center();
+        notch(&mut panel, check);
+        assert_eq!(tile_size(&panel), (10.0, 10.0), "a notch over Size Tile to Art leaves the focused Width alone");
+        assert!(panel.focused("Width"), "Width keeps the focus");
+
+        let height = panel.rect_role("Height", Role::SPIN_BUTTON).center();
+        notch(&mut panel, height);
+        assert_eq!(tile_size(&panel), (10.0, 10.0), "a notch over the unfocused Height steps neither field");
+
+        let width = panel.rect_role("Width", Role::SPIN_BUTTON).center();
+        notch(&mut panel, width);
+        assert_eq!(tile_size(&panel), (9.0, 10.0), "a notch over the focused Width steps it");
     }
 }
