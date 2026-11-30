@@ -1,5 +1,5 @@
-//! Object literals with computed names, shorthand properties and methods, and the `name` and
-//! `length` of functions, with [`Options::es2015`].
+//! Object literals with computed names, shorthand properties and methods, the `name` and
+//! `length` of functions, and `Object.setPrototypeOf`, proxies included, with [`Options::es2015`].
 
 use proptest::prelude::*;
 
@@ -502,6 +502,125 @@ fn function_lengths_can_be_redefined() {
     truth("var g = (a) => a; Object.defineProperty(g, 'length', { value: 5 }); g.length === 5");
     truth("function t(a, b) {} var b = t.bind(); Object.getOwnPropertyDescriptor(b, 'length').configurable");
     truth("delete Math.max.length && Math.max.hasOwnProperty('length') === false");
+}
+
+// ---- Object.setPrototypeOf ----
+
+#[test]
+fn set_prototype_of_sets_the_prototype_and_returns_the_object() {
+    truth("var p = { x: 1 }; var o = {}; Object.setPrototypeOf(o, p) === o && Object.getPrototypeOf(o) === p && o.x === 1");
+    truth("var o = {}; Object.setPrototypeOf(o, null) === o && Object.getPrototypeOf(o) === null && !('toString' in o)");
+    truth("var a = [1, 2]; Object.setPrototypeOf(a, Object.prototype); a.length === 2 && a.push === undefined");
+    truth("var a = []; a.length = 3; Object.setPrototypeOf(a, { 1: 'p' }); a[1] === 'p' && Array.prototype.indexOf.call(a, 'p') === 1");
+    truth("function F() {} var o = Object.setPrototypeOf({}, F.prototype); o instanceof F");
+    // The prototype it already has is set again even when the object is not extensible.
+    truth("var p = {}; var o = Object.preventExtensions(Object.create(p)); Object.setPrototypeOf(o, p) === o");
+}
+
+#[test]
+fn set_prototype_of_returns_a_primitive_unchanged() {
+    truth("Object.setPrototypeOf(1, null) === 1 && Object.setPrototypeOf('s', {}) === 's' && Object.setPrototypeOf(true, null) === true");
+    truth("var s = Symbol(); Object.setPrototypeOf(s, null) === s");
+    truth("Object.getPrototypeOf(Object.setPrototypeOf(2, null)) === Number.prototype");
+}
+
+/// `Object.setPrototypeOf` throws a `TypeError` of its own for the script.
+fn refused(src: &str) {
+    throws(src, "TypeError: Object.setPrototypeOf");
+}
+
+#[test]
+fn set_prototype_of_throws_for_undefined_null_and_a_bad_prototype() {
+    refused("Object.setPrototypeOf(undefined, {})");
+    refused("Object.setPrototypeOf(null, null)");
+    refused("Object.setPrototypeOf()");
+    refused("Object.setPrototypeOf({})");
+    refused("Object.setPrototypeOf({}, 1)");
+    refused("Object.setPrototypeOf(1, 'p')");
+    refused("Object.setPrototypeOf(undefined, 1)");
+}
+
+#[test]
+fn set_prototype_of_throws_when_the_prototype_cannot_change() {
+    refused("Object.setPrototypeOf(Object.preventExtensions({}), {})");
+    refused("Object.setPrototypeOf(Object.freeze({}), null)");
+    refused("var a = {}; var b = Object.create(a); Object.setPrototypeOf(a, b)");
+    refused("var o = {}; Object.setPrototypeOf(o, o)");
+    refused("Object.setPrototypeOf(Object.prototype, {})");
+    refused("Object.setPrototypeOf(Object.prototype, Object.create(null))");
+    truth("Object.setPrototypeOf(Object.prototype, null) === Object.prototype");
+    // A refused change leaves the prototype as it was.
+    truth(
+        "var p = {}; var o = Object.preventExtensions(Object.create(p)); try { Object.setPrototypeOf(o, {}); } catch (e) {} Object.getPrototypeOf(o) === p",
+    );
+}
+
+#[test]
+fn set_prototype_of_lets_a_later_forward_walk_see_the_new_prototype_indices() {
+    truth(
+        "var p = { 500000: 'p' }; var a = []; a.length = 1000000; a[0] = 0; var seen = ''; \
+         a.forEach(function (v, i) { seen += i + ';'; if (i === 0) Object.setPrototypeOf(a, p); }); seen === '0;500000;'",
+    );
+}
+
+#[test]
+fn set_prototype_of_calls_a_proxy_trap() {
+    truth(
+        "var t = {}; var p = {}; var log = []; \
+         var x = new Proxy(t, { setPrototypeOf: function (target, proto) { log.push(target === t, proto === p); return Reflect.setPrototypeOf(target, proto); } }); \
+         Object.setPrototypeOf(x, p) === x && Object.getPrototypeOf(t) === p && log.join() === 'true,true'",
+    );
+    // Without a trap the target's prototype is set.
+    truth("var t = {}; var p = {}; var x = new Proxy(t, {}); Object.setPrototypeOf(x, p) === x && Object.getPrototypeOf(t) === p");
+    // A proxy in the new prototype's chain ends the cycle check.
+    truth("var o = {}; var x = new Proxy(o, {}); Object.setPrototypeOf(o, x) === o && Object.getPrototypeOf(o) === x");
+    refused("Object.setPrototypeOf(new Proxy({}, { setPrototypeOf: function () { return false; } }), {})");
+    refused("Object.setPrototypeOf(new Proxy({}, { setPrototypeOf: function () { return 0; } }), null)");
+    truth(
+        "var t = {}; var x = new Proxy(t, { setPrototypeOf: function () { return false; } }); \
+         try { Object.setPrototypeOf(x, null); } catch (e) {} Object.getPrototypeOf(t) === Object.prototype",
+    );
+    // A trap that reports success for a non-extensible target it did not change breaks an invariant.
+    throws(
+        "var t = Object.preventExtensions({}); Object.setPrototypeOf(new Proxy(t, { setPrototypeOf: function () { return true; } }), null)",
+        "TypeError: the proxy's setPrototypeOf trap",
+    );
+}
+
+#[test]
+fn set_prototype_of_throws_for_a_revoked_proxy() {
+    throws(
+        "var r = Proxy.revocable({}, {}); r.revoke(); Object.setPrototypeOf(r.proxy, {})",
+        "TypeError: cannot set the prototype of a revoked proxy",
+    );
+    // The prototype check comes before the proxy is read.
+    refused("var r = Proxy.revocable({}, {}); r.revoke(); Object.setPrototypeOf(r.proxy, 1)");
+}
+
+#[test]
+fn set_prototype_of_has_the_length_and_name_of_a_built_in() {
+    truth(&name_is("Object.setPrototypeOf", "setPrototypeOf"));
+    truth(
+        "var d = Object.getOwnPropertyDescriptor(Object, 'setPrototypeOf'); \
+         d.writable && !d.enumerable && d.configurable && Object.setPrototypeOf.length === 2",
+    );
+}
+
+#[test]
+fn set_prototype_of_charges_fuel_along_a_long_chain() {
+    let mut realm = es();
+    assert_eq!(realm.run("var p = {}; for (var i = 0; i < 5000; i++) p = Object.create(p); true"), Ok(JsValue::Bool(true)));
+    realm.set_limits(Limits { fuel: 1_000, ..Limits::default() });
+    let e = realm.run("Object.setPrototypeOf({}, p); true").unwrap_err();
+    assert_eq!(e.kind, RunErrorKind::Limit(LimitKind::Fuel), "{e:?}");
+}
+
+#[test]
+fn without_the_option_there_is_no_set_prototype_of() {
+    for options in [Options::default(), Options { e4x: true, ..Options::default() }] {
+        let mut realm = Realm::with_options(options, Limits::default());
+        assert_eq!(realm.run("typeof Object.setPrototypeOf"), Ok(JsValue::String("undefined".into())));
+    }
 }
 
 // ---- the language mode ----

@@ -24,7 +24,11 @@ pub(super) fn install(interp: &mut Interp, object: ObjId) -> JsResult<()> {
     method(interp, object, "isSealed", is_sealed, 1)?;
     method(interp, object, "isFrozen", is_frozen, 1)?;
     method(interp, object, "isExtensible", is_extensible, 1)?;
-    method(interp, object, "keys", keys, 1)
+    method(interp, object, "keys", keys, 1)?;
+    if interp.options.es2015 {
+        method(interp, object, "setPrototypeOf", set_prototype_of, 2)?;
+    }
+    Ok(())
 }
 
 fn require_object(interp: &mut Interp, v: &Value, function: &str) -> JsResult<ObjId> {
@@ -197,6 +201,28 @@ fn create(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Va
     }
     interp.rooted(&[Value::Object(o)], |interp| define_all(interp, o, &props))?;
     Ok(Value::Object(o))
+}
+
+/// `Object.setPrototypeOf(o, proto)` (ECMA-262 2015 section 19.1.2.18): `o` with `proto` as its
+/// prototype. `undefined` or `null` for `o`, or a `proto` that is neither an object nor `null`,
+/// is a `TypeError`; any other primitive `o` is returned unchanged. An object whose
+/// [[SetPrototypeOf]] gives `false`, a proxy's `setPrototypeOf` trap included, is a `TypeError`
+/// too.
+fn set_prototype_of(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
+    let o = arg(args, 0);
+    if matches!(o, Value::Undefined | Value::Null) {
+        return Err(interp.type_error("Object.setPrototypeOf was given undefined or null"));
+    }
+    let proto = match arg(args, 1) {
+        Value::Object(p) => Some(p),
+        Value::Null => None,
+        _ => return Err(interp.type_error("Object.setPrototypeOf's prototype must be an object or null")),
+    };
+    let Value::Object(id) = o else { return Ok(o) };
+    if !interp.set_prototype_of(id, proto)? {
+        return Err(interp.type_error("Object.setPrototypeOf could not set the prototype"));
+    }
+    Ok(o)
 }
 
 /// `Object.defineProperty` (section 15.2.3.6).
