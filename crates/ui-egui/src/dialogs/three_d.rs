@@ -755,6 +755,30 @@ mod drawing_tests {
     }
 
     #[test]
+    fn three_d_ownership_new_graphics_context_rolls_back_the_old_preview_and_keeps_the_new_opening() {
+        let (mut app, original) = drawing();
+        open_effect(&mut app, true);
+        frame(&mut app);
+        assert_eq!(applied(&app, original), [EXTRUDE]);
+
+        app.adopt_context(&crate::testing::ui_context());
+        frame(&mut app);
+        assert!(!app.session.in_interaction(), "the old context's 3D preview is still running");
+        assert!(app.three_d_dialog.is_none());
+        assert!(applied(&app, original).is_empty());
+
+        open_effect(&mut app, true);
+        frame(&mut app);
+        assert!(app.three_d_dialog.is_some(), "the old opening's Cancel removed the new opening");
+        assert_eq!(applied(&app, original), [EXTRUDE]);
+        let history = app.session.active().unwrap().history.undo.len();
+        hold_ok(&app);
+        frame(&mut app);
+        assert_eq!(applied(&app, original), [EXTRUDE]);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), history + 1);
+    }
+
+    #[test]
     fn three_d_ownership_ok_refuses_the_reloaded_drawing() {
         let (mut app, original) = drawing();
         app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
