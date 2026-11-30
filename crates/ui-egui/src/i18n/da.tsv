@@ -54,7 +54,7 @@
 @msg	it decompresses to more than {_1} MB	den udpakkes til mere end {_1} MB
 @msg	its editing data is for a different page	dens redigeringsdata er til en anden side
 @msg	`fontHeightReference` must be "emBox", "capHeight", "xHeight" or "icfBox"	`fontHeightReference` skal være "emBox", "capHeight", "xHeight" eller "icfBox"
-@msg	Choose a .js or .jsx script	Vælg et .js- eller .jsx-script
+@msg	Choose a .js, .mjs or .jsx script	Vælg et .js-, .mjs- eller .jsx-script
 @msg	Ran {name}	Kørte {name}
 @msg	The script was stopped and its changes were undone	Scriptet blev stoppet, og dets ændringer blev fortrudt
 @msg	a script is running: stop it or wait for it to finish	et script kører: stop det, eller vent, til det er færdigt
@@ -100,6 +100,7 @@
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	`answer` for et scripts fildialog skal være en af: once, always, deny, stop
 @msg	choose a file or folder first, or deny	vælg først en fil eller mappe, eller afvis
 @msg	the script file permissions could not be saved: {e}	scriptets filtilladelser kunne ikke gemmes: {e}
+@msg	the script file permissions could not be read: {e}	scriptets filtilladelser kunne ikke læses: {e}
 @msg	this script's file access can be allowed only once	dette scripts filadgang kan kun tillades én gang
 @msg	Only the person at the keyboard can allow a script's file access	Kun personen ved tastaturet kan tillade et scripts filadgang
 @msg	A script is given at most 2,048 files: the files picked after them were left out	Et script får højst 2.048 filer: de filer, der blev valgt derefter, blev udeladt
@@ -234,7 +235,9 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	is a confirm's answer, whose `value` must be true or false	er svaret på en confirm, hvis `value` skal være true eller false
 @msg	is longer than 16 KiB	er længere end 16 KiB
 @msg	is a prompt's answer, whose `value` must be a string or null	er svaret på en prompt, hvis `value` skal være en streng eller null
-@msg	must have `kind` alert, confirm or prompt	skal have `kind` alert, confirm eller prompt
+@msg	must have `kind` alert, confirm, prompt or window	skal have `kind` alert, confirm, prompt eller window
+@msg	is a window's answer, whose `value` must be a list of steps	er et vindues svar, hvis `value` skal være en liste over trin
+@msg	has a step {i} that is not a valid click, change or close	har et trin {i}, der ikke er et gyldigt klik, en gyldig ændring eller en gyldig lukning
 @msg	`answers` is only for a run with nobody to ask: in the app, the person answers each dialog	`answers` er kun til en kørsel uden nogen at spørge: i appen besvarer personen hver dialog
 @msg	`maxFuel` must be a whole number from 1 to {_1}	`maxFuel` skal være et heltal fra 1 til {_1}
 @msg	`args{place}` is nested more than 64 levels deep	`args{place}` er indlejret mere end 64 niveauer dybt
@@ -242,7 +245,7 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	`args` is larger than 1 MiB	`args` er større end 1 MiB
 @msg	`path` is empty	`path` er tom
 @msg	`installed` takes a `path`, not a `source`	`installed` tager en `path`, ikke en `source`
-@msg	`path` must name a .js or .jsx file	`path` skal angive en .js- eller .jsx-fil
+@msg	`path` must name a .js, .mjs or .jsx file	`path` skal angive en .js-, .mjs- eller .jsx-fil
 @msg	give exactly one of `path` and `source`	angiv præcis én af `path` og `source`
 @msg	Running a script	Kører et script
 @msg	Data Recovery can't keep copies in {path}: {e}	Datagendannelse kan ikke opbevare kopier i {path}: {e}
@@ -629,6 +632,15 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	a read-only object was left out: return it, as {{"id": …}} alone or as it was given	et skrivebeskyttet objekt blev udeladt: returnér det, som {{"id": …}} alene eller som det blev givet
 @msg	a string	en streng
 @msg	a stroke has only `paint`, `width`, `join`, `cap` and `miterLimit`	en streg har kun `paint`, `width`, `join`, `cap` og `miterLimit`
+@msg	a painted live effect's piece has only `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` and `effects`	et stykke fra en malet live-effekt har kun `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` og `effects`
+@msg	a stroke has only `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` and `effects`	en streg har kun `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` og `effects`
+@msg	`appearanceOutput` may only be true	`appearanceOutput` må kun være true
+@msg	`appearanceOutput` is only for a live effect that declares `paintOutput`, at `api` 3	`appearanceOutput` er kun til en live-effekt, der angiver `paintOutput`, ved `api` 3
+@msg	`opacity` must be a number from 0 to 1	`opacity` skal være et tal fra 0 til 1
+@msg	unknown blending mode; `blend` is one of {_1}	ukendt blandingstilstand; `blend` er en af {_1}
+@msg	`effects` must be an array of at most {MAX_LOOK_EFFECTS} records	`effects` skal være en liste med højst {MAX_LOOK_EFFECTS} poster
+@msg	a result carries at most {MAX_RESULT_EFFECTS} effect records	et resultat bærer højst {MAX_RESULT_EFFECTS} effektposter
+@msg	this host takes no effects here	denne vært tager ikke imod effekter her
 @msg	a stroke must be {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}	en streg skal være {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}
 @msg	an effect must be {{"id", "params"?, "visible"?}}	en effekt skal være {{"id", "params"?, "visible"?}}
 @msg	an effect on a fill returns only `fills`	en effekt på en udfyldning returnerer kun `fills`
@@ -761,6 +773,21 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	time budget	tidsbudget
 @msg	memory budget (the selection is too large to hand over)	hukommelsesbudget (markeringen er for stor til at blive overdraget)
 @msg	output size ({what} is {len} bytes, limit {max})	outputstørrelse ({what} fylder {len} byte, grænse {max})
+@msg	{reason} ({id}, {script} line {line}, column {column})	{reason} ({id}, {script} linje {line}, kolonne {column})
+@msg	{reason} ({id}, {script})	{reason} ({id}, {script})
+@msg	memory budget	hukommelsesbudget
+@msg	call depth	kaldedybde
+@msg	run(input, params) returned no output object	run(input, params) returnerede intet outputobjekt
+@msg	`runtime` "js" needs `script`: the name of the plug-in's .js file, next to the manifest	`runtime` "js" kræver `script`: navnet på plug-in'ets .js-fil ved siden af manifestet
+@msg	`script` must be the name of a .js file in the manifest's folder: 1-128 bytes, no folder, no `:`, not starting with `.`	`script` skal være navnet på en .js-fil i manifestets mappe: 1-128 byte, ingen mappe, intet `:`, må ikke starte med `.`
+@msg	`source` is the script's text, given only in the JSON that plugin.install's dataBase64 takes: a .vcplugin file names its script in `script`	`source` er scriptets tekst og angives kun i den JSON, som dataBase64 i plugin.install tager: en .vcplugin-fil navngiver sit script i `script`
+@msg	a JavaScript plug-in's manifest gives `runtime` "js"	et JavaScript-plug-ins manifest angiver `runtime` "js"
+@msg	`runtime` "js" is for an object filter (`kind` "filter"), not `kind` "{kind}"	`runtime` "js" er til et objektfilter (`kind` "filter"), ikke `kind` "{kind}"
+@msg	a JavaScript plug-in can't list the permission `{name}`: of the host's permissions it may list `progress`	et JavaScript-plug-in kan ikke angive tilladelsen `{name}`: af værtens tilladelser må det angive `progress`
+@msg	a WebAssembly module's manifest leaves `runtime` out: "js" is for a JavaScript plug-in	et WebAssembly-moduls manifest udelader `runtime`: "js" er til et JavaScript-plug-in
+@msg	a JavaScript plug-in makes no command calls	et JavaScript-plug-in kalder ingen kommandoer
+@msg	vc.progress(done, total) takes two numbers	vc.progress(done, total) tager to tal
+@msg	vc.log(level, text) takes a level, 0 (error), 1 (warning), 2 (information) or 3 (debug), and a string	vc.log(level, text) tager et niveau, 0 (fejl), 1 (advarsel), 2 (information) eller 3 (fejlsøgning), og en streng
 @msg	the plug-in's grant can't be removed from the plug-in store	plug-in'ets tilladelse kan ikke fjernes fra plug-in-lageret
 @msg	permission `{shown}` is reserved for a later plug-in API; this host doesn't grant it	tilladelsen `{shown}` er reserveret til et senere plug-in-API; denne vært tildeler den ikke
 @msg	unknown permission `{shown}`	ukendt tilladelse `{shown}`
@@ -770,6 +797,11 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	»{name}« fik ikke tildelt `{p}`, som dets output kræver: intet blev ændret
 @msg	a heavy filter runs in the background, so it can't declare `commands`	et tungt filter kører i baggrunden, så det kan ikke angive `commands`
 @msg	at most {MAX_COMMANDS} `commands`	højst {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` angiver højst {MAX_LANGUAGES} sprog
+@msg	{at} gives two options the same label	{at} giver to valgmuligheder samme etiket
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} er ikke en sprogkode som `de` eller `pt-BR`, eller gentager en, der er angivet før
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} skal være 1-{max} tegn, der kan udskrives, uden retnings- eller linjeskilletegn
+@msg	{at} names or translates something the manifest doesn't declare	{at} navngiver eller oversætter noget, som manifestet ikke erklærer
 @msg	command {name} is declared twice	kommandoen {name} er erklæret to gange
 @msg	command {name}: `label` must be 1-64 printable characters	kommandoen {name}: `label` skal være 1-64 tegn, der kan udskrives
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	kommandoen {name}: brug et id på 1-{MAX_COMMAND_ID} tegn fra a-z 0-9 _, der starter med et bogstav
@@ -825,6 +857,27 @@ liquify-list-end	{0}, {1}	{0} og {1}
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` er en live-effekt: anvend den med effect.apply {{"effect": "{_2}"}}
 @msg	the importer returned no objects	importøren returnerede ingen objekter
 @msg	an importer returns `objects` and `warnings`, not `{key}`	en importør returnerer `objects` og `warnings`, ikke `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` skal angive objektindeks i stigende rækkefølge, hvert mindre end {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` angiver `{shown}` to gange
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` angiver en ukendt type `{shown}`: brug type, image, layer eller artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` kræver plug-in-API-niveau {OUTPUT_KINDS_API}: angiv `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` skal være [width, height]: to heltal fra 1 til {MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` skal indeholde 4 × bredde × højde = {want} byte som base64
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` skal være [x, y, width, height]: endelige tal inden for ±{MAX_COORD}, bredde og højde over 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` er {len} byte (grænse {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` må ikke indeholde andre kontroltegn end linjeskift og tabulatorer
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` skal være 1-{MAX_NAME_CHARS} tegn uden kontroltegn eller tegn for tekstretning
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` skal være seks endelige tal inden for ±{MAX_COORD}, som ikke gør objektet fladt
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` skal indeholde 1 til {max} poster (indeholder {n})
+@msg	a type fill must be a color or a gradient	en tekstudfyldning skal være en farve eller en gradient
+@msg	artboard name `{shown}` is used twice	tegnefladenavnet `{shown}` bruges to gange
+@msg	object {k} must be in exactly one layer	objekt {k} skal ligge i præcis ét lag
+@msg	only an importer declares `outputKinds`	kun en importør angiver `outputKinds`
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	billederne indeholder mere end {MAX_PIXEL_BYTES} byte pixels
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	outputtet indeholder `{kind}`, som importørens `outputKinds` ikke angiver
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	teksten indeholder mere end {MAX_TEXT_TOTAL} byte
+@msg	unknown field `{key}`	ukendt felt `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} pixel (grænse {MAX_IMAGE_SIDE} pixel pr. side)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	filen er større end de {MAX_INPUT_BYTES} byte, en importør læser
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	en importør angiver 1 til {MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	kun en eksportør eller en importør angiver `extensions`
@@ -3296,6 +3349,9 @@ liquify-list-end	{0}, {1}	{0} og {1}
 	Fill Color	Fyldfarve
 	Opacity	Opacitet
 	Show Opacity	Vis opacitet
+	Show Hex Field	Vis hex-felt
+	Hex or CSS color	Hex- eller CSS-farve
+	Parse Color	Fortolk farve
 	Stroke Color	Stregfarve
 	Fill Gradient	Fyldgradient
 	Stroke Gradient	Streggradient
@@ -3441,6 +3497,8 @@ liquify-list-end	{0}, {1}	{0} og {1}
 	RGB	RGB
 	sRGB IEC61966-2.1	sRGB IEC61966-2.1
 	VectorCraft Generic CMYK (SWOP-like)	VectorCraft-generisk CMYK (SWOP-lignende)
+	VectorCraft Coated CMYK (FOGRA51)	VectorCraft bestrøget CMYK (FOGRA51)
+	VectorCraft Uncoated CMYK (FOGRA52)	VectorCraft ubestrøget CMYK (FOGRA52)
 	Legacy Macintosh RGB (Gamma 1.8)	Ældre Macintosh RGB (gamma 1,8)
 	Internet Standard RGB (sRGB)	Internetstandard-RGB (sRGB)
 	Monitor RGB	Skærm-RGB
@@ -4807,6 +4865,7 @@ digits	Malayalam	Malayalam
 	Fail	Ikke bestået
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Mindstekontrast efter WCAG 2.2: normal tekst AA 4.5:1 (1.4.3) og AAA 7:1 (1.4.6), stor tekst AA 3:1 og AAA 4.5:1, grafik og kontrolelementer AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Baggrunden aflæses i midten af markeringen.
+	The closest color that passes {level}: click to apply it.	Den nærmeste farve, der består {level}: klik for at anvende den.
 	Local Libraries	Lokale biblioteker
 	Add Content	Tilføj indhold
 	Click to apply to the selected type	Klik for at anvende på den markerede tekst
@@ -7743,6 +7802,14 @@ imageTrace	Outline	Kontur
 	The script asks to read and write a folder you choose, with everything in it.	Scriptet beder om at læse og skrive en mappe, du vælger, med alt indhold.
 	Allow Once	Tillad én gang
 	Always Allow This Script	Tillad altid dette script
+	No script has kept file access.	Intet script har gemt adgang til filer.
+	Read file	Læs fil
+	Read and write file	Læs og skriv fil
+	Read and write folder	Læs og skriv mappe
+	Revoke	Tilbagekald
+	Revoke removes the access kept for every version of the script. A folder's access covers everything in it.	Tilbagekald fjerner den adgang, der er gemt for hver version af scriptet. Adgang til en mappe omfatter alt i den.
+@msg	Script file access revoked	Scriptets adgang til filer er tilbagekaldt
+@msg	The script file access was already revoked	Scriptets adgang til filer var allerede tilbagekaldt
 	Deny	Afvis
 	A script can change the open documents and can write files through the commands it runs. Run only scripts you trust.	Et script kan ændre de åbne dokumenter og skrive filer gennem de kommandoer, det kører. Kør kun scripts, du stoler på.
 	Do not show this warning again	Vis ikke denne advarsel igen
@@ -9249,6 +9316,7 @@ variable-list-end	{0}, {1}	{0} og {1}
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` skal være hue, saturation, brightness, red, green eller blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` skal være none, oklch eller hsl
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH kræver sRGB som RGB-arbejdsfarverum
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` skal være en hex-farve (#rgb, #rgba, #rrggbb eller #rrggbbaa) eller en CSS-farve rgb(), hsl() eller oklch() på højst 48 tegn
 @msg	the Color Picker is not open	farvevælgeren er ikke åben
 @msg	the screen color sampler is already open	skærmfarvesampleren er allerede åben
 @msg	this system has no screen color sampler	dette system har ingen skærmfarvesampler
@@ -9682,6 +9750,7 @@ axis	Y Axis	Y-akse
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Installér »{name}«, som beder om disse rettigheder?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Navn i manifestet: {name}
 	Version: {version}	Version: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Installér »{name}« i stedet for det plug-in, der har samme id?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Denne fil er ikke det plug-in, der før var installeret med dette id. Den får de indstillinger og den cache, der er gemt for dette id.
@@ -10522,6 +10591,7 @@ breakText	Glyphs	Glyffer
 	Place Brush Art	Placér penselgrafik
 	Replace Brush Art	Erstat penselgrafik
 	Replace Pattern Art	Erstat mønstergrafik
+	Place Pattern Art	Placér mønstergrafik
 	Strokes use this brush. Apply the new art to those strokes, or leave them as they are and add a copy of the brush with the new art?	Streger bruger denne pensel. Anvend den nye grafik på stregerne, eller lad dem være, som de er, og tilføj en kopi af penslen med den nye grafik?
 	Apply to Strokes	Anvend på streger
 	Leave Strokes	Bevar streger
@@ -10591,6 +10661,8 @@ breakText	Glyphs	Glyffer
 	Tangent Circle	Tangentcirkel
 	Tangent Circle Tool	Tangentcirkel-værktøj
 	No tangent circle here	Ingen tangentcirkel her
+	Ask For Circle Radius	Spørg om cirklens radius
+	Auto-Update Default	Opdater standard automatisk
 	Circle:	Cirkel:
 @msg	`ids` names an object twice	`ids` nævner et objekt to gange
 @msg	select two or three paths or compound paths	vælg to eller tre stier eller sammensatte stier
@@ -10920,6 +10992,11 @@ breakText	Glyphs	Glyffer
 	No objects are selected.	Ingen objekter er markeret.
 	Open a document to mark its fold lines.	Åbn et dokument for at markere dets foldelinjer.
 	Remove Fold Line Role	Fjern linjetype
+	Fold Angle	Foldevinkel
+	Set Fold Angle…	Angiv foldevinkel…
+	Set Fold Angle	Angiv foldevinkel
+	Reset Fold Angle	Nulstil foldevinkel
+@msg	select a crease, partial cut or perforation line that is neither locked nor hidden	markér en rillelinje, delvis skærelinje eller perforeringslinje, der hverken er låst eller skjult
 	Check	Kontrollér
 	Check Fold Lines	Kontrollér foldelinjer
 @msg	No cut lines are in the selection.	Der er ingen skærelinjer i markeringen.

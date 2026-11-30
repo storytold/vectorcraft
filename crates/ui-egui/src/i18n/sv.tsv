@@ -1635,6 +1635,7 @@ font-technology	Variable	Variabla
 	Fail	Underkänd
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Minsta kontrast enligt WCAG 2.2: normal text AA 4.5:1 (1.4.3) och AAA 7:1 (1.4.6), stor text AA 3:1 och AAA 4.5:1, grafik och kontroller AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Bakgrunden läses i mitten av markeringen.
+	The closest color that passes {level}: click to apply it.	Den närmaste färgen som klarar {level}: klicka för att använda den.
 	Graphics Processor	Grafikprocessor
 	Graphics: {adapter}	Grafik: {adapter}
 	Gravity	Gravitation
@@ -2574,6 +2575,9 @@ font-technology	Variable	Variabla
 	Only Web Colors	Endast webbfärger
 	Opacity	Opacitet
 	Show Opacity	Visa opacitet
+	Show Hex Field	Visa hexfält
+	Hex or CSS color	Hex- eller CSS-färg
+	Parse Color	Tolka färg
 	Opacity & Mask Define Knockout Shape	Opacitet och mask definierar utsparningsform
 	Opacity Mask	Opacitetsmask
 	Opacity Mask Info	Info om opacitetsmask
@@ -4815,12 +4819,20 @@ axis	Both	Båda
 	The script asks to read and write a folder you choose, with everything in it.	Skriptet ber om att läsa och skriva en mapp som du väljer, med allt innehåll.
 	Allow Once	Tillåt en gång
 	Always Allow This Script	Tillåt alltid det här skriptet
+	No script has kept file access.	Inget skript har sparad filåtkomst.
+	Read file	Läs fil
+	Read and write file	Läs och skriv fil
+	Read and write folder	Läs och skriv mapp
+	Revoke	Återkalla
+	Revoke removes the access kept for every version of the script. A folder's access covers everything in it.	Återkalla tar bort åtkomsten som sparats för varje version av skriptet. Åtkomst till en mapp omfattar allt i den.
+@msg	Script file access revoked	Skriptets filåtkomst har återkallats
+@msg	The script file access was already revoked	Skriptets filåtkomst var redan återkallad
 	Deny	Neka
 	A script can change the open documents and can write files through the commands it runs. Run only scripts you trust.	Ett skript kan ändra de öppna dokumenten och skriva filer genom de kommandon det kör. Kör bara skript du litar på.
 	Do not show this warning again	Visa inte den här varningen igen
 	Stop the script and undo what it did? Then quit again.	Stoppa skriptet och ångra det det gjort? Avsluta sedan igen.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Det här skriptet har lagt till väldigt många objekt. Fortsätta, eller stoppa det och ångra det det gjort?
-@msg	Choose a .js or .jsx script	Välj ett .js- eller .jsx-skript
+@msg	Choose a .js, .mjs or .jsx script	Välj ett .js-, .mjs- eller .jsx-skript
 @msg	Ran {name}	Körde {name}
 @msg	The script was stopped and its changes were undone	Skriptet stoppades och dess ändringar ångrades
 @msg	a script is running: stop it or wait for it to finish	ett skript körs: stoppa det eller vänta tills det är klart
@@ -4983,7 +4995,9 @@ liquify-list-end	{0}, {1}	{0} och {1}
 @msg	is a confirm's answer, whose `value` must be true or false	är svaret på en confirm, vars `value` måste vara true eller false
 @msg	is longer than 16 KiB	är längre än 16 KiB
 @msg	is a prompt's answer, whose `value` must be a string or null	är svaret på en prompt, vars `value` måste vara en sträng eller null
-@msg	must have `kind` alert, confirm or prompt	måste ha `kind` alert, confirm eller prompt
+@msg	must have `kind` alert, confirm, prompt or window	måste ha `kind` alert, confirm, prompt eller window
+@msg	is a window's answer, whose `value` must be a list of steps	är ett fönsters svar, vars `value` måste vara en lista med steg
+@msg	has a step {i} that is not a valid click, change or close	har ett steg {i} som inte är ett giltigt klick, en giltig ändring eller en giltig stängning
 @msg	`answers` is only for a run with nobody to ask: in the app, the person answers each dialog	`answers` är bara för en körning utan någon att fråga: i appen svarar personen på varje dialogruta
 @msg	`maxFuel` must be a whole number from 1 to {_1}	`maxFuel` måste vara ett heltal från 1 till {_1}
 @msg	`args{place}` is nested more than 64 levels deep	`args{place}` är kapslat mer än 64 nivåer djupt
@@ -4991,7 +5005,7 @@ liquify-list-end	{0}, {1}	{0} och {1}
 @msg	`args` is larger than 1 MiB	`args` är större än 1 MiB
 @msg	`path` is empty	`path` är tomt
 @msg	`installed` takes a `path`, not a `source`	`installed` tar en `path`, inte en `source`
-@msg	`path` must name a .js or .jsx file	`path` måste ange en .js- eller .jsx-fil
+@msg	`path` must name a .js, .mjs or .jsx file	`path` måste ange en .js-, .mjs- eller .jsx-fil
 @msg	give exactly one of `path` and `source`	ange exakt en av `path` och `source`
 @msg	Running a script	Kör ett skript
 @msg	Copied the script report	Kopierade skriptrapporten
@@ -5013,6 +5027,7 @@ liquify-list-end	{0}, {1}	{0} och {1}
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	`answer` för ett skripts fildialog måste vara ett av: once, always, deny, stop
 @msg	choose a file or folder first, or deny	välj först en fil eller mapp, eller neka
 @msg	the script file permissions could not be saved: {e}	skriptens filbehörigheter kunde inte sparas: {e}
+@msg	the script file permissions could not be read: {e}	skriptens filbehörigheter kunde inte läsas: {e}
 @msg	this script's file access can be allowed only once	det här skriptets filåtkomst kan bara tillåtas en gång
 @msg	Only the person at the keyboard can allow a script's file access	Bara personen vid tangentbordet kan tillåta ett skripts filåtkomst
 @msg	A script is given at most 2,048 files: the files picked after them were left out	Ett skript får högst 2 048 filer: filerna som valdes efter dem utelämnades
@@ -6817,6 +6832,8 @@ arrowhead	Feather	Fjäder
 	VectorCraft Default	VectorCraft-standard
 	VectorCraft Defaults	VectorCraft-standardvärden
 	VectorCraft Generic CMYK (SWOP-like)	VectorCraft allmän CMYK (SWOP-liknande)
+	VectorCraft Coated CMYK (FOGRA51)	VectorCraft bestruken CMYK (FOGRA51)
+	VectorCraft Uncoated CMYK (FOGRA52)	VectorCraft obestruken CMYK (FOGRA52)
 	VectorCraft Swatches (.vcswatches)	VectorCraft-färgrutor (.vcswatches)
 	Vertical Align	Vertikal justering
 	Vertical Area Type	Vertikal områdestext
@@ -7059,6 +7076,7 @@ theme	Appearance	Utseende
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` måste vara hue, saturation, brightness, red, green eller blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` måste vara none, oklch eller hsl
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH kräver sRGB som RGB-arbetsfärgrymd
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` måste vara en hexfärg (#rgb, #rgba, #rrggbb eller #rrggbbaa) eller en CSS-färg rgb(), hsl() eller oklch() på högst 48 tecken
 @msg	`{key}` must be an array of these names: {_1}	`{key}` måste vara en lista med dessa namn: {_1}
 @msg	choose a destination folder	välj en målmapp
 @msg	choose a source folder	välj en källmapp
@@ -7430,6 +7448,15 @@ axis	Y Axis	Y-axel
 @msg	a read-only object was left out: return it, as {{"id": …}} alone or as it was given	ett skrivskyddat objekt utelämnades: returnera det som enbart {{"id": …}} eller som det gavs
 @msg	a string	en sträng
 @msg	a stroke has only `paint`, `width`, `join`, `cap` and `miterLimit`	en kontur har bara `paint`, `width`, `join`, `cap` och `miterLimit`
+@msg	a painted live effect's piece has only `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` and `effects`	en del av en målande live-effekt har bara `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` och `effects`
+@msg	a stroke has only `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` and `effects`	en kontur har bara `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` och `effects`
+@msg	`appearanceOutput` may only be true	`appearanceOutput` får bara vara true
+@msg	`appearanceOutput` is only for a live effect that declares `paintOutput`, at `api` 3	`appearanceOutput` gäller bara en liveeffekt som anger `paintOutput`, med `api` 3
+@msg	`opacity` must be a number from 0 to 1	`opacity` måste vara ett tal från 0 till 1
+@msg	unknown blending mode; `blend` is one of {_1}	okänt blandningsläge; `blend` är ett av {_1}
+@msg	`effects` must be an array of at most {MAX_LOOK_EFFECTS} records	`effects` måste vara en lista med högst {MAX_LOOK_EFFECTS} poster
+@msg	a result carries at most {MAX_RESULT_EFFECTS} effect records	ett resultat har högst {MAX_RESULT_EFFECTS} effektposter
+@msg	this host takes no effects here	den här värden tar inte emot effekter här
 @msg	a stroke must be {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}	en kontur måste vara {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}
 @msg	an effect must be {{"id", "params"?, "visible"?}}	en effekt måste vara {{"id", "params"?, "visible"?}}
 @msg	an effect on a fill returns only `fills`	en effekt på en fyllning returnerar bara `fills`
@@ -7492,6 +7519,7 @@ axis	Y Axis	Y-axel
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Installera ”{name}”, som begär dessa behörigheter?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Namn i manifestet: {name}
 	Version: {version}	Version: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Installera ”{name}” i stället för det plugin som har samma id?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Den här filen är inte det plugin som tidigare installerades med detta id. Den får de inställningar och den cache som sparats för detta id.
@@ -7586,6 +7614,11 @@ axis	Y Axis	Y-axel
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	”{name}” beviljades inte `{p}`, som dess utdata behöver: ingenting ändrades
 @msg	a heavy filter runs in the background, so it can't declare `commands`	ett tungt filter körs i bakgrunden, så det kan inte deklarera `commands`
 @msg	at most {MAX_COMMANDS} `commands`	högst {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` anger högst {MAX_LANGUAGES} språk
+@msg	{at} gives two options the same label	{at} ger två alternativ samma etikett
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} är inte en språkkod som `de` eller `pt-BR`, eller upprepar en som angetts tidigare
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} måste vara 1-{max} utskrivbara tecken, utan riktnings- eller radavgränsartecken
+@msg	{at} names or translates something the manifest doesn't declare	{at} namnger eller översätter något som manifestet inte deklarerar
 @msg	command {name} is declared twice	kommandot {name} deklareras två gånger
 @msg	command {name}: `label` must be 1-64 printable characters	kommando {name}: `label` måste ha 1-64 utskrivbara tecken
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	kommando {name}: använd ett id med 1-{MAX_COMMAND_ID} tecken av a-z 0-9 _ som börjar med en bokstav
@@ -8493,6 +8526,7 @@ breakText	Glyphs	Glyfer
 	Place Brush Art	Placera penselgrafik
 	Replace Brush Art	Ersätt penselgrafik
 	Replace Pattern Art	Ersätt mönstergrafik
+	Place Pattern Art	Placera mönstergrafik
 	Strokes use this brush. Apply the new art to those strokes, or leave them as they are and add a copy of the brush with the new art?	Konturer använder den här penseln. Använd den nya grafiken på konturerna, eller låt dem vara som de är och lägg till en kopia av penseln med den nya grafiken?
 	Apply to Strokes	Använd på konturer
 	Leave Strokes	Behåll konturer
@@ -8562,6 +8596,8 @@ breakText	Glyphs	Glyfer
 	Tangent Circle	Tangentcirkel
 	Tangent Circle Tool	Tangentcirkelverktyget
 	No tangent circle here	Ingen tangentcirkel här
+	Ask For Circle Radius	Fråga efter cirkelradie
+	Auto-Update Default	Uppdatera standard automatiskt
 	Circle:	Cirkel:
 @msg	`ids` names an object twice	`ids` anger ett objekt två gånger
 @msg	select two or three paths or compound paths	markera två eller tre banor eller sammansatta banor
@@ -9756,6 +9792,21 @@ digits	Hindi	Hindi
 @msg	outlineText {v}: true or false	outlineText {v}: true eller false
 @msg	output intent profile: {e}	profil för utgångsavsikt: {e}
 @msg	output size ({what} is {len} bytes, limit {max})	utdatastorlek ({what} är {len} byte, gräns {max})
+@msg	{reason} ({id}, {script} line {line}, column {column})	{reason} ({id}, {script} rad {line}, kolumn {column})
+@msg	{reason} ({id}, {script})	{reason} ({id}, {script})
+@msg	memory budget	minnesbudget
+@msg	call depth	anropsdjup
+@msg	run(input, params) returned no output object	run(input, params) returnerade inget utdataobjekt
+@msg	`runtime` "js" needs `script`: the name of the plug-in's .js file, next to the manifest	`runtime` "js" kräver `script`: namnet på pluginets .js-fil bredvid manifestet
+@msg	`script` must be the name of a .js file in the manifest's folder: 1-128 bytes, no folder, no `:`, not starting with `.`	`script` måste vara namnet på en .js-fil i manifestets mapp: 1-128 byte, ingen mapp, inget `:`, får inte börja med `.`
+@msg	`source` is the script's text, given only in the JSON that plugin.install's dataBase64 takes: a .vcplugin file names its script in `script`	`source` är skriptets text och anges bara i den JSON som dataBase64 i plugin.install tar: en .vcplugin-fil namnger sitt skript i `script`
+@msg	a JavaScript plug-in's manifest gives `runtime` "js"	manifestet för ett JavaScript-plugin anger `runtime` "js"
+@msg	`runtime` "js" is for an object filter (`kind` "filter"), not `kind` "{kind}"	`runtime` "js" är för ett objektfilter (`kind` "filter"), inte `kind` "{kind}"
+@msg	a JavaScript plug-in can't list the permission `{name}`: of the host's permissions it may list `progress`	ett JavaScript-plugin kan inte ange behörigheten `{name}`: av värdens behörigheter får det ange `progress`
+@msg	a WebAssembly module's manifest leaves `runtime` out: "js" is for a JavaScript plug-in	manifestet för en WebAssembly-modul utelämnar `runtime`: "js" är för ett JavaScript-plugin
+@msg	a JavaScript plug-in makes no command calls	ett JavaScript-plugin anropar inga kommandon
+@msg	vc.progress(done, total) takes two numbers	vc.progress(done, total) tar två tal
+@msg	vc.log(level, text) takes a level, 0 (error), 1 (warning), 2 (information) or 3 (debug), and a string	vc.log(level, text) tar en nivå, 0 (fel), 1 (varning), 2 (information) eller 3 (felsökning), och en sträng
 @msg	output.destination: {_1} files are CMYK, and “{name}” is an RGB profile	output.destination: {_1}-filer är CMYK, och ”{name}” är en RGB-profil
 @msg	output.destination: {e}	output.destination: {e}
 @msg	output.destination: no RGB or CMYK profile is called “{name}”	output.destination: ingen RGB- eller CMYK-profil heter ”{name}”
@@ -10650,6 +10701,27 @@ digits	Hindi	Hindi
 @msg	`{_1}` is an importer: open a file with document.open {{"importer": "{_2}"}}	`{_1}` är en importfunktion: öppna en fil med document.open {{"importer": "{_2}"}}
 @msg	the importer returned no objects	importfunktionen returnerade inga objekt
 @msg	an importer returns `objects` and `warnings`, not `{key}`	en importfunktion returnerar `objects` och `warnings`, inte `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` måste ange objektindex i stigande ordning, vart och ett mindre än {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` anger `{shown}` två gånger
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` anger en okänd typ `{shown}`: använd type, image, layer eller artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` kräver plugin-API-nivå {OUTPUT_KINDS_API}: ange `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` måste vara [width, height]: två heltal från 1 till {MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` måste innehålla 4 × bredd × höjd = {want} byte som base64
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` måste vara [x, y, width, height]: ändliga tal inom ±{MAX_COORD}, bredd och höjd över 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` är {len} byte (gräns {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` får inte innehålla andra styrtecken än radbrytningar och tabbar
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` måste vara 1-{MAX_NAME_CHARS} tecken, utan styrtecken eller textriktningstecken
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` måste vara sex ändliga tal inom ±{MAX_COORD} som inte plattar till objektet
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` måste innehålla 1 till {max} poster (innehåller {n})
+@msg	a type fill must be a color or a gradient	en textfyllning måste vara en färg eller en gradient
+@msg	artboard name `{shown}` is used twice	ritytans namn `{shown}` används två gånger
+@msg	object {k} must be in exactly one layer	objekt {k} måste ligga i exakt ett lager
+@msg	only an importer declares `outputKinds`	bara en importfunktion anger `outputKinds`
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	bilderna innehåller mer än {MAX_PIXEL_BYTES} byte pixlar
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	utdata innehåller `{kind}`, som importfunktionens `outputKinds` inte anger
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	texten innehåller mer än {MAX_TEXT_TOTAL} byte
+@msg	unknown field `{key}`	okänt fält `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} pixlar (gräns {MAX_IMAGE_SIDE} pixlar per sida)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	filen är större än de {MAX_INPUT_BYTES} byte som en importfunktion läser
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	en importfunktion anger 1 till {MAX_EXTENSIONS} `extensions`
 @msg	an importer always gets an import's budget: leave `budget` out	en importfunktion får alltid en imports budget: utelämna `budget`
@@ -10957,6 +11029,11 @@ digits	Hindi	Hindi
 	No objects are selected.	Inga objekt är markerade.
 	Open a document to mark its fold lines.	Öppna ett dokument för att markera dess falslinjer.
 	Remove Fold Line Role	Ta bort linjetyp
+	Fold Angle	Falsvinkel
+	Set Fold Angle…	Ange falsvinkel…
+	Set Fold Angle	Ange falsvinkel
+	Reset Fold Angle	Återställ falsvinkel
+@msg	select a crease, partial cut or perforation line that is neither locked nor hidden	markera en biglinje, halvskärlinje eller perforeringslinje som varken är låst eller dold
 	Check	Kontrollera
 	Check Fold Lines	Kontrollera falslinjer
 @msg	No cut lines are in the selection.	Det finns inga skärlinjer i markeringen.

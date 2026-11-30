@@ -603,7 +603,7 @@ pub(crate) fn clamp_color(c: Color) -> Color {
 
 /// A paint from plug-in output (`null`: none), with colors, process plates, opacities and
 /// offsets clamped and gradient and pattern placements checked.
-fn decode_paint(v: &Value, at: &str) -> Result<Paint> {
+pub(crate) fn decode_paint(v: &Value, at: &str) -> Result<Paint> {
     if v.is_null() {
         return Ok(Paint::None);
     }
@@ -693,7 +693,7 @@ fn opt<'a>(o: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a Value
 /// Object `v` of a plug-in's output (`at` names it in errors), its anchors added to `anchors` and
 /// held to [`MAX_ANCHORS`]: each key it has checked, numbers clamped into range, as [`decode`] reads
 /// them.
-fn decode_object(v: &Value, at: &str, anchors: &mut usize) -> Result<OutObject> {
+pub(crate) fn decode_object(v: &Value, at: &str, anchors: &mut usize) -> Result<OutObject> {
     let o = v.as_object().ok_or_else(|| out_err(at, "an object must be a JSON object"))?;
     let mut out = OutObject::default();
     if let Some(id) = opt(o, "id") {
@@ -781,7 +781,7 @@ fn decode_stroke(v: &Value, at: &str) -> Result<OutStroke> {
 /// An effect record from plug-in output: `{id, params?, visible?}`, in form only (the host says
 /// whether the effect exists and takes the parameters). `params` stays as given, so a record
 /// handed back unchanged equals the object's own.
-fn decode_effect(v: &Value, at: &str) -> Result<Effect> {
+pub(crate) fn decode_effect(v: &Value, at: &str) -> Result<Effect> {
     let e = v.as_object().ok_or_else(|| out_err(at, "an effect must be {\"id\", \"params\"?, \"visible\"?}"))?;
     let id = e.get("id").and_then(Value::as_str).filter(|id| (1..=MAX_EFFECT_ID).contains(&id.len()) && !id.chars().any(char::is_control));
     let id = id.ok_or_else(|| out_err(at, format!("`id` must be an effect id of 1-{MAX_EFFECT_ID} bytes")))?;
@@ -1061,7 +1061,7 @@ fn paints(ap: &Appearance, fill: bool) -> Vec<&Paint> {
 /// `p` without swatch links: a plug-in's colours are its own, so only paints it returned
 /// unchanged keep theirs. A gradient stop also loses its process plates, which print only with
 /// a spot swatch.
-fn unlinked(mut p: Paint) -> Paint {
+pub(crate) fn unlinked(mut p: Paint) -> Paint {
     match &mut p {
         Paint::Solid { swatch, tint, .. } => {
             *swatch = None;
@@ -1325,10 +1325,7 @@ impl Plan {
             } else if let Some(r) = self.replace.remove(&c.id) {
                 emitted.push(Arc::new(r));
                 changed = true;
-            } else if let Some(ch) = match &c.kind {
-                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => self.list(Some(c.id), children),
-                _ => None,
-            } {
+            } else if let Some(ch) = c.children().and_then(|children| self.list(Some(c.id), children)) {
                 let mut m = (**c).clone();
                 if let Some(slot) = m.children_mut() {
                     *slot = ch;
@@ -1359,6 +1356,21 @@ impl Plan {
         }
         out
     }
+}
+
+/// New object `o` of a plug-in's output (`at` names it in errors) as a node of `doc`, not yet in it:
+/// a path or a compound path made as [`apply_output`] makes one, its effects admitted by `admit`.
+/// An object with an `id` or without a `path` is an error.
+pub fn new_object(doc: &mut Document, o: OutObject, at: &str, admit: AdmitEffects) -> Result<Node> {
+    if let Some(id) = o.id {
+        return Err(out_err(at, format!("{} is not the id of an input object", id.0)));
+    }
+    if o.path.is_none() {
+        return Err(out_err(at, "a new object needs a `path`"));
+    }
+    let mut n = Node::path(doc.alloc_id(), PathData::default(), Appearance::default());
+    write(doc, &mut n, o, at, admit)?;
+    Ok(n)
 }
 
 /// Applies an object filter's output to `doc`.

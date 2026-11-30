@@ -47,7 +47,8 @@ impl VectorcraftApp {
     /// new document gets its saved view.
     pub fn sync_views(&mut self) {
         let docs = self.session.documents();
-        if self.view_uids.len() == self.views.len() && docs.iter().map(|d| d.uid).ne(self.view_uids.iter().copied()) {
+        let documents_changed = docs.iter().map(|d| d.uid).ne(self.view_uids.iter().copied());
+        if documents_changed && self.view_uids.len() == self.views.len() {
             let mut old: Vec<Option<View>> = std::mem::take(&mut self.views).into_iter().map(Some).collect();
             self.views = docs
                 .iter()
@@ -65,6 +66,9 @@ impl VectorcraftApp {
             view.shown_ppi.get_or_insert(main);
         }
         let uids: Vec<u64> = docs.iter().map(|d| d.uid).collect();
+        if documents_changed {
+            self.ui.image_trace_panel.retain_open_drawings(&uids);
+        }
         if let Some(ctx) = &self.ui_ctx {
             for closed in self.view_uids.iter().filter(|u| !uids.contains(u)) {
                 panels::layers::forget(ctx, *closed);
@@ -327,7 +331,7 @@ impl VectorcraftApp {
 
     /// Preferences › User Interface › UI Scaling, as the interface applies it.
     pub(crate) fn ui_scaling(&self) -> f32 {
-        self.session.prefs.ui_scaling.clamp(0.75, 2.0) as f32
+        super::applied_ui_scaling(self.session.prefs.ui_scaling)
     }
 
     /// Ask the active view's canvas to run `request` in its next pass; `bounds` are the layers' bounds
@@ -478,16 +482,32 @@ impl VectorcraftApp {
     /// The art and the artboards together, the span of the canvas's scroll bars: measured once
     /// per revision, as the canvas reads it every frame.
     pub fn content_bounds(&mut self) -> Option<vectorcraft_geom::Rect> {
-        let st = self.session.active()?;
+        let index = self.session.active_index()?;
+        self.content_bounds_of(index)
+    }
+
+    /// The art and the artboards together of the document at `index`, the size each of its windows' canvases fits
+    /// and scrolls in: measured once per revision of each open document, as every canvas pass reads it.
+    pub(crate) fn content_bounds_of(&mut self, index: usize) -> Option<vectorcraft_geom::Rect> {
+        let docs = self.session.documents();
+        let st = docs.get(index)?;
         let key = (st.uid, st.revision);
-        if let Some((k, b)) = self.canvas.content_bounds
-            && k == key
-        {
-            return b;
+        if let Some((_, b)) = self.canvas.content_bounds.iter().find(|(k, _)| *k == key) {
+            return *b;
         }
+        #[cfg(test)]
+        CONTENT_MEASURES.with(|n| n.set(n.get() + 1));
         let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
         let b = vectorcraft_geom::union_opt(st.doc.art_bounds(), boards);
-        self.canvas.content_bounds = Some((key, b));
+        // An older revision of this document and the documents that have closed leave the cache.
+        self.canvas.content_bounds.retain(|((uid, _), _)| *uid != key.0 && docs.iter().any(|d| d.uid == *uid));
+        self.canvas.content_bounds.push((key, b));
         b
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread measured a document's content bounds ([`VectorcraftApp::content_bounds_of`]).
+    pub(crate) static CONTENT_MEASURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

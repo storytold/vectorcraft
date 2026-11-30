@@ -54,7 +54,7 @@
 @msg	it decompresses to more than {_1} MB	gedecomprimeerd is het groter dan {_1} MB
 @msg	its editing data is for a different page	zijn bewerkingsgegevens horen bij een andere pagina
 @msg	`fontHeightReference` must be "emBox", "capHeight", "xHeight" or "icfBox"	`fontHeightReference` moet "emBox", "capHeight", "xHeight" of "icfBox" zijn
-@msg	Choose a .js or .jsx script	Kies een .js- of .jsx-script
+@msg	Choose a .js, .mjs or .jsx script	Kies een .js-, .mjs- of .jsx-script
 @msg	Ran {name}	{name} uitgevoerd
 @msg	The script was stopped and its changes were undone	Het script is gestopt en de wijzigingen ervan zijn ongedaan gemaakt
 @msg	a script is running: stop it or wait for it to finish	er wordt een script uitgevoerd: stop het of wacht tot het klaar is
@@ -102,6 +102,7 @@
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	`answer` voor het bestandsdialoogvenster van een script moet een van deze waarden zijn: once, always, deny, stop
 @msg	choose a file or folder first, or deny	kies eerst een bestand of map, of weiger
 @msg	the script file permissions could not be saved: {e}	de toestemmingen voor scriptbestanden konden niet worden opgeslagen: {e}
+@msg	the script file permissions could not be read: {e}	de toestemmingen voor scriptbestanden konden niet worden gelezen: {e}
 @msg	this script's file access can be allowed only once	de bestandstoegang van dit script kan maar één keer worden toegestaan
 @msg	Only the person at the keyboard can allow a script's file access	Alleen de persoon aan het toetsenbord kan de bestandstoegang van een script toestaan
 @msg	A script is given at most 2,048 files: the files picked after them were left out	Een script krijgt maximaal 2.048 bestanden: de bestanden die daarna zijn gekozen, zijn weggelaten
@@ -220,7 +221,7 @@ liquify-list-end	{0}, {1}	{0} en {1}
 @msg	`args` is larger than 1 MiB	`args` is groter dan 1 MiB
 @msg	`path` is empty	`path` is leeg
 @msg	`installed` takes a `path`, not a `source`	`installed` neemt een `path`, geen `source`
-@msg	`path` must name a .js or .jsx file	`path` moet een .js- of .jsx-bestand aanwijzen
+@msg	`path` must name a .js, .mjs or .jsx file	`path` moet een .js-, .mjs- of .jsx-bestand aanwijzen
 @msg	give exactly one of `path` and `source`	geef precies een van `path` en `source`
 @msg	Running a script	Er wordt een script uitgevoerd
 @msg	Data Recovery can't keep copies in {path}: {e}	Gegevensherstel kan geen kopieën bewaren in {path}: {e}
@@ -474,6 +475,15 @@ liquify-list-end	{0}, {1}	{0} en {1}
 @msg	a read-only object was left out: return it, as {{"id": …}} alone or as it was given	een alleen-lezen object is weggelaten: geef het terug, als alleen {{"id": …}} of zoals het is gegeven
 @msg	a string	een string
 @msg	a stroke has only `paint`, `width`, `join`, `cap` and `miterLimit`	een contour heeft alleen `paint`, `width`, `join`, `cap` en `miterLimit`
+@msg	a painted live effect's piece has only `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` and `effects`	een stuk van een geschilderd live-effect heeft alleen `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` en `effects`
+@msg	a stroke has only `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` and `effects`	een contour heeft alleen `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` en `effects`
+@msg	`appearanceOutput` may only be true	`appearanceOutput` mag alleen true zijn
+@msg	`appearanceOutput` is only for a live effect that declares `paintOutput`, at `api` 3	`appearanceOutput` is alleen voor een live-effect dat `paintOutput` opgeeft, bij `api` 3
+@msg	`opacity` must be a number from 0 to 1	`opacity` moet een getal van 0 tot 1 zijn
+@msg	unknown blending mode; `blend` is one of {_1}	onbekende overvloeimodus; `blend` is een van {_1}
+@msg	`effects` must be an array of at most {MAX_LOOK_EFFECTS} records	`effects` moet een lijst van hoogstens {MAX_LOOK_EFFECTS} records zijn
+@msg	a result carries at most {MAX_RESULT_EFFECTS} effect records	een resultaat draagt hoogstens {MAX_RESULT_EFFECTS} effectrecords
+@msg	this host takes no effects here	deze host neemt hier geen effecten aan
 @msg	a stroke must be {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}	een contour moet {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}} zijn
 @msg	an effect must be {{"id", "params"?, "visible"?}}	een effect moet {{"id", "params"?, "visible"?}} zijn
 @msg	an effect on a fill returns only `fills`	een effect op een vulling geeft alleen `fills` terug
@@ -606,6 +616,21 @@ liquify-list-end	{0}, {1}	{0} en {1}
 @msg	time budget	tijdbudget
 @msg	memory budget (the selection is too large to hand over)	geheugenbudget (de selectie is te groot om door te geven)
 @msg	output size ({what} is {len} bytes, limit {max})	uitvoergrootte ({what} is {len} bytes, limiet {max})
+@msg	{reason} ({id}, {script} line {line}, column {column})	{reason} ({id}, {script} regel {line}, kolom {column})
+@msg	{reason} ({id}, {script})	{reason} ({id}, {script})
+@msg	memory budget	geheugenbudget
+@msg	call depth	aanroepdiepte
+@msg	run(input, params) returned no output object	run(input, params) heeft geen uitvoerobject teruggegeven
+@msg	`runtime` "js" needs `script`: the name of the plug-in's .js file, next to the manifest	`runtime` "js" heeft `script` nodig: de naam van het .js-bestand van de plug-in, naast het manifest
+@msg	`script` must be the name of a .js file in the manifest's folder: 1-128 bytes, no folder, no `:`, not starting with `.`	`script` moet de naam zijn van een .js-bestand in de map van het manifest: 1-128 bytes, geen map, geen `:`, niet beginnend met `.`
+@msg	`source` is the script's text, given only in the JSON that plugin.install's dataBase64 takes: a .vcplugin file names its script in `script`	`source` is de tekst van het script en staat alleen in de JSON die dataBase64 van plugin.install aanneemt: een .vcplugin-bestand noemt zijn script in `script`
+@msg	a JavaScript plug-in's manifest gives `runtime` "js"	het manifest van een JavaScript-plug-in geeft `runtime` "js"
+@msg	`runtime` "js" is for an object filter (`kind` "filter"), not `kind` "{kind}"	`runtime` "js" is voor een objectfilter (`kind` "filter"), niet voor `kind` "{kind}"
+@msg	a JavaScript plug-in can't list the permission `{name}`: of the host's permissions it may list `progress`	een JavaScript-plug-in kan de toestemming `{name}` niet vermelden: van de toestemmingen van de host mag hij `progress` vermelden
+@msg	a WebAssembly module's manifest leaves `runtime` out: "js" is for a JavaScript plug-in	het manifest van een WebAssembly-module laat `runtime` weg: "js" is voor een JavaScript-plug-in
+@msg	a JavaScript plug-in makes no command calls	een JavaScript-plug-in roept geen opdrachten aan
+@msg	vc.progress(done, total) takes two numbers	vc.progress(done, total) neemt twee getallen
+@msg	vc.log(level, text) takes a level, 0 (error), 1 (warning), 2 (information) or 3 (debug), and a string	vc.log(level, text) neemt een niveau, 0 (fout), 1 (waarschuwing), 2 (informatie) of 3 (foutopsporing), en een tekenreeks
 @msg	the plug-in's grant can't be removed from the plug-in store	de toekenning van de plug-in kan niet uit de plug-inopslag worden verwijderd
 @msg	permission `{shown}` is reserved for a later plug-in API; this host doesn't grant it	machtiging `{shown}` is gereserveerd voor een latere plug-in-API; deze host kent haar niet toe
 @msg	unknown permission `{shown}`	onbekende machtiging `{shown}`
@@ -615,6 +640,11 @@ liquify-list-end	{0}, {1}	{0} en {1}
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	„{name}” heeft `{p}` niet gekregen, wat de uitvoer ervan nodig heeft: er is niets gewijzigd
 @msg	a heavy filter runs in the background, so it can't declare `commands`	een zwaar filter wordt op de achtergrond uitgevoerd, dus kan het geen `commands` declareren
 @msg	at most {MAX_COMMANDS} `commands`	maximaal {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` geeft maximaal {MAX_LANGUAGES} talen
+@msg	{at} gives two options the same label	{at} geeft twee opties hetzelfde label
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} is geen taalcode zoals `de` of `pt-BR`, of herhaalt een eerder gegeven code
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} moet 1-{max} afdrukbare tekens zijn, zonder richtings- of regelscheidingstekens
+@msg	{at} names or translates something the manifest doesn't declare	{at} noemt of vertaalt iets wat het manifest niet declareert
 @msg	command {name} is declared twice	opdracht {name} is twee keer gedeclareerd
 @msg	command {name}: `label` must be 1-64 printable characters	opdracht {name}: `label` moet uit 1-64 afdrukbare tekens bestaan
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	opdracht {name}: gebruik een id van 1-{MAX_COMMAND_ID} tekens uit a-z 0-9 _ die met een letter begint
@@ -670,6 +700,27 @@ liquify-list-end	{0}, {1}	{0} en {1}
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` is een live-effect: pas het toe met effect.apply {{"effect": "{_2}"}}
 @msg	the importer returned no objects	de importplug-in heeft geen objecten teruggegeven
 @msg	an importer returns `objects` and `warnings`, not `{key}`	een importplug-in geeft `objects` en `warnings` terug, niet `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` moet objectindexen in oplopende volgorde noemen, elk kleiner dan {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` noemt `{shown}` twee keer
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` noemt een onbekende soort `{shown}`: gebruik type, image, layer of artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` vereist plug-in-API-niveau {OUTPUT_KINDS_API}: geef `api` {OUTPUT_KINDS_API} op
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` moet [width, height] zijn: twee gehele getallen van 1 tot en met {MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` moet 4 × breedte × hoogte = {want} bytes als base64 bevatten
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` moet [x, y, width, height] zijn: eindige getallen binnen ±{MAX_COORD}, breedte en hoogte groter dan 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` is {len} bytes (limiet {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` mag geen andere stuurtekens bevatten dan regeleinden en tabs
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` moet 1-{MAX_NAME_CHARS} tekens lang zijn, zonder stuurtekens of tekens voor de tekstrichting
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` moet uit zes eindige getallen binnen ±{MAX_COORD} bestaan die het object niet plat maken
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` moet 1 tot en met {max} items bevatten (bevat er {n})
+@msg	a type fill must be a color or a gradient	een tekstvulling moet een kleur of een verloop zijn
+@msg	artboard name `{shown}` is used twice	de tekengebiednaam `{shown}` wordt twee keer gebruikt
+@msg	object {k} must be in exactly one layer	object {k} moet in precies één laag staan
+@msg	only an importer declares `outputKinds`	alleen een importplug-in declareert `outputKinds`
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	de afbeeldingen bevatten meer dan {MAX_PIXEL_BYTES} bytes aan pixels
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	de uitvoer bevat `{kind}`, dat `outputKinds` van de importplug-in niet noemt
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	de tekst bevat meer dan {MAX_TEXT_TOTAL} bytes
+@msg	unknown field `{key}`	onbekend veld `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} pixels (limiet {MAX_IMAGE_SIDE} pixels per zijde)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	het bestand is groter dan de {MAX_INPUT_BYTES} bytes die een importplug-in leest
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	een importplug-in declareert 1 tot {MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	alleen een exportplug-in of een importplug-in declareert `extensions`
@@ -1157,6 +1208,9 @@ liquify-list-end	{0}, {1}	{0} en {1}
 	Fill Color	Vulkleur
 	Opacity	Dekking
 	Show Opacity	Dekking tonen
+	Show Hex Field	Hexveld tonen
+	Hex or CSS color	Hex- of CSS-kleur
+	Parse Color	Kleur ontleden
 	Stroke Color	Contourkleur
 	Fill Gradient	Vulverloop
 	Stroke Gradient	Contourverloop
@@ -1302,6 +1356,8 @@ liquify-list-end	{0}, {1}	{0} en {1}
 	RGB	RGB
 	sRGB IEC61966-2.1	sRGB IEC61966-2.1
 	VectorCraft Generic CMYK (SWOP-like)	Generieke VectorCraft-CMYK (SWOP-achtig)
+	VectorCraft Coated CMYK (FOGRA51)	Gestreken VectorCraft-CMYK (FOGRA51)
+	VectorCraft Uncoated CMYK (FOGRA52)	Ongestreken VectorCraft-CMYK (FOGRA52)
 	Legacy Macintosh RGB (Gamma 1.8)	Verouderde Macintosh-RGB (Gamma 1.8)
 	Internet Standard RGB (sRGB)	Internetstandaard-RGB (sRGB)
 	Monitor RGB	Monitor-RGB
@@ -2670,6 +2726,7 @@ digits	Malayalam	Malayalam
 	Fail	Niet geslaagd
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Minimumcontrast volgens WCAG 2.2: normale tekst AA 4.5:1 (1.4.3) en AAA 7:1 (1.4.6), grote tekst AA 3:1 en AAA 4.5:1, illustraties en bedieningselementen AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	De achtergrond wordt in het midden van de selectie gemeten.
+	The closest color that passes {level}: click to apply it.	De dichtstbijzijnde kleur die aan {level} voldoet: klik om deze toe te passen.
 	Local Libraries	Lokale bibliotheken
 	Add Content	Inhoud toevoegen
 	Click to apply to the selected type	Klik om toe te passen op de geselecteerde tekst
@@ -5606,6 +5663,14 @@ imageTrace	Outline	Contour
 	The script asks to read and write a folder you choose, with everything in it.	Het script vraagt een map die u kiest te lezen en te schrijven, met alles wat erin staat.
 	Allow Once	Eenmaal toestaan
 	Always Allow This Script	Dit script altijd toestaan
+	No script has kept file access.	Geen enkel script heeft bewaarde bestandstoegang.
+	Read file	Bestand lezen
+	Read and write file	Bestand lezen en schrijven
+	Read and write folder	Map lezen en schrijven
+	Revoke	Intrekken
+	Revoke removes the access kept for every version of the script. A folder's access covers everything in it.	Intrekken verwijdert de toegang die voor elke versie van het script is bewaard. Toegang tot een map omvat alles erin.
+@msg	Script file access revoked	Bestandstoegang van script ingetrokken
+@msg	The script file access was already revoked	De bestandstoegang van het script was al ingetrokken
 	Deny	Weigeren
 	A script can change the open documents and can write files through the commands it runs. Run only scripts you trust.	Een script kan de geopende documenten wijzigen en via de uitgevoerde opdrachten bestanden schrijven. Voer alleen scripts uit die u vertrouwt.
 	Do not show this warning again	Deze waarschuwing niet meer tonen
@@ -7468,7 +7533,9 @@ imageTrace	Outline	Contour
 @msg	more than {MAX_IMPORT} presets	meer dan {MAX_IMPORT} voorinstellingen
 @msg	moved must be [[x,y]…]	moved moet [[x,y]…] zijn
 @msg	must be an object with `kind` and `value`	moet een object met `kind` en `value` zijn
-@msg	must have `kind` alert, confirm or prompt	moet `kind` alert, confirm of prompt hebben
+@msg	must have `kind` alert, confirm, prompt or window	moet `kind` alert, confirm, prompt of window hebben
+@msg	is a window's answer, whose `value` must be a list of steps	is het antwoord van een venster, waarvan `value` een lijst met stappen moet zijn
+@msg	has a step {i} that is not a valid click, change or close	heeft een stap {i} die geen geldige klik, wijziging of sluiting is
 @msg	must have exactly `kind` and `value`	moet precies `kind` en `value` hebben
 @msg	name (a toolbar's name) is required	name (de naam van een werkbalk) is vereist
 @msg	name (a toolbar's name) must be a string	name (de naam van een werkbalk) moet een string zijn
@@ -9038,6 +9105,7 @@ mark-style	Japanese	Japans
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` moet hue, saturation, brightness, red, green of blue zijn
 @msg	`sliders` must be none, oklch or hsl	`sliders` moet none, oklch of hsl zijn
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH vereist sRGB als werk-RGB-ruimte
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` moet een hexkleur (#rgb, #rgba, #rrggbb of #rrggbbaa) of een CSS-kleur rgb(), hsl() of oklch() van ten hoogste 48 tekens zijn
 @msg	the Color Picker is not open	de kleurenkiezer is niet open
 @msg	the screen color sampler is already open	de schermkleurkiezer is al open
 @msg	this system has no screen color sampler	dit systeem heeft geen schermkleurkiezer
@@ -9526,6 +9594,7 @@ axis	Y Axis	Y-as
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	„{name}” installeren, dat om deze machtigingen vraagt?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Naam in het manifest: {name}
 	Version: {version}	Versie: {version}
 	Install “{name}” in place of the plug-in with the same ID?	„{name}” installeren in plaats van de plug-in met dezelfde ID?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Dit bestand is niet de plug-in die eerder met deze ID was geïnstalleerd. Het krijgt de instellingen en cache die voor die ID bewaard zijn.
@@ -10366,6 +10435,7 @@ breakText	Glyphs	Glyphs
 	Place Brush Art	Penseelillustratie plaatsen
 	Replace Brush Art	Penseelillustratie vervangen
 	Replace Pattern Art	Patroonillustratie vervangen
+	Place Pattern Art	Patroonillustratie plaatsen
 	Strokes use this brush. Apply the new art to those strokes, or leave them as they are and add a copy of the brush with the new art?	Contouren gebruiken dit penseel. De nieuwe illustratie op deze contouren toepassen, of ze laten zoals ze zijn en een kopie van het penseel met de nieuwe illustratie toevoegen?
 	Apply to Strokes	Op contouren toepassen
 	Leave Strokes	Contouren behouden
@@ -10435,6 +10505,8 @@ breakText	Glyphs	Glyphs
 	Tangent Circle	Raakcirkel
 	Tangent Circle Tool	Raakcirkel-gereedschap
 	No tangent circle here	Hier geen raakcirkel
+	Ask For Circle Radius	Vragen naar cirkelradius
+	Auto-Update Default	Standaard automatisch bijwerken
 	Circle:	Cirkel:
 @msg	`ids` names an object twice	`ids` noemt een object twee keer
 @msg	select two or three paths or compound paths	selecteer twee of drie paden of samengestelde paden
@@ -10870,6 +10942,11 @@ breakText	Glyphs	Glyphs
 	No objects are selected.	Er zijn geen objecten geselecteerd.
 	Open a document to mark its fold lines.	Open een document om de vouwlijnen te markeren.
 	Remove Fold Line Role	Lijnsoort verwijderen
+	Fold Angle	Vouwhoek
+	Set Fold Angle…	Vouwhoek instellen…
+	Set Fold Angle	Vouwhoek instellen
+	Reset Fold Angle	Vouwhoek herstellen
+@msg	select a crease, partial cut or perforation line that is neither locked nor hidden	selecteer een rillijn, halve snijlijn of perforatielijn die niet vergrendeld of verborgen is
 # Tool cards (General › Show Tool Cards): one sentence on what each tool does.
 	Shows a card with what a toolbar tool does and what its keys do instead of its tip; it needs Show Tool Tips.	Toont in plaats van de tooltip een kaart met wat een gereedschap in de werkbalk en zijn toetsen doen; vereist Tooltips tonen.
 	Selects whole objects and groups to move, resize or rotate them.	Selecteert hele objecten en groepen om ze te verplaatsen, te schalen of te draaien.

@@ -62,7 +62,13 @@ pub(super) fn delete(app: &mut VectorcraftApp, names: Vec<String>, now: bool) {
         [n] => crate::i18n::fmt(tl!("Delete “{name}”?"), &[("name", n)]),
         _ => crate::i18n::tn(names.len() as u64, "Delete this {n} swatch or group?", "Delete these {n} swatches and groups?"),
     };
-    crate::dialogs::confirm::ask(app, &message, tl!("Art using a deleted global swatch keeps its colour."), "swatch.delete", params);
+    crate::dialogs::confirm::ask_in_document_contents(
+        app,
+        &message,
+        tl!("Art using a deleted global swatch keeps its colour."),
+        "swatch.delete",
+        params,
+    );
 }
 
 /// Duplicates the swatches `names` (`swatch.duplicate`, each copy just after its swatch and in its
@@ -191,6 +197,27 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for (v, _) in View::ALL {
         states.set(view_ref(v), CommandState::new().checked(v == app.ui.swatches_view));
     }
+    let names = [
+        ("newSwatch", "New Swatch…"),
+        ("newColorGroup", "New Color Group…"),
+        ("duplicate", "Duplicate Swatch"),
+        ("merge", "Merge Swatches"),
+        ("delete", "Delete Swatch"),
+        ("editGroup", "Edit or Apply Color Group…"),
+        ("ungroup", "Ungroup Color Group"),
+        ("groupOptions", "Color Group Options…"),
+        ("selectUnused", "Select All Unused"),
+        ("addUsedColors", "Add Used Colors"),
+        ("addSelectedColors", "Add Selected Colors"),
+        ("sortByName", "Sort by Name"),
+        ("sortByKind", "Sort by Kind"),
+        ("showFind", "Show Find Field"),
+        ("showRecent", "Show Recent Colors"),
+        ("options", "Swatch Options…"),
+        ("spotColors", "Spot Colors…"),
+    ];
+    let views = View::ALL.into_iter().map(|(v, label)| (view_ref(v), label));
+    crate::panels::name_rows(states, names.into_iter().map(|(row, label)| (CommandRef::new(id(row)), label)).chain(views));
 }
 
 /// Runs panel menu row `id` (`ui.swatches.<row>`); `None` for another panel's id.

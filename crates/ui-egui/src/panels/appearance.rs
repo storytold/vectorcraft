@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 
 use craft::behavior::overlay::{Align, Side};
 use craft::behavior::{ColumnKey, ColumnWidth, CopyKeys, DisplayOrder, EditEvent, IconId, ItemSource, Selection};
-use craft::theme::Srgba;
+use craft::theme::{ControlSize, Srgba};
 use craft::ui::buttons::{Button, ButtonOutput};
 use craft::ui::choice::{Swatch, SwatchOutput};
 use craft::ui::contract::overlay::{Anchor, Place};
@@ -30,10 +30,10 @@ use craft::ui::contract::{
     Bind, CollectionEvent, CollectionResponse, ColumnSpec, FieldLabelRole, ItemCx, ListDrag, MemoProps, PopupKind, Props as _, ReorderMove,
     ReorderRule, Show as _, ShowCollection as _, ShowContainer as _, SideLabel, ToggleColumn, Trigger, clicked,
 };
-use craft::ui::display::{Picture, Shade, Text};
+use craft::ui::display::{Elide, Picture, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
-use craft::ui::list::{List, ListRow, RowDragSpot, RowEvent, RowInk, ThumbAspect, ThumbSize, ThumbTarget, ToggleCell};
+use craft::ui::list::{List, ListRow, RowDragSpot, RowEvent, RowInk, ThumbAspect, ThumbSize, ThumbTarget, ToggleCell, TreeLeaves};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamRows};
 use craft::ui::patterns::presets::{
@@ -44,7 +44,7 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Label;
 use craft::ui::sections::{FooterAction, FooterBar};
-use craft::ui::text::NumberOutput;
+use craft::ui::text::{NumberField, NumberOutput};
 use egui::{Rect, Ui, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
@@ -352,12 +352,19 @@ pub fn effect_label(id: &str) -> String {
         .unwrap_or_else(|| id.rsplit('.').next().unwrap_or(id).to_string())
 }
 
-/// [`effect_label`] as shown: a built-in effect's in the UI language (an `@id` row for the
-/// effect's id wins over the plain row of its English label), a plug-in's as it is.
+/// Is `id` one of our own effects? A plug-in's effect name comes from the plug-in and is shown as
+/// it is.
+fn built_in_effect(id: &str) -> bool {
+    catalog().iter().any(|c| c.0 == id)
+}
+
+/// [`effect_label`] as shown: a built-in effect's name in the UI language as the Effect menu
+/// shows it ([`crate::i18n::effect_name`]), a plug-in's by the name the plug-in
+/// gives in the UI language ([`crate::dialogs::plugin::effect_name`]).
 pub(crate) fn shown_effect_label(id: &str) -> String {
-    match catalog().iter().find(|c| c.0 == id) {
-        Some(c) => crate::i18n::t_id(id, &c.1).to_string(),
-        None => effect_label(id),
+    match built_in_effect(id).then(|| crate::i18n::effect_name(crate::i18n::current(), id)).flatten() {
+        Some(name) => name,
+        None => crate::dialogs::plugin::effect_name(id).unwrap_or_else(|| effect_label(id)),
     }
 }
 
@@ -397,6 +404,9 @@ const SWATCH_COLUMNS: u16 = 12;
 const SWATCH_ROWS: u16 = 12;
 /// The width and height of a stroke row's profile picture, as its aspect.
 const PROFILE_ASPECT: (u16, u16) = (14, 5);
+/// The most characters of a stroke's notes that set the notes' column width on every fill and stroke row; longer notes
+/// are cut at the end and show whole in a tooltip.
+const NOTES_SAMPLE_CHARS: usize = 16;
 
 /// The eye column.
 const EYE: ColumnKey = ColumnKey::new("eye");
@@ -429,7 +439,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let order = rows.keys();
     let sel = current_sel(app, node.as_deref());
     let mut selection = node.as_deref().map_or_else(Selection::default, |n| list_selection(app, n, sel));
-    let list_id = ui.scope_id().with("appearance-rows");
+    // The list is keyed by the document's contents: rows held across File › Revert name items of contents that are gone.
+    let document = app.session.active().map(|st| (st.uid, st.reverts));
+    let list_id = ui.scope_id().with(("appearance-rows", document));
     let has = node.is_some();
     // A dragged fill/stroke or effect row lights Duplicate and Delete up, also with nothing picked.
     let dragged = craft::ui::runtime::drag::active::<ListDrag<RowKey>>(ui.ctx())
@@ -490,6 +502,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         if let (Some(dropped), Some(n)) = (&out.dropped, node.as_deref())
             && let Some(drag) = dropped.payload::<ListDrag<RowKey>>()
+            && drag.list == list_id
         {
             drop_on_footer(app, n, sel, &drag.keys, dropped.index == DUPLICATE);
         }
@@ -535,6 +548,9 @@ fn show_list(
     let mut list = List::new(tl!("Appearance"))
         .id(list_id)
         .tree(true)
+        // The top-level rows without a disclosure (Opacity, an object's effects) keep its column, so their labels
+        // start where the Stroke and Fill labels do.
+        .tree_leaves(TreeLeaves::Aligned)
         .columns(columns)
         .deletable(true)
         .selection(Bind::bound(selection))
@@ -797,8 +813,10 @@ fn object_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
         None => cx.app.session.paint.fill.clone(),
     };
     let row = row.thumb(ThumbSize::Small, move |painter, rect| paint_preview::paint_rect(painter, rect, &fill));
-    match cx.node.filter(|_| cx.mix.is_none()) {
-        Some(n) => row.part_drag(RowDragSpot::Thumb(ThumbTarget::First), PanelDrag::Appearance(n.id)),
+    match cx.node.filter(|_| cx.mix.is_none()).zip(cx.app.session.active()) {
+        Some((n, st)) => {
+            row.part_drag(RowDragSpot::Thumb(ThumbTarget::First), PanelDrag::Appearance { document: st.uid, reverts: st.reverts, source: n.id })
+        }
         None => row,
     }
 }
@@ -817,21 +835,34 @@ fn item_row<'r>(cx: &'r RowCx<'_>, key: RowKey, i: usize) -> ListRow<'r> {
         link_output(cx.pass, key),
     );
     // The first trailing part added is the outermost: the profile closes the row, the swatch sits
-    // nearest the label.
-    if let AppearanceItem::Stroke(st) = it {
-        if let Some(points) = st.profile.as_ref().filter(|p| p.preset_id() != Some("uniform")).map(|p| p.points.clone()) {
-            let aspect = ThumbAspect::new(PROFILE_ASPECT.0, PROFILE_ASPECT.1);
-            let profile = Picture::painter(Label::Empty, aspect, move |painter, rect| stroke::paint_profile(painter, rect, Some(points.as_slice())));
+    // nearest the label. Every fill and stroke row of the stack takes the same room for the profile, the notes and the
+    // weight, kept empty where the row has none, so all their swatches stand in one column.
+    let (any_profile, widest_notes) = trailing_room(stack.map_or(&[], |ap| ap.items.as_slice()));
+    let stroke_layer = match it {
+        AppearanceItem::Stroke(st) => Some(st),
+        _ => None,
+    };
+    match stroke_layer.and_then(shown_profile) {
+        Some(points) => {
+            let profile =
+                Picture::painter(Label::Empty, profile_aspect(), move |painter, rect| stroke::paint_profile(painter, rect, Some(points.as_slice())));
             row = row.trailing_field(profile, |_| {});
         }
-        if let Some(notes) = stroke_notes(st) {
-            row = row.trailing_field(Text::new(notes).shade(Shade::Muted), |_| {});
-        }
+        None if any_profile => row = row.trailing_space(Picture::painter(Label::Empty, profile_aspect(), |_, _| {})),
+        None => {}
+    }
+    if let Some(widest) = widest_notes {
+        row = match stroke_layer.and_then(stroke_notes) {
+            Some(notes) => row.trailing_field(Text::new(notes).shade(Shade::Muted).sample(widest).elide(Elide::End), |_| {}),
+            None => row.trailing_space(Text::new(Label::Empty).shade(Shade::Muted).sample(widest)),
+        };
+    }
+    if let Some(st) = stroke_layer {
         let target = if new_art { WeightTarget::Shown } else { WeightTarget::Item(i) };
         let pass = cx.pass;
-        row = row.trailing_field(stroke::weight_number(cx.app, Some(st.width)), move |out| {
-            pass.borrow_mut().acts.push(Act::Weight(target, Box::new(out)))
-        });
+        row = row.trailing_field(row_weight(cx.app, Some(st.width)), move |out| pass.borrow_mut().acts.push(Act::Weight(target, Box::new(out))));
+    } else {
+        row = row.trailing_space(row_weight(cx.app, None));
     }
     let painted = if new_art { Painted::NewArt { fill } } else { Painted::Item(i) };
     let pass = cx.pass;
@@ -845,7 +876,8 @@ fn item_row<'r>(cx: &'r RowCx<'_>, key: RowKey, i: usize) -> ListRow<'r> {
 }
 
 /// The well of a fill (`fill`) or stroke row, named for it: `paint` as its face, its colour (a solid paint's) as its
-/// value.
+/// value. The well is a small control, so it stands inside its control-high row and the wells of neighboring rows do
+/// not touch.
 fn paint_swatch(fill: bool, paint: &Paint) -> Swatch {
     let color = paint.color().map_or(Srgba::BLACK, |c| {
         let [r, g, b] = c.to_rgb();
@@ -854,7 +886,15 @@ fn paint_swatch(fill: bool, paint: &Paint) -> Swatch {
     let row = if fill { tl!("Fill") } else { tl!("Stroke") };
     Swatch::new(crate::i18n::fmt(tl!("{row} swatch"), &[("row", row)]), color)
         .face(paint_preview::rect_face(paint))
+        .size(ControlSize::Sm)
         .tooltip(tl!("Click to choose a swatch, Shift-click to mix a colour"))
+}
+
+/// The weight field of a stroke row, or the room it takes in a fill row: the Stroke panel's field as a small control,
+/// as the row's swatch is, without the presets list (a step still stops at each preset), so the row's label shows
+/// whole in the narrowest group.
+fn row_weight(app: &VectorcraftApp, weight: Option<f64>) -> NumberField<'static> {
+    stroke::steps_weight(app, weight).size(ControlSize::Sm)
 }
 
 /// A stroke row's notes after the weight: its brush and "Dashed".
@@ -862,6 +902,31 @@ fn stroke_notes(st: &vectorcraft_doc::StrokeLayer) -> Option<String> {
     let dashed = st.dash.as_ref().is_some_and(|d| d.is_dashed()).then_some(tl!("Dashed"));
     let notes: Vec<&str> = st.brush.as_deref().into_iter().chain(dashed).collect();
     (!notes.is_empty()).then(|| notes.join(", "))
+}
+
+/// The points of a stroke's width profile, when it has one other than Uniform, which its row draws.
+fn shown_profile(st: &vectorcraft_doc::StrokeLayer) -> Option<Vec<(f64, f64, f64)>> {
+    st.profile.as_ref().filter(|p| p.preset_id() != Some("uniform")).map(|p| p.points.clone())
+}
+
+/// The shape of a stroke row's profile picture.
+fn profile_aspect() -> ThumbAspect {
+    ThumbAspect::new(PROFILE_ASPECT.0, PROFILE_ASPECT.1)
+}
+
+/// The trailing room every fill and stroke row of `items` keeps before its weight: whether a stroke there shows a
+/// profile, and the longest of the strokes' notes, up to [`NOTES_SAMPLE_CHARS`] characters, which sets the notes' width
+/// on every row.
+fn trailing_room(items: &[AppearanceItem]) -> (bool, Option<String>) {
+    let strokes = || {
+        items.iter().filter_map(|it| match it {
+            AppearanceItem::Stroke(st) => Some(st),
+            _ => None,
+        })
+    };
+    let any_profile = strokes().any(|st| shown_profile(st).is_some());
+    let widest = strokes().filter_map(stroke_notes).max_by_key(|notes| notes.chars().count());
+    (any_profile, widest.map(|notes| notes.chars().take(NOTES_SAMPLE_CHARS).collect()))
 }
 
 /// An Opacity row: of the object or, under it, of a fill/stroke. "Opacity:" opens the
@@ -948,7 +1013,9 @@ fn effect_editor<'r>(app: &VectorcraftApp, pass: &'r RefCell<Pass>, item: Option
         if rows.is_empty() { stored_params(&effect, &values) } else { rows }
     };
     let fields = fields_of(&params, &values);
-    let (name, id) = (effect_label(&e.id), e.id.clone());
+    // A plug-in effect's editor is named as its row is, by the plug-in's name in the UI language.
+    let name = crate::dialogs::plugin::effect_name(&e.id).unwrap_or_else(|| effect_label(&e.id));
+    let id = e.id.clone();
     move |ui| {
         if free_distort {
             // The button keeps its own name: the label says what it edits.
@@ -1777,10 +1844,14 @@ fn effects_move(
 /// their Effect-menu submenu; a pick opens the effect dialog.
 pub(crate) fn fx_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut groups: Vec<(String, Vec<(String, String)>)> = vec![];
-    let plugins: Vec<_> = vectorcraft_effects::plugin_effects().into_iter().map(catalog_entry).collect();
-    // Built-in effects in the UI language; a plug-in's by the name it gives.
-    let built_in = catalog().iter().map(|(id, label, menu)| (id, tl!(label), menu));
-    for (id, label, menu) in built_in.chain(plugins.iter().map(|(id, label, menu)| (id, label.as_str(), menu))) {
+    let plugins: Vec<_> = vectorcraft_effects::plugin_effects()
+        .into_iter()
+        .map(|e| (e.id.to_string(), crate::dialogs::plugin::effect_item_label(&e).trim_end_matches('…').to_string(), catalog_entry(e).2))
+        .collect();
+    // Built-in effects named as the Effect menu names them; a plug-in's by the name it gives in it.
+    let lang = crate::i18n::current();
+    let built_in = catalog().iter().map(|(id, label, menu)| (id, crate::i18n::effect_name(lang, id).unwrap_or_else(|| label.clone()), menu));
+    for (id, label, menu) in built_in.chain(plugins.iter().map(|(id, label, menu)| (id, label.clone(), menu))) {
         let g = menu.get(1).cloned().unwrap_or_else(|| "Other".into());
         match groups.iter_mut().find(|(n, _)| *n == g) {
             Some((_, v)) => v.push((id.clone(), label.to_string())),
@@ -1832,8 +1903,8 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let enabled = |on: bool| CommandState::new().enabled(on);
     states.set("appearance.addFill", enabled(has));
     states.set("appearance.addStroke", enabled(has));
-    states.set(DUPLICATE_ITEM, enabled(has && sel.editable()));
-    states.set(REMOVE_ITEM, enabled(has && sel.deletable()));
+    states.set(DUPLICATE_ITEM, enabled(has && sel.editable()).title(tl!("Duplicate Item")));
+    states.set(REMOVE_ITEM, enabled(has && sel.deletable()).title(tl!("Remove Item")));
     states.set("appearance.clear", enabled(has));
     states.set("appearance.reduceToBasic", enabled(any_subject_needs_reduction(app)));
     states.set(new_art_basic(app), enabled(true).checked(app.session.prefs.new_art_basic));

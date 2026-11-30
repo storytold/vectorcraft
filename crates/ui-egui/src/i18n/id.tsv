@@ -54,7 +54,7 @@
 @msg	it decompresses to more than {_1} MB	hasil dekompresinya lebih dari {_1} MB
 @msg	its editing data is for a different page	data penyuntingannya untuk halaman lain
 @msg	`fontHeightReference` must be "emBox", "capHeight", "xHeight" or "icfBox"	`fontHeightReference` harus "emBox", "capHeight", "xHeight" atau "icfBox"
-@msg	Choose a .js or .jsx script	Pilih skrip .js atau .jsx
+@msg	Choose a .js, .mjs or .jsx script	Pilih skrip .js, .mjs, atau .jsx
 @msg	Ran {name}	{name} dijalankan
 @msg	The script was stopped and its changes were undone	Skrip dihentikan dan perubahannya dibatalkan
 @msg	a script is running: stop it or wait for it to finish	skrip sedang berjalan: hentikan atau tunggu hingga selesai
@@ -141,7 +141,9 @@
 @msg	is a confirm's answer, whose `value` must be true or false	adalah jawaban confirm, yang `value`-nya harus true atau false
 @msg	is longer than 16 KiB	lebih panjang dari 16 KiB
 @msg	is a prompt's answer, whose `value` must be a string or null	adalah jawaban prompt, yang `value`-nya harus berupa string atau null
-@msg	must have `kind` alert, confirm or prompt	harus memiliki `kind` alert, confirm, atau prompt
+@msg	must have `kind` alert, confirm, prompt or window	harus memiliki `kind` alert, confirm, prompt, atau window
+@msg	is a window's answer, whose `value` must be a list of steps	adalah jawaban jendela, yang `value`-nya harus berupa daftar langkah
+@msg	has a step {i} that is not a valid click, change or close	memiliki langkah {i} yang bukan klik, perubahan, atau penutupan yang valid
 @msg	`answers` is only for a run with nobody to ask: in the app, the person answers each dialog	`answers` hanya untuk proses tanpa orang yang dapat ditanya: di aplikasi, pengguna menjawab setiap dialog
 @msg	`maxFuel` must be a whole number from 1 to {_1}	`maxFuel` harus berupa bilangan bulat dari 1 sampai {_1}
 @msg	`args{place}` is nested more than 64 levels deep	`args{place}` bersarang lebih dari 64 tingkat
@@ -149,7 +151,7 @@
 @msg	`args` is larger than 1 MiB	`args` lebih besar dari 1 MiB
 @msg	`path` is empty	`path` kosong
 @msg	`installed` takes a `path`, not a `source`	`installed` menerima `path`, bukan `source`
-@msg	`path` must name a .js or .jsx file	`path` harus menyebut file .js atau .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` harus menyebut file .js, .mjs, atau .jsx
 @msg	give exactly one of `path` and `source`	berikan tepat satu dari `path` dan `source`
 @msg	[{j}] `{_1}`: {why}	[{j}] `{_1}`: {why}
 @msg	`answers[{i}]` {e}	`answers[{i}]` {e}
@@ -511,6 +513,15 @@
 @msg	a read-only object was left out: return it, as {{"id": …}} alone or as it was given	objek baca-saja dihilangkan: kembalikan objek itu, sebagai {{"id": …}} saja atau seperti yang diberikan
 @msg	a string	string
 @msg	a stroke has only `paint`, `width`, `join`, `cap` and `miterLimit`	goresan hanya memiliki `paint`, `width`, `join`, `cap` dan `miterLimit`
+@msg	a painted live effect's piece has only `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` and `effects`	potongan efek langsung yang dicat hanya memiliki `path`, `fillRule`, `fills`, `strokes`, `opacity`, `blend` dan `effects`
+@msg	a stroke has only `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` and `effects`	goresan hanya memiliki `paint`, `width`, `join`, `cap`, `miterLimit`, `opacity`, `blend` dan `effects`
+@msg	`appearanceOutput` may only be true	`appearanceOutput` hanya boleh true
+@msg	`appearanceOutput` is only for a live effect that declares `paintOutput`, at `api` 3	`appearanceOutput` hanya untuk efek langsung yang menyatakan `paintOutput`, pada `api` 3
+@msg	`opacity` must be a number from 0 to 1	`opacity` harus berupa angka dari 0 sampai 1
+@msg	unknown blending mode; `blend` is one of {_1}	mode campuran tidak dikenal; `blend` adalah salah satu dari {_1}
+@msg	`effects` must be an array of at most {MAX_LOOK_EFFECTS} records	`effects` harus berupa larik berisi paling banyak {MAX_LOOK_EFFECTS} catatan
+@msg	a result carries at most {MAX_RESULT_EFFECTS} effect records	satu hasil membawa paling banyak {MAX_RESULT_EFFECTS} catatan efek
+@msg	this host takes no effects here	host ini tidak menerima efek di sini
 @msg	a stroke must be {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}	goresan harus berupa {{"paint", "width"?, "join"?, "cap"?, "miterLimit"?}}
 @msg	an effect must be {{"id", "params"?, "visible"?}}	efek harus berupa {{"id", "params"?, "visible"?}}
 @msg	an effect on a fill returns only `fills`	efek pada isian hanya mengembalikan `fills`
@@ -643,6 +654,21 @@
 @msg	time budget	anggaran waktu
 @msg	memory budget (the selection is too large to hand over)	anggaran memori (seleksi terlalu besar untuk diserahkan)
 @msg	output size ({what} is {len} bytes, limit {max})	ukuran keluaran ({what} berukuran {len} byte, batas {max})
+@msg	{reason} ({id}, {script} line {line}, column {column})	{reason} ({id}, {script} baris {line}, kolom {column})
+@msg	{reason} ({id}, {script})	{reason} ({id}, {script})
+@msg	memory budget	anggaran memori
+@msg	call depth	kedalaman panggilan
+@msg	run(input, params) returned no output object	run(input, params) tidak mengembalikan objek keluaran
+@msg	`runtime` "js" needs `script`: the name of the plug-in's .js file, next to the manifest	`runtime` "js" memerlukan `script`: nama file .js plug-in, di samping manifes
+@msg	`script` must be the name of a .js file in the manifest's folder: 1-128 bytes, no folder, no `:`, not starting with `.`	`script` harus berupa nama file .js di folder manifes: 1-128 byte, tanpa folder, tanpa `:`, tidak diawali `.`
+@msg	`source` is the script's text, given only in the JSON that plugin.install's dataBase64 takes: a .vcplugin file names its script in `script`	`source` adalah teks skrip dan hanya diberikan dalam JSON yang diterima dataBase64 plugin.install: file .vcplugin menamai skripnya di `script`
+@msg	a JavaScript plug-in's manifest gives `runtime` "js"	manifes plug-in JavaScript memberikan `runtime` "js"
+@msg	`runtime` "js" is for an object filter (`kind` "filter"), not `kind` "{kind}"	`runtime` "js" untuk filter objek (`kind` "filter"), bukan `kind` "{kind}"
+@msg	a JavaScript plug-in can't list the permission `{name}`: of the host's permissions it may list `progress`	plug-in JavaScript tidak dapat mencantumkan izin `{name}`: dari izin host, plug-in ini boleh mencantumkan `progress`
+@msg	a WebAssembly module's manifest leaves `runtime` out: "js" is for a JavaScript plug-in	manifes modul WebAssembly menghilangkan `runtime`: "js" untuk plug-in JavaScript
+@msg	a JavaScript plug-in makes no command calls	plug-in JavaScript tidak memanggil perintah
+@msg	vc.progress(done, total) takes two numbers	vc.progress(done, total) menerima dua angka
+@msg	vc.log(level, text) takes a level, 0 (error), 1 (warning), 2 (information) or 3 (debug), and a string	vc.log(level, text) menerima level, 0 (kesalahan), 1 (peringatan), 2 (informasi), atau 3 (debug), dan string
 @msg	the plug-in's grant can't be removed from the plug-in store	izin yang diberikan kepada plug-in tidak dapat dihapus dari penyimpanan plug-in
 @msg	permission `{shown}` is reserved for a later plug-in API; this host doesn't grant it	izin `{shown}` dicadangkan untuk API plug-in yang lebih baru; host ini tidak memberikannya
 @msg	unknown permission `{shown}`	izin tidak dikenal `{shown}`
@@ -652,6 +678,11 @@
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	“{name}” tidak diberi `{p}`, yang diperlukan keluarannya: tidak ada yang diubah
 @msg	a heavy filter runs in the background, so it can't declare `commands`	filter berat berjalan di latar belakang, sehingga tidak dapat mendeklarasikan `commands`
 @msg	at most {MAX_COMMANDS} `commands`	paling banyak {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` memberikan paling banyak {MAX_LANGUAGES} bahasa
+@msg	{at} gives two options the same label	{at} memberikan label yang sama untuk dua opsi
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} bukan kode bahasa seperti `de` atau `pt-BR`, atau mengulang kode yang diberikan sebelumnya
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} harus berisi 1-{max} karakter yang dapat dicetak, tanpa karakter arah atau pemisah baris
+@msg	{at} names or translates something the manifest doesn't declare	{at} menamai atau menerjemahkan sesuatu yang tidak dideklarasikan manifes
 @msg	command {name} is declared twice	perintah {name} dideklarasikan dua kali
 @msg	command {name}: `label` must be 1-64 printable characters	perintah {name}: `label` harus berupa 1-64 karakter yang dapat dicetak
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	perintah {name}: gunakan id sepanjang 1-{MAX_COMMAND_ID} karakter dari a-z 0-9 _ yang diawali huruf
@@ -706,6 +737,27 @@
 @msg	`{_1}` is a live effect: apply it with effect.apply {{"effect": "{_2}"}}	`{_1}` adalah efek langsung: terapkan dengan effect.apply {{"effect": "{_2}"}}
 @msg	the importer returned no objects	pengimpor tidak mengembalikan objek apa pun
 @msg	an importer returns `objects` and `warnings`, not `{key}`	pengimpor mengembalikan `objects` dan `warnings`, bukan `{key}`
+@msg	`objects` must list object indexes in increasing order, each below {count}	`objects` harus mencantumkan indeks objek dalam urutan naik, masing-masing kurang dari {count}
+@msg	`outputKinds` lists `{shown}` twice	`outputKinds` mencantumkan `{shown}` dua kali
+@msg	`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard	`outputKinds` menyebut jenis yang tidak dikenal `{shown}`: gunakan type, image, layer, atau artboard
+@msg	`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}	`outputKinds` memerlukan API plug-in tingkat {OUTPUT_KINDS_API}: berikan `api` {OUTPUT_KINDS_API}
+@msg	`pixelSize` must be [width, height]: two whole numbers from 1 to {MAX_IMAGE_SIDE}	`pixelSize` harus berupa [width, height]: dua bilangan bulat dari 1 sampai {MAX_IMAGE_SIDE}
+@msg	`pixelsBase64` must hold 4 × width × height = {want} bytes as base64	`pixelsBase64` harus berisi 4 × lebar × tinggi = {want} byte dalam base64
+@msg	`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0	`rect` harus berupa [x, y, width, height]: bilangan hingga dalam ±{MAX_COORD}, lebar dan tinggi di atas 0
+@msg	`text` is {len} bytes (limit {MAX_TYPE_TEXT})	`text` berukuran {len} byte (batas {MAX_TYPE_TEXT})
+@msg	`text` must not hold control characters other than line breaks and tabs	`text` tidak boleh berisi karakter kontrol selain pemisah baris dan tab
+@msg	`{key}` must be 1-{MAX_NAME_CHARS} characters, without control or text direction characters	`{key}` harus terdiri dari 1-{MAX_NAME_CHARS} karakter, tanpa karakter kontrol atau karakter arah teks
+@msg	`{key}` must be six finite numbers within ±{MAX_COORD} that don't flatten the object	`{key}` harus berupa enam bilangan hingga dalam ±{MAX_COORD} yang tidak memipihkan objek
+@msg	`{key}` must hold 1 to {max} entries (it holds {n})	`{key}` harus berisi 1 sampai {max} entri (berisi {n})
+@msg	a type fill must be a color or a gradient	isian teks harus berupa warna atau gradien
+@msg	artboard name `{shown}` is used twice	nama artboard `{shown}` digunakan dua kali
+@msg	object {k} must be in exactly one layer	objek {k} harus berada di tepat satu lapisan
+@msg	only an importer declares `outputKinds`	hanya pengimpor yang mendeklarasikan `outputKinds`
+@msg	the images hold more than {MAX_PIXEL_BYTES} bytes of pixels	gambar berisi lebih dari {MAX_PIXEL_BYTES} byte piksel
+@msg	the output holds `{kind}`, which the importer's `outputKinds` doesn't list	keluaran berisi `{kind}`, yang tidak dicantumkan oleh `outputKinds` pengimpor
+@msg	the type holds more than {MAX_TEXT_TOTAL} bytes of text	teks berisi lebih dari {MAX_TEXT_TOTAL} byte
+@msg	unknown field `{key}`	bidang tidak dikenal `{key}`
+@msg	{w} × {h} pixels (limit {MAX_IMAGE_SIDE} pixels a side)	{w} × {h} piksel (batas {MAX_IMAGE_SIDE} piksel per sisi)
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	berkas lebih besar dari {MAX_INPUT_BYTES} byte yang dibaca pengimpor
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	pengimpor mendeklarasikan 1 sampai {MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	hanya pengekspor atau pengimpor yang mendeklarasikan `extensions`
@@ -1171,6 +1223,9 @@
 	Fill Color	Warna isian
 	Opacity	Opasitas
 	Show Opacity	Tampilkan opasitas
+	Show Hex Field	Tampilkan bidang hex
+	Hex or CSS color	Warna hex atau CSS
+	Parse Color	Urai warna
 	Stroke Color	Warna stroke
 	Fill Gradient	Gradien isian
 	Stroke Gradient	Gradien stroke
@@ -1316,6 +1371,8 @@
 	RGB	RGB
 	sRGB IEC61966-2.1	sRGB IEC61966-2.1
 	VectorCraft Generic CMYK (SWOP-like)	CMYK generik VectorCraft (mirip SWOP)
+	VectorCraft Coated CMYK (FOGRA51)	CMYK kertas berlapis VectorCraft (FOGRA51)
+	VectorCraft Uncoated CMYK (FOGRA52)	CMYK kertas tanpa lapisan VectorCraft (FOGRA52)
 	Legacy Macintosh RGB (Gamma 1.8)	RGB Macintosh lama (Gamma 1.8)
 	Internet Standard RGB (sRGB)	RGB standar Internet (sRGB)
 	Monitor RGB	RGB monitor
@@ -2684,6 +2741,7 @@ digits	Malayalam	Malayalam
 	Fail	Gagal
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Kontras minimum WCAG 2.2: teks normal AA 4.5:1 (1.4.3) dan AAA 7:1 (1.4.6), teks besar AA 3:1 dan AAA 4.5:1, grafis dan kontrol AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Latar dibaca di tengah seleksi.
+	The closest color that passes {level}: click to apply it.	Warna terdekat yang lolos {level}: klik untuk menerapkannya.
 	Local Libraries	Pustaka lokal
 	Add Content	Tambahkan konten
 	Click to apply to the selected type	Klik untuk menerapkan ke teks terpilih
@@ -5607,6 +5665,14 @@ imageTrace	Outline	Kontur
 	The script asks to read and write a folder you choose, with everything in it.	Skrip meminta izin untuk membaca dan menulis folder yang Anda pilih, beserta seluruh isinya.
 	Allow Once	Izinkan Sekali
 	Always Allow This Script	Selalu Izinkan Skrip Ini
+	No script has kept file access.	Tidak ada skrip yang memiliki akses berkas tersimpan.
+	Read file	Baca Berkas
+	Read and write file	Baca dan Tulis Berkas
+	Read and write folder	Baca dan Tulis Folder
+	Revoke	Cabut
+	Revoke removes the access kept for every version of the script. A folder's access covers everything in it.	Cabut menghapus akses yang disimpan untuk setiap versi skrip. Akses ke folder mencakup semua isinya.
+@msg	Script file access revoked	Akses berkas skrip dicabut
+@msg	The script file access was already revoked	Akses berkas skrip sudah dicabut
 	Deny	Tolak
 	A script can change the open documents and can write files through the commands it runs. Run only scripts you trust.	Skrip dapat mengubah dokumen yang terbuka dan menulis file melalui perintah yang dijalankannya. Jalankan hanya skrip yang Anda percayai.
 	Do not show this warning again	Jangan tampilkan peringatan ini lagi
@@ -7033,6 +7099,7 @@ mark-style	Japanese	Jepang
 @msg	`channel` must be hue, saturation, brightness, red, green or blue	`channel` harus hue, saturation, brightness, red, green atau blue
 @msg	`sliders` must be none, oklch or hsl	`sliders` harus none, oklch, atau hsl
 @msg	OKLCH needs sRGB as the working RGB space	OKLCH memerlukan sRGB sebagai ruang RGB kerja
+@msg	`text` must be a hex color (#rgb, #rgba, #rrggbb or #rrggbbaa) or a CSS rgb(), hsl() or oklch() color of at most 48 characters	`text` harus berupa warna hex (#rgb, #rgba, #rrggbb, atau #rrggbbaa) atau warna CSS rgb(), hsl(), atau oklch() dengan paling banyak 48 karakter
 @msg	the Color Picker is not open	Pemilih Warna tidak terbuka
 @msg	the screen color sampler is already open	pengambil warna layar sudah terbuka
 @msg	this system has no screen color sampler	sistem ini tidak memiliki pengambil warna layar
@@ -7465,6 +7532,7 @@ axis	Y Axis	Sumbu Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Instal “{name}”, yang meminta izin berikut?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Nama di manifes: {name}
 	Version: {version}	Versi: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Instal “{name}” sebagai pengganti plug-in dengan ID yang sama?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	File ini bukan plug-in yang sebelumnya diinstal dengan ID ini. File ini mendapatkan pengaturan dan cache yang disimpan untuk ID tersebut.
@@ -8305,6 +8373,7 @@ breakText	Glyphs	Glif
 	Place Brush Art	Tempatkan karya seni kuas
 	Replace Brush Art	Ganti karya seni kuas
 	Replace Pattern Art	Ganti karya seni pola
+	Place Pattern Art	Tempatkan karya seni pola
 	Strokes use this brush. Apply the new art to those strokes, or leave them as they are and add a copy of the brush with the new art?	Stroke menggunakan kuas ini. Terapkan karya seni baru ke stroke tersebut, atau biarkan apa adanya dan tambahkan salinan kuas dengan karya seni baru?
 	Apply to Strokes	Terapkan ke Stroke
 	Leave Strokes	Biarkan Stroke
@@ -8374,6 +8443,8 @@ breakText	Glyphs	Glif
 	Tangent Circle	Lingkaran singgung
 	Tangent Circle Tool	Alat lingkaran singgung
 	No tangent circle here	Tidak ada lingkaran singgung di sini
+	Ask For Circle Radius	Tanyakan Radius Lingkaran
+	Auto-Update Default	Perbarui Default Otomatis
 	Circle:	Lingkaran:
 @msg	`ids` names an object twice	`ids` menyebut satu objek dua kali
 @msg	select two or three paths or compound paths	pilih dua atau tiga jalur atau jalur gabungan
@@ -8701,6 +8772,11 @@ breakText	Glyphs	Glif
 	No objects are selected.	Tidak ada objek yang dipilih.
 	Open a document to mark its fold lines.	Buka dokumen untuk menandai garis lipatnya.
 	Remove Fold Line Role	Hapus jenis garis
+	Fold Angle	Sudut lipat
+	Set Fold Angle…	Atur sudut lipat…
+	Set Fold Angle	Atur sudut lipat
+	Reset Fold Angle	Atur ulang sudut lipat
+@msg	select a crease, partial cut or perforation line that is neither locked nor hidden	pilih garis lekuk, garis potong sebagian, atau garis perforasi yang tidak terkunci dan tidak tersembunyi
 	Check	Periksa
 	Check Fold Lines	Periksa garis lipat
 @msg	No cut lines are in the selection.	Tidak ada garis potong dalam seleksi.
@@ -8856,6 +8932,7 @@ breakText	Glyphs	Glif
 @msg	`answer` for a script's file dialog must be one of: once, always, deny, stop	`answer` untuk dialog file skrip harus salah satu dari: once, always, deny, stop
 @msg	choose a file or folder first, or deny	pilih file atau folder terlebih dahulu, atau tolak
 @msg	the script file permissions could not be saved: {e}	izin file skrip tidak dapat disimpan: {e}
+@msg	the script file permissions could not be read: {e}	izin file skrip tidak dapat dibaca: {e}
 @msg	this script's file access can be allowed only once	akses file skrip ini hanya dapat diizinkan sekali
 @msg	Only the person at the keyboard can allow a script's file access	Hanya orang yang berada di depan keyboard yang dapat mengizinkan akses file skrip
 @msg	A script is given at most 2,048 files: the files picked after them were left out	Skrip diberi paling banyak 2.048 file: file yang dipilih sesudahnya dihilangkan
@@ -9151,6 +9228,7 @@ file-filter	Applications	Aplikasi
 @msg	the layer effects of {n} layers weren't drawn	efek lapisan dari {n} lapisan tidak digambar
 @msg	the vector masks of 1 layer weren't applied	masker vektor dari 1 lapisan tidak diterapkan
 @msg	the vector masks of {n} layers weren't applied	masker vektor dari {n} lapisan tidak diterapkan
+@msg	give color, none, swatch, gradient or opacity	berikan color, none, swatch, gradient, atau opacity
 @msg	the knockout of 1 layer wasn't applied	knockout dari 1 lapisan tidak diterapkan
 @msg	the knockout of {n} layers wasn't applied	knockout dari {n} lapisan tidak diterapkan
 @msg	1 layer was left out (hidden layers and the layers clipped to them)	1 lapisan tidak disertakan (lapisan tersembunyi dan lapisan yang dikliping padanya)
