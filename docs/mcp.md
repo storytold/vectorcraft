@@ -3119,7 +3119,7 @@ through `$`:
   `index(key)`, `getByName(name)`, `add()` and `removeAll()`. `groupItems.add()` runs `object.newGroup`.
   `clipped` runs `layer.clippingMask.toggle`. `artboards` (https://ai-scripting.docsforadobe.dev/jsobjref/Artboards/)
   has `length`, `[i]`, `index(key)`, `getByName(name)`, `add(artboardRect)` (runs `artboard.new`),
-  `insert(artboardRect, index)` (runs `artboard.new` and `artboard.reorder`), `remove(index)` (runs
+  `insert(artboardRect, index)` (runs `artboard.new` and `artboard.reorder`, and returns `undefined`), `remove(index)` (runs
   `artboard.delete`), `getActiveArtboardIndex()` and `setActiveArtboardIndex(index)`. An `Artboard`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Artboard/) has `typename`, `parent`, `artboardRect`, `name`,
   `rulerOrigin`, `rulerPAR` (0.1 to 10), `showCenter`, `showCrossHairs`, `showSafeAreas` and `remove()`; its
@@ -3136,7 +3136,8 @@ through `$`:
   the next layer beside it and any art between them.
   `hasSelectedArtwork = true` adds the layer's shown, unlocked art to the selection (`select.add`), and `false`
   deselects only the layer's art (`select.toggle`); the rest of the selection, ruler guides included, stays. A layer
-  with nothing to add or deselect runs no command.
+  with nothing to add or deselect runs no command, whatever the size of the selection; adding art that takes the
+  selection past 10,000 objects throws a `RangeError`.
   `clipped = true` makes the group's topmost object, which must be a path, a compound path or type, its clipping
   path; `false` releases the mask; the group keeps its id. `groupItems.add()` makes an empty group on top of the
   layer's or group's contents, or of the current layer's for the document's collection, and `compoundPathItems.add()`

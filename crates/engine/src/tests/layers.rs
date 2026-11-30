@@ -1036,7 +1036,7 @@ fn node_move_keeps_a_clip_groups_clipping_path_at_the_bottom() {
         assert!(err.contains("clipping path stays at the bottom"), "{p}: {err}");
         assert_eq!(children(&s, g), before, "{p}");
     }
-    let _ = s.execute("node.move", &json!({"id": mask.0, "parent": g.0, "index": 0}));
+    run(&mut s, "node.move", json!({"id": mask.0, "parent": g.0, "index": 0}));
     assert_eq!(children(&s, g), before, "the clipping path stays where it is");
     let d = rect(&mut s, 90.0);
     run(&mut s, "node.move", json!({"id": d.0, "parent": g.0, "index": 0}));

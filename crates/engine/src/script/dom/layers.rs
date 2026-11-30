@@ -327,22 +327,22 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
         let mut have: std::collections::HashSet<NodeId> = selected.iter().copied().collect();
         let mut ids = Vec::new();
         for o in art {
-            if selected.len() + ids.len() > MAX_LISTED {
-                break;
-            }
             if !have.contains(&o) && crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o) {
                 have.insert(o);
                 ids.push(o);
+                if selected.len() + ids.len() > MAX_LISTED {
+                    break;
+                }
             }
         }
         let total = selected.len() + ids.len();
         (ids, total)
     });
-    if total > MAX_LISTED {
-        return Err(HostError::Range(format!("a selection takes at most {MAX_LISTED} objects")));
-    }
     if ids.is_empty() {
         return Ok(Data::Undefined);
+    }
+    if total > MAX_LISTED {
+        return Err(HostError::Range(format!("a selection takes at most {MAX_LISTED} objects")));
     }
     let command_id = if on { "select.add" } else { "select.toggle" };
     on_doc(h, doc.uid, false, |h| command(h, command_id, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
@@ -1340,12 +1340,13 @@ fn boards_add(h: &Host, a: &[Data]) -> Answer {
     add_board(h, a, None)
 }
 
-/// `artboards.insert(artboardRect, index)`: a new artboard at `index`.
+/// `artboards.insert(artboardRect, index)`: a new artboard at `index`. → `undefined`.
 fn boards_insert(h: &Host, a: &[Data]) -> Answer {
     if matches!(arg(a, 2), Data::Undefined) {
         return Err(HostError::Type("insert needs an index".into()));
     }
-    add_board(h, a, Some(arg(a, 2)))
+    add_board(h, a, Some(arg(a, 2)))?;
+    Ok(Data::Undefined)
 }
 
 fn boards_remove(h: &Host, a: &[Data]) -> Answer {
@@ -1505,7 +1506,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("typename", get(l, boards_typename), typed("string")),
                 ("length", get(l, boards_length), typed("number")),
                 ("parent", get(l, boards_parent), typed("Document")),
-                ("index", method(l, boards_index), returns("number", &[("itemKey", "Artboard")])),
+                ("index", method(l, boards_index), returns("Artboard", &[("itemKey", "*")])),
                 ("getByName", method(l, boards_by_name), returns("Artboard", &[("name", "string")])),
                 ("add", method(l, boards_add), returns("Artboard", &[("artboardRect", "Array")])),
                 ("insert", method(l, boards_insert), returns("undefined", &[("artboardRect", "Array"), ("index", "number")])),

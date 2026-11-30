@@ -598,7 +598,7 @@ fn blending_mode_reads_and_sets_the_objects_blend_mode() {
 fn an_opacity_close_to_the_current_one_is_set() {
     let (mut s, a, _) = doc();
     s.execute("object.setProps", &json!({"id": a.0, "opacity": 50})).unwrap();
-    let out = log(&mut s, "var i = app.activeDocument.pageItems[0]; i.opacity = 50.00009; vc.log(i.opacity);");
+    let out = log(&mut s, "var i = app.activeDocument.pageItems[1]; i.opacity = 50.00009; vc.log(i.opacity);");
     assert_eq!(out, vec![json!(50.0001)]);
 }
 
@@ -2898,7 +2898,7 @@ fn new_artboards_get_a_name_no_other_artboard_has() {
     let out = log(
         &mut s,
         "var A = app.activeDocument.artboards; A[0].name = 'Artboard 2';\
-         vc.log(A.add([500, 300, 700, 100]).name); vc.log(A.insert([0, -100, 100, -200], 0).name);\
+         vc.log(A.add([500, 300, 700, 100]).name); A.insert([0, -100, 100, -200], 0); vc.log(A[0].name);\
          vc.log(A.add([800, 300, 900, 100]).name);",
     );
     assert_eq!(out, [json!("Artboard 3"), json!("Artboard 4"), json!("Artboard 5")]);
@@ -3075,6 +3075,41 @@ fn has_selected_artwork_keeps_the_rest_of_the_selection() {
     let sel = &s.active().unwrap().selection;
     assert!(sel.objects.contains(&a) && sel.objects.contains(&b));
     assert_eq!(sel.guides.len(), 1);
+}
+
+#[test]
+fn has_selected_artwork_on_an_empty_layer_passes_a_full_selection() {
+    let (mut s, a, _) = doc();
+    let n = crate::script::dom::MAX_LISTED;
+    // Each Duplicate of everything doubles the objects.
+    s.execute("select.all", &json!({})).unwrap();
+    for _ in 0..n.ilog2() {
+        s.execute("edit.duplicate", &json!({})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+    }
+    assert!(s.active().unwrap().selection.objects.len() > n);
+    // The empty layer adds nothing, so the selection's size does not matter.
+    run(&mut s, "app.activeDocument.layers.add().hasSelectedArtwork = true;").unwrap();
+    // A layer with an unselected object would take the selection past the limit.
+    s.execute("select.toggle", &json!({"ids": [a.0]})).unwrap();
+    assert!(s.active().unwrap().selection.objects.len() > n);
+    let steps = undo_steps(&s);
+    assert!(failure(&mut s, "app.activeDocument.layers.getByName('Layer 1').hasSelectedArtwork = true;").contains("at most"));
+    assert!(!s.active().unwrap().selection.objects.contains(&a));
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
+fn artboards_insert_gives_undefined_and_index_reflects_an_artboard() {
+    let (mut s, _, _) = doc();
+    let out = log(
+        &mut s,
+        "var A = app.activeDocument.artboards; vc.log(typeof A.insert([500, 300, 700, 100], 0));\
+         function info(o, n) { var m = o.reflect.methods; for (var i = 0; i < m.length; i++) if (m[i].name == n) return m[i].dataType + ':' + m[i].arguments[0].dataType; }\
+         function prop(o, n) { var m = o.reflect.properties; for (var i = 0; i < m.length; i++) if (m[i].name == n) return m[i].dataType; }\
+         vc.log(info(A, 'index')); vc.log(prop(app.activeDocument.pageItems, 'parent'));",
+    );
+    assert_eq!(out, [json!("undefined"), json!("Artboard:*"), json!("*")]);
 }
 
 #[test]
