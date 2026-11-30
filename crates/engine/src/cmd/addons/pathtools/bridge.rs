@@ -3,7 +3,7 @@
 //! the bridges connect, replacing the circles or added above them.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_geom::PathData;
 use vectorcraft_pathops::addons::pathtools as pt;
 
@@ -34,7 +34,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Smooth Bridge",
         ["Object", "Plug-ins", "Path Precision Tools"],
         None,
-        "{radius?: % 1..1000 (100; the radius of each bridge's two arcs as a percentage of the smaller circle's radius: larger makes a wider, gentler bridge), gap?: pt 0..1000 (instead of radius: the arcs' radius is the smaller circle's radius plus this gap, so each arc stays this gap away from a circle of the smaller circle's size about the arc's center; for equal circles this gap apart that is where a third circle this gap from both sits, as in a triangular grid, so the channels around an empty place in such a grid are one width; giving both is an error), reach?: pt 0..10000 (10; with three or more circles: how far apart two circles' outlines may be for a bridge between them, overlapping ones included; two circles are bridged at any distance), keepOriginals?: bool (false: each outline replaces its circles, painted as the topmost of them; true: it goes directly above that circle and the circles stay), ids?: [id] (default: the selection)} join circles (paths whose outline is a circle, not hidden or locked) into metaball (aka meatball) shapes. Two circles become one closed outline: around each circle on its side away from the other, and along two concave arcs, one on each side, that touch both circles so the outline runs on smoothly into them. With three or more, every two circles within reach are bridged the same way, and the bridges that connect are united into one shape each (holes smaller than 1% of the smallest circle's area are filled); a pair within reach but too far apart for the radius gets no bridge, and so does one whose neck would be thinner than the precision its shape is united at, and a circle bridged to no other is left as it is. Overlapping and touching circles are joined too. One circle inside another (among three or more, any such pair within reach) is an error; so are two circles too far apart for the radius (the arcs would not reach both, or would cross), or three or more with no pair the arcs can join, which suggests a larger radius or gap when the largest one would bridge them; so are no two circles within reach, more than 2000 circles and more than 8000 bridges. One undo step; the outlines (and the circles left as they are) are selected → {ids, alone}, with {id} too for two circles",
+        "{radius?: % 1..1000 (100; the radius of each bridge's two arcs as a percentage of the smaller circle's radius: larger makes a wider, gentler bridge), gap?: pt 0..1000 (instead of radius: the arcs' radius is the smaller circle's radius plus this gap, so each arc stays this gap away from a circle of the smaller circle's size about the arc's center; for equal circles this gap apart that is where a third circle this gap from both sits, as in a triangular grid, so the channels around an empty place in such a grid are one width; giving both is an error), reach?: pt 0..10000 (10; with three or more circles: how far apart two circles' outlines may be for a bridge between them, overlapping ones included; two circles are bridged at any distance), keepOriginals?: bool (false: each outline replaces its circles, painted as the topmost of them; true: it goes directly above that circle and the circles stay), ids?: [id] (default: the selection; a group, other than a clipping group, gives the objects inside it)} join circles (paths whose outline is a circle, not hidden or locked) into metaball (aka meatball) shapes. Two circles become one closed outline: around each circle on its side away from the other, and along two concave arcs, one on each side, that touch both circles so the outline runs on smoothly into them. With three or more, every two circles within reach are bridged the same way, and the bridges that connect are united into one shape each (holes smaller than 1% of the smallest circle's area are filled); a pair within reach but too far apart for the radius gets no bridge, and so does one whose neck would be thinner than the precision its shape is united at, and a circle bridged to no other is left as it is. Overlapping and touching circles are joined too. One circle inside another (among three or more, any such pair within reach) is an error; so are two circles too far apart for the radius (the arcs would not reach both, or would cross), or three or more with no pair the arcs can join, which suggests a larger radius or gap when the largest one would bridge them; so are no two circles within reach, more than 2000 circles and more than 8000 bridges. One undo step; the outlines (and the circles left as they are) are selected → {ids, alone}, with {id} too for two circles",
         has_selection,
         bridge
     )]
@@ -54,8 +54,8 @@ fn bridge(s: &mut Session, p: &Value) -> Result<Value> {
         None => pt::ArcRadius::Share(percent.unwrap_or(RADIUS) / 100.0),
     };
     let keep = switch_or(p, "keepOriginals", false, C)?;
-    let mut roots = checked_ids_or_selection(s, p, C)?;
-    // An id given twice is one circle.
+    let mut roots = members(&s.doc()?.doc, &checked_ids_or_selection(s, p, C)?);
+    // An id given twice, or a circle given with its group, is one circle.
     roots.sort_unstable();
     roots.dedup();
     if roots.len() > pt::MAX_BRIDGED_CIRCLES {
@@ -138,6 +138,22 @@ fn bridge(s: &mut Session, p: &Value) -> Result<Value> {
         out["id"] = json!(id.0);
     }
     Ok(out)
+}
+
+/// The objects `ids` names, with each group among them (a clipping group excepted) as the objects
+/// inside it, at any depth.
+fn members(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    fn visit(n: &Node, out: &mut Vec<NodeId>) {
+        match &n.kind {
+            NodeKind::Group { children, clip: false } => children.iter().for_each(|c| visit(c, out)),
+            _ => out.push(n.id),
+        }
+    }
+    let mut out = vec![];
+    for n in ids.iter().filter_map(|&id| d.node(id)) {
+        visit(n, &mut out);
+    }
+    out
 }
 
 /// The ids of `circles` at indices `at`, in paint order (the circles are listed in paint order).
