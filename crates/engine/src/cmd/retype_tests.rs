@@ -1926,11 +1926,12 @@ fn lines_in_family(s: &Session, g: u64, family: Option<&str>) -> Vec<super::Line
     let db = vectorcraft_text::FontDb::global();
     let wanted = pieces.iter().filter_map(|pc| vectorcraft_text::retype::shape_key(&pc.path)).collect();
     let index = super::RetypeIndex::build(db, super::candidate_faces(db, d, &[]), &wanted);
-    let first = index.matches(&pieces[0].path);
+    // Every match, as Retype reads them: the first MAX_CANDIDATES can all be faces drawn alike.
+    let first = index.all_matches(&pieces[0].path);
     let face = first.iter().find(|m| family.is_none_or(|f| m.face.family == f)).unwrap_or(&first[0]).face.id();
     let mut lines: Vec<super::Line> = vec![];
     for pc in &pieces {
-        let cands: Vec<_> = index.matches(&pc.path).into_iter().filter(|m| m.face.id() == face).collect();
+        let cands: Vec<_> = index.all_matches(&pc.path).into_iter().filter(|m| m.face.id() == face).collect();
         if !lines.last_mut().is_some_and(|l| super::join(l, pc, &cands)) {
             lines.extend(super::new_line(pc, &cands, 0.0));
         }

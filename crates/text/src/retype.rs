@@ -82,6 +82,9 @@ const NEAR_SHAPE_WORK: u64 = 50_000_000;
 /// Outlines one shape is near matched against, at most: those closest to it in proportion, each
 /// with every glyph drawn as it is.
 const NEAR_FITS: usize = 256;
+/// Outlines with one [`outline_hash`] that near matching compares a glyph's outline with, at most:
+/// past them, a glyph whose outline hashes alike is an outline of its own.
+const MAX_HASH_CLASHES: usize = 4;
 /// Contours [`clusters`] reads, at most: past it, none.
 const MAX_CLUSTER_CONTOURS: usize = 1024;
 
@@ -503,8 +506,9 @@ impl RetypeIndex {
     /// it in proportion (the spread-to-length ratio, and the share of the length each contour has),
     /// closest first; glyphs drawn alike, in several faces or in one, are one outline and are fitted
     /// once. A shape takes at most 50 million point comparisons, and the index's calls make at most
-    /// 2 billion in all (ranking a glyph by proportion counts as one per contour and one more); once
-    /// they are spent, the glyphs not yet ranked or compared are left out.
+    /// 2 billion in all (ranking a glyph by proportion counts as one per contour and one more, and
+    /// comparing its outline with one of at most 4 others with the same hash as one per element of
+    /// its outline); once they are spent, the glyphs not yet ranked or compared are left out.
     pub fn near_matches(&self, shape: &BezPath, tolerance: f64) -> Vec<GlyphMatch> {
         // NaN too.
         if tolerance.is_nan() || tolerance <= 0.0 {
@@ -591,7 +595,9 @@ impl RetypeIndex {
     /// outline in several faces, or in several glyphs of one face) are one outline and come
     /// together, in index order, so copies of a font do not crowd out the glyphs of the faces they
     /// copy; outlines as close come in index order. Ranking a glyph takes one comparison per
-    /// contour, and one more, from `work`; once it is spent, the glyphs not yet ranked are left out.
+    /// contour, and one more, from `work`, and comparing its outline with one that hashes alike (at
+    /// most [`MAX_HASH_CLASHES`] of them) one per element of its outline; once it is spent, the
+    /// glyphs not yet ranked are left out.
     fn ranked_near(&self, s: &Signature, work: &mut u64) -> Vec<(f64, &Entry)> {
         let Some(list) = self.buckets.get(&s.contours) else { return vec![] };
         let lo = s.invariant * (1.0 - NEAR_INVARIANT_SLACK);
@@ -622,11 +628,32 @@ impl RetypeIndex {
             let Some(left) = work.checked_sub(cost) else { break };
             *work = left;
             let same = by_drawn.entry(e.drawn).or_default();
-            let found = same.iter().copied().find(|k| outlines.get(*k).and_then(|o| o.1.first()).is_some_and(|(_, f)| drawn_alike(f, e)));
+            // Each outline that hashes alike is compared with this one in full, one comparison per
+            // element of its outline.
+            let compare = e.outline.elements().len() as u64;
+            let (mut found, mut spent) = (None, false);
+            for k in same.iter().copied() {
+                let Some(left) = work.checked_sub(compare) else {
+                    spent = true;
+                    break;
+                };
+                *work = left;
+                if outlines.get(k).and_then(|o| o.1.first()).is_some_and(|(_, f)| drawn_alike(f, e)) {
+                    found = Some(k);
+                    break;
+                }
+            }
+            if spent {
+                break;
+            }
             match found.and_then(|k| outlines.get_mut(k)) {
                 Some(o) => o.1.push((i, e)),
                 None => {
-                    same.push(outlines.len());
+                    // Past MAX_HASH_CLASHES outlines that hash alike, the others are not compared:
+                    // each is an outline of its own.
+                    if same.len() < MAX_HASH_CLASHES {
+                        same.push(outlines.len());
+                    }
                     outlines.push((apart(e), vec![(i, e)]));
                 }
             }
@@ -2197,15 +2224,46 @@ mod tests {
             assert!(found.iter().any(|m| m.ch == '.' && m.face.id() == f.id()), "{}: no period among {} matches", f.family, found.len());
         }
         // Each outline is fitted once, however many faces draw it: past ranking the copies' glyphs
-        // (two comparisons each, for one contour), the comparisons spent are those of Source Sans 3
-        // alone.
+        // (two comparisons each, for one contour, and one per element of the outline for comparing
+        // it with Source Sans 3's), the comparisons spent are those of Source Sans 3 alone.
         let alone = RetypeIndex::build_near(&db, [source], &BTreeSet::new(), &[near_key(&simple).unwrap()]);
         let alone_found = alone.near_matches(&simple, 0.02);
         assert_eq!(found.len(), alone_found.len() * faces.len());
         let mut all = u64::MAX;
-        let ranked = alone.ranked_near(&near_signature(&simple).unwrap(), &mut all).len() as u64;
+        let ranked: u64 =
+            alone.ranked_near(&near_signature(&simple).unwrap(), &mut all).iter().map(|(_, e)| 2 + e.outline.elements().len() as u64).sum();
         let spent = |ix: &RetypeIndex| NEAR_WORK - ix.near_work.load(Ordering::Acquire);
-        assert_eq!(spent(&index), spent(&alone) + 40 * ranked * 2);
+        assert_eq!(spent(&index), spent(&alone) + 40 * ranked);
+    }
+
+    #[test]
+    fn outlines_whose_hashes_clash_are_compared_within_the_work_budget() {
+        // 5,000 glyphs of one square each, moved apart, all given the same outline hash: each is
+        // compared with at most MAX_HASH_CLASHES of the others, and each comparison is charged.
+        let square = |i: usize| Affine::translate((i as f64, 0.0)) * kurbo::Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1);
+        let n = 5_000;
+        let entries: Vec<Entry> = (0..n)
+            .map(|i| Entry { face: 0, gid: i as u32, ch: 'a', sig: signature(&square(i)).unwrap(), outline: square(i), drawn: 7, exact: false })
+            .collect();
+        let elements = square(0).elements().len() as u64;
+        let s = signature(&square(0)).unwrap();
+        let cost = s.contours as u64 + 1;
+        let mut buckets = HashMap::new();
+        buckets.insert(s.contours, (0..n).collect::<Vec<usize>>());
+        let index = RetypeIndex { faces: vec![], entries, buckets, by_glyph: HashMap::new(), near_work: AtomicU64::new(NEAR_WORK) };
+        let mut work = u64::MAX;
+        let ranked = index.ranked_near(&s, &mut work);
+        assert_eq!(ranked.len(), NEAR_FITS, "each square is an outline of its own");
+        let compared: u64 = (0..n as u64).map(|i| i.min(MAX_HASH_CLASHES as u64)).sum();
+        assert_eq!(u64::MAX - work, n as u64 * cost + compared * elements);
+        // With too little work left for the comparisons, ranking stops where it runs out.
+        let mut work = n as u64 * cost / 4;
+        let short = index.ranked_near(&s, &mut work);
+        assert!(short.len() < NEAR_FITS, "{} ranked", short.len());
+        assert!(work < cost + elements, "{work} left");
+        // Near matching the shape spends at most one shape's allowance and returns.
+        index.near_matches(&square(0), 0.02);
+        assert!(NEAR_WORK - index.near_work.load(Ordering::Acquire) <= NEAR_SHAPE_WORK);
     }
 
     #[test]
@@ -2479,9 +2537,12 @@ mod tests {
         let index = RetypeIndex::build_near(db, [face], &BTreeSet::new(), &[near_key(&shape).unwrap()]);
         let s = near_signature(&shape).unwrap();
         let mut all = u64::MAX;
-        let ranked = index.ranked_near(&s, &mut all).len();
-        assert!(ranked >= 1, "the o is ranked");
-        assert_eq!(u64::MAX - all, ranked as u64 * 3, "each glyph of two contours takes three");
+        let ranked = index.ranked_near(&s, &mut all);
+        assert!(!ranked.is_empty(), "the o is ranked");
+        // The Greek omicron is drawn as the o: it is also compared with the o's outline.
+        let compared = |i: usize, e: &Entry| if ranked[..i].iter().any(|(_, f)| f.drawn == e.drawn) { e.outline.elements().len() as u64 } else { 0 };
+        let spent: u64 = ranked.iter().enumerate().map(|(i, (_, e))| 3 + compared(i, e)).sum();
+        assert_eq!(u64::MAX - all, spent, "each glyph of two contours takes three, and one per element for each comparison");
         // Enough to rank one glyph of two contours and nothing more.
         let mut work = 4;
         assert_eq!(index.ranked_near(&s, &mut work).len(), 1);
