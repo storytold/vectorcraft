@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use craft::settings::{LegacyFile, LoadReport, Location, OpenOptions, SettingsStore, SharedSettings};
+use craft::settings::migrate::LegacyInput;
+use craft::settings::{LegacyFile, LoadReport, Location, OpenOptions, SectionError, SettingsStore, SharedSettings};
 use vectorcraft_ui_egui::{AppSettings, from_app, parse_legacy};
 
 use super::{VectorcraftApp, prefs_dir};
@@ -28,13 +29,23 @@ pub(crate) fn prefs_enabled() -> bool {
     std::env::var_os("VECTORCRAFT_NO_PREFS").is_none()
 }
 
+/// Parses the one `ui.json` slot of a legacy import. A missing or unreadable file is not imported; the store
+/// records a read error itself.
+fn parse_legacy_file(inputs: &[LegacyInput<'_>]) -> Result<(AppSettings, Vec<SectionError>), String> {
+    match inputs.first() {
+        Some(Ok(Some(bytes))) => parse_legacy(bytes),
+        Some(Err(_)) => Err(String::from("the file could not be read")),
+        Some(Ok(None)) | None => Err(String::from("the file is missing")),
+    }
+}
+
 /// The saved preferences, opened before the window (they hold its size and position). The folder is
 /// `profile.rs`'s; the old `ui.json` files are read once when there is no `config.toml` yet. A run
 /// without preferences keeps them in memory.
 pub(crate) fn open_store() -> (SharedSettings<AppSettings>, LoadReport) {
     let (location, legacy) = match prefs_dir::prefs_dir().filter(|_| prefs_enabled()) {
         Some(dir) => {
-            let file = |dir: PathBuf| LegacyFile { path: dir.join(LEGACY_FILE), parse: parse_legacy };
+            let file = |dir: PathBuf| LegacyFile { paths: vec![dir.join(LEGACY_FILE)], parse: parse_legacy_file };
             let legacy = std::iter::once(file(dir.clone())).chain(legacy_dir().map(file)).collect();
             (Location::Dir(dir), legacy)
         }

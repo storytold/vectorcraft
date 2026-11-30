@@ -334,9 +334,11 @@ fn deserialize_category<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Catego
 }
 
 /// A pinned background as saved (`{model, …}`) or as `ui.colorWheel` takes it (any color the
-/// paint commands take); anything else reads as no pin.
+/// paint commands take); anything else, a color with a component too large to store included,
+/// reads as no pin.
 fn background_value(v: &Value) -> Option<Color> {
-    serde_json::from_value(v.clone()).ok().or_else(|| vectorcraft_engine::cmd::color_value(v))
+    let saved = serde_json::from_value(v.clone()).ok().filter(vectorcraft_engine::cmd::color_is_finite);
+    saved.or_else(|| vectorcraft_engine::cmd::color_value(v))
 }
 
 fn deserialize_background<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Color>, D::Error> {
@@ -618,14 +620,15 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 /// without a solid color, and CSS oklch() also while the active document's RGB space is not sRGB.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let srgb = cms::active().rgb_is_srgb();
-    for item in items(&app.ui.color_wheel, srgb, target_now(app).color()) {
+    let color = target_now(app).color();
+    for item in items(&app.ui.color_wheel, srgb, color) {
         let mut state = CommandState::new().title(item.label).enabled(item.enabled).checked(item.checked);
         if let Some(hint) = item.hint {
             state = state.hint(hint);
         }
         states.set(CommandRef::new(row_id(&item.id)), state);
     }
-    let has_color = target_now(app).color().is_some();
+    let has_color = color.is_some();
     for (notation, label) in copy_notations() {
         let oklch = notation == "oklch";
         let mut state = CommandState::new().title(label.to_string()).enabled(has_color && (srgb || !oklch));

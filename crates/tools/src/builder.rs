@@ -66,11 +66,12 @@ pub struct ShapeBuilderOptions {
     /// region as if an invisible edge closed it. When it is off, the path cuts the regions it crosses
     /// as a line does.
     pub open_filled_as_closed: bool,
-    /// Pick Color From Color Swatches (`pickColorFrom: "swatches"`; off: `"artwork"`): a merge
+    /// Pick Color From Color Swatches (`pickColorFrom: "swatches"`, on; off: `"artwork"`): a merge
     /// fills the new shape with the current fill, and the Left and Right arrow keys step the current
     /// fill through the document's color swatches. With Artwork, the shape takes the look of the
     /// object where the drag starts, else of the one where it ends, else of the front-most selected
-    /// object.
+    /// object. A saved `pickColorFrom` is kept, except that preferences saved by an earlier version
+    /// read a saved Artwork as Color Swatches once; preferences without one take Color Swatches.
     pub swatches: bool,
     /// Cursor Swatch Preview (`cursorSwatchPreview`, off): with Color Swatches, the current fill
     /// and the swatches before and after it show as chips above the pointer while no drag is on.
@@ -105,7 +106,7 @@ impl Default for ShapeBuilderOptions {
     fn default() -> Self {
         Self {
             open_filled_as_closed: true,
-            swatches: false,
+            swatches: true,
             cursor_swatch_preview: false,
             straight_line: false,
             highlight_fill: true,
