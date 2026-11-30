@@ -338,6 +338,12 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 /// it, as far as strokes round type reach) as type the page draws. How many of the page's text
 /// objects no made type takes, shown or not: none that holds a piece of the object has its words
 /// ([`spelling`]). Past `MAX_PAIRS` comparisons nothing is marked or counted (`None`).
+///
+/// The page can draw two text objects as one word: a word and a letter set apart from it (a swash
+/// "h" after "Spirit") come out of the page as one piece, "Spirith", that neither spells. A word
+/// left that is the last word of one text object holding the piece joined to the first word of
+/// another that holds it and draws after it, along the first one's lines, is theirs
+/// ([`joined_by_two`]).
 fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<usize> {
     let texts = |o: &[Arc<Node>]| o.iter().filter_map(|n| if let NodeKind::Text(_) = &n.kind { Some(n.clone()) } else { None }).collect::<Vec<_>>();
     // Each object's pieces of type, and the words of them that no made type holding it has yet.
@@ -348,20 +354,48 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>]) -> Option<us
         return None;
     }
     let holds = |drawn: Rect, r: &Rect| drawn.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r).area() >= 0.5 * r.area().max(1e-9);
+    // The made type holding each object, in order: where it draws and its words.
+    let mut holders: Vec<Vec<Holder>> = vec![vec![]; objects.len()];
     for c in content {
         let Content::Made(node, region, seen) = c else { continue };
         // Hidden made type has no region: where it draws, shown, is its own box.
         let Some(drawn) = region.or_else(|| node.visual_bounds()) else { continue };
-        let spelled = if let NodeKind::Text(t) = &node.kind { spelling(&t.plain_text()) } else { String::new() };
-        for (rects, words, held) in &mut objects {
+        let (spelled, holder) = match &node.kind {
+            NodeKind::Text(t) => {
+                let text = t.plain_text();
+                let [a, b, ..] = t.xf.as_coeffs();
+                (spelling(&text), Some((drawn.center(), (a, b), word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect())))
+            }
+            _ => (String::new(), None),
+        };
+        for ((rects, words, held), by) in objects.iter_mut().zip(&mut holders) {
             if rects.iter().any(|r| holds(drawn, r)) {
                 *held = true;
                 *seen |= region.is_some();
                 words.retain(|w| !spelled.contains(w.as_str()));
+                by.extend(holder.clone());
             }
         }
     }
+    for ((_, words, _), by) in objects.iter_mut().zip(&holders) {
+        words.retain(|w| !joined_by_two(w, by));
+    }
     Some(objects.iter().filter(|(_, words, held)| !held || !words.is_empty()).count())
+}
+
+/// A made text object that holds a piece of the page's type: the centre of where it draws, the
+/// way its lines run (the first column of its transform) and its words ([`spelling`]).
+type Holder = (Point, (f64, f64), Vec<String>);
+
+/// Is `word` (a [`spelling`]) the last word of one of `by` joined to the first word of another of
+/// them that draws after it, along the first one's lines? Each part is a whole word of its text
+/// object, so a piece is never made up of bits of words.
+fn joined_by_two(word: &str, by: &[Holder]) -> bool {
+    by.iter().any(|(at, (a, b), first)| {
+        let Some(head) = first.last().filter(|h| word.len() > h.len() && word.starts_with(h.as_str())) else { return false };
+        let tail = &word[head.len()..];
+        by.iter().any(|(next, _, second)| (next.x - at.x) * a + (next.y - at.y) * b > 0.0 && second.first().is_some_and(|w| w == tail))
+    })
 }
 
 /// What goes into each of `infos`' slots when the file's text document can't make the type of every
