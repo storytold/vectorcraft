@@ -659,7 +659,13 @@ pub(crate) struct Built {
 
 /// The entries in the UI language and their index, which `ui`'s words fold and expand.
 fn build(app: &VectorcraftApp, ui: &egui::Ui) -> Built {
-    let entries = entries(app, crate::i18n::current());
+    let mut entries = entries(app, crate::i18n::current());
+    // Left out of the built entries (and so out of every search result) the same way the File
+    // menu leaves them out: a build with no service configured (`available` is always false
+    // until a host connects one) offers nothing cloud-shaped anywhere. `items()` (what a
+    // translator and `cargo xtask ui-commands` read) keeps the ids regardless; only this runtime
+    // list drops them.
+    entries.retain(|e| e.ids().first().is_none_or(|id| !cloud_result_hidden(app, id)));
     let env = Env::of(ui);
     let view = env.view();
     let index = SearchIndex::new(&view, &entries, &Synonyms::of(&view.words::<SearchWords>()));
@@ -2786,7 +2792,7 @@ mod tests {
         // The static index ([`items`], which `menu_strings` and the catalog generator read from
         // `UI_COMMANDS` too) keeps the ids regardless: a translator and `cargo xtask ui-commands`
         // must still see them.
-        let ids: Vec<String> = items().into_iter().map(|(_, id, _)| id).collect();
+        let ids: Vec<String> = items().into_iter().map(|(_, id)| id).collect();
         assert!(ids.contains(&"cloud.open".to_owned()));
         assert!(ids.contains(&"cloud.saveAs".to_owned()));
         // The runtime filter leaves them out of what a search actually returns, same as the menu.

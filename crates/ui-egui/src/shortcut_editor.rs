@@ -1629,7 +1629,7 @@ fn list(app: &VectorcraftApp, p: &Value) -> Result<Value, String> {
     let rows = snapshot
         .entries
         .iter()
-        .filter(|e| listed(keymap.overrides(), e))
+        .filter(|e| listed(keymap.overrides(), e) && !cloud_hidden(app, &e.key))
         .filter(|e| q.is_empty() || e.label.to_lowercase().contains(&q) || e.key.to_lowercase().contains(&q))
         .map(|e| {
             let (shortcut, hold) = row_bindings(&keymap, &e.key);

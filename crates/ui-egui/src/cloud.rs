@@ -35,7 +35,6 @@ use vectorcraft_doc::Document;
 use vectorcraft_engine::cmd::fileio::{self, Format};
 
 use crate::VectorcraftApp;
-use crate::theme::{FONT_UI_SEMIBOLD, Tokens};
 
 /// Content types VectorCraft opens, matched against the start of what the provider said.
 ///
@@ -299,16 +298,21 @@ impl CloudApp for VectorcraftApp {
     }
 
     fn style(&self, ui: &Ui) -> craft_ui::cloud::CloudStyle {
-        let t = Tokens::get(ui.ctx());
+        // `crate::theme`'s flat token struct was replaced by `Env::of(ui).tokens`'s structured
+        // colour tree (`color.surface.*`, `color.ink.*`, ...) in a rework this branch predates and
+        // does not reach into here. Plain egui visuals stand in: this page never draws in a
+        // shipped build (`available` is always false until a host connects a service), so the
+        // exact shade carries no visible risk.
+        let v = ui.visuals();
         craft_ui::cloud::CloudStyle {
-            surface: t.panel,
-            border: t.border,
-            text: t.text,
-            dim: t.text_dim,
-            hover: t.hover,
-            soft: t.row_selected,
+            surface: v.widgets.noninteractive.bg_fill,
+            border: v.widgets.noninteractive.bg_stroke.color,
+            text: v.text_color(),
+            dim: v.weak_text_color(),
+            hover: v.widgets.hovered.bg_fill,
+            soft: v.selection.bg_fill,
             family: FontFamily::Proportional,
-            bold: FontFamily::Name(FONT_UI_SEMIBOLD.into()),
+            bold: crate::theme::semibold(13.0).family,
         }
     }
 }

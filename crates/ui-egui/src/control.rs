@@ -1621,8 +1621,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         "app.quit" => wrap(app.run("app.quit", json!({}))),
         // Cloud storage. Each one states a job and answers at once; the worker reports later, and
         // `cloud.status` is where that shows up.
-        "cloud.status" | "cloud.open" | "cloud.shared" | "cloud.link" | "cloud.save" | "cloud.reload" => wrap(app.run(&req.method, json!({}))),
-        "cloud.browse" | "cloud.openFile" | "cloud.saveAs" => wrap(app.run(&req.method, if p.is_object() { p.clone() } else { json!({}) })),
+        "cloud.status" | "cloud.open" | "cloud.shared" | "cloud.link" | "cloud.save" | "cloud.reload" => wrap(app.run(method, json!({}))),
+        "cloud.browse" | "cloud.openFile" | "cloud.saveAs" => wrap(app.run(method, if p.is_object() { p.clone() } else { json!({}) })),
         other => err(format!("unknown method `{other}`")),
     }
 }
