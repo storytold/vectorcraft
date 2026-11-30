@@ -116,6 +116,7 @@ pub use live_paint::{GapOptions, GapSize};
 pub use metadata::{CopyrightStatus, DocMetadata};
 pub use node::Knockout;
 pub use node::Scaling;
+pub use node::changed_nodes;
 pub use node::{
     Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, Node, NodeExtras, NodeId, NodeKind, OpacityMask, QueryOrigin,
     QueryPaintKind, QueryPaintOrigin,
