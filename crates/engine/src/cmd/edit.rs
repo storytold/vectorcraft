@@ -967,7 +967,8 @@ pub(crate) fn selection_roots(st: &crate::DocState) -> Vec<NodeId> {
         }
         #[cfg(test)]
         ROOTS_FOUND.set(ROOTS_FOUND.get() + 1);
-        let roots = roots_of(&st.doc, st.selection.in_paint_order(&st.doc));
+        let (ids, paths) = placed_in_paint_order(&st.doc, &st.selection.objects);
+        let roots = roots_placed(&st.doc, ids, &paths, |_, _| false);
         *kept = Some((Arc::downgrade(&st.doc), st.selection.objects.clone(), roots.clone()));
         roots
     })
@@ -1015,7 +1016,19 @@ pub(crate) fn no_symbol_part(s: &Session) -> std::result::Result<(), String> {
 pub(crate) fn selected_roots_to_transform(s: &Session) -> Result<Vec<NodeId>> {
     refuse_symbol_part(s)?;
     let st = s.doc()?;
-    Ok(roots_within(&st.doc, st.selection.in_paint_order(&st.doc), |_, _| true))
+    let (ids, paths) = placed_in_paint_order(&st.doc, &st.selection.objects);
+    Ok(roots_placed(&st.doc, ids, &paths, |_, _| true))
+}
+
+/// The objects of `objects` that are in `doc`, in paint order as
+/// [`vectorcraft_doc::Selection::in_paint_order`] gives them, with their places in the tree. One
+/// walk finds the places for both the order and [`roots_placed`] ([`roots_within`] after
+/// `in_paint_order` walks the tree twice).
+fn placed_in_paint_order(doc: &Document, objects: &[NodeId]) -> (Vec<NodeId>, HashMap<NodeId, Vec<usize>>) {
+    let paths = doc.index_paths(objects.iter().copied());
+    let mut ids: Vec<NodeId> = objects.iter().copied().filter(|id| paths.contains_key(id)).collect();
+    ids.sort_by(|a, b| paths.get(a).cmp(&paths.get(b)));
+    (ids, paths)
 }
 
 /// [`selected_roots`] for the selected objects inside the isolated object `root`
@@ -1027,8 +1040,9 @@ pub(crate) fn selected_roots_to_transform(s: &Session) -> Result<Vec<NodeId>> {
 pub(crate) fn selected_roots_inside(s: &Session, root: NodeId, members: bool) -> Result<Vec<NodeId>> {
     refuse_symbol_part(s)?;
     let st = s.doc()?;
-    let ids = st.selection.in_paint_order(&st.doc).into_iter().filter(|id| super::inside_isolation(&st.doc, root, *id)).collect();
-    Ok(roots_within(&st.doc, ids, |compound, _| members || compound == root))
+    let (ids, paths) = placed_in_paint_order(&st.doc, &st.selection.objects);
+    let ids = ids.into_iter().filter(|id| super::inside_isolation(&st.doc, root, *id)).collect();
+    Ok(roots_placed(&st.doc, ids, &paths, |compound, _| members || compound == root))
 }
 
 /// The top-level objects among `ids` (in paint order): compound-path members stand for their
@@ -1042,6 +1056,11 @@ pub(crate) fn roots_of(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
 fn roots_within(doc: &Document, ids: Vec<NodeId>, keep_member: impl Fn(NodeId, NodeId) -> bool) -> Vec<NodeId> {
     // Every id's place in the tree, found in one walk (a lookup per id is a walk per id).
     let paths = doc.index_paths(ids.iter().copied());
+    roots_placed(doc, ids, &paths, keep_member)
+}
+
+/// [`roots_within`] with `paths`, the places of `ids` in `doc`'s tree, found already.
+fn roots_placed(doc: &Document, ids: Vec<NodeId>, paths: &HashMap<NodeId, Vec<usize>>, keep_member: impl Fn(NodeId, NodeId) -> bool) -> Vec<NodeId> {
     // A compound-path member acts as its compound (compounds are one object).
     let mut sel: Vec<(NodeId, Option<Vec<usize>>)> = ids
         .into_iter()
@@ -1105,7 +1124,8 @@ fn copy_cut_targets(s: &Session) -> Result<(bool, Vec<NodeId>)> {
             st.doc.node(compound).and_then(|n| n.children()).is_some_and(|members| !members.is_empty() && members.iter().all(|m| whole(m)))
         })
     };
-    let roots = roots_within(&st.doc, st.selection.in_paint_order(&st.doc), |compound, _member| in_isolated_compound || !all_members_whole(compound));
+    let (ids, paths) = placed_in_paint_order(&st.doc, &st.selection.objects);
+    let roots = roots_placed(&st.doc, ids, &paths, |compound, _member| in_isolated_compound || !all_members_whole(compound));
     Ok((direct, roots))
 }
 
