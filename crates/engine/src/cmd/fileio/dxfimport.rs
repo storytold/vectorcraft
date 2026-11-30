@@ -1,13 +1,13 @@
-//! Opening and placing DXF drawings: the `dxf` options `document.open` and `file.place` read
+//! Opening and placing DXF and DWG drawings: the `dxf` options `document.open` and `file.place` read
 //! (layout, scale or fit, lineweights, centring, merged layers) and `document.dxfInfo` (layouts,
-//! layers, units) for the DXF Import Options dialog.
+//! layers, units) for the CAD import dialogs.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_cad::ImportOptions;
 use vectorcraft_doc::{Document, Unit};
 
-use super::super::*;
+use super::super::{CommandSpec, Result, Session, always, bad, cmd};
 use super::{err, source};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "DXF Info",
         [],
         None,
-        "{path} or {name?, dataBase64} what a DXF or DWG drawing holds → {version (2018, R12…), units (its drawing unit: Millimeters, Inches, Unitless…), layouts: [\"Model\", paper layouts…], layers: [name…], unit, scale (the default ratio: 1 unit = scale drawing units, the drawing at 1:1)}; DWG R13–2018 is supported; binary DXF and older DWG versions suggest ASCII DXF",
+        "{path} or {name?, dataBase64} what a DXF or DWG drawing holds → {version (2018, R12…), units (its drawing unit: Millimeters, Inches, Unitless…), layouts: [\"Model\", paper layouts…], layers: [name…], unit, scale (the default ratio: 1 unit = scale drawing units, the drawing at 1:1)}",
         always,
         dxf_info
     )]

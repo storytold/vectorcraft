@@ -36,6 +36,7 @@ fn dwg_open_info_and_scale_preserve_editable_art() {
     assert_eq!(opened["restored"], false);
     let state = session.doc().unwrap();
     assert_eq!(state.doc.layers.len(), 1);
+    assert_eq!(state.doc.units, Unit::Millimeters);
     let mut widths = Vec::new();
     let mut texts = Vec::new();
     state.doc.walk(|node| match &node.kind {
@@ -60,18 +61,26 @@ fn dwg_place_is_one_editable_group_and_one_undo_step() {
     session.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
     let mut p = source();
     p["dxf"] = json!({"fit": true});
+    p["at"] = json!([50, 50]);
     let before = session.doc().unwrap().history.undo.len();
     let placed = session.execute("file.place", &p).unwrap();
     assert_eq!(placed["format"], "dwg");
     assert_eq!(placed["linked"], false);
     let id = session.doc().unwrap().selection.objects[0];
     let node = session.doc().unwrap().doc.node(id).unwrap();
-    assert!(node.children().is_some());
+    assert!(matches!(node.kind, NodeKind::Group { clip: false, .. }));
+    let fitted = node.geometric_bounds().unwrap();
     assert_eq!(session.doc().unwrap().history.undo.len(), before + 1);
     session.execute("edit.undo", &json!({})).unwrap();
     assert!(session.doc().unwrap().doc.node(id).is_none());
     session.execute("edit.redo", &json!({})).unwrap();
     assert!(session.doc().unwrap().doc.node(id).is_some());
+    // A different click on the same artboard leaves fitted artwork in the same place.
+    p["at"] = json!([550, 350]);
+    session.execute("file.place", &p).unwrap();
+    let state = session.doc().unwrap();
+    let node = state.doc.node(state.selection.objects[0]).unwrap();
+    assert_eq!(node.geometric_bounds(), Some(fitted));
 }
 
 #[test]
