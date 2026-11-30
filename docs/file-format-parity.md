@@ -43,7 +43,7 @@ Paragraph reconstruction binds the source lines' validated carried faces before 
 checking wrapping. The native-reopen regressions compare conflicting-glyph positions and wrapped
 paragraph ink bounds with outline imports, including filled-and-stroked `TJ` text. The focused
 engine PDF-fidelity, PDF file-font/stroked-text and text binding/shared-outline suites passed
-56 tests on the canonical-main integration candidate. Full workspace CI and hardening paths
+56 tests on the canonical-main integration candidate, and full workspace CI passed on #4569 before it merged. Hardening paths
 outside those suites remain pending. Existing PDF respacing and composite-font regressions
 remain; no parity score or estimate changes.
 
@@ -55,7 +55,7 @@ from the public specifications, and users' own `.ai` files are used locally only
 
 ## Summary
 
-Ordinary File > Save offers Save As when its own location refuses writes with a terminal permission/read-only error (#6146). The picker suggests the original filename and format, keeps the original options when the format is unchanged, and opens the chosen format’s Save options when it changes. It starts in Documents (home or host default if unavailable). Cancel leaves the document modified at its original path. Explicit Save As/Copy/export, recovery failures and Close/Quit keep their existing error dialog. Non-UI saves return `READ_ONLY_LOCATION: <reason>` without opening a panel. Focused UI regressions passed; engine regression execution and native panel acceptance pending; format scores unchanged.
+Ordinary File > Save offers Save As when its own location refuses writes with a terminal permission/read-only error (#6146). The picker suggests the original filename and format, keeps the original options when the format is unchanged, and opens the chosen format’s Save options when it changes. It starts in Documents (home or host default if unavailable). Cancel leaves the document modified at its original path. Explicit Save As/Copy/export, recovery failures and Close/Quit keep their existing error dialog. Non-UI saves return `READ_ONLY_LOCATION: <reason>` without opening a panel. Focused UI and engine regressions passed (#6671); native panel acceptance pending; format scores unchanged.
 
 | | Illustrator | VectorCraft | Notes |
 |---|---:|---:|---|
