@@ -614,6 +614,16 @@ pub(crate) fn panel_menu_states(app: &VectorcraftApp, states: &mut CommandStates
     crate::canvas::task_bar::menu_states(app, states);
 }
 
+/// Names the panel menu rows `rows` in `states`, each by its English label shown in the UI language: a row the menu bar
+/// and the keymap do not list has no catalog label, and shows its command id without one. The state set for a row
+/// keeps its enabled and checked flags.
+pub(crate) fn name_rows<'a>(states: &mut CommandStates, rows: impl IntoIterator<Item = (CommandRef, &'a str)>) {
+    for (command, label) in rows {
+        let state = states.get(&command).cloned().unwrap_or_default();
+        states.set(command, state.title(crate::i18n::t(label)));
+    }
+}
+
 /// Runs panel menu command `id` when a panel runs it itself; `None` otherwise.
 pub(crate) fn run_menu_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     if id == "ui.libraryPanel.add" {
@@ -1317,6 +1327,8 @@ mod tests_icon_buttons;
 mod tests_links;
 #[cfg(test)]
 mod tests_maskview;
+#[cfg(test)]
+mod tests_menu_names;
 #[cfg(test)]
 mod tests_panel_rows;
 #[cfg(test)]

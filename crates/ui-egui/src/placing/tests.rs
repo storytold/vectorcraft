@@ -1951,11 +1951,9 @@ fn progress(app: &mut VectorcraftApp, ctx: &egui::Context) -> String {
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::export_progress::show(app, ui));
     out.textures_delta.clear();
     let mut texts = String::new();
-    for shape in out.shapes {
-        if let egui::epaint::Shape::Text(t) = shape.shape {
-            texts.push_str(t.galley.text());
-            texts.push('\n');
-        }
+    for (t, _) in crate::tests_labels::text_shapes(&out) {
+        texts.push_str(t.galley.text());
+        texts.push('\n');
     }
     texts
 }

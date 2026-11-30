@@ -134,6 +134,7 @@ impl VectorcraftApp {
                 print_tiling: None,
                 live_paint_gaps: None,
                 find_font: None,
+                missing_fonts: vec![],
                 hidden_chars: Default::default(),
                 spelling: Default::default(),
                 text_nodes: Default::default(),
@@ -246,7 +247,6 @@ impl VectorcraftApp {
             three_d_dialog: None,
             three_d: Default::default(),
             export_dialogs: Default::default(),
-            slice_dialogs: Default::default(),
             package_document: None,
             web_export: Default::default(),
             flattener_preview: Default::default(),
@@ -554,6 +554,11 @@ impl VectorcraftApp {
         // what waits for them. They install after the control requests are drained, so the frame
         // after the last one opens the files held for them (the desktop app does that before this
         // pass) before a control request waiting for them runs.
+        // A Language pack installed or removed lays the documents out again; while one downloads
+        // the host keeps coming back to look.
+        if self.session.poll_language_packs() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -810,8 +815,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(TabCloseLook::Glyph);
     // A collapsed panel column's icon groups stand apart by a hairline, as production drew them.
     root.values.set(IconGroupSeparator::Rule);
-    // New Document's preset cards show blank paper on a flat card, as production drew them.
-    root.values.set(PresetCardLook::Page);
+    // New Document's preset cards show blank paper on a card that rests on a tile, as production drew them.
+    root.values.set(PresetCardLook::PageTile);
     // A bare Tab on the canvas, or with nothing focused, toggles the panels (`window.dock`) instead of moving focus.
     root.tab_toggles_chrome = true;
     // Escape in a text field gives up its focus, reverting any typing, so the next keys are the window's.
