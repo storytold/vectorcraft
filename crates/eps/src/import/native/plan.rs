@@ -501,9 +501,9 @@ fn words_drawn(o: &[Arc<Node>]) -> Vec<(String, Rect, f64)> {
 /// where the page draws each, [`words_drawn`]) has them following one another, none of them one
 /// another text object took there (`claimed`, by the index of the page's word), each still left,
 /// written the same (case and marks too), running the way the made type's lines run (`turned`,
-/// within about six degrees), and together drawn in about the place `drawn` where the made type
-/// draws: each box holds half of the other, or round it as far as strokes reach. Whether they were
-/// taken (and their places marked in `claimed`); nothing is otherwise.
+/// within about six degrees), and drawn in about the place `drawn` where the made type draws: it
+/// holds half of each word's box and the words half of it, or round them as far as strokes reach.
+/// Whether they were taken (and their places marked in `claimed`); nothing is otherwise.
 fn take_words_drawn_at(
     page: &[(String, Rect, f64)],
     claimed: &mut [bool],
@@ -526,12 +526,17 @@ fn take_words_drawn_at(
         if !run.iter().zip(written).all(|((word, _, angle), w)| word == w && same_way(*angle)) {
             continue;
         }
+        // Where the made type draws holds half of each word (so type stacked where the page sets
+        // the words along a line doesn't take them), and the words half of where it draws.
+        let Some(place) = run.iter().map(|(_, r, _)| *r).reduce(|a, b| a.union(b)) else { continue };
+        if !run.iter().all(|(_, r, _)| half(drawn, *r)) || !half(place, drawn) {
+            continue;
+        }
         // Every word of the run is still left, as many times as the run has it.
         let mut rest = left.clone();
         let spelled: Vec<String> = run.iter().map(|(word, ..)| spelling(word)).filter(|w| !w.is_empty()).collect();
         let all_left = spelled.iter().all(|w| rest.iter().position(|l| l == w).map(|i| rest.remove(i)).is_some());
-        let Some(place) = run.iter().map(|(_, r, _)| *r).reduce(|a, b| a.union(b)) else { continue };
-        if all_left && !spelled.is_empty() && half(drawn, place) && half(place, drawn) {
+        if all_left && !spelled.is_empty() {
             *left = rest;
             claimed.get_mut(places).into_iter().flatten().for_each(|c| *c = true);
             return true;
@@ -800,5 +805,14 @@ mod tests {
         assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &a, Rect::new(0.0, 0.0, 20.0, 14.0), 0.0));
         assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &a, Rect::new(0.0, 0.0, 20.0, 14.0), 0.0));
         assert_eq!((left, claimed), (vec!["a".to_string(), "b".to_string()], vec![true, false, false]));
+        // A line "20 24 28" and a made "20" over "24" stacked on its start: the made type doesn't
+        // draw the "24" where the page does, though it covers half of where the two draw.
+        let at = |w: &str, x: f64| (w.to_string(), Rect::new(x, 0.0, x + 14.0, 17.5), 0.0);
+        let page = [at("20", 20.0), at("24", 42.0), at("28", 100.0)];
+        let (mut left, mut claimed) = (vec!["20".to_string(), "24".to_string(), "28".to_string()], vec![false; 3]);
+        let stacked = ["20".to_string(), "24".to_string()];
+        assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, Rect::new(20.0, 0.0, 34.0, 31.5), 0.0));
+        // Set along the line, it does.
+        assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, Rect::new(20.0, 0.0, 56.0, 17.5), 0.0));
     }
 }
