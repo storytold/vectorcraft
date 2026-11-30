@@ -35,7 +35,8 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     let options = super::selection::path_options(&app.session.prefs);
     let quiet = tool_adapter::in_gesture(app, ui.ctx()) || tool_adapter::view_tool_held(app);
     let lists = [extra, overlays];
-    for (i, o) in extra.iter().chain(overlays).enumerate() {
+    // Only the overlays that are controls get a child `Ui`: a list of 10,000 path marks makes none.
+    for (i, o) in extra.iter().chain(overlays).enumerate().filter(|(_, o)| is_control(o)) {
         ui.push_id(("tool-control", i), |ui| show_control(ui, rect, o));
     }
     for (i, list) in lists.into_iter().enumerate() {
@@ -46,6 +47,26 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     ui.push_id("tool-tips", |ui| {
         HoverTips { common: Common::new(), lists, quiet }.show_at(ui, rect);
     });
+}
+
+/// Whether `o` is shown as a framework control of its own ([`show_control`]) rather than painted by [`ToolMarks`].
+fn is_control(o: &Overlay) -> bool {
+    match o {
+        Overlay::Marquee(_) | Overlay::SelectionMarquee { .. } | Overlay::SharedPath { .. } | Overlay::Outlines { .. } | Overlay::Distance { .. } => {
+            true
+        }
+        Overlay::Path { .. }
+        | Overlay::Line { .. }
+        | Overlay::Anchor { .. }
+        | Overlay::CurvePoint { .. }
+        | Overlay::Handle { .. }
+        | Overlay::Label { .. }
+        | Overlay::Measure { .. }
+        | Overlay::Highlight { .. }
+        | Overlay::Swatch { .. }
+        | Overlay::GridLine { .. }
+        | Overlay::HoverText { .. } => false,
+    }
 }
 
 /// The framework control `o` stands for, if it is one: a marquee, a settled outline, a set of outlines or a distance.
