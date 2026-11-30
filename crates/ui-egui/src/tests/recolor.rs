@@ -1707,7 +1707,7 @@ fn a_swatch_picked_for_a_row_links_the_art_to_it_without_a_library() {
                 for &j in &inked {
                     let (li, lj) = (mid_gray(&before[i].1).unwrap_or(0.0), mid_gray(&before[j].1).unwrap_or(0.0));
                     if li < lj - 0.02 {
-                        assert!(after[i].3 >= after[j].3, "{kind}: paint {i} is darker than {j} and at a higher tint");
+                        assert!(after[i].3 > after[j].3, "{kind}: paint {i} is darker than {j} and at a higher tint");
                     }
                 }
             }

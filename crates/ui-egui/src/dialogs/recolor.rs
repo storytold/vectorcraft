@@ -2600,15 +2600,17 @@ fn spot_tinted(app: &VectorcraftApp, c: Color, t: f32) -> Color {
 /// of the library as [`spot_tinted`] shows it).
 fn new_shown(app: &VectorcraftApp, d: &Fields, links: &RowLinks, row: &Value) -> Color {
     let to = to_color(row).unwrap_or_default();
+    // `recolor.apply` skips an excluded row, so without a library its chip takes no Global Adjust.
+    let effective = if excluded(row) && links.library.is_none() { to } else { links.effective_color(&to) };
     if d.bool("__art")
         && let Some(c) = linked_spot(app, d, links, row, &to).and_then(|w| w.paint.color())
     {
         spot_tinted(app, c, row_tint(row))
     } else if row_tint(row) < 1.0 && tint_applies(app, d, links, row, &to) {
-        links.effective_color(&to).tinted(row_tint(row))
+        effective.tinted(row_tint(row))
     } else {
         // The swatch the tint was for no longer links the art, which takes the full color.
-        links.effective_color(&to)
+        effective
     }
 }
 
@@ -2702,8 +2704,11 @@ impl RowLinks {
         Self { library, adjust: global_adjust(adjust_values(d)), rewritten }
     }
 
+    /// The color `recolor.apply` gives the art for new color `c`: `c` after the Global Adjust,
+    /// then the nearest Limit to Library color when a library is set.
     fn effective_color(&self, c: &Color) -> Color {
-        self.library.as_ref().map_or(*c, |(palette, _)| palette.nearest(self.adjust.apply(*c)))
+        let adjusted = self.adjust.apply(*c);
+        self.library.as_ref().map_or(adjusted, |(palette, _)| palette.nearest(adjusted))
     }
 
     /// The library swatch (Limit to Library) that `recolor.apply` gives new color `c`: the first
@@ -2832,6 +2837,10 @@ fn row_swatch(app: &VectorcraftApp, row: &Value, c: &Color) -> Option<vectorcraf
 /// gives them: their art links nothing. Rows that recolor nothing are left out.
 fn swatches_not_found(app: &VectorcraftApp, d: &Fields) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
+    // Without artwork, OK sends no artwork map, so no art links to a row's swatch.
+    if !d.bool("__art") {
+        return names;
+    }
     for r in rows(d).iter().filter(|r| !excluded(r) && !no_current(r) && to_color(r).is_some()) {
         let Some((name, lib)) = swatch_ref(r) else { continue };
         let there = limit_swatches(app, lib).is_some_and(|l| l.iter().any(|w| w.name == name));
@@ -4752,8 +4761,39 @@ mod tests {
         ]));
         let mut d = rc.fields();
         assert_eq!(swatches_not_found(&rc.app(), &d), vec!["Missing Ink"]);
+        // A dialog without artwork links nothing, so it reports nothing either.
+        d.fields.insert("__art".into(), json!(false));
+        assert!(swatches_not_found(&rc.app(), &d).is_empty());
+        d.fields.insert("__art".into(), json!(true));
         d.fields.insert("rows".into(), json!([{"from": [], "to": "cmyk 0 100 0 0", "swatch": {"name": "Unused Ink"}}]));
         assert!(swatches_not_found(&rc.app(), &d).is_empty());
+    }
+
+    /// Without Limit to Library, the color the art takes (and the new color chip shows) is the new
+    /// color after the Global Adjust, as `recolor.apply` gives it; with no adjustment it is the new
+    /// color itself.
+    #[test]
+    fn the_effective_color_takes_the_global_adjust_without_a_library() {
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let darker = RowLinks { library: None, adjust: global_adjust([0.0, -50.0, 0.0, 0.0]), rewritten: Vec::new() };
+        assert_eq!(darker.effective_color(&red), darker.adjust.apply(red));
+        assert_ne!(darker.effective_color(&red), red, "brightness -50 darkens the color");
+        let plain = RowLinks { library: None, adjust: global_adjust([0.0; 4]), rewritten: Vec::new() };
+        assert_eq!(plain.effective_color(&red), red);
+    }
+
+    /// Without a library, an excluded row's chip keeps its new color under a Global Adjust, since
+    /// `recolor.apply` leaves its art as it is.
+    #[test]
+    fn excluded_new_chips_keep_their_color_under_global_adjust() {
+        let app = app(100);
+        let d = Fields::new(json!({"globalAdjust": {"brightness": -50}}));
+        let mut row = json!({"from": ["rgb 255 0 0"], "to": "rgb 255 0 0"});
+        let links = RowLinks::new(&app, &d);
+        let red = to_color(&row).unwrap();
+        assert_ne!(new_shown(&app, &d, &links, &row), red);
+        row["exclude"] = json!(true);
+        assert_eq!(new_shown(&app, &d, &links, &row), red);
     }
 
     /// A row picked from a spot swatch of the color group shows Tint and its tint on the chip while

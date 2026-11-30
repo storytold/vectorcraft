@@ -6834,7 +6834,8 @@ deleted after it was picked), links nothing, and the row recolors as its new col
 row's new color is used instead when the library has one, so a process swatch there links nothing. A global swatch of
 `group` that the group's rewrite gives another color links nothing either: the row's art keeps the row's new color, as
 other recolored art does. A row whose new color is
-picked from a global or spot swatch in the Color Picker's swatch list in Recolor Artwork carries it, so with no Limit to
+picked from a global or spot swatch in the Color Picker's swatch list in Recolor Artwork carries it when the dialog
+has art and no earlier solid swatch (other than a linked tint) in the same library has the same name and color, so with no Limit to
 Library the art still takes the swatch picked; the dialog drops a row's `swatch` when the row's new color changes. A
 `swatch` that is not `{name, library?}` is an error. `recolor.randomize`
 moves a row's `tint` and `swatch` with its new color and removes them from a color it changes, and moves a row's `model` with its new color. `swatch.editGroup {group, colors, rename?}` rewrites a colour group in one undo
