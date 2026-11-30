@@ -152,7 +152,12 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
                     for (k, c) in children.iter().enumerate() {
                         let mut c = (**c).clone();
                         c.appearance = n.appearance.clone();
+                        // A path keeps its own opacity mask when the compound path has none.
+                        let own_mask = c.extras().mask.clone();
                         copy_transparency(&mut c, &n);
+                        if n.extras().mask.is_none() && own_mask.is_some() {
+                            c.extras_mut().mask = own_mask;
+                        }
                         // Each path keeps the compound path's opacity mask; after the first, a copy
                         // of its art with ids of its own.
                         if k > 0

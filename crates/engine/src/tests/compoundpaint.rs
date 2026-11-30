@@ -196,3 +196,18 @@ fn make_from_a_group_takes_the_groups_transparency() {
     assert_eq!(transparency(&s, compound), (0.4, BlendMode::Multiply, false, Knockout::Neutral, false));
     assert_eq!(mask(&s, compound), Some((art, true, true)));
 }
+
+#[test]
+fn release_of_an_unmasked_compound_path_keeps_a_front_paths_own_mask() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+    let (back, front) = (rect(&mut s, 0.0), rect(&mut s, 10.0));
+    let art = give_mask(&mut s, front);
+    run(&mut s, "select.set", json!({"ids": [back.0, front.0]}));
+    let compound = NodeId(run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
+    assert_eq!(mask(&s, compound), None);
+    run(&mut s, "select.set", json!({"ids": [compound.0]}));
+    run(&mut s, "object.compoundPath.release", json!({}));
+    assert_eq!(mask(&s, front), Some((art, true, true)));
+    assert_eq!(mask(&s, back), None);
+}
