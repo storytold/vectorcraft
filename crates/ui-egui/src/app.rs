@@ -794,6 +794,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // Check boxes, radio buttons and switches that are on take the strong accent with a white mark, sliders fill their
     // track to the value in the accent, and a dialog's Cancel is a filled button beside its accent answer.
     root.values.set(ChoiceLook::Strong);
+    root.values.set(craft::ui::choice::SwatchCorners::Square);
+    root.values.set(craft::ui::docking::FloatingGroupLook::Palette);
     root.values.set(TrackFill::Accent);
     root.values.set(DialogButtonLook::Filled);
     // Sections stand apart with production's room around their dividers.
