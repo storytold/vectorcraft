@@ -918,3 +918,75 @@ fn the_canvas_builds_the_selection_marks_once_per_change() {
     app.select_tool("directSelection");
     assert_eq!(frames(&mut app, 5), 1, "another tool builds the marks once");
 }
+
+/// Every point of the outlines, the anchors and their handles, and the dots, in order.
+fn points_of(outlines: &[Outlined], anchors: &Anchors, dots: &Dots) -> Vec<Point> {
+    let mut out = vec![];
+    for path in outlines.iter().flat_map(|o| o.paths.iter().chain(&o.key)) {
+        for el in path.elements() {
+            match *el {
+                PathEl::MoveTo(a) | PathEl::LineTo(a) => out.push(a),
+                PathEl::QuadTo(a, b) => out.extend([a, b]),
+                PathEl::CurveTo(a, b, c) => out.extend([a, b, c]),
+                PathEl::ClosePath => {}
+            }
+        }
+    }
+    for knot in anchors.paths.iter().flat_map(|p| &p.subpaths).flat_map(|sp| &sp.knots) {
+        out.extend([knot.anchor, knot.in_ctrl, knot.out_ctrl]);
+    }
+    out.extend(dots.origins.iter().chain(&dots.centers).chain(&dots.key_anchor).map(|(at, _)| *at));
+    out
+}
+
+/// Whether the marks the canvas keeps are, to rounding, the ones the builders give for the state now.
+fn kept_marks_are_current(app: &VectorcraftApp) -> bool {
+    let kept = app.canvas.selection_marks.as_ref().expect("the canvas drew the selection's marks");
+    let st = app.session.active().unwrap();
+    let now = points_of(&outlines(app, st), &anchors(app, st, app.session.tool_id(), false), &dots(app, st));
+    let was = points_of(&kept.outlines, &kept.anchors, &kept.dots);
+    now.len() == was.len() && now.iter().zip(&was).all(|(a, b)| (*a - *b).hypot() < 1e-9)
+}
+
+// Whole-app frames keep the selection's marks through a new revision of the same document and selection, and move
+// them with a move of the selection instead of building them: a move command, each step of a drag, and the drag's end
+// build nothing and keep the marks of the state now. A scale and an undo still build them once.
+#[test]
+fn a_move_of_the_selection_moves_its_marks_without_building_them() {
+    let (mut app, _) = scene();
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp, n: usize| {
+        let before = MARKS_BUILT.with(std::cell::Cell::get);
+        for _ in 0..n {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+            crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+        }
+        MARKS_BUILT.with(std::cell::Cell::get) - before
+    };
+    frames(&mut app, 3);
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    let revision = app.session.active().unwrap().revision;
+    app.run("layer.setCurrent", json!({"id": layer.0})).unwrap();
+    assert_ne!(app.session.active().unwrap().revision, revision, "a new revision");
+    assert_eq!(frames(&mut app, 3), 0, "a new revision of the same document and selection");
+    app.run("object.move", json!({"dx": 12.25, "dy": -5})).unwrap();
+    assert_eq!(frames(&mut app, 3), 0, "a move command");
+    assert!(kept_marks_are_current(&app), "after a move command");
+
+    app.session.begin_interaction("Move").unwrap();
+    for dx in [3.0, 7.5, -2.0] {
+        app.session.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, dx, 4], "copy": false})).unwrap();
+        assert_eq!(frames(&mut app, 2), 0, "a drag's step by {dx}");
+        assert!(kept_marks_are_current(&app), "after a drag's step by {dx}");
+    }
+    app.session.commit_interaction().unwrap();
+    assert_eq!(frames(&mut app, 2), 0, "the drag's end");
+    assert!(kept_marks_are_current(&app), "after the drag");
+
+    app.run("object.transform", json!({"matrix": [2, 0, 0, 1, 0, 0]})).unwrap();
+    assert_eq!(frames(&mut app, 3), 1, "a scale");
+    assert!(kept_marks_are_current(&app), "after a scale");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(frames(&mut app, 3), 1, "an undo");
+    assert!(kept_marks_are_current(&app), "after an undo");
+}

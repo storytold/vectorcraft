@@ -860,7 +860,8 @@ fn create_strokes_traces_again_and_keeps_one_kind_on() {
     for s in ["Create:", "Fills", "Strokes", "Stroke"] {
         assert!(panel.shows(s), "{s}");
     }
-    assert_eq!(panel.value("Stroke").as_deref().and_then(number), Some(10.0));
+    // The dimmed row holds a slider and a number box under one name: read the slider.
+    assert_eq!(panel.value_role("Stroke", craft::ui::contract::Role::SLIDER).as_deref().and_then(number), Some(10.0));
     // Fills alone can't be turned off.
     panel.click("Fills");
     assert_eq!(create(&panel), (Some(json!(true)), Some(json!(false))));

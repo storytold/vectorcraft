@@ -6,6 +6,8 @@
 pub(super) const ALLOWED: &[&str] = &[
     "addon.arrange.grid",
     "addon.arrange.groupOverlapping",
+    "addon.arrange.match",
+    "addon.arrange.offset",
     "addon.arrange.randomizeOpacity",
     "addon.arrange.replace",
     "addon.arrange.size",
@@ -104,6 +106,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "appearance.removeItem",
     "appearance.setActiveItem",
     "appearance.setItem",
+    "appearance.setNewArt",
     "appearance.showAllHidden",
     "appearance.targetContents",
     "appearance.transfer",
