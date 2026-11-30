@@ -1127,12 +1127,22 @@ mod tests {
         open(&mut app);
         let out = laid_out(&mut app);
         let nodes = out.platform_output.accesskit_update.as_ref().map(|u| u.nodes.clone()).unwrap_or_default();
+        // Print opens on Letter. Inspect the A4 preset, away from the initial focus and the selected preset.
         let card = nodes
             .iter()
-            .find(|(_, n)| n.role() == egui::accesskit::Role::ListItem && n.label().is_some_and(|l| !l.is_empty()) && n.is_selected() == Some(false))
+            .find(|(_, n)| n.role() == egui::accesskit::Role::ListItem && n.label() == Some("A4") && n.is_selected() == Some(false))
             .and_then(|(_, n)| n.bounds())
             .map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
-            .expect("a preset card that is not selected");
+            .unwrap_or_else(|| {
+                panic!(
+                    "no unselected A4 among the presets: {:?}",
+                    nodes
+                        .iter()
+                        .filter(|(_, n)| n.role() == egui::accesskit::Role::ListItem)
+                        .map(|(_, n)| (n.label(), n.is_selected()))
+                        .collect::<Vec<_>>()
+                )
+            });
         let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
         let rects: Vec<_> = shapes.iter().filter_map(|shape| if let egui::Shape::Rect(rect) = shape { Some(rect) } else { None }).collect();
         let veil = |fill: egui::Color32| fill.a() > 0 && fill.a() < scrim.a() && fill.to_opaque() == scrim.to_opaque();
