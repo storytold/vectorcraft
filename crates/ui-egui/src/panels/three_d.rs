@@ -259,6 +259,9 @@ pub(crate) fn apply(app: &mut VectorcraftApp, params: &[Param], input: &DialogFi
         let mut settings = form::json_of(params, fields);
         for (field, _, _) in materials::MATERIAL_KEYS {
             if let Some(value) = fields.number(field) {
+                // The Properties fields stand for `material`: an object that only writes out a
+                // default it left out is not a change.
+                settings.remove(vectorcraft_effects::MATERIAL);
                 settings.insert(field.into(), json!(value));
             }
         }
@@ -277,11 +280,26 @@ pub(crate) fn apply(app: &mut VectorcraftApp, params: &[Param], input: &DialogFi
             }
             EditEvent::Update { value, .. } => {
                 let changed = changed_settings(&app.three_d.before, &settings(value));
-                send(app, changed, Live::Dragging);
+                if changed.is_empty() && !app.three_d.pending.is_empty() && !selection_moved(app) {
+                    // Back where it began: the document returns to its state before the preview, and the
+                    // gesture goes on.
+                    app.three_d.pending.clear();
+                    app.session.cancel_interaction().ok();
+                    app.sync_views();
+                } else {
+                    let changed = returned(app, changed);
+                    send(app, changed, Live::Dragging);
+                }
             }
             EditEvent::Commit { after, .. } => {
                 let changed = changed_settings(&app.three_d.before, &settings(after));
-                send(app, changed, Live::Released);
+                if changed.is_empty() && !selection_moved(app) {
+                    // Back where it began: the preview is rolled back and no undo step is recorded.
+                    rollback(app);
+                } else {
+                    let changed = returned(app, changed);
+                    send(app, changed, Live::Released);
+                }
             }
             EditEvent::Set { after, .. } => set = Some(after),
             EditEvent::Cancel { reason, .. } => {
@@ -562,6 +580,23 @@ pub(crate) fn mark_mixed(app: &VectorcraftApp, fields: &mut DialogFields) {
             fields.set_mixed(key.as_str());
         }
     }
+}
+
+/// Whether the selection is no longer the one the gesture in progress started with.
+fn selection_moved(app: &VectorcraftApp) -> bool {
+    let selection: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+    app.three_d.plan.as_ref().is_some_and(|p| p.selection != selection)
+}
+
+/// Drops from the gesture's previewed settings each one that `changed` no longer holds (it is back at
+/// its value from when the gesture began), so the next preview, which starts again from the document
+/// as it was, leaves it as it was stored. A selection that moved keeps them: the gesture's objects are
+/// committed first with what they previewed. Returns `changed`.
+fn returned(app: &mut VectorcraftApp, changed: Map<String, Value>) -> Map<String, Value> {
+    if !selection_moved(app) {
+        app.three_d.pending.retain(|key, _| changed.contains_key(key));
+    }
+    changed
 }
 
 /// The settings whose values differ between `before` and `after`, with their values in `after`.

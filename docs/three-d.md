@@ -57,7 +57,7 @@ pages describe it.
   and ranges, showing the 3D effect of the first selected object (its own effects first, then those of its fills
   and strokes). A changed setting goes to the 3D effect of each selected object whose effect takes that setting;
   other effects and objects without a 3D effect do not change. A setting the selected 3D effects hold with
-  different values shows its default with its reset dot filled; a checkbox shows a dash instead, and a mixed
+  different values has its reset dot filled; a number is shown blank, a checkbox shows a dash, and a mixed
   Shading leaves the light settings available. Its reset dot, a choice from its menu or a click on its checkbox
   (which turns a mixed one on) sets it on all of them; a typed or dragged number sets it when it differs from the
   default shown. Other changes leave it as each effect has it.

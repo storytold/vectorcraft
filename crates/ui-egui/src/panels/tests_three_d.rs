@@ -1424,6 +1424,48 @@ fn the_materials_tab_sets_roughness_and_metallic_in_one_undo_step() {
     assert_eq!(effect(&app).1["material"], json!({"roughness": 0.3, "metallic": 0.6}));
 }
 
+/// A drag that goes back to the value it began with previews that value again, and its release leaves the effect
+/// as it was without an undo step.
+#[test]
+fn a_drag_back_to_its_start_value_restores_it() {
+    let (mut app, _) = materials_app();
+    let history = undo_len(&app);
+    let start = effect(&app).1;
+    let before = begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("material", json!({"roughness": 1.0, "metallic": 0.5}))]);
+    assert_eq!(effect(&app).1["material"]["metallic"], 0.5);
+    update(&mut app, GESTURE, &[("material", json!({"roughness": 1.0, "metallic": 0.0}))]);
+    assert_eq!(effect(&app).1["material"]["metallic"].as_f64().unwrap_or(0.0), 0.0, "the preview follows the slider back");
+    commit(&mut app, GESTURE, before);
+    assert_eq!(effect(&app).1, start);
+    assert_eq!(undo_len(&app), history);
+    assert!(!app.session.in_interaction());
+}
+
+/// A Metallic slider dragged away and back on an effect whose `material` leaves Metallic out keeps the effect as it
+/// was and records no undo step.
+#[test]
+fn a_metallic_drag_back_to_its_start_keeps_a_partial_material() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let (mut app, _) = materials_app();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"material": {"roughness": 0.3}}})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let start = effect(&panel.app()).1;
+    let history = undo_len(&panel.app());
+    let slider = panel.rect_role("Metallic", Role::SLIDER);
+    panel.drag_hold_role("Metallic", Role::SLIDER, egui::vec2(10.0, 0.0));
+    panel.frame_with(vec![egui::Event::PointerMoved(slider.center() + egui::vec2(30.0, 0.0))]);
+    assert!(effect(&panel.app()).1["material"]["metallic"].as_f64().unwrap() > 0.0);
+    // Past the slider's left end, Metallic is back at 0.
+    panel.frame_with(vec![egui::Event::PointerMoved(slider.left_center() - egui::vec2(20.0, 0.0))]);
+    assert_eq!(effect(&panel.app()).1, start, "the held drag shows the effect as it began");
+    panel.release();
+    assert_eq!(effect(&panel.app()).1, start);
+    assert_eq!(undo_len(&panel.app()), history);
+}
+
 fn selected_materials(app: &VectorcraftApp) -> Vec<Value> {
     let st = app.session.active().unwrap();
     st.selection

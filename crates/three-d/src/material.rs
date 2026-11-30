@@ -11,6 +11,11 @@
 //! which is screened over the shaded paint. The diffuse light is the softened Lambert term of the
 //! lights, scaled by `(1 − F) (1 − metallic)` with the Fresnel term `F` of the 0.04 dielectric
 //! reflectance, and Ambient Light scaled by `1 − metallic`.
+//!
+//! The effects draw `paint` as a color layer that multiplies the paint, so each channel of `paint` is
+//! clamped to 0..1 where it is drawn (`Shading::of`). Where a bright light or a low Roughness
+//! makes `paint` greater than 1, the drawn face stops at that limit. The highlight `h` is also
+//! drawn with Screen, so the drawn color is `p + h − p × h` for the shaded paint `p`, not `p + h`.
 
 use std::sync::OnceLock;
 
