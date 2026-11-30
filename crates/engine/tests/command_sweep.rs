@@ -995,6 +995,8 @@ fn structured_junk() {
         ("addon.arrange.grid", json!({"columns": u64::MAX, "gapX": 1e6, "gapY": -1e6, "centerOnArtboard": true})),
         ("addon.arrange.grid", json!({"layout": "row", "gapX": f64::MAX, "columns": -1})),
         ("addon.arrange.grid", json!({"layout": "column", "gapX": -1e6})),
+        ("addon.arrange.offset", json!({"direction": "column", "gap": -1e6, "order": "position", "reverse": true})),
+        ("addon.arrange.offset", json!({"direction": "diagonal", "gap": f64::MAX, "order": 3, "reverse": "x"})),
         ("addon.arrange.swap", json!({"size": true, "scaleStrokes": true})),
         ("addon.arrange.replace", json!({"fit": "proportional", "keep": true})),
         ("addon.arrange.replace", json!({"fit": "bounds", "scaleStrokes": true})),
