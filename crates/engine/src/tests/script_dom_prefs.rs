@@ -106,12 +106,24 @@ fn yes_to_the_confirm_turns_the_warning_off() {
         preset: String::new(),
     };
     assert_eq!(s.script_dialog(), Some(want));
+    assert!(s.script_dialog_turns_warning_off());
     assert!(s.prefs.show_external_script_warning, "nothing changes while the confirm waits");
     assert!(s.script_answer(DialogAnswer::Confirm(true)));
     let r = pump(&mut s).unwrap().unwrap();
     assert_eq!(r["log"], json!([[true, false]]));
     assert_eq!(r["dialogs"][0]["answer"], true);
     assert!(!s.prefs.show_external_script_warning);
+}
+
+#[test]
+fn a_script_confirm_with_the_same_text_is_not_the_warning_question() {
+    let mut s = Session::new();
+    framed(&mut s, &format!("vc.log(confirm({}));", json!(WARNING_OFF_QUESTION)));
+    assert_eq!(s.script_dialog().map(|d| d.message), Some(WARNING_OFF_QUESTION.to_string()));
+    assert!(!s.script_dialog_turns_warning_off());
+    assert!(s.script_answer(DialogAnswer::Confirm(true)));
+    let r = pump(&mut s).unwrap().unwrap();
+    assert_eq!(r["log"], json!([true]));
 }
 
 #[test]
@@ -215,6 +227,31 @@ fn missing_keys_read_as_empty_values_and_getters_convert() {
         out,
         vec![json!([false, 0, 0, ""]), json!([-2, "-2.75", true]), json!([12.5, 12, true]), json!([true, 0]), json!(["true", 1, false, "0"])]
     );
+}
+
+#[test]
+fn text_reads_trim_javascript_whitespace_only() {
+    let mut s = Session::new();
+    let out = log(
+        &mut s,
+        "var p = app.preferences; var r = [];\
+         ['\\u0085' + '42', '\\ufeff 42\\u00a0', '\\u2028' + '42\\u3000'].forEach(function (t) {\
+         p.setStringPreference('n', t); r.push(String(p.getRealPreference('n'))); }); vc.log(r.join(' '));",
+    );
+    assert_eq!(out, vec![json!("NaN 42 42")]);
+}
+
+#[test]
+fn a_real_preference_changes_between_zero_and_negative_zero() {
+    let mut s = Session::new();
+    log(&mut s, "app.preferences.setRealPreference('z', -0);");
+    let out = log(
+        &mut s,
+        "var p = app.preferences; vc.log(String(1 / p.getRealPreference('z'))); p.setRealPreference('z', 0); vc.log(String(1 / p.getRealPreference('z')));",
+    );
+    assert_eq!(out, vec![json!("-Infinity"), json!("Infinity")]);
+    // The change is kept when the run's keys are merged with the app's.
+    assert_eq!(stored(&s, "z").map(|v| matches!(v, ScriptPreference::Real(r) if r.to_bits() == 0)), Some(true));
 }
 
 #[test]
@@ -611,11 +648,13 @@ fn a_copy_or_cut_the_run_puts_back_is_not_reported() {
         "try { vc.run('command.batch', {commands: [{command: 'edit.copy', params: {}}]}); } catch (e) { vc.log(e.name); }\
          try { vc.run('edit.cut'); } catch (e) { vc.log(e.name); }\
          try { vc.run('edit.copy'); } catch (e) { vc.log(e.name); }\
-         try { vc.run('artboard.copy', {indices: [0]}); } catch (e) { vc.log(e.name); }",
+         try { vc.run('artboard.copy', {indices: [0]}); } catch (e) { vc.log(e.name); }\
+         try { vc.run('clipboard.importSvg', {svg: '<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"5\" height=\"5\"/></svg>'}); }\
+         catch (e) { vc.log(e.name); }",
     );
     crate::script::TEST_RESULT_BYTES.with(|b| b.set(None));
     let r = r.unwrap();
-    assert_eq!(r["log"], json!(["RangeError", "RangeError", "RangeError", "RangeError"]), "{r}");
+    assert_eq!(r["log"], json!(["RangeError", "RangeError", "RangeError", "RangeError", "RangeError"]), "{r}");
     assert_eq!(r.get("copied"), None, "{r}");
     assert_eq!(s.copies, copies);
     assert!(s.clipboard_copied);

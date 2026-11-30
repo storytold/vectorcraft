@@ -170,6 +170,30 @@ fn a_scale_whose_square_is_too_large_for_a_number_keeps_its_own_line_width() {
 }
 
 #[test]
+fn a_line_width_of_zero_is_not_the_scale_itself_however_small_the_scale() {
+    let (mut s, _, _) = doc();
+    let call = "app.activeDocument.pageItems[0].transform(app.getScaleMatrix(1e-10), true, false, true, false, 0);";
+    let e = failure(&mut s, call);
+    assert!(e.contains("other than 100 or the scale itself"), "{e}");
+    // A positive request still matches a tiny scale of its own.
+    log(&mut s, "app.activeDocument.pageItems[0].transform(app.getScaleMatrix(1e-10), true, false, true, false, 1e-10);");
+}
+
+#[test]
+fn an_offset_past_the_canvas_is_taken_when_the_call_moves_nothing() {
+    let (mut s, _, _) = doc();
+    let before = s.active().unwrap().doc.clone();
+    log(&mut s, "app.activeDocument.pageItems[0].translate(1e20, 0, false, false, false, false);");
+    // The object uses no pattern, so moving patterns moves nothing either.
+    log(&mut s, "app.activeDocument.pageItems[0].translate(1e20, 0, false, true, false, true);");
+    assert_eq!(*s.active().unwrap().doc, *before);
+    let e = failure(&mut s, "app.activeDocument.pageItems[0].translate(Infinity, 0, false, false, false, false);");
+    assert!(e.contains("finite number"), "{e}");
+    let e = failure(&mut s, "app.activeDocument.pageItems[0].translate(1e20, 0);");
+    assert!(e.contains("outside the canvas"), "{e}");
+}
+
+#[test]
 fn a_move_too_small_to_round_away_moves_the_object() {
     let (mut s, _, _) = doc();
     let steps = undo_steps(&s);

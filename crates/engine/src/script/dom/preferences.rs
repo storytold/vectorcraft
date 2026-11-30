@@ -110,9 +110,10 @@ fn stored(h: &Host, key: &str) -> Option<ScriptPreference> {
 }
 
 /// `Number(text)`: blank text is 0, `0x`, `0o` and `0b` start a whole number in base 16, 8 or 2,
-/// and text that is not a number is NaN.
+/// and text that is not a number is NaN. The whitespace trimmed is JavaScript's: Unicode's
+/// `White_Space` without U+0085 (NEXT LINE), and U+FEFF.
 fn text_number(t: &str) -> f64 {
-    let t = t.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let t = t.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
     if t.is_empty() {
         return 0.0;
     }

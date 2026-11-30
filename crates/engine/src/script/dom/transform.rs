@@ -96,12 +96,13 @@ fn own_line_widths(d: &Data, m: Matrix) -> std::result::Result<(Option<bool>, f6
     }
     // The determinant is taken past the range of a number, so a scale whose square is too large
     // for one still has its own value.
+    // 100 keeps the stroke weights, even for a scale within the tolerance of it.
     let own = matrix::area_scale(m) * 100.0;
-    if own.is_finite() && (lw - own).abs() <= 1e-9 * own.max(1.0) {
-        return Ok((Some((own - 100.0).abs() > 1e-9), lw, own));
-    }
     if (lw - 100.0).abs() <= 1e-9 {
         return Ok((Some(false), lw, own));
+    }
+    if lw > 0.0 && own.is_finite() && (lw - own).abs() <= 1e-9 * own {
+        return Ok((Some((own - 100.0).abs() > 1e-9), lw, own));
     }
     Ok((None, lw, own))
 }
@@ -260,12 +261,30 @@ fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, 
 pub(super) fn translate(h: &Host, a: &[Data]) -> Answer {
     let delta = |i: usize, what: &str| match arg(a, i) {
         Data::Undefined => Ok(0.0),
-        d => coordinate(d, what),
+        d => number(d, what),
     };
     let (dx, dy) = (delta(1, "deltaX")?, delta(2, "deltaY")?);
     let names = ["transformObjects", "transformFillPatterns", "transformFillGradients", "transformStrokePatterns"];
     let opts = options(h, a, 3, names)?;
-    apply(h, this_item(h, a)?, matrix::translate(dx, dy), None, &opts, None)
+    let item = this_item(h, a)?;
+    // An offset past the canvas is refused only when the call moves the object or a pattern it
+    // uses.
+    let limit = coordinate(&Data::Number(dx), "deltaX").and_then(|_| coordinate(&Data::Number(dy), "deltaY"));
+    if let Err(e) = limit {
+        let moves = opts.objects
+            || opts.patterns
+                && with_doc(h, item.doc, |_, st| {
+                    st.doc.node(item.id).is_some_and(|n| {
+                        let mut uses = false;
+                        n.walk(&mut |c| uses |= vectorcraft_doc::pattern::uses_pattern(c, None));
+                        uses
+                    })
+                });
+        if moves {
+            return Err(e);
+        }
+    }
+    apply(h, item, matrix::translate(dx, dy), None, &opts, None)
 }
 
 const CHANGE_NAMES: [&str; 4] = ["changePositions", "changeFillPatterns", "changeFillGradients", "changeStrokePattern"];
@@ -291,10 +310,10 @@ pub(super) fn resize(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let weight = match own_line_widths(arg(a, 7), m)? {
         // The compound holds a member's visible stroke, so its weight is set through the compound
-        // as well as the member's own strokes and effects scaling.
-        (Some(true), lw, _) if paths::is_path(h, item) && paths::paint_held_by_compound(h, item) => {
+        // as well as the member's own strokes and effects scaling, by the scale itself.
+        (Some(true), _, own) if paths::is_path(h, item) && paths::paint_held_by_compound(h, item) => {
             opts.strokes = true;
-            paths::resized_stroke_weight(h, item, lw, false)?
+            paths::resized_stroke_weight(h, item, own, false)?
         }
         (Some(strokes), _, _) => {
             opts.strokes = strokes;
@@ -312,6 +331,18 @@ pub(super) fn resize(h: &Host, a: &[Data]) -> Answer {
 pub(super) fn transform(h: &Host, a: &[Data]) -> Answer {
     let m = matrix::matrix(arg(a, 1), "transformationMatrix")?;
     let mut opts = options(h, a, 2, CHANGE_NAMES)?;
-    opts.strokes = line_widths(arg(a, 6), m)?;
-    apply(h, this_item(h, a)?, m, Some(arg(a, 7)), &opts, None)
+    let item = this_item(h, a)?;
+    let weight = match own_line_widths(arg(a, 6), m)? {
+        // As in `resize`: the compound holds a member's visible stroke, so its weight is set
+        // through the compound as well.
+        (Some(true), _, own) if paths::is_path(h, item) && paths::paint_held_by_compound(h, item) => {
+            opts.strokes = true;
+            paths::resized_stroke_weight(h, item, own, false)?
+        }
+        _ => {
+            opts.strokes = line_widths(arg(a, 6), m)?;
+            None
+        }
+    };
+    apply(h, item, m, Some(arg(a, 7)), &opts, weight)
 }

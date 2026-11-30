@@ -482,6 +482,12 @@ impl Dialogs {
         true
     }
 
+    /// Whether the waiting dialog is the confirm [`Dialogs::ask`] opened to turn off the external
+    /// script warning, whatever a script's own dialogs say.
+    pub(crate) fn asks_warning_off(&self) -> bool {
+        self.waiting.borrow().is_some() && self.on_yes.get() == Some(OnYes::ExternalScriptWarningOff)
+    }
+
     /// What the person approved with Yes to a confirm from [`Dialogs::ask`], once.
     pub(crate) fn take_approved(&self) -> Option<OnYes> {
         self.approved.take()

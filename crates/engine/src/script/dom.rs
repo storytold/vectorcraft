@@ -2634,10 +2634,13 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
         };
         let at = if clips { at.max(1) } else { at };
         // The index `node.move` puts the object at: art stays below the ruler guides.
+        // This is `Node::insert_index` on the parent's children without the object, read in place
+        // so that no list of them is copied.
         let node = d.node(id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
-        let rest: Vec<Arc<crate::doc::Node>> =
-            d.children(Some(to.parent)).map(|c| c.iter().filter(|n| n.id != id).cloned().collect()).unwrap_or_default();
-        Ok::<_, HostError>(crate::doc::Node::insert_index(&rest, at, node))
+        let rest = || d.children(Some(to.parent)).into_iter().flatten().filter(|n| n.id != id);
+        let start = rest().enumerate().filter(|(_, n)| !n.is_ruler_guide()).last().map_or(0, |(i, _)| i + 1);
+        let i = at.min(rest().count());
+        Ok::<_, HostError>(if node.is_ruler_guide() { i.max(start) } else { i.min(start) })
     })?;
     let now = with_doc(h, doc, |_, st| st.doc.position(id));
     if now.is_some_and(|(p, i, _)| p == Some(to.parent) && i == index) {

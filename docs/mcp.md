@@ -3059,7 +3059,8 @@ through `$`:
   other percent from 0 to 100000, which sets the stroke weight to that percent of what it was (through `stroke.set`,
   at most 1000 points). On a member of a compound path or compound shape, the compound's stroke weight follows the
   percent through `stroke.set`; when the percent is the resize's own scale, the member's own strokes and effects also
-  scale with it. Another value throws the same
+  scale with it. `transform` with `changeLineWidths` at the matrix's own scale sets the compound's stroke weight the
+  same way, which changes the stroke every member of the compound shows. Another value throws the same
   error. A locked object, one inside a locked layer or group, a
   group that holds one, a hidden object or one inside a hidden layer or group, and an object on a locked artboard
   throw `cannot transform locked objects`, `cannot transform hidden objects` or
