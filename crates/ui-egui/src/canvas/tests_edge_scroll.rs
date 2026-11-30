@@ -127,10 +127,12 @@ fn a_hand_drag_held_near_the_edge_does_not_scroll_on() {
     let (mut app, ctx, _) = zoomed_in("hand");
     let rect = app.canvas_view().unwrap().rect;
     let start = rect.center();
+    let before = center(&app);
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
     let edge = pos2(rect.right() - 4.0, start.y);
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(edge)]);
     let c0 = center(&app);
+    assert!(c0.x < before.x, "dragging the selected Hand right must pan the view");
     for _ in 0..3 {
         frame(&mut app, &ctx, vec![]);
     }
