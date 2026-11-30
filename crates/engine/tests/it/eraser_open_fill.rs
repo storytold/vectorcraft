@@ -1,6 +1,4 @@
 //! Fill-only open-path Eraser regressions through the public engine and CPU renderer.
-// Integration tests may unwrap and panic on failure (AGENTS.md).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};

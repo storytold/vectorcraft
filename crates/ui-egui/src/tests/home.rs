@@ -125,6 +125,26 @@ fn home_screen(app: VectorcraftApp) -> Panel {
     home
 }
 
+/// Home's Open while a file dialog is still open (a window the system may have placed out of sight)
+/// says so in the status bar and asks for no second picker; once the first answers, Open asks again
+/// (#6160).
+#[test]
+fn home_open_while_a_file_dialog_is_open_says_so() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let picker = crate::tests::picks::scripted(&mut app);
+    let mut home = home_screen(app);
+    home.click("Open");
+    assert_eq!(picker.requests().len(), 1);
+    assert!(home.app().ui.status.is_empty());
+    home.click("Open");
+    assert_eq!(picker.requests().len(), 1, "no second picker waits behind the first");
+    assert_eq!(home.app().ui.status, crate::file_asks::busy());
+    picker.cancel();
+    crate::file_asks::poll(&mut home.app());
+    home.click("Open");
+    assert_eq!(picker.requests().len(), 2, "Open asks again once the first dialog answered");
+}
+
 /// The Home screen lists the first recent files (#663); opening one that can't be opened says so.
 #[test]
 fn home_lists_recent_files_and_a_click_opens_one() {
