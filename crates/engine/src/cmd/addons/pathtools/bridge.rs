@@ -179,7 +179,9 @@ fn not_a_circle(d: &Document, id: NodeId, editable: bool) -> &'static str {
     };
     match d.node(id).map(|n| &n.kind) {
         _ if !editable => "a selected object is hidden or locked",
-        Some(NodeKind::Path { live: Some(live), guide: false, clipping: false, .. }) if matches!(**live, LiveShape::Ellipse { pie, .. } if whole(pie)) => {
+        // A transform that stretches an ellipse leaves its stored width and height as they were, so one stored with
+        // equal width and height gets the general message.
+        Some(NodeKind::Path { live: Some(live), guide: false, clipping: false, .. }) if matches!(**live, LiveShape::Ellipse { w, h, pie, .. } if whole(pie) && w != h) => {
             "an ellipse whose width and height differ is not a circle: draw it with Shift held, or give it equal width and height"
         }
         Some(NodeKind::Compound { .. }) => "a compound path is not a circle: release it first",

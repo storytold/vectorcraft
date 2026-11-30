@@ -2,7 +2,7 @@
 //! gap, many circles joined to their neighbors within reach, and what it refuses.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
 use vectorcraft_geom::kurbo::Shape;
 
 use crate::Session;
@@ -181,6 +181,8 @@ fn a_refusal_says_why_an_object_is_not_a_circle() {
     // A hand-drawn ellipse 1 pt taller than wide.
     let oval = NodeId(s.execute("shape.ellipse", &json!({"x": 200, "y": 80, "width": 40, "height": 41})).unwrap()["id"].as_u64().unwrap());
     let square = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let stretched = circle(&mut s, 300.0, 100.0, 20.0);
+    s.execute("object.transform", &json!({"ids": [stretched.0], "matrix": [2.0, 0.0, 0.0, 1.0, 0.0, 0.0]})).unwrap();
     let steps = s.doc().unwrap().history.undo.len();
     let e = err(&mut s, json!({"ids": [a.0, oval.0]}));
     assert!(
@@ -190,6 +192,14 @@ fn a_refusal_says_why_an_object_is_not_a_circle() {
         "{e}"
     );
     let e = err(&mut s, json!({"ids": [a.0, square.0]}));
+    assert!(e.ends_with("select two or more circles to bridge: a selected object is not a circle"), "{e}");
+    // A circle stretched by a transform keeps its equal stored width and height, so it is not called unequal.
+    let equal = match s.doc().unwrap().doc.node(stretched).map(|n| &n.kind) {
+        Some(NodeKind::Path { live: Some(live), .. }) => matches!(**live, LiveShape::Ellipse { w, h, .. } if w == h),
+        _ => false,
+    };
+    assert!(equal, "the stretched circle keeps a live ellipse of equal width and height");
+    let e = err(&mut s, json!({"ids": [a.0, stretched.0]}));
     assert!(e.ends_with("select two or more circles to bridge: a selected object is not a circle"), "{e}");
     let e = err(&mut s, json!({"ids": [a.0]}));
     assert!(e.ends_with("select two or more circles to bridge"), "one circle: {e}");
