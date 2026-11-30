@@ -23,6 +23,21 @@ fn picked(panel: &Panel) -> (Vec<RowKey>, Option<RowKey>, Option<RowKey>) {
     (s.items.clone(), s.lead, s.anchor)
 }
 
+/// Every footer action is announced as a button named by its label, and none announces a pressed state: they are
+/// plain actions. Add New Effect announces the menu it opens.
+#[test]
+fn the_footer_actions_are_buttons_without_a_pressed_state() {
+    use craft::ui::contract::{PopupKind, Role};
+
+    let panel = Panel::new(app_with_a_selected_rectangle(), show);
+    for name in ["Add New Stroke", "Add New Fill", "Add New Effect", "Delete Selected Item", "Duplicate Selected Item", "Clear Appearance"] {
+        assert!(panel.shows_role(name, Role::BUTTON), "{name} is a button");
+        assert_eq!(panel.toggled(name), None, "{name} announces no pressed state");
+    }
+    assert_eq!(panel.popup_kind("Add New Effect"), Some(PopupKind::Menu));
+    assert_eq!(panel.popup_kind("Clear Appearance"), None);
+}
+
 /// Duplicating rows picks the copies, each right above its original, as the Layers panel does:
 /// the active row's copy becomes active, the anchor's copy the anchor.
 #[test]
