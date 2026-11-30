@@ -5,7 +5,9 @@ use super::{NodeId, Value, cmd, find_command};
 /// Objects and Distribute Spacing with Align to Artboard distribute objects across it, All on
 /// Active Artboard selects on it, and Edit Symbol from the Symbols panel centers the symbol's art
 /// on it. A `command.batch` given `artboard` passes it on to each of their steps that names none.
-pub const ON_ACTIVE_ARTBOARD: [&str; 8] = [
+pub const ON_ACTIVE_ARTBOARD: [&str; 10] = [
+    "edit.copy",
+    "edit.cut",
     "edit.pasteInPlace",
     "edit.pasteInFront",
     "edit.pasteInBack",
@@ -35,7 +37,9 @@ pub const DRAWS_SHAPE: [&str; 5] = ["shape.rectangle", "shape.ellipse", "shape.p
 /// Artboard tool had selected for its commands and for Paste in Place, in Front and in Back; the artboards and art Cut and Copy took with that
 /// tool chosen; the view's center the app passes to Edit Symbol); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 35] = [
+const REPLAY_ONLY: [(&str, &str); 37] = [
+    ("edit.copy", "artboard"),
+    ("edit.cut", "artboard"),
     ("file.new", "created"),
     ("edit.newDocumentFromState", "created"),
     ("document.save", "modified"),

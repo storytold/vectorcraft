@@ -538,6 +538,20 @@ mod tests {
     }
 
     #[test]
+    fn a_scale_the_field_refuses_on_tab_imports_the_scale_it_restores() {
+        let mut panel = actual_dialog();
+        panel.click("Scale");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("2");
+        assert_eq!(host::fields(&panel.app(), KIND)["scale"], 2.0);
+        panel.type_text("*");
+        panel.key(Key::Tab, Modifiers::NONE);
+        assert!(host::is_open(&panel.app(), KIND));
+        assert_eq!(host::fields(&panel.app(), KIND)["scale"], 1.0, "the refused text restores the scale from before the edit");
+        accept_and_check_width(&mut panel, Unit::Millimeters, 100.0 * Unit::Millimeters.points());
+    }
+
+    #[test]
     fn actual_layout_and_unit_enter_and_scale_blur_import_the_accepted_choices() {
         let mut panel = actual_dialog();
         for field in ["Layout", "Unit"] {

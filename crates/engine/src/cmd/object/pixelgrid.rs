@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign};
+use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign, changed_nodes};
 
 use super::{
     Affine, Arc, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Scaling, Session, Value, Vec2, bad, json,
@@ -226,15 +226,7 @@ fn refresh_symbols(before: &Document, doc: &mut Document) {
 /// groups too: the instances of the symbols in `natural` (`ids`), and the objects whose opacity
 /// mask art holds such instances (`masked`).
 fn changed_instances(before: &[Arc<Node>], after: &[Arc<Node>], natural: &HashMap<String, Affine>, ids: &mut Vec<NodeId>, masked: &mut Vec<NodeId>) {
-    let mut by_id: Option<HashMap<NodeId, &Arc<Node>>> = None;
-    for (i, a) in after.iter().enumerate() {
-        let b = match before.get(i) {
-            Some(b) if b.id == a.id => Some(b),
-            _ => by_id.get_or_insert_with(|| before.iter().map(|b| (b.id, b)).collect()).get(&a.id).copied(),
-        };
-        if b.is_some_and(|b| Arc::ptr_eq(b, a)) {
-            continue;
-        }
+    for (_, a, b) in changed_nodes(before, after) {
         if a.extras().mask.as_ref().is_some_and(|m| holds_instance(&m.art, natural)) {
             masked.push(a.id);
         }
@@ -423,15 +415,7 @@ pub(crate) fn keep_aligned_in(doc: &mut Document, ids: &[NodeId]) {
 /// pixel-aligned or hold pixel-aligned art in a linked opacity mask. Inside such an object the
 /// walk stops: [`keep_pixel_aligned`] visits what it holds.
 fn changed_aligned(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<NodeId>) {
-    let mut by_id: Option<std::collections::HashMap<NodeId, &Arc<Node>>> = None;
-    for (i, a) in after.iter().enumerate() {
-        let b = match before.get(i) {
-            Some(b) if b.id == a.id => Some(b),
-            _ => by_id.get_or_insert_with(|| before.iter().map(|b| (b.id, b)).collect()).get(&a.id).copied(),
-        };
-        if b.is_some_and(|b| Arc::ptr_eq(b, a)) {
-            continue;
-        }
+    for (_, a, b) in changed_nodes(before, after) {
         if a.extras().pixel_aligned || a.extras().mask.as_ref().is_some_and(|m| m.linked && holds_aligned(&m.art)) {
             out.push(a.id);
         } else if let Some(children) = a.children() {
