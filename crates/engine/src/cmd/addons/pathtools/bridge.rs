@@ -34,7 +34,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Smooth Bridge",
         ["Object", "Plug-ins", "Path Precision Tools"],
         None,
-        "{radius?: % 1..1000 (100; the radius of each bridge's two arcs as a percentage of the smaller circle's radius: larger makes a wider, gentler bridge), gap?: pt 0..1000 (instead of radius: the arcs' radius is the smaller circle's radius plus this gap, so each arc stays this gap away from a circle of the smaller circle's size about the arc's center; for equal circles this gap apart that is where a third circle this gap from both sits, as in a triangular grid, so the channels around an empty place in such a grid are one width; giving both is an error), reach?: pt 0..10000 (10; with three or more circles: how far apart two circles' outlines may be for a bridge between them, overlapping ones included; two circles are bridged at any distance), keepOriginals?: bool (false: each outline replaces its circles, painted as the topmost of them; true: it goes directly above that circle and the circles stay), ids?: [id] (default: the selection; a group, other than a clipping group, gives the objects inside it)} join circles (paths whose outline is a circle, not hidden or locked) into metaball (aka meatball) shapes. Two circles become one closed outline: around each circle on its side away from the other, and along two concave arcs, one on each side, that touch both circles so the outline runs on smoothly into them. With three or more, every two circles within reach are bridged the same way, and the bridges that connect are united into one shape each (holes smaller than 1% of the smallest circle's area are filled); a pair within reach but too far apart for the radius gets no bridge, and so does one whose neck would be thinner than the precision its shape is united at, and a circle bridged to no other is left as it is. Overlapping and touching circles are joined too. An object that is not a circle is an error that says why (an ellipse whose width and height differ, a compound path, a hidden or locked object, or another object). One circle inside another (among three or more, any such pair within reach) is an error; so are two circles too far apart for the radius (the arcs would not reach both, or would cross), or three or more with no pair the arcs can join, which suggests a larger radius or gap when the largest one would bridge them; so are no two circles within reach, more than 2000 circles and more than 8000 bridges. One undo step; the outlines (and the circles left as they are) are selected → {ids, alone}, with {id} too for two circles",
+        "{radius?: % 1..1000 (100; the radius of each bridge's two arcs as a percentage of the smaller circle's radius: larger makes a wider, gentler bridge), gap?: pt 0..1000 (instead of radius: the arcs' radius is the smaller circle's radius plus this gap, so each arc stays this gap away from a circle of the smaller circle's size about the arc's center; for equal circles this gap apart that is where a third circle this gap from both sits, as in a triangular grid, so the channels around an empty place in such a grid are one width; giving both is an error), reach?: pt 0..10000 (10; with three or more circles: how far apart two circles' outlines may be for a bridge between them, overlapping ones included; two circles are bridged at any distance), keepOriginals?: bool (false: each outline replaces its circles, painted as the topmost of them, and a group or compound path the other circles leave empty goes; true: it goes directly above that circle and the circles stay), ids?: [id] (default: the selection; a group, other than a clipping group, gives the objects inside it)} join circles (paths whose outline is a circle, not hidden or locked) into metaball (aka meatball) shapes. Two circles become one closed outline: around each circle on its side away from the other, and along two concave arcs, one on each side, that touch both circles so the outline runs on smoothly into them. With three or more, every two circles within reach are bridged the same way, and the bridges that connect are united into one shape each (holes smaller than 1% of the smallest circle's area are filled); a pair within reach but too far apart for the radius gets no bridge, and so does one whose neck would be thinner than the precision its shape is united at, and a circle bridged to no other is left as it is. Overlapping and touching circles are joined too. An object that is not a circle is an error that says why (an ellipse whose width and height differ, a compound path, a hidden or locked object, or another object). One circle inside another (among three or more, any such pair within reach) is an error; so are two circles too far apart for the radius (the arcs would not reach both, or would cross), or three or more with no pair the arcs can join, which suggests a larger radius or gap when the largest one would bridge them; so are no two circles within reach, more than 2000 circles and more than 8000 bridges. One undo step; the outlines (and the circles left as they are) are selected → {ids, alone}, with {id} too for two circles",
         has_selection,
         bridge
     )]
@@ -130,7 +130,8 @@ fn bridge(s: &mut Session, p: &Value) -> Result<Value> {
             }
             beside.finish(d)?;
         } else {
-            // Each shape's topmost circle becomes its outline (a plain path now) and the others go.
+            // Each shape's topmost circle becomes its outline (a plain path now) and the others go,
+            // with each group they leave empty.
             let mut gone = vec![];
             for (members, outline) in shapes {
                 let Some((&top, rest)) = members.split_last() else { continue };
@@ -141,7 +142,9 @@ fn bridge(s: &mut Session, p: &Value) -> Result<Value> {
                 made.push(top);
                 gone.extend_from_slice(rest);
             }
+            let parents: Vec<NodeId> = gone.iter().filter_map(|id| d.parent_of(*id)).collect();
             remove_each(d, &gone)?;
+            remove_emptied(d, parents)?;
         }
         sel.set(made.iter().chain(&alone).copied());
         Ok(made)
@@ -187,6 +190,24 @@ fn not_a_circle(d: &Document, id: NodeId, editable: bool) -> &'static str {
         Some(NodeKind::Compound { .. }) => "a compound path is not a circle: release it first",
         _ => "a selected object is not a circle",
     }
+}
+
+/// Remove each of `parents` that is left with nothing in it, and then each group above it left with
+/// nothing in it in turn. Layers stay.
+fn remove_emptied(d: &mut Document, parents: Vec<NodeId>) -> Result<()> {
+    for parent in parents {
+        let mut at = Some(parent);
+        while let Some(id) = at {
+            match d.node(id) {
+                Some(n) if !n.is_layer() && n.children().is_some_and(|c| c.is_empty()) => {
+                    at = d.parent_of(id);
+                    d.remove(id)?;
+                }
+                _ => break,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The ids of `circles` at indices `at`, in paint order (the circles are listed in paint order).

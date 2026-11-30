@@ -373,6 +373,118 @@ fn an_id_given_twice_is_one_circle() {
     assert_eq!(top_level(&s), [b]);
 }
 
+/// The objects directly inside `id`.
+fn inside(s: &Session, id: NodeId) -> Vec<NodeId> {
+    s.doc().unwrap().doc.node(id).unwrap().children().unwrap().iter().map(|n| n.id).collect()
+}
+
+fn make(s: &mut Session, command: &str, ids: &[NodeId]) -> NodeId {
+    select(s, ids);
+    NodeId(s.execute(command, &json!({})).unwrap()["id"].as_u64().unwrap())
+}
+
+#[test]
+fn a_group_the_bridged_circles_leave_empty_goes_in_the_same_undo_step() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let ga = make(&mut s, "object.group", &[a]);
+    let gb = make(&mut s, "object.group", &[b]);
+    let steps = s.doc().unwrap().history.undo.len();
+    let r = s.execute(BRIDGE, &json!({"ids": [a.0, b.0]})).unwrap();
+    assert_eq!(r["id"], json!(b.0));
+    assert_eq!(top_level(&s), [gb], "the lower circle's group, left empty, goes");
+    assert_eq!(inside(&s, gb), [b], "the outline stays in the upper circle's group");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(top_level(&s), [ga, gb]);
+    assert_eq!((inside(&s, ga), inside(&s, gb)), (vec![a], vec![b]));
+
+    // Kept circles leave their groups as they are.
+    s.execute(BRIDGE, &json!({"ids": [a.0, b.0], "keepOriginals": true})).unwrap();
+    assert_eq!(top_level(&s), [ga, gb]);
+    assert_eq!(inside(&s, ga), [a]);
+}
+
+#[test]
+fn groups_above_an_emptied_group_go_in_turn_and_a_group_with_other_objects_stays() {
+    let mut s = session();
+    // a in a group that is all of another group; c in a group with a square; b on the layer.
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 150.0, 100.0, 20.0);
+    let c = circle(&mut s, 200.0, 100.0, 20.0);
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 300, "y": 200, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let inner = make(&mut s, "object.group", &[a]);
+    let outer = make(&mut s, "object.group", &[inner]);
+    let gc = make(&mut s, "object.group", &[square, c]);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let r = s.execute(BRIDGE, &json!({"ids": [a.0, b.0, c.0]})).unwrap();
+    assert_eq!(ids(&r["ids"]), [c], "one shape, in the topmost circle's place");
+    assert_eq!(top_level(&s), [gc], "both groups around a go, b goes from the layer");
+    assert_eq!(inside(&s, gc), [c, square], "the group with the square stays");
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(inner).is_none() && d.node(outer).is_none());
+    assert!(d.node(layer).is_some(), "the layer stays");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(inside(&s, outer), [inner]);
+    assert_eq!(inside(&s, inner), [a]);
+}
+
+#[test]
+fn a_compound_path_the_bridged_circles_leave_empty_goes() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let compound = make(&mut s, "object.compoundPath.make", &[a]);
+    assert_eq!(inside(&s, compound), [a]);
+    s.execute(BRIDGE, &json!({"ids": [a.0, b.0]})).unwrap();
+    assert_eq!(top_level(&s), [b]);
+    assert!(s.doc().unwrap().doc.node(compound).is_none());
+}
+
+#[test]
+fn a_selected_group_of_grouped_circles_keeps_only_the_outlines_group() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let ga = make(&mut s, "object.group", &[a]);
+    let gb = make(&mut s, "object.group", &[b]);
+    let outer = make(&mut s, "object.group", &[ga, gb]);
+    select(&mut s, &[outer]);
+    s.execute(BRIDGE, &json!({})).unwrap();
+    assert_eq!(top_level(&s), [outer]);
+    assert_eq!(inside(&s, outer), [gb], "the lower circle's group goes, the outline's stays");
+    assert_eq!(inside(&s, gb), [b]);
+}
+
+#[test]
+fn layers_and_sublayers_the_bridged_circles_leave_empty_stay() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let upper = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let sub = NodeId(s.execute("layer.newSublayer", &json!({"parent": upper.0})).unwrap()["id"].as_u64().unwrap());
+    s.execute("layer.setCurrent", &json!({"id": sub.0})).unwrap();
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let c = circle(&mut s, 220.0, 100.0, 20.0);
+    // a below in the first layer, b and c in the sublayer: c's shape takes a's and b's places.
+    s.execute(BRIDGE, &json!({"ids": [a.0, b.0, c.0], "reach": 30})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.layers.iter().any(|l| l.id != upper && l.children().is_some_and(|c| c.is_empty())), "the emptied layer stays");
+    assert_eq!(inside(&s, sub), [c]);
+    // The sublayer left with nothing in it stays too.
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let upper = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let sub = NodeId(s.execute("layer.newSublayer", &json!({"parent": upper.0})).unwrap()["id"].as_u64().unwrap());
+    s.execute("layer.setCurrent", &json!({"id": sub.0})).unwrap();
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    s.execute("layer.setCurrent", &json!({"id": upper.0})).unwrap();
+    let c = circle(&mut s, 220.0, 100.0, 20.0);
+    s.execute(BRIDGE, &json!({"ids": [a.0, b.0, c.0], "reach": 30})).unwrap();
+    assert_eq!(inside(&s, sub), Vec::<NodeId>::new(), "the emptied sublayer stays");
+    assert_eq!(inside(&s, upper), [sub, c]);
+}
+
 #[test]
 fn small_circles_at_the_default_reach_bridge_the_pairs_the_arcs_can_join() {
     let mut s = session();
