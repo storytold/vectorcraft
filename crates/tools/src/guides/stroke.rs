@@ -1110,7 +1110,7 @@ mod tests {
         );
         let affine_center = Point::new(45.0, 34.0);
         let quad_center = Point::new(110.0, 30.0);
-        let paint = |node| {
+        let paint = |node: &Node| {
             let regions = painted_regions(&doc, node, &[], 0);
             assert_eq!(regions.len(), 1);
             regions[0].to_bezpath()
