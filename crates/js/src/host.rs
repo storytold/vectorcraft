@@ -276,6 +276,7 @@ impl Interp {
         if r.ancestors.len() >= r.limits.depth {
             return Err(self.data_error(r, ErrorType::Range, "is nested too deep"));
         }
+        // A `File` reads as its path ([`crate::FILE_REF_KEY`]).
         if r.hosted
             && let Some(path) = crate::file_classes::file_path(self, id)?
         {

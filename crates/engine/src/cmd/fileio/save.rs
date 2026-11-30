@@ -604,7 +604,7 @@ pub struct SaveJob {
     boards: Vec<usize>,
     /// The client did not give the path: a file the file access refuses before anything is
     /// written is named as [`super::access::naming_in_error`] names it ([`SaveJob::naming_refusals`]).
-    hides_paths: bool,
+    redact_paths: bool,
 }
 
 /// Writes the file at a path with what the filler it is given writes into it
@@ -966,7 +966,7 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     };
     super::check_linked_scripts(cmd, plan.format.id, st, &checked)?;
     super::access::check_native_images(cmd, plan.format.id, &st.doc, crate::cmd::links::LinkBase::of(st), &checked)?;
-    Ok(SaveJob { plan, doc, params, snapshot, source: st.doc.clone(), stamped, boards, hides_paths: false })
+    Ok(SaveJob { plan, doc, params, snapshot, source: st.doc.clone(), stamped, boards, redact_paths: false })
 }
 
 impl SaveJob {
@@ -978,7 +978,7 @@ impl SaveJob {
     /// before anything is written is named in the error as the request being served may see it
     /// ([`super::access::naming_in_error`]).
     pub(crate) fn naming_refusals(mut self) -> Self {
-        self.hides_paths = true;
+        self.redact_paths = true;
         self
     }
 
@@ -1089,7 +1089,7 @@ impl SaveJob {
             && let Some((p, e)) = files.iter().find_map(|(p, _)| crate::file_access::check_write_unrecorded(p).err().map(|e| (p, e)))
         {
             let e = crate::EngineError::Other(e);
-            return Err(if self.hides_paths { super::access::naming_in_error(e, p) } else { e });
+            return Err(if self.redact_paths { super::access::naming_in_error(e, p) } else { e });
         }
         for (i, (p, bytes)) in files.iter().enumerate() {
             if i == 0 {

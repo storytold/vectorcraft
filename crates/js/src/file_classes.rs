@@ -54,8 +54,8 @@ impl Classes {
 /// refused.
 pub const FOLDER_REF_KEY: &str = "\u{0}folderRef";
 
-/// What a host gives for a `File` at `path`, in the host's platform form: the script receives a
-/// `File` object for it.
+/// What a host gives for a `File` at `path`, in the host's platform form ([`crate::FILE_REF_KEY`]):
+/// the script receives a `File` object for it.
 pub fn file_ref(path: &str) -> crate::Data {
     crate::Data::Object(vec![(crate::FILE_REF_KEY.to_string(), crate::Data::String(path.to_string()))])
 }
@@ -155,8 +155,8 @@ pub(crate) fn file_path(i: &Interp, id: ObjId) -> JsResult<Option<String>> {
     if o.proto != Some(c.file_proto) {
         return Ok(None);
     }
-    Ok(match &o.class {
-        Class::FsEntry(s) => Some(s.to_rust_string()),
+    Ok(match own_path(i, id)? {
+        Some(Value::String(s)) => Some(s.to_rust_string()),
         _ => None,
     })
 }
