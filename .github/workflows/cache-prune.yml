@@ -1,11 +1,10 @@
 name: Cache prune
 
-# A pass of the cache prune after every CI attempt on main. ci.yml's `cache prune` job prunes while
-# a run's jobs save their entries, but "Re-run failed jobs" re-runs only the failed jobs: a re-run
-# `cache warm` leg saves a new entry, and the prune job, which succeeded in the first attempt, does
-# not run again. The entry it replaced would stay until the next main run, and with it the cache
-# would be over its 10 GB budget, where GitHub evicts entries a run still needs. This runs once
-# after every attempt, re-runs and canceled runs included (craft-common-actions actions/cache-prune).
+# Keeps one rolling gate entry on main, so the repository stays within its 10 GB Actions cache
+# budget, where GitHub evicts entries a run still needs. Each main CI attempt's `cache warm` leg
+# saves a new rolling entry; this deletes the entry it replaced once the attempt ends. It runs once
+# after every attempt, re-runs of failed jobs and canceled runs included (craft-common-actions
+# actions/cache-prune).
 on:
   workflow_run:
     workflows: [CI]

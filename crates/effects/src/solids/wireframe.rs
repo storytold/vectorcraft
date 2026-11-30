@@ -12,8 +12,8 @@ use vectorcraft_three_d::Facet;
 
 use super::{
     CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, INFLATE, Profile, ROTATE, built_solids, facets, geometry, has_solid, is_container, is_plane,
-    is_three_d, label_of, members, object_profile, region, reshape_members, resolve, resolve_for, solid, solid_paint_sources, solid_parts,
-    union_bounds,
+    is_three_d, label_of, members, object_face_limit, object_profile, region, reshape_members, resolve, resolve_for, solid, solid_paint_sources,
+    solid_parts, union_bounds,
 };
 use crate::{GeomContext, is_geometry};
 
@@ -258,7 +258,7 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile]) -> Result<Vec<WireFac
     }
     let (parts, bounds) = solid_parts(shapes, b);
     // The solids the art draws, each past the limits of the object's solids together as it is.
-    for f in built_solids(&fx.id, &p, &parts, bounds, vectorcraft_three_d::MAX_OBJECT_FACES) {
+    for f in built_solids(&fx.id, &p, &parts, bounds, object_face_limit()) {
         out.extend(f?.iter().flatten().map(face));
     }
     Ok(out)

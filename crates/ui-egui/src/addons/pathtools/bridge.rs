@@ -40,8 +40,8 @@ fn params(fields: &DialogFields) -> Value {
 /// Opens Smooth Bridge's dialog on the command's defaults.
 pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     // The reach applies to three or more circles; two are bridged at any distance. Counted once, before a preview
-    // replaces the selection with its result.
-    let many = app.session.doc().map(|doc| doc.selection.objects.len() > 2).unwrap_or(true);
+    // replaces the selection with its result, with a selected group counting the objects inside it.
+    let many = app.session.doc().map(|doc| members(&doc.doc, &doc.selection.objects) > 2).unwrap_or(true);
     let fields = DialogFields::from_pairs([
         ("radius", FieldValue::Number(RADIUS)),
         ("constantGap", FieldValue::Bool(false)),
@@ -70,6 +70,24 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         ];
         ParamDialog::new(COMMAND, tl!("Smooth Bridge"), rows).previews(true).values(Bind::bound(fields))
     })
+}
+
+/// How many objects the command bridges for objects `ids`: each one, or for a group (a clipping group excepted) the
+/// objects inside it, at any depth; an object given twice, or with its group, counts once.
+fn members(doc: &vectorcraft_doc::Document, ids: &[vectorcraft_doc::NodeId]) -> usize {
+    fn visit(n: &vectorcraft_doc::Node, out: &mut std::collections::BTreeSet<vectorcraft_doc::NodeId>) {
+        match &n.kind {
+            vectorcraft_doc::NodeKind::Group { children, clip: false } => children.iter().for_each(|c| visit(c, out)),
+            _ => {
+                out.insert(n.id);
+            }
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    for n in ids.iter().filter_map(|&id| doc.node(id)) {
+        visit(n, &mut out);
+    }
+    out.len()
 }
 
 #[cfg(test)]
@@ -159,6 +177,36 @@ mod tests {
     }
 
     #[test]
+    fn reach_counts_the_circles_inside_a_selected_group() {
+        use crate::tests::panel_harness::Panel;
+
+        for (xs, many) in [(&[100.0, 124.0][..], false), (&[100.0, 124.0, 148.0][..], true)] {
+            let mut app = bridge_app(xs);
+            let ids: Vec<u64> = app.session.doc().unwrap().selection.objects.iter().map(|id| id.0).collect();
+            let group = app.run("object.group", json!({ "ids": ids })).unwrap()["id"].as_u64().unwrap();
+            app.run("select.set", json!({"ids": [group]})).unwrap();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            menus::invoke(&mut panel.app(), super::COMMAND, Value::Null);
+            panel.frame();
+            assert_eq!(panel.enabled("Reach"), many, "{} circles in the group", xs.len());
+            panel.click("OK");
+            panel.frame();
+            let inside = panel.app().session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap().len();
+            assert_eq!(inside, 1, "the circles in the group became one shape");
+        }
+        // A group of two circles selected together with one of them: still two circles.
+        let mut app = bridge_app(&[100.0, 124.0]);
+        let ids: Vec<u64> = app.session.doc().unwrap().selection.objects.iter().map(|id| id.0).collect();
+        let group = app.run("object.group", json!({ "ids": ids })).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [group, ids[0]]})).unwrap();
+        assert_eq!(app.session.doc().unwrap().selection.objects.len(), 2);
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        menus::invoke(&mut panel.app(), super::COMMAND, Value::Null);
+        panel.frame();
+        assert!(!panel.enabled("Reach"), "a circle selected with its group counts once");
+    }
+
+    #[test]
     fn constant_gap_shows_the_gap_and_bridges_many_circles_within_reach() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
@@ -179,5 +227,28 @@ mod tests {
         frame(&mut app);
         let top: Vec<u64> = app.session.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
         assert_eq!(top, [ids[2], ids[3]], "one shape in the topmost joined circle's place, and the far circle");
+    }
+
+    #[test]
+    fn the_status_line_says_why_an_ellipse_is_refused() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let a = circle(&mut app, 100.0, 10.0);
+        let oval = app.run("shape.ellipse", json!({"x": 130, "y": 90, "width": 20, "height": 21})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [a, oval]})).unwrap();
+        let original = geometry(&app);
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        let before = panel.app().session.doc().unwrap().history.undo.len();
+        menus::invoke(&mut panel.app(), super::COMMAND, Value::Null);
+        panel.frame();
+        let why = "an ellipse whose width and height differ is not a circle";
+        assert!(panel.app().ui.status.contains(why), "the preview's refusal: {}", panel.app().ui.status);
+        panel.click("OK");
+        panel.frame();
+        assert!(panel.app().ui.status.contains(why), "OK's refusal: {}", panel.app().ui.status);
+        assert_eq!(geometry(&panel.app()), original);
+        assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), before, "no undo step");
     }
 }
