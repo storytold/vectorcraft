@@ -126,6 +126,12 @@ pub use screens::{
     preset_rows as screen_preset_rows,
 };
 pub(crate) use svg::lost_artboards_warning as svg_lost_artboards_warning;
+
+/// Does a save in `format` (a format id) with options `p` write a legacy version 7 `.ai` file,
+/// which holds the artboards its own options pick? An unknown version counts as one.
+pub(crate) fn saves_legacy_ai(format: &str, p: &serde_json::Value) -> bool {
+    format == "ai" && formats::format(format).is_none_or(|f| legacy_ai::wanted("file.saveAs", f, p).unwrap_or(true))
+}
 pub use svg::options_map as svg_options;
 /// Atomic file writes (a temporary file renamed over the target: a failed write never damages the
 /// file it replaces), for the apps' own writers too.

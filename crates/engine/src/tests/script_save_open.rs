@@ -1010,6 +1010,42 @@ fn closing_with_save_changes_accepts_a_range_covering_all_current_artboards() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// The artboard check of `close(SaveOptions.SAVECHANGES)` follows the file the save writes: a PDF
+/// last saved without its artboards (`useArtboards: false`) is refused, and a `.ai` file whose
+/// `range` names only the separate artboard files keeps every artboard and is saved.
+#[test]
+fn closing_with_save_changes_checks_the_artboards_the_file_keeps() {
+    let base = folder("closeencoder");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let pdf = dir.join("art.pdf");
+    s.execute("file.new", &json!({"width": 100, "height": 50, "artboards": 2})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    s.execute("document.save", &json!({"path": pdf.to_string_lossy(), "useArtboards": false})).unwrap();
+    let before = std::fs::read(&pdf).unwrap();
+    let e = failure(
+        &mut s,
+        &base,
+        "Folder.userData; vc.run('shape.rectangle', {x: 10, y: 10, width: 5, height: 5}); app.activeDocument.close(SaveOptions.SAVECHANGES);",
+    );
+    assert!(e.contains("some of its artboards"), "{e}");
+    assert_eq!(std::fs::read(&pdf).unwrap(), before, "the PDF is left as it was");
+    let mut s = session(&base);
+    data_folder(&mut s, &base);
+    let ai = dir.join("all.ai");
+    s.execute("file.new", &json!({"width": 100, "height": 50, "artboards": 2})).unwrap();
+    s.execute("document.save", &json!({"path": ai.to_string_lossy(), "separateArtboards": true, "range": "2"})).unwrap();
+    let before = std::fs::read(&ai).unwrap();
+    logged(
+        &mut s,
+        &base,
+        "Folder.userData; vc.run('shape.rectangle', {x: 10, y: 10, width: 5, height: 5}); app.activeDocument.close(SaveOptions.SAVECHANGES);",
+    );
+    assert!(s.documents().is_empty(), "the .ai file keeps every artboard, so it closes");
+    assert_ne!(std::fs::read(&ai).unwrap(), before, "and the change is saved");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn closing_with_save_changes_refuses_svg_artboard_loss_before_writing() {
     let base = folder("closesvgboards");
@@ -1095,6 +1131,43 @@ fn setting_saved_records_the_saved_state() {
     assert_eq!(out[5][1], json!(1), "a document set as unsaved stays open");
     assert!(out[6].as_str().unwrap().contains("true or false"), "{}", out[6]);
     assert!(s.active().unwrap().is_dirty(), "the state stays after the run");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The warnings of a save go to the console after the method's name.
+#[test]
+fn save_as_writes_its_warnings_to_the_console() {
+    let base = folder("warnings");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 50, "artboards": 2})).unwrap();
+    let r = run(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&dir.join("two.svg")))).unwrap();
+    let lines = r["console"]["lines"].as_array().cloned().unwrap_or_default();
+    assert!(lines.iter().filter_map(Value::as_str).any(|l| l.starts_with("saveAs: ")), "{lines:?}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A point change that waits to be written counts as an unsaved change for `saved` and `close`.
+#[test]
+fn waiting_point_changes_count_as_unsaved_changes() {
+    let base = folder("pendingpoints");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let d = quoted(&dir);
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var d = app.documents.add(DocumentColorSpace.RGB, 200, 100);\n\
+             vc.run('shape.rectangle', {{x: 10, y: 10, width: 50, height: 20}}); d.saveAs(new File({d} + '/a.svg'));\n\
+             d.pathItems[0].pathPoints[0].anchor = [1, 2]; vc.log(d.saved);\n\
+             d.saved = true; d.pathItems[0].pathPoints[0].anchor = [3, 4];\n\
+             var e = ''; try {{ d.close(); }} catch (x) {{ e = String(x); }} vc.log([e, app.documents.length]);"
+        ),
+    );
+    assert_eq!(out[0], json!(false), "a waiting point change is unsaved");
+    assert!(out[1][0].as_str().unwrap().contains("unsaved changes"), "{}", out[1]);
+    assert_eq!(out[1][1], json!(1), "close() keeps the document open");
     let _ = std::fs::remove_dir_all(base);
 }
 

@@ -665,6 +665,17 @@ fn exactly(h: &Host, f: impl FnOnce() -> Answer) -> Answer {
     r
 }
 
+/// Runs command `id` with `p` and writes each warning it gives to the console after `method`'s
+/// name, as `app.documents.addDocument` does: what a save or an export leaves out of its file, or
+/// a linked image an open could not read. → the command's answer.
+fn warned(h: &Host, method: &str, id: &str, p: &Value) -> Answer {
+    let (answer, value) = super::super::command_value(h, id, p)?;
+    for w in value.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        super::super::each_line(&format!("{method}: {w}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
+    }
+    Ok(answer)
+}
+
 /// The path to give a command for the real path `real`.
 fn plain(real: std::path::PathBuf) -> String {
     crate::cmd::findfiles::plain(real).to_string_lossy().into_owned()
@@ -728,7 +739,7 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
     }
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
     p.insert("path".into(), json!(plain(real)));
-    exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "file.saveAs", &Value::Object(p))))?;
+    exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "saveAs", "file.saveAs", &Value::Object(p))))?;
     Ok(Data::Undefined)
 }
 
@@ -782,7 +793,7 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
     let named = with_extension(path, &kind, svgz);
     let real = h.disk.borrow().save_target(&named).map_err(|m| refused(m, &named))?;
     p.insert("path".into(), json!(plain(real)));
-    exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "document.export", &Value::Object(p))))?;
+    exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "exportFile", "document.export", &Value::Object(p))))?;
     Ok(Data::Undefined)
 }
 
@@ -831,7 +842,7 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
     }
     h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
     p.insert("path".into(), json!(plain(std::path::PathBuf::from(path))));
-    let r = exactly(h, || command(h, "document.open", &Value::Object(p)))?;
+    let r = exactly(h, || warned(h, "open", "document.open", &Value::Object(p)))?;
     let index = match &r {
         Data::Object(items) => items.iter().find_map(|(k, v)| match (k.as_str(), v) {
             ("index", Data::Number(n)) => whole(*n).and_then(|i| usize::try_from(i).ok()),
@@ -925,11 +936,23 @@ const NO_FILE_TO_SAVE: &str =
 const SAVES_SOME_ARTBOARDS: &str =
     "the save would keep only some of its artboards: save it with saveAs first, or close with SaveOptions.DONOTSAVECHANGES";
 
-/// Whether saving `st` with its remembered options would omit artboards.
+/// Whether the file that saving `st` with its remembered options writes would omit artboards. A
+/// PDF with `useArtboards: false` holds one page of the art's bounds. A native file, or a `.ai`
+/// file other than a legacy version 7 one, with `separateArtboards` holds every artboard, and its
+/// `range` names only the separate files.
 fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
     let options = Value::Object(crate::cmd::fileio::remembered_save_options(st));
     if matches!(st.format, "svg" | "svgz") && crate::cmd::fileio::svg_lost_artboards_warning(&st.doc, &options, st.format).is_some() {
         return true;
+    }
+    if st.format == "pdf" && options.get("useArtboards") == Some(&Value::Bool(false)) {
+        return true;
+    }
+    if matches!(st.format, "vectorcraft" | "template" | "ai" | "ait")
+        && options.get("separateArtboards") == Some(&Value::Bool(true))
+        && !crate::cmd::fileio::saves_legacy_ai(st.format, &options)
+    {
+        return false;
     }
     let count = st.doc.artboards.len();
     let pick = serde_json::from_value::<crate::cmd::fileio::ArtboardPick>(options);
@@ -969,7 +992,7 @@ fn doc_close(h: &Host, a: &[Data]) -> Answer {
                 let name = super::with_doc(h, doc, |_, st| st.title());
                 let real = h.disk.borrow().save_target(&path).map_err(|m| refused(m, &name))?;
                 let p = json!({"path": plain(real), "format": format});
-                exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "file.saveAs", &p)))?;
+                exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "close", "file.saveAs", &p)))?;
             }
             _ => return Err(HostError::Error(UNSAVED_CHANGES.into())),
         }

@@ -698,6 +698,69 @@ fn a_changed_or_shared_own_save_as_writes_a_file() {
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 5][..]));
 }
 
+/// A variable assigned in a loop may hold a document when a later iteration calls its `saveAs`,
+/// before the assignment in the text: the call writes a file. One assigned only after a loop does
+/// not.
+#[test]
+fn an_own_save_as_reassigned_later_in_a_loop_writes_a_file() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var a = {saveAs: function () {}}; var b = {saveAs: function () {}}; var c = {saveAs: function () {}};\n",
+        "var d = {saveAs: function () {}};\n",
+        "for (var i = 0; i < 2; i++) { a.saveAs(f); a = app.activeDocument; }\n",
+        "while (n--) b.saveAs(f), b = app.activeDocument;\n",
+        "do { c.saveAs(f); } while ((c = next()));\n",
+        "for (;;) { d.saveAs(f); break; }\n",
+        "d = app.activeDocument;\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 5, 6][..]));
+    assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[4, 5, 6][..])]);
+    // The `else` of a body without braces is in the loop; a statement after a line break that ends
+    // such a body is not, and neither is a variable of the same name that a function declares.
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var e = {saveAs: function () {}}; var g = {saveAs: function () {}}; var h = {saveAs: function () {}};\n",
+        "while (n--) if (n) e.saveAs(f); else e = app.activeDocument;\n",
+        "while (n--) g.saveAs(f), n\n",
+        "g = app.activeDocument\n",
+        "function k() { var h; for (;;) h = app.activeDocument; }\n",
+        "h.saveAs(f);\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3][..]));
+    // An object literal's `}` does not end a body without braces, a call's `)` before a line break
+    // does, and a literal given after the last loop that assigns its variable is the script's own.
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var a = {saveAs: function () {}}; var b = {saveAs: function () {}};\n",
+        "while (n--) a.saveAs(f), t = {}, a = app.activeDocument;\n",
+        "b.saveAs(f);\n",
+        "while (n--) tick()\n",
+        "b = app.activeDocument\n",
+        "for (;;) { c = app.activeDocument; }\n",
+        "var c = {saveAs: function () {}};\n",
+        "c.saveAs(f);\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3][..]));
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var a = {saveAs: function () {}};\n",
+        "while (n--) if (n)\n",
+        "  a.saveAs(f), a = app.activeDocument;\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4][..]));
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var a = {saveAs: function () {}}; var b = {saveAs: function () {}};\n",
+        "a.saveAs(f); b['saveAs'](f);\n",
+        "while (n--) { a.saveAs(f); a = app.activeDocument; }\n",
+        "while (n--) { b['saveAs'](f); b = app.activeDocument; }\n",
+        "var a = {saveAs: function () {}};\n",
+        "a.saveAs(f);\n",
+        "while (n--) { a.saveAs(f); a = app.activeDocument; }\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 5, 8][..]));
+}
+
 /// Only a `var` statement directly in a function body or the global code that gives its first name
 /// the literal as its whole value makes the literal's `saveAs` the script's own, from the end of the
 /// statement. A literal given in a branch, one the value goes on from, one given by an assignment

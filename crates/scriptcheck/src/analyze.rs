@@ -531,6 +531,8 @@ impl Chain {
 /// member chain or a File object assigned in it to an outer name stays.
 struct Scope {
     depth: usize,
+    /// The offset of the body's `{` in the text, which [`Declared::looped`] names it by.
+    start: usize,
     saved: HashMap<String, Saved>,
     /// The bracket depth of the `var` statement the body is in, if any: it goes on when the body
     /// closes.
@@ -1234,7 +1236,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 if body {
                     let params = self.params.take().map(|(_, names)| names).unwrap_or_default();
                     if self.scopes.len() < self.acc.limits.nesting {
-                        self.scopes.push(Scope { depth: self.depth(), saved: HashMap::new(), var_depth: self.var_depth.take() });
+                        self.scopes.push(Scope { depth: self.depth(), start: t.start, saved: HashMap::new(), var_depth: self.var_depth.take() });
                         // The parameters are the body's own names, and so are the names it declares.
                         for name in params {
                             self.acc.steps = self.acc.steps.saturating_add(1);
@@ -1454,11 +1456,13 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// The variable of the [`ObjectValue::whole`] literal whose `}` the token before `t` was joins
     /// [`Analyzer::writers`] when `t` ends the value (`;`, `,` or a line break). It is read before `t`
     /// closes a function body, so a literal given to the body's own variable stays inside the body.
+    /// Calls inside a loop that assigns the variable use [`Declared::looped`] to classify its methods.
     fn settle_literal(&mut self, t: &Sig<'s>) {
         if let Some((name, bits)) = self.closed.take()
             && (t.is(";") || t.is(",") || (t.nl && !goes_on_with(t)))
             && !self.later_full
             && !self.later.contains(&name)
+            && !self.declared.looped_full
             && (self.writers.contains_key(&name) || self.acc.room(self.writers.len()))
         {
             self.writers.insert(name, bits);

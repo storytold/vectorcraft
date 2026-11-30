@@ -3168,9 +3168,13 @@ through `$`:
   was last saved in and after the same write-access check of the path as `saveAs`, and throws an error
   and leaves the document open when the document has no file (a converted or recovered document included) or when
   the save would omit artboards. These refusals occur before writing any files. An SVG or SVGZ save of several
-  artboards requires Preserve Editing Capabilities to close with `SaveOptions.SAVECHANGES`.
+  artboards requires Preserve Editing Capabilities to close with `SaveOptions.SAVECHANGES`. A PDF last saved with
+  `useArtboards: false` omits artboards; a native or `.ai` file (other than a version 7 `.ai` file) saved with
+  `separateArtboards` keeps every artboard whatever its range names.
   `SaveOptions.PROMPTTOSAVECHANGES`, the default, throws an error and leaves the document open, since a script cannot
-  show the prompt. A bad value throws an error before anything is written.
+  show the prompt. A bad value throws an error before anything is written. The warnings of the save or export that
+  `saveAs`, `exportFile`, `app.open` and `close` run go to the console, each after the method's name
+  (`saveAs: …`).
 - `Document.pathItems` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItems/) lists the document's paths in the
   order of `pageItems`, paths inside groups and compound paths included, with `length`, `[i]`, `index(key)`,
   `getByName(name)`, `removeAll()`, `add()` (a path with no points, from `path.create`, painted as new art; when new

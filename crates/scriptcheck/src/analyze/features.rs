@@ -292,8 +292,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 }
             }
             // `local['saveAs']`: what the object before the bracket defines, for a call that may follow.
-            "[" => self.index_receiver = self.writer_bits(h0, h1),
-            "(" => self.call(line),
+            "[" => self.index_receiver = self.writer_bits(h0, h1, Some(t.start)),
+            "(" => self.call(t, line),
             // `Name.prototype["+"] = …` defines an operator.
             "=" => {
                 let operator = || h1.filter(|s| s.kind == T::Str).is_some_and(|s| catalog::OPERATORS.contains(&unquote(s.text, 4).as_str()));
@@ -308,7 +308,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     }
 
     /// `(` after a name: a call.
-    fn call(&mut self, line: Option<usize>) {
+    fn call(&mut self, t: &Sig<'s>, line: Option<usize>) {
         let [h0, h1, h2, h3] = self.h;
         // `doc['saveAs'](f)`: a document method named by a string literal in brackets.
         if is(h0, "]")
@@ -342,7 +342,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             } else if catalog::FOLDER_READS.contains(&n) || (file && catalog::FILE_READS.contains(&n)) {
                 self.acc.feature(FeatureId::FileRead, line);
             } else if (file && catalog::FILE_WRITES.contains(&n))
-                || (catalog::DOM_FILE_WRITES.contains(&n) && !Self::defines(self.writer_bits(h2, h3), n))
+                || (catalog::DOM_FILE_WRITES.contains(&n) && !Self::defines(self.writer_bits(h2, h3, Some(t.start)), n))
             {
                 self.acc.feature(FeatureId::FileWrite, line);
                 self.acc.outside(OutsideId::FilesWritten, line, None);
@@ -369,9 +369,18 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// The methods that `receiver`, which `before` comes before, defines when it is a variable holding
     /// an object literal of the script's own ([`Analyzer::writers`]), not a property of the same name;
     /// 0 for anything else. A receiver the check does not follow may be a document.
-    fn writer_bits(&self, receiver: Option<Sig<'s>>, before: Option<Sig<'s>>) -> u8 {
+    /// At call offset `at`, a variable assigned in a loop containing that offset may be a document.
+    fn writer_bits(&self, receiver: Option<Sig<'s>>, before: Option<Sig<'s>>, at: Option<usize>) -> u8 {
         match receiver {
-            Some(r) if !self.unsure && r.kind == T::Ident && !member_mark(before) => self.writers.get(r.text).copied().unwrap_or(0),
+            Some(r) if !self.unsure && r.kind == T::Ident && !member_mark(before) => {
+                let looped = at.is_some_and(|at| {
+                    self.declared.looped_full
+                        || self.declared.looped.get(&(self.scopes.last().map(|s| s.start), r.text)).is_some_and(|ids| {
+                            ids.iter().any(|id| self.declared.loop_spans.get(*id).is_some_and(|(start, end)| *start <= at && at < *end))
+                        })
+                });
+                if looped { 0 } else { self.writers.get(r.text).copied().unwrap_or(0) }
+            }
             _ => 0,
         }
     }
@@ -400,7 +409,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 self.reassigned_later(&name);
             }
         }
-        let writer = |s: Option<Sig<'s>>, before: Option<Sig<'s>>| s.filter(|s| self.writer_bits(Some(*s), before) != 0).map(|s| s.text);
+        let writer = |s: Option<Sig<'s>>, before: Option<Sig<'s>>| s.filter(|s| self.writer_bits(Some(*s), before, None) != 0).map(|s| s.text);
         let escaped = if word(h0, "delete") {
             // `delete local…`
             writer(Some(*t), h0)
