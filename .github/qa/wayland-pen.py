@@ -27,6 +27,9 @@ with connection, connection.makefile("rwb") as stream:
 
     call("auth", token=os.environ["VECTORCRAFT_CONTROL_TOKEN"])
     call("engine.execute", command="file.new", params=dict(width=500, height=400))
+    call("engine.execute", command="shape.rectangle", params=dict(x=0,y=0,width=500,height=400))
+    call("engine.execute", command="paint.setFill", params=dict(color="#838383"))
+    call("engine.execute", command="select.none", params={})
     call("engine.execute", command="tool.select", params=dict(tool="pen"))
     time.sleep(1)
     view = call("ui.inspect")
@@ -60,6 +63,10 @@ with connection, connection.makefile("rwb") as stream:
         print("Compared canvas pixels before and after moving the pointer", flush=True)
     assert bounds, ("moving the seat pointer changed no pixels", x, y, view["canvasRect"], subprocess.check_output(["swaymsg","-rt","get_seats"]).decode())
     pointer = shown.crop(area).crop(bounds)
+    count_black=sum(max(rgb) < 25 for rgb in pointer.getdata())
+    count_white=sum(min(rgb) > 230 for rgb in pointer.getdata())
+    print("Pen dark/light pixels:",count_black,count_white,"on",shown.getpixel((x-12,y-12)),flush=True)
+    (directory/"measurements.json").write_text(json.dumps(dict(size=pointer.size,dark=count_black,light=count_white)))
     pointer.resize((pointer.width*8,pointer.height*8),Image.Resampling.NEAREST).save(directory/"nib.png")
     pointer_process.stdin.close()
     assert pointer_process.wait(timeout=5) == 0
