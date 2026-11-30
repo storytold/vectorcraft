@@ -133,7 +133,7 @@ look = "Arrow with a small x badge (nothing to select)."
 id = "SelectionMove"
 group = "Selection"
 shown_when = [
-    "The Selection tool over a selected object, its movable source artwork, or its visible centre point.",
+    "The Selection tool over a selected object or its movable source artwork, or over its visible centre point without Cmd/Ctrl held.",
     "The Selection tool over artwork while Alt is held, before the copy drag begins.",
 ]
 hotspot = "The arrow's tip."
