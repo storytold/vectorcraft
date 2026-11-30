@@ -16854,7 +16854,9 @@ Commands:
   circle of the smaller circle's size about the arc's center. For equal circles that gap apart, that center is where a
   third circle the gap from both would sit, as in a triangular grid, so the channels around an empty place in such a
   grid are one width; in a square grid they are not. Giving both `radius` and `gap` is an error. Overlapping and
-  touching circles are joined at every radius. One circle inside the other is an error, and so are circles too far apart
+  touching circles are joined at every radius. An object that is not a circle is an error that says why: an ellipse whose
+  width and height differ, a compound path, an object that is hidden or locked, or another object. One circle inside the
+  other is an error, and so are circles too far apart
   for the radius or gap: the arcs would not reach both circles, or would cross before they do. The error suggests a
   larger radius or gap only when the largest (1,000% or 1,000 pt) would bridge the circles. The outline replaces the two
   circles, painted as the upper one (a plain path), unless `keepOriginals` is true: then it goes directly above the

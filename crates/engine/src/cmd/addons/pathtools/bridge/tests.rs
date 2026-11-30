@@ -173,6 +173,40 @@ fn far_apart_nested_and_other_objects_are_refused() {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps, "nothing changed, no undo step");
 }
 
+#[test]
+fn a_refusal_says_why_an_object_is_not_a_circle() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    // A hand-drawn ellipse 1 pt taller than wide.
+    let oval = NodeId(s.execute("shape.ellipse", &json!({"x": 200, "y": 80, "width": 40, "height": 41})).unwrap()["id"].as_u64().unwrap());
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let steps = s.doc().unwrap().history.undo.len();
+    let e = err(&mut s, json!({"ids": [a.0, oval.0]}));
+    assert!(
+        e.ends_with(
+            "select two or more circles to bridge: an ellipse whose width and height differ is not a circle: draw it with Shift held, or give it equal width and height"
+        ),
+        "{e}"
+    );
+    let e = err(&mut s, json!({"ids": [a.0, square.0]}));
+    assert!(e.ends_with("select two or more circles to bridge: a selected object is not a circle"), "{e}");
+    let e = err(&mut s, json!({"ids": [a.0]}));
+    assert!(e.ends_with("select two or more circles to bridge"), "one circle: {e}");
+    select(&mut s, &[b]);
+    s.execute("object.hide", &json!({})).unwrap();
+    let e = err(&mut s, json!({"ids": [a.0, b.0]}));
+    assert!(e.ends_with("select two or more circles to bridge: a selected object is hidden or locked"), "{e}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "no undo step for a refusal");
+
+    select(&mut s, &[a, b]);
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let c = circle(&mut s, 300.0, 200.0, 20.0);
+    let e = err(&mut s, json!({"ids": [compound.0, c.0]}));
+    assert!(e.ends_with("select two or more circles to bridge: a compound path is not a circle: release it first"), "{e}");
+}
+
 /// A 3 × 3 grid of circles of radius 10, 4 apart (centers 24 apart), in rows from (100, 100).
 fn grid(s: &mut Session) -> Vec<NodeId> {
     (0..9).map(|k| circle(s, 100.0 + 24.0 * (k % 3) as f64, 100.0 + 24.0 * (k / 3) as f64, 10.0)).collect()
