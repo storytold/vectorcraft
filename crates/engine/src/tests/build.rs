@@ -8818,6 +8818,38 @@ fn a_trace_run_hands_its_trace_to_the_command() {
     assert!((bb.center().x - 160.0).abs() < 1.5, "traced where the image is now: {bb:?}");
 }
 
+#[test]
+fn an_image_trace_preview_only_changes_its_render_document() {
+    let mut s = session();
+    let img = image_doc(&mut s);
+    let run = cmd::TraceRun::prepare(&s, "imageTrace.make", &json!({"params": {"ignoreWhite": true}})).unwrap();
+    let traced = run.run(&|_, _| true).unwrap();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.revision, st.history.undo.len(), st.history.redo.len(), st.selection.objects.clone(), st.is_dirty())
+    };
+    let before = s.doc().unwrap().doc.clone();
+    let before_state = state(&s);
+    let preview = run.preview_document(&s, &traced).unwrap();
+
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+    assert_eq!(state(&s), before_state);
+    assert!(s.trace_hand_off.is_none());
+    assert!(matches!(node(&s, img).kind, NodeKind::Image(_)));
+
+    traced.hand_in(&mut s);
+    let committed = s.execute(run.command(), run.params()).unwrap();
+    let group = NodeId(committed["id"].as_u64().unwrap());
+    assert_eq!(preview.node(group).unwrap(), &node(&s, group));
+    assert_eq!(s.doc().unwrap().history.undo.len(), before_state.1 + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(matches!(node(&s, img).kind, NodeKind::Image(_)));
+
+    let traced = run.run(&|_, _| true).unwrap();
+    s.execute("object.move", &json!({"ids": [img.0], "dx": 10, "dy": 0})).unwrap();
+    assert!(run.preview_document(&s, &traced).is_err());
+}
+
 /// A trace made in one document applies only there: in another document with the same image,
 /// object and settings, the run no longer applies, and both trace commands drop the trace handed
 /// in and trace that document's own image, as one undo step.
