@@ -92,7 +92,7 @@ fn panel(app: VectorcraftApp) -> Panel {
 fn art_and_symbols(app: &mut VectorcraftApp, ui: &mut Ui) {
     use craft::ui::contract::{ListDrag, ShowCollection as _};
     if let Some(st) = app.session.active() {
-        let document = st.uid;
+        let (document, reverts) = (st.uid, st.reverts);
         let mut named = Vec::new();
         st.doc.walk(|n| {
             if let Some(name) = &n.name {
@@ -104,7 +104,7 @@ fn art_and_symbols(app: &mut VectorcraftApp, ui: &mut Ui) {
         let ids: Vec<NodeId> = named.iter().map(|(_, id)| *id).collect();
         ui.allocate_ui(vec2(ui.available_width(), 200.0), |ui| {
             let _ = craft::ui::list::List::<usize>::new("Art off the canvas")
-                .drag_payload(move |drag: &ListDrag<usize>| ids.get(drag.grabbed).map(|id| PanelDrag::Art { document, ids: vec![*id] }))
+                .drag_payload(move |drag: &ListDrag<usize>| ids.get(drag.grabbed).map(|id| PanelDrag::Art { document, reverts, ids: vec![*id] }))
                 .show_items(ui, &rows, &mut |key, _| craft::ui::list::ListRow::new(named[*key].0.clone()));
         });
     }
@@ -253,7 +253,7 @@ fn checked_view(app: &VectorcraftApp) -> Vec<&'static str> {
     menu_states(app, &mut states);
     let checked = |view: &str| {
         let row = CommandRef::with_params("ui.panelView", json!({"panel": "symbols", "view": view}));
-        states.get(&row) == Some(&CommandState::new().checked(true))
+        states.get(&row).is_some_and(|s| s.is_enabled() && s.is_checked() == Some(true))
     };
     ["thumbnail", "smallList", "largeList"].into_iter().filter(|&view| checked(view)).collect()
 }

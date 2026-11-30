@@ -7,13 +7,15 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use craft::behavior::EditPolicy;
 use craft::behavior::IconId;
 use craft::behavior::Mixed;
 use craft::behavior::item_source::keyed;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, FieldLayout, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
+use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, RowEvent, ThumbSize, ThumbTarget};
 use craft::ui::menu::PanelRow;
@@ -78,10 +80,10 @@ pub(crate) fn state(app: &mut VectorcraftApp) -> (TransparencyInfo, Option<Arc<N
     (info, first)
 }
 
-/// Whether the object-only controls apply: while a mask is edited, or when the Appearance panel's
-/// active row is the object itself (a fill or stroke has no mask, isolation or knockout).
+/// Whether the object-only controls apply: while a mask is edited, or when editing a whole object
+/// instead of a dynamic symbol part or an Appearance fill or stroke.
 fn object_controls(app: &VectorcraftApp, editing: bool) -> bool {
-    editing || app.session.appearance_item().is_none()
+    editing || (app.session.appearance_item().is_none() && !app.session.active().is_some_and(|st| st.selection.symbol_part.is_some()))
 }
 
 /// The key of one mask-row thumbnail: the masked object, the background it sits on and which picture it is.
@@ -228,14 +230,13 @@ fn mask_row(
 /// The Transparency panel: blend mode and opacity of the selection, or of the Appearance panel's active fill/stroke (whose object-only controls are greyed out), the opacity mask and the knockout options.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // While editing a mask the panel shows the masked object (the selection is its mask art).
-    let editing = app.session.active().is_some_and(|d| d.doc.mask_edit.is_some());
+    let (editing, symbol_part) = app.session.active().map_or((false, false), |d| (d.doc.mask_edit.is_some(), d.selection.symbol_part.is_some()));
     let (info, n) = state(app);
     let has = n.is_some();
     let (isolate, knockout_shape) = (info.isolate.unwrap_or(false), info.knockout_shape.unwrap_or(false));
-    // Opacity and blend of the Appearance panel's active item (not while a mask is edited: the
-    // panel then shows the masked object), else of the targets, blank where they differ; with no
-    // target, the defaults for new art.
-    let item = (!editing).then(|| app.session.appearance_item()).flatten().and_then(|_| current_transparency(app));
+    // The masked object's or selected symbol part's values take precedence over an Appearance item.
+    // Mixed target values show blank, and an empty selection shows the defaults for new art.
+    let item = (!editing && !symbol_part).then(|| app.session.appearance_item()).flatten().and_then(|_| current_transparency(app));
     let object = object_controls(app, editing);
     let (op, blend) = match item {
         Some((o, b)) => (Some(o), Some(b)),
@@ -246,16 +247,20 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let entries = blend_entries();
     let mut opacity = None;
     Row::new().show(ui, |ui, _| {
-        Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend), &entries).enabled(has).show(ui);
-        opacity = Some(
-            NumberField::new(tl!("Opacity"), Bind::given(op.map(|o| f64::from(o) * 100.0)))
-                .unit_kind(UnitKind::Percent)
-                .range(0.0..=100.0)
-                .popup_slider(0.0..=100.0)
-                .enabled(has)
-                .show(ui)
-                .edit,
-        );
+        Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend).policy(EditPolicy::OnCommit), &entries).enabled(has).show(ui);
+        opacity = Field::new(tl!("Opacity"))
+            .layout(FieldLayout::Line)
+            .sizing(Sizing::Content)
+            .show(ui, |ui, _| {
+                NumberField::new(tl!("Opacity"), Bind::given(op.map(|o| f64::from(o) * 100.0)))
+                    .unit_kind(UnitKind::Percent)
+                    .range(0.0..=100.0)
+                    .popup_slider(0.0..=100.0)
+                    .enabled(has)
+                    .show(ui)
+                    .edit
+            })
+            .inner;
     });
     if let (Mixed::Same(b), true) = (&shown_blend, shown_blend != blend_before) {
         app.run("transparency.set", json!({"blend": b.label()})).ok();
@@ -434,6 +439,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
 mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
     use vectorcraft_engine::Session;
 
     fn run_cmd(app: &mut VectorcraftApp, id: &str, p: serde_json::Value) -> serde_json::Value {
@@ -444,6 +450,62 @@ mod tests {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         run_cmd(&mut app, "file.new", json!({"width": 100, "height": 100}));
         app
+    }
+
+    #[test]
+    fn transparency_shows_each_selected_symbol_parts_values() {
+        let mut app = new_app();
+        let rectangle = |app: &mut VectorcraftApp, x| run_cmd(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}));
+        let left = rectangle(&mut app, 10)["id"].clone();
+        let right = rectangle(&mut app, 50)["id"].clone();
+        let instance = run_cmd(&mut app, "symbol.new", json!({"name": "Pair", "ids": [left, right], "type": "dynamic"}))["id"].clone();
+        run_cmd(
+            &mut app,
+            "transparency.set",
+            json!({"id": instance, "opacity": 75, "blend": "screen", "isolate": true, "knockout": "on", "knockoutShape": true}),
+        );
+        run_cmd(&mut app, "symbol.instance.setAppearance", json!({"id": instance, "path": [0], "opacity": 50, "blend": "multiply"}));
+        run_cmd(&mut app, "paint.setFill", json!({"id": instance, "color": "#123456"}));
+        run_cmd(&mut app, "select.set", json!({"ids": [instance]}));
+
+        let object_options = |app: &VectorcraftApp| {
+            let info = app.session.transparency_info();
+            (info.ids, info.isolate, info.knockout, info.knockout_shape)
+        };
+        let object = (vec![NodeId(instance.as_u64().unwrap())], Some(true), Some(Knockout::On), Some(true));
+        assert_eq!(object_options(&app), object);
+
+        let mut panel = Panel::new(app, show);
+        let values = |panel: &Panel| (panel.value_role("Opacity", Role::SPIN_BUTTON), panel.value_role("Blend Mode", Role::COMBO_BOX));
+        let whole = (Some("75%".to_owned()), Some("Screen".to_owned()));
+        assert_eq!(values(&panel), whole);
+
+        panel.app().run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+        panel.frame();
+        assert_eq!(values(&panel), (Some("50%".into()), Some("Multiply".into())));
+        assert_eq!(object_options(&panel.app()), object);
+        panel.app().run("appearance.setActiveItem", json!({"index": 0})).unwrap();
+        panel.frame();
+        assert_eq!(values(&panel), (Some("50%".into()), Some("Multiply".into())));
+
+        panel.app().run("symbol.instance.selectPart", json!({"id": instance, "path": [1]})).unwrap();
+        panel.frame();
+        assert_eq!(values(&panel), (Some("100%".into()), Some("Normal".into())));
+        assert_eq!(object_options(&panel.app()), object);
+
+        panel.app().run("select.set", json!({"ids": [instance]})).unwrap();
+        panel.frame();
+        assert_eq!(values(&panel), whole);
+    }
+
+    #[test]
+    fn opacity_field_has_a_visible_label_before_it() {
+        let mut app = new_app();
+        run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+        let panel = Panel::new(app, show);
+        let field = panel.rect_role("Opacity", Role::SPIN_BUTTON);
+        let labels: Vec<_> = panel.texts().into_iter().filter(|(t, r)| t.trim_end_matches(':') == "Opacity" && r.right() <= field.left()).collect();
+        assert_eq!(labels.len(), 1, "one Opacity label painted before the field at {field:?}: {:?}", panel.texts());
     }
 
     #[test]
@@ -645,5 +707,35 @@ mod tests {
         let undone = undone.expect("the object after Undo");
         assert_eq!((info.opacity, undone.opacity), (Some(100.0), 1.0));
         assert!(Arc::ptr_eq(&undone, &held(&app, n.id)), "the node Undo put back");
+    }
+
+    #[test]
+    fn a_highlighted_blend_mode_applies_only_once_it_is_chosen() {
+        use egui::{Key, Modifiers};
+
+        let mut app = new_app();
+        let id = run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [id]}));
+        let mut panel = Panel::new(app, show);
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            (app.session.transparency_info().blend, app.session.active().unwrap().history.undo.len())
+        };
+        let before = state(&panel);
+        assert_eq!(before.0, Some(vectorcraft_color::BlendMode::Normal));
+        panel.click_role("Blend Mode", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "a highlighted blend mode changes nothing");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "Escape leaves the blend mode as it was");
+        panel.click_role("Blend Mode", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        let (blend, undo) = state(&panel);
+        assert_ne!(blend, before.0, "Enter applies the blend mode");
+        assert_eq!(undo, before.1 + 1, "the choice is one undo step");
     }
 }
