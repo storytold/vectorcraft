@@ -130,5 +130,3 @@ winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
-# Bound socket buffers in real loopback transport deadline regressions.
-socket2 = { workspace = true }

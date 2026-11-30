@@ -999,6 +999,7 @@ fn review_preset_assert_shown(app: &mut VectorcraftApp, ctx: &egui::Context, pre
         match shape {
             egui::Shape::Text(drawn) => out.push(drawn.galley.text().to_string()),
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            egui::Shape::PaintChunk(shapes) => shapes.iter().for_each(|clipped| texts(&clipped.shape, out)),
             _ => {}
         }
     }
