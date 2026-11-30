@@ -196,6 +196,60 @@ fn opening_a_path_deselects_its_closing_segment() {
 }
 
 #[test]
+fn opening_a_path_keeps_its_other_selected_anchors() {
+    // `b` has anchor 1 selected and its closing segment 3, which ends at anchors 3 and 0.
+    let (mut s, _, b) = doc();
+    s.execute("select.anchors", &json!({"id": b.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    s.execute("select.segments", &json!({"id": b.0, "segments": [[0, 3]], "mode": "add"})).unwrap();
+    log(&mut s, "app.activeDocument.pathItems[1].closed = false;");
+    let sel = &s.active().unwrap().selection;
+    assert!(sel.objects.contains(&b) && !sel.segments.contains_key(&b), "{sel:?}");
+    assert_eq!(sel.anchors.get(&b).map(|g| g.iter().copied().collect::<Vec<_>>()), Some(vec![(0, 1)]), "{sel:?}");
+}
+
+#[test]
+fn removing_a_replaced_point_does_not_restore_the_old_selection() {
+    // Anchor 1 of `b` is selected; the new points and the removal wait to be written together.
+    let (mut s, _, b) = doc();
+    s.execute("select.anchors", &json!({"id": b.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    log(&mut s, "var p = app.activeDocument.pathItems[1]; p.setEntirePath([[1, 2], [31, 2], [31, 42], [1, 42]]); p.pathPoints[0].remove();");
+    let st = s.active().unwrap();
+    assert_eq!(st.doc.node(b).and_then(|n| n.path_data()).map(|p| p.anchors().count()), Some(3));
+    assert!(!st.selection.anchors.contains_key(&b), "{:?}", st.selection);
+}
+
+#[test]
+fn set_anchors_on_a_compound_member_leaves_its_siblings_unselected() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let c = s.active().unwrap().doc.parent_of(b).unwrap();
+    assert_eq!(s.active().unwrap().doc.parent_of(a), Some(c));
+    let pt = |x: f64, y: f64| json!({"x": x, "y": y, "in": [x, y], "out": [x, y], "smooth": false});
+    let three = json!([{"anchors": [pt(0.0, 0.0), pt(9.0, 0.0), pt(9.0, 9.0)], "closed": true}]);
+    // A direct selection of a member selects the compound path and the member's anchors.
+    let direct = |s: &mut Session, others: bool| {
+        s.select(|_, sel| {
+            sel.set([c]);
+            sel.anchors.insert(b, [(0, 1)].into());
+            if others {
+                sel.anchors.insert(a, [(0, 0)].into());
+            }
+        })
+        .unwrap();
+    };
+    direct(&mut s, false);
+    s.execute("path.setAnchors", &json!({"id": b.0, "subpaths": three})).unwrap();
+    let sel = &s.active().unwrap().selection;
+    assert!(!sel.objects.contains(&c) && !sel.anchors.contains_key(&b), "{sel:?}");
+    // A sibling's direct selection keeps the compound path selected.
+    direct(&mut s, true);
+    s.execute("path.setAnchors", &json!({"id": b.0, "subpaths": three, "reshaped": true})).unwrap();
+    let sel = &s.active().unwrap().selection;
+    assert!(sel.objects.contains(&c) && !sel.anchors.contains_key(&b) && sel.anchors.contains_key(&a), "{sel:?}");
+}
+
+#[test]
 fn closing_a_path_without_points_throws() {
     let (mut s, _, _) = doc();
     let e = failure(&mut s, "var p = app.activeDocument.pathItems.add(); p.closed = true;");

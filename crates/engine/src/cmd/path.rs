@@ -869,12 +869,27 @@ fn set_anchors(s: &mut Session, p: &Value) -> Result<Value> {
         // Direct-selected anchors and segments are kept by index: when anchors were added,
         // removed or replaced, the path is deselected rather than left with other anchors selected.
         if reshaped && (sel.anchors.remove(&id).is_some() | sel.segments.remove(&id).is_some()) {
-            sel.objects.retain(|o| *o != id);
+            deselect_path(d, sel, id);
             sel.prune(d);
         }
         Ok(())
     })?;
     ok()
+}
+
+/// Removes the path `id`, whose direct-selected anchors and segments were dropped, from
+/// `sel.objects`. A member of a compound path is selected through the compound path, which leaves
+/// the selection too unless another of its members still has anchors or segments selected;
+/// otherwise every open member of the compound path would count as selected.
+pub(crate) fn deselect_path(d: &Document, sel: &mut Selection, id: NodeId) {
+    let top = compound_or_self(d, id);
+    let direct = |c: &Node| sel.anchors.get(&c.id).is_some_and(|a| !a.is_empty()) || sel.segments.get(&c.id).is_some_and(|g| !g.is_empty());
+    let sibling = top != id
+        && d.node(top).is_some_and(|n| match &n.kind {
+            NodeKind::Compound { children, .. } => children.iter().any(|c| c.id != id && direct(c)),
+            _ => false,
+        });
+    sel.objects.retain(|o| *o != id && (sibling || *o != top));
 }
 
 /// The compound path enclosing `id`, or `id` itself if it is not inside a compound path.

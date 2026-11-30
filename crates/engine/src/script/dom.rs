@@ -926,7 +926,9 @@ fn on_doc_steps<T>(
         // it are not selected in their place. Anchors and segments a change removed are left out
         // when the selection is put back ([`restore_selection`]). A path that was opened or closed
         // keeps its anchors but not its segments: when it had segments selected and none of them
-        // is left, it is not selected again either.
+        // is left, the segments and the anchors that only ended them are dropped, and it is
+        // selected again only when other anchors of it were selected. A member of a compound path
+        // that is not selected again takes the compound path with it ([`crate::cmd::deselect_path`]).
         if let Some(doc) = &doc {
             let counts = |d: &Document, id: NodeId| {
                 d.node(id).and_then(|n| n.path_data()).map(|p| p.subpaths.iter().map(|sp| (sp.anchors.len(), sp.segment_count())).collect::<Vec<_>>())
@@ -943,10 +945,23 @@ fn on_doc_steps<T>(
                     && anchors(&was) == anchors(&now)
                     && before.segments.get(&id).is_some_and(|g| !g.is_empty())
                     && !before.segments.get(&id).is_some_and(|g| g.iter().any(segment_left));
+                if reopened && reshaped != Some(id) {
+                    // Segment k of a subpath of n anchors ends at anchors k and (k + 1) mod n.
+                    let len = |p: usize| old.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(p)).map_or(1, |sp| sp.anchors.len().max(1));
+                    let ends: HashSet<(usize, usize)> =
+                        before.segments.remove(&id).into_iter().flatten().flat_map(|(p, k)| [(p, k), (p, (k + 1) % len(p))]).collect();
+                    if let Some(kept) = before.anchors.get_mut(&id) {
+                        kept.retain(|r| !ends.contains(r));
+                    }
+                    if let Some(kept) = before.anchors.get(&id).filter(|a| !a.is_empty()) {
+                        before.key_anchor = before.key_anchor.filter(|(k, r)| *k != id || kept.contains(r));
+                        continue;
+                    }
+                }
                 if reshaped == Some(id) || reopened {
                     before.anchors.remove(&id);
                     before.segments.remove(&id);
-                    before.objects.retain(|o| *o != id);
+                    crate::cmd::deselect_path(doc, &mut before, id);
                     before.key_anchor = before.key_anchor.filter(|(k, _)| *k != id);
                     before.key = before.key.filter(|k| *k != id);
                 }

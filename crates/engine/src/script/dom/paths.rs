@@ -1893,6 +1893,10 @@ fn pt_remove(h: &super::Host, a: &[Data]) -> Answer {
 fn remove_point(h: &super::Host, item: Item, i: usize, selected: Option<crate::doc::Selection>) -> std::result::Result<(), HostError> {
     // A direct selection that is renumbered here is not dropped when the points are written.
     let was_reshaped = matches!(&*h.dom.pending.borrow(), Some((w, _)) if same_path(*w, item)) && h.dom.pending_reshaped.get();
+    // Points that wait to be written with added, removed or replaced points drop the path's direct
+    // selection when they are written, so the selection from before them is not renumbered or
+    // put back on the new points.
+    let selected = selected.filter(|_| !was_reshaped);
     let keeps_selection = selected.is_some();
     let removed = edit_points(h, item, |subs| {
         let (s, j) = locate(subs, i)?;
