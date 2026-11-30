@@ -583,6 +583,11 @@ impl Interp {
         !self.frames.is_empty() || self.promises.draining
     }
 
+    /// Whether promise jobs wait to run.
+    pub(crate) fn jobs_waiting(&self) -> bool {
+        !self.promises.queue.is_empty()
+    }
+
     /// Runs the queued jobs, and the jobs they queue, until the queue is empty, after the script's
     /// code ended with `completion`, which this gives back.
     pub(crate) fn drain_jobs(&mut self, completion: Value) -> JsResult<Value> {

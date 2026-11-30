@@ -686,7 +686,9 @@ impl Realm {
     /// Gives the host's `paletteUpdate` the controls of each ScriptUI palette this realm keeps, as
     /// the run that just ended left them; nothing when it keeps none. A getter it reads runs in the
     /// run's fuel, at most [`Realm::set_unbroken_fuel`] of it, as a nested run that cannot pause
-    /// does; what it throws ends the run.
+    /// does; what it throws ends the run. The promise jobs a getter queues run in the same fuel,
+    /// and the host then gets the controls once more ([`crate::scriptui::refresh`]). Their
+    /// unhandled rejections join the run's ([`Realm::unhandled_rejections`]).
     pub fn refresh_script_ui(&mut self) -> Result<(), RunError> {
         let interp = &mut self.interp;
         let total = interp.fuel;
@@ -696,7 +698,13 @@ impl Realm {
         let used = cap - interp.fuel;
         interp.fuel = total - used;
         match r {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                let (more, count) = self.interp.take_unhandled();
+                let room = crate::builtins::promise::MAX_REPORTED.saturating_sub(self.rejections.0.len());
+                self.rejections.0.extend(more.into_iter().take(room));
+                self.rejections.1 += count;
+                Ok(())
+            }
             Err(Abrupt::Limit(LimitKind::Fuel)) if total > cap => self.outcome(Err(Abrupt::Limit(LimitKind::Unbroken))).map(drop),
             Err(e) => self.outcome(Err(e)).map(drop),
         }

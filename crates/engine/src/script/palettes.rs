@@ -189,13 +189,10 @@ impl Palettes {
         let element = control_of(&mut event).and_then(|c| p.dialog.nodes.get(*c)).map(|n| n.id);
         let scope = crate::file_access::ScopeHandle::capture();
         // Only the most recent event for the same place can merge, in the same file access scope.
-        // A click or close merges only after its palette's last waiting change.
+        // A click or close merges only after its palette's last waiting change, and a change only
+        // after its palette's last waiting click or close.
         let closing = matches!(event, UiEvent::Click(_) | UiEvent::Close);
-        let after = if closing {
-            self.waiting.iter().rposition(|q| q.palette == id && matches!(q.event, UiEvent::Change(..))).map_or(0, |at| at + 1)
-        } else {
-            0
-        };
+        let after = self.waiting.iter().rposition(|q| q.palette == id && matches!(q.event, UiEvent::Change(..)) == closing).map_or(0, |at| at + 1);
         let at = self.waiting.iter_mut().skip(after).rev().find(|q| q.palette == id && same_place(q, &event, element));
         let ticket = self.last_ticket.wrapping_add(1);
         if let Some(slot) = at.filter(|q| q.scope.same(&scope)) {
@@ -473,11 +470,21 @@ impl Session {
     /// in their order in line. → the report of the event just given, wherever it waited, or an
     /// error when it was dropped without a run. An event whose run could not begin, for example
     /// because the recovery copies could not be saved, ends this, and the events after it keep
-    /// waiting: with its error, or with the given event's result when that one has run.
+    /// waiting: with its error, or with the given event's result when that one has run. An open
+    /// edit that cannot be settled ends this with its error, and the given event no longer waits.
     pub(crate) fn script_palette_run_waiting(&mut self) -> Result<Value> {
         let want = self.script_palettes.last_ticket;
         let mut mine = None;
-        while let Some(started) = self.script_palette_start() {
+        loop {
+            if !self.script_running()
+                && !self.script_palettes.waiting.is_empty()
+                && let Err(e) = self.settle_for_script()
+            {
+                // A caller that gives the event again then does not give it twice.
+                self.script_palettes.waiting.retain(|q| q.ticket != want);
+                return mine.unwrap_or(Err(e));
+            }
+            let Some(started) = self.script_palette_start() else { break };
             // A later event whose run cannot begin leaves the given event's result as it is.
             if let Err(e) = started {
                 return mine.unwrap_or(Err(e));

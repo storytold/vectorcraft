@@ -2,12 +2,13 @@
 //! ([`vectorcraft_engine::script::palettes`]): each shown palette is a modeless dialog on the
 //! window's dialog host (kind `scriptPalette`) that stays open after the run, with the controls the
 //! engine laid out. A click, a change or the close box waits in the session's line and runs as a
-//! script run of its own once no run is going ([`crate::script_runs::poll`]); the palette stays
-//! usable while a run goes on, and its events wait for it. A palette does not take the keyboard
-//! focus when it opens or changes. An edit field's text is given when it loses the focus, at Enter
-//! in a one-line field, or before a click or a close; a text the script would refuse, or that the
-//! full line refuses, stays in its field with the error in the status bar, and the click or close
-//! after it is not given.
+//! script run of its own once no run is going ([`crate::script_runs::poll`]), unless a run of the
+//! palette's engine calls `update()` in its own code first and handles it inside that run; the
+//! palette stays usable while a run goes on, and its events wait for it. A palette does not take
+//! the keyboard focus when it opens or changes. An edit field's text is given when it loses the
+//! focus, at Enter in a one-line field, or before a click or a close; a text the script would
+//! refuse, or that the full line refuses, stays in its field with the error in the status bar, and
+//! the click or close after it is not given.
 //!
 //! The dialog's body has no app, so it keeps what the person did, and [`show`] follows the
 //! session's palettes into the host each frame and puts the events in line.
@@ -364,12 +365,13 @@ pub(crate) fn with_palette<R>(app: &VectorcraftApp, id: u64, f: impl FnOnce(&mut
 }
 
 /// Starts the run of the oldest waiting palette event when no run is going. → whether one started.
+/// A run that could not begin shows its own error: the last report is an earlier run's.
 pub(crate) fn start_next(app: &mut VectorcraftApp) -> bool {
     match app.session.script_palette_start() {
         None => false,
         Some(Ok(_)) => true,
         Some(Err(e)) => {
-            crate::script_runs::failed(app, e.to_string());
+            app.status(e.to_string());
             false
         }
     }

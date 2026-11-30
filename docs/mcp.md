@@ -3895,7 +3895,8 @@ the same controls, handlers and limits:
   newer click on the same control, change of the same control or close of the same palette replaces the most
   recent waiting event of that kind for that control or palette only when it has the same file access scope.
   Otherwise the new event waits at the end of the line (`merged: false`). A click or close takes its place only if no
-  change of its palette waits after it; otherwise it waits as a new event (`merged: false`). A text typed in
+  change of its palette waits after it, and a change takes its place only if no click or close of its palette waits
+  after it; otherwise it waits as a new event (`merged: false`). A text typed in
   a field goes to the script under what both its typing scope and the scope that commits it allow. A click
   or close waits under what its scope and all the texts it commits allow. A text edited in several scopes
   goes under what all of them allow. A waiting click or change, and a text typed in a field, stay with their control when a
@@ -3918,7 +3919,8 @@ index). In the app it returns `{waiting: true, merged, waitingEvents}`, and the 
 `ui.inspect`'s `scriptReport`. With nobody to ask, it runs the waiting events in order and returns the report of
 the run that handled this one, or its error, even when it took the place of an earlier waiting event; an event
 dropped without a run is an error. An event whose run cannot begin ends it with that error, or with this event's
-result when this one has run, and the events after it keep waiting. A hidden palette, a disabled or hidden
+result when this one has run, and the events after it keep waiting. When an open edit cannot be finished before
+a run, it ends with that error and this event no longer waits. A hidden palette, a disabled or hidden
 control, and a control that cannot take the event are errors, and with nobody to ask so is an event while an undo
 group or a drag in a document other than the active one is open.
 

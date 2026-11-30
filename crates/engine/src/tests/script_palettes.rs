@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::script::palettes::{MAX_PALETTES, MAX_WAITING};
 use crate::script::scriptui::PALETTE_NEEDS_ENGINE;
-use crate::script::{DialogAnswer, TEST_ELAPSED, UiEvent, Waiting};
+use crate::script::{DialogAnswer, SETTLE_FAILS, TEST_ELAPSED, UiEvent, Waiting};
 use crate::*;
 
 /// One open document with one rectangle.
@@ -643,6 +643,54 @@ fn with_nobody_to_ask_an_event_whose_run_cannot_begin_ends_with_its_error_and_th
 }
 
 #[test]
+fn with_nobody_to_ask_an_event_whose_open_edit_cannot_be_settled_ends_with_that_error_and_does_not_wait() {
+    let mut s = one_doc();
+    run(&mut s, TOOLS).unwrap();
+    let id = only_palette(&s);
+    SETTLE_FAILS.with(|f| f.set(true));
+    let r = s.execute("script.palette.event", &json!({"palette": id, "event": "click", "control": 1}));
+    let waiting = s.script_palette_events_waiting();
+    SETTLE_FAILS.with(|f| f.set(false));
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("could not be settled"), "{e}");
+    assert_eq!(waiting, 0, "the refused click does not wait to run later");
+    let clicked = s.execute("script.palette.event", &json!({"palette": id, "event": "click", "control": 1})).unwrap();
+    assert_eq!(clicked["log"], json!(["click 1"]), "only the click given after it ran");
+}
+
+#[test]
+fn a_change_does_not_take_the_place_of_a_change_that_waits_before_a_click() {
+    let mut s = one_doc();
+    run(&mut s, TOOLS).unwrap();
+    let id = only_palette(&s);
+    let text = |t: &str| UiEvent::Change(2, crate::script::UiValue::Text(t.into()));
+    assert_eq!(s.script_palette_event(id, text("a")), Ok(Waiting::Added));
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
+    assert_eq!(s.script_palette_event(id, text("b")), Ok(Waiting::Added), "the text typed after the click waits after it");
+    assert_eq!(s.script_palette_event(id, text("c")), Ok(Waiting::Merged), "changes with no click between them still merge");
+    let log = s.script_palette_run_waiting().unwrap()["log"].clone();
+    assert_eq!(log, json!(["change c"]));
+    assert_eq!(s.script_palette_events_waiting(), 0);
+}
+
+#[test]
+fn a_point_change_a_palette_getter_makes_after_the_run_is_kept() {
+    let mut s = one_doc();
+    run(
+        &mut s,
+        "#targetengine points\nvar armed = false; var p = new Window('palette'); p.add('button', undefined, 'Go'); \
+         Object.defineProperty(p, 'text', {get: function () { if (armed) { armed = false; app.activeDocument.pathItems[0].pathPoints[0].anchor = [3, 4]; } return 'P'; }}); \
+         p.show();",
+    )
+    .unwrap();
+    let before = format!("{:?}", s.documents()[0].doc.layers);
+    run(&mut s, "#targetengine points\narmed = true;").unwrap();
+    assert_ne!(format!("{:?}", s.documents()[0].doc.layers), before, "the getter's point change was written");
+    let anchor = run(&mut s, "vc.log(app.activeDocument.pathItems[0].pathPoints[0].anchor);").unwrap()["log"].clone();
+    assert_eq!(anchor, json!([[3, 4]]));
+}
+
+#[test]
 fn with_nobody_to_ask_an_event_that_replaces_a_waiting_one_answers_with_its_own_report() {
     let mut s = one_doc();
     run(&mut s, TOOLS).unwrap();
@@ -777,9 +825,11 @@ fn an_erroring_handler_ends_its_run_and_leaves_the_palette_open() {
     )
     .unwrap();
     let id = only_palette(&s);
+    let art = format!("{:?}", s.documents()[0].doc.layers);
     let e = s.execute("script.palette.event", &json!({"palette": id, "event": "click", "control": 1})).unwrap_err().to_string();
     assert!(e.contains("broken"), "{e}");
-    assert_eq!(s.documents()[0].history.undo.len(), before, "the failed handler's rectangle was rolled back");
+    assert_eq!(format!("{:?}", s.documents()[0].doc.layers), art, "the failed handler's rectangle was rolled back");
+    assert_eq!(s.documents()[0].history.undo.len(), before, "the failed handler adds no undo step");
     assert_eq!(only_palette(&s), id);
 }
 

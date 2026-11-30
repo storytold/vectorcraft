@@ -700,7 +700,7 @@ fn add(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> 
         }
         let item = add_item(i, o, &arg(args, 1))?;
         if let Some(win) = object_slot(i, o, WINDOW)? {
-            i.rooted(std::slice::from_ref(&item), |i| update_palette(i, win))?;
+            i.rooted(std::slice::from_ref(&item), |i| publish_palette(i, win))?;
         }
         return Ok(item);
     }
@@ -833,7 +833,7 @@ fn add(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> 
         append(i, o, KIDS, "children", Value::Object(c), counts)?;
         // The host's copy of a shown palette keeps each control's place in the list, which events
         // name it by.
-        update_palette(i, win)?;
+        publish_palette(i, win)?;
         Ok(Value::Object(c))
     })();
     i.temp_roots.truncate(mark);
@@ -1506,7 +1506,7 @@ fn remove(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Valu
                 write_all(i, writes)
             })
         })?;
-        update_palette(i, win)?;
+        publish_palette(i, win)?;
         return Ok(Value::Undefined);
     }
     if !is_container(&kind) {
@@ -1562,7 +1562,7 @@ fn remove(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Valu
     })?;
     // The host's copy of a shown palette keeps each control's place in the list, which events name
     // it by.
-    update_palette(i, win)?;
+    publish_palette(i, win)?;
     Ok(Value::Undefined)
 }
 
@@ -1764,6 +1764,22 @@ fn update_palette(i: &mut Interp, win: ObjId) -> JsResult<()> {
     Ok(())
 }
 
+/// [`update_palette`] after an `add` or a `remove` that has already changed the palette: what a
+/// getter throws while the palette is read does not take the place of the change's result. The
+/// host gets the controls at the next update, or when the run ends ([`refresh`]).
+fn publish_palette(i: &mut Interp, win: ObjId) -> JsResult<()> {
+    match update_palette(i, win) {
+        // The exception no longer propagates, so a later error is reported at its own place.
+        Err(Abrupt::Throw(_)) => {
+            i.passing = Value::Undefined;
+            i.thrown_mark = None;
+            i.throw_site = None;
+            Ok(())
+        }
+        r => r,
+    }
+}
+
 /// Gives the host the controls of every palette it shows, after a handler may have changed them.
 fn update_palettes(i: &mut Interp) -> JsResult<()> {
     // A getter may close a later palette, which removes it from the rooted list, so the copy is
@@ -1779,18 +1795,32 @@ fn update_palettes(i: &mut Interp) -> JsResult<()> {
 }
 
 /// Gives the host the controls of every palette the realm keeps, as a run left them
-/// ([`crate::Realm::refresh_script_ui`]); nothing without palettes.
+/// ([`crate::Realm::refresh_script_ui`]). When the getters queued promise jobs, the jobs run and
+/// the host gets the controls once more, and the jobs that second pass queues run too. An
+/// `update()` that a getter or a job calls meanwhile takes no waiting event, which waits for a run
+/// of its own.
 pub(crate) fn refresh(i: &mut Interp) -> JsResult<()> {
+    let was = i.script_ui.as_ref().is_some_and(|c| c.taking);
+    set_taking(i, true);
+    let r = (|| {
+        refresh_palettes(i)?;
+        if i.jobs_waiting() {
+            i.drain_jobs(Value::Undefined)?;
+            refresh_palettes(i)?;
+            i.drain_jobs(Value::Undefined)?;
+        }
+        Ok(())
+    })();
+    set_taking(i, was);
+    r
+}
+
+/// Gives the host the controls of every palette the realm keeps, or does nothing without palettes.
+fn refresh_palettes(i: &mut Interp) -> JsResult<()> {
     if i.script_ui.as_ref().is_none_or(|c| c.palettes.is_empty()) {
         return Ok(());
     }
-    // An `update()` that a getter calls now takes no waiting event, which waits for a run of its
-    // own.
-    let was = i.script_ui.as_ref().is_some_and(|c| c.taking);
-    set_taking(i, true);
-    let r = update_palettes(i);
-    set_taking(i, was);
-    r
+    update_palettes(i)
 }
 
 /// A palette's `show()`: the host shows its description at once, then `onShow` runs, and `show()`
@@ -1907,10 +1937,13 @@ fn deliver(i: &mut Interp, answer: Value) -> JsResult<Value> {
 
 /// Whether the window `win` still takes the event `ev`: a dialog (`keep` is `Some`) always does,
 /// and a palette only while the host shows it under the id the event names. A getter or a handler
-/// run for the event may have closed the palette.
+/// run for the event may have closed or hidden the palette.
 fn still_takes(i: &mut Interp, win: ObjId, ev: ObjId, keep: Option<&[Value]>) -> JsResult<bool> {
     if keep.is_some() {
         return Ok(true);
+    }
+    if !slot(i, win, SHOWN)?.truthy() {
+        return Ok(false);
     }
     let id = slot(i, ev, "palette")?;
     Ok(matches!((slot(i, win, PALETTE_ID)?, id), (Value::Number(a), Value::Number(b)) if a == b))
@@ -2155,6 +2188,11 @@ fn take_event(i: &mut Interp, win: ObjId, nodes: ObjId, ev: ObjId, event: &str, 
                             if !still_takes(i, win, ev, keep)? {
                                 return Ok(());
                             }
+                            // A getter may have removed the list, which changes neither its
+                            // revision nor the palette.
+                            if !holds(i, win, c)? {
+                                return Err(error(i, "a palette event names a control the palette no longer holds"));
+                            }
                             if revised || !same || (n >= 0.0 && n as usize >= items_of(i, c)?.len()) {
                                 return Err(error(i, "a palette's list changed before the person's choice was taken"));
                             }
@@ -2172,7 +2210,8 @@ fn take_event(i: &mut Interp, win: ObjId, nodes: ObjId, ev: ObjId, event: &str, 
 }
 
 /// Does the list `c` hold items with the texts in `seen` (an array of strings), in that order? True
-/// when `seen` is not an array.
+/// when `seen` is not an array. A text a later item's getter changes after it was compared counts
+/// as a change.
 fn same_items(i: &mut Interp, c: ObjId, seen: &Value) -> JsResult<bool> {
     let Some(seen) = seen.as_object() else { return Ok(true) };
     let seen = list_values(i, seen)?;
@@ -2181,10 +2220,23 @@ fn same_items(i: &mut Interp, c: ObjId, seen: &Value) -> JsResult<bool> {
         return Ok(false);
     }
     i.rooted(&items, |i| {
+        let mut texts = Vec::with_capacity(items.len());
         for (item, want) in items.iter().zip(&seen) {
             let Some(item) = item.as_object() else { return Ok(false) };
             let text = get(i, item, "text")?;
-            if i.to_str(&text)?.to_rust_string() != i.to_str(want)?.to_rust_string() {
+            let text = i.to_str(&text)?.to_rust_string();
+            if text != i.to_str(want)?.to_rust_string() {
+                return Ok(false);
+            }
+            texts.push((item, text));
+        }
+        // Read again without running getters: only a text held as a plain value can be checked so.
+        for (item, text) in texts {
+            let now = match i.get_own_property(item, &key("text"))? {
+                Some(Prop::Data { value, .. }) if !matches!(value, Value::Object(_)) => value,
+                _ => continue,
+            };
+            if i.to_str(&now)?.to_rust_string() != text {
                 return Ok(false);
             }
         }

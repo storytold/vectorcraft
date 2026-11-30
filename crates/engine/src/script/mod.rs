@@ -49,8 +49,9 @@
 //! documents back and keeps the engine's globals; an internal error drops the engine.
 //!
 //! A run in a named engine can show ScriptUI palettes ([`palettes`]), which stay open after it and
-//! whose events run as runs of their own in that engine, one at a time once no run is going. A
-//! palette closes with its engine.
+//! whose events run as runs of their own in that engine, one at a time once no run is going. A run
+//! of that engine whose own code calls `update()` handles the waiting events inside the run
+//! instead. A palette closes with its engine.
 
 pub mod actions;
 pub mod console;
@@ -2219,6 +2220,10 @@ impl Session {
     /// A script can't start while a document holds a drag in progress or an undo group, which its
     /// one undo step could not take in.
     fn settle_for_script(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if SETTLE_FAILS.with(Cell::get) {
+            return Err(EngineError::Other("the open edit could not be settled".into()));
+        }
         self.finish_tool_edit_later()?;
         if self.active().is_some() {
             cmd::settle_interaction(self)?;
@@ -2935,8 +2940,12 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
                 Ok(progress)
             });
             match progress {
-                // The palettes of a named engine show the controls as the run left them.
-                Ok(Progress::Done(v)) if named => realm.refresh_script_ui().map(|()| Progress::Done(v)),
+                // The palettes of a named engine show the controls as the run left them. A getter
+                // the refresh reads may change points, which are written before the run ends.
+                Ok(Progress::Done(v)) if named => realm.refresh_script_ui().and_then(|()| {
+                    dom::flush(host).map_err(end_flush_error)?;
+                    Ok(Progress::Done(v))
+                }),
                 // A failed run keeps its globals, so its palettes show what it left too; a refresh
                 // that fails as well (the fuel is spent, a stop) leaves them as they were, and the
                 // run's error keeps its place.
@@ -3019,6 +3028,8 @@ thread_local! {
     pub(crate) static TEST_RESULT_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: makes the next slice panic.
     pub(crate) static PANIC_IN_SLICE: Cell<bool> = const { Cell::new(false) };
+    /// Tests: makes settling the open edits before a run fail.
+    pub(crate) static SETTLE_FAILS: Cell<bool> = const { Cell::new(false) };
     /// Tests: the objects a run may add in place of [`GROWTH_OBJECTS`].
     pub(crate) static TEST_GROWTH: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: the bytes a run may keep in place of [`GROWTH_BYTES`].

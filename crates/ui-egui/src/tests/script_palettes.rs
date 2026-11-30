@@ -624,6 +624,23 @@ fn a_click_waiting_for_an_open_undo_group_asks_for_no_frames_and_runs_after_it()
 }
 
 #[test]
+fn a_click_whose_run_cannot_begin_after_a_stopped_run_shows_its_own_error() {
+    let mut app = app();
+    let id = shown(&mut app, TOOLS);
+    start(&mut app, "while (true) {}");
+    script_runs::poll(&mut app);
+    assert!(app.session.script_abandon());
+    assert_eq!(app.session.script_report().unwrap()["kind"], "stopped");
+    // The document has changes, and the session has nowhere to keep a recovery copy of it.
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.session.script_copy_first = true;
+    give(&app, id, UiEvent::Click(1));
+    follow(&mut app);
+    assert!(!script_palettes::start_next(&mut app));
+    assert!(app.ui.status.contains("recovery copy"), "{}", app.ui.status);
+}
+
+#[test]
 fn a_typed_text_stays_in_its_field_when_a_run_adds_a_control_before_it() {
     let mut app = app();
     let source = "#targetengine places\nvar p = new Window('palette'); var g = p.add('group'); g.add('button', undefined, 'First'); \

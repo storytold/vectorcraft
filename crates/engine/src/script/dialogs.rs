@@ -439,19 +439,26 @@ impl Dialogs {
     }
 
     /// Gives the waiting dialog `answer`, which must be for its kind and, for a prompt, at most
-    /// [`MAX_PROMPT_BYTES`]. → false when it is not, or nothing waits.
+    /// [`MAX_PROMPT_BYTES`]. → false when it is not, or nothing waits. The report lists the dialog
+    /// with the answer, or with `"error"` when the answer could not reach the script.
     pub(crate) fn answer(&self, realm: &mut Realm, answer: DialogAnswer) -> bool {
         let fits = match &answer {
             DialogAnswer::Prompt(Some(t)) => t.len() <= MAX_PROMPT_BYTES,
             _ => true,
         };
         let mut waiting = self.waiting.borrow_mut();
-        let Some(d) = waiting.as_ref().filter(|d| d.kind == answer.kind() && fits) else { return false };
-        self.record(d, answer.json());
-        *waiting = None;
-        if let Err(e) = realm.answer(answer.data()) {
-            *self.failed.borrow_mut() = Some(e);
-            self.answer_failed.set(true);
+        if !waiting.as_ref().is_some_and(|d| d.kind == answer.kind() && fits) {
+            return false;
+        }
+        let Some(d) = waiting.take() else { return false };
+        drop(waiting);
+        match realm.answer(answer.data()) {
+            Ok(()) => self.record(&d, answer.json()),
+            Err(e) => {
+                self.record(&d, json!("error"));
+                *self.failed.borrow_mut() = Some(e);
+                self.answer_failed.set(true);
+            }
         }
         true
     }
