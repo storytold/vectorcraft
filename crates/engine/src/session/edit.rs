@@ -536,6 +536,7 @@ impl Session {
         }
         self.clear_deferred_overlay_cache();
         let paint = self.paint.clone();
+        let active_appearance_item = self.active_appearance_item.clone();
         let st = self.doc_mut()?;
         if st.interaction.is_some() {
             return Ok(());
@@ -545,6 +546,7 @@ impl Session {
             effect: None,
             doc: st.doc.clone(),
             selection: Arc::new(st.selection.clone()),
+            active_appearance_item,
             preview: None,
             tool: false,
             paint,
@@ -577,7 +579,7 @@ impl Session {
         // preview starts from the colors the interaction began with; so does a preview with
         // `defaultsOnly: true`, and one after it.
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
-        let (paint, restore_paint) = {
+        let (paint, restore_paint, active_appearance_item) = {
             let menu = self.menu.clone();
             let st = self.doc_mut()?;
             let Some(it) = &mut st.interaction else { return Err(EngineError::Other("no interaction in progress".into())) };
@@ -599,6 +601,7 @@ impl Session {
                 || it.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
                 || it.color_mode_paints.is_some();
             let paint = it.paint.clone();
+            let active_appearance_item = it.active_appearance_item.clone();
             it.preview_paint = None;
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
@@ -615,8 +618,9 @@ impl Session {
             // undone with it.
             st.restore_isolation(isolation, &undone);
             cmd::globaledit::follow_history(st);
-            (paint, restore_paint)
+            (paint, restore_paint, active_appearance_item)
         };
+        self.active_appearance_item = active_appearance_item;
         if restore_paint {
             self.paint = paint.clone();
         }
@@ -782,10 +786,14 @@ impl Session {
             self.paint = paint;
         }
         let menu = self.menu.clone();
+        let active_appearance_item = self.active().and_then(|st| st.interaction.as_ref()).map(|it| it.active_appearance_item.clone());
         let st = self.doc_mut()?;
         st.undo_interaction();
         // Guides locked and slices locked or hidden during the interaction stay deselected.
         deselect_hidden(&menu, &st.doc, &mut st.selection);
+        if let Some(active_appearance_item) = active_appearance_item {
+            self.active_appearance_item = active_appearance_item;
+        }
         // A canceled preview's Assign Profile is undone with it.
         self.sync_front_profiles();
         // With New Art Has Basic Appearance off, new art takes the appearance of the selection as

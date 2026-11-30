@@ -254,9 +254,13 @@ fn edit_points_only(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Each path once, in selection order, with its points kept: `None` for all of them.
     let mut seen = HashSet::new();
+    let explicit: HashSet<NodeId> = sel.objects.iter().copied().filter(|id| sel.anchors.contains_key(id)).collect();
     let mut kept: Vec<(NodeId, usize, Option<BTreeSet<AnchorRef>>)> = vec![];
     for id in &sel.objects {
         let Some(n) = doc.node(*id) else { continue };
+        if !doc.ancestry(*id).is_some_and(|ancestors| ancestors.iter().all(|id| doc.node(*id).is_some_and(|n| n.visible && !n.locked))) {
+            continue;
+        }
         match &n.kind {
             NodeKind::Path { path, .. } => {
                 let Some(refs) = sel.anchors.get(id) else {
@@ -281,7 +285,7 @@ fn edit_points_only(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut inside = vec![];
                 paths_inside(n, guides_locked, &mut inside);
                 for c in inside {
-                    if sel.objects.contains(&c.id) && sel.anchors.contains_key(&c.id) {
+                    if explicit.contains(&c.id) {
                         continue;
                     }
                     if seen.insert(c.id) {

@@ -140,6 +140,9 @@ fn pump_commit(app: &mut VectorcraftApp) {
         let label = vectorcraft_engine::find_command(spec.command).map_or(spec.command, |command| command.label);
         let answer = preview.run(app, *previewing, label, spec.command, params);
         app.addon_dialogs.preview = preview;
+        if spec.command == super::select::points_only::COMMAND && matches!(&answer, Some(Ok(_))) {
+            app.ui.status.clear();
+        }
         if let (Some(found), Some(answer)) = (spec.found, answer) {
             host.with(|h| {
                 if let Some(d) = h.get_mut_by_id::<HostedParamDialog>(id) {
@@ -166,6 +169,8 @@ fn pump_commit(app: &mut VectorcraftApp) {
                 };
                 if let Err(error) = answer {
                     app.status(error);
+                } else if spec.command == super::select::points_only::COMMAND {
+                    app.ui.status.clear();
                 }
             }
         }

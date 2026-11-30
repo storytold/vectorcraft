@@ -453,6 +453,79 @@ mod edit_points_only {
     }
 
     #[test]
+    fn hidden_or_locked_selected_nodes_and_their_ancestors_are_left_out() {
+        for locked in [false, true] {
+            for target in ["path", "group", "ancestor", "layer"] {
+                let (mut s, a, b) = two();
+                let good = rect(&mut s, 200.0, 10.0, 20.0, 20.0);
+                s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+                let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+                let blocked = match target {
+                    "path" => a,
+                    "layer" => s.doc().unwrap().doc.layers[0].id,
+                    _ => group,
+                };
+                let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                let node = doc.node_mut(blocked).unwrap();
+                if locked {
+                    node.locked = true;
+                } else {
+                    node.visible = false;
+                }
+                let selected = if matches!(target, "path" | "ancestor") { a } else { group };
+                s.execute("select.set", &json!({"ids": [good.0, selected.0]})).unwrap();
+                if target == "layer" {
+                    let before = s.doc().unwrap().selection.clone();
+                    assert!(s.execute(C, &json!({})).is_err());
+                    assert_eq!(s.doc().unwrap().selection, before);
+                } else {
+                    s.execute(C, &json!({})).unwrap();
+                    assert_eq!(picked(&s), (vec![good], BTreeMap::new()), "{target}, locked: {locked}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn group_expansion_does_not_scan_the_selection_for_each_descendant() {
+        let source = include_str!("../select.rs");
+        let command = source.split("fn edit_points_only(").nth(1).unwrap();
+        assert!(!command.contains("sel.objects.contains(&c.id)"), "descendant lookup must not scan every selected object");
+
+        let (mut s, _, _) = two();
+        let mut groups = vec![];
+        let mut paths = vec![];
+        for x in [10.0, 100.0, 200.0] {
+            let a = rect(&mut s, x, 100.0, 20.0, 20.0);
+            let b = rect(&mut s, x, 150.0, 20.0, 20.0);
+            s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+            groups.push(NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()));
+            paths.extend([a, b]);
+        }
+        s.select(|_, sel| sel.set(groups)).unwrap();
+        s.execute(C, &json!({})).unwrap();
+        assert_eq!(picked(&s), (paths, BTreeMap::new()));
+    }
+
+    #[test]
+    fn canceling_a_selection_preview_restores_the_active_appearance_item() {
+        let (mut s, a, b) = two();
+        mixed(&mut s, a, b);
+        s.execute("appearance.addFill", &json!({})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        let before = s.doc().unwrap().doc.node(a).unwrap().appearance.items.clone();
+        s.begin_interaction("Edit Points Only").unwrap();
+        s.preview(C, &json!({})).unwrap();
+        assert_eq!(s.appearance_item(), None);
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.appearance_item(), Some(0));
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let after = &s.doc().unwrap().doc.node(a).unwrap().appearance.items;
+        assert_ne!(after[0], before[0]);
+        assert_eq!(&after[1..], &before[1..]);
+    }
+
+    #[test]
     fn whole_paths_keep_object_transforms_and_stroke_scaling() {
         let (mut s, a, _) = two();
         s.execute("select.set", &json!({"ids": [a.0]})).unwrap();

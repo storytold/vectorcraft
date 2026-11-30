@@ -97,6 +97,28 @@ fn cancel_puts_the_selection_back() {
 }
 
 #[test]
+fn keeping_segment_ends_clears_the_preview_error() {
+    for previewing in [true, false] {
+        let (mut app, a, _) = app();
+        app.run("select.segments", json!({"id": a.0, "segments": [[0, 0]]})).unwrap();
+        host::open_item(&mut app, "Selection Tools", "Edit Points Only…");
+        let id = host::dialog_id(&app);
+        host::frame(&mut app);
+        assert!(app.ui.status.contains("no anchor points are selected"), "{}", app.ui.status);
+        host::set(&app, id, "segmentEnds", json!(true));
+        if previewing {
+            host::frame(&mut app);
+            assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+            assert_eq!(points(&app, a), (Some(refs(&[(0, 0), (0, 1)])), false));
+        }
+        assert!(host::confirm(&app, id));
+        host::frame(&mut app);
+        assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+        assert!(!app.any_dialog_open());
+    }
+}
+
+#[test]
 fn ok_with_nothing_to_keep_says_why_and_leaves_the_selection() {
     let (mut app, a, _) = app();
     app.run("select.segments", json!({"id": a.0, "segments": [[0, 0]]})).unwrap();
