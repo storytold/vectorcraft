@@ -440,7 +440,10 @@ fn grouped_paths_in_a_graph_series_keep_their_fills_as_for_paint_set_fill() {
 
 #[test]
 fn generated_compound_design_copies_in_a_graph_series_keep_their_fills() {
-    for (kind, legacy) in ["column", "line", "scatter"].into_iter().flat_map(|kind| [false, true].map(|legacy| (kind, legacy))) {
+    // `legacy` clears the design flags and keeps the series' design reference; `flag_only` keeps the flags and clears the
+    // reference, so each check keeps the copies' fills on its own.
+    let modes = [(false, false), (true, false), (false, true)];
+    for (kind, (legacy, flag_only)) in ["column", "line", "scatter"].into_iter().flat_map(|kind| modes.map(|mode| (kind, mode))) {
         let mut s = session();
         let marks = rects(&mut s, 2);
         select(&mut s, &marks);
@@ -483,10 +486,24 @@ fn generated_compound_design_copies_in_a_graph_series_keep_their_fills() {
             })
             .unwrap();
         }
+        if flag_only {
+            s.edit("Clear series design reference", |d, _| {
+                let mut extras = d.node_mut(graph).unwrap().extras_mut();
+                let spec = extras.graph.as_deref_mut().unwrap();
+                spec.series_columns.iter_mut().for_each(|c| *c = None);
+                spec.series_markers.iter_mut().for_each(|m| *m = None);
+                Ok(())
+            })
+            .unwrap();
+            for id in &copies {
+                assert!(s.doc().unwrap().doc.node(*id).unwrap().extras().graph_design_art, "{kind}");
+            }
+        }
         let before = fills(&s, &art);
-        for ids in [vec![graph], vec![group], copies] {
+        let runs = if flag_only { vec![copies.clone()] } else { vec![vec![graph], vec![group], copies] };
+        for ids in runs {
             s.execute(C, &json!({"scheme": "gray", "min": 40, "max": 40, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
-            assert_eq!(fills(&s, &art), before, "{kind}, legacy: {legacy}: {ids:?}");
+            assert_eq!(fills(&s, &art), before, "{kind}, legacy: {legacy}, flag only: {flag_only}: {ids:?}");
         }
     }
 }
