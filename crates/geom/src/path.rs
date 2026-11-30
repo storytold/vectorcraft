@@ -400,13 +400,15 @@ impl SubPath {
             _ => a,
         }
     }
-    /// Bend segment `seg` so its point at `t` moves by `dv`: both inner control points move by
-    /// dv / 3t(1-t), since B(t) moves by 3t(1-t) times that. A smooth anchor stays smooth: its other
-    /// handle turns with the moved one. False when there is no such segment.
+    /// Bend segment `seg` so its point at `t` moves by `dv`. Moving the inner control points by v0
+    /// and v1 moves B(t) by a·v0 + b·v1, with a = 3t(1-t)² and b = 3t²(1-t); they move by the least
+    /// that lands it there, a·dv / (a² + b²) and b·dv / (a² + b²), so the handle nearer the grabbed
+    /// point does most of the bending, and both the same from the middle. A smooth anchor stays
+    /// smooth: its other handle turns with the moved one. False when there is no such segment.
     ///
     /// A straight segment's handles lie on its anchors, so moving them as they are curls its ends
-    /// round (#9225). It is bent as the same line with its handles at its thirds instead, so it
-    /// bows evenly, the point at `t` still landing `dv` away.
+    /// round (#9225). It is bent as the same line with its handles at its thirds instead, both by
+    /// dv / 3t(1-t), so it bows evenly, the point at `t` still landing `dv` away.
     pub fn bend_segment(&mut self, seg: usize, t: f64, dv: kurbo::Vec2) -> bool {
         let n = self.anchors.len();
         if seg >= self.segment_count() || n == 0 {
@@ -415,8 +417,7 @@ impl SubPath {
         if dv == kurbo::Vec2::ZERO {
             return true;
         }
-        let mut t = t;
-        if self.segment_is_line(seg) {
+        let (v0, v1) = if self.segment_is_line(seg) {
             let c = self.segment(seg);
             let third = (c.p3 - c.p0) / 3.0;
             if let Some(a) = self.anchors.get_mut(seg % n) {
@@ -427,14 +428,19 @@ impl SubPath {
             }
             // With its handles on its anchors, the line is at t²(3 - 2t) of the way along at t; with
             // them at its thirds, that far along is where it is at that same parameter.
-            t = t * t * (3.0 - 2.0 * t);
-        }
-        let v = dv / (3.0 * t * (1.0 - t));
+            let t = t * t * (3.0 - 2.0 * t);
+            let v = dv / (3.0 * t * (1.0 - t));
+            (v, v)
+        } else {
+            let (a, b) = (3.0 * t * (1.0 - t) * (1.0 - t), 3.0 * t * t * (1.0 - t));
+            let sum = a * a + b * b;
+            (dv * (a / sum), dv * (b / sum))
+        };
         if let Some(a) = self.anchors.get_mut(seg % n) {
-            a.set_handle(true, a.h_out + v, false);
+            a.set_handle(true, a.h_out + v0, false);
         }
         if let Some(b) = self.anchors.get_mut((seg + 1) % n) {
-            b.set_handle(false, b.h_in + v, false);
+            b.set_handle(false, b.h_in + v1, false);
         }
         true
     }
@@ -983,6 +989,34 @@ mod tests {
         assert_eq!(sp.anchors, before.anchors);
     }
     use super::*;
+
+    /// A curved segment grabbed near one end bends mostly at that end: the handle nearer the grabbed
+    /// point moves further, both the same from the middle, and the grabbed point follows.
+    #[test]
+    fn bending_a_curve_moves_the_handle_nearer_the_grabbed_point_more() {
+        let curve = || {
+            let mut sp = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(300.0, 0.0)], false);
+            sp.anchors[0].h_out = Point::new(100.0, -80.0);
+            sp.anchors[1].h_in = Point::new(200.0, -80.0);
+            sp
+        };
+        let dv = kurbo::Vec2::new(0.0, 60.0);
+        for t in [0.15, 0.3, 0.5, 0.7, 0.85] {
+            let mut sp = curve();
+            let grabbed = sp.segment(0).eval(t);
+            assert!(sp.bend_segment(0, t, dv));
+            let before = curve();
+            let moved = |after: Point, before: Point| after.distance(before);
+            let (start, end) = (moved(sp.anchors[0].h_out, before.anchors[0].h_out), moved(sp.anchors[1].h_in, before.anchors[1].h_in));
+            match t {
+                0.5 => assert!((start - end).abs() < 1e-9, "t {t}: {start} {end}"),
+                t if t < 0.5 => assert!(start > end * 1.5, "t {t}: the start moves more, {start} {end}"),
+                _ => assert!(end > start * 1.5, "t {t}: the end moves more, {start} {end}"),
+            }
+            let landed = sp.segment(0).eval(t).distance(grabbed + dv);
+            assert!(landed < 1e-9, "t {t}: the grabbed point is {landed} off the pointer");
+        }
+    }
 
     /// `bounds` walks the anchors in place: bit for bit what the kurbo path it stands for gives,
     /// joined with the point of each lone anchor, for lines, curves, open and closed subpaths, lone
