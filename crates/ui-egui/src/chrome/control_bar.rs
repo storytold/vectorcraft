@@ -285,10 +285,15 @@ fn fill_and_stroke(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: bool) {
     let label = tl!("Opacity:");
     let (mut link, mut typed) = (false, None);
+    let target = crate::panels::transparency_target(app);
     group(ui, rank::OPACITY, |ui| {
         Field::new(label).side(SideLabel::new().link().scrub(true)).show(ui, |ui, _| {
-            let number =
-                NumberField::new(label, Bind::given(Some(f64::from(opacity) * 100.0))).range(0.0..=100.0).unit("%").scrub_by_label().show(ui);
+            let number = NumberField::new(label, Bind::given(Some(f64::from(opacity) * 100.0)))
+                .range(0.0..=100.0)
+                .unit("%")
+                .scrub_by_label()
+                .edit_target(&target)
+                .show(ui);
             link |= number.link;
             typed = number.edit.events.committed().copied().flatten().or(typed);
         });
