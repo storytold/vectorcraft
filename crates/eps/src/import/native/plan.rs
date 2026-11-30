@@ -4,6 +4,7 @@ use super::slots::{
     same_type, word_pieces, words,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind};
+use std::borrow::Cow;
 
 /// A slot's type made from the file's text document, and roughly where it lies on the document.
 pub(super) type Made = (Box<Node>, Option<Rect>);
@@ -369,6 +370,11 @@ fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<N
             text.push_str(&frame);
         }
     }
+    // Each story's words as one string and one by one, worked out once and shared by its frames.
+    let stories: std::collections::HashMap<u32, (String, Arc<[String]>)> = stories
+        .into_iter()
+        .map(|(story, (words, text))| (story, (words, word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect())))
+        .collect();
     // The made type holding each object, in order: where it draws and its words.
     let mut holders: Vec<Vec<Arc<Holder>>> = vec![vec![]; objects.len()];
     let mut seen_slots = Vec::new();
@@ -378,17 +384,17 @@ fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<N
         let Some(drawn) = region.or_else(|| node.visual_bounds()) else { continue };
         let (spelled, holder) = match &node.kind {
             NodeKind::Text(t) => {
-                let (spelled, text) = match story_of(slot).and_then(|s| stories.get(&s)) {
-                    Some((words, text)) => (words.clone(), text.clone()),
+                let (spelled, pieces) = match story_of(slot).and_then(|s| stories.get(&s)) {
+                    Some((words, pieces)) => (Cow::Borrowed(words.as_str()), pieces.clone()),
                     None => {
                         let text = t.plain_text();
-                        (spelling(&text), text)
+                        (Cow::Owned(spelling(&text)), word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect())
                     }
                 };
                 let [a, b, ..] = t.xf.as_coeffs();
-                (spelled, Some(Arc::new((drawn.center(), (a, b), word_pieces(&text).map(spelling).filter(|w| !w.is_empty()).collect()))))
+                (spelled, Some(Arc::new((drawn.center(), (a, b), pieces))))
             }
-            _ => (String::new(), None),
+            _ => (Cow::Borrowed(""), None),
         };
         for ((rects, words, held), by) in objects.iter_mut().zip(&mut holders) {
             if rects.iter().any(|r| holds(drawn, r)) {
@@ -418,7 +424,7 @@ fn see_page_type(infos: &[SlotInfo], content: &mut [Content], shown: &[Vec<Arc<N
 
 /// A made text object that holds a piece of the page's type: the centre of where it draws, the
 /// way its lines run (the first column of its transform) and its words ([`spelling`]).
-type Holder = (Point, (f64, f64), Vec<String>);
+type Holder = (Point, (f64, f64), Arc<[String]>);
 
 /// Is `word` (a [`spelling`]) the last word of one of `by` joined to the first word of another of
 /// them that draws after it, along the first one's lines? Each part is a whole word of its text
