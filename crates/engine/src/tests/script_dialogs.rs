@@ -382,11 +382,27 @@ fn the_color_picker_refuses_what_is_not_a_solid_color() {
         json!("gray -1"),
         json!("lab 50 200 0"),
         json!("rgb 255.000001 0 0"),
+        json!([1.00000001, 0, 0]),
+        json!({"c": 100.000001, "m": 0, "y": 0, "k": 0}),
+        json!({"gray": 100.000001}),
+        json!({"l": 100.000001, "a": 0, "b": 0}),
+        json!({"model": "rgb", "r": 1.00000001, "g": 0, "b": 0}),
+        json!({"model": "lab", "l": 50, "a": -128.000001, "b": 0}),
     ] {
         let e = headless(&mut s, PICK_RED, answers(&[json!({"kind": "colorPicker", "value": bad})])).unwrap_err().to_string();
         assert!(e.contains("color picker's answer"), "{bad}: {e}");
     }
-    for good in [json!("rgb 255 0 0"), json!("cmyk 0 100 100 0"), json!("gray 100"), json!("lab 50 -128 128")] {
+    for good in [
+        json!("rgb 255 0 0"),
+        json!("cmyk 0 100 100 0"),
+        json!("gray 100"),
+        json!("lab 50 -128 128"),
+        json!([1, 0, 0]),
+        json!({"c": 0, "m": 100, "y": 100, "k": 0}),
+        json!({"gray": 100}),
+        json!({"l": 100, "a": -128, "b": 128}),
+        json!({"model": "rgb", "r": 1, "g": 0, "b": 0}),
+    ] {
         assert!(headless(&mut s, PICK_RED, answers(&[json!({"kind": "colorPicker", "value": good})])).is_ok(), "{good}");
     }
 }

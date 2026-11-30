@@ -3669,8 +3669,9 @@ app's own errors, syntax errors and limits. The status bar shows a `script` mess
   `answer` is `"ok"`, `true`, `false`, the prompt's text, `null` for Cancel, the number `show()` returned, `"stop"`
   for a dialog the run ended at, `"missing"` for a dialog `answers` had no answer or no step for, or `"error"` for a
   `show()` that ended with an error. `app.showColorPicker` is listed as `{kind: "colorPicker", color, answer}`, with
-  the color it opened on and the color picked, `null` for Cancel or `"missing"`, each color as `paint.setFill` takes
-  it. `dialogCount` counts every dialog, and `dialogsTruncated` is true when the list stopped at its limit.
+  the color it opened on and the color picked, `null` for Cancel, `"stop"` or `"missing"`, each color as
+  `paint.setFill` takes it. `dialogCount` counts every dialog, and `dialogsTruncated` is true when the list stopped at
+  its limit.
 
 ```json
 {"name":"run_command","arguments":{"command":"script.run","params":{"source":"vc.run('shape.rectangle', {x: 0, y: 0, width: 10, height: 10});"}}}

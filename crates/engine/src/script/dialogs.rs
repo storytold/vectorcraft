@@ -170,25 +170,49 @@ fn in_range(c: &Color) -> bool {
 
 /// The color of a `colorPicker` answer, each component in its range ([`in_range`]). A color key
 /// such as `"rgb 300 0 0"` is checked as written, since reading it as a key puts its components
-/// into their ranges.
+/// into their ranges. An array or object is checked as written too, in f64 and with the scale
+/// [`crate::cmd::color_value`] reads it in, so that a component just past a limit is not rounded
+/// onto it when it narrows to f32.
 fn answer_color(v: &Value) -> Option<Color> {
-    if let Value::String(s) = v
-        && Color::from_hex(s).is_none()
-    {
-        let mut it = s.split_whitespace();
-        let model = it.next()?.to_ascii_lowercase();
-        // Parsed as f64, so that a value just past a limit is not rounded onto it.
-        let n: Vec<f64> = it.map(|t| t.parse::<f64>().ok().filter(|x| x.is_finite())).collect::<Option<_>>()?;
-        let within = |v: &[f64], lo: f64, hi: f64| v.iter().all(|x| (lo..=hi).contains(x));
-        let written_in_range = match (model.as_str(), n.as_slice()) {
-            ("rgb", [_, _, _]) => within(&n, 0.0, 255.0),
-            ("cmyk", [_, _, _, _]) | ("gray", [_]) => within(&n, 0.0, 100.0),
-            ("lab", [l, a, b]) => within(&[*l], 0.0, 100.0) && within(&[*a, *b], -128.0, 128.0),
-            _ => return None,
-        };
-        if !written_in_range {
-            return None;
+    // Parsed as f64, so that a value just past a limit is not rounded onto it.
+    let within = |v: &[f64], lo: f64, hi: f64| v.iter().all(|x| (lo..=hi).contains(x));
+    let num = |o: &serde_json::Map<String, Value>, key: &str| o.get(key).and_then(Value::as_f64);
+    let written_in_range = match v {
+        Value::String(s) if Color::from_hex(s).is_none() => {
+            let mut it = s.split_whitespace();
+            let model = it.next()?.to_ascii_lowercase();
+            let n: Vec<f64> = it.map(|t| t.parse::<f64>().ok().filter(|x| x.is_finite())).collect::<Option<_>>()?;
+            match (model.as_str(), n.as_slice()) {
+                ("rgb", [_, _, _]) => within(&n, 0.0, 255.0),
+                ("cmyk", [_, _, _, _]) | ("gray", [_]) => within(&n, 0.0, 100.0),
+                ("lab", [l, a, b]) => within(&[*l], 0.0, 100.0) && within(&[*a, *b], -128.0, 128.0),
+                _ => return None,
+            }
         }
+        Value::Array(a) if a.len() >= 3 => within(&[a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?], 0.0, 1.0),
+        Value::Object(o) => {
+            if let (Some(c), Some(m), Some(y), Some(k)) = (num(o, "c"), num(o, "m"), num(o, "y"), num(o, "k")) {
+                let scale = if [c, m, y, k].iter().any(|x| *x > 1.0) { 100.0 } else { 1.0 };
+                within(&[c, m, y, k], 0.0, scale)
+            } else if let Some(g) = o.get("gray") {
+                let g = g.as_f64()?;
+                within(&[if g > 1.0 { g / 100.0 } else { g }], 0.0, 1.0)
+            } else if let (Some(l), Some(a), Some(b), None) = (num(o, "l"), num(o, "a"), num(o, "b"), o.get("model")) {
+                within(&[l], 0.0, 100.0) && within(&[a, b], -128.0, 128.0)
+            } else {
+                match o.get("model").and_then(Value::as_str) {
+                    Some("rgb") => within(&[num(o, "r")?, num(o, "g")?, num(o, "b")?], 0.0, 1.0),
+                    Some("cmyk") => within(&[num(o, "c")?, num(o, "m")?, num(o, "y")?, num(o, "k")?], 0.0, 1.0),
+                    Some("gray") => within(&[num(o, "k")?], 0.0, 1.0),
+                    Some("lab") => within(&[num(o, "l")?], 0.0, 100.0) && within(&[num(o, "a")?, num(o, "b")?], -128.0, 128.0),
+                    _ => true,
+                }
+            }
+        }
+        _ => true,
+    };
+    if !written_in_range {
+        return None;
     }
     crate::cmd::color_value(v).filter(in_range)
 }
