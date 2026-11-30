@@ -49,6 +49,10 @@ impl Picker {
     pub(crate) fn cancel(&self) {
         self.files.answer(Picked::Cancelled);
     }
+    /// The newest open pick fails with `why`, as the browser's picker does when it cannot read the file.
+    pub(crate) fn fail(&self, why: &str) {
+        self.files.answer(Picked::Failed(why.into()));
+    }
     /// The bytes a save through the service (`Files::save`) wrote to `path`.
     pub(crate) fn file(&self, path: &str) -> Option<Vec<u8>> {
         self.files.file(std::path::Path::new(path))
@@ -195,6 +199,27 @@ pub(crate) fn cancel_dialog(app: &mut VectorcraftApp, id: DialogId) {
 
 fn app() -> VectorcraftApp {
     VectorcraftApp::new(Session::new(), Services::default())
+}
+
+/// File › Open and Install Plug-in ask for no second picker while a file dialog is still open, and
+/// say so; an open picker that fails says why, and opens nothing (#6160).
+#[test]
+fn an_open_picker_is_refused_while_a_dialog_is_open_and_a_failed_one_says_why() {
+    for command in ["file.open", "ui.installPlugin"] {
+        let mut app = app();
+        let picker = scripted(&mut app);
+        asks(&mut app, command);
+        for again in ["file.open", "ui.installPlugin"] {
+            assert_eq!(app.run(again, json!({})), Err(file_asks::busy().to_string()), "{again} after {command}");
+        }
+        assert_eq!(picker.requests().len(), 1, "no second picker waits behind the first after {command}");
+        picker.fail("the file could not be read");
+        settle(&mut app);
+        assert_eq!(app.ui.status, "the file could not be read", "{command}");
+        assert!(app.session.documents().is_empty(), "{command}");
+        asks(&mut app, command);
+        assert_eq!(picker.requests().len(), 2, "{command} asks again once the first answered");
+    }
 }
 
 /// The picks' answers, then the rest of a frame's pumps (Save Changes goes on once its save is written).
