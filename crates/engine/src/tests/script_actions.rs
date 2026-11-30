@@ -300,11 +300,42 @@ fn steps_use_the_chosen_index_when_the_chosen_artboard_is_deleted() {
     let was: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
     make_active(&mut s, 2);
     let actions = set(&[("Fit", vec![json!({"command": "artboard.fitToSelection"})])]);
-    log_with(&mut s, "var b = app.activeDocument.artboards; b.setActiveArtboardIndex(2); b.remove(2); app.doScript('Fit', 'Set');", &actions);
+    let report = run_with(
+        &mut s,
+        "var b = app.activeDocument.artboards; b.setActiveArtboardIndex(2); b.remove(2);\
+         vc.log(b.getActiveArtboardIndex()); app.coordinateSystem = CoordinateSystem.ARTBOARDCOORDINATESYSTEM;\
+         vc.log(app.activeDocument.selection[0].position); app.doScript('Fit', 'Set');",
+        &actions,
+    )
+    .unwrap();
+    assert_eq!(report["log"], json!([0, [10, 10]]));
+    assert_eq!(report["activeArtboards"], json!([{"document": 0, "artboard": 0}]));
     let now: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
     assert_eq!(now.len(), 2);
-    assert_eq!(now[0], was[0], "the first artboard is unchanged");
-    assert_ne!(now[1], was[1], "the last remaining artboard is fitted");
+    assert_ne!(now[0], was[0], "the fallback artboard is fitted");
+    assert_eq!(now[1], was[1], "the other artboard is unchanged");
+}
+
+#[test]
+fn steps_discard_the_chosen_artboard_after_revert() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points", "artboards": 3})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 30})).unwrap();
+    let folder = vectorcraft_testkit::TempDir::new("script-actions-revert-artboard");
+    let path = folder.join("saved.vectorcraft");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let was: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    make_active(&mut s, 2);
+    let actions = set(&[("Fit", vec![json!({"command": "artboard.fitToSelection"})])]);
+    log_with(
+        &mut s,
+        "app.activeDocument.artboards.setActiveArtboardIndex(0); app.activeDocument.pageItems[0].name = 'changed'; vc.run('file.revert');\
+         app.activeDocument.selection = app.activeDocument.pageItems[0]; app.doScript('Fit', 'Set');",
+        &actions,
+    );
+    let now: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(now[..2], was[..2]);
+    assert_ne!(now[2], was[2], "playback uses the run's original index after revert");
 }
 
 /// A recorded `command.batch` step that names its `artboard` gives it to its steps that name none,

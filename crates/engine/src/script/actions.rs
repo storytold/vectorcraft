@@ -256,9 +256,8 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         // A document whose active artboard the script chose uses that choice, not the one the run
         // started with.
         let chosen = h.session.borrow().active().and_then(|st| {
-            let (_, index) = h.dom.chosen_artboards.borrow().iter().find(|(uid, _)| *uid == st.uid).copied()?;
-            let index = st.active_artboard.and_then(|id| st.doc.artboards.iter().position(|a| a.id == id)).unwrap_or(index);
-            Some((st.uid, index))
+            h.dom.chosen_artboards.borrow().iter().find(|(uid, reverts)| *uid == st.uid && *reverts == st.reverts)?;
+            Some((st.uid, super::dom::active_artboard(st)))
         });
         let active = match &chosen {
             Some(chosen) => std::slice::from_ref(chosen),

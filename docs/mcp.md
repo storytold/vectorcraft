@@ -3132,21 +3132,27 @@ through `$`:
   `pageItems`, `groupItems` and `compoundPathItems`, and a compound path's `pathItems`, list the objects directly in
   it, topmost first. The document's `groupItems` and `compoundPathItems` hold every group or compound path at any
   depth, in the order of the document's `pageItems`. A layer's `pageItems` leave out its sublayers, and a compound
-  path's `pathItems` have the typename `PathItems`. A layer's or artboard's `name` takes a number or a boolean as
-  `String()` writes it. `locked` true means the layer is locked. `color` is an object `{red, green, blue}` of whole
+  path's `pathItems` are `PathItems` objects with `length`, `[i]`, `index`, `getByName`, `removeAll` and string conversion.
+  Their path creation methods throw an error; a script can move existing paths into the compound path.
+  Scoped collections support `toString()` and `String()`. A layer's or artboard's `name` takes a number or a boolean as
+  `String()` writes it. `locked` true means the layer is locked. `color` is an `RGBColor` object with `typename` and `{red, green, blue}` of whole
   numbers from 0 to 255. A layer's name is from 1 to 512 characters. A layer's `zOrderPosition` counts the layers
-  beside it from 1 at the bottom, leaving out art, and `zOrder` with `BRINGFORWARD` or `SENDBACKWARD` moves it past
+  beside it from 1 at the bottom, leaving out art; each scan counts toward the script's operation budget.
+  `zOrder` with `BRINGFORWARD` or `SENDBACKWARD` moves it past
   the next layer beside it and any art between them.
   `hasSelectedArtwork = true` adds the layer's shown, unlocked art to the selection (`select.add`), and `false`
   deselects only the layer's art (`select.toggle`); the rest of the selection, ruler guides included, stays. A layer
   with nothing to add or deselect runs no command.
   `clipped = true` makes the group's topmost object, which must be a path, a compound path or type, its clipping
-  path; `false` releases the mask; the group keeps its id. `groupItems.add()` makes an empty group on top of the
+  path; `false` releases the mask; the group keeps its id. Changes are refused when the group or its layer is
+  hidden or locked, or its artboard is locked. A scoped `removeAll()` that leaves a clipping group or layer
+  without art releases its mask in the same undo step. `groupItems.add()` makes an empty group on top of the
   layer's or group's contents, or of the current layer's for the document's collection, and `compoundPathItems.add()`
   makes an empty compound path in the same place
   (https://ai-scripting.docsforadobe.dev/jsobjref/CompoundPathItems/). A path that `move` or `duplicate` puts into a
   compound path becomes one of its paths and gives up its own paint, as Make Compound Path leaves its paths. The
-  compound path becomes pixel-aligned when the path was, or when the compound path it leaves was. An empty
+  compound path becomes pixel-aligned when the path was, or when the compound path it leaves was. A path moved
+  into an already pixel-aligned compound path is snapped to the pixel grid. An empty
   compound path takes the paint the first path that goes in was drawn with: the path's own, or the paint of the
   compound path it leaves. Other objects are refused. A path that `move` takes out of a compound path into a layer or
   a group takes the compound path's paint and pixel alignment, as Release Compound Path gives them to its paths.
@@ -3417,8 +3423,9 @@ through `$`:
   Distribute Spacing to the artboard, Select › All on Active Artboard, Edit Symbol, Fit to Artwork Bounds and Fit to
   Selected Art) and does not name one acts on the active document's active artboard. Once the script has called
   `setActiveArtboardIndex` on that document, it is the artboard the script chose while that artboard exists. If it
-  has been deleted, the step uses the artboard at the index last chosen by the script, or the last artboard past
-  the end. If the script has not chosen an artboard on that document, the step uses the index of its active artboard
+  has been deleted, playback uses the same fallback as `getActiveArtboardIndex()`, script coordinates and the view:
+  the saved active artboard if it still exists, otherwise index 0. File > Revert discards the script's stored choice.
+  If the script has not chosen an artboard on that document since its last revert, the step uses the index of its active artboard
   as the run started: after the script deletes artboards, the artboard now at that index, or the last one past the
   end. While the Artboard tool has several artboards selected as the run starts, a paste step and a Fit to
   Artwork Bounds step act on those instead, as in the panel's playback. A step of a recorded `command.batch` step that
@@ -4488,6 +4495,7 @@ Without `ids`, direct-selected anchors or selected ruler guides retain their usu
 With `ids`, `guides: true` also deletes the selected ruler guides. The command rejects a `guides` value that is not a
 boolean. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps it, empty,
 also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean is rejected.
+A clipping group or layer left without art releases its mask in the same undo step.
 Without `ids`, `keepJoined: true` removes the direct-selected anchors of each path that has no selected segment as
 `path.removeAnchors` does (see Removing anchor points): the path stays joined, and the next anchor along is selected
 (the one before at an open path's end). When no subpath that lost an anchor keeps two anchors, the path stays selected

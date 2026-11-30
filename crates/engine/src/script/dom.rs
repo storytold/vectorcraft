@@ -218,8 +218,8 @@ pub(super) struct State {
     layers: RefCell<Vec<layers::LayerList>>,
     /// The uids of the documents whose active artboard `setActiveArtboardIndex` changed.
     pub(super) active_artboards: RefCell<Vec<u64>>,
-    /// Each document's uid and the index last chosen with `setActiveArtboardIndex`, changed or not.
-    pub(super) chosen_artboards: RefCell<Vec<(u64, usize)>>,
+    /// Each document's uid and revert generation when `setActiveArtboardIndex` last chose it.
+    pub(super) chosen_artboards: RefCell<Vec<(u64, u64)>>,
     /// Each open document's uid and the index of its active artboard when the run started.
     pub(super) boards_at_start: Vec<(u64, usize)>,
     text: text::TextState,
@@ -2012,7 +2012,7 @@ fn items_doc(h: &Host, a: &[Data]) -> std::result::Result<Doc, HostError> {
 }
 
 fn items_length(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a) {
+    if layers::is_scoped(a, "PageItems") {
         return layers::scoped_length(h, a);
     }
     let doc = items_doc(h, a)?;
@@ -2021,7 +2021,7 @@ fn items_length(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn items_typename(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a) {
+    if layers::is_scoped(a, "PageItems") {
         return layers::scoped_typename(h, a);
     }
     items_doc(h, a)?;
@@ -2029,12 +2029,16 @@ fn items_typename(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn items_to_string(h: &Host, a: &[Data]) -> Answer {
+    if layers::is_scoped(a, "PageItems") {
+        layers::scoped_typename(h, a)?;
+        return Ok(text("[PageItems]"));
+    }
     items_doc(h, a)?;
     Ok(text("[PageItems]"))
 }
 
 fn items_parent(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a) {
+    if layers::is_scoped(a, "PageItems") {
         return layers::scoped_parent(h, a);
     }
     let doc = items_doc(h, a)?;
@@ -2056,7 +2060,7 @@ fn position(n: f64) -> Option<usize> {
 /// number but not an array index, such as `-1` or `1.5`, reaches the indexer as a number and is
 /// looked up as that name, giving `undefined` when no object has it.
 fn items_at(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a) {
+    if layers::is_scoped(a, "PageItems") {
         return layers::scoped_at(h, a);
     }
     let doc = items_doc(h, a)?;
@@ -2082,7 +2086,7 @@ fn item_at(h: &Host, doc: Doc, i: usize) -> Data {
 }
 
 fn items_by_name(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a) {
+    if layers::is_scoped(a, "PageItems") {
         return layers::scoped_by_name(h, a);
     }
     let doc = items_doc(h, a)?;
@@ -2101,7 +2105,7 @@ fn items_named(h: &Host, doc: Doc, name: &str) -> Answer {
 }
 
 fn items_index(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a) {
+    if layers::is_scoped(a, "PageItems") {
         return layers::scoped_index(h, a);
     }
     match arg(a, 1) {
@@ -2121,7 +2125,7 @@ fn items_index(h: &Host, a: &[Data]) -> Answer {
 /// locked object, or one in a hidden or locked layer or group, stops it before anything is deleted,
 /// and so does an object on a locked artboard.
 fn items_remove_all(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a) {
+    if layers::is_scoped(a, "PageItems") {
         return layers::scoped_remove_all(h, a);
     }
     let doc = items_doc(h, a)?;

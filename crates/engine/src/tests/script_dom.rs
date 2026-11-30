@@ -2633,6 +2633,71 @@ fn scoped_collections_index_by_number() {
     assert!(e.contains("Not found"), "{e}");
 }
 
+#[test]
+fn scoped_collection_methods_reject_the_other_collection_class() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    rect(&mut s, 200.0, 20.0, 30.0, 40.0);
+    let before = s.active().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    for (class, receiver) in
+        [("PathItems", "app.activeDocument.layers[0].pageItems"), ("PageItems", "app.activeDocument.compoundPathItems[0].pathItems")]
+    {
+        for call in ["removeAll.call(r)", "getByName.call(r, '')", "index.call(r, 0)"] {
+            let source = format!("var r = {receiver}; {class}.prototype.{call};");
+            let error = failure(&mut s, &source);
+            assert!(error.contains(&format!("not a {class}")), "{source}: {error}");
+            assert_eq!(s.active().unwrap().doc, before);
+            assert_eq!(undo_steps(&s), steps);
+        }
+        for property in ["typename", "length", "parent"] {
+            let source = format!("Object.getOwnPropertyDescriptor({class}.prototype, '{property}').get.call({receiver});");
+            let error = failure(&mut s, &source);
+            assert!(error.contains(&format!("not a {class}")), "{source}: {error}");
+        }
+    }
+    assert_eq!(s.active().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
+fn clear_releases_a_group_after_removing_its_last_compound_mask_member() {
+    for mode in ["whole", "anchors", "mixed"] {
+        let (mut s, a, b) = doc();
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("object.compoundPath.make", &json!({})).unwrap();
+        let compound = s.active().unwrap().doc.parent_of(a).unwrap();
+        s.execute("edit.clear", &json!({"ids": [b.0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [compound.0]})).unwrap();
+        let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        run(&mut s, "app.activeDocument.groupItems[0].clipped = true;").unwrap();
+        let other = rect(&mut s, 200.0, 20.0, 30.0, 40.0);
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        if mode == "anchors" {
+            s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0], [0, 1], [0, 2]]})).unwrap();
+        } else if mode == "mixed" {
+            s.execute("select.anchors", &json!({"id": other.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+        }
+        let before = s.active().unwrap().doc.clone();
+        let selection = s.active().unwrap().selection.clone();
+        let steps = undo_steps(&s);
+        s.execute("edit.clear", &json!({})).unwrap();
+        let d = &s.active().unwrap().doc;
+        assert!(d.node(a).is_none() && d.node(compound).is_none(), "{mode}");
+        assert!(d.node(other).is_some(), "{mode}");
+        assert!(d.node(group).unwrap().children().unwrap().is_empty(), "{mode}");
+        assert!(!d.node(group).unwrap().clips(), "{mode}");
+        assert_eq!(undo_steps(&s), steps + 1, "{mode}");
+        let after = d.clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.active().unwrap().doc, before, "{mode}");
+        assert_eq!(s.active().unwrap().selection, selection, "{mode}");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.active().unwrap().doc, after, "{mode}");
+    }
+}
+
 /// Ruler guides left in a clipped layer do not count as other objects: `removeAll()` deletes the
 /// layer's clipping compound path.
 #[test]
@@ -2646,6 +2711,93 @@ fn scoped_remove_all_deletes_a_clipping_path_beside_ruler_guides() {
     s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
     run(&mut s, "app.activeDocument.layers[0].compoundPathItems.removeAll();").unwrap();
     assert!(s.active().unwrap().doc.node(cid).is_none());
+    assert!(!s.active().unwrap().doc.node(layer).unwrap().clips());
+    let added = rect(&mut s, 200.0, 20.0, 30.0, 40.0);
+    assert_eq!(s.active().unwrap().doc.parent_of(added), Some(layer));
+    assert!(!s.active().unwrap().doc.node(layer).unwrap().clips());
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.active().unwrap().doc.node(cid).is_some());
+    assert!(s.active().unwrap().doc.node(layer).unwrap().clips());
+    s.execute("edit.redo", &json!({})).unwrap();
+    rect(&mut s, 200.0, 20.0, 30.0, 40.0);
+    assert!(!s.active().unwrap().doc.node(layer).unwrap().clips());
+}
+
+#[test]
+fn scoped_remove_all_releases_an_empty_clipping_group_in_one_step() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    run(&mut s, "app.activeDocument.groupItems[0].clipped = true;").unwrap();
+    let steps = undo_steps(&s);
+    let out = log(&mut s, "var g = app.activeDocument.groupItems[0]; g.pageItems.removeAll(); vc.log(g.clipped); vc.log(g.pageItems.length);");
+    assert_eq!(out, [json!(false), json!(0)]);
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let out = log(&mut s, "var g = app.activeDocument.groupItems[0]; vc.log(g.clipped); vc.log(g.pageItems.length);");
+    assert_eq!(out, [json!(true), json!(2)]);
+}
+
+#[test]
+fn clipped_setter_refuses_locked_artboards_layers_and_groups() {
+    for target in ["artboard", "layer", "group"] {
+        for clipped in [false, true] {
+            let (mut s, a, b) = doc();
+            s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+            let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+            if clipped {
+                run(&mut s, "app.activeDocument.groupItems[0].clipped = true;").unwrap();
+            }
+            let layer = s.active().unwrap().doc.layer_containing(NodeId(g)).unwrap();
+            s.edit("Lock", |d, _| {
+                match target {
+                    "artboard" => d.artboards[0].locked = true,
+                    "layer" => d.node_mut(layer).unwrap().locked = true,
+                    _ => d.node_mut(NodeId(g)).unwrap().locked = true,
+                }
+                Ok(())
+            })
+            .unwrap();
+            let steps = undo_steps(&s);
+            let src = format!(
+                "var g = app.activeDocument.groupItems[0]; try {{ g.clipped = {}; vc.log('changed'); }} catch (e) {{ vc.log(e.message); }} vc.log(g.clipped);",
+                !clipped
+            );
+            let out = log(&mut s, &src);
+            assert!(out[0].as_str().unwrap().contains("locked"), "{target}: {out:?}");
+            assert_eq!(out[1], json!(clipped));
+            assert_eq!(undo_steps(&s), steps);
+        }
+    }
+}
+
+#[test]
+fn scoped_collections_convert_to_strings() {
+    let (mut s, ..) = doc();
+    let out = log(
+        &mut s,
+        "var l = app.activeDocument.layers[0], g = l.groupItems.add(), c = g.compoundPathItems.add();\
+         var lists = [l.pageItems, g.pageItems, l.layers, l.groupItems, g.groupItems, l.compoundPathItems, g.compoundPathItems, c.pathItems];\
+         for (var i = 0; i < lists.length; i++) { vc.log(String(lists[i])); vc.log(lists[i].toString()); }",
+    );
+    let expected: Vec<_> = ["PageItems", "PageItems", "Layers", "GroupItems", "GroupItems", "CompoundPathItems", "CompoundPathItems", "PathItems"]
+        .into_iter()
+        .flat_map(|name| [json!(format!("[{name}]")), json!(format!("[{name}]"))])
+        .collect();
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn layer_color_can_be_assigned_to_path_paint() {
+    let (mut s, ..) = doc();
+    let out = log(
+        &mut s,
+        "var l = app.activeDocument.layers[0]; l.color = {red: 10, green: 20, blue: 30};\
+         var c = l.color; vc.log(c.typename); var p = l.pageItems[0]; p.fillColor = c;\
+         vc.log([p.fillColor.red, p.fillColor.green, p.fillColor.blue]);",
+    );
+    assert_eq!(out, [json!("RGBColor"), json!([10, 20, 30])]);
 }
 
 /// `removeAll()` refuses to delete the compound path that clips a group while the group keeps
@@ -2735,7 +2887,11 @@ fn a_path_moved_into_a_pixel_aligned_compound_path_is_snapped() {
     let d = &s.active().unwrap().doc;
     assert!(d.node(to).unwrap().extras().pixel_aligned);
     let after = d.bounds_of(&[r], false).unwrap();
+    assert_ne!(after, before);
+    assert!(!d.node(r).unwrap().extras().pixel_aligned);
     assert!([after.x0, after.y0, after.x1, after.y1].iter().all(|v| (v * 2.0).fract().abs() < 1e-9), "not snapped: {after:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.active().unwrap().doc.bounds_of(&[r], false).unwrap(), before);
 }
 
 #[test]
@@ -2746,9 +2902,24 @@ fn a_compound_paths_path_items_are_path_items() {
     let out = log(
         &mut s,
         "var d = app.activeDocument, p = d.compoundPathItems[0].pathItems; vc.log(p.typename); vc.log(p.length);\
-         vc.log(p[0].typename); vc.log(d.layers[0].pageItems.typename);",
+         vc.log(p[0].typename); vc.log(d.layers[0].pageItems.typename); vc.log(p instanceof PathItems);\
+         vc.log(p instanceof PageItems); vc.log(p.parent === d.compoundPathItems[0]);\
+         p[0].name = 'member'; vc.log(p.getByName('member') === p[0]); vc.log(p.index(0) === p[0]);",
     );
-    assert_eq!(out, [json!("PathItems"), json!(2), json!("PathItem"), json!("PageItems")]);
+    assert_eq!(
+        out,
+        [json!("PathItems"), json!(2), json!("PathItem"), json!("PageItems"), json!(true), json!(false), json!(true), json!(true), json!(true)]
+    );
+    for call in ["add()", "rectangle(100, 100, 10, 10)", "roundedRectangle(100, 100, 10, 10)", "ellipse(100, 100, 10, 10)", "polygon()", "star()"] {
+        let source = format!(
+            "var p = app.activeDocument.compoundPathItems[0].pathItems; try {{ p.{call}; vc.log('made'); }} catch (e) {{ vc.log(e.message); }} vc.log(p.length);"
+        );
+        let out = log(&mut s, &source);
+        assert!(out[0].as_str().unwrap().contains("not available yet"), "{call}: {out:?}");
+        assert_eq!(out[1], json!(2));
+    }
+    run(&mut s, "var c = app.activeDocument.compoundPathItems[0]; c.pathItems.removeAll(); vc.log(c.pathItems.length);").unwrap();
+    assert!(s.active().unwrap().doc.node(a).is_none() && s.active().unwrap().doc.node(b).is_none());
 }
 
 #[test]
@@ -2816,6 +2987,43 @@ fn scoped_name_searches_are_charged_each_time() {
     let doc_cost = calls(&mut s, "app.activeDocument.pageItems", 6) - calls(&mut s, "app.activeDocument.pageItems", 1);
     let layer_cost = calls(&mut s, "app.activeDocument.layers[0].pageItems", 6) - calls(&mut s, "app.activeDocument.layers[0].pageItems", 1);
     assert_eq!(layer_cost, doc_cost);
+}
+
+#[test]
+fn layer_z_order_scans_are_charged_each_time() {
+    let (mut s, ..) = doc();
+    let repeated = "var l = app.activeDocument.layers[0]; for (var i = 0; i < 512; i++) l.zOrderPosition;";
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let small = run(&mut s, repeated);
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    small.unwrap();
+    for _ in 0..100 {
+        s.execute("layer.new", &json!({})).unwrap();
+    }
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let once = run(&mut s, "var l = app.activeDocument.layers[0]; l.zOrderPosition;");
+    let large = run(&mut s, repeated);
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    once.unwrap();
+    let error = large.unwrap_err().to_string();
+    assert!(error.contains("passed more data"), "{error}");
+}
+
+#[test]
+fn has_selected_artwork_keeps_selected_objects_in_other_layers() {
+    let (mut s, a, b) = doc();
+    s.execute("layer.new", &json!({})).unwrap();
+    let other = rect(&mut s, 220.0, 30.0, 10.0, 10.0);
+    s.execute("select.set", &json!({"ids": [a.0, other.0]})).unwrap();
+    for (operation, a_selected, b_selected) in
+        [("vc.log(l.hasSelectedArtwork)", true, false), ("l.hasSelectedArtwork = false", false, false), ("l.hasSelectedArtwork = true", true, true)]
+    {
+        let source = format!("var l = app.activeDocument.layers.getByName('Layer 1'); {operation};");
+        run(&mut s, &source).unwrap();
+        assert!(s.active().unwrap().selection.objects.contains(&other), "{operation}");
+        let selected = &s.active().unwrap().selection.objects;
+        assert_eq!((selected.contains(&a), selected.contains(&b)), (a_selected, b_selected), "{operation}");
+    }
 }
 
 #[test]

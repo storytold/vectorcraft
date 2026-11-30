@@ -20,7 +20,7 @@
 //! - `locked` true means the layer is locked.
 //! - `clipped = true` makes the group's topmost object, which must be a path, a compound path or
 //!   type, its clipping path, as the Layers panel's clipping mask button does; `false` releases it.
-//! - A layer's `color` is an object `{red, green, blue}` with values from 0 to 255.
+//! - A layer's `color` is an `RGBColor` object with values from 0 to 255.
 //! - `CompoundPathItems.add()` makes an empty compound path. The first path a script moves into it
 //!   gives it its paint, as Make Compound Path takes the paint of a path it joins.
 //! - `artboards.add` and `artboards.insert` stop at [`super::MAX_ARTBOARDS`] artboards in a
@@ -66,6 +66,8 @@ enum Kind {
     Group,
     /// Compound paths (`CompoundPathItem`).
     Compound,
+    /// Paths (`PathItem`).
+    Path,
 }
 
 impl Kind {
@@ -74,6 +76,7 @@ impl Kind {
             Kind::Any => "PageItems",
             Kind::Group => "GroupItems",
             Kind::Compound => "CompoundPathItems",
+            Kind::Path => "PathItems",
         }
     }
 
@@ -82,6 +85,7 @@ impl Kind {
             Kind::Any => typename(n).is_some(),
             Kind::Group => typename(n) == Some("GroupItem"),
             Kind::Compound => typename(n) == Some("CompoundPathItem"),
+            Kind::Path => typename(n) == Some("PathItem"),
         }
     }
 }
@@ -247,8 +251,7 @@ fn layer_set_opacity(h: &Host, a: &[Data]) -> Answer {
 fn layer_color(h: &Host, a: &[Data]) -> Answer {
     read_layer(h, a, |_, n| {
         let [r, g, b] = layer_flags(n).3.rgb();
-        let item = |k: &str, v: u8| (k.to_string(), num(f64::from(v)));
-        Ok(Data::Object(vec![item("red", r), item("green", g), item("blue", b)]))
+        Ok(super::colors::color_object("RGBColor", &[("red", f64::from(r)), ("green", f64::from(g)), ("blue", f64::from(b))]))
     })
 }
 
@@ -290,9 +293,13 @@ fn layer_to_string(h: &Host, a: &[Data]) -> Answer {
 fn layer_z_position(h: &Host, a: &[Data]) -> Answer {
     let (doc, id) = this_layer(h, a)?;
     let at = with_doc(h, doc, |_, st| {
-        let list = layer_list(&st.doc, st.doc.parent_of(id));
-        list.iter().position(|l| *l == id).map(|i| list.len() - i)
-    });
+        let parent = st.doc.parent_of(id);
+        let count = parent.map_or(st.doc.layers.len(), |p| st.doc.children(Some(p)).map_or(0, Vec::len));
+        h.charge_call(count as u64)?;
+        let list = layer_list(&st.doc, parent);
+        h.charge_call(list.len() as u64)?;
+        Ok::<_, HostError>(list.iter().position(|l| *l == id).map(|i| list.len() - i))
+    })?;
     at.map(|i| num(float(i as u64))).ok_or_else(|| HostError::Error(STALE_LAYER.into()))
 }
 
@@ -687,10 +694,13 @@ fn art_list(h: &Host, st: &DocState, kind: Kind, container: Option<NodeId>) -> R
     Ok(ids)
 }
 
-/// The `PageItems` of a layer, group or compound path: a [`super`] `PageItems` object whose handle
-/// names the container.
-pub(super) fn is_scoped(a: &[Data]) -> bool {
-    host_ref_parts(arg(a, 0)).is_some_and(|(c, handle)| c == "PageItems" && handle.len() == 5)
+/// Whether a `PageItems` or `PathItems` object's handle names its container.
+pub(super) fn is_scoped(a: &[Data], class: &str) -> bool {
+    host_ref_parts(arg(a, 0)).is_some_and(|(c, handle)| c == class && handle.len() == 5)
+}
+
+fn scoped_kind(a: &[Data]) -> Kind {
+    if host_ref_parts(arg(a, 0)).is_some_and(|(c, _)| c == "PathItems") { Kind::Path } else { Kind::Any }
 }
 
 /// How many times File › Revert has reloaded the document with uid `uid`.
@@ -804,30 +814,29 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
     Ok(Data::Undefined)
 }
 
-/// The scoped `PageItems` of a container, which `PageItems`' members hand over to when their
-/// handle names one ([`is_scoped`]).
+/// The scoped art of a container, read by `PageItems` and `PathItems` ([`is_scoped`]).
 pub(super) fn scoped_length(h: &Host, a: &[Data]) -> Answer {
-    art_length(h, a, Kind::Any)
+    art_length(h, a, scoped_kind(a))
 }
 
 pub(super) fn scoped_parent(h: &Host, a: &[Data]) -> Answer {
-    art_parent(h, a, Kind::Any)
+    art_parent(h, a, scoped_kind(a))
 }
 
 pub(super) fn scoped_at(h: &Host, a: &[Data]) -> Answer {
-    art_at(h, a, Kind::Any)
+    art_at(h, a, scoped_kind(a))
 }
 
 pub(super) fn scoped_by_name(h: &Host, a: &[Data]) -> Answer {
-    art_by_name(h, a, Kind::Any)
+    art_by_name(h, a, scoped_kind(a))
 }
 
 pub(super) fn scoped_index(h: &Host, a: &[Data]) -> Answer {
-    art_index(h, a, Kind::Any)
+    art_index(h, a, scoped_kind(a))
 }
 
 pub(super) fn scoped_remove_all(h: &Host, a: &[Data]) -> Answer {
-    art_remove_all(h, a, Kind::Any)
+    art_remove_all(h, a, scoped_kind(a))
 }
 
 fn groups_length(h: &Host, a: &[Data]) -> Answer {
@@ -868,14 +877,12 @@ fn compounds_remove_all(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn art_typename(h: &Host, a: &[Data], kind: Kind) -> Answer {
-    let (doc, c) = art_scope(h, arg(a, 0), kind.class())?;
-    // A compound path's `pathItems` are its `PageItems`: it holds only paths.
-    let compound = c.is_some_and(|c| with_doc(h, doc, |_, st| st.doc.node(c).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))));
-    Ok(text(if compound && kind == Kind::Any { "PathItems" } else { kind.class() }))
+    art_scope(h, arg(a, 0), kind.class())?;
+    Ok(text(kind.class()))
 }
 
 pub(super) fn scoped_typename(h: &Host, a: &[Data]) -> Answer {
-    art_typename(h, a, Kind::Any)
+    art_typename(h, a, scoped_kind(a))
 }
 fn groups_typename(h: &Host, a: &[Data]) -> Answer {
     art_typename(h, a, Kind::Group)
@@ -938,6 +945,10 @@ fn held_page_items(h: &Host, a: &[Data]) -> Answer {
     held(h, a, Kind::Any)
 }
 
+fn held_paths(h: &Host, a: &[Data]) -> Answer {
+    held(h, a, Kind::Path)
+}
+
 fn held_groups(h: &Host, a: &[Data]) -> Answer {
     held(h, a, Kind::Group)
 }
@@ -977,6 +988,7 @@ fn group_set_clipped(h: &Host, a: &[Data]) -> Answer {
     if now == on {
         return Ok(Data::Undefined);
     }
+    super::refuse_protected_edit(h, item)?;
     if !ok {
         return Err(HostError::Error(format!("Cannot change GroupItem {}: it is hidden or locked", item.id.0)));
     }
@@ -1002,7 +1014,7 @@ pub(super) fn members(class: &str, l: &Link) -> Vec<Described> {
             m.extend(["pathItems", "textFrames", "symbolItems", "placedItems", "rasterItems"].map(|m| later(l, "GroupItem", m)));
             m
         }
-        "CompoundPathItem" => named(vec![("pathItems", get(l, held_page_items), listed("PathItems"))]),
+        "CompoundPathItem" => named(vec![("pathItems", get(l, held_paths), listed("PathItems"))]),
         _ => Vec::new(),
     }
 }
@@ -1390,10 +1402,11 @@ fn boards_set_active(h: &Host, a: &[Data]) -> Answer {
     }
     {
         let mut chosen = h.dom.chosen_artboards.borrow_mut();
-        if let Some((_, index)) = chosen.iter_mut().find(|(uid, _)| *uid == doc.uid) {
-            *index = i;
+        let reverts = reverts_of(h, doc.uid);
+        if let Some((_, generation)) = chosen.iter_mut().find(|(uid, _)| *uid == doc.uid) {
+            *generation = reverts;
         } else {
-            chosen.push((doc.uid, i));
+            chosen.push((doc.uid, reverts));
         }
     }
     if i != now {
