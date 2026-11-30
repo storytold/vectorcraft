@@ -2,7 +2,7 @@
 //! gap, many circles joined to their neighbors within reach, and what it refuses.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
 use vectorcraft_geom::kurbo::Shape;
 
 use crate::Session;
@@ -171,6 +171,50 @@ fn far_apart_nested_and_other_objects_are_refused() {
     assert!(err(&mut s, json!({"ids": [a.0, far.0], "keepOriginals": "yes"})).contains("`keepOriginals` must be true or false"));
     assert_eq!(top_level(&s), before);
     assert_eq!(s.doc().unwrap().history.undo.len(), steps, "nothing changed, no undo step");
+}
+
+#[test]
+fn a_refusal_says_why_an_object_is_not_a_circle() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    // A hand-drawn ellipse 1 pt taller than wide.
+    let oval = NodeId(s.execute("shape.ellipse", &json!({"x": 200, "y": 80, "width": 40, "height": 41})).unwrap()["id"].as_u64().unwrap());
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let stretched = circle(&mut s, 300.0, 100.0, 20.0);
+    s.execute("object.transform", &json!({"ids": [stretched.0], "matrix": [2.0, 0.0, 0.0, 1.0, 0.0, 0.0]})).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    let e = err(&mut s, json!({"ids": [a.0, oval.0]}));
+    assert!(
+        e.ends_with(
+            "select two or more circles to bridge: an ellipse whose width and height differ is not a circle: draw it with Shift held, or give it equal width and height"
+        ),
+        "{e}"
+    );
+    let e = err(&mut s, json!({"ids": [a.0, square.0]}));
+    assert!(e.ends_with("select two or more circles to bridge: a selected object is not a circle"), "{e}");
+    // A circle stretched by a transform keeps its equal stored width and height, so it is not called unequal.
+    let equal = match s.doc().unwrap().doc.node(stretched).map(|n| &n.kind) {
+        Some(NodeKind::Path { live: Some(live), .. }) => matches!(**live, LiveShape::Ellipse { w, h, .. } if w == h),
+        _ => false,
+    };
+    assert!(equal, "the stretched circle keeps a live ellipse of equal width and height");
+    let e = err(&mut s, json!({"ids": [a.0, stretched.0]}));
+    assert!(e.ends_with("select two or more circles to bridge: a selected object is not a circle"), "{e}");
+    let e = err(&mut s, json!({"ids": [a.0]}));
+    assert!(e.ends_with("select two or more circles to bridge"), "one circle: {e}");
+    select(&mut s, &[b]);
+    s.execute("object.hide", &json!({})).unwrap();
+    let e = err(&mut s, json!({"ids": [a.0, b.0]}));
+    assert!(e.ends_with("select two or more circles to bridge: a selected object is hidden or locked"), "{e}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "no undo step for a refusal");
+
+    select(&mut s, &[a, b]);
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let c = circle(&mut s, 300.0, 200.0, 20.0);
+    let e = err(&mut s, json!({"ids": [compound.0, c.0]}));
+    assert!(e.ends_with("select two or more circles to bridge: a compound path is not a circle: release it first"), "{e}");
 }
 
 /// A 3 × 3 grid of circles of radius 10, 4 apart (centers 24 apart), in rows from (100, 100).
