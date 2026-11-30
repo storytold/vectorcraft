@@ -729,7 +729,8 @@ pub(crate) fn ask_to_close(app: &mut VectorcraftApp) {
             Some(parent) => {
                 host.open_child(close_question(), parent);
             }
-            None if host.is_empty() => {
+            // The script's palettes stay open beside the question.
+            None if host.is_empty() || host.open_dialogs().iter().all(|d| d.key.as_deref() == Some(crate::script_palettes::KIND)) => {
                 host.open(close_question());
             }
             None => {}

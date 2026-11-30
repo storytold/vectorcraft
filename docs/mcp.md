@@ -3877,7 +3877,11 @@ the same controls, handlers and limits:
   Always. A file allowed once stays with the run whose dialog allowed it, as for any later run.
 - Each click, change or close the person gives a palette runs its handler as a run of its own in the palette's
   engine, with its own report and, when it changes a document, its own Run Script undo step. While another run
-  goes on, the event waits and runs after it; events run one at a time, oldest first. While an event waits, a
+  goes on, the event waits and runs after it; events run one at a time, oldest first. A run of the same engine
+  whose own code calls `update()` takes a waiting event inside that run instead: the event then has no report or
+  undo step of its own, and its changes are part of that run's. An `update()` in the handler of a palette event
+  that waited for a run of its own takes no waiting event, so the event waits until that run ends. With nobody to ask, `script.palette.event` answers
+  with the report of the run that handled the event it gave. While an event waits, a
   newer click on the same control, change of the same control or close of the same palette replaces the most
   recent waiting event of that kind for that control or palette only when it has the same file access scope.
   Otherwise the new event waits at the end of the line (`merged: false`). A click or close takes its place only if no
@@ -3901,10 +3905,12 @@ visible, controls: [{index, kind, name, text, enabled, visible, value?, items?, 
 waitingLimit: 64}`. `script.palette.event {palette, event, control?, value?}` gives a shown palette a `click`, a
 `change` or a `close`, with `control` and `value` as in a `window` answer's step (`control` can also be a control's
 index). In the app it returns `{waiting: true, merged, waitingEvents}`, and the handler's report is later in
-`ui.inspect`'s `scriptReport`. With nobody to ask, it runs the waiting events and returns the report of this one,
-or its error; an event whose run cannot begin ends it with that error, and the events after it keep waiting. A
-hidden palette, a disabled or hidden control, and a control that cannot take the event are errors, and with nobody
-to ask so is an event while an undo group is open.
+`ui.inspect`'s `scriptReport`. With nobody to ask, it runs the waiting events in order and returns the report of
+the run that handled this one, or its error, even when it took the place of an earlier waiting event; an event
+dropped without a run is an error. An event whose run cannot begin ends it with that error, or with this event's
+result when this one has run, and the events after it keep waiting. A hidden palette, a disabled or hidden
+control, and a control that cannot take the event are errors, and with nobody to ask so is an event while an undo
+group or a drag in a document other than the active one is open.
 
 ```sh
 vectorcraft-cli run --cmd script.run --params '{"source": "#targetengine tools\nvar p = new Window(\"palette\", \"Tools\"); var go = p.add(\"button\", undefined, \"Add\"); go.onClick = function () { vc.run(\"shape.rectangle\", {x: 0, y: 0, width: 20, height: 20}); }; p.show();"}'

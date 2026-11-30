@@ -957,6 +957,24 @@ fn a_palette_event_finds_its_control_by_its_id() {
 }
 
 #[test]
+fn a_palette_click_on_a_button_a_getter_removed_runs_no_handler_and_throws() {
+    // The palette is element 1, the label 2 and the button 3.
+    let Data::Object(mut fields) = palette_event(1.0, click(2)) else { panic!("an event is an object") };
+    fields.push(("element".into(), Data::Number(3.0)));
+    let (mut r, _) = palette_realm(vec![Data::Object(fields)]);
+    r.run(
+        "var p = new Window('palette'); var label = p.add('statictext', undefined, 'idle'); var b = p.add('button', undefined, 'Go'); \
+         var clicks = 0; b.onClick = function () { clicks++; }; var armed = false; \
+         Object.defineProperty(label, 'text', {get: function () { if (armed) { armed = false; p.remove(b); } return 'idle'; }}); p.show();",
+    )
+    .unwrap();
+    // The event reads the label's text for the palette's description, which removes the button.
+    let given = r.run("armed = true; try { Window.__vcPaletteEvent(); 'given'; } catch (e) { e.message; }").unwrap();
+    assert_eq!(given, JsValue::String("a palette event names a control the palette no longer holds".into()));
+    assert_eq!(r.run("clicks").unwrap(), JsValue::Number(0.0), "the removed button's handler does not run");
+}
+
+#[test]
 fn a_palette_event_does_not_run_a_handler_once_a_getter_closed_the_palette() {
     let (mut r, calls) = palette_realm(vec![palette_event(1.0, click(2))]);
     r.run(

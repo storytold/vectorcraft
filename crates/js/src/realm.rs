@@ -685,10 +685,19 @@ impl Realm {
 
     /// Gives the host's `paletteUpdate` the controls of each ScriptUI palette this realm keeps, as
     /// the run that just ended left them; nothing when it keeps none. A getter it reads runs in the
-    /// run's fuel, and what it throws ends the run.
+    /// run's fuel, at most [`Realm::set_unbroken_fuel`] of it, as a nested run that cannot pause
+    /// does; what it throws ends the run.
     pub fn refresh_script_ui(&mut self) -> Result<(), RunError> {
-        match crate::scriptui::refresh(&mut self.interp) {
+        let interp = &mut self.interp;
+        let total = interp.fuel;
+        let cap = self.unbroken_fuel.min(total);
+        interp.fuel = cap;
+        let r = crate::scriptui::refresh(interp);
+        let used = cap - interp.fuel;
+        interp.fuel = total - used;
+        match r {
             Ok(()) => Ok(()),
+            Err(Abrupt::Limit(LimitKind::Fuel)) if total > cap => self.outcome(Err(Abrupt::Limit(LimitKind::Unbroken))).map(drop),
             Err(e) => self.outcome(Err(e)).map(drop),
         }
     }

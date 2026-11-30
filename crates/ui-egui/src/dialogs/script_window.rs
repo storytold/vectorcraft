@@ -239,6 +239,9 @@ pub(crate) fn commit_texts(w: &ScriptUiDialog, drafts: &mut BTreeMap<u64, String
     for id in given {
         drafts.remove(&id);
     }
+    // The events of one pass are listed in the order of the controls, not the order the person
+    // gave them, so each change goes before the clicks and the close, and a handler that closes
+    // the dialog reads it.
     let closing = |e: &UiEvent| matches!(e, UiEvent::Click(_) | UiEvent::Close);
     events.sort_by_key(closing);
     let at = events.iter().position(closing).unwrap_or(events.len());
@@ -771,6 +774,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp) {
                     with_window(app, |d| d.drafts.insert(id, text));
                 }
                 app.status(e);
+                // The next frame gives the run the next queued event.
+                if let Some(ctx) = &app.ui_ctx {
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -781,12 +788,17 @@ pub(crate) fn pump(app: &mut VectorcraftApp) {
 /// next wait.
 fn give(app: &mut VectorcraftApp, w: &ScriptUiDialog, event: UiEvent) -> Result<(), String> {
     let mut events = vec![check_event(w, event)?];
+    // When the run does not take the first event, the typed texts stay in their fields.
+    let drafts = with_window(app, |d| d.drafts.clone()).unwrap_or_default();
     if matches!(events[0], UiEvent::Click(_) | UiEvent::Close) {
         with_window(app, |d| d.commit_drafts(w, &mut events)).unwrap_or(Ok(()))?;
     }
     let mut events = events.into_iter();
-    if let Some(first) = events.next() {
-        app.session.script_window_answer(first)?;
+    if let Some(first) = events.next()
+        && let Err(e) = app.session.script_window_answer(first)
+    {
+        with_window(app, |d| d.drafts = drafts);
+        return Err(e);
     }
     let later: Vec<Queued> = events.filter_map(|e| queued(w, &e)).collect();
     with_window(app, |d| {
@@ -828,6 +840,8 @@ pub(crate) fn cancel(app: &mut VectorcraftApp) -> Result<(), String> {
         return with_window(app, |d| d.queue.push_back(Queued::Cancel)).ok_or_else(|| "no script dialog waits".to_string());
     };
     let mut events = vec![cancel_event(&w)];
+    // When the run does not take the first event, the typed texts stay in their fields.
+    let drafts = with_window(app, |d| d.drafts.clone()).unwrap_or_default();
     with_window(app, |d| d.commit_drafts(&w, &mut events)).unwrap_or(Ok(()))?;
     let empty = with_window(app, |d| d.queue.is_empty()).unwrap_or(true);
     // A cancel after other events goes last, and is a click on the cancel button of the dialog the
@@ -837,8 +851,12 @@ pub(crate) fn cancel(app: &mut VectorcraftApp) -> Result<(), String> {
         events.pop();
     }
     let mut events = events.into_iter();
-    if empty && let Some(first) = events.next() {
-        app.session.script_window_answer(first)?;
+    if empty
+        && let Some(first) = events.next()
+        && let Err(e) = app.session.script_window_answer(first)
+    {
+        with_window(app, |d| d.drafts = drafts);
+        return Err(e);
     }
     let mut later: Vec<Queued> = events.filter_map(|e| queued(&w, &e)).collect();
     if deferred {

@@ -211,6 +211,9 @@ pub(crate) struct Dialogs {
     waiting: RefCell<Option<ScriptDialog>>,
     /// The error that ended the run when an answer could not reach the script.
     failed: RefCell<Option<RunError>>,
+    /// An answer could not reach the script, so a dialog still open when the run ends is listed
+    /// with the answer `"error"`.
+    answer_failed: Cell<bool>,
     records: RefCell<Vec<Value>>,
     record_bytes: Cell<usize>,
     count: Cell<u64>,
@@ -234,6 +237,7 @@ impl Dialogs {
             answers: RefCell::new(answers.into()),
             waiting: RefCell::default(),
             failed: RefCell::default(),
+            answer_failed: Cell::new(false),
             records: RefCell::default(),
             record_bytes: Cell::new(0),
             count: Cell::new(0),
@@ -282,6 +286,7 @@ impl Dialogs {
         self.window_waiting.set(false);
         if let Err(e) = realm.answer(event.data()) {
             *self.failed.borrow_mut() = Some(e);
+            self.answer_failed.set(true);
         }
         Ok(())
     }
@@ -446,18 +451,21 @@ impl Dialogs {
         *waiting = None;
         if let Err(e) = realm.answer(answer.data()) {
             *self.failed.borrow_mut() = Some(e);
+            self.answer_failed.set(true);
         }
         true
     }
 
-    /// The run ends while a dialog waits: the report lists it with the answer `"stop"`.
+    /// The run ends while a dialog waits: the report lists it with the answer `"stop"`, or
+    /// `"error"` when an answer could not reach the script.
     pub(crate) fn stopped(&self) {
+        let answer = if self.answer_failed.replace(false) { json!("error") } else { json!("stop") };
         if let Some(d) = self.waiting.borrow_mut().take() {
-            self.record(&d, json!("stop"));
+            self.record(&d, answer.clone());
         }
         self.window_waiting.set(false);
         if let Some(showing) = self.window.borrow_mut().take() {
-            self.end_record(&showing, json!("stop"));
+            self.end_record(&showing, answer);
         }
     }
 

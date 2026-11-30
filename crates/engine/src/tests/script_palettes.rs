@@ -643,6 +643,19 @@ fn with_nobody_to_ask_an_event_whose_run_cannot_begin_ends_with_its_error_and_th
 }
 
 #[test]
+fn with_nobody_to_ask_an_event_that_replaces_a_waiting_one_answers_with_its_own_report() {
+    let mut s = one_doc();
+    run(&mut s, TOOLS).unwrap();
+    let id = only_palette(&s);
+    assert_eq!(s.script_palette_event(id, UiEvent::Change(2, crate::script::UiValue::Text("a".into()))), Ok(Waiting::Added));
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
+    // The new change takes the waiting change's place, before the click.
+    let changed = s.execute("script.palette.event", &json!({"palette": id, "event": "change", "control": 2, "value": "z"})).unwrap();
+    assert_eq!(changed["log"], json!(["change z"]));
+    assert_eq!(s.script_palette_events_waiting(), 0, "the click after it ran too");
+}
+
+#[test]
 fn a_handler_s_error_keeps_its_file_when_a_palette_getter_throws_after_it() {
     let base = std::env::temp_dir().join(format!("vc-script-palette-place-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);

@@ -1784,7 +1784,13 @@ pub(crate) fn refresh(i: &mut Interp) -> JsResult<()> {
     if i.script_ui.as_ref().is_none_or(|c| c.palettes.is_empty()) {
         return Ok(());
     }
-    update_palettes(i)
+    // An `update()` that a getter calls now takes no waiting event, which waits for a run of its
+    // own.
+    let was = i.script_ui.as_ref().is_some_and(|c| c.taking);
+    set_taking(i, true);
+    let r = update_palettes(i);
+    set_taking(i, was);
+    r
 }
 
 /// A palette's `show()`: the host shows its description at once, then `onShow` runs, and `show()`
@@ -1817,7 +1823,13 @@ fn palette_shown(i: &mut Interp, keep: &[Value], id: Value) -> JsResult<Value> {
 fn palette_event(i: &mut Interp, _: Value, _: &[Value], _: bool) -> JsResult<Value> {
     let f = host_fn(i, "paletteEvent")?;
     let answer = i.call(&f, &Value::Undefined, &[])?;
-    deliver(i, answer)?;
+    // An `update()` that a handler calls while this event runs takes no waiting event, so a later
+    // event does not run before this one has finished.
+    let was = i.script_ui.as_ref().is_some_and(|c| c.taking);
+    set_taking(i, true);
+    let r = deliver(i, answer);
+    set_taking(i, was);
+    r?;
     Ok(Value::Undefined)
 }
 
@@ -1872,7 +1884,16 @@ fn deliver(i: &mut Interp, answer: Value) -> JsResult<Value> {
                     _ => None,
                 },
             };
-            let Some(at) = at.filter(|&n| n >= 1 && n < held.len()) else {
+            // A getter read in the description may also have removed the control after the
+            // description listed it: no handler runs for it.
+            let gone = match at.filter(|&n| n >= 1 && n < held.len()) {
+                Some(n) => match held[n].as_object() {
+                    Some(c) => !holds(i, win, c)?,
+                    None => false,
+                },
+                None => true,
+            };
+            let Some(at) = at.filter(|_| !gone) else {
                 return Err(error(i, "a palette event names a control the palette no longer holds"));
             };
             set_slot(i, ev, "id", Value::Number(at as f64))?;

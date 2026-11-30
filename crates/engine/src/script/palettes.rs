@@ -79,6 +79,9 @@ pub(crate) struct Queued {
     /// The file access scope of the request that gave the event, which its run keeps, narrowed to
     /// the scope in force when the run starts ([`crate::file_access::ScopeHandle::within_current`]).
     pub(crate) scope: crate::file_access::ScopeHandle,
+    /// The number of the request that gave the event last: an event that takes the place of a
+    /// waiting one takes a new number.
+    pub(crate) ticket: u64,
 }
 
 /// The palettes of a session, and the events that wait for a run.
@@ -87,6 +90,13 @@ pub(crate) struct Palettes {
     list: Vec<ScriptPalette>,
     waiting: VecDeque<Queued>,
     last_id: u64,
+    /// The number the last event given took ([`Queued::ticket`]).
+    last_ticket: u64,
+    /// The number of the event whose run started last.
+    started_ticket: Option<u64>,
+    /// While [`Session::script_palette_run_waiting`] runs an event, the numbers of the events its
+    /// run takes inside it (`update()`).
+    taken_inline: Option<Vec<u64>>,
     /// The event the run that starts next handles ([`Session::script_palette_start`]).
     pub(crate) starting: Option<Queued>,
 }
@@ -187,15 +197,19 @@ impl Palettes {
             0
         };
         let at = self.waiting.iter_mut().skip(after).rev().find(|q| q.palette == id && same_place(q, &event, element));
+        let ticket = self.last_ticket.wrapping_add(1);
         if let Some(slot) = at.filter(|q| q.scope.same(&scope)) {
             slot.event = event;
             slot.list = list;
+            slot.ticket = ticket;
+            self.last_ticket = ticket;
             return Ok(Waiting::Merged);
         }
         if self.waiting.len() >= MAX_WAITING {
             return Err(format!("{MAX_WAITING} script palette events already wait; this one was not kept"));
         }
-        self.waiting.push_back(Queued { palette: id, event, element, list, grants: None, scope });
+        self.waiting.push_back(Queued { palette: id, event, element, list, grants: None, scope, ticket });
+        self.last_ticket = ticket;
         Ok(Waiting::Added)
     }
 
@@ -253,7 +267,11 @@ impl Palettes {
     /// The oldest waiting event for a palette of the engine `engine`, which a palette's `update()`
     /// in a run of that engine takes and hands to the palette at once ([`Palettes::next_of`]).
     pub(crate) fn take_for(&mut self, engine: &str) -> Option<Queued> {
-        self.next_of(engine).map(|(_, q)| q)
+        let q = self.next_of(engine).map(|(_, q)| q)?;
+        if let Some(taken) = self.taken_inline.as_mut() {
+            taken.push(q.ticket);
+        }
+        Some(q)
     }
 
     /// Whether an event waits for a palette of the engine `engine`, which [`Palettes::take_for`]
@@ -383,10 +401,19 @@ impl Session {
     }
 
     /// Whether [`Session::script_palette_start`] can start a waiting event's run now: an event
-    /// waits, no run is going, and no undo group is open, which a run cannot start in. A drag in
-    /// progress is not counted, since starting the run settles it.
+    /// waits, no run is going, and no undo group is open, which a run cannot start in, nor a drag
+    /// in a document other than the active one. A drag in the active document is not counted,
+    /// since starting the run settles it.
     pub fn script_palette_can_start(&self) -> bool {
-        !self.script_palettes.waiting.is_empty() && !self.script_running() && !self.undo_group_open()
+        !self.script_palettes.waiting.is_empty() && !self.script_running() && !self.palette_run_blocked()
+    }
+
+    /// Whether an open edit keeps a palette event's run from starting: an undo group, the
+    /// session's or a document's, or a drag in a document other than the active one (starting the
+    /// run settles a drag in the active one).
+    pub(crate) fn palette_run_blocked(&self) -> bool {
+        let active = self.active().map(|d| d.uid);
+        self.undo_group_open() || self.docs.iter().any(|d| d.interaction.is_some() && Some(d.uid) != active)
     }
 
     /// Whether an undo group is open, the session's or a document's, which a run cannot start in.
@@ -410,6 +437,7 @@ impl Session {
             return None;
         }
         let (palette, mut queued) = self.script_palettes.next()?;
+        self.script_palettes.started_ticket = Some(queued.ticket);
         queued.grants = Some(palette.grants.clone());
         let title = palette.dialog.title();
         let name = if title.is_empty() { "palette".to_string() } else { super::dialogs::cut_to(title, super::dialogs::MAX_TITLE_BYTES).to_string() };
@@ -442,15 +470,29 @@ impl Session {
     }
 
     /// `script.palette.event` with no run going and nobody to ask: runs the waiting events in turn,
-    /// the one just given last. → that one's report. An event whose run could not begin, for
-    /// example because the recovery copies could not be saved, ends this with its error, and the
-    /// events after it keep waiting.
+    /// in their order in line. → the report of the event just given, wherever it waited, or an
+    /// error when it was dropped without a run. An event whose run could not begin, for example
+    /// because the recovery copies could not be saved, ends this, and the events after it keep
+    /// waiting: with its error, or with the given event's result when that one has run.
     pub(crate) fn script_palette_run_waiting(&mut self) -> Result<Value> {
-        let mut last = Err(EngineError::Other("no script palette event waits".into()));
+        let want = self.script_palettes.last_ticket;
+        let mut mine = None;
         while let Some(started) = self.script_palette_start() {
-            started?;
-            last = self.script_run_to_end();
+            // A later event whose run cannot begin leaves the given event's result as it is.
+            if let Err(e) = started {
+                return mine.unwrap_or(Err(e));
+            }
+            self.script_palettes.taken_inline = Some(Vec::new());
+            let r = self.script_run_to_end();
+            // A run of the same engine can take the event while it runs (`update()`): its report
+            // is then the event's.
+            let inline = self.script_palettes.taken_inline.take().is_some_and(|t| t.contains(&want));
+            if mine.is_none() && (self.script_palettes.started_ticket == Some(want) || inline) {
+                mine = Some(r);
+            }
         }
-        last
+        mine.unwrap_or_else(|| {
+            Err(EngineError::Other("the script palette event was dropped without a run: its palette or control can no longer take it".into()))
+        })
     }
 }
