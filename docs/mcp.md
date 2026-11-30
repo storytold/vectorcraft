@@ -15729,7 +15729,8 @@ as an unfilled path does), `pickColorFrom` (`swatches`, the default: a merged sh
 the Left and Right arrow keys without Shift, Alt or Cmd/Ctrl step the current fill through the document's color
 swatches; `artwork`: a merged shape takes the appearance, opacity and blending mode of the front-most selected object
 under the drag's first point, else of the one under its last point, else of the front-most selected object; a
-`pickColorFrom` saved with the preferences is kept, and preferences saved without one take `swatches`), `cursorSwatchPreview` (off; with `swatches`, chips above the
+`pickColorFrom` saved with the preferences is kept, except that preferences saved by an earlier version, without
+`toolSettingsVersion`, read a saved `artwork` as `swatches` once; preferences saved without one take `swatches`), `cursorSwatchPreview` (off; with `swatches`, chips above the
 pointer show the current fill and the swatches before and after it), `selection` (`freeform`, the default, or
 `straightLine`: a drag touches what the line from its first point to the pointer crosses), `highlightFill` (on by
 default; when it is off, merge mode shades no regions), `gapDetection` (off) with `gapLength` (pt, 0 to 72; 3), `clickStrokeSplitsPath` (In Merge Mode,

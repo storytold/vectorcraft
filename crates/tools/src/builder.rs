@@ -70,7 +70,8 @@ pub struct ShapeBuilderOptions {
     /// fills the new shape with the current fill, and the Left and Right arrow keys step the current
     /// fill through the document's color swatches. With Artwork, the shape takes the look of the
     /// object where the drag starts, else of the one where it ends, else of the front-most selected
-    /// object. A saved `pickColorFrom` is kept; preferences without one take Color Swatches.
+    /// object. A saved `pickColorFrom` is kept, except that preferences saved by an earlier version
+    /// read a saved Artwork as Color Swatches once; preferences without one take Color Swatches.
     pub swatches: bool,
     /// Cursor Swatch Preview (`cursorSwatchPreview`, off): with Color Swatches, the current fill
     /// and the swatches before and after it show as chips above the pointer while no drag is on.
