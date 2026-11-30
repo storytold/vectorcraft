@@ -2750,7 +2750,8 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   have; a document's `saveAs`, `exportFile` or `exportVariables` counts too, and so does `SaveOptions.SAVECHANGES`
   wherever the script reads it, since `close` given it saves the document to its file, and `print` called on
   `app.activeDocument`, `app.documents[i]`, `documents.add()`, `documents.getByName()` or `app.open()`, or on a
-  variable that holds one of them), `filesOpened` (files opened in other apps), `network`,
+  variable that holds one of them, with each member name after a dot or as a string in brackets
+  (`app['activeDocument']['print'](o)`)), `filesOpened` (files opened in other apps), `network`,
   `nativeCode`, `otherApps` (messages to other apps), `environment` (environment variables), `unseenCode` (`eval`,
   `new Function` and `$.evalFile`) and `preferences` (the reference app's preferences changed).
 - `problems` lists what would stop the script loading as written (strings, comments, regular expressions,

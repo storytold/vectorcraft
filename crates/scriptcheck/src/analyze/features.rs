@@ -308,11 +308,15 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     }
 
     /// Whether this `(` calls a document's `print`: the document-model member chain the `(` has just
-    /// set aside until its `)` is one of [`catalog::DOM_DOCUMENTS`] followed by `called`, the method
-    /// as the chain writes it (`.print()`, or `[]()` when brackets name it).
-    fn document_print(&self, called: &str) -> bool {
+    /// set aside until its `)` is one of [`catalog::DOM_DOCUMENTS`] followed by `.print()`, read as
+    /// the document model reads the chain ([`super::Chain::dom`]), so a member name in brackets
+    /// counts as one after a dot.
+    fn document_print(&self) -> bool {
         let chain = self.suspended.last().filter(|c| c.wait.saturating_add(1) == self.depth());
-        chain.and_then(|c| c.path.strip_suffix(called)).is_some_and(|receiver| catalog::DOM_DOCUMENTS.contains(&receiver))
+        chain
+            .and_then(|c| c.dom.as_deref())
+            .and_then(|dom| dom.strip_suffix(".print()"))
+            .is_some_and(|receiver| catalog::DOM_DOCUMENTS.contains(&receiver))
     }
 
     /// `(` after a name: a call.
@@ -324,7 +328,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             && let Some(name) = h1.filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 32))
         {
             if (catalog::DOM_FILE_WRITES.contains(&name.as_str()) && !Self::defines(self.index_receiver, &name))
-                || (name == catalog::DOM_PRINT && self.document_print("[]()"))
+                || (name == catalog::DOM_PRINT && self.document_print())
             {
                 self.acc.feature(FeatureId::FileWrite, line);
                 self.acc.outside(OutsideId::FilesWritten, line, None);
@@ -333,7 +337,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             if name == catalog::OPEN
                 && word(h3, "app")
                 && !self.shadowed[0]
-                && self.suspended.last().is_some_and(|c| c.wait.saturating_add(1) == self.depth() && c.path == "app[]()")
+                && self.suspended.last().is_some_and(|c| c.wait.saturating_add(1) == self.depth() && c.dom.as_deref() == Some("app.open()"))
             {
                 self.acc.feature(FeatureId::FileRead, line);
                 return;
@@ -363,7 +367,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 self.acc.feature(FeatureId::FileRead, line);
             } else if (file && catalog::FILE_WRITES.contains(&n))
                 || (catalog::DOM_FILE_WRITES.contains(&n) && !Self::defines(self.writer_bits(h2, h3, Some(t.start)), n))
-                || (n == catalog::DOM_PRINT && self.document_print(".print()"))
+                || (n == catalog::DOM_PRINT && self.document_print())
             {
                 self.acc.feature(FeatureId::FileWrite, line);
                 self.acc.outside(OutsideId::FilesWritten, line, None);

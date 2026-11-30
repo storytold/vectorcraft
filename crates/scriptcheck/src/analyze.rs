@@ -51,6 +51,7 @@ pub(crate) struct IncludeRef {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Known {
     pub bound: HashMap<String, String>,
+    pub bound_dom: HashMap<String, String>,
     pub files: HashSet<String>,
     pub folders: HashSet<String>,
     /// A file gives names values the analysis doesn't read ([`Declared::unsure`]): no object counts
@@ -59,10 +60,11 @@ pub(crate) struct Known {
 }
 
 impl Known {
-    /// The names known, a name that may hold a File object counting twice: a Folder that becomes a
-    /// possible File object ([`Known::add`]) changes it too.
+    /// The names known, a chain's document-model form counting as one more and a name that may hold
+    /// a File object counting twice: a Folder that becomes a possible File object ([`Known::add`])
+    /// changes it too.
     pub fn len(&self) -> usize {
-        self.bound.len() + self.files.len().saturating_mul(2).saturating_sub(self.folders.len()) + usize::from(self.unsure)
+        self.bound.len() + self.bound_dom.len() + self.files.len().saturating_mul(2).saturating_sub(self.folders.len()) + usize::from(self.unsure)
     }
 
     /// No variable holds a member chain or a File or Folder object. [`Known::unsure`] may be set.
@@ -76,8 +78,13 @@ impl Known {
     pub fn add(&mut self, other: Known, entries: usize) {
         self.unsure |= other.unsure;
         for (name, chain) in other.bound {
-            if self.bound.len() < entries || self.bound.contains_key(&name) {
-                self.bound.entry(name).or_insert(chain);
+            if self.bound.len() < entries
+                && let std::collections::hash_map::Entry::Vacant(entry) = self.bound.entry(name.clone())
+            {
+                if let Some(dom) = other.bound_dom.get(&name) {
+                    self.bound_dom.insert(name, dom.clone());
+                }
+                entry.insert(chain);
             }
         }
         for name in other.files {
@@ -339,7 +346,7 @@ impl ObjectValue {
 /// What a value the check follows holds: a member chain, or a File or Folder object (`folder` when it
 /// is a Folder object whatever the path names: [`Operand::file_step`]).
 enum Held {
-    Chain(String),
+    Chain { path: String, dom: Option<String> },
     File { folder: bool },
 }
 
@@ -473,12 +480,22 @@ struct Chain {
     assign: Option<String>,
     /// The grouped value ([`Group::id`]) whose operand starts with the chain.
     group: Option<usize>,
+    /// The chain as the document model reads it, for telling which method is called on what: as
+    /// `path`, without the echo limit, but with a string literal in brackets that names a member
+    /// written as that member (`app['activeDocument']` is `app.activeDocument`). `None` once it
+    /// passes [`DOM_KEY_MAX`] characters.
+    dom: Option<String>,
 }
+
+/// The most characters [`Chain::dom`] holds.
+const DOM_KEY_MAX: usize = 256;
 
 impl Chain {
     fn new(root: String, bare: bool, line: usize) -> Self {
         let (chars, cut) = (root.chars().count(), root.ends_with('…'));
+        let dom = (!cut && chars <= DOM_KEY_MAX).then(|| root.clone());
         Chain {
+            dom,
             path: root,
             chars,
             cut,
@@ -510,10 +527,23 @@ impl Chain {
         }
     }
 
+    /// Adds `s` to [`Chain::dom`], which ends when it would pass [`DOM_KEY_MAX`] characters.
+    fn append_dom(&mut self, s: &str) {
+        if let Some(dom) = &mut self.dom {
+            if dom.chars().count() + s.chars().count() > DOM_KEY_MAX {
+                self.dom = None;
+            } else {
+                dom.push_str(s);
+            }
+        }
+    }
+
     fn member(&mut self, name: &str, cap: usize) {
         self.segments += 1;
         self.append(".", cap);
         self.append(name, cap);
+        self.append_dom(".");
+        self.append_dom(name);
         self.last_change = name.starts_with("set") || name.starts_with("remove");
     }
 
@@ -522,6 +552,28 @@ impl Chain {
         self.change_call |= call && self.last_change;
         self.last_change = false;
         self.append(if call { "()" } else { "[]" }, cap);
+        self.append_dom(if call { "()" } else { "[]" });
+    }
+
+    /// The index `[]` just closed held only the string literal `name`, read whole. When `name` is
+    /// an identifier and the index is not one of a collection (`documents['Draft']` looks a
+    /// document up by its name), [`Chain::dom`] reads `.name` there, as a member reached with a
+    /// dot does. The shown `path` keeps `[]`.
+    fn named_index(&mut self, name: &str) {
+        let mut chars = name.chars();
+        let identifier = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+        let Some(dom) = &mut self.dom else { return };
+        let Some(before) = dom.strip_suffix("[]") else { return };
+        let collection = before.rsplit('.').next().unwrap_or(before);
+        let lookup = !catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name)
+            && catalog::DOM_COLLECTIONS.iter().any(|(c, members)| collection == *c && !members.contains(&name));
+        if !identifier || lookup {
+            return;
+        }
+        dom.truncate(before.len());
+        self.append_dom(".");
+        self.append_dom(name);
     }
 }
 
@@ -554,6 +606,8 @@ struct Catch {
 struct Saved {
     /// The member chain assigned to it.
     chain: Option<String>,
+    /// The document-model form of the saved chain when it differs from the shown path.
+    dom: Option<String>,
     /// It held a File or Folder object.
     file: bool,
     /// It held a Folder object.
@@ -633,6 +687,9 @@ struct Analyzer<'s, 'a, 'l> {
     shadowed: [bool; 4],
     /// Variables assigned from a member chain, and the chain.
     bound: HashMap<String, String>,
+    /// For a variable in `bound`, the chain as the document model reads it ([`Chain::dom`]) when it
+    /// differs from the chain shown.
+    bound_dom: HashMap<String, String>,
     /// Variables holding a File or Folder object.
     files: HashSet<String>,
     /// The variables in `files` holding a Folder object whatever the path names ([`Held::File`]).
@@ -733,6 +790,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             suspend: false,
             shadowed: [false; 4],
             bound: known.bound.clone(),
+            bound_dom: known.bound_dom.clone(),
             files: known.files.clone(),
             folders: known.folders.clone(),
             // A variable of the same name as a property a member assignment writes may be that
@@ -900,7 +958,11 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         } else {
             return false;
         };
-        self.active = Some(Chain::new(root, bare, t.line));
+        let mut c = Chain::new(root, bare, t.line);
+        if let Some(dom) = self.bound_dom.get(t.text).filter(|_| self.bound.contains_key(t.text)) {
+            c.dom = Some(dom.clone());
+        }
+        self.active = Some(c);
         true
     }
 
@@ -938,23 +1000,28 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             && g.id == id
             && matches!(g.operand, Operand::Chain)
         {
-            g.operand = Operand::Done(Held::Chain(c.path.clone()));
+            g.operand = Operand::Done(Held::Chain { path: c.path.clone(), dom: c.dom.clone() });
         }
         if let Some(name) = c.assign {
             let ends = ending.is_none_or(ends_value);
             if ends && !key {
-                self.bind(name, c.path);
+                self.bind(name, c.path, c.dom);
             } else {
                 self.unbind(&name);
             }
         }
     }
 
-    fn bind(&mut self, name: String, path: String) {
+    /// `name` holds the chain `path`, which the document model reads as `dom` when that differs.
+    fn bind(&mut self, name: String, path: String, dom: Option<String>) {
         self.files.remove(&name);
         self.folders.remove(&name);
         self.writers.remove(&name);
+        self.bound_dom.remove(&name);
         if self.bound.contains_key(&name) || self.acc.room(self.bound.len()) {
+            if let Some(dom) = dom.filter(|d| *d != path) {
+                self.bound_dom.insert(name.clone(), dom);
+            }
             self.bound.insert(name, path);
         }
     }
@@ -962,6 +1029,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// `name` holds a File or Folder object (`folder` for a Folder object whatever the path names).
     fn hold_file(&mut self, name: String, folder: bool) {
         self.bound.remove(&name);
+        self.bound_dom.remove(&name);
         self.folders.remove(&name);
         self.writers.remove(&name);
         if !folder && !self.maybe_files.contains(&name) {
@@ -1081,6 +1149,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         let shadowed = catalog::DOM_ROOTS.iter().position(|r| *r == name).and_then(|i| self.shadowed.get(i).copied());
         Saved {
             chain: self.bound.get(name).cloned(),
+            dom: self.bound_dom.get(name).cloned(),
             file: self.files.contains(name),
             folder: self.folders.contains(name),
             maybe_file: self.maybe_files.contains(name),
@@ -1094,8 +1163,12 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// `name` holds `saved` again.
     fn restore(&mut self, name: String, saved: Saved) {
         self.acc.steps = self.acc.steps.saturating_add(1);
+        self.bound_dom.remove(&name);
         match saved.chain {
             Some(chain) => {
+                if let Some(dom) = saved.dom {
+                    self.bound_dom.insert(name.clone(), dom);
+                }
                 self.bound.insert(name.clone(), chain);
             }
             None => {
@@ -1177,6 +1250,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     fn empty(&mut self, name: &str) {
         self.make_own(name);
         self.bound.remove(name);
+        self.bound_dom.remove(name);
         self.files.remove(name);
         self.folders.remove(name);
         self.writers.remove(name);
@@ -1262,6 +1336,19 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                     }
                     if self.suspended.last().is_some_and(|c| c.wait == self.depth()) {
                         self.active = self.suspended.pop();
+                        // `app['activeDocument']` reads as `app.activeDocument` in the chain's
+                        // `dom`. A key longer than `DOM_KEY_MAX` characters is not read whole.
+                        if t.text == "]"
+                            && is(self.h[1], "[")
+                            && let Some(s) = self.h[0].filter(|s| s.kind == T::Str)
+                        {
+                            let name = unquote(s.text, DOM_KEY_MAX + 1);
+                            if name.chars().count() <= DOM_KEY_MAX
+                                && let Some(c) = self.active.as_mut()
+                            {
+                                c.named_index(&name);
+                            }
+                        }
                     }
                     self.close_scopes();
                     let grouped = self.close_parens(t);
@@ -1367,6 +1454,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         let Some(c) = self.catches.get_mut(i) else { return };
         let empty = Saved {
             chain: None,
+            dom: None,
             file: false,
             folder: false,
             maybe_file: false,
@@ -1711,7 +1799,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     fn settle(&mut self, g: Group, ends: bool) {
         let complete = (g.closed || g.bare) && ends;
         match g.operand {
-            Operand::Done(Held::Chain(path)) if complete => self.bind(g.name, path),
+            Operand::Done(Held::Chain { path, dom }) if complete => self.bind(g.name, path, dom),
             Operand::Done(Held::File { folder }) | Operand::FileName { new: true, folder } if complete => self.hold_file(g.name, folder),
             _ => self.unbind(&g.name),
         }
@@ -1799,7 +1887,13 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
         // A variable that any assignment gave a value that may be a File object leaves as one.
         let folders = self.folders.iter().filter(|name| self.folder(name)).cloned().collect();
-        let known = Known { bound: std::mem::take(&mut self.bound), files: std::mem::take(&mut self.files), folders, unsure: self.unsure };
+        let known = Known {
+            bound: std::mem::take(&mut self.bound),
+            bound_dom: std::mem::take(&mut self.bound_dom),
+            files: std::mem::take(&mut self.files),
+            folders,
+            unsure: self.unsure,
+        };
         (std::mem::take(&mut self.includes), module, known)
     }
 }

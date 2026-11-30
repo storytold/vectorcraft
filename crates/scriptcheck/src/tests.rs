@@ -674,6 +674,58 @@ fn print_writes_a_file() {
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", lines)]);
 }
 
+/// A document reached with its member names in brackets prints to a file as one reached with dots
+/// does, and so does one a collection looks up by its name; a bracketed name that is not a
+/// document's member, and a computed one, do not. The report still shows the chains as written.
+#[test]
+fn print_on_bracketed_document_chains_writes_a_file() {
+    let r = report(concat!(
+        "var o = new PrintOptions(); o.jobOptions.file = new File(p);\n",
+        "app['activeDocument'].print(o);\n",
+        "app[\"activeDocument\"][\"print\"](o);\n",
+        "app[\"documents\"][0].print(o);\n",
+        "app.documents['Draft'].print(o);\n",
+        "app['preferences'].print(o);\n",
+        "app[key].print(o);\n",
+        "app['open'](new File(p));\n",
+        "var d = app['activeDocument']; d.print(o);\n",
+        "app.documents['getByName']('Draft').print(o);\n",
+        "app['documents']['length'].print(o);\n",
+        "var grouped = (app['activeDocument']); grouped.print(o);\n",
+        "var scoped = app['activeDocument']; function f(scoped) {} scoped.print(o);\n",
+        "var caught = app['activeDocument']; try {} catch (caught) {} caught.print(o);\n",
+        "function later() { future.print(o); } var future = app['activeDocument'];\n",
+        "app.documents['removeAll'].print(o);\n",
+        "app['documents']['remove'].print(o);\n",
+        "app.documents['addDocumentNoUI']('Print').print(o);\n",
+        "app.documents['index'](0).print(o);\n",
+        "app.documents['parent'].print(o); app.documents['typename'].print(o);\n",
+        "app['documents']['toString'].print(o);\n",
+    ));
+    let lines = &[2, 3, 4, 5, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19][..];
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(lines));
+    assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", lines)]);
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[8][..]));
+    assert!(r.members.iter().any(|m| m.name == "app[].print()"));
+    assert!(r.members.iter().all(|m| m.name != "app.activeDocument.print()"));
+}
+
+/// A bracketed document chain keeps its document-model form across scans and included files.
+#[test]
+fn print_on_bracketed_document_chains_in_included_files_writes_a_file() {
+    for order in [["doc.jsxinc", "alias.jsxinc"], ["alias.jsxinc", "doc.jsxinc"]] {
+        let mut m = mem(&[("doc.jsxinc", "var doc = app['activeDocument'];\n"), ("alias.jsxinc", "var alias = doc;\n")]);
+        let main = format!("#include '{}'\n#include '{}'\ndoc.print(o);\nalias.print(o);\n", order[0], order[1]);
+        let r = check("main.jsx", main.as_bytes(), Some(&mut m), &Limits::default());
+        let lines = &[3, 4][..];
+        assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(lines), "{order:?}");
+        assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", lines)], "{order:?}");
+        let mut members: Vec<&str> = r.members.iter().map(|m| m.name.as_str()).collect();
+        members.sort_unstable();
+        assert_eq!(members, ["app[]", "app[].print()"], "{order:?}");
+    }
+}
+
 /// `saveAs` and `exportFile` called on an object literal of the script's own that defines them write
 /// nothing, with `.` or in brackets. On a document, on a variable the check does not follow, on one
 /// assigned something else since, and for a method the literal does not define, they write the file.
