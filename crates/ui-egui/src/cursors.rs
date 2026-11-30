@@ -89,6 +89,7 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::DirectAnchorSelected => tool("cursor-direct-anchor-selected", TIP, None),
         Cursor::ReshapeSegment => tool("cursor-reshape-segment", TIP, None),
         Cursor::GroupSelection => badged(CursorBadge::Add),
+        Cursor::SelectionMove => badged(CursorBadge::Move),
         Cursor::SelectionCopy => badged(CursorBadge::Copy),
         Cursor::Move => system(CursorIcon::Move),
         Cursor::Crosshair => PaintedCursor::Crosshair.into(),
@@ -195,7 +196,7 @@ pub(crate) fn request_busy(app: &crate::VectorcraftApp, ctx: &egui::Context) {
 
 /// Every cursor with a look: its own, or the one it borrows.
 #[cfg(test)]
-const GLYPHS: [Cursor; 99] = [
+const GLYPHS: [Cursor; 100] = [
     Cursor::Hand,
     Cursor::HandGrab,
     Cursor::ZoomIn,
@@ -207,6 +208,7 @@ const GLYPHS: [Cursor; 99] = [
     Cursor::ReshapeSegment,
     Cursor::GroupSelection,
     Cursor::SelectionCopy,
+    Cursor::SelectionMove,
     Cursor::Move,
     Cursor::Crosshair,
     Cursor::ResizeH,
