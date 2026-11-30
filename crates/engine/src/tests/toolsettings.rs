@@ -698,3 +698,28 @@ fn a_parametric_shape_kind_and_its_values_set_together() {
         assert_eq!(s.tool_options_of("parametricShape")["kind"], json!("star"), "a refused call sets nothing");
     }
 }
+
+/// The Shape Builder picks colors from the color swatches by default: a fresh session, and saved
+/// preferences that hold other Shape Builder options but no `pickColorFrom`, give `swatches`. A
+/// saved `artwork` (or `swatches`) is kept.
+#[test]
+fn shape_builder_pick_color_from_defaults_to_swatches_and_keeps_a_saved_choice() {
+    let mut s = session();
+    select(&mut s, "shapeBuilder");
+    assert_eq!(s.tool_options()["pickColorFrom"], json!("swatches"), "a fresh session");
+    for (saved, want) in [
+        (json!({"highlightFill": false}), "swatches"),
+        (json!({"pickColorFrom": "artwork"}), "artwork"),
+        (json!({"pickColorFrom": "swatches"}), "swatches"),
+    ] {
+        let mut prefs = s.prefs.clone();
+        prefs.tool_settings.insert("shapeBuilder".into(), saved.as_object().unwrap().clone());
+        let saved_text = serde_json::to_string(&prefs).unwrap();
+        let mut next = session();
+        next.apply_prefs(serde_json::from_str(&saved_text).unwrap());
+        select(&mut next, "shapeBuilder");
+        assert_eq!(next.tool_options()["pickColorFrom"], json!(want), "saved {saved}");
+        select(&mut next, "selection");
+        assert_eq!(next.prefs.tool_settings["shapeBuilder"]["pickColorFrom"], json!(want), "stored again: {saved}");
+    }
+}
