@@ -1167,7 +1167,8 @@ fn snap_only_to_the_active_artboard_leaves_out_art_on_the_others() {
 
 /// Smart Guides › Snap Only Inside the Isolated Group (off by default): in an isolated group, a
 /// square dragged with its edges 2 pt from those of a square outside the group lines up with it;
-/// with the option on it doesn't, and it still lines up with a square inside the group.
+/// with the option on it doesn't, and it still lines up with a square inside the group. A corner
+/// of a rectangle drawn in the group is left out the same way.
 #[test]
 fn snap_only_inside_the_isolated_group_leaves_out_the_art_outside() {
     use vectorcraft_tools::PointerKind::{Down, Drag, Up};
@@ -1190,9 +1191,22 @@ fn snap_only_inside_the_isolated_group_leaves_out_the_art_outside() {
         s.execute("edit.undo", &json!({})).unwrap();
         at.1
     };
+    // A rectangle drawn from (200, 112) in the group: where its top lands.
+    let draw = |s: &mut Session| {
+        s.select_tool("rectangle", v).unwrap();
+        gesture(s, v, &[(Down, 200.0, 112.0), (Drag, 220.0, 150.0), (Drag, 240.0, 180.0), (Up, 240.0, 180.0)]);
+        let id = *s.doc().unwrap().selection.objects.first().unwrap();
+        let top = top_left(s, id).1;
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+        s.select_tool("selection", v).unwrap();
+        top
+    };
     assert_eq!(drag(&mut s, 112.0), 110.0, "off by default: lined up with the square outside");
+    assert_eq!(draw(&mut s), 110.0, "off by default: drawn in line with it");
     set_pref(&mut s, "snapIsolatedGroupOnly", json!(true));
     assert_eq!(drag(&mut s, 112.0), 112.0, "on: the square outside gives no guide");
+    assert_eq!(draw(&mut s), 112.0, "on: nor to a drawn point");
     assert_eq!(drag(&mut s, 322.0), 320.0, "on: the square inside still does");
 }
 
