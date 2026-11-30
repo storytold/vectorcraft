@@ -1313,6 +1313,8 @@ fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
         assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
     }
     assert!(failure(&mut s, "app.activeDocument.layers = 1;").contains("Document.layers is not available yet"));
+    let e = failure(&mut s, "app.documents.addDocumentNoUI('Print');");
+    assert!(e.contains("Documents.addDocumentNoUI is not available yet"), "{e}");
     // A deleted item or an earlier run's document is stale first.
     let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.isIsolated;");
     assert!(e.contains("Stale page item"), "{e}");
@@ -1380,6 +1382,10 @@ fn a_document_preset_is_an_instance_of_its_class() {
     let mut s = Session::new();
     let out = log(&mut s, "var p = new DocumentPreset(); vc.log(p instanceof DocumentPreset); vc.log(p.typename); vc.log(p.width);");
     assert_eq!(out, vec![json!(true), json!("DocumentPreset"), json!(612)]);
+    // A named engine keeps the preset, but in a later run its type name throws, as its settings do.
+    run(&mut s, "#targetengine keep\nvar held = new DocumentPreset();").unwrap();
+    let e = failure(&mut s, "#targetengine keep\nheld.typename;");
+    assert!(e.contains("this is not a DocumentPreset"), "{e}");
 }
 
 /// The values the presets hold count against the run's heap, a value assigned again in place of

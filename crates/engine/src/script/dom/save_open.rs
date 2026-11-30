@@ -596,6 +596,12 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
             p.insert("options".into(), Value::Object(q));
         }
     }
+    // The path the script names decides the format, as it does for `file.saveAs`: its extension,
+    // else the document's own format. A link at that path does not change it.
+    if !p.contains_key("format") {
+        let own = super::with_doc(h, doc, |_, st| st.format);
+        p.insert("format".into(), json!(crate::cmd::fileio::format_for_name(path).map_or(own, |f| f.id)));
+    }
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
     p.insert("path".into(), json!(plain(real)));
     exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "file.saveAs", &Value::Object(p))))?;

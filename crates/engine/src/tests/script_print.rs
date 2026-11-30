@@ -10,13 +10,36 @@ use crate::*;
 
 const DENIED: &str = "Script file access denied";
 
+/// A test's folder, removed when the test ends, a failed assertion included.
+struct Workspace(PathBuf);
+
+impl std::ops::Deref for Workspace {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Workspace {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A fresh folder for test `name`, by its real path, with `main` for the script.
-fn folder(name: &str) -> PathBuf {
+fn folder(name: &str) -> Workspace {
     let base = std::env::temp_dir().join(format!("vc-script-print-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
-    std::fs::canonicalize(&base).unwrap()
+    Workspace(std::fs::canonicalize(&base).unwrap())
 }
 
 /// A session whose scripts keep their data folders in `base/settings/Script Data`, with a
@@ -434,7 +457,33 @@ fn options_that_are_not_available_throw() {
         assert!(e.contains(part), "{case}: {e}");
     }
     assert!(!dir.join("x.pdf").exists(), "nothing printed");
+    // With Fit to Page on, the scale factors are not used, so a factor above 1000 does not stop the job.
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "{prefix} {file} var c = o.coordinateOptions; c.horizontalScale = 2000; c.verticalScale = 2000; c.fitToPage = true;\
+             app.activeDocument.print(o); vc.log(true);"
+        ),
+    );
+    assert_eq!(out, json!([true]));
+    assert!(dir.join("x.pdf").exists(), "the fitted job printed");
     let _ = std::fs::remove_dir_all(base);
+}
+
+/// A panic while `print` has the fence open for `file.print` closes it again for the next run.
+#[test]
+fn a_panic_while_printing_leaves_the_fence_closed() {
+    let base = folder("panic-unfenced");
+    let mut s = session(&base);
+    let print = "var o = new PrintOptions(); o.jobOptions.file = new File(Folder.userData.fsName + '/p.pdf'); app.activeDocument.print(o);";
+    crate::script::PANIC_WHILE_UNFENCED.with(|p| p.set(true));
+    let r = run(&mut s, &base, print);
+    crate::script::PANIC_WHILE_UNFENCED.with(|p| p.set(false));
+    let e = r.map(|r| panic!("the print ran: {r}")).unwrap_err().to_string();
+    assert!(e.contains("a command past the fence failed"), "the run ends at the panic: {e}");
+    let e = failure(&mut s, &base, "vc.run('file.print', {});");
+    assert!(e.contains("a script cannot run"), "{e}");
 }
 
 #[test]

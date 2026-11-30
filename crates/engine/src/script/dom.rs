@@ -1644,6 +1644,12 @@ fn check_preset_value(key: &str, value: &Data) -> std::result::Result<(), HostEr
     }
 }
 
+/// `DocumentPreset.typename`: throws for a preset from an earlier run, as its settings do.
+fn preset_typename(h: &Host, a: &[Data]) -> Answer {
+    preset_of(h, arg(a, 0)).ok_or_else(|| HostError::Type("this is not a DocumentPreset".into()))?;
+    Ok(text("DocumentPreset"))
+}
+
 /// The getter and setter of the `DocumentPreset` setting `key`: an unset one reads `undefined`. The
 /// setter checks the kind and size of a value ([`check_preset_value`]) and keeps the old value when
 /// it throws; `addDocument` checks the ranges.
@@ -2964,7 +2970,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
             new_preset(&h)
         });
         let mut members = vec![
-            ("typename".to_string(), typename_of("DocumentPreset"), typed("string")),
+            ("typename".to_string(), get(link, preset_typename), typed("string")),
             ("toString".to_string(), class_text("DocumentPreset"), returns("string", &[])),
         ];
         members.extend(PRESET_FIELDS.iter().map(|k| (k.to_string(), preset_field(link, k), typed(preset_type(k)))));
@@ -3004,7 +3010,10 @@ fn classes(link: &Link) -> Vec<HostClass> {
                     returns("Document", &[("startupPreset", "string"), ("presetSettings", "DocumentPreset"), ("showOptionsDialog", "boolean")]),
                 ),
                 ("toString", class_text("Documents"), returns("string", &[])),
-            ]),
+            ])
+            .into_iter()
+            .chain([later(l, "Documents", "addDocumentNoUI")])
+            .collect(),
             Some(function(l, docs_at)),
         ),
     ];

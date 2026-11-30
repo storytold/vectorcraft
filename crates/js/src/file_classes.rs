@@ -54,6 +54,10 @@ impl Interp {
     /// holds.
     pub(crate) fn write_file_ref(&mut self, path: &str) -> JsResult<Value> {
         let Some(proto) = self.files.as_ref().map(|c| c.file_proto) else { return Err(self.type_error("File is not available")) };
+        // The path's string is charged to the heap, as a string the host gives back is.
+        let bytes = string_bytes(path.encode_utf16().count());
+        self.reserve_heap(bytes)?;
+        self.heap.bytes = self.heap.bytes.saturating_add(bytes);
         instance(self, proto, Value::str(path))
     }
 }
@@ -1192,6 +1196,19 @@ mod xmp_run_tests {
         assert!(matches!(fields.get(&key("__vcXmpPacket")), Some(Value::Null)));
         assert!(matches!(fields.get(&key("__vcXmpPending")), Some(Value::Undefined)));
         assert!(matches!(fields.get(&key("__vcXmpPath")), Some(Value::String(path)) if path.to_rust_string() == "kept.xmp"));
+    }
+
+    #[test]
+    fn a_file_the_host_gives_back_charges_its_path_to_the_heap() {
+        let mut interp = Interp::new(crate::Options::default(), crate::Limits::default());
+        let host = interp.heap.alloc_object(Object::new(Class::Ordinary, None));
+        interp.files = Some(Classes { file_proto: host, folder_proto: host, host, current: Value::str("start"), run: 0.0 });
+        let path = format!("/{}", "p".repeat(100_000));
+        let before = interp.heap.bytes;
+        let file = interp.rooted(&[Value::Object(host)], |i| i.write_file_ref(&path)).unwrap();
+        assert!(matches!(file, Value::Object(_)));
+        let added = interp.heap.bytes - before;
+        assert!(added >= string_bytes(path.len()), "the path's {} bytes are charged: {added}", string_bytes(path.len()));
     }
 }
 

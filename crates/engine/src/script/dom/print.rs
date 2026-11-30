@@ -732,17 +732,20 @@ fn map_coordinate(h: &Host, slot: usize, job: &mut Job) -> std::result::Result<(
     let set = assigned(h, slot);
     let value = |name: &str| set.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
     let (hs, vs) = (value("horizontalScale").map(number_of), value("verticalScale").map(number_of));
-    for (name, n) in [("horizontalScale", hs), ("verticalScale", vs)] {
-        if n.is_some_and(|n| n > MAX_PRINT_SCALE) {
-            return Err(HostError::Error(format!("PrintCoordinateOptions.{name} above {MAX_PRINT_SCALE} is not available yet")));
-        }
-    }
     let tiling = value("tiling").map(|v| match member_of(v) {
         "TILEFULLPAGES" => "tileFull",
         "TILEIMAGEABLEAREAS" => "tileImageable",
         _ => "none",
     });
     let fit = value("fitToPage").map(flag);
+    // With Fit to Page on, the scale factors are not used, so only a job that uses them is limited.
+    if fit != Some(true) {
+        for (name, n) in [("horizontalScale", hs), ("verticalScale", vs)] {
+            if n.is_some_and(|n| n > MAX_PRINT_SCALE) {
+                return Err(HostError::Error(format!("PrintCoordinateOptions.{name} above {MAX_PRINT_SCALE} is not available yet")));
+            }
+        }
+    }
     let scaled = hs.is_some() || vs.is_some();
     let scaling = if fit == Some(true) {
         Some("fit")
@@ -1079,6 +1082,10 @@ const PRINT: &str = "file.print";
 /// checked its params: only `id` passes the fence, and only while `run` runs.
 fn unfenced<T>(h: &Host, id: &'static str, run: impl FnOnce() -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
     h.session.borrow_mut().script_unfenced = Some(id);
+    #[cfg(test)]
+    if crate::script::PANIC_WHILE_UNFENCED.with(std::cell::Cell::get) {
+        panic!("a command past the fence failed");
+    }
     let r = run();
     h.session.borrow_mut().script_unfenced = None;
     r
