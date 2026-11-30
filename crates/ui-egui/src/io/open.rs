@@ -233,13 +233,19 @@ fn open_request<'a>(purpose: &str, folder: Option<String>, filters: impl IntoIte
 
 /// Asks for a file to open with `request`; `then` gets its path. The web answers with the file's
 /// bytes, which open as File › Open opens them (the extension decides). A cancelled picker runs
-/// nothing. While it is open the reply is `{pending: "fileDialog"}`.
+/// nothing, and a picker that failed (the browser could not read the file) reports why. While it is
+/// open the reply is `{pending: "fileDialog"}`. While another file dialog is still open, which can
+/// be a window the system placed out of sight, the reply is an error saying so (#6160): a second
+/// picker would only wait behind the first.
 fn ask_open(
     app: &mut VectorcraftApp,
     request: PickRequest,
     owner: Owner,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    if app.file_dialog_open() {
+        return Err(file_asks::busy().into());
+    }
     Ok(file_asks::ask(app, request, owner, move |app, picked| match picked {
         Picked::Contents(files) => {
             for (name, bytes) in &files {
@@ -247,6 +253,7 @@ fn ask_open(
             }
             Ok(Value::Null)
         }
+        Picked::Failed(error) => Err(error),
         picked => match picked.first_path() {
             Some(path) => then(app, path.to_string_lossy().into_owned()),
             None => Err("cancelled".into()),
