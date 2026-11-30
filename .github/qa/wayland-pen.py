@@ -42,7 +42,7 @@ with connection, connection.makefile("rwb") as stream:
     extent = window["rect"]
     x = round(extent["x"] + (a + width/2)*extent["width"]/view["window"][0])
     y = round(extent["y"] + (b + height/2)*extent["height"]/view["window"][1])
-    subprocess.run(["swaymsg","seat","seat0","cursor","set",str(x),str(y)],check=True)
+    pointer_process = subprocess.Popen([os.environ["RUNNER_TEMP"]+"/test-pointer",str(x),str(y),"1600","1000"], stdin=subprocess.PIPE)
     time.sleep(1)
     for filename, extra in [("without",[]),("with",["-c"])]:
         subprocess.run(["grim",*extra,str(directory/(filename+".png"))],check=True)
@@ -53,4 +53,6 @@ with connection, connection.makefile("rwb") as stream:
     assert bounds, ("composited cursor missing", x, y, view["canvasRect"])
     pointer = shown.crop(area).crop(bounds)
     pointer.resize((pointer.width*8,pointer.height*8),Image.Resampling.NEAREST).save(directory/"nib.png")
+    pointer_process.stdin.close()
+    assert pointer_process.wait(timeout=5) == 0
     print("Composited cursor size:",pointer.size,"at",x,y, flush=True)

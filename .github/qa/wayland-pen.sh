@@ -12,5 +12,8 @@ export WAYLAND_DISPLAY="$(basename "$(find "$XDG_RUNTIME_DIR" -type s -name 'way
 dbus-update-activation-environment WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP
 export VECTORCRAFT_CONTROL_TOKEN="$(openssl rand -hex 32)"
 vectorcraft --control 48572 >/tmp/pen-qa/app.log 2>&1 &
-wlrctl pointer move 1 1
+curl -fsSL https://raw.githubusercontent.com/swaywm/wlr-protocols/master/unstable/wlr-virtual-pointer-unstable-v1.xml > "$RUNNER_TEMP/virtual-pointer.xml"
+wayland-scanner client-header "$RUNNER_TEMP/virtual-pointer.xml" "$RUNNER_TEMP/pointer.h"
+wayland-scanner private-code "$RUNNER_TEMP/virtual-pointer.xml" "$RUNNER_TEMP/pointer.c"
+cc -I"$RUNNER_TEMP" .github/qa/wayland-pointer.c "$RUNNER_TEMP/pointer.c" -lwayland-client -o "$RUNNER_TEMP/test-pointer"
 /usr/bin/python3 .github/qa/wayland-pen.py

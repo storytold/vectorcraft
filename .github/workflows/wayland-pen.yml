@@ -19,7 +19,7 @@ jobs:
           VERSION: 0.25.0
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y grim sway python3-pil wlrctl
+          sudo apt-get install -y grim sway python3-pil libwayland-dev libwayland-bin
           gh release download "v$VERSION" -p "*-linux-x86_64.deb" -D "$RUNNER_TEMP/bundle"
           sudo apt-get install -y "$RUNNER_TEMP"/bundle/*.deb
       - name: Capture Pen pointer on the canvas
