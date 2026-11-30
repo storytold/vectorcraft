@@ -2719,9 +2719,9 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
 
 - `needs` lists what the script needs from the app that runs it: `language` (the script language's own objects,
   syntax and directives, such as `$`, `alert`, `UnitValue`, `reflect`, the XML object and E4X, `#target` and
-  `#targetengine`), `dom` (the reference app's document model), `files`, `menuCommands`, `dialogs`, and `hostOnly`
-  (features only the reference app has: palettes, BridgeTalk, sockets, native code, XMP, operator overloading,
-  actions and `selectTool`).
+  `#targetengine`), `dom` (the reference app's document model, `app.selectTool` included), `files`, `menuCommands`,
+  `dialogs`, and `hostOnly` (features only the reference app has: palettes, BridgeTalk, sockets, native code, XMP,
+  operator overloading and actions).
 - `directives` lists the `#include`, `#includepath`, `#script`, `#strict`, `#target` and `#targetengine` lines,
   and `targets` splits each `#target` line's application specifier into `app`, `instance`, `version` and
   `locale`. A directive is read where it starts a line, written `#name` or `//@name`.
@@ -2932,7 +2932,7 @@ through `$`:
   describes: `app.documents`, `app.activeDocument` (assigning an open document makes it the active one),
   `app.selection` (assigning it sets the active document's selection), `app.coordinateSystem`,
   `app.redraw()`, `app.undo()`, `app.redo()`,
-  `app.getIsFileOpen(path)` and `app.executeMenuCommand(name)`. `app.redraw()` returns without changing
+  `app.getIsFileOpen(path)`, `app.selectTool(name)` and `app.executeMenuCommand(name)`. `app.redraw()` returns without changing
   anything. `app.undo()` and `app.redo()` run `edit.undo` and `edit.redo` in the active document and reach
   only the steps the run made; with no such step they change nothing, and with no document open they throw
   `No active document` (VectorCraft's own rules). After a run that succeeds, each document that was open
@@ -2954,7 +2954,13 @@ through `$`:
   assigning `activeDocument` or `selection` without `app.` assigns the application's member. A top-level
   `var selection = ...` does the same and does not make a variable of the script. An assignment to `documents`
   leaves its value unchanged. Outside strict mode the assignment is ignored, and in strict mode code
-  (`'use strict'`) or with `#strict on` it throws a `TypeError`. `app.documents`
+  (`'use strict'`) or with `#strict on` it throws a `TypeError`. `selectTool`
+  (https://community.adobe.com/questions-652/what-s-new-in-illustrator-scripting-cc2020-769942) takes a tool's id
+  (`pen`), its label (`Pen Tool`) or a tool name in the form that thread lists, returns `true`, and makes the tool it
+  names the current tool when the run ends without an error; the tool chosen last in a run is the one that counts,
+  and a run that fails leaves the tool as it was. A name no tool has throws `No tool is named "<name>"`, a name that
+  is not a string throws a `TypeError`, and a name of more than 4,096 bytes throws a `RangeError`. Which tool each
+  name in that thread chooses is VectorCraft's own reading; names with no VectorCraft tool throw. `app.documents`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Documents/) has `length`, `[i]`, `index(key)`, `getByName(name)`
   and `add(colorSpace?, width?, height?, numArtBoards?, artboardLayout?, artboardSpacing?, artboardRowsOrCols?)`,
   which runs `file.new` (`artboardRowsOrCols` is the number of rows for `GridByCol` and `RLGridByCol`, and of
