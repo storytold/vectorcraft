@@ -41,6 +41,33 @@ fn remember_doc(app: &VectorcraftApp, ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(doc_key(), uid));
 }
 
+/// Where the owner of the running pick is kept, as a hash of its key.
+fn owner_key() -> egui::Id {
+    egui::Id::unique("screen-color-owner")
+}
+
+fn owner_hash(owner: impl Hash) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    owner.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn remember_owner(ctx: &egui::Context, owner: impl Hash) {
+    let key = owner_hash(owner);
+    ctx.data_mut(|d| d.insert_temp(owner_key(), key));
+}
+
+/// Ends the running pick when `owner` started it, and drops a color `owner` has not taken yet; a
+/// pick another owner started keeps running. The next pass finishes a capture the cancel ends.
+pub(crate) fn cancel_for(app: &mut VectorcraftApp, ctx: &egui::Context, owner: impl Hash) {
+    let started_by = ctx.data(|d| d.get_temp::<u64>(owner_key()));
+    if app.screen_pick.busy() && started_by == Some(owner_hash(&owner)) {
+        app.screen_pick.cancel();
+        ctx.request_repaint();
+    }
+    let _ = app.screen_pick.take(owner);
+}
+
 /// The platform can capture the screen: the shell's capabilities say so and no capture has said it
 /// cannot. Without a window there is nothing to capture.
 pub fn available(app: &VectorcraftApp) -> bool {
@@ -65,6 +92,10 @@ pub fn start(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     if let Some(ctx) = app.ui_ctx.clone() {
         remember_doc(app, &ctx);
+        match picker {
+            Some(id) => remember_owner(&ctx, crate::dialogs::color_picker::owner(id)),
+            None => remember_owner(&ctx, if stroke { STROKE } else { FILL }),
+        }
     }
     match picker {
         Some(id) => app.screen_pick.start(crate::dialogs::color_picker::owner(id)),
@@ -78,6 +109,7 @@ pub fn start(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 pub(crate) fn hold(app: &mut VectorcraftApp, ctx: &egui::Context, owner: impl Hash, gesture: ScreenPickGesture) -> Option<Srgba> {
     if !app.screen_pick.busy() {
         remember_doc(app, ctx);
+        remember_owner(ctx, &owner);
     }
     app.screen_pick.hold(ctx, owner, gesture)
 }

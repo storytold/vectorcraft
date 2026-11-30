@@ -263,10 +263,12 @@ pub(crate) fn script_picker(app: &VectorcraftApp) -> Option<DialogId> {
     app.color_dialogs.pickers.iter().find(|o| matches!(o.target, Target::Script { .. })).map(|o| o.id)
 }
 
-/// Closes the script's Color Picker once the run no longer waits at it, and drops its answer.
+/// Closes the script's Color Picker once the run no longer waits at it, and drops its answer. A
+/// screen pick the picker started ends with it; a pick another owner started keeps running.
 pub(crate) fn forget_script(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(id) = script_picker(app) else { return };
     app.color_dialogs.pickers.retain(|o| o.id != id);
+    screen_color::cancel_for(app, ctx, owner(id));
     if let Some(dialogs) = app.dialogs() {
         dialogs.with(|h| {
             h.cancel_by_id(ctx, id);
@@ -316,6 +318,7 @@ fn settle(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &craft::ui::sh
         })
     });
     let Some((current, gesture)) = live else {
+        screen_color::cancel_for(app, ctx, owner(open.id));
         let result = dialogs.with(|h| h.take_by_id::<ColorPickerDialog>(open.id));
         finish(app, dialogs, open, result);
         return false;

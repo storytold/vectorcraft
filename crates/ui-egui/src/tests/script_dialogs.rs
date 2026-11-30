@@ -352,6 +352,8 @@ fn answer_picker(app: &mut VectorcraftApp, ok: bool) {
 #[test]
 fn the_color_picker_waits_and_answers_the_run() {
     let mut app = app();
+    // A selected object, which a picker that previews would paint.
+    app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap();
     let gray = "var g = new GrayColor(); g.gray = 40;";
     start(
         &mut app,
@@ -364,7 +366,10 @@ fn the_color_picker_waits_and_answers_the_run() {
     assert!(!is_open::<ScriptNotice>(&app), "the picker opens in place of a notice");
     set(&app, color_picker::SCRIPT_KEY, "color", json!("#00ff00")).unwrap();
     let ctx = app.ui_ctx.clone().unwrap();
+    app.ui.status.clear();
     color_picker::pump(&mut app, &ctx);
+    // A preview would begin an edit, which the running script refuses with a status message.
+    assert_eq!(app.ui.status, "", "the picker starts no preview");
     assert_ne!(crate::panels::current_paints(&app).0.color().map(|c| c.to_hex()).as_deref(), Some("#00ff00"), "the selection shows no preview");
     answer_picker(&mut app, true);
     assert!(until_picker(&mut app), "the next call opens the picker again");
@@ -419,6 +424,29 @@ fn stopping_or_quitting_the_run_closes_its_color_picker() {
     assert!(!app.session.script_running());
     assert!(!picker_open(&app), "no picker is left for the abandoned run");
     assert_eq!(objects(&app), 0);
+}
+
+#[test]
+fn stopping_the_run_ends_only_the_screen_pick_its_color_picker_started() {
+    use craft::color_ui::ui::ScreenPickGesture;
+    let source = "var c = new RGBColor(); app.showColorPicker(c);";
+    for own in [true, false] {
+        let mut app = app();
+        start(&mut app, source);
+        assert!(until_picker(&mut app));
+        let ctx = app.ui_ctx.clone().unwrap();
+        let id = color_picker::script_picker(&app).unwrap();
+        let started = if own {
+            crate::screen_color::hold(&mut app, &ctx, color_picker::owner(id), ScreenPickGesture::Clicked)
+        } else {
+            crate::screen_color::hold(&mut app, &ctx, "fill", ScreenPickGesture::Clicked)
+        };
+        assert_eq!(started, None);
+        assert!(app.screen_pick.busy());
+        assert_eq!(app.run("script.stop", json!({})).unwrap()["stopped"], true);
+        assert!(!until_picker(&mut app));
+        assert_eq!(app.screen_pick.busy(), !own, "own pick {own}: only the picker's own pick ends with it");
+    }
 }
 
 #[test]
