@@ -291,8 +291,9 @@ fn can_merge_live_paint(app: &VectorcraftApp) -> bool {
     })
 }
 
-/// Whether the selection uses more than one colour (`recolor.colors`), which offers the Recolor
-/// quick action; memoised per document revision.
+/// Whether the selection uses more than one colour (`recolor.colors` lists more than one,
+/// [`vectorcraft_engine::Session::several_colors_used`]), which offers the Recolor quick action;
+/// memoised per document revision.
 pub(crate) fn multi_color(app: &mut VectorcraftApp) -> bool {
     let Some(st) = app.session.active() else { return false };
     let key = (st.uid, st.revision);
@@ -301,8 +302,7 @@ pub(crate) fn multi_color(app: &mut VectorcraftApp) -> bool {
     {
         return multi;
     }
-    let r = app.session.execute("recolor.colors", &json!({})).unwrap_or_default();
-    let multi = r["colors"].as_array().is_some_and(|c| c.len() > 1);
+    let multi = app.session.several_colors_used();
     app.canvas.multi_color = Some((key, multi));
     multi
 }
