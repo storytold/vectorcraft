@@ -678,3 +678,29 @@ fn an_empty_password_still_asks_for_the_password() {
     assert!(!import_pdf::offer_place_password(&mut app, &p), "a given password is placed with");
     assert!(!is_open(&app));
 }
+
+/// A page number the Page field refuses when Tab leaves it goes back to the page shown before the edit, and OK places
+/// that page.
+#[test]
+fn a_page_the_field_refuses_on_tab_places_the_page_it_restores() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Key, Modifiers};
+
+    let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1000.0, 800.0));
+    place(&mut panel.app(), &three_pages(), json!({"at": [100, 120], "link": false})).unwrap();
+    panel.frame();
+    panel.click("Page");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("2");
+    assert_eq!(field(&panel.app(), "page"), 2);
+    panel.type_text("*");
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert!(is_open(&panel.app()));
+    assert_eq!(field(&panel.app(), "page"), 1, "the refused text restores the page from before the edit");
+    panel.click("OK");
+    panel.frame();
+    assert!(!is_open(&panel.app()));
+    let (_, bounds) = placed(&panel.app());
+    assert_eq!((bounds.width(), bounds.height()), (100.0, 100.0), "the first page is placed");
+}

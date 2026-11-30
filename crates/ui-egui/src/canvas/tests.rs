@@ -333,6 +333,30 @@ fn a_selection_drag_draws_its_marks_in_the_frame_the_pointer_moves() {
     assert!(moved >= 4, "the drag moves the object: {moved} frames");
 }
 
+/// With one rectangle selected, the canvas outlines its copies, which Start Global Edit would take, at their corners.
+#[test]
+fn the_canvas_outlines_the_objects_global_edit_would_take() {
+    let mut app = drag_app();
+    let rect = |app: &mut VectorcraftApp, x: f64| {
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap()
+    };
+    let key = rect(&mut app, 20.0);
+    let copies = [rect(&mut app, 120.0), rect(&mut app, 220.0)];
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [key]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let xf = app.canvas_view().unwrap();
+    let points = painted_points(&mut app, &ctx, vec![]);
+    for id in copies {
+        let b = app.session.active().unwrap().doc.bounds_of(&[vectorcraft_doc::NodeId(id)], false).unwrap();
+        for corner in [Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)] {
+            let at = xf.to_screen(corner);
+            assert!(points.iter().any(|p| p.distance(at) < 1.0), "copy {id} is outlined at {at:?}");
+        }
+    }
+}
+
 /// A Pen drag draws the handle it pulls out in the frame the pointer moves: its end at that frame's pointer, and
 /// none at the pointer of the frame before.
 #[test]
@@ -956,17 +980,10 @@ fn shapes(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<Shape> {
     shapes
 }
 
-/// The shapes of a frame's output, `Shape::Vec`s flattened: the canvas's picture slot holds the art's.
+/// The shapes of a frame's output, `Shape::Vec`s and retained paint chunks flattened: the canvas's
+/// picture slot holds the art's.
 fn flat_shapes(clipped: Vec<egui::epaint::ClippedShape>) -> Vec<Shape> {
-    fn flat(s: Shape, out: &mut Vec<Shape>) {
-        match s {
-            Shape::Vec(v) => v.into_iter().for_each(|s| flat(s, out)),
-            s => out.push(s),
-        }
-    }
-    let mut v = vec![];
-    clipped.into_iter().for_each(|c| flat(c.shape, &mut v));
-    v
+    crate::tests_labels::flat_painted_shapes(&clipped)
 }
 
 /// One headless canvas frame → the shapes drawn ([`flat_shapes`]) and the textures uploaded by it

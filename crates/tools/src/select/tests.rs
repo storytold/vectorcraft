@@ -1291,6 +1291,48 @@ fn a_move_lines_up_geometric_edges_with_use_preview_bounds_on() {
     }
 }
 
+/// With Use Preview Bounds on, a scale handle drags the visual box, and Smart Guides line up the
+/// selection's geometric edge with the other art's geometric edge, as a move does.
+#[test]
+fn a_scale_lines_up_geometric_edges_with_use_preview_bounds_on() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+    // An artboard whose edges and center are out of reach, and two rectangles stroked 20 pt.
+    let mut d = Document::new(1000.0, 1000.0);
+    let l = d.layers[0].id;
+    let mut add = |r: Rect| {
+        let id = d.alloc_id();
+        let wide = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
+        d.insert(Some(l), 0, Node::path(id, vectorcraft_geom::shapes::rectangle(r), wide)).unwrap();
+        id
+    };
+    let a = add(Rect::new(100.0, 100.0, 200.0, 200.0));
+    add(Rect::new(300.0, 100.0, 400.0, 200.0));
+    let s = Selection { objects: vec![a], ..Default::default() };
+    let p = paint();
+    // The right edge of the box the right-middle handle leaves: the geometric edge with the option
+    // off, the visual edge 10 pt outside it with the option on.
+    let right = |preview: bool, from: f64, to: f64| {
+        let c = ToolContext { preview_bounds: preview, ..cx(&d, &s, &p) };
+        let mut t = SelectionTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, from, 150.0));
+        let a = t.pointer(&c, &ev(PointerKind::Drag, to, 150.0));
+        match a.last() {
+            Some(Action::Preview(cmd, v)) if cmd == "object.setBounds" => 90.0 + v["width"].as_f64().unwrap(),
+            Some(Action::Preview(_, v)) => v["matrix"][0].as_f64().unwrap() * 200.0 + v["matrix"][4].as_f64().unwrap(),
+            _ => panic!("{a:?}"),
+        }
+    };
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-9;
+    // Option off: the edge 1 pt short of the other rectangle's left edge (x = 300) lands on it.
+    assert!(near(right(false, 200.0, 299.0), 300.0), "{}", right(false, 200.0, 299.0));
+    assert!(near(right(false, 200.0, 291.0), 291.0), "{}", right(false, 200.0, 291.0));
+    // Option on: the geometric edge 1 pt short lands on it, which leaves the visual edge at 310.
+    assert!(near(right(true, 210.0, 309.0), 310.0), "{}", right(true, 210.0, 309.0));
+    // The visual edge 1 pt past it does not pull the box there: the geometric edge is 9 pt short.
+    assert!(near(right(true, 210.0, 301.0), 301.0), "{}", right(true, 210.0, 301.0));
+}
+
 /// Smart Guides › Snap to Last Location: a move that comes within Snapping Tolerance of where it
 /// began goes back there, labeled "last location", a Shift move too; farther out, with the option
 /// or Smart Guides off, it stays where it is dragged, and an Alt copy snaps as it does with the
