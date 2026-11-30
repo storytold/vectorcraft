@@ -1521,6 +1521,13 @@ fn store_view(s: &mut Session, v: proof::ProofView) {
     }
 }
 
+/// Turn Overprint Preview on, as `view.overprintPreview` with `on` true does.
+pub(crate) fn turn_on_overprint_preview(s: &mut Session) {
+    let mut v = proof::view();
+    v.overprint = true;
+    store_view(s, v);
+}
+
 fn toggle_view(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut proof::ProofView, Option<bool>)) -> Result<Value> {
     let on = on_param(p, "on", cmd)?;
     let mut v = proof::view();
