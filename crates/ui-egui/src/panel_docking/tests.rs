@@ -17,6 +17,7 @@ struct Harness {
     ctx: egui::Context,
     time: f64,
     nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>,
+    shapes: Vec<egui::epaint::ClippedShape>,
 }
 
 impl Harness {
@@ -26,7 +27,7 @@ impl Harness {
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         let ctx = crate::testing::ui_context();
         ctx.enable_accesskit();
-        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new() };
+        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), shapes: Vec::new() };
         h.frames(3);
         h
     }
@@ -43,10 +44,11 @@ impl Harness {
         }
     }
 
-    /// Draw one application frame and retain its accessibility output for assertions.
+    /// Draw one application frame and retain its accessibility output and shapes for assertions.
     fn run(&mut self, input: egui::RawInput) {
         let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
         self.nodes = out.platform_output.accesskit_update.map_or_else(Vec::new, |update| update.nodes);
+        self.shapes = out.shapes;
     }
 
     /// The rect of the node of `role` named like `panel` (its title, ignoring case and spaces) in the last frame.
@@ -924,12 +926,14 @@ fn tab_strip_buttons_are_named_by_their_labels() {
     assert!(ids.is_empty(), "buttons named by a command id: {ids:?}");
 }
 
-/// A panel the Window menu floats opens tall enough for its content: every control of Asset Export,
-/// and every Image Trace control down to the top of its Advanced section, lies between the body's
-/// top and bottom, none scrolled or clipped away.
+/// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
+/// and Fold Lines, and every Image Trace control down to the top of its Advanced section, lies
+/// between the body's top and bottom, none scrolled or clipped away.
 #[test]
 fn window_menu_floats_open_tall_enough_for_their_content() {
-    for (panel, title, until) in [("assetExport", "Asset Export", None), ("imageTrace", "Image Trace", Some("Advanced"))] {
+    for (panel, title, until) in
+        [("assetExport", "Asset Export", None), ("foldLines", "Fold Lines", None), ("imageTrace", "Image Trace", Some("Advanced"))]
+    {
         let mut h = Harness::new();
         h.app.run("window.panel", json!({"panel": panel})).unwrap();
         assert!(floating_window(&h.layout(), panel).is_some(), "{panel} floats");
@@ -1011,6 +1015,84 @@ fn a_floating_panel_resized_past_the_panel_minimum_stops_at_it() {
     assert!(after >= PANEL_MIN_WIDTH - 0.5, "dragged in past the minimum: {after}");
 }
 
+/// #8307: Swatches with more swatches than fit, floating or docked above Transparency and sized
+/// short, keeps its footer buttons inside the panel, and scrolled to its end shows nothing from its
+/// list in the strip between those buttons and the panel's bottom edge.
+#[test]
+fn a_short_swatches_panel_keeps_its_footer_inside_and_its_rows_out_of_the_strip_under_it() {
+    for (docked, below, height) in
+        [(false, false, None), (false, true, None), (true, false, None), (true, true, None), (true, true, Some(200.0)), (true, true, Some(150.0))]
+    {
+        let case = format!("docked {docked}, above Transparency {below}, height {height:?}");
+        let mut h = Harness::new();
+        h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+        if below {
+            h.app.run("window.panel.float", json!({"panel": "transparency", "below": "swatches"})).unwrap();
+        }
+        if docked {
+            h.app.run("window.panel.dock", json!({"panel": "swatches", "column": 1})).unwrap();
+        }
+        if height.is_some() {
+            let mut layout = h.layout();
+            layout.apply(Action::resize_group("swatches".into(), height)).unwrap();
+            h.set_layout(layout);
+        }
+        h.frames(3);
+        footer_strip_shows_no_rows(&mut h, &case);
+    }
+}
+
+/// Scrolls the Swatches list to its end and checks its footer and the strip under the footer.
+fn footer_strip_shows_no_rows(h: &mut Harness, case: &str) {
+    let rect = |b: egui::accesskit::Rect| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
+    // The wheel turns over the list, or over the panel when it is too short to show any row.
+    let named =
+        |h: &Harness, role| h.nodes.iter().find(|(_, n)| n.role() == role && n.label() == Some("Swatches")).and_then(|(_, n)| n.bounds()).map(rect);
+    let over = named(h, egui::accesskit::Role::ListBox)
+        .or_else(|| named(h, egui::accesskit::Role::TabPanel))
+        .unwrap_or_else(|| panic!("{case}: the panel is drawn"));
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -400.0),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    for _ in 0..10 {
+        h.frame(vec![Event::PointerMoved(over.center()), wheel.clone()]);
+    }
+    h.frames(10);
+    let footer = ["Swatch Libraries Menu", "Show Swatch Kinds", "Swatch Options", "Delete Swatch", "New Swatch", "New Color Group"]
+        .iter()
+        .map(|label| {
+            let found = h.nodes.iter().find(|(_, n)| n.label() == Some(*label)).and_then(|(_, n)| n.bounds()).map(rect);
+            found.unwrap_or_else(|| panic!("{case}: the footer's {label} button is drawn"))
+        })
+        .reduce(|a, b| a.union(b))
+        .unwrap_or(Rect::NOTHING);
+    let body = named(h, egui::accesskit::Role::TabPanel).unwrap_or_else(|| panic!("{case}: the panel body is drawn"));
+    assert!(body.contains_rect(footer), "{case}: the footer buttons {footer:?} lie outside the panel {body:?}");
+    // A shape of the list starts above the footer; any part of it seen in the strip is a row showing through.
+    let strip = Rect::from_min_max(pos2(body.left(), footer.bottom()), body.right_bottom());
+    let transparent = |shape: &egui::Shape| match shape {
+        egui::Shape::Noop => true,
+        egui::Shape::Rect(r) => r.fill.a() == 0,
+        egui::Shape::Mesh(m) => m.vertices.iter().all(|v| v.color.a() == 0),
+        _ => false,
+    };
+    let showing: Vec<Rect> = crate::tests_labels::painted_shapes(&h.shapes)
+        .into_iter()
+        .filter(|(shape, ..)| !transparent(shape))
+        .map(|(shape, transform, clip)| (transform * shape.visual_bounding_rect(), clip))
+        .filter(|(bounds, clip)| {
+            let seen = clip.intersect(*bounds).intersect(strip);
+            bounds.height() < 60.0 && bounds.top() < footer.top() && seen.is_positive() && seen.height() > 0.5
+        })
+        .map(|(bounds, _)| bounds)
+        .collect();
+    assert!(showing.is_empty(), "{case}: list shapes show in the strip {strip:?} under the footer: {showing:?}");
+}
+
 /// A docked column saved narrower than `PANEL_MIN_WIDTH` is drawn at the minimum.
 #[test]
 fn a_docked_column_is_never_narrower_than_the_panel_minimum() {
@@ -1023,4 +1105,37 @@ fn a_docked_column_is_never_narrower_than_the_panel_minimum() {
     h.set_layout(layout);
     h.frames(3);
     assert!(body_width(&h, "Properties") >= PANEL_MIN_WIDTH - 0.5, "saved 100 pt wide: {}", body_width(&h, "Properties"));
+}
+
+/// A tab group dragged out of the icon column by its grip floats as an expanded panel: its tabs show
+/// in the window, and a click on each tab shows that panel.
+#[test]
+fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() {
+    for (icon, tabs) in [("stroke", ["gradient", "transparency", "stroke"]), ("transform", ["align", "pathfinder", "transform"])] {
+        let mut h = Harness::new();
+        h.click(h.icon(icon).expect("the icon column is drawn").center());
+        h.frames(2);
+        let tab = h.tab(icon).expect("the flyout's tabs are drawn");
+        let grip = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some("Move tab group"))
+            .filter_map(|(_, node)| node.bounds())
+            .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+            .rfind(|grip| (grip.center().y - tab.center().y).abs() < 20.0)
+            .expect("the flyout's grip");
+        h.drag(grip.center(), h.canvas().center());
+        h.frames(2);
+        let layout = h.layout();
+        let window = floating_window(&layout, icon).unwrap_or_else(|| panic!("{icon}: the group floats"));
+        assert_eq!(window_panels(window).len(), 3, "{icon}: the whole group floats");
+        assert!(!window.column.iconic, "{icon}: the window is expanded");
+        assert!(in_iconic_column(&layout, "swatches"), "{icon}: the icon column stays collapsed");
+        for panel in tabs {
+            let tab = h.tab(panel).unwrap_or_else(|| panic!("{icon}: the {panel} tab is drawn"));
+            h.click(tab.center());
+            h.frames(1);
+            assert!(showing(&h.app.ui, panel), "{icon}: a click on the {panel} tab shows it");
+        }
+    }
 }

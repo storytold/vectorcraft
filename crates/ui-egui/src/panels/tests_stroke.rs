@@ -24,3 +24,20 @@ fn turning_dashes_on_fits_them_to_corners_and_turning_back_on_restores_the_last_
     let d = toggle_dashes(&mut panel).expect("dashes on");
     assert_eq!((d.pattern, d.align_corners), (vec![4.0, 2.0], false));
 }
+
+#[test]
+fn the_panel_rows_start_their_controls_at_one_x() {
+    let mut panel = Panel::new(app_with_rect(), stroke::show);
+    // Dashes show the Dash offset row.
+    run(&mut panel.app(), "stroke.set", json!({"dash": [4, 2]}));
+    panel.frame();
+    panel.frame();
+    let names = ["Weight", "Miter limit", "Dash offset", "Start arrowhead", "Profile"];
+    let mut starts: Vec<(&str, f32)> = names.into_iter().map(|name| (name, panel.rect(name).min.x)).collect();
+    // The label text of the editor's button rows has the same names as their button groups.
+    for name in ["Alignment", "Caps", "Corners"] {
+        starts.push((name, panel.rect_role(name, craft::ui::contract::Role::RADIO_GROUP).min.x));
+    }
+    let first = starts[0].1;
+    assert!(starts.iter().all(|(_, x)| (x - first).abs() < 0.5), "controls start at {starts:?}");
+}
