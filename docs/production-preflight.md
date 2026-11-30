@@ -52,7 +52,7 @@ The same read-only report is available through `document.preflight`; see [MCP](m
 
 Checked on Windows with Rust 1.99.1, based on `main` at `36b5a5920c`:
 
-- Engine integration tests: 9 passed (`cargo test -p vectorcraft-engine --test it preflight::`).
+- Engine integration tests: 9 passed (`cargo test -p vectorcraft-engine --test preflight`).
 - Panel tests: 5 passed (`cargo test -p vectorcraft-ui-egui --lib preflight`), including pointer
   selection/zoom, edits and Undo, document switching, external-file polling and explicit Recheck.
 - Both test commands used `--offline --target-dir target --config profile.test.opt-level=0`.
@@ -76,6 +76,9 @@ test suite and remaining CI stages were not completed. An additional
 WebAssembly Clippy run also encounters existing target-specific lints in unchanged `cmd/plugin.rs`
 (`drop_non_drop`) and `font_menu.rs` (`unnecessary_lazy_evaluations`); the WebAssembly typecheck and
 the native Clippy run above pass without source changes for those findings.
+
+The engine preflight tests now live in the `it` test binary. Run them with
+`cargo test -p vectorcraft-engine --test it preflight::`.
 
 ### Review follow-up on `main` at `ee60c51fd`
 
