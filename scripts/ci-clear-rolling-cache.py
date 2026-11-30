@@ -32,9 +32,9 @@ import sys
 import time
 
 REF = 'refs/heads/main'
-WARM_JOB = re.compile(r'^gate / cache warm \(')
+WARM_JOB = re.compile(r'^gate / build \((?!\$\{\{)')
 # The jobs the gate's legs need (craft-common-actions .github/workflows/gate.yml): when one of
-# them fails or is canceled, the legs are skipped and no warm leg is listed.
+# them fails or is canceled, the legs are skipped and no build leg is listed.
 NEEDED_JOBS = re.compile(r'^gate / (select legs$|build \()')
 PRUNE_JOB = 'cache prune'
 ROLLING = '-gate-crates-'

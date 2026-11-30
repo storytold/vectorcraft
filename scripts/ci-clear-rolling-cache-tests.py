@@ -18,7 +18,7 @@ _spec = importlib.util.spec_from_file_location("clear", Path(__file__).with_name
 clear = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(clear)
 
-WARM = "gate / cache warm (ubuntu-24.04)"
+WARM = "gate / build (ubuntu-24.04)"
 ME = [{"name": "cold cache clear", "status": "in_progress"}]
 
 
