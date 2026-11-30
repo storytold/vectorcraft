@@ -89,6 +89,66 @@ fn path_of(p: &std::path::Path) -> String {
 }
 
 #[test]
+fn scripted_open_converts_importer_output_to_the_requested_color_space() {
+    let mut s = Session::new();
+    install(&mut s, &tpl::returning(&tpl::importer("test.scriptcolorspace", r#"["tscmyk"]"#, "{}"), RECT));
+    let dir = tmp_dir("scriptcolorspace");
+    s.attach_script_data(dir.join("settings/Script Data"));
+    let file = dir.join("drawing.tscmyk");
+    std::fs::write(&file, b"importer input").unwrap();
+    let script = dir.join("main.jsx");
+    let path = serde_json::to_string(&file.to_string_lossy()).unwrap();
+    for (argument, mode) in [
+        ("", vectorcraft_doc::ColorMode::Rgb),
+        (", DocumentColorSpace.CMYK", vectorcraft_doc::ColorMode::Cmyk),
+        (", DocumentColorSpace.RGB", vectorcraft_doc::ColorMode::Rgb),
+    ] {
+        std::fs::write(&script, format!("Folder.userData; var d = app.open(new File({path}){argument}); vc.log(d.documentColorSpace);")).unwrap();
+        let count = s.documents().len();
+        let out = s.execute("script.run", &json!({"path": script.to_string_lossy()})).unwrap();
+        assert_eq!(s.documents().len(), count + 1);
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(doc.color_mode, mode, "{argument}: {out}");
+        let color = doc.layers[0].children().unwrap()[0].appearance.fill_paint().color().unwrap();
+        if mode == vectorcraft_doc::ColorMode::Cmyk {
+            assert!(matches!(color, vectorcraft_color::Color::Cmyk { .. }), "{color:?}");
+            assert_eq!(out["log"], json!(["DocumentColorSpace.CMYK"]));
+        } else {
+            assert!(matches!(color, vectorcraft_color::Color::Rgb { .. }), "{color:?}");
+            assert_eq!(out["log"], json!(["DocumentColorSpace.RGB"]));
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A script's PDF open options are refused for a file the named importer reads, which is given
+/// only the params, even when the file's extension is a PDF one.
+#[test]
+fn scripted_pdf_open_options_are_refused_for_an_importer() {
+    let mut s = Session::new();
+    install(&mut s, &tpl::returning(&tpl::importer("test.scriptpdfoptions", r#"["ai"]"#, "{}"), RECT));
+    let dir = tmp_dir("scriptpdfoptions");
+    s.attach_script_data(dir.join("settings/Script Data"));
+    let file = dir.join("x.ai");
+    std::fs::write(&file, b"importer input").unwrap();
+    let script = dir.join("main.jsx");
+    let path = serde_json::to_string(&file.to_string_lossy()).unwrap();
+    for option in ["page: 1", "cropTo: 'media'", "pages: '1'", "crop: 'media'"] {
+        std::fs::write(
+            &script,
+            format!("Folder.userData; vc.run('document.open', {{path: {path}, importer: 'plugin.test.scriptpdfoptions', {option}}});"),
+        )
+        .unwrap();
+        let count = s.documents().len();
+        let out = s.execute("script.run", &json!({"path": script.to_string_lossy()}));
+        let text = format!("{out:?}");
+        assert!(text.contains("PDF open options require a PDF file"), "{option}: {text}");
+        assert_eq!(s.documents().len(), count, "{option}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn an_importer_adds_a_read_only_format_while_it_is_installed() {
     let mut s = Session::new();
     let entry = echo(&mut s, "test.list", r#"["tsl","tsl2"]"#);
