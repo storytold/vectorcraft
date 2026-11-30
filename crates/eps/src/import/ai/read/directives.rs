@@ -82,8 +82,9 @@ impl<'a> Reader<'a> {
             if let Some(v) = bytes.strip_prefix(b"%Creator:") {
                 let creator = v.trim_ascii();
                 self.own_editing_data = creator == crate::ai_editing::CREATOR_TEXT.as_bytes();
+                const ILLUSTRATOR_CREATOR: &[u8] = b"Adobe Illustrator"; // brand-ok: legacy file header
                 self.illustrator_editing_data =
-                    creator.strip_prefix(b"Adobe Illustrator").is_some_and(|suffix| matches!(suffix, [] | [b' ' | b'(', ..]));
+                    creator.strip_prefix(ILLUSTRATOR_CREATOR).is_some_and(|suffix| matches!(suffix, [] | [b' ' | b'(', ..]));
                 return Ok(());
             }
             if bytes == crate::ai_editing::PATTERN_RASTER_CANVAS.as_bytes() {
