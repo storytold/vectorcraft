@@ -391,25 +391,20 @@ fn placed_set_file(h: &Host, a: &[Data]) -> Answer {
     let path = image_path(h, arg(a, 1), "PlacedItem.file")?;
     // The ids are read from the command's own result, where every id is exact (a script number
     // holds integers exactly only up to 2^53).
-    let (_, placed) = on_doc(h, doc.uid, true, |h| command_value(h, "file.place", &json!({"path": path, "link": true})))?;
-    let ids: Vec<u64> = placed["ids"].as_array().map(|ids| ids.iter().filter_map(serde_json::Value::as_u64).collect()).unwrap_or_default();
-    let first = |v: &serde_json::Value| v.as_u64().or_else(|| v.as_array().and_then(|a| a.first()).and_then(serde_json::Value::as_u64));
-    let id = first(&placed["image"]).or_else(|| first(&placed["ids"])).map(NodeId);
-    let linked = |id: NodeId| with_doc(h, doc, |_, st| matches!(st.doc.node(id).map(|n| &n.kind), Some(NodeKind::Image(im)) if im.link.is_some()));
-    match id.filter(|id| linked(*id)) {
-        Some(id) => {
-            if let Some(p) = h.dom.images.pending.borrow_mut().get_mut(k) {
-                p.bound = Some(id);
-            }
-            Ok(Data::Undefined)
-        }
-        None => {
-            if !ids.is_empty() {
-                on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids})))?;
-            }
-            Err(HostError::Error(NOT_AN_IMAGE.into()))
-        }
+    // The placement and its check run under one savepoint, so an error after the place leaves
+    // no linked image behind.
+    let id = super::atomically(h, |h| {
+        let (_, placed) = on_doc(h, doc.uid, true, |h| command_value(h, "file.place", &json!({"path": path, "link": true})))?;
+        let first = |v: &serde_json::Value| v.as_u64().or_else(|| v.as_array().and_then(|a| a.first()).and_then(serde_json::Value::as_u64));
+        let id = first(&placed["image"]).or_else(|| first(&placed["ids"])).map(NodeId);
+        let linked =
+            |id: NodeId| with_doc(h, doc, |_, st| matches!(st.doc.node(id).map(|n| &n.kind), Some(NodeKind::Image(im)) if im.link.is_some()));
+        id.filter(|id| linked(*id)).ok_or_else(|| HostError::Error(NOT_AN_IMAGE.into()))
+    })?;
+    if let Some(p) = h.dom.images.pending.borrow_mut().get_mut(k) {
+        p.bound = Some(id);
     }
+    Ok(Data::Undefined)
 }
 
 /// `relink(file)`: `links.relink` of the item to the image in `file`.
@@ -501,7 +496,10 @@ fn set_matrix(h: &Host, a: &[Data], cls: &str) -> Answer {
             return Err(HostError::Range("the matrix puts the image outside the canvas".into()));
         }
         let old = im.xf;
-        if old.as_coeffs().iter().zip(target.as_coeffs()).all(|(o, t)| (o - t).abs() <= 1e-9) {
+        // The coordinate frame only changes the signs of the linear part, so any change to it
+        // counts; the offsets compare in points, which absorbs the rounding of the frame.
+        let same = old.as_coeffs().iter().zip(target.as_coeffs()).enumerate().all(|(k, (o, t))| if k < 4 { *o == t } else { (o - t).abs() <= 1e-9 });
+        if same {
             return Ok(None);
         }
         if !area_of(old) {

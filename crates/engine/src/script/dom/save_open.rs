@@ -169,6 +169,8 @@ enum Default {
     /// An enumerated value, by its enumeration and member (`("DownsampleMethod", "NODOWNSAMPLE")` for
     /// `DownsampleMethod.NODOWNSAMPLE`).
     Member(&'static str, &'static str),
+    /// White as an `RGBColor`: red, green and blue each 255.
+    White,
     /// The help page gives no default: any value throws.
     Unset,
 }
@@ -180,6 +182,11 @@ impl Default {
             (Default::Num(a), Data::Number(b)) => (a - b).abs() < 1e-9,
             (Default::Text(a), Data::String(b)) => a == b,
             (Default::Member(e, m), Data::String(b)) => b.split_once('.').is_some_and(|(be, bm)| be == e && bm == m),
+            (Default::White, Data::Object(items)) => {
+                let get = |k: &str| items.iter().find(|(name, _)| name == k).map(|(_, v)| v);
+                matches!(get("typename"), Some(Data::String(t)) if t == "RGBColor")
+                    && ["red", "green", "blue"].iter().all(|k| matches!(get(k), Some(Data::Number(n)) if *n == 255.0))
+            }
             _ => false,
         }
     }
@@ -457,7 +464,7 @@ fn png24_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::R
     raster_map("ExportOptionsPNG24", name, d, p)
 }
 
-const PNG24_KEPT: &[(&str, Default)] = &[("matte", Default::Bool(true)), ("matteColor", Default::Unset), ("saveAsHTML", Default::Bool(false))];
+const PNG24_KEPT: &[(&str, Default)] = &[("matte", Default::Bool(true)), ("matteColor", Default::White), ("saveAsHTML", Default::Bool(false))];
 
 fn png24_starts() -> Vec<(&'static str, Data)> {
     vec![
@@ -485,7 +492,7 @@ fn jpeg_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Re
 }
 
 const JPEG_KEPT: &[(&str, Default)] =
-    &[("blurAmount", Default::Num(0.0)), ("matte", Default::Bool(true)), ("matteColor", Default::Unset), ("saveAsHTML", Default::Bool(false))];
+    &[("blurAmount", Default::Num(0.0)), ("matte", Default::Bool(true)), ("matteColor", Default::White), ("saveAsHTML", Default::Bool(false))];
 
 fn jpeg_starts() -> Vec<(&'static str, Data)> {
     vec![

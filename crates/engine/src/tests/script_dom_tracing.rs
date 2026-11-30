@@ -587,6 +587,7 @@ fn trace_invalid_option_is_atomic() {
     let (mut s, _) = session(&base, false);
     log(&mut s, &base, "app.activeDocument.rasterItems[0].trace();");
     let before = (undo_steps(&s), traces(&s), trace_of(&s, traces(&s)[0]));
+    let saved = vectorcraft_format::save(&s.active().unwrap().doc, false);
     let cases = [
         ("o.threshold = 'x'", "TypeError"),
         ("o.threshold = 256", "TracingOptions.threshold is out of range"),
@@ -630,7 +631,8 @@ fn trace_invalid_option_is_atomic() {
         );
         let m = out[0].as_str().unwrap_or_default().to_string();
         let now = (undo_steps(&s), traces(&s), trace_of(&s, traces(&s)[0]));
-        if !m.contains(message) || out[1] != before.2["params"]["threshold"] || now != before {
+        let unchanged = vectorcraft_format::save(&s.active().unwrap().doc, false) == saved;
+        if !m.contains(message) || out[1] != before.2["params"]["threshold"] || now != before || !unchanged {
             wrong.push(format!("{code}: {m}"));
         }
     }
@@ -874,6 +876,28 @@ fn reordering_inside_a_tracing_keeps_the_source_first() {
     let d = &s.active().unwrap().doc;
     let names: Vec<Option<String>> = d.children(Some(groups[0])).unwrap().iter().map(|n| n.name.clone()).collect();
     assert_eq!(names[..2], [Some("src".to_string()), Some("moved".to_string())], "the source stays first: {names:?}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A tracing's source image cannot be moved out of its tracing, and the refused move leaves the
+/// document as it was.
+#[test]
+fn the_source_image_cannot_leave_its_tracing() {
+    let base = folder("source-leaves");
+    let (mut s, _) = session(&base, false);
+    log(&mut s, &base, "app.activeDocument.rasterItems[0].trace().tracing.sourceArt.hidden = false;");
+    let saved = vectorcraft_format::save(&s.active().unwrap().doc, false);
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, p = d.pageItems[0], m = 'none';\
+         try { p.tracing.sourceArt.move(p, ElementPlacement.PLACEBEFORE); } catch (e) { m = e.message; }\
+         vc.log(m); vc.log(p.isTracing);",
+    );
+    assert_eq!(out, [json!("a tracing's source image cannot leave its tracing"), json!(true)]);
+    assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), saved);
+    assert_eq!(undo_steps(&s), steps);
     let _ = std::fs::remove_dir_all(base);
 }
 

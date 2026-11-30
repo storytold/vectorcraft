@@ -294,7 +294,8 @@ fn retrace(h: &Host, item: Item, mut params: Map<String, Value>) -> Result<(), H
         Ok(())
     })?;
     params.insert("id".into(), json!(item.id.0));
-    let new = replace(h, item, "imageTrace.make", &Value::Object(params), "id")?;
+    // One savepoint covers the trace and the selection's restore, so a failed restore undoes the trace.
+    let new = super::atomically(h, |h| replace(h, item, "imageTrace.make", &Value::Object(params), "id"))?;
     read_group(h, Item { id: new, ..item }, |_, group| {
         remember_source(h, item.doc.uid, group);
         Ok(())

@@ -1024,6 +1024,7 @@ fn a_grid_by_column_takes_the_number_of_rows() {
             assert!((second.x0 - first.x0).abs() < 1e-9 && second.y0 > first.y0, "{layout} {count}: {first:?} {second:?}");
             let rightward = next.x0 > first.x0;
             assert_eq!(rightward, layout == "GridByCol", "{layout} {count}: {first:?} {next:?}");
+            assert!(rightward || next.x0 < first.x0, "{layout} {count}: the next column moved: {first:?} {next:?}");
         }
     }
 }

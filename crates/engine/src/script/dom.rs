@@ -2635,8 +2635,11 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
         let count = d.children(Some(to.parent)).map_or(0, Vec::len) - usize::from(from.is_some_and(|(p, ..)| p == Some(to.parent)));
         // A clip group's first child is its clipping path, and an Image Trace object's its source
         // image: both stay first, and the source image moved within its own tracing stays where it is.
-        if crate::cmd::is_trace_source(d, id) && d.parent_of(id) == Some(to.parent) {
-            return Ok(0);
+        if crate::cmd::is_trace_source(d, id) {
+            if d.parent_of(id) == Some(to.parent) {
+                return Ok(0);
+            }
+            return Err(HostError::Error("a tracing's source image cannot leave its tracing".into()));
         }
         let clips = d.node(to.parent).is_some_and(|n| n.clips() || crate::cmd::is_trace_group(n)) && count > 0;
         let at = match (to.how, to.beside) {

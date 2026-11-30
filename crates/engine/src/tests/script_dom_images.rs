@@ -24,8 +24,11 @@ fn gray_png(w: u32, h: u32) -> Vec<u8> {
     craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
 }
 
+/// The path as the inside of a single-quoted script string: JSON escapes backslashes, quotes,
+/// line breaks and control characters, and the apostrophe is escaped as well.
 fn js_path(p: &Path) -> String {
-    plain_path(&p.to_string_lossy()).replace('\\', "\\\\").replace('\'', "\\'")
+    let quoted = Value::String(plain_path(&p.to_string_lossy())).to_string();
+    quoted[1..quoted.len() - 1].replace('\'', "\\'")
 }
 
 fn plain_path(path: &str) -> String {
@@ -39,6 +42,7 @@ fn fixture_paths_strip_verbatim_prefixes_on_every_platform() {
     assert_eq!(plain_path(&drive), r"C:\x\a.png");
     assert_eq!(plain_path(&unc), r"\\server\share\a.png");
     assert_eq!(js_path(Path::new(&drive)), r"C:\\x\\a.png");
+    assert_eq!(js_path(Path::new("a\nb'c\"d")), r#"a\nb\'c\"d"#);
     assert_eq!(plain_path("/tmp/a.png"), "/tmp/a.png");
 }
 
@@ -438,6 +442,9 @@ fn image_matrix_assignment_transforms_the_image() {
     assert_eq!(undo_steps(&s), before + 1);
     log(&mut s, &base, "var r = app.activeDocument.rasterItems[0]; r.matrix = r.matrix;");
     assert_eq!(undo_steps(&s), before + 1);
+    // A change smaller than 1e-9 to the linear part still counts.
+    log(&mut s, &base, "var r = app.activeDocument.rasterItems[0], m = r.matrix; m.mValueB = m.mValueB * (1 + 1e-10); r.matrix = m;");
+    assert_eq!(undo_steps(&s), before + 2);
     let _ = std::fs::remove_dir_all(base);
 }
 

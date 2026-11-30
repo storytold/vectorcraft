@@ -1395,6 +1395,8 @@ fn lookup_fixture() -> (VectorcraftApp, std::collections::HashMap<&'static str, 
     ids.insert("other", doc.insert(Some(second), usize::MAX, other).unwrap());
     let other_trace = doc.reid(&trace);
     ids.insert("other trace", doc.insert(Some(second), 0, other_trace).unwrap());
+    let added = doc.reid(&image);
+    ids.insert("trace added", doc.insert(Some(trace.id), usize::MAX, added).unwrap());
     st.revision += 1;
     (app, ids)
 }
@@ -1453,6 +1455,12 @@ fn the_target_lookup_matches_sorting_the_whole_selection() {
         objects.insert(expected.object.map(|(_, id)| id));
     }
     assert!(objects.len() >= 8, "the cases reach many different objects: {objects:?}");
+
+    // The source image with a second image of the same tracing: the panel targets the second image.
+    for sel in [[ids["trace image"], ids["trace added"]], [ids["trace added"], ids["trace image"]]] {
+        select_as_is(&mut app, &sel);
+        assert_eq!(target(&mut app).object.map(|o| o.1), Some(ids["trace added"]), "{sel:?}");
+    }
 
     // An edit and Undo.
     app.run("select.set", json!({"ids": [ids["rect"].0, ids["trace"].0]})).unwrap();

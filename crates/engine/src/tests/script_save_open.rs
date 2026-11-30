@@ -229,6 +229,39 @@ fn omitted_options_are_a_new_options_objects_defaults() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// White, the default `matteColor` of `ExportOptionsPNG24` and `ExportOptionsJPEG`, is accepted, and
+/// another color is refused.
+#[test]
+fn a_white_matte_color_is_the_default() {
+    let base = folder("matte");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let d = quoted(&dir);
+    logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var dir = {d}, d = app.documents.add(DocumentColorSpace.RGB, 200, 100), c = new RGBColor();\n\
+             vc.run('shape.rectangle', {{x: 10, y: 10, width: 50, height: 20}}); c.red = 255; c.green = 255; c.blue = 255;\n\
+             var p = new ExportOptionsPNG24(); p.matteColor = c; d.exportFile(new File(dir + '/p'), ExportType.PNG24, p);\n\
+             var j = new ExportOptionsJPEG(); j.matteColor = c; d.exportFile(new File(dir + '/j'), ExportType.JPEG, j);"
+        ),
+    );
+    assert!(dir.join("p.png").exists() && dir.join("j.jpg").exists());
+    for (class, kind) in [("ExportOptionsPNG24", "PNG24"), ("ExportOptionsJPEG", "JPEG")] {
+        let e = failure(
+            &mut s,
+            &base,
+            &format!(
+                "Folder.userData; var c = new RGBColor(); c.red = 255; c.green = 0; c.blue = 255; var o = new {class}(); o.matteColor = c;\
+                 app.activeDocument.exportFile(new File({d} + '/x'), ExportType.{kind}, o);"
+            ),
+        );
+        assert!(e.contains("matteColor"), "{class}: {e}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A raster export at 100% has one pixel per point, whatever the document's raster effects
 /// resolution.
 #[test]

@@ -210,11 +210,9 @@ fn new_instance(i: &mut Interp, proto: ObjId, fs: Value, charge_path: bool) -> J
     let Value::String(path) = fs.clone() else { return Err(i.type_error("File: the host gave no path")) };
     let line_feed = host_value(i, "lineFeed")?;
     i.rooted(&[fs, line_feed.clone()], |i| {
-        let path_bytes = string_bytes(path.len());
+        let path_bytes = if charge_path { string_bytes(path.len()) } else { 0 };
         i.reserve_heap(OBJECT_BYTES + 5 * PROP_BYTES + path_bytes)?;
-        if charge_path {
-            i.heap.bytes = i.heap.bytes.saturating_add(path_bytes);
-        }
+        i.heap.bytes = i.heap.bytes.saturating_add(path_bytes);
         let o = i.heap.alloc_object(Object::new(Class::FsEntry(path.clone()), Some(proto)));
         i.rooted(&[Value::Object(o)], |i| {
             set_slot(i, o, ERROR, Value::str(""))?;
