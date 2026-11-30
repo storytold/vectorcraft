@@ -825,8 +825,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // A held key repeats its command (Cmd+= keeps zooming in).
     root.shortcuts_repeat = true;
     // On Windows and Linux only the keypad digits type an Alt code, and Alt with a top-row digit stays a key press for
-    // the shortcuts (macOS has no Alt codes). On Windows the app reads keypad codes from the system's key messages
-    // (the app's `windows_alt_codes`).
+    // the shortcuts (macOS has no Alt codes). A keypad digit types its code also when the Type tool claims Alt with that
+    // digit. On Windows the system composes keypad codes, and the app takes their digits out of the frame (the app's
+    // `windows_alt_codes`).
     root.alt_code_keys = AltCodeKeys::Keypad;
     root
 }

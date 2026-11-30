@@ -1032,6 +1032,25 @@ fn alt_and_a_top_row_digit_runs_its_shortcut() {
     }
 }
 
+/// While type is edited on Windows and Linux, Alt with keypad 0233 types `é` even though the Type tool claims Alt+2 for
+/// `™`: the keypad 2 is a digit of the code and types no `™`. Alt with the top-row 2 still types `™`.
+#[test]
+fn a_keypad_code_with_a_claimed_digit_types_its_character() {
+    for os in [craft::host::target::Os::Windows, craft::host::target::Os::Linux] {
+        for (digits, keypad, expected) in [(&[0, 2, 3, 3][..], true, "Hi\u{00E9}"), (&[2][..], false, "Hi\u{2122}")] {
+            let (mut app, id) = editing_hi();
+            let ctx = crate::testing::ui_context();
+            craft::ui::testing::windows::set_os(&ctx, os);
+            idle(&mut app, &ctx, 2);
+            for events in alt_digits(digits, keypad) {
+                key_frame(&mut app, &ctx, events);
+            }
+            idle(&mut app, &ctx, 1);
+            assert_eq!(text_and_layers(&mut app, id).0, expected, "{os:?}, keypad {keypad}, digits {digits:?}");
+        }
+    }
+}
+
 /// Alt+P chooses the Quick Pen and is no Alt tap; a lone Alt tap then switches its action, and Alt
 /// let go after a click does not.
 #[test]
