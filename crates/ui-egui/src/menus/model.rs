@@ -736,6 +736,8 @@ mod tests {
         assert_eq!(tooltip(&app).as_deref(), Some(crate::dialogs::expand::appearance_first()));
         app.run("select.none", json!({})).unwrap();
         assert_eq!(walks(&mut app), 0, "nothing selected");
-        assert_ne!(tooltip(&app).as_deref(), Some(crate::dialogs::expand::appearance_first()));
+        // Dimmed with nothing selected, the row keeps the general reason as its tooltip, as before.
+        let tip = tooltip(&app);
+        assert!(tip.as_deref().is_some_and(|t| t != crate::dialogs::expand::appearance_first()), "{tip:?}");
     }
 }
