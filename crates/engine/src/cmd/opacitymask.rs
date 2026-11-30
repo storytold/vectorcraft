@@ -105,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transparency Info",
             [],
             None,
-            "{id?|ids?} → {ids, opacity: 0..100, blend, isolate, knockout: \"on\"|\"off\"|\"neutral\", knockoutShape, editingMask, pageIsolatedBlending, pageKnockoutGroup} the Transparency panel's values for `ids`, the selection, or the object whose mask is being edited. A value is null where those objects differ (or there are none); editingMask is the id of the object whose mask is being edited, or null; the page values are the document's",
+            "{id?|ids?} → {ids, opacity: 0..100, blend, isolate, knockout: \"on\"|\"off\"|\"neutral\", knockoutShape, editingMask, pageIsolatedBlending, pageKnockoutGroup} the Transparency panel's values for `ids`, the selection, or the object whose mask is being edited. A value is null where those objects differ (or there are none). Without ids or id, with an object of a dynamic symbol instance selected by Direct Selection, opacity and blend are that object's for this instance, as transparency.set changes them; editingMask is the id of the object whose mask is being edited, or null; the page values are the document's",
             has_doc,
             info
         ),
@@ -467,13 +467,20 @@ impl Session {
         (!self.menu.new_masks_unclipped, self.menu.new_masks_inverted)
     }
 
-    /// The Transparency panel's values for the selection, or for the object whose mask is being
-    /// edited (`transparency.info` without ids).
+    /// The Transparency panel's values for the selection or for the object whose mask is being
+    /// edited. A selected dynamic symbol part supplies its opacity and blend mode.
     pub fn transparency_info(&self) -> TransparencyInfo {
         match (self.active(), transparency_targets(self, &Value::Null)) {
             (Some(st), Ok(ids)) => {
                 let points = self.mesh_points_picked();
-                TransparencyInfo::of(&st.doc, ids).with_mesh_points(&st.doc, points)
+                let mut info = TransparencyInfo::of(&st.doc, ids).with_mesh_points(&st.doc, points);
+                if st.doc.mask_edit.is_none()
+                    && let Some(part) = st.selected_symbol_part()
+                {
+                    info.opacity = Some((f64::from(part.opacity) * 10_000.0).round() / 100.0);
+                    info.blend = Some(part.blend);
+                }
+                info
             }
             _ => TransparencyInfo::default(),
         }
@@ -482,10 +489,16 @@ impl Session {
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
-    let ids = transparency_targets(s, p)?;
-    // The points `transparency.set` with the same `ids` (or none) fades.
-    let points = if p.get("ids").is_none() && p.get("id").is_none() { s.mesh_points_picked() } else { super::paint::picked_mesh_points_of(s, &ids) };
-    let i = TransparencyInfo::of(&st.doc, ids).with_mesh_points(&st.doc, points);
+    // Without `ids` or `id`, the values `transparency.set` without them edits: those of the panel,
+    // whose picked mesh points and selected dynamic symbol part take the opacity (and the part the
+    // blend mode).
+    let i = if p.get("ids").is_none() && p.get("id").is_none() {
+        s.transparency_info()
+    } else {
+        let ids = transparency_targets(s, p)?;
+        let points = super::paint::picked_mesh_points_of(s, &ids);
+        TransparencyInfo::of(&st.doc, ids).with_mesh_points(&st.doc, points)
+    };
     Ok(json!({
         "ids": i.ids.iter().map(|id| id.0).collect::<Vec<_>>(),
         "opacity": i.opacity,

@@ -75,11 +75,26 @@ fn substitute_warnings_follow_current_font_inventory() {
 impl VectorcraftApp {
     /// Run a UI or engine command by id. The single entry point for every frontend path.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        // A plug-in run that holds the documents (the web's worker runs of a filter that calls
+        // commands) lets only its Cancel through, and the `plugin.run` that applies its output.
+        if crate::plugin_runs::holds_documents(self) && id != "plugin.cancelRuns" && !self.session.plugin_calls_end_with(id) {
+            return Err(vectorcraft_engine::EngineError::PluginBusy.to_string());
+        }
+        // On the web a plug-in command runs in a worker ([`crate::plugin_runs`]).
+        if crate::plugin_runs::routes(self, id) {
+            return crate::plugin_runs::start_command(self, id, params);
+        }
         self.beacon.command(id);
         let touch_workspace = self.session.prefs.touch_workspace;
+        // A `prefs.reset` that ran straight on the session applies before this command can switch workspaces.
+        crate::prefs_dialog::apply_prefs_resets(self);
         let result = self.run_now(id, params);
+        crate::prefs_dialog::apply_prefs_resets(self);
         if id == "prefs.import" && result.is_ok() {
             crate::prefs_dialog::imported(self, touch_workspace);
+        }
+        if let Ok(r) = &result {
+            crate::plugin_runs::show_notice(self, id, r);
         }
         placing::settle_swatch_paste(self);
         result
@@ -151,6 +166,8 @@ impl VectorcraftApp {
         }
         let mut params = params;
         self.add_active_artboard(id, &mut params);
+        // A script's `app.doScript` plays the Actions panel's actions.
+        panels::actions::add_script_actions(self, id, &mut params);
         // Edit Symbol from the Symbols panel in a document without artboards centers the symbol's
         // art in the view, whose center the app passes as `viewCenter`, to a batch's symbol.edit
         // steps too.
@@ -234,6 +251,7 @@ impl VectorcraftApp {
             return Err(e);
         }
         let spot_base = panels::color_guide::before_command(self);
+        let plugins_before = dialogs::plugin::before_command();
         let r = self.session.execute(id, &params).map_err(|e| e.to_string());
         let r = panels::actions::after_recorded_command(self, r);
         if r.is_ok()
@@ -241,6 +259,8 @@ impl VectorcraftApp {
         {
             self.last_pathfinder = Some(op.to_string());
         }
+        // A filter plug-in run becomes Object › Plug-ins › Apply Last Filter.
+        dialogs::plugin::after_command(self, id, &params, &r, plugins_before);
         let copied = r.is_ok() && self.publish_copy(id);
         self.sync_views();
         self.refresh_replace_font_warning(false);
@@ -254,8 +274,10 @@ impl VectorcraftApp {
                 }
                 // A renamed spot color swatch stays the Color Guide's base; a deleted one ends the link.
                 panels::color_guide::after_command(self, id, &params, v, spot_base);
-                // A renamed color group stays selected in the Swatches panel.
+                // A renamed color group stays selected in the Swatches panel, and the rows dragged
+                // from its list are checked against what the command left.
                 panels::swatches::after_command(self, id, &params, v);
+                panels::swatches::follow_drag(self);
                 if id == "file.new" {
                     self.status("");
                     // New Document's Pixel preview mode (Overprint Preview is the engine's).

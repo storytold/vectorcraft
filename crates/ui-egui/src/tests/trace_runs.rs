@@ -77,14 +77,7 @@ fn undos(app: &VectorcraftApp) -> usize {
 fn progress(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64) -> String {
     let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| export_progress::show(app, ui));
     out.textures_delta.clear();
-    let mut texts = String::new();
-    for shape in out.shapes {
-        if let egui::epaint::Shape::Text(t) = shape.shape {
-            texts.push_str(t.galley.text());
-            texts.push('\n');
-        }
-    }
-    texts
+    crate::tests_labels::shapes_text(&out)
 }
 
 /// Object › Image Trace › Make traces in the background, the status bar saying so, and its result is
@@ -282,10 +275,12 @@ fn a_trace_started_before_a_revert_does_not_apply() {
 #[test]
 fn the_progress_window_shows_a_trace() {
     let mut app = app();
+    // The app's clock stands still: the trace is only old enough for its window when made so.
+    app.now_override = Some(0.0);
     let ctx = crate::testing::ui_context();
     crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
     assert!(!progress(&mut app, &ctx, 0.0).contains("Tracing the image"), "not before the delay");
-    // The delay counts on the monotonic clock: the trace started that long ago.
+    // The delay counts on the app's clock: the trace started that long ago.
     app.trace_runs.running[0].started -= DELAY;
     progress(&mut app, &ctx, DELAY + 0.05); // a new window measures itself unseen first
     let shown = progress(&mut app, &ctx, DELAY + 0.1);

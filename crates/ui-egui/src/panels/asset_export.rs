@@ -509,6 +509,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     let uid = st.uid;
+    let reverts = st.reverts;
     let model = app.ui.asset_export_panel.docs.entry(uid).or_default();
     model.selection.items.retain(|id| st.doc.asset(*id).is_some());
     let grid_id = ui.scope_id().with(("asset-export-grid", uid));
@@ -553,7 +554,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         footer = Some(bar);
     });
     let zone = footed.show(ui, |ui, _| {
-        DropAction::<PanelDrag>::new(|p| matches!(p, PanelDrag::Art { .. })).sizing(Sizing::Fill).show(ui, |ui, _| {
+        let drop_art = DropAction::<PanelDrag>::new(move |p| p.artwork_for(uid, reverts).is_some());
+        drop_art.sizing(Sizing::Fill).show(ui, |ui, _| {
             if st.doc.assets.is_empty() {
                 Notice::new(Tone::Neutral, tl!("Drag art here, or select it and click +. Hold Alt for one asset of several objects."))
                     .title(tl!("No assets"))
@@ -570,8 +572,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         })
     });
-    if let Some(PanelDrag::Art { ids, .. }) = zone.inner.and_then(|zone| zone.output.dropped) {
-        seen.dropped = Some((ids.into_iter().map(|id| id.0).collect(), alt));
+    if let Some(payload) = zone.inner.and_then(|zone| zone.output.dropped)
+        && let Some(ids) = payload.artwork_for(uid, reverts)
+    {
+        seen.dropped = Some((ids.iter().map(|id| id.0).collect(), alt));
     }
     for event in events {
         match event {
@@ -820,25 +824,46 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let facts = Facts::of(app);
     for panel_row in menu_rows(app) {
         let PanelRow::Command(command) = panel_row else { continue };
-        let Some(f) = &facts else {
-            states.set(command, CommandState::new().enabled(false));
-            continue;
+        let row = command.id.strip_prefix(PREFIX).unwrap_or_default();
+        let state = match (&facts, row) {
+            (None, _) => CommandState::new().enabled(false),
+            (Some(f), "add" | "add3D") => CommandState::new().enabled(f.has_art),
+            (Some(f), "selectAll") => CommandState::new().enabled(!f.all.is_empty()),
+            (Some(f), "remove") => CommandState::new().enabled(!f.sel.is_empty()),
+            (Some(f), "subfolders") => CommandState::new().checked(f.subfolders),
+            (Some(f), "openLocation") => CommandState::new().checked(f.open_location),
+            (Some(f), "applyPreset") => CommandState::new().checked(f.applied == command.params["name"].as_str().unwrap_or_default()),
+            (Some(f), "saveChanges" | "deletePreset") => CommandState::new().enabled(f.saved),
+            (Some(f), "exportPreset") => CommandState::new().enabled(f.known),
+            _ => CommandState::new(),
         };
-        let state = match command.id.strip_prefix(PREFIX).unwrap_or_default() {
-            "add" | "add3D" => CommandState::new().enabled(f.has_art),
-            "selectAll" => CommandState::new().enabled(!f.all.is_empty()),
-            "remove" => CommandState::new().enabled(!f.sel.is_empty()),
-            "subfolders" => CommandState::new().checked(f.subfolders),
-            "openLocation" => CommandState::new().checked(f.open_location),
-            "applyPreset" => {
-                let name = command.params["name"].as_str().unwrap_or_default().to_string();
-                CommandState::new().checked(f.applied == name).title(name)
-            }
-            "saveChanges" | "deletePreset" => CommandState::new().enabled(f.saved),
-            "exportPreset" => CommandState::new().enabled(f.known),
-            _ => continue,
+        let title = match row {
+            "applyPreset" => command.params["name"].as_str().unwrap_or_default().to_string(),
+            "add" if command.params["multiple"] == true => tl!("Add Selected Artwork as Multiple Assets").to_string(),
+            row => tl!(menu_label(row)).to_string(),
         };
-        states.set(command, state);
+        states.set(command, state.title(title));
+    }
+}
+
+/// The English label of the panel menu's row `row` (`ui.assetExport.<row>`); Add Selected Artwork as Multiple Assets
+/// and the presets' rows are named by [`menu_states`].
+fn menu_label(row: &str) -> &'static str {
+    match row {
+        "add" => "Add Selected Artwork as One Asset",
+        "add3D" => "Export 3D Object",
+        "selectAll" => "Select All Assets",
+        "remove" => "Remove Selected Assets",
+        "exportForScreens" => "Export for Screens…",
+        "formatSettings" => "Format Settings…",
+        "subfolders" => "Create Sub-folders",
+        "openLocation" => "Open Location after Export",
+        "savePresetAs" => "Save As Preset…",
+        "saveChanges" => "Save Changes",
+        "deletePreset" => "Delete Preset",
+        "importPreset" => "Import Preset…",
+        "exportPreset" => "Export Preset…",
+        _ => "",
     }
 }
 

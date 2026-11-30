@@ -64,7 +64,7 @@ fn run_frame(
         }
     });
     // The commands the frame fired run as the host's next frame begins (`testing::app_frame`).
-    craft::ui::shell::embed::before_input(ctx, |output| app.frame_input(output));
+    crate::testing::run_fired(app, ctx);
     out.textures_delta.clear();
     (passes, out.platform_output.ime)
 }
@@ -84,6 +84,27 @@ fn a_discarded_rerun_runs_a_duplicate_once() {
     assert!(passes >= 2, "the frame reran after the discard, got {passes} passes");
     assert_eq!(objects(&app), before_objects + 1, "the duplicate ran exactly once");
     assert_eq!(undo(&app), before_undo + 1, "one undo step");
+}
+
+/// While the selection moves every frame, as in a drag, each frame runs its UI once: the canvas's overlays are placed
+/// over the canvas and keep the layout its measuring run recorded, so no frame is discarded and run again.
+#[test]
+fn a_moving_selection_runs_each_frame_once() {
+    let mut app = app();
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        run_frame(&mut app, &ctx, vec![], |_| {}, false);
+    }
+    let frames = 8;
+    let passes: usize = (0..frames)
+        .map(|_| {
+            let step = |app: &mut VectorcraftApp| {
+                app.session.execute("object.move", &json!({"dx": 2, "dy": 1})).unwrap();
+            };
+            run_frame(&mut app, &ctx, vec![], step, false).0
+        })
+        .sum();
+    assert_eq!(passes, frames, "{passes} passes for {frames} frames");
 }
 
 /// One frame with an optional command applied between the tick and the draw (as a control request drained by `tick`
@@ -223,4 +244,23 @@ fn ime_delete_surrounding_then_commit_edit_the_type_tool_once_in_order() {
     ime_frame(&mut app, &ctx, vec![left], |_| {});
     ime_frame(&mut app, &ctx, vec![Event::Ime(egui::ImeEvent::Commit("Q".into()))], |_| {});
     assert_eq!(plain(&app, id), "abcQZ");
+}
+
+/// While the Type tool edits text, each idle frame and each typing frame runs its UI once: the text part measures the
+/// same in the measuring run and the real run, so no frame is discarded and run again.
+#[test]
+fn an_edit_runs_each_idle_and_typing_frame_once() {
+    let (mut app, id) = app_with_text("abc");
+    let ctx = crate::testing::ui_context();
+    ime_frame(&mut app, &ctx, vec![], |_| {});
+    ime_frame(&mut app, &ctx, vec![], |_| {});
+    begin_typing(&mut app, &ctx, id);
+    for _ in 0..3 {
+        ime_frame(&mut app, &ctx, vec![], |_| {});
+    }
+    let idle: Vec<usize> = (0..6).map(|_| run_frame(&mut app, &ctx, vec![], |_| {}, false).0).collect();
+    assert_eq!(idle, [1; 6], "each idle frame of the edit runs one pass");
+    let typing: Vec<usize> = (0..6).map(|_| run_frame(&mut app, &ctx, vec![Event::Text("x".into())], |_| {}, false).0).collect();
+    assert_eq!(typing, [1; 6], "each typing frame runs one pass");
+    assert!(plain(&app, id).contains("xxxxxx"), "every frame's typing reached the text");
 }
