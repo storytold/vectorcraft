@@ -116,7 +116,7 @@ zune-core = { workspace = true }
 # JPEG XL files for the import fuzz tests (tests/import_fuzz.rs).
 craft-jxl = { workspace = true }
 # vectorcraft-doc's Group 3 TIFF reader before craft-stream-codecs, the reference
-# tests/group3_reference.rs compares it with.
+# tests/it/group3_reference.rs compares it with.
 hayro-ccitt = { workspace = true }
 craft-stream-codecs = { workspace = true }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }

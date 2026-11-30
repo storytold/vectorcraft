@@ -52,7 +52,7 @@ The same read-only report is available through `document.preflight`; see [MCP](m
 
 Checked on Windows with Rust 1.99.1, based on `main` at `36b5a5920c`:
 
-- Engine integration tests: 9 passed (`cargo test -p vectorcraft-engine --test preflight`).
+- Engine integration tests: 9 passed (`cargo test -p vectorcraft-engine --test it preflight::`).
 - Panel tests: 5 passed (`cargo test -p vectorcraft-ui-egui --lib preflight`), including pointer
   selection/zoom, edits and Undo, document switching, external-file polling and explicit Recheck.
 - Both test commands used `--offline --target-dir target --config profile.test.opt-level=0`.
