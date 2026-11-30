@@ -13680,7 +13680,8 @@ that document is active. Confirming after a document switch closes the dialog wi
 Canceling or replacing that dialog does not cancel an interaction in another document. A supplied `__doc` must be
 an unsigned integer; omitting it preserves the command dialog's existing behavior. `ui.paramDialog` with a missing,
 empty, non-string or unknown `command`, a `label` that is neither a string nor null, or `params` that are neither an
-object nor null is an error, and no dialog opens. A null `label` or `params` is treated as omitted.
+object nor null is an error, and no dialog opens. A null `label` or `params` is treated as omitted. A plug-in
+command that is not installed yet waits for the plug-ins still loading before it is checked.
 
 
 ## Justification options

@@ -1237,6 +1237,30 @@ mod tests {
         }
     }
 
+    /// `ui.paramDialog` on the command of a plug-in still loading in the background waits for the plug-in to install and
+    /// opens its dialog, as running the command waits for it.
+    #[test]
+    fn param_dialog_waits_for_a_plug_in_still_loading() {
+        use vectorcraft_plugins::wat as tpl;
+        let id = "test.ui.paramdialogloading";
+        let dir = std::env::temp_dir().join(format!("vectorcraft-ui-param-dialog-loading-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"filter","commands":[{{"id":"look","label":"Look"}}]}}"#);
+        std::fs::write(dir.join(format!("{id}.wasm")), wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap()).unwrap();
+        let mut app = windowed();
+        app.session.load_plugins_in_background(true);
+        app.session.attach_plugin_store(dir.clone());
+        let loading = app.session.plugins_loading();
+        let opened = app.run("ui.paramDialog", json!({"command": format!("plugin.{id}.look"), "params": {}}));
+        let shown = app.command_dialog.open.is_some();
+        vectorcraft_plugins::registry::remove(id);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(loading, "the store loads in the background");
+        opened.unwrap();
+        assert!(shown, "the plug-in's dialog opens");
+    }
+
     /// `tool.options` without a tool, or with one that is not a string, is an error that names the parameter.
     #[test]
     fn tool_options_refuses_a_missing_or_wrongly_typed_tool() {

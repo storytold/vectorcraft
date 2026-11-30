@@ -824,9 +824,6 @@ fn param_dialog(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         Some(Value::String(c)) => c.clone(),
         Some(_) => return Err("`command` must be a string".into()),
     };
-    if vectorcraft_engine::find_command(&cmd).is_none() && !UI_COMMANDS.iter().any(|c| c.0 == cmd) {
-        return Err(format!("unknown command `{cmd}`"));
-    }
     let label = match p.get("label") {
         None | Some(Value::Null) => None,
         Some(Value::String(l)) => Some(l.clone()),
@@ -837,6 +834,14 @@ fn param_dialog(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         Some(Value::Object(m)) => m.clone(),
         Some(_) => return Err("`params` must be an object".into()),
     };
+    // A plug-in command is known once the plug-ins still loading are installed, as `Session::execute` waits for them.
+    let known = |cmd: &str| vectorcraft_engine::find_command(cmd).is_some() || UI_COMMANDS.iter().any(|c| c.0 == cmd);
+    if !known(&cmd) && app.session.plugins_loading() && vectorcraft_engine::cmd::plugin::is_command_id(&cmd) {
+        app.session.finish_plugin_loads();
+    }
+    if !known(&cmd) {
+        return Err(format!("unknown command `{cmd}`"));
+    }
     // Create Object Mosaic… has a dialog of its own, opened on the selected image.
     if cmd == crate::dialogs::object_mosaic::COMMAND {
         return crate::dialogs::object_mosaic::open(app, p.get("params").unwrap_or(&Value::Null));
