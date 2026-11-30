@@ -451,3 +451,60 @@ fn locked_and_hidden_circles_are_not_bridged() {
     s.execute("object.hide", &json!({})).unwrap();
     assert!(err(&mut s, json!({"ids": [a.0, b.0]})).contains("select two or more circles to bridge"));
 }
+
+fn group(s: &mut Session, ids: &[NodeId]) -> NodeId {
+    NodeId(s.execute("object.group", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap()["id"].as_u64().unwrap())
+}
+
+fn children(s: &Session, id: NodeId) -> Vec<NodeId> {
+    s.doc().unwrap().doc.node(id).unwrap().children().unwrap().iter().map(|n| n.id).collect()
+}
+
+#[test]
+fn a_selected_group_of_circles_bridges_the_circles_inside_it() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let g = group(&mut s, &[a, b]);
+    select(&mut s, &[g]);
+    let steps = s.doc().unwrap().history.undo.len();
+    let r = s.execute(BRIDGE, &json!({})).unwrap();
+    assert_eq!(r["id"], json!(b.0), "two circles, joined in the upper one's place");
+    assert_eq!(top_level(&s), [g]);
+    assert_eq!(children(&s, g), [b], "the outline stays in the group");
+    assert!(area(&s, b) > 2.0 * std::f64::consts::PI * 400.0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(children(&s, g), [a, b]);
+
+    // A group inside a group, given with one of its own circles, and a loose circle: three circles, so the reach
+    // applies.
+    let c = circle(&mut s, 300.0, 100.0, 20.0);
+    let outer = group(&mut s, &[g]);
+    let r = s.execute(BRIDGE, &json!({"ids": [outer.0, a.0, c.0], "reach": 30})).unwrap();
+    assert_eq!(r["ids"], json!([b.0]), "the grouped circles are joined");
+    assert_eq!(r["alone"], json!([c.0]), "the far circle is out of reach");
+}
+
+#[test]
+fn a_selected_group_with_other_objects_or_a_clipping_group_is_refused() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let g = group(&mut s, &[a, b, square]);
+    let steps = s.doc().unwrap().history.undo.len();
+    assert!(err(&mut s, json!({"ids": [g.0]})).contains("select two or more circles to bridge"));
+    assert_eq!(children(&s, g), [a, b, square]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "nothing changed, no undo step");
+
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let mask = circle(&mut s, 130.0, 100.0, 80.0);
+    select(&mut s, &[a, b, mask]);
+    let clip = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let before = top_level(&s);
+    assert!(err(&mut s, json!({"ids": [clip.0]})).contains("select two or more circles to bridge"));
+    assert_eq!(top_level(&s), before);
+}
