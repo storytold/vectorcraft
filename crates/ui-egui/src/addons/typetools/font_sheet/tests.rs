@@ -239,6 +239,35 @@ fn a_batch_cannot_delete_the_font_sheet_dialogs_opening_artboard() {
 }
 
 #[test]
+fn a_script_slice_cannot_delete_the_font_sheet_dialogs_opening_artboard() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 400, "artboards": 2})).unwrap();
+    app.sync_views();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(800.0, 700.0));
+    panel.app().view_mut().unwrap().artboard = 1;
+    crate::menus::invoke(&mut panel.app(), super::COMMAND, json!({}));
+    panel.frame();
+    let before = panel.app().session.active().unwrap().doc.clone();
+    panel.app().session.script_frames = true;
+    let started = panel.app().run("script.run", json!({"source": "vc.run('artboard.delete', {index: 1});", "name": "t.js"}));
+    assert_eq!(started.map(|v| v["running"].clone()), Ok(json!(true)), "the run goes on in the frames");
+    for _ in 0..1_000 {
+        if !panel.app().session.script_running() {
+            break;
+        }
+        crate::script_runs::poll(&mut panel.app());
+    }
+    assert!(!panel.app().session.script_running());
+    let status = panel.app().ui.status.clone();
+    assert!(status.contains(tl!("Close Create Font Sheet before deleting its opening artboard.")), "{status}");
+    assert_eq!(panel.app().session.active().unwrap().doc.artboards.len(), 2, "the opening artboard is kept");
+    assert_eq!(panel.app().session.active().unwrap().doc, before);
+    assert!(panel.app().session.artboard_deletion_guard.is_none());
+    panel.click("Cancel");
+}
+
+#[test]
 fn font_sheet_allows_deleting_another_artboard() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.run("file.new", json!({"width": 600, "height": 400, "artboards": 3})).unwrap();

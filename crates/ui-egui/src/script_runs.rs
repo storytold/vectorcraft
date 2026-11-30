@@ -28,7 +28,11 @@ pub fn poll(app: &mut VectorcraftApp) {
     let name = app.session.script_name().unwrap_or_default();
     let startup = app.session.startup_script_running();
     let shared = share_views(app);
+    // A slice may delete an artboard; the one an open Create Font Sheet dialog uses is refused.
+    let guard = crate::addons::dialogs::artboard_deletion_guard(app);
+    let previous_guard = std::mem::replace(&mut app.session.artboard_deletion_guard, guard);
     let pumped = app.session.script_pump();
+    app.session.artboard_deletion_guard = previous_guard;
     take_views(app, &shared);
     let Some(result) = pumped else {
         // A pump that started the next queued run shows the runs before it that could not start

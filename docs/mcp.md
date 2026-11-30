@@ -18072,7 +18072,8 @@ the fonts can be compared on the artboard or printed.
 In `addon.type.fontSheet`, a parameter given as `null` is the same as one left out and takes its default; any other
 value of the wrong type or out of range is an error. While the Create Font Sheet… dialog is open, Delete Artboard, Cut
 Artboard, Delete Empty Artboards and Artwork Cleanup's Empty Artboards return an error and change nothing when they
-would delete the artboard the dialog opened on; close the dialog first.
+would delete the artboard the dialog opened on, and so does a running script's `vc.run` of one of them (a script
+that does not catch the error ends with it); close the dialog first.
 
 → `{id, count, skipped: [family, or family and style…], artboards: [index…] (the artboards added), warning?}`. Create Font Sheet… opens a dialog
 (`ui.menuDialog {command}`) whose fields are the command's parameters except `families`, with Preview, which starts
