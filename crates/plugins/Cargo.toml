@@ -44,7 +44,3 @@ vectorcraft-plugins = { path = ".", features = ["test-steady"] }
 [features]
 # `vectorcraft_plugins::steady` for other crates' tests (dev-dependencies only).
 test-steady = []
-
-# For CI's test selection: `tests/grant_sites.rs` reads the sources of every crate.
-[package.metadata.craft]
-reads-every-member = true
