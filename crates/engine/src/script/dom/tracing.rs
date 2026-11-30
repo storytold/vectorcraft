@@ -34,7 +34,7 @@
 //!   the saved presets, so any other name throws. A preset name has at most [`MAX_PRESET_NAME`]
 //!   bytes and none of `/`, `\`, `:` or control characters.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -116,6 +116,8 @@ const NOT_IMPLEMENTED: &[&str] = &[
 pub(super) struct State {
     next: RefCell<HashMap<(u64, u64), u64>>,
     sources: RefCell<HashMap<(u64, u64), NodeId>>,
+    descendants: RefCell<HashMap<(u64, u64), HashSet<NodeId>>>,
+    retraces: Cell<usize>,
 }
 
 /// `id` while the document `uid` holds it (a run never gives an id out twice, so an undo that put
@@ -150,6 +152,15 @@ pub(super) fn remember_source(h: &Host, uid: u64, group: &Node) {
     if let Some(source) = group.children().and_then(|c| c.first()) {
         h.dom.tracing.sources.borrow_mut().entry((uid, group.id.0)).or_insert(source.id);
     }
+    h.dom.tracing.descendants.borrow_mut().entry((uid, group.id.0)).or_insert_with(|| {
+        let mut ids = HashSet::new();
+        group.walk(&mut |n| {
+            if n.id != group.id {
+                ids.insert(n.id);
+            }
+        });
+        ids
+    });
 }
 
 pub(super) fn same_source(h: &Host, uid: u64, original: NodeId, group: &Node) -> bool {
@@ -242,6 +253,9 @@ fn replace(h: &Host, item: Item, id: &str, params: &Value, key: &str) -> Result<
     let mut before = with_doc(h, item.doc, |_, st| st.selection.clone());
     on_doc(h, item.doc.uid, false, |h| {
         let (_, r) = command_value(h, id, params)?;
+        for w in r.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            super::super::each_line(&format!("{id}: {w}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
+        }
         let new = result_id(&r, key).ok_or_else(|| HostError::Error(format!("{id} gave no object")))?;
         let remap = |i: NodeId| if i == item.id { new } else { i };
         before.objects = before.objects.into_iter().map(remap).collect();
@@ -265,11 +279,27 @@ fn replace(h: &Host, item: Item, id: &str, params: &Value, key: &str) -> Result<
 /// Traces the Image Trace object of `item` again with `params` (`id` is added) and makes its
 /// script objects follow the new one.
 fn retrace(h: &Host, item: Item, mut params: Map<String, Value>) -> Result<(), HostError> {
-    if h.dom.tracing.next.borrow().len() >= MAX_RETRACES {
+    if h.dom.tracing.retraces.get() >= MAX_RETRACES {
         return Err(HostError::Range(format!("a run traces a tracing again at most {MAX_RETRACES} times")));
     }
+    read_group(h, item, |_, group| {
+        remember_source(h, item.doc.uid, group);
+        let descendants = h.dom.tracing.descendants.borrow();
+        let ids = descendants.get(&(item.doc.uid, item.id.0)).ok_or_else(stale)?;
+        let mut added = false;
+        group.walk(&mut |n| added |= n.id != group.id && !ids.contains(&n.id));
+        if added {
+            return Err(HostError::Error("Cannot retrace a tracing containing added artwork".into()));
+        }
+        Ok(())
+    })?;
     params.insert("id".into(), json!(item.id.0));
     let new = replace(h, item, "imageTrace.make", &Value::Object(params), "id")?;
+    read_group(h, Item { id: new, ..item }, |_, group| {
+        remember_source(h, item.doc.uid, group);
+        Ok(())
+    })?;
+    h.dom.tracing.retraces.set(h.dom.tracing.retraces.get() + 1);
     replaced(h, item.doc.uid, item.id, new);
     Ok(())
 }

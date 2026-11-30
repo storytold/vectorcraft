@@ -149,6 +149,32 @@ fn page_item_control_bounds_take_in_the_handles() {
 }
 
 #[test]
+fn control_bounds_include_handles_inside_live_containers() {
+    for command in ["object.blend.make", "object.envelope.makeWithMesh", "object.repeat.grid", "object.intertwine.make"] {
+        let (mut s, _, _) = doc();
+        let path = s
+            .execute("path.create", &json!({"anchors": [{"x": 200, "y": 0, "out": [200, -100]}, {"x": 300, "y": 0, "in": [300, -100]}]}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let other = rect(&mut s, 210.0, 10.0, 10.0, 10.0);
+        s.execute("select.set", &json!({"ids": [path, other.0]})).unwrap();
+        let params = match command {
+            "object.blend.make" => json!({"steps": 2}),
+            "object.envelope.makeWithMesh" | "object.repeat.grid" => json!({"rows": 1, "cols": 1}),
+            _ => json!({}),
+        };
+        s.execute(command, &params).unwrap();
+        let out = log(
+            &mut s,
+            "app.coordinateSystem = CoordinateSystem.ARTBOARDCOORDINATESYSTEM; var p = app.activeDocument.selection[0];\
+             vc.log(p.controlBounds[1] < p.visibleBounds[1]);",
+        );
+        assert_eq!(out, [json!(true)], "{command}");
+    }
+}
+
+#[test]
 fn page_item_size_setters_on_a_rotated_object_give_the_page_aligned_size() {
     let (mut s, a, b) = doc();
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();

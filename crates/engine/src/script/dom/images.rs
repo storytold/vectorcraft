@@ -358,7 +358,14 @@ fn placed_file(h: &Host, a: &[Data]) -> Answer {
             return Ok(Data::Null);
         }
     }
-    let path = read_image(h, a, "PlacedItem", |_, _, im| Ok(text(im.link.as_ref().map(|l| l.path.clone()).unwrap_or_default())))?;
+    let path = read_image(h, a, "PlacedItem", |st, _, im| {
+        let path = im.link.as_ref().and_then(|link| {
+            let base = crate::cmd::links::LinkBase::of(st);
+            crate::cmd::links::located_path(link, base).or_else(|| crate::cmd::fileio::document_path(&link.path, base.doc).ok())
+        });
+        let path = path.ok_or_else(|| HostError::Error(super::super::files::ACCESS_DENIED.into()))?;
+        Ok(text(path))
+    })?;
     let Data::String(path) = path else { return Ok(Data::Null) };
     if !may_read(h, &path) {
         return Err(HostError::Error(super::super::files::ACCESS_DENIED.into()));

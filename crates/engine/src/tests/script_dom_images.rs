@@ -486,6 +486,36 @@ fn image_file_getter_hides_out_of_scope_link() {
 }
 
 #[test]
+fn image_file_getter_resolves_document_relative_and_fallback_paths() {
+    let base = folder("resolved-file");
+    let png = base.join("main/a.png");
+    std::fs::write(&png, gray_png(4, 4)).unwrap();
+    for (stored, relative) in [
+        ("a.png".to_string(), None),
+        (base.join("missing/a.png").to_string_lossy().into_owned(), None),
+        (base.join("missing/old.png").to_string_lossy().into_owned(), Some("a.png".to_string())),
+    ] {
+        let mut s = session();
+        let image = place(&mut s, &png, true);
+        s.doc_mut().unwrap().path = Some(base.join("main/page.vectorcraft").to_string_lossy().into_owned());
+        if relative.is_some() {
+            s.doc_mut().unwrap().path = Some(base.join("main/saved/page.vectorcraft").to_string_lossy().into_owned());
+            s.doc_mut().unwrap().links_from = Some(base.join("main/original.vectorcraft").to_string_lossy().into_owned());
+        }
+        s.edit("Set linked path", |d, _| {
+            let NodeKind::Image(im) = &mut d.node_mut(image).unwrap().kind else { panic!("not an image") };
+            im.link.as_mut().unwrap().path = stored.clone();
+            im.link.as_mut().unwrap().relative = relative.clone();
+            Ok(())
+        })
+        .unwrap();
+        let out = log(&mut s, &base, &format!("vc.log(app.activeDocument.placedItems[0].file.fsName === new File('{}').fsName);", js_path(&png)));
+        assert_eq!(out, [json!(true)], "{stored}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn image_file_getter_hides_a_link_to_an_open_document_out_of_scope() {
     let base = folder("hidedoc");
     let b = base.join("outside/secret.png");

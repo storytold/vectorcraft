@@ -2388,16 +2388,12 @@ fn item_control(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The bounds of the anchors and handles of `n`'s paths: a path's own, and those of the shown
-/// paths in a group or compound path (a clip group's from its clipping path). `None` for other
-/// objects.
+/// paths in its children (a clip group's from its clipping path).
 fn handle_bounds(n: &crate::doc::Node) -> Option<Rect> {
     match &n.kind {
         NodeKind::Path { path, .. } => path.control_bounds(),
         NodeKind::Group { children, clip: true } => children.first().and_then(|c| handle_bounds(c)),
-        NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => {
-            children.iter().filter(|c| c.visible).filter_map(|c| handle_bounds(c)).reduce(|a, b| a.union(b))
-        }
-        _ => None,
+        _ => n.children().and_then(|children| children.iter().filter(|c| c.visible).filter_map(|c| handle_bounds(c)).reduce(|a, b| a.union(b))),
     }
 }
 

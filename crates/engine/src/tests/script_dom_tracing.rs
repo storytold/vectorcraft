@@ -293,6 +293,141 @@ fn tracing_replacements_refuse_protected_artwork() {
 }
 
 #[test]
+fn retrace_refuses_added_artwork_before_changing_the_document() {
+    let base = folder("retrace-added-artwork");
+    for artwork in [
+        "r.move(p, ElementPlacement.PLACEATEND);",
+        "r.duplicate(p, ElementPlacement.PLACEATEND);",
+        "d.pathItems.rectangle(20, 20, 10, 10).move(p, ElementPlacement.PLACEATEND);",
+    ] {
+        for action in ["o.threshold = 90;", "o.loadFromPreset('Silhouettes');"] {
+            let (mut s, _) = session(&base, false);
+            s.execute("file.place", &json!({"path": base.join("main/disc.png").to_string_lossy(), "link": false})).unwrap();
+            let setup = format!("var d = app.activeDocument, r = d.rasterItems[0], p = d.rasterItems[1].trace(); {artwork}");
+            let mut expected = Session::new();
+            expected.docs = s.docs.clone();
+            expected.active = s.active;
+            log(&mut expected, &base, &setup);
+            let before = vectorcraft_format::save(&expected.active().unwrap().doc, false);
+            let selection = expected.active().unwrap().selection.clone();
+            let steps = undo_steps(&expected);
+            let out = log(
+                &mut s,
+                &base,
+                &format!(
+                    "{setup} var items = app.activeDocument.pageItems;\
+                     for (var i = 0; i < items.length; i++) if (items[i].typename === 'PluginItem') p = items[i];\
+                     var o = p.tracing.tracingOptions, m = '';\
+                     try {{ {action} }} catch (e) {{ m = e.message; }} vc.log(m);"
+                ),
+            );
+            assert_eq!(out, [json!("Cannot retrace a tracing containing added artwork")], "{artwork} {action}");
+            assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before);
+            assert_eq!(s.active().unwrap().selection, selection);
+            assert_eq!(undo_steps(&s), steps);
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn copied_traces_remap_child_records_without_accepting_added_artwork() {
+    let base = folder("retrace-copied-artwork");
+    for (added, retraced) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut s, _) = session(&base, false);
+        let retrace = if retraced { "o.threshold = 100;" } else { "" };
+        let artwork = if added { "d.pathItems.rectangle(20, 20, 10, 10).move(copy, ElementPlacement.PLACEATEND);" } else { "" };
+        let out = log(
+            &mut s,
+            &base,
+            &format!(
+                "var d = app.activeDocument, p = d.rasterItems[0].trace(), copy = p.duplicate(), o = copy.tracing.tracingOptions;\
+                 {retrace} {artwork}\
+                 var m = ''; try {{ o.threshold = 90; }} catch (e) {{ m = e.message; }}\
+                 vc.log(m); vc.log(copy.isTracing); vc.log(o.threshold);"
+            ),
+        );
+        let message = if added { "Cannot retrace a tracing containing added artwork" } else { "" };
+        assert_eq!(out[..2], [json!(message), json!(true)], "added: {added}, retraced: {retraced}");
+        if !added {
+            assert_eq!(out[2], json!(90));
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn engine_trace_can_be_retraced_by_a_script() {
+    let base = folder("retrace-engine-artwork");
+    let (mut s, image) = session(&base, false);
+    let made = s.execute("imageTrace.make", &json!({"id": image.0})).unwrap();
+    let group = NodeId(made["id"].as_u64().unwrap());
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        &base,
+        "var p = app.activeDocument.pageItems[0], o = p.tracing.tracingOptions;\
+         o.threshold = 90; vc.log(o.threshold); vc.log(p.isTracing);",
+    );
+    assert_eq!(out, [json!(90), json!(true)]);
+    let groups = traces(&s);
+    assert_eq!(groups.len(), 1);
+    assert_ne!(groups[0], group);
+    assert_eq!(trace_of(&s, groups[0])["params"]["threshold"], json!(90));
+    assert_eq!(s.active().unwrap().doc.parent_of(image), Some(groups[0]));
+    assert_eq!(undo_steps(&s), steps + 1);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn retrace_limit_counts_retraces_of_an_undone_group() {
+    let base = folder("retrace-limit-undo");
+    let (mut s, _) = session(&base, false);
+    let out = log(
+        &mut s,
+        &base,
+        "var p = app.activeDocument.rasterItems[0].trace(), o = p.tracing.tracingOptions, count = 0, m = '';\
+         try { for (; count < 10001; count++) { o.threshold = 90; app.undo(); } } catch (e) { m = e.message; }\
+         vc.log(count); vc.log(m); vc.log(p.isTracing);",
+    );
+    assert_eq!(out, [json!(10000), json!("a run traces a tracing again at most 10000 times"), json!(true)]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn trace_and_option_changes_log_command_warnings() {
+    let base = folder("trace-warnings");
+    let (mut s, _) = session(&base, false);
+    let png = base.join("main/wide.png");
+    std::fs::write(&png, vectorcraft_trace::Raster::from_fn(1501, 2, |_, _| [0, 0, 0, 255]).encode_png()).unwrap();
+    let placed = s.execute("file.place", &json!({"path": png.to_string_lossy(), "link": false})).unwrap();
+    let image = placed["ids"][0].as_u64().unwrap();
+    let made = s.execute("imageTrace.make", &json!({"id": image})).unwrap();
+    let warnings = made["warnings"].as_array().unwrap().clone();
+    assert!(!warnings.is_empty());
+    s.execute("imageTrace.release", &json!({"id": made["id"]})).unwrap();
+    let report = run(&mut s, &base, "var p = app.activeDocument.rasterItems[0].trace(); p.tracing.tracingOptions.threshold = 90;").unwrap();
+    let lines = report["console"]["lines"].as_array().unwrap();
+    let expected: Vec<_> = warnings.iter().map(|w| json!(format!("imageTrace.make: {}", w.as_str().unwrap()))).collect();
+    assert_eq!(lines, &expected.iter().chain(&expected).cloned().collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn option_changes_log_why_no_paths_were_traced() {
+    let base = folder("trace-no-paths-warning");
+    let (mut s, image) = session(&base, false);
+    let made = s.execute("imageTrace.make", &json!({"id": image.0, "params": {"keepColors": ["#ff00ff"]}})).unwrap();
+    assert_eq!(made["paths"], json!(0));
+    let warnings = made["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("Nothing was traced")));
+    let report = run(&mut s, &base, "app.activeDocument.pageItems[0].tracing.tracingOptions.threshold = 90;").unwrap();
+    let expected: Vec<_> = warnings.iter().map(|w| json!(format!("imageTrace.make: {}", w.as_str().unwrap()))).collect();
+    assert_eq!(report["console"]["lines"], json!(expected));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn tracing_parent_keeps_plugin_identity_after_retracing() {
     let base = folder("parent-identity");
     let (mut s, _) = session(&base, false);

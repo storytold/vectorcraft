@@ -46,6 +46,25 @@ fn data_folder(s: &mut Session, base: &Path) -> PathBuf {
     PathBuf::from(logged(s, base, "vc.log(Folder.userData.fsName);")[0].as_str().unwrap())
 }
 
+#[cfg(unix)]
+#[test]
+fn save_as_uses_the_supplied_alias_extension() {
+    let base = folder("save-alias-format");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let target = dir.join("output.vectorcraft");
+    let alias = dir.join("output.svg");
+    std::fs::write(&target, "before").unwrap();
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&alias)));
+    let svg = std::fs::read_to_string(&target).unwrap();
+    assert!(svg.contains("<svg"), "{svg}");
+    assert!(std::fs::symlink_metadata(&alias).unwrap().file_type().is_symlink());
+    let _ = std::fs::remove_dir_all(base);
+}
+
 fn quoted(p: &Path) -> String {
     serde_json::to_string(&p.to_string_lossy()).unwrap()
 }

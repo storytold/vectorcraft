@@ -665,6 +665,8 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
         } else if !q.is_empty() {
             p.insert("options".into(), Value::Object(q));
         }
+    } else if let Some(format) = crate::cmd::fileio::format_for_name(path) {
+        p.insert("format".into(), json!(format.id));
     }
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
     if given_options.is_none() && extension.as_deref().is_some_and(|e| !e.is_empty()) && crate::cmd::fileio::format_for_name(path).is_none() {
