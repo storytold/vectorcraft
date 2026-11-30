@@ -298,7 +298,7 @@ fn save(app: &mut VectorcraftApp, fields: &DialogFields) {
     if let Some(o) = p.as_object_mut() {
         o.remove("proof");
     }
-    if app.host.files().browser_saves() {
+    if app.files_host().files().browser_saves() {
         match proof_file::draft_bytes(&p) {
             Ok(bytes) => {
                 crate::file_asks::save(app, request, bytes, Owner::Free, |app, picked| {
@@ -871,7 +871,9 @@ mod tests {
     fn saving_a_browser_proof_setup_gives_the_file_service_the_draft_bytes() {
         let _view = DefaultProofView::new();
         let (mut app, ctx) = app();
-        let files = scripted(&mut app, ScriptedFiles::held().in_browser());
+        let files = Arc::new(ScriptedFiles::held().in_browser());
+        // The web shell installs its browser file service in the window's context only.
+        crate::tests_picks::install_window_files(&mut app, files.clone());
         app.run("ui.proofSetupDialog", json!({})).unwrap();
         for (k, v) in [("intent", json!("saturation")), ("preview", json!(false))] {
             set(&mut app, &ctx, k, v);
