@@ -83,6 +83,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.pen.segment",
     "addon.pen.togglePoint",
     "addon.select.byArtboards",
+    "addon.select.editPointsOnly",
     "addon.shapes.box3d",
     "addon.shapes.configure",
     "addon.shapes.ellipse",
