@@ -94,6 +94,12 @@ struct Pending {
     bound: Option<NodeId>,
 }
 
+pub(super) fn bound_ref(h: &Host, st: &DocState, id: NodeId) -> Option<Data> {
+    let pending = h.dom.images.pending.borrow();
+    let slot = pending.iter().position(|p| p.uid == st.uid && p.reverts == st.reverts && p.bound == Some(id))?;
+    Some(host_ref("PlacedItem", &[float(h.run), float(st.uid), 0.0, 0.0, float(st.reverts), float(slot as u64)]))
+}
+
 /// The slot of a `PlacedItems.add()` result in this run, from its handle. A result whose document
 /// was closed or reverted since is stale.
 fn slot_of(h: &Host, run: f64, uid: f64, slot: f64) -> Result<usize, HostError> {

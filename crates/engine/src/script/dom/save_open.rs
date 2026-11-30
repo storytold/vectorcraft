@@ -42,8 +42,8 @@ use serde_json::{Map, Value, json};
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
 
 use super::{
-    Answer, Described, Host, Link, MAX_TEXT_BYTES, NO_ACTIVE_DOCUMENT, arg, boolean, command, command_value, current, doc_ref, given, method, named,
-    num, on_doc, property, returns, text, this_doc, typed, whole,
+    Answer, Described, Host, Link, MAX_TEXT_BYTES, NO_ACTIVE_DOCUMENT, arg, boolean, command_value, current, doc_ref, given, method, named, num,
+    on_doc, property, returns, text, this_doc, typed, whole,
 };
 
 /// The most a scale factor of an export takes, in percent.
@@ -667,6 +667,9 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
         }
     }
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
+    if given_options.is_none() && extension.as_deref().is_some_and(|e| !e.is_empty()) && crate::cmd::fileio::format_for_name(path).is_none() {
+        return Err(HostError::Error("saveAs needs a recognized file extension or format options".into()));
+    }
     p.insert("path".into(), json!(plain(real)));
     let (_, value) = exactly(h, || on_doc(h, doc.uid, false, |h| command_value(h, "file.saveAs", &Value::Object(p))))?;
     // Each warning of the save (what the format leaves out) goes to the console.
@@ -726,7 +729,10 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
     let named = with_extension(path, &kind, svgz);
     let real = h.disk.borrow().save_target(&named).map_err(|m| refused(m, &named))?;
     p.insert("path".into(), json!(plain(real)));
-    exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "document.export", &Value::Object(p))))?;
+    let (_, value) = exactly(h, || on_doc(h, doc.uid, false, |h| command_value(h, "document.export", &Value::Object(p))))?;
+    for w in value.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        super::super::each_line(&format!("exportFile: {w}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
+    }
     Ok(Data::Undefined)
 }
 

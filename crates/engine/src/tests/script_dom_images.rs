@@ -87,6 +87,26 @@ fn place(s: &mut Session, path: &Path, link: bool) -> NodeId {
 }
 
 #[test]
+fn placed_add_file_keeps_wrapper_identity_in_collections() {
+    let base = folder("bound-identity");
+    let png = base.join("main/a.png");
+    std::fs::write(&png, gray_png(4, 4)).unwrap();
+    let mut s = session();
+    let out = log(
+        &mut s,
+        &base,
+        &format!(
+            "var d = app.activeDocument, p = d.placedItems.add(); p.file = new File('{}'); p.name = 'placed'; d.selection = [p];\
+             vc.log(p === d.placedItems[0]); vc.log(p === d.placedItems.getByName('placed'));\
+             vc.log(p === d.pageItems[0]); vc.log(p === d.selection[0]);",
+            js_path(&png)
+        ),
+    );
+    assert_eq!(out, vec![json!(true); 4]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn placed_add_file_links_one_image() {
     let base = folder("add");
     let png = base.join("main/a.png");

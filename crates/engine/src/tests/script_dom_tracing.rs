@@ -246,6 +246,88 @@ fn expand_keeps_images_moved_and_duplicated_into_the_tracing() {
 }
 
 #[test]
+fn tracing_replacements_refuse_protected_artwork() {
+    let base = folder("protected-replacements");
+    for operation in ["trace", "retrace", "expand", "release", "view"] {
+        for protection in ["locked", "hidden", "locked-layer", "hidden-layer", "locked-artboard"] {
+            let (mut s, image) = session(&base, false);
+            let (target, action) = if operation == "trace" {
+                (image, "item.trace();")
+            } else {
+                let r = s.execute("imageTrace.make", &json!({"id": image.0})).unwrap();
+                let action = match operation {
+                    "retrace" => "item.tracing.tracingOptions.threshold = 90;",
+                    "expand" => "item.tracing.expandTracing();",
+                    "view" => "item.tracing.tracingOptions.viewVector = ViewVectorType.TRACINGVIEWVECTOROUTLINES;",
+                    _ => "item.tracing.releaseTracing();",
+                };
+                (NodeId(r["id"].as_u64().unwrap()), action)
+            };
+            s.edit("Protect artwork", |d, _| {
+                if protection == "locked-artboard" {
+                    d.artboards[0].locked = true;
+                } else {
+                    let protected = if protection.ends_with("-layer") { d.layers[0].id } else { target };
+                    let node = d.node_mut(protected).unwrap();
+                    node.locked = protection.starts_with("locked");
+                    node.visible = !protection.starts_with("hidden");
+                }
+                Ok(())
+            })
+            .unwrap();
+            let before = vectorcraft_format::save(&s.active().unwrap().doc, false);
+            let selection = s.active().unwrap().selection.clone();
+            let steps = undo_steps(&s);
+            let out = log(
+                &mut s,
+                &base,
+                &format!("var item = app.activeDocument.pageItems[0], m = ''; try {{ {action} }} catch (e) {{ m = e.message; }} vc.log(m);"),
+            );
+            assert_eq!(out, [json!(format!("Cannot edit page item {}", target.0))], "{operation}: {protection}");
+            assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before, "{operation}: {protection}");
+            assert_eq!(s.active().unwrap().selection, selection);
+            assert_eq!(undo_steps(&s), steps);
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn tracing_parent_keeps_plugin_identity_after_retracing() {
+    let base = folder("parent-identity");
+    let (mut s, _) = session(&base, false);
+    let out = log(
+        &mut s,
+        &base,
+        "var p = app.activeDocument.rasterItems[0].trace(), t = p.tracing;\
+         vc.log(t.parent === p); t.tracingOptions.threshold = 90; vc.log(t.parent === p);\
+         vc.log(p.tracing.parent === p); t.tracingOptions.threshold = 100; vc.log(t.parent === p);",
+    );
+    assert_eq!(out, vec![json!(true); 4]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn plugin_is_tracing_refuses_a_replaced_source_without_reading_tracing() {
+    let base = folder("plugin-replaced-source");
+    let (mut s, source) = session(&base, false);
+    s.execute("file.place", &json!({"path": base.join("main/disc.png").to_string_lossy(), "link": false})).unwrap();
+    let out = log(
+        &mut s,
+        &base,
+        &format!(
+            "var d = app.activeDocument, p = d.rasterItems[1].trace(), r = d.rasterItems[0];\
+             r.move(p, ElementPlacement.PLACEATEND); vc.run('edit.clear', {{ids: [{}]}}); var m = [];\
+             try {{ p.isTracing; }} catch (e) {{ m.push(e.message); }}\
+             try {{ p.tracing; }} catch (e) {{ m.push(e.message); }} vc.log(m);",
+            source.0
+        ),
+    );
+    assert_eq!(out, [json!(["Stale page item", "Stale page item"])]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn tracing_handle_is_stale_when_another_image_replaces_its_source() {
     let base = folder("replaced-source");
     let (mut s, source) = session(&base, false);
@@ -259,11 +341,12 @@ fn tracing_handle_is_stale_when_another_image_replaces_its_source() {
              r.move(p, ElementPlacement.PLACEATEND); vc.run('edit.clear', {{ids: [{}]}}); var m = [];\
              try {{ t.sourceArt; }} catch (e) {{ m.push(e.message); }}\
              try {{ t.pathCount; }} catch (e) {{ m.push(e.message); }}\
-             try {{ o.threshold; }} catch (e) {{ m.push(e.message); }} vc.log(m);",
+             try {{ o.threshold; }} catch (e) {{ m.push(e.message); }}\
+             try {{ p.isTracing; }} catch (e) {{ m.push(e.message); }} vc.log(m);",
             source.0
         ),
     );
-    assert_eq!(out, [json!(vec!["Stale page item"; 3])]);
+    assert_eq!(out, [json!(vec!["Stale page item"; 4])]);
     assert!(s.active().unwrap().doc.node(source).is_none());
     let _ = std::fs::remove_dir_all(base);
 }

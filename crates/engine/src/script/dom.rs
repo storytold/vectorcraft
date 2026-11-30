@@ -581,10 +581,11 @@ fn item_of(h: &Host, d: &Data) -> std::result::Result<Item, HostError> {
         }
         _ => return Err(HostError::Type("this is not a page item".into())),
     };
+    let original = id;
     let id = if class == "PluginItem" { tracing::follow(h, doc.uid, id) } else { id };
     let s = h.session.borrow();
     let st = &s.documents()[doc.index];
-    if st.doc.node(id).is_none_or(|n| typename(n) != Some(class)) {
+    if st.doc.node(id).is_none_or(|n| typename(n) != Some(class) || (class == "PluginItem" && !tracing::same_source(h, doc.uid, original, n))) {
         return Err(HostError::Error(STALE_ITEM.into()));
     }
     Ok(Item { doc, id })
@@ -619,6 +620,11 @@ fn doc_ref(h: &Host, uid: u64) -> Data {
 fn item_ref(h: &Host, st: &DocState, id: NodeId) -> Data {
     match st.doc.node(id) {
         Some(n) => match typename(n) {
+            Some("PlacedItem") => images::bound_ref(h, st, id).unwrap_or_else(|| host_ref("PlacedItem", &node_handle(h, st, id))),
+            Some("PluginItem") => {
+                tracing::remember_source(h, st.uid, n);
+                host_ref("PluginItem", &node_handle(h, st, id))
+            }
             Some(t) => host_ref(t, &node_handle(h, st, id)),
             None => host_ref("Layer", &node_handle(h, st, id)),
         },

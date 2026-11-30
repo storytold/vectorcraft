@@ -93,6 +93,51 @@ fn save_as_export_file_and_open_write_and_read_where_the_script_may() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn export_file_logs_encoder_warnings() {
+    let base = folder("export-warnings");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let text = format!(
+        "Folder.userData; var d = app.documents.add(DocumentColorSpace.RGB, 200, 100);\
+         vc.run('shape.rectangle', {{x: 10, y: 10, width: 50, height: 20}});\
+         d.pathItems[0].name = 'invalid\\u0001name';\
+         vc.log(String(d.exportFile(new File({}), ExportType.SVG)));",
+        quoted(&dir.join("warnings.svg"))
+    );
+    let r = run(&mut s, &base, &text).unwrap();
+    assert_eq!(r["log"], json!(["undefined"]));
+    assert!(dir.join("warnings.svg").is_file());
+    let lines = r["console"]["lines"].as_array().unwrap();
+    let warning = "exportFile: Object names containing invalid XML characters were left out of SVG name attributes";
+    assert!(lines.iter().any(|line| line.as_str() == Some(warning)), "{lines:?}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn save_as_rejects_unknown_extensions_without_format_options() {
+    let base = folder("unknown-extension");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let before = vectorcraft_format::save(&s.active().unwrap().doc, false);
+    for options in ["", ", null", ", undefined"] {
+        let text = format!("Folder.userData; app.activeDocument.saveAs(new File({}){options});", quoted(&dir.join("typo.pfd")));
+        let e = failure(&mut s, &base, &text);
+        assert!(e.contains("saveAs needs a recognized file extension or format options"), "{e}");
+        assert!(!dir.join("typo.pfd").exists());
+        assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before);
+        assert!(s.active().unwrap().path.is_none());
+    }
+    logged(
+        &mut s,
+        &base,
+        &format!("Folder.userData; app.activeDocument.saveAs(new File({}), new PDFSaveOptions());", quoted(&dir.join("explicit.pfd"))),
+    );
+    assert!(std::fs::read(dir.join("explicit.pfd")).unwrap().starts_with(b"%PDF-"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// The warnings of the save go to the console, and `saveAs` still returns nothing.
 #[test]
 fn save_as_logs_the_saves_warnings() {

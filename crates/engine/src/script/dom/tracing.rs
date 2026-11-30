@@ -146,6 +146,17 @@ fn replaced(h: &Host, uid: u64, old: NodeId, new: NodeId) {
     h.dom.tracing.next.borrow_mut().insert((uid, old.0), new.0);
 }
 
+pub(super) fn remember_source(h: &Host, uid: u64, group: &Node) {
+    if let Some(source) = group.children().and_then(|c| c.first()) {
+        h.dom.tracing.sources.borrow_mut().entry((uid, group.id.0)).or_insert(source.id);
+    }
+}
+
+pub(super) fn same_source(h: &Host, uid: u64, original: NodeId, group: &Node) -> bool {
+    let source = h.dom.tracing.sources.borrow().get(&(uid, original.0)).copied();
+    source.is_some_and(|source| group.children().and_then(|c| c.first()).is_some_and(|n| n.id == source))
+}
+
 /// The error of a member with no VectorCraft setting.
 pub fn not_implemented(class: &str, name: &str) -> String {
     format!("{class}.{name} is not implemented")
@@ -185,12 +196,9 @@ fn tracing_of(h: &Host, d: &Data, cls: &str) -> Result<(Item, [f64; 5]), HostErr
         return Err(HostError::Type(format!("this is not a {cls}")));
     };
     let &[run, uid, high, low, reverts] = handle.as_slice() else { return Err(HostError::Type(format!("this is not a {c}"))) };
-    let (doc, id) = node_of(h, &handle).ok_or_else(stale)?;
-    let source = h.dom.tracing.sources.borrow().get(&(doc.uid, id.0)).copied().ok_or_else(stale)?;
-    let id = follow(h, doc.uid, id);
-    let live = with_doc(h, doc, |_, st| {
-        st.doc.node(id).is_some_and(|g| crate::cmd::is_trace_group(g) && g.children().and_then(|c| c.first()).is_some_and(|n| n.id == source))
-    });
+    let (doc, original) = node_of(h, &handle).ok_or_else(stale)?;
+    let id = follow(h, doc.uid, original);
+    let live = with_doc(h, doc, |_, st| st.doc.node(id).is_some_and(|g| crate::cmd::is_trace_group(g) && same_source(h, doc.uid, original, g)));
     if !live {
         return Err(stale());
     }
@@ -219,9 +227,18 @@ fn read_group<T>(h: &Host, item: Item, f: impl FnOnce(&crate::DocState, &Node) -
     })
 }
 
+fn refuse_uneditable(h: &Host, item: Item) -> Result<(), HostError> {
+    let editable = with_doc(h, item.doc, |_, st| super::editable(&st.doc, item.id) && !super::on_locked_artboard(h, st, item.id));
+    if !editable {
+        return Err(HostError::Error(format!("Cannot edit page item {}", item.id.0)));
+    }
+    Ok(())
+}
+
 /// Runs command `id` with `params` on `item`'s document → the object its result names under `key`.
 /// The selection stays as it was, with that object in place of `item`.
 fn replace(h: &Host, item: Item, id: &str, params: &Value, key: &str) -> Result<NodeId, HostError> {
+    refuse_uneditable(h, item)?;
     let mut before = with_doc(h, item.doc, |_, st| st.selection.clone());
     on_doc(h, item.doc.uid, false, |h| {
         let (_, r) = command_value(h, id, params)?;
@@ -402,8 +419,8 @@ fn tracing_resolution(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn tracing_parent(h: &Host, a: &[Data]) -> Answer {
-    let (item, _) = tracing_of(h, arg(a, 0), "TracingObject")?;
-    Ok(with_doc(h, item.doc, |_, st| item_ref(h, st, item.id)))
+    let (_, handle) = tracing_of(h, arg(a, 0), "TracingObject")?;
+    Ok(host_ref("PluginItem", &handle))
 }
 
 fn tracing_source(h: &Host, a: &[Data]) -> Answer {
@@ -608,6 +625,7 @@ fn options_set_view(h: &Host, a: &[Data], raster: bool) -> Answer {
     let pair = |r: &str, v: &str| if raster { given == r && other == v } else { other == r && given == v };
     let (to, ..) = VIEWS.iter().find(|(_, r, v)| pair(r, v)).ok_or_else(|| invalid(name))?;
     if *to != view {
+        refuse_uneditable(h, item)?;
         edit_item(h, item, "imageTrace.setView", &json!({"ids": [item.id.0], "view": to.id()}))?;
     }
     Ok(Data::Undefined)
