@@ -54,7 +54,9 @@ pub(crate) const SECTIONS: [&str; 7] = ["General", "Marks and Bleed", "Output", 
 static DEFAULTS: LazyLock<Value> = LazyLock::new(|| serde_json::to_value(PrintSettings::default()).unwrap_or_default());
 
 /// The rows of every section: the keys `form::fields_of` and `form::json_of` map by.
-static KEYS: LazyLock<Vec<Param>> = LazyLock::new(|| sections(&Lists::default()).into_iter().flat_map(|s| s.params).collect());
+static KEYS: LazyLock<Vec<Param>> = LazyLock::new(|| {
+    sections(&Lists::default(), LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0)).into_iter().flat_map(|s| s.params).collect()
+});
 
 /// Set when the Print Tiling tool placed the pages (`tileOrigin`): the placement is ignored.
 const PLACED: &str = "tileOrigin.placed";
@@ -207,7 +209,7 @@ fn start(
     let taken: Vec<String> = taken_names(app);
     let named = editing.clone();
     let driver = driver(has_setup(app), &state.settings.destination);
-    let mut hosted = HostedPrint::new(state, fields, sections(&Lists::of(app)))
+    let mut hosted = HostedPrint::new(state, fields, sections(&Lists::of(app), crate::canvas::rulers::general_lengths(app)))
         .mode(mode)
         .layout(PrintLayout::Sections)
         .driver(driver)
@@ -672,9 +674,8 @@ fn note(key: &str, text: &'static str) -> Param {
 }
 
 /// A length in points, shown in the document's unit.
-fn length(key: &str, label: &'static str) -> Param {
-    // PLAN: the shown unit is the document's general unit; the framework's env supplies it once `Param::length` is written (wg.W21).
-    Param::number(key, label, 0.0, 1.0, 2).length(LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0))
+fn length(key: &str, label: &'static str, units: LengthUnits) -> Param {
+    Param::number(key, label, 0.0, 1.0, 2).length(units)
 }
 
 /// The ids of the scalings that tile (`tiles`), or that don't.
@@ -689,7 +690,7 @@ fn shown(key: &'static str, label: &'static str) -> Param {
 }
 
 /// The sections of the dialog, with the rows of each.
-fn sections(lists: &Lists) -> Vec<PrintSection> {
+fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
     let tiles = scaling_ids(true);
     let flat = scaling_ids(false);
     let separations = OutputMode::Separations.id();
@@ -713,8 +714,8 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
         flag("skipBlank", tl!("Skip Blank Artboards")).enabled_when_in("artboards", [PrintArtboards::All.id(), PrintArtboards::Range.id()]),
         Param::section(tl!("Media")),
         pick::<Media>("media", tl!("Size:")),
-        length("width", tl!("Width:")).enabled_when("media", "custom"),
-        length("height", tl!("Height:")).enabled_when("media", "custom"),
+        length("width", tl!("Width:"), units).enabled_when("media", "custom"),
+        length("height", tl!("Height:"), units).enabled_when("media", "custom"),
         Param::section(tl!("Orientation")),
         flag("autoRotate", tl!("Auto-Rotate (turn the paper to each artboard)")),
         pick::<Orientation>("orientation", tl!("Orientation:")).enabled_when("autoRotate", false),
@@ -733,11 +734,11 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
             out.response
         })
         .enabled_when_in("scaling", flat.clone()),
-        length("placement.x", "X:").enabled_when_in("scaling", flat.clone()),
-        length("placement.y", "Y:").enabled_when_in("scaling", flat.clone()),
+        length("placement.x", "X:", units).enabled_when_in("scaling", flat.clone()),
+        length("placement.y", "Y:", units).enabled_when_in("scaling", flat.clone()),
         flag(PLACED, tl!("The Print Tiling tool placed the pages (uncheck to place them with the placement again)")).visible_when(PLACED, true),
-        length("tileOrigin.x", "X:").visible_when(PLACED, true),
-        length("tileOrigin.y", "Y:").visible_when(PLACED, true),
+        length("tileOrigin.x", "X:", units).visible_when(PLACED, true),
+        length("tileOrigin.y", "Y:", units).visible_when(PLACED, true),
         pick::<PrintScaling>("scaling", tl!("Scaling:")),
         Param::custom("scale", tl!("Scale:"), |ui, fields, _| {
             let mut parts = [Mixed::Same(fields.number("scale.width")), Mixed::Same(fields.number("scale.height"))];
@@ -783,13 +784,13 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
             Ok(())
         })
         .enabled_when_in("scaling", scaling_on),
-        length("overlap", tl!("Overlap:")).enabled_when_in("scaling", tiles.clone()),
+        length("overlap", tl!("Overlap:"), units).enabled_when_in("scaling", tiles.clone()),
         Param::new("tileRange", tl!("Tile Range:"), ParamKind::text("")).enabled_when_in("scaling", tiles.clone()),
         note("tilesNote", tl!("Tiles are numbered across, then down; leave the range empty for every tile.")).visible_when_in("scaling", tiles),
         flag("copiesPerSheet", tl!("Copies per Sheet (as many as fit, in a grid)")).enabled_when_in("scaling", flat),
-        length("gutter", tl!("Gutter:")).enabled_when("copiesPerSheet", true),
+        length("gutter", tl!("Gutter:"), units).enabled_when("copiesPerSheet", true),
     ];
-    let marks = marks_and_bleed();
+    let marks = marks_and_bleed(units);
     let output = vec![
         pick::<OutputMode>("output.mode", tl!("Mode:")),
         pick::<Emulsion>("output.emulsion", tl!("Emulsion:")),
@@ -828,7 +829,7 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
         .collect();
     let advanced = vec![
         Param::section(tl!("Printer")),
-        length("margin", tl!("Unprintable margin:")),
+        length("margin", tl!("Unprintable margin:"), units),
         note("marginNote", tl!("The edge of the paper the printer can't reach: the art goes inside it, and the preview shows it dashed.")),
         flag("advanced.printAsBitmap", tl!("Print as Bitmap")).enabled_when_in("output.mode", composite.clone()),
         note("bitmapNote", tl!("Each page prints as one image, at the document's raster effects resolution.")),
@@ -858,7 +859,7 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
 }
 
 /// The Marks and Bleed rows: no link between the bleed sides.
-fn marks_and_bleed() -> Vec<Param> {
+fn marks_and_bleed(units: LengthUnits) -> Vec<Param> {
     // PLAN: the marks' option rows follow the Save PDF dialog's `marks_and_bleeds` (export-w17 deletes it): the kinds, the weights and the bleed.
     let weights: Vec<(String, _)> = [0.125, 0.25, 0.5, 0.75, 1.0].iter().map(|w| (w.to_string(), format!("{w} pt").into())).collect();
     vec![
@@ -869,13 +870,13 @@ fn marks_and_bleed() -> Vec<Param> {
         flag("marks.pageInfo", tl!("Page Information")),
         pick::<vectorcraft_pdf::MarkKind>("marks.kind", tl!("Printer's Marks Type:")),
         Param::new("marks.weight", tl!("Trim Mark Weight:"), ParamKind::choice(weights, None)),
-        length("marks.offset", tl!("Offset:")),
+        length("marks.offset", tl!("Offset:"), units),
         Param::section(tl!("Bleeds")),
         flag("bleed.useDocument", tl!("Use document bleed settings")),
-        length("bleed.top", tl!("Top:")).enabled_when("bleed.useDocument", false),
-        length("bleed.bottom", tl!("Bottom:")).enabled_when("bleed.useDocument", false),
-        length("bleed.left", tl!("Left:")).enabled_when("bleed.useDocument", false),
-        length("bleed.right", tl!("Right:")).enabled_when("bleed.useDocument", false),
+        length("bleed.top", tl!("Top:"), units).enabled_when("bleed.useDocument", false),
+        length("bleed.bottom", tl!("Bottom:"), units).enabled_when("bleed.useDocument", false),
+        length("bleed.left", tl!("Left:"), units).enabled_when("bleed.useDocument", false),
+        length("bleed.right", tl!("Right:"), units).enabled_when("bleed.useDocument", false),
     ]
 }
 
