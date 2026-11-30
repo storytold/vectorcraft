@@ -18,16 +18,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_RUN: "46343667754"
           RELEASE_COMMIT: acaa80fc42aaa766b60ed7bf2f6a0b54852331c1
-          ASSET_ID: "811437159"
-          DEB_SHA256: 59c4a5a8b280051886dc2371f5224fb80e1a746c95914a66caf9ca08577667ec
+          CONTROL_SHA256: b9bffca292811492ec97bc99d0a92840ac22d704686688be5a5697fe7746936f
+          DATA_SHA256: ba8307b65c38f6fd4a9d19b47be48f95e38676c332a940e4e0d7fdee6b130310
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y grim sway python3-pil libwayland-dev libwayland-bin
           test "$(gh run view "$RELEASE_RUN" --json headSha --jq .headSha)" = "$RELEASE_COMMIT"
-          deb="$RUNNER_TEMP/vectorcraft.deb"
-          gh api "repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID" -H 'Accept: application/octet-stream' > "$deb"
+          gh run download "$RELEASE_RUN" -n release-linux-x86_64 -D "$RUNNER_TEMP/bundle"
+          deb="$(find "$RUNNER_TEMP/bundle" -name '*-linux-x86_64.deb' -print -quit)"
           test -f "$deb"
-          echo "$DEB_SHA256  $deb" | sha256sum -c
+          # The release adds an embedded signature after the build job. The metadata and
+          # installed filesystem must still match the exact signed package.
+          test "$(ar p "$deb" control.tar.gz | sha256sum | cut -d' ' -f1)" = "$CONTROL_SHA256"
+          test "$(ar p "$deb" data.tar.gz | sha256sum | cut -d' ' -f1)" = "$DATA_SHA256"
           sudo apt-get install -y "$deb"
       - name: Capture Pen pointer on the canvas
         run: dbus-run-session -- bash .github/qa/wayland-pen.sh
