@@ -213,6 +213,13 @@ fn directives_are_read_at_the_start_of_a_line_in_both_forms() {
 }
 
 #[test]
+fn reflection_needs_only_the_language() {
+    let r = report("var p = obj.reflect.properties;\nvar m = $.reflect.find('write');\n");
+    assert_eq!(feature(&r, "reflection").map(|f| f.lines.clone()), Some(vec![1, 2]));
+    assert_eq!(r.needs, [Need::Language], "VectorCraft runs reflect");
+}
+
+#[test]
 fn a_byte_order_mark_and_every_line_break_are_read() {
     // U+2028 ends line 2.
     let r = check("t.jsx", b"\xEF\xBB\xBF#target acme\nvar a = 1;\xE2\x80\xA8#target b\r\n", None, &Limits::default());
@@ -530,6 +537,29 @@ fn the_scripts_own_platform_names_are_not_the_platforms() {
     assert_eq!(r.outside.iter().map(|o| o.id).collect::<Vec<_>>(), ["filesWritten"]);
 }
 
+/// A document's `exportVariables` writes the file it is given; `importVariables` only reads one.
+#[test]
+fn export_variables_writes_a_file() {
+    let r = report("var f = new File(p);\napp.activeDocument.importVariables(f);\napp.activeDocument.exportVariables(f);\n");
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3][..]));
+    assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[3][..])]);
+}
+
+/// `exportVariables` called with its name as a string literal in brackets writes the file too;
+/// reading the method without calling it does not.
+#[test]
+fn export_variables_in_brackets_writes_a_file() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "app.activeDocument['importVariables'](f);\n",
+        "app.activeDocument[\"exportVariables\"](f);\n",
+        "var d = app.activeDocument; d['exportVariables'] (f);\n",
+        "var n = d['exportVariables'];\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 4][..]));
+    assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[3, 4][..])]);
+}
+
 /// Setting a File object's length, hidden or read-only flag changes the file; reading them, comparing
 /// them and setting them on another object does not.
 #[test]
@@ -617,6 +647,25 @@ fn file_only_calls_on_a_folder_do_nothing() {
     assert_eq!(lines("file.write"), [6, 7, 8]);
     assert_eq!(lines("file.read"), [8, 9]);
     assert_eq!(lines("file.dialog"), [8]);
+}
+
+/// A variable holding a Folder object is the same object in grouping parentheses, so `(d).write(s)`
+/// and `(d).length = 0` do nothing, as `d.write(s)` and `d.length = 0` do. A variable that may hold
+/// a File object still counts in them.
+#[test]
+fn a_folder_in_parentheses_is_still_a_folder() {
+    let r = report(concat!(
+        "var d = new Folder(p);\n",
+        "(d).write(s); ((d)).copy(q); (d).open('r'); (d).length = 0;\n",
+        "var f = new File(p);\n",
+        "(f).write(s);\n",
+        "var g = Folder(p); (g).open('r');\n",
+    ));
+    let lines = |id: &str| feature(&r, id).map(|f| f.lines.clone()).unwrap_or_default();
+    let outside: Vec<(&str, &[usize])> = r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect();
+    assert_eq!(outside, [("filesWritten", &[4][..])]);
+    assert_eq!(lines("file.write"), [4]);
+    assert_eq!(lines("file.read"), [5]);
 }
 
 /// A File object assigned to a function's own variable, its parameter or a `catch` block's
@@ -1574,6 +1623,17 @@ fn type_names_compared_or_created_are_listed() {
 }
 
 #[test]
+fn collections_and_typed_arrays_are_not_type_names() {
+    let r = report(concat!(
+        "var m = new Map(), s = new Set(), wm = new WeakMap(), ws = new WeakSet();\n",
+        "var b = new ArrayBuffer(8), v = new DataView(b), u = new Uint8Array(b), c = new Uint8ClampedArray(2);\n",
+        "var i = [new Int8Array(1), new Int16Array(1), new Uint16Array(1), new Int32Array(1), new Uint32Array(1)];\n",
+        "var f = [new Float32Array(1), new Float64Array(1)];\n",
+    ));
+    assert!(r.types.is_empty(), "{:?}", r.types.iter().map(|t| t.name.as_str()).collect::<Vec<_>>());
+}
+
+#[test]
 fn menu_commands_are_counted_with_their_lines() {
     let r = report(concat!(
         "app.executeMenuCommand('acmecopyall');\n",
@@ -1875,10 +1935,39 @@ fn the_costliest_inputs_stay_within_five_steps_a_byte() {
         format!("\\u0061;function f({}) {{ var {}; }}", names.join(","), names.join(",")),
         format!("\\u0061;function f({}) {{}}", vec!["a"; 900].join(",")),
         format!("\\u0061;{}", "x=(".repeat(600)),
+        format!("\\u0061;o[k];{}", "{".repeat(2_000)),
     ] {
         let r = report(&src);
         assert!(r.steps <= 5 * src.len() + 16, "{} steps for {} bytes", r.steps, src.len());
     }
+}
+
+/// The most steps a check of `bytes` without a loader may take. The text is read once for the
+/// escapes and once for the names declared, and a scan takes at most three steps a byte. A script
+/// whose variables hold nothing the check follows is scanned once: five steps a byte. Any other
+/// script is scanned up to five times (the first scan, three more while what its variables hold
+/// grows, and the report's): seventeen steps a byte.
+fn step_bound(bytes: &[u8]) -> usize {
+    let limits = Limits::default();
+    let mut acc = report::Acc::new(&limits);
+    let (text, _) = decode(bytes);
+    let (text, braced) = analyze::unescaped(text, &mut acc);
+    let declared = analyze::declarations(&text, &mut acc);
+    let known = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::from([]), &analyze::Known::default(), &mut acc).known;
+    let scans = if known.no_names() { 1 } else { 5 };
+    (2 + 3 * scans) * bytes.len() + 16
+}
+
+/// A name in brackets that is not one literal (`0[ \| … ]`) gives no variable a value, so the
+/// script is scanned once. The bytes are the ones a run of the property below found.
+#[test]
+fn a_script_that_binds_no_name_is_scanned_once() {
+    let bytes: &[u8] = b"\x01\x01 \x010 !0!\x01!\x01#\x01#{#{ 0( #0\x01( \x01(  {#{ # \x01#0:((0[\t \\| \x1b!!0:|!| 0)  ) )]    !    \x1b    \x1b   \x1b              \\u\t\x01";
+    assert_eq!(bytes.len(), 104);
+    let r = check("a.jsx", bytes, None, &Limits::default());
+    assert_eq!(r.kind, Kind::Script);
+    assert_eq!(step_bound(bytes), 5 * bytes.len() + 16);
+    assert!(r.steps <= 5 * bytes.len() + 16, "{} steps for {} bytes", r.steps, bytes.len());
 }
 
 #[test]
@@ -2279,13 +2368,13 @@ proptest! {
     #[test]
     fn any_bytes_are_checked_in_linear_work(bytes in prop::collection::vec(any::<u8>(), 0..2_000), jsxbin in any::<bool>()) {
         let r = check(if jsxbin { "a.jsxbin" } else { "a.jsx" }, &bytes, None, &Limits::default());
-        prop_assert!(r.steps <= 5 * bytes.len() + 16, "{} steps for {} bytes", r.steps, bytes.len());
+        prop_assert!(r.steps <= step_bound(&bytes), "{} steps for {} bytes", r.steps, bytes.len());
     }
 
     #[test]
     fn script_like_text_is_checked_in_linear_work(text in script_text()) {
         let r = report(&text);
-        prop_assert!(r.steps <= 5 * text.len() + 16, "{} steps for {} bytes", r.steps, text.len());
+        prop_assert!(r.steps <= step_bound(text.as_bytes()), "{} steps for {} bytes", r.steps, text.len());
         let limits = Limits::default();
         for list in [r.targets.len(), r.directives.len(), r.includes.len(), r.members.len(), r.types.len(), r.menu_strings.len(), r.problems.len()] {
             prop_assert!(list <= limits.entries);
@@ -2388,4 +2477,26 @@ fn variables_that_settle_over_several_scans_stay_linear() {
     }
     let r = report(&src);
     assert!(r.steps <= 9 * src.len() + 16, "{} steps for {} bytes", r.steps, src.len());
+}
+
+/// A script whose declarations give names values the analysis doesn't read, and whose variables
+/// hold nothing the check knows, is scanned once: a second scan would find the same. The bytes are
+/// the input `any_bytes_are_checked_in_linear_work` shrank to when it found the second scan.
+#[test]
+fn a_script_that_is_only_unsure_is_scanned_once() {
+    let bytes: &[u8] = &[
+        1, 1, 32, 1, 48, 32, 33, 48, 33, 1, 33, 1, 35, 1, 35, 123, 35, 123, 32, 48, 40, 32, 35, 48, 1, 40, 32, 1, 40, 32, 32, 123, 35, 123, 32, 35,
+        32, 1, 35, 48, 58, 40, 40, 48, 91, 9, 32, 92, 124, 32, 27, 33, 33, 48, 58, 124, 33, 124, 32, 48, 41, 32, 32, 41, 32, 41, 93, 32, 32, 32, 32,
+        33, 32, 32, 32, 32, 27, 32, 32, 32, 32, 27, 32, 32, 32, 27, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 92, 117, 9, 1,
+    ];
+    let limits = Limits::default();
+    let mut acc = crate::report::Acc::new(&limits);
+    let (text, _) = decode(bytes);
+    let (text, braced) = analyze::unescaped(text, &mut acc);
+    let declared = analyze::declarations(&text, &mut acc);
+    let scan = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::from([]), &analyze::Known::default(), &mut acc);
+    assert!(scan.known.unsure && scan.known.bound.is_empty() && scan.known.files.is_empty());
+    let r = check("a.jsx", bytes, None, &limits);
+    assert_eq!(r.steps, acc.steps);
+    assert!(r.steps <= 5 * bytes.len() + 16, "{} steps for {} bytes", r.steps, bytes.len());
 }

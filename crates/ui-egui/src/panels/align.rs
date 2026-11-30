@@ -327,6 +327,28 @@ pub(crate) fn button_enabled(app: &VectorcraftApp, b: &Button) -> bool {
     }
 }
 
+/// Why the Align or Distribute button `b` can't run now, as [`crate::menus::why_off`] answers for
+/// its command: `None` while it can, else `Some` with the reason when one is known. While
+/// [`button_enabled`] dims it, the reason is how many artboards it needs with the Artboard tool
+/// chosen, else the engine's for the object command it runs, whose check `button_enabled` repeats;
+/// otherwise the engine's for the command a click runs.
+pub(crate) fn why_off(app: &VectorcraftApp, b: &Button) -> Option<Option<String>> {
+    if button_enabled(app, b) {
+        return crate::menus::why_off(app, b.command_now(app));
+    }
+    if !on_artboards(app) || app.session.active().is_none() {
+        return Some(vectorcraft_engine::find_command(b.command()).and_then(|c| (c.enabled)(&app.session).err()));
+    }
+    Some(Some(
+        match b {
+            Button::Align(..) | Button::AlignCenters => "select an artboard",
+            Button::Distribute(..) | Button::Spacing(_) if app.ui.align_to == AlignTo::Artboard => "select at least two artboards",
+            Button::Distribute(..) | Button::Spacing(_) => "select at least three artboards",
+        }
+        .to_string(),
+    ))
+}
+
 /// The Control bar's Align content: the align buttons, the Align To menu button showing the choice
 /// of [`shown_align_to`], and the Distribute buttons while they can act (the artboards the Artboard
 /// tool has selected, else two or more objects). The bar's row decides what leaves when it is
@@ -582,13 +604,14 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let hidden = part_hidden(app, HIDE_OPTIONS);
     let prefs = &app.session.prefs;
     states.set(CommandRef::new("ui.align.hideOptions"), CommandState::new().title(if hidden { tl!("Show Options") } else { tl!("Hide Options") }));
-    states.set(CommandRef::new("ui.align.usePreviewBounds"), CommandState::new().checked(prefs.use_preview_bounds));
-    states.set(CommandRef::new("ui.align.cancelKeyObject"), CommandState::new().enabled(align_to(app) == AlignTo::Key));
+    states.set(CommandRef::new("ui.align.usePreviewBounds"), CommandState::new().checked(prefs.use_preview_bounds).title(tl!("Use Preview Bounds")));
+    let cancel = CommandState::new().enabled(align_to(app) == AlignTo::Key).title(tl!("Cancel Key Object"));
+    states.set(CommandRef::new("ui.align.cancelKeyObject"), cancel);
     // The key choice is named for what the key is: Align to Key Anchor while it is an anchor point.
     let key = CommandState::new().enabled(can_choose(app, AlignTo::Key)).checked(shown_align_to(app) == AlignTo::Key);
     states.set(CommandRef::new("align.toKeyObject"), key.title(align_to_icon_name(AlignTo::Key, key_is_anchor(app)).1));
-    states.set(CommandRef::new("ui.align.glyphBoundsPoint"), CommandState::new().checked(prefs.align_glyph_bounds_point));
-    states.set(CommandRef::new("ui.align.glyphBoundsArea"), CommandState::new().checked(prefs.align_glyph_bounds_area));
+    states.set(CommandRef::new("ui.align.glyphBoundsPoint"), CommandState::new().checked(prefs.align_glyph_bounds_point).title(tl!("Point Text")));
+    states.set(CommandRef::new("ui.align.glyphBoundsArea"), CommandState::new().checked(prefs.align_glyph_bounds_area).title(tl!("Area Text")));
 }
 
 /// Runs the Align panel menu command `id`; `None` when `id` is not one of them. The glyph-bounds

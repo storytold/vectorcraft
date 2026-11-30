@@ -60,6 +60,7 @@ mod process_identity;
 mod profile_root;
 #[cfg(not(any(target_os = "macos", windows)))]
 mod quit_windows;
+mod screen_density;
 #[cfg(not(target_os = "macos"))]
 mod single_instance;
 #[cfg(windows)]
@@ -69,8 +70,11 @@ mod window_frame;
 mod windows_alt_codes;
 #[cfg(windows)]
 mod windows_cores;
+#[cfg(windows)]
+mod windows_display_size;
 mod windows_stylus;
 mod windows_symbol_chars;
+mod windows_wintab;
 mod xwayland;
 
 use std::sync::{Arc, Mutex};
@@ -206,6 +210,9 @@ struct App {
     held_files: Vec<String>,
     /// Reads the profile of the display that shows the main window, for the canvas.
     display_profile: display_profile::Reader,
+    /// Measures the density of the display that shows the main window, for Display Print Size at
+    /// 100% Zoom.
+    screen_density: screen_density::Tracker,
     /// When this frame's input hook started, for the hang report's frame times (`hang_watch`).
     frame_start: Option<std::time::Instant>,
     /// The shortest time between the starts of two frames, while the window presents without vsync
@@ -377,58 +384,47 @@ fn channel_name() -> &'static str {
 
 /// Says why a nightly launch was refused, then exits 2. A window could not have shown it yet: this
 /// app has no message box of its own before eframe starts (its dialogs are egui windows), so the
-/// text goes to standard error, which a Launcher launch records. The desktop-session test still
-/// decides whether a daily user would have seen it, for the message's wording.
+/// text goes to standard error, which a Launcher launch records.
 fn report_launch_profile_error(error: &str) {
     eprintln!("VectorCraft launch profile: {error}");
-    let desktop_session = cfg!(windows)
-        || cfg!(target_os = "macos")
-        || (cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty())));
-    if build_flavor::needs_native_error(build_flavor::COMPILED, desktop_session) {
-        eprintln!("VectorCraft Nightly: open it from ArtCraft Launcher, which starts it in its own profile");
-    }
+}
+
+fn write_nightly_version() {
+    use std::io::Write as _;
+    let line = format!("VectorCraft {}\n", build_flavor::version(build_flavor::COMPILED, env!("VECTORCRAFT_BUILT_VERSION")));
+    let _ = std::io::stdout().write_all(line.as_bytes());
 }
 
 /// Selects the immutable launch profile before any startup service or side effect, and returns the
 /// arguments the rest of `main` reads. `None` means the process ends here (`--version` answered).
 fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
-    // The trusted Launcher protocol is decided before the logger, updates, fonts or any saved state.
+    // The launch profile is decided before the logger, updates, fonts or any saved state.
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
-    // A nightly answers its version before root validation, process identity, IPC or any window:
-    // plain `--version`/`-V`, or the Launcher's `--launch-profile nightly-v1 --profile-root <dir>
-    // --version`. A stable build leaves the answer to `read_command_line`, exactly as before.
-    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && (build_flavor::version_query(&argv) || launch_profile::version_query(&argv))
-    {
-        use std::io::Write as _;
-        let line = format!("VectorCraft {}\n", build_flavor::version(build_flavor::COMPILED, env!("VECTORCRAFT_BUILT_VERSION")));
-        let _ = std::io::stdout().write_all(line.as_bytes());
+    // A plain nightly version query does not even need the OS home/data root to resolve.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && build_flavor::version_query(&argv) {
+        write_nightly_version();
         return None;
     }
-    let early = launch_profile::parse(argv)
-        .and_then(|launch| {
-            build_flavor::require_profile(build_flavor::COMPILED, &launch.profile)?;
-            Ok(launch)
-        })
-        .and_then(|launch| {
-            launch_profile::prepare(launch, |root| {
-                launch_profile::validate_root(root, |key| std::env::var_os(key), std::env::current_exe().ok().as_deref())
-            })
-        })
-        .unwrap_or_else(|error| {
-            report_launch_profile_error(&error);
-            std::process::exit(2)
-        });
+    let early = launch_profile::prepare_launch(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2)
+    });
+    // A launcher version query also exits before process identity, IPC or any window.
+    // `craft_nightly::prepare_launch` skips root preparation for version queries.
+    // A stable build leaves the answer to `read_command_line`, exactly as before.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {
+        write_nightly_version();
+        return None;
+    }
     let nightly = early.profile.is_nightly();
     let identity =
         if nightly { vectorcraft_ui_egui::os_window::LaunchIdentity::NightlyV1 } else { vectorcraft_ui_egui::os_window::LaunchIdentity::Stable };
-    let install = launch_profile::install(early.profile).and_then(|()| {
-        // Every data path follows the selected profile from here on: settings, logs, recovery, the
-        // user's libraries, plug-ins, caches and the single-instance record.
-        if let Some(root) = launch_profile::current().root() {
-            prefs_dir::profile::install_data_root(root.to_path_buf())?;
-        }
-        vectorcraft_ui_egui::os_window::select_identity(identity)
-    });
+    // Every data path follows the selected profile from here on: settings, logs, recovery, the
+    // user's libraries, plug-ins, caches and the single-instance record.
+    let install = launch_profile::current()
+        .root()
+        .map_or(Ok(()), |root| prefs_dir::profile::install_data_root(root.to_path_buf()))
+        .and_then(|()| vectorcraft_ui_egui::os_window::select_identity(identity));
     if let Err(error) = install {
         report_launch_profile_error(&error);
         std::process::exit(2);
@@ -446,11 +442,11 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         // The window's identity, not the profile, failed: main's own failure status (1).
         std::process::exit(1);
     }
-    Some(early.args)
+    Some(early.passthrough_args)
 }
 
 /// The arguments the rest of `main` reads: a nightly's profile tokens were consumed by
-/// `prepare_launch`, so what is left is `--` and the files to open. A stable launch reads its
+/// `prepare_launch`, leaving any user flags and files to open. A stable launch reads its
 /// arguments exactly as it always did.
 fn launch_arguments(nightly: bool, arguments: &[std::ffi::OsString]) -> Vec<String> {
     if nightly { arguments.iter().map(|a| a.to_string_lossy().into_owned()).collect() } else { std::env::args().skip(1).collect() }
@@ -513,8 +509,9 @@ fn finish_pending_update(nightly: bool) {
 }
 
 fn main() -> std::process::ExitCode {
-    // The launch profile first: a nightly build without one is refused here, before the update
-    // helper, the logger, fonts or any saved state, and `--version` is answered here too.
+    // The launch profile first: a nightly build self-isolates or uses the Launcher's profile here,
+    // before the update helper, the logger, fonts or any saved state, and `--version` is answered
+    // here too.
     let Some(arguments) = prepare_launch() else { return std::process::ExitCode::SUCCESS };
     let nightly = launch_profile::current().is_nightly();
     #[cfg(windows)]
@@ -564,6 +561,10 @@ fn main() -> std::process::ExitCode {
     mac_fonts::install();
     // VectorCraft's own Fonts folder, which text.addFontFiles copies fonts into.
     prefs_dir::install_fonts();
+    // Language packs: installs and index fetches run on their own threads, so the window keeps
+    // working while a pack downloads.
+    prefs_dir::use_language_packs();
+    vectorcraft_engine::packs::run_in_background(true);
     // The log file lives in the settings directory, next to the preferences; opened after the
     // arguments, so `--version` leaves no file behind. Records logged until now are written to it
     // first. Runs without preferences (agents' test runs) log to standard error only, so they
@@ -660,6 +661,11 @@ fn main() -> std::process::ExitCode {
     // framework decides the frame for that backend, from the platform, `VECTORCRAFT_TITLEBAR` and
     // Preferences › User Interface › System Title Bar.
     let shell_info = if forced_to_x11 { ShellInfo::current().backend(Backend::X11) } else { ShellInfo::current() };
+    // On Wayland with no cursor theme, the system pointer stays and no tool cursor is painted
+    // beside it (#2450, #5311).
+    let wayland = !forced_to_x11 && Backend::from_env() == Backend::Wayland;
+    let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing);
+    let shell_info = shell_info.caps(caps);
     let titlebar_pref =
         if engine_pref("systemTitleBar").and_then(|v| v.as_bool()).unwrap_or(false) { TitleBarPref::System } else { TitleBarPref::Integrated };
     let decision = decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, titlebar_pref);
@@ -817,6 +823,8 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_plugin_store(&mut session);
                 // File › Scripts lists the scripts of the Scripts folder next to the preferences.
                 prefs_dir::attach_scripts_dir(&mut session);
+                // The startup scripts are in the Startup Scripts folder next to the preferences.
+                prefs_dir::attach_startup_scripts_dir(&mut session);
                 // File Info's metadata templates live in their own folder next to the preferences.
                 prefs_dir::attach_metadata_templates_dir(&mut session);
                 prefs_dir::attach_new_doc_profiles(&mut session);
@@ -970,6 +978,9 @@ fn main() -> std::process::ExitCode {
                     single_instance::set_ui(&cc.egui_ctx);
                 }
                 let held_files = file_access::unconfined(|| open_or_hold(&mut app, command_line_files));
+                // With General › Run Startup Scripts on and Safe Mode off, the startup scripts run
+                // now, as the person's own; in Safe Mode they wait for the choice that ends it.
+                file_access::unconfined(|| vectorcraft_ui_egui::script_runs::run_at_launch(&mut app));
                 // The first frame is due from now (`gpu::watch_first_frame`).
                 #[cfg(feature = "wgpu")]
                 created.ready();
@@ -989,6 +1000,7 @@ fn main() -> std::process::ExitCode {
                     winit_window,
                     held_files,
                     display_profile: Default::default(),
+                    screen_density: Default::default(),
                     frame_start: None,
                     min_frame,
                     last_frame_began: None,
@@ -1019,20 +1031,6 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
-}
-
-/// Tests only: while a test starts another program, the child briefly holds a copy of every file
-/// this process has open, until it runs that program. A file lock held through such a copy outlives
-/// its own handle, so a GPU start test that released the start file and opened it again found it
-/// still locked, as if another copy of the app were running, and failed. A test that starts a
-/// program holds its write side; a test that depends on the start file's lock holds [`no_spawns`].
-#[cfg(all(test, feature = "wgpu"))]
-static CHILD_SPAWN: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-/// Held by a test that releases a locked file and opens it again (see [`CHILD_SPAWN`]).
-#[cfg(all(test, feature = "wgpu"))]
-fn no_spawns() -> std::sync::RwLockReadGuard<'static, ()> {
-    CHILD_SPAWN.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(all(test, feature = "wgpu"))]

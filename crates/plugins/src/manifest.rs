@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::dialog::ParamUi;
-use crate::permissions::{self, API_LEVEL, CONTEXT_API, INPUTS_API, PROGRESS_API, Permission};
+use crate::permissions::{self, API_LEVEL, APPEARANCE_API, CONTEXT_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, WRITES_API};
+use crate::translations::Translations;
 use crate::{Error, Result};
 
 /// Longest manifest the host reads.
@@ -54,6 +55,9 @@ pub const MENU_PLACES: &[&[&str]] = &[
     &["View"],
 ];
 
+/// Most commands of one plug-in that one context menu lists (`menu.context`).
+pub const MAX_CONTEXT_COMMANDS: usize = 8;
+
 /// Where a command's `menu` places it: in the menu at `path` (one of [`MENU_PLACES`]), after the
 /// built-in item labeled `after` (1 to 64 printable characters), or at the end of that menu when
 /// `after` is left out or names no built-in item there.
@@ -64,9 +68,119 @@ pub struct MenuPlace {
     pub after: Option<String>,
 }
 
+/// A context menu a command's `menu.context` lists it in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContextMenu {
+    /// The canvas context menu, while objects are selected.
+    Canvas,
+    /// The menu of a layer, group or object row of the Layers panel.
+    Layers,
+}
+
+impl ContextMenu {
+    /// Its name in a manifest.
+    pub fn name(self) -> &'static str {
+        match self {
+            ContextMenu::Canvas => "canvas",
+            ContextMenu::Layers => "layers",
+        }
+    }
+}
+
+/// When a context menu item can be chosen (`when`); without one it always can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContextWhen {
+    /// One or more objects are selected (in the Layers panel: one or more rows are clicked).
+    Selection,
+    /// Exactly one object, which is not a layer, is selected or clicked.
+    OneObject,
+    /// One of the objects selected or clicked is a type object.
+    TypeObject,
+    /// Every row clicked in the Layers panel is a layer or sublayer (Layers panel only).
+    LayerRow,
+}
+
+impl ContextWhen {
+    const ALL: [(&'static str, ContextWhen); 4] = [
+        ("selection", ContextWhen::Selection),
+        ("oneObject", ContextWhen::OneObject),
+        ("typeObject", ContextWhen::TypeObject),
+        ("layerRow", ContextWhen::LayerRow),
+    ];
+
+    /// The conditions context menu `menu` takes: every one in the Layers panel, all but
+    /// `layerRow` on the canvas.
+    fn allowed(menu: ContextMenu) -> impl Iterator<Item = (&'static str, ContextWhen)> {
+        Self::ALL.into_iter().filter(move |(_, w)| menu == ContextMenu::Layers || *w != ContextWhen::LayerRow)
+    }
+}
+
+/// One entry of a command's `menu.context`: the context menu that lists it and when its item can
+/// be chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ContextPlace {
+    pub menu: ContextMenu,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub when: Option<ContextWhen>,
+}
+
+impl ContextPlace {
+    /// Reads `menu.context`: a list of `{"menu": "canvas" | "layers", "when"?: condition}`, each
+    /// menu at most once.
+    fn read_list(v: &Value) -> std::result::Result<Vec<ContextPlace>, String> {
+        let Some(list) = v.as_array() else {
+            let key = "menu.context";
+            return Err(format!("`{key}` must be a list"));
+        };
+        let mut out: Vec<ContextPlace> = Vec::with_capacity(list.len().min(2));
+        for (i, entry) in list.iter().enumerate() {
+            let Some(o) = entry.as_object() else {
+                let key = format!("menu.context[{i}]");
+                return Err(format!("`{key}` must be an object"));
+            };
+            if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "menu" | "when")) {
+                let k = crate::permissions::display_text(k, crate::permissions::MAX_SHOWN_FIELD);
+                return Err(format!("unknown key `{k}`; the keys here are {}", "menu, when"));
+            }
+            let menu = match o.get("menu").and_then(Value::as_str) {
+                Some("canvas") => ContextMenu::Canvas,
+                Some("layers") => ContextMenu::Layers,
+                _ => {
+                    let k = format!("menu.context[{i}].menu");
+                    return Err(format!("`{k}` must be one of {}", "\"canvas\", \"layers\""));
+                }
+            };
+            let when = match o.get("when") {
+                None => None,
+                Some(w) => {
+                    let found = w.as_str().and_then(|w| ContextWhen::allowed(menu).find(|(name, _)| *name == w));
+                    match found {
+                        Some((_, when)) => Some(when),
+                        None => {
+                            let k = format!("menu.context[{i}].when");
+                            let names: Vec<String> = ContextWhen::allowed(menu).map(|(name, _)| format!("{name:?}")).collect();
+                            return Err(format!("`{k}` must be one of {}", names.join(", ")));
+                        }
+                    }
+                }
+            };
+            if out.iter().any(|p| p.menu == menu) {
+                let (key, name) = ("menu.context", menu.name());
+                return Err(format!("`{key}` names \"{name}\" twice"));
+            }
+            out.push(ContextPlace { menu, when });
+        }
+        Ok(out)
+    }
+}
+
 impl MenuPlace {
-    /// Reads a command's `menu` value: `{"path": [label, …], "after"?: label}`.
-    fn read(v: &Value) -> std::result::Result<MenuPlace, String> {
+    /// Reads a command's `menu` value: `{"path"?: [label, …], "after"?: label, "context"?: [...]}`
+    /// ([`ContextPlace::read_list`]). `path` may be left out only when `context` is given, and
+    /// `after` only goes with `path`.
+    fn read(v: &Value) -> std::result::Result<(Option<MenuPlace>, Vec<ContextPlace>), String> {
         let wrong_path = || {
             let k = "menu.path";
             let places: Vec<String> =
@@ -77,9 +191,16 @@ impl MenuPlace {
             let key = "menu";
             return Err(format!("`{key}` must be an object"));
         };
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "path" | "after")) {
+        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "path" | "after" | "context")) {
             let k = crate::permissions::display_text(k, crate::permissions::MAX_SHOWN_FIELD);
-            return Err(format!("unknown key `{k}`; the keys here are {}", "path, after"));
+            return Err(format!("unknown key `{k}`; the keys here are {}", "path, after, context"));
+        }
+        let context = match o.get("context") {
+            Some(c) => ContextPlace::read_list(c)?,
+            None => Vec::new(),
+        };
+        if o.get("context").is_some() && !o.contains_key("path") && !o.contains_key("after") {
+            return Ok((None, context));
         }
         let path: Vec<&str> = match o.get("path").and_then(Value::as_array) {
             Some(path) => path.iter().map(Value::as_str).collect::<Option<_>>().ok_or_else(wrong_path)?,
@@ -98,7 +219,7 @@ impl MenuPlace {
             }
             Some(_) => return Err(format!("`{key}` must be a string")),
         };
-        Ok(MenuPlace { path, after })
+        Ok((Some(MenuPlace { path, after }), context))
     }
 }
 
@@ -118,6 +239,10 @@ pub enum Kind {
     /// An importer: reads a file in a format of its own, whose extensions the manifest lists, into
     /// a new document (File › Open, `document.open`; see [`crate::import`]).
     Importer,
+    /// A generator: draws art from its parameters alone into a generated art object, which keeps
+    /// them so the art can be drawn again with changed ones (Object › Plug-ins, `plugin.generate`;
+    /// see [`crate::generate`]).
+    Generator,
 }
 
 impl Kind {
@@ -127,6 +252,7 @@ impl Kind {
             Kind::Effect => "effect",
             Kind::Exporter => "exporter",
             Kind::Importer => "importer",
+            Kind::Generator => "generator",
         }
     }
 }
@@ -161,6 +287,41 @@ impl InputKind {
     /// The kind named `name`.
     pub fn parse(name: &str) -> Option<InputKind> {
         InputKind::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+/// A kind of content an importer may return besides paths and compound paths (its manifest's
+/// `outputKinds`, plug-in API level 4). Output holding a kind its manifest doesn't list is refused
+/// ([`crate::import::decode_with`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OutputKind {
+    /// Point type: its text, font family and style, size and fill.
+    Type,
+    /// An embedded image: its size in pixels and its RGBA pixels.
+    Image,
+    /// Top-level layers: their names, whether they show and are locked, and the objects each holds.
+    Layer,
+    /// Artboards: their names and rectangles.
+    Artboard,
+}
+
+impl OutputKind {
+    /// Every kind, in the order the docs list them.
+    pub const ALL: [OutputKind; 4] = [OutputKind::Type, OutputKind::Image, OutputKind::Layer, OutputKind::Artboard];
+
+    /// Its name in `outputKinds`. A type or an image object's `type` in the output is this name too.
+    pub fn name(self) -> &'static str {
+        match self {
+            OutputKind::Type => "type",
+            OutputKind::Image => "image",
+            OutputKind::Layer => "layer",
+            OutputKind::Artboard => "artboard",
+        }
+    }
+
+    /// The kind named `name`.
+    pub fn parse(name: &str) -> Option<OutputKind> {
+        OutputKind::ALL.into_iter().find(|k| k.name() == name)
     }
 }
 
@@ -221,6 +382,32 @@ impl Budget {
     /// The usual budget, which a manifest written back leaves out (`skip_serializing_if`).
     fn is_light(&self) -> bool {
         *self == Budget::Light
+    }
+}
+
+/// What runs a plug-in's code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Runtime {
+    /// A WebAssembly module ([`crate::Plugin::load`]); the manifest is the module's `vc_manifest`.
+    #[default]
+    Wasm,
+    /// A JavaScript file run on `vectorcraft-js` ([`crate::js`]): an object filter whose manifest
+    /// gives `"runtime": "js"`.
+    Js,
+}
+
+impl Runtime {
+    pub fn name(self) -> &'static str {
+        match self {
+            Runtime::Wasm => "wasm",
+            Runtime::Js => "js",
+        }
+    }
+
+    /// WebAssembly, which a manifest written back leaves out (`skip_serializing_if`).
+    fn is_wasm(&self) -> bool {
+        *self == Runtime::Wasm
     }
 }
 
@@ -333,7 +520,7 @@ pub struct Param {
 /// plug-in's name (Effect › Plug-ins for a live effect's), or in the menu its `menu` names, runs it
 /// as the command `plugin.<plug-in id>.<id>`, and calls the plug-in's `vc_run` with
 /// `_context.command` set to `id` and the parameters it declares.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Command {
     /// `[a-z][a-z0-9_]*`, at most [`MAX_COMMAND_ID`] characters, unique within the manifest.
     pub id: String,
@@ -345,11 +532,43 @@ pub struct Command {
     pub params: Vec<(String, Param)>,
     /// The menu it is listed in instead of the plug-in's submenu (`menu`, read at
     /// [`crate::permissions::MENU_API`] and later).
-    #[serde(rename = "menu", skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub place: Option<MenuPlace>,
+    /// The context menus that also list it (`menu.context`, read at
+    /// [`crate::permissions::MENU_API`] and later), at most one entry per menu.
+    #[serde(skip)]
+    pub context: Vec<ContextPlace>,
     /// Each `menu` value the manifest gives, until [`Manifest::parse`] reads them.
     #[serde(skip)]
     pub(crate) declared_menu: Vec<Value>,
+}
+
+/// A command as its manifest gives it: `id`, `label`, `params` and, when it has a place or context
+/// menus, `menu` with its `path`, `after` and `context`.
+impl Serialize for Command {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        fn params<S: serde::Serializer>(p: &&[(String, Param)], s: S) -> std::result::Result<S::Ok, S::Error> {
+            params_as_object(p, s)
+        }
+        #[derive(Serialize)]
+        struct Menu<'a> {
+            #[serde(flatten)]
+            place: Option<&'a MenuPlace>,
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            context: &'a [ContextPlace],
+        }
+        #[derive(Serialize)]
+        struct Shown<'a> {
+            id: &'a str,
+            label: &'a str,
+            #[serde(serialize_with = "params")]
+            params: &'a [(String, Param)],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            menu: Option<Menu<'a>>,
+        }
+        let menu = (self.place.is_some() || !self.context.is_empty()).then_some(Menu { place: self.place.as_ref(), context: &self.context });
+        Shown { id: &self.id, label: &self.label, params: &self.params, menu }.serialize(s)
+    }
 }
 
 impl Command {
@@ -456,6 +675,16 @@ pub struct Manifest {
     /// lists them. Left out or empty, it is given paths and compound paths alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "input_names")]
     pub inputs: Vec<String>,
+    /// The kinds of content an importer returns besides paths and compound paths, by
+    /// [`OutputKind::name`]: only an importer at `api` 4 or later lists them. Left out or empty, it
+    /// returns paths and compound paths alone.
+    #[serde(default, rename = "outputKinds", skip_serializing_if = "Vec::is_empty", deserialize_with = "output_kind_names")]
+    pub output_kinds: Vec<String>,
+    /// The kinds among `inputs` the filter may change, by [`InputKind::name`]: only a filter at
+    /// `api` 3 or later whose `permissions` list `doc.read` and `doc.write` lists them. Left out or
+    /// empty, every kind it reads stays read-only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "write_names")]
+    pub writes: Vec<String>,
     /// The parts of the document a run is given in `_context.document`, by
     /// [`ContextSection::name`]: only a filter, or a live effect with `commands` (for its command
     /// runs), at `api` 3 or later whose `permissions` list `doc.read` lists them. Left out or empty,
@@ -469,6 +698,11 @@ pub struct Manifest {
     /// the one an exporter's files get. Only exporters and importers declare them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<String>,
+    /// An importer whose files File › Place also reads (`file.place`), into the open document as one
+    /// group ([`crate::import::Mode::Place`]): `true` when the manifest has `"place": true`. Only an
+    /// importer sets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub place: bool,
     /// How much a run may compute: only a filter may be [`Budget::Heavy`].
     #[serde(default, skip_serializing_if = "Budget::is_light")]
     pub budget: Budget,
@@ -476,6 +710,11 @@ pub struct Manifest {
     /// manifest has `"paintOutput": true`, the only value the key may hold.
     #[serde(default, rename = "paintOutput", skip_serializing_if = "std::ops::Not::not")]
     pub paint_output: bool,
+    /// A live effect at `api` 3 that declares `paintOutput` and whose pieces, and their fills and
+    /// strokes, may also carry opacity, a blending mode and effects ([`crate::painted`]): `true`
+    /// when the manifest has `"appearanceOutput": true`, the only value the key may hold.
+    #[serde(default, rename = "appearanceOutput", skip_serializing_if = "std::ops::Not::not")]
+    pub appearance_output: bool,
     /// The menu commands it adds, in menu order (a filter or a live effect only).
     #[serde(default, deserialize_with = "ordered_commands", skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<Command>,
@@ -484,6 +723,13 @@ pub struct Manifest {
     /// lists any ([`Manifest::validate`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command_allowlist: Vec<String>,
+    /// What runs its code: WebAssembly when left out, or `"js"` for a JavaScript filter.
+    #[serde(default, skip_serializing_if = "Runtime::is_wasm")]
+    pub runtime: Runtime,
+    /// Its name, command labels and parameter text in other languages, shown in place of the
+    /// manifest's own when the UI is in one of them ([`crate::translations`]).
+    #[serde(default, skip_serializing_if = "Translations::is_empty")]
+    pub translations: Translations,
 }
 
 impl Manifest {
@@ -493,8 +739,20 @@ impl Manifest {
             return Err(Error::Manifest(format!("manifest is {} bytes (limit {MAX_MANIFEST_BYTES})", bytes.len())));
         }
         let text = std::str::from_utf8(bytes).map_err(|_| Error::Manifest("manifest is not UTF-8".into()))?;
-        if serde_json::from_str::<Value>(text).is_ok_and(|v| v.get("paintOutput").is_some_and(|p| *p != Value::Bool(true))) {
+        Manifest::parse_text(text)
+    }
+
+    /// [`Manifest::parse`] without its size limit, for JSON that holds other keys besides the
+    /// manifest's (a JavaScript plug-in's `source`), whose caller checks the manifest's size. Keys
+    /// the manifest doesn't declare are ignored, and `params` keep the order the text gives them.
+    pub(crate) fn parse_text(text: &str) -> Result<Manifest> {
+        let value = serde_json::from_str::<Value>(text).ok();
+        let not_true = |key: &str| value.as_ref().is_some_and(|v| v.get(key).is_some_and(|p| *p != Value::Bool(true)));
+        if not_true("paintOutput") {
             return Err(Error::Manifest("`paintOutput` may only be true".into()));
+        }
+        if not_true("appearanceOutput") {
+            return Err(Error::Manifest("`appearanceOutput` may only be true".into()));
         }
         let mut man: Manifest = serde_json::from_str(text).map_err(|e| Error::Manifest(format!("manifest: {e}")))?;
         man.validate()?;
@@ -514,20 +772,27 @@ impl Manifest {
             api: 1,
             permissions: None,
             inputs: Vec::new(),
+            output_kinds: Vec::new(),
+            writes: Vec::new(),
             context: Vec::new(),
             params: Vec::new(),
             extensions: Vec::new(),
+            place: false,
             budget: Budget::Light,
             paint_output: false,
+            appearance_output: false,
             commands: Vec::new(),
             command_allowlist: Vec::new(),
+            runtime: Runtime::Wasm,
+            translations: Translations::default(),
         }
     }
 
     /// The manifest command `c` runs with: this one with `c`'s label as its name and `c`'s
-    /// parameters as its own, so dialogs show them and [`Manifest::resolve_params`] checks them.
+    /// parameters as its own, so dialogs show them and [`Manifest::resolve_params`] checks them,
+    /// and with `c`'s text in each language as its translations.
     pub fn for_command(&self, c: &Command) -> Manifest {
-        Manifest { name: c.label.clone(), params: c.params.clone(), commands: Vec::new(), ..self.clone() }
+        Manifest { name: c.label.clone(), params: c.params.clone(), commands: Vec::new(), translations: self.command_translations(c), ..self.clone() }
     }
 
     /// The command with id `id`.
@@ -547,7 +812,7 @@ impl Manifest {
                 continue;
             }
             let name = command_name(i, &c.id);
-            let place = match menus.as_slice() {
+            let read = match menus.as_slice() {
                 [] => continue,
                 [menu] => MenuPlace::read(menu),
                 _ => {
@@ -555,9 +820,25 @@ impl Manifest {
                     Err(format!("duplicate field `{key}`"))
                 }
             };
-            c.place = Some(place.map_err(|e| Error::Manifest(format!("command {name}: {e}")))?);
+            (c.place, c.context) = read.map_err(|e| Error::Manifest(format!("command {name}: {e}")))?;
+        }
+        // Each context menu lists at most MAX_CONTEXT_COMMANDS of the plug-in's commands; the
+        // error names the first command past that.
+        for menu in [ContextMenu::Canvas, ContextMenu::Layers] {
+            let mut listed = self.commands.iter().enumerate().filter(|(_, c)| c.context.iter().any(|p| p.menu == menu));
+            if let Some((i, c)) = listed.nth(MAX_CONTEXT_COMMANDS) {
+                let (name, key) = (command_name(i, &c.id), "menu.context");
+                let e = format!("`{key}`: a plug-in may put at most {MAX_CONTEXT_COMMANDS} commands in each context menu");
+                return Err(Error::Manifest(format!("command {name}: {e}")));
+            }
         }
         Ok(())
+    }
+
+    /// The commands context menu `menu` lists (`menu.context`), in manifest order, each with when
+    /// its item can be chosen.
+    pub fn context_commands(&self, menu: ContextMenu) -> impl Iterator<Item = (&Command, Option<ContextWhen>)> {
+        self.commands.iter().filter_map(move |c| c.context.iter().find(|p| p.menu == menu).map(|p| (c, p.when)))
     }
 
     /// Checks what the module declared: its id, name and text lengths, its extensions, a budget its
@@ -585,11 +866,19 @@ impl Manifest {
             return Err(Error::Manifest(format!("permission `{permission}` needs plug-in API level {PROGRESS_API}: give `api` {PROGRESS_API}")));
         }
         self.validate_inputs()?;
+        self.validate_output_kinds()?;
+        self.validate_writes()?;
         self.validate_context()?;
         if self.paint_output && (self.kind != Kind::Effect || self.api < 2) {
             return Err(Error::Manifest("`paintOutput` is only for a live effect (`kind` \"effect\") at `api` 2".into()));
         }
+        if self.appearance_output && (!self.paint_output || self.api < APPEARANCE_API) {
+            return Err(Error::Manifest("`appearanceOutput` is only for a live effect that declares `paintOutput`, at `api` 3".into()));
+        }
         self.validate_extensions()?;
+        if self.place && self.kind != Kind::Importer {
+            return Err(Error::Manifest("`place` is only for an importer (`kind` \"importer\")".into()));
+        }
         match (self.budget, self.kind) {
             (Budget::Light, _) | (Budget::Heavy, Kind::Filter) => {}
             (Budget::Heavy, Kind::Effect) => {
@@ -601,10 +890,37 @@ impl Manifest {
             (Budget::Heavy, Kind::Importer) => {
                 return Err(Error::Manifest("an importer always gets an import's budget: leave `budget` out".into()));
             }
+            (Budget::Heavy, Kind::Generator) => {
+                return Err(Error::Manifest("a generator always gets the usual budget: leave `budget` out".into()));
+            }
         }
         self.validate_params()?;
         self.validate_commands()?;
-        self.validate_allowlist()
+        self.validate_allowlist()?;
+        self.validate_translations()?;
+        self.validate_runtime()
+    }
+
+    /// A JavaScript plug-in (`"runtime": "js"`) is an object filter, and of the host's permissions
+    /// it lists only `progress`: its realm has no settings, cache or command calls.
+    fn validate_runtime(&self) -> Result<()> {
+        if self.runtime == Runtime::Wasm {
+            return Ok(());
+        }
+        if self.kind != Kind::Filter {
+            let kind = self.kind.name();
+            return Err(Error::Manifest(format!("`runtime` \"js\" is for an object filter (`kind` \"filter\"), not `kind` \"{kind}\"")));
+        }
+        let listed = self.permissions.as_deref().unwrap_or_default();
+        for p in [Permission::Settings, Permission::Cache, Permission::Commands] {
+            if listed.iter().any(|n| n == p.name()) {
+                let name = p.name();
+                return Err(Error::Manifest(format!(
+                    "a JavaScript plug-in can't list the permission `{name}`: of the host's permissions it may list `progress`"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// `commandAllowlist` lists at most [`MAX_ALLOWED_COMMANDS`] distinct command ids
@@ -682,6 +998,61 @@ impl Manifest {
         Ok(())
     }
 
+    /// `outputKinds` names each [`OutputKind`] at most once, and only an importer at `api`
+    /// [`OUTPUT_KINDS_API`] or later lists any.
+    fn validate_output_kinds(&self) -> Result<()> {
+        if self.output_kinds.is_empty() {
+            return Ok(());
+        }
+        if self.kind != Kind::Importer {
+            return Err(Error::Manifest("only an importer declares `outputKinds`".into()));
+        }
+        for (i, name) in self.output_kinds.iter().enumerate() {
+            let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
+            if OutputKind::parse(name).is_none() {
+                return Err(Error::Manifest(format!("`outputKinds` names an unknown kind `{shown}`: use type, image, layer or artboard")));
+            }
+            if self.output_kinds.get(..i).is_some_and(|before| before.contains(name)) {
+                return Err(Error::Manifest(format!("`outputKinds` lists `{shown}` twice")));
+            }
+        }
+        if self.api < OUTPUT_KINDS_API {
+            return Err(Error::Manifest(format!("`outputKinds` needs plug-in API level {OUTPUT_KINDS_API}: give `api` {OUTPUT_KINDS_API}")));
+        }
+        Ok(())
+    }
+
+    /// `writes` names each [`InputKind`] at most once, each one `inputs` lists, and only a filter at
+    /// `api` 3 or later lists any, with a `permissions` list that holds `doc.read` and `doc.write`.
+    fn validate_writes(&self) -> Result<()> {
+        if self.writes.is_empty() {
+            return Ok(());
+        }
+        if self.kind != Kind::Filter {
+            return Err(Error::Manifest("only a filter declares `writes`".into()));
+        }
+        for (i, name) in self.writes.iter().enumerate() {
+            let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
+            if InputKind::parse(name).is_none() {
+                return Err(Error::Manifest(format!("`writes` names an unknown object kind `{shown}`: use type, image or symbolInstance")));
+            }
+            if self.writes.get(..i).is_some_and(|before| before.contains(name)) {
+                return Err(Error::Manifest(format!("`writes` lists `{shown}` twice")));
+            }
+            if !self.inputs.contains(name) {
+                return Err(Error::Manifest(format!("`writes` lists `{shown}`, which `inputs` doesn't list")));
+            }
+        }
+        if self.api < WRITES_API {
+            return Err(Error::Manifest(format!("`writes` needs `api` {WRITES_API} or later")));
+        }
+        let listed = |p: Permission| self.permissions.as_ref().is_some_and(|names| names.iter().any(|n| n == p.name()));
+        if !listed(Permission::DocWrite) {
+            return Err(Error::Manifest("`writes` needs the permission `doc.write`".into()));
+        }
+        Ok(())
+    }
+
     /// `context` names each [`ContextSection`] at most once, and only a filter, or a live effect
     /// with commands, at `api` 3 or later lists any, with a `permissions` list that holds
     /// `doc.read`: installing it then asks the user to grant it ([`Manifest::asks_permissions`]).
@@ -704,6 +1075,11 @@ impl Manifest {
         Ok(())
     }
 
+    /// The kinds of content besides paths and compound paths an importer returns (`outputKinds`).
+    pub fn output_kinds(&self) -> Vec<OutputKind> {
+        self.output_kinds.iter().filter_map(|n| OutputKind::parse(n)).collect()
+    }
+
     /// The parts of the document it asks to be given (`context`).
     pub fn context_sections(&self) -> Vec<ContextSection> {
         self.context.iter().filter_map(|n| ContextSection::parse(n)).collect()
@@ -716,7 +1092,7 @@ impl Manifest {
         if self.commands.is_empty() {
             return Ok(());
         }
-        if matches!(self.kind, Kind::Exporter | Kind::Importer) {
+        if matches!(self.kind, Kind::Exporter | Kind::Importer | Kind::Generator) {
             return Err(Error::Manifest("only a filter or a live effect declares `commands`".into()));
         }
         if self.budget == Budget::Heavy {
@@ -753,6 +1129,11 @@ impl Manifest {
     /// The kinds of object besides paths and compound paths it asks to be given (`inputs`).
     pub fn input_kinds(&self) -> Vec<InputKind> {
         self.inputs.iter().filter_map(|n| InputKind::parse(n)).collect()
+    }
+
+    /// The kinds among those it reads that it may change (`writes`).
+    pub fn write_kinds(&self) -> Vec<InputKind> {
+        self.writes.iter().filter_map(|n| InputKind::parse(n)).collect()
     }
 
     /// An exporter or an importer lists 1 to [`MAX_EXTENSIONS`] distinct extensions of 1 to 16
@@ -924,6 +1305,27 @@ fn input_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Ve
     }
 }
 
+/// Reads `outputKinds`: a list of names (`null`: none). Anything else is an error that names the
+/// key, as [`Manifest::validate_output_kinds`] names a wrong entry.
+fn output_kind_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    let wrong = || serde::de::Error::custom("`outputKinds` must be a list of kinds: type, image, layer or artboard");
+    match Value::deserialize(d)? {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(names) => names.into_iter().map(|n| if let Value::String(s) = n { Ok(s) } else { Err(wrong()) }).collect(),
+        _ => Err(wrong()),
+    }
+}
+
+/// Reads `writes` as [`input_names`] reads `inputs`.
+fn write_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    let wrong = || serde::de::Error::custom("`writes` must be a list of object kinds: type, image or symbolInstance");
+    match Value::deserialize(d)? {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(names) => names.into_iter().map(|n| if let Value::String(s) = n { Ok(s) } else { Err(wrong()) }).collect(),
+        _ => Err(wrong()),
+    }
+}
+
 /// Reads `context`: a list of names (`null`: none). Anything else is the error
 /// [`Manifest::validate_context`] gives a wrong entry.
 fn context_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
@@ -1048,7 +1450,7 @@ fn ordered_commands<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
             let Some(label) = label else {
                 return Err(named(&Some(id), &"missing field `label`"));
             };
-            Ok(Command { id, label, params: params.map(|p| p.0).unwrap_or_default(), place: None, declared_menu: menu })
+            Ok(Command { id, label, params: params.map(|p| p.0).unwrap_or_default(), place: None, context: Vec::new(), declared_menu: menu })
         }
     }
 
@@ -1258,6 +1660,56 @@ mod tests {
         }
     }
 
+    /// A generator gets the usual budget and needs `doc.write`, which its manifest implies; it
+    /// declares no extensions, commands, inputs or other permissions.
+    #[test]
+    fn a_generator_writes_art_with_the_usual_budget() {
+        let m = Manifest::parse(br#"{"id":"org.example.stars","name":"Stars","kind":"generator"}"#).unwrap();
+        assert_eq!((m.kind, m.budget), (Kind::Generator, Budget::Light));
+        assert_eq!(serde_json::to_value(&m).unwrap()["kind"], json!("generator"));
+        assert_eq!(m.permissions(), [Permission::DocWrite]);
+        let listed = Manifest::parse(br#"{"id":"a","name":"x","kind":"generator","permissions":["doc.write"]}"#).unwrap();
+        assert_eq!(listed.permissions(), [Permission::DocWrite]);
+        for (bad, says) in [
+            (r#"{"id":"a","name":"x","kind":"generator","budget":"heavy"}"#, "the usual budget"),
+            (r#"{"id":"a","name":"x","kind":"generator","extensions":["plt"]}"#, "only an exporter or an importer"),
+            (r#"{"id":"a","name":"x","kind":"generator","permissions":[]}"#, "needs the permission `doc.write`"),
+            (r#"{"id":"a","name":"x","kind":"generator","permissions":["doc.write","doc.read"]}"#, "doesn't apply"),
+            (r#"{"id":"a","name":"x","kind":"generator","commands":[{"id":"again","label":"Again"}]}"#, "only a filter or a live effect"),
+            (r#"{"id":"a","name":"x","kind":"generator","place":true}"#, "`place` is only for an importer"),
+        ] {
+            let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    /// Only an importer sets `place`, to a boolean, and it asks for no permission beyond
+    /// `import.read`; false, the default, isn't written back.
+    #[test]
+    fn only_an_importer_places_its_files() {
+        let m = Manifest::parse(br#"{"id":"a","name":"x","kind":"importer","extensions":["plt"],"place":true}"#).unwrap();
+        assert!(m.place);
+        assert_eq!(m.permissions(), [Permission::ImportRead]);
+        assert_eq!(serde_json::to_value(&m).unwrap()["place"], json!(true));
+        for open_only in [
+            r#"{"id":"a","name":"x","kind":"importer","extensions":["plt"]}"#,
+            r#"{"id":"a","name":"x","kind":"importer","extensions":["plt"],"place":false}"#,
+        ] {
+            let m = Manifest::parse(open_only.as_bytes()).unwrap();
+            assert!(!m.place && serde_json::to_value(&m).unwrap().get("place").is_none(), "{open_only}");
+        }
+        for (bad, says) in [
+            (r#"{"id":"a","name":"x","kind":"filter","place":true}"#, "`place` is only for an importer"),
+            (r#"{"id":"a","name":"x","kind":"exporter","extensions":["plt"],"place":true}"#, "`place` is only for an importer"),
+            (r#"{"id":"a","name":"x","kind":"effect","place":true}"#, "`place` is only for an importer"),
+            (r#"{"id":"a","name":"x","kind":"importer","extensions":["plt"],"place":"yes"}"#, "invalid type"),
+            (r#"{"id":"a","name":"x","kind":"importer","extensions":["plt"],"place":1}"#, "invalid type"),
+        ] {
+            let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
     /// A filter may ask for a heavy budget; a live effect runs while the document is drawn and an
     /// exporter has an export's budget, so they can't. Light, the default, isn't written back.
     #[test]
@@ -1327,9 +1779,49 @@ mod tests {
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["progress"]}"#, "`progress` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["settings"]}"#, "`settings` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["doc.read","cache"]}"#, "`cache` needs plug-in API level 2"),
-            (r#"{"id":"a","name":"x","kind":"filter","api":4}"#, "`api` is 4; this host implements plug-in API levels 1 to 3"),
+            (r#"{"id":"a","name":"x","kind":"filter","api":5}"#, "`api` is 5; this host implements plug-in API levels 1 to 4"),
             (r#"{"id":"a","name":"x","kind":"filter","api":0}"#, "`api` is 0"),
             (r#"{"id":"a","name":"x","kind":"filter","api":-1}"#, "manifest"),
+        ] {
+            let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    /// An importer at `api` 4 lists the kinds it returns besides paths (`outputKinds`), each once;
+    /// another kind of plug-in, an earlier level, an unknown kind or a repeat is refused naming
+    /// `outputKinds`. Left out or empty, it lists none and isn't written back.
+    #[test]
+    fn an_importer_at_api_4_lists_the_kinds_it_returns() {
+        let m = Manifest::parse(
+            br#"{"id":"a","name":"x","kind":"importer","api":4,"extensions":["tst"],"outputKinds":["type","image","layer","artboard"]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.output_kinds(), OutputKind::ALL);
+        assert_eq!(serde_json::to_value(&m).unwrap()["outputKinds"], json!(["type", "image", "layer", "artboard"]));
+        assert_eq!(m.permissions(), [Permission::ImportRead]);
+        for none in [
+            r#"{"id":"a","name":"x","kind":"importer","extensions":["tst"]}"#,
+            r#"{"id":"a","name":"x","kind":"importer","api":4,"extensions":["tst"],"outputKinds":[]}"#,
+            r#"{"id":"a","name":"x","kind":"importer","extensions":["tst"],"outputKinds":null}"#,
+        ] {
+            let m = Manifest::parse(none.as_bytes()).unwrap();
+            assert!(m.output_kinds().is_empty(), "{none}");
+            assert!(serde_json::to_value(&m).unwrap().get("outputKinds").is_none(), "{none}");
+        }
+        for (bad, says) in [
+            (r#"{"id":"a","name":"x","kind":"importer","extensions":["tst"],"outputKinds":["type"]}"#, "`outputKinds` needs plug-in API level 4"),
+            (r#"{"id":"a","name":"x","kind":"importer","api":2,"extensions":["tst"],"outputKinds":["layer"]}"#, "give `api` 4"),
+            (r#"{"id":"a","name":"x","kind":"importer","api":3,"extensions":["tst"],"outputKinds":["image"]}"#, "give `api` 4"),
+            (r#"{"id":"a","name":"x","kind":"filter","api":4,"outputKinds":["type"]}"#, "only an importer declares `outputKinds`"),
+            (
+                r#"{"id":"a","name":"x","kind":"exporter","api":4,"extensions":["tst"],"outputKinds":["image"]}"#,
+                "only an importer declares `outputKinds`",
+            ),
+            (r#"{"id":"a","name":"x","kind":"importer","api":4,"extensions":["tst"],"outputKinds":["text"]}"#, "unknown kind `text`"),
+            (r#"{"id":"a","name":"x","kind":"importer","api":4,"extensions":["tst"],"outputKinds":["image","image"]}"#, "lists `image` twice"),
+            (r#"{"id":"a","name":"x","kind":"importer","api":4,"extensions":["tst"],"outputKinds":"type"}"#, "`outputKinds` must be a list"),
+            (r#"{"id":"a","name":"x","kind":"importer","api":4,"extensions":["tst"],"outputKinds":[1]}"#, "`outputKinds` must be a list"),
         ] {
             let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
             assert!(e.contains(says), "{bad}: {e}");
@@ -1381,6 +1873,64 @@ mod tests {
         }
         let long = format!(r#"{{"id":"a","name":"x","kind":"filter","api":2,"inputs":[{}]}}"#, vec![r#""type""#; 1000].join(","));
         assert!(Manifest::parse(long.as_bytes()).unwrap_err().to_string().contains("twice"));
+    }
+
+    /// A filter at `api` 3 may change the kinds it reads that it lists in `writes`, each once, with
+    /// `doc.read` and `doc.write`. Left out or empty, everything it reads stays read-only and the key
+    /// isn't written back. Anything else is refused naming `writes`.
+    #[test]
+    fn a_filter_at_api_3_lists_the_kinds_it_writes() {
+        let m = Manifest::parse(
+            br#"{"id":"org.example.revise","name":"Revise","kind":"filter","api":3,"permissions":["doc.read","doc.write"],"inputs":["type","image","symbolInstance"],"writes":["type","image","symbolInstance"]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.write_kinds(), InputKind::ALL);
+        assert_eq!(serde_json::to_value(&m).unwrap()["writes"], json!(["type", "image", "symbolInstance"]));
+        let some = Manifest::parse(
+            br#"{"id":"a","name":"x","kind":"filter","api":3,"permissions":["doc.read","doc.write"],"inputs":["image","type"],"writes":["image"]}"#,
+        )
+        .unwrap();
+        assert_eq!((some.input_kinds(), some.write_kinds()), (vec![InputKind::Image, InputKind::Type], vec![InputKind::Image]));
+        for none in [
+            r#"{"id":"a","name":"x","kind":"filter","api":2,"permissions":["doc.read"],"inputs":["type"]}"#,
+            r#"{"id":"a","name":"x","kind":"filter","api":3,"permissions":["doc.read"],"inputs":["type"],"writes":[]}"#,
+            r#"{"id":"a","name":"x","kind":"filter","writes":null}"#,
+        ] {
+            let m = Manifest::parse(none.as_bytes()).unwrap();
+            assert!(m.write_kinds().is_empty(), "{none}");
+            assert!(serde_json::to_value(&m).unwrap().get("writes").is_none(), "{none}");
+        }
+        let rw = r#""permissions":["doc.read","doc.write"]"#;
+        for (bad, says) in [
+            (
+                format!(r#"{{"id":"a","name":"x","kind":"filter","api":3,{rw},"inputs":["type"],"writes":["text"]}}"#),
+                "`writes` names an unknown object kind `text`",
+            ),
+            (
+                format!(r#"{{"id":"a","name":"x","kind":"filter","api":3,{rw},"inputs":["type"],"writes":["type","type"]}}"#),
+                "`writes` lists `type` twice",
+            ),
+            (
+                format!(r#"{{"id":"a","name":"x","kind":"filter","api":3,{rw},"inputs":["type"],"writes":["image"]}}"#),
+                "`writes` lists `image`, which `inputs` doesn't list",
+            ),
+            (format!(r#"{{"id":"a","name":"x","kind":"filter","api":3,{rw},"writes":["image"]}}"#), "which `inputs` doesn't list"),
+            (format!(r#"{{"id":"a","name":"x","kind":"filter","api":3,{rw},"inputs":["type"],"writes":"type"}}"#), "`writes` must be a list"),
+            (format!(r#"{{"id":"a","name":"x","kind":"filter","api":3,{rw},"inputs":["type"],"writes":[1]}}"#), "`writes` must be a list"),
+            (format!(r#"{{"id":"a","name":"x","kind":"filter","api":2,{rw},"inputs":["type"],"writes":["type"]}}"#), "`writes` needs `api` 3"),
+            (
+                r#"{"id":"a","name":"x","kind":"filter","api":3,"permissions":["doc.read"],"inputs":["type"],"writes":["type"]}"#.into(),
+                "`writes` needs the permission `doc.write`",
+            ),
+            (
+                r#"{"id":"a","name":"x","kind":"filter","api":3,"permissions":["doc.write"],"inputs":["type"],"writes":["type"]}"#.into(),
+                "`inputs` needs the permission `doc.read`",
+            ),
+            (r#"{"id":"a","name":"x","kind":"effect","api":3,"writes":["type"]}"#.into(), "only a filter declares `writes`"),
+        ] {
+            let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
     }
 
     /// A filter, or a live effect with commands, at `api` 3 may ask for parts of the document
@@ -1461,6 +2011,35 @@ mod tests {
         }
     }
 
+    /// A live effect at `api` 3 that declares `paintOutput` may also declare
+    /// `"appearanceOutput": true`, and only that value, with no permission beyond `doc.read` and `effect.render`;
+    /// without `paintOutput`, below `api` 3, on another kind, or with `false`, `null` or another
+    /// type, it is refused naming the key. Without the key, at `api` 3, the effect paints as at 2.
+    #[test]
+    fn manifest_accepts_api3_appearance_output_only_for_painted_effects() {
+        let m = Manifest::parse(
+            br#"{"id":"org.example.tone","name":"Tone","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":true,"permissions":["doc.read","effect.render"]}"#,
+        )
+        .unwrap();
+        assert!(m.paint_output && m.appearance_output);
+        assert_eq!(serde_json::to_value(&m).unwrap()["appearanceOutput"], json!(true));
+        let plain = Manifest::parse(br#"{"id":"a","name":"x","kind":"effect","api":3,"paintOutput":true}"#).unwrap();
+        assert!(plain.paint_output && !plain.appearance_output);
+        assert!(serde_json::to_value(&plain).unwrap().get("appearanceOutput").is_none());
+        for bad in [
+            r#"{"id":"a","name":"x","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":false}"#,
+            r#"{"id":"a","name":"x","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":null}"#,
+            r#"{"id":"a","name":"x","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":1}"#,
+            r#"{"id":"a","name":"x","kind":"effect","api":3,"appearanceOutput":true}"#,
+            r#"{"id":"a","name":"x","kind":"effect","api":2,"paintOutput":true,"appearanceOutput":true}"#,
+            r#"{"id":"a","name":"x","kind":"filter","api":3,"appearanceOutput":true}"#,
+            r#"{"id":"a","name":"x","kind":"exporter","api":3,"extensions":["plt"],"appearanceOutput":true}"#,
+        ] {
+            let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains("appearanceOutput"), "{bad}: {e}");
+        }
+    }
+
     #[test]
     fn commands_and_paint_output_may_both_be_declared_on_a_live_effect() {
         let m = Manifest::parse(br#"{"id":"a","name":"x","kind":"effect","api":2,"paintOutput":true,"commands":[{"id":"c","label":"C"}]}"#).unwrap();
@@ -1491,7 +2070,9 @@ mod tests {
         assert!(serde_json::to_value(Manifest::parse(br#"{"id":"a","name":"x","kind":"filter"}"#).unwrap()).unwrap().get("commands").is_none());
         let effect = Manifest::parse(br#"{"id":"a","name":"x","kind":"effect","commands":[{"id":"c","label":"C"}]}"#).unwrap();
         assert_eq!(effect.commands.len(), 1);
-        let label = |l: &str| Command { id: "c".into(), label: l.into(), params: Vec::new(), place: None, declared_menu: Vec::new() }.shown_label();
+        let label = |l: &str| {
+            Command { id: "c".into(), label: l.into(), params: Vec::new(), place: None, context: Vec::new(), declared_menu: Vec::new() }.shown_label()
+        };
         assert_eq!(label("Flip\u{202E}txt.exe"), "Flip\\u{202E}txt.exe");
 
         let many: Vec<String> = (0..=MAX_COMMANDS).map(|i| format!(r#"{{"id":"c{i}","label":"C"}}"#)).collect();
@@ -1604,6 +2185,78 @@ mod tests {
         let twice =
             r#"{"id":"a","name":"x","api":2,"kind":"filter","commands":[{"id":"x","label":"A","menu":{"path":["Edit"]},"menu":{"path":["Edit"]}}]}"#;
         assert!(Manifest::parse(twice.as_bytes()).unwrap_err().to_string().contains("duplicate field `menu`"));
+    }
+
+    /// At API level 2 a command's `menu.context` lists it in the canvas and Layers panel context
+    /// menus, each with an optional `when` from a fixed list, with or without a `path`. A context
+    /// entry of the wrong shape, an unknown menu or condition, `layerRow` on the canvas, a menu
+    /// named twice and more than [`MAX_CONTEXT_COMMANDS`] commands in one menu are refused, and the
+    /// error names the command and the key. At level 1 the key is ignored.
+    #[test]
+    fn a_command_menu_context_lists_it_in_context_menus() {
+        let with = |api: u32, menu: &str| {
+            format!(r#"{{"id":"org.example.t","name":"Tidy","api":{api},"kind":"filter","commands":[{{"id":"tidy","label":"Tidy","menu":{menu}}}]}}"#)
+        };
+        let m = Manifest::parse(with(2, r#"{"context":[{"menu":"canvas","when":"typeObject"},{"menu":"layers"}]}"#).as_bytes()).unwrap();
+        let c = &m.commands[0];
+        assert_eq!(c.place, None, "no other menu: it stays in its plug-in's submenu");
+        assert_eq!(
+            c.context,
+            vec![
+                ContextPlace { menu: ContextMenu::Canvas, when: Some(ContextWhen::TypeObject) },
+                ContextPlace { menu: ContextMenu::Layers, when: None }
+            ]
+        );
+        assert_eq!(c.menu_label(&m.name), "Tidy", "a context item is not renamed");
+        assert_eq!(m.context_commands(ContextMenu::Layers).map(|(c, w)| (c.id.as_str(), w)).collect::<Vec<_>>(), [("tidy", None)]);
+        let both = Manifest::parse(with(2, r#"{"path":["Select"],"context":[{"menu":"layers","when":"layerRow"}]}"#).as_bytes()).unwrap();
+        assert_eq!(both.commands[0].place, Some(MenuPlace { path: &["Select"], after: None }));
+        assert_eq!(both.commands[0].context, vec![ContextPlace { menu: ContextMenu::Layers, when: Some(ContextWhen::LayerRow) }]);
+        // The manifest a plug-in's info gives carries the context menus, with or without a place.
+        assert_eq!(
+            serde_json::to_value(&both.commands[0]).unwrap()["menu"],
+            json!({"path": ["Select"], "context": [{"menu": "layers", "when": "layerRow"}]})
+        );
+        assert_eq!(serde_json::to_value(c).unwrap()["menu"], json!({"context": [{"menu": "canvas", "when": "typeObject"}, {"menu": "layers"}]}));
+        let plain = Manifest::parse(with(2, r#"{"context":[]}"#).as_bytes()).unwrap();
+        assert!(serde_json::to_value(&plain.commands[0]).unwrap().get("menu").is_none(), "no place and no context menu: no `menu`");
+        assert!(Manifest::parse(with(2, r#"{"context":[]}"#).as_bytes()).unwrap().commands[0].context.is_empty());
+        assert!(Manifest::parse(with(1, r#"{"context":[{"menu":"sky"}]}"#).as_bytes()).unwrap().commands[0].context.is_empty(), "ignored at level 1");
+
+        for (menu, says) in [
+            (r#"{"context":"canvas"}"#, "`menu.context` must be a list"),
+            (r#"{"context":["canvas"]}"#, "`menu.context[0]` must be an object"),
+            (r#"{"context":[{"menu":"canvas","if":"selection"}]}"#, "unknown key `if`"),
+            (r#"{"context":[{"menu":"Canvas"}]}"#, "`menu.context[0].menu` must be one of \"canvas\", \"layers\""),
+            (r#"{"context":[{}]}"#, "`menu.context[0].menu` must be one of"),
+            (r#"{"context":[{"menu":"layers"},{"menu":"canvas","when":"always"}]}"#, "`menu.context[1].when` must be one of"),
+            (
+                r#"{"context":[{"menu":"canvas","when":"layerRow"}]}"#,
+                "`menu.context[0].when` must be one of \"selection\", \"oneObject\", \"typeObject\"",
+            ),
+            (r#"{"context":[{"menu":"canvas","when":1}]}"#, "`menu.context[0].when` must be one of"),
+            (r#"{"context":[{"menu":"canvas"},{"menu":"canvas"}]}"#, "`menu.context` names \"canvas\" twice"),
+            (r#"{"after":"Inverse","context":[{"menu":"canvas"}]}"#, "`menu.path` must be one of"),
+            (r#"{"path":["File"],"context":[{"menu":"canvas"}]}"#, "`menu.path` must be one of"),
+        ] {
+            let e = Manifest::parse(with(2, menu).as_bytes()).unwrap_err().to_string();
+            assert!(e.contains("command `tidy`") && e.contains(says), "{menu}: {e}");
+        }
+
+        let listed = |n: usize, menu: &str| {
+            let commands: Vec<String> =
+                (0..n).map(|i| format!(r#"{{"id":"c{i}","label":"C{i}","menu":{{"context":[{{"menu":"{menu}"}}]}}}}"#)).collect();
+            format!(r#"{{"id":"a","name":"x","api":2,"kind":"filter","commands":[{}]}}"#, commands.join(","))
+        };
+        for menu in ["canvas", "layers"] {
+            assert_eq!(
+                Manifest::parse(listed(MAX_CONTEXT_COMMANDS, menu).as_bytes()).unwrap().context_commands(ContextMenu::Canvas).count(),
+                if menu == "canvas" { MAX_CONTEXT_COMMANDS } else { 0 }
+            );
+            let e = Manifest::parse(listed(MAX_CONTEXT_COMMANDS + 1, menu).as_bytes()).unwrap_err().to_string();
+            let past = format!("command `c{MAX_CONTEXT_COMMANDS}`");
+            assert!(e.contains(&past) && e.contains("`menu.context`: a plug-in may put at most 8 commands in each context menu"), "{e}");
+        }
     }
 
     #[test]

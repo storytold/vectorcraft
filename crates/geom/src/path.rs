@@ -403,10 +403,31 @@ impl SubPath {
     /// Bend segment `seg` so its point at `t` moves by `dv`: both inner control points move by
     /// dv / 3t(1-t), since B(t) moves by 3t(1-t) times that. A smooth anchor stays smooth: its other
     /// handle turns with the moved one. False when there is no such segment.
+    ///
+    /// A straight segment's handles lie on its anchors, so moving them as they are curls its ends
+    /// round (#9225). It is bent as the same line with its handles at its thirds instead, so it
+    /// bows evenly, the point at `t` still landing `dv` away.
     pub fn bend_segment(&mut self, seg: usize, t: f64, dv: kurbo::Vec2) -> bool {
         let n = self.anchors.len();
         if seg >= self.segment_count() || n == 0 {
             return false;
+        }
+        if dv == kurbo::Vec2::ZERO {
+            return true;
+        }
+        let mut t = t;
+        if self.segment_is_line(seg) {
+            let c = self.segment(seg);
+            let third = (c.p3 - c.p0) / 3.0;
+            if let Some(a) = self.anchors.get_mut(seg % n) {
+                a.set_handle(true, c.p0 + third, false);
+            }
+            if let Some(b) = self.anchors.get_mut((seg + 1) % n) {
+                b.set_handle(false, c.p3 - third, false);
+            }
+            // With its handles on its anchors, the line is at t²(3 - 2t) of the way along at t; with
+            // them at its thirds, that far along is where it is at that same parameter.
+            t = t * t * (3.0 - 2.0 * t);
         }
         let v = dv / (3.0 * t * (1.0 - t));
         if let Some(a) = self.anchors.get_mut(seg % n) {
@@ -673,9 +694,9 @@ impl PathData {
     /// segment with a control point that is not finite or past `f64::MAX / 16` in x or y is measured
     /// by its control points.
     ///
-    /// Walks the segments in place, without building the path: the same segments in the same order,
-    /// so the result is bit for bit `curve_bounds(&self.to_bezpath())` (a path of lone anchors, with
-    /// no segment, is `Rect::ZERO`, as there).
+    /// Walks the segments in place, without building the path: the same segments in the same order
+    /// as `curve_bounds(&self.to_bezpath())`. A subpath of one anchor has no segment, and the box
+    /// also holds that anchor's point, so a path of lone anchors measures the box around them.
     pub fn bounds(&self) -> Option<Rect> {
         if self.is_empty() {
             return None;
@@ -685,8 +706,26 @@ impl PathData {
         {
             return Some(Rect::from_points(a.p, a.p));
         }
+        Some(self.measured(|_| true).unwrap_or_default())
+    }
+    /// The box of what a stroke along the path draws, before the stroke's own reach: its segments,
+    /// as in [`PathData::bounds`], and the lone anchors a stroke draws. A lone anchor of an open
+    /// subpath draws nothing. A lone anchor of a closed subpath draws a dot when `dots` is set, as
+    /// a round or projecting cap does, and nothing otherwise. `None` when the path draws nothing.
+    pub fn drawn_bounds(&self, dots: bool) -> Option<Rect> {
+        self.measured(|sp| dots && sp.closed)
+    }
+    /// The box of the segments and of the lone anchors of the subpaths `lone` keeps.
+    fn measured(&self, lone: impl Fn(&SubPath) -> bool) -> Option<Rect> {
         let mut bbox: Option<Rect> = None;
         for sp in &self.subpaths {
+            if sp.segment_count() == 0
+                && lone(sp)
+                && let Some(a) = sp.anchors.first()
+            {
+                let lone = Rect::from_points(a.p, a.p);
+                bbox = Some(bbox.map_or(lone, |bb| bb.union(lone)));
+            }
             MEASURED_SEGMENTS.set(MEASURED_SEGMENTS.get().saturating_add(sp.segment_count() as u64));
             for i in 0..sp.segment_count() {
                 let c = sp.segment(i);
@@ -704,13 +743,12 @@ impl PathData {
                 bbox = Some(bbox.map_or(seg, |bb| bb.union(seg)));
             }
         }
-        Some(bbox.unwrap_or_default())
+        bbox
     }
-    /// Bounds including control handles (used for quick culling).
+    /// Bounds including control handles (used for quick culling). Each subpath keeps its own box
+    /// ([`Anchors::control_bounds`]) until its anchors change.
     pub fn control_bounds(&self) -> Option<Rect> {
-        let mut it = self.subpaths.iter().flat_map(|s| s.anchors.iter()).flat_map(|a| [a.p, a.h_in, a.h_out]);
-        let first = it.next()?;
-        Some(it.fold(Rect::from_points(first, first), |r, p| r.union_pt(p)))
+        self.subpaths.iter().filter_map(|s| s.anchors.control_bounds()).reduce(|a, b| a.union(b))
     }
     pub fn transform(&mut self, a: Affine) {
         for sp in &mut self.subpaths {
@@ -843,6 +881,58 @@ pub fn curve_bounds(path: &BezPath) -> Rect {
     path.segments().map(segment_bounds).reduce(|bb, seg_bb| bb.union(seg_bb)).unwrap_or_default()
 }
 
+/// The box of what a stroke along `path` draws before the stroke's own reach, as
+/// [`PathData::drawn_bounds`] measures the path it stands for: the box of its segments, as in
+/// [`curve_bounds`], and with `dots` the point of each closed subpath that has no segment, which a
+/// round or projecting cap draws as a dot. `None` when the path draws nothing.
+pub fn drawn_curve_bounds(path: &BezPath, dots: bool) -> Option<Rect> {
+    let mut bbox = path.segments().map(segment_bounds).reduce(|bb, seg_bb| bb.union(seg_bb));
+    if !dots {
+        return bbox;
+    }
+    let els = path.elements();
+    for (r, closed) in crate::bez::subpaths(path) {
+        if closed
+            && kurbo::segments(els[r.clone()].iter().copied()).next().is_none()
+            && let Some(p) = els[r.start].end_point()
+        {
+            let dot = Rect::from_points(p, p);
+            bbox = Some(bbox.map_or(dot, |bb| bb.union(dot)));
+        }
+    }
+    bbox
+}
+
+/// The box [`PathData::bounds`] measures for the path `path` stands for: its segments, as in
+/// [`curve_bounds`], and the point of each subpath that has no segment, a lone anchor, open or
+/// closed. `None` for a path with no elements.
+pub fn anchored_curve_bounds(path: &BezPath) -> Option<Rect> {
+    let mut bbox = path.segments().map(segment_bounds).reduce(|bb, seg_bb| bb.union(seg_bb));
+    let mut add = |p: Point| {
+        let lone = Rect::from_points(p, p);
+        bbox = Some(bbox.map_or(lone, |bb| bb.union(lone)));
+    };
+    // The start of the current subpath while it has no segment. A `ClosePath` straight after the
+    // `MoveTo` adds no segment, unless the point is NaN (kurbo then closes with a line of its own,
+    // which `segments` measured).
+    let mut lone = None;
+    for el in path.elements() {
+        match el {
+            PathEl::MoveTo(p) => {
+                if let Some(q) = lone.replace(*p) {
+                    add(q);
+                }
+            }
+            PathEl::ClosePath => {}
+            _ => lone = None,
+        }
+    }
+    if let Some(q) = lone {
+        add(q);
+    }
+    bbox
+}
+
 /// The box of `seg` as kurbo's `bounding_box` measures it (its start, end and extrema), except
 /// that a segment with a control point whose x or y is not finite or is larger in size than
 /// `f64::MAX / 16` is measured by its control points. The box then holds every point the segment
@@ -870,10 +960,33 @@ fn push_curve(cur: &mut Option<SubPath>, last: Point, c1: Point, c2: Point, p: P
 
 #[cfg(test)]
 mod tests {
+    /// #9225: a straight segment bent from its middle bows evenly: its handles leave from along the
+    /// line, toward the middle, not straight out of its anchors, and the grabbed point follows.
+    #[test]
+    fn bending_a_straight_segment_pulls_its_handles_from_along_the_line() {
+        for t in [0.5, 0.3, 0.1] {
+            let mut sp = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(300.0, 0.0)], false);
+            let grabbed = sp.segment(0).eval(t);
+            let dv = kurbo::Vec2::new(0.0, 60.0);
+            assert!(sp.bend_segment(0, t, dv));
+            let (a, b) = (sp.anchors[0], sp.anchors[1]);
+            assert!(a.h_out.x > a.p.x + 1.0 && b.h_in.x < b.p.x - 1.0, "t {t}: {a:?} {b:?}");
+            let landed = sp.segment(0).nearest(grabbed + dv, 1e-9).distance_sq.sqrt();
+            assert!(landed < 1e-6, "t {t}: the grabbed point is {landed} off the pointer");
+        }
+        // No move leaves it as it was, a smooth end's other handle included.
+        let mut sp = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(300.0, 0.0)], false);
+        sp.anchors[1].h_out = Point::new(300.0, 50.0);
+        sp.anchors[1].kind = AnchorKind::Smooth;
+        let before = sp.clone();
+        assert!(sp.bend_segment(0, 0.5, kurbo::Vec2::ZERO));
+        assert_eq!(sp.anchors, before.anchors);
+    }
     use super::*;
 
     /// `bounds` walks the anchors in place: bit for bit what the kurbo path it stands for gives,
-    /// for lines, curves, open and closed subpaths, lone anchors and empty subpaths.
+    /// joined with the point of each lone anchor, for lines, curves, open and closed subpaths, lone
+    /// anchors and empty subpaths.
     #[test]
     fn bounds_match_the_bezpath_bit_for_bit() {
         use proptest::prelude::*;
@@ -881,11 +994,10 @@ mod tests {
             if pd.is_empty() {
                 return None;
             }
-            if pd.anchor_count() == 1 {
-                let a = pd.subpaths.iter().find_map(|s| s.anchors.first())?;
-                return Some(Rect::from_points(a.p, a.p));
-            }
-            Some(curve_bounds(&pd.to_bezpath()))
+            let bp = pd.to_bezpath();
+            let segments = bp.segments().next().is_some().then(|| curve_bounds(&bp));
+            let lone = pd.subpaths.iter().filter(|s| s.segment_count() == 0).filter_map(|s| s.anchors.first()).map(|a| Rect::from_points(a.p, a.p));
+            lone.chain(segments).reduce(|bb, r| bb.union(r))
         }
         let bits = |r: Option<Rect>| r.map(|r| [r.x0, r.y0, r.x1, r.y1].map(f64::to_bits));
         let coord = || prop_oneof![(-1e3f64..1e3), Just(0.0), Just(1e-300), Just(-7.25)];
@@ -898,11 +1010,29 @@ mod tests {
         let path = proptest::collection::vec(sub, 0..4).prop_map(PathData::new);
         proptest!(ProptestConfig::with_cases(2000), |(pd in path)| {
             prop_assert_eq!(bits(pd.bounds()), bits(reference(&pd)));
+            // The kurbo path the anchors stand for draws and measures the same boxes.
+            for dots in [false, true] {
+                prop_assert_eq!(bits(drawn_curve_bounds(&pd.to_bezpath(), dots)), bits(pd.drawn_bounds(dots)));
+            }
+            prop_assert_eq!(bits(anchored_curve_bounds(&pd.to_bezpath())), bits(pd.bounds()));
         });
-        // Two lone anchors: no segment, as the path has none.
+        // Two lone anchors: the path has no segment, and the box spans the two points.
         let lone = PathData::new(vec![SubPath::polyline(&[Point::new(5.0, 5.0)], false), SubPath::polyline(&[Point::new(9.0, 1.0)], true)]);
-        assert_eq!(lone.bounds(), Some(Rect::ZERO));
+        assert_eq!(lone.bounds(), Some(Rect::new(5.0, 1.0, 9.0, 5.0)));
         assert_eq!(bits(lone.bounds()), bits(reference(&lone)));
+        // A lone anchor beside a segment widens the segment's box to reach it.
+        let line = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(4.0, 2.0)], false);
+        let beside = PathData::new(vec![line.clone(), SubPath::polyline(&[Point::new(20.0, -3.0)], false)]);
+        let segment_only = PathData::single(line).bounds().unwrap_or_default();
+        let both = beside.bounds().unwrap_or_default();
+        assert!(both.x1 >= 20.0 && both.y0 <= -3.0, "{both:?} leaves out the lone anchor at (20, -3)");
+        assert_eq!(both.union(segment_only), both, "{both:?} leaves out part of the segment's box {segment_only:?}");
+        // What a stroke draws leaves out the open lone anchor, and a closed one without dots.
+        assert_eq!(beside.drawn_bounds(true), Some(segment_only), "an open lone anchor draws nothing");
+        let dot = PathData::new(vec![beside.subpaths[0].clone(), SubPath::polyline(&[Point::new(20.0, -3.0)], true)]);
+        assert_eq!(dot.drawn_bounds(true), dot.bounds(), "a closed lone anchor draws a dot");
+        assert_eq!(dot.drawn_bounds(false), Some(segment_only), "without dots, a closed lone anchor draws nothing");
+        assert_eq!(lone.drawn_bounds(false), None, "lone anchors alone draw nothing");
         // A NaN anchor differs from itself: kurbo closes such a subpath with a line of its own.
         let nan = Point::new(f64::NAN, 1.0);
         let closed = |pts: &[Point]| SubPath::polyline(pts, true);
@@ -911,7 +1041,14 @@ mod tests {
             PathData::new(vec![closed(&[nan, Point::new(3.0, 4.0), Point::new(6.0, 1.0)])]),
         ] {
             assert_eq!(bits(pd.bounds()), bits(reference(&pd)));
+            assert_eq!(bits(anchored_curve_bounds(&pd.to_bezpath())), bits(pd.bounds()));
         }
+        // kurbo's own box leaves out the lone anchor, and measures a path of one anchor at the origin.
+        assert_eq!(anchored_curve_bounds(&beside.to_bezpath()), beside.bounds());
+        assert_ne!(Some(beside.to_bezpath().bounding_box()), beside.bounds());
+        let one = PathData::single(SubPath::polyline(&[Point::new(7.0, 8.0)], false));
+        assert_eq!(anchored_curve_bounds(&one.to_bezpath()), Some(Rect::new(7.0, 8.0, 7.0, 8.0)));
+        assert_eq!(anchored_curve_bounds(&BezPath::new()), None);
     }
 
     fn square() -> PathData {

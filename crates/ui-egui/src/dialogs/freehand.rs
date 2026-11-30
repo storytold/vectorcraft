@@ -4,14 +4,14 @@
 //! (Live curve fitting, on: its preview fits the stroke while it is drawn).
 //!
 //! Fields: `tool`; `fidelity` (screen pixels for the Pencil, Paintbrush and Smooth, points for the
-//! Blob Brush), `fill` (Pencil and
+//! Blob Brush), `smoothness` (percent, 0 to 100; Smooth), `fill` (Pencil and
 //! Paintbrush), `keepSelected` (Pencil, Paintbrush and Blob Brush), `mergeOnlySelection` (Blob
 //! Brush), `closeWithin` and `editWithin` (screen pixels, 0 turns it off; Pencil and Paintbrush),
 //! `angle` (degrees) and `roundness` (percent; Blob Brush and Eraser), `livePreview` (Pencil: the stroke shows
 //! with its fill and stroke while it is drawn, or as a thin line until the release), `size`
 //! (points; Blob Brush and Eraser), and `sizeMode` and `sizeVariation` (points; Blob Brush and
 //! Eraser: with Pressure the tip is Size − Variation wide at the lightest pen pressure and Size +
-//! Variation at the heaviest). The Blob Brush's `sizeMode` is `fixed` or `pressure`. The Eraser's
+//! Variation at the heaviest). The Blob Brush's `sizeMode` is `fixed`, `pressure` or `stylusWheel`. The Eraser's
 //! Angle, Roundness and Size each have a menu (`angleMode`, `roundnessMode`, `sizeMode`: `fixed`,
 //! `random`, `pressure`, `tilt`, `bearing` or `rotation`) before the field and a Variation field
 //! under it (`angleVariation` in degrees, `roundnessVariation` in percent, `sizeVariation`),
@@ -19,6 +19,7 @@
 
 // PLAN: the imports below assume `craft_ui` paths as the framework's own code uses them; `ui::brush_settings`
 // of the draw crate is where `TipEllipse` and `TipAngle` live.
+use craft::behavior::EditEvents;
 use craft::draw::ui::brush_settings::{TipAngle, TipEllipse};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Picture, PictureSize};
@@ -45,8 +46,9 @@ pub const KIND: &str = "freehandOptions";
 pub const TOOLS: [&str; 5] = ["pencil", "paintbrush", "smooth", "blobBrush", "eraser"];
 
 /// The options the dialog edits, in the order it shows them (a tool has those it reports).
-const KEYS: [&str; 18] = [
+const KEYS: [&str; 19] = [
     "fidelity",
+    "smoothness",
     "angle",
     "angleMode",
     "angleVariation",
@@ -115,9 +117,10 @@ fn fidelity_round(v: f64) -> f64 {
 }
 
 /// The Fidelity field of tool `tool`, showing `v` to two decimals from the tool's lowest Fidelity to
-/// 100 and stepping by [`fidelity_step`], named by the label drawn just before it. Returns the value
-/// typed or stepped to. The Contextual Task Bar shows the Smooth tool's.
-pub(crate) fn fidelity_field(ui: &mut Ui, id: &str, v: f64, tool: &str) -> Option<f64> {
+/// 100 and stepping by [`fidelity_step`], named by the label drawn just before it. Returns the field's
+/// edit events: the value typed or stepped to as a proposal, then its commit, or the cancel that
+/// restores `v`. The Contextual Task Bar shows the Smooth tool's.
+pub(crate) fn fidelity_field(ui: &mut Ui, id: &str, v: f64, tool: &str) -> EditEvents<Option<f64>> {
     let min = vectorcraft_tools::draw2::min_fidelity(tool);
     NumberField::new(tl!("Fidelity"), Bind::given(Some(v)))
         .id_salt(id.to_owned())
@@ -127,8 +130,7 @@ pub(crate) fn fidelity_field(ui: &mut Ui, id: &str, v: f64, tool: &str) -> Optio
         .stepper(|v, dir, scale| fidelity_step(v, f64::from(dir) * scale))
         .show(ui)
         .edit
-        .value()
-        .and_then(|typed| typed.to_owned())
+        .events
 }
 
 /// The Fidelity row: a logarithmic slider from the tool's lowest Fidelity to [`FIDELITY_MAX`] with the field at its
@@ -144,10 +146,17 @@ fn fidelity_row(ui: &mut Ui, fields: &mut DialogFields, tool: &str) -> Response 
             .label(tl!("Fidelity"))
             .id_salt("fidelity-slider")
             .show(ui);
-        if let Some(x) = slid.value() {
+        // The draft follows a drag unrounded, as a rounded value would end the slider's gesture, and takes the rounded
+        // value once the drag ends. Escape puts back the value from before the drag or the typing, which the field
+        // allows above the slider's end.
+        if let Some(x) = slid.events.committed() {
             set = Some(fidelity_round(*x).clamp(min, FIDELITY_MAX));
+        } else if let Some(x) = slid.events.value() {
+            set = Some(x.clamp(min, FIDELITY_MAX));
+        } else if let Some(x) = slid.events.landed() {
+            set = Some(*x);
         }
-        if let Some(x) = fidelity_field(ui, "fidelity-field", v, tool) {
+        if let Some(x) = fidelity_field(ui, "fidelity-field", v, tool).landed().and_then(|typed| typed.to_owned()) {
             set = Some(x);
         }
     });
@@ -167,8 +176,10 @@ fn tip_row(ui: &mut Ui, fields: &mut DialogFields, least: f64) -> Response {
         let _ = TipEllipse::new(tl!("Tip"), Bind::bound(&mut tip)).least_roundness(least).show(ui);
         dabs(ui, tip);
     });
-    if tip != start {
+    if tip.degrees != start.degrees {
         fields.set("angle", FieldValue::Number(tip.degrees.round()));
+    }
+    if tip.roundness != start.roundness {
         fields.set("roundness", FieldValue::Number((tip.roundness * 100.0).round()));
     }
     shown.output
@@ -227,6 +238,12 @@ fn params(tool: &str, present: &[&str]) -> Vec<Param> {
             .full_width(),
         );
     }
+    if has("smoothness") {
+        // The Smooth tool's Smoothness: a slider from 0% to 100% with the field at its end, in whole percent.
+        rows.push(
+            Param::new("smoothness", tl!("Smoothness:"), ParamKind::range(0.0, 100.0, 50.0, SliderScale::Linear)).decimals(0).unit(UnitKind::Percent),
+        );
+    }
     if eraser {
         rows.push(variation_param("angle", tl!("Angle:"), UnitKind::Degrees, 0, (-180.0, 180.0), (0.0, 180.0), &Variation::ALL));
         rows.push(variation_param("roundness", tl!("Roundness:"), UnitKind::Percent, 0, (1.0, 100.0), (0.0, 100.0), &Variation::ALL));
@@ -244,7 +261,7 @@ fn params(tool: &str, present: &[&str]) -> Vec<Param> {
             rows.push(Param::custom("tip", "", |ui, fields, _| tip_row(ui, fields, 0.0)).full_width());
         }
         if has("sizeMode") {
-            let offered = &[Variation::Fixed, Variation::Pressure];
+            let offered = &vectorcraft_tools::draw2::BLOB_SIZE_MODES;
             rows.push(variation_param("size", tl!("Size:"), UnitKind::Points, 1, (0.1, 1000.0), (0.0, 1000.0), offered));
         } else if has("size") {
             rows.push(Param::number("size", tl!("Size:"), 10.0, 1.0, 1).unit(UnitKind::Points).bounds(Some(0.1), Some(1000.0)));
