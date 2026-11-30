@@ -677,9 +677,12 @@ fn a_black_and_white_colorized_image_keeps_hard_pixels() {
     let opts = RenderOptions { hard_image_masks: false, ..Default::default() };
     let out = Renderer::new().render(&doc(ImageBlob::new("image/png", gray_png()), blue.clone()), 40, 20, Affine::IDENTITY, &opts);
     assert!(blended(&out) >= 4, "hard image masks off: smoothed");
+    // Its grey pixel isn't the ink or the band drawn hard either: compared with it drawn nearest.
     let gray = ImageBlob::new("image/png", gray_png_of(2, 1, vec![64, 255]));
-    let out = Renderer::new().render(&doc(gray, blue), 40, 20, Affine::IDENTITY, &RenderOptions::default());
-    assert!(blended(&out) >= 4, "a grey pixel: smoothed");
+    let out = Renderer::new().render(&doc(gray.clone(), blue.clone()), 40, 20, Affine::IDENTITY, &RenderOptions::default());
+    let nearest = RenderOptions { smooth_images: false, ..Default::default() };
+    let hard = Renderer::new().render(&doc(gray, blue), 40, 20, Affine::IDENTITY, &nearest);
+    assert!((0..40).filter(|x| out.pixel(*x, 10) != hard.pixel(*x, 10)).count() >= 4, "a grey pixel: smoothed");
     let out = Renderer::new().render(&doc(ImageBlob::new("image/png", gray_png()), None), 40, 20, Affine::IDENTITY, &RenderOptions::default());
     assert!((0..40).filter(|x| (16..240).contains(&out.pixel(*x, 10)[0])).count() >= 4, "not colorized: smoothed");
 }
@@ -722,4 +725,15 @@ fn a_black_and_white_colorized_image_reduced_from_its_full_pixels_is_smoothed() 
     for (what, view) in [("enlarged", Affine::scale(3.0)), ("enlarged and rotated", Affine::rotate(0.5) * Affine::scale(3.0))] {
         assert_ne!(draw(view, &RenderOptions::default()), draw(view, &soft), "{what}: hard");
     }
+}
+
+/// Whether an image is drawn magnified holds however much more one way is stretched than the
+/// other: the smaller stretch decides.
+#[test]
+fn an_image_stretched_far_more_one_way_is_magnified_by_its_smaller_stretch() {
+    use crate::images::magnified;
+    assert!(magnified(Affine::scale_non_uniform(1e9, 2.0)));
+    assert!(magnified(Affine::rotate(0.3) * Affine::scale_non_uniform(2.0, 1e9)));
+    assert!(!magnified(Affine::scale_non_uniform(1e9, 0.5)));
+    assert!(magnified(Affine::scale(1.0)) && !magnified(Affine::scale(0.99)) && !magnified(Affine::scale(0.0)));
 }

@@ -609,7 +609,11 @@ pub(crate) fn bilevel(key: &ImageKey, scan: bool) -> bool {
     let b = vectorcraft_doc::bilevel_coverage(pm.data().iter().map(|px| coverage(px).round() as u8));
     let mut s = store();
     if s.bilevel.len() >= 1024 {
-        s.bilevel.clear();
+        // Past 1024 answers, those of images the store holds no pixels of (full, shrunk or
+        // colorized) go: a kept-only frame, which doesn't scan, can still draw the others.
+        let ImageStore { entries, bilevel, .. } = &mut *s;
+        let held: std::collections::HashSet<&Arc<str>> = entries.keys().map(|k| &k.content).collect();
+        bilevel.retain(|k, _| held.contains(&&k.content));
     }
     s.bilevel.insert(key.clone(), b);
     b
@@ -621,7 +625,10 @@ pub(crate) fn bilevel(key: &ImageKey, scan: bool) -> bool {
 pub(crate) fn magnified(m: vectorcraft_geom::Affine) -> bool {
     let [a, b, c, d, _, _] = m.as_coeffs();
     let (p, q) = (a * a + b * b + c * c + d * d, a * d - b * c);
-    let s = ((p - ((p * p - 4.0 * q * q).max(0.0)).sqrt()) / 2.0).max(0.0).sqrt();
+    // The greater singular value, then the smaller from their product |q|: taking the smaller one
+    // as a difference of near-equal values loses it when one way is stretched far more than the other.
+    let greater = ((p + ((p * p - 4.0 * q * q).max(0.0)).sqrt()) / 2.0).sqrt();
+    let s = if greater > 0.0 { q.abs() / greater } else { 0.0 };
     // Within rounding of 1:1 counts as magnified: nearest and bilinear sampling draw it alike.
     s.is_finite() && s >= 1.0 - 1e-6
 }
