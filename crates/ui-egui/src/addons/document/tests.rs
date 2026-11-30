@@ -359,6 +359,26 @@ fn flood_fill_color_keeps_the_current_fill_in_a_non_srgb_working_space() {
     });
 }
 
+/// A current fill outside the sRGB gamut, whose shown color does not convert back to it, keeps its
+/// working components when Color is picked without editing the color.
+#[test]
+fn flood_fill_color_keeps_an_out_of_srgb_current_fill() {
+    use vectorcraft_color::cms;
+    let settings = cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), ..Default::default() };
+    let wide = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+    cms::with_active(wide, || {
+        let shown = vectorcraft_color::Color::rgb(0.0, 1.0, 0.0).to_rgb();
+        assert_ne!(super::working_rgb(shown), json!([0.0, 1.0, 0.0]), "{shown:?} does not convert back to the fill");
+        let mut app = boards();
+        app.run("paint.setFill", json!({"color": [0.0, 1.0, 0.0]})).unwrap();
+        click(&mut app, "Flood Fill Artboards…");
+        let id = host::dialog_id(&app);
+        host::set(&app, id, "fill", json!("color"));
+        let params = host::read(&app, id, super::flood_params);
+        assert_eq!(params["color"], json!([0.0, 1.0, 0.0]));
+    });
+}
+
 #[test]
 fn flood_fill_layer_name_limit_counts_characters_after_trimming() {
     let mut app = boards();

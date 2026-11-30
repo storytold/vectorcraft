@@ -86,7 +86,13 @@ fn flood_params(fields: &DialogFields) -> Value {
         _ => json!({ "artboards": [fields.int("board").unwrap_or(0)] }),
     };
     if fields.text("fill") == Some("color") {
-        p["color"] = working_rgb(fields.color("color").unwrap_or(GRAY));
+        let picked = fields.color("color").unwrap_or(GRAY);
+        // The opening fill, while its shown color is unchanged, keeps its own working components, also
+        // those outside the displayable sRGB range.
+        let start = (fields.color("startShown") == Some(picked))
+            .then(|| fields.text("startColor").and_then(|t| serde_json::from_str::<Value>(t).ok()))
+            .flatten();
+        p["color"] = start.unwrap_or_else(|| working_rgb(picked));
     }
     p["layer"] = json!(fields.text("layer").unwrap_or(FLOOD_LAYER));
     p
@@ -99,12 +105,23 @@ pub(crate) fn open_flood_fill(app: &mut VectorcraftApp) -> Result<Value, String>
     let fill = &app.session.paint.fill;
     let no_current_fill = fill.is_none();
     let color = fill.color().map_or(GRAY, |c| c.to_rgb().map(|v| v.clamp(0.0, 1.0)));
+    // An RGB opening fill's working components, unclamped, sent when Color keeps the shown color.
+    let start_color = fill
+        .color()
+        .and_then(|c| match c {
+            vectorcraft_color::Color::Rgb { r, g, b } => Some([r, g, b]),
+            _ => None,
+        })
+        .filter(|rgb| rgb.iter().all(|v| v.is_finite()))
+        .map_or_else(String::new, |rgb| json!(rgb).to_string());
     let fields = DialogFields::from_pairs([
         ("artboards", FieldValue::Text("active".into())),
         ("fill", FieldValue::Text(if fill.is_none() { "color" } else { "current" }.into())),
         ("color", FieldValue::Color(color)),
         ("layer", FieldValue::Text(FLOOD_LAYER.into())),
         ("board", FieldValue::Int(board as i64)),
+        ("startShown", FieldValue::Color(color)),
+        ("startColor", FieldValue::Text(start_color)),
     ]);
     let mut layer_clips = std::collections::HashMap::new();
     if let Ok(st) = app.session.doc() {
