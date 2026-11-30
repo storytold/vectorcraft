@@ -1084,10 +1084,17 @@ fn quick_actions_follow_the_selection() {
     }
 }
 
-/// The panel lists the Quick Actions once per change of what they depend on, not in every frame.
+/// The panel lists the Quick Actions once per change of what they depend on, not in every frame. It runs in a process
+/// of its own ([`crate::testing::in_own_process`]): what they depend on holds the menus' key, with the installed
+/// plug-ins' revision and the fonts' generation, which are the whole process's.
 #[test]
 fn quick_actions_are_listed_again_only_after_a_change() {
+    if !crate::testing::in_own_process("panels::properties::tests::quick_actions_are_listed_again_only_after_a_change") {
+        return;
+    }
     let mut app = new_app();
+    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends: wait for it.
+    vectorcraft_text::FontDb::global().family_list();
     rect(&mut app, 10.0, 10.0, 40.0, 40.0);
     rect(&mut app, 80.0, 10.0, 40.0, 40.0);
     let ctx = crate::testing::ui_context();
