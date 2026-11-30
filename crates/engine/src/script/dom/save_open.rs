@@ -110,6 +110,76 @@ pub(super) const ENUMS: &[(&str, &[&str])] = &[
     ("PDFOverprint", &["DISCARDPDFOVERPRINT", "PRESERVEPDFOVERPRINT"]),
     ("UserInteractionLevel", &["DISPLAYALERTS", "DONTDISPLAYALERTS"]),
     ("SaveOptions", &["DONOTSAVECHANGES", "PROMPTTOSAVECHANGES", "SAVECHANGES"]),
+    // The enumerations of the options that keep their defaults (`Default::Member`).
+    ("OutputFlattening", &["PRESERVEAPPEARANCE", "PRESERVEPATHS"]),
+    (
+        "CompressionQuality",
+        &[
+            "AUTOMATICJPEG2000HIGH",
+            "AUTOMATICJPEG2000LOSSLESS",
+            "AUTOMATICJPEG2000LOW",
+            "AUTOMATICJPEG2000MAXIMUM",
+            "AUTOMATICJPEG2000MEDIUM",
+            "AUTOMATICJPEG2000MINIMUM",
+            "AUTOMATICJPEGHIGH",
+            "AUTOMATICJPEGLOW",
+            "AUTOMATICJPEGMAXIMUM",
+            "AUTOMATICJPEGMEDIUM",
+            "AUTOMATICJPEGMINIMUM",
+            "JPEG2000HIGH",
+            "JPEG2000LOSSLESS",
+            "JPEG2000LOW",
+            "JPEG2000MAXIMUM",
+            "JPEG2000MEDIUM",
+            "JPEG2000MINIMUM",
+            "JPEGHIGH",
+            "JPEGLOW",
+            "JPEGMAXIMUM",
+            "JPEGMEDIUM",
+            "JPEGMINIMUM",
+            "None",
+            "ZIP4BIT",
+            "ZIP8BIT",
+        ],
+    ),
+    ("ColorConversion", &["COLORCONVERSIONREPURPOSE", "COLORCONVERSIONTODEST", "None"]),
+    (
+        "ColorDestination",
+        &[
+            "COLORDESTINATIONDOCCMYK",
+            "COLORDESTINATIONDOCRGB",
+            "COLORDESTINATIONPROFILE",
+            "COLORDESTINATIONWORKINGCMYK",
+            "COLORDESTINATIONWORKINGRGB",
+            "None",
+        ],
+    ),
+    ("ColorProfile", &["INCLUDEALLPROFILE", "INCLUDEDESTPROFILE", "INCLUDERGBPROFILE", "LEAVEPROFILEUNCHANGED", "None"]),
+    ("DownsampleMethod", &["AVERAGEDOWNSAMPLE", "BICUBICDOWNSAMPLE", "NODOWNSAMPLE", "SUBSAMPLE"]),
+    ("MonochromeCompression", &["CCIT3", "CCIT4", "MONOZIP", "None", "RUNLENGTH"]),
+    ("PageMarksTypes", &["Japanese", "Roman"]),
+    (
+        "PDFChangesAllowedEnum",
+        &[
+            "CHANGE128ANYCHANGES",
+            "CHANGE128COMMENTING",
+            "CHANGE128EDITPAGE",
+            "CHANGE128FILLFORM",
+            "CHANGE128NONE",
+            "CHANGE40ANYCHANGES",
+            "CHANGE40COMMENTING",
+            "CHANGE40NONE",
+            "CHANGE40PAGELAYOUT",
+        ],
+    ),
+    ("PDFPrintAllowedEnum", &["PRINT128HIGHRESOLUTION", "PRINT128LOWRESOLUTION", "PRINT128NONE", "PRINT40HIGHRESOLUTION", "PRINT40NONE"]),
+    ("PDFTrimMarkWeight", &["TRIMMARKWEIGHT0125", "TRIMMARKWEIGHT025", "TRIMMARKWEIGHT05"]),
+    ("PDFXStandard", &["PDFX1A2001", "PDFX1A2003", "PDFX32002", "PDFX32003", "PDFX42007", "PDFXNONE"]),
+    ("SVGCSSPropertyLocation", &["ENTITIES", "PRESENTATIONATTRIBUTES", "STYLEATTRIBUTES", "STYLEELEMENTS"]),
+    ("SVGDocumentEncoding", &["ASCII", "UTF16", "UTF8"]),
+    ("SVGDTDVersion", &["SVG1_0", "SVG1_1", "SVGBASIC1_1", "SVGTINY1_1", "SVGTINY1_1PLUS", "SVGTINY1_2"]),
+    ("SVGFontSubsetting", &["ALLGLYPHS", "COMMONENGLISH", "COMMONROMAN", "GLYPHSUSED", "GLYPHSUSEDPLUSENGLISH", "GLYPHSUSEDPLUSROMAN", "None"]),
+    ("SVGFontType", &["CEFFONT", "OUTLINEFONT", "SVGFONT"]),
 ];
 
 const DISPLAY: &str = "UserInteractionLevel.DISPLAYALERTS";
@@ -676,9 +746,9 @@ fn warned(h: &Host, method: &str, id: &str, p: &Value) -> Answer {
     Ok(answer)
 }
 
-/// The path to give a command for the real path `real`.
-fn plain(real: std::path::PathBuf) -> String {
-    crate::cmd::findfiles::plain(real).to_string_lossy().into_owned()
+/// The path to give a command for the real path `real`, or an error when it is not valid UTF-8.
+fn plain(real: std::path::PathBuf) -> std::result::Result<String, HostError> {
+    crate::cmd::findfiles::plain(real).into_os_string().into_string().map_err(|_| HostError::Error("Script file path is not valid UTF-8".into()))
 }
 
 /// The built-in preset names scripts use that VectorCraft's built-in presets name otherwise, and the
@@ -738,7 +808,7 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
         p.insert("format".into(), json!(format));
     }
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
-    p.insert("path".into(), json!(plain(real)));
+    p.insert("path".into(), json!(plain(real)?));
     exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "saveAs", "file.saveAs", &Value::Object(p))))?;
     Ok(Data::Undefined)
 }
@@ -793,7 +863,7 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
     }
     let named = with_extension(path, &kind, svgz);
     let real = h.disk.borrow().save_target(&named).map_err(|m| refused(m, &named))?;
-    p.insert("path".into(), json!(plain(real)));
+    p.insert("path".into(), json!(plain(real)?));
     exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "exportFile", "document.export", &Value::Object(p))))?;
     Ok(Data::Undefined)
 }
@@ -841,8 +911,10 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
     if p.contains_key("cropTo") {
         p.insert("editingData".into(), json!(false));
     }
-    h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
-    p.insert("path".into(), json!(plain(std::path::PathBuf::from(path))));
+    // The command opens the given path; a real path that is not valid UTF-8 is still refused.
+    let real = h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
+    plain(real)?;
+    p.insert("path".into(), json!(plain(std::path::PathBuf::from(path))?));
     let r = exactly(h, || warned(h, "open", "document.open", &Value::Object(p)))?;
     let index = match &r {
         Data::Object(items) => items.iter().find_map(|(k, v)| match (k.as_str(), v) {
@@ -1012,7 +1084,7 @@ fn doc_close(h: &Host, a: &[Data]) -> Answer {
                 // A refusal names the document, as `fullName` does when the read roots hide its file.
                 let name = super::with_doc(h, doc, |_, st| st.title());
                 let real = h.disk.borrow().save_target(&path).map_err(|m| refused(m, &name))?;
-                let p = json!({"path": plain(real), "format": format});
+                let p = json!({"path": plain(real)?, "format": format});
                 exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "close", "file.saveAs", &p)))?;
             }
             _ => return Err(HostError::Error(UNSAVED_CHANGES.into())),

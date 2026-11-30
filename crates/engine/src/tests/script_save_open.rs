@@ -212,6 +212,92 @@ fn omitted_options_are_a_new_options_objects_defaults() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A path that resolves to a name that is not valid UTF-8 is refused before anything is written or
+/// opened, so no file with a lossy copy of the name is touched.
+#[cfg(unix)]
+#[test]
+fn script_file_commands_refuse_non_utf8_resolved_paths() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let base = folder("non-utf8-target");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let original = dir.join("original.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": original.to_string_lossy()})).unwrap();
+    let bytes = std::fs::read(&original).unwrap();
+    let target = dir.join(std::ffi::OsString::from_vec(b"target-\xff.vectorcraft".to_vec()));
+    // A file system that refuses such a name has nothing to refuse.
+    if std::fs::write(&target, &bytes).is_err() {
+        let _ = std::fs::remove_dir_all(base);
+        return;
+    }
+    let link = dir.join("alias.vectorcraft");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let lossy = PathBuf::from(target.to_string_lossy().into_owned());
+    std::fs::write(&lossy, &bytes).unwrap();
+    for call in ["app.activeDocument.saveAs(f);", "app.activeDocument.exportFile(f, ExportType.SVG);", "app.open(f);"] {
+        let alias = if call.contains("exportFile") {
+            let alias = dir.join("alias.svg");
+            std::os::unix::fs::symlink(&target, &alias).unwrap();
+            alias
+        } else {
+            link.clone()
+        };
+        let count = s.documents().len();
+        let error = failure(&mut s, &base, &format!("Folder.userData; var f = new File({}); {call}", quoted(&alias)));
+        assert!(error.contains("Script file path is not valid UTF-8"), "{call}: {error}");
+        assert_eq!(s.documents().len(), count);
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        assert_eq!(std::fs::read(&lossy).unwrap(), bytes);
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Every enumeration an option keeps its default in is defined: the default member is accepted, and
+/// another member of the same enumeration is refused as not available yet.
+#[test]
+fn kept_enum_options_accept_their_default_member() {
+    let base = folder("keptenums");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let file = |n: &str| format!("new File({})", quoted(&dir.join(n)));
+    let cases: &[(&str, &str, &str, &str)] = &[
+        ("IllustratorSaveOptions", "flattenOutput", "OutputFlattening.PRESERVEAPPEARANCE", "OutputFlattening.PRESERVEPATHS"),
+        ("PDFSaveOptions", "colorCompression", "CompressionQuality.None", "CompressionQuality.ZIP8BIT"),
+        ("PDFSaveOptions", "colorConversionID", "ColorConversion.None", "ColorConversion.COLORCONVERSIONTODEST"),
+        ("PDFSaveOptions", "colorDestinationID", "ColorDestination.None", "ColorDestination.COLORDESTINATIONPROFILE"),
+        ("PDFSaveOptions", "colorDownsamplingMethod", "DownsampleMethod.NODOWNSAMPLE", "DownsampleMethod.SUBSAMPLE"),
+        ("PDFSaveOptions", "colorProfileID", "ColorProfile.None", "ColorProfile.INCLUDEALLPROFILE"),
+        ("PDFSaveOptions", "monochromeCompression", "MonochromeCompression.None", "MonochromeCompression.CCIT4"),
+        ("PDFSaveOptions", "pageMarksType", "PageMarksTypes.Roman", "PageMarksTypes.Japanese"),
+        ("PDFSaveOptions", "pDFAllowPrinting", "PDFPrintAllowedEnum.PRINT128HIGHRESOLUTION", "PDFPrintAllowedEnum.PRINT40NONE"),
+        ("PDFSaveOptions", "pDFChangesAllowed", "PDFChangesAllowedEnum.CHANGE128ANYCHANGES", "PDFChangesAllowedEnum.CHANGE40NONE"),
+        ("PDFSaveOptions", "pDFXStandard", "PDFXStandard.PDFXNONE", "PDFXStandard.PDFX42007"),
+        ("PDFSaveOptions", "trimMarkWeight", "PDFTrimMarkWeight.TRIMMARKWEIGHT0125", "PDFTrimMarkWeight.TRIMMARKWEIGHT05"),
+        ("ExportOptionsSVG", "cssProperties", "SVGCSSPropertyLocation.STYLEATTRIBUTES", "SVGCSSPropertyLocation.ENTITIES"),
+        ("ExportOptionsSVG", "documentEncoding", "SVGDocumentEncoding.ASCII", "SVGDocumentEncoding.UTF8"),
+        ("ExportOptionsSVG", "DTD", "SVGDTDVersion.SVG1_1", "SVGDTDVersion.SVGTINY1_2"),
+        ("ExportOptionsSVG", "fontSubsetting", "SVGFontSubsetting.ALLGLYPHS", "SVGFontSubsetting.GLYPHSUSED"),
+        ("ExportOptionsSVG", "fontType", "SVGFontType.CEFFONT", "SVGFontType.OUTLINEFONT"),
+    ];
+    for (i, (class, key, default, other)) in cases.iter().enumerate() {
+        let call = |value: &str, n: String| {
+            let set = format!("var o = new {class}(); o.{key} = {value};");
+            match *class {
+                "ExportOptionsSVG" => format!("{set} app.activeDocument.exportFile({}, ExportType.SVG, o);", file(&format!("{n}.svg"))),
+                "PDFSaveOptions" => format!("{set} app.activeDocument.saveAs({}, o);", file(&format!("{n}.pdf"))),
+                _ => format!("{set} app.activeDocument.saveAs({}, o);", file(&format!("{n}.ai"))),
+            }
+        };
+        logged(&mut s, &base, &format!("Folder.userData; {}", call(default, format!("ok{i}"))));
+        let e = failure(&mut s, &base, &format!("Folder.userData; {}", call(other, format!("no{i}"))));
+        assert!(e.contains("is not available yet"), "{class}.{key} = {other}: {e}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A raster export at 100% has one pixel per point, whatever the document's raster effects
 /// resolution.
 #[test]
