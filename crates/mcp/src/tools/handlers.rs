@@ -351,7 +351,9 @@ pub(super) fn transform(b: &mut dyn Backend, a: &Args) -> Result<Value, String> 
     let mut copy = copy;
     let mut copied = None;
     let mut run = |cmd: &str, mut p: Value| -> Result<(), String> {
-        if cmd != "object.move" && let Some(o) = a.get("origin") {
+        if cmd != "object.move"
+            && let Some(o) = a.get("origin")
+        {
             p["origin"] = o.clone();
         }
         let copying = std::mem::take(&mut copy);
