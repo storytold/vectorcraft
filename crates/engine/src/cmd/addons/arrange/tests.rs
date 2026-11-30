@@ -107,6 +107,134 @@ fn grid_measures_visual_bounds() {
 }
 
 #[test]
+fn offset_chains_a_row_in_stacking_order_from_the_first_in_place() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 50.0, 20.0, 10.0);
+    let b = rect(&mut s, 0.0, 200.0, 40.0, 30.0);
+    let c = rect(&mut s, 300.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[c, a, b]);
+    let n = steps(&s);
+    let r = s.execute("addon.arrange.offset", &json!({"gap": 5})).unwrap();
+    assert_eq!(r["count"], json!(3));
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    // From the back: a stays, b starts 5 past a's right edge, c 5 past b's; each keeps its y.
+    assert!(near(bounds(&s, a), (100.0, 50.0, 20.0, 10.0)), "{:?}", bounds(&s, a));
+    assert!(near(bounds(&s, b), (125.0, 200.0, 40.0, 30.0)), "{:?}", bounds(&s, b));
+    assert!(near(bounds(&s, c), (170.0, 0.0, 10.0, 10.0)), "{:?}", bounds(&s, c));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(near(bounds(&s, b), (0.0, 200.0, 40.0, 30.0)));
+    assert!(near(bounds(&s, c), (300.0, 0.0, 10.0, 10.0)));
+    // Reversed: c stays, then b, then a. The gap defaults to 10.
+    s.execute("addon.arrange.offset", &json!({"reverse": true})).unwrap();
+    assert!(near(bounds(&s, c), (300.0, 0.0, 10.0, 10.0)), "{:?}", bounds(&s, c));
+    assert!(near(bounds(&s, b), (320.0, 200.0, 40.0, 30.0)), "{:?}", bounds(&s, b));
+    assert!(near(bounds(&s, a), (370.0, 50.0, 20.0, 10.0)), "{:?}", bounds(&s, a));
+}
+
+#[test]
+fn offset_chains_a_column_by_position_either_way_and_overlaps_with_a_negative_gap() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 100.0, 10.0, 20.0);
+    let b = rect(&mut s, 50.0, 0.0, 10.0, 10.0);
+    let c = rect(&mut s, 100.0, 40.0, 10.0, 30.0);
+    select(&mut s, &[a, b, c]);
+    // Top to bottom: b, c, a; each 5 into the one before it, keeping its x.
+    s.execute("addon.arrange.offset", &json!({"direction": "column", "order": "position", "gap": -5})).unwrap();
+    assert!(near(bounds(&s, b), (50.0, 0.0, 10.0, 10.0)), "{:?}", bounds(&s, b));
+    assert!(near(bounds(&s, c), (100.0, 5.0, 10.0, 30.0)), "{:?}", bounds(&s, c));
+    assert!(near(bounds(&s, a), (0.0, 30.0, 10.0, 20.0)), "{:?}", bounds(&s, a));
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Bottom to top: a stays, then c, then b.
+    s.execute("addon.arrange.offset", &json!({"direction": "column", "order": "position", "reverse": true, "gap": 0})).unwrap();
+    assert!(near(bounds(&s, a), (0.0, 100.0, 10.0, 20.0)), "{:?}", bounds(&s, a));
+    assert!(near(bounds(&s, c), (100.0, 120.0, 10.0, 30.0)), "{:?}", bounds(&s, c));
+    assert!(near(bounds(&s, b), (50.0, 150.0, 10.0, 10.0)), "{:?}", bounds(&s, b));
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Left to right in a row: a, b, c.
+    s.execute("addon.arrange.offset", &json!({"order": "position", "gap": 1})).unwrap();
+    assert!(near(bounds(&s, a), (0.0, 100.0, 10.0, 20.0)), "{:?}", bounds(&s, a));
+    assert!(near(bounds(&s, b), (11.0, 0.0, 10.0, 10.0)), "{:?}", bounds(&s, b));
+    assert!(near(bounds(&s, c), (22.0, 40.0, 10.0, 30.0)), "{:?}", bounds(&s, c));
+}
+
+#[test]
+fn offset_measures_visual_bounds_and_clipping_groups_by_their_mask() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    let b = rect(&mut s, 100.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, b]);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+    s.execute("addon.arrange.offset", &json!({"gap": 0})).unwrap();
+    // Visual boxes 24 wide, touching.
+    assert!(near(bounds(&s, b), (24.0, 0.0, 20.0, 20.0)), "{:?}", bounds(&s, b));
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    // A 200 wide object clipped to a 30 wide mask at x 100.
+    let clipped = rect(&mut s, 50.0, 50.0, 200.0, 10.0);
+    let mask = rect(&mut s, 100.0, 40.0, 30.0, 30.0);
+    select(&mut s, &[clipped, mask]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let group = s.doc().unwrap().selection.objects[0];
+    let c = rect(&mut s, 300.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[a, group, c]);
+    s.execute("addon.arrange.offset", &json!({"gap": 0})).unwrap();
+    // The mask starts at a's right edge, and c at the mask's.
+    assert!(near(bounds(&s, mask), (20.0, 40.0, 30.0, 30.0)), "{:?}", bounds(&s, mask));
+    assert!(near(bounds(&s, clipped), (-30.0, 50.0, 200.0, 10.0)), "{:?}", bounds(&s, clipped));
+    assert!(near(bounds(&s, c), (50.0, 0.0, 10.0, 10.0)), "{:?}", bounds(&s, c));
+}
+
+#[test]
+fn offset_makes_no_step_when_nothing_moves_and_skips_locked_objects() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    let b = rect(&mut s, 30.0, 50.0, 20.0, 20.0);
+    select(&mut s, &[a]);
+    assert!(!enabled(&s, "addon.arrange.offset"), "off with one object");
+    select(&mut s, &[a, b]);
+    assert!(enabled(&s, "addon.arrange.offset"));
+    // Already 10 apart in a row.
+    let n = steps(&s);
+    s.execute("addon.arrange.offset", &json!({})).unwrap();
+    assert_eq!(steps(&s), n, "no step when nothing moves");
+    // Two objects in one group are one object: nothing to chain.
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    assert!(!enabled(&s, "addon.arrange.offset"), "off with one group");
+    refuses(&mut s, "addon.arrange.offset", &[json!({"gap": 50})]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let c = rect(&mut s, 200.0, 200.0, 10.0, 10.0);
+    select(&mut s, &[b]);
+    s.execute("object.lock", &json!({})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("addon.arrange.offset", &json!({"gap": 0})).unwrap();
+    assert!(near(bounds(&s, b), (30.0, 50.0, 20.0, 20.0)), "the locked object stays, {:?}", bounds(&s, b));
+    assert!(near(bounds(&s, c), (20.0, 200.0, 10.0, 10.0)), "{:?}", bounds(&s, c));
+}
+
+#[test]
+fn offset_refuses_bad_params() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 10.0);
+    let b = rect(&mut s, 100.0, 100.0, 40.0, 40.0);
+    select(&mut s, &[a, b]);
+    refuses(
+        &mut s,
+        "addon.arrange.offset",
+        &[
+            json!({"direction": "diagonal"}),
+            json!({"direction": 1}),
+            json!({"gap": 1e7}),
+            json!({"gap": -1e7}),
+            json!({"gap": "10"}),
+            json!({"order": "size"}),
+            json!({"reverse": "yes"}),
+        ],
+    );
+}
+
+#[test]
 fn swap_trades_places_and_optionally_sizes() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 20.0, 10.0);
@@ -215,6 +343,394 @@ fn size_gives_each_object_a_width_and_height() {
     assert!(near(bounds(&s, a), (30.0, 8.0, 10.0, 12.0)), "both given: both set, {:?}", bounds(&s, a));
 }
 
+/// Three rectangles from the back, all selected: `a` 20 × 10 at the origin, `b` 40 × 40 at
+/// (100, 100) and `c` 10 × 30 at (200, 0).
+fn three(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+    let a = rect(s, 0.0, 0.0, 20.0, 10.0);
+    let b = rect(s, 100.0, 100.0, 40.0, 40.0);
+    let c = rect(s, 200.0, 0.0, 10.0, 30.0);
+    select(s, &[a, b, c]);
+    (a, b, c)
+}
+
+#[test]
+fn match_gives_the_others_the_key_objects_size() {
+    let mut s = session();
+    let (a, b, c) = three(&mut s);
+    s.execute("select.key", &json!({"id": b.0})).unwrap();
+    let n = steps(&s);
+    let r = s.execute("addon.arrange.match", &json!({"size": "both"})).unwrap();
+    assert_eq!(r, json!({"source": b.0, "count": 2}));
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    // About each center; the key object stays.
+    assert!(near(bounds(&s, a), (-10.0, -15.0, 40.0, 40.0)), "{:?}", bounds(&s, a));
+    assert!(near(bounds(&s, c), (185.0, -5.0, 40.0, 40.0)), "{:?}", bounds(&s, c));
+    assert!(near(bounds(&s, b), (100.0, 100.0, 40.0, 40.0)), "{:?}", bounds(&s, b));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(near(bounds(&s, a), (0.0, 0.0, 20.0, 10.0)));
+    // The width, with the height in proportion, about the top-left corner.
+    s.execute("addon.arrange.match", &json!({"size": "width", "reference": 0})).unwrap();
+    assert!(near(bounds(&s, a), (0.0, 0.0, 40.0, 20.0)), "{:?}", bounds(&s, a));
+    assert!(near(bounds(&s, c), (200.0, 0.0, 40.0, 120.0)), "{:?}", bounds(&s, c));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("addon.arrange.match", &json!({"size": "height", "reference": 8})).unwrap();
+    assert!(near(bounds(&s, a), (-60.0, -30.0, 80.0, 40.0)), "{:?}", bounds(&s, a));
+    assert!(near(bounds(&s, c), (196.6666666666667, -10.0, 13.333333333333334, 40.0)), "{:?}", bounds(&s, c));
+}
+
+#[test]
+fn match_takes_the_top_or_the_bottom_object_without_a_key() {
+    let mut s = session();
+    let (a, b, c) = three(&mut s);
+    // No key object: the frontmost, c.
+    let r = s.execute("addon.arrange.match", &json!({"size": "both"})).unwrap();
+    assert_eq!(r["source"], json!(c.0));
+    assert!(near(bounds(&s, a), (5.0, -10.0, 10.0, 30.0)), "{:?}", bounds(&s, a));
+    assert!(near(bounds(&s, b), (115.0, 105.0, 10.0, 30.0)), "{:?}", bounds(&s, b));
+    s.execute("edit.undo", &json!({})).unwrap();
+    let r = s.execute("addon.arrange.match", &json!({"source": "bottom", "size": "both"})).unwrap();
+    assert_eq!(r["source"], json!(a.0));
+    assert!(near(bounds(&s, b), (110.0, 115.0, 20.0, 10.0)), "{:?}", bounds(&s, b));
+    assert!(near(bounds(&s, c), (195.0, 10.0, 20.0, 10.0)), "{:?}", bounds(&s, c));
+    s.execute("edit.undo", &json!({})).unwrap();
+    // "top" names the frontmost even while a key object is set.
+    s.execute("select.key", &json!({"id": a.0})).unwrap();
+    let r = s.execute("addon.arrange.match", &json!({"source": "top", "size": "both"})).unwrap();
+    assert_eq!(r["source"], json!(c.0));
+}
+
+#[test]
+fn match_turns_the_others_to_the_sources_angle() {
+    let mut s = session();
+    let (a, b, c) = three(&mut s);
+    select(&mut s, &[b]);
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    select(&mut s, &[a, b, c]);
+    s.execute("select.key", &json!({"id": b.0})).unwrap();
+    let n = steps(&s);
+    s.execute("addon.arrange.match", &json!({"rotate": true, "size": "both"})).unwrap();
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    for (id, center) in [(a, (10.0, 5.0)), (c, (205.0, 15.0))] {
+        let o = s.transform_box(&[id]).unwrap();
+        assert!((o.angle - 30.0).abs() < 1e-6, "{id:?} turned to {}", o.angle);
+        assert!((o.rect.width() - 40.0).abs() < 1e-6 && (o.rect.height() - 40.0).abs() < 1e-6, "{id:?} sized {:?}", o.rect);
+        let at = o.center();
+        assert!((at.x - center.0).abs() < 1e-6 && (at.y - center.1).abs() < 1e-6, "{id:?} turned about its center: {at:?}");
+    }
+    // Turned back to the angle of an unturned source.
+    let d = rect(&mut s, 300.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[a, d]);
+    s.execute("addon.arrange.match", &json!({"rotate": true, "source": "top"})).unwrap();
+    assert!(s.transform_box(&[a]).unwrap().angle.abs() < 1e-6);
+}
+
+#[test]
+fn match_size_and_rotation_measure_pixel_aligned_art_in_its_final_frame() {
+    for size in ["width", "height", "both"] {
+        let mut s = session();
+        let target = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        select(&mut s, &[target]);
+        s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+        let source = rect(&mut s, 100.0, 0.0, 10.5, 10.5);
+        select(&mut s, &[source]);
+        s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+        let wanted = s.transform_box(&[source]).unwrap();
+        select(&mut s, &[target, source]);
+        s.execute("select.key", &json!({"id": source.0})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let n = steps(&s);
+        let r = s.execute("addon.arrange.match", &json!({"size": size, "rotate": true})).unwrap();
+        assert_eq!(r, json!({"source": source.0, "count": 1}));
+        let measured = s.transform_box(&[target]).unwrap();
+        assert!((measured.angle - wanted.angle).abs() < 1e-6, "{size}: {measured:?}");
+        assert!((measured.rect.width() - wanted.rect.width()).abs() < 1e-6, "{size}: {measured:?}");
+        assert!((measured.rect.height() - wanted.rect.height()).abs() < 1e-6, "{size}: {measured:?}");
+        assert_eq!(steps(&s), n + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(*s.doc().unwrap().doc == *before);
+    }
+}
+
+#[test]
+fn match_rotation_refuses_a_target_without_bounds_when_its_angle_differs() {
+    for angle in [0, 30] {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        let target = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        select(&mut s, &[a]);
+        s.execute("edit.clear", &json!({})).unwrap();
+        let b = rect(&mut s, 100.0, 0.0, 10.0, 10.0);
+        let source = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.execute("object.rotate", &json!({"angle": angle})).unwrap();
+        select(&mut s, &[b]);
+        s.execute("edit.clear", &json!({})).unwrap();
+        assert!(s.transform_box(&[target]).is_none());
+        assert!(s.transform_box(&[source]).is_none());
+        assert!((s.doc().unwrap().doc.bbox_angle(&[source]) - f64::from(angle)).abs() < 1e-6);
+        select(&mut s, &[target, source]);
+        s.execute("select.key", &json!({"id": source.0})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let n = steps(&s);
+        let result = s.execute("addon.arrange.match", &json!({"rotate": true}));
+        if angle == 0 {
+            assert_eq!(result.unwrap(), json!({"source": source.0, "count": 1}));
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(&format!("object {} has no bounds to rotate", target.0)), "{error}");
+        }
+        assert_eq!(steps(&s), n);
+        assert!(*s.doc().unwrap().doc == *before);
+    }
+}
+
+#[test]
+fn match_puts_the_others_directly_above_the_source() {
+    let mut s = session();
+    let (a, b, c) = three(&mut s);
+    let d = rect(&mut s, 300.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[d, a, c]);
+    s.execute("select.key", &json!({"id": a.0})).unwrap();
+    let n = steps(&s);
+    s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap();
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(layer_order(&s), [a, c, d, b], "in the order they had, above the key object");
+    assert!(near(bounds(&s, c), (200.0, 0.0, 10.0, 30.0)), "nothing else changes");
+    s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap();
+    assert_eq!(steps(&s), n + 1, "already above it: no step");
+    // An object in another layer goes into the source's.
+    s.execute("layer.new", &json!({})).unwrap();
+    let e = rect(&mut s, 0.0, 200.0, 10.0, 10.0);
+    select(&mut s, &[b, e]);
+    s.execute("select.key", &json!({"id": b.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap();
+    assert_eq!(layer_order(&s), [a, c, d, b, e]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(layer_order(&s), [a, c, d, b]);
+}
+
+#[test]
+fn match_makes_no_step_when_everything_matches() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 10.0);
+    let b = rect(&mut s, 100.0, 100.0, 20.0, 10.0);
+    select(&mut s, &[a, b]);
+    let n = steps(&s);
+    let r = s.execute("addon.arrange.match", &json!({"size": "both", "rotate": true})).unwrap();
+    assert_eq!(r["count"], json!(1));
+    assert_eq!(steps(&s), n, "the same size and angle: no step");
+}
+
+#[test]
+fn match_turns_the_others_about_their_reference_point() {
+    let mut s = session();
+    let (a, b, c) = three(&mut s);
+    select(&mut s, &[b]);
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    select(&mut s, &[a, b, c]);
+    s.execute("select.key", &json!({"id": b.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"rotate": true, "reference": 0})).unwrap();
+    // Each top-left corner stays where it was.
+    for (id, corner) in [(a, (0.0, 0.0)), (c, (200.0, 0.0))] {
+        let o = s.transform_box(&[id]).unwrap();
+        assert!((o.angle - 30.0).abs() < 1e-6, "{id:?} turned to {}", o.angle);
+        let at = o.to_doc() * vectorcraft_geom::reference_point(o.rect, 0);
+        assert!((at.x - corner.0).abs() < 1e-6 && (at.y - corner.1).abs() < 1e-6, "{id:?} turned about its top-left corner: {at:?}");
+    }
+}
+
+#[test]
+fn match_scales_strokes_as_asked() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let b = rect(&mut s, 100.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, b]);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 2})).unwrap();
+    let weight = |s: &Session, id| s.doc().unwrap().doc.node(id).unwrap().appearance.stroke_width();
+    s.execute("addon.arrange.match", &json!({"size": "both"})).unwrap();
+    assert_eq!(weight(&s, a), 2.0, "off by default (the preference)");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("addon.arrange.match", &json!({"size": "both", "scaleStrokes": true})).unwrap();
+    assert!((weight(&s, a) - 4.0).abs() < 1e-9, "{}", weight(&s, a));
+    assert!(near(bounds(&s, a), (-5.0, -5.0, 20.0, 20.0)), "{:?}", bounds(&s, a));
+}
+
+/// Running `cmd` with Scale Strokes & Effects on doubles the 2 pt stroke of a 10 pt square, and
+/// replaying its journal entry after the preference is turned off scales the stroke the same way.
+fn replays_the_stroke_scaling_it_ran_with(cmd: &str, p: Value) {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let b = rect(&mut s, 100.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, b]);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 2})).unwrap();
+    let weight = |s: &Session| s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width();
+    s.execute("prefs.set", &json!({"key": "scaleStrokes", "value": true})).unwrap();
+    s.execute(cmd, &p).unwrap();
+    assert!((weight(&s) - 4.0).abs() < 1e-9, "{cmd}: {}", weight(&s));
+    let (id, q) = s.journal.last().unwrap().clone();
+    assert_eq!(id, cmd);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("prefs.set", &json!({"key": "scaleStrokes", "value": false})).unwrap();
+    select(&mut s, &[a, b]);
+    s.replay(&id, &q).unwrap();
+    assert!((weight(&s) - 4.0).abs() < 1e-9, "{cmd} replayed: {}", weight(&s));
+}
+
+#[test]
+fn match_stacking_leaves_a_clipping_path_in_place() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    let mask = rect(&mut s, 10.0, 10.0, 10.0, 10.0);
+    select(&mut s, &[art, mask]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let x = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[mask, x]);
+    s.execute("select.key", &json!({"id": x.0})).unwrap();
+    refuses(&mut s, "addon.arrange.match", &[json!({"stacking": true})]);
+}
+
+#[test]
+fn match_size_refuses_a_target_with_no_width() {
+    let mut s = session();
+    let line = NodeId(s.execute("shape.line", &json!({"x1": 0, "y1": 0, "x2": 0, "y2": 50})).unwrap()["id"].as_u64().unwrap());
+    let b = rect(&mut s, 100.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[line, b]);
+    s.execute("select.key", &json!({"id": b.0})).unwrap();
+    refuses(&mut s, "addon.arrange.match", &[json!({"size": "width"}), json!({"size": "both"})]);
+    // Its height can still take the source's.
+    s.execute("addon.arrange.match", &json!({"size": "height"})).unwrap();
+    assert!((bounds(&s, line).height() - 20.0).abs() < 1e-6, "{:?}", bounds(&s, line));
+}
+
+#[test]
+fn match_size_uses_preview_bounds_for_a_target_with_no_geometric_width() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let line = NodeId(s.execute("shape.line", &json!({"x1": 0, "y1": 0, "x2": 0, "y2": 50})).unwrap()["id"].as_u64().unwrap());
+    select(&mut s, &[line]);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 2, "cap": "butt"})).unwrap();
+    let b = rect(&mut s, 100.0, 0.0, 2.0, 100.0);
+    select(&mut s, &[b]);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    select(&mut s, &[line, b]);
+    s.execute("select.key", &json!({"id": b.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"size": "both", "scaleStrokes": false})).unwrap();
+    let measured = s.transform_box(&[line]).unwrap().rect;
+    let wanted = s.transform_box(&[b]).unwrap().rect;
+    assert!((measured.width() - wanted.width()).abs() < 1e-6, "{measured:?}");
+    assert!((measured.height() - wanted.height()).abs() < 1e-6, "{measured:?}");
+    select(&mut s, &[b]);
+    s.execute("object.setBounds", &json!({"width": 4})).unwrap();
+    select(&mut s, &[line, b]);
+    s.execute("select.key", &json!({"id": b.0})).unwrap();
+    refuses(&mut s, "addon.arrange.match", &[json!({"size": "both", "scaleStrokes": false})]);
+}
+
+#[test]
+fn match_stacking_takes_a_member_out_of_its_intertwine_group() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    let b = rect(&mut s, 20.0, 20.0, 40.0, 40.0);
+    select(&mut s, &[a, b]);
+    let g = NodeId(s.execute("object.intertwine.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.intertwine.arrange", &json!({"at": [30, 30], "order": "front", "member": a.0})).unwrap();
+    assert!(s.doc().unwrap().doc.node(a).unwrap().extras().intertwine.is_some(), "a is drawn over b in their overlap");
+    let c = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[a, c]);
+    s.execute("select.key", &json!({"id": c.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_ne!(d.parent_of(a), Some(g), "a left the Intertwine group");
+    let e = d.node(a).unwrap().extras();
+    assert!(e.intertwine.is_none() && e.intertwine_tiers.is_empty(), "a keeps no Intertwine areas");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(a), Some(g), "undo puts a back in its group");
+}
+
+#[test]
+fn match_stacking_needs_no_bounds_on_the_source() {
+    let mut s = session();
+    let b = rect(&mut s, 100.0, 0.0, 20.0, 20.0);
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let g = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    select(&mut s, &[b, g]);
+    s.execute("select.key", &json!({"id": g.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap();
+    assert_eq!(layer_order(&s), [g, b], "b goes directly above the empty group");
+}
+
+#[test]
+fn match_stacking_refuses_intertwine_nesting_beside_an_empty_group() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    let source = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let b = rect(&mut s, 20.0, 20.0, 40.0, 40.0);
+    select(&mut s, &[source, b]);
+    let parent = NodeId(s.execute("object.intertwine.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    select(&mut s, &[a]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(s.transform_box(&[source]).is_none());
+    assert_eq!(s.doc().unwrap().doc.parent_of(source), Some(parent));
+    let c = rect(&mut s, 100.0, 0.0, 40.0, 40.0);
+    let d = rect(&mut s, 120.0, 20.0, 40.0, 40.0);
+    select(&mut s, &[c, d]);
+    let target = NodeId(s.execute("object.intertwine.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    select(&mut s, &[source, target]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let n = steps(&s);
+    let error = s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap_err().to_string();
+    assert!(error.contains("can't be intertwined"), "{error}");
+    assert_eq!(steps(&s), n);
+    assert!(*s.doc().unwrap().doc == *before);
+}
+
+#[test]
+fn match_replays_with_the_stroke_scaling_it_ran_with() {
+    replays_the_stroke_scaling_it_ran_with("addon.arrange.match", json!({"size": "both"}));
+}
+
+#[test]
+fn set_size_of_each_replays_with_the_stroke_scaling_it_ran_with() {
+    replays_the_stroke_scaling_it_ran_with("addon.arrange.size", json!({"width": 20, "height": 20}));
+}
+
+#[test]
+fn swap_replays_with_the_stroke_scaling_it_ran_with() {
+    replays_the_stroke_scaling_it_ran_with("addon.arrange.swap", json!({"size": true}));
+}
+
+#[test]
+fn match_refuses_bad_params() {
+    let mut s = session();
+    let (a, _, _) = three(&mut s);
+    refuses(
+        &mut s,
+        "addon.arrange.match",
+        &[
+            json!({}),
+            json!({"size": "none"}),
+            json!({"size": "area"}),
+            json!({"size": 1}),
+            json!({"rotate": 1}),
+            json!({"stacking": "yes"}),
+            json!({"size": "both", "reference": 9}),
+            json!({"size": "both", "reference": 1.5}),
+            json!({"size": "both", "source": "left"}),
+            json!({"size": "both", "scaleStrokes": "no"}),
+            json!({"size": "both", "patterns": 0}),
+        ],
+    );
+    let e = s.execute("addon.arrange.match", &json!({"source": "key", "rotate": true})).unwrap_err().to_string();
+    assert!(e.contains("no key object"), "{e}");
+    select(&mut s, &[a]);
+    assert!(!enabled(&s, "addon.arrange.match"), "one object selected");
+}
+
 #[test]
 fn bad_params_are_refused() {
     let mut s = session();
@@ -261,6 +777,7 @@ fn off_without_a_selection() {
         "addon.arrange.swap",
         "addon.arrange.replace",
         "addon.arrange.size",
+        "addon.arrange.match",
         "addon.arrange.groupOverlapping",
         "addon.arrange.randomizeOpacity",
         "addon.arrange.sort",

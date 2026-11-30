@@ -20,14 +20,15 @@ vectorcraft-format = { workspace = true }
 vectorcraft-text = { workspace = true }
 craft = { workspace = true, features = ["ui", "keymap", "automation", "platform"] }
 egui = { workspace = true }
-egui_extras = { workspace = true }
 log = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# Image loaders for `src/web.rs`, which builds only for wasm32.
+egui_extras = { workspace = true }
 # `wgpu` pulls egui-wgpu's defaults: WebGPU plus the WebGL2 fallback.
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }
 # The page command API (storytold/craft-libs#413): the request plumbing behind window.vectorcraft.
-craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "51fcc3b0413af193db952df28dffae2321745703", version = "0.1.0" }
+craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "2680a3b3fe464c7afa3d260b33a828fa94e12f6d", version = "0.1.0" }
 
 wasm-bindgen = "0.2"
 serde_json = { workspace = true }

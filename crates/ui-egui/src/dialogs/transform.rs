@@ -150,11 +150,16 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: Kind, tool: &Value) {
     let document = app.session.active().map(|doc| (doc.uid, doc.reverts));
     let rows = rows(app, kind, &opening);
     let fields = fields_of(&rows, &opening);
+    let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let dialog = HostedParamDialog::new(&ctx, kind.command(), fields, move |f| {
         if kind == Kind::Move {
             link_distance_and_angle(f);
         }
         let dialog = ParamDialog::new(kind.command(), kind.title(), rows.clone()).previews(true).values(Bind::bound(f));
+        let dialog = match canvas {
+            Some(canvas) => dialog.canvas(canvas),
+            None => dialog,
+        };
         if kind == Kind::Move { dialog.remember(MOVE_KEY) } else { dialog }
     });
     // A dialog this one replaces leaves its preview behind otherwise.

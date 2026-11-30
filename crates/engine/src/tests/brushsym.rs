@@ -3048,6 +3048,61 @@ fn symbol_export_type_defaults_to_movie_clip_and_round_trips() {
     assert!(s.execute("symbol.options", &json!({"name": "Renamed"})).is_err());
 }
 
+/// `symbol.options` whose values are the ones the symbol already has changes neither the document
+/// nor its revision, and records no undo step.
+#[test]
+fn symbol_options_that_change_nothing_record_no_undo_step() {
+    let mut s = session();
+    make_symbol(&mut s);
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let unchanged = [
+        json!({"name": "Box", "newName": "Box"}),
+        json!({"name": "Box", "newName": " Box "}),
+        json!({"name": "Box", "registration": 4}),
+        json!({"name": "Box", "exportType": "movieClip"}),
+        json!({"name": "Box", "nineSlice": false}),
+        json!({"name": "Box", "type": "static"}),
+        json!({"name": "Box", "alignToPixelGrid": false}),
+        json!({"name": "Box", "newName": "Box", "registration": 4, "exportType": "movieClip", "type": "static", "alignToPixelGrid": false}),
+    ];
+    let before = state(&s);
+    for p in &unchanged {
+        assert_eq!(s.execute("symbol.options", p).unwrap()["name"], "Box");
+        assert_eq!(state(&s), before, "{p} changes nothing");
+    }
+    s.execute("symbol.options", &json!({"name": "Box", "registration": 0, "exportType": "graphic", "type": "dynamic"})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "changed options are one undo step");
+    let before = state(&s);
+    let r = s.execute("symbol.options", &json!({"name": "Box", "registration": 0, "exportType": "graphic", "type": "dynamic"})).unwrap();
+    assert_eq!((r["registration"].clone(), r["exportType"].clone(), r["type"].clone()), (json!(0), json!("graphic"), json!("dynamic")));
+    assert_eq!(state(&s), before, "setting the options again changes nothing");
+    s.execute("symbol.options", &json!({"name": "Box", "newName": "Logo"})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "a rename is one undo step");
+}
+
+/// `symbol.replace` with the symbol the instances already show changes neither the document nor
+/// its revision, and records no undo step.
+#[test]
+fn symbol_replace_with_the_same_symbol_records_no_undo_step() {
+    let mut s = session();
+    let (inst, _, _) = make_symbol(&mut s);
+    rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    s.execute("symbol.new", &json!({"name": "Small"})).unwrap();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let before = state(&s);
+    assert_eq!(s.execute("symbol.replace", &json!({"name": "Box", "ids": [inst.0]})).unwrap()["ids"], json!([inst.0]));
+    assert_eq!(state(&s), before, "replacing an instance with its own symbol changes nothing");
+    s.execute("symbol.replace", &json!({"name": "Small", "ids": [inst.0]})).unwrap();
+    assert!(matches!(&node(&s, inst).kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Small"));
+    assert_eq!(undo_steps(&s), before.2 + 1, "replacing it with another symbol is one undo step");
+}
+
 #[test]
 fn sprayer_command_creates_a_symbol_set_and_alt_removes() {
     let mut s = session();

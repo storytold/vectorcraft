@@ -788,3 +788,28 @@ fn deselecting_a_small_group_beside_a_large_one_takes_out_only_its_objects() {
     let fills = read() - before;
     assert!(fills <= 100, "read or took out {fills} fills");
 }
+
+/// Taking a type object of 10,000 runs out of a selection that keeps two squares reads the two
+/// squares' stroke weights again instead of taking the 10,000 run weights out of them.
+#[test]
+fn deselecting_type_of_many_runs_reads_the_objects_left() {
+    let mut s = session(3, |d, k| match k {
+        0 => {
+            let style = vectorcraft_doc::CharStyle::default();
+            let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(10.0, 40.0), "x", style.clone());
+            t.runs = (0..10_000).map(|_| vectorcraft_doc::TextRun::new("x", style.clone())).collect();
+            Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+        }
+        _ => square(d, k),
+    });
+    let ids = layer(&s, 0);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("select.add", &json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    assert!(selected(&s, &ids));
+    let read = || crate::cmd::WEIGHTS_READ.with(std::cell::Cell::get);
+    let before = read();
+    s.execute("select.toggle", &json!({"id": ids[0].0})).unwrap();
+    assert!(selected(&s, &ids[1..]));
+    let weights = read() - before;
+    assert!(weights <= 100, "read or took out {weights} stroke weights");
+}
