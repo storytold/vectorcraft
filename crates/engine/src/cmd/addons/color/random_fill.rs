@@ -1,10 +1,12 @@
 //! Randomize Fill Colors (`addon.color.randomFill`, Object › Plug-ins › Color Effects › Randomize
-//! Fill Colors…): each selected filled path and compound path, and each one inside the selected
+//! Fill Colors…): each selected filled path, compound path and live compound shape, and each one inside the selected
 //! groups, gets a fill color of its own, picked at random from a seed: any color, a tint of one
 //! global or spot swatch, or a gray, as one undo step.
 
 #[cfg(test)]
 mod tests;
+
+use std::collections::HashSet;
 
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
@@ -12,7 +14,9 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::super::super::colorcmds::{edit_if_changed, keeping_series_paint};
-use super::super::super::graph::paint_targets;
+#[cfg(test)]
+use super::super::super::graph::is_design_art;
+use super::super::super::graph::{is_series_group, paint_targets};
 use super::super::super::menucmds::whole_or;
 use super::super::super::paint::swatch_solid;
 use super::super::super::{bad, checked_ids_or_selection, number_or, text_param};
@@ -32,10 +36,10 @@ enum Scheme {
     Gray(f32, f32),
 }
 
-/// The percentage `p` gives for `key` (`default` when left out) as a fraction.
-fn percent(p: &Value, key: &str, default: f64) -> Result<f32> {
+/// The percentage `p` gives for `key` (`default` when left out).
+fn percent(p: &Value, key: &str, default: f64) -> Result<f64> {
     let v = number_or(p, key, default, C)?;
-    if (0.0..=100.0).contains(&v) { Ok((v / 100.0) as f32) } else { Err(bad(C, format!("`{key}` must be from 0 to 100"))) }
+    if (0.0..=100.0).contains(&v) { Ok(v) } else { Err(bad(C, format!("`{key}` must be from 0 to 100"))) }
 }
 
 /// The scheme `p` asks for, checked against the document's swatches.
@@ -58,11 +62,18 @@ fn scheme(s: &Session, p: &Value) -> Result<Scheme> {
     if min > max {
         return Err(bad(C, "`min` is greater than `max`"));
     }
+    let (min, max) = ((min / 100.0) as f32, (max / 100.0) as f32);
     if name == "gray" {
         return Ok(Scheme::Gray(min, max));
     }
     let swatch = text_param(p, "swatch", C)?.ok_or_else(|| bad(C, "scheme tint needs a `swatch`: a global or spot color swatch"))?;
-    swatch_solid(&s.doc()?.doc, swatch, Some(1.0)).map_err(|e| bad(C, e))?;
+    let d = &s.doc()?.doc;
+    swatch_solid(d, swatch, Some(1.0)).map_err(|e| bad(C, e))?;
+    if let Some((base, _)) = d.swatch_link(swatch)
+        && d.tint_paint(&base, 1.0).is_none()
+    {
+        return Err(bad(C, format!("`{swatch}` needs a global or spot base swatch `{base}`")));
+    }
     Ok(Scheme::Tint(swatch.to_string(), min, max))
 }
 
@@ -77,12 +88,18 @@ fn left_alone(d: &Document, id: NodeId) -> bool {
     matches!(nodes.as_slice(), [.., parent, n] if parent.clips() && parent.children().and_then(|c| c.first()).is_some_and(|c| c.id == n.id))
 }
 
-/// Add to `out` `n` when it is a filled path or compound path that is shown and unlocked, or the
+/// Add to `out` `n` when it is a filled path, compound path or live compound shape that is shown and unlocked, or the
 /// ones inside it when it is a group or a layer. A clipping path (the first object of a clipping
 /// group or clipped layer, a compound path included), a guide, type, images, symbol instances,
 /// blends and envelopes are left as they are.
 fn filled(n: &Node, out: &mut Vec<NodeId>) {
     if !n.visible || n.locked {
+        return;
+    }
+    if n.is_compound_shape() {
+        if !n.appearance.fill_paint().is_none() {
+            out.push(n.id);
+        }
         return;
     }
     match &n.kind {
@@ -96,6 +113,45 @@ fn filled(n: &Node, out: &mut Vec<NodeId>) {
     }
 }
 
+/// `ids` with each graph series group replaced by the paths, compound paths and live compound shapes directly inside
+/// it. A compound path or live compound shape directly in a series group is kept, and the other ids go through
+/// [`paint_targets`], as for `paint.setFill`.
+fn series_roots(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let is_series = |id: NodeId| doc.node(id).is_some_and(|n| is_series_group(doc, n));
+    let compound = |n: &Node| matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape();
+    let ordinary: std::collections::HashSet<NodeId> = paint_targets(doc, ids).into_iter().collect();
+    let mut out = vec![];
+    for id in ids {
+        let Some(n) = doc.node(*id) else { continue };
+        if is_series(*id) {
+            out.extend(n.children().into_iter().flatten().filter(|m| matches!(m.kind, NodeKind::Path { .. }) || compound(m)).map(|m| m.id));
+        } else if (compound(n) && doc.parent_of(*id).is_some_and(is_series)) || ordinary.contains(id) {
+            out.push(*id);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|id| seen.insert(*id));
+    out
+}
+
+/// The graph series groups among the ancestors of `targets`, each checked once.
+fn cached_series_groups(doc: &Document, targets: &[NodeId]) -> HashSet<NodeId> {
+    let mut groups: HashSet<NodeId> = targets.iter().filter_map(|id| doc.ancestry(*id)).flatten().collect();
+    groups.retain(|id| doc.node(*id).is_some_and(|n| is_series_group(doc, n)));
+    groups
+}
+
+/// [`is_design_art`] with the series groups looked up in `series_groups`.
+fn cached_is_design_art(doc: &Document, id: NodeId, series_groups: &HashSet<NodeId>) -> bool {
+    let Some(chain) = doc.ancestry(id) else { return false };
+    let Some(at) = chain.iter().position(|a| series_groups.contains(a)) else { return false };
+    match chain.len() - at {
+        1 => false,
+        2 => doc.node(id).is_some_and(|n| !matches!(n.kind, NodeKind::Path { .. })),
+        _ => true,
+    }
+}
+
 pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let scheme = scheme(s, p)?;
     let mut rng = Rng::new(whole_or(p, "seed", 0, C)?);
@@ -106,24 +162,76 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let model = s.doc()?.doc.color_mode.model();
     // A run that gives every object the fill it has records no undo step.
     let count = edit_if_changed(s, "Randomize Fill Colors", |before, d| {
-        // A graph's series group stands for its marks, as for `paint.setFill`.
-        let roots = paint_targets(before, &ids);
         // Art on a locked artboard is left as it is, as for the other commands that take `ids`.
         let locks = before.locked_artboards();
+        // A nested member stands for the outermost compound path or live compound shape after each ancestor is checked.
+        let mut resolved = vec![];
+        for id in &ids {
+            let Some(chain) = before.ancestry(*id) else { continue };
+            let mut target = None;
+            let mut blocked = false;
+            let mut parent: Option<&Node> = None;
+            let mut layer_object_checked = false;
+            for ancestor in &chain {
+                let Some(n) = before.node(*ancestor) else {
+                    blocked = true;
+                    break;
+                };
+                if !n.visible || n.locked || parent.is_some_and(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == n.id)) {
+                    blocked = true;
+                    break;
+                }
+                if !layer_object_checked && (n.is_ruler_guide() || !n.is_layer()) {
+                    layer_object_checked = true;
+                    if !n.is_ruler_guide() && locks.holds(n) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape() {
+                    target.get_or_insert(*ancestor);
+                }
+                parent = Some(n);
+            }
+            if !blocked {
+                resolved.push(target.unwrap_or(*id));
+            }
+        }
+        // A graph's series group stands for its marks, as for `paint.setFill`.
+        let roots = series_roots(before, &resolved);
         let mut targets = vec![];
         for id in &roots {
-            let id = before
-                .parent_of(*id)
-                .filter(|parent| before.node(*parent).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })))
-                .unwrap_or(*id);
+            let id = *id;
             if left_alone(before, id) || locks.holds_id(id) {
                 continue;
             }
             let Some(n) = before.node(id) else { continue };
             filled(n, &mut targets);
         }
+        let series_groups = cached_series_groups(before, &targets);
         let mut seen = std::collections::HashSet::new();
-        targets.retain(|id| seen.insert(*id) && !locks.holds_id(*id));
+        // A compound directly in a series group is one of the series' marks unless the graph drew it from a design;
+        // the rest of the series' art below its top level is design art.
+        let series_compound = |id: NodeId| {
+            let Some(n) = before.node(id) else { return false };
+            if !(matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape()) || n.extras().graph_design_art {
+                return false;
+            }
+            let Some(group) = before.parent_of(id).filter(|p| series_groups.contains(p)).and_then(|p| before.node(p)) else { return false };
+            let Some(index) = group.extras().series_index.and_then(|i| usize::try_from(i).ok()) else { return false };
+            let graph = before.parent_of(group.id).and_then(|p| before.node(p)).and_then(|p| p.extras().graph.as_deref());
+            graph.is_some_and(|spec| {
+                let column = spec.series_columns.get(index).and_then(Option::as_ref).map(|c| c.design.as_str());
+                let marker = spec.series_markers.get(index).and_then(Option::as_deref);
+                ![column, marker].into_iter().flatten().any(|name| {
+                    before
+                        .graph_designs
+                        .iter()
+                        .any(|design| design.name == name && (matches!(design.art.kind, NodeKind::Compound { .. }) || design.art.is_compound_shape()))
+                })
+            })
+        };
+        targets.retain(|id| seen.insert(*id) && !locks.holds_id(*id) && (series_compound(*id) || !cached_is_design_art(before, *id, &series_groups)));
         let count = keeping_series_paint(d, &roots, |d| {
             let mut count = 0;
             for id in &targets {

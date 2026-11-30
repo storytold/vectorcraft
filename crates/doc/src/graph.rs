@@ -108,6 +108,7 @@ impl GraphDesign {
             let mut e = n.extras_mut();
             e.graph = None;
             e.series_index = None;
+            e.graph_design_art = false;
         }
         if let Some(ch) = n.children_mut() {
             let old = std::mem::take(ch);

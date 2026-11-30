@@ -271,7 +271,9 @@ impl Gen<'_> {
     /// A copy of design art drawn in a series: a single path gets a group of its own, as painting a series paints the
     /// paths directly inside its group and the design keeps its own paint.
     fn design_copy(&mut self, n: Arc<Node>) -> Arc<Node> {
-        if matches!(n.kind, NodeKind::Path { .. }) { Arc::new(Node::group(self.d.alloc_id(), vec![n])) } else { n }
+        let mut n = if matches!(n.kind, NodeKind::Path { .. }) { Arc::new(Node::group(self.d.alloc_id(), vec![n])) } else { n };
+        Arc::make_mut(&mut n).extras_mut().graph_design_art = true;
+        n
     }
     /// A series group. Empty series are omitted by the caller; the index is stored on the group
     /// so later paint edits find the series without counting siblings.

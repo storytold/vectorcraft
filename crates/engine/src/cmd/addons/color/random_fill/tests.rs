@@ -213,6 +213,421 @@ fn a_compound_clipping_path_keeps_its_fill() {
 }
 
 #[test]
+fn a_live_compound_shape_takes_one_color_and_keeps_its_members_fills() {
+    for target in ["shape", "group", "member"] {
+        let mut s = session();
+        let [a, b] = [0.0, 2.0].map(|x| rect(&mut s, x));
+        select(&mut s, &[a, b]);
+        let shape = NodeId(s.execute("object.compoundShape.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        assert!(s.doc().unwrap().doc.node(shape).unwrap().is_compound_shape());
+        let id = match target {
+            "group" => NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()),
+            "member" => a,
+            _ => shape,
+        };
+        let before = fill(&s, shape);
+        let members = fills(&s, &[a, b]);
+        let n = steps(&s);
+        assert_eq!(s.execute(C, &json!({"ids": [id.0], "scheme": "gray", "min": 30, "max": 30})).unwrap()["count"], json!(1), "{target}");
+        assert_eq!(fill(&s, shape), Paint::solid(Color::gray(0.3)), "{target}");
+        assert_eq!(fills(&s, &[a, b]), members, "{target}");
+        assert_eq!(steps(&s), n + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(fill(&s, shape), before);
+        assert_eq!(fills(&s, &[a, b]), members);
+    }
+}
+
+#[test]
+fn a_selected_graph_keeps_the_fills_of_generated_design_art() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0);
+    s.execute("paint.setFill", &json!({"ids": [a.0], "color": "#336699"})).unwrap();
+    select(&mut s, &[a]);
+    s.execute("graph.design", &json!({"new": "Tile"})).unwrap();
+    let graph = NodeId(
+        s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 150, "series": ["A"], "rows": [[20], [30]]}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    s.execute("graph.column", &json!({"id": graph.0, "design": "Tile"})).unwrap();
+    let mut design_paths = vec![];
+    let d = &s.doc().unwrap().doc;
+    d.node(graph).unwrap().walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Path { .. }) && super::is_design_art(d, n.id) && !n.appearance.fill_paint().is_none() {
+            design_paths.push(n.id);
+        }
+    });
+    assert!(!design_paths.is_empty());
+    let before = fills(&s, &design_paths);
+    select(&mut s, &[graph]);
+    s.execute(C, &json!({"scheme": "gray", "min": 30, "max": 30})).unwrap();
+    assert_eq!(fills(&s, &design_paths), before);
+}
+
+#[test]
+fn a_compound_path_in_a_graph_series_takes_a_color() {
+    let mut s = session();
+    let graph = NodeId(
+        s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 150, "series": ["A"], "rows": [[20], [30]]}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let d = &s.doc().unwrap().doc;
+    let series = d.node(graph).unwrap().children().into_iter().flatten().find(|n| n.extras().series_index.is_some()).unwrap();
+    let group = series.id;
+    let marks: Vec<NodeId> = series.children().into_iter().flatten().filter(|m| matches!(m.kind, NodeKind::Path { .. })).map(|m| m.id).collect();
+    assert!(marks.len() >= 2);
+    let marks = &marks[..2];
+    select(&mut s, marks);
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().doc.parent_of(compound), Some(group), "the compound path is directly in the series group");
+    for ids in [vec![compound], vec![marks[0]], vec![group]] {
+        let before = fill(&s, compound);
+        let r = s.execute(C, &json!({"scheme": "gray", "min": 40, "max": 40, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+        assert!(r["count"].as_u64().unwrap() >= 1, "{ids:?}");
+        assert_ne!(fill(&s, compound), before, "{ids:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn a_compound_in_a_graph_series_takes_a_color_after_its_design_is_deleted() {
+    for kind in ["column", "line", "scatter"] {
+        let mut s = session();
+        let a = rect(&mut s, 0.0);
+        select(&mut s, &[a]);
+        s.execute("graph.design", &json!({"new": "Tile"})).unwrap();
+        let graph = NodeId(
+            s.execute(
+                "graph.create",
+                &json!({"type": kind, "x": 100, "y": 100, "width": 200, "height": 150, "series": ["X", "A"], "rows": [[10, 20], [20, 30]]}),
+            )
+            .unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        s.execute(if kind == "column" { "graph.column" } else { "graph.marker" }, &json!({"id": graph.0, "design": "Tile"})).unwrap();
+        s.execute("graph.design", &json!({"delete": "Tile"})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert!(d.graph_designs.is_empty());
+        let series = d.node(graph).unwrap().children().into_iter().flatten().find(|n| n.extras().series_index.is_some()).unwrap();
+        let group = series.id;
+        let index = series.extras().series_index.unwrap() as usize;
+        let spec = d.node(graph).unwrap().extras().graph.as_deref().unwrap();
+        if kind == "column" {
+            assert_eq!(spec.series_columns[index].as_ref().unwrap().design, "Tile");
+        } else {
+            assert_eq!(spec.series_markers[index].as_deref(), Some("Tile"));
+        }
+        let marks: Vec<NodeId> = series
+            .children()
+            .into_iter()
+            .flatten()
+            .filter(|m| matches!(m.kind, NodeKind::Path { .. }) && !m.appearance.fill_paint().is_none())
+            .map(|m| m.id)
+            .collect();
+        assert!(marks.len() >= 2, "{kind}");
+        let marks = &marks[..2];
+        select(&mut s, marks);
+        let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        assert_eq!(s.doc().unwrap().doc.parent_of(compound), Some(group), "{kind}");
+        let before = fill(&s, compound);
+        let members = fills(&s, marks);
+        select(&mut s, &[graph]);
+        let result = s.execute(C, &json!({"scheme": "gray", "min": 40, "max": 40})).unwrap();
+        assert!(result["count"].as_u64().unwrap() >= 1, "{kind}");
+        assert_ne!(fill(&s, compound), before, "{kind}");
+        assert_eq!(fills(&s, marks), members, "{kind}");
+    }
+}
+
+#[test]
+fn a_user_compound_in_a_series_with_a_plain_path_design_takes_a_color() {
+    for kind in ["column", "line", "scatter"] {
+        let mut s = session();
+        let a = rect(&mut s, 0.0);
+        select(&mut s, &[a]);
+        s.execute("graph.design", &json!({"new": "Tile"})).unwrap();
+        assert!(matches!(s.doc().unwrap().doc.graph_designs[0].art.kind, NodeKind::Path { .. }));
+        let graph = NodeId(
+            s.execute(
+                "graph.create",
+                &json!({"type": kind, "x": 100, "y": 100, "width": 200, "height": 150, "series": ["X", "A"], "rows": [[10, 20], [20, 30]]}),
+            )
+            .unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        s.execute(if kind == "column" { "graph.column" } else { "graph.marker" }, &json!({"id": graph.0, "design": "Tile"})).unwrap();
+        let designed = s.doc().unwrap().doc.node(graph).unwrap().extras().graph.clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.edit("Set series design without replacing ordinary marks", |d, _| {
+            d.node_mut(graph).unwrap().extras_mut().graph = designed;
+            Ok(())
+        })
+        .unwrap();
+        let d = &s.doc().unwrap().doc;
+        let series = d.node(graph).unwrap().children().into_iter().flatten().find(|n| n.extras().series_index.is_some()).unwrap();
+        let group = series.id;
+        let marks: Vec<NodeId> = series
+            .children()
+            .into_iter()
+            .flatten()
+            .filter(|m| matches!(m.kind, NodeKind::Path { .. }) && !m.appearance.fill_paint().is_none())
+            .map(|m| m.id)
+            .collect();
+        assert!(marks.len() >= 2, "{kind}");
+        let marks = &marks[..2];
+        select(&mut s, marks);
+        let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        assert_eq!(s.doc().unwrap().doc.parent_of(compound), Some(group), "{kind}");
+        assert!(!s.doc().unwrap().doc.node(compound).unwrap().extras().graph_design_art, "{kind}");
+        let members = fills(&s, marks);
+        for ids in [vec![compound], vec![marks[0]], vec![group], vec![graph]] {
+            let before = fill(&s, compound);
+            let result = s.execute(C, &json!({"scheme": "gray", "min": 40, "max": 40, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+            assert!(result["count"].as_u64().unwrap() >= 1, "{kind}: {ids:?}");
+            assert_eq!(fill(&s, compound), Paint::solid(Color::gray(0.4)), "{kind}: {ids:?}");
+            assert_ne!(fill(&s, compound), before, "{kind}: {ids:?}");
+            assert_eq!(fills(&s, marks), members, "{kind}: {ids:?}");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+}
+
+#[test]
+fn grouped_paths_in_a_graph_series_keep_their_fills_as_for_paint_set_fill() {
+    for kind in ["column", "line", "scatter"] {
+        let mut s = session();
+        let graph = NodeId(
+            s.execute(
+                "graph.create",
+                &json!({"type": kind, "x": 100, "y": 100, "width": 200, "height": 150, "series": ["X", "A"], "rows": [[10, 20], [20, 30]]}),
+            )
+            .unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        let d = &s.doc().unwrap().doc;
+        let series = d.node(graph).unwrap().children().into_iter().flatten().find(|n| n.extras().series_index.is_some()).unwrap();
+        let group = series.id;
+        let marks: Vec<NodeId> = series
+            .children()
+            .into_iter()
+            .flatten()
+            .filter(|m| matches!(m.kind, NodeKind::Path { .. }) && !m.appearance.fill_paint().is_none())
+            .map(|m| m.id)
+            .collect();
+        assert!(marks.len() >= 2, "{kind}");
+        let marks = &marks[..2];
+        select(&mut s, marks);
+        let nested = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        assert_eq!(s.doc().unwrap().doc.parent_of(nested), Some(group), "{kind}");
+        let before = fills(&s, marks);
+        select(&mut s, &[graph]);
+        // `paint.setFill` on the graph leaves a group inside a series alone, as design art; so does this command.
+        s.execute("paint.setFill", &json!({"color": "#aa0000"})).unwrap();
+        let after_set_fill = fills(&s, marks);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute(C, &json!({"scheme": "gray", "min": 40, "max": 40})).unwrap();
+        assert_eq!(fills(&s, marks), before, "{kind}");
+        assert_eq!(after_set_fill, before, "{kind}: paint.setFill keeps grouped marks too");
+    }
+}
+
+#[test]
+fn generated_compound_design_copies_in_a_graph_series_keep_their_fills() {
+    for (kind, legacy) in ["column", "line", "scatter"].into_iter().flat_map(|kind| [false, true].map(|legacy| (kind, legacy))) {
+        let mut s = session();
+        let marks = rects(&mut s, 2);
+        select(&mut s, &marks);
+        let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.execute("paint.setFill", &json!({"ids": [compound.0], "color": "#336699"})).unwrap();
+        select(&mut s, &[compound]);
+        s.execute("graph.design", &json!({"new": "Tile"})).unwrap();
+        let graph = NodeId(
+            s.execute(
+                "graph.create",
+                &json!({"type": kind, "x": 100, "y": 100, "width": 200, "height": 150, "series": ["X", "A"], "rows": [[10, 20], [20, 30]]}),
+            )
+            .unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        s.execute(if kind == "column" { "graph.column" } else { "graph.marker" }, &json!({"id": graph.0, "design": "Tile"})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let series = d.node(graph).unwrap().children().into_iter().flatten().find(|n| n.extras().series_index.is_some()).unwrap();
+        let group = series.id;
+        let copies: Vec<NodeId> =
+            series.children().into_iter().flatten().filter(|m| matches!(m.kind, NodeKind::Compound { .. })).map(|m| m.id).collect();
+        assert!(!copies.is_empty(), "{kind}: the generated compound is directly in the series group");
+        for id in &copies {
+            assert!(d.node(*id).unwrap().extras().graph_design_art, "{kind}");
+            assert!(super::is_design_art(d, *id), "{kind}");
+        }
+        let mut art = vec![];
+        series.walk(&mut |n| {
+            if super::is_design_art(d, n.id) {
+                art.push(n.id);
+            }
+        });
+        if legacy {
+            s.edit("Clear graph design flags", |d, _| {
+                for id in &art {
+                    d.node_mut(*id).unwrap().extras_mut().graph_design_art = false;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        let before = fills(&s, &art);
+        for ids in [vec![graph], vec![group], copies] {
+            s.execute(C, &json!({"scheme": "gray", "min": 40, "max": 40, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+            assert_eq!(fills(&s, &art), before, "{kind}, legacy: {legacy}: {ids:?}");
+        }
+    }
+}
+
+#[test]
+fn hidden_or_locked_compound_members_given_by_id_keep_the_compounds_fill() {
+    for hide in [true, false] {
+        let mut s = session();
+        let [a, b] = [0.0, 2.0].map(|x| rect(&mut s, x));
+        select(&mut s, &[a, b]);
+        let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.execute("object.setProps", &if hide { json!({"id": a.0, "visible": false}) } else { json!({"id": a.0, "locked": true}) }).unwrap();
+        let member = s.doc().unwrap().doc.node(a).unwrap();
+        assert!(if hide { !member.visible } else { member.locked });
+        let parent = s.doc().unwrap().doc.node(compound).unwrap();
+        assert!(parent.visible && !parent.locked);
+        let before = s.doc().unwrap().doc.clone();
+        let n = steps(&s);
+        assert_eq!(s.execute(C, &json!({"ids": [a.0], "scheme": "gray", "min": 30, "max": 30})).unwrap()["count"], json!(0), "hidden: {hide}");
+        assert_eq!(fill(&s, compound), before.node(compound).unwrap().appearance.fill_paint());
+        assert!(*s.doc().unwrap().doc == *before);
+        assert_eq!(steps(&s), n);
+    }
+}
+
+#[test]
+fn seeded_colors_follow_ids_order_without_repeating_objects() {
+    let mut s = session();
+    let ids = rects(&mut s, 3);
+    s.execute(C, &json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(), "seed": 7})).unwrap();
+    let first = fills(&s, &ids);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.execute(C, &json!({"ids": [ids[2].0, ids[0].0, ids[2].0, ids[1].0], "seed": 7})).unwrap()["count"], json!(3));
+    assert_eq!(fills(&s, &[ids[2], ids[0], ids[1]]), first);
+}
+
+#[test]
+fn nested_members_color_the_outermost_compound_unless_an_ancestor_is_blocked() {
+    for blocked in ["none", "hidden", "locked", "artboard"] {
+        let mut s = session();
+        let [a, b, c] = [0.0, 2.0, 4.0].map(|x| rect(&mut s, x));
+        select(&mut s, &[a]);
+        let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        select(&mut s, &[group, b]);
+        let inner = NodeId(s.execute("object.compoundShape.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        select(&mut s, &[inner, c]);
+        let outer = NodeId(s.execute("object.compoundShape.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        match blocked {
+            "hidden" => {
+                s.execute("object.setProps", &json!({"id": group.0, "visible": false})).unwrap();
+            }
+            "locked" => {
+                s.execute("object.setProps", &json!({"id": inner.0, "locked": true})).unwrap();
+            }
+            "artboard" => {
+                s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+            }
+            _ => {}
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let members = fills(&s, &[a, b, c, group, inner]);
+        let n = steps(&s);
+        let r = s.execute(C, &json!({"ids": [a.0], "scheme": "gray", "min": 30, "max": 30})).unwrap();
+        assert_eq!(fills(&s, &[a, b, c, group, inner]), members, "{blocked}");
+        if blocked == "none" {
+            assert_eq!(r["count"], json!(1));
+            assert_eq!(fill(&s, outer), Paint::solid(Color::gray(0.3)));
+            assert_eq!(steps(&s), n + 1);
+            s.execute("edit.undo", &json!({})).unwrap();
+        } else {
+            assert_eq!(r["count"], json!(0), "{blocked}");
+            assert_eq!(steps(&s), n, "{blocked}");
+        }
+        assert!(*s.doc().unwrap().doc == *before, "{blocked}");
+    }
+}
+
+#[test]
+fn an_invalid_series_index_keeps_ordinary_subgroups_reachable() {
+    let mut s = session();
+    let graph = NodeId(
+        s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 150, "series": ["A"], "rows": [[20], [30]]}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let series = s.doc().unwrap().doc.node(graph).unwrap().children().unwrap().iter().find(|n| n.extras().series_index == Some(0)).unwrap();
+    let group = series.id;
+    let marks: Vec<NodeId> = series.children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).map(|n| n.id).collect();
+    assert!(!marks.is_empty());
+    select(&mut s, &marks);
+    s.execute("object.group", &json!({})).unwrap();
+    s.edit("Set series index", |d, _| {
+        d.node_mut(group).unwrap().extras_mut().series_index = Some(u32::MAX);
+        Ok(())
+    })
+    .unwrap();
+    let before = fills(&s, &marks);
+    let r = s.execute(C, &json!({"ids": [group.0], "scheme": "gray", "min": 30, "max": 30})).unwrap();
+    assert_eq!(r["count"], json!(marks.len()));
+    assert!(fills(&s, &marks).iter().all(|p| *p == Paint::solid(Color::gray(0.3))));
+    assert_ne!(fills(&s, &marks), before);
+    assert!(s.doc().unwrap().doc.node(graph).unwrap().extras().graph.as_ref().unwrap().series_paints.is_empty());
+}
+
+#[test]
+fn a_tint_swatch_with_a_deleted_base_is_refused_without_a_change() {
+    let mut s = session();
+    let ids = rects(&mut s, 2);
+    select(&mut s, &ids);
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#e01020", "spot": true})).unwrap();
+    let tint = s.execute("swatch.new", &json!({"name": "Pale", "swatch": "Ink", "tint": 40})).unwrap()["name"].as_str().unwrap().to_string();
+    s.execute("swatch.delete", &json!({"name": "Ink", "unlink": false})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.swatch("Ink").is_none());
+    assert_eq!(d.swatch_link(&tint), Some(("Ink".to_string(), 0.4)));
+    let before = d.clone();
+    let n = steps(&s);
+    let e = s.execute(C, &json!({"scheme": "tint", "swatch": tint, "min": 10, "max": 80})).unwrap_err().to_string();
+    assert!(e.contains("base swatch `Ink`"), "{e}");
+    assert!(*s.doc().unwrap().doc == *before);
+    assert_eq!(steps(&s), n);
+}
+
+#[test]
+fn an_inverted_range_that_rounds_to_equal_f32_bounds_is_refused() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0);
+    select(&mut s, &[a]);
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#e01020", "spot": true})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let n = steps(&s);
+    for p in [json!({"scheme": "gray", "min": 50.0000001, "max": 50}), json!({"scheme": "tint", "swatch": "Ink", "min": 50.0000001, "max": 50})] {
+        let e = s.execute(C, &p).unwrap_err().to_string();
+        assert!(e.contains("`min` is greater than `max`"), "{p}: {e}");
+        assert!(*s.doc().unwrap().doc == *before);
+        assert_eq!(steps(&s), n);
+    }
+}
+
+#[test]
 fn no_undo_step_when_no_fill_changes() {
     let mut s = session();
     let ids = rects(&mut s, 2);

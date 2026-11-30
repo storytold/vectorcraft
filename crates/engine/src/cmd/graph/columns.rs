@@ -328,7 +328,9 @@ pub(super) fn column_art(
             }
             parts.push(Arc::new(d.reid(&crate::cmd::place::transformed(n, by))));
         }
-        Some(Arc::new(Node::group(d.alloc_id(), parts)))
+        let mut n = Node::group(d.alloc_id(), parts);
+        n.extras_mut().graph_design_art = true;
+        Some(Arc::new(n))
     };
     let mut parts = vec![];
     let (mut label, mut sliding) = (fit_affine(frame, rect), None);

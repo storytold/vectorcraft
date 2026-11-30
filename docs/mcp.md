@@ -17265,7 +17265,7 @@ on the object or on one of its fills or strokes; a group carrying one is selecte
 `count` selected.
 
 `addon.color.randomFill {scheme?, swatch?, min?, max?, seed?, ids?}` (Object › Plug-ins › Color Effects › Randomize
-Fill Colors…) gives each selected filled path and compound path, and each one inside the selected groups and clipping
+Fill Colors…) gives each selected filled path, compound path and live compound shape, and each one inside the selected groups and clipping
 groups, a top fill color of its own, picked at random and evenly, as one undo step (none when no fill changes):
 
 | `scheme` | Each fill becomes |
@@ -17275,13 +17275,15 @@ groups, a top fill color of its own, picked at random and evenly, as one undo st
 | `gray` | A gray from `min` to `max` percent black |
 
 `min` and `max` are 0 to 100 (0 and 100 when left out) and go with `tint` and `gray` only; `swatch` goes with `tint`
-only and is needed there (a tint swatch gives tints of its base). The same `seed` (a whole number, 0 when left out),
-objects and settings give the same colors. Paths and compound paths with no fill, clipping paths (a compound path that
-clips included), hidden and locked objects and the objects in hidden or locked groups and layers or on a locked artboard (also when `ids` names them; new art made there while it is still selected takes a color), type, images, symbol instances, blends and envelopes keep their fills; a gradient or pattern fill is replaced by
+only and is needed there (a tint swatch gives tints of its base, which must still support tints). The same `seed` (a whole number, 0 when left out),
+objects and settings give the same colors. Compound paths and live compound shapes take one color and keep their members' fills.
+An id naming a nested member targets the outermost compound.
+Paths, compound paths and live compound shapes with no fill, clipping paths (a compound path that
+clips included), hidden and locked objects and the objects in hidden or locked groups and layers or on a locked artboard (also when `ids` names them; new art made there while it is still selected takes a color), generated graph design art, paths a user groups inside a graph series, type, images, symbol instances, blends and envelopes keep their fills; a gradient or pattern fill is replaced by
 the color. On paths directly in a graph series whose fill changes, the graph stores the fill of the frontmost of them
 for its next redraw, so after the redraw every mark of the series has that one color. It returns the
 `count` of objects whose fill changed. An unknown scheme, `min` or `max` with `color`, `swatch` without `tint`, a
-percent outside 0 to 100, `min` above `max`, a missing or process swatch and a seed that is not a whole number are
+percent outside 0 to 100, `min` above `max`, a missing or process swatch, a tint swatch whose base cannot produce tints and a seed that is not a whole number are
 errors, and the document is left as it was. The dialog's seed starts new whenever the document has changed, and its
 Swatch choice lists the document's global and spot swatches.
 
