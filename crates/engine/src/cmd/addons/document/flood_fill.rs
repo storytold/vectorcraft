@@ -20,8 +20,11 @@ const LAYER: &str = "Flood Fill";
 /// The longest layer name taken, in characters.
 const MAX_NAME: usize = 255;
 
-/// `{artboards?, all?, color?, keepModel?, layer?}`: see the command's params text in [`super::specs`].
+/// `{artboards?, all?, activeArtboard?, color?, keepModel?, layer?}`: see the command's params text in [`super::specs`].
 pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> {
+    if !p.is_null() && !p.is_object() {
+        return Err(bad(COMMAND, "params must be an object or null"));
+    }
     let st = s.doc()?;
     let d = &st.doc;
     if d.symbol_edit.is_some() {
@@ -48,7 +51,13 @@ pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> 
         Some(_) if all => return Err(bad(COMMAND, "give `artboards` or `all`, not both")),
         Some(v) => listed_artboards(d, v, "artboards", COMMAND)?,
         None if all => (0..d.artboards.len()).collect(),
-        None => vec![active_artboard(st)],
+        None => vec![match p.get("activeArtboard") {
+            Some(v) => {
+                let i = v.as_u64().ok_or_else(|| bad(COMMAND, "`activeArtboard` must be a whole number"))?;
+                usize::try_from(i).ok().filter(|i| *i < d.artboards.len()).ok_or_else(|| bad(COMMAND, "no such artboard"))?
+            }
+            None => active_artboard(st),
+        }],
     };
     // In Flood Fill's own preview the current fill is the one the interaction began with: a
     // preview's selected rectangles may have given their color to the new-art paints since. A
@@ -115,6 +124,9 @@ pub(super) fn flood_fill_artboards(s: &mut Session, p: &Value) -> Result<Value> 
         }
         Ok((layer, created, ids))
     })?;
+    if p.get("artboards").is_none() && !all {
+        s.note_journal("activeArtboard", json!(boards[0]));
+    }
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "layer": layer.0, "created": created }))
 }
 

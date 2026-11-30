@@ -241,6 +241,66 @@ fn flood_fill_covers_the_active_artboard_on_a_new_layer_at_the_bottom() {
 }
 
 #[test]
+fn flood_fill_journal_replays_the_resolved_active_artboard() {
+    for params in [Value::Null, json!({}), json!({"all": false})] {
+        let mut s = boards();
+        let second = s.doc().unwrap().doc.artboards[1].clone();
+        s.doc_mut().unwrap().active_artboard = Some(second.id);
+        s.execute(FLOOD, &params).unwrap();
+        let (command, params) = s.journal.last().unwrap().clone();
+        assert_eq!(params["activeArtboard"], json!(1));
+        assert!(params.get("artboards").is_none());
+        let mut replay = boards();
+        let first = replay.doc().unwrap().doc.artboards[0].id;
+        replay.doc_mut().unwrap().active_artboard = Some(first);
+        let r = replay.replay(&command, &params).unwrap();
+        let rects = kids(&replay, r["layer"].as_u64().unwrap());
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].geometric_bounds(), Some(second.rect));
+    }
+}
+
+#[test]
+fn flood_fill_action_uses_the_active_artboard_when_played() {
+    for params in [Value::Null, json!({}), json!({"all": false})] {
+        let mut s = boards();
+        let second = s.doc().unwrap().doc.artboards[1].id;
+        s.doc_mut().unwrap().active_artboard = Some(second);
+        let start = s.journal.len();
+        s.execute(FLOOD, &params).unwrap();
+        let action = s.journal_for_action(start);
+        assert_eq!(action.len(), 1);
+        let (command, params) = &action[0];
+        assert!(params.get("artboards").is_none());
+        assert!(params.get("activeArtboard").is_none());
+        let mut playback = boards();
+        let third = playback.doc().unwrap().doc.artboards[2].clone();
+        playback.doc_mut().unwrap().active_artboard = Some(third.id);
+        let r = playback.execute(command, params).unwrap();
+        let rects = kids(&playback, r["layer"].as_u64().unwrap());
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].geometric_bounds(), Some(third.rect));
+    }
+}
+
+#[test]
+fn flood_fill_explicit_targets_override_the_replay_artboard_and_stay_in_actions() {
+    for params in [json!({"artboards": [2], "activeArtboard": null}), json!({"all": true, "activeArtboard": 99})] {
+        let mut s = boards();
+        let start = s.journal.len();
+        let r = s.execute(FLOOD, &params).unwrap();
+        let rects = kids(&s, r["layer"].as_u64().unwrap());
+        let indices = if params.get("artboards").is_some() { vec![2] } else { vec![0, 1, 2] };
+        let expected: Vec<_> = indices.iter().map(|i| s.doc().unwrap().doc.artboards[*i].rect).collect();
+        assert_eq!(rects.iter().map(|n| n.geometric_bounds().unwrap()).collect::<Vec<_>>(), expected);
+        let action = s.journal_for_action(start);
+        assert_eq!(action[0].1.get("artboards"), params.get("artboards"));
+        assert_eq!(action[0].1.get("all"), params.get("all"));
+        assert!(action[0].1.get("activeArtboard").is_none());
+    }
+}
+
+#[test]
 fn flood_fill_reuses_its_layer_and_keeps_its_lock_and_visibility() {
     let mut s = boards();
     let layer = s.execute(FLOOD, &json!({})).unwrap()["layer"].as_u64().unwrap();
@@ -443,6 +503,22 @@ fn flood_fill_is_disabled_while_editing_symbols_or_patterns() {
 }
 
 #[test]
+fn flood_fill_is_disabled_without_artboards() {
+    let mut s = boards();
+    let spec = crate::find_command(FLOOD).unwrap();
+    assert!(spec.info(&s).enabled);
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards.clear();
+    let info = spec.info(&s);
+    assert!(!info.enabled);
+    assert_eq!(info.disabled_reason.as_deref(), Some("the document has no artboards"));
+    let before = s.doc().unwrap().doc.clone();
+    for params in [json!({}), json!({"all": true})] {
+        assert!(s.execute(FLOOD, &params).unwrap_err().to_string().contains("the document has no artboards"));
+        assert_eq!(*s.doc().unwrap().doc, *before);
+    }
+}
+
+#[test]
 fn flood_fill_action_batch_rejects_non_object_params_at_preflight() {
     let mut s = boards();
     let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len(), s.paint.clone());
@@ -488,6 +564,24 @@ fn flood_fill_requires_object_or_null_params_directly_and_in_a_batch() {
 }
 
 #[test]
+fn flood_fill_replay_rejects_non_object_params_without_an_edit() {
+    let mut s = boards();
+    let st = s.doc().unwrap();
+    let before = (st.doc.clone(), st.selection.clone(), st.history.undo.len(), s.paint.clone(), s.journal.clone());
+    for params in [json!([]), json!([{}]), json!(5), json!(true), json!("all")] {
+        let error = s.replay(FLOOD, &params).unwrap_err().to_string();
+        assert!(error.contains("params must be an object or null"), "{params}: {error}");
+        let st = s.doc().unwrap();
+        assert_eq!(*st.doc, *before.0);
+        assert_eq!(st.selection, before.1);
+        assert_eq!(st.history.undo.len(), before.2);
+        assert_eq!(s.paint, before.3);
+        assert_eq!(s.journal, before.4);
+    }
+    assert_eq!(s.replay(FLOOD, &Value::Null).unwrap()["ids"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn flood_fill_refuses_bad_params_and_a_none_fill() {
     let mut s = boards();
     let long = "x".repeat(256);
@@ -499,6 +593,13 @@ fn flood_fill_refuses_bad_params_and_a_none_fill() {
         json!({"artboards": []}),
         json!({"artboards": null}),
         json!({"artboards": [0.5]}),
+        json!({"activeArtboard": null}),
+        json!({"activeArtboard": "1"}),
+        json!({"activeArtboard": true}),
+        json!({"activeArtboard": -1}),
+        json!({"activeArtboard": 0.5}),
+        json!({"activeArtboard": 3}),
+        json!({"activeArtboard": u64::MAX}),
         json!({"all": null}),
         json!({"all": "yes"}),
         json!({"all": true, "artboards": [0]}),
@@ -613,6 +714,38 @@ fn paint_preview_from_an_empty_selection_keeps_its_fill_for_the_next_step() {
             assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint(), blue);
             assert_eq!(s.paint.fill, blue);
             s.commit_interaction().unwrap();
+        }
+    }
+}
+
+#[test]
+fn flood_fill_cancel_with_a_selection_preserves_the_opening_paint_defaults() {
+    for resume in [false, true] {
+        for params in [json!({}), json!({"color": "#00ff00"}), json!({"color": "invalid"})] {
+            let mut s = boards();
+            s.prefs.new_art_basic = false;
+            s.execute("paint.setFill", &json!({"color": "#0000ff", "defaultsOnly": true})).unwrap();
+            let st = s.doc().unwrap();
+            let before = (st.doc.clone(), st.selection.clone(), st.history.undo.len(), s.paint.clone());
+            assert!(!before.1.is_empty());
+            assert_ne!(st.doc.node(before.1.objects[0]).unwrap().appearance.fill_paint(), before.3.fill);
+            s.begin_interaction("Flood Fill Artboards").unwrap();
+            s.preview(FLOOD, &json!({"color": "#00ff00"})).unwrap();
+            let result = s.preview(FLOOD, &params);
+            assert_eq!(result.is_err(), params["color"] == "invalid");
+            s.cancel_interaction().unwrap();
+            let st = s.doc().unwrap();
+            assert_eq!(*st.doc, *before.0);
+            assert_eq!(st.selection, before.1);
+            assert_eq!(st.history.undo.len(), before.2);
+            assert_eq!(s.paint, before.3);
+            if resume {
+                s.begin_interaction("Flood Fill Artboards").unwrap();
+                let r = s.preview(FLOOD, &json!({})).unwrap();
+                s.commit_interaction().unwrap();
+                let id = NodeId(r["ids"][0].as_u64().unwrap());
+                assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint(), before.3.fill);
+            }
         }
     }
 }

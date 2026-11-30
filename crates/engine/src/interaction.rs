@@ -20,6 +20,9 @@ pub struct Interaction {
     /// A preview of the interaction gave `defaultsOnly: true`: every later preview and a cancel put
     /// `paint` back, whichever preview is the latest.
     pub(crate) used_defaults_only: bool,
+    /// A Flood Fill Artboards preview ran: a cancel puts `paint` back and does not take the
+    /// selection's appearance as the new-art paints.
+    pub(crate) preserve_paint_on_cancel: bool,
     /// The preview inherited new-art paints from a selection absent at interaction start.
     pub(crate) inherited_preview_paint: bool,
     /// An accepted batch preview uses these final paints after changing the document color mode.
