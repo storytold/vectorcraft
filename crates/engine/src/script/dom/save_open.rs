@@ -804,10 +804,9 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
         } else if !q.is_empty() {
             p.insert("options".into(), Value::Object(q));
         }
-    } else {
-        let format = crate::cmd::fileio::format_for_name(path).map_or_else(|| super::with_doc(h, doc, |_, st| st.format), |f| f.id);
-        p.insert("format".into(), json!(format));
     }
+    // Without options, the format of the file name as the platform reads it (on Windows, without
+    // trailing dots and spaces), else the document's own.
     if !p.contains_key("format") {
         let format = named_format.unwrap_or_else(|| super::with_doc(h, doc, |_, st| st.format));
         p.insert("format".into(), json!(format));
