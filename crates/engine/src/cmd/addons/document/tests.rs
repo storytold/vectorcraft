@@ -687,6 +687,29 @@ fn cancel_or_commit_after_a_failed_rectangle_preview_restores_the_starting_fill(
     }
 }
 
+/// A cancel or a commit puts back the fill the interaction began with when a deselect preview
+/// started from the rectangle preview's paints and a failed rectangle preview followed it.
+#[test]
+fn cancel_or_commit_after_a_deselect_and_a_failed_rectangle_preview_restores_the_starting_fill() {
+    for commit in [false, true] {
+        let mut s = boards();
+        s.prefs.new_art_basic = false;
+        s.execute("select.none", &json!({})).unwrap();
+        let before = s.paint.clone();
+        s.begin_interaction("Rectangle").unwrap();
+        s.preview("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+        s.preview("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        s.preview("select.none", &json!({})).unwrap();
+        assert!(s.preview("shape.rectangle", &json!({"x": 10, "y": 10, "width": "wide", "height": 20})).is_err());
+        if commit {
+            s.commit_interaction().unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        assert_eq!(s.paint, before, "commit {commit}");
+    }
+}
+
 /// A failed fill preview after a fill preview and a rectangle preview leaves the starting fill for
 /// the next rectangle preview.
 #[test]

@@ -26,6 +26,9 @@ pub struct Interaction {
     /// The preview inherited new-art paints from a selection absent at interaction start: the
     /// new-art paints from before that, which the next preview starts from.
     pub(crate) inherited_preview_paint: Option<vectorcraft_tools::PaintDefaults>,
+    /// A successful preview started from `inherited_preview_paint`: the new-art paints changed
+    /// during the interaction, so a cancel, or a commit after a failed preview, puts `paint` back.
+    pub(crate) inherited_preview_paint_used: bool,
     /// An accepted batch preview uses these final paints after changing the document color mode.
     pub(crate) preview_paint: Option<vectorcraft_tools::PaintDefaults>,
     /// Conversion of new-art paints waits until a color-mode preview is accepted.

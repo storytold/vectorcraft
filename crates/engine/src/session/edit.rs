@@ -553,6 +553,7 @@ impl Session {
             used_defaults_only: false,
             preserve_paint_on_cancel: false,
             inherited_preview_paint: None,
+            inherited_preview_paint_used: false,
             preview_paint: None,
             color_mode_paints: None,
             tool_paints: false,
@@ -660,6 +661,9 @@ impl Session {
             if r.is_err() && !restore_paint && it.inherited_preview_paint.is_none() {
                 it.inherited_preview_paint.clone_from(&inherited);
             }
+            if r.is_ok() && !restore_paint && inherited.is_some() {
+                it.inherited_preview_paint_used = true;
+            }
             if it.color_mode_paints.is_some() {
                 it.preview_paint = batch_paint.clone();
             }
@@ -692,7 +696,7 @@ impl Session {
         if let Some(paint) = self
             .active()
             .and_then(|st| st.interaction.as_ref())
-            .filter(|it| it.preview.is_none() && it.inherited_preview_paint.is_some())
+            .filter(|it| it.preview.is_none() && (it.inherited_preview_paint.is_some() || it.inherited_preview_paint_used))
             .map(|it| it.paint.clone())
         {
             self.paint = paint;
@@ -807,6 +811,7 @@ impl Session {
                     || it.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
                     || it.color_mode_paints.is_some()
                     || it.inherited_preview_paint.is_some()
+                    || it.inherited_preview_paint_used
                     || (!self.prefs.new_art_basic && it.preview.is_some() && it.selection.is_empty())
             })
             .map(|it| it.paint.clone())
