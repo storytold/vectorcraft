@@ -14,7 +14,7 @@ fn folder(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
-    std::fs::canonicalize(&base).unwrap()
+    PathBuf::from(plain_path(&std::fs::canonicalize(&base).unwrap().to_string_lossy()))
 }
 
 /// A `w`×`h` 8-bit gray PNG.
@@ -25,7 +25,21 @@ fn gray_png(w: u32, h: u32) -> Vec<u8> {
 }
 
 fn js_path(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "\\\\").replace('\'', "\\'")
+    plain_path(&p.to_string_lossy()).replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn plain_path(path: &str) -> String {
+    if let Some(tail) = path.strip_prefix(r"\\?\UNC\") { format!(r"\\{tail}") } else { path.strip_prefix(r"\\?\").unwrap_or(path).to_string() }
+}
+
+#[test]
+fn fixture_paths_strip_verbatim_prefixes_on_every_platform() {
+    let drive = format!("{}{}", r"\\?\", r"C:\x\a.png");
+    let unc = format!("{}{}", r"\\?\UNC\", r"server\share\a.png");
+    assert_eq!(plain_path(&drive), r"C:\x\a.png");
+    assert_eq!(plain_path(&unc), r"\\server\share\a.png");
+    assert_eq!(js_path(Path::new(&drive)), r"C:\\x\\a.png");
+    assert_eq!(plain_path("/tmp/a.png"), "/tmp/a.png");
 }
 
 /// A session with one 400 × 300 pt document.
@@ -331,6 +345,23 @@ fn missing_link_embed_reports_error() {
     assert!(e.contains("Linked image is missing"), "{e}");
     assert_eq!(images(&s), vec![(id, Some(a.to_string_lossy().into_owned()))]);
     assert_eq!(undo_steps(&s), before);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn embed_keeps_an_exact_image_id_above_javascript_integer_precision() {
+    let base = folder("embed-big-id");
+    let png = base.join("main/a.png");
+    std::fs::write(&png, gray_png(4, 4)).unwrap();
+    let mut s = session();
+    let big = (1u64 << 53) + 1;
+    s.active_mut().unwrap().change_unsaved(|d| std::sync::Arc::make_mut(d).raise_next_id(big));
+    let id = place(&mut s, &png, true);
+    assert_eq!(id, NodeId(big));
+    let out =
+        log(&mut s, &base, "var d = app.activeDocument; d.placedItems[0].embed(); vc.log(d.placedItems.length); vc.log(d.rasterItems[0].embedded);");
+    assert_eq!(out, [json!(0), json!(true)]);
+    assert_eq!(images(&s), vec![(id, None)]);
     let _ = std::fs::remove_dir_all(base);
 }
 

@@ -159,14 +159,6 @@ fn field<'a>(d: &'a Data, k: &str) -> Option<&'a Data> {
     }
 }
 
-fn id_value(d: Option<&Data>) -> Option<NodeId> {
-    match d {
-        Some(Data::Number(n)) => whole(*n).map(NodeId),
-        Some(Data::Array(a)) => id_value(a.first()),
-        _ => None,
-    }
-}
-
 // ---- PlacedItems and RasterItems ----
 
 fn collection(placed: bool) -> &'static str {
@@ -422,11 +414,8 @@ fn placed_embed(h: &Host, a: &[Data]) -> Answer {
     if matches!(field(&info, "status"), Some(Data::String(s)) if s == "missing") {
         return Err(HostError::Error(MISSING_LINK.into()));
     }
-    let r = edit_item(h, item, "links.embed", &json!({"ids": [item.id.0]}))?;
-    let embedded = match field(&r, "embedded") {
-        Some(Data::Array(ids)) => ids.iter().any(|d| id_value(Some(d)) == Some(item.id)),
-        _ => false,
-    };
+    edit_item(h, item, "links.embed", &json!({"ids": [item.id.0]}))?;
+    let embedded = with_doc(h, item.doc, |_, st| matches!(st.doc.node(item.id).map(|n| &n.kind), Some(NodeKind::Image(im)) if im.link.is_none()));
     if !embedded {
         return Err(HostError::Error(MISSING_LINK.into()));
     }

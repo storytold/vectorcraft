@@ -223,6 +223,87 @@ fn trace_expand_returns_group_and_stales_plugin() {
 }
 
 #[test]
+fn expand_keeps_images_moved_and_duplicated_into_the_tracing() {
+    let base = folder("expand-other-images");
+    let (mut s, source) = session(&base, false);
+    let png = base.join("main/disc.png");
+    s.execute("file.place", &json!({"path": png.to_string_lossy(), "link": false})).unwrap();
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, p = d.rasterItems[1].trace(), r = d.rasterItems[0]; r.name = 'other';\
+         r.duplicate(p, ElementPlacement.PLACEATEND); r.move(p, ElementPlacement.PLACEATBEGINNING);\
+         var g = p.tracing.expandTracing(); vc.log(g.typename); vc.log(d.rasterItems.length); vc.log(r.name);",
+    );
+    assert_eq!(out, [json!("GroupItem"), json!(2), json!("other")]);
+    let d = &s.active().unwrap().doc;
+    assert!(d.node(source).is_none());
+    let group = top(&s)[0];
+    let images: Vec<_> = d.children(Some(group)).unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).collect();
+    assert_eq!(images.len(), 2);
+    assert!(images.iter().all(|n| n.name.as_deref() == Some("other")));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn tracing_handle_is_stale_when_another_image_replaces_its_source() {
+    let base = folder("replaced-source");
+    let (mut s, source) = session(&base, false);
+    let png = base.join("main/disc.png");
+    s.execute("file.place", &json!({"path": png.to_string_lossy(), "link": false})).unwrap();
+    let out = log(
+        &mut s,
+        &base,
+        &format!(
+            "var d = app.activeDocument, p = d.rasterItems[1].trace(), t = p.tracing, o = t.tracingOptions, r = d.rasterItems[0];\
+             r.move(p, ElementPlacement.PLACEATEND); vc.run('edit.clear', {{ids: [{}]}}); var m = [];\
+             try {{ t.sourceArt; }} catch (e) {{ m.push(e.message); }}\
+             try {{ t.pathCount; }} catch (e) {{ m.push(e.message); }}\
+             try {{ o.threshold; }} catch (e) {{ m.push(e.message); }} vc.log(m);",
+            source.0
+        ),
+    );
+    assert_eq!(out, [json!(vec!["Stale page item"; 3])]);
+    assert!(s.active().unwrap().doc.node(source).is_none());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn tracing_replacements_preserve_direct_selection_of_other_paths() {
+    for (name, finish) in [
+        ("make", ""),
+        ("retrace", "p.tracing.tracingOptions.threshold = 90;"),
+        ("expand", "p.tracing.expandTracing();"),
+        ("release", "p.tracing.releaseTracing();"),
+    ] {
+        let base = folder(&format!("direct-selection-{name}"));
+        let (mut s, image) = session(&base, false);
+        let mut paths = vec![];
+        for x in [100, 200] {
+            let r = s.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 20, "height": 20})).unwrap();
+            paths.push(NodeId(r["id"].as_u64().unwrap()));
+        }
+        s.execute("select.anchors", &json!({"id": paths[0].0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+        s.execute("select.segments", &json!({"id": paths[1].0, "segments": [[0, 1]], "mode": "add"})).unwrap();
+        s.execute("select.add", &json!({"ids": [image.0]})).unwrap();
+        let before = s.active().unwrap().selection.clone();
+        log(&mut s, &base, &format!("var p = app.activeDocument.rasterItems[0].trace(); {finish}"));
+        let after = &s.active().unwrap().selection;
+        assert_eq!(after.anchors, before.anchors, "{name}");
+        assert_eq!(after.segments, before.segments, "{name}");
+        assert_eq!(after.objects.len(), before.objects.len(), "{name}");
+        assert_eq!(after.objects[..2], paths, "{name}");
+        if name == "release" {
+            assert_eq!(after.objects[2], image);
+        } else {
+            assert_ne!(after.objects[2], image, "{name}");
+            assert!(matches!(s.active().unwrap().doc.node(after.objects[2]).unwrap().kind, NodeKind::Group { .. }));
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+#[test]
 fn trace_options_retrace_preserves_source_and_view() {
     let base = folder("options");
     let (mut s, image) = session(&base, false);

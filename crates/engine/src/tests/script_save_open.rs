@@ -112,6 +112,26 @@ fn save_as_logs_the_saves_warnings() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn open_logs_warnings_for_an_unreadable_linked_image() {
+    let base = folder("open-warnings");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let svg = dir.join("missing-image.svg");
+    std::fs::write(
+        &svg,
+        "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='50' height='50'>\
+         <image width='10' height='10' xlink:href='missing.png'/></svg>",
+    )
+    .unwrap();
+    let text = format!("Folder.userData; var d = app.open(new File({})); vc.log(d.typename);", quoted(&svg));
+    let r = run(&mut s, &base, &text).unwrap();
+    assert_eq!(r["log"], json!(["Document"]));
+    let lines = r["console"]["lines"].as_array().unwrap();
+    assert!(lines.iter().filter_map(Value::as_str).any(|l| l.starts_with("open: ") && l.contains("missing.png")), "{lines:?}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Without options, a save or export writes what an untouched new options object of its class gives.
 #[test]
 fn omitted_options_are_a_new_options_objects_defaults() {

@@ -1400,7 +1400,8 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
             n.name = None;
             n.extras_mut().trace = None;
             if let Some(ch) = n.children_mut() {
-                ch.retain(|c| !matches!(c.kind, NodeKind::Image(_)));
+                let source = ch.first().map(|c| c.id);
+                ch.retain(|c| Some(c.id) != source);
             }
             if by_color {
                 let items = d.node(*g).and_then(Node::children).cloned().unwrap_or_default();

@@ -767,7 +767,10 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
     }
     let real = h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
     p.insert("path".into(), json!(plain(real)));
-    let r = exactly(h, || command(h, "document.open", &Value::Object(p)))?;
+    let (r, value) = exactly(h, || command_value(h, "document.open", &Value::Object(p)))?;
+    for w in value.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        super::super::each_line(&format!("open: {w}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
+    }
     let index = match &r {
         Data::Object(items) => items.iter().find_map(|(k, v)| match (k.as_str(), v) {
             ("index", Data::Number(n)) => whole(*n).and_then(|i| usize::try_from(i).ok()),
