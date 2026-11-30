@@ -21,7 +21,8 @@
 //! has. Names the engine looks up itself, such as `toJSON` in `JSON.stringify`, do not go to the
 //! indexer. Assigning to such a name reads it with the indexer first, so the assignment throws what
 //! the read throws; otherwise the value is not kept. `k in object` calls the indexer with `true` as
-//! a third argument, and is true when it gives a value other than `undefined`.
+//! a third argument, and is true when it gives a value other than `undefined`. The `Array.prototype`
+//! methods read each index of such an object with that one call and take its answer as the element.
 //!
 //! `hasOwnProperty` and `propertyIsEnumerable` are true on an object of a host class for each
 //! member of its class and of the classes it descends from, apart from the members that are not
