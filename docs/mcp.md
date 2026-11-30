@@ -985,6 +985,8 @@ Cmd+Alt+/ runs `appearance.addStroke` (`press_key {key: "/", mods: {cmd: true, a
 `item` to edit one of them; `run_command appearance.setActiveItem {"index": n}` makes that row the target of later
 calls that omit `item` (as clicking the row in the Appearance panel does) until the selection changes; the proxy of
 its kind (`paint.proxies`) and the Gradient tool's annotator then show that row.
+An `appearance.setActiveItem` call made outside a drag's preview keeps its selected row, including an explicit
+`index: null`, when the preview is replaced or canceled.
 `inspect_document` reports it as `paint.appearanceItem`. `paint.setFill` and `paint.setStroke` also take `opacity`
 (0 to 100, a percentage as in `transparency.set`), which sets the opacity of the fill or stroke row they paint, with
 or without a new paint, as one undo step. An opacity that no target takes is an error and also leaves the paint
@@ -17335,6 +17337,8 @@ anchor points selected on them. Nothing selected, no anchor point left to keep (
 In the desktop app, Object › Plug-ins › Selection Tools › Edit Points Only… opens a dialog with Keep Ends of Selected
 Segments (off). With Preview on, the canvas shows the narrowed selection; OK keeps it and Cancel puts the selection
 back.
+After a failed preview, a successful preview or OK clears the dialog's error only if that error is still the current
+status message. Messages from other commands stay displayed.
 
 ### Vector Halftone (live)
 

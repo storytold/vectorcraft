@@ -10,7 +10,7 @@ pub struct Interaction {
     pub doc: Arc<Document>,
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
-    pub(crate) active_appearance_item: Option<crate::cmd::appearance::ActiveItem>,
+    pub(crate) active_appearance_item: Option<PreviewAppearanceItem>,
     pub preview: Option<(String, Value)>,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
@@ -51,6 +51,12 @@ pub struct Interaction {
     /// A switch to another document keeps the previews as one undo step in this one, as a panel field's scrub keeps
     /// its edits; otherwise the switch cancels the interaction, as it does a drag.
     pub keep_on_switch: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PreviewAppearanceItem {
+    pub(crate) before: Option<crate::cmd::appearance::ActiveItem>,
+    pub(crate) after: Option<crate::cmd::appearance::ActiveItem>,
 }
 
 /// An interaction that a command from outside the tool set aside while it runs

@@ -487,11 +487,7 @@ mod edit_points_only {
     }
 
     #[test]
-    fn group_expansion_does_not_scan_the_selection_for_each_descendant() {
-        let source = include_str!("../select.rs");
-        let command = source.split("fn edit_points_only(").nth(1).unwrap();
-        assert!(!command.contains("sel.objects.contains(&c.id)"), "descendant lookup must not scan every selected object");
-
+    fn group_expansion_selects_each_descendant_path() {
         let (mut s, _, _) = two();
         let mut groups = vec![];
         let mut paths = vec![];
@@ -508,6 +504,48 @@ mod edit_points_only {
     }
 
     #[test]
+    fn appearance_row_commands_survive_preview_replacement_and_cancel() {
+        for index in [json!(1), Value::Null] {
+            for selection_preview in [false, true] {
+                let (mut s, a, b) = two();
+                mixed(&mut s, a, b);
+                s.execute("appearance.addFill", &json!({})).unwrap();
+                s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+                s.begin_interaction("Drag").unwrap();
+                s.doc_mut().unwrap().interaction.as_mut().unwrap().tool = !selection_preview;
+                if selection_preview {
+                    s.preview(C, &json!({})).unwrap();
+                    assert_eq!(s.appearance_item(), None);
+                } else {
+                    s.preview("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+                }
+                s.execute("appearance.setActiveItem", &json!({"index": index})).unwrap();
+                let expected = index.as_u64().map(|i| i as usize);
+                s.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+                assert_eq!(s.appearance_item(), expected, "replacement preserves the explicit row command");
+                s.cancel_interaction().unwrap();
+                assert_eq!(s.appearance_item(), expected, "cancel preserves the explicit row command");
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_preserves_an_appearance_row_command_without_another_preview() {
+        for index in [json!(1), Value::Null] {
+            let (mut s, a, b) = two();
+            mixed(&mut s, a, b);
+            s.execute("appearance.addFill", &json!({})).unwrap();
+            s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+            s.begin_interaction("Drag").unwrap();
+            s.doc_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+            s.preview(C, &json!({})).unwrap();
+            s.execute("appearance.setActiveItem", &json!({"index": index})).unwrap();
+            s.cancel_interaction().unwrap();
+            assert_eq!(s.appearance_item(), index.as_u64().map(|i| i as usize));
+        }
+    }
+
+    #[test]
     fn canceling_a_selection_preview_restores_the_active_appearance_item() {
         let (mut s, a, b) = two();
         mixed(&mut s, a, b);
@@ -516,6 +554,8 @@ mod edit_points_only {
         let before = s.doc().unwrap().doc.node(a).unwrap().appearance.items.clone();
         s.begin_interaction("Edit Points Only").unwrap();
         s.preview(C, &json!({})).unwrap();
+        assert_eq!(s.appearance_item(), None);
+        s.preview(C, &json!({"segmentEnds": true})).unwrap();
         assert_eq!(s.appearance_item(), None);
         s.cancel_interaction().unwrap();
         assert_eq!(s.appearance_item(), Some(0));

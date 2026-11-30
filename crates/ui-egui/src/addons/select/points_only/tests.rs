@@ -97,6 +97,48 @@ fn cancel_puts_the_selection_back() {
 }
 
 #[test]
+fn successful_preview_and_confirmation_preserve_another_status() {
+    for previewing in [true, false] {
+        let (mut app, _, _) = app();
+        host::open_item(&mut app, "Selection Tools", "Edit Points Only…");
+        let id = host::dialog_id(&app);
+        app.status("The active text edit reported a warning.");
+        if previewing {
+            host::frame(&mut app);
+            assert_eq!(app.ui.status, "The active text edit reported a warning.");
+        }
+        assert!(host::confirm(&app, id));
+        host::frame(&mut app);
+        assert_eq!(app.ui.status, "The active text edit reported a warning.");
+        assert!(!app.any_dialog_open());
+    }
+}
+
+#[test]
+fn recovering_from_a_preview_error_preserves_a_later_status() {
+    for previewing in [true, false] {
+        for same_text in [true, false] {
+            let (mut app, a, _) = app();
+            app.run("select.segments", json!({"id": a.0, "segments": [[0, 0]]})).unwrap();
+            host::open_item(&mut app, "Selection Tools", "Edit Points Only…");
+            let id = host::dialog_id(&app);
+            host::frame(&mut app);
+            assert!(app.ui.status.contains("no anchor points are selected"));
+            let status = if same_text { app.ui.status.clone() } else { "Another command reported a warning.".to_owned() };
+            app.status(status.clone());
+            host::set(&app, id, "segmentEnds", json!(true));
+            if previewing {
+                host::frame(&mut app);
+                assert_eq!(app.ui.status, status);
+            }
+            assert!(host::confirm(&app, id));
+            host::frame(&mut app);
+            assert_eq!(app.ui.status, status);
+        }
+    }
+}
+
+#[test]
 fn keeping_segment_ends_clears_the_preview_error() {
     for previewing in [true, false] {
         let (mut app, a, _) = app();
