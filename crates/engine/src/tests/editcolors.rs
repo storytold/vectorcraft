@@ -70,6 +70,21 @@ fn balance_previews_and_commits_one_step() {
     assert_eq!(fill_of(&s, a).to_hex(), "#808080");
 }
 
+/// An `objectOnly` paint during an open interaction keeps the remembered colors: the paint it would
+/// leave waiting for the commit is not added to Recent Colors when the interaction commits.
+#[test]
+fn object_only_paint_in_an_interaction_keeps_recent_colors() {
+    let mut s = session();
+    let a = rect(&mut s, json!("#808080"));
+    s.recent_colors.clear();
+    let recent = (s.recent_colors.clone(), s.last_solid);
+    s.begin_interaction("Adjust Colors").unwrap();
+    s.execute("paint.setFill", &json!({"ids": [a.0], "color": "#ff0000", "objectOnly": true})).unwrap();
+    assert_eq!(fill_of(&s, a).to_hex(), "#ff0000");
+    s.commit_interaction().unwrap();
+    assert_eq!((s.recent_colors.clone(), s.last_solid), recent, "the recent colors are as they were");
+}
+
 /// Saturate needs its intensity: a call without one, or with one that is not a number, is an error
 /// that changes nothing and records no undo step. A number outside −100..100 counts as its nearest end.
 #[test]

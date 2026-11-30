@@ -3292,7 +3292,8 @@ through `$`:
   style's old value. `applyTo` takes a text range, a text frame or its characters, words or paragraphs, in the
   style's document; a character style on an empty range inside text changes nothing, on empty text it styles the
   text typed or set later, and a paragraph style styles every paragraph the text touches. `clearingOverrides` left
-  out is false. A range lists each style once, in the order
+  out is false. `applyTo` on a frame that is hidden or locked, in a hidden or locked layer or group, or on a locked
+  artboard throws `Cannot edit` with nothing changed. A range lists each style once, in the order
   its text first uses it, the Normal style standing for text in no other style, and its lists cannot add or remove
   styles. The Normal styles cannot be renamed or removed. A style object keeps naming its style after a rename made
   through `name`; after the style is removed, renamed another way or its document closed or reverted, it throws

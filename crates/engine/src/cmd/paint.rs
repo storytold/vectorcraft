@@ -955,9 +955,9 @@ pub(crate) fn object_only(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnc
     if (!names(p, "ids") && !names(p, "id")) || asks_defaults_only(p) {
         return Err(bad(cmd, "objectOnly needs ids or id and cannot be combined with defaultsOnly"));
     }
-    let kept = (s.paint.clone(), s.fill_active, s.last_solid, s.last_gradient.clone(), s.recent_colors.clone());
+    let kept = (s.paint.clone(), s.fill_active, s.last_solid, s.last_gradient.clone(), s.recent_colors.clone(), s.pending_paint.clone());
     let result = run(s);
-    (s.paint, s.fill_active, s.last_solid, s.last_gradient, s.recent_colors) = kept;
+    (s.paint, s.fill_active, s.last_solid, s.last_gradient, s.recent_colors, s.pending_paint) = kept;
     if result.is_ok() {
         s.note_defaults_only();
     }

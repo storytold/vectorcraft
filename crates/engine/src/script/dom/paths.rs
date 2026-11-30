@@ -857,7 +857,7 @@ fn path_set_entire(h: &super::Host, a: &[Data]) -> Answer {
     let c = h.dom.coords.get();
     let anchors: Vec<Anchor> =
         script.iter().map(|p| in_canvas(f.to_document(c, *p), "each point").map(Anchor::corner)).collect::<std::result::Result<_, _>>()?;
-    let subs = if anchors.is_empty() { Vec::new() } else { vec![SubPath::new(anchors, closed)] };
+    let subs = if anchors.is_empty() && !closed { Vec::new() } else { vec![SubPath::new(anchors, closed)] };
     write_path(h, item, subs)?;
     cut_points(h, item);
     Ok(Data::Undefined)

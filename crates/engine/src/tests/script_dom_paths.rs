@@ -124,7 +124,7 @@ fn mixed_anchor_and_segment_picks_keep_independent_anchors() {
 
 #[test]
 fn an_empty_path_keeps_closed_before_points_are_added() {
-    for add in ["p.pathPoints.add(); p.pathPoints.add();", "p.setEntirePath([[0, 0], [10, 0], [10, 10]]);"] {
+    for add in ["p.pathPoints.add(); p.pathPoints.add();", "p.setEntirePath([[0, 0], [10, 0], [10, 10]]);", "p.setEntirePath([]);"] {
         let (mut s, _, _) = doc();
         let start = s.journal.len();
         let out = log(

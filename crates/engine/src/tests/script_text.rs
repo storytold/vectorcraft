@@ -348,6 +348,9 @@ fn hidden_or_locked_type_is_not_edited() {
             "r.contents = 'xyz';",
             "r.characters.add('!');",
             "r.justification = Justification.CENTER;",
+            "var b = app.activeDocument.characterStyles.add('Big'); b.characterAttributes.size = 30; b.applyTo(r);",
+            "var b = app.activeDocument.characterStyles.add('Big'); b.characterAttributes.size = 30; b.applyTo(t);",
+            "var c = app.activeDocument.paragraphStyles.add('C'); c.paragraphAttributes.justification = Justification.CENTER; c.applyTo(r);",
         ] {
             // Each case starts from a fresh frame, so the hidden cases test a frame that is only hidden.
             let (mut s, id) = doc_with("abc");

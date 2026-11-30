@@ -342,7 +342,8 @@ fn target_span(h: &Host, d: &Data) -> std::result::Result<Span, HostError> {
     span_of(h, d, &TEXT)
 }
 
-/// `applyTo(textItem, clearingOverrides?)`.
+/// `applyTo(textItem, clearingOverrides?)`. Throws `Cannot edit`, with nothing changed, when the
+/// text frame is protected as for any other text edit.
 fn style_apply_to(h: &Host, a: &[Data]) -> Answer {
     let style = this_style(h, a)?;
     let target = target_span(h, arg(a, 1))?;
@@ -355,6 +356,7 @@ fn style_apply_to(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Error("the text is in another document than the style".into()));
     }
     let (index, s, e, _) = resolve(h, target)?;
+    super::refuse_protected(h, target.item, "TextFrame")?;
     h.charge_call(16 + (e - s) as u64)?;
     let (start, end) = if style.para {
         let (_, ba, bb) = para_range(&index, s, e);
