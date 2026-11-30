@@ -387,6 +387,23 @@ fn a_click_activates_its_artboard_and_paste_in_place_goes_onto_it() {
     assert_eq!((b.x0, b.y0), (boards[2].x0 + 10.0, boards[2].y0 + 15.0));
 }
 
+/// Copy uses the active board as its origin even when selected art lies on a different board.
+#[test]
+fn copy_and_paste_use_the_active_source_and_destination_artboards() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 3})).unwrap();
+    let boards: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let origin = Point::new(boards[1].x0 + 10.0, boards[1].y0 + 15.0);
+    app.run("shape.rectangle", json!({"x": origin.x, "y": origin.y, "width": 20, "height": 20})).unwrap();
+    app.views[0].artboard = 0;
+    app.run("edit.copy", json!({})).unwrap();
+    app.views[0].artboard = 2;
+    let pasted = app.run("edit.pasteInPlace", json!({})).unwrap();
+    let id = vectorcraft_doc::NodeId(pasted["ids"][0].as_u64().unwrap());
+    let bounds = app.session.active().unwrap().doc.bounds_of(&[id], false).unwrap();
+    assert_eq!(bounds.origin(), origin + (boards[2].origin() - boards[0].origin()));
+}
+
 /// A Shift-click with the Selection tool on an empty spot inside an artboard makes it the active
 /// one and keeps the selection, and Align to Artboard then aligns the objects to it unless the
 /// call names another artboard.
