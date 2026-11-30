@@ -6,7 +6,7 @@ use craft::menu::{Gate, ItemKind, LayoutOptions, MenuBar, NativeMenu, Node, mac,
 use craft::ui::runtime::commands::{FirePhase, FireSource, Fired, holder};
 
 use crate::VectorcraftApp;
-use crate::menus::model::{APP_NAME, item_title, pressed_pass, recording_shortcut, refresh, state_key, translate_label};
+use crate::menus::model::{APP_NAME, item_title, last_press, recording_shortcut, refresh, state_key, translate_label};
 use crate::menus::{command_shortcuts, item_shortcut_in, unbound};
 
 /// The layout options every Mac layout of VectorCraft's menus uses: the app's name and its
@@ -40,13 +40,14 @@ pub(crate) fn run(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// Once per frame, after the UI: bring the native menu up to date. Frames with input read the
-/// menus again, as input may change state the key doesn't list.
+/// Once per frame, after the UI: bring the native menu up to date. A frame with a click or a key
+/// press reads the menus again, as input may change state the key doesn't list.
 pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if app.services.native_menu.is_none() {
         return;
     }
-    let state = state_key(app, pressed_pass(ctx));
+    let press = last_press(app, ctx);
+    let state = state_key(app, press);
     let keys = |chord: &_| holder(ctx, chord);
     let options = options().keys(&keys);
     // Out of the app while the layout reads it.

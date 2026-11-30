@@ -117,7 +117,15 @@ fn resize_scales_about_the_center_and_line_widths_follow_their_argument() {
     let second = numbers(&out[1]);
     assert!(second[0] > 0.0, "the rectangles have a stroke: {second:?}");
     assert!(close(&second[1..], &[0.5]), "{second:?}");
-    // A line width that is neither 100 nor the scale itself is refused.
+    // On a path, any other line width sets the stroke weight to that percent of what it was.
+    let out = log(
+        &mut s,
+        "var i = app.activeDocument.pageItems[0], w = i.strokeWidth; i.resize(50, 50, true, true, true, true, 70); vc.log(i.strokeWidth / w);",
+    );
+    assert!(close(&numbers(&out[0]), &[0.7]), "{out:?}");
+    // On a group, a line width that is neither 100 nor the scale itself is refused.
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
     let e = failure(&mut s, "app.activeDocument.pageItems[0].resize(50, 50, true, true, true, true, 70);");
     assert!(e.contains("changeLineWidths") && e.contains("not available yet"), "{e}");
 }

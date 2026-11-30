@@ -1,7 +1,8 @@
 //! The transform methods of a page item, `translate`, `rotate`, `resize` and `transform`, as the
 //! help page <https://ai-scripting.docsforadobe.dev/jsobjref/PageItem/> describes them. Each one
 //! runs `object.transform` on the object, with its selection kept, so it joins the run's one undo
-//! step for the document; a call that changes nothing runs no command.
+//! step for the document; a call that changes nothing runs no command. `PathItem` uses these
+//! methods too.
 //!
 //! VectorCraft's own rules, which the help page does not state:
 //! - Offsets, angles and matrices are taken with Y up, as `Matrix` records are, whatever
@@ -10,7 +11,7 @@
 //! - `rotate`, `resize` and `transform` act about the center of the object's geometric bounds,
 //!   unless a `Transformation` value names another point of those bounds; `DOCUMENTORIGIN` is the
 //!   bottom-left corner of the first artboard. A matrix's own translation is added after it acts
-//!   about that point.
+//!   about that point. The value is checked even when the call changes nothing.
 //! - Positions, pattern fills and pattern strokes, and gradients each follow their argument:
 //!   positions and gradients default to `true`, and patterns to the Transform Pattern Tiles
 //!   preference. Fill and stroke patterns transform together, and gradients with the object, so a
@@ -18,24 +19,33 @@
 //!   that says so.
 //! - `changeLineWidths` is 100 (stroke weights stay, also the default) or the transformation's own
 //!   scale in percent, the square root of the area it scales by (stroke weights and effects scale
-//!   with it, as Scale Strokes & Effects does); any other value, and a scale other than 100 with
-//!   positions left as they are, throws an error that says so.
-//! - A locked object, one inside a locked layer or group, a group that holds one, and an object on
-//!   a locked artboard are refused with nothing changed, and so are a scale of 0, a matrix whose
-//!   determinant is 0 and a transformation that would take the object past the canvas.
+//!   with it, as Scale Strokes & Effects does). `resize` on a path also takes any percent from 0 to
+//!   100000, which sets the stroke weight to that percent of what it was, up to 1000 points. Any
+//!   other value, and a scale of strokes and effects with positions left as they are, throws an
+//!   error that says so.
+//! - A locked or hidden object, one inside a locked or hidden layer or group, a group that holds a
+//!   locked object, and an object on a locked artboard are refused with nothing changed, and so are
+//!   a scale of 0, a matrix whose determinant is 0 and a transformation that would take the object
+//!   past the canvas.
 
 use serde_json::json;
 use vectorcraft_geom::{Affine, Point, Rect};
 use vectorcraft_js::{Data, HostError};
 
 use super::matrix::{self, Matrix};
-use super::{Answer, Coords, Host, Item, arg, coordinate, edit_item, frame, number, this_item, with_doc};
+use super::{Answer, Coords, Host, Item, arg, coordinate, edit_item, frame, number, paths, this_item, with_doc};
 
 /// The error for an object on a locked artboard.
 const ON_LOCKED_ARTBOARD: &str = "cannot transform objects on a locked artboard";
 
 /// The error for a locked object.
 const LOCKED: &str = "cannot transform locked objects";
+
+/// The error for a hidden object.
+const HIDDEN: &str = "cannot transform hidden objects";
+
+/// The identity matrix.
+const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 /// What a transform method changes besides the object's geometry.
 struct Options {
@@ -65,7 +75,7 @@ fn options(h: &Host, a: &[Data], at: usize, names: [&str; 4]) -> std::result::Re
     let gradients = flag(arg(a, at + 2), names[2])?.unwrap_or(true);
     let stroke = flag(arg(a, at + 3), names[3])?.unwrap_or(tiles);
     if fill != stroke {
-        return Err(HostError::Error(format!("{} and {} with different values are not available yet", names[1], names[3])));
+        return Err(HostError::Error(format!("{} and {} must be the same here", names[1], names[3])));
     }
     if gradients != objects {
         return Err(HostError::Error(format!("{} different from {} is not available yet", names[2], names[0])));
@@ -73,34 +83,55 @@ fn options(h: &Host, a: &[Data], at: usize, names: [&str; 4]) -> std::result::Re
     Ok(Options { objects, patterns: fill, strokes: false })
 }
 
-/// Whether `changeLineWidths` (`d`) scales stroke weights for the linear part `m` of a matrix.
-fn line_widths(d: &Data, m: Matrix) -> std::result::Result<bool, HostError> {
+/// Whether `changeLineWidths` (`d`) is the scale of the linear part `m` of a matrix, so stroke
+/// weights and effects scale with it (`Some(true)`), or 100 (`Some(false)`); `None` for any other
+/// number.
+fn own_line_widths(d: &Data, m: Matrix) -> std::result::Result<(Option<bool>, f64, f64), HostError> {
     let lw = match d {
-        Data::Undefined => return Ok(false),
+        Data::Undefined => return Ok((Some(false), 100.0, 100.0)),
         d => number(d, "changeLineWidths")?,
     };
     // The determinant is taken past the range of a number, so a scale whose square is too large
     // for one still has its own value.
     let own = matrix::area_scale(m) * 100.0;
     if own.is_finite() && (lw - own).abs() <= 1e-9 * own.max(1.0) {
-        return Ok((own - 100.0).abs() > 1e-9);
+        return Ok((Some((own - 100.0).abs() > 1e-9), lw, own));
     }
     if (lw - 100.0).abs() <= 1e-9 {
-        return Ok(false);
+        return Ok((Some(false), lw, own));
     }
-    Err(HostError::Error(format!("changeLineWidths other than 100 or the scale itself ({own}) is not available yet")))
+    Ok((None, lw, own))
 }
 
-/// The point of `r` (document coordinates, Y down) that the `Transformation` value `d` names.
-fn anchor(h: &Host, item: Item, r: Rect, d: &Data) -> std::result::Result<Point, HostError> {
-    let (cx, cy) = ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0);
+/// The error for a `changeLineWidths` the method does not take.
+fn other_line_widths(own: f64) -> HostError {
+    HostError::Error(format!("changeLineWidths other than 100 or the scale itself ({own}) is not available yet"))
+}
+
+/// Whether `changeLineWidths` (`d`) scales stroke weights for the linear part `m` of a matrix.
+fn line_widths(d: &Data, m: Matrix) -> std::result::Result<bool, HostError> {
+    match own_line_widths(d, m)? {
+        (Some(strokes), _, _) => Ok(strokes),
+        (None, _, own) => Err(other_line_widths(own)),
+    }
+}
+
+/// The member of `Transformation` that `d` names (left out: `CENTER`).
+fn anchor_name(d: &Data) -> std::result::Result<&str, HostError> {
+    const MEMBERS: [&str; 10] = ["CENTER", "TOPLEFT", "TOP", "TOPRIGHT", "LEFT", "RIGHT", "BOTTOMLEFT", "BOTTOM", "BOTTOMRIGHT", "DOCUMENTORIGIN"];
     let name = match d {
-        Data::Undefined => return Ok(Point::new(cx, cy)),
+        Data::Undefined => "CENTER",
         Data::String(s) => s.strip_prefix("Transformation.").unwrap_or(""),
         _ => "",
     };
+    if MEMBERS.contains(&name) { Ok(name) } else { Err(HostError::Type("the point to transform about must be a Transformation value".into())) }
+}
+
+/// The point of `r` (document coordinates, Y down) that the `Transformation` member `name`
+/// ([`anchor_name`]) names.
+fn anchor(h: &Host, item: Item, r: Rect, name: &str) -> std::result::Result<Point, HostError> {
+    let (cx, cy) = ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0);
     Ok(match name {
-        "CENTER" => Point::new(cx, cy),
         "TOPLEFT" => Point::new(r.x0, r.y0),
         "TOP" => Point::new(cx, r.y0),
         "TOPRIGHT" => Point::new(r.x1, r.y0),
@@ -110,7 +141,7 @@ fn anchor(h: &Host, item: Item, r: Rect, d: &Data) -> std::result::Result<Point,
         "BOTTOM" => Point::new(cx, r.y1),
         "BOTTOMRIGHT" => Point::new(r.x1, r.y1),
         "DOCUMENTORIGIN" => with_doc(h, item.doc, |_, st| frame(st).map(|f| f.to_document(Coords::Document, [0.0, 0.0])))?,
-        _ => return Err(HostError::Type("the point to transform about must be a Transformation value".into())),
+        _ => Point::new(cx, cy),
     })
 }
 
@@ -144,19 +175,22 @@ fn fits(d: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId, xf: Affine) 
     })
 }
 
-/// Applies `m` (Y up) to the item `this` names, about the point `about` names (`None`: the matrix
-/// acts as a move, which needs no point), with `opts`.
-fn apply(h: &Host, a: &[Data], m: Matrix, about: Option<&Data>, opts: &Options) -> Answer {
-    let item = this_item(h, a)?;
+/// Applies `m` (Y up) to `item`, about the point `about` names (`None`: the matrix acts as a move,
+/// which needs no point), with `opts`, then sets the stroke weight of a path to `weight` points
+/// when it is given.
+fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, weight: Option<f64>) -> Answer {
+    let about = about.map(anchor_name).transpose()?;
     if m.iter().any(|v| !v.is_finite()) {
         return Err(HostError::Range("the transformation has a value too large for a number".into()));
     }
     if matrix::singular(m) {
         return Err(HostError::Error("the transformation is singular and would flatten the object".into()));
     }
-    let (locked, on_locked, bounds, uses_pattern, clipped) = with_doc(h, item.doc, |_, st| {
+    let (locked, hidden, on_locked, bounds, uses_pattern, clipped) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
-        let mut locked = d.ancestry(item.id).is_none_or(|a| a.iter().any(|i| d.node(*i).is_none_or(|n| n.locked)));
+        let line = d.ancestry(item.id);
+        let mut locked = line.as_ref().is_none_or(|a| a.iter().any(|i| d.node(*i).is_none_or(|n| n.locked)));
+        let hidden = line.as_ref().is_none_or(|a| a.iter().chain(std::iter::once(&item.id)).any(|i| d.node(*i).is_none_or(|n| !n.visible)));
         let (mut uses, mut clipped) = (false, false);
         if let Some(n) = d.node(item.id) {
             n.walk(&mut |c| {
@@ -166,16 +200,22 @@ fn apply(h: &Host, a: &[Data], m: Matrix, about: Option<&Data>, opts: &Options) 
                     matches!(c.kind, vectorcraft_doc::NodeKind::Group { clip: true, .. } | vectorcraft_doc::NodeKind::Layer { clip: true, .. });
             });
         }
-        (locked, d.on_locked_artboard(item.id), d.bounds_of(&[item.id], false), uses, clipped)
+        (locked, hidden, d.on_locked_artboard(item.id), d.bounds_of(&[item.id], false), uses, clipped)
     });
     if locked {
         return Err(HostError::Error(format!("{LOCKED}: {}", item.id.0)));
     }
+    if hidden {
+        return Err(HostError::Error(format!("{HIDDEN}: {}", item.id.0)));
+    }
     if on_locked {
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {}", item.id.0)));
     }
+    // The identity acts the same about every point, so an object without bounds (an empty path)
+    // takes it too.
     let o = match (about, bounds) {
-        (Some(d), Some(r)) => anchor(h, item, r, d)?,
+        _ if m == IDENTITY => Point::ORIGIN,
+        (Some(name), Some(r)) => anchor(h, item, r, name)?,
         (Some(_), None) => return Err(HostError::Error("the object has no bounds".into())),
         (None, _) => Point::ORIGIN,
     };
@@ -203,6 +243,9 @@ fn apply(h: &Host, a: &[Data], m: Matrix, about: Option<&Data>, opts: &Options) 
         let p = json!({"ids": [item.id.0], "matrix": c, "objects": opts.objects, "patterns": opts.patterns, "strokes": opts.strokes});
         edit_item(h, item, "object.transform", &p)?;
     }
+    if let Some(w) = weight {
+        paths::set_stroke_weight(h, item, w)?;
+    }
     Ok(Data::Undefined)
 }
 
@@ -216,7 +259,7 @@ pub(super) fn translate(h: &Host, a: &[Data]) -> Answer {
     let (dx, dy) = (delta(1, "deltaX")?, delta(2, "deltaY")?);
     let names = ["transformObjects", "transformFillPatterns", "transformFillGradients", "transformStrokePatterns"];
     let opts = options(h, a, 3, names)?;
-    apply(h, a, matrix::translate(dx, dy), None, &opts)
+    apply(h, this_item(h, a)?, matrix::translate(dx, dy), None, &opts, None)
 }
 
 const CHANGE_NAMES: [&str; 4] = ["changePositions", "changeFillPatterns", "changeFillGradients", "changeStrokePattern"];
@@ -226,7 +269,7 @@ const CHANGE_NAMES: [&str; 4] = ["changePositions", "changeFillPatterns", "chang
 pub(super) fn rotate(h: &Host, a: &[Data]) -> Answer {
     let angle = number(arg(a, 1), "angle")?;
     let opts = options(h, a, 2, CHANGE_NAMES)?;
-    apply(h, a, matrix::rotate(angle), Some(arg(a, 6)), &opts)
+    apply(h, this_item(h, a)?, matrix::rotate(angle), Some(arg(a, 6)), &opts, None)
 }
 
 /// `resize(scaleX, scaleY, changePositions?, changeFillPatterns?, changeFillGradients?,
@@ -239,8 +282,16 @@ pub(super) fn resize(h: &Host, a: &[Data]) -> Answer {
     }
     let m = matrix::scaled(sx, sy);
     let mut opts = options(h, a, 3, CHANGE_NAMES)?;
-    opts.strokes = line_widths(arg(a, 7), m)?;
-    apply(h, a, m, Some(arg(a, 8)), &opts)
+    let item = this_item(h, a)?;
+    let weight = match own_line_widths(arg(a, 7), m)? {
+        (Some(strokes), _, _) => {
+            opts.strokes = strokes;
+            None
+        }
+        (None, lw, _) if paths::is_path(h, item) => paths::resized_stroke_weight(h, item, lw)?,
+        (None, _, own) => return Err(other_line_widths(own)),
+    };
+    apply(h, item, m, Some(arg(a, 8)), &opts, weight)
 }
 
 /// `transform(transformationMatrix, changePositions?, changeFillPatterns?, changeFillGradients?,
@@ -250,5 +301,5 @@ pub(super) fn transform(h: &Host, a: &[Data]) -> Answer {
     let m = matrix::matrix(arg(a, 1), "transformationMatrix")?;
     let mut opts = options(h, a, 2, CHANGE_NAMES)?;
     opts.strokes = line_widths(arg(a, 6), m)?;
-    apply(h, a, m, Some(arg(a, 7)), &opts)
+    apply(h, this_item(h, a)?, m, Some(arg(a, 7)), &opts, None)
 }

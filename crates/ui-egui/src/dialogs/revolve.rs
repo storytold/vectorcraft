@@ -194,11 +194,12 @@ impl Rows<'_> {
         self.range(key, label, range, 1, UnitKind::Percent)
     }
 
-    /// A length in points, shown in the general unit.
+    /// A length in points, its unit shown as [`length_unit`](super::three_d_classic::length_unit) says.
     fn length(&self, key: &str, label: &'static str, range: (f64, f64)) -> Param {
         // Stored in points; a pixel is a point, as the rulers count it.
         let lengths = LengthUnits::new(UnitKind::Points, crate::canvas::rulers::unit_kind(self.unit), 72.0);
-        self.range(key, label, range, 1, UnitKind::Pixels).length(crate::fields::bare_points(lengths, self.bare_points))
+        let shown = super::three_d_classic::length_unit(self.unit);
+        self.range(key, label, range, 1, shown).length(crate::fields::bare_points(lengths, self.bare_points))
     }
 
     fn flag(&self, key: &str, label: &'static str) -> Param {
