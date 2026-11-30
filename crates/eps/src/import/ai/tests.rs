@@ -2032,6 +2032,29 @@ fn a_transparency_set_in_a_clipping_group_stays_after_it() {
 }
 
 #[test]
+fn a_fill_rule_set_in_a_clipping_group_stays_after_it() {
+    // GUARDS: `Q` ends a clipping group but doesn't take the fill rule back to what it was at its
+    // `q`: PostScript keeps no fill rule in its graphics state, and the writer sets `XR` only when
+    // the next object's rule differs from the last one written. An even-odd clipping path, then a
+    // ring (a compound of two same-direction subpaths) with no `XR`: restored at `Q`, the ring
+    // filled non-zero and came in as a solid disc.
+    let clip = format!("q\n{RED}{}f\n1 XR\n{}h\nW\nn\nQ\n", rect_path(0.0, 0.0, 10.0, 10.0), rect_path(0.0, 0.0, 200.0, 100.0));
+    let ring = format!("*u\n{RED}{}f\n{}f\n*U\n", rect_path(40.0, 0.0, 80.0, 40.0), rect_path(50.0, 10.0, 70.0, 30.0));
+    let body = format!("0 XR\n{RED}{}f\n{clip}{RED}{}f\n{ring}", rect_path(0.0, 0.0, 200.0, 100.0), rect_path(20.0, 0.0, 30.0, 10.0));
+    let a = art(&read_ok(&layer(&body)).doc);
+    let rule = |n: &Node| match &n.kind {
+        NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(a.len(), 4, "{a:#?}");
+    assert_eq!(rule(&a[0]), vectorcraft_geom::FillRule::NonZero, "the background's own rule");
+    assert!(matches!(a[1].kind, NodeKind::Group { clip: true, .. }), "{:?}", a[1].kind);
+    assert_eq!(rule(&a[2]), vectorcraft_geom::FillRule::EvenOdd, "the rule set inside the clipping group");
+    assert!(matches!(a[3].kind, NodeKind::Compound { .. }), "{:?}", a[3].kind);
+    assert_eq!(rule(&a[3]), vectorcraft_geom::FillRule::EvenOdd, "the ring keeps its hole");
+}
+
+#[test]
 fn gradients() {
     let defs = "%AI5_BeginGradient: (G)\n(G) 1 2 Bd\n[\n<00FF>\n0\n0 0 0 0 1 0 0 2 1 6 %_BS\n\
                 %_0 0 0 0 1 0 0 2 1 6 40 0 Bs\n%_0 0 0 0 0 0 1 2 0.5 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
