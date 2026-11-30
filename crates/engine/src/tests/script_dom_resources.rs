@@ -653,3 +653,162 @@ fn several_resource_edits_are_one_undo_step_and_a_failure_puts_them_back() {
     assert!(e.contains("stop"), "{e}");
     assert_eq!(resources(&s), before);
 }
+
+#[test]
+fn a_swatch_that_undo_removed_stays_stale_when_a_new_swatch_takes_its_name() {
+    for make in ["vc.run('swatch.new', {name: n, color: '#ff0000'}); vc.log(true);", "vc.log(d.swatches.add().name == n);"] {
+        let (mut s, _) = doc();
+        let out = log(
+            &mut s,
+            &format!(
+                "var d = app.activeDocument, k = d.swatches.length, w = d.swatches.add(), n = w.name; app.undo();\
+                 vc.log(d.swatches.length == k); {make}\
+                 try {{ vc.log(w.name); }} catch (e) {{ vc.log(e.message); }}"
+            ),
+        );
+        assert_eq!(out[..2], [json!(true), json!(true)], "{make}: undo removes the swatch, and the new one takes its name");
+        assert!(out[2].as_str().is_some_and(|m| m.contains("Stale Swatch")), "{make}: {out:?}");
+    }
+}
+
+#[test]
+fn swatch_objects_made_before_a_revert_are_stale() {
+    let (mut s, _) = doc();
+    let path = std::env::temp_dir().join(format!("vc-resources-revert-{}.vectorcraft", std::process::id()));
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, w = d.swatches.getByName('Black');\
+         vc.run('shape.rectangle', {x: 1, y: 1, width: 5, height: 5}); vc.run('file.revert', {});\
+         try { vc.log(w.name); } catch (e) { vc.log(e.message); }\
+         var again = app.activeDocument.swatches.getByName('Black'); vc.log(again.name); vc.log(again === w);",
+    );
+    let _ = std::fs::remove_file(&path);
+    assert!(out[0].as_str().is_some_and(|m| m.contains("Stale Swatch")), "{out:?}");
+    assert_eq!(out[1..], [json!("Black"), json!(false)], "a swatch object made after the revert names the reverted swatch");
+}
+
+#[test]
+fn brushes_refuse_paths_in_a_compound_shape_at_any_depth() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "rgb"})).unwrap();
+    let (m1, m2, m3) = (rect(&mut s, 10.0, 20.0, 30.0, 40.0), rect(&mut s, 30.0, 30.0, 30.0, 40.0), rect(&mut s, 50.0, 40.0, 30.0, 40.0));
+    s.execute("select.set", &json!({"ids": [m1.0, m2.0]})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [g, m3.0]})).unwrap();
+    s.execute("object.compoundShape.make", &json!({"mode": "add"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let before = resources(&s);
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, n = d.pathItems.length, e = [];\
+         for (var i = 0; i < n; i++) { try { d.brushes[0].applyTo(d.pathItems[i]); e.push('applied'); }\
+         catch (x) { e.push(x.message.indexOf('compound shape') >= 0); } }\
+         vc.log(n); vc.log(e);",
+    );
+    assert_eq!(out, vec![json!(3), json!([true, true, true])], "the grouped members and the direct member are refused");
+    assert_eq!((resources(&s), undo_steps(&s)), (before, steps));
+}
+
+#[test]
+fn reading_every_swatch_by_index_lists_the_swatches_once() {
+    let (mut s, _) = doc();
+    for i in 0..1000 {
+        s.execute("swatch.new", &json!({"name": format!("P{i}"), "color": "#336699"})).unwrap();
+    }
+    let source =
+        "var w = app.activeDocument.swatches, n = w.length, read = 0; for (var i = 0; i < n; i++) if (w[i]) read++; vc.log(read == n && n > 1000);";
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(200_000)));
+    let r = run(&mut s, source);
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    let r = r.unwrap_or_else(|e| panic!("reading 1000 swatches by index: {e}"));
+    assert_eq!(r["log"], json!([true]));
+    let source = "var w = app.activeDocument.swatches, n = w.length; for (var i = 0; i < n; i++) { w[i]; app.activeDocument.swatches.add(); }";
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(200_000)));
+    let r = run(&mut s, source);
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    let e = r.map(|r| panic!("reading after each change listed the swatches once: {r}")).unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "a read after a change lists the swatches again and is charged: {e}");
+}
+
+#[test]
+fn remove_all_is_charged_for_the_records_it_looks_at() {
+    let (mut s, _) = doc();
+    for i in 0..1000 {
+        s.execute("swatch.new", &json!({"name": format!("P{i}"), "color": "#336699"})).unwrap();
+    }
+    let source = "var d = app.activeDocument; for (var i = 0; i < 100; i++) d.spots.removeAll();";
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(20_000)));
+    let r = run(&mut s, source);
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    let e = r.map(|r| panic!("100 removeAll() calls over 1000 process swatches ran: {r}")).unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "{e}");
+    let colors: Vec<String> = (0..500).map(|i| format!("#{:06x}", i * 31)).collect();
+    s.execute("swatch.newGroup", &json!({"name": "Many", "colors": colors})).unwrap();
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(3000)));
+    let r = run(&mut s, "app.activeDocument.swatchGroups.removeAll();");
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    let e = r.map(|r| panic!("removing a group of 500 swatches ran: {r}")).unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "the group's swatches are charged: {e}");
+}
+
+#[test]
+fn a_new_resource_past_the_object_limit_is_not_kept() {
+    let (mut s, a) = doc();
+    let before = resources(&s);
+    let steps = undo_steps(&s);
+    crate::script::TEST_MAX_SLOTS.with(|m| m.set(Some(1)));
+    let out = run(
+        &mut s,
+        "var d = app.activeDocument, p = d.pathItems[0], k = d.swatches[0], out = [];\
+         var calls = [function () { d.swatches.add(); }, function () { d.spots.add(); }, function () { d.swatchGroups.add(); },\
+         function () { d.symbols.add(p); }];\
+         for (var i = 0; i < calls.length; i++) { try { calls[i](); out.push('made'); } catch (e) { out.push(e.message.indexOf('at most 1 ') >= 0); } }\
+         vc.log(out);",
+    );
+    crate::script::TEST_MAX_SLOTS.with(|m| m.set(None));
+    assert_eq!(out.unwrap()["log"], json!([[true, true, true, true]]));
+    assert_eq!((resources(&s), undo_steps(&s)), (before, steps), "no new resource is kept");
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mark", "keepArt": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    crate::script::TEST_MAX_SLOTS.with(|m| m.set(Some(1)));
+    let out = run(
+        &mut s,
+        "var d = app.activeDocument, m = d.symbols.getByName('Mark');\
+         try { m.duplicate(); vc.log('made'); } catch (e) { vc.log(e.message.indexOf('at most 1 ') >= 0); } vc.log(d.symbols.length);",
+    );
+    crate::script::TEST_MAX_SLOTS.with(|m| m.set(None));
+    assert_eq!(out.unwrap()["log"], json!([true, 1]), "the duplicate is not kept");
+}
+
+#[test]
+fn a_swatch_color_converts_through_the_profiles_of_its_own_document() {
+    use vectorcraft_color::{Color, cms};
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA51_CMYK})).unwrap();
+    let rgb = Color::rgb(51.0 / 255.0, 128.0 / 255.0, 204.0 / 255.0);
+    let own = {
+        let c = crate::cmd::colormgmt::doc_cms(&s.active().unwrap().doc);
+        c.convert(&rgb, cms::Model::Cmyk, c.settings().intent)
+    };
+    let working = {
+        let c = cms::working();
+        c.convert(&rgb, cms::Model::Cmyk, c.settings().intent)
+    };
+    assert_ne!(own, working, "the assigned profile converts the color differently");
+    s.execute("swatch.new", &json!({"name": "Sky", "color": serde_json::to_value(working).unwrap()})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+    log(
+        &mut s,
+        "var w = null; for (var i = 0; i < app.documents.length; i++) { try { w = app.documents[i].swatches.getByName('Sky'); } catch (e) {} }\
+         var c = new RGBColor(); c.red = 51; c.green = 128; c.blue = 204; w.color = c;",
+    );
+    let sky = s.documents().iter().find_map(|st| st.doc.swatch("Sky").map(|w| w.paint.clone()));
+    let Some(vectorcraft_color::Paint::Solid { color, .. }) = sky else { panic!("Sky is a solid color: {sky:?}") };
+    assert_ne!(color, working, "the swatch takes the color its own document's profile gives");
+    assert_eq!(color, own);
+}

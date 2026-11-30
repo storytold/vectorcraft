@@ -1349,6 +1349,8 @@ fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value
     match r {
         Ok(v) => {
             note_ids(s);
+            // A command that is not a batch, such as `edit.undo`, notes the resources it removed too.
+            note_resources(s);
             let (mut objects, mut bytes) = (0, 0);
             for st in &s.docs {
                 match before.iter().find(|(uid, ..)| *uid == st.uid) {
@@ -1541,6 +1543,14 @@ pub(crate) fn note_style_lists(s: &mut Session) {
         }
         *last = (st.uid, st.reverts, c.clone(), p.clone());
     }
+    note_resources(s);
+}
+
+/// After a step of a batch a script runs, and after each command it runs: notes the swatches,
+/// symbols, styles and brushes the documents no longer have, when the run holds objects for them
+/// ([`dom::after_kept_command`]). A document the trail already compared is not compared again.
+fn note_resources(s: &mut Session) {
+    let trail = &mut s.script_style_trail;
     if !trail.watch_resources {
         return;
     }
@@ -3013,6 +3023,8 @@ thread_local! {
     pub(crate) static TEST_GROWTH_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: the data a run may pass to and from commands in place of [`MAX_BRIDGE_BYTES`].
     pub(crate) static TEST_BRIDGE_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tests: the swatch, symbol, style and brush objects a run may hold, in place of 100,000.
+    pub(crate) static TEST_MAX_SLOTS: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: the heap of a named engine in place of [`ENGINE_HEAP_BYTES`].
     pub(crate) static TEST_ENGINE_HEAP: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: the bytes of source maps a named engine keeps, in place of [`KEPT_MAP_BYTES`].

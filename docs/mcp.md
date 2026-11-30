@@ -3240,16 +3240,22 @@ through `$`:
   `Swatch.color`, takes an `RGBColor`, a `CMYKColor` or a `LabColor` in a document of either color space, and the spot
   keeps that color space. This is VectorCraft's own rule: the Spot page says a color in another space than the
   document's gives an error, and `spots.add()` follows the page by converting the fill. A process swatch's
-  `Swatch.color` stores an `RGBColor` in a CMYK document as CMYK. A spot's `colorType` reads
+  `Swatch.color` stores a new `RGBColor` in a CMYK document as CMYK, through the profiles that document is assigned. A
+  process swatch that holds an RGB color in a CMYK document (one made with `keepModel: true`) and is given that same
+  color back stays RGB, and no undo step is recorded. A spot's `colorType` reads
   and takes only `ColorModel.SPOT` (`ColorModel.REGISTRATION` for Registration), a gray spot's `spotKind` is
   `SpotColorKind.SPOTCMYK`, and `getInternalColor()` gives the
   components on the color classes' scales. `symbols.add` leaves the source art as it is, and removing a symbol turns
   its instances into plain art. `applyTo` and `mergeTo` take one page item of the same document that can be edited,
-  and `Brush.applyTo` a path that is not a guide, a clipping path or a path in a compound path; applying the brush a
-  path already draws runs no command. A name is 1 to 1,024 bytes, not blank, with no control characters, and a name a
-  swatch, spot or color group already has throws for any of the three. Renaming a resource through these objects keeps the object; after it is
-  removed, or renamed or deleted with `vc.run`, every member throws `Stale Swatch` (`Stale Spot`, `Stale SwatchGroup`,
-  `Stale Symbol`, `Stale GraphicStyle`, `Stale Brush`). A run holds at most 100,000 of these objects. An object of
+  and `Brush.applyTo` a path that is not a guide, a clipping path or a path in a compound path or compound shape, at
+  any depth. `Brush.applyTo` runs no command only when the path already draws that brush with no brush options and
+  that brush is the current one; with another brush current, it runs `brush.apply`, which also makes the brush current.
+  A name is 1 to 1,024 bytes, not blank, with no control characters, and a name a
+  swatch, spot or color group already has throws for any of the three. Renaming a resource through these objects keeps
+  the object. After it is removed, renamed or deleted with `vc.run`, removed by `app.undo()` or `app.redo()`, or its
+  document is reverted, every member throws `Stale Swatch` (`Stale Spot`, `Stale SwatchGroup`, `Stale Symbol`,
+  `Stale GraphicStyle`, `Stale Brush`), also when a later resource takes its name. A run holds at most 100,000 of
+  these objects, and a call that would make one more throws with nothing changed. An object of
   another document throws `Cross-document placement is not available`. `Document.gradients`, `Document.patterns` and
   assigning a `SpotColor` to a swatch's or spot's `color` are not available yet.
 - `Document.textFrames` (https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItems/) lists the document's type

@@ -20,9 +20,10 @@
 //!
 //! VectorCraft's own rules, which the help pages do not state:
 //! - A resource object holds the run, the document and a slot of the run's [`Table`], which names
-//!   the resource. Renaming it through the object model keeps the object; removing it, or a rename
-//!   or deletion that `vc.run` makes, leaves the object stale, and every member then throws
-//!   `Stale Swatch` (`Stale Symbol`, and so on).
+//!   the resource. Renaming it through the object model keeps the object; removing it, a rename or
+//!   deletion that `vc.run` or `app.undo()` makes, or File › Revert leaves the object stale, and
+//!   every member then throws `Stale Swatch` (`Stale Symbol`, and so on), also when a later
+//!   resource takes the name.
 //! - `swatches` lists the swatches in the Swatches panel's order: None, Registration, the other
 //!   ungrouped swatches, then each color group's. `spots` lists Registration and the spot colors in
 //!   the same order. `swatchGroups` lists the color groups only.
@@ -39,7 +40,8 @@
 //!   in a document of either color space, and the spot keeps that color space. The Spot page says
 //!   a color in another space than the document's gives an error; `spots.add()` follows it, and a
 //!   spot's color does not. A process swatch's `Swatch.color` stores an RGB color in a CMYK
-//!   document as CMYK. `colorType` reads `ColorModel.SPOT`, or
+//!   document as CMYK, through the profiles that document is assigned; given back the RGB color it
+//!   already holds, the swatch stays as it is and no step is recorded. `colorType` reads `ColorModel.SPOT`, or
 //!   `ColorModel.REGISTRATION` for Registration, and takes only that value. `spotKind` reads
 //!   `SpotColorKind.SPOTCMYK` for a gray spot. `getInternalColor()` gives the components on the
 //!   scale of the color classes (0 to 255 for RGB, 0 to 100 for CMYK and gray, L*a*b* as is).
@@ -52,7 +54,9 @@
 //! - `symbols.add(art)` keeps the art where it is and does not make it an instance.
 //!   `Symbol.remove()` and `symbols.removeAll()` turn the instances into plain art.
 //! - `applyTo` and `mergeTo` take one page item of the same document that can be edited;
-//!   `Brush.applyTo` takes a path that is not a guide, a clipping path or a path in a compound path.
+//!   `Brush.applyTo` takes a path that is not a guide, a clipping path or a path in a compound path
+//!   or compound shape, and runs no command when the path already draws the brush with no brush
+//!   options and that brush is the current one.
 //! - A name is 1 to 1024 bytes, not blank, with no control characters.
 
 use std::collections::{HashMap, HashSet};
@@ -76,6 +80,15 @@ use crate::{DocState, Document, NodeId, NodeKind};
 pub const MAX_NAME_BYTES: usize = 1024;
 /// The most resource objects one run may hold.
 pub const MAX_SLOTS: usize = 100_000;
+
+/// The most resource objects one run may hold: [`MAX_SLOTS`], or a test's own limit.
+fn max_slots() -> usize {
+    #[cfg(test)]
+    if let Some(n) = crate::script::TEST_MAX_SLOTS.with(std::cell::Cell::get) {
+        return n;
+    }
+    MAX_SLOTS
+}
 
 /// The kinds of resource object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -138,16 +151,39 @@ pub(super) struct Table {
     index: HashMap<u64, HashMap<(Kind, String), usize>>,
     /// Each document as [`forget_removed`] last checked it.
     checked: HashMap<u64, Arc<Document>>,
+    /// The revert count of each document whose slots the table holds, as it was when they were
+    /// made: File › Revert leaves every object made before it stale.
+    reverts: HashMap<u64, u64>,
+    /// The names a collection read by index last listed, so reading every member by index lists
+    /// them once ([`coll_at`]).
+    listed: Option<Listed>,
 }
 
+/// The names of a collection: the document's uid, the kind, the document they were listed from
+/// and the names.
+type Listed = (u64, Kind, Arc<Document>, Rc<Vec<String>>);
+
 impl Table {
-    /// Marks every slot stale whose document is no longer open, or whose resource `docs` no
-    /// longer has. A document unchanged since the last check is skipped, and its slots are not
-    /// visited. → how many slots and resource names it compared.
+    /// The document `uid` now has the revert count `reverts`: when it was reverted since its
+    /// slots were made, they all go stale.
+    fn see_reverts(&mut self, uid: u64, reverts: u64) {
+        if self.reverts.insert(uid, reverts).is_some_and(|r| r != reverts) {
+            if let Some(held) = self.index.remove(&uid) {
+                for i in held.into_values() {
+                    self.slots[i].2 = None;
+                }
+            }
+            self.checked.remove(&uid);
+        }
+    }
+
+    /// Marks every slot stale whose document is no longer open or was reverted since the slot
+    /// was made, or whose resource `docs` no longer has. A document unchanged since the last check
+    /// is skipped, and its slots are not visited. → how many slots and resource names it compared.
     fn forget(&mut self, docs: &[DocState]) -> u64 {
         let mut work = 0u64;
         for (uid, held) in &mut self.index {
-            let st = docs.iter().find(|d| d.uid == *uid);
+            let st = docs.iter().find(|d| d.uid == *uid && self.reverts.get(uid).is_none_or(|r| *r == d.reverts));
             if let (Some(st), Some(seen)) = (st, self.checked.get(uid))
                 && Arc::ptr_eq(seen, &st.doc)
             {
@@ -169,10 +205,11 @@ impl Table {
                 None => self.checked.remove(uid),
             };
         }
-        let checked = &mut self.checked;
+        let (checked, reverts) = (&mut self.checked, &mut self.reverts);
         self.index.retain(|uid, held| {
             if held.is_empty() {
                 checked.remove(uid);
+                reverts.remove(uid);
             }
             !held.is_empty()
         });
@@ -184,8 +221,9 @@ impl Table {
         if let Some(i) = self.index.get(&uid).and_then(|held| held.get(&(kind, name.to_string()))) {
             return Ok(*i);
         }
-        if self.slots.len() >= MAX_SLOTS {
-            return Err(HostError::Range(format!("a script may hold at most {MAX_SLOTS} swatches, symbols, styles and brushes")));
+        let max = max_slots();
+        if self.slots.len() >= max {
+            return Err(HostError::Range(format!("a script may hold at most {max} swatches, symbols, styles and brushes")));
         }
         self.slots.push((uid, kind, Some(name.to_string())));
         self.index.entry(uid).or_default().insert((kind, name.to_string()), self.slots.len() - 1);
@@ -267,7 +305,7 @@ pub(in crate::script) fn held(h: &Host) -> bool {
     !h.dom.resources.borrow().index.is_empty()
 }
 
-/// After a `vc.run` command: the objects whose resource the command removed or renamed go stale,
+/// After a `vc.run` command: the objects whose resource a command removed or renamed go stale,
 /// including a resource a step of a batch removed or renamed and a later step made again under
 /// its name. The slots and names the check compares are charged to the run.
 pub(super) fn forget_removed(h: &Host) -> std::result::Result<(), HostError> {
@@ -284,6 +322,30 @@ pub(super) fn forget_removed(h: &Host) -> std::result::Result<(), HostError> {
         h.charge_call(work)?;
     }
     Ok(())
+}
+
+/// The objects whose resource a kept command removed or renamed go stale: an `app.undo()` that
+/// removes a swatch, for one, so that a later swatch given its name is not theirs. The object model
+/// applies these before it looks up an object and before each change it makes as one step.
+pub(super) fn settle_removed(h: &Host) {
+    let gone = std::mem::take(&mut h.dom.resources_gone.borrow_mut().0);
+    if gone.is_empty() {
+        return;
+    }
+    let mut table = h.dom.resources.borrow_mut();
+    for (uid, kind, name) in &gone {
+        table.remove_kind(*uid, *kind, name);
+    }
+}
+
+/// [`settle_removed`], and the objects of the document `uid` made before it was last reverted go
+/// stale.
+fn settle(h: &Host, uid: u64) {
+    settle_removed(h);
+    let reverts = h.session.borrow().documents().iter().find(|st| st.uid == uid).map(|st| st.reverts);
+    if let Some(reverts) = reverts {
+        h.dom.resources.borrow_mut().see_reverts(uid, reverts);
+    }
 }
 
 type Kfn = fn(&Host, Kind, &[Data]) -> Answer;
@@ -377,6 +439,7 @@ fn exists(d: &Document, kind: Kind, name: &str) -> bool {
 
 /// The object for the resource `name` of `kind` in the document `uid`.
 fn resource_ref(h: &Host, uid: u64, kind: Kind, name: &str) -> Answer {
+    settle(h, uid);
     let slot = h.dom.resources.borrow_mut().slot(uid, kind, name)?;
     Ok(host_ref(kind.class(), &[float(h.run), float(uid), float(slot as u64)]))
 }
@@ -392,6 +455,7 @@ fn resource_of(h: &Host, d: &Data, kind: Kind) -> std::result::Result<Res, HostE
     let Some(handle) = handle_of(d, kind.class()) else { return Err(HostError::Type(format!("this is not a {}", kind.class()))) };
     let [run, uid, slot] = handle.as_slice() else { return Err(HostError::Type(format!("this is not a {}", kind.class()))) };
     let doc = find_doc(h, *run, *uid).ok_or_else(|| kind.stale())?;
+    settle(h, doc.uid);
     let slot = whole(*slot).and_then(|s| usize::try_from(s).ok()).ok_or_else(|| kind.stale())?;
     let name = h.dom.resources.borrow().name(slot, doc.uid, kind).map(str::to_string).ok_or_else(|| kind.stale())?;
     if !with_doc(h, doc, |_, st| exists(&st.doc, kind, &name)) {
@@ -407,6 +471,18 @@ fn this_res(h: &Host, a: &[Data], kind: Kind) -> std::result::Result<Res, HostEr
 /// Runs `id` with `params` on the document `doc`, its selection kept.
 fn run_on(h: &Host, doc: Doc, id: &str, params: &Value) -> Answer {
     on_doc(h, doc.uid, true, |h| command(h, id, params))
+}
+
+/// Runs `id` with `params` on the document `doc`, its selection kept, and gives the object for the
+/// resource of `kind` the command made, named by the `name` of its result. The command and the
+/// object succeed or fail together: when the run holds as many objects as it may, the new resource
+/// is not kept.
+fn create(h: &Host, doc: Doc, kind: Kind, id: &str, params: &Value) -> Answer {
+    on_doc(h, doc.uid, true, |h| {
+        let r = command(h, id, params)?;
+        let name = result_name(&r, "name")?;
+        resource_ref(h, doc.uid, kind, &name)
+    })
 }
 
 /// The string `key` of a command's result.
@@ -455,8 +531,30 @@ fn coll_parent(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     Ok(doc_ref(h, doc.uid))
 }
 
+/// The names of the collection `this`, listed again only when its document changed since the last
+/// index read listed them, so that reading every member by index lists the collection once. A new
+/// listing is charged to the run as [`coll_names`] charges it.
+fn coll_listed(h: &Host, a: &[Data], kind: Kind) -> std::result::Result<(Doc, Rc<Vec<String>>), HostError> {
+    let doc = coll_doc(h, a, kind)?;
+    let kept = with_doc(h, doc, |_, st| {
+        let t = h.dom.resources.borrow();
+        t.listed.as_ref().filter(|(uid, k, d, _)| *uid == doc.uid && *k == kind && Arc::ptr_eq(d, &st.doc)).map(|l| l.3.clone())
+    });
+    if let Some(list) = kept {
+        return Ok((doc, list));
+    }
+    let (list, work, now) = with_doc(h, doc, |_, st| {
+        let list = names(&st.doc, kind);
+        let work = scanned(Some(&st.doc), kind, list.len());
+        (Rc::new(list), work, st.doc.clone())
+    });
+    h.charge_call(work)?;
+    h.dom.resources.borrow_mut().listed = Some((doc.uid, kind, now, list.clone()));
+    Ok((doc, list))
+}
+
 fn coll_at(h: &Host, kind: Kind, a: &[Data]) -> Answer {
-    let (doc, list) = coll_names(h, a, kind)?;
+    let (doc, list) = coll_listed(h, a, kind)?;
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
     match list.get(i) {
@@ -500,15 +598,23 @@ fn removable(d: &Document, kind: Kind) -> Vec<String> {
 /// `removeAll()`: deletes the collection's members in one command.
 fn coll_remove_all(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     let doc = coll_doc(h, a, kind)?;
-    let (list, members) = with_doc(h, doc, |_, st| {
+    let (list, members, visited) = with_doc(h, doc, |_, st| {
         let list = removable(&st.doc, kind);
         let members: Vec<String> = match kind {
             Kind::Group => st.doc.swatch_groups.iter().flat_map(|g| g.swatches.iter().map(|w| w.name.clone())).collect(),
             _ => Vec::new(),
         };
-        (list, members)
+        // Picking out the names looks at every swatch for the swatches and spots, and at every
+        // style for the graphic styles.
+        let visited = match kind {
+            Kind::Swatch | Kind::Spot => swatches_in_order(&st.doc).count(),
+            Kind::Style => st.doc.graphic_styles.len(),
+            _ => list.len(),
+        };
+        (list, members, visited)
     });
-    h.charge_call(16 * list.len() as u64)?;
+    // The records looked at, and each resource the command deletes, a group's swatches included.
+    h.charge_call(visited as u64 + 16 * (list.len() + members.len()) as u64)?;
     if list.is_empty() {
         return Ok(Data::Undefined);
     }
@@ -544,9 +650,7 @@ fn swatches_add(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     let doc = coll_doc(h, a, kind)?;
     let none = h.session.borrow().new_art().fill_paint().is_none();
     let params = if none { json!({"color": colors::param(&Color::BLACK)}) } else { json!({}) };
-    let r = run_on(h, doc, "swatch.new", &params)?;
-    let name = result_name(&r, "name")?;
-    resource_ref(h, doc.uid, Kind::Swatch, &name)
+    create(h, doc, Kind::Swatch, "swatch.new", &params)
 }
 
 /// Black in the color space of `doc`.
@@ -575,17 +679,13 @@ fn spots_add(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     if !fits_spot(cmyk, color) {
         params["mode"] = json!(if cmyk { "cmyk" } else { "rgb" });
     }
-    let r = run_on(h, doc, "swatch.new", &params)?;
-    let name = result_name(&r, "name")?;
-    resource_ref(h, doc.uid, Kind::Spot, &name)
+    create(h, doc, Kind::Spot, "swatch.new", &params)
 }
 
 /// `swatchGroups.add()`: a new, empty color group.
 fn groups_add(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     let doc = coll_doc(h, a, kind)?;
-    let r = run_on(h, doc, "swatch.newGroup", &json!({}))?;
-    let name = result_name(&r, "name")?;
-    resource_ref(h, doc.uid, Kind::Group, &name)
+    create(h, doc, Kind::Group, "swatch.newGroup", &json!({}))
 }
 
 /// The registration point index of a `SymbolRegistrationPoint` value, 4 (the center) when left out.
@@ -627,9 +727,7 @@ fn symbols_add(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     }
     let item = same_doc_item(h, doc, arg(a, 1))?;
     let reg = registration(arg(a, 2))?;
-    let r = run_on(h, doc, "symbol.new", &json!({"ids": [item.id.0], "keepArt": true, "registration": reg}))?;
-    let name = result_name(&r, "name")?;
-    resource_ref(h, doc.uid, Kind::Symbol, &name)
+    create(h, doc, Kind::Symbol, "symbol.new", &json!({"ids": [item.id.0], "keepArt": true, "registration": reg}))
 }
 
 // ---- Swatch and Spot ----
@@ -808,16 +906,16 @@ fn set_swatch_color(h: &Host, kind: Kind, a: &[Data]) -> Answer {
 }
 
 /// `color` as `swatch.edit` stores it in the document `doc` without `keepModel`: an RGB color in a
-/// CMYK document becomes CMYK through the color settings.
+/// CMYK document becomes CMYK through the color settings with the profiles `doc` is assigned,
+/// whichever document is in front.
 fn stored_in(h: &Host, doc: Doc, color: Color) -> Color {
-    let mode = with_doc(h, doc, |_, st| st.doc.color_mode);
-    match color {
-        Color::Rgb { .. } if mode != crate::doc::ColorMode::Rgb => {
-            let cms = vectorcraft_color::cms::active();
-            cms.convert(&color, mode.model(), cms.settings().intent)
+    with_doc(h, doc, |_, st| match color {
+        Color::Rgb { .. } if st.doc.color_mode != crate::doc::ColorMode::Rgb => {
+            let cms = crate::cmd::colormgmt::doc_cms(&st.doc);
+            cms.convert(&color, st.doc.color_mode.model(), cms.settings().intent)
         }
         _ => color,
-    }
+    })
 }
 
 /// The `ColorModel` of the Spot `name`: Registration's own, or `SPOT`.
@@ -934,9 +1032,7 @@ fn group_remove_all(h: &Host, kind: Kind, a: &[Data]) -> Answer {
 
 fn symbol_duplicate(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     let r = this_res(h, a, kind)?;
-    let out = run_on(h, r.doc, "symbol.duplicate", &json!({"name": r.name}))?;
-    let name = result_name(&out, "name")?;
-    resource_ref(h, r.doc.uid, Kind::Symbol, &name)
+    create(h, r.doc, Kind::Symbol, "symbol.duplicate", &json!({"name": r.name}))
 }
 
 /// The ids of a document's symbol instances, in the order of its page items, and how many page
@@ -1100,16 +1196,17 @@ fn style_merge_to(h: &Host, kind: Kind, a: &[Data]) -> Answer {
 }
 
 /// `Brush.applyTo(path)`: `brush.apply` for one path, unless its stroke already draws this brush
-/// and the brush is the current one. A guide, a clipping path and a path in a compound path take no
-/// brush from `brush.apply`, so they throw.
+/// with no brush options and the brush is the current one. A guide, a clipping path, and a path
+/// that shows the paint of the compound path or compound shape it is in, at any depth, draw no
+/// brush, so they throw.
 fn brush_apply_to(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     let r = this_res(h, a, kind)?;
     let item = target(h, &r, a)?;
     let (path, brushable, same) = with_doc(h, item.doc, |_, st| {
         let n = st.doc.node(item.id);
         let path = n.is_some_and(|n| matches!(n.kind, NodeKind::Path { .. }));
-        let in_compound = st.doc.parent_of(item.id).and_then(|p| st.doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-        let brushable = n.is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. })) && !in_compound;
+        let own_paint = n.is_some_and(|n| super::paths::paint_owner(&st.doc, item.id, n).id == item.id);
+        let brushable = n.is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. })) && own_paint;
         let stroke = n.and_then(|n| n.appearance.stroke());
         let drawn =
             stroke.is_some_and(|s| s.brush.as_deref() == Some(r.name.as_str()) && s.brush_options.is_empty() && s.width > 0.0 && !s.paint.is_none());
@@ -1119,7 +1216,7 @@ fn brush_apply_to(h: &Host, kind: Kind, a: &[Data]) -> Answer {
         return Err(HostError::Type("a brush applies to a PathItem only".into()));
     }
     if !brushable {
-        return Err(HostError::Error("a brush does not apply to a guide, a clipping path or a path in a compound path".into()));
+        return Err(HostError::Error("a brush does not apply to a guide, a clipping path or a path in a compound path or compound shape".into()));
     }
     if !same {
         run_on(h, r.doc, "brush.apply", &json!({"name": r.name, "ids": [item.id.0]}))?;

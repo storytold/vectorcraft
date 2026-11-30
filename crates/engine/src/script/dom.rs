@@ -116,9 +116,11 @@ pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 type GoneResources = (HashSet<(u64, ResourceKind, String)>, u64);
 
 /// What [`after_command`] compares with, taken before each command a script runs
-/// ([`variables::before_command`]).
+/// ([`variables::before_command`]). The resources earlier commands removed stay noted until the
+/// run next looks up a resource object or [`forget_removed`] runs; only the count of the names
+/// their steps compared starts again.
 pub(super) fn before_command(h: &Host, id: &str) -> Option<(u64, Vec<crate::doc::DataSet>)> {
-    *h.dom.resources_gone.borrow_mut() = Default::default();
+    h.dom.resources_gone.borrow_mut().1 = 0;
     variables::before_command(h, id)
 }
 
@@ -214,9 +216,10 @@ pub(super) struct State {
     /// change.
     editing: Cell<Option<Item>>,
     locked: RefCell<Vec<LockedList>>,
-    /// The resources the steps of the last kept command removed or renamed, and how many names
-    /// the steps compared, which the next [`forget_removed`] marks stale and charges. Each command
-    /// clears it first ([`before_command`]).
+    /// The resources the steps of kept commands removed or renamed, which the next lookup of a
+    /// resource object or [`forget_removed`] marks stale, and how many names the last command's
+    /// steps compared, which [`forget_removed`] charges. Each command starts the count again
+    /// ([`before_command`]).
     resources_gone: RefCell<GoneResources>,
     /// The swatches, symbols, styles and brushes the run's objects name ([`resources`]).
     resources: RefCell<resources::Table>,
@@ -255,6 +258,9 @@ fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostE
     if h.dom.saving.get() {
         return f(h);
     }
+    // The removals noted before `f` are applied first, so that a failure drops only the ones its
+    // commands noted.
+    resources::settle_removed(h);
     let save = Savepoint::take(&mut h.session.borrow_mut(), "edit.duplicate");
     let styles = text::styles::mark(h);
     let mark = h.growth_mark();
@@ -272,14 +278,16 @@ fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostE
             return Err(HostError::Abort(HISTORY_LOST.to_string()));
         }
     }
+    // The resources `f`'s commands removed are back with the documents.
+    h.dom.resources_gone.borrow_mut().0.clear();
     // Style objects are put back with the documents.
     text::styles::put_back(h, styles);
     r
 }
 
-/// Makes the run's swatch, symbol, style and brush objects whose resource a `vc.run` command
-/// removed or renamed stale, so a new resource that takes the name later is not theirs. The check
-/// is charged to the run.
+/// Makes the run's swatch, symbol, style and brush objects whose resource a command removed or
+/// renamed stale, so a new resource that takes the name later is not theirs, and checks every
+/// object against the documents after a `vc.run` command. The check is charged to the run.
 pub(super) fn forget_removed(h: &Host) -> std::result::Result<(), HostError> {
     resources::forget_removed(h)
 }
@@ -939,15 +947,21 @@ fn on_doc_steps<T>(
     Ok(v)
 }
 
-/// Marks stale the style objects whose styles a command the run ran removed or renamed.
+/// Marks stale the style objects whose styles a command the run ran removed or renamed, and notes
+/// the swatches, symbols, styles and brushes it removed or renamed with the ones earlier commands
+/// removed.
 pub(super) fn after_kept_command(h: &Host) {
     paths::forget_closed_empty(h);
-    let taken = {
+    let (taken, scanned) = {
         let mut s = h.session.borrow_mut();
         let trail = &mut s.script_style_trail;
         (std::mem::take(&mut trail.resources_gone), std::mem::take(&mut trail.resources_scanned))
     };
-    *h.dom.resources_gone.borrow_mut() = taken;
+    {
+        let mut gone = h.dom.resources_gone.borrow_mut();
+        gone.0.extend(taken);
+        gone.1 = gone.1.saturating_add(scanned);
+    }
     text::styles::after_command(h);
 }
 

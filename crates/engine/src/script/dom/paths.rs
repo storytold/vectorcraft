@@ -394,7 +394,7 @@ fn keeping_paths<T>(h: &super::Host, item: Item, f: impl FnOnce() -> std::result
 /// The object whose paint the path `n` with id `id` shows: the outermost compound shape it is
 /// inside, at any depth, or else its compound path when it is a member of one. The paint setters
 /// paint that owner ([`edit_paint`]).
-fn paint_owner<'a>(d: &'a crate::Document, id: NodeId, n: &'a crate::doc::Node) -> &'a crate::doc::Node {
+pub(super) fn paint_owner<'a>(d: &'a crate::Document, id: NodeId, n: &'a crate::doc::Node) -> &'a crate::doc::Node {
     let ancestors = d.ancestry(id).unwrap_or_default();
     let above = ancestors.split_last().map_or(&[][..], |(_, rest)| rest);
     if let Some(shape) = above.iter().filter_map(|i| d.node(*i)).find(|p| p.is_compound_shape()) {
