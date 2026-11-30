@@ -4199,6 +4199,28 @@ fn a_stroke_whose_ends_snap_together_keeps_its_samples_without_overshoot() {
     }
 }
 
+/// #3013 review: where the start's and the end's easing overlap, the samples beside a snapped
+/// end move as that end did, so none steps back past it. Pressed at (51, 151), which snaps to
+/// (100, 200), and released at (200, 151): the sample at x 52 used to land at about 98.2, behind
+/// the start. The same stroke sampled every 2 pt keeps running forward up to its end too.
+#[test]
+fn a_stroke_eased_from_both_ends_at_once_keeps_running_forward() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 1 };
+    let s = Selection::default();
+    let p = paint();
+    let cx = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
+    let dense: Vec<(f64, f64)> = (0..75).map(|i| (51.0 + 2.0 * f64::from(i), 151.0)).chain([(200.0, 151.0)]).collect();
+    for raw in [vec![(51.0, 151.0), (52.0, 151.0), (200.0, 151.0)], dense] {
+        let mut t = GestureTool::new("pencil");
+        let acts = drag(&mut t, &cx, &raw, Mods::default());
+        let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
+        let out: Vec<(f64, f64)> = v["points"].as_array().unwrap().iter().map(|q| (q[0].as_f64().unwrap(), q[1].as_f64().unwrap())).collect();
+        assert_eq!((out.first().copied(), out.last().copied()), (Some((100.0, 200.0)), Some((200.0, 200.0))), "{out:?}");
+        assert!(out.windows(2).all(|w| w[1].0 > w[0].0), "x keeps increasing: {out:?}");
+    }
+}
+
 /// #3013 review: `raw` holds where the pointer was for each of `points` on every path that adds
 /// or drops samples: the drag and the release of a freehand stroke, of a straight line and of the
 /// Eraser's marquee.

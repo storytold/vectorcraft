@@ -1265,8 +1265,19 @@ impl GestureTool {
             return;
         }
         let (end_shift, (from, start_shift)) = if self.smoothing { (Vec2::ZERO, (p, Vec2::ZERO)) } else { (end - p, self.start_shift) };
+        // What each end's easing would still give at the other end. A stroke shorter than an
+        // easing has some there, and that end is placed whole by its own snap: taking the leak
+        // out of every sample's shares leaves the start's share whole at the start and none at
+        // the end, and the end's the other way round, so the samples beside an end move as it
+        // did and none steps back past it (#3013 review).
+        let (at_end, at_start) = (weight(p, from, start_shift), weight(from, p, end_shift));
+        let rest = 1.0 - at_end * at_start;
         for (q, r) in self.points.iter_mut().zip(&self.raw).skip(1) {
             let (mut ws, mut we) = (weight(*r, from, start_shift), weight(*r, p, end_shift));
+            // Ends that snap from the same place have no shares to tell apart.
+            if rest > 1e-6 {
+                (ws, we) = (((ws - at_end * we) / rest).clamp(0.0, 1.0), ((we - at_start * ws) / rest).clamp(0.0, 1.0));
+            }
             if ws + we > 1.0 {
                 (ws, we) = (ws / (ws + we), we / (ws + we));
             }
