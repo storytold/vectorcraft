@@ -6,6 +6,7 @@
 mod tests;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, LiveShape, Node, NodeId, NodeKind};
@@ -26,7 +27,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Release All Containers…",
         ["Object", "Plug-ins", "Artwork Cleanup"],
         None,
-        "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), ids?: [id…] (the objects, groups and layers to release in, instead of `scope`), groups?: bool (true: groups are ungrouped), clipGroups?: bool (true: clipping groups are ungrouped and layers stop clipping, their clipping paths kept as plain paths), compoundPaths?: bool (true: compound paths, and paths of several subpaths, become one path per subpath); at least one of the three} take apart every container of the kinds asked for, at every level of nesting, as one undo step when one goes; layers stay; each object keeps the opacity of the groups and compound paths it was in, and a compound path's paths take its paint; objects with an opacity mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups, Image Trace objects, paths with Live Corners, blends, envelopes and other live objects stay whole, and the clipping path of a clipping group or layer that stays is left as it is, also when it is selected or named itself; from the selection or the document, locked and hidden objects, and objects on a locked artboard, stay whole; named by `ids`, locked and hidden ones are taken apart too (their objects become locked or hidden as they were), but not those on a locked artboard; the selection keeps what it held, each object taken apart replaced by what it left, locked and hidden objects left out → {scope (\"selection\", \"document\" or \"ids\"), ids (the objects selected), groups, clipGroups, compoundPaths (how many of each were released)}",
+        "{scope?: \"selection\"|\"document\" (default: the selection, or the document while nothing is selected), ids?: [id…] (the objects, groups and layers to release in, instead of `scope`), groups?: bool (true: groups are ungrouped), clipGroups?: bool (true: clipping groups are ungrouped and layers stop clipping unless they clip artwork on a locked artboard, their released clipping paths kept as plain paths), compoundPaths?: bool (true: compound paths, and paths of several subpaths, become one path per subpath); at least one of the three} take apart every container of the kinds asked for, at every level of nesting, as one undo step when one goes; layers stay; each object keeps the opacity of the groups and compound paths it was in, and a compound path's paths take its paint; objects with an opacity mask, compound shapes, Live Paint groups, graphs, dimensions, flares, Objects on Path, generated art, Shaper Groups, Image Trace objects, paths with Live Corners, blends, envelopes and other live objects stay whole, and the clipping path of a clipping group or layer that stays is left as it is, also when it is selected or named itself; from the selection or the document, locked and hidden objects, and objects on a locked artboard, stay whole; named by `ids`, locked and hidden ones are taken apart too (their objects become locked or hidden as they were), but not those on a locked artboard; the selection keeps what it held, each object taken apart replaced by what it left, locked and hidden objects left out → {scope (\"selection\", \"document\" or \"ids\"), ids (the objects selected), groups, clipGroups, compoundPaths (how many of each were released)}",
         has_doc,
         release_all
     )]
@@ -52,7 +53,7 @@ struct Release<'a> {
     kinds: Kinds,
     /// Locked and hidden objects are taken apart too.
     named: bool,
-    /// The containers on a locked artboard, which stay whole.
+    /// The artwork on a locked artboard, which stays whole.
     held: &'a HashSet<NodeId>,
     /// Groups, clipping groups and layers, and compound paths released.
     counts: [usize; 3],
@@ -84,17 +85,19 @@ fn live(n: &Node) -> bool {
         || is_live_paint(n)
 }
 
-/// The containers under `roots` that a run could take apart, into `out`.
-fn candidates(n: &Node, out: &mut Vec<NodeId>) {
-    match &n.kind {
-        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => {
-            if !n.is_layer() {
-                out.push(n.id);
-            }
-            children.iter().for_each(|c| candidates(c, out));
-        }
-        NodeKind::Path { path, .. } if path.subpaths.len() > 1 => out.push(n.id),
-        _ => {}
+/// The artwork under `n` is added to `out`.
+fn candidates(n: &Node, clips: bool, out: &mut Vec<NodeId>) {
+    let candidate = match &n.kind {
+        NodeKind::Layer { .. } => false,
+        NodeKind::Group { .. } | NodeKind::Compound { .. } => true,
+        NodeKind::Path { path, .. } => clips || path.subpaths.len() > 1,
+        _ => clips,
+    };
+    if candidate {
+        out.push(n.id);
+    }
+    if let Some(children) = n.children() {
+        children.iter().for_each(|c| candidates(c, clips, out));
     }
 }
 
@@ -109,7 +112,7 @@ impl Release<'_> {
     }
 
     /// `n` with the containers in it released, into `out`; `member` counts what a container left.
-    fn node(&mut self, d: &mut Document, n: Node, member: bool, out: &mut Vec<Node>) -> Result<()> {
+    fn node(&mut self, d: &mut Document, n: Arc<Node>, member: bool, out: &mut Vec<Arc<Node>>) -> Result<()> {
         if self.keeps(&n) {
             if member {
                 self.made(1)?;
@@ -129,7 +132,7 @@ impl Release<'_> {
             }
             NodeKind::Path { path, clipping: false, guide: false, .. } if self.kinds.compounds && path.subpaths.len() > 1 => {
                 self.counts[2] += 1;
-                self.split(d, n, out)
+                self.split(d, (*n).clone(), out)
             }
             NodeKind::Group { .. } | NodeKind::Layer { .. } => self.keep(d, n, member, out),
             _ => {
@@ -145,7 +148,7 @@ impl Release<'_> {
     /// Group or compound path `n` replaced by its members, released in turn. Members take on the
     /// container's opacity, are hidden when it was hidden and locked when it was locked; a
     /// compound path's take its paint; a clipping group's clipping path becomes a plain path.
-    fn take_apart(&mut self, d: &mut Document, n: Node, clip: bool, compound: bool, out: &mut Vec<Node>) -> Result<()> {
+    fn take_apart(&mut self, d: &mut Document, n: Arc<Node>, clip: bool, compound: bool, out: &mut Vec<Arc<Node>>) -> Result<()> {
         let Some(children) = n.children() else { return Ok(()) };
         let mut parts = vec![];
         for (k, c) in children.iter().enumerate() {
@@ -165,7 +168,7 @@ impl Release<'_> {
             c.opacity *= n.opacity;
             c.visible &= n.visible;
             c.locked |= n.locked;
-            self.node(d, c, true, &mut parts)?;
+            self.node(d, Arc::new(c), true, &mut parts)?;
         }
         self.left.insert(n.id, parts.iter().map(|p| p.id).collect());
         out.extend(parts);
@@ -174,7 +177,7 @@ impl Release<'_> {
 
     /// Path `n` of several subpaths as one path per subpath with its paint, in the same stacking
     /// order; the first keeps its id.
-    fn split(&mut self, d: &mut Document, n: Node, out: &mut Vec<Node>) -> Result<()> {
+    fn split(&mut self, d: &mut Document, n: Node, out: &mut Vec<Arc<Node>>) -> Result<()> {
         let Some(path) = n.path_data() else { return Ok(()) };
         if self.made.saturating_add(path.subpaths.len()) > MAX_OBJECTS {
             return Err(EngineError::Other("Release All Containers: too many objects to release at once".into()));
@@ -189,7 +192,7 @@ impl Release<'_> {
             if let NodeKind::Path { path, live, .. } = &mut c.kind {
                 (*path, *live) = (PathData::single(sp.clone()), None);
             }
-            parts.push(c);
+            parts.push(Arc::new(c));
         }
         self.made(parts.len())?;
         self.left.insert(n.id, parts.iter().map(|p| p.id).collect());
@@ -200,44 +203,49 @@ impl Release<'_> {
     /// Group or layer `n` kept, with the containers in it released. A layer stops clipping when
     /// clipping groups are released; the clipping path of a group or layer that still clips is
     /// left as it is. Unchanged, `n` itself goes to `out`.
-    fn keep(&mut self, d: &mut Document, mut n: Node, member: bool, out: &mut Vec<Node>) -> Result<()> {
+    fn keep(&mut self, d: &mut Document, mut n: Arc<Node>, member: bool, out: &mut Vec<Arc<Node>>) -> Result<()> {
         if member {
             self.made(1)?;
         }
         let before = self.total();
         let mut clips = n.clips();
-        if clips && n.is_layer() && self.kinds.clips {
+        if clips && n.is_layer() && self.kinds.clips && !n.children().is_some_and(|children| children.iter().skip(1).any(|c| self.holds_art(c))) {
             self.counts[1] += 1;
+            let n = Arc::make_mut(&mut n);
             n.set_clips(false);
             clips = false;
             if let Some(first) = n.children_mut().and_then(|c| c.first_mut())
-                && let NodeKind::Path { clipping, .. } = &mut std::sync::Arc::make_mut(first).kind
+                && let NodeKind::Path { clipping, .. } = &mut Arc::make_mut(first).kind
             {
                 *clipping = false;
             }
         }
-        let Some(children) = n.children().cloned() else {
+        let Some(children) = n.children() else {
             out.push(n);
             return Ok(());
         };
         let mut kept = Vec::with_capacity(children.len());
-        for (k, c) in children.into_iter().enumerate() {
+        for (k, c) in children.iter().enumerate() {
             if clips && k == 0 {
                 if member {
                     self.made(1)?;
                 }
-                kept.push((*c).clone());
+                kept.push(Arc::clone(c));
             } else {
-                self.node(d, (*c).clone(), member, &mut kept)?;
+                self.node(d, Arc::clone(c), member, &mut kept)?;
             }
         }
         if self.total() != before
-            && let Some(ch) = n.children_mut()
+            && let Some(ch) = Arc::make_mut(&mut n).children_mut()
         {
-            *ch = kept.into_iter().map(std::sync::Arc::new).collect();
+            *ch = kept;
         }
         out.push(n);
         Ok(())
+    }
+
+    fn holds_art(&self, n: &Node) -> bool {
+        self.held.contains(&n.id) || n.children().is_some_and(|children| children.iter().any(|c| self.holds_art(c)))
     }
 
     /// Counts the objects made, refusing a run that makes too many.
@@ -291,11 +299,11 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let st = s.doc()?;
     let (mut d, mut sel) = ((*st.doc).clone(), st.selection.clone());
-    // The containers on a locked artboard, found while nothing is changed yet.
+    // The artwork on a locked artboard, found while nothing is changed yet.
     let held: HashSet<NodeId> = if d.artboards.iter().any(|a| a.locked) {
         let mut found = vec![];
         for n in roots.iter().filter_map(|id| d.node(*id)) {
-            candidates(n, &mut found);
+            candidates(n, kinds.clips, &mut found);
         }
         let locks = d.locked_artboards();
         found.into_iter().filter(|id| locks.holds_id(*id)).collect()
@@ -307,15 +315,17 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
     for id in roots {
         // A clipping path picked inside the clipping group or layer it clips stays as it is, as it
         // does when that group or layer is released in.
-        if clips_its_parent(&d, id) {
+        let protected =
+            d.ancestry(id).is_some_and(|chain| chain.iter().take(chain.len().saturating_sub(1)).filter_map(|id| d.node(*id)).any(|n| run.keeps(n)));
+        if clips_its_parent(&d, id) || protected {
             continue;
         }
-        let Some(n) = d.node(id).cloned() else { continue };
+        let Some(n) = d.node_arc(id).cloned() else { continue };
         let before = run.total();
         let mut out = vec![];
         run.node(&mut d, n, false, &mut out)?;
         if run.total() != before {
-            items.push((id, out));
+            items.push((id, out.into_iter().map(Arc::unwrap_or_clone).collect()));
         }
     }
     let [groups, clips, compounds] = run.counts;
@@ -334,7 +344,11 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
         let editable = d.editable();
         ids.retain(|id| editable(*id));
     }
-    sel.set(ids.iter().copied());
+    let kept: HashSet<NodeId> = ids.iter().copied().collect();
+    let removed: Vec<NodeId> = sel.objects.iter().copied().filter(|id| run.left.contains_key(id) || !kept.contains(id)).collect();
+    sel.remove_all(removed);
+    let mut seen = HashSet::new();
+    sel.objects = ids.into_iter().filter(|id| seen.insert(*id)).collect();
     sel.prune(&d);
     let ids: Vec<u64> = sel.objects.iter().map(|i| i.0).collect();
     s.edit("Release All Containers", |doc, selection| {

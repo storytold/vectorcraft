@@ -133,7 +133,7 @@ fn release_all_counts_each_object_left_once() {
     let held = std::collections::HashSet::new();
     for clips in [true, false] {
         let mut d = (*s.doc().unwrap().doc).clone();
-        let n = d.node(outer).unwrap().clone();
+        let n = d.node_arc(outer).unwrap().clone();
         let mut run = super::Release {
             kinds: super::Kinds { groups: true, clips, compounds: true },
             named: false,
@@ -378,6 +378,118 @@ fn release_all_leaves_a_picked_clipping_path_of_a_clipping_group_that_stays() {
     let d = &s.doc().unwrap().doc;
     assert_eq!(d.parent_of(clip), Some(masked));
     assert!(matches!(d.node(clip).unwrap().kind, NodeKind::Compound { .. }));
+}
+
+#[test]
+fn release_all_keeps_a_directly_named_descendant_of_a_live_object() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0);
+    let inner = group(&mut s, &[a]);
+    let sources = group(&mut s, &[inner]);
+    change(&mut s, sources, |n| n.name = Some("Live Paint Sources".into()));
+    let live = group(&mut s, &[sources]);
+    change(&mut s, live, |n| n.name = Some("Live Paint Group".into()));
+    change(&mut s, sources, |n| n.visible = false);
+    assert!(vectorcraft_tools::builder::is_live_paint(&node(&s, live).unwrap()));
+    let steps = undo_steps(&s);
+    for id in [sources, inner] {
+        let r = s.execute(C, &json!({"ids": [id.0]})).unwrap();
+        assert_eq!((counts(&r), undo_steps(&s)), ((0, 0, 0), steps));
+        assert!(vectorcraft_tools::builder::is_live_paint(&node(&s, live).unwrap()));
+        assert_eq!(s.doc().unwrap().doc.parent_of(inner), Some(sources));
+        assert_eq!(s.doc().unwrap().doc.parent_of(a), Some(inner));
+    }
+}
+
+#[test]
+fn release_all_keeps_a_layer_mask_over_locked_artboard_artwork() {
+    for named in [false, true] {
+        let mut s = session();
+        let mask = rect(&mut s, 0.0, 0.0);
+        let art = rect(&mut s, 10.0, 10.0);
+        let outside = rect(&mut s, 500.0, 10.0);
+        let g = group(&mut s, &[outside]);
+        let layer_id = s.doc().unwrap().doc.layers[0].id;
+        change(&mut s, layer_id, |n| n.set_clips(true));
+        change(&mut s, mask, |n| {
+            if let NodeKind::Path { clipping, .. } = &mut n.kind {
+                *clipping = true;
+            }
+        });
+        select(&mut s, &[]);
+        s.edit("Lock Artboard", |d, _| {
+            d.artboards[0].locked = true;
+            Ok(())
+        })
+        .unwrap();
+        let p = if named { json!({"ids": [layer_id.0]}) } else { json!({"scope": "document"}) };
+        let r = s.execute(C, &p).unwrap();
+        assert_eq!(counts(&r), (1, 0, 0), "{p}: {r}");
+        assert!(node(&s, layer_id).unwrap().clips());
+        assert!(matches!(node(&s, mask).unwrap().kind, NodeKind::Path { clipping: true, .. }));
+        assert_eq!(layer(&s, 0), [mask, art, outside]);
+        assert!(node(&s, g).is_none());
+    }
+}
+
+#[test]
+fn release_all_reuses_unchanged_siblings_when_rebuilding_a_layer() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0);
+    let b = rect(&mut s, 40.0, 10.0);
+    let g = group(&mut s, &[b]);
+    let original = s.doc().unwrap().doc.node_arc(a).unwrap().clone();
+    let r = s.execute(C, &json!({"scope": "document"})).unwrap();
+    assert_eq!(counts(&r), (1, 0, 0));
+    assert!(node(&s, g).is_none());
+    assert!(std::sync::Arc::ptr_eq(&original, s.doc().unwrap().doc.node_arc(a).unwrap()));
+}
+
+#[test]
+fn release_all_keeps_selection_details_for_untouched_artwork() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0);
+    let b = rect(&mut s, 40.0, 10.0);
+    let c = rect(&mut s, 70.0, 10.0);
+    let g = group(&mut s, &[c]);
+    s.execute("guide.add", &json!({"vertical": true, "pos": 150})).unwrap();
+    let guide = s.doc().unwrap().doc.ruler_guides()[0].id.unwrap();
+    s.select(|_, sel| {
+        sel.set([a, b, g]);
+        sel.anchors.insert(a, [(0, 0), (0, 2)].into_iter().collect());
+        sel.anchors.insert(b, [(0, 0), (0, 1)].into_iter().collect());
+        sel.segments.insert(b, [(0, 0)].into_iter().collect());
+        sel.guides.push(guide);
+        sel.key_anchor = Some((a, (0, 0)));
+    })
+    .unwrap();
+    let before = s.doc().unwrap().selection.clone();
+    let r = s.execute(C, &json!({"scope": "document"})).unwrap();
+    assert_eq!(counts(&r), (1, 0, 0));
+    let after = &s.doc().unwrap().selection;
+    assert_eq!(after.objects, [a, b, c]);
+    assert_eq!(after.anchors, before.anchors);
+    assert_eq!(after.segments, before.segments);
+    assert_eq!(after.guides, before.guides);
+    assert_eq!(after.key_anchor, before.key_anchor);
+    assert!(!after.objects.contains(&g));
+    change(&mut s, c, |n| {
+        if let NodeKind::Path { path, live, .. } = &mut n.kind {
+            path.subpaths.push(path.subpaths[0].clone());
+            *live = None;
+        }
+    });
+    s.select(|_, sel| {
+        sel.anchors.insert(c, [(0, 0), (0, 1)].into_iter().collect());
+        sel.segments.insert(c, [(0, 0)].into_iter().collect());
+    })
+    .unwrap();
+    let r = s.execute(C, &json!({"ids": [c.0]})).unwrap();
+    assert_eq!(counts(&r), (0, 0, 1));
+    let after = &s.doc().unwrap().selection;
+    assert_eq!(after.anchors, before.anchors);
+    assert_eq!(after.segments, before.segments);
+    assert_eq!(after.guides, before.guides);
 }
 
 #[test]
