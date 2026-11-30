@@ -19,6 +19,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
         super::super::edit::settle_interaction(s)?;
+        s.plugin_events_batch_settled();
     }
     let saved = (s.paint.clone(), s.fill_active, s.draw_mode, s.draw_inside, s.clipboard.clone(), s.untitled_counter, s.explicit_undo_group.clone());
     // The documents as they are now, whole: what a failed step brings back. Their art, history,

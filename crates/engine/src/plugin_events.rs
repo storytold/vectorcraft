@@ -61,8 +61,15 @@ struct Seen {
 /// ([`Plugin::serial`]), so a module removed and installed again is another recipient.
 type Recipient = (String, String, u64);
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static RECIPIENT_IDENTITIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The recipient `p` is.
 fn recipient(p: &Plugin) -> Recipient {
+    #[cfg(test)]
+    RECIPIENT_IDENTITIES.with(|count| count.set(count.get() + 1));
     (p.id().to_string(), p.hash().to_string(), p.serial())
 }
 
@@ -82,6 +89,7 @@ struct Pending {
 
 impl Pending {
     /// Whether this event is for `r`.
+    #[cfg(test)]
     fn is_for(&self, r: &Recipient) -> bool {
         self.to.iter().any(|(x, _)| x == r)
     }
@@ -342,6 +350,9 @@ impl Session {
     /// installed now, so a module removed and installed again is not given it. Nothing is compared
     /// while an interaction is open, nor when no plug-in reacts to events.
     fn check_plugin_events(&mut self, interaction_ended: bool) {
+        if self.script_in_run {
+            return;
+        }
         let subs = self.plugin_events.subscribers();
         if subs.is_empty() {
             self.plugin_events.seen.clear();
@@ -411,7 +422,7 @@ impl Session {
         {
             return false;
         }
-        let subs = self.plugin_events.subscribers();
+        let subs: HashMap<Recipient, Arc<Plugin>> = self.plugin_events.subscribers().into_iter().map(|p| (recipient(&p), p)).collect();
         self.plugin_events.dispatching = true;
         // The commands a handler calls run nested, never journaled; a panic in one leaves the depth
         // as it was found.
@@ -432,23 +443,27 @@ impl Session {
             if !p.event.outlives_document() && !self.docs.iter().any(|d| d.uid == p.document) {
                 continue;
             }
-            let recipients = p.to.clone();
-            for (r, _) in recipients {
-                let Some(plugin) = subs.iter().find(|s| recipient(s) == r && s.manifest().reacts_to(p.event)) else { continue };
+            let mut served = 0;
+            for (i, (r, _)) in p.to.iter().enumerate() {
+                let Some(plugin) = subs.get(r).filter(|s| s.manifest().reacts_to(p.event)) else {
+                    served = i + 1;
+                    continue;
+                };
                 if self.plugin_events.failures_of(plugin).disabled {
-                    p.to.retain(|(to, _)| *to != r);
+                    served = i + 1;
                     continue;
                 }
                 if budget == 0 {
                     break;
                 }
                 self.run_handler(plugin, &p);
-                p.to.retain(|(to, _)| *to != r);
+                served = i + 1;
                 budget -= 1;
                 if self.plugin_event_frames {
                     self.plugin_events.frame_handlers += 1;
                 }
             }
+            p.to.drain(..served);
             if !p.to.is_empty() {
                 held.push_back(p);
             }
@@ -465,7 +480,7 @@ impl Session {
         self.plugin_events.pending.iter().any(|p| {
             !p.by_script
                 && (p.event.outlives_document() || self.docs.iter().any(|d| d.uid == p.document))
-                && subs.iter().any(|plugin| p.is_for(&recipient(plugin)) && !self.plugin_event_status(plugin).0)
+                && p.to.iter().any(|(r, _)| subs.get(r).is_some_and(|plugin| !self.plugin_event_status(plugin).0))
         })
     }
 
@@ -569,6 +584,12 @@ impl Session {
     pub(crate) fn plugins_changed_for_events(&mut self) {
         if !self.plugin_events.dispatching {
             self.check_plugin_events(false);
+        }
+    }
+
+    pub(crate) fn plugin_events_batch_settled(&mut self) {
+        if !self.plugin_events.dispatching && self.batch_stash.is_none() {
+            self.check_plugin_events(true);
         }
     }
 

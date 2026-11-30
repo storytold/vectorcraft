@@ -300,6 +300,79 @@ fn coalesced_changes_serve_waiting_recipients_before_readded_recipients() {
 }
 
 #[test]
+fn delivery_indexes_subscribers_and_preserves_pending_recipient_order() {
+    use vectorcraft_plugins::events::Event;
+    let mut s = local_session();
+    let ids: Vec<String> = (0..32).map(|i| format!("test.events.indexed_{i}")).collect();
+    for id in &ids {
+        subscribe(&mut s, id, r#"["document.saved"]"#, tpl::LOG_EVENT);
+    }
+    let doc = s.doc().unwrap().uid;
+    s.note_plugin_event(Event::DocumentSaved, doc);
+    s.plugin_events.test_subscribers.as_mut().unwrap().reverse();
+    crate::plugin_events::RECIPIENT_IDENTITIES.with(|count| count.set(0));
+    assert!(!s.deliver_plugin_events());
+    let identities = crate::plugin_events::RECIPIENT_IDENTITIES.with(|count| count.get());
+    let delivered: Vec<_> = s.take_plugin_event_notices().into_iter().map(|n| n.plugin).collect();
+    assert_eq!(delivered, ids);
+    assert!(identities <= ids.len() * 8, "{identities} recipient identities for {} subscribers", ids.len());
+}
+
+#[test]
+fn a_subscriber_loaded_during_a_drag_receives_the_batch_changes() {
+    let id = "test.events.batch_drag_baseline";
+    for frames in [false, true] {
+        let mut s = local_session();
+        s.plugin_event_frames = frames;
+        s.begin_interaction("Add layer").unwrap();
+        s.preview("layer.new", &json!({"name": "Drag preview"})).unwrap();
+        subscribe(&mut s, id, r#"["layer.changed"]"#, tpl::LOG_EVENT);
+        assert!(!s.deliver_plugin_events());
+        assert!(given(&mut s, id).is_empty());
+        run(&mut s, "command.batch", json!({"commands": [{"command": "layer.new", "params": {"name": "Batch layer"}}]}));
+        s.deliver_plugin_events();
+        let got = given(&mut s, id);
+        assert_eq!(types(&got), ["layer.changed"]);
+        assert!(got[0]["reasons"].as_array().unwrap().contains(&json!("added")));
+        s.deliver_plugin_events();
+        assert!(given(&mut s, id).is_empty());
+    }
+}
+
+#[test]
+fn script_batches_compare_layers_only_after_the_script_commits() {
+    let id = "test.events.script_batch_layers";
+    for frames in [false, true] {
+        for kept in [false, true] {
+            let mut s = local_session();
+            subscribe(&mut s, id, r#"["layer.changed"]"#, tpl::LOG_EVENT);
+            s.plugin_event_frames = frames;
+            let before = s.doc().unwrap().doc.layers.len();
+            let ending = if kept { "" } else { "throw new Error('stop');" };
+            let source = format!("vc.run('command.batch', {{commands: [{{command: 'layer.new', params: {{name: 'Script layer'}}}}]}}); {ending}");
+            let result = s.execute("script.run", &json!({"source": source, "name": "batch.js"}));
+            assert_eq!(result.is_ok(), kept, "{result:?}");
+            if !kept {
+                assert_eq!(s.doc().unwrap().doc.layers.len(), before, "the failed script's layer was rolled back");
+            }
+            s.deliver_plugin_events();
+            let got = given(&mut s, id);
+            if kept {
+                assert_eq!(types(&got), ["layer.changed"]);
+                assert!(got[0]["reasons"].as_array().unwrap().contains(&json!("added")));
+            } else {
+                assert!(got.is_empty(), "the script's layer was rolled back: {got:?}");
+            }
+            run(&mut s, "layer.new", json!({"name": "Committed"}));
+            s.deliver_plugin_events();
+            let got = given(&mut s, id);
+            assert_eq!(types(&got), ["layer.changed"]);
+            assert!(got[0]["reasons"].as_array().unwrap().contains(&json!("added")));
+        }
+    }
+}
+
+#[test]
 fn a_failed_batch_drops_layer_changes_from_a_settled_interaction() {
     let id = "test.events.rolled_back_layer";
     for frames in [false, true] {
