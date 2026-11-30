@@ -3008,8 +3008,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     application.push(("textFonts".into(), text::app_text_fonts(l), MemberInfo { collection: true, ..typed("TextFonts") }));
     application.push(later(l, "Application", "beep"));
-    application.extend(super::actions::app_members(l));
     application.extend(save_open::application_members(l));
+    application.extend(super::actions::app_members(l));
     let preset = {
         let l = link.clone();
         let f: HostFunction = Rc::new(move |_: Vec<Data>| {
@@ -3086,8 +3086,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     document.extend(defaults::document_members(l));
     document.extend(text::styles::doc_members(l));
-    document
-        .extend(["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer", "close"].into_iter().map(|m| later(l, "Document", m)));
+    document.extend(["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer"].into_iter().map(|m| later(l, "Document", m)));
     document.extend(save_open::document_members(l));
     document.extend(images::document_members(l));
     document.extend(variables::document_members(l));

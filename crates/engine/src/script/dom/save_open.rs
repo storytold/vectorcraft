@@ -1,5 +1,6 @@
 //! Saving, exporting and opening documents in the script object model: `Document.saveAs`,
-//! `Document.exportFile`, `app.open` and `app.userInteractionLevel`, with the option classes the
+//! `Document.exportFile`, `Document.fullName`, `Document.path`, `Document.saved`,
+//! `Document.close`, `app.open` and `app.userInteractionLevel`, with the option classes the
 //! help pages <https://ai-scripting.docsforadobe.dev/jsobjref/Document/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/Application/>,
 //! <https://ai-scripting.docsforadobe.dev/jsobjref/IllustratorSaveOptions/>,
@@ -27,10 +28,34 @@
 //!   and when one of those files may not be written, none of them is.
 //! - An option the classes here map is applied; a listed option that is not mapped is accepted at
 //!   the default its help page gives and throws an error that says it is not available yet at any
-//!   other value; a property the help pages do not list is left out. With `pDFPreset` named, a
-//!   `PDFSaveOptions` option still at a new object's default keeps the preset's value.
+//!   other value; a property the help pages do not list throws an error that names it, unless it is
+//!   `undefined`. With `pDFPreset` named, a `PDFSaveOptions` option still at a new object's default
+//!   keeps the preset's value. A `pDFPreset` in square brackets names the built-in preset of the
+//!   name inside them; the default preset's name and `[PDF/X-4:2008]` name VectorCraft Default and
+//!   PDF/X-4:2010.
+//! - `artboardRange` is a string, or a number read as `String(number)`. With
+//!   `saveMultipleArtboards` true, a `.ai` save also writes each artboard of the range (all when it
+//!   is empty) to a file of its own, `<name>-<artboard name>.ai`. An EPS save of a range of two or
+//!   more artboards writes the file at the path and `<name>_<artboard name>.eps` for each of them, and an EPS
+//!   save of one artboard writes only the file at the path, holding that artboard. Without
+//!   `saveMultipleArtboards` the range is not used, but a value that is not written as a range of
+//!   artboard numbers throws.
+//! - `Document.path` is a `Folder` for the folder of the document's file. A document that has no
+//!   file has a `fullName` of a `File` for its name in `Folder.current` and a `path` of `""`.
+//!   `fullName` and `path` of a document whose file the automation read roots do not allow throw
+//!   `Script file access denied`. Changing `Document.saved` runs `document.setSaved`.
+//!   Assigning its current value runs no command.
+//! - `Document.close` with unsaved changes closes without them with
+//!   `SaveOptions.DONOTSAVECHANGES`, and saves them to the document's file first with
+//!   `SaveOptions.SAVECHANGES`, which throws for a document that has no file (a converted or
+//!   recovered one included). `SaveOptions.PROMPTTOSAVECHANGES`, the default, throws, since a
+//!   script cannot show the prompt.
 //! - `app.open(file, documentColorSpace?, options?)` takes `options` as a `PDFFileOptions` record:
-//!   an object with `pageToOpen` and `pDFCropToBox`, used for that call only.
+//!   an object with `pageToOpen` and `pDFCropToBox`, used for that call only. Any other property
+//!   but `typename` and `parent` throws the same error, unless it is `undefined`.
+//!   Page and crop options require PDF content, including PDF-compatible `.ai` and `.ait` files.
+//!   Built-in file reads by script commands reject files over 8 MiB and cap the read at 8 MiB plus one byte.
+//! - Optional arguments use defaults when omitted or `undefined`; explicit `null` throws a type error.
 //! - `app.userInteractionLevel` starts at `UserInteractionLevel.DISPLAYALERTS` in each run. The
 //!   commands a script runs never show a dialog, so the level does not change what they do, and it
 //!   never allows a file the script's grants do not.
@@ -42,8 +67,8 @@ use serde_json::{Map, Value, json};
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
 
 use super::{
-    Answer, Described, Host, Link, MAX_TEXT_BYTES, NO_ACTIVE_DOCUMENT, arg, boolean, command_value, current, doc_ref, given, method, named, num,
-    on_doc, property, returns, text, this_doc, typed, whole,
+    Answer, Described, Host, Link, MAX_TEXT_BYTES, NO_ACTIVE_DOCUMENT, arg, boolean, class, command, current, doc_ref, get, given, method, named,
+    num, on_doc, property, returns, text, this_doc, typed, whole,
 };
 
 /// The most a scale factor of an export takes, in percent.
@@ -84,8 +109,8 @@ pub(super) const ENUMS: &[(&str, &[&str])] = &[
     ("EPSPostScriptLevelEnum", &["LEVEL2", "LEVEL3"]),
     ("PDFOverprint", &["DISCARDPDFOVERPRINT", "PRESERVEPDFOVERPRINT"]),
     ("UserInteractionLevel", &["DISPLAYALERTS", "DONTDISPLAYALERTS"]),
-    // The enumerations of the option defaults ([`Default::Member`]), with the members
-    // https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/ lists.
+    ("SaveOptions", &["DONOTSAVECHANGES", "PROMPTTOSAVECHANGES", "SAVECHANGES"]),
+    // The enumerations of the options that keep their defaults (`Default::Member`).
     ("OutputFlattening", &["PRESERVEAPPEARANCE", "PRESERVEPATHS"]),
     (
         "CompressionQuality",
@@ -112,9 +137,9 @@ pub(super) const ENUMS: &[(&str, &[&str])] = &[
             "JPEGMAXIMUM",
             "JPEGMEDIUM",
             "JPEGMINIMUM",
+            "None",
             "ZIP4BIT",
             "ZIP8BIT",
-            "None",
         ],
     ),
     ("ColorConversion", &["COLORCONVERSIONREPURPOSE", "COLORCONVERSIONTODEST", "None"]),
@@ -129,11 +154,10 @@ pub(super) const ENUMS: &[(&str, &[&str])] = &[
             "None",
         ],
     ),
-    ("DownsampleMethod", &["AVERAGEDOWNSAMPLE", "BICUBICDOWNSAMPLE", "NODOWNSAMPLE", "SUBSAMPLE"]),
     ("ColorProfile", &["INCLUDEALLPROFILE", "INCLUDEDESTPROFILE", "INCLUDERGBPROFILE", "LEAVEPROFILEUNCHANGED", "None"]),
+    ("DownsampleMethod", &["AVERAGEDOWNSAMPLE", "BICUBICDOWNSAMPLE", "NODOWNSAMPLE", "SUBSAMPLE"]),
     ("MonochromeCompression", &["CCIT3", "CCIT4", "MONOZIP", "None", "RUNLENGTH"]),
     ("PageMarksTypes", &["Japanese", "Roman"]),
-    ("PDFPrintAllowedEnum", &["PRINT128HIGHRESOLUTION", "PRINT128LOWRESOLUTION", "PRINT128NONE", "PRINT40HIGHRESOLUTION", "PRINT40NONE"]),
     (
         "PDFChangesAllowedEnum",
         &[
@@ -148,13 +172,14 @@ pub(super) const ENUMS: &[(&str, &[&str])] = &[
             "CHANGE40PAGELAYOUT",
         ],
     ),
-    ("PDFXStandard", &["PDFX1A2001", "PDFX1A2003", "PDFX32002", "PDFX32003", "PDFX42007", "PDFXNONE"]),
+    ("PDFPrintAllowedEnum", &["PRINT128HIGHRESOLUTION", "PRINT128LOWRESOLUTION", "PRINT128NONE", "PRINT40HIGHRESOLUTION", "PRINT40NONE"]),
     ("PDFTrimMarkWeight", &["TRIMMARKWEIGHT0125", "TRIMMARKWEIGHT025", "TRIMMARKWEIGHT05"]),
-    ("SVGCSSPropertyLocation", &["ENTITIES", "STYLEATTRIBUTES", "PRESENTATIONATTRIBUTES", "STYLEELEMENTS"]),
-    ("SVGDocumentEncoding", &["ASCII", "UTF8", "UTF16"]),
+    ("PDFXStandard", &["PDFX1A2001", "PDFX1A2003", "PDFX32002", "PDFX32003", "PDFX42007", "PDFXNONE"]),
+    ("SVGCSSPropertyLocation", &["ENTITIES", "PRESENTATIONATTRIBUTES", "STYLEATTRIBUTES", "STYLEELEMENTS"]),
+    ("SVGDocumentEncoding", &["ASCII", "UTF16", "UTF8"]),
     ("SVGDTDVersion", &["SVG1_0", "SVG1_1", "SVGBASIC1_1", "SVGTINY1_1", "SVGTINY1_1PLUS", "SVGTINY1_2"]),
-    ("SVGFontSubsetting", &["ALLGLYPHS", "GLYPHSUSEDPLUSENGLISH", "COMMONENGLISH", "GLYPHSUSEDPLUSROMAN", "COMMONROMAN", "GLYPHSUSED", "None"]),
-    ("SVGFontType", &["CEFFONT", "SVGFONT", "OUTLINEFONT"]),
+    ("SVGFontSubsetting", &["ALLGLYPHS", "COMMONENGLISH", "COMMONROMAN", "GLYPHSUSED", "GLYPHSUSEDPLUSENGLISH", "GLYPHSUSEDPLUSROMAN", "None"]),
+    ("SVGFontType", &["CEFFONT", "OUTLINEFONT", "SVGFONT"]),
 ];
 
 const DISPLAY: &str = "UserInteractionLevel.DISPLAYALERTS";
@@ -169,10 +194,10 @@ enum Default {
     /// An enumerated value, by its enumeration and member (`("DownsampleMethod", "NODOWNSAMPLE")` for
     /// `DownsampleMethod.NODOWNSAMPLE`).
     Member(&'static str, &'static str),
-    /// White as an `RGBColor`: red, green and blue each 255.
-    White,
     /// The help page gives no default: any value throws.
     Unset,
+    /// White as an `RGBColor`: red, green and blue each 255.
+    White,
 }
 
 impl Default {
@@ -209,6 +234,11 @@ fn not_available(class: &str, name: &str) -> HostError {
     HostError::Error(format!("{class}.{name} is not available yet"))
 }
 
+/// The error a property that the help page of `class` does not list throws.
+fn not_an_option(class: &str, name: &str) -> HostError {
+    HostError::Error(format!("{class} has no option {name}"))
+}
+
 fn whole_in(d: &Data, what: &str, lo: u64, hi: u64) -> std::result::Result<u64, HostError> {
     match d {
         Data::Number(n) => {
@@ -236,9 +266,17 @@ fn compatibility(class: &str, d: &Data) -> std::result::Result<(), HostError> {
     }
 }
 
-/// An artboard range: a string, given to the command as `range` unless it is empty.
+/// An artboard range: a string, or a whole number from 1 read as `String(number)` reads it, given to
+/// the command as `range` unless it is empty. Any other number throws.
 fn range(d: &Data, what: &str, p: &mut Map<String, Value>) -> std::result::Result<(), HostError> {
-    let Data::String(s) = d else { return Err(HostError::Type(format!("{what} must be a string"))) };
+    let s = match d {
+        Data::String(s) => s.clone(),
+        Data::Number(n) => {
+            whole(*n).filter(|n| *n >= 1).ok_or_else(|| HostError::Range(format!("{what} must be a whole number from 1 or a range")))?;
+            vectorcraft_js::number_to_string(*n)
+        }
+        _ => return Err(HostError::Type(format!("{what} must be a string or a number"))),
+    };
     if s.len() > MAX_TEXT_BYTES {
         return Err(HostError::Range(format!("{what} is too long")));
     }
@@ -260,17 +298,78 @@ fn ai_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Resu
             compatibility("IllustratorSaveOptions", d)?;
             None
         }
+        "artboardRange" | "saveMultipleArtboards" => return artboards_map("IllustratorSaveOptions", name, d, p),
         _ => return Ok(false),
     };
     Ok(true)
 }
 
+/// `artboardRange` and `saveMultipleArtboards` of a `.ai` or EPS save, as `range` and
+/// [`MULTIPLE`] until [`artboard_files`] reads them together.
+fn artboards_map(class: &str, name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Result<bool, HostError> {
+    let what = format!("{class}.{name}");
+    if name == "artboardRange" {
+        range(d, &what, p)?;
+    } else {
+        p.insert(MULTIPLE.into(), json!(boolean(d, &what)?));
+    }
+    Ok(true)
+}
+
+/// The key [`artboards_map`] keeps `saveMultipleArtboards` under.
+const MULTIPLE: &str = "_multiple";
+
+/// The params of a `.ai` (`format` `ai`) or EPS save for `saveMultipleArtboards` and
+/// `artboardRange`: with `saveMultipleArtboards` true, the range (all when it is empty) goes to
+/// `separateArtboards` of a `.ai` save or `useArtboards` of an EPS save, which write the artboards'
+/// files; otherwise the range is not used, as the help pages say, but one that is not written as a
+/// range ([`written_as_range`]) still throws.
+fn artboard_files(format: &str, q: &mut Map<String, Value>) -> std::result::Result<(), HostError> {
+    let multiple = q.remove(MULTIPLE).and_then(|v| v.as_bool()).unwrap_or(false);
+    if !multiple {
+        if let Some(Value::String(r)) = q.remove("range")
+            && !r.trim().eq_ignore_ascii_case("all")
+            && !written_as_range(&r)
+        {
+            return Err(HostError::Range(format!("artboardRange `{r}` is not a range of artboard numbers")));
+        }
+    } else if format == "ai" {
+        q.insert("separateArtboards".into(), json!(true));
+    } else {
+        q.insert("useArtboards".into(), json!(true));
+    }
+    Ok(())
+}
+
+/// Whether `r` is written as an artboard range, whatever artboards a document has: one or more
+/// parts separated by commas, each a number from 1, or two of them joined by `-` or `–` with either one left out
+/// and the first no greater than the second.
+fn written_as_range(r: &str) -> bool {
+    // A number of digits alone, from 1; past `u64` it counts as the largest.
+    let num = |t: &str| -> Option<Option<u64>> {
+        let t = t.trim();
+        if t.is_empty() {
+            return Some(None);
+        }
+        let n = t.bytes().all(|b| b.is_ascii_digit()).then(|| t.parse::<u64>().unwrap_or(u64::MAX))?;
+        (n >= 1).then_some(Some(n))
+    };
+    let mut parts = r.split(',').map(str::trim).filter(|p| !p.is_empty()).peekable();
+    parts.peek().is_some()
+        && parts.all(|part| match part.replace('\u{2013}', "-").split_once('-') {
+            Some((a, b)) => match (num(a), num(b)) {
+                (Some(Some(a)), Some(Some(b))) => a <= b,
+                (Some(a), Some(b)) => a.is_some() || b.is_some(),
+                _ => false,
+            },
+            None => matches!(num(part), Some(Some(_))),
+        })
+}
+
 const AI_KEPT: &[(&str, Default)] = &[
-    ("artboardRange", Default::Text("")),
     ("embedLinkedFiles", Default::Bool(false)),
     ("flattenOutput", Default::Member("OutputFlattening", "PRESERVEAPPEARANCE")),
     ("fontSubsetThreshold", Default::Num(100.0)),
-    ("saveMultipleArtboards", Default::Bool(false)),
 ];
 
 fn ai_starts() -> Vec<(&'static str, Data)> {
@@ -307,18 +406,17 @@ fn eps_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Res
             p.insert("overprints".into(), json!(if keep { "preserve" } else { "discard" }));
         }
         "compatibility" => compatibility("EPSSaveOptions", d)?,
+        "artboardRange" | "saveMultipleArtboards" => return artboards_map("EPSSaveOptions", name, d, p),
         _ => return Ok(false),
     }
     Ok(true)
 }
 
 const EPS_KEPT: &[(&str, Default)] = &[
-    ("artboardRange", Default::Text("")),
     ("compatibleGradientPrinting", Default::Bool(false)),
     ("embedAllFonts", Default::Bool(false)),
     ("embedLinkedFiles", Default::Unset),
     ("flattenOuput", Default::Unset),
-    ("saveMultipleArtboards", Default::Bool(false)),
 ];
 
 fn eps_starts() -> Vec<(&'static str, Data)> {
@@ -600,7 +698,7 @@ fn options_params(class: &OptionClass, d: &Data) -> std::result::Result<Map<Stri
         match class.kept.iter().find(|(n, _)| n == k) {
             Some((_, default)) if default.matches(v) => {}
             Some(_) => return Err(not_available(class.name, k)),
-            None => {}
+            None => return Err(not_an_option(class.name, k)),
         }
     }
     Ok(p)
@@ -644,9 +742,44 @@ fn exactly<T>(h: &Host, f: impl FnOnce() -> Result<T, HostError>) -> Result<T, H
     r
 }
 
-/// The path to give a command for the real path `real`.
-fn plain(real: std::path::PathBuf) -> String {
-    crate::cmd::findfiles::plain(real).to_string_lossy().into_owned()
+/// Runs command `id` with `p` and writes each warning it gives to the console after `method`'s
+/// name, as `app.documents.addDocument` does: what a save or an export leaves out of its file, or
+/// a linked image an open could not read. → the command's answer.
+fn warned(h: &Host, method: &str, id: &str, p: &Value) -> Answer {
+    let (answer, value) = super::super::command_value(h, id, p)?;
+    for w in value.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        super::super::each_line(&format!("{method}: {w}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
+    }
+    Ok(answer)
+}
+
+/// The path to give a command for the real path `real`, or an error when it is not valid UTF-8.
+fn plain(real: std::path::PathBuf) -> std::result::Result<String, HostError> {
+    crate::cmd::findfiles::plain(real).into_os_string().into_string().map_err(|_| HostError::Error("Script file path is not valid UTF-8".into()))
+}
+
+/// The built-in preset names scripts use that VectorCraft's built-in presets name otherwise, and the
+/// preset each one names here (`Default` is VectorCraft's default preset, as
+/// [`vectorcraft_pdf::builtin_preset`] reads it).
+const PRESET_ALIASES: &[(&str, &str)] = &[
+    ("Illustrator Default", "Default"), // brand-ok: the preset name scripts use
+    ("PDF/X-4:2008", "PDF/X-4:2010"),
+];
+
+/// A `pDFPreset` in square brackets (`[Smallest File Size]`) names the built-in preset of the name
+/// inside the brackets, or the one [`PRESET_ALIASES`] gives for it. A preset the name already
+/// names, a saved preset called `[Name]` included, is left as it is, and any other name is left for
+/// the save to refuse.
+fn builtin_preset_name(h: &Host, q: &mut Map<String, Value>) {
+    let Some(name) = q.get("preset").and_then(Value::as_str) else { return };
+    let s = h.session.borrow();
+    if crate::cmd::fileio::pdf::find_preset(name, &s.prefs.pdf_presets).is_some() {
+        return;
+    }
+    let Some(inside) = name.trim().strip_prefix('[').and_then(|n| n.strip_suffix(']')) else { return };
+    let inside = PRESET_ALIASES.iter().find(|(alias, _)| alias.eq_ignore_ascii_case(inside.trim())).map_or(inside, |(_, to)| to);
+    let Some(builtin) = vectorcraft_pdf::builtin_preset(inside, vectorcraft_pdf::APP) else { return };
+    q.insert("preset".into(), json!(builtin.name));
 }
 
 /// `document.saveAs(file, options?)`: `file.saveAs` on the document, in the format the options'
@@ -655,7 +788,7 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
     let doc = this_doc(h, a)?;
     let path = file_path(arg(a, 1), "saveAs")?;
     let mut p = Map::new();
-    let given_options = given(arg(a, 2)).filter(|d| !matches!(d, Data::Null));
+    let given_options = given(arg(a, 2));
     // Without options, a path ending in `.ai`, `.eps` or `.pdf` takes the defaults a new options
     // object of that format's class holds.
     let extension = path.rsplit(['/', '\\']).next().and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase());
@@ -665,26 +798,25 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
         let Some((class, format)) = SAVE_CLASSES.iter().find(|(c, _)| Some(c.name) == name) else {
             return Err(HostError::Type("saveAs options must be IllustratorSaveOptions, EPSSaveOptions or PDFSaveOptions".into()));
         };
-        let q = options_params(class, o)?;
+        let mut q = options_params(class, o)?;
+        if *format == "pdf" {
+            builtin_preset_name(h, &mut q);
+        } else {
+            artboard_files(format, &mut q)?;
+        }
         p.insert("format".into(), json!(format));
         if *format == "ai" {
             p.extend(q);
         } else if !q.is_empty() {
             p.insert("options".into(), Value::Object(q));
         }
-    } else if let Some(format) = crate::cmd::fileio::format_for_name(path) {
-        p.insert("format".into(), json!(format.id));
+    } else {
+        let format = crate::cmd::fileio::format_for_name(path).map_or_else(|| super::with_doc(h, doc, |_, st| st.format), |f| f.id);
+        p.insert("format".into(), json!(format));
     }
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
-    if given_options.is_none() && extension.as_deref().is_some_and(|e| !e.is_empty()) && crate::cmd::fileio::format_for_name(path).is_none() {
-        return Err(HostError::Error("saveAs needs a recognized file extension or format options".into()));
-    }
-    p.insert("path".into(), json!(plain(real)));
-    let (_, value) = exactly(h, || on_doc(h, doc.uid, false, |h| command_value(h, "file.saveAs", &Value::Object(p))))?;
-    // Each warning of the save (what the format leaves out) goes to the console.
-    for w in value.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-        super::super::each_line(&format!("saveAs: {w}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
-    }
+    p.insert("path".into(), json!(plain(real)?));
+    exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "saveAs", "file.saveAs", &Value::Object(p))))?;
     Ok(Data::Undefined)
 }
 
@@ -705,13 +837,14 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
     let path = file_path(arg(a, 1), "exportFile")?;
     let kind = export_kind(arg(a, 2))?;
     // Without options, an export takes the defaults a new options object of its class holds.
-    let mut p = match given(arg(a, 3)).filter(|d| !matches!(d, Data::Null)) {
+    let mut p = match given(arg(a, 3)) {
         None => match kind.options {
             Some(class) => options_params(class, &fresh(class))?,
             None => Map::new(),
         },
         Some(o) => match kind.options {
             Some(class) => options_params(class, o)?,
+            None if matches!(o, Data::Null) => return Err(HostError::Type("the options must be an object".into())),
             None => return Err(HostError::Error(format!("options for {} are not available yet", kind.format))),
         },
     };
@@ -737,11 +870,8 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
     }
     let named = with_extension(path, &kind, svgz);
     let real = h.disk.borrow().save_target(&named).map_err(|m| refused(m, &named))?;
-    p.insert("path".into(), json!(plain(real)));
-    let (_, value) = exactly(h, || on_doc(h, doc.uid, false, |h| command_value(h, "document.export", &Value::Object(p))))?;
-    for w in value.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-        super::super::each_line(&format!("exportFile: {w}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
-    }
+    p.insert("path".into(), json!(plain(real)?));
+    exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "exportFile", "document.export", &Value::Object(p))))?;
     Ok(Data::Undefined)
 }
 
@@ -750,16 +880,19 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
 fn app_open(h: &Host, a: &[Data]) -> Answer {
     let path = file_path(arg(a, 1), "open")?;
     let mut p = Map::new();
-    if let Some(d) = given(arg(a, 2)).filter(|d| !matches!(d, Data::Null)) {
+    if let Some(d) = given(arg(a, 2)) {
         let mode = if member(d, "DocumentColorSpace", &["CMYK", "RGB"], "documentColorSpace")? == "RGB" { "rgb" } else { "cmyk" };
         p.insert("colorMode".into(), json!(mode));
     }
-    if let Some(o) = given(arg(a, 3)).filter(|d| !matches!(d, Data::Null)) {
+    if let Some(o) = given(arg(a, 3)) {
         let Data::Object(items) = o else { return Err(HostError::Type("open's options must be a PDFFileOptions record".into())) };
         if typename(o).is_some_and(|t| t != "PDFFileOptions") {
             return Err(HostError::Type("open's options must be a PDFFileOptions record".into()));
         }
         for (k, v) in items {
+            if matches!(v, Data::Undefined) {
+                continue;
+            }
             match k.as_str() {
                 "pageToOpen" => {
                     p.insert("page".into(), json!(whole_in(v, "PDFFileOptions.pageToOpen", 1, 1_000_000)?));
@@ -776,16 +909,20 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
                     };
                     p.insert("cropTo".into(), json!(crop));
                 }
-                _ => {}
+                // The read-only members the help page lists.
+                "typename" | "parent" => {}
+                _ => return Err(not_an_option("PDFFileOptions", k)),
             }
         }
     }
-    let real = h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
-    p.insert("path".into(), json!(plain(real)));
-    let (r, value) = exactly(h, || command_value(h, "document.open", &Value::Object(p)))?;
-    for w in value.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-        super::super::each_line(&format!("open: {w}"), |line, cut| h.line(super::super::console::Entry::Log(line), cut));
+    if p.contains_key("cropTo") {
+        p.insert("editingData".into(), json!(false));
     }
+    // The command opens the given path; a real path that is not valid UTF-8 is still refused.
+    let real = h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
+    plain(real)?;
+    p.insert("path".into(), json!(plain(std::path::PathBuf::from(path))?));
+    let r = exactly(h, || warned(h, "open", "document.open", &Value::Object(p)))?;
     let index = match &r {
         Data::Object(items) => items.iter().find_map(|(k, v)| match (k.as_str(), v) {
             ("index", Data::Number(n)) => whole(*n).and_then(|i| usize::try_from(i).ok()),
@@ -796,6 +933,172 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
     let s = h.session.borrow();
     let st = index.and_then(|i| s.documents().get(i)).or_else(|| s.active()).ok_or_else(|| HostError::Error(NO_ACTIVE_DOCUMENT.into()))?;
     Ok(doc_ref(h, st.uid))
+}
+
+/// The document's file, `None` for a document that has none, or `Script file access denied` with
+/// the document's name when the automation read roots do not allow the file to be named
+/// ([`crate::file_access::check_read`]), as `app.getIsFileOpen` reads them.
+fn shown_file(st: &crate::DocState) -> std::result::Result<Option<String>, HostError> {
+    let path = st.path.as_deref().map(absolute_file).transpose()?;
+    match path.as_deref() {
+        Some(p) if crate::file_access::check_read(p).is_err() => {
+            Err(HostError::Error(format!("{}: {}", super::super::files::ACCESS_DENIED, st.title())))
+        }
+        _ => Ok(path),
+    }
+}
+
+fn absolute_file(path: &str) -> std::result::Result<String, HostError> {
+    let path = std::path::Path::new(path);
+    if path.is_absolute() {
+        Ok(path.to_string_lossy().into_owned())
+    } else {
+        let cwd = std::env::current_dir().map_err(|e| HostError::Error(e.to_string()))?;
+        Ok(cwd.join(path).to_string_lossy().into_owned())
+    }
+}
+
+/// `document.fullName`: a `File` for the document's file, or, for a document that has none, a
+/// `File` for its name in `Folder.current`.
+fn doc_full_name(h: &Host, a: &[Data]) -> Answer {
+    let doc = this_doc(h, a)?;
+    super::with_doc(h, doc, |_, st| {
+        Ok(match shown_file(st)? {
+            Some(p) => vectorcraft_js::file_ref(&p),
+            None => vectorcraft_js::file_ref(&st.title()),
+        })
+    })
+}
+
+/// `document.path`: a `Folder` for the folder of the document's file, or an empty string for a
+/// document that has none.
+fn doc_path(h: &Host, a: &[Data]) -> Answer {
+    let doc = this_doc(h, a)?;
+    let folder = super::with_doc(h, doc, |_, st| {
+        Ok(shown_file(st)?.and_then(|p| {
+            let parent = std::path::Path::new(&p).parent()?.to_string_lossy().into_owned();
+            (!parent.is_empty()).then_some(parent)
+        }))
+    })?;
+    Ok(folder.map_or_else(|| text(""), |f| vectorcraft_js::folder_ref(&f)))
+}
+
+/// `document.saved`: whether the document has no changes since it was opened or last saved.
+fn doc_saved(h: &Host, a: &[Data]) -> Answer {
+    let doc = this_doc(h, a)?;
+    Ok(Data::Bool(super::with_doc(h, doc, |_, st| !st.is_dirty())))
+}
+
+/// `document.saved = value`: `document.setSaved`, which records the document as saved or as having
+/// unsaved changes without saving it.
+fn doc_set_saved(h: &Host, a: &[Data]) -> Answer {
+    let doc = this_doc(h, a)?;
+    let saved = boolean(arg(a, 1), "Document.saved")?;
+    if saved == super::with_doc(h, doc, |_, st| !st.is_dirty()) {
+        return Ok(Data::Undefined);
+    }
+    command(h, "document.setSaved", &json!({"index": doc.index, "saved": saved}))?;
+    Ok(Data::Undefined)
+}
+
+/// The error `close` gives for a document with unsaved changes with
+/// `SaveOptions.PROMPTTOSAVECHANGES`.
+const UNSAVED_CHANGES: &str =
+    "the document has unsaved changes: save them first, or close with SaveOptions.SAVECHANGES or SaveOptions.DONOTSAVECHANGES";
+
+/// The error `close(SaveOptions.SAVECHANGES)` gives for a document with unsaved changes that has
+/// no file to save to.
+const NO_FILE_TO_SAVE: &str =
+    "the document has unsaved changes and no file to save them to: save it with saveAs first, or close with SaveOptions.DONOTSAVECHANGES";
+
+/// The error `close(SaveOptions.SAVECHANGES)` gives for a document with unsaved changes whose
+/// save would keep only some of its artboards.
+const SAVES_SOME_ARTBOARDS: &str =
+    "the save would keep only some of its artboards: save it with saveAs first, or close with SaveOptions.DONOTSAVECHANGES";
+
+/// Whether the file that saving `st` with its remembered options writes would omit artboards. A
+/// PDF with `useArtboards: false` holds one page of the art's bounds. A native file, or a `.ai`
+/// file other than a legacy version 7 one, with `separateArtboards` holds every artboard, and its
+/// `range` names only the separate files. An EPS file embeds the whole document in its main file,
+/// so its `artboardRange` never omits an artboard from what reopens.
+fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
+    if st.format == "eps" {
+        return false;
+    }
+    let options = Value::Object(crate::cmd::fileio::remembered_save_options(st));
+    let svg = matches!(st.format, "svg" | "svgz");
+    if svg && crate::cmd::fileio::svg_lost_artboards_warning(&st.doc, &options, st.format).is_some() {
+        return true;
+    }
+    if st.format == "pdf" && options.get("useArtboards") == Some(&Value::Bool(false)) {
+        return true;
+    }
+    let legacy = crate::cmd::fileio::saves_legacy_ai(st.format, &options);
+    if matches!(st.format, "vectorcraft" | "template" | "ai" | "ait") && options.get("separateArtboards") == Some(&Value::Bool(true)) && !legacy {
+        return false;
+    }
+    let count = st.doc.artboards.len();
+    // A `.ai` file other than a legacy one saves with `range` "all" (a `range` that isn't text is
+    // left for the save to refuse).
+    let modern_ai = matches!(st.format, "ai" | "ait") && !legacy;
+    let mut effective = options.clone();
+    if let (true, Value::Object(o)) = (modern_ai, &mut effective)
+        && o.get("range").is_none_or(|r| r.is_string() || r.is_null())
+    {
+        o.insert("range".into(), json!("all"));
+    }
+    let resolved = serde_json::from_value::<crate::cmd::fileio::ArtboardPick>(effective).map_err(|e| e.to_string()).and_then(|p| p.resolve(count));
+    // Such a `.ai` file, and an SVG file that carries the native document, keep every artboard;
+    // a pick the save refuses still refuses (an SVG save with `useArtboards: false` reads no pick).
+    if modern_ai {
+        return resolved.is_err();
+    }
+    if svg && crate::cmd::fileio::svg_preserves_editing(&st.doc, &options) {
+        return options.get("useArtboards") != Some(&Value::Bool(false)) && resolved.is_err();
+    }
+    match resolved {
+        Ok(None) => false,
+        Ok(Some(indices)) => (0..count).any(|i| !indices.contains(&i)),
+        Err(_) => true,
+    }
+}
+
+/// `document.close(saveOptions?)`: `file.close` of the document. A document without unsaved
+/// changes closes with any `SaveOptions`. With unsaved changes, `SaveOptions.DONOTSAVECHANGES`
+/// closes it without them; `SaveOptions.SAVECHANGES` saves them to the document's file with
+/// `file.saveAs` in the format the document was last saved in, after the write-access check `saveAs` makes of
+/// the path, and then closes it, and throws [`NO_FILE_TO_SAVE`]
+/// for a document that has no file, a converted or recovered one included, and
+/// [`SAVES_SOME_ARTBOARDS`] before writing when the save would omit artboards; and
+/// `SaveOptions.PROMPTTOSAVECHANGES`, the default, throws [`UNSAVED_CHANGES`], since a script
+/// cannot show the prompt.
+fn doc_close(h: &Host, a: &[Data]) -> Answer {
+    let doc = this_doc(h, a)?;
+    let how = match given(arg(a, 1)) {
+        Some(d) => member(d, "SaveOptions", &["DONOTSAVECHANGES", "PROMPTTOSAVECHANGES", "SAVECHANGES"], "saveOptions")?,
+        None => "PROMPTTOSAVECHANGES",
+    };
+    let (dirty, file, format, picked) =
+        super::with_doc(h, doc, |_, st| (st.is_dirty(), st.path.clone().filter(|_| !st.converted && !st.recovered), st.format, picks_artboards(st)));
+    if dirty {
+        match how {
+            "DONOTSAVECHANGES" => {}
+            "SAVECHANGES" => {
+                let path = absolute_file(&file.ok_or_else(|| HostError::Error(NO_FILE_TO_SAVE.into()))?)?;
+                if picked {
+                    return Err(HostError::Error(SAVES_SOME_ARTBOARDS.into()));
+                }
+                // A refusal names the document, as `fullName` does when the read roots hide its file.
+                let name = super::with_doc(h, doc, |_, st| st.title());
+                let real = h.disk.borrow().save_target(&path).map_err(|m| refused(m, &name))?;
+                let p = json!({"path": plain(real)?, "format": format});
+                exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "close", "file.saveAs", &p)))?;
+            }
+            _ => return Err(HostError::Error(UNSAVED_CHANGES.into())),
+        }
+    }
+    command(h, "file.close", &json!({"index": doc.index}))?;
+    Ok(Data::Undefined)
 }
 
 fn app_interaction(h: &Host, _: &[Data]) -> Answer {
@@ -821,6 +1124,10 @@ pub(super) fn document_members(l: &Link) -> Vec<Described> {
     named(vec![
         ("saveAs", method(l, doc_save_as), returns("undefined", &[("saveIn", "File"), ("options", "*")])),
         ("exportFile", method(l, doc_export_file), returns("undefined", &[("exportFile", "File"), ("exportFormat", "ExportType"), ("options", "*")])),
+        ("fullName", get(l, doc_full_name), typed("File")),
+        ("path", get(l, doc_path), typed("Folder|string")),
+        ("saved", property(l, doc_saved, doc_set_saved), typed("boolean")),
+        ("close", method(l, doc_close), returns("undefined", &[("saveOptions", "SaveOptions")])),
     ])
 }
 
@@ -834,7 +1141,7 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
             current(&l)?.charge_call(64)?;
             Ok(fresh(c))
         });
-        HostClass { name: c.name.into(), parent: None, members: Vec::new(), info: Vec::new(), index: None, construct: Some(f) }
+        HostClass { construct: Some(f), ..class(c.name, None, Vec::new(), None) }
     })
     .collect()
 }

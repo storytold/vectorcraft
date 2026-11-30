@@ -470,14 +470,12 @@ impl Disk {
         }
     }
 
-    /// The gate for a command the script runs: the places it reads and writes now, the files of
-    /// the open documents, `documents`, but not the files its `File` objects hold open for writing,
-    /// and the files it may only read because the documents open when the run began link to them,
-    /// `linked`.
+    /// The gate for a command the script runs: the places it reads and writes now, the files the
+    /// person gave the open documents, `documents`, and the files it may only read because the documents open when
+    /// the run began link to them, `linked`, but not the files its `File` objects hold open for writing.
     pub(crate) fn gate(&self, documents: Vec<String>, linked: crate::file_access::LinkedFiles) -> crate::file_access::ScriptGate {
-        // A save, export or open of a `File` the script names reads and writes as its `File` would,
-        // without the files of open documents or the files they link to.
-        let (documents, linked) = if self.exact { (Vec::new(), crate::file_access::LinkedFiles::default()) } else { (documents, linked) };
+        // A save, export or open of a `File` the script names reads and writes as its `File` would.
+        let (documents, linked) = if self.exact { (Vec::new(), Default::default()) } else { (documents, linked) };
         let held = self.open.values().filter_map(|o| o.target.clone()).collect();
         crate::file_access::ScriptGate { read: self.scope.clone(), write: self.writes.clone(), documents, held, linked, also: None }
     }
