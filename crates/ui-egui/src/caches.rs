@@ -78,6 +78,9 @@ pub struct CanvasCache {
     /// Characters and Auto Spell Check draw over. A pass that draws neither drops them
     /// ([`canvas::marks::marks_of`]).
     pub text_nodes: canvas::marks::TextNodes,
+    /// What live-effect plug-ins show besides geometry, for the frame shown
+    /// ([`canvas::plugin_overlays`]).
+    pub plugin_overlays: Option<canvas::plugin_overlays::PluginOverlays>,
     /// The Hand, Zoom and Rotate View tools the Space key and its chords lend the canvas, between
     /// passes; the tool adapter takes it out for its call and puts it back.
     pub momentary: Option<craft::ui::canvas::Momentary>,

@@ -3,7 +3,10 @@ use super::{
     Appearance, AppearanceItem, BezPath, Effect, FillRule, Node, NodeKind, PathData, Rect, StrokeLayer, Value, WarpStyle, distort, stroke, stylize,
     util, warp,
 };
+use std::sync::Arc;
+
 use vectorcraft_doc::Document;
+use vectorcraft_plugins::effect::{Overlay, Paints};
 
 /// Context the geometry effects may need from the object's appearance.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -33,6 +36,12 @@ pub struct GeomContext<'a> {
 }
 
 impl<'a> GeomContext<'a> {
+    /// What a live-effect plug-in is given of the object's paints (its stage left out: the cache
+    /// doesn't key by it).
+    fn paints(&self) -> Paints<'a> {
+        Paints { appearance: self.appearance, item: self.item, at: None }
+    }
+
     /// The context of `n`'s object-level effects.
     pub fn of(n: &'a Node) -> Self {
         let rule = match &n.kind {
@@ -378,8 +387,39 @@ pub(crate) fn apply_geometry_carrying_within(
     bounds: Rect,
     ctx: &GeomContext,
     budget: Budget,
-    mut carry: Option<&mut Carry>,
+    carry: Option<&mut Carry>,
 ) -> PathData {
+    // Without overlays to show, the chain runs its plug-ins and always comes to its end.
+    chain(effects, path, bounds, ctx, budget, (carry, None)).unwrap_or_else(|| path.clone())
+}
+
+/// [`apply_geometry_bez_carrying`], also gathering what its live-effect plug-ins show besides
+/// geometry into `overlays`, in the order they run. Their results come from their cache alone, as
+/// drawing the same geometry left it: this never runs a plug-in, and is `None` when one hasn't run
+/// on what it is given here, or the cache has let the result go since.
+pub fn apply_geometry_bez_showing(
+    effects: &[Effect],
+    path: &BezPath,
+    bounds: Rect,
+    ctx: &GeomContext,
+    overlays: &mut Vec<Arc<Overlay>>,
+) -> Option<(BezPath, Carry)> {
+    let mut carry = Carry::default();
+    let out = chain(effects, &PathData::from_bezpath(path), bounds, ctx, Budget::EFFECTS, (Some(&mut carry), Some(overlays)))?;
+    Some((out.to_bezpath(), carry))
+}
+
+/// [`apply_geometry_carrying_within`]. Given `showing`, it gathers what its live-effect plug-ins
+/// show besides geometry into it and takes their results from their cache alone
+/// ([`vectorcraft_plugins::effect::cached`]): `None` when one isn't there.
+fn chain(
+    effects: &[Effect],
+    path: &PathData,
+    bounds: Rect,
+    ctx: &GeomContext,
+    budget: Budget,
+    (mut carry, mut showing): (Option<&mut Carry>, Option<&mut Vec<Arc<Overlay>>>),
+) -> Option<PathData> {
     // `budget` raised to what `path` costs, measured once, and only for a path that has geometry
     // effects.
     let has_stroke = match (ctx.item, ctx.appearance) {
@@ -407,7 +447,16 @@ pub(crate) fn apply_geometry_carrying_within(
         }
         let p = merged_params(&e.id, &e.params);
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
-        if let Some(next) = apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit) {
+        let next = match (showing.as_deref_mut(), vectorcraft_plugins::effect::plugin_id(&e.id)) {
+            (Some(out), Some(plugin)) => {
+                let ran = vectorcraft_plugins::effect::cached(plugin, &p, &cur, b, ctx.rule, ctx.paints())?;
+                out.extend(ran.overlay);
+                // Kept as `apply_one` keeps a plug-in's geometry: only when it fits.
+                limit.fits(Budget::of(&ran.path)).then_some(ran.path)
+            }
+            _ => apply_one(&e.id, &p, &cur, b, &ctx.at(effects, e), limit),
+        };
+        if let Some(next) = next {
             if let Some(c) = carry.as_deref_mut() {
                 c.push(Carry::of(&e.id, &p, b, cur.bounds(), next.bounds(), ctx.seed));
             }
@@ -421,7 +470,7 @@ pub(crate) fn apply_geometry_carrying_within(
             c.skip(i);
         }
     }
-    cur
+    Some(cur)
 }
 
 /// Convenience wrapper on kurbo paths.
@@ -463,7 +512,7 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
     use util::{join, num};
     if let Some(plugin) = vectorcraft_plugins::effect::plugin_id(id) {
         crate::params::check_returned_effects();
-        let paints = vectorcraft_plugins::effect::Paints { appearance: ctx.appearance, item: ctx.item, at: ctx.stage };
+        let paints = Paints { at: ctx.stage, ..ctx.paints() };
         return vectorcraft_plugins::effect::apply(plugin, p, path, b, ctx.rule, paints, ctx.doc).unwrap_or_else(|| path.clone());
     }
     match id {
