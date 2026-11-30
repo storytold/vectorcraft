@@ -398,6 +398,15 @@ fn snap_instance(n: &mut Node, natural: &HashMap<String, Affine>) {
 /// pixel-aligned objects and the instances of pixel-aligned symbols in them to the pixel grid
 /// again.
 pub(crate) fn keep_aligned_in(doc: &mut Document, ids: &[NodeId]) {
+    if ids.is_empty() {
+        return;
+    }
+    let natural = aligned_symbol_transforms(doc);
+    keep_aligned_in_with(doc, ids, &natural);
+}
+
+/// [`keep_aligned_in`] with the symbols' natural-size transforms from [`aligned_symbol_transforms`].
+pub(crate) fn keep_aligned_in_with(doc: &mut Document, ids: &[NodeId], natural: &HashMap<String, Affine>) {
     for id in ids {
         if doc.node(*id).is_some_and(holds_aligned)
             && let Some(n) = doc.node_mut(*id)
@@ -405,16 +414,14 @@ pub(crate) fn keep_aligned_in(doc: &mut Document, ids: &[NodeId]) {
             keep_pixel_aligned(n, Scaling::default());
         }
     }
-    let aligned = doc.pixel_aligned_symbols();
-    if aligned.is_empty() {
+    if natural.is_empty() {
         return;
     }
-    let natural: HashMap<String, Affine> = aligned.iter().map(|name| (name.clone(), doc.symbol_natural_xf(name))).collect();
     for id in ids {
-        if doc.node(*id).is_some_and(|n| holds_instance(n, &natural))
+        if doc.node(*id).is_some_and(|n| holds_instance(n, natural))
             && let Some(n) = doc.node_mut(*id)
         {
-            snap_instances_in(n, &natural);
+            snap_instances_in(n, natural);
         }
     }
 }

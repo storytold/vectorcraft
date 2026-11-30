@@ -227,6 +227,26 @@ fn offset_chains_from_where_a_pixel_aligned_symbol_instance_snaps() {
 }
 
 #[test]
+fn offset_chains_from_the_edge_an_objects_on_path_group_ends_with() {
+    for gap in [0.6, 0.3, 1.45] {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        let aligned = rect(&mut s, 100.0, 100.0, 10.0, 10.0);
+        select(&mut s, &[aligned]);
+        s.execute("object.setPixelAligned", &json!({})).unwrap();
+        let loose = rect(&mut s, 100.0, 200.0, 10.0, 10.0);
+        let path = NodeId(s.execute("shape.line", &json!({"x1": 30.5, "y1": 50.0, "x2": 30.5, "y2": 150.0})).unwrap()["id"].as_u64().unwrap());
+        select(&mut s, &[aligned, loose]);
+        let g = NodeId(s.execute("object.objectsOnPath.attach", &json!({"path": path.0})).unwrap()["id"].as_u64().unwrap());
+        let c = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+        select(&mut s, &[a, g, c]);
+        s.execute("addon.arrange.offset", &json!({"gap": gap})).unwrap();
+        let (gb, cb) = (bounds(&s, g), bounds(&s, c));
+        assert!((cb.x0 - gb.x1 - gap).abs() < 1e-6, "gap {gap}: the next one starts {gap} past the group's final edge: {gb:?} {cb:?}");
+    }
+}
+
+#[test]
 fn offset_makes_no_step_when_nothing_moves_and_skips_locked_objects() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);

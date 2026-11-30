@@ -37,7 +37,7 @@ pub(crate) use bounds::{bounds_rewrite, object_bounds_transform};
 pub use commands::specs;
 pub(super) use compound::{as_clipping_path, make_clipping_path, release_clip};
 pub(crate) use pixelgrid::{
-    align_new_object, aligned_symbol_transforms, can_align, keep_aligned_in, keep_compound_aligned, keep_pixel_aligned,
+    align_new_object, aligned_symbol_transforms, can_align, keep_aligned_in, keep_aligned_in_with, keep_compound_aligned, keep_pixel_aligned,
     keep_symbol_instances_aligned, refresh as refresh_pixel_aligned, resnap, snap_if_aligned, snap_symbol_art,
 };
 pub(super) use shape::recut;
