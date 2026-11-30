@@ -71,7 +71,6 @@ impl Trailing {
             Trailing::Search => Some(2),
             Trailing::Safe | Trailing::Switcher => None,
         }
-<<<<<<< HEAD
     }
 
     /// Shows the control.
@@ -80,95 +79,6 @@ impl Trailing {
             Trailing::Safe => {
                 let shown = Button::new(tl!("Safe Mode")).variant(Variant::GHOST).tooltip(tl!("Safe Mode…")).show(ui);
                 if shown.clicks > 0 {
-=======
-        ui.horizontal_centered(|ui| {
-            if captions_left > 0.0 {
-                ui.add_space(captions_left);
-            }
-            // With the system title bar the OS draws its own icon: no in-app brand mark.
-            if !system {
-                let (r, _) = ui.allocate_exact_size(vec2(MARK, MARK), Sense::hover());
-                crate::brand::paint_mark(ui, r);
-                ui.add_space(6.0);
-            }
-            let on_home = menus::home_showing(app);
-            if widgets::icon_button(ui, "house", tl!("Home"), on_home, 20.0).clicked() {
-                app.run("app.home", json!({})).ok();
-            }
-            ui.add_space(2.0);
-            // With the macOS menu bar the menus are at the top of the screen instead.
-            let menus_end = if app.services.native_menu.is_some() { ui.cursor().min.x } else { menus::menu_bar(app, ui) };
-            // The right-side group fills the space after the menus from the right, in the order
-            // [`fit_right_group`] gives.
-            let full = ui.max_rect();
-            let right_edge = if captions_right > 0.0 { full.right() - captions_right - 10.0 } else { full.right() };
-            let right = egui::Rect::from_min_max(egui::pos2(menus_end + 8.0, full.top()), egui::pos2(right_edge, full.bottom()));
-            // In Safe Mode, a label that stays in the bar whatever document is open, and opens
-            // Help › Safe Mode; the other controls fit in the room it leaves, and the workspace
-            // switcher (also under Window › Workspace) goes when a minimal one doesn't fit.
-            let safe = vectorcraft_plugins::safe_mode::active().then(|| egui::RichText::new(tl!("Safe Mode")).color(t.warning).size(12.0));
-            let safe_w = safe.as_ref().map_or(0.0, |label| {
-                let text = ui.painter().layout_no_wrap(label.text().to_string(), egui::FontId::proportional(12.0), t.warning);
-                text.size().x + 2.0 * ui.spacing().button_padding.x + 8.0 + ui.spacing().item_spacing.x
-            });
-            // Built-in workspace names translate; the user's own stay as typed.
-            let ws_name =
-                if crate::workspaces::is_builtin(&app.ui.workspace) { tl!(&app.ui.workspace).to_string() } else { app.ui.workspace.clone() };
-            let ws = ui.painter().layout_no_wrap(ws_name, egui::FontId::proportional(12.0), t.text);
-            let shortcut = menus::shortcut_of("help.commandPalette").map(menus::shown_shortcut);
-            let field = SearchField::new(ui, &t, shortcut);
-            // The account badge draws before the rest of this group and is never measured exactly
-            // here (its width follows the signed-in name, which this pass has not drawn yet). A
-            // fixed estimate wide enough for a short display name or the sign-in spinner keeps the
-            // budget below from claiming room the badge has already taken.
-            let cloud_w = if crate::cloud::available(app) { 150.0 + ui.spacing().item_spacing.x } else { 0.0 };
-            let fit = fit_right_group(&RightWidths {
-                room: (right.width() - safe_w - cloud_w).max(0.0),
-                safe_mode: safe.is_some(),
-                switcher: (ws.size().x + 36.0).clamp(112.0, 190.0),
-                field: field.width,
-                icon: BAR_ICON,
-                gap: ui.spacing().item_spacing.x,
-                community: crate::community::discord_width(ui, false),
-            });
-            let (switcher, ws_w, arrange, learn, discord) = (fit.switcher, fit.switcher_w, fit.arrange, fit.learn, fit.community);
-            let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)));
-            let ui = &mut rui;
-            // Who is signed in to cloud storage, and Share, drawn first in this right-to-left
-            // group so a build with no service configured (`available` is always false until a
-            // host connects one) subtracts nothing from the room the rest divides up.
-            if crate::cloud::available(app) {
-                crate::cloud::who(app, ui);
-                if crate::cloud::shares(app) {
-                    // Progressive hiding, like Discord: the Share split button is suppressed when
-                    // the right panel is too narrow to also keep a usable workspace switcher. The
-                    // account badge stays reachable at all widths; Window → Share… still reaches
-                    // sharing when the chrome button is hidden.
-                    let room_after_who = ui.available_width();
-                    if room_after_who >= 164.0 {
-                        ui.add_space(8.0);
-                        // A split button, drawn by craft-ui so every Craft app offers the same one.
-                        // Only the Save a Copy formats under the chevron are VectorCraft's own.
-                        if let Some(format) = crate::cloud::share_button(app, ui, &crate::cloud::copies()) {
-                            app.run("file.saveCopy", json!({"format": format})).ok();
-                        }
-                    }
-                }
-                ui.add_space(8.0);
-            }
-            // Workspace switcher: shows the current workspace, opens Window → Workspace.
-            if switcher {
-                let (wr, wresp) = ui.allocate_exact_size(vec2(ws_w, WIDGET_H), Sense::click());
-                ui.painter().rect_filled(wr, CornerRadius::same(4), if wresp.hovered() { t.hover } else { t.panel });
-                ui.painter().with_clip_rect(wr.shrink2(vec2(4.0, 0.0))).galley(wr.left_center() + vec2(10.0, -ws.size().y / 2.0), ws, t.text);
-                icons::paint(ui, "chevron-down", egui::Rect::from_center_size(wr.right_center() - vec2(12.0, 0.0), vec2(12.0, 12.0)), t.text_dim);
-                let wresp = wresp.on_hover_text(tl!("Switch workspace"));
-                egui::Popup::menu(&wresp).show(|ui| crate::workspaces::popup(app, ui));
-                ui.add_space(8.0);
-            }
-            if let Some(label) = safe {
-                if ui.add(egui::Button::new(label).frame(false)).on_hover_text(tl!("Safe Mode…")).clicked() {
->>>>>>> bb9c9392d1 (Wire the real craft_ui::cloud contract now that craft-libs#160 merged)
                     app.run("help.safeMode", json!({})).ok();
                 }
             }
