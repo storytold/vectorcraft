@@ -529,13 +529,22 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let has_art = !st.selection.is_empty();
     let (selection, saving, reveal_save) = (&mut model.selection, &mut model.saving, &mut model.reveal_save);
     let (mut export_clicked, mut footer, mut screens) = (false, None, false);
+    // The settings scroll in at most half the panel's height, so a long list of format rows stays reachable.
+    // The preset name row stays below them, in view when Save As Preset opens it.
+    let settings_room = ui.available_height() / 2.0;
+    let settings_id = ui.scope_id().with(("asset-export-settings", uid));
     let mut settings_part = |ui: &mut Ui| {
-        crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
-            let (change, files_each) = settings(ui, st);
-            (seen.change, seen.files_each) = (change, files_each);
-            seen.format_3d = format_3d(ui, st, &sel_or_all(&shown_sel, &all));
-            seen.save = save_row(ui, saving, reveal_save);
-        });
+        Stack::new().id(settings_id).label(tl!("Export Settings")).fill_width().scroll(Scroll::vertical()).room_height(settings_room).show(
+            ui,
+            |ui, _| {
+                crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
+                    let (change, files_each) = settings(ui, st);
+                    (seen.change, seen.files_each) = (change, files_each);
+                    seen.format_3d = format_3d(ui, st, &sel_or_all(&shown_sel, &all));
+                });
+            },
+        );
+        seen.save = save_row(ui, saving, reveal_save);
         Row::new().fill_width().align(RowAlign::End).show(ui, |ui, _| {
             let label = if shown_sel.is_empty() || shown_sel.len() == all.len() {
                 tl!("Export").to_string()
