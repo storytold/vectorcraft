@@ -494,10 +494,10 @@ fn the_bevel_repeat_and_the_revolve_segments_show_no_unit() {
     assert_eq!(unit(EXTRUDE, "object", "taper"), Some(Some(UnitKind::Percent)));
 }
 
-/// The depth, bevel and offset rows of Extrude & Bevel and Revolve, classic ones included, are lengths in points: their
-/// sliders show "pt" in a points document, "px" in a pixels one, and points in a document of any other unit.
+/// The depth, bevel and offset rows of Extrude & Bevel and Revolve, classic ones included, hold points and show the
+/// document's unit: "pt" in a points document, "px" in a pixels one, "mm" in a millimeters one, "in" in an inches one.
 #[test]
-fn the_3d_length_rows_show_the_unit_of_the_number_they_hold() {
+fn the_3d_length_rows_show_the_document_unit() {
     use craft::ui::patterns::form_dialogs::DialogFields;
     use craft::ui::runtime::env::UnitKind;
     use vectorcraft_doc::Unit;
@@ -510,7 +510,13 @@ fn the_3d_length_rows_show_the_unit_of_the_number_they_hold() {
         super::params(&data, &fields, super::Place::Dialog).into_iter().find(|p| p.key == key).map(|p| p.unit)
     };
     let mut checked = 0;
-    for (general, shown) in [(Unit::Points, UnitKind::Points), (Unit::Pixels, UnitKind::Pixels), (Unit::Millimeters, UnitKind::Points)] {
+    let units = [
+        (Unit::Points, UnitKind::Points),
+        (Unit::Pixels, UnitKind::Pixels),
+        (Unit::Millimeters, UnitKind::Millimetres),
+        (Unit::Inches, UnitKind::Inches),
+    ];
+    for (general, shown) in units {
         for key in ["depth", "bevelWidth", "bevelHeight"] {
             assert_eq!(unit(general, EXTRUDE, "object", key), Some(Some(shown)), "{key} in {general:?}");
             checked += 1;
@@ -526,7 +532,56 @@ fn the_3d_length_rows_show_the_unit_of_the_number_they_hold() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 21);
+    assert_eq!(checked, 28);
+}
+
+/// In a millimeters document the 3D dialogs' depth and offset fields show the 72 pt they hold as 25.4 mm, and a
+/// number typed there is read in millimeters and kept unrounded; Up steps by a millimeter step.
+#[test]
+fn a_3d_dialog_in_a_millimeters_document_shows_its_lengths_in_millimeters() {
+    use craft::ui::contract::Role;
+    let rows = [
+        (CLASSIC_EXTRUDE, "object", "depth", "Depth"),
+        (CLASSIC_REVOLVE, "object", "offset", "Offset"),
+        (EXTRUDE, "object", "depth", "Depth"),
+        (REVOLVE, "rotation", "offset", "Offset"),
+    ];
+    for (effect, page, key, name) in rows {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width":300,"height":300,"units":"Millimeters"})).unwrap();
+        app.run("path.create", json!({"d": SQUARE})).unwrap();
+        let mut h = opened(app, json!({"effect": effect, "item": null}));
+        h.set("__page", json!(page));
+        h.set(key, json!(72.0));
+        let field = |h: &ThreeD| {
+            let tree = h.fixture.tree();
+            h.fixture
+                .by_role(Role::SPIN_BUTTON)
+                .into_iter()
+                .find(|t| tree.name_of(t.node) == Some(name))
+                .unwrap_or_else(|| panic!("{effect}: no {name} field"))
+        };
+        let shown = h.fixture.tree().value_of(field(&h).node).map(str::to_owned);
+        assert!(shown.as_deref().is_some_and(|s| s.contains("25.4") && s.contains("mm")), "{effect} {key}: 72 pt shows as 25.4 mm: {shown:?}");
+        let target = field(&h);
+        h.fixture.click(&target);
+        // Tab commits the field and leaves the dialog open (Enter would press OK).
+        h.fixture.key(Key::A, Modifiers::COMMAND).type_text("10").key(Key::Tab, Modifiers::NONE);
+        h.settle();
+        let stored = h.json(key);
+        assert!(
+            stored.as_f64().is_some_and(|points| (points - 10.0 * 72.0 / 25.4).abs() < 1e-3),
+            "{effect} {key}: 10 mm is kept in points: {stored:?}"
+        );
+        // Up moves by the shown unit's own step, at least a tenth of a millimeter.
+        let target = field(&h);
+        h.fixture.click(&target);
+        h.fixture.key(Key::ArrowUp, Modifiers::NONE).key(Key::Tab, Modifiers::NONE);
+        h.settle();
+        let moved = h.json(key).as_f64().zip(stored.as_f64()).map(|(after, before)| after - before);
+        assert!(moved.is_some_and(|by| by >= 0.1 * 72.0 / 25.4 - 1e-6), "{effect} {key}: Up moves at least 0.1 mm: {moved:?}");
+        h.cancel();
+    }
 }
 
 #[test]
