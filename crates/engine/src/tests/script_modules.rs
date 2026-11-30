@@ -2,9 +2,11 @@
 //! specifiers and paths, the run's limits, and errors at the file they are in.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::script::folder::Clock;
 use crate::*;
 
 /// A fresh folder for test `name`, with a `main` folder inside it for the script.
@@ -217,8 +219,11 @@ fn script_module_is_listed_and_taken_by_path() {
     write(&root.join("tool.mjs"), "export var a = 1;");
     let mut s = Session::new();
     s.attach_scripts_dir(root.clone());
+    // The listing's time limit is checked against a clock that does not move.
+    s.set_script_listing_clock(Clock::Fixed(Duration::ZERO));
     let listed = s.execute("script.listInstalled", &json!({})).unwrap();
     assert_eq!(listed["scripts"], json!([{"path": root.join("tool.mjs").to_string_lossy(), "label": "tool", "folders": []}]));
+    assert_eq!(listed["truncated"], false);
     // A script given as text is not a module, whatever its name.
     let mut s = Session::new();
     let r = s.execute("script.run", &json!({"source": "export var a = 1;", "name": "t.mjs"}));
