@@ -10731,3 +10731,6 @@ breakText	Glyphs	字符
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	編輯原稿所用應用程式：
 file-filter	Applications	應用程式
+	DWG Import Options	DWG 匯入選項
+	Place DWG	置入 DWG
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	不支援此 DWG 版本：請開啟儲存為 R13–2018 格式的 DWG，或從 CAD 應用程式匯出 ASCII DXF

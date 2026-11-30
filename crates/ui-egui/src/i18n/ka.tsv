@@ -11359,3 +11359,6 @@ font-script	Japanese	იაპონური
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	ორიგინალის რედაქტირება პროგრამით:
 file-filter	Applications	აპლიკაციები
+	DWG Import Options	DWG-ის იმპორტის პარამეტრები
+	Place DWG	DWG-ის განთავსება
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	DWG-ის ვერსია არ არის მხარდაჭერილი: გახსენით R13–2018 ფორმატში შენახული DWG ან CAD აპლიკაციიდან გაიტანეთ ASCII DXF

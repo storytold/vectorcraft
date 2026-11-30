@@ -9234,3 +9234,6 @@ breakText	Glyphs	Γλύφοι
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Επεξεργασία πρωτοτύπου με:
 file-filter	Applications	Εφαρμογές
+	DWG Import Options	Επιλογές εισαγωγής DWG
+	Place DWG	Τοποθέτηση DWG
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	μη υποστηριζόμενη έκδοση DWG: ανοίξτε ένα DWG αποθηκευμένο ως R13–2018 ή εξαγάγετε ASCII DXF από την εφαρμογή CAD

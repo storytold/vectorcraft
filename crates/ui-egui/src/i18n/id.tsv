@@ -9265,3 +9265,6 @@ file-filter	Applications	Aplikasi
 @msg	image {_1} cannot be distorted this way: its corners would not make a convex shape	gambar {_1} tidak dapat didistorsi dengan cara ini: sudut-sudutnya tidak akan membentuk bangun cembung
 @msg	image {_1} cannot be distorted this way: its corners would cross the warp's horizon	gambar {_1} tidak dapat didistorsi dengan cara ini: sudut-sudutnya akan melewati cakrawala distorsi
 @msg	image {_1} cannot be distorted this way: its corners would be too close together for a perspective map	gambar {_1} tidak dapat didistorsi dengan cara ini: sudut-sudutnya terlalu berdekatan untuk pemetaan perspektif
+	DWG Import Options	Opsi impor DWG
+	Place DWG	Tempatkan DWG
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	versi DWG tidak didukung: buka DWG yang disimpan sebagai R13–2018, atau ekspor ASCII DXF dari aplikasi CAD

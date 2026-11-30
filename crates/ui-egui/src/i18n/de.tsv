@@ -10681,3 +10681,6 @@ breakText	Glyphs	Glyphen
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Original bearbeiten mit:
 file-filter	Applications	Anwendungen
+	DWG Import Options	DWG-Importoptionen
+	Place DWG	DWG platzieren
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	nicht unterstützte DWG-Version: Öffnen Sie eine als R13–2018 gespeicherte DWG-Datei oder exportieren Sie ASCII-DXF aus der CAD-Anwendung

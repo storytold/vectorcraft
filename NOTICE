@@ -29,6 +29,10 @@ revision 481f66d287b2a06845f3667a19daf35f0fe958ed. The copy in craft-libs' vendo
 the crates.io package with no file changed, and it keeps the package's LICENSE-MIT and
 LICENSE-APACHE.
 
+DWG reading uses cadkit-core, cadkit-dwg and cadkit-dxf 0.3.5 (TNYCL, MIT OR Apache-2.0),
+fetched from crates.io. The small original DWG test drawings are MIT OR Apache-2.0;
+they were generated with acadrust 0.6.6 (MPL-2.0), which is not shipped or linked by VectorCraft.
+
 JPEG export uses the jpeg-encoder crate (MIT OR Apache-2.0, and the IJG License): this software is
 based in part on the work of the Independent JPEG Group.
 

@@ -11029,3 +11029,6 @@ breakText	Glyphs	Glifák
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Eredeti szerkesztése ezzel:
 file-filter	Applications	Alkalmazások
+	DWG Import Options	DWG-importálás beállításai
+	Place DWG	DWG elhelyezése
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	nem támogatott DWG-verzió: nyisson meg egy R13–2018 formátumban mentett DWG-fájlt, vagy exportáljon ASCII DXF-fájlt a CAD-alkalmazásból

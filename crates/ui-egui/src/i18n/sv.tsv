@@ -11167,3 +11167,6 @@ digits	Hindi	Hindi
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Redigera original med:
 file-filter	Applications	Program
+	DWG Import Options	Importalternativ för DWG
+	Place DWG	Placera DWG
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	DWG-versionen stöds inte: öppna en DWG sparad som R13–2018 eller exportera ASCII DXF från CAD-programmet

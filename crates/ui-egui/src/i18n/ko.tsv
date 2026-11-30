@@ -10678,3 +10678,6 @@ breakText	Glyphs	글리프
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	원본 편집 앱:
 file-filter	Applications	응용 프로그램
+	DWG Import Options	DWG 가져오기 옵션
+	Place DWG	DWG 가져오기
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	지원하지 않는 DWG 버전입니다. R13–2018 형식으로 저장한 DWG를 열거나 CAD 앱에서 ASCII DXF로 내보내세요

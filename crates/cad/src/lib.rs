@@ -14,6 +14,7 @@
 //! clipping) is approximated or left out, and each such loss comes back as a warning.
 //!
 //! [`import()`] reads a DXF drawing (ASCII or binary, any version) into a document: see [`import`].
+//! [`dwg::import`] reads a DWG drawing through the same DXF-to-document conversion.
 //! [`hpgl::import`] reads an HP-GL plotter file, and [`hpgl::export`] writes one: see [`hpgl`].
 //!
 //! - `aci`: the 256-colour index palette and the nearest index of a colour.
@@ -23,6 +24,7 @@
 //! - `hpgl`: the HP-GL reader, the pen's moves to paths, and the writer, paths to pen moves.
 
 mod aci;
+pub mod dwg;
 #[cfg(test)]
 mod expansion_test;
 pub mod hpgl;

@@ -88,6 +88,9 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
     FormatOption { name: "selectedOnly", ty: "boolean", default: "false", description: "only the selected objects, in their layers" },
 ];
 
+/// DWG imports are editable, but export still uses DXF.
+pub const DWG_EXPORT_HINT: &str = "DWG export is not available: export DXF instead, which CAD apps open";
+
 /// A format that can be neither opened nor written, and what to use instead.
 #[derive(Clone, Copy, Debug)]
 pub struct Unsupported {
@@ -99,20 +102,12 @@ pub struct Unsupported {
 }
 
 /// Formats people ask for that VectorCraft doesn't read or write. Append-only.
-pub const UNSUPPORTED: &[Unsupported] = &[
-    Unsupported {
-        id: "dwg",
-        label: "DWG",
-        extensions: &["dwg"],
-        hint: "DWG is not available (no openly licensed writer exists): export DXF instead, which CAD apps open",
-    },
-    Unsupported {
-        id: "pmd",
-        label: "PageMaker",
-        extensions: &["pmd"],
-        hint: "PageMaker (.pmd) is not supported: open the layout in PageMaker and export PDF or EPS, or place a PDF export here",
-    },
-];
+pub const UNSUPPORTED: &[Unsupported] = &[Unsupported {
+    id: "pmd",
+    label: "PageMaker",
+    extensions: &["pmd"],
+    hint: "PageMaker (.pmd) is not supported: open the layout in PageMaker and export PDF or EPS, or place a PDF export here",
+}];
 
 /// The unsupported format an id or extension (any case, leading dot allowed) names.
 pub fn unsupported(id_or_ext: &str) -> Option<&'static Unsupported> {

@@ -10998,3 +10998,6 @@ breakText	Glyphs	Glifler
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Orijinali şununla düzenle:
 file-filter	Applications	Uygulamalar
+	DWG Import Options	DWG İçe Aktarma Seçenekleri
+	Place DWG	DWG'yi yerleştir
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	desteklenmeyen DWG sürümü: R13–2018 olarak kaydedilmiş bir DWG açın veya CAD uygulamasından ASCII DXF dışa aktarın

@@ -10,6 +10,10 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.95"
 
 [workspace.dependencies]
+# Clean-room DWG decoding and its bounded format-neutral bridge (MIT OR Apache-2.0).
+cadkit-core = "=0.3.5"
+cadkit-dwg = "=0.3.5"
+cadkit-dxf = "=0.3.5"
 craft-cms = { git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735" }
 craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735", default-features = false, features = ["interpret", "write"] }
 craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "186a229c8da8db5916f8a863dfd894f1879af735" }

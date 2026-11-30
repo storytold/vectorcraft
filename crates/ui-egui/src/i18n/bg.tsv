@@ -9116,3 +9116,6 @@ file-filter	Applications	Приложения
 @msg	turn on at least one side	включете поне една страна
 @msg	with no hem and no grommets there is nothing to mark	без подгъв и без капси няма нищо за маркиране
 @msg	{saving} failed: {e}	{saving} неуспешно: {e}
+	DWG Import Options	Опции за импортиране на DWG
+	Place DWG	Вмъкване на DWG
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	неподдържана версия на DWG: отворете DWG, записан като R13–2018, или експортирайте ASCII DXF от CAD приложението

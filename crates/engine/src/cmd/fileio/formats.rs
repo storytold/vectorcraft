@@ -495,6 +495,7 @@ pub const FORMATS: &[Format] = &[
     },
     Format { id: "png8", label: "PNG-8", extensions: &["png"], mime: "image/png", read: false, write: true, raster: true, options: PALETTE_OPTIONS },
     Format { id: "txt", label: "Text", extensions: TEXT_EXTS, mime: "text/plain", read: false, write: true, raster: false, options: text::OPTIONS },
+    reader("dwg", "DWG", &["dwg"], "image/vnd.dwg", false),
     Format { id: "dxf", label: "DXF", extensions: &["dxf"], mime: "image/vnd.dxf", read: true, write: true, raster: false, options: dxf::OPTIONS },
     Format {
         id: "eps",
@@ -602,6 +603,7 @@ pub const OPEN_EXTS: &[&str] = &[
     "psb",
     "jxl",
     "vctemplate",
+    "dwg",
     "dxf",
     "emf",
     "wmf",
@@ -704,6 +706,7 @@ pub const PLACE_EXTS: &[&str] = &[
     "psb",
     "jxl",
     "vctemplate",
+    "dwg",
     "dxf",
     "emf",
     "wmf",
@@ -1085,6 +1088,8 @@ pub fn writable_format(format_param: Option<&str>, path: Option<&str>) -> std::r
     };
     if f.write {
         Ok(f)
+    } else if f.id == "dwg" {
+        Err(dxf::DWG_EXPORT_HINT.into())
     } else if TEMPLATE_FORMATS.contains(&f.id) {
         Err(format!("{} files are written by file.saveAsTemplate", f.label))
     } else {

@@ -47,12 +47,12 @@ impl Loaded {
     /// PDF, an EPS or `.ai` without ruler units, a raster image, a metafile, an Affinity file or
     /// what an importer plug-in reads, as the reference app opens such files (#5820). A native
     /// document (also one that an SVG, PDF, `.ai` or EPS file carries, `restored`), an SVG (the
-    /// units of its root's size, pixels when it gives none), a DXF drawing (the unit it was read
-    /// in) and a `.ai` or EPS with ruler units keep theirs. Only the units the document shows
+    /// units of its root's size, pixels when it gives none), a DXF or DWG drawing (the unit it was
+    /// read in) and an `.ai` or EPS with ruler units keep theirs. Only the units the document shows
     /// change, not its art.
     pub(crate) fn with_unit_prefs(mut self, prefs: &Prefs) -> Self {
         let records_units =
-            self.restored || self.doc.units_from_file || matches!(self.format.id, "vectorcraft" | "template" | "svg" | "svgz" | "dxf");
+            self.restored || self.doc.units_from_file || matches!(self.format.id, "vectorcraft" | "template" | "svg" | "svgz" | "dxf" | "dwg");
         if !records_units {
             self.doc.units = crate::units::pref_unit(&prefs.units_general);
         }
@@ -121,6 +121,9 @@ pub fn detect(name: &str, bytes: &[u8]) -> Option<&'static Format> {
     if bytes.starts_with(b"%PDF") {
         // .ai and .ait files are PDF inside; the extension keeps the template meaning.
         return by_name.filter(|f| matches!(f.id, "ai" | "ait")).or_else(|| format("pdf"));
+    }
+    if vectorcraft_cad::dwg::is_dwg(bytes) {
+        return format("dwg");
     }
     if vectorcraft_cad::is_dxf(bytes) {
         return format("dxf");
@@ -559,6 +562,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 read.0.opened_artboard = vectorcraft_eps::ai_opened_artboard_decoded(&data, &read.0);
             }
             read
+        }
+        "dwg" => {
+            let r = vectorcraft_cad::dwg::import(bytes, &opts.dxf).map_err(err)?;
+            (r.document, r.warnings, false)
         }
         "dxf" => {
             let (doc, warnings) = super::dxfimport::import(bytes, &opts.dxf)?;

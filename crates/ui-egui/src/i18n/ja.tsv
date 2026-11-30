@@ -10777,3 +10777,6 @@ breakText	Glyphs	字形
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	元のファイルを編集するアプリ:
 file-filter	Applications	アプリケーション
+	DWG Import Options	DWG 読み込みオプション
+	Place DWG	DWG を配置
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	未対応の DWG バージョンです。R13–2018 形式で保存した DWG を開くか、CAD アプリから ASCII DXF を書き出してください

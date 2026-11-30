@@ -10691,3 +10691,6 @@ breakText	Glyphs	Гліфи
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Редагувати оригінал у:
 file-filter	Applications	Програми
+	DWG Import Options	Параметри імпорту DWG
+	Place DWG	Розмістити DWG
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	непідтримувана версія DWG: відкрийте DWG, збережений у форматі R13–2018, або експортуйте ASCII DXF із програми САПР

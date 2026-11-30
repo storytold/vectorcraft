@@ -1,4 +1,4 @@
-//! DXF Import Options: opening or placing a DXF drawing asks which layout to import (model space
+//! CAD Import Options: opening or placing a DXF or DWG drawing asks which layout to import (model space
 //! or a paper layout, previewed), its scale (fitted to the artboard, or 1 unit of the art = N
 //! drawing units: by default the drawing at 1:1 in its own unit), whether lineweights scale with
 //! it, whether it is centred, and whether its layers merge into one.
@@ -85,6 +85,7 @@ struct Source {
 pub struct DxfImportDialog {
     id: DialogId,
     placing: bool,
+    is_dwg: bool,
     file: Arc<DialogFile>,
     layouts: Vec<String>,
     units: String,
@@ -98,7 +99,7 @@ pub struct DxfImportDialog {
 
 impl DxfImportDialog {
     /// The dialog for `file`'s `info`, starting from `choices`.
-    fn new(placing: bool, file: Arc<DialogFile>, info: &vectorcraft_cad::DxfInfo, choices: DxfChoices) -> Self {
+    fn new(placing: bool, is_dwg: bool, file: Arc<DialogFile>, info: &vectorcraft_cad::DxfInfo, choices: DxfChoices) -> Self {
         let text = |v: Value| match v {
             Value::String(s) => s,
             other => other.to_string(),
@@ -106,6 +107,7 @@ impl DxfImportDialog {
         DxfImportDialog {
             id: dialog_id(KIND),
             placing,
+            is_dwg,
             file,
             layouts: info.layouts.clone(),
             units: text(json!(info.units)),
@@ -140,7 +142,12 @@ impl StackDialog for DxfImportDialog {
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = self.held.is_accepted() && !craft::ui::runtime::measure::active(ui.ctx());
         let refusal = self.held.refusal().map(|(reason, refused)| (reason.clone(), refused.clone()));
-        let title = if self.placing { tl!("Place DXF") } else { tl!("DXF Import Options") };
+        let title = match (self.is_dwg, self.placing) {
+            (true, true) => tl!("Place DWG"),
+            (true, false) => tl!("DWG Import Options"),
+            (false, true) => tl!("Place DXF"),
+            (false, false) => tl!("DXF Import Options"),
+        };
         let layouts: Vec<Entry<String>> = self.layouts.iter().map(|l| Entry::new(l.clone(), l.clone())).collect();
         let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, u.label())).collect();
         let (revision, image) = match &self.preview {
@@ -148,7 +155,8 @@ impl StackDialog for DxfImportDialog {
             None => (Revision::default(), None),
         };
         let picture = || image.as_ref().map_or_else(|| ColorImage::filled([1, 1], Color32::TRANSPARENT), |i| ColorImage::clone(i));
-        let declared = format!("DXF {} · {}", self.version, self.units);
+        let format = if self.is_dwg { "DWG" } else { "DXF" };
+        let declared = format!("{format} {} · {}", self.version, self.units);
         let (token, scale_range) = (self.file.token, *vectorcraft_cad::SCALE_RANGE.start()..=*vectorcraft_cad::SCALE_RANGE.end());
         let shown = craft::ui::patterns::form_dialogs::FormDialog::new(title, Bind::bound(&mut self.choices))
             .opening(self.opening.clone())
@@ -267,6 +275,7 @@ impl StackDialog for DxfImportDialog {
         let c = &self.choices;
         Some(json!({
             "mode": if self.placing { "place" } else { "open" },
+            "format": if self.is_dwg { "dwg" } else { "dxf" },
             "layouts": self.layouts,
             "layout": c.layout,
             "units": self.units,
@@ -321,12 +330,12 @@ impl HoldsOk for DxfImportDialog {
 }
 
 /// Open `bytes` (or place them with the `file.place` params `place`) through the dialog when they
-/// are a DXF drawing; false when they aren't (or can't be read: the loader then says why).
+/// are a DXF or DWG drawing; false when they aren't (or can't be read: the loader then says why).
 pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, place: Option<&Value>) -> bool {
-    if fileio::detect(name, bytes).is_none_or(|f| f.id != "dxf") {
-        return false;
-    }
-    let Ok(info) = vectorcraft_cad::info(bytes) else { return false };
+    let Some(format) = fileio::detect(name, bytes).filter(|f| is_cad(f.id)) else { return false };
+    let is_dwg = format.id == "dwg";
+    let info = if is_dwg { vectorcraft_cad::dwg::info(bytes) } else { vectorcraft_cad::info(bytes) };
+    let Ok(info) = info else { return false };
     let mut choices = DxfChoices {
         layout: info.layouts.first().cloned().unwrap_or_else(|| "Model".into()),
         unit: info.unit,
@@ -343,27 +352,31 @@ pub fn offer(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<St
     }
     let file = DialogFile::new(bytes.to_vec());
     let source = Source { place: place.map(|p| other_place_params(p, &["dxf"])), name: name.to_string(), path, file: file.clone() };
-    let dialog = DxfImportDialog::new(place.is_some(), file, &info, choices);
+    let dialog = DxfImportDialog::new(place.is_some(), is_dwg, file, &info, choices);
     open_held(app, dialog, move |app, choices| confirm(app, &source, choices)).is_some()
 }
 
-/// `file.place` with params `p` asks first (true) when they name a `.dxf` drawing and no `dxf`
+fn is_cad(ext: &str) -> bool {
+    matches!(ext, "dxf" | "dwg")
+}
+
+/// `file.place` with params `p` asks first (true) when they name a DXF or DWG drawing and no `dxf`
 /// options.
 pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
     let named = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension);
-    if p.get("dxf").is_some() || named.as_deref() != Some("dxf") {
+    if p.get("dxf").is_some() || !named.as_deref().is_some_and(is_cad) {
         return false;
     }
-    let Some((name, bytes, path)) = place_source(app, p, |ext| ext == "dxf") else { return false };
+    let Some((name, bytes, path)) = place_source(app, p, is_cad) else { return false };
     offer(app, &name, &bytes, path, Some(p))
 }
 
 /// The `dxf` options a drawing `file.place` params `p` name is placed with when Show Import Options
 /// is off: the choices confirmed last (fit, lineweights, centring, layers), the drawing at 1:1 in
-/// its own unit. `None` when `p` names no `.dxf` drawing or already gives `dxf` options.
+/// its own unit. `None` when `p` names no DXF or DWG drawing or already gives `dxf` options.
 pub fn last_options(app: &VectorcraftApp, p: &Value) -> Option<Value> {
     let named = p.get("path").or_else(|| p.get("name")).and_then(Value::as_str).map(fileio::extension);
-    if p.get("dxf").is_some() || named.as_deref() != Some("dxf") {
+    if p.get("dxf").is_some() || !named.as_deref().is_some_and(is_cad) {
         return None;
     }
     Some(remembered(app))
@@ -412,11 +425,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(windows) = app.dialogs() else { return };
     let wanted = windows.with(|h| {
         let dialog = h.get::<DxfImportDialog>()?;
-        Some((dialog.wanted_preview()?, dialog.file.clone(), dialog.choices.layout.clone()))
+        Some((dialog.wanted_preview()?, dialog.file.clone(), dialog.choices.layout.clone(), dialog.is_dwg))
     });
-    let Some((key, file, layout)) = wanted else { return };
+    let Some((key, file, layout, is_dwg)) = wanted else { return };
     let o = vectorcraft_cad::ImportOptions { layout: Some(layout), fit: true, ..Default::default() };
-    let image = vectorcraft_cad::import(&file.bytes, &o)
+    let imported = if is_dwg { vectorcraft_cad::dwg::import(&file.bytes, &o) } else { vectorcraft_cad::import(&file.bytes, &o) };
+    let image = imported
         .ok()
         .and_then(|imported| render_preview(app, ctx, &imported.document))
         .unwrap_or_else(|| Arc::new(ColorImage::filled([1, 1], Color32::TRANSPARENT)));
@@ -632,5 +646,41 @@ mod tests {
         p["dxf"] = json!({});
         crate::place::run(&mut app, &p).unwrap();
         assert!(!host::is_open(&app, KIND));
+    }
+
+    #[test]
+    fn dwg_dialog_opens_and_places_editable_art() {
+        let bytes = include_bytes!("../../../cad/tests/fixtures/dwg/drawing-2018.dwg");
+        let mut panel = Panel::new(host::app(), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1000.0, 800.0));
+        io::open_bytes(&mut panel.app(), "drawing.dwg", bytes, None).unwrap();
+        panel.frame();
+        assert!(!panel.painted("DWG Import Options").is_empty());
+        assert_eq!(host::fields(&panel.app(), KIND)["format"], "dwg");
+        assert_eq!(host::fields(&panel.app(), KIND)["version"], "2018");
+        panel.app().dialogs().unwrap().with(|host| {
+            let (key, image) = host.get::<DxfImportDialog>().unwrap().preview.as_ref().unwrap();
+            assert_eq!(*key, Revision::of(&"Model".to_owned()));
+            assert!(image.size[0] > 1 && image.size[1] > 1, "the DWG preview rendered");
+        });
+        set(&panel.app(), "mergeLayers", json!(true));
+        panel.click("OK");
+        panel.frame();
+        assert!(!host::is_open(&panel.app(), KIND));
+        assert_eq!(panel.app().session.doc().unwrap().doc.layers.len(), 1);
+
+        let p = json!({"name": "drawing.dwg", "dataBase64": vectorcraft_format::base64_encode(bytes)});
+        crate::place::run(&mut panel.app(), &p).unwrap();
+        panel.frame();
+        assert!(!panel.painted("Place DWG").is_empty());
+        assert_eq!(host::fields(&panel.app(), KIND)["mode"], "place");
+        assert_eq!(host::fields(&panel.app(), KIND)["format"], "dwg");
+        panel.click("OK");
+        panel.frame();
+        assert!(!host::is_open(&panel.app(), KIND));
+        let app = panel.app();
+        let st = app.session.doc().unwrap();
+        assert_eq!(st.selection.objects.len(), 1);
+        assert!(st.doc.node(st.selection.objects[0]).unwrap().children().is_some());
     }
 }

@@ -9317,3 +9317,6 @@ breakText	Glyphs	Merkit
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Muokkaa alkuperäistä sovelluksella:
 file-filter	Applications	Sovellukset
+	DWG Import Options	DWG-tuonnin asetukset
+	Place DWG	Sijoita DWG
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	DWG-versiota ei tueta: avaa R13–2018-muodossa tallennettu DWG tai vie ASCII DXF CAD-sovelluksesta

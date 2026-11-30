@@ -11113,3 +11113,6 @@ swatch	Yellow Green	Verde-amarelado
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Editar original com:
 file-filter	Applications	Aplicativos
+	DWG Import Options	Opções de Importação DWG
+	Place DWG	Colocar DWG
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	versão DWG não compatível: abra um DWG salvo como R13–2018 ou exporte ASCII DXF do aplicativo CAD

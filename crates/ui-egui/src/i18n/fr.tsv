@@ -11037,3 +11037,6 @@ breakText	Glyphs	Glyphes
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Modifier l’original avec :
 file-filter	Applications	Applications
+	DWG Import Options	Options d’importation DWG
+	Place DWG	Importer un fichier DWG
+@msg	unsupported DWG version: open a DWG saved as R13–2018, or export ASCII DXF from the CAD app	version DWG non prise en charge : ouvrez un DWG enregistré au format R13–2018 ou exportez un DXF ASCII depuis l’application de CAO

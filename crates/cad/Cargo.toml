@@ -3,12 +3,15 @@ name = "vectorcraft-cad"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "VectorCraft CAD interchange: DXF export through craft-dxf and an HP-GL/2 plot file reader and writer"
+description = "VectorCraft CAD interchange: DXF and HP-GL/2 exchange and editable DWG import"
 
 [lints]
 workspace = true
 
 [dependencies]
+cadkit-core = { workspace = true }
+cadkit-dwg = { workspace = true }
+cadkit-dxf = { workspace = true }
 craft-dxf = { workspace = true }
 craft-plotter = { workspace = true }
 vectorcraft-geom = { workspace = true }
