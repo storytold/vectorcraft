@@ -17002,8 +17002,9 @@ Commands:
   drawn, and the path's fills stay on it, below its dashes (a path without fills goes). A compound path's dashes are
   plain paths with its appearance. Paths without a dashed stroke stay as they are, and it is an error if none has one.
   The dashes are selected; more than 100,000 (or a pattern too fine to draw) is refused. → `{ids, dashes}`.
-- `addon.pathtools.bridge {radius?, gap?, reach?, keepOriginals?, ids?}` joins circles (`ids`, default: the selection;
-  paths whose outline is a circle, not hidden or locked) into metaball (aka meatball) shapes, as one undo step (Object ›
+- `addon.pathtools.bridge {radius?, gap?, reach?, keepOriginals?, ids?}` joins circles (`ids`, default: the selection,
+  with a group other than a clipping group giving the objects inside it at any depth, which must all be circles; paths
+  whose outline is a circle, not hidden or locked) into metaball (aka meatball) shapes, as one undo step (Object ›
   Plug-ins › Path Precision Tools › Smooth Bridge…). Two circles become one closed outline that goes around each circle
   on its side away from the other and along two concave arcs, one on each side of the line through the centers, each
   touching both circles from outside, so every anchor is smooth. `radius` is the arcs' radius as a percentage of the
@@ -17017,7 +17018,9 @@ Commands:
   larger radius or gap only when the largest (1,000% or 1,000 pt) would bridge the circles. The outline replaces the two
   circles, painted as the upper one (a plain path), unless `keepOriginals` is true: then it goes directly above the
   upper circle, painted as it, and the circles stay. The outline is selected. Two circles are bridged however far apart
-  their outlines are; `reach` does not apply to them.
+  their outlines are; `reach` does not apply to them. When outlines replace circles (with any number of circles), a group
+  or compound path that the circles leave with nothing in it is removed, and so is each group above it left empty in
+  turn; layers stay.
   With three or more circles, every two whose outlines are at most `reach` apart (0 to 10,000 pt, 10 by default;
   overlapping ones included) are bridged the same way, and the bridges that connect are united into one shape each,
   which can have holes where bridges enclose space; holes smaller than 1% of the smallest circle's area are filled. A
@@ -17029,7 +17032,8 @@ Commands:
   only when the largest would bridge a pair of them under these rules), when no two circles are within reach, and above 2,000 circles or 8,000 bridges. → `{ids, alone}`:
   the shapes and the circles left as they are, with `id` as well for two circles. Smooth Bridge… opens a dialog
   (`ui.menuDialog {command}`, kind `smoothBridge`) with Constant Gap (a Gap field in place of the Radius field in
-  percent), Reach (unavailable with two circles selected), Keep Originals and Preview.
+  percent), Reach (unavailable when the selection, a selected group's objects counted, holds two objects), Keep Originals
+  and Preview.
 - `addon.pathtools.tangentCircle {ids?, radius?, circle?}` draws the circles that touch two paths or compound paths
   and have `radius` (0.01 to 1,000,000 pt, needed with two), or that touch three (which set the radius themselves, so
   `radius` is then an error), as one undo step (Object › Plug-ins › Path Precision Tools › Tangent Circle…). `ids`
