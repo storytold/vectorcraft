@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
-use vectorcraft_doc::{Node, NodeId, OrientedBox};
+use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
 use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 use vectorcraft_render::effects;
 
@@ -95,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Match Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle, measured counter-clockwise, turning the shorter way, at most 180°), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame, and a size that a target has no width or height to take is refused, as is a stacking match whose targets are not already directly above the source and that would move a clipping path, restack into a locked layer or group, put a target where the Layers panel can't (a blend's inputs, for one) or move Live Paint art; a turned target with a live effect that moves it keeps its measured reference point in place, and with Use Preview Bounds, for a target the match turns that carries a visible geometry or 3D effect or a live compound shape on itself or inside it, or a visible geometry or 3D effect in a placed symbol's art, the match is refused when pixel snapping would move that target's reference point or change a dimension it was asked to match, as it is for a turned target that is pixel-aligned or holds pixel-aligned art or an instance of a pixel-aligned symbol, with or without Use Preview Bounds; to match places, use object.align {to: \"key\"} → {source, count}",
+            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle, measured counter-clockwise, turning the shorter way, at most 180°), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame, and a size that a target has no width or height to take is refused, as is a stacking match whose targets are not already directly above the source and that would move a clipping path, restack into or out of a locked layer or group, take a target out of the blend input it is in (to restack the blend itself, select the whole blend), put a target where the Layers panel can't (a blend's inputs, for one) or move Live Paint art; a turned target with a live effect that moves it keeps its measured reference point in place, and with Use Preview Bounds, for a target the match turns that carries a visible geometry or 3D effect or a live compound shape on itself or inside it, or a visible geometry or 3D effect in a placed symbol's art, the match is refused when pixel snapping would move that target's reference point or change a dimension it was asked to match, as it is for a turned target that is pixel-aligned or holds pixel-aligned art or an instance of a pixel-aligned symbol, with or without Use Preview Bounds; to match places, use object.align {to: \"key\"} → {source, count}",
             has_multi,
             match_objects
         ),
@@ -513,8 +513,21 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, "a clipping path can't change its place in the stacking order"));
         }
         let parent = d.parent_of(source);
-        if parent.is_some_and(|p| crate::cmd::layer::locked_within(d, p)) {
+        // Each target leaves its own container, so a target's locked container refuses too.
+        let locked = |p: Option<NodeId>| p.is_some_and(|p| crate::cmd::layer::locked_within(d, p));
+        if locked(parent) || targets.iter().any(|t| locked(d.parent_of(*t))) {
             return Err(bad(C, "the layer or group is locked"));
+        }
+        // A blend's input objects, and art inside them, stay in the blend: the whole blend can still be
+        // restacked, and art can still move within the blend's input it is in.
+        let is_blend = |a: &NodeId| d.node(*a).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. }));
+        let destination = parent.and_then(|p| d.ancestry(p)).unwrap_or_default();
+        let leaves_blend = |t: &NodeId| {
+            let chain = d.ancestry(*t).unwrap_or_default();
+            chain.windows(2).filter(|w| is_blend(&w[0])).any(|w| !destination.windows(2).any(|v| v == w))
+        };
+        if targets.iter().any(leaves_blend) {
+            return Err(bad(C, "a blend's input objects can't leave their blend input: to restack the blend, select the whole blend"));
         }
         // Live Paint art is rebuilt from its paths when they move: Match Objects leaves it in place.
         let in_live_paint =

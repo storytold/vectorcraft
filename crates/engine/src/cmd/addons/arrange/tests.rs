@@ -792,6 +792,49 @@ fn match_refuses_restacking_among_a_blends_inputs() {
 }
 
 #[test]
+fn match_refuses_taking_a_target_out_of_a_locked_container() {
+    let mut s = session();
+    let target = rect(&mut s, 100.0, 0.0, 40.0, 40.0);
+    select(&mut s, &[target]);
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let source = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[source, target]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(group).unwrap().locked = true;
+    let before = s.doc().unwrap().doc.clone();
+    let n = steps(&s);
+    let e = s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap_err();
+    assert!(e.to_string().contains("the layer or group is locked"), "{e}");
+    assert_eq!(steps(&s), n);
+    assert_eq!(s.doc().unwrap().doc.layers, before.layers);
+}
+
+#[test]
+fn match_refuses_taking_a_target_out_of_a_blend_but_restacks_the_whole_blend() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    let b = rect(&mut s, 100.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, b]);
+    let blend = NodeId(s.execute("object.blend.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let between = rect(&mut s, 200.0, 0.0, 20.0, 20.0);
+    let source = rect(&mut s, 250.0, 0.0, 20.0, 20.0);
+    assert_eq!(layer_order(&s), [blend, between, source]);
+    select(&mut s, &[a, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let n = steps(&s);
+    let e = s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap_err();
+    assert!(e.to_string().contains("a blend's input objects"), "{e}");
+    assert_eq!(steps(&s), n);
+    assert_eq!(s.doc().unwrap().doc.layers, before.layers);
+    select(&mut s, &[blend, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap();
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    assert_eq!(layer_order(&s), [between, source, blend]);
+}
+
+#[test]
 fn match_refuses_restacking_live_paint_art_but_moves_beside_a_whole_group() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
