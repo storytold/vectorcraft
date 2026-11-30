@@ -445,6 +445,40 @@ fn reopening_an_open_document_does_not_ask_about_its_fonts_again() {
     assert!(!is_open::<MissingFontsDialog>(&app));
 }
 
+/// The frame after an open checks whether a Missing Fonts dialog waits (before a file that finished
+/// opening may come to the front) and then opens it: the document's missing fonts are worked out
+/// once for both.
+#[test]
+fn the_frame_after_an_open_works_out_the_missing_fonts_once() {
+    let root = folder("once");
+    let mut app = app_for(&root);
+    let doc = root.join("doc.vectorcraft");
+    save_doc(&mut app, &doc, "No Such Font Family", false);
+    open(&mut app, &doc);
+    ROW_SCANS.set(0);
+    assert!(!crate::opening::may_switch(&mut app), "the dialog waits for the pump");
+    pump(&mut app);
+    assert_eq!(family(&app).as_deref(), Some("No Such Font Family"));
+    assert_eq!(ROW_SCANS.get(), 1, "one look at the document's fonts");
+    assert!(app.canvas.missing_fonts.is_empty(), "the rows go once the dialog opens");
+}
+
+/// A document changed while its dialog waits lists the fonts of its new content.
+#[test]
+fn a_document_changed_while_its_dialog_waits_lists_its_new_fonts() {
+    let root = folder("changed");
+    let mut app = app_for(&root);
+    let doc = root.join("doc.vectorcraft");
+    save_doc(&mut app, &doc, "Alpha Missing Family", false);
+    open(&mut app, &doc);
+    assert!(!crate::opening::may_switch(&mut app));
+    app.run("text.create", json!({"x": 10, "y": 80, "text": "More", "font": "Beta Missing Family"})).unwrap();
+    pump(&mut app);
+    let fonts = fields(&app).expect("the dialog is open")["fonts"].clone();
+    let families: Vec<_> = fonts.as_array().unwrap().iter().map(|f| f["family"].as_str().unwrap_or_default()).collect();
+    assert_eq!(families, ["Alpha Missing Family", "Beta Missing Family"]);
+}
+
 /// A placed document that Links › Edit Original opens asks about its fonts, as File › Open does.
 #[test]
 fn edit_original_asks_about_the_placed_documents_fonts() {
