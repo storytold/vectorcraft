@@ -17,6 +17,7 @@
 
 use craft::behavior::{Wheel, WheelSource, WheelUnit};
 use craft::keymap::{Mods, Platform};
+use craft::ui::canvas::CanvasSpace;
 
 use super::{VectorcraftApp, json};
 
@@ -46,16 +47,6 @@ fn lines(wheel: &Wheel, line: f32) -> f32 {
         0.0
     };
     if d.is_finite() { d } else { 0.0 }
-}
-
-/// A wheel turn the Quick Pen tool reads, from the framework's gesture: whether a modal window was up
-/// during it, whether the tool took it, and the touchpad motion it took, in wheel lines, not yet
-/// turned into a step.
-#[derive(Clone, Copy, Default, PartialEq)]
-struct ArcTurn {
-    muted: bool,
-    taken: bool,
-    rest: f32,
 }
 
 /// Whether `wheel`, of `lines` wheel lines, comes from a touchpad and not from a mouse wheel's
@@ -103,30 +94,34 @@ fn steps(wheel: &Wheel, line: f32, rest: &mut f32) -> f32 {
 /// or smaller (down). A touchpad gesture counts the keys held at any point of it, keys tapped
 /// between its events included. No step is made while a modal window is up, nor for the rest of a
 /// turn begun under one. Returns true while the tool takes the turn, so the view does not zoom or
-/// scroll for the rest of it. A turn is the framework's wheel gesture.
-pub(super) fn arc_size(app: &mut VectorcraftApp, wheel: Option<Wheel>, bar: Option<egui::Rect>) -> bool {
-    let Some(w) = wheel else { return false };
-    let id = egui::Id::unique("quick-pen-arc-turn");
-    // The framework's first share of a gesture gathers only itself.
-    let first = w.gathered == w.scroll && w.zoom_gathered == w.zoom_lines;
-    let before = if first { ArcTurn::default() } else { app.ui_ctx.as_ref().and_then(|ctx| ctx.data(|d| d.get_temp(id))).unwrap_or_default() };
-    let mut turn = before;
-    // The framework marks a turn a modal layer held (`modal`); a turn that reached the canvas while
-    // one of the app's own modal windows was up stays muted until the framework starts a new one.
-    turn.muted |= w.modal || crate::panel_docking::modal_window_up(app);
+/// scroll for the rest of it. A turn is the framework's wheel gesture, and the tool keeps no state of
+/// its own: it claims each share it reads (`CanvasSpace::claim_wheel`), recording as `spent.x` the
+/// touchpad motion it kept, in wheel lines, so `claimed_spent.x` is the motion of the turn not yet
+/// turned into a step.
+pub(super) fn arc_size(app: &mut VectorcraftApp, ctx: &egui::Context, space: &CanvasSpace, bar: Option<egui::Rect>) -> bool {
+    let Some(w) = space.wheel() else { return false };
+    // The framework marks a turn a modal layer held (`modal`); a turn that reaches the canvas while one
+    // of the app's own modal windows is up is marked too, and stays muted until the framework starts a
+    // new one.
+    let app_modal = crate::panel_docking::modal_window_up(app);
+    if app_modal {
+        space.mark_wheel_modal(ctx);
+    }
+    let muted = w.modal || app_modal;
     let line = crate::app::view::navigation(&app.session.prefs).wheel_line.max(1.0);
     let mods = if fine(&w, lines(&w, line)) { w.held } else { w.mods };
     let over_bar = w.at.zip(bar).is_some_and(|(at, bar)| bar.contains(at));
     let quick_pen = app.session.tool_id() == vectorcraft_tools::quickpen::ID;
+    let mut taken = w.claimed;
     let mut runs = 0.0;
-    if quick_pen && !turn.muted && !over_bar && ctrl_alone(mods, crate::keymap::platform()) {
-        turn.taken = true;
-        runs = steps(&w, line, &mut turn.rest);
-    }
-    if (first || turn != before)
-        && let Some(ctx) = &app.ui_ctx
-    {
-        ctx.data_mut(|d| d.insert_temp(id, turn));
+    if quick_pen && !muted && !over_bar && ctrl_alone(mods, crate::keymap::platform()) {
+        let mut rest = w.claimed_spent.x;
+        let made = steps(&w, line, &mut rest);
+        // A share of a gesture another scroller owns cannot be claimed; the tool still takes it, as the
+        // canvas's output keeps the view for this pass.
+        space.claim_wheel(ctx, egui::vec2(rest - w.claimed_spent.x, 0.0));
+        taken = true;
+        runs = made;
     }
     let cmd = if runs > 0.0 { "tool.quickPen.arcLarger" } else { "tool.quickPen.arcSmaller" };
     for _ in 0..(runs.abs() as u32) {
@@ -139,5 +134,5 @@ pub(super) fn arc_size(app: &mut VectorcraftApp, wheel: Option<Wheel>, bar: Opti
             }
         }
     }
-    quick_pen && turn.taken
+    quick_pen && taken
 }
