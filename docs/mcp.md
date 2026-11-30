@@ -15730,10 +15730,12 @@ a flare into a plain group of its parts. The document saves a flare's settings. 
 The Shape Builder tool's options are its Shape Builder Tool Options (dialog `shapeBuilderOptions`):
 `openFilledAsClosed` (on: a filled open path bounds a region as if an invisible edge closed it; a path counts as
 filled when any of its fill rows is shown, painted and above 0% opacity, whichever row is on top; off: it cuts regions
-as an unfilled path does), `pickColorFrom` (`artwork`, the default: a merged shape takes the appearance, opacity and
-blending mode of the front-most selected object under the drag's first point, else of the one under its last point,
-else of the front-most selected object; `swatches`: the current fill, and the Left and Right arrow keys without
-Shift, Alt or Cmd/Ctrl step the current fill through the document's color swatches), `cursorSwatchPreview` (off; with `swatches`, chips above the
+as an unfilled path does), `pickColorFrom` (`swatches`, the default: a merged shape fills with the current fill, and
+the Left and Right arrow keys without Shift, Alt or Cmd/Ctrl step the current fill through the document's color
+swatches; `artwork`: a merged shape takes the appearance, opacity and blending mode of the front-most selected object
+under the drag's first point, else of the one under its last point, else of the front-most selected object; a
+`pickColorFrom` saved with the preferences is kept, except that preferences saved by an earlier version, without
+`toolSettingsVersion`, read a saved `artwork` as `swatches` once; preferences saved without one take `swatches`), `cursorSwatchPreview` (off; with `swatches`, chips above the
 pointer show the current fill and the swatches before and after it), `selection` (`freeform`, the default, or
 `straightLine`: a drag touches what the line from its first point to the pointer crosses), `highlightFill` (on by
 default; when it is off, merge mode shades no regions), `gapDetection` (off) with `gapLength` (pt, 0 to 72; 3), `clickStrokeSplitsPath` (In Merge Mode,
