@@ -260,11 +260,41 @@ fn recolor(mut stops: Vec<GradientStop>, i: usize, color: Color, link: Option<(S
     stops
 }
 
-/// Solid colours of the document's swatches (groups included), with their names.
-fn swatch_colors(app: &VectorcraftApp) -> Vec<(String, Color)> {
-    let Some(st) = app.session.active() else { return vec![] };
-    let d = &st.doc;
-    d.swatches.iter().chain(d.swatch_groups.iter().flat_map(|g| g.swatches.iter())).filter_map(|s| Some((s.name.clone(), s.paint.color()?))).collect()
+/// Solid colours of the document's swatches (groups included), with their names, and the entry the target's colour
+/// comes from: a linked colour's tint swatch for that tint, or its global swatch at 100%; an unlinked colour's process
+/// swatch of that very colour. Where several entries qualify, `picked`, the swatch last picked in the popover for this
+/// target, is the one.
+fn swatch_colors(app: &VectorcraftApp, target: &Target, picked: Option<&(TargetKey, String)>) -> (Vec<(String, Color)>, Option<usize>) {
+    let Some(st) = app.session.active() else { return (vec![], None) };
+    let picked = picked.filter(|(key, _)| key.matches(app, target)).map(|(_, name)| name.as_str());
+    let (link, color) = match target {
+        Target::Stop(paint, i) => {
+            let stop = &paint.gradient.stops[*i];
+            (stop.swatch.as_deref().map(|base| (base, stop.tint)), stop.color)
+        }
+        Target::Point(_, point, _) => (None, point.color),
+    };
+    let mut colors = Vec::new();
+    let mut selected = None;
+    for swatch in st.doc.swatches_iter() {
+        let Some(own) = swatch.paint.color() else { continue };
+        // Picking this swatch would give the target the colour and link it has now.
+        let source = match (link, swatch.tint_of()) {
+            (Some((base, tint)), Some((of, own_tint))) => of == base && same_tint(tint, own_tint),
+            (Some((base, tint)), None) => swatch.global && swatch.name == base && same_tint(tint, 1.0),
+            (None, _) => !swatch.global && matches!(swatch.paint, Paint::Solid { color: c, swatch: None, .. } if c == color),
+        };
+        if source && (selected.is_none() || picked == Some(swatch.name.as_str())) {
+            selected = Some(colors.len());
+        }
+        colors.push((swatch.name.clone(), own));
+    }
+    (colors, selected)
+}
+
+/// Whether two tints are the same: stop commands carry a tint as a floating-point percentage.
+fn same_tint(first: f32, second: f32) -> bool {
+    (first - second).abs() <= 2.0 * f32::EPSILON
 }
 
 /// The popover's two views.
@@ -315,6 +345,8 @@ struct Feed {
     /// Percent: the stop's location or the point's spread.
     amount: f64,
     swatches: Vec<(String, Color)>,
+    /// The entry of `swatches` the target's colour comes from.
+    selected_swatch: Option<usize>,
     /// `swatches` as the palette draws them, in the same order.
     tiles: Vec<(Label, Srgba)>,
     shown: ColorPanelShown,
@@ -344,6 +376,8 @@ pub(crate) struct GradientStopPopover {
     at: Pos2,
     panel: ColorPanelState,
     feed: Option<Feed>,
+    /// The swatch last picked in the Swatches view and the stop or point it was picked for.
+    picked_swatch: Option<(TargetKey, String)>,
     /// The fields set from outside, applied at confirm.
     set: PopoverFields,
     filed: Filed,
@@ -361,6 +395,7 @@ impl GradientStopPopover {
             at: Pos2::ZERO,
             panel: ColorPanelState::default(),
             feed: None,
+            picked_swatch: None,
             set: PopoverFields::default(),
             filed: Filed::default(),
             own_mode: None,
@@ -517,11 +552,12 @@ fn swatches(ui: &mut Ui, feed: &Feed, filed: &mut Filed) {
         Notice::new(Tone::Info, tl!("The document has no colour swatches.").to_owned()).show(ui);
         return;
     }
-    let shown = SwatchPalette::new("Swatches", Bind::given(feed.current), &feed.tiles).show(ui);
-    let Some(picked) = shown.edit.as_ref().and_then(|edit| edit.value()) else { return };
-    // The first swatch of that colour: the palette reports colours, not cells.
-    let at = feed.tiles.iter().position(|(_, c)| c.to_rgba() == picked.to_rgba());
-    filed.swatch = at.and_then(|i| feed.swatches.get(i)).cloned();
+    let shown = SwatchPalette::new("Swatches", Bind::given(feed.current), &feed.tiles).selected_swatch(feed.selected_swatch).show(ui);
+    // A click on a swatch other than the one shown as the target's, also one of the colour the target already has. A
+    // click on the one shown changes nothing.
+    if let Some(swatch) = shown.picked_swatch.filter(|i| Some(*i) != feed.selected_swatch).and_then(|i| feed.swatches.get(i)) {
+        filed.swatch = Some(swatch.clone());
+    }
 }
 
 /// A percent field named `label` over `value`; the number the user entered in this pass.
@@ -578,9 +614,13 @@ fn place(app: &VectorcraftApp, ctx: &egui::Context, anchor: Anchor) -> Pos2 {
 /// Pushes `target`'s values, the swatches, what the Color panel shows and the place into the open popover `id`.
 fn refresh(app: &VectorcraftApp, ctx: &egui::Context, id: DialogId, target: &Target) {
     let Some(dialogs) = app.dialogs() else { return };
-    let Some(anchor) = dialogs.with(|host| host.get_by_id::<GradientStopPopover>(id).map(|popover| popover.anchor)) else { return };
+    let Some((anchor, picked)) =
+        dialogs.with(|host| host.get_by_id::<GradientStopPopover>(id).map(|popover| (popover.anchor, popover.picked_swatch.clone())))
+    else {
+        return;
+    };
     let shown = crate::panels::color::shown(app, &crate::panels::color::target_now(app));
-    let swatches = swatch_colors(app);
+    let (swatches, selected_swatch) = swatch_colors(app, target, picked.as_ref());
     let feed = Feed {
         point: matches!(target, Target::Point(..)),
         color: target.color(),
@@ -589,6 +629,7 @@ fn refresh(app: &VectorcraftApp, ctx: &egui::Context, id: DialogId, target: &Tar
         amount: f64::from(target.amount()) * 100.0,
         tiles: swatches.iter().map(|(name, c)| (Label::from(name.clone()), Srgba::from(c32(c)))).collect(),
         swatches,
+        selected_swatch,
         shown,
     };
     let at = place(app, ctx, anchor);
@@ -693,6 +734,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         && let Some(target) = selected(app)
     {
         pick_swatch(app, &target, &name, color);
+        // Swatches of one colour draw alike: the Swatches view shows the one picked, not the first of them.
+        let picked = selected(app).and_then(|target| TargetKey::of(app, &target)).map(|key| (key, name));
+        dialogs.with(|host| {
+            if let Some(popover) = host.get_mut_by_id::<GradientStopPopover>(id) {
+                popover.picked_swatch = picked;
+            }
+        });
     }
     for output in &filed.panels {
         // PLAN: assumed `panels::color::apply_output(app, &ColorPanelOutput)` (color-w9's decision).
@@ -846,6 +894,122 @@ mod tests {
             Some(Target::Stop(paint, _)) => paint.gradient.stops,
             _ => panic!("no stop selected"),
         }
+    }
+
+    /// The popover over `app`, drawn and pumped each frame, open on stop 1 at its Swatches view.
+    fn swatches_view(app: VectorcraftApp) -> crate::tests::panel_harness::Panel {
+        let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+            app.dialogs().unwrap().with(|host| host.run(ui));
+            host::pump(app, ui.ctx());
+        });
+        // The popover opens on the fixture's window, which the panel made the app's.
+        open_popover(&mut panel.app());
+        set(&panel.app(), "tab", json!("swatches")).unwrap();
+        panel.frame();
+        panel
+    }
+
+    #[test]
+    fn picking_one_of_two_spot_colors_of_one_color_links_the_stop_to_that_one() {
+        let mut app = app();
+        for name in ["First green ink", "Second green ink"] {
+            app.run("swatch.new", json!({"name": name, "color": "#00ff00", "spot": true})).unwrap();
+        }
+        let target = selected(&app).unwrap();
+        pick_swatch(&mut app, &target, "First green ink", Color::from_hex("#00ff00").unwrap());
+        let mut panel = swatches_view(app);
+        assert_eq!(shown_swatch(&panel.app()).as_deref(), Some("First green ink"));
+        panel.click("Second green ink");
+        assert_eq!(stops(&panel.app())[1].swatch.as_deref(), Some("Second green ink"));
+        assert_eq!(shown_swatch(&panel.app()).as_deref(), Some("Second green ink"), "the view shows the swatch picked");
+        panel.app().run("swatch.edit", json!({"name": "Second green ink", "color": "#123456"})).unwrap();
+        assert_eq!(stops(&panel.app())[1].color.to_hex(), "#123456", "the stop follows the swatch it was given");
+    }
+
+    /// The swatch the open popover's Swatches view shows as the target's.
+    fn shown_swatch(app: &VectorcraftApp) -> Option<String> {
+        app.dialogs().unwrap().with(|host| {
+            let feed = host.get_by_id::<GradientStopPopover>(dialog_id(KIND))?.feed.as_ref()?;
+            feed.swatches.get(feed.selected_swatch?).map(|(name, _)| name.clone())
+        })
+    }
+
+    #[test]
+    fn the_swatches_view_shows_the_process_swatch_picked_among_two_of_one_color() {
+        let mut app = app();
+        for name in ["First teal", "Second teal"] {
+            app.run("swatch.new", json!({"name": name, "color": "#008080"})).unwrap();
+        }
+        let mut panel = swatches_view(app);
+        assert_eq!(shown_swatch(&panel.app()), None, "the stop's green is no swatch's");
+        panel.click("Second teal");
+        assert_eq!(stops(&panel.app())[1].color.to_hex(), "#008080");
+        assert_eq!(shown_swatch(&panel.app()).as_deref(), Some("Second teal"));
+        let undo = panel.app().session.active().unwrap().history.undo.len();
+        panel.click("First teal");
+        assert_eq!(shown_swatch(&panel.app()).as_deref(), Some("First teal"));
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo, "the same colour again is no edit");
+    }
+
+    #[test]
+    fn the_swatches_view_shows_the_tint_swatch_picked_among_two_of_one_tint() {
+        let mut app = app();
+        app.run("swatch.new", json!({"name": "Green ink", "color": "#00ff00", "spot": true})).unwrap();
+        let tints: Vec<String> =
+            (0..2).map(|_| app.run("swatch.new", json!({"swatch": "Green ink", "tint": 40})).unwrap()["name"].as_str().unwrap().to_owned()).collect();
+        assert_ne!(tints[0], tints[1]);
+        let mut panel = swatches_view(app);
+        panel.click(&tints[1]);
+        let stop = stops(&panel.app())[1].clone();
+        assert_eq!((stop.swatch.as_deref(), (stop.tint * 100.0).round()), (Some("Green ink"), 40.0));
+        assert_eq!(shown_swatch(&panel.app()).as_deref(), Some(tints[1].as_str()));
+        panel.click(&tints[0]);
+        assert_eq!(shown_swatch(&panel.app()).as_deref(), Some(tints[0].as_str()));
+        panel.click("Green ink");
+        assert_eq!(stops(&panel.app())[1].tint, 1.0);
+        assert_eq!(shown_swatch(&panel.app()).as_deref(), Some("Green ink"));
+    }
+
+    #[test]
+    fn a_spot_color_of_the_stop_color_links_the_stop_and_its_base_resets_a_tint() {
+        let mut app = app();
+        app.run("swatch.new", json!({"name": "Green ink", "color": "#00ff00", "spot": true})).unwrap();
+        let mut panel = swatches_view(app);
+        assert_eq!(shown_swatch(&panel.app()), None, "the stop's green is not linked to the ink");
+        panel.click("Green ink");
+        assert_eq!(stops(&panel.app())[1].swatch.as_deref(), Some("Green ink"));
+        assert_eq!(shown_swatch(&panel.app()).as_deref(), Some("Green ink"));
+
+        let mut app = self::app();
+        app.run("swatch.new", json!({"name": "Green ink", "color": "#00ff00", "spot": true})).unwrap();
+        crate::panels::gradient::recolor_selected(&mut app, Color::from_hex("#00ff00").unwrap(), &json!({"swatch": "Green ink", "tint": 40}));
+        assert_eq!((stops(&app)[1].tint * 100.0).round(), 40.0);
+        let mut panel = swatches_view(app);
+        assert_eq!(shown_swatch(&panel.app()), None, "a 40% tint is not the ink at 100%");
+        panel.click("Green ink");
+        let stop = stops(&panel.app())[1].clone();
+        assert_eq!((stop.swatch.as_deref(), stop.tint), (Some("Green ink"), 1.0));
+    }
+
+    #[test]
+    fn picking_the_stop_swatch_again_keeps_the_gradient_swatch_link() {
+        let mut app = app();
+        app.run("swatch.new", json!({"name": "Green ink", "color": "#00ff00", "spot": true})).unwrap();
+        let green = Color::from_hex("#00ff00").unwrap();
+        let target = selected(&app).unwrap();
+        pick_swatch(&mut app, &target, "Green ink", green);
+        let mut params = crate::panels::swatch_paint_params(&active_paint(&app));
+        params["name"] = json!("Linked gradient");
+        app.run("swatch.new", params).unwrap();
+        app.run("paint.setFill", json!({"swatch": "Linked gradient"})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        let mut panel = swatches_view(app);
+        assert_eq!(shown_swatch(&panel.app()).as_deref(), Some("Green ink"));
+        panel.click("Green ink");
+        let Paint::Gradient(paint) = active_paint(&panel.app()) else { panic!("expected a gradient") };
+        assert_eq!(paint.swatch.as_deref(), Some("Linked gradient"));
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
     }
 
     #[test]
