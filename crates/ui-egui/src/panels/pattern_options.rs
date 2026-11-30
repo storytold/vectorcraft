@@ -274,15 +274,19 @@ mod tests {
         app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
         app.run("object.pattern.make", json!({"name": "Dots"})).unwrap();
         let mut panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, "patternOptions"));
-        panel.room(egui::vec2(300.0, 200.0));
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0));
+        panel.room(viewport.size());
         panel.frame();
         panel.frame();
-        assert!(!panel.in_view("Done"));
+        let before = panel.rect("Done");
+        assert!(before.center().y > viewport.bottom(), "Done starts at {before:?} in {viewport:?}");
         for _ in 0..20 {
-            panel.scroll_at(egui::pos2(150.0, 100.0), -120.0);
+            panel.scroll_at(egui::pos2(30.0, 30.0), -120.0);
+            panel.advance(0.2);
             panel.frame();
         }
-        assert!(panel.in_view("Done"));
+        let after = panel.rect("Done");
+        assert!(viewport.contains(after.center()), "Done moved from {before:?} to {after:?} in {viewport:?}");
         panel.click("Done");
         assert!(editing(&panel.app()).is_none());
     }
