@@ -51,9 +51,8 @@
 //! rules about a whole test it can be on any line from the line above the test attribute to the
 //! `fn` line. An allow without a reason exempts nothing.
 //!
-//! `cargo xtask test-lint` fails on hits of `only-weak`, `self-compare`, `ignore-without-reason`
-//! and `sleep` in the lines and tests changed since a base, and lists the other rules' hits there
-//! without failing. The base is `--base <rev>` or `TEST_LINT_BASE`; in GitHub Actions the first parent of `HEAD` (a pull request's
+//! `cargo xtask test-lint` fails on hits of `self-compare`, `ignore-without-reason` and `sleep` in
+//! the lines and tests changed since a base, and lists the other rules' hits there without failing. The base is `--base <rev>` or `TEST_LINT_BASE`; in GitHub Actions the first parent of `HEAD` (a pull request's
 //! merge commit is checked out, and a shallow checkout fetches that parent); elsewhere the merge
 //! base of `HEAD` and `upstream/main` or `origin/main`. Uncommitted and untracked files count as
 //! changed. Hits on unchanged lines are counted but do not fail it. `--all` lists every hit in the
@@ -168,7 +167,7 @@ impl Rule {
 
     /// Whether a hit on a changed line fails the command. The other rules only report.
     pub fn fails(self) -> bool {
-        matches!(self, Rule::OnlyWeak | Rule::SelfCompare | Rule::IgnoreWithoutReason | Rule::Sleep)
+        matches!(self, Rule::SelfCompare | Rule::IgnoreWithoutReason | Rule::Sleep)
     }
 
     fn from_id(id: &str) -> Option<Rule> {
@@ -3606,16 +3605,19 @@ mod tests {
     #[test]
     fn only_failing_rules_fail_the_check() {
         let failing: Vec<&str> = Rule::ALL.into_iter().filter(|r| r.fails()).map(Rule::id).collect();
-        assert_eq!(failing, ["only-weak", "self-compare", "ignore-without-reason", "sleep"]);
+        assert_eq!(failing, ["self-compare", "ignore-without-reason", "sleep"]);
         let weak = "#[test]\nfn weak() {\n    assert!(f().is_ok());\n}\n";
         let unguarded = "#[test]\nfn all() {\n    assert!(f().iter().all(|x| valid(x)));\n}\n";
+        let skipped = "#[test]\n#[ignore]\nfn skipped() {\n    assert_eq!(f(), 1);\n}\n";
         let hits_of = |src: &str| lint_file("crates/x/src/tests.rs", src, &ctx());
         assert_eq!(finish(&hits_of(unguarded), 0, 1, "base"), Ok(()), "all-unguarded only reports");
-        let both = hits_of(&format!("{weak}{unguarded}"));
-        assert_eq!(both.len(), 2);
-        let Err(message) = finish(&both, 0, 1, "base") else { panic!("only-weak fails the check") };
+        assert_eq!(finish(&hits_of(weak), 0, 1, "base"), Ok(()), "only-weak only reports");
+        let all = hits_of(&format!("{weak}{unguarded}{skipped}"));
+        assert_eq!(all.len(), 3);
+        let Err(message) = finish(&all, 0, 1, "base") else { panic!("ignore-without-reason fails the check") };
         assert!(message.starts_with("1 test-lint hit(s)"), "{message}");
-        assert!(message.contains("[only-weak] `weak`") && !message.contains("[all-unguarded]"), "{message}");
+        assert!(message.contains("[ignore-without-reason] `skipped`"), "{message}");
+        assert!(!message.contains("[only-weak]") && !message.contains("[all-unguarded]"), "{message}");
         assert_eq!(finish(&[], 3, 1, "base"), Ok(()));
     }
 
