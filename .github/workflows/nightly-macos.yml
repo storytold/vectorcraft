@@ -6,8 +6,13 @@ on:
         description: "Release containing the signed macOS DMG"
         required: true
         default: "v0.25.0"
+      release_run:
+        description: Signed release workflow run ID for a draft
+        type: string
+        required: false
 permissions:
   contents: read
+  actions: read
 jobs:
   validate:
     runs-on: macos-15
@@ -20,13 +25,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release }}
+          RELEASE_RUN: ${{ inputs.release_run }}
         run: |
           set -eu
           dmg_dir="$RUNNER_TEMP/vectorcraft-dmg"
           mkdir -p "$dmg_dir"
-          gh release download "$RELEASE_TAG" --pattern '*macos-universal.dmg' --dir "$dmg_dir"
+          if [ -n "$RELEASE_RUN" ]; then
+            gh run download "$RELEASE_RUN" --name release-macos --dir "$dmg_dir"
+          else
+            gh release download "$RELEASE_TAG" --pattern '*macos-universal.dmg' --dir "$dmg_dir"
+          fi
           mount="$RUNNER_TEMP/vectorcraft-mounted"
-          hdiutil attach "$dmg_dir"/*.dmg -readonly -nobrowse -mountpoint "$mount" > /dev/null
+          hdiutil attach "$(find "$dmg_dir" -name '*macos-universal.dmg' -print -quit)" -readonly -nobrowse -mountpoint "$mount" > /dev/null
           app=$(find "$mount" -name '*.app' -maxdepth 2 | head -1)
           ditto "$app" "$RUNNER_TEMP/VectorCraft.app"
           hdiutil detach "$mount" > /dev/null

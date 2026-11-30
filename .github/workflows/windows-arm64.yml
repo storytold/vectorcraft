@@ -7,8 +7,13 @@ on:
         type: string
         required: true
         default: v0.25.1
+      release_run:
+        description: Signed release workflow run ID for a draft
+        type: string
+        required: false
 permissions:
   contents: read
+  actions: read
 jobs:
   validate:
     runs-on: windows-2022
@@ -22,12 +27,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release }}
+          RELEASE_RUN: ${{ inputs.release_run }}
         run: |
           $ErrorActionPreference = 'Stop'
           $download = Join-Path $env:RUNNER_TEMP 'vectorcraft-qa'
           New-Item -ItemType Directory -Path $download | Out-Null
-          gh release download $env:RELEASE_TAG --pattern '*windows-x64-portable.zip' --dir $download
-          $asset = Get-ChildItem $download -Filter '*.zip' | Select-Object -First 1
+          if ($env:RELEASE_RUN) {
+            gh run download $env:RELEASE_RUN --name release-windows-x64 --dir $download
+          } else {
+            gh release download $env:RELEASE_TAG --pattern '*windows-x64-portable.zip' --dir $download
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Signed artifact download failed." }
+          $asset = Get-ChildItem $download -Recurse -Filter '*windows-x64-portable.zip' | Select-Object -First 1
           Get-FileHash $asset.FullName
           Expand-Archive $asset.FullName "$download/expanded"
           $exe = Get-ChildItem "$download/expanded" -Recurse -Filter vectorcraft.exe | Select-Object -First 1
