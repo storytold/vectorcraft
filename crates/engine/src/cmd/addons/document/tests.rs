@@ -868,6 +868,33 @@ fn flood_fill_cancel_after_a_rejected_preview_keeps_the_new_art_fill() {
     assert!(s.doc().unwrap().selection.is_empty());
 }
 
+/// A commit after a fill preview with nothing selected and a failed flood fill preview puts back
+/// the fill the interaction began with.
+#[test]
+fn flood_fill_commit_after_a_fill_preview_and_a_rejected_preview_restores_the_new_art_fill() {
+    for stroke_first in [false, true] {
+        let mut s = boards();
+        s.prefs.new_art_basic = false;
+        s.execute("select.none", &json!({})).unwrap();
+        let red = s.paint.fill.clone();
+        s.begin_interaction("Flood Fill Artboards").unwrap();
+        if stroke_first {
+            s.execute("paint.setStroke", &json!({"color": "#00ff00"})).unwrap();
+        }
+        s.preview("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+        assert_ne!(s.paint.fill, red);
+        if !stroke_first {
+            s.execute("paint.setStroke", &json!({"color": "#00ff00"})).unwrap();
+        }
+        let stroke = s.paint.stroke.clone();
+        assert!(s.preview(FLOOD, &json!({"color": [1e39, 0, 0]})).is_err());
+        assert_eq!(s.paint.fill, red, "stroke first {stroke_first}");
+        s.commit_interaction().unwrap();
+        assert_eq!(s.paint.fill, red, "stroke first {stroke_first}");
+        assert_eq!(s.paint.stroke, stroke, "a command run outside the previews keeps its change (stroke first {stroke_first})");
+    }
+}
+
 /// #4920: Export All Open Documents writes an SVG of each open document; a folder that can't be
 /// written lists every document in `failed`, and either way the active document stays active.
 #[test]
