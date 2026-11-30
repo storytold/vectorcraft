@@ -920,7 +920,13 @@ fn main() -> std::process::ExitCode {
                     let summary = adapter_summary(&rs.adapter.get_info());
                     log::info!("rendering with {summary} (power preference {power:?})");
                     created.created(&cc.egui_ctx);
-                    if !gpu::skipped().is_empty() {
+                    if gpu::software_start() {
+                        // No graphics processor could show the window, so Mesa draws it on the CPU (#2654).
+                        app.status(format!(
+                            "No graphics processor could show the window, so VectorCraft started again on {summary}, which draws on the CPU and is slower. Showing it on the graphics processor needs a driver with {}",
+                            gpu::NEEDS
+                        ));
+                    } else if !gpu::skipped().is_empty() {
                         // A processor chosen in Settings can be the one that can't show the window.
                         if chosen_gpu {
                             app.status(format!(
