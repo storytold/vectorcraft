@@ -125,7 +125,7 @@ pub use screens::{
     builtin_presets as screen_export_builtin_presets, first_file as screen_first_file, preset_list as screen_export_preset_list,
     preset_rows as screen_preset_rows,
 };
-pub(crate) use svg::lost_artboards_warning as svg_lost_artboards_warning;
+pub(crate) use svg::{lost_artboards_warning as svg_lost_artboards_warning, preserves_editing as svg_preserves_editing};
 
 /// Does a save in `format` (a format id) with options `p` write a legacy version 7 `.ai` file,
 /// which holds the artboards its own options pick? An unknown version counts as one.

@@ -761,6 +761,56 @@ fn an_own_save_as_reassigned_later_in_a_loop_writes_a_file() {
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 5, 8][..]));
 }
 
+/// The `catch` and `finally` of a `try` body, and an `else` after a `do` loop inside a body without
+/// braces, are in the loop; a statement after the whole loop is not.
+#[test]
+fn try_clauses_and_else_after_a_nested_do_loop_are_in_the_loop() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var d = {saveAs: function () {}}; var e = {saveAs: function () {}}; var g = {saveAs: function () {}};\n",
+        "var h = {saveAs: function () {}};\n",
+        "while (i++ < 2) try { d.saveAs(f); } finally { d = app.activeDocument; }\n",
+        "while (i++ < 2)\n",
+        "  if (i === 2) do e.saveAs(f); while (false);\n",
+        "  else e = app.activeDocument;\n",
+        "while (n--) do g.saveAs(f); while (false);\n",
+        "g = app.activeDocument;\n",
+        "while (n--) h.saveAs(f), holder.finally\n",
+        "h = app.activeDocument;\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 6][..]));
+}
+
+/// A literal after a label's line break may not run, a `this` assignment in a function whose own
+/// variable hides the global one changes the global, and a property `d` of another object is not
+/// the variable `d`.
+#[test]
+fn labels_hidden_globals_and_other_objects_keep_writes_known() {
+    let r = report(concat!(
+        "var f = new File(p);\n",
+        "var a = app.activeDocument;\n",
+        "if (no) l:\n",
+        "var a = {saveAs: function () {}};\n",
+        "a.saveAs(f);\n",
+        "var b = {saveAs: function () {}};\n",
+        "function change() { var b; this.b = app.activeDocument; }\n",
+        "change(); b.saveAs(f);\n",
+        "var c = {saveAs: function () {}};\n",
+        "function keep() { var c; c = 1; }\n",
+        "keep(); c.saveAs(f);\n",
+        "var d = {saveAs: function () {}};\n",
+        "holder.d['saveAs'] = 1;\n",
+        "d.saveAs(f);\n",
+        "var e = {saveAs: function () {}};\n",
+        "e['saveAs'] = app.activeDocument.saveAs;\n",
+        "e.saveAs(f);\n",
+        "var g = {saveAs: function () {}};\n",
+        "function other() { var g; holder.this.g = app.activeDocument; holder.this['g'] = 1; }\n",
+        "other(); g.saveAs(f);\n",
+    ));
+    assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[5, 8, 17][..]));
+}
+
 /// Only a `var` statement directly in a function body or the global code that gives its first name
 /// the literal as its whole value makes the literal's `saveAs` the script's own, from the end of the
 /// statement. A literal given in a branch, one the value goes on from, one given by an assignment

@@ -163,6 +163,9 @@ enum Stage {
     Head,
     /// The parentheses after the `while` of a `do` loop.
     DoHead,
+    /// The `)` of a `do` loop's `while` was read: the loop ends with the `;` after it, or before the
+    /// next token.
+    DoEnd,
     /// The body's first token is next.
     Start,
     /// A body in braces.
@@ -170,7 +173,7 @@ enum Stage {
     /// A body that is one statement without braces.
     Statement,
     /// The statement of a body without braces has reached its end: the loop ends at the next token,
-    /// unless it is `else`, which goes on with the statement.
+    /// unless it is `else`, `catch` or `finally`, which go on with the statement.
     Tail,
 }
 
@@ -274,7 +277,7 @@ impl<'s> Declarations<'s, '_, '_> {
     /// at it, and `for`, `while` and `do` start a loop. Past [`crate::Limits::nesting`] loops, any
     /// variable may be assigned in one ([`Declared::looped_full`]).
     fn loop_start(&mut self, t: &Sig<'s>) {
-        let [h0, ..] = self.h;
+        let [h0, h1, ..] = self.h;
         let depth = self.depth();
         while let Some(l) = self.loops.last_mut() {
             let after_head = std::mem::take(&mut l.after_head);
@@ -288,14 +291,19 @@ impl<'s> Declarations<'s, '_, '_> {
                 // don't go on with it, as in [`Analyzer::token`], and it does not follow the
                 // parentheses of an `if` or another statement that the body goes on with.
                 Stage::Statement
-                    if t.nl && depth == l.depth && !goes_on_after(h0) && !goes_on_with(t) && !after_head && !word(h0, "else") && !word(h0, "do") =>
+                    if t.nl
+                        && depth == l.depth
+                        && !goes_on_after(h0)
+                        && !goes_on_with(t)
+                        && !after_head
+                        && !["else", "do", "catch", "finally"].iter().any(|w| word(h0, w) && !member_mark(h1)) =>
                 {
                     l.stage = Stage::Tail;
                 }
                 Stage::Statement => {
                     if depth == l.depth {
                         if t.is("{") {
-                            l.block = t.stmt || after_head || word(h0, "else");
+                            l.block = t.stmt || after_head || word(h0, "else") || (word(h0, "finally") && !member_mark(h1));
                         } else if HEADS.iter().any(|w| t.word(w)) && !member_mark(h0) {
                             l.head = true;
                         }
@@ -310,7 +318,14 @@ impl<'s> Declarations<'s, '_, '_> {
                     l.stage = Stage::Statement;
                     break;
                 }
-                Stage::Tail => {
+                // The `catch` and `finally` of a `try` statement that is the body go on with it.
+                Stage::Tail if t.word("catch") || t.word("finally") => {
+                    l.stage = Stage::Statement;
+                    l.head = t.word("catch");
+                    break;
+                }
+                Stage::DoEnd if t.is(";") && depth == l.depth => break,
+                Stage::Tail | Stage::DoEnd => {
                     self.pop_loop(t.start);
                     // A body of one statement that is this loop ends with it.
                     if let Some(outer) = self.loops.last_mut()
@@ -366,7 +381,13 @@ impl<'s> Declarations<'s, '_, '_> {
                         }
                         false
                     }
-                    Stage::DoHead => t.is(")") && depth == l.depth,
+                    Stage::DoHead => {
+                        if t.is(")") && depth == l.depth {
+                            l.stage = Stage::DoEnd;
+                        }
+                        false
+                    }
+                    Stage::DoEnd => t.is(";") && depth == l.depth,
                     Stage::Block => {
                         if t.is("}") && depth == l.depth && l.do_loop {
                             l.stage = Stage::Tail;

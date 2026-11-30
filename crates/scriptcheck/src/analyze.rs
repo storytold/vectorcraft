@@ -619,6 +619,8 @@ struct Analyzer<'s, 'a, 'l> {
     file: Option<&'a str>,
     /// The four significant tokens before this one, the latest first.
     h: [Option<Sig<'s>>; 4],
+    /// The significant token before the four of [`Self::h`].
+    h4: Option<Sig<'s>>,
     brackets: Brackets,
     /// Nesting too deep to follow was reported: it is reported once.
     deep: bool,
@@ -723,6 +725,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             acc,
             file,
             h: [None; 4],
+            h4: None,
             brackets: Brackets::default(),
             deep: false,
             active: None,
@@ -853,6 +856,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         self.features(&t);
         self.newer(&t);
         self.module_check(&t);
+        self.h4 = self.h[3];
         self.h = [Some(t), self.h[0], self.h[1], self.h[2]];
     }
 
@@ -1401,7 +1405,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 let body = self.scopes.last().map_or(0, |s| s.depth);
                 let starts = before.is_none()
                     || [";", "{", "}"].iter().any(|p| is(before, p))
-                    || (declaration.is_some_and(|d| d.nl) && !is(before, ")") && !word(before, "else") && !word(before, "do"));
+                    // A line break after a label's `:` does not end the statement the label may be
+                    // the body of (`if (c) l:` before the line).
+                    || (declaration.is_some_and(|d| d.nl) && !is(before, ")") && !is(before, ":") && !word(before, "else") && !word(before, "do"));
                 let whole = word(declaration, "var") && starts && depth.checked_sub(1) == Some(body);
                 if self.objects.len() < self.acc.limits.nesting {
                     self.objects.push(ObjectValue { name: a.name, depth, bits: 0, whole, value: None });
@@ -1480,6 +1486,16 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             } else {
                 self.later_full = true;
             }
+        }
+    }
+
+    /// The global variable `name` is assigned as a property of `this`: as [`Self::reassigned_later`],
+    /// and when a function body's own variable hides it, the global's methods saved for the body's
+    /// end are no longer known either.
+    pub(super) fn reassigned_global(&mut self, name: &str) {
+        self.reassigned_later(name);
+        if let Some(saved) = self.scopes.iter_mut().find_map(|s| s.saved.get_mut(name)) {
+            saved.writer = 0;
         }
     }
 
@@ -1736,6 +1752,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         self.var_depth = None;
         self.conds.clear();
         self.h = [None; 4];
+        self.h4 = None;
         self.acc.steps = self.acc.steps.saturating_add(1);
         let d = directives::parse(t.text);
         let Some(name) = d.known else {

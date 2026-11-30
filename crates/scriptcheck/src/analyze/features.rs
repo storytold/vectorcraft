@@ -403,15 +403,16 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         // function called without a receiver (ECMA-262 3rd edition, sections 10.2.1 and 10.2.3), so the
         // global variable of that name may get another value.
         if changes {
-            let global = if is(h1, ".") && word(h2, "this") {
+            // `this`, not a property named `this` (`holder.this.d`).
+            let global = if is(h1, ".") && word(h2, "this") && !member_mark(h3) {
                 h0.filter(|s| s.kind == T::Ident).map(|s| s.text.to_string())
-            } else if is(h0, "]") && is(h2, "[") && word(h3, "this") {
+            } else if is(h0, "]") && is(h2, "[") && word(h3, "this") && !member_mark(self.h4) {
                 h1.filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 64))
             } else {
                 None
             };
             if let Some(name) = global {
-                self.reassigned_later(&name);
+                self.reassigned_global(&name);
             }
         }
         let writer = |s: Option<Sig<'s>>, before: Option<Sig<'s>>| s.filter(|s| self.writer_bits(Some(*s), before, None) != 0).map(|s| s.text);
@@ -431,8 +432,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             // `local['name' + k]`.
             writer(h2, h3).filter(|_| !t.is("]"))
         } else if is(h0, "]") && is(h2, "[") && changes && h1.is_some_and(|m| catalog::DOM_FILE_WRITES.contains(&unquote(m.text, 32).as_str())) {
-            // `local['saveAs'] = …`
-            writer(h3, None)
+            // `local['saveAs'] = …`, not `other.local['saveAs'] = …`.
+            writer(h3, self.h4)
         } else {
             None
         };

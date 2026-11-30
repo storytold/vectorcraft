@@ -763,6 +763,10 @@ fn explicit_crop_box_opens_the_bleed_outside_an_editable_files_trim_box() {
         let trim = s.active().unwrap().doc.artboards[0].rect;
         logged(&mut s, &base, &format!("Folder.userData; app.open(new File({path}), undefined, {{pDFCropToBox: PDFBoxType.PDFCROPBOX}});"));
         let crop = s.active().unwrap().doc.artboards[0].rect;
+        // Without the embedded document and without a crop box, the file opens at its trim box too.
+        s.execute("document.open", &json!({"path": file.to_string_lossy(), "editingData": false})).unwrap();
+        let implicit = s.active().unwrap().doc.artboards[0].rect;
+        assert_eq!((implicit.width(), implicit.height()), (trim.width(), trim.height()), "{extension}");
         assert_eq!((default.width(), default.height()), (trim.width(), trim.height()), "{extension}");
         assert!(crop.width() > trim.width() && crop.height() > trim.height(), "{extension}");
     }
@@ -845,6 +849,9 @@ fn explicit_null_options_do_not_save_export_open_or_close() {
     for call in [
         format!("app.activeDocument.saveAs({f}, null);"),
         format!("app.activeDocument.exportFile({f}, ExportType.SVG, null);"),
+        format!("app.activeDocument.exportFile({f}, ExportType.GIF, null);"),
+        format!("app.activeDocument.exportFile({f}, ExportType.PNG8, null);"),
+        format!("app.activeDocument.exportFile({f}, ExportType.TIFF, null);"),
         format!("app.open({f}, null);"),
         format!("app.open({f}, undefined, null);"),
         "app.activeDocument.close(null);".into(),
@@ -1071,6 +1078,38 @@ fn closing_with_save_changes_checks_the_artboards_the_file_keeps() {
     );
     assert!(s.documents().is_empty(), "the .ai file keeps every artboard, so it closes");
     assert_ne!(std::fs::read(&ai).unwrap(), before, "and the change is saved");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A `.ai` file saved without separate artboard files, and an SVG file that carries the native
+/// document, keep every artboard whatever `range` names, so `close(SaveOptions.SAVECHANGES)` saves
+/// them; a `range` the save refuses still refuses.
+#[test]
+fn closing_with_save_changes_saves_files_that_keep_every_artboard() {
+    let base = folder("closekeepall");
+    let dir = {
+        let mut s = session(&base);
+        data_folder(&mut s, &base)
+    };
+    for (name, options) in [("whole.ai", json!({"range": "2"})), ("native.svg", json!({"preserveEditing": true, "range": "1"}))] {
+        let mut s = session(&base);
+        data_folder(&mut s, &base);
+        let file = dir.join(name);
+        s.execute("file.new", &json!({"width": 100, "height": 50, "artboards": 2})).unwrap();
+        let mut save = options.clone();
+        save["path"] = json!(file.to_string_lossy());
+        s.execute("document.save", &save).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        logged(
+            &mut s,
+            &base,
+            "Folder.userData; vc.run('shape.rectangle', {x: 10, y: 10, width: 5, height: 5}); app.activeDocument.close(SaveOptions.SAVECHANGES);",
+        );
+        assert!(s.documents().is_empty(), "{name}");
+        assert_ne!(std::fs::read(&file).unwrap(), before, "{name}");
+        s.execute("document.open", &json!({"path": file.to_string_lossy()})).unwrap();
+        assert_eq!(s.active().unwrap().doc.artboards.len(), 2, "{name} keeps both artboards");
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 

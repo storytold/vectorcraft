@@ -767,6 +767,7 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
         },
         Some(o) => match kind.options {
             Some(class) => options_params(class, o)?,
+            None if matches!(o, Data::Null) => return Err(HostError::Type("the options must be an object".into())),
             None => return Err(HostError::Error(format!("options for {} are not available yet", kind.format))),
         },
     };
@@ -946,21 +947,37 @@ fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
         return false;
     }
     let options = Value::Object(crate::cmd::fileio::remembered_save_options(st));
-    if matches!(st.format, "svg" | "svgz") && crate::cmd::fileio::svg_lost_artboards_warning(&st.doc, &options, st.format).is_some() {
+    let svg = matches!(st.format, "svg" | "svgz");
+    if svg && crate::cmd::fileio::svg_lost_artboards_warning(&st.doc, &options, st.format).is_some() {
         return true;
     }
     if st.format == "pdf" && options.get("useArtboards") == Some(&Value::Bool(false)) {
         return true;
     }
-    if matches!(st.format, "vectorcraft" | "template" | "ai" | "ait")
-        && options.get("separateArtboards") == Some(&Value::Bool(true))
-        && !crate::cmd::fileio::saves_legacy_ai(st.format, &options)
-    {
+    let legacy = crate::cmd::fileio::saves_legacy_ai(st.format, &options);
+    if matches!(st.format, "vectorcraft" | "template" | "ai" | "ait") && options.get("separateArtboards") == Some(&Value::Bool(true)) && !legacy {
         return false;
     }
     let count = st.doc.artboards.len();
-    let pick = serde_json::from_value::<crate::cmd::fileio::ArtboardPick>(options);
-    match pick.map_err(|e| e.to_string()).and_then(|p| p.resolve(count)) {
+    // A `.ai` file other than a legacy one saves with `range` "all" (a `range` that isn't text is
+    // left for the save to refuse).
+    let modern_ai = matches!(st.format, "ai" | "ait") && !legacy;
+    let mut effective = options.clone();
+    if let (true, Value::Object(o)) = (modern_ai, &mut effective)
+        && o.get("range").is_none_or(|r| r.is_string() || r.is_null())
+    {
+        o.insert("range".into(), json!("all"));
+    }
+    let resolved = serde_json::from_value::<crate::cmd::fileio::ArtboardPick>(effective).map_err(|e| e.to_string()).and_then(|p| p.resolve(count));
+    // Such a `.ai` file, and an SVG file that carries the native document, keep every artboard;
+    // a pick the save refuses still refuses (an SVG save with `useArtboards: false` reads no pick).
+    if modern_ai {
+        return resolved.is_err();
+    }
+    if svg && crate::cmd::fileio::svg_preserves_editing(&st.doc, &options) {
+        return options.get("useArtboards") != Some(&Value::Bool(false)) && resolved.is_err();
+    }
+    match resolved {
         Ok(None) => false,
         Ok(Some(indices)) => (0..count).any(|i| !indices.contains(&i)),
         Err(_) => true,
