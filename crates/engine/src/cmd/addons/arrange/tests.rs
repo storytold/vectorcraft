@@ -452,6 +452,67 @@ fn match_size_and_rotation_measure_pixel_aligned_art_in_its_final_frame() {
 }
 
 #[test]
+fn match_rotation_refuses_when_pixel_snapping_would_move_the_reference_point() {
+    for wrap in ["path", "group", "compound"] {
+        let mut s = session();
+        let target = rect(&mut s, 0.0, 0.0, 10.0, 11.0);
+        if wrap != "compound" {
+            s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+        }
+        let target = match wrap {
+            "group" => NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()),
+            "compound" => NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap()),
+            _ => target,
+        };
+        select(&mut s, &[target]);
+        if wrap == "compound" {
+            s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+        }
+        let source = rect(&mut s, 100.0, 0.0, 10.0, 10.0);
+        select(&mut s, &[source]);
+        s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+        select(&mut s, &[target, source]);
+        s.execute("select.key", &json!({"id": source.0})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let n = steps(&s);
+        // Turned a quarter about its center (5, 5.5), the 10 x 11 path's edges land on half points,
+        // and snapping them back to the grid would move that center.
+        let e = s.execute("addon.arrange.match", &json!({"rotate": true})).unwrap_err().to_string();
+        assert!(e.contains("reference point"), "{wrap}: {e}");
+        assert_eq!(steps(&s), n, "{wrap}: no undo step");
+        assert!(*s.doc().unwrap().doc == *before, "{wrap}");
+    }
+}
+
+#[test]
+fn match_rotation_keeps_a_mixed_group_in_one_piece_or_refuses() {
+    let mut s = session();
+    let aligned = rect(&mut s, 0.0, 0.0, 10.0, 11.0);
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    let loose = rect(&mut s, 20.0, 0.0, 10.0, 11.0);
+    select(&mut s, &[aligned, loose]);
+    let target = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let source = rect(&mut s, 100.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[source]);
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    select(&mut s, &[target, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    let gap = |s: &Session| {
+        let (a, b) = (s.transform_box(&[aligned]).unwrap().center(), s.transform_box(&[loose]).unwrap().center());
+        b - a
+    };
+    let before = s.doc().unwrap().doc.clone();
+    match s.execute("addon.arrange.match", &json!({"rotate": true})) {
+        // Turned a quarter, the members' centers keep their distance and only change direction.
+        Ok(_) => assert!((gap(&s).hypot() - 20.0).abs() < 1e-6, "the members moved apart: {:?}", gap(&s)),
+        Err(e) => {
+            assert!(e.to_string().contains("reference point"), "{e}");
+            assert!(*s.doc().unwrap().doc == *before);
+        }
+    }
+}
+
+#[test]
 fn match_rotation_refuses_a_target_without_bounds_when_its_angle_differs() {
     for angle in [0, 30] {
         let mut s = session();
@@ -820,6 +881,27 @@ fn match_checks_a_pixel_aligned_symbols_measured_point_after_snapping() {
             assert!(*s.doc().unwrap().doc == *before, "{size}, dx={dx}");
         }
     }
+}
+
+#[test]
+fn match_refuses_when_snapping_moves_a_pixel_aligned_symbol_instance_without_preview_bounds() {
+    let mut s = session();
+    s.prefs.use_preview_bounds = false;
+    let source = rect(&mut s, 0.0, 0.0, 40.0, 20.0);
+    let art = rect(&mut s, 100.0, 100.0, 40.0, 20.0);
+    select(&mut s, &[art]);
+    let target = NodeId(s.execute("symbol.new", &json!({"name": "Aligned", "alignToPixelGrid": true})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("object.move", &json!({"dx": 0.25})).unwrap();
+    select(&mut s, &[source, target]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let n = steps(&s);
+    // Turned back to its natural angle, the instance snaps to whole points, which moves its center.
+    let error = s.execute("addon.arrange.match", &json!({"rotate": true})).unwrap_err().to_string();
+    assert!(error.contains("can't keep its size and reference point as it turns"), "{error}");
+    assert_eq!(steps(&s), n);
+    assert!(*s.doc().unwrap().doc == *before);
 }
 
 #[test]
