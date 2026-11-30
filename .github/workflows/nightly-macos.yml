@@ -70,13 +70,33 @@ jobs:
             echo "VECTORCRAFT_BUILD_DATE=$date"
             echo "VECTORCRAFT_VERSION=$base-nightly.${date//-/}.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.g${sha:0:12}"
           } >>"$GITHUB_ENV"
+      # Build-time evidence: CPU, memory and the busiest processes once a minute, until the job ends.
+      - name: Start sampling CPU and memory
+        run: |
+          nohup bash -c 'while :; do date -u +%FT%TZ; uptime; vm_stat | head -10; ps -Ao pcpu,rss,etime,comm -r | head -6; echo; sleep 60; done' \
+            >"$RUNNER_TEMP/build-resources.log" 2>&1 &
       - name: Build the unsigned Nightly bundle
         env:
+          NIGHTLY_CARGO_TIMINGS: "1"
           VECTORCRAFT_BUILD_CHANNEL: nightly-v1
           CARGO_TARGET_DIR: ${{ runner.temp }}/nightly-targets
           DIST: ${{ runner.temp }}/nightly-dist
           CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
         run: bash packaging/macos/nightly.sh --arch aarch64
+      # nightly-common.sh nests the target under nightly-v1/<os>-<arch>; Cargo writes its report there.
+      - name: Check the build timing report exists
+        if: always()
+        run: ls "$RUNNER_TEMP"/nightly-targets/nightly-v1/macos-aarch64/cargo-timings/cargo-timing*.html
+      - name: Keep the build timings and resource samples
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vectorcraft-nightly-macos-build-timings
+          path: |
+            ${{ runner.temp }}/nightly-targets/nightly-v1/macos-aarch64/cargo-timings/
+            ${{ runner.temp }}/build-resources.log
+          if-no-files-found: warn
+          retention-days: 14
       - name: Check the archive and the bundle's version
         run: bash packaging/macos/nightly-verify.sh --expect unsigned --input "$RUNNER_TEMP/nightly-dist/vectorcraft-$VECTORCRAFT_VERSION-macos-aarch64-nightly.zip"
       # Keeps the verified unsigned zip briefly for keyless signer tests and hand testing. Unsigned only.
