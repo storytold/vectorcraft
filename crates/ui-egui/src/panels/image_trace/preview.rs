@@ -218,3 +218,55 @@ pub(super) fn commit(app: &mut VectorcraftApp, params: &Value) -> Option<Result<
     artwork.traced.hand_in(&mut app.session);
     Some(app.run(artwork.run.command(), artwork.run.params().clone()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{place_png, traced_app};
+    use super::*;
+    use serde_json::json;
+
+    fn request(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64, params: &Value) {
+        let _ = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| update(app, ui.ctx(), Some(params.clone())));
+    }
+
+    #[test]
+    fn switching_images_discards_a_preview_result_that_arrives_late() {
+        let mut app = traced_app();
+        app.run("imageTrace.release", json!({})).unwrap();
+        let first = Source::current(&app).unwrap().object.2;
+        let other = image::RgbaImage::from_fn(20, 20, |_, y| image::Rgba(if y < 10 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
+        place_png(&mut app, "other.png", other);
+        let second = Source::current(&app).unwrap().object.2;
+        assert_ne!(first, second);
+        app.run("select.set", json!({"ids": [first.0]})).unwrap();
+
+        let ctx = crate::testing::ui_context();
+        let params = json!({"preset": "Default"});
+        request(&mut app, &ctx, 0.0, &params);
+        let old_generation = app.trace_preview.generation;
+        let old_run = TraceRun::prepare(&app.session, "imageTrace.make", &params).unwrap();
+        let old_traced = old_run.run(&|_, _| true).unwrap();
+        let (send_old, result) = channel();
+        let stop = CancelToken::new();
+        app.trace_preview.pending = Some(Pending { generation: old_generation, cancel: stop.clone(), result });
+
+        app.run("select.set", json!({"ids": [second.0]})).unwrap();
+        request(&mut app, &ctx, 1.0, &params);
+        request(&mut app, &ctx, 2.0, &params);
+        assert!(stop.is_cancelled());
+        assert_ne!(app.trace_preview.generation, old_generation);
+        assert_eq!(app.trace_preview.pending.as_ref().unwrap().generation, old_generation);
+        assert!(app.trace_preview.artwork.is_none(), "replacement waits for the worker to drain");
+
+        assert!(send_old.send((old_run, Some(old_traced))).is_ok());
+        poll(&mut app, &ctx);
+        assert!(app.trace_preview.pending.is_none());
+        assert!(app.trace_preview.artwork.is_none(), "the late result cannot paint the newly selected image");
+
+        let before = app.session.active().unwrap().doc.clone();
+        request(&mut app, &ctx, 3.0, &params);
+        let shown = app.trace_preview.artwork.as_ref().expect("the replacement can start after the old result");
+        assert_eq!(shown.run.target(), second);
+        assert!(Arc::ptr_eq(&before, &app.session.active().unwrap().doc));
+    }
+}

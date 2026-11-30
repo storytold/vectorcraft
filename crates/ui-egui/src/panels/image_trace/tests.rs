@@ -70,7 +70,7 @@ fn selected_preset_buttons(panel: &Panel) -> Vec<&'static str> {
     preset_buttons().into_iter().filter(|(label, _)| panel.toggled(label) == Some(Mixed::Same(true))).map(|(_, name)| name).collect()
 }
 
-fn traced_app() -> VectorcraftApp {
+pub(super) fn traced_app() -> VectorcraftApp {
     traced_app_with_ink(0)
 }
 
@@ -81,7 +81,7 @@ fn trace_and_open(app: &mut VectorcraftApp, preset: &str) {
 }
 
 /// Places `img` as an unlinked PNG named `name` in the active document.
-fn place_png(app: &mut VectorcraftApp, name: &str, img: image::RgbaImage) {
+pub(super) fn place_png(app: &mut VectorcraftApp, name: &str, img: image::RgbaImage) {
     let (w, h) = img.dimensions();
     let raw = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, img.into_raw())
         .unwrap();
