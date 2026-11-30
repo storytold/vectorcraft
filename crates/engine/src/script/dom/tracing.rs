@@ -375,15 +375,23 @@ fn anchors_of(n: &Node) -> u64 {
 }
 
 /// The traced paths of the Image Trace object `g`, their anchor points and paints: every path
-/// and compound path in it but its source image, the seam fills and clipping paths.
+/// and compound path in it but its source image, the seam fills and clipping paths. The seam fills
+/// are a clip group directly in the tracing that [`crate::cmd::is_seam_fills`] accepts, or, for a
+/// trace made before seam fills were clipped, the lowest item above the source image when it
+/// accepts that. A group nested deeper, or an unclipped group higher up, is counted. An Image
+/// Trace object inside `g` leaves out its own seam fills the same way.
 fn counts(g: &Node) -> Counts {
     let mut c = Counts::default();
     let mut paints = HashSet::new();
     let mut todo: Vec<&Arc<Node>> = g.children().map(|ch| ch.iter().skip(1).collect()).unwrap_or_default();
+    let mut seams = seam_fills_of(g);
     while let Some(n) = todo.pop() {
         c.visited += 1;
-        if crate::cmd::is_seam_fills(n) {
+        if seams.contains(&n.id) {
             continue;
+        }
+        if crate::cmd::is_trace_group(n) {
+            seams.extend(seam_fills_of(n));
         }
         match &n.kind {
             NodeKind::Path { clipping: true, .. } => {}
@@ -403,6 +411,18 @@ fn counts(g: &Node) -> Counts {
     }
     c.colors = paints.len() as u64;
     c
+}
+
+/// The seam fills of the Image Trace object `g` ([`counts`]).
+fn seam_fills_of(g: &Node) -> HashSet<NodeId> {
+    g.children()
+        .into_iter()
+        .flatten()
+        .skip(1)
+        .enumerate()
+        .filter(|(i, n)| (*i == 0 || matches!(n.kind, NodeKind::Group { clip: true, .. })) && crate::cmd::is_seam_fills(n))
+        .map(|(_, n)| n.id)
+        .collect()
 }
 
 /// Reads the counts of the tracing `this` names with `f`.

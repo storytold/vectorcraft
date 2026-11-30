@@ -111,6 +111,30 @@ fn raster_trace_returns_plugin_with_counts() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A group moved into a tracing above its paths counts even when its name and contents look like
+/// seam fills: only the tracing's lowest item can be its seam fills.
+#[test]
+fn added_group_named_as_seam_fills_is_counted() {
+    let base = folder("seam-name");
+    let (mut s, _) = session(&base, false);
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, p = d.rasterItems[0].trace(), t = p.tracing, n = t.pathCount, a = t.anchorCount;\
+         var r = d.pathItems.rectangle(0, 0, 10, 10); r.filled = true; r.stroked = false; d.selection = [r]; vc.run('object.group');\
+         var g = d.pageItems[0]; g.name = 'Seam Fills'; vc.log(g.typename); g.move(p, ElementPlacement.PLACEATBEGINNING); vc.log(p.tracing.pathCount - n); vc.log(p.tracing.anchorCount - a);\
+         var q = d.pathItems.rectangle(0, 0, 10, 10); q.move(p, ElementPlacement.PLACEATEND); vc.log(p.tracing.pathCount - n); vc.log(p.tracing.anchorCount - a);",
+    );
+    assert_eq!(out, [json!("GroupItem"), json!(1), json!(4), json!(2), json!(8)]);
+    let d = &s.active().unwrap().doc;
+    let kids = d.children(Some(traces(&s)[0])).unwrap();
+    assert!(
+        kids.iter().any(|n| matches!(n.kind, NodeKind::Group { clip: true, .. }) && crate::cmd::is_seam_fills(n)),
+        "the trace keeps its own seam fills, below the path placed at the end"
+    );
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn trace_image_resolution_is_one_number_or_none() {
     let base = folder("resolution");
@@ -815,9 +839,12 @@ fn trace_of_another_image_inside_a_tracing() {
         &mut s,
         &base,
         "var d = app.activeDocument, p = d.rasterItems[1].trace(), r = d.rasterItems[0]; r.move(p, ElementPlacement.PLACEATBEGINNING);\
-         var q = r.trace(); vc.log(q.typename); vc.log(q.tracing.sourceArt === r); vc.log(p.tracing.pathCount > 0);",
+         var q = r.trace(); vc.log(q.typename); vc.log(q.tracing.sourceArt === r); vc.log(p.tracing.pathCount > 0);\
+         vc.log(p.tracing.pathCount === 2 * q.tracing.pathCount); vc.log(p.tracing.anchorCount === 2 * q.tracing.anchorCount);",
     );
-    assert_eq!(out, [json!("PluginItem"), json!(true), json!(true)]);
+    // The two traces are of the same image with the same settings: the outer counts take in the
+    // inner trace's paths without its seam fills.
+    assert_eq!(out, [json!("PluginItem"), json!(true), json!(true), json!(true), json!(true)]);
     let groups = traces(&s);
     assert_eq!(groups.len(), 2);
     let d = &s.active().unwrap().doc;
