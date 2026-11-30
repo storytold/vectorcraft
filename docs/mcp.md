@@ -13125,7 +13125,8 @@ overprints. `flattenerPreset` (High Resolution, Medium Resolution, Low Resolutio
 PDF keeps it live (PostScript, which has none, uses `file.print`'s `flattenerPreset`, else this one, else medium).
 `printAsBitmap` prints each composite page as one image of the art at `bitmapResolution`, or at the highest
 resolution that fits when the image would be larger than 64 million pixels or longer than 32,768 pixels a side.
-`bitmapResolution` is VectorCraft's own range, 1 to 9600 ppi, and 0 (the default) prints at the document's raster
+The resolution is measured on paper: a page printed at 200%, or enlarged by Fit to Page, renders that many more
+pixels. `bitmapResolution` is VectorCraft's own range, 1 to 9600 ppi, and 0 (the default) prints at the document's raster
 effects resolution; any other value is an error. When a page prints below a `bitmapResolution` that was given, the
 reply's `warnings` (and `print.preview`'s) say at what resolution; a page with no art that draws prints no image
 and gets no warning (`print.preview` goes by the bounds of the art, without drawing it). Separations and pages that

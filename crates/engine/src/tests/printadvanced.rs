@@ -222,6 +222,38 @@ fn bitmap_resolution_sets_the_printed_image_size() {
     assert!(p.pdf.is_empty(), "{:?}", p.pdf);
 }
 
+#[test]
+fn print_as_bitmap_keeps_its_resolution_at_unlinked_print_scales() {
+    let (mut s, _) = session();
+    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
+    let set = json!({
+        "advanced": {"printAsBitmap": true, "bitmapResolution": 144},
+        "scaling": "custom", "scale": {"width": 200, "height": 100, "linked": false}
+    });
+    let p = printed_images(&mut s, &set);
+    assert_eq!((p.pdf.as_slice(), p.ps.as_slice()), ([(800, 200)].as_slice(), [(800, 200)].as_slice()));
+    assert!(!p.warnings.iter().any(|w| w.starts_with(CAPPED)), "{:?}", p.warnings);
+    let [placed] = p.placed[..] else { panic!("one image: {:?}", p.placed) };
+    assert!((placed.width() - 400.0).abs() < 0.01 && (placed.height() - 100.0).abs() < 0.01, "{placed:?}");
+}
+
+/// Print as Bitmap prints at `bitmapResolution` on paper: a job printed at 200% renders twice the
+/// pixels, and so does one that Fit to Page enlarges, so the image keeps its resolution.
+#[test]
+fn print_as_bitmap_keeps_its_resolution_at_a_print_scale() {
+    let (mut s, _) = session();
+    s.execute("document.rasterEffectsSettings", &json!({"resolution": 72})).unwrap();
+    let advanced = json!({"printAsBitmap": true, "bitmapResolution": 144});
+    let p = printed_images(&mut s, &json!({"advanced": advanced, "scaling": "custom", "scale": {"width": 200}}));
+    assert_eq!((p.pdf.as_slice(), p.ps.as_slice()), ([(800, 400)].as_slice(), [(800, 400)].as_slice()));
+    assert!(!p.warnings.iter().any(|w| w.starts_with(CAPPED)), "{:?}", p.warnings);
+    let fit = printed_images(&mut s, &json!({"advanced": advanced, "scaling": "fit"}));
+    let [(w, _)] = fit.pdf[..] else { panic!("one image: {:?}", fit.pdf) };
+    let [placed] = fit.placed[..] else { panic!("one image: {:?}", fit.placed) };
+    let ppi = f64::from(w) / placed.width() * 72.0;
+    assert!((ppi - 144.0).abs() < 2.0, "{w} pixels across {} pt: {ppi} ppi", placed.width());
+}
+
 /// A `bitmapResolution` given to `file.print` applies to that job alone; `print.setup` saves it.
 #[test]
 fn a_bitmap_resolution_given_to_file_print_applies_to_that_job() {

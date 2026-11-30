@@ -86,12 +86,28 @@ fn bitmap_ppi(doc: &Document, set: &PrintSettings) -> f64 {
     if asked > 0.0 { asked } else { doc.raster_effects_ppi }
 }
 
-/// The pixels per point Print as Bitmap renders `area` at for `ppi`: at most MAX_PIXELS, and no
-/// side longer than the renderer draws (rounded up to whole pixels when it renders).
-fn bitmap_scale(area: Rect, ppi: f64) -> f64 {
-    let side = area.width().max(area.height()).max(1.0);
+/// The pixels per document point Print as Bitmap renders `area` at so that it prints at `ppi` on
+/// paper when the page scales it by `placed` on each axis (1 = 100%): at most MAX_PIXELS, and
+/// no side longer than the renderer draws (rounded up to whole pixels when it renders).
+fn bitmap_scale(area: Rect, ppi: f64, placed: (f64, f64)) -> (f64, f64) {
+    let (w, h) = (area.width() * ppi / 72.0 * placed.0, area.height() * ppi / 72.0 * placed.1);
     let longest = f64::from(vectorcraft_render::MAX_RASTER_SIDE) - 2.0;
-    (ppi / 72.0).min((MAX_PIXELS / (area.width() * area.height()).max(1.0)).sqrt()).min(longest / side)
+    let limit = 1.0_f64.min((MAX_PIXELS / (w * h).max(1.0)).sqrt()).min(longest / w.max(1.0)).min(longest / h.max(1.0));
+    let (w, h) = (w * limit, h * limit);
+    let rounding = if whole_pixels(w) * whole_pixels(h) > MAX_PIXELS { ((MAX_PIXELS - w - h - 1.0) / (w * h)).sqrt() } else { 1.0 };
+    (w * rounding / area.width(), h * rounding / area.height())
+}
+
+/// The whole pixels Print as Bitmap renders `len` pixels of art as: rounded up, at least 1, with
+/// the rounding error of `len` scaled down and up again left out.
+fn whole_pixels(len: f64) -> f64 {
+    (len - 1e-6).ceil().max(1.0)
+}
+
+/// The horizontal and vertical scales (1 = 100%) the page prints the region `r` of `printed`
+/// at with `set`, both 1 when it prints on no page.
+fn placed_scale(printed: &Document, set: &PrintSettings, r: Rect) -> (f64, f64) {
+    vectorcraft_pdf::print_region_scale(printed, set, r).filter(|(x, y)| x.is_finite() && *x > 0.0 && y.is_finite() && *y > 0.0).unwrap_or((1.0, 1.0))
 }
 
 /// The note on Print as Bitmap printing below the `advanced.bitmapResolution` of `set`, when the
@@ -120,9 +136,12 @@ pub(crate) fn bitmap_notes(cmd: &str, doc: &Document, set: &PrintSettings) -> Re
     let bleed = vectorcraft_pdf::page_bleed(&set.bleed, &printed);
     let lowest = regions
         .iter()
-        .map(|(_, r)| outset(*r, bleed))
-        .filter(|area| vectorcraft_pdf::prints_art_in(&printed, *area))
-        .map(|area| bitmap_scale(area, asked) * 72.0)
+        .map(|(_, r)| (outset(*r, bleed), placed_scale(&printed, set, *r)))
+        .filter(|(area, _)| vectorcraft_pdf::prints_art_in(&printed, *area))
+        .map(|(area, placed)| {
+            let (x, y) = bitmap_scale(area, asked, placed);
+            (x / placed.0).min(y / placed.1) * 72.0
+        })
         .reduce(f64::min);
     Ok(capped_note(set, lowest).into_iter().collect())
 }
@@ -145,27 +164,26 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
     let mut lowest: Option<f64> = None;
     for (_, r) in regions {
         let area = outset(r, bleed);
-        let scale = bitmap_scale(area, ppi);
-        if !(scale.is_finite() && scale > 0.0) {
+        let placed = placed_scale(doc, set, r);
+        let scale = bitmap_scale(area, ppi, placed);
+        if !(scale.0.is_finite() && scale.0 > 0.0 && scale.1.is_finite() && scale.1 > 0.0) {
             continue;
         }
         // Whole pixels.
-        let region = Rect::new(
-            area.x0,
-            area.y0,
-            area.x0 + (area.width() * scale).ceil().max(1.0) / scale,
-            area.y0 + (area.height() * scale).ceil().max(1.0) / scale,
-        );
-        let img = renderer.render_region_with(&art, region, scale, &opts);
+        let width = whole_pixels(area.width() * scale.0) as u32;
+        let height = whole_pixels(area.height() * scale.1) as u32;
+        let view = Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate((-area.x0, -area.y0));
+        let img = renderer.render(&art, width, height, view, &opts);
         if img.pixels.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
             continue;
         }
         let key = unique_key(&out, "print-bitmap");
         out.images.insert(key.clone(), ImageBlob::new("image/png", img.to_png().map_err(EngineError::Other)?));
-        let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
+        let xf = Affine::translate(area.origin().to_vec2()) * Affine::scale_non_uniform(1.0 / scale.0, 1.0 / scale.1);
         let image = ImageObject { key, width: img.width, height: img.height, xf, link: None, placement: Default::default(), pixels: None };
         images.push(Arc::new(Node::new(out.alloc_id(), NodeKind::Image(Box::new(image)))));
-        lowest = Some(lowest.map_or(scale * 72.0, |l| l.min(scale * 72.0)));
+        let printed_ppi = (scale.0 / placed.0).min(scale.1 / placed.1) * 72.0;
+        lowest = Some(lowest.map_or(printed_ppi, |l| l.min(printed_ppi)));
     }
     let mut layer = Node::layer(out.alloc_id(), "Bitmap", LayerColor::Preset(0));
     if let Some(children) = layer.children_mut() {
