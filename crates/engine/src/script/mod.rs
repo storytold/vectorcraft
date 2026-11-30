@@ -1418,9 +1418,11 @@ fn command_value(host: &Host, id: &str, params: &Value) -> std::result::Result<(
         let mut s = session.borrow_mut();
         step(&mut s, host, id, params)
     };
-    // The resource names a failed command's steps compared are still charged ([`dom::forget_removed`]).
+    // The resource names a failed command's steps compared are still charged, before its error is
+    // given.
     if r.is_err() {
         dom::keep_scanned(host);
+        dom::charge_scanned(host)?;
     }
     // Only commands that exist are timed, so the table holds at most one row per command.
     if let (Some(started), Some(spec)) = (started, crate::find_command(id)) {
@@ -1465,6 +1467,8 @@ fn command_value(host: &Host, id: &str, params: &Value) -> std::result::Result<(
         dom::keep_scanned(host);
         session.borrow_mut().script_style_trail = StyleTrail::default();
     }
+    // The resource names the command's steps compared are charged whoever ran it.
+    dom::charge_scanned(host)?;
     crossed.map(|data| (data, value))
 }
 

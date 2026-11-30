@@ -784,6 +784,34 @@ fn a_new_resource_past_the_object_limit_is_not_kept() {
 }
 
 #[test]
+fn a_placed_symbol_instance_with_a_large_id_keeps_its_id() {
+    let (mut s, a) = doc();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mark", "keepArt": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let big = (1u64 << 53) + 1;
+    s.active_mut().unwrap().change_unsaved(|d| std::sync::Arc::make_mut(d).raise_next_id(big));
+    let out = log(&mut s, "var d = app.activeDocument, i = d.symbolItems.add(d.symbols.getByName('Mark')); i.name = 'big'; vc.log(i.name);");
+    assert_eq!(out, vec![json!("big")]);
+    assert_eq!(s.active().unwrap().doc.node(NodeId(big)).and_then(|n| n.name.clone()).as_deref(), Some("big"));
+}
+
+#[test]
+fn editing_swatch_colors_is_charged_for_the_swatches_each_change_compares() {
+    let (mut s, _) = doc();
+    for i in 0..1000 {
+        s.execute("swatch.new", &json!({"name": format!("P{i}"), "color": "#336699"})).unwrap();
+    }
+    let source = "var w = app.activeDocument.swatches.getByName('P0'), a = new RGBColor(), b = new RGBColor(); b.red = 200;\
+                  for (var i = 0; i < 30; i++) w.color = i % 2 ? a : b;";
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(20_000)));
+    let r = run(&mut s, source);
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    let e = r.map(|r| panic!("30 swatch color edits over 1000 swatches ran: {r}")).unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "{e}");
+}
+
+#[test]
 fn a_swatch_color_converts_through_the_profiles_of_its_own_document() {
     use vectorcraft_color::{Color, cms};
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());

@@ -70,9 +70,9 @@ use vectorcraft_doc::Shared;
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref};
 
 use super::{
-    Answer, CROSS_DOCUMENT, Described, Doc, Host, Item, Link, NOT_FOUND, arg, class, colors, command, current, data_size, doc_of, doc_ref, editable,
-    find_doc, float, given, handle_of, item_of, item_ref, later, named, num, on_doc, page_items, returns, text, this_doc, typed, typename_of, whole,
-    with_doc,
+    Answer, CROSS_DOCUMENT, Described, Doc, Host, Item, Link, NOT_FOUND, arg, class, colors, command, command_value, current, data_size, doc_of,
+    doc_ref, editable, find_doc, float, given, handle_of, item_of, item_ref, later, named, num, on_doc, page_items, returns, text, this_doc, typed,
+    typename_of, whole, with_doc,
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
@@ -1095,12 +1095,9 @@ fn sitems_add(h: &Host, _: Kind, a: &[Data]) -> Answer {
     if sym.doc.uid != doc.uid {
         return Err(HostError::Error(CROSS_DOCUMENT.into()));
     }
-    let out = run_on(h, doc, "symbol.place", &json!({"name": sym.name}))?;
-    let id = match &out {
-        Data::Object(o) => o.iter().find(|(k, _)| k == "id").and_then(|(_, v)| if let Data::Number(n) = v { whole(*n) } else { None }),
-        _ => None,
-    }
-    .ok_or_else(|| HostError::Error("the instance was not made".into()))?;
+    // The id is read from the command's own result, which holds every id exactly.
+    let (_, out) = on_doc(h, doc.uid, true, |h| command_value(h, "symbol.place", &json!({"name": sym.name})))?;
+    let id = out["id"].as_u64().ok_or_else(|| HostError::Error("the instance was not made".into()))?;
     Ok(with_doc(h, doc, |_, st| item_ref(h, st, NodeId(id))))
 }
 

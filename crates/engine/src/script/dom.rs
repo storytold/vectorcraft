@@ -117,11 +117,19 @@ type GoneResources = (HashSet<(u64, ResourceKind, String)>, u64);
 
 /// What [`after_command`] compares with, taken before each command a script runs
 /// ([`variables::before_command`]). The resources earlier commands removed stay noted until the
-/// run next looks up a resource object or [`forget_removed`] runs; only the count of the names
-/// their steps compared starts again.
+/// run next looks up a resource object or [`forget_removed`] runs.
 pub(super) fn before_command(h: &Host, id: &str) -> Option<(u64, Vec<crate::doc::DataSet>)> {
-    h.dom.resources_gone.borrow_mut().1 = 0;
     variables::before_command(h, id)
+}
+
+/// Charges the run for the resource names the last command's steps compared, whether it was kept
+/// or not, and whether `vc.run` or the object model ran it.
+pub(super) fn charge_scanned(h: &Host) -> std::result::Result<(), HostError> {
+    let scanned = std::mem::take(&mut h.dom.resources_gone.borrow_mut().1);
+    if scanned > 0 {
+        h.charge_call(scanned)?;
+    }
+    Ok(())
 }
 
 /// After each command a script runs ([`variables::after_command`]).
@@ -218,8 +226,7 @@ pub(super) struct State {
     locked: RefCell<Vec<LockedList>>,
     /// The resources the steps of kept commands removed or renamed, which the next lookup of a
     /// resource object or [`forget_removed`] marks stale, and how many names the last command's
-    /// steps compared, which [`forget_removed`] charges. Each command starts the count again
-    /// ([`before_command`]).
+    /// steps compared, which [`charge_scanned`] charges when the command ends.
     resources_gone: RefCell<GoneResources>,
     /// The swatches, symbols, styles and brushes the run's objects name ([`resources`]).
     resources: RefCell<resources::Table>,
@@ -965,8 +972,8 @@ pub(super) fn after_kept_command(h: &Host) {
     text::styles::after_command(h);
 }
 
-/// After a command that is not kept: the resource names its steps compared are charged with the
-/// next [`forget_removed`], and the resources they removed are not marked stale.
+/// After a command that is not kept: the resource names its steps compared are charged
+/// ([`charge_scanned`]), and the resources they removed are not marked stale.
 pub(super) fn keep_scanned(h: &Host) {
     let scanned = std::mem::take(&mut h.session.borrow_mut().script_style_trail.resources_scanned);
     let mut gone = h.dom.resources_gone.borrow_mut();
