@@ -402,9 +402,41 @@ impl<'a> DomainQuery<'a> {
     }
 }
 
-/// Partition the original curve at the minimum-travel circle. Reuse the polynomial
-/// solver used by kurbo, including distance extrema for closed tangential contacts.
+/// Partition first at the circle's bounding square, then solve on its small curve pieces.
+/// Squaring the full control span can erase a high-zoom onset radius on long paths.
 fn minimum_cuts(seg: PathSeg, at: Point, radius: f64, cuts: &mut Vec<f64>) {
+    if !finite_point(at) || !radius.is_finite() || radius <= 0.0 {
+        return;
+    }
+    let bounds = Rect::new(at.x - radius, at.y - radius, at.x + radius, at.y + radius);
+    if !bounds.is_finite() {
+        return;
+    }
+    let mut pieces = vec![0.0, 1.0];
+    for x in [bounds.x0, bounds.x1] {
+        axis_cuts(seg, x, true, &mut pieces);
+    }
+    for y in [bounds.y0, bounds.y1] {
+        axis_cuts(seg, y, false, &mut pieces);
+    }
+    pieces.sort_by(f64::total_cmp);
+    pieces.dedup_by(|a, b| *a == *b);
+    cuts.extend(pieces.iter().copied());
+    for pair in pieces.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if !contains_closed(bounds, seg.eval(a + (b - a) * 0.5)) {
+            // Outside the square is already outside the circle; no circle roots lie here.
+            continue;
+        }
+        let mut local = vec![];
+        minimum_piece_cuts(seg.subsegment(a..b), at, radius, &mut local);
+        cuts.extend(local.into_iter().map(|t| a + (b - a) * t));
+    }
+}
+
+/// Reuse kurbo's polynomial solver on a local parameter interval whose curve lies in the
+/// circle's bounding square. Its control span is comparable to the radius before squaring.
+fn minimum_piece_cuts(seg: PathSeg, at: Point, radius: f64, cuts: &mut Vec<f64>) {
     let points = controls(seg);
     let scale = points.iter().fold(radius.abs(), |s, p| s.max((p.x - at.x).abs()).max((p.y - at.y).abs()));
     if !finite_point(at) || !radius.is_finite() || radius < 0.0 || !scale.is_finite() || scale == 0.0 {
@@ -1204,6 +1236,35 @@ mod review_597185_domain_after {
         }
         let inside = contour(PathSeg::Line(Line::new((104.0, 100.0), (106.0, 100.0))));
         assert!(inside.nearest_with_minimum(near, 4.0, Some((at, 2.0))).is_none(), "an entirely subthreshold edge remains ineligible");
+    }
+
+    #[test]
+    fn review_7909_high_zoom_minimum_survives_long_line_quad_and_cubic() {
+        let at = Point::ZERO;
+        let radius: f64 = 2.0 / 640.0;
+        let tol = 4.0 / 640.0;
+        let near = Point::new(3.0 / 640.0, 1.0 / 640.0);
+        // All coordinates are within MAX_COORD. The offset control also needs the correct
+        // circle/line crossing, not an assumed full-radius displacement along the edge.
+        for x in [0.0, radius * 0.5] {
+            let expected = Point::new(x, ((radius - x) * (radius + x)).sqrt());
+            for seg in [
+                PathSeg::Line(Line::new((x, -1e6), (x, 1e6))),
+                PathSeg::Quad(QuadBez::new((x, -1e6), (x, 0.0), (x, 1e6))),
+                PathSeg::Cubic(CubicBez::new((x, -1e6), (x, -5e5), (x, 5e5), (x, 1e6))),
+            ] {
+                let c = contour(seg);
+                let ordinary = c.nearest(near, tol).unwrap();
+                assert!(ordinary.distance(at) < radius, "the nearest painted point is inside the onset circle");
+                let q = c.nearest_with_minimum(near, tol, Some((at, radius))).expect("the long edge has a feasible onset contact");
+                assert!(q.distance(expected) <= NEAREST_ACCURACY, "nearest feasible long-edge contact: {q:?}, expected {expected:?}");
+                assert!(q.distance(at) >= radius && q.distance(near) <= tol);
+                assert!(seg.nearest(q, NEAREST_ACCURACY).distance_sq <= NEAREST_ACCURACY * NEAREST_ACCURACY);
+                assert_eq!(c.nearest_with_minimum(near, tol, None), Some(ordinary), "begun drags retain their exact ordinary contact");
+                let tight = expected.distance(near) - radius / 32.0;
+                assert!(c.nearest_with_minimum(near, tight, Some((at, radius))).is_none(), "minimum travel never expands pointer tolerance");
+            }
+        }
     }
 
     #[test]
