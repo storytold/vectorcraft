@@ -150,7 +150,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let anchor = if fill {
         let sheet = sheet.or_else(|| {
-            let c = b.center();
+            let c = d.bounds_of(&roots, false).unwrap_or(b).center();
             d.artboards.iter().find(|a| a.rect.contains(c)).or_else(|| d.artboards.first()).map(|a| a.rect)
         });
         let sheet = sheet.ok_or_else(|| EngineError::Other("no sheet to fill".into()))?;

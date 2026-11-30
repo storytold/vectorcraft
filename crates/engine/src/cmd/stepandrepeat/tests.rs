@@ -155,3 +155,24 @@ fn fractional_gaps_are_exact_except_for_pixel_aligned_objects_which_stay_on_the_
     let pitch = gap(true).1;
     assert!((pitch - pitch.round()).abs() < 1e-9);
 }
+
+#[test]
+fn fill_picks_the_artboard_of_the_selection_not_of_the_cut_contour() {
+    let first_x = |sheet: Option<Value>| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        s.execute("artboard.new", &json!({"x": 100, "y": 0, "width": 100, "height": 100})).unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let cut = s.execute("shape.rectangle", &json!({"x": 105, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [art, cut]})).unwrap();
+        let mut p = json!({"fill": true, "cutId": cut});
+        if let Some(sh) = sheet {
+            p["sheet"] = sh;
+        }
+        let r = s.execute(CMD, &p).unwrap();
+        bounds(&s, r["ids"][0].as_u64().unwrap()).0
+    };
+    let default = first_x(None);
+    let explicit = first_x(Some(json!({"x": 100, "y": 0, "width": 100, "height": 100})));
+    assert!((explicit - default - 100.0).abs() < 1e-9);
+}
