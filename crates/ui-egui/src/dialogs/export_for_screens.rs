@@ -697,7 +697,7 @@ impl ExportForScreensDialog {
             }
         };
         screen_formats::rows(ui, fields, Some(&mut menu));
-        let saved = screen_formats::save_preset_row(ui, fields);
+        let saved = screen_formats::save_preset_row(ui, fields, &mut false);
         if let Some(pick) = picked.or(saved) {
             self.pending = Some(pick);
         }

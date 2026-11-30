@@ -25,6 +25,7 @@ use craft::ui::menu::Menu;
 use craft::ui::patterns::form_dialogs::ParamRows;
 use craft::ui::pickers::{ComboBox, Select};
 use craft::ui::runtime::env::Label;
+use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::text::TextField;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::fileio::{self, ScreenSize};
@@ -152,8 +153,9 @@ pub(crate) fn preset_menu_of(presets: &[Value], ui: &mut Ui, fields: &mut Map<St
 }
 
 /// The row that names a format preset being saved (Save Preset… in the ☰ menu) → Save, once a name
-/// is typed and Save is pressed. Cancel drops `__savePreset`.
-pub(crate) fn save_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>) -> Option<PresetPick> {
+/// is typed and Save is pressed. Cancel drops `__savePreset`. While `focus` holds, the name field asks for the
+/// keyboard focus; `focus` clears once the field has it.
+pub(crate) fn save_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>, focus: &mut bool) -> Option<PresetPick> {
     if !fields.contains_key("__savePreset") {
         return None;
     }
@@ -161,7 +163,14 @@ pub(crate) fn save_preset_row(ui: &mut Ui, fields: &mut Map<String, Value>) -> O
     let (mut pick, mut cancel) = (None, false);
     Row::new().show(ui, |ui, _| {
         Text::new(tl!("Name:")).shade(Shade::Muted).show(ui);
-        TextField::new(tl!("Name:"), Bind::bound(&mut typed)).id_salt("efs-save-preset").show(ui);
+        let mut field = TextField::new(tl!("Name:"), Bind::bound(&mut typed)).id_salt("efs-save-preset");
+        if *focus {
+            field = field.request_focus(FocusRequest::Take);
+        }
+        let shown = field.show(ui);
+        if craft::ui::runtime::focus::has(ui.ctx(), shown.response.id) {
+            *focus = false;
+        }
         let name = typed.trim();
         if Button::new(tl!("Save")).enabled(!name.is_empty()).show(ui).clicked() {
             pick = Some(PresetPick::Save(name.to_string()));

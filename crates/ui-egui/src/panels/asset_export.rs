@@ -34,8 +34,8 @@ use craft::theme::Variant;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
-    Bind, CollectionEvent, Entry, Props as _, RowAlign, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, TooltipSpec,
-    clicked, request_rename,
+    Bind, CollectionEvent, Entry, Lazy, Props as _, RowAlign, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
+    TooltipSpec, clicked, request_rename,
 };
 use craft::ui::dialog::StackDialog as _;
 use craft::ui::display::{Divider, Shade, Text};
@@ -81,6 +81,8 @@ pub(crate) struct AssetExportDoc {
     pub(crate) applied: Option<String>,
     /// The name being typed to save a preset (none when not saving).
     pub(crate) saving: Option<String>,
+    /// Set by Save As Preset: scroll to the name field (once), and focus it (until the field has been shown).
+    pub(crate) reveal_save: (bool, bool),
     /// The tile whose context menu the grid last asked for.
     pub(crate) menu: Option<u64>,
 }
@@ -430,11 +432,15 @@ fn settings(ui: &mut Ui, st: &DocState) -> (Option<Settings>, usize) {
 }
 
 /// The Save As Preset row while a name is being typed (`saving`): the pick it made, if any. The row
-/// keeps the typed name in `__savePreset` and removes it when saved or cancelled.
-fn save_row(ui: &mut Ui, saving: &mut Option<String>) -> Option<PresetPick> {
+/// keeps the typed name in `__savePreset` and removes it when saved or cancelled. On the pass after
+/// Save As Preset (`reveal`), the column scrolls to the row and its name field takes the focus.
+fn save_row(ui: &mut Ui, saving: &mut Option<String>, reveal: &mut (bool, bool)) -> Option<PresetPick> {
     let name = saving.as_ref()?;
     let mut fields = Map::from_iter([("__savePreset".to_string(), json!(name))]);
-    let picked = screen_formats::save_preset_row(ui, &mut fields);
+    // The scroll is asked for once; the focus request lasts until the field has the focus.
+    let glide = std::mem::take(&mut reveal.0);
+    let focus = &mut reveal.1;
+    let picked = Lazy::new("ae-save-preset", 24.0).reveal(glide).show(ui, |ui| screen_formats::save_preset_row(ui, &mut fields, focus)).flatten();
     *saving = fields.get("__savePreset").and_then(Value::as_str).map(str::to_string);
     picked
 }
@@ -521,14 +527,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let shown_sel = model.selection.items.clone();
     let all: Vec<u64> = st.doc.assets.iter().map(|a| a.id).collect();
     let has_art = !st.selection.is_empty();
-    let (selection, saving) = (&mut model.selection, &mut model.saving);
+    let (selection, saving, reveal_save) = (&mut model.selection, &mut model.saving, &mut model.reveal_save);
     let (mut export_clicked, mut footer, mut screens) = (false, None, false);
     let mut settings_part = |ui: &mut Ui| {
         crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
             let (change, files_each) = settings(ui, st);
             (seen.change, seen.files_each) = (change, files_each);
             seen.format_3d = format_3d(ui, st, &sel_or_all(&shown_sel, &all));
-            seen.save = save_row(ui, saving);
+            seen.save = save_row(ui, saving, reveal_save);
         });
         Row::new().fill_width().align(RowAlign::End).show(ui, |ui, _| {
             let label = if shown_sel.is_empty() || shown_sel.len() == all.len() {
@@ -926,6 +932,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
         "savePresetAs" => {
             if let Some(d) = doc_panel(app) {
                 d.saving = Some(String::new());
+                d.reveal_save = (true, true);
             }
             Ok(())
         }

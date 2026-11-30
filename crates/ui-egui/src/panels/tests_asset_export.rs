@@ -988,6 +988,29 @@ fn tile_menu_rename_opens_the_clicked_assets_inline_field() {
 }
 
 #[test]
+fn save_as_preset_scrolls_to_its_name_field_in_a_short_panel() {
+    let (app, _, _) = app(true);
+    let mut p = Panel::new(app, art_and_assets);
+    p.room(egui::vec2(244.0, 280.0));
+    p.frame();
+    p.frame();
+    run(&p, "ui.assetExport.savePresetAs", json!({}));
+    for _ in 0..60 {
+        p.frame();
+    }
+    let label = p.painted("Name:");
+    assert_eq!(label.len(), 1, "the name row is drawn once");
+    let clips = p.painted_clips("Name:");
+    assert_eq!(clips.len(), 1, "the name label has one paint clip");
+    assert!(clips[0].contains_rect(label[0]), "the name row {:?} is scrolled inside the column's clip {:?}", label[0], clips[0]);
+    p.type_text("Mine");
+    p.frame();
+    let (typed, reveal) = crate::panels::asset_export::doc_panel(&mut p.app()).map(|d| (d.saving.clone(), d.reveal_save)).unwrap_or_default();
+    assert_eq!(typed.as_deref(), Some("Mine"), "the name field has the focus, so typing goes into it");
+    assert_eq!(reveal, (false, false), "the scroll and focus requests end once the field has the focus");
+}
+
+#[test]
 fn the_empty_panel_accepts_artwork_below_the_notice() {
     let (app, _, [_, b]) = app(true);
     let mut p = Panel::new(app, art_and_assets);
