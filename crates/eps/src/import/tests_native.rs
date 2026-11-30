@@ -5627,7 +5627,7 @@ fn type_drawn_in_another_font_keeps_the_layers() {
     let lines = [("Hello\r", 8221.5), ("World\r", 8201.5), ("Again\r", 8181.5), ("Today\r", 8161.5)];
     let list: Vec<Story<'_>> = lines.iter().map(|(t, y)| (*t, 0, (8146.5, *y), (0.0, 0.0), 0.0)).collect();
     let doc = text_document(&list).replace("/1 14.0", "/1 20.0");
-    let objects: String = (0..4).map(text_object).collect();
+    let objects: String = (0..4u32).map(text_object).collect();
     // The page draws each line in capitals: a font that isn't this one.
     let page = "0 0 0 1 setcmykcolor /Helvetica findfont 20 scalefont setfont \
                 5 85 moveto (HELLO) show 5 65 moveto (WORLD) show 5 45 moveto (AGAIN) show 5 25 moveto (TODAY) show";
@@ -5912,6 +5912,78 @@ fn type_round_a_circle_is_spaced_as_the_file_lays_it_out() {
         let ratio = turn.abs() * 40.0 / ((w[0].1 + w[1].1) * 0.5);
         assert!((ratio - 40.0 / 48.0).abs() < 0.01, "{ratio}");
     }
+}
+
+/// A file whose layout keeps no glyph positions spaces type on a path by its frame's Spacing option
+/// (key 4). Where the glyphs stand round the outside of the curve the type comes in spaced at a
+/// fifth of it; where they hang inside it (the path turning towards their tops), at half of it.
+/// The side is the one the glyphs stand on once laid out: a path that runs the other way, or the
+/// same path flipped, puts them on the other side. Other alignments keep no spacing.
+#[test]
+fn type_on_a_path_without_glyph_positions_is_spaced_by_its_spacing_option() {
+    // A circle of radius 40 round the middle of the page, from its right: clockwise on the page, and
+    // the other way round.
+    let k = 40.0 * 0.552_284_75;
+    let clockwise = [
+        (90.0, 50.0),
+        (90.0, 50.0 - k),
+        (50.0 + k, 10.0),
+        (50.0, 10.0),
+        (50.0 - k, 10.0),
+        (10.0, 50.0 - k),
+        (10.0, 50.0),
+        (10.0, 50.0 + k),
+        (50.0 - k, 90.0),
+        (50.0, 90.0),
+        (50.0 + k, 90.0),
+        (90.0, 50.0 + k),
+        (90.0, 50.0),
+    ];
+    let mut other_way = clockwise;
+    other_way.reverse();
+    let frame = |points: &[(f64, f64); 13], options: &str| {
+        let all: Vec<(f64, f64)> = points.iter().map(|(x, y)| canvas(*x, *y)).collect();
+        let segment = |i: usize| (0..4).map(|j| format!("{} {}", all[i * 3 + j].0, all[i * 3 + j].1)).collect::<Vec<_>>().join(" ");
+        format!(
+            "<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 2 /6 [ 0.5 1.5 ] {options} >> >> >>",
+            (0..4).map(segment).collect::<Vec<_>>().join(" ")
+        )
+    };
+    let frames = [
+        frame(&clockwise, "/11 << /4 20 /18 20.0 /6 false >>"),
+        frame(&other_way, "/11 << /4 20 /18 20.0 /6 false >>"),
+        frame(&clockwise, "/11 << /0 true /4 20 /18 20.0 /6 false >>"),
+        frame(&clockwise, "/11 << /2 0 /4 20 /18 20.0 /6 false >>"),
+    ];
+    let stories: Vec<String> = (0..4usize).map(|i| story("ABC\\r", &[i], "/0 0", "/1 8.0")).collect();
+    let doc = document_of(&frames, &stories);
+    let objects: String = (0..4u32).map(text_object).collect();
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    assert_eq!(texts.len(), 4, "{:?}", r.warnings);
+    // How far the middle of the laid-out glyphs' outlines stands from the circle's centre.
+    let reach = |t: &vectorcraft_doc::TextObject| {
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let (sum, n) = layout
+            .glyphs
+            .iter()
+            .filter(|g| !g.outline.elements().is_empty())
+            .map(|g| kurbo::Shape::bounding_box(&g.outline).center())
+            .fold((0.0, 0.0), |(s, n), c| (s + (c.x - 50.0).hypot(c.y - 50.0), n + 1.0));
+        assert!(n > 0.0, "glyphs drawn");
+        sum / n
+    };
+    let spacings: Vec<f64> = texts.iter().map(|t| t.path_spacing).collect();
+    for (t, spacing) in texts.iter().zip(&spacings).take(3) {
+        let outside = reach(t) > 40.0;
+        let expected = if outside { 4.0 } else { 10.0 };
+        assert!((spacing - expected).abs() < 1e-9, "outside {outside}: {spacing}");
+    }
+    // The path the other way round, or flipped, puts the glyphs on the other side of it.
+    assert!((spacings[0] - spacings[1]).abs() > 1.0 && (spacings[1] - spacings[2]).abs() < 1e-9, "{spacings:?}");
+    // Aligned by the ascender, the option isn't taken.
+    assert_eq!(spacings[3], 0.0);
 }
 
 /// Type aligned to its path by its ascender: the file's baselines run on a smaller circle than the

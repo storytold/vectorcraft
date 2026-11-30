@@ -298,6 +298,9 @@ struct PathFrame {
     /// Key 0: the type is flipped across its path. The frame's path runs as it did before the flip,
     /// from the start of its range.
     flip: bool,
+    /// Key 4 (key 18 keeps the same number): the Spacing option, in the text document's units; 0
+    /// where the frame leaves it out.
+    spacing: f64,
 }
 
 impl PathFrame {
@@ -321,7 +324,8 @@ impl PathFrame {
             Some(2.0) => PathAlign::Center,
             _ => PathAlign::Baseline,
         };
-        PathFrame { effect, align, flip: matches!(options.get("0"), Some(Val::Bool(true))) }
+        let spacing = code("4").or_else(|| code("18")).filter(|v| v.is_finite()).unwrap_or(0.0);
+        PathFrame { effect, align, flip: matches!(options.get("0"), Some(Val::Bool(true))), spacing }
     }
 }
 
@@ -494,8 +498,9 @@ pub(super) struct Story {
     /// (key 8 of the story's text, a run's value its key 0), `None` where the automatic kerning
     /// applies. Empty when the story has none.
     kerns: Vec<(usize, Option<f64>)>,
-    /// Type on a path: the spacing its first frame's layout implies ([`path_spacing`]).
-    path_spacing: f64,
+    /// Type on a path: the spacing its first frame's layout implies ([`path_spacing`]); `None` where
+    /// the layout keeps no glyph positions to measure it from ([`options_spacing`] gives it then).
+    path_spacing: Option<f64>,
     /// Vertical type (Type › Type Orientation › Vertical): its lines are columns, from right to
     /// left. Its layout's lines run down from the anchor, each column further left.
     vertical: bool,
@@ -798,7 +803,7 @@ impl Texts {
                 _ => (0.0, 0.0),
             },
             vec![],
-            0.0,
+            None,
         );
         if let Some(f) = view.get("2").and_then(|l| find_node(l, "F")) {
             // Vertical type on a path turns its glyphs across the path: their matrices don't give
@@ -806,7 +811,7 @@ impl Texts {
             if let Some(FrameKind::OnPath { options, .. }) = frames.first()
                 && !vertical
             {
-                path_spacing = self::path_spacing(f, options.effect);
+                path_spacing = has_glyph_positions(f).then(|| self::path_spacing(f, options.effect));
             }
             if let Some(a) = f.get("0").and_then(|a| a.get("0")).and_then(Val::nums)
                 && let [x, y, ..] = a.as_slice()
@@ -1168,6 +1173,70 @@ fn path_spacing(f: &Val, effect: PathEffect) -> f64 {
     if turns > 1e-6 && spacing.is_finite() { spacing.clamp(-1000.0, 1000.0) } else { 0.0 }
 }
 
+/// Does layout `f` keep its glyphs' positions (key 21 of a line's glyph run), which
+/// [`path_spacing`] measures the spacing from? Some files keep only the glyphs and their tracking.
+fn has_glyph_positions(f: &Val) -> bool {
+    let mut found = vec![];
+    find_nodes(f, "G", &mut found);
+    found.iter().any(|g| g.get("21").is_some())
+}
+
+/// The spacing (in the text engine's model, see [`path_spacing`]) of Rainbow type on a path aligned
+/// by its baseline whose layout keeps no glyph positions, from the frame's Spacing option and which
+/// side of `path` (text space, as it runs before any flip) the glyphs stand on. Files that keep the
+/// positions show how the option spaces the glyphs: their fitted spacing is a fifth of the option
+/// where the path turns away from the glyphs' tops (type round the outside of a curve), and half of
+/// it where the path turns towards their tops (type hanging under an arc or round the inside of a
+/// circle). The side is how the whole path turns, as type on a circle or an arc has it; a flip
+/// turns the glyphs over to the other side. 0 for other effects and alignments, a path that doesn't
+/// turn, or a frame without the option.
+fn options_spacing(options: &PathFrame, path: &PathData) -> f64 {
+    if options.effect != PathEffect::Rainbow || options.align != PathAlign::Baseline || options.spacing == 0.0 {
+        return 0.0;
+    }
+    let turn = net_turn(&path.to_bezpath()) * if options.flip { -1.0 } else { 1.0 };
+    // A turn of less than a tenth of a degree is a straight path, where spacing changes nothing.
+    if turn > 1e-3 {
+        options.spacing * 0.2
+    } else if turn < -1e-3 {
+        options.spacing * 0.5
+    } else {
+        0.0
+    }
+}
+
+/// How far `path` turns along its length, each subpath from its start to its end (round to its
+/// start when it is closed), in radians: positive where it turns from x towards y, as the text
+/// engine measures a turn away from the glyphs' tops.
+fn net_turn(path: &BezPath) -> f64 {
+    let mut total = 0.0;
+    let mut points: Vec<Point> = vec![];
+    let mut closed = false;
+    let mut sum = |points: &mut Vec<Point>, closed: bool| {
+        if closed && let Some(first) = points.first().copied() {
+            points.push(first);
+            if let Some(second) = points.get(1).copied() {
+                points.push(second);
+            }
+        }
+        let steps: Vec<kurbo::Vec2> = points.windows(2).map(|w| w[1] - w[0]).filter(|d| d.hypot() > 1e-9).collect();
+        total += steps.windows(2).map(|w| w[0].cross(w[1]).atan2(w[0].dot(w[1]))).sum::<f64>();
+        points.clear();
+    };
+    kurbo::flatten(path.iter(), 0.1, |el| match el {
+        kurbo::PathEl::MoveTo(p) => {
+            sum(&mut points, closed);
+            closed = false;
+            points.push(p);
+        }
+        kurbo::PathEl::LineTo(p) => points.push(p),
+        kurbo::PathEl::ClosePath => closed = true,
+        _ => {}
+    });
+    sum(&mut points, closed);
+    if total.is_finite() { total } else { 0.0 }
+}
+
 /// [`path_spacing`]'s sums for one line of Stair Step type, from its glyphs' origins `xs`, `ys` and
 /// where they end along the line, `ends`. Stair Step's glyphs stay upright, so their matrices don't
 /// show how the path turns; each origin lies on the path (all of them moved the same way by an
@@ -1384,8 +1453,11 @@ impl Story {
         if paras.len() > 1 && paras.iter().any(|p| *p != t.para) {
             t.paras = paras;
         }
-        if matches!(kind, TextKind::OnPath { .. }) && !threaded {
-            t.path_spacing = self.path_spacing * scale;
+        if let (TextKind::OnPath { path, .. }, Some(FrameKind::OnPath { options, .. })) = (&kind, self.frames.get(frame))
+            && !threaded
+        {
+            let spacing = self.path_spacing.unwrap_or_else(|| if self.vertical { 0.0 } else { options_spacing(options, path) });
+            t.path_spacing = spacing * scale;
         }
         // Each frame of a thread keeps its own options.
         match self.frames.get(frame) {
@@ -2604,7 +2676,7 @@ mod tests {
                 },
             )],
             kerns: vec![],
-            path_spacing: 0.0,
+            path_spacing: None,
             vertical: false,
             tabs_left_out: false.into(),
         }
