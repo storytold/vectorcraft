@@ -119,6 +119,11 @@ fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
 fn trailing(ui: &mut Ui, app: &mut VectorcraftApp) {
     let safe = vectorcraft_plugins::safe_mode::active();
     Row::new().gap(Gap::Item).show(ui, |ui, _| {
+        // Who is signed in to cloud storage, drawn first so a build with no service configured
+        // (`available` is always false until a host connects one) draws nothing here at all.
+        if crate::cloud::available(app) {
+            crate::cloud::who(app, ui);
+        }
         for t in Trailing::SHOWN.into_iter().filter(|t| safe || *t != Trailing::Safe) {
             match t.rank() {
                 Some(rank) => {

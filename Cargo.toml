@@ -55,6 +55,14 @@ craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "2680a3b3
 craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "2680a3b3fe464c7afa3d260b33a828fa94e12f6d" }
 # Nightly profile isolation, launch protocol, and security fence.
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "2680a3b3fe464c7afa3d260b33a828fa94e12f6d" }
+# The craft UI library itself (`craft_ui::cloud`, `craft_ui::share`, `craft_ui::presence`), at the
+# same storytold rev as every other craft-libs crate above. craft-libs#160 merged the cloud and
+# share pages into this crate, so the workspace needs no fork source for them any more.
+craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "2680a3b3fe464c7afa3d260b33a828fa94e12f6d" }
+# The vendor-neutral cloud vocabulary (a file entry, a capability). Types and contracts only: the
+# crate opens no socket and names no provider, so this builds for the web too. From craft-libs#160,
+# the same storytold rev as craft-ui above. Nothing in Cargo.lock comes from outside storytold now.
+craft-cloud = { git = "https://github.com/storytold/craft-libs", rev = "2680a3b3fe464c7afa3d260b33a828fa94e12f6d" }
 # internal
 vectorcraft-geom = { path = "crates/geom" }
 vectorcraft-color = { path = "crates/color" }

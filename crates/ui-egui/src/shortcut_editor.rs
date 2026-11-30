@@ -708,6 +708,13 @@ fn listed(overrides: &Overrides, e: &Entry) -> bool {
         || overrides.get(&stored_key(&e.key)).is_some_and(|texts| texts.iter().any(|t| Trigger::parse(t).is_ok_and(|t| !t.is_hold())))
 }
 
+/// Whether a cloud command's row is left out, the same predicate the File menu uses
+/// (`crate::menus::state::shown_state`'s `cloud_hidden`): a build with no service configured
+/// (`available` is always false until a host connects one) offers nothing to bind a key to.
+fn cloud_hidden(app: &VectorcraftApp, key: &str) -> bool {
+    key.starts_with("cloud.") && !crate::cloud::available(app)
+}
+
 /// Commands whose params are all optional that do nothing, or fail, when a key press runs them
 /// with none, and that no item of the menu bar runs: Transparency and Opacity Mask Options need
 /// a value to set, Align and Distribute a direction, Delete Swatch and Move Swatch a swatch name,
@@ -1622,7 +1629,7 @@ fn list(app: &VectorcraftApp, p: &Value) -> Result<Value, String> {
     let rows = snapshot
         .entries
         .iter()
-        .filter(|e| listed(keymap.overrides(), e))
+        .filter(|e| listed(keymap.overrides(), e) && !cloud_hidden(app, &e.key))
         .filter(|e| q.is_empty() || e.label.to_lowercase().contains(&q) || e.key.to_lowercase().contains(&q))
         .map(|e| {
             let (shortcut, hold) = row_bindings(&keymap, &e.key);
@@ -3062,5 +3069,18 @@ mod tests {
         assert_eq!(group("ui.rename").as_deref(), Some("Window › Layers"));
         assert_eq!(group("ui.justification").as_deref(), Some("Window › Paragraph"));
         assert_eq!(group("addon.pathtools.cornerRemove").as_deref(), Some("Object › Plug-ins › Path Precision Tools"));
+    }
+
+    /// F2 (adversarial review, PR 2011): a cloud command stayed listed in the Keyboard Shortcuts
+    /// editor in a build with no service configured, where the File menu already leaves it out.
+    #[test]
+    fn cloud_commands_have_a_row_but_are_hidden_from_the_editor_without_a_service() {
+        // The static entry list ([`entries`]) keeps the key regardless: it is what the row
+        // filter above checks `cloud_hidden` against, not something it is built from per app.
+        assert!(entries().iter().any(|e| e.key == "cloud.open"), "the editor has a row for it");
+        let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+        assert!(cloud_hidden(&app, "cloud.open"));
+        assert!(cloud_hidden(&app, "cloud.saveAs"));
+        assert!(!cloud_hidden(&app, "file.open"), "a non-cloud key is never hidden by this predicate");
     }
 }
