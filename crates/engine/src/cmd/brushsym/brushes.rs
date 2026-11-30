@@ -80,10 +80,11 @@ pub(super) fn brush_apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
     let stroke = stroke_paint(s);
-    s.edit("Apply Brush", |d, _| {
+    crate::cmd::colorcmds::edit_if_changed(s, "Apply Brush", |before, d| {
         d.unknown.insert(brush::CURRENT_KEY.into(), json!(name));
         apply_brush(d, &ids, &name, &stroke);
-        Ok(())
+        let changed = brush::current(before).as_deref() != Some(name.as_str()) || ids.iter().any(|id| before.node(*id) != d.node(*id));
+        Ok(((), changed))
     })?;
     Ok(json!({ "ids": ids_json(&ids) }))
 }
@@ -213,6 +214,7 @@ fn rename_brush_strokes(d: &mut Document, lib: &mut [Brush], from: &str, to: Opt
     }
 }
 
+/// Stores `lib` and applies `renames` as one undo step named `label`.
 fn save_library(s: &mut Session, label: &str, mut lib: Vec<Brush>, renames: &[(String, Option<String>)]) -> Result<()> {
     s.edit(label, |d, _| {
         for (from, to) in renames {
@@ -503,8 +505,13 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
         v["name"] = json!(name);
     }
     v["type"] = json!(lib[i].kind.type_id());
-    lib[i] = parse_brush(C, v)?;
-    let out = lib[i].name.clone();
+    let edited = parse_brush(C, v)?;
+    let out = edited.name.clone();
+    // Options that leave the brush as it is change nothing and add no undo step.
+    if new_name.is_none() && edited == lib[i] {
+        return Ok(json!({ "name": out }));
+    }
+    lib[i] = edited;
     let rename = new_name.map(|nn| (name, Some(nn)));
     save_library(s, "Brush Options", lib, rename.as_slice())?;
     Ok(json!({ "name": out }))

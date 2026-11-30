@@ -50,6 +50,7 @@ use super::{
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
+pub(super) mod styles;
 pub(super) mod threads;
 
 /// The error of a text range, or of a collection of one, whose frame's text changed other than
@@ -201,6 +202,8 @@ pub(in crate::script) struct TextState {
     made: Cell<u64>,
     /// The span of each range object, by its number, whose `length` the script set.
     resized: RefCell<HashMap<u64, (usize, usize, u64)>>,
+    /// The styles the run's style objects name.
+    styles: styles::StyleState,
 }
 
 fn text_of(st: &DocState, id: NodeId) -> Option<&TextObject> {
@@ -1680,14 +1683,13 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     range.extend(attr_members(l));
     range.push(threads::range_member(l));
     range.extend(para_members(l));
+    range.extend(styles::range_members(l));
     range.extend(
         [
             "lines",
             "insertionPoints",
             "textRanges",
             "kerning",
-            "characterStyles",
-            "paragraphStyles",
             "textSelection",
             "changeCaseTo",
             "select",
@@ -1786,6 +1788,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             None,
         ),
     ];
+    out.extend(styles::classes(l));
     out.extend(stories);
     out
 }

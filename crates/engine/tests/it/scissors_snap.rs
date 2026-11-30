@@ -1,5 +1,4 @@
 //! Scissors receives the view's Smart Guides setting and keeps the split endpoint selected.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::json;
 use vectorcraft_doc::NodeId;
