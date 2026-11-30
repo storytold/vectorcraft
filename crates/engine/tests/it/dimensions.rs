@@ -118,6 +118,67 @@ fn each_arrow_style_draws_its_stroke_arrowhead_at_both_ends() {
     }
 }
 
+/// A dimension too short for its arrowheads draws them outside its extension lines, pointing in,
+/// on a dimension line that runs on past them; a long one keeps them inside. `inside` keeps them
+/// inside, `outside` puts them outside, and a dimension saved without the setting draws inside.
+#[test]
+fn a_short_dimension_draws_its_arrowheads_outside_the_extension_lines() {
+    // Each arrowed line's x span, with the end that carries the head.
+    let arrowed = |s: &mut Session, length: f64, options: Value| -> Vec<(f64, f64, bool)> {
+        let id = run(s, "dimension.create", json!({"a":[100,100],"b":[100.0 + length,100],"offset":20,"options":options}))["id"].as_u64().unwrap();
+        let n = s.doc().unwrap().doc.node(NodeId(id)).unwrap();
+        n.children()
+            .unwrap()
+            .iter()
+            .filter_map(|n| Some((n.path_data()?, n.appearance.stroke()?)))
+            .filter(|(_, st)| st.start_arrow.is_some() || st.end_arrow.is_some())
+            .map(|(p, st)| {
+                let x: Vec<f64> = p.subpaths[0].anchors.iter().map(|a| a.p.x).collect();
+                (x[0], x[x.len() - 1], st.start_arrow.is_some())
+            })
+            .collect()
+    };
+    let between = |x: f64, length: f64| (100.0 - 1e-9..=100.0 + length + 1e-9).contains(&x);
+    let mut s = session();
+    for (length, options, out) in [
+        (2.0, json!({}), true),
+        (72.0, json!({}), false),
+        (2.0, json!({"arrowPosition":"inside"}), false),
+        (72.0, json!({"arrowPosition":"outside"}), true),
+    ] {
+        let lines = arrowed(&mut s, length, options.clone());
+        assert!(!lines.is_empty(), "{length} {options}");
+        for (from, to, start) in lines {
+            if out {
+                // From outside the extension lines in to one of them, with the head only at that end.
+                assert!(
+                    !start && !between(from, length) && between(to, length) && (to - 100.0).abs().min((to - 100.0 - length).abs()) < 1e-9,
+                    "{length} {options}: {from} -> {to}"
+                );
+            } else {
+                assert!(between(from, length) && between(to, length), "{length} {options}: {from} -> {to}");
+            }
+        }
+    }
+    let id = run(&mut s, "dimension.create", json!({"a":[100,100],"b":[102,100],"offset":20}))["id"].as_u64().unwrap();
+    let mut doc = serde_json::to_value(&*s.doc().unwrap().doc).unwrap();
+    assert!(doc.to_string().contains("\"arrowPosition\":\"auto\""), "saved with the dimension");
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                m.remove("arrowPosition");
+                m.values_mut().for_each(strip);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    strip(&mut doc);
+    let old: Document = serde_json::from_value(doc).unwrap();
+    let saved = old.node(NodeId(id)).unwrap().extras().dimension.as_ref().unwrap().options.arrow_position;
+    assert_eq!(saved, vectorcraft_doc::dimension::ArrowPosition::Inside, "a dimension saved before the setting keeps its arrowheads inside");
+}
+
 /// `arrowHead` draws any built-in stroke arrowhead at both ends of the dimension line, and the
 /// native file keeps it. The saved `arrowStyle` stays one of the four values versions without
 /// `arrowHead` read, and a dimension saved without `arrowHead` draws its arrow style. Options

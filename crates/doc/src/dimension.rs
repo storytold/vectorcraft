@@ -183,6 +183,22 @@ pub enum TextPosition {
     Between,
 }
 
+/// Where a linear dimension's arrowheads sit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArrowPosition {
+    /// Between the extension lines, pointing out to them: how dimensions saved without the
+    /// setting draw.
+    #[default]
+    Inside,
+    /// Outside the extension lines, pointing in to them, with the dimension line running on past
+    /// each extension line to carry them.
+    Outside,
+    /// Outside when both arrowheads (and the label, when it sits between the line and the object)
+    /// do not fit between the extension lines, inside otherwise.
+    Auto,
+}
+
 /// Where the label sits along the dimension line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -212,6 +228,9 @@ pub struct DimensionOptions {
     #[serde(deserialize_with = "arrow_head::deserialize", skip_serializing_if = "Option::is_none")]
     pub arrow_head: Option<crate::Arrowhead>,
     pub arrow_scale: f64,
+    /// Dimensions saved without it keep their arrowheads inside; new ones place them automatically.
+    #[serde(default)]
+    pub arrow_position: ArrowPosition,
     pub extension_weight: f64,
     pub extension_type: LineType,
     pub extension_color: [u8; 3],
@@ -242,6 +261,7 @@ impl Default for DimensionOptions {
             arrow_style: ArrowStyle::Filled,
             arrow_head: None,
             arrow_scale: 100.0,
+            arrow_position: ArrowPosition::Auto,
             extension_weight: 0.5,
             extension_type: LineType::Solid,
             extension_color: [0, 0, 0],
@@ -269,9 +289,19 @@ impl DimensionOptions {
         {
             return Err(format!("Unknown dimension option {k}"));
         }
-        let o: Self = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        let o = Self::over_defaults(v)?;
         o.validate()?;
         Ok(o)
+    }
+    /// `v` laid over the options of a new dimension: keys it leaves out take a new dimension's
+    /// values, not those of a file saved before the key existed.
+    pub fn over_defaults(v: serde_json::Value) -> Result<Self, String> {
+        let Some(given) = v.as_object() else { return serde_json::from_value(v).map_err(|e| e.to_string()) };
+        let mut full = serde_json::to_value(Self::default()).map_err(|e| e.to_string())?;
+        if let Some(known) = full.as_object_mut() {
+            known.extend(given.clone());
+        }
+        serde_json::from_value(full).map_err(|e| e.to_string())
     }
     pub fn factor(&self) -> Result<f64, String> {
         let (a, b) = self.scale.split_once(':').ok_or("Scale must be drawing:real, for example 1:10")?;
