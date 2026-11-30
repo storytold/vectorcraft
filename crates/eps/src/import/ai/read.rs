@@ -71,7 +71,9 @@
 //! - Patterns: `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury` (the tile, in the pattern's
 //!   space, y up), the tile's art (on `%_` lines in newer files), `E`, `%AI3_EndPattern`; each is
 //!   read by a reader of its own and becomes a pattern swatch. An unpainted path whose dictionary
-//!   marks it as the tile's box (`AIPattern_Editor_Backing_Tile_Rect`) is left out of the art. In
+//!   marks it as the tile's box (`AIPattern_Editor_Backing_Tile_Rect`) is left out of the art. An
+//!   image's matrix there, like a gradient's, is written about the canvas point of art space's
+//!   origin (the template box's), not in art space (`Reader::image_space`). In
 //!   the version 7 form (§3.4) a list
 //!   of layers follows the tile, `[ (colors) @ (tile) & … ] E`, each layer's tile read from its
 //!   string with the colors' state (`_ &`: the tile's box filled). A fill or stroke with one:

@@ -321,9 +321,17 @@ impl Writer<'_> {
     /// `%%EndData`, `XH`, `%AI5_EndRaster`, `N`. The matrix is an art-space matrix applied to the
     /// pixels with their rows running downwards, `(u, -v)`, as §8.1's image matrix; in a symbol's
     /// art (outside a pattern's tile in it), a matrix in the canvas's space turned y up about art
-    /// space's origin there, as an instance's matrix in it is.
+    /// space's origin there, as an instance's matrix in it is. In a pattern's tile it is in the
+    /// canvas's space turned y up about art space's origin as well, reached from the tile's own y-down
+    /// space ([`Self::tile_grad_space`]), as the reader takes it.
     fn raster(&mut self, s: &Samples, xf: Affine) {
-        let space = if self.in_symbol && self.defining.is_empty() { self.instance_space } else { self.to_art };
+        let space = if !self.defining.is_empty() {
+            self.tile_grad_space
+        } else if self.in_symbol {
+            self.instance_space
+        } else {
+            self.to_art
+        };
         let m = matrix(space * xf * Affine::FLIP_Y);
         let (w, h) = (s.width, s.height);
         let alpha = u8::from(s.alpha.is_some());

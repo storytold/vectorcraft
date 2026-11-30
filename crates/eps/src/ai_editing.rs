@@ -90,8 +90,9 @@
 //!   `XI`, its line end and the color samples, `XI`, the samples in binary (8 bits, rows from the
 //!   top, CMYK images with their ink amounts) followed by the alpha channel, `%%EndData`, `XH`,
 //!   `%AI5_EndRaster`, `N`. The matrix (to ten decimals) is an art-space matrix applied to the
-//!   pixels with their rows running downwards. In a part on `%_` lines, `XI` and the samples are
-//!   not, and `%_%%EndData` ends them.
+//!   pixels with their rows running downwards; in a pattern's tile, it is in the canvas's space
+//!   turned y up about art space's origin, as the reader takes it. In a part on `%_` lines, `XI`
+//!   and the samples are not, and `%_%%EndData` ends them.
 //! - Linked images (version 7 specification §16, with the newer sections): `%AI5_BeginPlace`,
 //!   `%%FileType: 1`, `[matrix] llx lly urx ury 4 4 0` and `(path)` with `` ` ``, `%%IncludeFile:`,
 //!   the folder relative to the document's between `%AI28_BeginPlacedRelativePath` and its end,
