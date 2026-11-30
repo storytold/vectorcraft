@@ -995,9 +995,9 @@ fn painted_in(doc: &Document, n: &Node, walk: &PaintWalk) -> PaintedRegions {
             })
             .collect();
     }
-    if let NodeKind::Image(im) = &n.kind {
-        let frame = vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, im.width as f64, im.height as f64)).transformed(im.xf);
-        return vec![(walk.partition.clone(), clip_region(frame, FillRule::NonZero, &walk.clips))];
+    if let Some(frame) = n.image_frame() {
+        let region = clip_region(PathData::from_bezpath(&frame), FillRule::NonZero, &walk.clips);
+        return vec![(walk.partition.clone(), region)];
     }
     let Some(children) = n.children() else {
         return vec![];
@@ -1092,6 +1092,39 @@ mod constrained_endpoint_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brush_image_paint_follows_the_visible_frame() {
+        let doc = Document::new(200.0, 100.0);
+        let mut image = Node::new(
+            NodeId(1),
+            NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+                key: "brush-image".into(),
+                width: 10,
+                height: 8,
+                xf: Affine::translate((40.0, 30.0)),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        let affine_center = Point::new(45.0, 34.0);
+        let quad_center = Point::new(110.0, 30.0);
+        let paint = |node| {
+            let regions = painted_regions(&doc, node, &[], 0);
+            assert_eq!(regions.len(), 1);
+            regions[0].to_bezpath()
+        };
+        let affine_paint = paint(&image);
+        assert!(affine_paint.contains(affine_center));
+        assert!(!affine_paint.contains(quad_center));
+
+        image.set_image_corners([(100.0, 20.0), (124.0, 22.0), (119.0, 40.0), (98.0, 38.0)].map(Point::from)).unwrap();
+        assert!(image.is_distorted_image());
+        let distorted_paint = paint(&image);
+        assert!(distorted_paint.contains(quad_center));
+        assert!(!distorted_paint.contains(affine_center));
+    }
 
     #[test]
     fn line_contacts_are_finite_and_keep_parallel_slide_exact() {
