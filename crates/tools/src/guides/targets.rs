@@ -489,7 +489,11 @@ impl Targets {
             let NodeKind::Text(t) = &n.kind else { return };
             let lay = layout_text(db, t);
             let ink = t.xf.transform_rect_bbox(lay.bounds);
-            if !ink.is_finite() || ink.width() <= 0.0 || ink.height() <= 0.0 || !art.keeps(ink) {
+            if !ink.is_finite() || ink.width() <= 0.0 || ink.height() <= 0.0 {
+                return;
+            }
+            // In scope by the same bounds as its edges and centre ([`Self::collect_inner`]).
+            if !n.geometric_bounds().is_some_and(|b| art.keeps(b)) {
                 return;
             }
             if let Some(v) = visible
