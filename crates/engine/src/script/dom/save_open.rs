@@ -939,8 +939,12 @@ const SAVES_SOME_ARTBOARDS: &str =
 /// Whether the file that saving `st` with its remembered options writes would omit artboards. A
 /// PDF with `useArtboards: false` holds one page of the art's bounds. A native file, or a `.ai`
 /// file other than a legacy version 7 one, with `separateArtboards` holds every artboard, and its
-/// `range` names only the separate files.
+/// `range` names only the separate files. An EPS file embeds the whole document in its main file,
+/// so its `artboardRange` never omits an artboard from what reopens.
 fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
+    if st.format == "eps" {
+        return false;
+    }
     let options = Value::Object(crate::cmd::fileio::remembered_save_options(st));
     if matches!(st.format, "svg" | "svgz") && crate::cmd::fileio::svg_lost_artboards_warning(&st.doc, &options, st.format).is_some() {
         return true;

@@ -742,6 +742,34 @@ fn crop_only_options_apply_to_an_editable_pdf() {
 }
 
 #[test]
+fn explicit_crop_box_opens_the_bleed_outside_an_editable_files_trim_box() {
+    let base = folder("explicitcropbox");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    for extension in ["ai", "pdf"] {
+        let file = dir.join(format!("editable.{extension}"));
+        s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+        s.execute(
+            "file.saveAs",
+            &json!({"path": file.to_string_lossy(), "format": "ai", "preserveEditing": true,
+                "bleed": {"useDocument": false, "top": 10, "bottom": 10, "left": 10, "right": 10}}),
+        )
+        .unwrap();
+        assert!(vectorcraft_pdf::has_illustrator_data(&std::fs::read(&file).unwrap(), None));
+        let path = quoted(&file);
+        logged(&mut s, &base, &format!("Folder.userData; app.open(new File({path}));"));
+        let default = s.active().unwrap().doc.artboards[0].rect;
+        logged(&mut s, &base, &format!("Folder.userData; app.open(new File({path}), undefined, {{pDFCropToBox: PDFBoxType.PDFTRIMBOX}});"));
+        let trim = s.active().unwrap().doc.artboards[0].rect;
+        logged(&mut s, &base, &format!("Folder.userData; app.open(new File({path}), undefined, {{pDFCropToBox: PDFBoxType.PDFCROPBOX}});"));
+        let crop = s.active().unwrap().doc.artboards[0].rect;
+        assert_eq!((default.width(), default.height()), (trim.width(), trim.height()), "{extension}");
+        assert!(crop.width() > trim.width() && crop.height() > trim.height(), "{extension}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn script_document_open_rejects_files_over_the_read_limit() {
     let base = folder("openreadlimit");
     let mut s = session(&base);
@@ -1043,6 +1071,43 @@ fn closing_with_save_changes_checks_the_artboards_the_file_keeps() {
     );
     assert!(s.documents().is_empty(), "the .ai file keeps every artboard, so it closes");
     assert_ne!(std::fs::read(&ai).unwrap(), before, "and the change is saved");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn closing_with_save_changes_keeps_all_eps_artboards_for_subset_ranges() {
+    let base = folder("closeepsboards");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    for (name, range) in [("single", "2"), ("several", "1-2")] {
+        let file = dir.join(format!("{name}.eps"));
+        let path = quoted(&file);
+        logged(
+            &mut s,
+            &base,
+            &format!(
+                "Folder.userData; var d = app.documents.add(DocumentColorSpace.RGB, 100, 50);\n\
+                 vc.run('artboard.new', {{x: 150, y: 0, width: 100, height: 50}});\n\
+                 vc.run('artboard.new', {{x: 300, y: 0, width: 100, height: 50}});\n\
+                 vc.run('shape.rectangle', {{x: 10, y: 10, width: 20, height: 20}});\n\
+                 var o = new EPSSaveOptions(); o.saveMultipleArtboards = true; o.artboardRange = '{range}';\n\
+                 d.saveAs(new File({path}), o);"
+            ),
+        );
+        let before = std::fs::read(&file).unwrap();
+        let nodes = s.active().unwrap().doc.node_count();
+        logged(
+            &mut s,
+            &base,
+            "Folder.userData; vc.run('shape.rectangle', {x: 40, y: 10, width: 5, height: 5}); app.activeDocument.close(SaveOptions.SAVECHANGES);",
+        );
+        assert!(s.documents().is_empty(), "{range}");
+        assert_ne!(std::fs::read(&file).unwrap(), before, "{range}");
+        logged(&mut s, &base, &format!("Folder.userData; app.open(new File({path}));"));
+        assert_eq!(s.active().unwrap().doc.artboards.len(), 3, "{range}");
+        assert!(s.active().unwrap().doc.node_count() > nodes, "{range}");
+        logged(&mut s, &base, "app.activeDocument.close(SaveOptions.DONOTSAVECHANGES);");
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 

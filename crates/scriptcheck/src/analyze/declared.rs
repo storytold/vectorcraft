@@ -22,6 +22,33 @@ const HEADS: &[&str] = &["if", "while", "for", "with", "switch"];
 /// brackets that spells a longer one sets [`Declared::unsure`].
 const PROPERTY_CHARS: usize = 256;
 
+#[cfg(not(test))]
+type LoopSpans = Vec<(usize, usize)>;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct LoopSpans {
+    spans: Vec<(usize, usize)>,
+    reads: std::cell::Cell<usize>,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for LoopSpans {
+    type Target = Vec<(usize, usize)>;
+
+    fn deref(&self) -> &Self::Target {
+        self.reads.set(self.reads.get() + 1);
+        &self.spans
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for LoopSpans {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.spans
+    }
+}
+
 /// The names a file's function bodies and its global code declare, read before the analysis. A
 /// function's `var` statements and the function declarations directly in its body make the names
 /// they declare the function's own before any statement in it runs, and the function declarations
@@ -46,7 +73,7 @@ pub(crate) struct Declared<'s> {
     pub(super) looped: HashMap<(Option<usize>, &'s str), Vec<usize>>,
     /// For each outermost loop, the offsets in the text where it starts and ends (`usize::MAX`: at
     /// the end of the text).
-    pub(super) loop_spans: Vec<(usize, usize)>,
+    pub(super) loop_spans: LoopSpans,
     /// `looped` or `loop_spans` ran out of room, or loops nest past [`crate::Limits::nesting`]: any
     /// variable may be assigned in a loop.
     pub(super) looped_full: bool,
@@ -58,6 +85,13 @@ pub(crate) struct Declared<'s> {
     /// [`PROPERTY_CHARS`], or `Folder` assigned or declared), or `rebound` ran out of room: no
     /// object counts as a Folder object whatever the path names.
     pub(super) unsure: bool,
+}
+
+#[cfg(test)]
+impl Declared<'_> {
+    pub(crate) fn loop_span_reads(&self) -> usize {
+        self.loop_spans.reads.get()
+    }
 }
 
 /// A function body [`Declarations`] is reading: the bracket depth inside it, its entry in
@@ -169,6 +203,10 @@ pub(crate) fn declarations<'s>(src: &'s str, acc: &mut Acc) -> Declared<'s> {
         d.settle_looped(body);
     }
     let mut out = d.out;
+    for ids in out.looped.values_mut() {
+        ids.sort_unstable();
+        ids.dedup();
+    }
     out.unsure |= out.rebound.contains(catalog::FOLDER);
     acc.steps = acc.steps.saturating_add(lexer.steps);
     out

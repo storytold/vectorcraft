@@ -790,6 +790,34 @@ fn only_a_whole_var_value_makes_save_as_the_scripts_own() {
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 7, 9, 11, 13, 14, 17][..]));
 }
 
+#[test]
+fn writer_calls_after_many_assignment_loops_have_bounded_work() {
+    for reinitialize in [false, true] {
+        let mut src = "var d = {saveAs: function () {}};\n".to_string();
+        for _ in 0..512 {
+            src.push_str("while (n--) { d = next(); }\n");
+        }
+        if reinitialize {
+            src.push_str("var d = {saveAs: function () {}};\n");
+        }
+        src.push_str("var local = {saveAs: function () {}};\n");
+        for _ in 0..2048 {
+            src.push_str("d.saveAs(f); local.saveAs(f);\n");
+        }
+        let limits = Limits::default();
+        let mut acc = report::Acc::new(&limits);
+        let declared = analyze::declarations(&src, &mut acc);
+        let before = declared.loop_span_reads();
+        analyze::scan(&src, &declared, &[], None, std::rc::Rc::from([]), &analyze::Known::default(), &mut acc);
+        let reads = declared.loop_span_reads() - before;
+        if reinitialize {
+            assert!(reads < 16 * 2048, "{reads} span accesses for 2048 calls on d");
+        } else {
+            assert_eq!(reads, 0);
+        }
+    }
+}
+
 /// A function body read before the literal that assigns its variable without declaring it may run
 /// after the literal, so the literal's `saveAs` keeps reporting the write; a body that declares the
 /// name assigns its own variable.
@@ -808,6 +836,25 @@ fn a_function_read_earlier_that_assigns_the_variable_keeps_save_as_writing() {
         "g.saveAs(f);\n",
     ));
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[4, 7][..]));
+}
+
+#[test]
+fn captured_writer_receivers_can_change_before_each_call() {
+    for method in ["saveAs", "exportFile"] {
+        for call in [format!("d.{method}(f)"), format!("d['{method}'](f)")] {
+            for (prefix, suffix) in [("", ""), ("function outer() {\n", "}\nouter();\n")] {
+                let src = format!(
+                    "{prefix}var d = {{{method}: function () {{}}}};\n\
+                     function save(f) {{ {call}; }}\n\
+                     d = app.activeDocument; save(f);\n{suffix}"
+                );
+                let r = report(&src);
+                let line = if prefix.is_empty() { 2 } else { 3 };
+                assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[line][..]), "{src}");
+                assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[line][..])], "{src}");
+            }
+        }
+    }
 }
 
 #[test]

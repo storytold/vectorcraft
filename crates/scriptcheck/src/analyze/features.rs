@@ -373,13 +373,18 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     fn writer_bits(&self, receiver: Option<Sig<'s>>, before: Option<Sig<'s>>, at: Option<usize>) -> u8 {
         match receiver {
             Some(r) if !self.unsure && r.kind == T::Ident && !member_mark(before) => {
+                let Some(bits) = self.writers.get(r.text).copied() else { return 0 };
+                if at.is_some() && !self.scopes.is_empty() && !self.declared_in_body(r.text) {
+                    return 0;
+                }
                 let looped = at.is_some_and(|at| {
                     self.declared.looped_full
                         || self.declared.looped.get(&(self.scopes.last().map(|s| s.start), r.text)).is_some_and(|ids| {
-                            ids.iter().any(|id| self.declared.loop_spans.get(*id).is_some_and(|(start, end)| *start <= at && at < *end))
+                            let next = self.declared.loop_spans.partition_point(|(start, _)| *start <= at);
+                            next.checked_sub(1).is_some_and(|id| at < self.declared.loop_spans[id].1 && ids.binary_search(&id).is_ok())
                         })
                 });
-                if looped { 0 } else { self.writers.get(r.text).copied().unwrap_or(0) }
+                if looped { 0 } else { bits }
             }
             _ => 0,
         }
