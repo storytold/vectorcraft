@@ -164,6 +164,29 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     assert_eq!(menu.toggled("Pixel Snapping Options…"), None);
 }
 
+/// A key press builds the menus' states again once: the frames after it, with no press, keep them.
+#[test]
+fn a_key_press_rebuilds_the_menus_once() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    let before = app.menus.rebuilds;
+    for _ in 0..3 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(app.menus.rebuilds, before, "idle frames keep the menus");
+    // F20 runs no command and changes nothing the menus show.
+    let press = |pressed| egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    app_frame(&mut app, &ctx, vec![press(true), press(false)]);
+    for _ in 0..4 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(app.menus.rebuilds, before + 1);
+}
+
 #[test]
 fn help_f1_opens_discover_without_a_document() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
@@ -239,6 +262,21 @@ fn help_f1_opens_discover_without_a_document() {
     assert!(crate::panel_docking::showing(&app.ui, "discover"));
 }
 
+/// In Standard Screen Mode Tab hides the panels, the toolbars and the Control bar, and the next Tab
+/// shows them again.
+#[test]
+fn a_second_tab_shows_what_the_first_hid() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    assert_eq!(app.run("window.dock", json!({})).unwrap(), json!(false));
+    app_frame(&mut app, &ctx, vec![]);
+    assert!(crate::panel_docking::tab_hidden(&app));
+    assert_eq!(app.run("window.dock", json!({})).unwrap(), json!(true), "the second Tab shows what the first hid");
+    app_frame(&mut app, &ctx, vec![]);
+    assert!(!crate::panel_docking::tab_hidden(&app));
+}
+
 /// With the toolbars hidden by Tab, choosing a tool in Help, or a tool's link in a tutorial Help
 /// shows, marks nothing and the status bar says why.
 #[test]
@@ -250,18 +288,10 @@ fn discover_says_why_a_tool_cannot_be_marked() {
     }
     fn texts(ctx: &egui::Context, app: &mut VectorcraftApp, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
         let out = pass(ctx, app, events);
-        fn collect(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
-                _ => {}
-            }
-        }
-        let mut texts = vec![];
-        for c in &out.shapes {
-            collect(&c.shape, &mut texts);
-        }
-        texts
+        crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
+            .collect()
     }
     fn click(ctx: &egui::Context, app: &mut VectorcraftApp, label: &str) {
         texts(ctx, app, vec![]);
@@ -291,7 +321,7 @@ fn discover_says_why_a_tool_cannot_be_marked() {
     // Tab hides the toolbars in the shell's next pass.
     app.run("window.dock", json!({})).unwrap();
     app_frame(&mut app, &ctx, vec![]);
-    assert!(craft::ui::shell::chrome_state(&ctx, egui::ViewportId::ROOT).hidden);
+    assert!(crate::panel_docking::tab_hidden(&app));
     let reason = app.run("learn.locateTool", json!({"tool": "rectangle"})).unwrap()["reason"].as_str().unwrap().to_string();
 
     let found = app.run("help.discover.search", json!({"query": "rectangle"})).unwrap();

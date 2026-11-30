@@ -163,6 +163,7 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "edit.undoGroup.",
         "file.recovery.",
         "stroke.widthProfile.",
+        "proof.",
     ];
     const IDS: &[&str] = &[
         "text.addFontFiles",
@@ -1447,12 +1448,10 @@ fn command_value(host: &Host, id: &str, params: &Value) -> std::result::Result<(
             return Err(HostError::Abort(HISTORY_LOST.to_string()));
         }
     }
-    if crossed.is_ok() {
-        dom::see_points(host);
-    }
     dom::after_command(host, before);
     // Style objects follow only a command that is kept.
     if crossed.is_ok() {
+        dom::see_points(host);
         dom::after_kept_command(host);
     } else {
         session.borrow_mut().script_style_trail = StyleTrail::default();
@@ -2478,6 +2477,17 @@ impl Session {
                     RunError { kind: RunErrorKind::Limit(kind), message: format!("limit reached: {kind:?}"), line: 0, column: 0, authored: false };
                 return Some(self.script_failed(job, &e));
             }
+            // One more allowance may still leave the growth past it: the person is asked again
+            // while they may be, and past that the run ends unkept.
+            if let Err(HostError::Abort(message)) = job.host.charge_growth(0, 0) {
+                let e = RunError { kind: RunErrorKind::Limit(LimitKind::Host), message, line: 0, column: 0, authored: false };
+                return Some(self.script_failed(job, &e));
+            }
+            if job.host.waiting.get() {
+                JOBS.with(|jobs| jobs.borrow_mut().insert(key.id, job));
+                self.script_key = Some(key);
+                return None;
+            }
             return Some(self.script_ended(job));
         }
         // A stop while a dialog waits ends the run there; the interpreter cannot go on from the call.
@@ -2909,15 +2919,6 @@ fn growth_objects() -> u64 {
     GROWTH_OBJECTS
 }
 
-/// The data a run may pass to and from commands.
-fn bridge_bytes() -> u64 {
-    #[cfg(test)]
-    if let Some(n) = TEST_BRIDGE_BYTES.with(Cell::get) {
-        return n;
-    }
-    MAX_BRIDGE_BYTES
-}
-
 /// The bytes of new document data a run may keep before it is asked to continue or stop.
 fn growth_bytes() -> u64 {
     #[cfg(test)]
@@ -2925,6 +2926,15 @@ fn growth_bytes() -> u64 {
         return n;
     }
     GROWTH_BYTES
+}
+
+/// The data a run may pass to and from commands.
+fn bridge_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(n) = TEST_BRIDGE_BYTES.with(Cell::get) {
+        return n;
+    }
+    MAX_BRIDGE_BYTES
 }
 
 /// The limits of a command's result on its way to the script.
@@ -2944,10 +2954,10 @@ thread_local! {
     pub(crate) static PANIC_IN_SLICE: Cell<bool> = const { Cell::new(false) };
     /// Tests: the objects a run may add in place of [`GROWTH_OBJECTS`].
     pub(crate) static TEST_GROWTH: Cell<Option<u64>> = const { Cell::new(None) };
-    /// Tests: the data a run may pass to and from commands in place of [`MAX_BRIDGE_BYTES`].
-    pub(crate) static TEST_BRIDGE_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: the bytes a run may keep in place of [`GROWTH_BYTES`].
     pub(crate) static TEST_GROWTH_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tests: the data a run may pass to and from commands in place of [`MAX_BRIDGE_BYTES`].
+    pub(crate) static TEST_BRIDGE_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: the heap of a named engine in place of [`ENGINE_HEAP_BYTES`].
     pub(crate) static TEST_ENGINE_HEAP: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: the bytes of source maps a named engine keeps, in place of [`KEPT_MAP_BYTES`].

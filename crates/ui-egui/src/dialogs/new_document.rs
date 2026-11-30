@@ -980,6 +980,10 @@ mod tests {
         canceled_detail_number("Height", "150");
     }
     #[test]
+    fn canceled_new_document_artboards_preserve_preset() {
+        canceled_detail_number("Artboards", "3");
+    }
+    #[test]
     fn canceled_new_document_bleed_preserves_preset() {
         canceled_detail_number("Top", "3");
     }
@@ -1084,16 +1088,13 @@ mod tests {
     /// did; before, it showed the words, and Landscape, cut short, ran into Artboards.
     #[test]
     fn orientation_shows_two_page_icons_beside_artboards() {
-        fn texts(s: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect().center())),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-                _ => {}
-            }
-        }
         let mut app = app();
         open(&mut app);
         let out = laid_out(&mut app);
+        let drawn: Vec<(String, egui::Pos2)> = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), (transform * t.visual_bounding_rect()).center()))
+            .collect();
         let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
         let bounds = |label: &str, role: egui::accesskit::Role| {
             let (_, n) = nodes.iter().find(|(_, n)| n.label() == Some(label) && n.role() == role).unwrap_or_else(|| panic!("no {role:?} {label}"));
@@ -1104,13 +1105,43 @@ mod tests {
         // Artboards follows Landscape on its line, or wraps below it when the column has no room for it.
         assert!(landscape.x1 <= artboards.x0 || landscape.y1 <= artboards.y0, "Landscape {landscape:?} stays clear of Artboards {artboards:?}");
         let group = bounds("Orientation", egui::accesskit::Role::RadioGroup);
-        let mut drawn = Vec::new();
-        out.shapes.iter().for_each(|s| texts(&s.shape, &mut drawn));
         let inside: Vec<_> = drawn
             .iter()
             .filter(|(_, at)| (group.x0..=group.x1).contains(&f64::from(at.x)) && (group.y0..=group.y1).contains(&f64::from(at.y)))
             .collect();
         assert!(inside.is_empty(), "the segments draw icons, not words: {inside:?}");
+    }
+
+    /// Each preset card rests on a tile, a light veil of the scrim over the dialog's surface, with its paper on it, so a
+    /// card that is not selected still stands apart from the dialog.
+    #[test]
+    fn resting_preset_cards_stand_on_a_tile() {
+        use craft::ui::runtime::env::Env;
+        use craft::ui::style::rgba_color;
+        let mut scrim = egui::Color32::TRANSPARENT;
+        let mut theme =
+            crate::testing::ui_context().run_ui(Default::default(), |ui| scrim = rgba_color(Env::of(ui).tokens.tokens().color.surface.scrim));
+        // The test reads the theme; no renderer applies the frame's textures.
+        theme.textures_delta.clear();
+        let mut app = app();
+        open(&mut app);
+        let out = laid_out(&mut app);
+        let nodes = out.platform_output.accesskit_update.as_ref().map(|u| u.nodes.clone()).unwrap_or_default();
+        let card = nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::ListItem && n.label().is_some_and(|l| !l.is_empty()) && n.is_selected() == Some(false))
+            .and_then(|(_, n)| n.bounds())
+            .map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
+            .expect("a preset card that is not selected");
+        let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
+        let rects: Vec<_> = shapes.iter().filter_map(|shape| if let egui::Shape::Rect(rect) = shape { Some(rect) } else { None }).collect();
+        let veil = |fill: egui::Color32| fill.a() > 0 && fill.a() < scrim.a() && fill.to_opaque() == scrim.to_opaque();
+        assert!(
+            rects.iter().any(|rect| veil(rect.fill) && rect.rect.contains_rect(card.shrink(1.0)) && card.expand(1.0).contains_rect(rect.rect)),
+            "a veil of the scrim {scrim:?} covers the resting card {card:?}: {:?}",
+            rects.iter().filter(|rect| card.expand(1.0).contains_rect(rect.rect)).map(|rect| (rect.rect, rect.fill)).collect::<Vec<_>>()
+        );
+        assert!(rects.iter().any(|rect| rect.fill == egui::Color32::WHITE && card.contains_rect(rect.rect)), "the card's paper is on the tile");
     }
 
     /// Recent shows each entry as it was made: a portrait and a landscape A3 are two documents, and

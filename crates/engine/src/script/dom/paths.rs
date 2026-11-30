@@ -72,7 +72,7 @@ use vectorcraft_tools::params::gradient_params;
 use super::{
     Answer, Coords, Described, Doc, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, arg, boolean, class, colors, command, coordinate, doc_of,
     edit_item, editable, find_doc, float, frame, get, given, handle_of, id_of, item_of, item_rect, later, method, named, num, number, on_doc, pair,
-    point, point_get, point_method, point_property, property, returns, this_doc, typed, typename_of, whole, with_doc,
+    point, point_get, point_method, point_property, property, returns, this_doc, typed, whole, with_doc,
 };
 use crate::{DocState, NodeId, NodeKind};
 
@@ -170,9 +170,63 @@ fn path_ref(h: &super::Host, item: Item) -> Data {
     host_ref("PathItem", &handle)
 }
 
-/// How many points a path with the subpaths `subs` has.
-fn point_count(subs: &[SubPath]) -> usize {
-    subs.iter().map(|sp| sp.anchors.len()).sum()
+/// The index of the first point of each subpath of `subs`, followed by the number of points.
+fn starts(subs: &[SubPath]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(subs.len() + 1);
+    let mut n = 0;
+    for sp in subs {
+        out.push(n);
+        n += sp.anchors.len();
+    }
+    out.push(n);
+    out
+}
+
+/// The subpath and the place in it of point `i`, given the [`starts`] of a path's subpaths.
+fn locate_at(starts: &[usize], i: usize) -> Option<(usize, usize)> {
+    if i >= *starts.last()? {
+        return None;
+    }
+    let s = starts.partition_point(|first| *first <= i).checked_sub(1)?;
+    Some((s, i - starts.get(s)?))
+}
+
+/// What the [`starts`] that [`super::State`] keeps were counted from: a path's node as its document
+/// holds it, by document uid, or the waiting point changes of a path ([`edit_points`]).
+pub(super) enum Counted {
+    Node(u64, Arc<crate::doc::Node>),
+    Waiting(Item),
+}
+
+/// The [`starts`] of the path of `item`, its waiting point changes included. They are kept while
+/// the path's node is the same one, or until the waiting changes add or remove points.
+fn point_starts(h: &super::Host, item: Item) -> std::result::Result<Rc<Vec<usize>>, HostError> {
+    let waiting = matches!(&*h.dom.pending.borrow(), Some((w, _)) if same_path(*w, item));
+    if waiting {
+        if let Some((Counted::Waiting(k), kept)) = &*h.dom.point_starts.borrow()
+            && same_path(*k, item)
+        {
+            return Ok(kept.clone());
+        }
+        let counted = Rc::new(read_points(h, item, starts)?);
+        *h.dom.point_starts.borrow_mut() = Some((Counted::Waiting(item), counted.clone()));
+        return Ok(counted);
+    }
+    let node = with_doc(h, item.doc, |_, st| node_arc(&st.doc, item.id).cloned()).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+    if let Some((Counted::Node(uid, kept_node), kept)) = &*h.dom.point_starts.borrow()
+        && *uid == item.doc.uid
+        && Arc::ptr_eq(kept_node, &node)
+    {
+        return Ok(kept.clone());
+    }
+    let counted = Rc::new(starts(&node.path_data().ok_or_else(|| HostError::Type("this is not a PathItem".into()))?.subpaths));
+    *h.dom.point_starts.borrow_mut() = Some((Counted::Node(item.doc.uid, node), counted.clone()));
+    Ok(counted)
+}
+
+/// How many points the path of `item` has, its waiting point changes included ([`point_starts`]).
+fn points_of(h: &super::Host, item: Item) -> std::result::Result<usize, HostError> {
+    Ok(point_starts(h, item)?.last().copied().unwrap_or(0))
 }
 
 /// The subpath and the place in it of point `i`, among the subpaths `subs`.
@@ -196,15 +250,13 @@ fn same_path(a: Item, b: Item) -> bool {
     a.doc.uid == b.doc.uid && a.id == b.id
 }
 
-/// Reads the subpaths of the path of `item` with `f`, its waiting point changes included. The
-/// waiting point changes of another path are written first.
+/// Reads the subpaths of the path of `item` with `f`, its waiting point changes included.
 fn read_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&[SubPath]) -> T) -> std::result::Result<T, HostError> {
     if let Some((waiting, subs)) = &*h.dom.pending.borrow()
         && same_path(*waiting, item)
     {
         return Ok(f(subs));
     }
-    flush(h)?;
     read_path(h, item, |_, _, pd| f(&pd.subpaths))
 }
 
@@ -214,6 +266,7 @@ fn read_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&[SubPath]) -> T) 
 /// locked or is on a locked artboard, unless it changes nothing. A path that is aligned to the pixel grid, or is in an object
 /// that is, is written at once, so that its points read as the grid snaps them.
 fn edit_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&mut Vec<SubPath>) -> T) -> std::result::Result<T, HostError> {
+    forget_waiting_starts(h);
     if let Some((waiting, subs)) = &mut *h.dom.pending.borrow_mut()
         && same_path(*waiting, item)
     {
@@ -240,6 +293,33 @@ fn edit_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&mut Vec<SubPath>)
     Ok(r)
 }
 
+/// Drops the [`starts`] that [`super::State`] keeps of waiting point changes, which a change can
+/// make wrong.
+fn forget_waiting_starts(h: &super::Host) {
+    let mut kept = h.dom.point_starts.borrow_mut();
+    if matches!(&*kept, Some((Counted::Waiting(_), _))) {
+        *kept = None;
+    }
+}
+
+/// Changes the anchor at index `i` of the path of `item` with `f` ([`edit_points`]). The change
+/// adds and removes no points, so the [`starts`] of the path stay kept.
+fn edit_anchor(h: &super::Host, item: Item, i: usize, f: impl FnOnce(&mut Anchor)) -> std::result::Result<(), HostError> {
+    let counted = point_starts(h, item)?;
+    let at = locate_at(&counted, i);
+    edit_points(h, item, |subs| {
+        if let Some((s, j)) = at
+            && let Some(an) = subs.get_mut(s).and_then(|sp| sp.anchors.get_mut(j))
+        {
+            f(an);
+        }
+    })?;
+    if matches!(&*h.dom.pending.borrow(), Some((w, _)) if same_path(*w, item)) {
+        *h.dom.point_starts.borrow_mut() = Some((Counted::Waiting(item), counted));
+    }
+    Ok(())
+}
+
 /// Gives the path of `item` the subpaths `subs` ([`edit_points`]).
 fn write_path(h: &super::Host, item: Item, subs: Vec<SubPath>) -> std::result::Result<(), HostError> {
     edit_points(h, item, |s| *s = subs)
@@ -249,6 +329,7 @@ fn write_path(h: &super::Host, item: Item, subs: Vec<SubPath>) -> std::result::R
 /// the path has those points already.
 pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
     let Some((item, subs)) = h.dom.pending.borrow_mut().take() else { return Ok(()) };
+    forget_waiting_starts(h);
     let same = {
         let s = h.session.borrow();
         let node = s.documents().iter().find(|d| d.uid == item.doc.uid).and_then(|st| st.doc.node(item.id));
@@ -276,7 +357,7 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
             if selection.key_anchor.is_some_and(|(id, (s, i))| id == item.id && !subs.get(s).is_some_and(|sp| i < sp.anchors.len())) {
                 selection.key_anchor = None;
             }
-            if selection.anchors.get(&item.id).is_some_and(|a| a.is_empty()) || point_count(&subs) == 0 {
+            if selection.anchors.get(&item.id).is_some_and(|a| a.is_empty()) || subs.iter().all(|sp| sp.anchors.is_empty()) {
                 selection.remove(item.id);
             }
         }
@@ -340,16 +421,13 @@ fn keeping_paint<T>(h: &super::Host, f: impl FnOnce() -> T) -> T {
 
 /// The ids of a document's paths, in the order of its page items.
 fn path_items(h: &super::Host, st: &DocState) -> Rc<Vec<NodeId>> {
-    if let Some((uid, doc, ids)) = &*h.dom.paths.borrow()
-        && *uid == st.uid
-        && std::sync::Arc::ptr_eq(doc, &st.doc)
-    {
-        return ids.clone();
+    if let Some(ids) = super::kept_list(&h.dom.paths, st) {
+        return ids;
     }
     let all = super::page_items(h, st);
     let ids: Rc<Vec<NodeId>> =
         Rc::new(all.iter().copied().filter(|i| st.doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. }))).collect());
-    *h.dom.paths.borrow_mut() = Some((st.uid, st.doc.clone(), ids.clone()));
+    super::keep_list(&h.dom.paths, st, &ids);
     ids
 }
 
@@ -360,6 +438,12 @@ pub(super) fn doc_path_items(h: &super::Host, a: &[Data]) -> Answer {
 
 fn items_doc(h: &super::Host, a: &[Data]) -> std::result::Result<Doc, HostError> {
     doc_of(h, arg(a, 0), "PathItems")
+}
+
+/// `typename` of the paths of a document that is still open.
+fn items_typename(h: &super::Host, a: &[Data]) -> Answer {
+    items_doc(h, a)?;
+    Ok(Data::String("PathItems".into()))
 }
 
 fn items_length(h: &super::Host, a: &[Data]) -> Answer {
@@ -456,15 +540,19 @@ fn made_id(r: &(Data, Value)) -> std::result::Result<NodeId, HostError> {
 }
 
 /// Runs the command `id` that makes a path in `doc` on top of the active layer, the selection kept,
-/// and reverses the new path's direction when `reversed`. → the new path.
+/// and reverses the new path's direction when `reversed`. → the new path. Selecting the new path
+/// and putting the selection back load the selected objects' paint and stroke width into new art,
+/// so new art's paint from before, the defaults a script set included, is put back.
 fn make(h: &super::Host, doc: Doc, id: &str, params: &Value, reversed: bool) -> Answer {
-    let made = on_doc(h, doc.uid, true, |h| {
-        let parent = with_doc(h, doc, |_, st| st.current_layer().or_else(|| st.doc.default_layer()));
-        let id = made_id(&drawing_normally(h, parent, id, params)?)?;
-        if reversed {
-            command(h, "path.reverse", &json!({"ids": [id.0]}))?;
-        }
-        Ok(id)
+    let made = keeping_paint(h, || {
+        on_doc(h, doc.uid, true, |h| {
+            let parent = with_doc(h, doc, |_, st| st.current_layer().or_else(|| st.doc.default_layer()));
+            let id = made_id(&drawing_normally(h, parent, id, params)?)?;
+            if reversed {
+                command(h, "path.reverse", &json!({"ids": [id.0]}))?;
+            }
+            Ok(id)
+        })
     })?;
     let s = h.session.borrow();
     let st = s.documents().iter().find(|d| d.uid == doc.uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
@@ -611,20 +699,26 @@ fn items_star(h: &super::Host, a: &[Data]) -> Answer {
 
 /// `pathItems.add()`: a path with no points on top of the active layer, from `path.create` with
 /// empty path data, painted as new art. When new art has no fill and no stroke, the black stroke `path.create` gives an open
-/// path is set back to none in the same step.
+/// path is set back to none in the same step, and new art keeps the paint it had before.
 fn items_add(h: &super::Host, a: &[Data]) -> Answer {
     let doc = items_doc(h, a)?;
-    let made = on_doc(h, doc.uid, true, |h| {
-        let unpainted = {
-            let ap = h.session.borrow().new_art();
-            ap.fill_paint().is_none() && ap.stroke_paint().is_none()
-        };
-        let parent = with_doc(h, doc, |_, st| st.current_layer().or_else(|| st.doc.default_layer()));
-        let id = made_id(&drawing_normally(h, parent, "path.create", &json!({"d": ""}))?)?;
-        if unpainted {
-            command(h, "paint.setStroke", &json!({"none": true, "ids": [id.0], "objectOnly": true}))?;
-        }
-        Ok(id)
+    // New art's paint is read with the document active, since activating a document can load its
+    // selection's appearance into new art. Selecting the new path loads its temporary stroke into
+    // new art, and putting the selection back does not undo that, so new art's paint from before
+    // the path is put back.
+    let made = keeping_paint(h, || {
+        on_doc(h, doc.uid, true, |h| {
+            let unpainted = {
+                let ap = h.session.borrow().new_art();
+                ap.fill_paint().is_none() && ap.stroke_paint().is_none()
+            };
+            let parent = with_doc(h, doc, |_, st| st.current_layer().or_else(|| st.doc.default_layer()));
+            let id = made_id(&drawing_normally(h, parent, "path.create", &json!({"d": ""}))?)?;
+            if unpainted {
+                command(h, "paint.setStroke", &json!({"none": true, "ids": [id.0], "objectOnly": true}))?;
+            }
+            Ok(id)
+        })
     })?;
     let s = h.session.borrow();
     let st = s.documents().iter().find(|d| d.uid == doc.uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
@@ -915,12 +1009,7 @@ fn set_color(h: &super::Host, a: &[Data], fill: bool) -> Answer {
     let color = colors::assigned(arg(a, 1), if fill { "fillColor" } else { "strokeColor" })?;
     let (item, look) = this_look(h, a)?;
     let now = if fill { &look.fill } else { &look.stroke };
-    let same = match (&color, now) {
-        (None, Paint::None) => true,
-        (Some(c), Paint::Solid { color, swatch: None, .. }) => c == color,
-        _ => false,
-    };
-    if !same {
+    if !colors::unchanged(arg(a, 1), color, now, |c| c) {
         set_paint(h, item, fill, color)?;
     }
     Ok(Data::Undefined)
@@ -955,13 +1044,15 @@ fn path_set_stroke_width(h: &super::Host, a: &[Data]) -> Answer {
     set_stroke_option(h, item, (look.width - w).abs() < 1e-9, json!({"weight": w}))
 }
 
-const CAPS: &[(LineCap, &str, &str)] = &[
+/// Each stroke cap, its `StrokeCap` value and its name in `stroke.set`.
+pub(super) const CAPS: &[(LineCap, &str, &str)] = &[
     (LineCap::Butt, "StrokeCap.BUTTENDCAP", "butt"),
     (LineCap::Round, "StrokeCap.ROUNDENDCAP", "round"),
     (LineCap::Square, "StrokeCap.PROJECTINGENDCAP", "square"),
 ];
 
-const JOINS: &[(LineJoin, &str, &str)] = &[
+/// Each stroke join, its `StrokeJoin` value and its name in `stroke.set`.
+pub(super) const JOINS: &[(LineJoin, &str, &str)] = &[
     (LineJoin::Bevel, "StrokeJoin.BEVELENDJOIN", "bevel"),
     (LineJoin::Round, "StrokeJoin.ROUNDENDJOIN", "round"),
     (LineJoin::Miter, "StrokeJoin.MITERENDJOIN", "miter"),
@@ -1014,21 +1105,27 @@ fn path_dashes(h: &super::Host, a: &[Data]) -> Answer {
     Ok(Data::Array(this_look(h, a)?.1.dashes.into_iter().map(num).collect()))
 }
 
-/// `strokeDashes = [lengths]`: at most [`MAX_DASHES`] finite lengths that are not negative and
-/// not all 0; `[]` or `{}` gives a solid line.
-fn path_set_dashes(h: &super::Host, a: &[Data]) -> Answer {
-    let lengths: Vec<f64> = match arg(a, 1) {
+/// The dash and gap lengths a script assigned to `what`: at most [`MAX_DASHES`] finite lengths
+/// that are not negative and not all 0; `[]` or `{}` gives a solid line.
+pub(super) fn dash_lengths(d: &Data, what: &str) -> std::result::Result<Vec<f64>, HostError> {
+    let lengths: Vec<f64> = match d {
         Data::Object(o) if o.is_empty() => Vec::new(),
-        Data::Array(list) if list.len() > MAX_DASHES => return Err(HostError::Range(format!("strokeDashes takes at most {MAX_DASHES} lengths"))),
+        Data::Array(list) if list.len() > MAX_DASHES => return Err(HostError::Range(format!("{what} takes at most {MAX_DASHES} lengths"))),
         Data::Array(list) => list.iter().map(|d| number(d, "each dash length")).collect::<std::result::Result<_, _>>()?,
-        _ => return Err(HostError::Type("strokeDashes must be an array of lengths".into())),
+        _ => return Err(HostError::Type(format!("{what} must be an array of lengths"))),
     };
-    if lengths.iter().any(|l| !(0.0..=MAX_STROKE_WIDTH * 1000.0).contains(l)) {
-        return Err(HostError::Range("each dash length must be from 0 to 1000000 points".into()));
+    use crate::cmd::newart::DashFault;
+    match crate::cmd::newart::dash_fault(&lengths) {
+        None => Ok(lengths),
+        Some(DashFault::TooMany) => Err(HostError::Range(format!("{what} takes at most {MAX_DASHES} lengths"))),
+        Some(DashFault::OutOfRange) => Err(HostError::Range("each dash length must be from 0 to 1000000 points".into())),
+        Some(DashFault::AllZero) => Err(HostError::Range(format!("{what} needs a length that is not 0"))),
     }
-    if !lengths.is_empty() && lengths.iter().all(|l| *l == 0.0) {
-        return Err(HostError::Range("strokeDashes needs a length that is not 0".into()));
-    }
+}
+
+/// `strokeDashes = [lengths]`, as [`dash_lengths`] takes them.
+fn path_set_dashes(h: &super::Host, a: &[Data]) -> Answer {
+    let lengths = dash_lengths(arg(a, 1), "strokeDashes")?;
     let (item, look) = this_look(h, a)?;
     let dash = if lengths.is_empty() { Value::Null } else { json!(lengths) };
     set_stroke_option(h, item, look.dashes == lengths, json!({"dash": dash}))
@@ -1223,12 +1320,37 @@ fn path_resize(h: &super::Host, a: &[Data]) -> Answer {
 fn points_path(h: &super::Host, a: &[Data]) -> std::result::Result<Item, HostError> {
     let Some(handle) = handle_of(arg(a, 0), "PathPoints") else { return Err(HostError::Type("this is not a PathPoints".into())) };
     let [run, uid, high, low, reverts] = handle.as_slice() else { return Err(HostError::Type("this is not a PathPoints".into())) };
-    path_at(h, *run, *uid, *high, *low, *reverts)
+    let item = path_at(h, *run, *uid, *high, *low, *reverts)?;
+    flush_other(h, item)?;
+    Ok(item)
+}
+
+/// Writes the waiting point changes of another path in the same Objects on Path group as `item`.
+fn flush_other(h: &super::Host, item: Item) -> std::result::Result<(), HostError> {
+    let waiting = h.dom.pending.borrow().as_ref().map(|(w, _)| *w);
+    let other = waiting.is_some_and(|w| {
+        w.doc.uid == item.doc.uid
+            && w.id != item.id
+            && with_doc(h, item.doc, |_, st| {
+                let d = &st.doc;
+                let read = d.ancestry(item.id).unwrap_or_default();
+                d.ancestry(w.id).is_some_and(|a| {
+                    a.iter().any(|g| read.contains(g) && d.node(*g).is_some_and(vectorcraft_doc::objects_on_path::is_objects_on_path))
+                })
+            })
+    });
+    if other { flush(h) } else { Ok(()) }
+}
+
+/// `typename` of the points of a path that is still in its document.
+fn points_typename(h: &super::Host, a: &[Data]) -> Answer {
+    points_path(h, a)?;
+    Ok(Data::String("PathPoints".into()))
 }
 
 fn points_length(h: &super::Host, a: &[Data]) -> Answer {
     let item = points_path(h, a)?;
-    read_points(h, item, |subs| num(float(point_count(subs) as u64)))
+    Ok(num(float(points_of(h, item)? as u64)))
 }
 
 fn points_parent(h: &super::Host, a: &[Data]) -> Answer {
@@ -1263,6 +1385,12 @@ fn cut_key(h: &super::Host, key: (u64, u64)) {
     *n = n.saturating_add(1);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread looked at a path's points ([`see_points`]), for the tests.
+    pub(crate) static POINT_LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The node of `id` in `d`, as the document holds it.
 fn node_arc(d: &crate::Document, id: NodeId) -> Option<&Arc<crate::doc::Node>> {
     let at = d.index_path(id)?;
@@ -1281,6 +1409,8 @@ fn node_arc(d: &crate::Document, id: NodeId) -> Option<&Arc<crate::doc::Node>> {
 /// the document, so a node whose pointer is unchanged has unchanged points, and any change to it
 /// makes a new node.
 fn see_points(h: &super::Host, key: (u64, u64), own: impl FnOnce() -> bool) {
+    #[cfg(test)]
+    POINT_LOOKS.with(|n| n.set(n.get() + 1));
     let node = {
         let s = h.session.borrow();
         s.documents().iter().find(|d| d.uid == key.0).and_then(|st| {
@@ -1291,12 +1421,12 @@ fn see_points(h: &super::Host, key: (u64, u64), own: impl FnOnce() -> bool) {
     // A path that is gone makes its points stale, so that an undo that brings it back leaves them
     // stale.
     let Some(node) = node else {
-        if h.dom.point_nodes.borrow_mut().remove(&key).is_some() {
+        if h.dom.point_nodes.borrow_mut().get_mut(&key.0).and_then(|paths| paths.remove(&key.1)).is_some() {
             cut_key(h, key);
         }
         return;
     };
-    let changed = match h.dom.point_nodes.borrow_mut().insert(key, node.clone()) {
+    let changed = match h.dom.point_nodes.borrow_mut().entry(key.0).or_default().insert(key.1, node.clone()) {
         Some(old) => !Arc::ptr_eq(&old, &node) && old.path_data().map(|pd| &pd.subpaths) != node.path_data().map(|pd| &pd.subpaths),
         None => false,
     };
@@ -1321,17 +1451,23 @@ pub(super) fn see_all_points(h: &super::Host) {
             if after.is_some_and(|after| Arc::ptr_eq(before, after)) {
                 return true;
             }
+            // Editing a path in an Objects on Path group can move the other paths in the group, so
+            // the outermost such group is looked at in place of the path.
             let mut todo: Vec<_> = match h.dom.editing.get().filter(|item| item.doc.uid == *uid) {
-                Some(item) => node_arc(before, item.id).into_iter().collect(),
+                Some(item) => {
+                    let group = before
+                        .ancestry(item.id)
+                        .and_then(|a| a.into_iter().find(|g| before.node(*g).is_some_and(vectorcraft_doc::objects_on_path::is_objects_on_path)));
+                    node_arc(before, group.unwrap_or(item.id)).into_iter().collect()
+                }
                 None => before.layers.iter().collect(),
             };
             while let Some(node) = todo.pop() {
                 if after.and_then(|d| node_arc(d, node.id)).is_some_and(|n| Arc::ptr_eq(node, n)) {
                     continue;
                 }
-                let key = (*uid, node.id.0);
-                if seen.contains_key(&key) {
-                    keys.push(key);
+                if seen.get(uid).is_some_and(|paths| paths.contains_key(&node.id.0)) {
+                    keys.push((*uid, node.id.0));
                 }
                 if let Some(children) = node.children() {
                     todo.extend(children);
@@ -1364,7 +1500,7 @@ fn points_at(h: &super::Host, a: &[Data]) -> Answer {
     let item = points_path(h, a)?;
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
-    let n = read_points(h, item, point_count)?;
+    let n = points_of(h, item)?;
     Ok(if i < n { point_ref(h, item, i) } else { Data::Undefined })
 }
 
@@ -1382,18 +1518,33 @@ fn points_index(h: &super::Host, a: &[Data]) -> Answer {
 fn points_add(h: &super::Host, a: &[Data]) -> Answer {
     let item = points_path(h, a)?;
     let origin = with_doc(h, item.doc, |_, st| frame(st).map(|f| f.to_document(h.dom.coords.get(), [0.0, 0.0])));
-    let (n, last) = read_points(h, item, |subs| (point_count(subs), subs.iter().rev().find_map(|sp| sp.anchors.last()).map(|a| a.p)))?;
+    let mut counted = point_starts(h, item)?;
+    let n = counted.last().copied().unwrap_or(0);
     if n >= MAX_POINTS {
         return Err(HostError::Range(format!("PathPoints.add takes a path to at most {MAX_POINTS} points")));
     }
+    let last = read_points(h, item, |subs| subs.iter().rev().find_map(|sp| sp.anchors.last()).map(|a| a.p))?;
     let p = match last {
         Some(p) => p,
         None => origin?,
     };
+    // The kept starts are dropped, so that `counted` is their only copy and grows in place.
+    *h.dom.point_starts.borrow_mut() = None;
     edit_points(h, item, |subs| match subs.last_mut() {
         Some(sp) => sp.anchors.push(Anchor::corner(p)),
         None => subs.push(SubPath::new(vec![Anchor::corner(p)], false)),
     })?;
+    if matches!(&*h.dom.pending.borrow(), Some((w, _)) if same_path(*w, item)) {
+        let grown = Rc::make_mut(&mut counted);
+        if grown.len() > 1 {
+            if let Some(total) = grown.last_mut() {
+                *total += 1;
+            }
+        } else {
+            *grown = vec![0, 1];
+        }
+        *h.dom.point_starts.borrow_mut() = Some((Counted::Waiting(item), counted));
+    }
     Ok(point_ref(h, item, n))
 }
 
@@ -1412,12 +1563,12 @@ pub(super) fn this_point(h: &super::Host, a: &[Data]) -> std::result::Result<(It
     let Some(handle) = handle_of(arg(a, 0), "PathPoint") else { return Err(HostError::Type("this is not a PathPoint".into())) };
     let [run, uid, high, low, reverts, i, cuts] = handle.as_slice() else { return Err(HostError::Type("this is not a PathPoint".into())) };
     let item = path_at(h, *run, *uid, *high, *low, *reverts)?;
+    flush_other(h, item)?;
     if whole(*cuts) != Some(point_cuts(h, item)) {
         return Err(HostError::Error(STALE_POINT.into()));
     }
     let i = whole(*i).and_then(|i| usize::try_from(i).ok()).ok_or_else(|| HostError::Error(STALE_POINT.into()))?;
-    let n = read_points(h, item, point_count)?;
-    if i >= n {
+    if i >= points_of(h, item)? {
         return Err(HostError::Error(STALE_POINT.into()));
     }
     Ok((item, i))
@@ -1428,8 +1579,9 @@ fn read_point(h: &super::Host, a: &[Data], f: impl FnOnce(&super::Frame, Coords,
     let (item, i) = this_point(h, a)?;
     let c = h.dom.coords.get();
     let fr = with_doc(h, item.doc, |_, st| frame(st))?;
+    let at = locate_at(&point_starts(h, item)?, i);
     read_points(h, item, |subs| {
-        let anchor = locate(subs, i).and_then(|(s, j)| subs.get(s).and_then(|sp| sp.anchors.get(j)));
+        let anchor = at.and_then(|(s, j)| subs.get(s).and_then(|sp| sp.anchors.get(j)));
         anchor.map(|an| f(&fr, c, an)).ok_or_else(|| HostError::Error(STALE_POINT.into()))
     })?
 }
@@ -1438,13 +1590,7 @@ fn read_point(h: &super::Host, a: &[Data], f: impl FnOnce(&super::Frame, Coords,
 /// coordinates (for a point property) or the value itself.
 fn edit_point(h: &super::Host, a: &[Data], f: impl FnOnce(&mut Anchor)) -> Answer {
     let (item, i) = this_point(h, a)?;
-    edit_points(h, item, |subs| {
-        if let Some((s, j)) = locate(subs, i)
-            && let Some(an) = subs.get_mut(s).and_then(|sp| sp.anchors.get_mut(j))
-        {
-            f(an);
-        }
-    })?;
+    edit_anchor(h, item, i, f)?;
     Ok(Data::Undefined)
 }
 
@@ -1499,6 +1645,12 @@ fn pt_set_type(h: &super::Host, a: &[Data]) -> Answer {
 fn pt_parent(h: &super::Host, a: &[Data]) -> Answer {
     let (item, _) = this_point(h, a)?;
     Ok(path_ref(h, item))
+}
+
+/// `typename` of a point that is still on its path.
+fn pt_typename(h: &super::Host, a: &[Data]) -> Answer {
+    this_point(h, a)?;
+    Ok(Data::String("PathPoint".into()))
 }
 
 /// Whether a group or compound path that holds the path `id` is selected, which selects the path
@@ -1649,103 +1801,151 @@ fn path_selected_points(h: &super::Host, a: &[Data]) -> Answer {
 /// `remove()`: deletes the point; a subpath left with no points goes too.
 fn pt_remove(h: &super::Host, a: &[Data]) -> Answer {
     let (item, i) = this_point(h, a)?;
-    let mut selection = with_doc(h, item.doc, |_, st| st.selection.clone());
-    // The endpoints of the path's selected segments, before the point goes.
-    let old_ends: std::collections::BTreeSet<(usize, usize)> = match selection.segments.get(&item.id) {
-        Some(segments) => read_points(h, item, |subs| {
-            segments
-                .iter()
-                .filter_map(|&(sub, at)| subs.get(sub).filter(|sp| !sp.anchors.is_empty()).map(|sp| [(sub, at), (sub, (at + 1) % sp.anchors.len())]))
-                .flatten()
-                .collect()
-        })?,
-        None => std::collections::BTreeSet::new(),
+    // A direct selection of the path's points is renumbered after the removal.
+    let selected = {
+        let s = h.session.borrow();
+        let st = s.documents().iter().find(|d| d.uid == item.doc.uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
+        let sel = &st.selection;
+        (sel.anchors.contains_key(&item.id) || sel.segments.contains_key(&item.id)).then(|| sel.clone())
     };
+    // Writing the points can prune the selection, and selecting loads the selected paths' paint
+    // into new art, so new art's paint, the defaults a script set included, is put back.
+    keeping_paint(h, || remove_point(h, item, i, selected))?;
+    cut_points(h, item);
+    Ok(Data::Undefined)
+}
+
+/// Removes point `i` of the path of `item` for [`pt_remove`], and renumbers `selected`, the
+/// direct selection of the path's points before the removal.
+fn remove_point(h: &super::Host, item: Item, i: usize, selected: Option<crate::doc::Selection>) -> std::result::Result<(), HostError> {
     let removed = edit_points(h, item, |subs| {
-        if let Some((s, j)) = locate(subs, i)
-            && let Some(sp) = subs.get_mut(s)
-        {
-            let (n, closed) = (sp.anchors.len(), sp.closed);
-            sp.anchors.remove(j);
-            if sp.anchors.is_empty() {
-                subs.remove(s);
-            }
-            Some((s, j, n, closed))
-        } else {
-            None
+        let (s, j) = locate(subs, i)?;
+        let sp = subs.get_mut(s)?;
+        // The segment that closes a closed subpath runs from its last anchor to its first.
+        let last = sp.closed.then(|| sp.anchors.len() - 1);
+        sp.anchors.remove(j);
+        let gone = sp.anchors.is_empty();
+        if gone {
+            subs.remove(s);
         }
+        Some((s, j, gone, last))
     })?;
-    if let Some((s, j, n, closed)) = removed {
-        let remap = |(sub, at): (usize, usize)| {
-            if sub == s && (n == 1 || at == j) { None } else { Some((sub - usize::from(sub > s && n == 1), at - usize::from(sub == s && at > j))) }
-        };
-        // Anchors held only as a selected segment's endpoints come back from the kept segments below.
-        if let Some(anchors) = selection.anchors.get_mut(&item.id) {
-            *anchors = anchors.iter().copied().filter(|a| !old_ends.contains(a)).filter_map(remap).collect();
-        }
-        if let Some(segments) = selection.segments.get_mut(&item.id) {
-            *segments = segments
-                .iter()
-                .copied()
-                .filter(|&(sub, at)| sub != s || (at != j && (j == 0 || at != j - 1) && (!closed || j != 0 || at != n - 1)))
-                .filter_map(remap)
-                .collect();
-            let ends: Vec<_> = read_points(h, item, |subs| {
-                segments
-                    .iter()
-                    .filter_map(|&(sub, at)| {
-                        subs.get(sub).filter(|sp| !sp.anchors.is_empty()).map(|sp| [(sub, at), (sub, (at + 1) % sp.anchors.len())])
-                    })
-                    .flatten()
-                    .collect()
+    if let (Some((s, j, gone, last)), Some(before)) = (removed, selected) {
+        let mut sel = before.clone();
+        renumber_selected(&mut sel, item.id, s, j, gone, last);
+        // A selection the removal leaves as it was waits with the points, so that removals in a
+        // row are written together, unless its anchors are now all of the path's, which selects
+        // the path whole, or the path is in an Objects on Path group, which places it again.
+        let wait = sel == before && {
+            let valid = read_points(h, item, |subs| {
+                sel.anchors.get(&item.id).is_none_or(|a| a.iter().all(|(p, k)| subs.get(*p).is_some_and(|sp| *k < sp.anchors.len())))
+                    && sel.segments.get(&item.id).is_none_or(|a| a.iter().all(|(p, k)| subs.get(*p).is_some_and(|sp| sp.has_segment(*k, true))))
             })?;
-            // Directly selected anchors stay selected; the kept segments' endpoints are added.
-            selection.anchors.entry(item.id).or_default().extend(ends);
-        }
-        if let Some((id, at)) = selection.key_anchor
-            && id == item.id
-        {
-            selection.key_anchor = remap(at).map(|at| (id, at));
-        }
-        if selection.contains(item.id) && (selection.anchors.get(&item.id).is_some_and(|a| a.is_empty()) || read_points(h, item, point_count)? == 0) {
-            selection.remove(item.id);
-        }
-        super::flush(h)?;
-        let (doc, changed, layer, rows) =
-            with_doc(h, item.doc, |_, st| (st.doc.clone(), st.selection != selection, st.active_layer, st.highlighted_rows()));
-        if changed {
+            let total = points_of(h, item)?;
+            let all = sel.anchors.get(&item.id).is_some_and(|a| a.len() >= total) && !sel.segments.contains_key(&item.id);
+            let on_path = with_doc(h, item.doc, |_, st| {
+                let d = &st.doc;
+                d.ancestry(item.id).is_some_and(|a| a.iter().any(|g| d.node(*g).is_some_and(vectorcraft_doc::objects_on_path::is_objects_on_path)))
+            });
+            valid && !all && !on_path
+        };
+        if !wait {
+            // The points are written first, and the selection is then set with selection
+            // commands, which the journal records with the edit.
+            // The current layer and the highlighted Layers rows are put back after the selection is set.
+            let (layer, rows) = with_doc(h, item.doc, |_, st| (st.active_layer, st.highlighted_rows()));
+            flush(h)?;
             on_doc(h, item.doc.uid, false, |h| {
-                super::restore_selection(h, &doc, &selection)?;
-                if let Some(anchors) = selection.anchors.get(&item.id)
-                    && with_doc(h, item.doc, |_, st| st.selection.anchors.get(&item.id) != Some(anchors))
-                {
-                    command(h, "select.anchors", &json!({"id": item.id.0, "anchors": anchors, "mode": "add"}))?;
-                    if let Some(segments) = selection.segments.get(&item.id).filter(|s| !s.is_empty()) {
-                        command(h, "select.segments", &json!({"id": item.id.0, "segments": segments, "mode": "add"}))?;
-                    }
-                }
+                let doc = h.session.borrow().active().map(|st| st.doc.clone()).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?;
+                super::restore_selection(h, &doc, &sel)?;
                 super::restore_layer(h, item.doc.uid, layer, &rows)
             })?;
         }
     }
-    cut_points(h, item);
-    Ok(Data::Undefined)
+    Ok(())
+}
+
+/// Updates the direct selection `sel` of the path `id` after the anchor `j` of its subpath `s` was
+/// removed, and the subpath with it when `gone`: the anchor, the segments it ended and their other
+/// ends leave the selection, unless a segment still selected ends there, and the anchors, segments
+/// and subpaths after it keep the points they selected. `last` is the index of the subpath's last
+/// anchor before the removal when the subpath is closed: its closing segment runs from that anchor
+/// to anchor 0.
+fn renumber_selected(sel: &mut crate::doc::Selection, id: NodeId, s: usize, j: usize, gone: bool, last: Option<usize>) {
+    // The closing segment ends at the removed anchor when the removed anchor is the first one.
+    let closing = last.filter(|_| j == 0);
+    // An anchor (or a segment, by its first anchor) after the removed one moves down one place.
+    let shift = |(p, k): (usize, usize), segment: bool| -> Option<(usize, usize)> {
+        match p.cmp(&s) {
+            std::cmp::Ordering::Less => Some((p, k)),
+            std::cmp::Ordering::Greater => Some((if gone { p - 1 } else { p }, k)),
+            std::cmp::Ordering::Equal if gone => None,
+            std::cmp::Ordering::Equal if k == j || (segment && (k + 1 == j || closing == Some(k))) => None,
+            std::cmp::Ordering::Equal => Some((p, if k > j { k - 1 } else { k })),
+        }
+    };
+    // The other ends of the selected segments that the removal joins, in the new numbering: the
+    // anchor before the removed one and the one after it.
+    let mut ends: Vec<(usize, usize)> = Vec::new();
+    if let Some(segments) = sel.segments.get_mut(&id) {
+        let cut: Vec<(usize, usize)> = segments.iter().copied().filter(|g| shift(*g, true).is_none() && g.0 == s && !gone).collect();
+        for (p, k) in cut {
+            // Segment k runs from anchor k to anchor k + 1; one of the two is the removed one.
+            // The closing segment of a closed subpath ends at anchor 0.
+            let other = if k != j {
+                k
+            } else if last == Some(k) {
+                0
+            } else {
+                k + 1
+            };
+            // The closing segment's other end is its first anchor, the old last one.
+            let other = if closing == Some(k) { k } else { other };
+            ends.extend(shift((p, other), false));
+        }
+        *segments = segments.iter().filter_map(|g| shift(*g, true)).collect();
+        if segments.is_empty() {
+            sel.segments.remove(&id);
+        }
+    }
+    let kept_ends: Vec<(usize, usize)> =
+        sel.segments.get(&id).map(|g| g.iter().flat_map(|(p, k)| [(*p, *k), (*p, k + 1)]).collect()).unwrap_or_default();
+    if let Some(anchors) = sel.anchors.get_mut(&id) {
+        *anchors = anchors.iter().filter_map(|a| shift(*a, false)).filter(|a| !ends.contains(a) || kept_ends.contains(a)).collect();
+    }
+    if let Some((key, a)) = sel.key_anchor
+        && key == id
+    {
+        sel.key_anchor = shift(a, false).filter(|a| sel.anchors.get(&id).is_some_and(|set| set.contains(a))).map(|a| (key, a));
+    }
 }
 
 // ---- Registration ----
 
 /// The members `PathItem` adds to `PageItem`'s.
 pub(super) fn path_item_members(l: &Link) -> Vec<Described> {
-    let changes =
-        [("changePositions", "boolean"), ("changeFillPatterns", "boolean"), ("changeFillGradients", "boolean"), ("changeStrokePattern", "boolean")];
-    let mut translate = vec![("deltaX", "number"), ("deltaY", "number")];
-    translate.extend(changes);
-    let mut rotate = vec![("angle", "number")];
-    rotate.extend(changes);
-    rotate.push(("rotateAbout", "Transformation"));
-    let mut resize = vec![("scaleX", "number"), ("scaleY", "number")];
-    resize.extend(changes);
+    let transform = |first: &[(&'static str, &'static str)]| {
+        let mut args: Vec<(&str, &str)> = first.to_vec();
+        args.extend([
+            ("changePositions", "boolean"),
+            ("changeFillPatterns", "boolean"),
+            ("changeFillGradients", "boolean"),
+            ("changeStrokePattern", "boolean"),
+        ]);
+        args
+    };
+    let mut resize = transform(&[("scaleX", "number"), ("scaleY", "number")]);
     resize.extend([("changeLineWidths", "number"), ("scaleAbout", "Transformation")]);
+    let mut rotate = transform(&[("angle", "number")]);
+    rotate.push(("rotateAbout", "Transformation"));
+    let translate = [
+        ("deltaX", "number"),
+        ("deltaY", "number"),
+        ("transformObjects", "boolean"),
+        ("transformFillPatterns", "boolean"),
+        ("transformFillGradients", "boolean"),
+        ("transformStrokePattern", "boolean"),
+    ];
     let mut m = named(vec![
         ("pathPoints", point_get(l, path_points), MemberInfo { collection: true, ..typed("PathPoints") }),
         ("closed", point_property(l, path_closed, path_set_closed), typed("boolean")),
@@ -1761,7 +1961,11 @@ pub(super) fn path_item_members(l: &Link) -> Vec<Described> {
         ("stroked", property(l, path_stroked, path_set_stroked), typed("boolean")),
         ("strokeColor", property(l, path_stroke_color, path_set_stroke_color), typed("Color")),
         ("strokeOverprint", property(l, path_stroke_overprint, path_set_stroke_overprint), typed("boolean")),
-        ("strokeWidth", property(l, path_stroke_width, path_set_stroke_width), MemberInfo { min: Some(0.0), max: Some(1000.0), ..typed("number") }),
+        (
+            "strokeWidth",
+            property(l, path_stroke_width, path_set_stroke_width),
+            MemberInfo { min: Some(0.0), max: Some(MAX_STROKE_WIDTH), ..typed("number") },
+        ),
         ("strokeCap", property(l, path_stroke_cap, path_set_stroke_cap), typed("StrokeCap")),
         ("strokeJoin", property(l, path_stroke_join, path_set_stroke_join), typed("StrokeJoin")),
         ("strokeMiterLimit", property(l, path_miter, path_set_miter), MemberInfo { min: Some(1.0), max: Some(500.0), ..typed("number") }),
@@ -1778,76 +1982,35 @@ pub(super) fn path_item_members(l: &Link) -> Vec<Described> {
 
 /// `PathItems`, `PathPoints` and `PathPoint`.
 pub(super) fn classes(l: &Link) -> Vec<HostClass> {
+    let corner = [("top", "number"), ("left", "number"), ("width", "number"), ("height", "number")];
+    let center = [("centerX", "number"), ("centerY", "number"), ("radius", "number")];
+    let with = |first: &[(&'static str, &'static str)], rest: &[(&'static str, &'static str)]| -> Vec<(&'static str, &'static str)> {
+        first.iter().chain(rest).copied().collect()
+    };
     vec![
         class(
             "PathItems",
             None,
             named(vec![
-                ("typename", typename_of("PathItems"), typed("string")),
+                ("typename", get(l, items_typename), typed("string")),
                 ("length", get(l, items_length), typed("number")),
                 ("parent", get(l, items_parent), typed("Document")),
                 ("index", method(l, items_index), returns("PathItem", &[("itemKey", "*")])),
                 ("getByName", method(l, items_by_name), returns("PathItem", &[("name", "string")])),
                 ("removeAll", method(l, items_remove_all), returns("undefined", &[])),
                 ("add", method(l, items_add), returns("PathItem", &[])),
-                (
-                    "rectangle",
-                    method(l, items_rectangle),
-                    returns("PathItem", &[("top", "number"), ("left", "number"), ("width", "number"), ("height", "number"), ("reversed", "boolean")]),
-                ),
+                ("rectangle", method(l, items_rectangle), returns("PathItem", &with(&corner, &[("reversed", "boolean")]))),
                 (
                     "roundedRectangle",
                     method(l, items_rounded_rectangle),
-                    returns(
-                        "PathItem",
-                        &[
-                            ("top", "number"),
-                            ("left", "number"),
-                            ("width", "number"),
-                            ("height", "number"),
-                            ("horizontalRadius", "number"),
-                            ("verticalRadius", "number"),
-                            ("reversed", "boolean"),
-                        ],
-                    ),
+                    returns("PathItem", &with(&corner, &[("horizontalRadius", "number"), ("verticalRadius", "number"), ("reversed", "boolean")])),
                 ),
-                (
-                    "ellipse",
-                    method(l, items_ellipse),
-                    returns(
-                        "PathItem",
-                        &[
-                            ("top", "number"),
-                            ("left", "number"),
-                            ("width", "number"),
-                            ("height", "number"),
-                            ("reversed", "boolean"),
-                            ("inscribed", "boolean"),
-                        ],
-                    ),
-                ),
-                (
-                    "polygon",
-                    method(l, items_polygon),
-                    returns(
-                        "PathItem",
-                        &[("centerX", "number"), ("centerY", "number"), ("radius", "number"), ("sides", "number"), ("reversed", "boolean")],
-                    ),
-                ),
+                ("ellipse", method(l, items_ellipse), returns("PathItem", &with(&corner, &[("reversed", "boolean"), ("inscribed", "boolean")]))),
+                ("polygon", method(l, items_polygon), returns("PathItem", &with(&center, &[("sides", "number"), ("reversed", "boolean")]))),
                 (
                     "star",
                     method(l, items_star),
-                    returns(
-                        "PathItem",
-                        &[
-                            ("centerX", "number"),
-                            ("centerY", "number"),
-                            ("radius", "number"),
-                            ("innerRadius", "number"),
-                            ("points", "number"),
-                            ("reversed", "boolean"),
-                        ],
-                    ),
+                    returns("PathItem", &with(&center, &[("innerRadius", "number"), ("points", "number"), ("reversed", "boolean")])),
                 ),
             ]),
             Some(super::function(l, items_at)),
@@ -1856,10 +2019,10 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "PathPoints",
             None,
             named(vec![
-                ("typename", typename_of("PathPoints"), typed("string")),
+                ("typename", point_get(l, points_typename), typed("string")),
                 ("length", point_get(l, points_length), typed("number")),
                 ("parent", point_get(l, points_parent), typed("PathItem")),
-                ("index", point_method(l, points_index), returns("PathPoint", &[("itemKey", "number")])),
+                ("index", point_method(l, points_index), returns("PathPoint", &[("itemKey", "*")])),
                 ("add", point_method(l, points_add), returns("PathPoint", &[])),
                 ("removeAll", point_method(l, points_remove_all), returns("undefined", &[])),
             ]),
@@ -1869,7 +2032,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "PathPoint",
             None,
             named(vec![
-                ("typename", typename_of("PathPoint"), typed("string")),
+                ("typename", point_get(l, pt_typename), typed("string")),
                 ("parent", point_get(l, pt_parent), typed("PathItem")),
                 ("anchor", point_property(l, pt_anchor, pt_set_anchor), typed("Array")),
                 ("leftDirection", point_property(l, pt_left, pt_set_left), typed("Array")),
@@ -1891,8 +2054,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
 mod tests {
     use std::cell::Cell;
 
-    use serde_json::json;
-
+    use super::*;
     use crate::Session;
 
     thread_local! {
@@ -1914,5 +2076,14 @@ mod tests {
             .unwrap();
         assert_eq!(out["log"], json!([2]));
         LOCATE_STEPS.with(|steps| assert!(steps.get() <= 512, "subpath visits: {}", steps.get()));
+    }
+
+    #[test]
+    fn a_made_id_above_two_to_the_53_stays_exact() {
+        let made = |v: Value| made_id(&(Data::Undefined, v));
+        assert_eq!(made(json!({"id": 9_007_199_254_740_993_u64})), Ok(NodeId(9_007_199_254_740_993)));
+        assert_eq!(made(json!({"id": 7})), Ok(NodeId(7)));
+        assert!(made(json!({"id": 1.5})).is_err());
+        assert!(made(json!({})).is_err());
     }
 }

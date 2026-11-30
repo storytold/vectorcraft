@@ -1017,7 +1017,7 @@ fn file_new_takes_the_rows_of_a_grid_by_column() {
     let (plain, spaced) = (plain.with_params(&to_row, "file.new").unwrap(), spaced.with_params(&to_row, "file.new").unwrap());
     assert_eq!(plain.grid_columns(), spaced.grid_columns());
     let e = s.execute("file.new", &json!({"artboardLayout": {"layout": "gridByColumn", "rows": 0}})).unwrap_err().to_string();
-    assert!(e.contains("rows must be a whole number from 1 to 1000"), "{e}");
+    assert!(e.contains("rows must be from 1 to 1000"), "{e}");
     for layout in ["gridByRow", "row", "column"] {
         let e = s.execute("file.new", &json!({"artboardLayout": {"layout": layout, "rows": 2}})).unwrap_err().to_string();
         assert!(e.contains("rows needs the gridByColumn layout"), "{layout}: {e}");
@@ -1029,7 +1029,9 @@ fn file_new_replays_legacy_fractional_and_large_rows() {
     for (rows, rounded) in [(3.6, 4), (1001.2, 1000)] {
         let params = json!({"width": 100, "height": 100, "artboards": 5, "artboardLayout": {"layout": "gridByColumn", "rows": rows}});
         let mut s = Session::new();
-        assert!(s.execute("file.new", &params).unwrap_err().to_string().contains("rows must be a whole number"));
+        // A direct call rounds a fraction and refuses a count past 1000; a replay keeps it to 1000.
+        let direct = Session::new().execute("file.new", &params);
+        assert_eq!(direct.is_err(), rows > 1000.0, "{rows}: {direct:?}");
         s.replay("file.new", &params).unwrap();
         let mut expected = Session::new();
         let mut params = params;
@@ -1097,6 +1099,7 @@ fn selecting_an_item_keeps_the_direct_selected_anchors_of_others() {
     s.execute("select.add", &json!({"ids": [b.0]})).unwrap();
     let anchors = s.active().unwrap().selection.anchors.clone();
     assert!(anchors.contains_key(&a));
+    // Lists start with the topmost object, so `b` is `pageItems[0]`.
     log(&mut s, "app.activeDocument.pageItems[0].selected = false;");
     let sel = &s.active().unwrap().selection;
     assert_eq!((sel.objects.clone(), sel.anchors.clone()), (vec![a], anchors.clone()));
@@ -1477,6 +1480,16 @@ fn note_is_the_attributes_note() {
 }
 
 #[test]
+fn a_profile_starts_from_its_built_in_preset_and_not_a_saved_one_of_the_same_name() {
+    let mut s = Session::new();
+    s.execute("file.newPresets.save", &json!({"name": "Letter", "width": 100, "height": 50, "units": "Millimeters", "colorMode": "rgb"})).unwrap();
+    let out = log(&mut s, "var d = app.documents.addDocument('Print'); vc.log([d.width, d.height, d.documentColorSpace]);");
+    assert_eq!(out, vec![json!([612, 792, "DocumentColorSpace.CMYK"])]);
+    let out = log(&mut s, "var p = new DocumentPreset(); p.width = 300; var d = app.documents.addDocument('Print', p); vc.log([d.width, d.height]);");
+    assert_eq!(out, vec![json!([300, 792])], "presetSettings goes over the built-in preset");
+}
+
+#[test]
 fn document_preset_applies_only_its_given_fields() {
     let mut s = Session::new();
     let out = log(
@@ -1510,6 +1523,17 @@ fn document_preset_applies_only_its_given_fields() {
         assert!(e.contains(part), "{source}: {e}");
     }
     assert_eq!(s.documents().len(), 2, "a refused preset makes no document");
+    // A saved preset with the built-in preset's name does not make the refused settings fit.
+    s.execute("file.newPresets.save", &json!({"name": "Letter", "artboardLayout": "column"})).unwrap();
+    // With the layout unset, the built-in preset puts the five 1,000,000 pt artboards in one row,
+    // which does not fit, while the saved preset would put them in one column.
+    let e = failure(
+        &mut s,
+        "var p = new DocumentPreset(); p.width = 1000000; p.numArtboards = 5;\
+         p.artboardLayout = undefined; p.artboardRowsOrCols = undefined; app.documents.addDocument('Print', p);",
+    );
+    assert!(e.contains("don't fit"), "{e}");
+    assert_eq!(s.documents().len(), 2, "settings the built-in preset refuses make no document");
 }
 
 #[test]
@@ -1694,6 +1718,29 @@ fn wrappers_go_stale_after_delete_and_undo() {
     run(&mut s, "#targetengine keep\nvar held = app.activeDocument.pageItems[0];").unwrap();
     let e = failure(&mut s, "#targetengine keep\nheld.name;");
     assert!(e.contains("Stale page item"), "{e}");
+}
+
+/// A setter on a removed item reports the stale item before it checks the value it was given.
+#[test]
+fn setters_on_a_stale_item_report_it_before_a_bad_value() {
+    let (mut s, _, _) = doc();
+    for set in [
+        "name = {}",
+        "note = {}",
+        "hidden = 'x'",
+        "locked = 'x'",
+        "opacity = 500",
+        "blendingMode = 'x'",
+        "selected = 'x'",
+        "position = 'x'",
+        "left = 'x'",
+        "top = 'x'",
+        "width = -1",
+        "height = -1",
+    ] {
+        let e = failure(&mut s, &format!("var i = app.activeDocument.pageItems[0].duplicate(); i.remove(); i.{set};"));
+        assert!(e.contains("Stale page item"), "{set}: {e}");
+    }
 }
 
 /// File › Revert loads objects with the ids they were saved with: an object or a layer read before

@@ -180,8 +180,8 @@ pub struct DocSettings {
     pub layout: ArtboardLayout,
     /// Columns of a grid layout.
     pub columns: u32,
-    /// Rows of a grid by column, in place of `columns` when more than 0 (a saved or Recent preset's
-    /// value above `MAX_ARTBOARDS` is read as `MAX_ARTBOARDS`).
+    /// Rows of a grid by column, in place of `columns` when more than 0, up to `MAX_ARTBOARDS` (a
+    /// saved or Recent preset's larger value is read as `MAX_ARTBOARDS`).
     #[serde(skip_serializing_if = "is_zero", deserialize_with = "de_rows")]
     pub rows: u32,
     /// Space between artboards, points: 0 to `MAX_SPACING` (a saved or Recent preset's value
@@ -395,9 +395,10 @@ impl DocSettings {
                 "rows" => {
                     self.rows = v
                         .as_f64()
-                        .filter(|r| r.fract() == 0.0 && (1.0..=MAX_ARTBOARDS as f64).contains(r))
+                        .map(f64::round)
+                        .filter(|r| (1.0..=MAX_ARTBOARDS as f64).contains(r))
                         .map(|r| r as u32)
-                        .ok_or_else(|| bad(cmd, format!("artboardLayout.rows must be a whole number from 1 to {MAX_ARTBOARDS}")))?
+                        .ok_or_else(|| bad(cmd, format!("artboardLayout.rows must be from 1 to {MAX_ARTBOARDS}")))?
                 }
                 "spacing" => {
                     self.spacing = v
@@ -603,8 +604,8 @@ fn de_artboards<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u
     Ok(f64::deserialize(d)?.round().clamp(1.0, MAX_ARTBOARDS as f64) as u32)
 }
 
-/// A saved or Recent preset's rows, rounded and kept to 0 (no rows) to [`MAX_ARTBOARDS`], the
-/// counts `file.new` takes.
+/// A saved or Recent preset's grid rows, rounded and kept to 0 (columns in their place) to
+/// [`MAX_ARTBOARDS`], the counts `file.new` takes.
 fn de_rows<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
     Ok(f64::deserialize(d)?.round().clamp(0.0, MAX_ARTBOARDS as f64) as u32)
 }

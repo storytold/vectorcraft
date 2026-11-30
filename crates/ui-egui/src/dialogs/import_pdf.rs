@@ -441,7 +441,7 @@ fn pages_body(ui: &mut egui::Ui, s: &mut State, preview: Option<&(Revision, Arc<
                 Text::new(crate::i18n::fmt(tl!("of {count}"), &[("count", &count.to_string())])).shade(Shade::Muted).show(ui);
                 let next = nav(ui, "chevron-right", tl!("Next Page"), (current + 1).min(count), current < count);
                 let last = nav(ui, "chevrons-right", tl!("Last Page"), count, current < count);
-                to = first.or(previous).or(next).or(last).or(typed.value().copied().flatten().map(|v| v as usize));
+                to = first.or(previous).or(next).or(last).or(typed.edit.events.landed().copied().flatten().map(|v| v as usize));
             });
             if let Some(page) = to {
                 s.page = page.clamp(1, count.max(1));
