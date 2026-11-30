@@ -726,6 +726,8 @@ struct Reader<'a> {
     canvas_scale: f64,
     /// The header's `%%Creator` names VectorCraft's editing writer.
     own_editing_data: bool,
+    /// The header's `%%Creator` names Adobe Illustrator.
+    illustrator_editing_data: bool,
     /// The header marks this writer's tile rasters, or a pattern reader has selected that origin.
     pattern_rasters_use_canvas_origin: bool,
     /// `%AI5_RulerUnits` from the header (Illustrator 7 spec table 3, plus centimeters and pixels).
@@ -947,6 +949,7 @@ impl<'a> Reader<'a> {
             page_art: false,
             canvas_scale: 1.0,
             own_editing_data: false,
+            illustrator_editing_data: false,
             pattern_rasters_use_canvas_origin: false,
             ruler_units: None,
             pattern: None,

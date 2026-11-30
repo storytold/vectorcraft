@@ -230,7 +230,8 @@ pub(crate) use writer::{DYNAMIC_KEY, OVERRIDES_KEY, hex_decode};
 use writer::Writer;
 
 /// Header comment marking editing streams whose pattern raster matrices use the canvas origin.
-/// The first comment delimiter is added when writing and removed by the reader's lexer.
+/// Read from the header alongside the exact VectorCraft creator. The writer adds the first
+/// comment delimiter, which the reader's lexer removes.
 pub(crate) const PATTERN_RASTER_CANVAS: &str = "%VectorCraftPatternRasterSpace: CanvasOrigin";
 
 /// The version comment's value: the creator version of the newest files users sent.

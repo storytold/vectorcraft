@@ -3988,11 +3988,9 @@ fn a_pattern_raster_is_saved_about_the_canvas_origin() {
     doc.insert(Some(layer), usize::MAX, filled).unwrap();
 
     let text = program_shown(&doc);
-    let template = text.lines().find_map(|line| line.strip_prefix("%AI3_TemplateBox: ")).unwrap();
-    let coords: Vec<f64> = template.split_whitespace().map(|v| v.parse().unwrap()).collect();
-    let origin_x = 8191.5 - (coords[0] + coords[2]) / 2.0;
-    let origin_y = 8191.5 + (coords[1] + coords[3]) / 2.0;
-    let matrix = format!("[2 -1 1 3 {} {}]", 5.0 - origin_x, origin_y - 7.0);
+    // This 200×100 board's origin is (8091, 8141) on the canvas.
+    assert!(text.contains("%AI3_TemplateBox: 100.5 -50.5 100.5 -50.5"), "{text}");
+    let matrix = "[2 -1 1 3 -8086 8134]";
     let (_, tile) = text.split_once("%AI3_BeginPattern: (Pic)").unwrap();
     let (tile, _) = tile.split_once("%AI3_EndPattern").unwrap();
     assert!(tile.contains(&format!("{matrix} 3 2 0 Xh")), "{tile}");

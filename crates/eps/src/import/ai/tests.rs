@@ -3249,11 +3249,14 @@ fn pattern_rasters_use_the_canvas_origin_with_legacy_fallback() {
     let tile_matrix = "[2 -1 1 3 5 -7]";
     let marker = format!("%{}\n", crate::ai_editing::PATTERN_RASTER_CANVAS);
     for (creator, marker, template, matrix, linked) in [
-        ("Adobe Illustrator", "", template, canvas_matrix, false),
-        ("Adobe Illustrator", "", template, canvas_matrix, true),
-        (crate::ai_editing::CREATOR_TEXT, "", template, tile_matrix, false),
-        (crate::ai_editing::CREATOR_TEXT, marker.as_str(), template, canvas_matrix, false),
-        ("Adobe Illustrator", "", "", tile_matrix, false),
+        (Some("Adobe Illustrator(R) 24.0"), "", template, canvas_matrix, false),
+        (Some("Adobe Illustrator"), "", template, canvas_matrix, true),
+        (Some(crate::ai_editing::CREATOR_TEXT), "", template, tile_matrix, false),
+        (Some(crate::ai_editing::CREATOR_TEXT), marker.as_str(), template, canvas_matrix, false),
+        (Some(crate::ai_editing::CREATOR_TEXT), marker.as_str(), "", tile_matrix, false),
+        (Some("Adobe Illustrator"), "", "", tile_matrix, false),
+        (None, "", template, tile_matrix, false),
+        (Some("Other App"), marker.as_str(), template, tile_matrix, false),
     ] {
         let raster = if linked {
             raster7("(a.tif) 0 XG\n", matrix, (2, 1), "XF", "")
@@ -3264,15 +3267,16 @@ fn pattern_rasters_use_the_canvas_origin_with_legacy_fallback() {
             )
         };
         let pattern = format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 -16 16 0\n{raster}E\n%AI3_EndPattern\n{}", layer(""));
-        let header = format!("%%Creator: {creator}\n{marker}{template}");
+        let creator_line = creator.map_or_else(String::new, |name| format!("%%Creator: {name}\n"));
+        let header = format!("{creator_line}{marker}{template}");
         let source = stream(&pattern).replacen("%%Creator: test\n", &header, 1);
         let result = read(source.as_bytes()).unwrap();
         let mut images = vec![];
         result.doc.visit_images(|_, image| images.push(image));
-        assert_eq!(images.len(), 1, "{creator}, {matrix}: {:?}", result.warnings);
+        assert_eq!(images.len(), 1, "{creator:?}, {matrix}: {:?}", result.warnings);
         assert_eq!(images[0].link.is_some(), linked);
         for ((u, v), (x, y)) in [((0.0, 0.0), (5.0, 7.0)), ((2.0, 0.0), (9.0, 9.0)), ((0.0, 1.0), (4.0, 10.0))] {
-            assert_eq!(images[0].xf * Point::new(u, v), Point::new(x, y), "{creator}, {matrix}");
+            assert_eq!(images[0].xf * Point::new(u, v), Point::new(x, y), "{creator:?}, {matrix}");
         }
     }
 }
