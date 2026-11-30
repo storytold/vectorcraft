@@ -850,6 +850,10 @@ fn map_postscript(h: &Host, slot: usize, job: &mut Job) {
     }
 }
 
+pub(crate) fn postscript_name(path: &str, windows: bool) -> bool {
+    super::save_open::filename_for_suffix(path, windows).to_lowercase().ends_with(".ps")
+}
+
 /// `document.print(options?)`: `file.print` of the document to the file `jobOptions.file` names,
 /// with the assigned options over the document's print settings.
 fn doc_print(h: &Host, a: &[Data]) -> Answer {
@@ -865,13 +869,13 @@ fn doc_print(h: &Host, a: &[Data]) -> Answer {
     let Some(file) = job.file.take() else { return Err(HostError::Error(NO_PRINTER.into())) };
     check_names(h, doc, &mut job)?;
     let path = file_path(&file, "print")?;
+    // The format follows the name `jobOptions.file` gives, not the real path a link leads to.
+    let postscript = job.level.is_some() || postscript_name(path, cfg!(windows));
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
     let mut p = Map::new();
     if let Some(preset) = job.preset.take() {
         p.insert("preset".into(), json!(preset));
     }
-    // The format follows the name `jobOptions.file` gives, not the real path a link leads to.
-    let postscript = job.level.is_some() || path.rsplit(['/', '\\']).next().is_some_and(|name| name.to_lowercase().ends_with(".ps"));
     p.insert("format".into(), json!(if postscript { "postscript" } else { "pdf" }));
     // PostScript prints at the level the options read as: an unassigned `postScriptLevel` is `PSLEVEL2`.
     if postscript {

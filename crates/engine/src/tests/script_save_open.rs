@@ -10,6 +10,42 @@ use crate::*;
 
 const DENIED: &str = "Script file access denied";
 
+#[test]
+fn export_extension_recognizes_windows_filename_aliases() {
+    use crate::script::dom::with_extension;
+
+    for extension in ["svg", "svgz", "jpg", "jpeg", "png"] {
+        for suffix in [".", " ", ". .  ", "..."] {
+            for prefix in ["", "/exports/", "C:\\exports\\"] {
+                let name = format!("{prefix}drawing.{}{suffix}", extension.to_ascii_uppercase());
+                assert_eq!(with_extension(&name, &[extension], true), name);
+                assert_eq!(with_extension(&name, &[extension], false), format!("{name}.{extension}"));
+            }
+        }
+    }
+    assert_eq!(with_extension("drawing.JPEG ", &["jpg", "jpeg"], true), "drawing.JPEG ");
+    assert_eq!(with_extension("drawing.svg ", &["svgz"], true), "drawing.svg .svgz");
+    for name in ["drawing", "drawing.png\t", "drawing.png\u{a0}", "folder.png/drawing", "folder.png\\drawing"] {
+        assert_eq!(with_extension(name, &["png"], true), format!("{name}.png"));
+    }
+}
+
+#[test]
+fn app_open_refuses_an_oversized_document() {
+    let base = folder("oversized-open");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let input = dir.join("huge.svg");
+    std::fs::File::create(&input).unwrap().set_len(crate::script::files::MAX_OPEN_BYTES + 1).unwrap();
+    let before = s.documents().len();
+    let error = failure(&mut s, &base, &format!("Folder.userData; app.open(new File({}));", quoted(&input)));
+    assert!(error.contains(crate::script::files::OPEN_TOO_LARGE), "{error}");
+    assert_eq!(s.documents().len(), before);
+    let out = logged(&mut s, &base, &format!("Folder.userData; var f = new File({}); vc.log([f.open('r'), f.error]);", quoted(&input)));
+    assert_eq!(out, json!([[false, crate::script::files::TOO_LARGE]]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A fresh folder for test `name`, by its real path, with `main` for the script.
 fn folder(name: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("vc-script-save-{name}-{}", std::process::id()));

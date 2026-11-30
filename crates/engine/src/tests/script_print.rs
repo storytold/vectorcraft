@@ -9,6 +9,23 @@ use crate::*;
 
 const DENIED: &str = "Script file access denied";
 
+#[test]
+fn postscript_suffix_recognizes_windows_filename_aliases() {
+    use crate::script::dom::postscript_name;
+
+    for suffix in [".", " ", ". .  ", "..."] {
+        for prefix in ["", "/exports/", "C:\\exports\\"] {
+            let name = format!("{prefix}proof.PS{suffix}");
+            assert!(postscript_name(&name, true), "{name}");
+            assert!(!postscript_name(&name, false), "{name}");
+        }
+    }
+    for name in ["proof.pdf", "proof.ps\t", "proof.ps\u{a0}", "folder.ps/proof", "folder.ps\\proof"] {
+        assert!(!postscript_name(name, true), "{name}");
+    }
+    assert!(postscript_name("proof.ps", false));
+}
+
 /// A fresh folder for test `name`, by its real path, with `main` for the script.
 fn folder(name: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("vc-script-print-{name}-{}", std::process::id()));

@@ -53,6 +53,12 @@ const FEATURE_CASES: &[(&str, &str, &str)] = &[
     ("file.objects", "var f = new File(path);", "var f = new Filer(path);"),
     ("file.places", "var t = Folder.temp;", "var t = cache.temp;"),
     ("file.read", "var f = new File(p); f.open('r');", "var f = new File(p);"),
+    ("file.read", "app.open(f);", "var f = app.open;"),
+    ("file.read", "app.open(f);", "cache.app.open(f);"),
+    ("file.read", "app.open(f);", "var app = cache; app.open(f);"),
+    ("file.read", "app['open'](f);", "var f = app['open'];"),
+    ("file.read", "app['open'](f);", "cache.app['open'](f);"),
+    ("file.read", "app['open'](f);", "var app = cache; app['open'](f);"),
     ("file.read", "var f = new File(p); var s = f.read();", "var s = cache.read();"),
     ("file.read", "var all = folder.getFiles();", "var all = folder.files;"),
     ("file.read", "var s = File(p).read();", "var s = Cache(p).read();"),
@@ -546,6 +552,7 @@ fn save_as_and_export_file_write_a_file() {
         "d.saveAs(f);\n",
         "app.activeDocument.exportFile(f, ExportType.PNG24);\n",
     ));
+    assert_eq!(feature(&r, "file.read").map(|f| f.lines.as_slice()), Some(&[2][..]));
     assert_eq!(feature(&r, "file.write").map(|f| f.lines.as_slice()), Some(&[3, 4][..]));
     assert_eq!(r.outside.iter().map(|o| (o.id, o.lines.as_slice())).collect::<Vec<_>>(), [("filesWritten", &[3, 4][..])]);
 }

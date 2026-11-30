@@ -1072,14 +1072,11 @@ impl SaveJob {
         if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>()) {
             return Ok(stopped);
         }
-        // Every path is checked against the file access in force before the first file is
-        // written. A refused file goes to `write` first, which refuses it with the error the
-        // caller gives (naming the path as the caller does), so none of the files is written.
-        // A permitted target that is not a regular file then stops the save the same way.
+        // Every path is checked before the first file is written.
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
-            if let Some((p, bytes)) = files.iter().find(|(p, _)| super::may_write(p).is_err()) {
-                write(p, bytes)?;
+            for (p, _) in &files {
+                super::may_write(p).map_err(|e| if plan.path_given { e } else { super::access::naming_in_error(e, p) })?;
             }
             for (p, _) in &files {
                 super::access::regular_write_target(p).map_err(|e| if plan.path_given { e } else { super::access::naming_in_error(e, p) })?;

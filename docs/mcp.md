@@ -3102,7 +3102,8 @@ through `$`:
   `Document.exportFile(file, exportType, options?)` runs `document.export` and leaves the document's file as it is.
   Each method sends command warnings to the Script Console with its name as the prefix: `Document.saveAs: `,
   `Document.exportFile: ` or `app.open: `. Without options, `saveAs` selects the format from the supplied name before following a link.
-  `app.open(file, documentColorSpace?, options?)` runs `document.open` and gives the new `Document`
+  `app.open(file, documentColorSpace?, options?)` runs `document.open` and gives the new `Document`; a file
+  larger than 256 MiB throws `Script document exceeds 256 MiB` before it is read
   (https://ai-scripting.docsforadobe.dev/jsobjref/Document/, https://ai-scripting.docsforadobe.dev/jsobjref/Application/).
   `file` is a `File`. `new IllustratorSaveOptions()`, `new EPSSaveOptions()` and `new PDFSaveOptions()` pick the
   format (https://ai-scripting.docsforadobe.dev/jsobjref/IllustratorSaveOptions/,

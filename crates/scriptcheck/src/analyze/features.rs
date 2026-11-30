@@ -302,11 +302,20 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         if is(h0, "]")
             && is(h2, "[")
             && let Some(name) = h1.filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 32))
-            && (catalog::DOM_FILE_WRITES.contains(&name.as_str()) || (name == catalog::DOM_PRINT && self.document_print("[]()")))
         {
-            self.acc.feature(FeatureId::FileWrite, line);
-            self.acc.outside(OutsideId::FilesWritten, line, None);
-            return;
+            if catalog::DOM_FILE_WRITES.contains(&name.as_str()) || (name == catalog::DOM_PRINT && self.document_print("[]()")) {
+                self.acc.feature(FeatureId::FileWrite, line);
+                self.acc.outside(OutsideId::FilesWritten, line, None);
+                return;
+            }
+            if name == catalog::OPEN
+                && word(h3, "app")
+                && !self.shadowed[0]
+                && self.suspended.last().is_some_and(|c| c.wait.saturating_add(1) == self.depth() && c.path == "app[]()")
+            {
+                self.acc.feature(FeatureId::FileRead, line);
+                return;
+            }
         }
         let Some(callee) = h0.filter(|s| s.kind == T::Ident) else { return };
         let n = callee.text;
@@ -320,6 +329,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             let file = held.is_some();
             if n == catalog::MENU_COMMAND {
                 self.pending = Pending::Menu(line);
+            } else if n == catalog::OPEN && word(h2, "app") && !member_mark(h3) && !self.shadowed[0] {
+                self.acc.feature(FeatureId::FileRead, line);
             } else if n == catalog::OPEN && file {
                 self.pending = Pending::Open(line);
             } else if catalog::DRAWING.contains(&n) {

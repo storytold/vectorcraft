@@ -178,6 +178,46 @@ fn multi_file_save_directory_errors_hide_paths_the_caller_did_not_give() {
 }
 
 #[test]
+fn refused_multi_file_save_never_calls_the_writer() {
+    use crate::cmd::fileio::save_job;
+    use crate::file_access::{AutomationRoots, confine};
+
+    let d = dir("refused-writer");
+    let inside = d.join("in");
+    let outside = d.join("out");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let own = path(&outside, "doc.vectorcraft");
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    let original = std::fs::read(&own).unwrap();
+    let roots = AutomationRoots::new(&[inside.as_path()], &[inside.as_path()]).unwrap();
+    for explicit in [false, true] {
+        let p = if explicit { json!({"path": own, "separateArtboards": true}) } else { json!({"separateArtboards": true}) };
+        let plan = save_plan(&s, SaveMode::Save, &p).unwrap();
+        let job = save_job(&mut s, plan).unwrap();
+        let mut calls = 0;
+        let error = confine(roots.as_ref(), || {
+            job.write_unless(
+                |_| None,
+                |_, _| {
+                    calls += 1;
+                    Ok(())
+                },
+            )
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(calls, 0);
+        assert!(error.contains("outside the write root"), "{error}");
+        assert_eq!(error.contains(&outside.to_string_lossy().to_string()), explicit, "{error}");
+        assert_eq!(std::fs::read(&own).unwrap(), original);
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
 fn an_svg_path_writes_svg_and_save_writes_it_back() {
     let d = dir("svg");
     let mut s = session();

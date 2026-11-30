@@ -100,6 +100,10 @@ mod tags;
 mod text;
 mod variables;
 
+#[cfg(test)]
+pub(crate) use print::postscript_name;
+#[cfg(test)]
+pub(crate) use save_open::with_extension;
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 
 /// What [`after_command`] compares with, taken before each command a script runs

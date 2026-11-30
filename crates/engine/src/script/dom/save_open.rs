@@ -608,8 +608,7 @@ fn doc_save_as(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn save_format_for_name(path: &str, windows: bool) -> Option<&'static crate::cmd::fileio::Format> {
-    let name = if windows { path.rsplit(['/', '\\']).next() } else { path.rsplit('/').next() }.unwrap_or(path);
-    let name = if windows { name.trim_end_matches(['.', ' ']) } else { name };
+    let name = filename_for_suffix(path, windows);
     // A name that is only a dot and an extension, such as `.pdf`, picks its format only for the
     // `.ai`, `.eps` and `.pdf` options classes; any other name takes the usual extension rule.
     match name.rsplit_once('.') {
@@ -620,10 +619,13 @@ fn save_format_for_name(path: &str, windows: bool) -> Option<&'static crate::cmd
     }
 }
 
-/// `path` with the extension of `kind` added, unless its name already ends with one of them.
-fn with_extension(path: &str, kind: &ExportKind, svgz: bool) -> String {
-    let extensions: &[&str] = if svgz { &["svgz"] } else { kind.extensions };
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_lowercase();
+pub(crate) fn filename_for_suffix(path: &str, windows: bool) -> &str {
+    let name = if windows { path.rsplit(['/', '\\']).next() } else { path.rsplit('/').next() }.unwrap_or(path);
+    if windows { name.trim_end_matches(['.', ' ']) } else { name }
+}
+
+pub(crate) fn with_extension(path: &str, extensions: &[&str], windows: bool) -> String {
+    let name = filename_for_suffix(path, windows).to_lowercase();
     match extensions.first() {
         Some(first) if !extensions.iter().any(|e| name.ends_with(&format!(".{e}"))) => format!("{path}.{first}"),
         _ => path.to_string(),
@@ -667,7 +669,7 @@ fn doc_export_file(h: &Host, a: &[Data]) -> Answer {
     } else {
         p.insert("useArtboards".into(), json!(false));
     }
-    let named = with_extension(path, &kind, svgz);
+    let named = with_extension(path, if svgz { &["svgz"] } else { kind.extensions }, cfg!(windows));
     let real = h.disk.borrow().save_target(&named).map_err(|m| refused(m, &named))?;
     p.insert("path".into(), json!(plain(real)?));
     let result = exactly(h, || on_doc(h, doc.uid, false, |h| command(h, "document.export", &Value::Object(p))))?;
@@ -713,7 +715,13 @@ fn app_open(h: &Host, a: &[Data]) -> Answer {
     let real = h.disk.borrow().open_target(path).map_err(|m| refused(m, path))?;
     plain(real)?;
     p.insert("path".into(), json!(path));
-    let r = exactly(h, || command(h, "document.open", &Value::Object(p)))?;
+    let r = crate::cmd::fileio::with_read_limit(super::super::files::MAX_OPEN_BYTES as usize, || {
+        exactly(h, || command(h, "document.open", &Value::Object(p)))
+    })
+    .map_err(|e| match e {
+        HostError::Error(message) if message == crate::cmd::fileio::READ_TOO_LARGE => refused(super::super::files::OPEN_TOO_LARGE, path),
+        e => e,
+    })?;
     report_warnings(h, "app.open", &r);
     let index = match &r {
         Data::Object(items) => items.iter().find_map(|(k, v)| match (k.as_str(), v) {
