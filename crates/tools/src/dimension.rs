@@ -1382,7 +1382,7 @@ impl Tool for DimensionTool {
             self.kind = kind;
         }
         if key == "style"
-            && let Ok(o) = DimensionOptions::over_defaults(value.clone())
+            && let Ok(o) = serde_json::from_value::<DimensionOptions>(value.clone())
             && o.validate().is_ok()
         {
             self.style = o;

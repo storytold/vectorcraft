@@ -79,7 +79,7 @@ fn arrow_choices() -> Vec<ArrowChoice> {
         .chain(heads.map(|h| ArrowChoice { style: ArrowStyle::Filled, name: h.label(), head: Some(h) }))
         .collect()
 }
-const ARROW_POSITIONS: Choices = &[("auto", "Auto"), ("inside", "Inside"), ("outside", "Outside")];
+const ARROW_POSITIONS: Choices = &[("inside", "Inside"), ("outside", "Outside"), ("auto", "Auto")];
 const POSITIONS: Choices = &[("away", "Away from the Line"), ("between", "Between Line and Object")];
 const ALIGNMENTS: Choices = &[("left", "Left"), ("center", "Center"), ("right", "Right")];
 const SCALES: [&str; 11] = ["1:1", "1:2", "1:5", "1:10", "1:20", "1:50", "1:100", "1:200", "2:1", "5:1", "10:1"];
