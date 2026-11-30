@@ -287,6 +287,7 @@ fn bad_arguments_throw_and_change_nothing() {
         ("rotate()", "angle must be a finite number"),
         ("resize(50)", "scaleY must be a finite number"),
         ("resize(0, 50)", "must not be 0"),
+        ("resize(50, 50, true, true, true, true, -1)", "changeLineWidths must not be negative"),
         ("transform({})", "transformationMatrix must be a Matrix"),
         ("transform(app.getScaleMatrix(0))", "singular"),
         ("translate(1, 0, 'yes')", "transformObjects must be true or false"),

@@ -33,7 +33,7 @@ use vectorcraft_geom::{Affine, Point, Rect};
 use vectorcraft_js::{Data, HostError};
 
 use super::matrix::{self, Matrix};
-use super::{Answer, Coords, Host, Item, arg, coordinate, edit_item, frame, number, paths, this_item, with_doc};
+use super::{Answer, Coords, Host, Item, arg, atomically, coordinate, edit_item, frame, number, paths, this_item, with_doc};
 
 /// The error for an object on a locked artboard.
 const ON_LOCKED_ARTBOARD: &str = "cannot transform objects on a locked artboard";
@@ -91,6 +91,9 @@ fn own_line_widths(d: &Data, m: Matrix) -> std::result::Result<(Option<bool>, f6
         Data::Undefined => return Ok((Some(false), 100.0, 100.0)),
         d => number(d, "changeLineWidths")?,
     };
+    if lw < 0.0 {
+        return Err(HostError::Range("changeLineWidths must not be negative".into()));
+    }
     // The determinant is taken past the range of a number, so a scale whose square is too large
     // for one still has its own value.
     let own = matrix::area_scale(m) * 100.0;
@@ -239,14 +242,17 @@ fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, 
     let c = xf.as_coeffs();
     let identity = xf == Affine::IDENTITY;
     let changes = if opts.objects { !identity } else { opts.patterns && uses_pattern && !identity };
-    if changes {
-        let p = json!({"ids": [item.id.0], "matrix": c, "objects": opts.objects, "patterns": opts.patterns, "strokes": opts.strokes});
-        edit_item(h, item, "object.transform", &p)?;
-    }
-    if let Some(w) = weight {
-        paths::set_stroke_weight(h, item, w)?;
-    }
-    Ok(Data::Undefined)
+    // The transformation and the stroke weight change together or not at all.
+    atomically(h, |h| {
+        if changes {
+            let p = json!({"ids": [item.id.0], "matrix": c, "objects": opts.objects, "patterns": opts.patterns, "strokes": opts.strokes});
+            edit_item(h, item, "object.transform", &p)?;
+        }
+        if let Some(w) = weight {
+            paths::set_stroke_weight(h, item, w)?;
+        }
+        Ok(Data::Undefined)
+    })
 }
 
 /// `translate(deltaX?, deltaY?, transformObjects?, transformFillPatterns?, transformFillGradients?,
@@ -284,11 +290,17 @@ pub(super) fn resize(h: &Host, a: &[Data]) -> Answer {
     let mut opts = options(h, a, 3, CHANGE_NAMES)?;
     let item = this_item(h, a)?;
     let weight = match own_line_widths(arg(a, 7), m)? {
+        // The compound holds a member's visible stroke, so its weight is set through the compound
+        // as well as the member's own strokes and effects scaling.
+        (Some(true), lw, _) if paths::is_path(h, item) && paths::paint_held_by_compound(h, item) => {
+            opts.strokes = true;
+            paths::resized_stroke_weight(h, item, lw, false)?
+        }
         (Some(strokes), _, _) => {
             opts.strokes = strokes;
             None
         }
-        (None, lw, _) if paths::is_path(h, item) => paths::resized_stroke_weight(h, item, lw)?,
+        (None, lw, _) if paths::is_path(h, item) => paths::resized_stroke_weight(h, item, lw, true)?,
         (None, _, own) => return Err(other_line_widths(own)),
     };
     apply(h, item, m, Some(arg(a, 8)), &opts, weight)

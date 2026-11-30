@@ -1096,9 +1096,10 @@ fn path_set_stroke_overprint(h: &super::Host, a: &[Data]) -> Answer {
 // ---- PathItem stroke weights for `resize` ----
 
 /// The stroke weight `resize`'s `changeLineWidths` of `percent` gives the path `item`, or `None`
-/// when the path is not a path (the caller refuses the value) or the weight stays.
-pub(super) fn resized_stroke_weight(h: &super::Host, item: Item, percent: f64) -> std::result::Result<Option<f64>, HostError> {
-    if !(0.0..=100_000.0).contains(&percent) {
+/// when the weight stays. A `custom` percent, one other than the resize's own scale, is at most
+/// 100000.
+pub(super) fn resized_stroke_weight(h: &super::Host, item: Item, percent: f64, custom: bool) -> std::result::Result<Option<f64>, HostError> {
+    if custom && !(0.0..=100_000.0).contains(&percent) {
         return Err(HostError::Range("changeLineWidths must be from 0 to 100000 percent".into()));
     }
     let width = look(h, item)?.width;
@@ -1112,6 +1113,12 @@ pub(super) fn resized_stroke_weight(h: &super::Host, item: Item, percent: f64) -
 /// Whether `item` is a path, so [`resized_stroke_weight`] applies to it.
 pub(super) fn is_path(h: &super::Host, item: Item) -> bool {
     with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })))
+}
+
+/// Whether the path `item` is a member of a compound path or compound shape, whose stroke the
+/// compound holds.
+pub(super) fn paint_held_by_compound(h: &super::Host, item: Item) -> bool {
+    with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(|n| paint_owner(&st.doc, item.id, n).id != item.id))
 }
 
 /// Sets the stroke weight of the path `item` to `weight` points.

@@ -677,6 +677,19 @@ fn filled_true_on_a_compound_member_places_the_gradient_on_the_compound() {
 }
 
 #[test]
+fn resizing_a_compound_member_with_its_own_line_width_scales_the_compound_stroke() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0]; p.strokeWidth = 4; p.resize(50, 50, true, true, true, true, 50);\
+         vc.log(p.strokeWidth); vc.log(app.activeDocument.pathItems[1].strokeWidth);",
+    );
+    assert_eq!(out, vec![json!(2), json!(2)], "the compound's stroke halves with the member");
+}
+
+#[test]
 fn set_anchors_reads_smooth_false_as_a_corner() {
     let (mut s, a, _) = doc();
     let anchor = |smooth: Value| {

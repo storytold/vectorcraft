@@ -3057,7 +3057,10 @@ through `$`:
   `changeLineWidths` is 100 (the default; stroke weights stay) or the transformation's own scale in percent, the
   square root of the area it scales by (stroke weights and effects scale with it). `resize` on a path also takes any
   other percent from 0 to 100000, which sets the stroke weight to that percent of what it was (through `stroke.set`,
-  at most 1000 points); another value throws the same error. A locked object, one inside a locked layer or group, a
+  at most 1000 points). On a member of a compound path or compound shape, the compound's stroke weight follows the
+  percent through `stroke.set`; when the percent is the resize's own scale, the member's own strokes and effects also
+  scale with it. Another value throws the same
+  error. A locked object, one inside a locked layer or group, a
   group that holds one, a hidden object or one inside a hidden layer or group, and an object on a locked artboard
   throw `cannot transform locked objects`, `cannot transform hidden objects` or
   `cannot transform objects on a locked artboard`. A scale of 0, a
