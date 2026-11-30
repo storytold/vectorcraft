@@ -1866,6 +1866,45 @@ fn remove_refuses_hidden_or_locked_art_as_remove_all_does() {
     assert!(s.active().unwrap().doc.node(b).is_none());
 }
 
+/// `clipped` on a shown, unlocked group on a locked artboard throws and changes nothing; the same
+/// value as the group has stays a no-op.
+#[test]
+fn clipped_refuses_a_group_on_a_locked_artboard() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 0.0, 0.0, 5.0, 5.0));
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let gid = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let steps = undo_steps(&s);
+    run(&mut s, "app.activeDocument.groupItems[0].clipped = false;").unwrap();
+    let e = failure(&mut s, "app.activeDocument.groupItems[0].clipped = true;");
+    assert!(e.contains("locked artboard"), "{e}");
+    assert!(!s.active().unwrap().doc.node(gid).unwrap().clips());
+    assert_eq!(undo_steps(&s), steps);
+}
+
+/// A loop over `layers.length` and `layers[i]` lists the layers once while the document is
+/// unchanged, so it looks at each layer a bounded number of times.
+#[test]
+fn a_loop_over_layers_lists_them_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for _ in 0..39 {
+        s.execute("layer.new", &json!({})).unwrap();
+    }
+    let n = s.active().unwrap().doc.layers.len() as u64;
+    crate::script::dom::LAYER_SCANS.with(|c| c.set(0));
+    let out = log(&mut s, "var L = app.activeDocument.layers, n = 0; for (var i = 0; i < L.length; i++) { L[i]; n++; } vc.log(n);");
+    assert_eq!(out, vec![json!(n)]);
+    let scans = crate::script::dom::LAYER_SCANS.with(std::cell::Cell::get);
+    assert!(scans <= 2 * n, "{scans} nodes looked at for {n} layers");
+}
+
 /// Art on a locked artboard stays: `remove()` and `removeAll()` throw and delete nothing.
 #[test]
 fn remove_and_remove_all_refuse_art_on_a_locked_artboard() {
@@ -2607,10 +2646,11 @@ fn new_artboards_get_a_name_no_other_artboard_has() {
     let out = log(
         &mut s,
         "var A = app.activeDocument.artboards; A[0].name = 'Artboard 2';\
-         vc.log(A.add([500, 300, 700, 100]).name); vc.log(A.insert([0, -100, 100, -200], 0).name);\
+         vc.log(A.add([500, 300, 700, 100]).name); vc.log(A.insert([0, -100, 100, -200], 0) === undefined); vc.log(A[0].name);\
          vc.log(A.add([800, 300, 900, 100]).name);",
     );
-    assert_eq!(out, [json!("Artboard 3"), json!("Artboard 4"), json!("Artboard 5")]);
+    // `insert` returns nothing, as the Artboards page describes; `add` returns the new artboard.
+    assert_eq!(out, [json!("Artboard 3"), json!(true), json!("Artboard 4"), json!("Artboard 5")]);
 }
 
 #[test]

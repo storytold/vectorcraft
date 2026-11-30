@@ -473,7 +473,42 @@ fn layer_list(d: &Document, parent: Option<NodeId>) -> Vec<NodeId> {
         None => Some(&d.layers),
         Some(p) => d.children(Some(p)),
     };
+    #[cfg(test)]
+    super::LAYER_SCANS.with(|c| c.set(c.get() + list.map_or(0, |l| l.len() as u64)));
     list.into_iter().flatten().rev().filter(|n| n.is_layer()).map(|n| n.id).collect()
+}
+
+/// A document's uid, the document as it was, the parent a `Layers` object lists (`None`: the top
+/// level) and the layers it listed then.
+pub(super) type LayerList = (u64, Arc<Document>, Option<NodeId>, Rc<Vec<NodeId>>);
+
+/// The layers of `parent` as [`layer_list`] gives them. The last [`ART_LISTS`] lists are kept while
+/// their documents are unchanged, so a loop over `layers[i]` lists the layers once. Each new list
+/// is charged by the objects it looks at.
+fn layers_listed(h: &Host, st: &DocState, parent: Option<NodeId>) -> Result<Rc<Vec<NodeId>>> {
+    {
+        let mut lists = h.dom.layers.borrow_mut();
+        let at = lists.iter().position(|(uid, doc, p, _)| *uid == st.uid && Arc::ptr_eq(doc, &st.doc) && *p == parent);
+        if let Some(at) = at {
+            let list = lists.remove(at);
+            let ids = list.3.clone();
+            lists.push(list);
+            return Ok(ids);
+        }
+    }
+    let looked_at = match parent {
+        None => st.doc.layers.len(),
+        Some(p) => st.doc.children(Some(p)).map_or(0, Vec::len),
+    };
+    h.charge_call(looked_at as u64)?;
+    let ids = Rc::new(layer_list(&st.doc, parent));
+    let mut lists = h.dom.layers.borrow_mut();
+    lists.retain(|(uid, doc, ..)| *uid != st.uid || Arc::ptr_eq(doc, &st.doc));
+    if lists.len() >= ART_LISTS {
+        lists.remove(0);
+    }
+    lists.push((st.uid, st.doc.clone(), parent, ids.clone()));
+    Ok(ids)
 }
 
 fn layers_of(h: &Host, a: &[Data]) -> Answer {
@@ -483,7 +518,7 @@ fn layers_of(h: &Host, a: &[Data]) -> Answer {
 
 fn layers_length(h: &Host, a: &[Data]) -> Answer {
     let (doc, parent) = layers_scope(h, arg(a, 0))?;
-    Ok(num(float(with_doc(h, doc, |_, st| layer_list(&st.doc, parent).len()) as u64)))
+    Ok(num(float(with_doc(h, doc, |_, st| layers_listed(h, st, parent).map(|l| l.len()))? as u64)))
 }
 
 fn layers_parent(h: &Host, a: &[Data]) -> Answer {
@@ -522,14 +557,14 @@ fn layers_at_position(h: &Host, a: &[Data]) -> Answer {
     let (doc, parent) = layers_scope(h, arg(a, 0))?;
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
-    Ok(with_doc(h, doc, |_, st| layer_list(&st.doc, parent).get(i).map_or(Data::Undefined, |id| layer_ref(h, st.uid, *id))))
+    with_doc(h, doc, |_, st| Ok(layers_listed(h, st, parent)?.get(i).map_or(Data::Undefined, |id| layer_ref(h, st.uid, *id))))
 }
 
 fn layers_by_name(h: &Host, a: &[Data]) -> Answer {
     let (doc, parent) = layers_scope(h, arg(a, 0))?;
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     with_doc(h, doc, |_, st| {
-        let ids = layer_list(&st.doc, parent);
+        let ids = layers_listed(h, st, parent)?;
         h.charge_call(ids.len() as u64)?;
         let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name.as_str()));
         id.map(|id| layer_ref(h, st.uid, *id)).ok_or_else(|| HostError::Error(NOT_FOUND.into()))
@@ -572,7 +607,7 @@ fn layers_remove_all(h: &Host, a: &[Data]) -> Answer {
     if parent.is_none() {
         return Err(HostError::Error("a document needs at least one layer".into()));
     }
-    let ids = with_doc(h, doc, |_, st| layer_list(&st.doc, parent));
+    let ids = with_doc(h, doc, |_, st| layers_listed(h, st, parent))?;
     let max = crate::cmd::layer::MAX_ROWS;
     if ids.len() > max {
         return Err(HostError::Range(format!("cannot delete more than {max} layers at once")));
@@ -916,6 +951,7 @@ fn group_set_clipped(h: &Host, a: &[Data]) -> Answer {
     if now == on {
         return Ok(Data::Undefined);
     }
+    super::refuse_protected_edit(h, item)?;
     if !ok {
         return Err(HostError::Error(format!("Cannot change GroupItem {}: it is hidden or locked", item.id.0)));
     }
@@ -1305,12 +1341,14 @@ fn boards_add(h: &Host, a: &[Data]) -> Answer {
     add_board(h, a, None)
 }
 
-/// `artboards.insert(artboardRect, index)`: a new artboard at `index`.
+/// `artboards.insert(artboardRect, index)`: a new artboard at `index`. It returns nothing, as the
+/// Artboards page describes (<https://ai-scripting.docsforadobe.dev/jsobjref/Artboards/>).
 fn boards_insert(h: &Host, a: &[Data]) -> Answer {
     if matches!(arg(a, 2), Data::Undefined) {
         return Err(HostError::Type("insert needs an index".into()));
     }
-    add_board(h, a, Some(arg(a, 2)))
+    add_board(h, a, Some(arg(a, 2)))?;
+    Ok(Data::Undefined)
 }
 
 fn boards_remove(h: &Host, a: &[Data]) -> Answer {
@@ -1474,7 +1512,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("index", method(l, boards_index), returns("Artboard", &[("itemKey", "*")])),
                 ("getByName", method(l, boards_by_name), returns("Artboard", &[("name", "string")])),
                 ("add", method(l, boards_add), returns("Artboard", &[("artboardRect", "Array")])),
-                ("insert", method(l, boards_insert), returns("Artboard", &[("artboardRect", "Array"), ("index", "number")])),
+                ("insert", method(l, boards_insert), returns("undefined", &[("artboardRect", "Array"), ("index", "number")])),
                 ("remove", method(l, boards_remove), returns("undefined", &[("index", "number")])),
                 ("getActiveArtboardIndex", method(l, boards_active), returns("number", &[])),
                 ("setActiveArtboardIndex", method(l, boards_set_active), returns("undefined", &[("index", "number")])),

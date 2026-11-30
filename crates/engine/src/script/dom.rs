@@ -171,6 +171,12 @@ pub(super) enum Coords {
 const DOCUMENT_COORDS: &str = "CoordinateSystem.DOCUMENTCOORDINATESYSTEM";
 const ARTBOARD_COORDS: &str = "CoordinateSystem.ARTBOARDCOORDINATESYSTEM";
 
+#[cfg(test)]
+thread_local! {
+    /// How many nodes the layer lists of `Layers` objects have looked at on this thread.
+    pub(crate) static LAYER_SCANS: Cell<u64> = const { Cell::new(0) };
+}
+
 /// What the object model keeps for one run: its coordinate system, the lists of page items and the
 /// answers of which objects are on a locked artboard for the last [`ITEM_LISTS`] documents read,
 /// each kept while its document is unchanged, the lists of paths, the point changes of a path not
@@ -211,6 +217,9 @@ pub(super) struct State {
     /// The last [`layers::ART_LISTS`] lists of art [`layers`]' collections gave, least recently
     /// used first, each kept while its document is unchanged.
     art: RefCell<Vec<layers::ArtList>>,
+    /// The last [`layers::ART_LISTS`] lists of layers `Layers` objects gave, least recently used
+    /// first, each kept while its document is unchanged.
+    layers: RefCell<Vec<layers::LayerList>>,
     /// The uids of the documents whose active artboard `setActiveArtboardIndex` changed.
     pub(super) active_artboards: RefCell<Vec<u64>>,
     /// Each open document's uid and the index of its active artboard when the run started, and for
