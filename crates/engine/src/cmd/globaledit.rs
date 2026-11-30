@@ -194,6 +194,51 @@ impl Options {
 /// Outlines with their layer colours ([`highlights`]).
 pub type Outlines = Vec<(BezPath, [u8; 3])>;
 
+/// The outlines [`highlights`] gives the canvas, grouped by layer color. The canvas asks every frame and gets the same
+/// allocation back until the outlines are found again.
+#[derive(Debug, Default, PartialEq)]
+pub struct Highlights {
+    /// A number given to each set of outlines when it is found, and never to another set: the canvas keeps the lines
+    /// it stroked for these outlines while the number stays the same.
+    pub revision: u64,
+    /// The outlines in each layer color, the colors in the order of their first outline.
+    pub groups: Vec<([u8; 3], std::sync::Arc<[BezPath]>)>,
+}
+
+/// The [`Highlights::revision`] the next set of outlines takes.
+static NEXT_HIGHLIGHTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// [`Highlights`] with no outline, shared so the frames that show none allocate nothing.
+static NO_HIGHLIGHTS: std::sync::LazyLock<std::sync::Arc<Highlights>> = std::sync::LazyLock::new(Default::default);
+
+impl Highlights {
+    /// `outlines` grouped by color, under a new revision.
+    fn new(outlines: Outlines) -> std::sync::Arc<Self> {
+        if outlines.is_empty() {
+            return NO_HIGHLIGHTS.clone();
+        }
+        let mut groups: Vec<([u8; 3], Vec<BezPath>)> = vec![];
+        for (path, color) in outlines {
+            match groups.iter_mut().find(|(c, _)| *c == color) {
+                Some((_, paths)) => paths.push(path),
+                None => groups.push((color, vec![path])),
+            }
+        }
+        let revision = NEXT_HIGHLIGHTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::sync::Arc::new(Highlights { revision, groups: groups.into_iter().map(|(c, paths)| (c, paths.into())).collect() })
+    }
+
+    /// How many outlines there are, in every color.
+    pub fn len(&self) -> usize {
+        self.groups.iter().map(|(_, paths)| paths.len()).sum()
+    }
+
+    /// Whether there is no outline.
+    pub fn is_empty(&self) -> bool {
+        self.groups.iter().all(|(_, paths)| paths.is_empty())
+    }
+}
+
 /// A Global Edit in progress (per document; not saved, not an undo step).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GlobalEdit {
@@ -202,7 +247,7 @@ pub struct GlobalEdit {
     /// outline onto its own.
     pub members: Vec<(NodeId, Affine)>,
     /// [`highlights`] as of a document revision: the canvas asks every frame.
-    outlines: std::cell::RefCell<Option<(u64, Outlines)>>,
+    outlines: std::cell::RefCell<Option<(u64, std::sync::Arc<Highlights>)>>,
 }
 
 /// An outline reduced to its form: the anchors and handles placed in a unit box, with what tells
@@ -222,6 +267,8 @@ thread_local! {
     pub(crate) static FORMS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: how many times [`outlines`] made the outline of a highlighted object on this thread.
     pub(crate) static OUTLINES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many objects [`matches`] looked at on this thread.
+    pub(crate) static OBJECTS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Form {
@@ -482,6 +529,8 @@ fn matches(s: &Session, o: &Options) -> Result<Vec<(NodeId, Affine)>> {
     let mut cache = st.global_edit_forms.0.borrow_mut();
     let mut pass = cache.forms.pass();
     super::select::walk_selectable(d, st.isolation, |n| {
+        #[cfg(test)]
+        OBJECTS_WALKED.with(|c| c.set(c.get() + 1));
         if n.id == *id || out.len() >= MAX_MEMBERS {
             return false;
         }
@@ -1017,45 +1066,189 @@ fn keep_series_changes(before: &Document, d: &mut Document, edited: &[NodeId]) {
 /// highlights them while Global Edit is on. While it is off, with one supported object selected,
 /// they are the outlines of the objects Start Global Edit would take with the Global Edit Options
 /// ([`similar`]).
-pub fn highlights(s: &Session) -> Outlines {
-    let Some(st) = s.active() else { return vec![] };
+pub fn highlights(s: &Session) -> std::sync::Arc<Highlights> {
+    let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
     let Some(ge) = &st.global_edit else { return similar(s) };
     if let Some((rev, out)) = &*ge.outlines.borrow()
         && *rev == st.revision
     {
         return out.clone();
     }
-    let out = outlines(st, &ge.members);
+    let out = Highlights::new(outlines(st, &ge.members));
     *ge.outlines.borrow_mut() = Some((st.revision, out.clone()));
     out
 }
 
-/// [`similar`]'s outlines as of a document revision and the options they were found with.
-pub type SimilarCache = std::cell::RefCell<Option<(u64, Options, Outlines)>>;
+/// [`similar`]'s outlines as of a document revision, with what they were found from.
+pub type SimilarCache = std::cell::RefCell<Option<Similar>>;
+
+/// [`similar`]'s outlines and what they were found from.
+#[derive(Clone, Debug)]
+pub struct Similar {
+    revision: u64,
+    options: Options,
+    /// The document, the one selected object and the isolated object they were found with.
+    doc: Arc<Document>,
+    key: NodeId,
+    isolation: Option<NodeId>,
+    out: Arc<Highlights>,
+}
 
 /// Before Global Edit starts: with one supported object selected, the outlines of the other
 /// objects Start Global Edit would take now with the session's Global Edit Options, so the canvas
 /// shows them as soon as the object is selected. None while an interaction (a drag) is in
 /// progress, or when fewer than two objects would be taken. Kept per document revision and
-/// options, as finding them walks the whole document.
-pub fn similar(s: &Session) -> Outlines {
-    let Some(st) = s.active() else { return vec![] };
-    if st.global_edit.is_some() || st.interaction.is_some() || st.selection.objects.len() != 1 {
-        return vec![];
+/// options, as finding them walks the whole document. After an edit that replaced only the
+/// selected object, and left what the others are compared with as it was (a move), the outlines
+/// found before are kept without a walk.
+pub fn similar(s: &Session) -> std::sync::Arc<Highlights> {
+    let Some(st) = s.active() else { return NO_HIGHLIGHTS.clone() };
+    // Global Edit is refused while an object of a dynamic symbol instance's art is selected.
+    if st.global_edit.is_some() || st.interaction.is_some() || st.selection.objects.len() != 1 || super::edit::refuse_symbol_part(s).is_err() {
+        return NO_HIGHLIGHTS.clone();
     }
     let o = &s.global_edit_options;
-    if let Some((rev, opts, out)) = &*st.similar_outlines.borrow()
-        && *rev == st.revision
-        && opts == o
+    let key = st.selection.objects[0];
+    if let Some(c) = &mut *st.similar_outlines.borrow_mut()
+        && c.options == *o
+        && c.key == key
+        && c.isolation == st.isolation
+        && (c.revision == st.revision || Arc::ptr_eq(&c.doc, &st.doc) || only_key_changed(&c.doc, &st.doc, key))
     {
-        return out.clone();
+        c.revision = st.revision;
+        c.doc = st.doc.clone();
+        return c.out.clone();
     }
-    let out = match matches(s, o) {
+    let out = Highlights::new(match matches(s, o) {
         Ok(m) if m.len() >= 2 => outlines(st, &m),
         _ => vec![],
-    };
-    *st.similar_outlines.borrow_mut() = Some((st.revision, o.clone(), out.clone()));
+    });
+    *st.similar_outlines.borrow_mut() =
+        Some(Similar { revision: st.revision, options: o.clone(), doc: st.doc.clone(), key, isolation: st.isolation, out: out.clone() });
     out
+}
+
+/// Would [`matches`] find the same objects in `now` as in `then`, with `key` selected in both?
+/// True when the layers differ only in `key` and in the layers and groups that hold it (the same
+/// apart from their contents), `key` is compared with the others as before ([`same_key`]), and the
+/// rest of the document is the same. A group that holds `key` is never like it (its form holds
+/// `key`'s and more), so the walk looks into it before and after alike.
+fn only_key_changed(then: &Document, now: &Document, key: NodeId) -> bool {
+    let mut found = None;
+    let same_symbol = |a: &vectorcraft_doc::Symbol, b: &vectorcraft_doc::Symbol| {
+        a.name == b.name && a.dynamic == b.dynamic && (Arc::ptr_eq(&a.art, &b.art) || a.art == b.art)
+    };
+    // Everything else in the document (artboards, symbol settings, editing modes) as it was: the
+    // symbols' art is compared on its own, as one copy when no edit changed it.
+    let rest = |d: &Document| {
+        let mut d = d.clone();
+        d.layers.clear();
+        d.symbols.clear();
+        d
+    };
+    if then.symbols.len() != now.symbols.len()
+        || !then.symbols.iter().zip(&now.symbols).all(|(a, b)| same_symbol(a, b))
+        || rest(then) != rest(now)
+        || !changed_only(&then.layers, &now.layers, key, &mut found)
+    {
+        return false;
+    }
+    found.is_none_or(|(a, b)| same_key(a, b, &now.symbol_boxes()))
+}
+
+/// Do `then` and `now` hold the same objects, apart from `key` and the layers and groups on the way
+/// to it? `found` takes the two versions of `key` when it changed.
+fn changed_only<'a>(then: &'a [Arc<Node>], now: &'a [Arc<Node>], key: NodeId, found: &mut Option<(&'a Node, &'a Node)>) -> bool {
+    if then.len() != now.len() {
+        return false;
+    }
+    then.iter().zip(now).all(|(a, b)| {
+        if Arc::ptr_eq(a, b) {
+            return true;
+        }
+        if a.id != b.id {
+            return false;
+        }
+        if a.id == key {
+            return found.replace((a, b)).is_none();
+        }
+        match (holder_children(a), holder_children(b)) {
+            (Some(x), Some(y)) => same_holder(a, b) && changed_only(x, y, key, found),
+            _ => false,
+        }
+    })
+}
+
+/// The objects in a layer or a group.
+fn holder_children(n: &Node) -> Option<&[Arc<Node>]> {
+    match &n.kind {
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => Some(children),
+        _ => None,
+    }
+}
+
+/// Are two versions of a layer or a group the same apart from the objects in them?
+fn same_holder(a: &Node, b: &Node) -> bool {
+    let Node { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = a;
+    let kinds = match (kind, &b.kind) {
+        (
+            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images },
+            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pv, dim_images: di },
+        ) => color == c && template == t && printable == p && clip == cl && preview == pv && dim_images == di,
+        (NodeKind::Group { children: _, clip }, NodeKind::Group { children: _, clip: c }) => clip == c,
+        _ => false,
+    };
+    kinds
+        && *id == b.id
+        && *name == b.name
+        && *visible == b.visible
+        && *locked == b.locked
+        && *opacity == b.opacity
+        && *blend == b.blend
+        && *isolate == b.isolate
+        && *knockout == b.knockout
+        && *knockout_shape == b.knockout_shape
+        && *appearance == b.appearance
+        && *bbox_angle == b.bbox_angle
+        && *extras == b.extras
+}
+
+/// How far apart two versions of the selected object's form may lie, in its unit box, and how much
+/// their sizes may differ (relative), for [`similar`] to keep the objects found like the first: a
+/// millionth of [`SAME`]. A move leaves the form the same but for rounding (the form is placed in
+/// its unit box by a transform that includes the move), well within this.
+const KEPT: f64 = 1e-12;
+
+/// Are two versions of the selected object compared with the other objects in the same way by
+/// [`matches`]: the same form in a box of the same size and the same geometric size (a perspective
+/// projection changes that alone), within [`KEPT`], and the same fill and stroke in each object in
+/// them?
+fn same_key(a: &Node, b: &Node, symbols: &vectorcraft_doc::SymbolBoxes<'_>) -> bool {
+    let near = |x: f64, y: f64| (x - y).abs() <= KEPT * x.abs().max(y.abs()).max(1.0);
+    fn same_look(a: &Node, b: &Node) -> bool {
+        fill_of(a) == fill_of(b)
+            && stroke_of(a) == stroke_of(b)
+            && match (a.children(), b.children()) {
+                (Some(x), Some(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_look(p, q)),
+                (x, y) => x.is_none() && y.is_none(),
+            }
+    }
+    if !(supported(a) && supported(b)) {
+        return false;
+    }
+    let (Some(f), Some(g)) = (Form::of(a), Form::of(b)) else { return false };
+    let (fl, gl) = (f.frame.as_coeffs(), g.frame.as_coeffs());
+    let sizes = match (a.geometric_bounds_with(symbols), b.geometric_bounds_with(symbols)) {
+        (Some(x), Some(y)) => near(x.width(), y.width()) && near(x.height(), y.height()),
+        (x, y) => x.is_none() && y.is_none(),
+    };
+    f.tag == g.tag
+        && f.symbols == g.symbols
+        && f.points.len() == g.points.len()
+        && f.points.iter().zip(&g.points).all(|(p, q)| p.distance(*q) <= KEPT)
+        && fl[..4].iter().zip(&gl[..4]).all(|(x, y)| near(*x, *y))
+        && sizes
+        && same_look(a, b)
 }
 
 /// The outlines of `members` that are not selected, hold no selected object and sit inside no
