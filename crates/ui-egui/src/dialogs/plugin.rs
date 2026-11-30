@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft::menu::Node;
-use craft::ui::contract::Show as _;
+use craft::ui::contract::{Bind, Show as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, Prompt, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog};
@@ -548,7 +548,13 @@ pub(super) fn heading(plugin: &str, command: Option<&str>, gone: &str) -> String
 /// The builder of a hosted plug-in dialog over its values: the rows of `all` whose parameter is
 /// shown for the values (`m.visible`), after the description. The rows are made again in the UI
 /// language when it changes while the dialog is open; the field values stay as they are.
-fn build(key: &'static str, m: Manifest, all: Arc<[Param]>, look: Look) -> impl for<'b> Fn(&'b mut DialogFields) -> ParamDialog<'b> + Send + 'static {
+fn build(
+    key: &'static str,
+    m: Manifest,
+    all: Arc<[Param]>,
+    look: Look,
+    canvas: Option<egui::Id>,
+) -> impl for<'b> Fn(&'b mut DialogFields) -> ParamDialog<'b> + Send + 'static {
     let rows_in = std::sync::Mutex::new((lang(), all));
     move |fields| {
         let all = {
@@ -564,7 +570,10 @@ fn build(key: &'static str, m: Manifest, all: Arc<[Param]>, look: Look) -> impl 
             rows.push(Param::read_only_text("description", "", look.description.clone()).full_width());
         }
         rows.extend(all.iter().filter(|p| shown.contains(p.key.as_str())).cloned());
-        let mut dialog = ParamDialog::new(key, look.heading(), Cow::Owned(rows)).previews(look.previews);
+        let mut dialog = ParamDialog::new(key, look.heading(), Cow::Owned(rows)).previews(look.previews).values(Bind::bound(fields));
+        if let Some(canvas) = canvas.filter(|_| look.previews) {
+            dialog = dialog.canvas(canvas);
+        }
         if let Some(ok) = look.ok {
             dialog = dialog.ok_label(ok.into());
         }
@@ -592,7 +601,8 @@ fn open_hosted(
     close_open(app);
     let all: Arc<[Param]> = form::plugin_params(&m, &values).into();
     let fields = form::fields_of(&all, &values);
-    let dialog = HostedParamDialog::new(&ctx, key, fields, build(key, m, Arc::clone(&all), look)).instance(instance.to_string());
+    let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
+    let dialog = HostedParamDialog::new(&ctx, key, fields, build(key, m, Arc::clone(&all), look, canvas)).instance(instance.to_string());
     let id = dialogs.with(|host| host.open(dialog));
     Ok((id, all))
 }
