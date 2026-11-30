@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Match Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle, measured counter-clockwise, turning the shorter way, at most 180°), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame after it is turned, with no smallest scale. The side that follows in proportion follows the object's box before the match. Art that is aligned to the pixel grid is measured before it snaps. A size that a target has no width or height to take is refused, as is a stacking match that would move a clipping path; to match places, use object.align {to: \"key\"} → {source, count}",
+            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle, measured counter-clockwise, turning the shorter way, at most 180°), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame after it is turned, with no smallest scale. The side that follows in proportion follows the object's box before the match. Art that is aligned to the pixel grid is measured before it snaps. A size that a target has no width or height to take, or that a stroke or an effect that does not scale keeps it from reaching, is refused, as is a stacking match that would move a clipping path; to match places, use object.align {to: \"key\"} → {source, count}",
             has_multi,
             match_objects
         ),
@@ -565,7 +565,7 @@ struct Fit {
 }
 
 /// `xf`, which sizes and turns object `id`, made to give the object the size `fit.goal` (within
-/// 1e-6 of the larger of 1 and each side) as `object.setBounds` measures it in the frame the object
+/// 1e-9 of the larger of 1 and each side) as `object.setBounds` measures it in the frame the object
 /// ends in. When it misses, for example when a stroke or an effect does not turn with the art,
 /// scales in that frame are fitted with [`refit_drawn`] from the object turned by `turned` alone,
 /// and point `fit.refi` of the fitted box goes to `fit.at`. The object is measured before Align to
@@ -582,14 +582,20 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
         n.transform(xf, sc);
         n
     };
+    // The angle the object's box ends at after `xf`, as `Node::transform` sets it (a layer keeps its own).
+    let angle_after = |xf: Affine| if n.is_layer() { n.bbox_angle } else { vectorcraft_doc::orient::transformed_angle(n.bbox_angle, xf) };
     // The frame the turn gives; sizing can leave the art without a width or a height to show it.
-    let frame = OrientedBox { angle: moved(turned).bbox_angle, rect: Rect::ZERO };
+    let frame = OrientedBox { angle: angle_after(turned), rect: Rect::ZERO };
     let to_local = frame.to_doc().inverse();
     let measure = |xf: Affine| effects::preview::bounds_in_with(&symbols, &moved(xf), to_local, how);
-    let tolerances = goal.map(|side| 1e-6 * side.max(1.0));
+    let tolerances = goal.map(|side| 1e-9 * side.max(1.0));
     let fits = |r: Rect| [r.width(), r.height()].into_iter().zip(goal).zip(tolerances).all(|((v, g), t)| (v - g).abs() <= t);
-    let keeps_angle = |xf: Affine| vectorcraft_geom::normalize_deg(moved(xf).bbox_angle - frame.angle).abs() <= 1e-6;
+    let keeps_angle = |xf: Affine| vectorcraft_geom::normalize_deg(angle_after(xf) - frame.angle).abs() <= 1e-6;
     let rp = frame.to_local(at);
+    // The object turned by `turned`, then scaled by `sx` and `sy` in the frame about the reference point.
+    let scaled = |sx: f64, sy: f64| {
+        frame.conjugate(Affine::translate(rp.to_vec2()) * Affine::scale_non_uniform(sx, sy) * Affine::translate(-rp.to_vec2())) * turned
+    };
     // `xf` with point `refi` of the box as measured moved to the reference point's place: a stroke
     // or an effect that does not turn with the art moves it.
     let placed = |xf: Affine| -> Option<(Affine, Rect)> {
@@ -601,19 +607,17 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
         let xf = frame.conjugate(Affine::translate(correction)) * xf;
         Some((xf, measure(xf)?))
     };
-    if let Some((xf, _)) = placed(xf).filter(|(xf, b)| fits(*b) && keeps_angle(*xf)) {
+    let accepts = |xf: Affine, b: Rect| fits(b) && keeps_angle(xf);
+    if let Some((xf, _)) = placed(xf).filter(|(xf, b)| accepts(*xf, *b)) {
         return Some(xf);
     }
     // The sizing above can leave the art without a width or a height that the turned object needs,
     // so the fit starts again from the object as it is, turned.
-    let scaled = |sx: f64, sy: f64| {
-        frame.conjugate(Affine::translate(rp.to_vec2()) * Affine::scale_non_uniform(sx, sy) * Affine::translate(-rp.to_vec2())) * turned
-    };
     let now = measure(turned)?;
     let ratio = |g: f64, v: f64| if v > 1e-9 { g / v } else { 1.0 };
     let start = (ratio(goal[0], now.width()), ratio(goal[1], now.height()));
     let (sx, sy, _) = refit_drawn(|sx, sy| measure(scaled(sx, sy)), refi, goal, start, [true, true], Some(tolerances))?;
-    placed(scaled(sx, sy)).filter(|(xf, b)| fits(*b) && keeps_angle(*xf)).map(|(xf, _)| xf)
+    placed(scaled(sx, sy)).filter(|(xf, b)| accepts(*xf, *b)).map(|(xf, _)| xf)
 }
 
 /// The sets of two or more of `items` (each in the order given) whose rects overlap or touch,

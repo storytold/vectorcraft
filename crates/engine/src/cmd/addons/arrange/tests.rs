@@ -873,6 +873,37 @@ fn match_size_keeps_the_center_of_a_turned_target_whose_copy_stays_on_the_page()
 }
 
 #[test]
+fn match_size_refuses_a_width_below_a_fixed_transform_copy() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let target = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "item": null, "params": {"moveH": 100000.05, "copies": 1}})).unwrap();
+    let before = s.transform_box(&[target]).unwrap();
+    assert!((before.rect.width() - 100020.05).abs() < 1e-6, "{before:?}");
+    let source = rect(&mut s, 0.0, 100.0, 100000.0, 20.0);
+    select(&mut s, &[target, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    let out = s.execute("addon.arrange.match", &json!({"size": "both", "scaleStrokes": false}));
+    assert!(out.is_err(), "{out:?} {:?}", s.transform_box(&[target]));
+}
+
+#[test]
+fn match_size_refuses_dimensions_a_fixed_rotated_copy_cannot_reach_together() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let target = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    s.execute(
+        "effect.apply",
+        &json!({"effect": "distort.transform", "item": null, "params": {"rotate": 90, "reference": 4, "moveH": 99990.05, "copies": 1}}),
+    )
+    .unwrap();
+    let source = rect(&mut s, 0.0, 100.0, 100000.0, 20.0);
+    select(&mut s, &[target, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    refuses(&mut s, "addon.arrange.match", &[json!({"size": "both", "scaleStrokes": false})]);
+}
+
+#[test]
 fn match_size_takes_a_huge_object_down_to_a_point() {
     let mut s = session();
     let target = rect(&mut s, 0.0, 0.0, 20000.0, 20000.0);
