@@ -210,6 +210,18 @@ fn editing_hi() -> (VectorcraftApp, u64) {
     (app, id)
 }
 
+/// [`editing_hi`] in the window of `ctx`, which a test can reuse for a new app at each step, after the frames
+/// [`typing_ready`] runs.
+fn editing_hi_in(ctx: &egui::Context) -> (VectorcraftApp, u64) {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    key_frame(&mut app, ctx, vec![]);
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+    edit(&mut app, 2, 2);
+    idle(&mut app, ctx, 2);
+    (app, id)
+}
+
 /// Starts editing the selected type object with the Type tool and selects `start..end`.
 fn edit(app: &mut VectorcraftApp, start: u64, end: u64) {
     app.select_tool("type");
@@ -901,22 +913,33 @@ fn alt_chords_type_special_characters_while_editing_text() {
         return;
     }
     let mut wrong = vec![];
+    // A new app for each chord, all in one window.
+    let ctx = crate::testing::ui_context();
     for (key, shift, own, character) in ALT_CHARACTER_CHORDS {
         for typed in [None, Some(own), Some(own.to_uppercase().as_str())] {
-            let (mut app, id) = editing_hi();
-            let ctx = typing_ready(&mut app);
+            let (mut app, id) = editing_hi_in(&ctx);
             key_frame(&mut app, &ctx, alt_press(key, shift, typed));
             let case = format!("{key:?} shift={shift} text={typed:?}");
             let text = text_and_layers(&mut app, id).0;
             if text != format!("Hi{character}") {
                 wrong.push(format!("{case}: text = {text:?}"));
-                continue;
+            } else {
+                app.session.execute("edit.undo", &json!({})).unwrap();
+                let undone = text_and_layers(&mut app, id).0;
+                if undone != "Hi" {
+                    wrong.push(format!("{case}: after Undo = {undone:?}"));
+                }
             }
-            app.session.execute("edit.undo", &json!({})).unwrap();
-            let undone = text_and_layers(&mut app, id).0;
-            if undone != "Hi" {
-                wrong.push(format!("{case}: after Undo = {undone:?}"));
-            }
+            // The window keeps a key held from one app to the next: the release makes the next chord a new press.
+            let m = if shift { Modifiers::ALT | Modifiers::SHIFT } else { Modifiers::ALT };
+            key_frame(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: m },
+                    egui::Event::ModifiersChanged(Modifiers::NONE),
+                ],
+            );
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

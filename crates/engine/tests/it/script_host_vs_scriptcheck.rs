@@ -102,7 +102,7 @@ const INSIDE: &[(&str, &str)] = &[
          concatenateTranslationMatrix constructor coordinateSystem coordinateSystem= copy cut documents doScript \
          executeMenuCommand getIdentityMatrix getIsFileOpen getRotationMatrix getScaleMatrix getTranslationMatrix \
          invertMatrix isEqualMatrix isSingularMatrix loadAction loadAction= paste preferences redo redraw selection \
-         selection= textFonts toString typename undo unloadAction unloadAction=",
+         selection= selectTool textFonts toString typename undo unloadAction unloadAction=",
     ),
     ("Preferences.", "prototype"),
     ("Preferences.prototype.", "constructor getBooleanPreference getIntegerPreference getRealPreference getStringPreference typename"),
