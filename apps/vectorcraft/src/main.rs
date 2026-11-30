@@ -112,6 +112,43 @@ use prefs::{load_prefs, log_dir, open_store, prefs_enabled};
 const DEFAULT_SIZE: [f32; 2] = [1440.0, 900.0];
 const MIN_SIZE: [f32; 2] = [800.0, 500.0];
 
+/// Apply the saved main-window placement before the first frame. On a first launch the
+/// framework maximizes the window when its default size would not fit the current screen.
+fn restore_main_window(window: &winit::window::Window, store: &Store, legacy: Option<vectorcraft_ui_egui::state::LegacyWindow>, wayland: bool) {
+    use craft::behavior::placement::{Defaults, Placement, place};
+    use craft::behavior::{Monitor, MonitorKey};
+    use winit::dpi::{LogicalSize, PhysicalPosition};
+
+    let handles: Vec<_> = window.available_monitors().collect();
+    let monitors: Vec<_> = handles
+        .iter()
+        .map(|monitor| {
+            let size = monitor.size();
+            let size = [size.width, size.height];
+            let position = monitor.position();
+            Monitor::new(MonitorKey::new(monitor.name().unwrap_or_default(), size), [position.x, position.y], size, monitor.scale_factor() as f32)
+        })
+        .collect();
+    let home = window.current_monitor().or_else(|| window.primary_monitor()).and_then(|monitor| handles.iter().position(|m| *m == monitor));
+    let defaults = Defaults::new(DEFAULT_SIZE, MIN_SIZE).with_no_position(wayland);
+    let saved = store.get(craft::window::restore::MAIN).or_else(|| {
+        let old = legacy?;
+        let mut placement = Placement::new(old.size, window.scale_factor() as f32);
+        placement.position_px = old.pos;
+        placement.maximized = old.maximized;
+        placement.repaired()
+    });
+    let placement = place(saved.as_ref(), &monitors, home, &defaults);
+    if let Some([x, y]) = placement.position_px {
+        window.set_outer_position(PhysicalPosition::new(x, y));
+    }
+    let [width, height] = placement.normal.size;
+    let _ = window.request_inner_size(LogicalSize::new(width, height));
+    if placement.maximized {
+        window.set_maximized(true);
+    }
+}
+
 /// The window, Dock, taskbar and app-switcher icon (`assets/app-icon/`, see its README). macOS gets
 /// the version with Apple's transparent margin; elsewhere the full-bleed tile. The app ID matches
 /// `packaging/linux/ai.storyteller.vectorcraft.desktop` so Wayland docks find the launcher icon.
@@ -781,9 +818,13 @@ fn main() -> std::process::ExitCode {
             Box::new(move |cc| {
                 let ctx = &cc.egui_ctx;
                 let winit_window = cc.winit_window().cloned();
+                let placement = placement_store();
+                if let Some(window) = &winit_window {
+                    restore_main_window(window, &placement, settings.lock().get().ui.legacy_window, wayland);
+                }
                 let spec = InstallSpec::new(shell_info, Arc::new(SystemWindows))
                     .app_id(vectorcraft_ui_egui::os_window::app_id())
-                    .placement(Arc::new(Mutex::new(placement_store())))
+                    .placement(Arc::new(Mutex::new(placement)))
                     .frame(decision);
                 let spec = match start_pen(&winit_window) {
                     Some(pen) => spec.pen(pen),
@@ -798,7 +839,7 @@ fn main() -> std::process::ExitCode {
                 };
                 let (files, file_panels) = file_service(wake, folders);
                 let files = Arc::new(files);
-                craft::host::Host::builder(AppInfo {
+                let host = craft::host::Host::builder(AppInfo {
                     id: vectorcraft_ui_egui::os_window::SETTINGS_APP_ID,
                     name: vectorcraft_ui_egui::os_window::name(),
                     version: vectorcraft_ui_egui::os_window::version(),
@@ -806,7 +847,8 @@ fn main() -> std::process::ExitCode {
                 .i18n(vectorcraft_ui_egui::i18n::shared())
                 .settings(Arc::new(settings.clone()))
                 .files(files.clone())
-                .install(ctx);
+                .build();
+                host.clone().install(ctx);
                 let mut session = Session::new();
                 // The profiles loaded before come back before the preferences name any of them.
                 prefs_dir::attach_profile_store(&mut session);
@@ -831,6 +873,7 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_proof_setups(&mut session);
                 prefs_dir::attach_script_data(&mut session);
                 let mut app = VectorcraftApp::new(session, services(winit_window.clone()));
+                app.host = Arc::new(host);
                 app.adopt_context(&cc.egui_ctx);
                 // A nightly is updated by the Launcher: it never checks for a stable release, which
                 // would install this program's own updater over the nightly build.
