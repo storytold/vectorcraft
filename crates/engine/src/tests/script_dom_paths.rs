@@ -1480,6 +1480,34 @@ fn assigning_guides_refuses_paths_that_cannot_be_selected() {
     assert_eq!((is_guide(&s, a), undo_steps(&s)), (true, steps), "the guide stays a guide");
 }
 
+#[test]
+fn path_changes_refuse_paths_on_a_locked_artboard() {
+    let (mut s, a, _) = doc();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let (before, steps) = (art(&s), undo_steps(&s));
+    // Points (waiting and written at once), paint, stroke and a transform.
+    for change in [
+        "p.closed = false;",
+        "p.pathPoints[0].anchor = [1, 2];",
+        "p.setEntirePath([[0, 0], [10, 10]]);",
+        "p.filled = false;",
+        "p.strokeWidth = 7;",
+        "p.translate(5, 5);",
+    ] {
+        let e = failure(&mut s, &format!("var p = app.activeDocument.pathItems[0]; {change}"));
+        assert!(e.contains(&format!("Cannot edit PathItem {}: it is on a locked artboard", a.0)), "{change}: {e}");
+    }
+    let e = failure(&mut s, "app.activeDocument.pathItems.removeAll();");
+    assert!(e.contains("cannot delete objects on a locked artboard"), "{e}");
+    assert_eq!((art(&s), undo_steps(&s)), (before.clone(), steps));
+    // A value the path has changes nothing and does not throw, and the path changes once the
+    // artboard is unlocked.
+    log(&mut s, "app.activeDocument.pathItems[0].closed = true;");
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": false})).unwrap();
+    log(&mut s, "app.activeDocument.pathItems[0].strokeWidth = 7;");
+    assert_ne!(art(&s), before);
+}
+
 fn is_guide(s: &Session, id: NodeId) -> bool {
     matches!(node(s, id).kind, NodeKind::Path { guide: true, .. })
 }
