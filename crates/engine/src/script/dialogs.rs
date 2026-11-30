@@ -168,6 +168,31 @@ fn in_range(c: &Color) -> bool {
     }
 }
 
+/// The color of a `colorPicker` answer, each component in its range ([`in_range`]). A color key
+/// such as `"rgb 300 0 0"` is checked as written, since reading it as a key puts its components
+/// into their ranges.
+fn answer_color(v: &Value) -> Option<Color> {
+    if let Value::String(s) = v
+        && Color::from_hex(s).is_none()
+    {
+        let mut it = s.split_whitespace();
+        let model = it.next()?.to_ascii_lowercase();
+        // Parsed as f64, so that a value just past a limit is not rounded onto it.
+        let n: Vec<f64> = it.map(|t| t.parse::<f64>().ok().filter(|x| x.is_finite())).collect::<Option<_>>()?;
+        let within = |v: &[f64], lo: f64, hi: f64| v.iter().all(|x| (lo..=hi).contains(x));
+        let written_in_range = match (model.as_str(), n.as_slice()) {
+            ("rgb", [_, _, _]) => within(&n, 0.0, 255.0),
+            ("cmyk", [_, _, _, _]) | ("gray", [_]) => within(&n, 0.0, 100.0),
+            ("lab", [l, a, b]) => within(&[*l], 0.0, 100.0) && within(&[*a, *b], -128.0, 128.0),
+            _ => return None,
+        };
+        if !written_in_range {
+            return None;
+        }
+    }
+    crate::cmd::color_value(v).filter(in_range)
+}
+
 /// `text` as a dialog shows it. With `lines`, a line feed, a carriage return or the two together
 /// is a line break; every other control character, and with `lines` false every line break too,
 /// shows as its Unicode Control Picture, as the Script Console shows it.
@@ -242,7 +267,7 @@ fn known_answer(o: &Map<String, Value>) -> Result<DialogAnswer, &'static str> {
         (Some("prompt"), Value::String(_)) => Err("is longer than 16 KiB"),
         (Some("prompt"), _) => Err("is a prompt's answer, whose `value` must be a string or null"),
         (Some("colorPicker"), Value::Null) => Ok(DialogAnswer::ColorPicker(None)),
-        (Some("colorPicker"), v) => match crate::cmd::color_value(v).filter(in_range) {
+        (Some("colorPicker"), v) => match answer_color(v) {
             Some(c) => Ok(DialogAnswer::ColorPicker(Some(c))),
             None => Err("is a color picker's answer, whose `value` must be a color or null"),
         },

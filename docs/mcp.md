@@ -3136,7 +3136,8 @@ through `$`:
   `selectedPathPoints` lists the points that read `ANCHORPOINT`, in the order of `pathPoints`. `new RGBColor()` (0 to
   255), `new CMYKColor()` (0 to 100), `new GrayColor()` (0 to 100, 0 black and 100 white, as
   https://ai-scripting.docsforadobe.dev/jsobjref/GrayColor/ gives it; a gray within about 1e-14 % of white reads as
-  100, so assigning it back makes it white), `new LabColor()` and `new NoColor()`
+  100; assigning it to a fill or stroke whose gray also reads as 100 leaves that paint as it is, and assigning it
+  to any other paint gives white), `new LabColor()` and `new NoColor()`
   (https://ai-scripting.docsforadobe.dev/jsobjref/NoColor/) make plain color objects; assigning a `NoColor` removes
   the fill or stroke. The enumerations `PointType`, `PathPointSelection`, `StrokeCap`, `StrokeJoin`, `PolarityValues`
   and `Transformation` hold strings such as `"StrokeCap.ROUNDENDCAP"`.
@@ -3726,7 +3727,7 @@ given, whatever Only Web Colors was left at in another picker. OK with the color
 script gave. The picker shows no preview on the selection and has no Stop button: the status bar's Stop and quitting
 end the run as they do at the other dialogs, and close the picker. A run with nobody to ask takes `{kind:
 "colorPicker", value: color}` from `answers`, with the color in any form `paint.setFill` takes, each component in its
-range, or `{kind: "colorPicker", value: null}` for Cancel. In the app, the picker's dialog key is `script`, and
+range (a color key such as `"rgb 300 0 0"` is refused, not clamped), or `{kind: "colorPicker", value: null}` for Cancel. In the app, the picker's dialog key is `script`, and
 `ui.dialog.set` and `ui.dialog.confirm` answer it as they answer any Color Picker.
 
 ```sh

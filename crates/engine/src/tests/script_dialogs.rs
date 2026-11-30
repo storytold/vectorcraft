@@ -372,9 +372,22 @@ fn the_color_picker_refuses_what_is_not_a_solid_color() {
     let r = headless(&mut s, source, json!([])).unwrap();
     assert_eq!(r["log"], json!(["TypeError,TypeError,TypeError,TypeError,RangeError"]), "{r}");
     assert_eq!(r["dialogCount"], 0, "no picker opened");
-    for bad in [json!("not a color"), json!([255, 0, 0]), json!({"model": "lab", "l": 120, "a": 0, "b": 0}), json!(true)] {
+    for bad in [
+        json!("not a color"),
+        json!([255, 0, 0]),
+        json!({"model": "lab", "l": 120, "a": 0, "b": 0}),
+        json!(true),
+        json!("rgb 300 0 0"),
+        json!("cmyk 0 0 0 101"),
+        json!("gray -1"),
+        json!("lab 50 200 0"),
+        json!("rgb 255.000001 0 0"),
+    ] {
         let e = headless(&mut s, PICK_RED, answers(&[json!({"kind": "colorPicker", "value": bad})])).unwrap_err().to_string();
         assert!(e.contains("color picker's answer"), "{bad}: {e}");
+    }
+    for good in [json!("rgb 255 0 0"), json!("cmyk 0 100 100 0"), json!("gray 100"), json!("lab 50 -128 128")] {
+        assert!(headless(&mut s, PICK_RED, answers(&[json!({"kind": "colorPicker", "value": good})])).is_ok(), "{good}");
     }
 }
 
