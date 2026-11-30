@@ -1251,13 +1251,17 @@ mod tests {
         let mut app = windowed();
         app.session.load_plugins_in_background(true);
         app.session.attach_plugin_store(dir.clone());
+        let command = format!("plugin.{id}.look");
         let loading = app.session.plugins_loading();
-        let opened = app.run("ui.paramDialog", json!({"command": format!("plugin.{id}.look"), "params": {}}));
-        let shown = app.command_dialog.open.is_some();
+        let before = vectorcraft_engine::find_command(&command).is_some();
+        let opened = app.run("ui.paramDialog", json!({"command": command, "params": {}}));
+        let (after, shown) = (vectorcraft_engine::find_command(&command).is_some(), app.command_dialog.open.is_some());
         vectorcraft_plugins::registry::remove(id);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(loading, "the store loads in the background");
+        assert!(!before, "the plug-in's command is not registered while it loads");
         opened.unwrap();
+        assert!(after, "the plug-in installed before the dialog opened");
         assert!(shown, "the plug-in's dialog opens");
     }
 
