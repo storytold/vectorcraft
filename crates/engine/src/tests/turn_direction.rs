@@ -13,7 +13,9 @@ const NOT_A_TURN: &[(&str, &str, &str)] = &[
     ("addon.shapes.box3d", "angleY", "a tilt out of the page: the description says which side turns away"),
     ("addon.shapes.configure", "angleX", "a tilt out of the page: the description says which side turns away"),
     ("addon.shapes.configure", "angleY", "a tilt out of the page: the description says which side turns away"),
+    ("object.blend.spine.reshapeSegment", "keepAngles", "a switch: the handles keep their directions"),
     ("object.path.simplify", "cornerAngle", "the angle a corner's sides meet at"),
+    ("path.reshapeSegment", "keepAngles", "a switch: the handles keep their directions"),
     ("perspective.grid.define", "angle", "the viewing angle, 0 to 90°"),
 ];
 
