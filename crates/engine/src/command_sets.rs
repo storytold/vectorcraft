@@ -122,8 +122,8 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
 /// Does command `id`, run on its own, first apply the edit the active tool is computing on
 /// another thread and the input held for it ([`Session::finish_tool_edit`])? Every command that
 /// can edit, select, save or give a document a new revision does; queries that only read do not
-/// (`commands_that_do_not_wait_for_a_tool_edit_change_no_document` in the command sweep checks
-/// them). A frontend that adds params from
+/// (`every_command_with_junk_params` and `commands_that_do_not_wait_for_a_tool_edit_change_no_document`
+/// in the command sweep check them). A frontend that adds params from
 /// its own state (the active artboard) applies them first itself.
 pub fn waits_for_tool_edit(id: &str) -> bool {
     find_command(id).is_some_and(|spec| spec.journal || WAIT_FOR_TOOL_EDIT.contains(&id))
