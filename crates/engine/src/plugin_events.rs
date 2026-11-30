@@ -25,7 +25,7 @@
 //!   until the session ends, or until another module is installed under its id.
 //! - When no installed plug-in reacts to events, a check returns before comparing anything.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -95,6 +95,7 @@ impl Pending {
     }
 
     /// The reasons of a `layer.changed` that `r` is given.
+    #[cfg(test)]
     fn reasons_for(&self, r: &Recipient) -> &[&'static str] {
         self.to.iter().find(|(x, _)| x == r).map_or(&[], |(_, reasons)| reasons.as_slice())
     }
@@ -444,7 +445,7 @@ impl Session {
                 continue;
             }
             let mut served = 0;
-            for (i, (r, _)) in p.to.iter().enumerate() {
+            for (i, (r, reasons)) in p.to.iter().enumerate() {
                 let Some(plugin) = subs.get(r).filter(|s| s.manifest().reacts_to(p.event)) else {
                     served = i + 1;
                     continue;
@@ -456,7 +457,7 @@ impl Session {
                 if budget == 0 {
                     break;
                 }
-                self.run_handler(plugin, &p);
+                self.run_handler(plugin, &p, reasons);
                 served = i + 1;
                 budget -= 1;
                 if self.plugin_event_frames {
@@ -485,8 +486,9 @@ impl Session {
     }
 
     /// The JSON event `p` as plug-in `plugin` is given it: the selected object ids of a
-    /// `selection.changed` only with `doc.read`.
-    fn event_json(&self, plugin: &Plugin, p: &Pending) -> Value {
+    /// `selection.changed` only with `doc.read`, and `reasons`, the reasons of a `layer.changed`
+    /// it was given.
+    fn event_json(&self, plugin: &Plugin, p: &Pending, reasons: &[&'static str]) -> Value {
         let mut v = json!({ "type": p.event.name(), "document": p.document });
         let Some(st) = self.docs.iter().find(|d| d.uid == p.document) else { return v };
         match p.event {
@@ -502,17 +504,18 @@ impl Session {
             }
             Event::LayerChanged => {
                 v["layer"] = json!(st.active_layer.map(|l| l.0));
-                v["reasons"] = json!(p.reasons_for(&recipient(plugin)));
+                v["reasons"] = json!(reasons);
             }
             Event::DocumentOpened | Event::DocumentSaved => {}
         }
         v
     }
 
-    /// Calls `plugin`'s handler with event `p` and records what it wrote and whether it failed.
-    fn run_handler(&mut self, plugin: &Arc<Plugin>, p: &Pending) {
+    /// Calls `plugin`'s handler with event `p`, given `reasons`, and records what it wrote and
+    /// whether it failed.
+    fn run_handler(&mut self, plugin: &Arc<Plugin>, p: &Pending, reasons: &[&'static str]) {
         let event = p.event.name();
-        let text = serde_json::to_vec(&self.event_json(plugin, p)).unwrap_or_default();
+        let text = serde_json::to_vec(&self.event_json(plugin, p, reasons)).unwrap_or_default();
         let m = plugin.manifest();
         let may = m.permissions();
         let (r, report) = if may.contains(&Permission::Commands) && !m.command_allowlist.is_empty() {
@@ -587,10 +590,30 @@ impl Session {
         }
     }
 
-    pub(crate) fn plugin_events_batch_settled(&mut self) {
-        if !self.plugin_events.dispatching && self.batch_stash.is_none() {
-            self.check_plugin_events(true);
+    /// Before a batch's steps run: checks the documents when the batch settled an interaction
+    /// (`settled`), or when the installed plug-ins differ from the last check's, so that a plug-in
+    /// installed since then is given the batch's changes. Otherwise the last check stays the
+    /// baseline.
+    pub(crate) fn plugin_events_batch_settled(&mut self, settled: bool) {
+        if self.plugin_events.dispatching || self.batch_stash.is_some() || self.script_in_run {
+            return;
         }
+        if !settled {
+            let installed: Vec<Recipient> = self.plugin_events.subscribers().iter().map(|p| recipient(p)).collect();
+            if installed == self.plugin_events.seen_by {
+                // Events for plug-ins removed, or for documents closed, since then still leave the
+                // queue first.
+                let set: HashSet<&Recipient> = installed.iter().collect();
+                let docs = &self.docs;
+                self.plugin_events.pending.retain_mut(|p| {
+                    p.to.retain(|(r, _)| set.contains(r));
+                    !p.to.is_empty() && (p.event.outlives_document() || docs.iter().any(|d| d.uid == p.document))
+                });
+                self.plugin_events.seen.retain(|s| docs.iter().any(|d| d.uid == s.uid));
+                return;
+            }
+        }
+        self.check_plugin_events(true);
     }
 
     /// Records the settled document state after an interaction ends, including subscribers

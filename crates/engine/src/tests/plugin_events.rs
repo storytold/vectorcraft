@@ -339,6 +339,46 @@ fn a_subscriber_loaded_during_a_drag_receives_the_batch_changes() {
     }
 }
 
+/// A batch with no interaction to settle keeps the last check's state: a selection it puts back
+/// as it was is not a change.
+#[test]
+fn a_batch_without_an_interaction_keeps_the_event_baseline() {
+    let id = "test.events.batch_no_interaction";
+    let mut s = local_session();
+    s.plugin_event_frames = true;
+    rect(&mut s, 10.0);
+    run(&mut s, "select.none", json!({}));
+    subscribe(&mut s, id, r#"["selection.changed"]"#, tpl::LOG_EVENT);
+    s.deliver_plugin_events();
+    given(&mut s, id);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "command.batch", json!({"commands": [{"command": "select.none", "params": {}}]}));
+    s.deliver_plugin_events();
+    assert!(given(&mut s, id).is_empty(), "the selection is as it was at the last delivery");
+}
+
+/// A plug-in installed since the last check, without this session hearing of it, is given the
+/// changes of a batch that settles no interaction.
+#[test]
+fn a_batch_gives_its_changes_to_a_plugin_installed_since_the_last_check() {
+    let id = "test.events.batch_new_subscriber";
+    let mut s = local_session();
+    s.plugin_event_frames = true;
+    subscribe(&mut s, "test.events.batch_earlier", r#"["selection.changed"]"#, tpl::LOG_EVENT);
+    s.deliver_plugin_events();
+    s.take_plugin_event_notices();
+    let manifest =
+        format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["progress","events"],"events":["layer.changed"]}}"#);
+    let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
+    let plugin = vectorcraft_plugins::Plugin::load(&wasm, vectorcraft_plugins::Limits::default()).unwrap();
+    s.plugin_events.test_subscribers.as_mut().unwrap().push(std::sync::Arc::new(plugin));
+    run(&mut s, "command.batch", json!({"commands": [{"command": "layer.new", "params": {"name": "Batch layer"}}]}));
+    s.deliver_plugin_events();
+    let got = given(&mut s, id);
+    assert_eq!(types(&got), ["layer.changed"]);
+    assert!(got[0]["reasons"].as_array().unwrap().contains(&json!("added")));
+}
+
 #[test]
 fn script_batches_compare_layers_only_after_the_script_commits() {
     let id = "test.events.script_batch_layers";
