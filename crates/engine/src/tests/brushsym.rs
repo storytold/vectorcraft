@@ -913,6 +913,77 @@ fn brush_options_rename_duplicate_and_delete_update_strokes() {
     assert!(s.execute("brush.delete", &json!({"name": "5 pt. Round"})).is_err());
 }
 
+/// `brush.options` that leaves the brush as it is changes neither the document nor its revision,
+/// and records no undo step, whether the library is stored or still the defaults.
+#[test]
+fn brush_options_that_change_nothing_record_no_undo_step() {
+    let mut s = session();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let before = state(&s);
+    s.execute("brush.options", &json!({"name": "Arrow", "params": {}})).unwrap();
+    assert_eq!(state(&s), before, "unchanged options of a default library change nothing");
+    s.execute("brush.options", &json!({"name": "Arrow", "params": {"width": 110.25}})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "a changed option is one undo step");
+    let before = state(&s);
+    for p in [
+        json!({"name": "Arrow"}),
+        json!({"name": "Arrow", "params": {}}),
+        json!({"name": "Arrow", "params": {"width": 110.25}}),
+        json!({"name": "Arrow", "newName": " Arrow "}),
+        json!({"name": "Arrow", "newName": ""}),
+    ] {
+        assert_eq!(s.execute("brush.options", &p).unwrap()["name"], "Arrow");
+        assert_eq!(state(&s), before, "{p} changes nothing");
+    }
+    s.execute("brush.options", &json!({"name": "Arrow", "newName": "Arrow 2"})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "a rename is one undo step");
+}
+
+/// `brush.apply` of the brush that the strokes and the current brush already have changes neither
+/// the document nor its revision, and records no undo step.
+#[test]
+fn brush_apply_that_changes_nothing_records_no_undo_step() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let before = state(&s);
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1);
+    let before = state(&s);
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    assert_eq!(state(&s), before, "applying the brush again changes nothing");
+    s.execute("brush.setCurrent", &json!({"name": "Arrow"})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "making the brush current again is one undo step");
+    assert_eq!(s.execute("brush.list", &json!({})).unwrap()["current"], "Charcoal");
+    let b = rect(&mut s, 80.0, 10.0, 50.0, 50.0);
+    let steps = undo_steps(&s);
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0, b.0]})).unwrap();
+    assert_eq!((brush_of(&s, a).as_deref(), brush_of(&s, b).as_deref()), (Some("Charcoal"), Some("Charcoal")));
+    assert_eq!(undo_steps(&s), steps + 1, "a new stroke to paint is one undo step");
+}
+
+/// Applying the current brush again to a stroke with settings of its own clears them as one undo step.
+#[test]
+fn brush_apply_clears_object_options_as_one_undo_step() {
+    let mut s = session();
+    let a = line(&mut s);
+    select(&mut s, &[a]);
+    s.execute("brush.apply", &json!({"name": "Arrow"})).unwrap();
+    s.execute("brush.objectOptions", &json!({"params": {"width": 50}})).unwrap();
+    assert_eq!(own_options(&s, a), json!({"width": 50.0}));
+    let steps = undo_steps(&s);
+    s.execute("brush.apply", &json!({"name": "Arrow"})).unwrap();
+    assert_eq!(own_options(&s, a), json!({}), "applying the brush clears the stroke's own settings");
+    assert_eq!(undo_steps(&s), steps + 1, "clearing the settings is one undo step");
+}
+
 /// A document whose brushes repeat a name opens with the later brush numbered: strokes of the name
 /// keep the first brush, and renaming or deleting one brush leaves the other and its strokes alone.
 #[test]

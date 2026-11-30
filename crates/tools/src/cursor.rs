@@ -17,6 +17,8 @@ pub enum Cursor {
     GroupSelection,
     /// Alt-dragging a copy with the Selection or Direct Selection tool: a double arrowhead.
     SelectionCopy,
+    /// The Selection arrow over movable artwork.
+    SelectionMove,
     Move,
     Crosshair,
     ResizeH,
