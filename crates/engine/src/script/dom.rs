@@ -100,6 +100,7 @@ use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 mod clipboard;
 mod matrix;
 pub mod preferences;
+mod save_open;
 mod tags;
 mod text;
 mod variables;
@@ -209,6 +210,8 @@ pub(super) struct State {
     editing: Cell<Option<Item>>,
     locked: RefCell<Vec<LockedList>>,
     saving: Cell<bool>,
+    /// `app.userInteractionLevel` ([`save_open`]).
+    save_options: save_open::State,
     text: text::TextState,
     presets: RefCell<Vec<Vec<(String, Data)>>>,
     preset_bytes: Cell<u64>,
@@ -2919,7 +2922,7 @@ const ENUMS: &[(&str, &[&str])] = &[
 /// holds.
 pub(super) fn install(realm: &mut Realm, link: &Link) -> std::result::Result<(), RunError> {
     text::install_enums(realm)?;
-    for (name, members) in ENUMS {
+    for (name, members) in ENUMS.iter().chain(save_open::ENUMS) {
         let items = members.iter().map(|m| (m.to_string(), HostItem::Value(text(format!("{name}.{m}"))))).collect();
         realm.define_host_object(name, items)?;
     }
@@ -2960,6 +2963,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     application.extend(preferences::app_members());
     application.extend(matrix::app_members(l));
     application.extend(clipboard::app_members(l));
+    application.extend(save_open::application_members(l));
     application.extend(super::actions::app_members(l));
     let preset = {
         let l = link.clone();
@@ -3038,9 +3042,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     document.extend(defaults::document_members(l));
     document.extend(text::styles::doc_members(l));
-    document.extend(
-        ["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer", "saveAs", "close"].into_iter().map(|m| later(l, "Document", m)),
-    );
+    document.extend(["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer"].into_iter().map(|m| later(l, "Document", m)));
+    document.extend(save_open::document_members(l));
     document.extend(variables::document_members(l));
     document.push(("tags".into(), get(l, tags::doc_tags), MemberInfo { collection: true, ..typed("Tags") }));
     classes.push(class("Document", None, document, None));
@@ -3151,6 +3154,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     classes.extend(colors::classes(l));
     classes.extend(text::classes(l));
     classes.extend(variables::classes(l));
+    classes.extend(save_open::classes(l));
     classes.push(class(
         "Layer",
         None,
