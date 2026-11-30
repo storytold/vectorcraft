@@ -245,8 +245,9 @@ pub struct Structure {
     /// The data's symbols are at their own size, whatever its scale: VectorCraft wrote it (its
     /// `%%Creator` is [`crate::ai_editing::CREATOR_TEXT`]).
     pub symbols_own_size: bool,
-    /// The objects by their XML id (`AI10_ArtUID`), a text object by its slot's id: `None` for an
-    /// id two objects have.
+    /// The objects by their XML id (`AI10_ArtUID`), a text object by its slot's id, and the slot of
+    /// a story's first frame by the story's XML id (`AI11_StoryUID`): `None` for an id two objects
+    /// have.
     pub xml_ids: HashMap<String, Option<NodeId>>,
     /// The objects the variable library binds to its variables, by their XML ids: the importer
     /// binds those it keeps.
