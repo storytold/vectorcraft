@@ -421,6 +421,9 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     let lit: Vec<String> = highlighted(&st.doc, &base).into_iter().map(str::to_string).collect();
     let doc = Arc::clone(&st.doc);
     let start = dnd::DragStart::of(st);
+    // The row menu, the drop rules and the drag payload read the document, its reverts and the drag start alone, so
+    // the browser's rows replay while this version holds.
+    let host = start.version(st.revision);
     let document = st.uid;
     let reverts = st.reverts;
     let foot = Footer::of(app, &model, held);
@@ -448,6 +451,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .row_items(|key| row_items(shown_app, key))
                 .takes_drop::<PanelDrag>(DropPlace::Between, |drag, _| dnd::accepts(drag, document, reverts))
                 .takes_drop::<PanelDrag>(DropPlace::Onto, |drag, _| dnd::accepts(drag, document, reverts))
+                .host_version(host)
                 .select(SelectMode::Multi)
                 .search(search)
                 .reveal(focus.clone().map(SwatchKey::Swatch))
