@@ -758,8 +758,8 @@ out, perspective). No Adobe software, assets, presets or bevel shapes were used.
   **ray-traced rendering** are not built: shading uses directional lights, in the paint of the fill or stroke the
   solid is built for ([Fills and strokes](#fills-and-strokes)), with the base material's Roughness and Metallic
   ([Material properties](#material-properties)), and only the first light casts a shadow ([Shadows](#shadows)).
-  Graphics map onto planar faces, Extrude & Bevel's side as one surface unrolled flat, Revolve's side and
-  Inflate's puffed front and back ([Graphics](#graphics)).
+  Graphics map onto planar faces, Extrude & Bevel's side as one surface unrolled flat, and Revolve's side and
+  Inflate's puffed front and back only ([Graphics](#graphics)).
 - The bevel shapes and their names are our own. Custom bevels come from VectorCraft's own bevels file
   ([Custom bevels](#custom-bevels)) and are cut into straight lines.
 - Visibility is a painter's algorithm: faces of a closed solid turned away are left out, and the rest are drawn
@@ -812,7 +812,7 @@ out, perspective). No Adobe software, assets, presets or bevel shapes were used.
   draws the shading over it as overprinting black, without the highlight. The shading is on the black plate in
   Separations Preview and PDF output. Their Rotation tab has the track cube
   ([Track cube](#track-cube)). Extrude & Bevel (Classic) and Revolve (Classic) take Map Art
-  ([Map Art](#map-art)). Turntable and 3D export are separate, unbuilt items.
+  ([Map Art](#map-art)). Turntable is a separate, unbuilt item.
 
 Release measurements and a repeatable CLI scene are in [3D lighting performance](3d-lighting-performance.md).
 
