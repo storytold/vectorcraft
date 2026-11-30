@@ -604,6 +604,7 @@ pub struct SaveJob {
     stamped: Option<i64>,
     /// The artboards also saved to files of their own (`separateArtboards`).
     boards: Vec<usize>,
+    redact_paths: bool,
 }
 
 /// Writes the file at a path with what the filler it is given writes into it
@@ -965,7 +966,7 @@ fn job_for_stamped(s: &Session, st: &DocState, plan: SavePlan, stamped: Option<i
     };
     super::check_linked_scripts(cmd, plan.format.id, st, &checked)?;
     super::access::check_native_images(cmd, plan.format.id, &st.doc, crate::cmd::links::LinkBase::of(st), &checked)?;
-    Ok(SaveJob { plan, doc, params, snapshot, source: st.doc.clone(), stamped, boards })
+    Ok(SaveJob { plan, doc, params, snapshot, source: st.doc.clone(), stamped, boards, redact_paths: false })
 }
 
 impl SaveJob {
@@ -1072,14 +1073,18 @@ impl SaveJob {
         if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>()) {
             return Ok(stopped);
         }
-        // Every path is checked before the first file is written.
+        // Every path is checked against the file access in force, and as a write target, before
+        // the first file is written. A refused file is not handed to `write`, so a writer that does
+        // not check the file access writes none of the files; the error is the file access's own
+        // refusal, as the writers that check it give.
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
+            let named = |e, p: &str| if self.redact_paths { super::access::naming_in_error(e, p) } else { e };
             for (p, _) in &files {
-                super::may_write(p).map_err(|e| if plan.path_given { e } else { super::access::naming_in_error(e, p) })?;
+                super::may_write(p).map_err(|e| named(e, p))?;
             }
             for (p, _) in &files {
-                super::access::regular_write_target(p).map_err(|e| if plan.path_given { e } else { super::access::naming_in_error(e, p) })?;
+                super::access::regular_write_target(p).map_err(|e| named(e, p))?;
             }
             super::export_names::distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
         }
@@ -1243,9 +1248,10 @@ pub fn save_with(s: &mut Session, plan: SavePlan, write: impl FnMut(&str, &[u8])
 /// A save command: plan, then write with the file system (a native file as it is encoded).
 pub(crate) fn save(s: &mut Session, mode: SaveMode, p: &Value) -> Result<Value> {
     let plan = save_plan(s, mode, p)?;
-    let job = save_job(s, plan)?;
+    let mut job = save_job(s, plan)?;
     let uid = s.doc()?.uid;
     let given = job.plan.path_given;
+    job.redact_paths = !given;
     // Without a path, the files written are the document's own file and those beside it.
     let mut write = |path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
         super::write_save_file_with(path, fill).map_err(|e| if given { e } else { super::access::naming_in_error(e, path) })

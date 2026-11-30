@@ -272,12 +272,14 @@ pub(crate) enum Class {
     Xmp(Box<crate::xmp::Meta>),
     /// An object the `XMPFile` constructor made ([`crate::xmp_classes`]).
     XmpFile(Box<PropMap<Value>>),
-    File(Box<PropMap<Value>>),
     /// A module namespace object (ECMA-262 2015 section 9.4.6): its own properties are the
     /// module's exports, read live from the bindings they name.
     ModuleNamespace(Box<ModuleExports>),
     /// An object of a class a host defined ([`crate::host_classes`]).
     Host(crate::host_classes::HostObj),
+    /// A `File` or `Folder` ([`crate::file_classes`]): its path in the host's platform form and its
+    /// other native slots, which only the classes' own methods set.
+    FsEntry(Str, Box<PropMap<Value>>),
     /// A `UnitValue` object and its measurement ([`crate::unit_value`]).
     UnitValue(Box<crate::unit_value::Measure>),
     /// A promise (ECMA-262 11th edition, section 25.6) and its state.
@@ -582,13 +584,14 @@ impl Class {
             Class::XmlList(_) => "XMLList",
             Class::Namespace(_) => "Namespace",
             Class::QName { .. } => "QName",
-            Class::XmlFilter(_) | Class::Xmp(_) | Class::XmpFile(_) | Class::File(_) | Class::PromiseRecord(_) => "Object",
+            Class::XmlFilter(_) | Class::Xmp(_) | Class::XmpFile(_) | Class::PromiseRecord(_) => "Object",
             Class::Promise(_) => "Promise",
             Class::Math => "Math",
             Class::Json => "JSON",
             Class::Ordinary
             | Class::ForIn(_)
             | Class::Host(_)
+            | Class::FsEntry(..)
             | Class::Symbol(_)
             | Class::Iterator(_)
             | Class::IterRecord(_)
@@ -1235,7 +1238,15 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
             extra = VIEW_BYTES;
         }
         Class::Xmp(meta) => extra = meta.heap_bytes(),
-        Class::XmpFile(fields) | Class::File(fields) => {
+        Class::XmpFile(fields) => {
+            for (name, value) in fields.iter() {
+                strings.add_key(name);
+                mark_value(value, work, strings);
+            }
+            extra = std::mem::size_of::<PropMap<Value>>() + PROP_BYTES * fields.len();
+        }
+        Class::FsEntry(path, fields) => {
+            strings.add(path);
             for (name, value) in fields.iter() {
                 strings.add_key(name);
                 mark_value(value, work, strings);

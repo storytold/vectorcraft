@@ -114,8 +114,8 @@ const PDF_OVERPRINT: &[&str] = &["DISCARDPDFOVERPRINT", "PRESERVEPDFOVERPRINT"];
 const POSTSCRIPT_IMAGE_COMPRESSION: &[&str] = &["IMAGECOMPRESSIONNONE", "JPEG", "RLE"];
 const POSTSCRIPT_LEVEL: &[&str] = &["PSLEVEL1", "PSLEVEL2", "PSLEVEL3"];
 
-/// The enumerations these members use, as `dom`'s are made. `PDFOverprint` comes from
-/// [`super::save_open::ENUMS`].
+/// The enumerations these members use, as `dom`'s are made. `PDFOverprint` and `PageMarksTypes`
+/// come from [`super::save_open::ENUMS`].
 pub(super) const ENUMS: &[(&str, &[&str])] = &[
     ("PrintColorProfile", PRINT_COLOR_PROFILE),
     ("PrintColorIntent", PRINT_COLOR_INTENT),
@@ -127,7 +127,6 @@ pub(super) const ENUMS: &[(&str, &[&str])] = &[
     ("PrintingBounds", PRINTING_BOUNDS),
     ("PrintFontDownloadMode", PRINT_FONT_DOWNLOAD_MODE),
     ("FontSubstitutionPolicy", FONT_SUBSTITUTION_POLICY),
-    ("PageMarksTypes", PAGE_MARKS_TYPES),
     ("PostScriptImageCompressionType", POSTSCRIPT_IMAGE_COMPRESSION),
     ("PrinterPostScriptLevelEnum", POSTSCRIPT_LEVEL),
 ];

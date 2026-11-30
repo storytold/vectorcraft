@@ -103,7 +103,7 @@ pub(crate) fn install(interp: &mut Interp) -> JsResult<()> {
 /// The text of the localization object `id` for the current locale: the string value of the first
 /// of [`Localization::keys`] that the object has as its own data property. No getter runs.
 pub(crate) fn localized_text(interp: &mut Interp, id: ObjId) -> JsResult<Option<Value>> {
-    if !matches!(interp.object(id)?.class, Class::Ordinary | Class::File(_)) {
+    if !matches!(interp.object(id)?.class, Class::Ordinary | Class::FsEntry(..)) {
         return Ok(None);
     }
     for k in interp.localization.keys() {
@@ -293,13 +293,13 @@ impl Source {
                 Some(Err(*length))
             }
             Class::Array { .. } => return Err(interp.type_error(NOT_PLAIN_ARRAY)),
-            Class::Ordinary | Class::File(_) if has_symbols => {
+            Class::Ordinary | Class::FsEntry(..) if has_symbols => {
                 return Err(interp.type_error("toSource: an object with a Symbol property cannot be written as source"));
             }
-            Class::Ordinary | Class::File(_) if o.proto == Some(object_proto) && enumerable => {
+            Class::Ordinary | Class::FsEntry(..) if o.proto == Some(object_proto) && enumerable => {
                 Some(Ok(o.props.iter().map(|(k, p)| (k.clone(), p.clone())).collect::<Vec<_>>()))
             }
-            Class::Ordinary | Class::File(_) => return Err(interp.type_error(NOT_PLAIN_OBJECT)),
+            Class::Ordinary | Class::FsEntry(..) => return Err(interp.type_error(NOT_PLAIN_OBJECT)),
             _ => None,
         };
         let fixed = shape.as_ref().and(fixed_state(o));
@@ -471,9 +471,10 @@ mod tests {
         for file in [false, true] {
             let mut interp = Interp::new(crate::Options { es2015: true, ..crate::Options::default() }, crate::Limits::default());
             let class = if file {
+                let Value::String(path) = Value::str("native path") else { panic!("expected a string") };
                 let mut slots = PropMap::default();
-                slots.insert(key("__vcPath"), Value::str("native path"));
-                Class::File(Box::new(slots))
+                slots.insert(key("__vcError"), Value::str(""));
+                Class::FsEntry(path, Box::new(slots))
             } else {
                 Class::Ordinary
             };
