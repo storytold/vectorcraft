@@ -8575,8 +8575,8 @@ A path with only lone anchors selected, and every path with `wholePaths: true`, 
 {"name":"run_command","arguments":{"command":"object.path.simplify","params":{"auto":true}}}
 ```
 
-In the desktop app, Object › Path › Simplify opens a canvas popover (`ui.menuDialog {command: "object.path.simplify"}`)
-with a slider for `level` (0..100) at the Auto-Simplify level for the selection. The canvas previews the result.
+In the desktop app, unless retained settings select the Simplify dialog (see below), Object › Path › Simplify opens a
+canvas popover (`ui.menuDialog {command: "object.path.simplify"}`) with a slider for `level` (0..100) at the Auto-Simplify level for the selection. The canvas previews the result.
 Enter or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise; Escape restores the paths. `ui.inspect` does not list
 the popover as a dialog, and `ui.dialog.set`, `ui.dialog.confirm` and `ui.dialog.cancel` do not control it.
 `ui.simplifyAuto` moves the open slider back to the Auto-Simplify level, and `ui.simplifyMoreOptions`
