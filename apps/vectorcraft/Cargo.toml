@@ -22,6 +22,7 @@ vectorcraft-text = { workspace = true }
 # frame policy and placement store (so VectorCraft matches the rest on Linux, see #217), printing and
 # the update client.
 craft = { workspace = true, features = ["ui", "ui-app", "settings", "automation", "platform", "window", "dialogs", "print", "update"] }
+craft-nightly = { workspace = true }
 eframe = { workspace = true, features = ["clipboard", "default_fonts", "wayland", "x11"] }
 egui = { workspace = true }
 egui_extras = { workspace = true }
@@ -129,5 +130,3 @@ winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
-# Bound socket buffers in real loopback transport deadline regressions.
-socket2 = { workspace = true }

@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft::behavior::{Axis, EditEvent, IconId, keyed};
+use craft::behavior::{Axis, EditEvent, EditPolicy, IconId, keyed};
 use craft::host::PickRequest;
 use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
@@ -205,6 +205,9 @@ impl Membership {
 
     /// The item of this library that `drag` holds, or what it would add. `library.add` reads object IDs in the current document.
     fn grabbed(&self, drag: &PanelDrag) -> Option<Grab> {
+        if drag.stale_rows(self.active_document) {
+            return None;
+        }
         let library = &self.library;
         match drag {
             PanelDrag::Paint { library: Some((l, item)), .. } if l == library => Some(Grab::Item(ItemKind::Color, item.clone())),
@@ -843,7 +846,7 @@ fn header(ui: &mut Ui, libraries: &Libraries, current: &str, list_view: &mut boo
     ];
     let mut picked = current.to_string();
     Row::new().fill_width().show(ui, |ui, _| {
-        Select::new(tl!("Library"), Bind::bound(&mut picked), &names).sizing(Sizing::FillWidth).show(ui);
+        Select::new(tl!("Library"), Bind::bound(&mut picked).policy(EditPolicy::OnCommit), &names).sizing(Sizing::FillWidth).show(ui);
         Segmented::new(tl!("View"), Bind::bound(&mut *list_view), &views).show(ui);
     });
     if picked != current {

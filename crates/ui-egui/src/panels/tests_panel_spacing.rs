@@ -34,6 +34,40 @@ fn document_info_values_end_at_one_edge() {
 }
 
 #[test]
+fn a_long_document_info_value_wraps_inside_a_narrow_panel() {
+    let name = "A document name long enough to run past a narrow panel";
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+    run(&mut app, "file.new", json!({"width": 200, "height": 200, "name": name}));
+    let mut panel = Panel::new(app, doc_info::show);
+    let width = 160.0;
+    panel.room(egui::vec2(width, ROOM.y));
+    panel.frame();
+    panel.frame();
+    let texts = panel.texts();
+    let runs: Vec<Rect> = texts.iter().filter(|(t, _)| t.starts_with("A document")).map(|(_, r)| *r).collect();
+    assert!(!runs.is_empty(), "no run of the name in {texts:?}");
+    for r in &runs {
+        assert!(r.right() <= width + 0.5, "the name ends at {}, past the panel's {width}: {texts:?}", r.right());
+    }
+}
+
+#[test]
+fn a_document_info_value_that_does_not_fit_beside_its_label_moves_under_it() {
+    let name = "A document name long enough to run past a narrow panel";
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+    run(&mut app, "file.new", json!({"width": 200, "height": 200, "name": name}));
+    let mut panel = Panel::new(app, doc_info::show);
+    panel.room(egui::vec2(160.0, ROOM.y));
+    panel.frame();
+    panel.frame();
+    let label = one(&panel, "Name");
+    let value = run_starting(&panel, "A document");
+    assert!(value.top() >= label.bottom() - 0.5, "the value {value:?} stands beside its label {label:?}, not under it");
+    // A row that wraps starts each line at the start edge.
+    assert!((value.left() - label.left()).abs() < 1.0, "the value {value:?} does not start under its label {label:?}");
+}
+
+#[test]
 fn info_paints_stand_a_section_apart_from_the_numbers() {
     let mut app = app_with_rect();
     run(&mut app, "shape.rectangle", json!({"x": 150, "y": 60, "width": 80, "height": 50}));

@@ -347,3 +347,26 @@ fn direct_selection_cut_timing() {
         println!("median {}: cpu {:?}, wall {:?}", ["one at a time", "Cut"][k], median(cpu), median(wall));
     }
 }
+
+/// The selected roots are found once for a document version and its selected objects, however many enabled checks
+/// read them, and found again after the selection changes, after an edit, and for another selection.
+#[test]
+fn selected_roots_are_found_once_for_each_document_and_selection() {
+    let mut s = session(30, square);
+    let all = selected_roots(&s).unwrap();
+    assert_eq!(all.len(), 30);
+    let before = roots_found();
+    for _ in 0..20 {
+        assert_eq!(selected_roots(&s).unwrap(), all);
+    }
+    assert_eq!(roots_found() - before, 0, "reading the same selection again finds nothing");
+    s.execute("select.set", &json!({"ids": [all[3].0, all[7].0]})).unwrap();
+    assert_eq!(selected_roots(&s).unwrap(), vec![all[3], all[7]]);
+    assert_eq!(roots_found() - before, 1, "a new selection is found once");
+    s.execute("object.group", &json!({})).unwrap();
+    let grouped = selected_roots(&s).unwrap();
+    assert_eq!(grouped.len(), 1, "the group is the one root: {grouped:?}");
+    assert_ne!(grouped, vec![all[3], all[7]]);
+    selected_roots(&s).unwrap();
+    assert_eq!(roots_found() - before, 2, "an edit finds the roots once again");
+}
