@@ -114,8 +114,8 @@ const MIN_SIZE: [f32; 2] = [800.0, 500.0];
 
 /// Apply the saved main-window placement before the first frame. On a first launch the
 /// framework maximizes the window when its default size would not fit the current screen.
-fn restore_main_window(window: &winit::window::Window, store: &Store, wayland: bool) {
-    use craft::behavior::placement::{Defaults, place};
+fn restore_main_window(window: &winit::window::Window, store: &Store, legacy: Option<vectorcraft_ui_egui::state::LegacyWindow>, wayland: bool) {
+    use craft::behavior::placement::{Defaults, Placement, place};
     use craft::behavior::{Monitor, MonitorKey};
     use winit::dpi::{LogicalSize, PhysicalPosition};
 
@@ -131,7 +131,14 @@ fn restore_main_window(window: &winit::window::Window, store: &Store, wayland: b
         .collect();
     let home = window.current_monitor().or_else(|| window.primary_monitor()).and_then(|monitor| handles.iter().position(|m| *m == monitor));
     let defaults = Defaults::new(DEFAULT_SIZE, MIN_SIZE).with_no_position(wayland);
-    let placement = place(store.get(craft::window::restore::MAIN).as_ref(), &monitors, home, &defaults);
+    let saved = store.get(craft::window::restore::MAIN).or_else(|| {
+        let old = legacy?;
+        let mut placement = Placement::new(old.size, window.scale_factor() as f32);
+        placement.position_px = old.pos;
+        placement.maximized = old.maximized;
+        placement.repaired()
+    });
+    let placement = place(saved.as_ref(), &monitors, home, &defaults);
     if let Some([x, y]) = placement.position_px {
         window.set_outer_position(PhysicalPosition::new(x, y));
     }
@@ -819,7 +826,7 @@ fn main() -> std::process::ExitCode {
                 let winit_window = cc.winit_window().cloned();
                 let placement = placement_store();
                 if let Some(window) = &winit_window {
-                    restore_main_window(window, &placement, wayland);
+                    restore_main_window(window, &placement, settings.lock().get().ui.legacy_window, wayland);
                 }
                 let spec = InstallSpec::new(shell_info, Arc::new(SystemWindows))
                     .app_id(vectorcraft_ui_egui::os_window::app_id())
