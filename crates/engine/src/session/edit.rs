@@ -546,6 +546,7 @@ impl Session {
             doc: st.doc.clone(),
             selection: Arc::new(st.selection.clone()),
             active_appearance_item: None,
+            revision: st.revision,
             preview: None,
             tool: false,
             paint,
