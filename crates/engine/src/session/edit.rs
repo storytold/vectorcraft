@@ -5,6 +5,12 @@ use super::{
 use crate::doc_state::{kept_from, objects_only};
 
 impl Session {
+    /// Takes committed swatch renames as (document uid, old name, new name) in execution order and leaves the record empty.
+    /// The uid identifies the originating document through [`crate::DocState::uid`].
+    pub fn take_swatch_renames(&mut self) -> Vec<(u64, String, String)> {
+        std::mem::take(&mut self.swatch_renames)
+    }
+
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {

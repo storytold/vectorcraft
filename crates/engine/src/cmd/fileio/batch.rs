@@ -25,6 +25,8 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     // file, format and saved state share their data with the open ones until a step changes them.
     let start = s.docs.clone();
     let active = s.active;
+    // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
+    let swatch_renames = s.swatch_renames.clone();
     s.batch_stash = Some(vec![]);
     let mut grouped = Vec::with_capacity(cmds.len());
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
@@ -38,6 +40,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             results
         }
         Err(e) => {
+            s.swatch_renames = swatch_renames;
             roll_back(s, start, &stash);
             s.notify_text_tool("batch.rollBack");
             s.active = active;
