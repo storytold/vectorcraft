@@ -70,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swap Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{size?: false (true: each also takes the other's width and height), scaleStrokes?: the Scale Strokes & Effects preference} swap the places (bounds centres) of the two selected objects, measured as object.setBounds measures them (Use Preview Bounds), as one undo step. Off unless exactly two objects are selected",
+            "{size?: false (true: each also takes the other's width and height), scaleStrokes?: the Scale Strokes & Effects preference, corners?: the Scale Corners preference} swap the places (bounds centres) of the two selected objects, measured as object.setBounds measures them (Use Preview Bounds), as one undo step. Off unless exactly two objects are selected",
             exactly_two,
             swap
         ),
@@ -79,7 +79,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace with Top Object",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{fit?: \"keep\" (the copy keeps its size) | \"bounds\" (scaled to the replaced object's width and height) | \"proportional\" (scaled to fit inside them, in proportion) (\"keep\"), scaleStrokes?: the Scale Strokes & Effects preference, keep?: false (true: the replaced objects stay, under their copies)} put a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order, as one undo step; sizes and centres are measured as object.setBounds measures them, and the copies are selected → {ids}",
+            "{fit?: \"keep\" (the copy keeps its size) | \"bounds\" (scaled to the replaced object's width and height) | \"proportional\" (scaled to fit inside them, in proportion) (\"keep\"), scaleStrokes?: the Scale Strokes & Effects preference, corners?: the Scale Corners preference, keep?: false (true: the replaced objects stay, under their copies)} put a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order, as one undo step; sizes and centres are measured as object.setBounds measures them, and the copies are selected → {ids}",
             has_multi,
             replace
         ),
@@ -88,7 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Size of Each",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{width?: pt, height?: pt (at least one; each 0.001..1000000), proportional?: false (with only one of them given, the other follows in proportion; else it stays), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the centre: the point of each object that stays put), scaleStrokes?: the Scale Strokes & Effects preference} give each selected object (the top-level ones) that width and height, measured as object.setBounds measures them (Use Preview Bounds), as one undo step → {count}",
+            "{width?: pt, height?: pt (at least one; each 0.001..1000000), proportional?: false (with only one of them given, the other follows in proportion; else it stays), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the centre: the point of each object that stays put), scaleStrokes?: the Scale Strokes & Effects preference, corners?: the Scale Corners preference} give each selected object (the top-level ones) that width and height, measured as object.setBounds measures them (Use Preview Bounds), as one undo step → {count}",
             has_selection,
             size
         ),
@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Match Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle, measured counter-clockwise, turning the shorter way, at most 180°), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame after it is turned, with no smallest scale. The side that follows in proportion follows the object's box before the match. Art that is aligned to the pixel grid is measured before it snaps. A size that a target has no width or height to take is refused, as is a stacking match that would move a clipping path; to match places, use object.align {to: \"key\"} → {source, count}",
+            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle, measured counter-clockwise, turning the shorter way, at most 180°), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame after it is turned, with no smallest scale. The side that follows in proportion follows the object's box before the match. Art that is aligned to the pixel grid is measured before it snaps. A size that a target has no width or height to take is refused, as is a stacking match that would move a clipping path; to match places, use object.align {to: \"key\"} → {source, count}",
             has_multi,
             match_objects
         ),
@@ -124,7 +124,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sort Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{by?: \"width\" | \"height\" | \"area\" (width × height) | \"x\" (left edge) | \"y\" (top edge) | \"opacity\" (%) | \"stacking\" (stacking order, from the back) (\"area\"), apply?: one of the same (\"stacking\"), order?: \"ascending\" (small to large) | \"descending\" (large to small) | \"random\" (\"ascending\"), distribute?: false (true: the values step evenly from the smallest to the largest; false: the objects trade the values they have), seed?: whole number (0; the order \"random\" picks), scaleStrokes?: the Scale Strokes & Effects preference (width, height and area), ids?: [id…] (default: the selection)} sort the selected objects (the top-level ones, at most 20000) by the attribute `by` and give them the values of `apply` in that order, as one undo step: the first in order gets the smallest value. Sizes and places are measured and set as object.setBounds measures them (Use Preview Bounds), a width, height or area about each object's centre (an area in proportion); stacking order always trades places, and only among the objects in the same layer or group. With apply \"opacity\", on paths directly in a graph series whose opacity changes, the graph stores the opacity and blend mode of the frontmost of them for its next redraw, and on a series group, the group's own (docs/mcp.md). A run that changes nothing makes no step → {count}",
+            "{by?: \"width\" | \"height\" | \"area\" (width × height) | \"x\" (left edge) | \"y\" (top edge) | \"opacity\" (%) | \"stacking\" (stacking order, from the back) (\"area\"), apply?: one of the same (\"stacking\"), order?: \"ascending\" (small to large) | \"descending\" (large to small) | \"random\" (\"ascending\"), distribute?: false (true: the values step evenly from the smallest to the largest; false: the objects trade the values they have), seed?: whole number (0; the order \"random\" picks), scaleStrokes?: the Scale Strokes & Effects preference (width, height and area), corners?: the Scale Corners preference, ids?: [id…] (default: the selection)} sort the selected objects (the top-level ones, at most 20000) by the attribute `by` and give them the values of `apply` in that order, as one undo step: the first in order gets the smallest value. Sizes and places are measured and set as object.setBounds measures them (Use Preview Bounds), a width, height or area about each object's centre (an area in proportion); stacking order always trades places, and only among the objects in the same layer or group. With apply \"opacity\", on paths directly in a graph series whose opacity changes, the graph stores the opacity and blend mode of the frontmost of them for its next redraw, and on a series group, the group's own (docs/mcp.md). A run that changes nothing makes no step → {count}",
             has_multi,
             sort
         ),
@@ -156,10 +156,10 @@ fn size_param(p: &Value, key: &str, cmd: &str) -> Result<Option<f64>> {
     p.get(key).filter(|v| !v.is_null()).map(|_| number_in(p, key, 0.0, (LEAST, LIMIT), cmd)).transpose()
 }
 
-/// `object.setBounds` params that centre an object on `at`, with Scale Strokes & Effects `strokes`
-/// and, when given, a width and height.
-fn place(at: Point, size: Option<(f64, f64)>, strokes: bool) -> Value {
-    let mut q = json!({ "x": at.x, "y": at.y, "reference": 4, "strokes": strokes });
+/// `object.setBounds` params that centre an object on `at`, with Scale Strokes & Effects `strokes`,
+/// Scale Corners `corners` and, when given, a width and height.
+fn place(at: Point, size: Option<(f64, f64)>, strokes: bool, corners: bool) -> Value {
+    let mut q = json!({ "x": at.x, "y": at.y, "reference": 4, "strokes": strokes, "corners": corners });
     if let Some((w, h)) = size {
         q["width"] = json!(w);
         q["height"] = json!(h);
@@ -168,14 +168,15 @@ fn place(at: Point, size: Option<(f64, f64)>, strokes: bool) -> Value {
 }
 
 /// Transform each object of `xfs` by its own transform as undo step `label`, strokes and effects
-/// scaling with Scale Strokes & Effects `strokes`, pattern tiles as Transform Pattern Tiles says.
-/// When every transform is (within rounding) the identity, nothing changes.
-fn transform_each(s: &mut Session, label: &str, p: &Value, strokes: bool, xfs: &[(NodeId, Affine)]) -> Result<()> {
+/// scaling with Scale Strokes & Effects `strokes`, corners with Scale Corners `corners`, pattern
+/// tiles as the command's params `p` or Transform Pattern Tiles say. When every transform is
+/// (within rounding) the identity, nothing changes.
+fn transform_each(s: &mut Session, label: &str, p: &Value, strokes: bool, corners: bool, xfs: &[(NodeId, Affine)]) -> Result<()> {
     let still = |xf: &Affine| xf.as_coeffs().iter().zip(Affine::IDENTITY.as_coeffs()).all(|(a, b)| (a - b).abs() <= 1e-9);
     if xfs.iter().all(|(_, xf)| still(xf)) {
         return Ok(());
     }
-    let p = scaling_params(p, strokes);
+    let p = scaling_params(p, strokes, corners);
     let ids: Vec<NodeId> = xfs.iter().map(|(id, _)| *id).collect();
     let mut sc = scaling(s, &p);
     sc.patterns = transform_patterns(s, &p, &ids)?;
@@ -189,24 +190,13 @@ fn transform_each(s: &mut Session, label: &str, p: &Value, strokes: bool, xfs: &
     })
 }
 
-/// The params [`scaling`] and [`transform_patterns`] read: Scale Strokes & Effects `strokes`, and
-/// the `corners` and `patterns` values of the command's params `p`. Those two are absent on a first
-/// run, which takes the preferences, and present when its journal entry is replayed.
-fn scaling_params(p: &Value, strokes: bool) -> Value {
-    let mut q = json!({ "strokes": strokes });
-    for k in ["corners", "patterns"] {
-        if let Some(v) = p.get(k).filter(|v| v.is_boolean()) {
-            q[k] = v.clone();
-        }
-    }
-    q
-}
-
-/// `object.setBounds` params `q` with the `corners` value of the command's params `p`, when it has
-/// one, so a replay measures corners as the run did.
-fn with_corners(mut q: Value, p: &Value) -> Value {
-    if let Some(v) = p.get("corners").filter(|v| v.is_boolean()) {
-        q["corners"] = v.clone();
+/// The params [`scaling`] and [`transform_patterns`] read: Scale Strokes & Effects `strokes`, Scale
+/// Corners `corners`, and the `patterns` value of the command's params `p`. That one is absent on a
+/// first run, which takes the preference, and present when its journal entry is replayed.
+fn scaling_params(p: &Value, strokes: bool, corners: bool) -> Value {
+    let mut q = json!({ "strokes": strokes, "corners": corners });
+    if let Some(v) = p.get("patterns").filter(|v| v.is_boolean()) {
+        q["patterns"] = v.clone();
     }
     q
 }
@@ -216,6 +206,14 @@ fn with_corners(mut q: Value, p: &Value) -> Value {
 fn scale_strokes(s: &mut Session, p: &Value, cmd: &str) -> Result<bool> {
     let on = switch_or(p, "scaleStrokes", s.prefs.scale_strokes, cmd)?;
     s.note_journal("scaleStrokes", json!(on));
+    Ok(on)
+}
+
+/// The `corners` value of a replayed journal entry, else the Scale Corners preference. The value
+/// joins the command's journal entry, so replaying it scales corners the same way.
+fn scale_corners(s: &mut Session, p: &Value, cmd: &str) -> Result<bool> {
+    let on = switch_or(p, "corners", s.prefs.scale_corners, cmd)?;
+    s.note_journal("corners", json!(on));
     Ok(on)
 }
 
@@ -276,7 +274,7 @@ fn grid(s: &mut Session, p: &Value) -> Result<Value> {
         .enumerate()
         .filter_map(|(i, (id, b))| Some((*id, Affine::translate(Point::new(*xs.get(i % cols)?, *ys.get(i / cols)?) - b.center()))))
         .collect();
-    transform_each(s, "Arrange in Grid", p, false, &xfs)?;
+    transform_each(s, "Arrange in Grid", p, false, s.prefs.scale_corners, &xfs)?;
     Ok(json!({ "count": n }))
 }
 
@@ -312,7 +310,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
             (id, Affine::translate(if row { Vec2::new(shift, 0.0) } else { Vec2::new(0.0, shift) }))
         })
         .collect();
-    transform_each(s, "Offset Objects", p, false, &xfs)?;
+    transform_each(s, "Offset Objects", p, false, s.prefs.scale_corners, &xfs)?;
     Ok(json!({ "count": items.len() }))
 }
 
@@ -320,13 +318,13 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.swap";
     let size = switch_or(p, "size", false, C)?;
     let strokes = scale_strokes(s, p, C)?;
+    let corners = scale_corners(s, p, C)?;
     let roots = selected_roots(s)?;
     let &[a, b] = roots.as_slice() else { return Err(bad(C, "select exactly two objects")) };
     let (ba, bb) = (box_of(s, a)?, box_of(s, b)?);
-    let to = |o: &OrientedBox| place(o.center(), size.then(|| (o.rect.width(), o.rect.height())), strokes);
-    let to = |o: &OrientedBox| with_corners(to(o), p);
+    let to = |o: &OrientedBox| place(o.center(), size.then(|| (o.rect.width(), o.rect.height())), strokes, corners);
     let xfs = [(a, object_bounds_transform(s, &to(&bb), a)?), (b, object_bounds_transform(s, &to(&ba), b)?)];
-    transform_each(s, "Swap Objects", p, strokes, &xfs)?;
+    transform_each(s, "Swap Objects", p, strokes, corners, &xfs)?;
     Ok(json!({}))
 }
 
@@ -334,6 +332,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.arrange.replace";
     let fit = choice(p, C, "fit", &["keep", "bounds", "proportional"])?.unwrap_or("keep");
     let strokes = scale_strokes(s, p, C)?;
+    let corners = scale_corners(s, p, C)?;
     let keep = switch_or(p, "keep", false, C)?;
     let roots = selected_roots(s)?;
     let Some((&top, others)) = roots.split_last().filter(|(_, others)| !others.is_empty()) else {
@@ -353,9 +352,9 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
             }
             _ => None,
         };
-        xfs.push((id, object_bounds_transform(s, &with_corners(place(b.center(), size, strokes), p), top)?));
+        xfs.push((id, object_bounds_transform(s, &place(b.center(), size, strokes, corners), top)?));
     }
-    let p = scaling_params(p, strokes);
+    let p = scaling_params(p, strokes, corners);
     let mut sc = scaling(s, &p);
     sc.patterns = transform_patterns(s, &p, &[top])?;
     let ids = s.edit("Replace with Top Object", |d, sel| {
@@ -385,8 +384,8 @@ fn size(s: &mut Session, p: &Value) -> Result<Value> {
     let proportional = switch_or(p, "proportional", false, C)?;
     let reference = whole_in(p, "reference", (0, 8), C)?.unwrap_or(4);
     let strokes = scale_strokes(s, p, C)?;
-    let mut q =
-        with_corners(json!({ "reference": reference, "strokes": strokes, "proportional": proportional && (width.is_none() || height.is_none()) }), p);
+    let corners = scale_corners(s, p, C)?;
+    let mut q = json!({ "reference": reference, "strokes": strokes, "corners": corners, "proportional": proportional && (width.is_none() || height.is_none()) });
     if let Some(w) = width {
         q["width"] = json!(w);
     }
@@ -399,7 +398,7 @@ fn size(s: &mut Session, p: &Value) -> Result<Value> {
             xfs.push((id, object_bounds_transform(s, &q, id)?));
         }
     }
-    transform_each(s, "Set Size of Each", p, strokes, &xfs)?;
+    transform_each(s, "Set Size of Each", p, strokes, corners, &xfs)?;
     Ok(json!({ "count": xfs.len() }))
 }
 
@@ -431,6 +430,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let stacking = switch_or(p, "stacking", false, C)?;
     let reference = whole_in(p, "reference", (0, 8), C)?.unwrap_or(4);
     let strokes = scale_strokes(s, p, C)?;
+    let corners = scale_corners(s, p, C)?;
     let patterns = switch_or(p, "patterns", s.prefs.transform_pattern_tiles, C)?;
     if size == "none" && !rotate && !stacking {
         return Err(bad(C, "give `size`, `rotate` or `stacking`"));
@@ -475,9 +475,10 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let mut xf = Affine::IDENTITY;
         if let Some(q) = &wanted {
-            let mut q = with_corners(q.clone(), p);
+            let mut q = q.clone();
             q["reference"] = json!(reference);
             q["strokes"] = json!(strokes);
+            q["corners"] = json!(corners);
             // Any scale the source's size asks for, however small.
             xf = object_bounds_transform_keeping(s, &q, id, 0.0)?;
         }
@@ -488,8 +489,8 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             xf = turned * xf;
         }
         if wanted.is_some() {
-            let fit = Fit { at, refi: reference as usize, goal: match_goal(size, (w, h), b.rect), strokes };
-            xf = fit_turned(s, p, id, (xf, turned), fit).ok_or_else(|| bad(C, format!("object {} can't take the requested size", id.0)))?;
+            let fit = Fit { at, refi: reference as usize, goal: match_goal(size, (w, h), b.rect), strokes, corners };
+            xf = fit_turned(s, id, (xf, turned), fit).ok_or_else(|| bad(C, format!("object {} can't take the requested size", id.0)))?;
         }
         xfs.push((id, xf));
     }
@@ -516,8 +517,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     if xfs.is_empty() && !restack {
         return Ok(count);
     }
-    let mut q = scaling_params(p, strokes);
-    q["patterns"] = json!(patterns);
+    let q = json!({ "strokes": strokes, "corners": corners, "patterns": patterns });
     let ids: Vec<NodeId> = xfs.iter().map(|(id, _)| *id).collect();
     let mut sc = scaling(s, &q);
     sc.patterns = transform_patterns(s, &q, &ids)?;
@@ -560,6 +560,8 @@ struct Fit {
     goal: [f64; 2],
     /// Scale Strokes & Effects.
     strokes: bool,
+    /// Scale Corners.
+    corners: bool,
 }
 
 /// `xf`, which sizes and turns object `id`, made to give the object the size `fit.goal` (within
@@ -568,9 +570,9 @@ struct Fit {
 /// scales in that frame are fitted with [`refit_drawn`] from the object turned by `turned` alone,
 /// and point `fit.refi` of the fitted box goes to `fit.at`. The object is measured before Align to
 /// Pixel Grid snaps it, as every transform snaps it after. `None` when no scale gives the size.
-fn fit_turned(s: &mut Session, p: &Value, id: NodeId, (xf, turned): (Affine, Affine), fit: Fit) -> Option<Affine> {
-    let Fit { at, refi, goal, strokes } = fit;
-    let sc = scaling(s, &scaling_params(p, strokes));
+fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: Fit) -> Option<Affine> {
+    let Fit { at, refi, goal, strokes, corners } = fit;
+    let sc = scaling(s, &json!({ "strokes": strokes, "corners": corners }));
     let how = s.bounds_measure();
     let d = &s.doc().ok()?.doc;
     let symbols = d.symbol_boxes();
@@ -761,6 +763,7 @@ fn sort(s: &mut Session, p: &Value) -> Result<Value> {
     let distribute = switch_or(p, "distribute", false, C)?;
     let mut rng = Rng::new(whole_or(p, "seed", 0, C)?);
     let strokes = scale_strokes(s, p, C)?;
+    let corners = scale_corners(s, p, C)?;
     let ids = checked_ids_or_selection(s, p, C)?;
     if ids.len() > MAX_OBJECTS {
         return Err(bad(C, "too many objects selected (at most 20000)"));
@@ -843,17 +846,17 @@ fn sort(s: &mut Session, p: &Value) -> Result<Value> {
         let q = match apply {
             "x" => json!({ "x": v, "reference": 0 }),
             "y" => json!({ "y": v, "reference": 0 }),
-            "width" => json!({ "width": v, "strokes": strokes }),
-            "height" => json!({ "height": v, "strokes": strokes }),
+            "width" => json!({ "width": v, "strokes": strokes, "corners": corners }),
+            "height" => json!({ "height": v, "strokes": strokes, "corners": corners }),
             // An area: both sides in proportion; an object without one keeps its size.
             _ => {
                 let (w, h) = (o.b.rect.width(), o.b.rect.height());
                 let k = if w * h > 1e-12 { (v / (w * h)).sqrt() } else { 1.0 };
-                json!({ "width": w * k, "height": h * k, "strokes": strokes })
+                json!({ "width": w * k, "height": h * k, "strokes": strokes, "corners": corners })
             }
         };
-        xfs.push((o.id, object_bounds_transform(s, &with_corners(q, p), o.id)?));
+        xfs.push((o.id, object_bounds_transform(s, &q, o.id)?));
     }
-    transform_each(s, "Sort Objects", p, strokes, &xfs)?;
+    transform_each(s, "Sort Objects", p, strokes, corners, &xfs)?;
     Ok(count)
 }
