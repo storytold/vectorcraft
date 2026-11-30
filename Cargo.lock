@@ -2365,7 +2365,7 @@ dependencies = [
 [[package]]
 name = "craft-web-api"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=186a229c8da8db5916f8a863dfd894f1879af735#186a229c8da8db5916f8a863dfd894f1879af735"
+source = "git+https://github.com/storytold/craft-libs?rev=1fa92a85668745462f65fa65b84765718075c468#1fa92a85668745462f65fa65b84765718075c468"
 dependencies = [
  "js-sys",
  "serde_json",
