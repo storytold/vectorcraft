@@ -1625,6 +1625,35 @@ fn rendered_warning_reaches_the_status_bar() {
     assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
 }
 
+/// Raster Settings OK shows why a rendered image falls back to shaded faces at a higher resolution.
+#[test]
+fn raster_settings_rendered_warning_reaches_the_status_bar() {
+    use craft::ui::dialog::dialog_id;
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 3000, "height": 3000})).unwrap()["id"].as_u64().unwrap();
+    app.run(
+        "effect.apply",
+        json!({"effect": "threeD.extrude", "item": null, "params": {"render": {"mode": "rendered", "quality": "low", "resolution": 1}}}),
+    )
+    .unwrap();
+    app.ui.status.clear();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    let (dialog, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
+    panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog, "resolution", json!(2400))).unwrap();
+    panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog));
+    panel.frame();
+    panel.frame();
+    assert_eq!(render_of(&panel.app(), id)["resolution"].as_f64(), Some(2400.0));
+    assert_eq!(panel.app().ui.status, vectorcraft_effects::rendered::TOO_LARGE);
+}
+
 /// The panel with the window's dialogs run and their held answers applied, as in the app's frame.
 fn show_with_dialogs(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     app.ui_ctx = Some(ui.ctx().clone());

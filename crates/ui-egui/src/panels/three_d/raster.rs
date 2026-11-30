@@ -10,7 +10,7 @@ use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use serde_json::{Map, Value, json};
 
-use super::{Live, finish, selected_renders, send, shared_render};
+use super::{Live, finish, selected_renders, send, shared_render, show_rendered_warning};
 use crate::VectorcraftApp;
 use crate::dialogs::host::open_held;
 
@@ -117,6 +117,7 @@ fn ok(app: &mut VectorcraftApp, answer: &ParamResult, opened: Opened) -> Result<
     let mut changed = Map::new();
     changed.insert(vectorcraft_effects::RENDER.into(), Value::Object(render));
     send(app, changed, Live::Released);
+    show_rendered_warning(app);
     Ok(())
 }
 

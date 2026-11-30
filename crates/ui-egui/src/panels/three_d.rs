@@ -580,8 +580,14 @@ pub(crate) fn set_render(app: &mut VectorcraftApp, mode: &str, quality: Option<&
     let mut changed = Map::new();
     changed.insert(vectorcraft_effects::RENDER.into(), Value::Object(render));
     send(app, changed, Live::Released);
-    if mode == "rendered"
-        && let Some(st) = app.session.active()
+    if mode == "rendered" {
+        show_rendered_warning(app);
+    }
+}
+
+/// Shows the first rendered fallback warning for selected objects whose effects take render settings.
+pub(crate) fn show_rendered_warning(app: &mut VectorcraftApp) {
+    if let Some(st) = app.session.active()
         && let Some(message) = st
             .selection
             .objects
