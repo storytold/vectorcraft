@@ -401,7 +401,7 @@ fn menu_entry_shown_paths_keep_script_folder_names() {
     let items = vec![sub("Scripts", vec![sub("File", folder), cp("Other Script…", "ui.runScript", Value::Null)])];
     let mut out = vec![];
     crate::i18n::set_current(de);
-    flatten(&app, vec!["File".into()], vec![crate::i18n::t("File").into()], &items, &mut out);
+    flatten(&app, &super::command_shortcuts(&app), vec!["File".into()], vec![crate::i18n::t("File").into()], &items, &mut out);
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let script = out.iter().find(|e| e.command.as_deref() == Some(crate::scripts_menu::COMMAND)).unwrap();
     assert_eq!(script.path, ["File", "Scripts", "File"]);
