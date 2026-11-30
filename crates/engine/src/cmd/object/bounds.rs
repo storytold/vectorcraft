@@ -192,7 +192,8 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
 /// change with the y scale and the height with the x scale (a geometry effect can turn the art). A
 /// scale that `free` marks false stays as it is. The search stops when both sizes are within 1e-9
 /// of the sizes wanted (of the largest of 1 and those sizes), when no scale moves, when `measure`
-/// finds no box, or after 16 steps, and returns the scales that came nearest. `None` when `measure`
+/// finds no box, or after 16 steps. It returns the scales whose box met both stopping tolerances,
+/// and otherwise the scales whose box came nearest. `None` when `measure`
 /// finds no box for `start`. Each stopping tolerance in `tolerances`, when given, is capped at
 /// the default tolerance.
 pub(crate) fn refit_drawn(
@@ -207,14 +208,15 @@ pub(crate) fn refit_drawn(
     let tolerance = 1e-9 * w.max(h).max(1.0);
     let tolerances = tolerances.unwrap_or([tolerance; 2]).map(|t| t.min(tolerance));
     let miss = |b: Rect| (b.width() - w).abs() + (b.height() - h).abs();
+    let met = |b: Rect| (b.width() - w).abs() <= tolerances[0] && (b.height() - h).abs() <= tolerances[1];
     let (mut sx, mut sy) = start;
     let mut b = measure(sx, sy)?;
     let mut best = (sx, sy, b);
     for _ in 0..16 {
-        let f = [b.width() - w, b.height() - h];
-        if f[0].abs() <= tolerances[0] && f[1].abs() <= tolerances[1] {
+        if met(b) {
             break;
         }
+        let f = [b.width() - w, b.height() - h];
         // How the width and the height change with the x scale (`a`) and the y scale (`c`).
         let change = |x: bool| -> Option<[f64; 2]> {
             let (on, s) = if x { (free[0], sx) } else { (free[1], sy) };
@@ -244,7 +246,8 @@ pub(crate) fn refit_drawn(
         }
         let Some(next) = measure(nx, ny) else { break };
         (sx, sy, b) = (nx, ny, next);
-        if miss(b) < miss(best.2) {
+        // A box that meets both tolerances wins over a nearer sum that misses one of them.
+        if met(b) || miss(b) < miss(best.2) {
             best = (sx, sy, b);
         }
     }
@@ -299,4 +302,29 @@ fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox) -> Option<Rect
         let b = if frame.angle == 0.0 { n.visual_bounds_with(&symbols) } else { n.bounds_in(&symbols, to_local, true) };
         vectorcraft_geom::union_opt(acc, b)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rect, refit_drawn};
+
+    #[test]
+    fn refit_drawn_prefers_the_box_that_meets_both_tolerances() {
+        // The start box is 2e-6 too wide (outside the 1e-9 width tolerance). The step lands on the
+        // right width with the height 3e-6 too tall (inside the 1e-4 height tolerance), a larger
+        // summed miss than the start's.
+        let measure = |sx: f64, _sy: f64| {
+            let width = 0.05 * sx + 2e-6;
+            let height = if sx < 1.0 { 100_000.000_003 } else { 100_000.0 };
+            Some(Rect::new(0.0, 0.0, width, height))
+        };
+        let tolerances = [1e-9, 1e-4];
+        let Some((sx, _, _)) = refit_drawn(measure, 0, [0.05, 100_000.0], (1.0, 1.0), [true, false], Some(tolerances)) else {
+            panic!("refit_drawn found no box");
+        };
+        assert!(sx < 1.0, "the start scale came back: {sx}");
+        let Some(b) = measure(sx, 1.0) else { panic!("no box") };
+        assert!((b.width() - 0.05).abs() <= tolerances[0], "width {}", b.width());
+        assert!((b.height() - 100_000.0).abs() <= tolerances[1], "height {}", b.height());
+    }
 }
