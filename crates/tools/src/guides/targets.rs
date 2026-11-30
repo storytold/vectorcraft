@@ -262,11 +262,14 @@ impl<'a> From<&'a Document> for SnapArt<'a> {
 
 impl<'a> SnapArt<'a> {
     /// The nodes whose art gives targets: the document's layers, or the isolated node alone (all
-    /// of them when that node is not found).
+    /// of them when that node is not found, none when it or a node holding it is hidden).
     pub(super) fn roots(&self) -> &'a [Arc<Node>] {
         let all = self.doc.layers.as_slice();
         let Some(id) = self.scope.isolated else { return all };
         let Some(ancestry) = self.doc.ancestry(id) else { return all };
+        if ancestry.iter().any(|a| self.doc.node(*a).is_some_and(|n| !n.visible)) {
+            return &[];
+        }
         let parent = ancestry.len().checked_sub(2).and_then(|i| ancestry.get(i)).copied();
         self.doc.children(parent).and_then(|ch| ch.iter().find(|n| n.id == id)).map_or(all, std::slice::from_ref)
     }
