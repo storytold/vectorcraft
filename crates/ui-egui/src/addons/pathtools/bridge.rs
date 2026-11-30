@@ -228,4 +228,27 @@ mod tests {
         let top: Vec<u64> = app.session.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
         assert_eq!(top, [ids[2], ids[3]], "one shape in the topmost joined circle's place, and the far circle");
     }
+
+    #[test]
+    fn the_status_line_says_why_an_ellipse_is_refused() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let a = circle(&mut app, 100.0, 10.0);
+        let oval = app.run("shape.ellipse", json!({"x": 130, "y": 90, "width": 20, "height": 21})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [a, oval]})).unwrap();
+        let original = geometry(&app);
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        let before = panel.app().session.doc().unwrap().history.undo.len();
+        menus::invoke(&mut panel.app(), super::COMMAND, Value::Null);
+        panel.frame();
+        let why = "an ellipse whose width and height differ is not a circle";
+        assert!(panel.app().ui.status.contains(why), "the preview's refusal: {}", panel.app().ui.status);
+        panel.click("OK");
+        panel.frame();
+        assert!(panel.app().ui.status.contains(why), "OK's refusal: {}", panel.app().ui.status);
+        assert_eq!(geometry(&panel.app()), original);
+        assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), before, "no undo step");
+    }
 }
