@@ -3878,8 +3878,13 @@ the same controls, handlers and limits:
 - Each click, change or close the person gives a palette runs its handler as a run of its own in the palette's
   engine, with its own report and, when it changes a document, its own Run Script undo step. While another run
   goes on, the event waits and runs after it; events run one at a time, oldest first. While an event waits, a
-  newer click on the same control, change of the same control or close of the same palette takes its place,
-  with the newer value. A waiting click or change, and a text typed in a field, stay with their control when a
+  newer click on the same control, change of the same control or close of the same palette replaces the most
+  recent waiting event of that kind for that control or palette only when it has the same file access scope.
+  Otherwise the new event waits at the end of the line (`merged: false`). A click or close takes its place only if no
+  change of its palette waits after it; otherwise it waits as a new event (`merged: false`). A text typed in
+  a field goes to the script under what both its typing scope and the scope that commits it allow. A click
+  or close waits under what its scope and all the texts it commits allow. A text edited in several scopes
+  goes under what all of them allow. A waiting click or change, and a text typed in a field, stay with their control when a
   run adds controls before it. A waiting event whose control is gone, or that its control can no longer take
   because a handler disabled or hid it, is dropped. A list's change ends its run
   with an error when a script added or removed the list's items after the person chose, even if the list again

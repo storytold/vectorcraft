@@ -195,6 +195,392 @@ fn a_recorded_text_change_is_not_given_again_in_a_later_clicks_scope() {
 }
 
 #[test]
+fn a_typed_text_goes_to_the_script_in_the_scope_it_was_typed_in() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+         var go = p.add('button', undefined, 'Go'); t.onChange = function () { vc.log('changed'); }; \
+         go.onClick = function () { vc.log('clicked'); }; p.show();",
+    );
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    confine(Some(&roots), || with_palette(&app, id, |w| w.type_text(1, "typed")).unwrap());
+    unconfined(|| {
+        give(&app, id, UiEvent::Click(2));
+        follow(&mut app);
+        start(&mut app, "#targetengine drafts\np.update(); vc.log(t.text);");
+        run_to_end(&mut app);
+    });
+    assert_eq!(app.session.script_report().unwrap()["log"], json!(["a"]), "the text and the click that gave it wait in the confined scope");
+    assert_eq!(app.session.script_palette_events_waiting(), 2);
+    for expected in ["changed", "clicked"] {
+        unconfined(|| {
+            script_runs::poll(&mut app);
+            run_to_end(&mut app);
+        });
+        assert_eq!(app.session.script_report().unwrap()["log"], json!([expected]));
+    }
+    assert_eq!(app.session.script_palettes()[0].dialog.nodes[1].text, "typed");
+}
+
+#[test]
+fn a_click_or_close_narrows_the_scope_of_the_draft_it_commits() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    for closing in [UiEvent::Click(2), UiEvent::Close] {
+        let mut app = app();
+        let id = shown(
+            &mut app,
+            "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+             var go = p.add('button', undefined, 'Go'); t.onChange = function () { vc.log('changed'); }; \
+             go.onClick = function () { vc.log('clicked ' + t.text); }; \
+             p.onClose = function () { vc.log('closed ' + t.text); return false; }; p.show();",
+        );
+        unconfined(|| with_palette(&app, id, |w| w.type_text(1, "typed")).unwrap());
+        confine(Some(&roots), || give(&app, id, closing.clone()));
+        unconfined(|| {
+            follow(&mut app);
+            start(&mut app, "#targetengine drafts\np.update(); vc.log(t.text);");
+            run_to_end(&mut app);
+        });
+        assert_eq!(app.session.script_report().unwrap()["log"], json!(["a"]), "the committed draft waits in the confined scope");
+        assert_eq!(app.session.script_palette_events_waiting(), 2);
+        let last = if matches!(closing, UiEvent::Close) { "closed typed" } else { "clicked typed" };
+        for expected in ["changed", last] {
+            unconfined(|| {
+                script_runs::poll(&mut app);
+                run_to_end(&mut app);
+            });
+            assert_eq!(app.session.script_report().unwrap()["log"], json!([expected]));
+        }
+        assert_eq!(app.session.script_palette_events_waiting(), 0);
+    }
+}
+
+#[test]
+fn a_text_typed_in_two_scopes_goes_to_the_script_in_what_both_allow() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+         t.onChange = function () { vc.log('changed'); }; p.show();",
+    );
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    unconfined(|| with_palette(&app, id, |w| w.type_text(1, "ty")).unwrap());
+    confine(Some(&roots), || with_palette(&app, id, |w| w.type_text(1, "typed")).unwrap());
+    unconfined(|| {
+        with_palette(&app, id, |w| w.commit_text(1, "typed")).unwrap();
+        follow(&mut app);
+        start(&mut app, "#targetengine drafts\np.update(); vc.log(t.text);");
+        run_to_end(&mut app);
+    });
+    assert_eq!(app.session.script_report().unwrap()["log"], json!(["a"]), "the text waits in the confined scope");
+    assert_eq!(app.session.script_palette_events_waiting(), 1);
+}
+
+#[test]
+fn a_click_in_the_pass_that_gives_a_text_runs_after_the_text() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+         var go = p.add('button', undefined, 'Go'); t.onChange = function () { vc.log('changed'); }; \
+         go.onClick = function () { vc.log('clicked ' + t.text); }; p.show();",
+    );
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    confine(Some(&roots), || with_palette(&app, id, |w| w.type_text(1, "typed")).unwrap());
+    unconfined(|| {
+        with_palette(&app, id, |w| w.pass(&[(1, None)], vec![UiEvent::Change(1, UiValue::Text("typed".into())), UiEvent::Click(2)])).unwrap();
+        follow(&mut app);
+        start(&mut app, "#targetengine drafts\np.update(); vc.log(t.text);");
+        run_to_end(&mut app);
+    });
+    assert_eq!(app.session.script_report().unwrap()["log"], json!(["a"]), "the click waits with the text it follows");
+    assert_eq!(app.session.script_palette_events_waiting(), 2);
+}
+
+#[test]
+fn a_click_reported_before_a_text_commit_waits_in_the_texts_scope() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine drafts\nvar p = new Window('palette'); var go = p.add('button', undefined, 'Go'); \
+         var t = p.add('edittext', undefined, 'a'); t.onChange = function () { vc.log('changed'); }; \
+         go.onClick = function () { vc.log('clicked ' + t.text); }; p.show();",
+    );
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    confine(Some(&roots), || with_palette(&app, id, |w| w.type_text(2, "typed")).unwrap());
+    unconfined(|| {
+        with_palette(&app, id, |w| w.pass(&[(2, None)], vec![UiEvent::Click(1), UiEvent::Change(2, UiValue::Text("typed".into()))])).unwrap();
+        follow(&mut app);
+        start(&mut app, "#targetengine drafts\np.update(); vc.log(t.text);");
+        run_to_end(&mut app);
+    });
+    assert_eq!(app.session.script_report().unwrap()["log"], json!(["a"]), "both events wait in the text's confined scope");
+    assert_eq!(app.session.script_palette_events_waiting(), 2);
+    for expected in ["changed", "clicked typed"] {
+        unconfined(|| {
+            script_runs::poll(&mut app);
+            run_to_end(&mut app);
+        });
+        assert_eq!(app.session.script_report().unwrap()["log"], json!([expected]));
+    }
+    assert_eq!(app.session.script_palette_events_waiting(), 0);
+}
+
+#[test]
+fn a_pass_orders_changes_before_a_click_before_splitting_scopes() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine drafts\nvar p = new Window('palette'); var a = p.add('edittext', undefined, 'a'); \
+         var b = p.add('edittext', undefined, 'b'); var go = p.add('button', undefined, 'Go'); \
+         a.onChange = function () { vc.log('first ' + a.text); }; b.onChange = function () { vc.log('second ' + b.text); }; \
+         go.onClick = function () { vc.log(a.text + ' ' + b.text); }; p.show();",
+    );
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    unconfined(|| with_palette(&app, id, |w| w.type_text(1, "first")).unwrap());
+    confine(Some(&roots), || with_palette(&app, id, |w| w.type_text(2, "second")).unwrap());
+    unconfined(|| {
+        with_palette(&app, id, |w| {
+            w.pass(
+                &[(1, None), (2, None)],
+                vec![UiEvent::Click(3), UiEvent::Change(1, UiValue::Text("first".into())), UiEvent::Change(2, UiValue::Text("second".into()))],
+            );
+        })
+        .unwrap();
+        follow(&mut app);
+    });
+    assert_eq!(app.session.script_palette_events_waiting(), 3);
+    for expected in ["first first", "second second", "first second"] {
+        unconfined(|| {
+            script_runs::poll(&mut app);
+            run_to_end(&mut app);
+        });
+        assert_eq!(app.session.script_report().unwrap()["log"], json!([expected]));
+    }
+    assert_eq!(app.session.script_palette_events_waiting(), 0);
+}
+
+#[test]
+fn a_focus_loss_and_click_or_close_keep_another_drafts_scope_independent() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    for closing in [UiEvent::Click(3), UiEvent::Close] {
+        let mut app = app();
+        let id = shown(
+            &mut app,
+            "#targetengine drafts\nvar p = new Window('palette'); var a = p.add('edittext', undefined, 'a'); \
+             var b = p.add('edittext', undefined, 'b'); var go = p.add('button', undefined, 'Go'); \
+             a.onChange = function () { vc.log('first ' + a.text); }; b.onChange = function () { vc.log('second ' + b.text); }; \
+             go.onClick = function () { vc.log(a.text + ' ' + b.text); }; \
+             p.onClose = function () { vc.log(a.text + ' ' + b.text); return false; }; p.show();",
+        );
+        confine(Some(&roots), || with_palette(&app, id, |w| w.type_text(1, "first")).unwrap());
+        unconfined(|| {
+            with_palette(&app, id, |w| {
+                w.type_text(2, "second");
+                w.pass(&[(1, None)], vec![UiEvent::Change(1, UiValue::Text("first".into())), closing]);
+            })
+            .unwrap();
+            follow(&mut app);
+            start(&mut app, "#targetengine drafts\np.update(); vc.log(a.text + ' ' + b.text);");
+            run_to_end(&mut app);
+        });
+        assert_eq!(app.session.script_report().unwrap()["log"], json!(["second second", "a second"]));
+        assert_eq!(app.session.script_palette_events_waiting(), 2);
+        for expected in ["first first", "first second"] {
+            unconfined(|| {
+                script_runs::poll(&mut app);
+                run_to_end(&mut app);
+            });
+            assert_eq!(app.session.script_report().unwrap()["log"], json!([expected]));
+        }
+        assert_eq!(app.session.script_palette_events_waiting(), 0);
+    }
+}
+
+#[test]
+fn buffered_passes_keep_a_click_or_close_before_a_later_text_commit() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    for confined in [false, true] {
+        for closing in [UiEvent::Click(2), UiEvent::Close] {
+            let mut app = app();
+            let id = shown(
+                &mut app,
+                "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+                 var go = p.add('button', undefined, 'Go'); t.onChange = function () { vc.log('changed ' + t.text); }; \
+                 go.onClick = function () { vc.log('clicked ' + t.text); }; \
+                 p.onClose = function () { vc.log('closed ' + t.text); return false; }; p.show();",
+            );
+            let first = if matches!(closing, UiEvent::Close) { "closed a" } else { "clicked a" };
+            let record = || {
+                with_palette(&app, id, |w| {
+                    w.pass(&[], vec![closing]);
+                    w.type_text(1, "typed");
+                    w.commit_text(1, "typed");
+                })
+                .unwrap();
+            };
+            if confined {
+                confine(Some(&roots), record);
+            } else {
+                unconfined(record);
+            }
+            unconfined(|| follow(&mut app));
+            assert_eq!(app.session.script_palette_events_waiting(), 2);
+            for expected in [first, "changed typed"] {
+                unconfined(|| {
+                    script_runs::poll(&mut app);
+                    run_to_end(&mut app);
+                });
+                assert_eq!(app.session.script_report().unwrap()["log"], json!([expected]));
+            }
+            assert_eq!(app.session.script_palette_events_waiting(), 0);
+        }
+    }
+}
+
+#[test]
+fn a_click_or_close_commits_drafts_in_dialog_order_across_scopes() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    for closing in [UiEvent::Click(3), UiEvent::Close] {
+        let mut app = app();
+        let id = shown(
+            &mut app,
+            "#targetengine drafts\nvar p = new Window('palette'); var a = p.add('edittext', undefined, 'a'); \
+             var b = p.add('edittext', undefined, 'b'); var go = p.add('button', undefined, 'Go'); \
+             a.onChange = function () { vc.log('first ' + a.text); }; b.onChange = function () { vc.log('second ' + a.text); }; \
+             go.onClick = function () { vc.log(a.text + ' ' + b.text); }; \
+             p.onClose = function () { vc.log(a.text + ' ' + b.text); return false; }; p.show();",
+        );
+        let long = "x".repeat(16 * 1024 + 1);
+        confine(Some(&roots), || with_palette(&app, id, |w| w.type_text(2, &long)).unwrap());
+        unconfined(|| {
+            with_palette(&app, id, |w| w.type_text(1, "first")).unwrap();
+            give(&app, id, closing.clone());
+            follow(&mut app);
+        });
+        assert_eq!(app.session.script_palette_events_waiting(), 0, "every draft is validated before any is queued");
+        assert_eq!(with_palette(&app, id, |w| w.typed(1).map(str::to_string)).unwrap(), Some("first".into()));
+        assert_eq!(with_palette(&app, id, |w| w.typed(2).map(str::to_string)).unwrap(), Some(long));
+        confine(Some(&roots), || with_palette(&app, id, |w| w.type_text(2, "second")).unwrap());
+        unconfined(|| {
+            give(&app, id, closing);
+            follow(&mut app);
+        });
+        assert_eq!(app.session.script_palette_events_waiting(), 3);
+        for expected in ["first first", "second first", "first second"] {
+            unconfined(|| {
+                script_runs::poll(&mut app);
+                run_to_end(&mut app);
+            });
+            assert_eq!(app.session.script_report().unwrap()["log"], json!([expected]));
+        }
+        assert_eq!(app.session.script_palette_events_waiting(), 0);
+    }
+}
+
+#[test]
+fn a_click_that_flushes_two_scopes_keeps_each_texts_scope() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine drafts\nvar p = new Window('palette'); var a = p.add('edittext', undefined, 'a'); \
+         var b = p.add('edittext', undefined, 'b'); var go = p.add('button', undefined, 'Go'); \
+         a.onChange = function () { vc.log('wide ' + a.text); }; b.onChange = function () { vc.log('narrow ' + b.text); }; \
+         go.onClick = function () { vc.log(a.text + ' ' + b.text); }; p.show();",
+    );
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    unconfined(|| with_palette(&app, id, |w| w.type_text(1, "first")).unwrap());
+    confine(Some(&roots), || with_palette(&app, id, |w| w.type_text(2, "second")).unwrap());
+    unconfined(|| {
+        give(&app, id, UiEvent::Click(3));
+        follow(&mut app);
+        start(&mut app, "#targetengine drafts\np.update(); vc.log(a.text + ' ' + b.text);");
+        run_to_end(&mut app);
+    });
+    assert_eq!(app.session.script_report().unwrap()["log"], json!(["wide first", "first b"]), "the wide change runs in the wide scope");
+    assert_eq!(app.session.script_palette_events_waiting(), 2, "the narrow change and the click still wait");
+    for expected in ["narrow second", "first second"] {
+        unconfined(|| {
+            script_runs::poll(&mut app);
+            run_to_end(&mut app);
+        });
+        assert_eq!(app.session.script_report().unwrap()["log"], json!([expected]));
+    }
+    assert_eq!(app.session.script_palette_events_waiting(), 0);
+}
+
+#[test]
+fn a_pass_that_leaves_a_typed_text_as_it_was_keeps_its_scope() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+         t.onChange = function () { vc.log('changed'); }; p.show();",
+    );
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    unconfined(|| with_palette(&app, id, |w| w.type_text(1, "typed")).unwrap());
+    confine(Some(&roots), || with_palette(&app, id, |w| w.pass(&[(1, Some("typed"))], Vec::new())).unwrap());
+    unconfined(|| {
+        with_palette(&app, id, |w| w.commit_text(1, "typed")).unwrap();
+        follow(&mut app);
+        start(&mut app, "#targetengine drafts\np.update(); vc.log(t.text);");
+        run_to_end(&mut app);
+    });
+    assert_eq!(app.session.script_report().unwrap()["log"], json!(["changed", "typed"]));
+    assert_eq!(app.session.script_palette_events_waiting(), 0);
+}
+
+#[test]
+fn a_text_given_at_enter_goes_to_the_script_in_the_scope_it_was_typed_in() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
+
+    let mut app = app();
+    let id = shown(
+        &mut app,
+        "#targetengine drafts\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+         t.onChange = function () { vc.log('changed'); }; p.show();",
+    );
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    confine(Some(&roots), || with_palette(&app, id, |w| w.type_text(1, "typed")).unwrap());
+    unconfined(|| {
+        with_palette(&app, id, |w| w.commit_text(1, "typed")).unwrap();
+        follow(&mut app);
+        start(&mut app, "#targetengine drafts\np.update(); vc.log(t.text);");
+        run_to_end(&mut app);
+    });
+    assert_eq!(app.session.script_report().unwrap()["log"], json!(["a"]), "the text waits in its confined scope");
+    assert_eq!(app.session.script_palette_events_waiting(), 1);
+    unconfined(|| {
+        script_runs::poll(&mut app);
+        run_to_end(&mut app);
+    });
+    assert_eq!(app.session.script_report().unwrap()["log"], json!(["changed"]));
+}
+
+#[test]
 fn a_click_waiting_behind_a_run_at_its_dialog_asks_for_no_frames() {
     let mut app = app();
     let id = shown(&mut app, TOOLS);

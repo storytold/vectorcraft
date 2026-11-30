@@ -148,6 +148,13 @@ impl AutomationRoots {
         Arc::new(Self { read: both(&self.read, &other.read), write: both(&self.write, &other.write) })
     }
 
+    /// Whether these roots grant everything `other` grants: each root of `other` lies inside one of
+    /// these roots of the same kind.
+    pub(crate) fn contains(&self, other: &Self) -> bool {
+        let within = |mine: &[Root], theirs: &[Root]| theirs.iter().all(|o| mine.iter().any(|r| inside(&o.resolved, &r.resolved)));
+        within(&self.read, &other.read) && within(&self.write, &other.write)
+    }
+
     /// The roots for people: `read A, B; write C` (`none` for a kind without any).
     pub fn describe(&self) -> String {
         let list = |roots: &[Root]| {
@@ -262,21 +269,32 @@ impl ScopeHandle {
         Self(Some(scope), GATE.with(|g| g.borrow().clone()), GATE_READS_EXEMPT.with(std::cell::Cell::get))
     }
 
-    /// Whether this scope allows everything the calling thread's scope allows: its roots are none or
-    /// the same roots, and its script gate is none or the same gate.
+    /// Whether this scope allows everything the calling thread's scope allows ([`ScopeHandle::covers`]).
     pub(crate) fn covers_current(&self) -> bool {
-        let here = Self::capture();
-        let gate = match (&self.1, &here.1) {
+        self.covers(&Self::capture())
+    }
+
+    /// Whether this scope allows everything `other` allows: its roots are none, or each root of
+    /// `other` lies inside one of its roots of the same kind, and its script gate is none or the
+    /// same gate.
+    fn covers(&self, other: &Self) -> bool {
+        let gate = match (&self.1, &other.1) {
             (None, _) => true,
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (Some(_), None) => false,
         };
-        let roots = match (self.roots(), here.roots()) {
+        let roots = match (self.roots(), other.roots()) {
             (None, _) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b) || a.contains(&b),
             (Some(_), None) => false,
         };
         gate && roots
+    }
+
+    /// Whether this scope and `other` allow the same: each covers the other, and reads are exempt
+    /// from the gate in both or in neither.
+    pub fn same(&self, other: &Self) -> bool {
+        self.2 == other.2 && self.covers(other) && other.covers(self)
     }
 
     /// Run `f` in the captured scope.

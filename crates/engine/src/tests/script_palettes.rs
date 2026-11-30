@@ -284,6 +284,135 @@ fn update_takes_eligible_events_past_deferred_events_in_scope_order() {
 }
 
 #[test]
+fn a_change_does_not_take_the_place_of_a_waiting_change_given_in_another_scope() {
+    let mut s = one_doc();
+    run_in_app(
+        &mut s,
+        "#targetengine merge\nvar p = new Window('palette'); var t = p.add('edittext', undefined, ''); \
+         var b = p.add('button', undefined, 'B'); t.onChange = function () { vc.log('change ' + t.text); }; \
+         b.onClick = function () { vc.log('click'); }; p.show();",
+    );
+    let id = only_palette(&s);
+    let roots = crate::file_access::AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    let change = |text: &str| UiEvent::Change(1, crate::script::UiValue::Text(text.into()));
+    assert_eq!(crate::file_access::confine(Some(&roots), || s.script_palette_event(id, change("x"))), Ok(Waiting::Added));
+    crate::file_access::unconfined(|| {
+        assert_eq!(s.script_palette_event(id, UiEvent::Click(2)), Ok(Waiting::Added));
+        assert_eq!(s.script_palette_event(id, change("y")), Ok(Waiting::Added), "the confined change keeps its own place");
+    });
+    let report = crate::file_access::unconfined(|| run_in_app(&mut s, "#targetengine merge\np.update();"));
+    assert_eq!(report["log"], json!(["click", "change y"]), "the click stays before the later change of its scope");
+    assert_eq!(s.script_palette_events_waiting(), 1);
+}
+
+#[test]
+fn a_change_does_not_merge_past_a_waiting_change_given_in_another_scope() {
+    let mut s = one_doc();
+    run_in_app(
+        &mut s,
+        "#targetengine merge\nvar p = new Window('palette'); var t = p.add('edittext', undefined, ''); \
+         t.onChange = function () { vc.log('change ' + t.text); }; p.show();",
+    );
+    let id = only_palette(&s);
+    let roots = crate::file_access::AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    let change = |text: &str| UiEvent::Change(1, crate::script::UiValue::Text(text.into()));
+    assert_eq!(crate::file_access::confine(Some(&roots), || s.script_palette_event(id, change("x"))), Ok(Waiting::Added));
+    assert_eq!(crate::file_access::unconfined(|| s.script_palette_event(id, change("y"))), Ok(Waiting::Added));
+    assert_eq!(crate::file_access::confine(Some(&roots), || s.script_palette_event(id, change("z"))), Ok(Waiting::Added));
+    assert_eq!(s.script_palette_events_waiting(), 3);
+    let mut logs = Vec::new();
+    crate::file_access::unconfined(|| {
+        while let Some(started) = s.script_palette_start() {
+            started.unwrap();
+            logs.push(pump(&mut s).unwrap().unwrap()["log"].clone());
+        }
+    });
+    assert_eq!(logs, [json!(["change x"]), json!(["change y"]), json!(["change z"])]);
+    assert_eq!(s.script_palette_events_waiting(), 0);
+}
+
+#[test]
+fn a_click_does_not_take_a_place_ahead_of_a_change_that_waits_after_it() {
+    let mut s = one_doc();
+    run_in_app(
+        &mut s,
+        "#targetengine ahead\nvar p = new Window('palette'); var t = p.add('edittext', undefined, ''); \
+         var b = p.add('button', undefined, 'B'); t.onChange = function () { vc.log('change ' + t.text); }; \
+         b.onClick = function () { vc.log('click ' + t.text); }; p.show();",
+    );
+    let id = only_palette(&s);
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(2)), Ok(Waiting::Added));
+    assert_eq!(s.script_palette_event(id, UiEvent::Change(1, crate::script::UiValue::Text("y".into()))), Ok(Waiting::Added));
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(2)), Ok(Waiting::Added), "the click waits after the change");
+    let report = run_in_app(&mut s, "#targetengine ahead\np.update();");
+    assert_eq!(report["log"], json!(["click ", "change y", "click y"]));
+}
+
+#[test]
+fn repeated_clicks_and_closes_merge_after_the_last_change_of_their_palette() {
+    use crate::file_access::{AutomationRoots, confine, unconfined};
+
+    let roots = AutomationRoots::new(&[&std::env::temp_dir()], &[]).unwrap().unwrap();
+    for closing in [UiEvent::Click(1), UiEvent::Close] {
+        for confined_change in [false, true] {
+            let mut s = one_doc();
+            run_in_app(&mut s, &format!("{TOOLS} p.onClose = function () {{ vc.log('close'); return false; }};"));
+            let id = only_palette(&s);
+            unconfined(|| assert_eq!(s.script_palette_event(id, closing.clone()), Ok(Waiting::Added)));
+            let change = UiEvent::Change(2, crate::script::UiValue::Text("typed".into()));
+            let queued = if confined_change {
+                confine(Some(&roots), || s.script_palette_event(id, change))
+            } else {
+                unconfined(|| s.script_palette_event(id, change))
+            };
+            assert_eq!(queued, Ok(Waiting::Added));
+            unconfined(|| {
+                assert_eq!(s.script_palette_event(id, closing.clone()), Ok(Waiting::Added));
+                assert_eq!(s.script_palette_event(id, closing.clone()), Ok(Waiting::Merged));
+            });
+            assert_eq!(s.script_palette_events_waiting(), 3);
+            let mut logs = Vec::new();
+            unconfined(|| {
+                while let Some(started) = s.script_palette_start() {
+                    started.unwrap();
+                    logs.push(pump(&mut s).unwrap().unwrap()["log"].clone());
+                }
+            });
+            let expected = if matches!(closing, UiEvent::Close) {
+                [json!(["close"]), json!(["change typed"]), json!(["close"])]
+            } else {
+                [json!(["click 1"]), json!(["change typed"]), json!(["click 2"])]
+            };
+            assert_eq!(logs, expected);
+        }
+    }
+}
+
+#[test]
+fn update_takes_events_whose_roots_grant_all_the_run_s_roots_grant() {
+    let mut s = one_doc();
+    run_in_app(
+        &mut s,
+        "#targetengine contain\nvar p = new Window('palette'); var b = p.add('button', undefined, 'B'); \
+         b.onClick = function () { vc.log('clicked'); }; p.show();",
+    );
+    let id = only_palette(&s);
+    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let inner = base.join(format!("vc-script-palette-contain-{}", std::process::id()));
+    std::fs::create_dir_all(&inner).unwrap();
+    let wide = crate::file_access::AutomationRoots::new(&[&base], &[]).unwrap().unwrap();
+    let same = crate::file_access::AutomationRoots::new(&[&base], &[]).unwrap().unwrap();
+    let narrow = crate::file_access::AutomationRoots::new(&[&inner], &[]).unwrap().unwrap();
+    for (run_roots, what) in [(same, "the same roots made again"), (narrow, "roots inside the event's roots")] {
+        assert_eq!(crate::file_access::confine(Some(&wide), || s.script_palette_event(id, UiEvent::Click(1))), Ok(Waiting::Added));
+        let report = crate::file_access::confine(Some(&run_roots), || run_in_app(&mut s, "#targetengine contain\np.update(); vc.log('after');"));
+        assert_eq!(report["log"], json!(["clicked", "after"]), "{what}: {report}");
+        assert_eq!(s.script_palette_events_waiting(), 0, "{what}");
+    }
+    let _ = std::fs::remove_dir(inner);
+}
+
+#[test]
 fn a_handler_keeps_the_file_access_scope_of_the_request_that_gave_its_event() {
     let base = std::env::temp_dir().join(format!("vc-script-palette-scope-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);

@@ -6,11 +6,12 @@
 //! without `#targetengine`, or with `main`, `new Window("palette")` throws. `show()` returns at once.
 //! Each click, change or close the person gives a palette waits here, and then runs as a run of its
 //! own in the palette's engine, which takes the mutation lease like any other run: one event at a
-//! time, oldest first, each starting only once no run is going. While an event waits, another click
-//! on the same control, another change of it or another close of the same palette takes its place
-//! in line, with the newer value, instead of waiting as well. A palette's `update()` in a run of the
-//! palette's engine takes the events that wait for that engine's palettes and runs their handlers in
-//! that run instead ([`Palettes::take_for`]).
+//! time, oldest first, each starting only once no run is going. A new click, change or close replaces
+//! the most recent waiting event of the same kind for the same control or palette only when that
+//! event has the same file access scope. Otherwise the new event waits at the end of the line. A click or
+//! close replaces an event only after its palette's last waiting change. A palette's `update()` in
+//! a run of the palette's engine takes the events that wait for that engine's palettes and runs their
+//! handlers in that run instead ([`Palettes::take_for`]).
 //!
 //! A palette closes when its script calls `close()` or the person closes it, unless `onClose`
 //! returns `false`; when its engine is dropped or ends with an internal error; and with the session.
@@ -177,10 +178,18 @@ impl Palettes {
         };
         let element = control_of(&mut event).and_then(|c| p.dialog.nodes.get(*c)).map(|n| n.id);
         let scope = crate::file_access::ScopeHandle::capture();
-        if let Some(slot) = self.waiting.iter_mut().find(|q| q.palette == id && same_place(q, &event, element)) {
+        // Only the most recent event for the same place can merge, in the same file access scope.
+        // A click or close merges only after its palette's last waiting change.
+        let closing = matches!(event, UiEvent::Click(_) | UiEvent::Close);
+        let after = if closing {
+            self.waiting.iter().rposition(|q| q.palette == id && matches!(q.event, UiEvent::Change(..))).map_or(0, |at| at + 1)
+        } else {
+            0
+        };
+        let at = self.waiting.iter_mut().skip(after).rev().find(|q| q.palette == id && same_place(q, &event, element));
+        if let Some(slot) = at.filter(|q| q.scope.same(&scope)) {
             slot.event = event;
             slot.list = list;
-            slot.scope = scope;
             return Ok(Waiting::Merged);
         }
         if self.waiting.len() >= MAX_WAITING {

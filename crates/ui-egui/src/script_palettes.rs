@@ -39,16 +39,18 @@ pub(crate) struct PaletteWindow {
     palette: ScriptPalette,
     /// The text typed in each edit field that the script has not had yet, by the field's id.
     drafts: BTreeMap<u64, String>,
+    /// Each draft's typing scope, narrowed by every pass that edits the text.
+    draft_scopes: BTreeMap<u64, ScopeHandle>,
     /// The events the person gave since the app last took them, each with its control by its id,
     /// and a list's change with the items the person saw, so a run that changes the palette before
     /// the app takes them leaves each with its own control.
-    given: Vec<(ScopeHandle, Vec<Queued>)>,
+    given: Vec<(ScopeHandle, ScopeHandle, Vec<Queued>)>,
     open: bool,
 }
 
 impl PaletteWindow {
     fn new(palette: ScriptPalette) -> Self {
-        PaletteWindow { palette, drafts: BTreeMap::new(), given: Vec::new(), open: true }
+        PaletteWindow { palette, drafts: BTreeMap::new(), draft_scopes: BTreeMap::new(), given: Vec::new(), open: true }
     }
 
     /// The palette as the session has it now. A typed text whose field the palette no longer has is
@@ -68,21 +70,95 @@ impl PaletteWindow {
     #[cfg(test)]
     pub(crate) fn type_text(&mut self, i: usize, text: &str) {
         if let Some(n) = self.palette.dialog.nodes.get(i) {
-            self.drafts.insert(n.id, text.to_string());
+            self.take_pass(vec![(n.id, Some(text.to_string()))], Vec::new());
         }
+    }
+
+    /// Gives the text typed in edit field `i` as `text`, as the field does at Enter or when it loses
+    /// the focus.
+    #[cfg(test)]
+    pub(crate) fn commit_text(&mut self, i: usize, text: &str) {
+        if let Some(n) = self.palette.dialog.nodes.get(i) {
+            self.take_pass(vec![(n.id, None)], vec![UiEvent::Change(i, UiValue::Text(text.to_string()))]);
+        }
+    }
+
+    /// Takes one pass's typed texts (by field index) and events, as the palette's body reports them.
+    #[cfg(test)]
+    pub(crate) fn pass(&mut self, drafts: &[(usize, Option<&str>)], events: Vec<UiEvent>) {
+        let drafts = drafts.iter().filter_map(|(i, t)| self.palette.dialog.nodes.get(*i).map(|n| (n.id, t.map(str::to_string)))).collect();
+        self.take_pass(drafts, events);
     }
 
     /// Gives `event`, as the person does in the palette.
     #[cfg(test)]
     pub(crate) fn give(&mut self, event: UiEvent) {
-        self.record(std::slice::from_ref(&event));
+        self.record(std::slice::from_ref(&event), &BTreeMap::new());
     }
 
-    fn record(&mut self, events: &[UiEvent]) {
-        let events: Vec<Queued> = events.iter().filter_map(|e| script_window::queued(&self.palette.dialog, e)).collect();
-        if !events.is_empty() {
-            self.given.push((ScopeHandle::capture_now(), events));
+    /// Takes what the person did in one pass: the typed texts (`None` for a field whose text was
+    /// given or dropped) and the events. A typed text keeps the scope of each pass that edited it,
+    /// narrowed to what all of them allow, and a text the field gives goes in line in that scope.
+    fn take_pass(&mut self, drafts: Vec<(u64, Option<String>)>, events: Vec<UiEvent>) {
+        let mut committed = BTreeMap::new();
+        for (id, draft) in drafts {
+            match draft {
+                Some(text) => {
+                    // A pass that leaves the text as it was leaves its scope as it was too.
+                    let edited = self.drafts.get(&id) != Some(&text);
+                    let scope = match self.draft_scopes.remove(&id) {
+                        Some(typed) if edited => typed.within_current(),
+                        Some(typed) => typed,
+                        None => ScopeHandle::capture_now(),
+                    };
+                    self.draft_scopes.insert(id, scope);
+                    self.drafts.insert(id, text);
+                }
+                None => {
+                    if let Some(typed) = self.draft_scopes.remove(&id) {
+                        committed.insert(id, typed);
+                    }
+                    self.drafts.remove(&id);
+                }
+            }
         }
+        self.record(&events, &committed);
+    }
+
+    /// Puts `events` in line in the scope of the calling thread, except that a field's change takes
+    /// the scope its text was typed in (`committed`), narrowed to this one. Every click or close
+    /// in the pass also takes what all of those text scopes allow.
+    fn record(&mut self, events: &[UiEvent], committed: &BTreeMap<u64, ScopeHandle>) {
+        let here = ScopeHandle::capture_now();
+        let given: Vec<ScopeHandle> = events
+            .iter()
+            .filter_map(|e| match e {
+                UiEvent::Change(i, UiValue::Text(_)) => self.palette.dialog.nodes.get(*i).and_then(|n| committed.get(&n.id)),
+                _ => None,
+            })
+            .map(|t| t.clone().within_current())
+            .collect();
+        let mut events: Vec<_> = events.iter().collect();
+        events.sort_by_key(|e| matches!(e, UiEvent::Click(_) | UiEvent::Close));
+        let mut batches: Vec<(ScopeHandle, Vec<Queued>)> = Vec::new();
+        for e in events {
+            let Some(q) = script_window::queued(&self.palette.dialog, e) else { continue };
+            let typed = match e {
+                UiEvent::Change(i, UiValue::Text(_)) => self.palette.dialog.nodes.get(*i).and_then(|n| committed.get(&n.id)),
+                _ => None,
+            };
+            let mut scope = typed.map_or_else(|| here.clone(), |t| t.clone().within_current());
+            if matches!(e, UiEvent::Click(_) | UiEvent::Close) {
+                for t in &given {
+                    scope = t.clone().run(|| scope.within_current());
+                }
+            }
+            match batches.last_mut() {
+                Some((last, list)) if last.same(&scope) => list.push(q),
+                _ => batches.push((scope, vec![q])),
+            }
+        }
+        self.given.extend(batches.into_iter().map(|(scope, events)| (here.clone(), scope, events)));
     }
 }
 
@@ -117,12 +193,6 @@ impl StackDialog for PaletteWindow {
             .opened(Bind::bound(open))
             .show(ui, |ui, _| script_window::controls(ui, &palette.dialog, drafts_now, true));
         let pass = shown.inner.unwrap_or_default();
-        for (id, draft) in pass.drafts {
-            match draft {
-                Some(text) => drafts.insert(id, text),
-                None => drafts.remove(&id),
-            };
-        }
         let mut events = pass.events;
         // The close box gives the script the close; the palette stays open until the script closes
         // it.
@@ -130,7 +200,7 @@ impl StackDialog for PaletteWindow {
             self.open = true;
             events.push(UiEvent::Close);
         }
-        self.record(&events);
+        self.take_pass(pass.drafts.into_iter().collect(), events);
         None
     }
 }
@@ -157,7 +227,7 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             match host.get_mut_by_id::<PaletteWindow>(palette_id(p.id)) {
                 Some(w) => {
                     w.sync(p.clone());
-                    taken.push((p.id, std::mem::take(&mut w.drafts), std::mem::take(&mut w.given)));
+                    taken.push((p.id, std::mem::take(&mut w.drafts), std::mem::take(&mut w.draft_scopes), std::mem::take(&mut w.given)));
                 }
                 None if !modal => {
                     host.open(PaletteWindow::new(p.clone()));
@@ -168,39 +238,80 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         taken
     })
     .unwrap_or_default();
-    for (id, mut drafts, given) in taken {
+    for (id, mut drafts, mut draft_scopes, given) in taken {
         let Some(p) = shown.iter().find(|p| p.id == id) else { continue };
         // Each event goes to its control as the palette is now; one whose control is gone, or whose
         // list's items changed since the person chose, is dropped.
         let mut change_refused = false;
-        for (scope, given) in given {
-            scope.run(|| {
-                let mut events: Vec<UiEvent> = given.into_iter().filter_map(|q| script_window::resolved(&p.dialog, q)).collect();
-                drafted(app, &p.dialog, &mut drafts, &mut events);
-                give(app, ctx, p, &mut drafts, events, &mut change_refused);
-            });
+        for (pass_scope, scope, given) in given {
+            let mut events: Vec<UiEvent> = given.into_iter().filter_map(|q| script_window::resolved(&p.dialog, q)).collect();
+            for (event_scope, event) in drafted(app, &p.dialog, &mut drafts, &mut events, &scope, &pass_scope, &draft_scopes) {
+                event_scope.run(|| give(app, ctx, p, &mut drafts, vec![event], &mut change_refused));
+            }
+            // A text that went back in its field without a scope of its own takes this one.
+            for field in drafts.keys() {
+                draft_scopes.entry(*field).or_insert_with(|| scope.clone());
+            }
         }
+        draft_scopes.retain(|field, _| drafts.contains_key(field));
         with_host(app, |host, _| {
             if let Some(w) = host.get_mut_by_id::<PaletteWindow>(palette_id(id)) {
                 w.drafts = drafts;
+                w.draft_scopes = draft_scopes;
             }
         });
     }
 }
 
-/// Puts the text still typed in the fields of palette `w` (`drafts`) before a click or a close in
-/// `events`. A text the script would refuse stays in its field with its error in the status bar,
-/// and a click or a close waits for the person to fix it.
-fn drafted(app: &mut VectorcraftApp, w: &ScriptUiDialog, drafts: &mut BTreeMap<u64, String>, events: &mut Vec<UiEvent>) {
+/// Commits drafts in dialog order, each under its typing and committing scopes. Every draft is
+/// validated before any is removed. A refused draft keeps the click or close out of line.
+fn drafted(
+    app: &mut VectorcraftApp,
+    w: &ScriptUiDialog,
+    drafts: &mut BTreeMap<u64, String>,
+    events: &mut Vec<UiEvent>,
+    scope: &ScopeHandle,
+    pass_scope: &ScopeHandle,
+    draft_scopes: &BTreeMap<u64, ScopeHandle>,
+) -> Vec<(ScopeHandle, UiEvent)> {
     if let Some(e) = script_window::keep_refused(w, drafts, events) {
         app.status(e);
     }
-    if events.iter().any(|e| matches!(e, UiEvent::Click(_) | UiEvent::Close))
-        && let Err(e) = script_window::commit_texts(w, drafts, events)
-    {
-        events.retain(|e| !matches!(e, UiEvent::Click(_) | UiEvent::Close));
-        app.status(e);
+    let closing = |e: &UiEvent| matches!(e, UiEvent::Click(_) | UiEvent::Close);
+    let mut changes = Vec::new();
+    if events.iter().any(closing) {
+        changes.extend(events.iter().filter(|e| !closing(e)).cloned());
+        let existing = changes.len();
+        match script_window::commit_texts(w, drafts, &mut changes) {
+            Ok(()) => {
+                drop(changes.drain(..existing));
+            }
+            Err(e) => {
+                changes.clear();
+                events.retain(|e| !closing(e));
+                app.status(e);
+            }
+        }
     }
+    let mut closing_scope = scope.clone();
+    let changes: Vec<_> = changes
+        .into_iter()
+        .map(|event| {
+            let typed = match &event {
+                UiEvent::Change(i, _) => w.nodes.get(*i).and_then(|n| draft_scopes.get(&n.id)),
+                _ => None,
+            };
+            let narrowed = pass_scope.clone().run(|| typed.map_or_else(|| pass_scope.clone(), |t| t.clone().within_current()));
+            closing_scope = narrowed.clone().run(|| closing_scope.clone().within_current());
+            (narrowed, event)
+        })
+        .collect();
+    events.sort_by_key(closing);
+    let at = events.iter().position(closing).unwrap_or(events.len());
+    let mut given: Vec<_> = events.drain(..at).map(|e| (scope.clone(), e)).collect();
+    given.extend(changes);
+    given.extend(events.drain(..).map(|e| (closing_scope.clone(), e)));
+    given
 }
 
 /// Puts the events the person gave the palette `p` in line, or shows why one was refused. A
