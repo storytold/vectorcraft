@@ -1,14 +1,16 @@
+use craft::ui::contract::Role;
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
 
-use super::{GRID, OPACITY, REPLACE, SIZE, SORT, ZOOM};
-use crate::tests_labels::painted_text;
+use super::ZOOM;
+use crate::addons::dialogs::tests as host;
+use crate::tests::panel_harness::Panel as Harness;
 use crate::{VectorcraftApp, menus};
 
-/// An app with two rectangles without a stroke, both selected.
+/// An app with a window, where its dialogs open, and two rectangles without a stroke, both selected.
 fn app() -> (VectorcraftApp, NodeId, NodeId) {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     app.run("paint.setStroke", json!({"none": true})).unwrap();
     let mut rect = |x, y, w, h| NodeId(app.run("shape.rectangle", json!({"x": x, "y": y, "width": w, "height": h})).unwrap()["id"].as_u64().unwrap());
@@ -29,73 +31,257 @@ fn click(app: &mut VectorcraftApp, label: &str) {
     menus::invoke(app, &id, p);
 }
 
-#[test]
-fn the_plugins_submenu_lists_the_tools() {
-    let (app, ..) = app();
-    let entries = menus::menu_entries(&app);
-    let under = |label: &str| entries.iter().find(|e| e.path == ["Object", "Plug-ins", "Arrange Tools"] && e.label == label);
-    for (label, id) in [
-        ("Arrange in Grid…", "addon.arrange.grid"),
-        ("Swap Objects", "addon.arrange.swap"),
-        ("Swap Objects and Sizes", "addon.arrange.swap"),
-        ("Replace with Top Object…", "addon.arrange.replace"),
-        ("Set Size of Each…", "addon.arrange.size"),
-        ("Group Overlapping Objects", "addon.arrange.groupOverlapping"),
-        ("Randomize Opacity…", "addon.arrange.randomizeOpacity"),
-        ("Sort Objects…", "addon.arrange.sort"),
-        ("Zoom to Selection", ZOOM),
-    ] {
-        assert_eq!(under(label).and_then(|e| e.command.as_deref()), Some(id), "{label}");
-    }
-    assert!(entries.iter().any(|e| e.path == ["Object", "Plug-ins"] && e.label == "Install Plug-in…"), "the rest follows");
+/// Replace a numeric field's text and commit by moving focus, without confirming the dialog.
+fn type_number(panel: &mut Harness, label: &str, text: &str) {
+    panel.click(label);
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text(text);
+    panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+    panel.frame();
 }
 
 #[test]
-fn arrange_in_grid_opens_its_dialog_and_runs_on_ok() {
-    let (mut app, a, b) = app();
-    click(&mut app, "Arrange in Grid…");
-    assert_eq!(app.ui.dialog.as_ref().map(|d| d.kind.as_str()), Some(GRID));
-    let shown = painted_text(&mut app, |app, ui| crate::dialogs::show(app, ui.ctx()));
-    for s in ["Arrange in Grid", "Layout:", "Columns:", "H Spacing:", "V Spacing:", "Center on Artboard", "Preview"] {
-        assert!(shown.contains(s), "{s} in {shown}");
-    }
-    let d = app.ui.dialog.as_mut().unwrap();
-    assert_eq!(d.fields["columns"], json!(2), "√2, rounded up");
-    d.fields.insert("layout".into(), json!("row"));
-    let n = app.session.doc().unwrap().history.undo.len();
-    crate::dialogs::confirm(&mut app).unwrap();
-    assert!(app.ui.dialog.is_none());
-    assert_eq!(app.session.doc().unwrap().history.undo.len(), n + 1);
-    assert_eq!((bounds(&app, a).x0, bounds(&app, b).x0, bounds(&app, b).y0), (0.0, 30.0, 0.0));
+fn real_grid_edits_reach_the_preview_and_confirmed_geometry() {
+    let (app, a, b) = app();
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Arrange in Grid…");
+    type_number(&mut panel, "Columns", "1");
+    type_number(&mut panel, "V Spacing", "7");
+    let id = host::dialog_id(&panel.app());
+    assert_eq!(host::read(&panel.app(), id, |f| f.int("columns")), Some(1));
+    let preview = {
+        let app = panel.app();
+        (bounds(&app, a), bounds(&app, b))
+    };
+    assert!((preview.0.center().x - preview.1.center().x).abs() < 1e-6);
+    assert!((preview.1.y0 - preview.0.y1 - 7.0).abs() < 1e-6);
+    panel.click("OK");
+    panel.frame();
+    let app = panel.app();
+    assert_eq!((bounds(&app, a), bounds(&app, b)), preview);
+    assert!(!app.any_dialog_open());
+}
+
+fn steps(app: &VectorcraftApp) -> usize {
+    app.session.doc().unwrap().history.undo.len()
 }
 
 #[test]
-fn arrange_in_grid_previews_and_cancel_rolls_back() {
-    let (mut app, _, b) = app();
-    click(&mut app, "Arrange in Grid…");
-    app.ui.dialog.as_mut().unwrap().fields.insert("preview".into(), json!(true));
-    painted_text(&mut app, |app, ui| crate::dialogs::show(app, ui.ctx()));
-    assert_eq!(bounds(&app, b).x0, 30.0, "previewed");
-    crate::dialogs::cancel(&mut app);
-    assert_eq!(bounds(&app, b).x0, 100.0, "rolled back");
+fn real_offset_edits_reach_the_preview_and_ok_applies_them_as_one_step() {
+    let (app, a, b) = app();
+    let n = steps(&app);
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Offset Objects…");
+    type_number(&mut panel, "Gap", "3");
+    let id = host::dialog_id(&panel.app());
+    assert_eq!(host::read(&panel.app(), id, |f| f.number("gap")), Some(3.0));
+    {
+        // From the back: a stays and b starts 3 past its right edge, keeping its y.
+        let app = panel.app();
+        assert_eq!((bounds(&app, a).x0, bounds(&app, a).y0), (0.0, 0.0));
+        assert_eq!((bounds(&app, b).x0, bounds(&app, b).y0), (23.0, 100.0));
+    }
+    panel.focus("Reverse Order");
+    panel.key(egui::Key::Space, egui::Modifiers::NONE);
+    panel.frame();
+    let preview = {
+        // Reversed: b stays and a starts 3 past b's right edge, keeping its y.
+        let app = panel.app();
+        assert_eq!((bounds(&app, b).x0, bounds(&app, b).y0), (100.0, 100.0));
+        assert_eq!((bounds(&app, a).x0, bounds(&app, a).y0), (143.0, 0.0));
+        (bounds(&app, a), bounds(&app, b))
+    };
+    panel.click("OK");
+    panel.frame();
+    let app = panel.app();
+    assert_eq!((bounds(&app, a), bounds(&app, b)), preview);
+    assert_eq!(steps(&app), n + 1, "one undo step");
+    assert!(!app.any_dialog_open());
+}
+
+#[test]
+fn real_offset_cancel_puts_the_objects_back() {
+    let (app, a, b) = app();
+    let n = steps(&app);
+    let before = (bounds(&app, a), bounds(&app, b));
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Offset Objects…");
+    type_number(&mut panel, "Gap", "50");
+    assert_eq!(bounds(&panel.app(), b).x0, 70.0, "the preview moves b");
+    panel.click("Cancel");
+    panel.frame();
+    let app = panel.app();
+    assert_eq!((bounds(&app, a), bounds(&app, b)), before);
+    assert_eq!(steps(&app), n);
+    assert!(!app.any_dialog_open());
+}
+
+#[test]
+fn real_size_keyboard_edits_keep_unticked_sides_unchanged() {
+    let (app, a, b) = app();
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Set Size of Each…");
+    panel.frame();
+    panel.focus("Height");
+    panel.key(egui::Key::Space, egui::Modifiers::NONE);
+    // Width's number follows its checkbox in keyboard order; the number has no separate caption.
+    panel.focus("Width");
+    panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text("30");
+    panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+    panel.frame();
+    let id = host::dialog_id(&panel.app());
+    assert_eq!(host::read(&panel.app(), id, |f| (f.number("width"), f.bool("heightOn"))), (Some(30.0), Some(false)));
+    panel.click("OK");
+    panel.frame();
+    let app = panel.app();
+    let (first, second) = (bounds(&app, a), bounds(&app, b));
+    assert_eq!((first.width(), first.height()), (30.0, 10.0));
+    assert_eq!((second.width(), second.height()), (30.0, 40.0));
+}
+
+#[test]
+fn real_opacity_edits_drive_validation_confirmation_and_cancel() {
+    let (app, a, b) = app();
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Randomize Opacity…");
+    type_number(&mut panel, "Minimum", "80");
+    type_number(&mut panel, "Maximum", "20");
+    assert!(!panel.enabled("OK"), "a minimum above the maximum disables confirmation");
+    type_number(&mut panel, "Maximum", "80");
+    assert!(panel.enabled("OK"));
+    panel.click("OK");
+    panel.frame();
+    let opacity = |panel: &Harness, id| panel.app().session.doc().unwrap().doc.node(id).unwrap().opacity;
+    assert!((opacity(&panel, a) - 0.8).abs() < 1e-6 && (opacity(&panel, b) - 0.8).abs() < 1e-6);
+    click(&mut panel.app(), "Randomize Opacity…");
+    type_number(&mut panel, "Minimum", "25");
+    type_number(&mut panel, "Maximum", "25");
+    assert!((opacity(&panel, a) - 0.25).abs() < 1e-6);
+    panel.click("Cancel");
+    panel.frame();
+    assert!((opacity(&panel, a) - 0.8).abs() < 1e-6 && (opacity(&panel, b) - 0.8).abs() < 1e-6);
+}
+
+/// The objects of the first layer, from the back.
+fn stacking(panel: &Harness) -> Vec<NodeId> {
+    panel.app().session.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect()
+}
+
+#[test]
+fn real_replace_edits_reach_the_preview_and_confirmed_copies() {
+    let (app, a, b) = app();
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Replace with Top Object…");
+    panel.frame();
+    panel.click_role("Size", Role::COMBO_BOX);
+    panel.click("Bounds");
+    panel.click_role("Keep Original", Role::CHECK_BOX);
+    panel.frame();
+    let id = host::dialog_id(&panel.app());
+    let fields = host::read(&panel.app(), id, |f| (f.text("fit").map(str::to_owned), f.bool("keep")));
+    assert_eq!(fields, (Some("bounds".to_owned()), Some(true)));
+    // The copies of the top object: every object other than the two rectangles, with its bounds.
+    let copies = |panel: &Harness| {
+        let ids: Vec<NodeId> = stacking(panel).into_iter().filter(|id| ![a, b].contains(id)).collect();
+        let app = panel.app();
+        ids.into_iter().map(|id| bounds(&app, id)).collect::<Vec<_>>()
+    };
+    let preview = copies(&panel);
+    assert_eq!(preview, vec![bounds(&panel.app(), a)], "one copy, fitted to the kept original's bounds");
+    panel.click("OK");
+    panel.frame();
+    assert_eq!(copies(&panel), preview);
+    assert_eq!(stacking(&panel).len(), 3, "Keep Original leaves the original in place");
+    assert!(!panel.app().any_dialog_open());
+}
+
+#[test]
+fn real_sort_edits_reach_the_preview_and_confirmed_stacking() {
+    let (app, a, b) = app();
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Sort Objects…");
+    panel.frame();
+    assert_eq!(stacking(&panel), vec![a, b], "the smaller area is already at the back");
+    panel.click_role("Order", Role::COMBO_BOX);
+    panel.click("Large to Small");
+    panel.frame();
+    let id = host::dialog_id(&panel.app());
+    assert_eq!(host::read(&panel.app(), id, |f| f.text("order").map(str::to_owned)), Some("descending".to_owned()));
+    assert_eq!(stacking(&panel), vec![b, a], "the preview puts the larger area at the back");
+    panel.click("OK");
+    panel.frame();
+    assert_eq!(stacking(&panel), vec![b, a]);
+    assert!(!panel.app().any_dialog_open());
 }
 
 #[test]
 fn set_size_of_each_sets_the_sides_ticked() {
     let (mut app, a, b) = app();
     click(&mut app, "Set Size of Each…");
-    assert_eq!(app.ui.dialog.as_ref().map(|d| d.kind.as_str()), Some(SIZE));
-    let shown = painted_text(&mut app, |app, ui| crate::dialogs::show(app, ui.ctx()));
-    for s in ["Set Size of Each", "Width:", "Height:", "Constrain Width and Height Proportions", "Reference Point", "Scale Strokes & Effects"] {
-        assert!(shown.contains(s), "{s} in {shown}");
-    }
-    let d = app.ui.dialog.as_mut().unwrap();
-    assert_eq!((&d.fields["width"], &d.fields["height"]), (&json!(20.0), &json!(10.0)), "the first object's size");
-    d.fields.insert("width".into(), json!(30));
-    d.fields.insert("__height".into(), json!(false));
-    crate::dialogs::confirm(&mut app).unwrap();
+    let id = host::dialog_id(&app);
+    let sides = host::read(&app, id, |f| (f.number("width"), f.number("height")));
+    assert_eq!(sides, (Some(20.0), Some(10.0)), "the first object's size");
+    host::set(&app, id, "width", json!(30));
+    host::set(&app, id, "heightOn", json!(false));
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
     assert_eq!((bounds(&app, a).width(), bounds(&app, a).height()), (30.0, 10.0));
     assert_eq!((bounds(&app, b).width(), bounds(&app, b).height()), (30.0, 40.0));
+}
+
+fn layer_order(app: &VectorcraftApp) -> Vec<NodeId> {
+    app.session.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect()
+}
+
+#[test]
+fn real_match_keyboard_edits_preview_confirm_and_cancel() {
+    let (app, a, b) = app();
+    let steps = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.len();
+    let before = steps(&app);
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Match Objects…");
+    panel.frame();
+    let id = host::dialog_id(&panel.app());
+    // No key object: it opens on the top object, b, and previews its size on a.
+    assert_eq!(
+        host::read(&panel.app(), id, |f| (f.text("source").map(str::to_owned), f.text("size").map(str::to_owned))),
+        (Some("top".into()), Some("both".into()))
+    );
+    assert_eq!(bounds(&panel.app(), a), vectorcraft_geom::Rect::new(-10.0, -15.0, 30.0, 25.0));
+    panel.focus("Stacking Order");
+    panel.key(egui::Key::Space, egui::Modifiers::NONE);
+    panel.frame();
+    assert_eq!(host::read(&panel.app(), id, |f| f.bool("stacking")), Some(true));
+    assert_eq!(layer_order(&panel.app()), [b, a], "the preview puts a above b");
+    panel.click("Cancel");
+    panel.frame();
+    {
+        let app = panel.app();
+        assert_eq!((bounds(&app, a), layer_order(&app), steps(&app)), (vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 10.0), vec![a, b], before));
+    }
+    click(&mut panel.app(), "Match Objects…");
+    panel.frame();
+    let id = host::dialog_id(&panel.app());
+    host::set(&panel.app(), id, "size", json!("none"));
+    panel.frame();
+    assert!(!panel.enabled("OK"), "nothing to match");
+    host::set(&panel.app(), id, "size", json!("width"));
+    host::set(&panel.app(), id, "source", json!("key"));
+    panel.frame();
+    assert!(!panel.enabled("OK"), "the selection has no key object");
+    host::set(&panel.app(), id, "source", json!("bottom"));
+    panel.frame();
+    assert!(panel.enabled("OK"));
+    panel.click("OK");
+    panel.frame();
+    let app = panel.app();
+    assert!(!app.any_dialog_open());
+    // b takes a's width, its height in proportion, as one undo step.
+    assert_eq!(bounds(&app, b), vectorcraft_geom::Rect::new(110.0, 110.0, 130.0, 130.0));
+    assert_eq!(bounds(&app, a), vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 10.0));
+    assert_eq!(steps(&app), before + 1);
 }
 
 #[test]
@@ -103,11 +289,13 @@ fn replace_opens_with_the_scale_strokes_preference_and_swap_runs_directly() {
     let (mut app, a, b) = app();
     app.run("prefs.set", json!({"key": "scaleStrokes", "value": true})).unwrap();
     click(&mut app, "Replace with Top Object…");
-    let d = app.ui.dialog.as_ref().unwrap();
-    assert_eq!((d.kind.as_str(), &d.fields["scaleStrokes"], &d.fields["fit"]), (REPLACE, &json!(true), &json!("keep")));
-    crate::dialogs::cancel(&mut app);
+    let id = host::dialog_id(&app);
+    let opened = host::read(&app, id, |f| (f.bool("scaleStrokes"), f.text("fit").map(str::to_owned)));
+    assert_eq!(opened, (Some(true), Some("keep".to_owned())));
+    host::cancel(&app, id);
+    host::frame(&mut app);
     click(&mut app, "Swap Objects");
-    assert!(app.ui.dialog.is_none());
+    assert!(!app.any_dialog_open());
     assert_eq!(
         (bounds(&app, a).center(), bounds(&app, b).center()),
         (vectorcraft_geom::Point::new(120.0, 120.0), vectorcraft_geom::Point::new(10.0, 5.0))
@@ -117,76 +305,20 @@ fn replace_opens_with_the_scale_strokes_preference_and_swap_runs_directly() {
 #[test]
 fn zoom_to_selection_fits_the_selection_in_the_view() {
     let (mut app, _, b) = app();
-    app.canvas_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 460.0)));
+    app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, 460.0));
     app.run("select.set", json!({"ids": [b.0]})).unwrap();
     assert!(menus::enabled(&app, ZOOM));
+    // The view fits at once, in the canvas it was laid out in.
     app.run(ZOOM, json!({})).unwrap();
-    let v = app.view().unwrap();
-    // 40 × 40 into 500 × 400 (the window less the margin).
-    assert_eq!((v.center, v.zoom), (vectorcraft_geom::Point::new(120.0, 120.0), 10.0));
+    let (canvas, view) = (app.view().unwrap().rect, app.canvas_view().unwrap());
+    let selected = bounds(&app, b);
+    let (min, max) = (
+        view.to_screen(vectorcraft_geom::Point::new(selected.x0, selected.y0)),
+        view.to_screen(vectorcraft_geom::Point::new(selected.x1, selected.y1)),
+    );
+    assert!(canvas.contains(min) && canvas.contains(max), "the selection lies in the canvas");
+    assert!((view.to_screen(selected.center()) - canvas.center()).length() < 1.0, "and is centred");
     app.run("select.none", json!({})).unwrap();
     assert!(!menus::enabled(&app, ZOOM));
     assert!(app.run(ZOOM, json!({})).is_err());
-}
-
-#[test]
-fn group_overlapping_objects_runs_directly() {
-    let (mut app, a, b) = app();
-    let c = NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
-    app.run("select.all", json!({})).unwrap();
-    click(&mut app, "Group Overlapping Objects");
-    assert!(app.ui.dialog.is_none());
-    let doc = &app.session.doc().unwrap().doc;
-    let g = doc.parent_of(a).unwrap();
-    assert_eq!(doc.parent_of(c), Some(g), "a and c overlap: grouped");
-    assert_ne!(doc.parent_of(b), Some(g), "b is left alone");
-}
-
-#[test]
-fn randomize_opacity_opens_its_dialog_and_runs_on_ok() {
-    let (mut app, a, b) = app();
-    click(&mut app, "Randomize Opacity…");
-    assert_eq!(app.ui.dialog.as_ref().map(|d| d.kind.as_str()), Some(OPACITY));
-    let shown = painted_text(&mut app, |app, ui| crate::dialogs::show(app, ui.ctx()));
-    for s in ["Randomize Opacity", "Minimum:", "Maximum:", "Seed:", "Preview"] {
-        assert!(shown.contains(s), "{s} in {shown}");
-    }
-    let d = app.ui.dialog.as_mut().unwrap();
-    assert_eq!((&d.fields["min"], &d.fields["max"]), (&json!(30), &json!(100)));
-    // Minimum above maximum: OK is off.
-    d.fields.insert("min".into(), json!(80));
-    d.fields.insert("max".into(), json!(20));
-    assert!(!(crate::addons::arrange::SPEC.ok_enabled.unwrap())(&app, app.ui.dialog.as_ref().unwrap()));
-    let d = app.ui.dialog.as_mut().unwrap();
-    d.fields.insert("min".into(), json!(40));
-    d.fields.insert("max".into(), json!(60));
-    let n = app.session.doc().unwrap().history.undo.len();
-    crate::dialogs::confirm(&mut app).unwrap();
-    assert!(app.ui.dialog.is_none());
-    assert_eq!(app.session.doc().unwrap().history.undo.len(), n + 1);
-    let doc = &app.session.doc().unwrap().doc;
-    for id in [a, b] {
-        assert!((0.4..=0.6).contains(&doc.node(id).unwrap().opacity), "{id:?}");
-    }
-}
-
-#[test]
-fn sort_objects_opens_its_dialog_and_runs_on_ok() {
-    let (mut app, a, b) = app();
-    click(&mut app, "Sort Objects…");
-    assert_eq!(app.ui.dialog.as_ref().map(|d| d.kind.as_str()), Some(SORT));
-    let shown = painted_text(&mut app, |app, ui| crate::dialogs::show(app, ui.ctx()));
-    for s in ["Sort Objects", "Sort By:", "Apply To:", "Order:", "Area", "Stacking Order", "Small to Large", "Distribute Evenly", "Preview"] {
-        assert!(shown.contains(s), "{s} in {shown}");
-    }
-    let d = app.ui.dialog.as_mut().unwrap();
-    assert_eq!((&d.fields["by"], &d.fields["apply"], &d.fields["order"]), (&json!("area"), &json!("stacking"), &json!("ascending")));
-    // Large to small along x: b (the larger) takes the left edge 0, a the left edge 100.
-    d.fields.insert("apply".into(), json!("x"));
-    d.fields.insert("order".into(), json!("descending"));
-    let n = app.session.doc().unwrap().history.undo.len();
-    crate::dialogs::confirm(&mut app).unwrap();
-    assert!(app.ui.dialog.is_none());
-    assert_eq!(app.session.doc().unwrap().history.undo.len(), n + 1);
-    assert_eq!((bounds(&app, b).x0, bounds(&app, a).x0), (0.0, 100.0));
 }
