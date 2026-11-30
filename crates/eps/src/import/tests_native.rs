@@ -8663,3 +8663,35 @@ fn trusted_editing_data_keeps_an_artboard_taller_than_its_pdf_page() {
     let (_, w, read) = crate::layered_ai(&private(&art), Document::new(12000.0, 14400.0), vec![], false, true, 1.0);
     assert!(!read, "the uncapped dimension must still match: {w:?}");
 }
+
+/// The page's "2014" drawn as one piece 20 points across the art, and two text objects "20" and
+/// "14" anchored at `twenty` and `fourteen`, set in the bundled Source Sans 3 at 14 points (a digit
+/// 6.958 points wide) so that where they draw doesn't hang on the fonts installed.
+fn word_of_two_text_objects(fourteen: f64, twenty: f64) -> crate::import::Imported {
+    let stories = [("20\r", 0, (twenty, 8180.0), (0.0, 0.0), 0.0), ("14\r", 0, (fourteen, 8180.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1))), &doc);
+    let page = "0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 20 61.5 moveto (2014) show";
+    import(&eps(page, &art)).unwrap()
+}
+
+/// The page can draw two text objects as one word: "20" and "14" set one after the other come out
+/// of the page as one piece, "2014", that neither spells. The word is the last word of the one
+/// joined to the first word of the one after it, so the page's type is theirs and nothing is noted
+/// as left out.
+#[test]
+fn a_word_the_page_draws_from_two_text_objects_in_a_row_is_their_type() {
+    let r = word_of_two_text_objects(8161.5 + 13.916, 8161.5);
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    let texts: Vec<String> = text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(texts, ["20", "14"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// The two text objects the other way round ("14" before "20") don't make the page's "2014": its
+/// word keeps the loss note.
+#[test]
+fn two_text_objects_the_other_way_round_arent_the_word_the_page_draws() {
+    let r = word_of_two_text_objects(8161.5, 8161.5 + 13.916);
+    assert!(r.warnings.iter().any(|w| w.contains("some of the page's type has no text object in the layers")), "{:?}", r.warnings);
+}

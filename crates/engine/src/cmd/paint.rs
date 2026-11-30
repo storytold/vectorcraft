@@ -1470,12 +1470,13 @@ fn in_live_paint(d: &Document, id: NodeId) -> bool {
 
 impl DocState {
     /// [`live_paint_covered`] for `ids`, the selected objects or the selection's subjects: none
-    /// when the [`SelectionPaints`] of the selection say no selected object is in a Live Paint group.
+    /// when the [`SelectionPaints`] of the selection say no selected object is in a Live Paint group,
+    /// else as [`DocState::live_paint_covered_kept`] keeps it for this version of the document.
     pub(crate) fn selection_live_paint_covered(&self, ids: &[NodeId]) -> std::collections::HashSet<NodeId> {
         if self.selection_paints().is_some_and(|p| !p.in_live_paint()) {
             return std::collections::HashSet::new();
         }
-        live_paint_covered(&self.doc, ids)
+        self.live_paint_covered_kept(ids)
     }
 }
 
