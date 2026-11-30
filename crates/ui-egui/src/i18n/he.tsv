@@ -603,7 +603,7 @@ font-technology	Variable	משתנה
 	Compound Path	נתיב מורכב
 	Compound Shape	צורה מורכבת
 	Compress (RLE)	דחיסה (RLE)
-	Compress text and line art	דחוס טקסט וגרפיקת קווים
+	Compress text and line art	דחיסת טקסט וגרפיקת קווים
 	Compression	דחיסה
 	Compression › Color › Above Ppi	דחיסה › צבע › מעל PPI
 	Compression:	דחיסה:
@@ -903,9 +903,9 @@ font-technology	Variable	משתנה
 	Display Options	אפשרויות תצוגה
 	Display Print Size at 100% Zoom	הצגת גודל הדפסה במרחק תצוגה של 100%
 	Distort & Transform	עיוות ושינוי צורה
-	Distort Appearance	עוות מראה
-	Distort Linear Gradients	עוות מעברי צבע ליניאריים
-	Distort Pattern Fills	עוות מילויי תבנית
+	Distort Appearance	עיוות מראה
+	Distort Linear Gradients	עיוות מעברי צבע ליניאריים
+	Distort Pattern Fills	עיוות מילויי תבנית
 	Distortion	עיוות
 	Distribute	פיזור
 	Distribute Objects:	פיזור אובייקטים:
@@ -1237,7 +1237,7 @@ font-technology	Variable	משתנה
 	Export:	ייצוא:
 	Exported {path}	הייצוא הושלם: {path}
 	Exported {what}	יוצא {what}
-	Exporting {}	מייצא את {}
+	Exporting {}	ייצוא {}
 	Export…	ייצוא…
 	Extrude & Bevel…	משיכה ושיפוע קצה…
 	3D (Classic)	תלת-ממד (קלאסי)
@@ -1294,7 +1294,7 @@ font-technology	Variable	משתנה
 	File Info Dialog	תיבת דו-שיח של פרטי קובץ
 	File Info…	מידע על הקובץ…
 	File Name:	שם קובץ:
-	File › Place… brings in an image, linked or embedded.	קובץ › מקם… מייבא תמונה, מקושרת או מוטמעת.
+	File › Place… brings in an image, linked or embedded.	קובץ › מיקום… מייבא תמונה, מקושרת או מוטמעת.
 	Files	קבצים
 	Files of a PDF standard can't be password-protected.	קבצים בתקן PDF אינם ניתנים להגנה בסיסמה.
 	Files of this standard tag their colours with ICC profiles.	קבצים בתקן זה מתייגים את הצבעים שלהם בפרופילי ICC.
@@ -3056,7 +3056,7 @@ digits	Malayalam	מליאלאם
 	Add Fonts	הוספת גופנים
 	Find Fonts	חיפוש גופנים
 	Stop	עצירה
-	Searching…	מחפש…
+	Searching…	חיפוש…
 	Not found	לא נמצא
 	{folders} and {files} searched	נסרקו {folders} ו-{files}
 @plural	{n} folder|{n} folders	{n} תיקייה|{n} תיקיות|{n} תיקיות
@@ -3542,10 +3542,10 @@ digits	Malayalam	מליאלאם
 	Saved {path}	נשמר {path}
 	Saves the current bars, toolbar and panel layout.	שומר את הסרגלים, סרגל הכלים ופריסת החלוניות הנוכחיים.
 	Save…	שמירה…
-	Saving	שומר
-	Saving Poster.vectorcraft	שומר את Poster.vectorcraft
-	Saving recovery data for {}	שומר נתוני שחזור עבור {}
-	Saving {}	שומר את {}
+	Saving	שמירה
+	Saving Poster.vectorcraft	שמירת Poster.vectorcraft
+	Saving recovery data for {}	שמירת נתוני שחזור עבור {}
+	Saving {}	שמירת {}
 	Scale	קנה מידה
 	Scale Corners	שינוי קנה מידה של פינות
 	Scale Cursor Proportional to UI	שינוי קנה מידה של הסמן באופן יחסי לממשק
@@ -3630,7 +3630,7 @@ digits	Malayalam	מליאלאם
 	Select Gradient Stop	בחירת תחנת מעבר צבע
 	Select Guides	בחירת קווי עזר
 	Select Objects	בחירת אובייקטים
-	Select objects to see their CSS, or Generate CSS for the whole document.	יש לבחור אובייקטים כדי לראות את ה-CSS שלהם, או הפק CSS עבור המסמך כולו.
+	Select objects to see their CSS, or Generate CSS for the whole document.	יש לבחור אובייקטים כדי לראות את ה-CSS שלהם, או להפיק CSS עבור המסמך כולו.
 	Select Same Tint %	בחירת אחוז גוון בהיר (Tint) זהה
 	Select Slices	בחירת גזירים
 	Select styled art and click New Graphic Style.	יש לבחור גרפיקה מעוצבת וללחוץ על 'סגנון גרפי חדש'.
@@ -4738,7 +4738,7 @@ theme	Appearance	מראה
 @msg	the script is no longer in the Scripts folder	הסקריפט אינו נמצא עוד בתיקיית הסקריפטים
 	Some scripts were not listed	חלק מהסקריפטים לא הוצגו ברשימה
 	The Scripts folder cannot be read	לא ניתן לקרוא את תיקיית הסקריפטים
-	Loading scripts…	טוען סקריפטים…
+	Loading scripts…	טעינת סקריפטים…
 	The Scripts folder is still being read	תיקיית הסקריפטים עדיין נקראת
 @msg	the script's run is no longer available	הרצת הסקריפט אינה זמינה עוד
 @msg	a failed command changed undo steps that could not be put back, so the script was stopped	פקודה שנכשלה שינתה צעדי ביטול שלא ניתן היה להחזיר, ולכן הסקריפט נעצר
@@ -5371,7 +5371,7 @@ liquify-list-end	{0}, {1}	{0} ו{1}
 @msg	paste unavailable	הדבקה אינה זמינה
 @msg	path is already closed	הנתיב כבר סגור
 @msg	paths contain invalid coordinates	הנתיבים מכילים קואורדינטות לא תקינות
-@msg	paths: give at least one file	paths: ספק לפחות קובץ אחד
+@msg	paths: give at least one file	paths: יש לספק לפחות קובץ אחד
 @msg	replace: the object to replace was changed or deleted	replace: האובייקט להחלפה שונה או נמחק
 @msg	the document it was prepared for is no longer active	המסמך שעבורו הוא הוכן אינו פעיל עוד
 @msg	pattern missing	דוגמת מילוי חסרה
@@ -5402,7 +5402,7 @@ liquify-list-end	{0}, {1}	{0} ו{1}
 @msg	select (or target) objects whose appearance isn't basic	יש לבחור (או לסמן כיעד) אובייקטים שהמראה שלהם אינו בסיסי
 @msg	select a Live Paint group	יש לבחור קבוצת צביעה חיה
 @msg	select a blend	יש לבחור מיזוג
-@msg	select a blend or give `id`	יש לבחור מיזוג או ספק `id`
+@msg	select a blend or give `id`	יש לבחור מיזוג או לספק `id`
 @msg	select a clip group	יש לבחור קבוצת חיתוך
 @msg	select a flare	יש לבחור הבהק
 @msg	select a gradient mesh	יש לבחור רשת מעבר צבע
@@ -5450,7 +5450,7 @@ liquify-list-end	{0}, {1}	{0} ו{1}
 @msg	select at least two objects	יש לבחור לפחות שני אובייקטים
 @msg	exit isolation mode first	יש לצאת תחילה ממצב בידוד
 @msg	select objects, not layers	יש לבחור אובייקטים, לא שכבות
-@msg	select one path, or give its `id`	יש לבחור נתיב אחד, או ספק את ה-`id` שלו
+@msg	select one path, or give its `id`	יש לבחור נתיב אחד, או לספק את ה-`id` שלו
 @msg	select paths to join	יש לבחור נתיבים לחיבור
 @msg	select the art to repeat	יש לבחור את הגרפיקה לחזרה
 @msg	select the artwork to warp	יש לבחור את הגרפיקה לעיוות
@@ -5469,7 +5469,7 @@ liquify-list-end	{0}, {1}	{0} ו{1}
 @msg	the EMF header is damaged	כותרת ה-EMF פגומה
 @msg	the PDF has no pages	ל-PDF אין עמודים
 @msg	the PDF is no longer loaded	ה-PDF אינו טעון עוד
-@msg	the PDF is password-protected: give its password	ה-PDF מוגן בסיסמה: ספק את הסיסמה שלו
+@msg	the PDF is password-protected: give its password	ה-PDF מוגן בסיסמה: יש לספק את הסיסמה שלו
 @msg	the PDF password is wrong	סיסמת ה-PDF שגויה
 @msg	the Save PDF dialog didn't open	תיבת הדו-שיח לשמירת PDF לא נפתחה
 @msg	the Save PDF dialog is not open	תיבת הדו-שיח שמירת PDF אינה פתוחה
@@ -5634,13 +5634,13 @@ variable-list-end	{0}, {1}	{0} ו{1}
 @msg	Exported {what} with {_1} note(s): {first}	יוצא {what} עם {_1} הערות: {first}
 @msg	Exported {what}	יוצא {what}
 @msg	Saved {n} files beside {path}	נשמרו {n} קבצים לצד {path}
-@msg	Saving	שומר
-@msg	Saving {_1}	שומר את {_1}
-@msg	Exporting {_1}	מייצא את {_1}
+@msg	Saving	שמירה
+@msg	Saving {_1}	שמירת {_1}
+@msg	Exporting {_1}	ייצוא {_1}
 @msg	Packaging {_1}	אורז את {_1}
 @msg	Placing {_1}	ממקם את {_1}
 @msg	Pasting	מדביק
-@msg	Saving recovery data for {_1}	שומר נתוני שחזור עבור {_1}
+@msg	Saving recovery data for {_1}	שמירת נתוני שחזור עבור {_1}
 @msgplural	Discarded {n} recovered document|Discarded {n} recovered documents	בוטל מסמך משוחזר {n}|בוטלו {n} מסמכים משוחזרים|בוטלו {n} מסמכים משוחזרים
 @msgplural	Restored {n} recovered document: save it to keep it|Restored {n} recovered documents: save them to keep them	שוחזר {n} מסמך: יש לשמור אותו כדי להשאירו|שוחזרו {n} מסמכים: יש לשמור אותם כדי להשאירם|שוחזרו {n} מסמכים: יש לשמור אותם כדי להשאירם
 @msgplural	Opened with {n} note: {first}|Opened with {n} notes: {first}	נפתח עם הערה {n}: {first}|נפתח עם {n} הערות: {first}|נפתח עם {n} הערות: {first}
@@ -5683,7 +5683,7 @@ variable-list-end	{0}, {1}	{0} ו{1}
 @msg	The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}	המעבד הגרפי שנוסה ראשון לא הצליח להציג את החלון, ולכן VectorCraft הופעלה מחדש על {summary}
 @msg	The last start of VectorCraft ended on {name} before its window appeared, so it started on {summary}. To try that graphics processor again, change Preferences › Performance › Graphics Processor or start with WGPU_BACKEND set	ההפעלה האחרונה של VectorCraft הסתיימה ב-{name} לפני שהחלון שלה הופיע, ולכן היא הופעלה על {summary}. כדי לנסות שוב את המעבד הגרפי ההוא, יש לשנות את העדפות › ביצועים › מעבד גרפי או להפעיל עם WGPU_BACKEND מוגדר
 @msg	The last start of VectorCraft ended while it listed the graphics processors, so it started on {summary} with OpenGL alone. To try the other graphics backends again, change Preferences › Performance › Graphics Processor or start with WGPU_BACKEND set	ההפעלה האחרונה של VectorCraft הסתיימה בזמן שהיא הציגה את רשימת המעבדים הגרפיים, ולכן היא הופעלה על {summary} עם OpenGL בלבד. כדי לנסות שוב את מנועי הגרפיקה האחרים, יש לשנות את העדפות › ביצועים › מעבד גרפי או להפעיל עם WGPU_BACKEND מוגדר
-@msg	Loading VectorCraft…	טוען את VectorCraft…
+@msg	Loading VectorCraft…	טעינת VectorCraft…
 @msg	VectorCraft failed to start: {e}	הפעלת VectorCraft נכשלה: {e}
 @msg	A browser with WebGPU or WebGL2 is required.	נדרש דפדפן עם תמיכה ב-WebGPU או WebGL2.
 @msg	The graphics were lost and couldn't be restarted.	הגרפיקה אבדה ולא ניתן היה להפעילה מחדש.
@@ -6493,11 +6493,11 @@ effect	Soft	רך
 @msg	Unknown dimension orientation	כיוון מידה לא ידוע
 @msg	Unknown dimension style	סגנון מידות לא ידוע
 @msg	Unknown unit	יחידה לא ידועה
-	Close the circular ends of open profiles. Partial sweeps also close their cut sides.	סוגר את הקצוות המעגליים של פרופילים פתוחים. סיבובים חלקיים סוגרים גם את צידי החתך שלהם.
+	Close the circular ends of open profiles. Partial sweeps also close their cut sides.	סגירת הקצוות המעגליים של פרופילים פתוחים. סיבובים חלקיים סוגרים גם את צידי החתך שלהם.
 	Distance	מרחק
 @msg	span must be "object" or "selection", got {v}	span חייב להיות "object" או "selection", התקבל {v}
 @msg	span: "selection" places a `gradient`, not a swatch	span: "selection" ממקם `gradient`, לא דוגמית צבע
-@msg	span: "selection" places a gradient: give `gradient`	span: "selection" ממקם מעבר צבע: ספק `gradient`
+@msg	span: "selection" places a gradient: give `gradient`	span: "selection" ממקם מעבר צבע: יש לספק `gradient`
 @msg	span: "selection" places a linear, radial, conic or diamond gradient, not a freeform one	span: "selection" ממקם מעבר צבע קווי, מעגלי, קוני או יהלום, לא מעבר צבע חופשי
 @msg	span: "selection" places the gradient itself: leave out `start` and `end` (they already place it in document coordinates)	span: "selection" ממקם את מעבר הצבע עצמו: השמט את `start` ו-`end` (הם כבר ממקמים אותו בקואורדינטות המסמך)
 	Make Image Dynamic	הפיכת תמונה לדינמית
@@ -6740,7 +6740,7 @@ axis	Y Axis	ציר Y
 @msg	{_1} finished, but the document or the plug-in changed meanwhile: run it again	{_1} סיים, אך המסמך או התוסף השתנו בינתיים: יש להפעיל אותו שוב
 @msg	Running “{name}”…	מריץ את “{name}”…
 @msg	a live effect runs while the document is drawn, so it can't be `heavy`	אפקט חי פועל בזמן שהמסמך מצויר, ולכן אינו יכול להיות `heavy`
-@msg	an exporter always gets an export's budget: leave `budget` out	מייצא מקבל תמיד תקציב של ייצוא: השמט את `budget`
+@msg	an exporter always gets an export's budget: leave `budget` out	מייצא מקבל תמיד תקציב של ייצוא: יש להשמיט את `budget`
 @msg	“{_1}” asks for a heavy budget (each run up to {minutes} minutes and {times} times the usual instructions): a person has to approve it in the desktop app, or pass `allowHeavy: true` in a session started with --allow-plugin-grants	“{_1}” מבקש תקציב חישוב כבד (כל הרצה עד {minutes} דקות ופי {times} מהפקודות הרגילות): אדם צריך לאשר זאת ביישום שולחן העבודה, או העבר `allowHeavy: true` בהפעלה שהותנעה עם --allow-plugin-grants
 @msg	`name` must be 1-64 printable characters	`name` חייב להכיל 1-64 תווים להדפסה
 @msg	`version`, `description` or `author` is too long	`version`, `description` או `author` ארוך מדי
@@ -8032,7 +8032,7 @@ breakText	Glyphs	גליפים
 @msg	the file is larger than the {MAX_INPUT_BYTES} bytes an importer reads	הקובץ גדול מ-{MAX_INPUT_BYTES} הבתים שמייבא קורא
 @msg	an importer declares 1 to {MAX_EXTENSIONS} `extensions`	מייבא מצהיר על 1 עד {MAX_EXTENSIONS} `extensions`
 @msg	only an exporter or an importer declares `extensions`	רק מייצא או מייבא מצהיר על `extensions`
-@msg	an importer always gets an import's budget: leave `budget` out	מייבא מקבל תמיד תקציב של ייבוא: השמט את `budget`
+@msg	an importer always gets an import's budget: leave `budget` out	מייבא מקבל תמיד תקציב של ייבוא: יש להשמיט את `budget`
 	Copy Troubleshooting Info	העתקת פרטי פתרון בעיות
 @msg	Copied the troubleshooting info	פרטי פתרון הבעיות הועתקו
 @msg	The last session of VectorCraft stopped responding before it closed. Help › Copy Troubleshooting Info copies the details for a bug report	ההפעלה האחרונה של VectorCraft הפסיקה להגיב לפני שנסגרה. עזרה › העתק פרטי פתרון בעיות מעתיק את הפרטים לצורך דיווח באג
