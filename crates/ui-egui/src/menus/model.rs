@@ -326,7 +326,7 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
     // The Glyphs panel menu's East Asian glyph forms read the faces that draw the selected text from the layout this keeps.
     crate::panels::glyphs::refresh_form_faces(app);
     let listed = Listed::of(app);
-    let mut build = Build { app, lang: crate::i18n::current(), states: CommandStates::new(), refs: Vec::new() };
+    let mut build = Build { app, lang: crate::i18n::current(), states: CommandStates::new(), refs: Vec::new(), checks: Checks::default() };
     let menus: Vec<Menu> = menu_tree_named(app.session.prefs.font_names_in_english, &listed)
         .into_iter()
         .map(|(title, nodes)| {
@@ -336,7 +336,7 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
             if translated { menu.english(title) } else { menu }
         })
         .collect();
-    let Build { mut states, refs, .. } = build;
+    let Build { mut states, refs, mut checks, .. } = build;
 
     // The catalog is built again only when what its rows are made from changed; edits and selection changes change
     // the rows' states alone.
@@ -360,7 +360,7 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
             CatalogRows { inputs, defs, known, accepted }
         }
     };
-    row_states(app, &rows, &mut states);
+    row_states(app, &rows, &mut states, &mut checks);
     crate::panels::panel_menu_states(app, &mut states);
 
     app.menus.rows = Some(rows);
@@ -459,10 +459,10 @@ fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft:
 
 /// The state of every catalog row the tree did not set, and of the engine commands the palette lists that no row
 /// names.
-fn row_states(app: &VectorcraftApp, rows: &CatalogRows, states: &mut CommandStates) {
+fn row_states(app: &VectorcraftApp, rows: &CatalogRows, states: &mut CommandStates, checks: &mut Checks) {
     for d in &rows.defs {
         if states.get(&d.command).is_none() {
-            states.set(d.command.clone(), row_state(app, &d.command, &d.label));
+            states.set(d.command.clone(), row_state(app, &d.command, &d.label, checks));
         }
     }
     // The engine commands the palette lists and no row names (Asset Export's Remove and Rename) are dimmed there and say
@@ -470,8 +470,25 @@ fn row_states(app: &VectorcraftApp, rows: &CatalogRows, states: &mut CommandStat
     for c in crate::palette::listed_engine_commands().filter(|c| !rows.known.contains(c.id)) {
         let command = CommandRef::new(c.id);
         if states.get(&command).is_none() {
-            states.set(command.clone(), row_state(app, &command, c.label));
+            states.set(command.clone(), row_state(app, &command, c.label, checks));
         }
+    }
+}
+
+/// What [`why_off`] answered for each command id during one rebuild. The answer depends on the id and the app's state,
+/// not on the row's params, so the rows that share an id (Effect's dialogs, Window's panels, the interface languages)
+/// run their command's check once.
+#[derive(Default)]
+struct Checks(std::collections::HashMap<String, Option<Option<String>>>);
+
+impl Checks {
+    fn why_off(&mut self, app: &VectorcraftApp, id: &str) -> Option<Option<String>> {
+        if let Some(why) = self.0.get(id) {
+            return why.clone();
+        }
+        let why = why_off(app, id);
+        self.0.insert(id.to_owned(), why.clone());
+        why
     }
 }
 
@@ -509,10 +526,9 @@ fn linked_defaults(command: &CommandRef) -> Option<Vec<Binding>> {
 
 /// The state of the row `command`, named `label` in the catalog: on or dimmed with its reason, checked, and its title
 /// where the app shows another.
-fn row_state(app: &VectorcraftApp, command: &CommandRef, label: &str) -> CommandState {
+fn row_state(app: &VectorcraftApp, command: &CommandRef, label: &str, checks: &mut Checks) -> CommandState {
     let state_id = crate::keymap::state_id(command);
-    let why = why_off(app, state_id);
-    let (enabled, checked) = shown_state_with(app, state_id, &command.params, &why).unwrap_or((false, None));
+    let (enabled, checked) = shown_state_with(app, state_id, &command.params, &mut |id| checks.why_off(app, id)).unwrap_or((false, None));
     let mut state = CommandState::new().enabled(enabled);
     if let Some(on) = checked {
         state = state.checked(on);
@@ -522,7 +538,7 @@ fn row_state(app: &VectorcraftApp, command: &CommandRef, label: &str) -> Command
         state = state.title(shown.clone());
     }
     if !enabled {
-        state = state.hint(off_reason_with(app, command, &shown, why));
+        state = state.hint(off_reason_with(app, command, &shown, checks.why_off(app, state_id)));
     }
     state
 }
@@ -557,6 +573,7 @@ struct Build<'a> {
     states: CommandStates,
     /// Every command reference the tree holds, its English label, and whether it is checkable.
     refs: Vec<(CommandRef, String, bool)>,
+    checks: Checks,
 }
 
 impl Build<'_> {
@@ -612,8 +629,8 @@ impl Build<'_> {
             return Some(item);
         }
         let (id, params) = (command.id.as_str(), &command.params);
-        let why = why_off(self.app, id);
-        let (enabled, checked) = shown_state_with(self.app, id, params, &why)?;
+        let (app, checks) = (self.app, &mut self.checks);
+        let (enabled, checked) = shown_state_with(app, id, params, &mut |id| checks.why_off(app, id))?;
         let title = self.item_title(id, params, &item.label);
         let mut state = CommandState::new().enabled(enabled).title(title.clone());
         if let Some(on) = checked {
@@ -626,8 +643,7 @@ impl Build<'_> {
             None
         } else {
             // The reason reads the check of the command's state id, which is `id` but for the framework's own rows.
-            let state_id = crate::keymap::state_id(&command);
-            let why = if state_id == id { why } else { why_off(self.app, state_id) };
+            let why = self.checks.why_off(self.app, crate::keymap::state_id(&command));
             Some(off_reason_with(self.app, &command, &title, why))
         };
         if let Some(tip) = tip {
@@ -764,6 +780,23 @@ mod tests {
         assert_eq!(panel_chords(&app.menus.laid), shown, "the laid-out bar shows them too");
         refresh(&mut app, &ctx);
         assert_eq!((app.menus.rebuilds, app.menus.shortcut_refreshes), (rebuilds, refreshes + 1), "the same keymap sets nothing again");
+    }
+
+    /// A rebuild runs the check of a command that many rows share once: Effect's dialogs, Window's panels, the
+    /// interface languages and Envelope Distort's Release, which decides whether Make or Reset is shown.
+    #[test]
+    fn a_rebuild_checks_a_shared_command_once() {
+        let (mut app, ctx) = app_with_document();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("shape.rectangle", json!({"x": 20, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        super::super::state::WHY_OFF_ASKED.with_borrow_mut(Vec::clear);
+        refresh(&mut app, &ctx);
+        let asked = super::super::state::WHY_OFF_ASKED.take();
+        for id in ["effect.dialog", "window.panel", "app.language", "object.envelope.release"] {
+            assert_eq!(asked.iter().filter(|a| *a == id).count(), 1, "{id}");
+        }
+        assert!(app.menus.states.get(&CommandRef::new("object.group")).is_some_and(CommandState::is_enabled), "the states follow the selection");
     }
 
     /// A rebuild asks each dimmed row's command once whether it can run, for its state and its reason together.
