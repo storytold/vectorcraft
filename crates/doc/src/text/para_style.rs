@@ -21,12 +21,12 @@ pub enum Justify {
 }
 
 /// Paragraph composer (Paragraph panel menu): how lines are broken, and whether complex scripts
-/// (Indic, Arabic, Hebrew) are shaped. `SingleLine` and `EveryLine` are the Middle Eastern & South
-/// Asian composers: they shape complex scripts with the font's layout tables, as all type is set
-/// here, and are what documents saved before the four composers existed use. The `Standard`
-/// composers break lines the same way but set a complex script glyph by glyph as the font maps its
-/// characters, with no conjuncts, marks placed or joining forms: what fonts that keep a script's
-/// glyphs on Latin character codes (legacy ANSI Indic fonts) need.
+/// (Indic, Arabic, Hebrew) are shaped. `SingleLine`, `EveryLine` and `Balanced` are the Middle
+/// Eastern & South Asian composers: they shape complex scripts with the font's layout tables, as
+/// all type is set here, and are what documents saved before the other composers existed use. The
+/// `Standard` composers break lines the same way but set a complex script glyph by glyph as the
+/// font maps its characters, with no conjuncts, marks placed or joining forms: what fonts that
+/// keep a script's glyphs on Latin character codes (legacy ANSI Indic fonts) need.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Composer {
@@ -40,6 +40,11 @@ pub enum Composer {
     StandardSingleLine,
     /// Standard Every-line Composer: [`Composer::EveryLine`]'s breaks, complex scripts not shaped.
     StandardEveryLine,
+    /// Middle Eastern & South Asian Balanced Composer: [`Composer::EveryLine`]'s total fit, with
+    /// the lines of ragged text, the last one too, as close to the same length as they can be.
+    Balanced,
+    /// Standard Balanced Composer: [`Composer::Balanced`]'s breaks, complex scripts not shaped.
+    StandardBalanced,
 }
 
 impl Composer {
@@ -52,9 +57,15 @@ impl Composer {
         matches!(self, Self::SingleLine | Self::StandardSingleLine)
     }
 
-    /// Does this composer shape complex scripts ([`Composer::SingleLine`], [`Composer::EveryLine`])?
+    /// Does this composer shape complex scripts ([`Composer::SingleLine`], [`Composer::EveryLine`],
+    /// [`Composer::Balanced`])?
     pub fn shapes_complex_scripts(self) -> bool {
-        matches!(self, Self::SingleLine | Self::EveryLine)
+        matches!(self, Self::SingleLine | Self::EveryLine | Self::Balanced)
+    }
+
+    /// Does this composer balance the lengths of ragged lines?
+    pub fn is_balanced(self) -> bool {
+        matches!(self, Self::Balanced | Self::StandardBalanced)
     }
 
     /// The same shaping with the other line breaking (`single_line`: one line at a time).

@@ -1,4 +1,4 @@
-//! The four composers: the Middle Eastern & South Asian ones shape complex scripts with the font's
+//! The six composers: the Middle Eastern & South Asian ones shape complex scripts with the font's
 //! layout tables, the Standard ones set them glyph by glyph as the font maps their characters.
 //! Uses a font built in code ([`conjunct_font`]): Ka K, halant a period and vowel sign I i, in
 //! Devanagari and Gujarati, with a `half` ligature of K and the period into k.
@@ -40,11 +40,11 @@ fn g(c: char) -> u32 {
 fn standard_composers_set_indic_text_glyph_by_glyph() {
     let db = db();
     let ids = |v: Vec<(u32, usize)>| v.into_iter().map(|(gid, _)| gid).collect::<Vec<_>>();
-    for composer in [Composer::SingleLine, Composer::EveryLine] {
+    for composer in [Composer::SingleLine, Composer::EveryLine, Composer::Balanced] {
         assert_eq!(ids(drawn(&db, DEVANAGARI, composer)), [g('i'), g('k'), g('K')], "{composer:?} Devanagari");
         assert_eq!(ids(drawn(&db, GUJARATI, composer)), [g('i'), g('k'), g('K')], "{composer:?} Gujarati");
     }
-    for composer in [Composer::StandardSingleLine, Composer::StandardEveryLine] {
+    for composer in [Composer::StandardSingleLine, Composer::StandardEveryLine, Composer::StandardBalanced] {
         let plain = [g('K'), g('.'), g('K'), g('i')];
         let devanagari = drawn(&db, DEVANAGARI, composer);
         assert_eq!(ids(devanagari.clone()), plain, "{composer:?} Devanagari");
@@ -101,7 +101,7 @@ fn composers_split_into_breaking_and_shaping() {
 fn standard_composers_give_format_characters_no_width() {
     let db = db();
     let text = "क\u{200C}क";
-    for composer in [Composer::StandardSingleLine, Composer::StandardEveryLine] {
+    for composer in [Composer::StandardSingleLine, Composer::StandardEveryLine, Composer::StandardBalanced] {
         let l = layout(&db, &object(text, composer));
         let widths: Vec<f64> = l.glyphs.iter().map(|g| g.advance).collect();
         assert_eq!(widths.len(), 3, "{composer:?}: {widths:?}");
