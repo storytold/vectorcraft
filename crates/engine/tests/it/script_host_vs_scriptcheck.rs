@@ -101,8 +101,8 @@ const INSIDE: &[(&str, &str)] = &[
         "activeDocument activeDocument= beep beep= concatenateMatrix concatenateRotationMatrix concatenateScaleMatrix \
          concatenateTranslationMatrix constructor coordinateSystem coordinateSystem= copy cut documents doScript executeMenuCommand \
          getIdentityMatrix getIsFileOpen getRotationMatrix getScaleMatrix getTranslationMatrix invertMatrix isEqualMatrix \
-         isSingularMatrix loadAction loadAction= paste preferences redo redraw selection selection= textFonts toString typename \
-         undo unloadAction unloadAction=",
+         isSingularMatrix loadAction loadAction= paste preferences redo redraw selection selection= selectTool textFonts toString \
+         typename undo unloadAction unloadAction=",
     ),
     ("Preferences.", "prototype"),
     ("Preferences.prototype.", "constructor getBooleanPreference getIntegerPreference getRealPreference getStringPreference typename"),
