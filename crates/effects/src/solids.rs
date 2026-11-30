@@ -2046,10 +2046,10 @@ fn art_for(
     n: &Node,
     fx: &Effect,
     shapes: &[Profile],
-    check_only: bool,
+    build: Build,
     warning: &mut Option<String>,
 ) -> Option<ShadowAndSurfaces> {
-    if check_only && !crate::renders_image(fx) {
+    if build == Build::Check && !crate::renders_image(fx) {
         return Some((vec![], vec![]));
     }
     // In wireframe mode the effect draws the edges of the faces it builds, with no shadow.
@@ -2057,20 +2057,36 @@ fn art_for(
         return Some((vec![], wireframe::wire_surfaces(n.id, fx, shapes)?));
     }
     let p = crate::merged_params(&fx.id, &fx.params);
-    // Rendered, the solids' image over the effect's shadow; the shaded faces when it can't be made.
-    if let Some(settings) = wireframe::render_settings(&fx.id, &p) {
+    // Rendered, the solids' image, with the shadows of every light on the solids and on the shadow
+    // plane; the shaded faces when it can't be made, and for vector measurements.
+    if build != Build::Vector
+        && let Some(settings) = wireframe::render_settings(&fx.id, &p)
+    {
         let image = if mapped_graphics(&p).is_empty() && rendered::takes(shapes.iter().flat_map(|s| &s.items), has_masks(shapes)) {
-            meshes_for(fx, shapes, &mut 0, MAX_MESH_TRIANGLES)
-                .and_then(|meshes| rendered::art(doc, n.id, &rendered::lighting(&fx.id, &p), &meshes, settings, check_only))
+            meshes_for(fx, shapes, &mut 0, MAX_MESH_TRIANGLES).and_then(|meshes| {
+                let lighting = rendered::lighting(&fx.id, &p);
+                let lighting = match cast_shadow_with(&fx.id, &p, shapes, rendered::plane_settings(&p, &lighting))? {
+                    Some((caster, shadow, cast)) => {
+                        let faces: Vec<std::ops::Range<usize>> = cast.iter().map(|c| c.2.clone()).collect();
+                        rendered::with_receiver(lighting, &caster, shadow, &faces)
+                    }
+                    None => lighting,
+                };
+                if build == Build::Bounds {
+                    rendered::bounds_art(doc, n.id, &lighting, &meshes, settings)
+                } else {
+                    rendered::art(doc, n.id, &lighting, &meshes, settings, build == Build::Check)
+                }
+            })
         } else {
             Err(rendered::OPAQUE_ONLY.into())
         };
         let image = rendered::reported(image, warning);
-        if check_only {
+        if build == Build::Check {
             return Some((vec![], vec![]));
         }
         if let Some(image) = image {
-            return Some((shadow_for(n.id, fx, shapes).ok()?, vec![image]));
+            return Some((vec![], vec![image]));
         }
     }
     let cast = casts_shadow(&fx.id, &p);
@@ -2105,10 +2121,20 @@ pub(crate) fn shadow_for(id: NodeId, fx: &Effect, shapes: &[Profile]) -> Result<
 /// When a member's opacity mask or blending mode applies to its solids ([`masked`]), it applies to
 /// the part of the shadow they cast too ([`shadow::scoped_art`]).
 fn cast_shadow<'a>(id: &str, p: &Value, shapes: &'a [Profile]) -> Result<Option<Cast<'a>>, String> {
+    cast_shadow_with(id, p, shapes, shadow::options(p))
+}
+
+/// [`cast_shadow`] with the shadow settings `settings` in place of those of `p`.
+fn cast_shadow_with<'a>(
+    id: &str,
+    p: &Value,
+    shapes: &'a [Profile],
+    settings: Option<vectorcraft_three_d::Shadow>,
+) -> Result<Option<Cast<'a>>, String> {
     if id == CLASSIC_EXTRUDE || id == CLASSIC_ROTATE {
         return Ok(None);
     }
-    let (Some(settings), Some(b)) = (shadow::options(p), union_bounds(shapes)) else { return Ok(None) };
+    let (Some(settings), Some(b)) = (settings, union_bounds(shapes)) else { return Ok(None) };
     let view = view_options(p);
     let mut caster = vectorcraft_three_d::ShadowCaster::new();
     // The faces each solid of visible art added, with its member's scopes and its ink (opacity
@@ -2837,16 +2863,38 @@ pub fn solid_art(n: &Node) -> Option<Node> {
 /// or in a group, build from the art they show ([`resolve`]). `None` too when that art can't be
 /// resolved.
 pub fn solid_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    solid_art_reporting(doc, n, false, &mut None)
+    solid_art_reporting(doc, n, Build::Vector, &mut None)
 }
 
-pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, check_only: bool, warning: &mut Option<String>) -> Option<Node> {
+/// The art [`solid_art_in`] builds, as it is drawn and exported: in Render Settings › Rendered, the
+/// image of the lit solids where it can be made ([`rendered`]), in place of the shaded faces that
+/// [`solid_art_in`] keeps for bounds, hit testing and snapping.
+pub fn solid_art_drawn_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    solid_art_reporting(doc, n, Build::Draw, &mut None)
+}
+
+/// What a 3D effect's art is built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Build {
+    /// The vector art: the shaded faces and the vector shadow, in every mode but wireframe. No
+    /// rendered image is made.
+    Vector,
+    /// Painted measurement art, with rendered images represented by their rectangles and no pixels.
+    Bounds,
+    /// Only whether the rendered image can be made, with the reason in the warning when it can't:
+    /// no art and no pixels.
+    Check,
+    /// The art drawn and exported: the rendered image where it can be made.
+    Draw,
+}
+
+pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build, warning: &mut Option<String>) -> Option<Node> {
     if !has_solid(n) {
         return None;
     }
     let n = &*resolve(doc, n, "").ok()?;
     if is_container(n) {
-        return group_solid_art(doc, n, check_only, warning);
+        return group_solid_art(doc, n, build, warning);
     }
     let (path, rule) = profile(n)?;
     let ctx = GeomContext::of(n);
@@ -2855,7 +2903,7 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, check_only: 
     let remaining: Vec<Effect>;
     if let Some((index, fx)) = solid(&n.appearance.effects) {
         let path = geometry(&path, n.appearance.effects.get(..index)?, &ctx);
-        let (shadow, surfaces) = art_for(doc, n, fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }], check_only, warning)?;
+        let (shadow, surfaces) = art_for(doc, n, fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }], build, warning)?;
         children.extend(shadow.into_iter().chain(surfaces));
         // Later geometry effects act on the projected art as a whole.
         remaining = past_effect(&n.appearance.effects, index);
@@ -2872,7 +2920,7 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, check_only: 
             if let Some((index, fx)) = solid(item.effects()) {
                 let p = geometry(&path, item.effects().get(..index)?, &ctx.item(source.unwrap_or(item)));
                 let (shadow, surfaces) =
-                    art_for(doc, n, fx, &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }], check_only, warning)?;
+                    art_for(doc, n, fx, &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }], build, warning)?;
                 let later: Vec<Effect> = item.effects().iter().skip(index + 1).filter(|e| !is_three_d(&e.id)).cloned().collect();
                 let with_later = |mut art: Arc<Node>| {
                     Arc::make_mut(&mut art).appearance.effects = later.clone();
@@ -2901,11 +2949,11 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, check_only: 
 /// geometry effects before it reshape the members, those after it bend the result as a whole; the
 /// group's own fills and strokes are not drawn. `None` when the effect is only on one of the
 /// group's own fills or strokes, or when its members can't become solids.
-fn group_solid_art(doc: Option<&Document>, n: &Node, check_only: bool, warning: &mut Option<String>) -> Option<Node> {
+fn group_solid_art(doc: Option<&Document>, n: &Node, build: Build, warning: &mut Option<String>) -> Option<Node> {
     let (index, fx) = solid(&n.appearance.effects)?;
     let mut shapes = members(n, "").ok()?;
     reshape_members(n, n.appearance.effects.get(..index)?, &mut shapes);
-    let (shadow, surfaces) = art_for(doc, n, fx, &shapes, check_only, warning)?;
+    let (shadow, surfaces) = art_for(doc, n, fx, &shapes, build, warning)?;
     let children = shadow.into_iter().chain(surfaces).collect();
     let remaining = past_effect(&n.appearance.effects, index);
     let mut art = n.clone();

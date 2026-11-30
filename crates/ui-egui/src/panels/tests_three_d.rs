@@ -1624,3 +1624,145 @@ fn rendered_warning_reaches_the_status_bar() {
     super::set_render(&mut app, "rendered", Some("low"));
     assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
 }
+
+/// The panel with the window's dialogs run and their held answers applied, as in the app's frame.
+fn show_with_dialogs(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    app.ui_ctx = Some(ui.ctx().clone());
+    show(app, ui);
+    if let Some(dialogs) = app.dialogs() {
+        dialogs.with(|host| host.run(ui));
+    }
+    crate::dialogs::host::pump(app, ui.ctx());
+}
+
+/// Two squares with Extrude & Bevel, `a` with the default render settings and `b` rendered at
+/// High quality, 150 ppi, on white, selected `b` first. Returns the app and their ids.
+fn two_renders() -> (VectorcraftApp, u64, u64) {
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    set_type(&mut app, "extrude").unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    let render = json!({"mode": "rendered", "quality": "high", "resolution": 150, "background": "white"});
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"render": render}})).unwrap();
+    app.run("select.set", json!({"ids": [b, a]})).unwrap();
+    assert_eq!(app.session.active().unwrap().selection.objects[0].0, b);
+    (app, a, b)
+}
+
+/// Object `id`'s 3D effect's render settings.
+fn render_of(app: &VectorcraftApp, id: u64) -> Value {
+    app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params["render"].clone()
+}
+
+/// Render Settings lists Wireframe, Rendered, the three qualities and Raster Settings…. A mode or
+/// quality the selected objects hold differently shows no check; choosing one sets it on every
+/// object in one undo step, and choosing what every object already holds records none.
+#[test]
+fn render_settings_menu_shows_a_mixed_selection_unchecked() {
+    use craft::behavior::Mixed;
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, a, b) = two_renders();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    for name in ["Wireframe", "Rendered", "Low Quality", "Medium Quality", "High Quality", "Raster Settings…"] {
+        assert!(panel.shows(name), "the menu lists {name}");
+    }
+    for name in ["Wireframe", "Rendered", "High Quality"] {
+        assert_ne!(panel.toggled(name), Some(Mixed::Same(true)), "a mixed selection checks {name}");
+    }
+    let history = undo_len(&panel.app());
+    panel.click("High Quality");
+    assert_eq!(undo_len(&panel.app()), history + 1, "the choice is one undo step for the selection");
+    for id in [a, b] {
+        let render = render_of(&panel.app(), id);
+        assert_eq!((render["mode"].as_str(), render["quality"].as_str()), (Some("rendered"), Some("high")), "{id}");
+    }
+    panel.click("Render Settings");
+    assert_eq!(panel.toggled("Rendered"), Some(Mixed::Same(true)));
+    assert_eq!(panel.toggled("High Quality"), Some(Mixed::Same(true)));
+    panel.click("High Quality");
+    assert_eq!(undo_len(&panel.app()), history + 1, "choosing what every object holds records no undo step");
+}
+
+/// Raster Settings… opens blank on the settings the selected objects hold differently, and OK
+/// leaves those as each object has them. OK sets the edited settings on every object in one undo
+/// step, and records none when every object already holds them.
+#[test]
+fn raster_settings_sets_resolution_and_background() {
+    use craft::ui::dialog::dialog_id;
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, a, b) = two_renders();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    let (id, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
+    let is_open = |panel: &Panel| panel.app().dialogs().is_some_and(|d| d.with(|host| host.get_mut_by_id::<HostedParamDialog>(id).is_some()));
+    let set = |panel: &Panel, key: &str, value: Value| panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, value)).unwrap();
+    let ok = |panel: &mut Panel| {
+        panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+        panel.frame();
+        panel.frame();
+    };
+    let open = |panel: &mut Panel| {
+        panel.click("Render Settings");
+        panel.click("Raster Settings…");
+        panel.frame();
+        assert!(is_open(panel));
+    };
+    open(&mut panel);
+    for name in ["Use Document Raster Effects Resolution", "Transparent", "White"] {
+        assert!(panel.shows(name), "the dialog shows {name}");
+    }
+    // One object takes the document's resolution and the other 150 ppi: the switch is blank, the
+    // resolution field shows the one resolution given, and neither background is picked.
+    use craft::behavior::Mixed;
+    let switch = panel.toggled("Use Document Raster Effects Resolution");
+    assert!(!matches!(switch, Some(Mixed::Same(_))), "the switch shows {switch:?} for a mixed selection");
+    for name in ["Transparent", "White"] {
+        assert_ne!(panel.toggled(name), Some(Mixed::Same(true)), "{name} is shown picked for a mixed selection");
+    }
+    let role = craft::ui::contract::Role::SPIN_BUTTON;
+    assert_eq!(panel.value_role("Resolution (ppi)", role).as_deref(), Some("150"));
+    let history = undo_len(&panel.app());
+    let renders = |panel: &Panel| {
+        let app = panel.app();
+        (render_of(&app, a), render_of(&app, b))
+    };
+    let before = renders(&panel);
+    ok(&mut panel);
+    assert!(!is_open(&panel));
+    assert_eq!(undo_len(&panel.app()), history, "OK with every field blank changes nothing");
+    assert_eq!(renders(&panel), before);
+    open(&mut panel);
+    set(&panel, "background", json!("white"));
+    ok(&mut panel);
+    assert_eq!(undo_len(&panel.app()), history + 1, "OK is one undo step for the selection");
+    assert_eq!(render_of(&panel.app(), a).get("resolution"), None, "a blank resolution stays as the object has it");
+    assert_eq!(render_of(&panel.app(), b)["resolution"], 150);
+    for id in [a, b] {
+        assert_eq!(render_of(&panel.app(), id)["background"], "white", "{id}");
+    }
+    open(&mut panel);
+    set(&panel, "document", json!(false));
+    set(&panel, "resolution", json!(300));
+    ok(&mut panel);
+    assert_eq!(undo_len(&panel.app()), history + 2);
+    for id in [a, b] {
+        assert_eq!(render_of(&panel.app(), id)["resolution"].as_f64(), Some(300.0), "{id}");
+    }
+    open(&mut panel);
+    ok(&mut panel);
+    assert_eq!(undo_len(&panel.app()), history + 2, "OK with what every object holds records no undo step");
+    open(&mut panel);
+    set(&panel, "document", json!(true));
+    ok(&mut panel);
+    for id in [a, b] {
+        assert_eq!(render_of(&panel.app(), id)["resolution"], Value::Null, "{id}");
+    }
+}

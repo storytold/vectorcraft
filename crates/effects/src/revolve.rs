@@ -10,7 +10,7 @@ use vectorcraft_three_d::{Edge, PlanarFace, Revolve, SolidFaces};
 
 use crate::solids::wireframe::{WireFace, wireframe_params};
 use crate::solids::{
-    Profile, Scope, is_container, members, object_profile, past_effect, profile, reshape_members, resolve_for, solid_paints, union_bounds,
+    Build, Profile, Scope, is_container, members, object_profile, past_effect, profile, reshape_members, resolve_for, solid_paints, union_bounds,
 };
 use crate::util::{flag, num, text};
 use crate::{GeomContext, apply_geometry_with, is_geometry, merged_params};
@@ -845,7 +845,7 @@ pub fn revolve_art(n: &Node) -> Option<Node> {
 /// or in a group, revolve the art they show ([`resolve_for`]). `None` too when that art can't be
 /// resolved.
 pub fn revolve_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    art_reporting(doc, n, false, false, &mut None)
+    art_reporting(doc, n, false, Build::Vector, &mut None)
 }
 
 /// [`expand_revolve_art_in`] without a document.
@@ -854,10 +854,11 @@ pub(crate) fn expand_revolve_art(n: &Node) -> Option<Node> {
     expand_revolve_art_in(None, n)
 }
 
-/// Revolve's own Expand Appearance path, with the symbols of `doc` ([`revolve_art_in`]). The shared
-/// command and UI remain unchanged.
+/// Revolve's own Expand Appearance path, with the symbols of `doc` ([`revolve_art_in`]): in
+/// Render Settings › Rendered, the rendered image where it can be made. The shared command and UI
+/// remain unchanged.
 pub(crate) fn expand_revolve_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    art_reporting(doc, n, true, false, &mut None)
+    art_reporting(doc, n, true, Build::Draw, &mut None)
 }
 
 /// The surfaces [`revolve_art`] draws, as meshes ([`crate::three_d_meshes`]): with the effect on
@@ -1084,7 +1085,17 @@ fn group_meshes(n: &Node, total: &mut usize, limit: usize) -> Result<Vec<crate::
     Ok(out)
 }
 
-pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, check_only: bool, warning: &mut Option<String>) -> Option<Node> {
+/// The art [`revolve_art_in`] builds, as it is drawn and exported: in Render Settings › Rendered,
+/// the image of the lit surface where it can be made, in place of the shaded faces that
+/// [`revolve_art_in`] keeps for bounds, hit testing and snapping.
+pub fn revolve_art_drawn_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    art_reporting(doc, n, false, Build::Draw, &mut None)
+}
+
+/// [`revolve_art_in`], or with `expand` Revolve's Expand Appearance art, built for `build`, with
+/// the reason a rendered image can't be made kept in `warning`.
+pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warning: &mut Option<String>) -> Option<Node> {
+    let check_only = build == Build::Check;
     if !has_revolve(n) {
         return None;
     }
@@ -1105,13 +1116,28 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, chec
         let item = surface_item(&paints)?;
         let expand = expand && !n.appearance.effects.iter().skip(index + 1).any(|e| e.visible && is_geometry(&e.id));
         let p = merged_params(&fx.id, &fx.params);
-        // Rendered, the surface's image over its shadow; the shaded faces when it can't be made.
-        let image = crate::render_settings(&fx.id, &p).and_then(|settings| {
+        // Rendered, the surface's image, with the shadows of every light on the surface and on the
+        // shadow plane; the shaded faces when it can't be made, and for vector measurements.
+        let image = crate::render_settings(&fx.id, &p).filter(|_| build != Build::Vector).and_then(|settings| {
             let result = if crate::mapped_graphics(&p).is_empty() && crate::solids::rendered::takes([item], false) {
                 let b = path.bounds()?;
                 let (paint, opacity, _) = paint_of(item);
-                surface_meshes(&path, rule, b, fx, rule_options(fx, rule), (&paint, opacity, 1.0), true).and_then(|meshes| {
-                    crate::solids::rendered::art(doc, n.id, &crate::solids::rendered::lighting(&fx.id, &p), &meshes, settings, check_only)
+                let options = rule_options(fx, rule);
+                surface_meshes(&path, rule, b, fx, options, (&paint, opacity, 1.0), true).and_then(|meshes| {
+                    let lighting = crate::solids::rendered::lighting(&fx.id, &p);
+                    let lighting = match crate::solids::rendered::plane_settings(&p, &lighting).filter(|_| crate::solids::shadow::casts(opacity)) {
+                        Some(shadow) => {
+                            let mut caster = vectorcraft_three_d::ShadowCaster::new();
+                            let faces = cast_surface(&mut caster, &path, b, options, None)?;
+                            crate::solids::rendered::with_receiver(lighting, &caster, shadow, &[faces])
+                        }
+                        None => lighting,
+                    };
+                    if build == Build::Bounds {
+                        crate::solids::rendered::bounds_art(doc, n.id, &lighting, &meshes, settings)
+                    } else {
+                        crate::solids::rendered::art(doc, n.id, &lighting, &meshes, settings, check_only)
+                    }
                 })
             } else {
                 Err(crate::solids::rendered::OPAQUE_ONLY.into())
@@ -1122,11 +1148,6 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, chec
             return None;
         }
         if let Some(image) = image {
-            if let Some(b) = path.bounds()
-                && let Some(shadow) = shadow_of(n.id, fx, &path, item, b, rule_options(fx, rule), None).ok()?
-            {
-                children.push(Arc::new(shadow));
-            }
             children.push(image);
         } else if crate::solids::renders_wireframe(fx) {
             // In wireframe mode the edges of the faces, with no shadow.

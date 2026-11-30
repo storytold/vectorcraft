@@ -33,6 +33,7 @@ use crate::dialogs::three_d_materials as materials;
 
 pub(crate) mod handles;
 pub(crate) use handles::FrameKey;
+pub(crate) mod raster;
 
 /// The panel's id (`window.panel`).
 pub const ID: &str = "threeD";
@@ -359,7 +360,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     if takes_render(&t.effect) {
-        render_settings(app, ui, &t);
+        render_settings(app, ui);
     }
     let (params, fields) = rows(app, &t);
     let out = ParamRows::new(tl!("3D and Materials"), &params, Bind::given(fields.clone())).show(ui);
@@ -499,29 +500,62 @@ fn render_of(t: &Target) -> Map<String, Value> {
     p.get(vectorcraft_effects::RENDER).and_then(Value::as_object).cloned().unwrap_or_default()
 }
 
-/// The Render Settings menu at the top of the panel: Wireframe, checked while the first selected
-/// object's 3D effect draws the edges of its faces; Rendered, checked while it draws an image of
-/// the lit solid; and the rendered image's Low, Medium and High quality. Choosing Wireframe or
-/// Rendered turns that mode on or off, and choosing a quality renders at it ([`set_render`]), for
-/// every selected object's 3D effect.
-fn render_settings(app: &mut VectorcraftApp, ui: &mut Ui, t: &Target) {
-    let render = render_of(t);
-    let mode = render.get("mode").and_then(Value::as_str).unwrap_or("shaded");
-    let quality = render.get("quality").and_then(Value::as_str).unwrap_or("medium");
-    let rendered = mode == "rendered";
+/// Render setting `key` in `render`, or the value it takes when it is left out.
+fn render_value(render: &Map<String, Value>, key: &str) -> Value {
+    render.get(key).cloned().unwrap_or_else(|| match key {
+        "mode" => json!("shaded"),
+        "quality" => json!("medium"),
+        "background" => json!("transparent"),
+        _ => Value::Null,
+    })
+}
+
+/// The render settings of each selected object whose 3D effect takes them.
+fn selected_renders(app: &VectorcraftApp) -> Vec<Map<String, Value>> {
+    let Some(st) = app.session.active() else { return vec![] };
+    st.selection.objects.iter().filter_map(|id| find(st.doc.node(*id)?)).filter(|t| takes_render(&t.effect)).map(|t| render_of(&t)).collect()
+}
+
+/// The value render setting `key` has in every one of `renders`; `None` when they hold it
+/// differently, or with none.
+fn shared_render(renders: &[Map<String, Value>], key: &str) -> Option<Value> {
+    let mut values = renders.iter().map(|r| render_value(r, key));
+    let first = values.next()?;
+    values.all(|v| v == first).then_some(first)
+}
+
+/// The Render Settings menu at the top of the panel: Wireframe, checked while every selected
+/// object's 3D effect draws the edges of its faces; Rendered, checked while every one draws an
+/// image of the lit solid; the rendered image's Low, Medium and High quality, checked while every
+/// one renders at it; and Raster Settings… ([`raster`]). A setting the selected objects hold
+/// differently shows no check. Choosing Wireframe or Rendered turns that mode on, or off when it
+/// is checked, and choosing a quality renders at it ([`set_render`]), for every selected object's
+/// 3D effect.
+fn render_settings(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let renders = selected_renders(app);
+    let (mode, quality) = (shared_render(&renders, "mode"), shared_render(&renders, "quality"));
+    let is = |v: &Option<Value>, s: &str| v.as_ref().and_then(Value::as_str) == Some(s);
+    let (wireframe, rendered) = (is(&mode, "wireframe"), is(&mode, "rendered"));
     let opener = Button::new(tl!("Render Settings")).show(ui);
     let entries = [
-        Entry::new(0usize, tl!("Wireframe")).checked(mode == "wireframe"),
+        Entry::new(0usize, tl!("Wireframe")).checked(wireframe),
         Entry::new(1, tl!("Rendered")).checked(rendered),
-        Entry::new(2, tl!("Low Quality")).checked(rendered && quality == "low"),
-        Entry::new(3, tl!("Medium Quality")).checked(rendered && quality == "medium"),
-        Entry::new(4, tl!("High Quality")).checked(rendered && quality == "high"),
+        Entry::new(2, tl!("Low Quality")).checked(rendered && is(&quality, "low")),
+        Entry::new(3, tl!("Medium Quality")).checked(rendered && is(&quality, "medium")),
+        Entry::new(4, tl!("High Quality")).checked(rendered && is(&quality, "high")),
+        Entry::new(5, tl!("Raster Settings…")),
     ];
     let picked = Menu::new(tl!("Render Settings")).values().opened_by(&opener, Trigger::Press).pick(ui, &entries).picked;
     match picked {
-        Some(0) => set_render(app, if mode == "wireframe" { "shaded" } else { "wireframe" }, None),
+        Some(0) => set_render(app, if wireframe { "shaded" } else { "wireframe" }, None),
         Some(1) => set_render(app, if rendered { "shaded" } else { "rendered" }, None),
         Some(k @ 2..=4) => set_render(app, "rendered", vectorcraft_effects::RENDER_QUALITIES.get(k - 2).copied()),
+        Some(5) => {
+            finish(app);
+            if let Err(e) = raster::open(app) {
+                app.ui.status = e;
+            }
+        }
         _ => {}
     }
 }

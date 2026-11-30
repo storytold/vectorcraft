@@ -34,11 +34,42 @@ pub fn rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Option<Str
     }
     let mut warning = None;
     if crate::has_revolve(n) {
-        let _ = crate::revolve::art_reporting(Some(doc), n, false, true, &mut warning);
+        let _ = crate::revolve::art_reporting(Some(doc), n, false, super::Build::Check, &mut warning);
     } else {
-        let _ = super::solid_art_reporting(Some(doc), n, true, &mut warning);
+        let _ = super::solid_art_reporting(Some(doc), n, super::Build::Check, &mut warning);
     }
     warning
+}
+
+/// The art of `n`'s 3D effect for painted bounds, with rendered images represented by their page
+/// rectangles without pixels. Shaded fallback art and later effects keep their normal bounds.
+/// This art is for measurement only; selection and snapping use the vector art instead.
+pub fn three_d_bounds_art_in(doc: Option<&vectorcraft_doc::Document>, n: &Node) -> Option<Node> {
+    crate::revolve::art_reporting(doc, n, false, super::Build::Bounds, &mut None)
+        .or_else(|| super::solid_art_reporting(doc, n, super::Build::Bounds, &mut None))
+}
+
+/// The image rectangle for painted measurements, with the same eligibility and scene limits as
+/// the rendered image, without rasterizing or adding an image to the cache.
+pub(crate) fn bounds_art(
+    doc: Option<&vectorcraft_doc::Document>,
+    id: NodeId,
+    lighting: &Lighting,
+    meshes: &[SolidMesh],
+    settings: RenderSettings,
+) -> Result<Option<Arc<Node>>, String> {
+    art(doc, id, lighting, meshes, settings, true)?;
+    let m = measure(meshes, lighting, settings, doc.map_or(72.0, |d| d.raster_ppi()), false, &Limits::default())?;
+    let object = ImageObject {
+        key: String::new(),
+        width: m.cols,
+        height: m.rows,
+        xf: Affine::new([m.rect.width() / f64::from(m.cols), 0.0, 0.0, m.rect.height() / f64::from(m.rows), m.rect.x0, m.rect.y0]),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    Ok(Some(Arc::new(Node::new(id, NodeKind::Image(Box::new(object))))))
 }
 
 /// The rendered image of `result`, or `None` after a successful check. An error keeps its message
@@ -58,10 +89,53 @@ pub(crate) fn reported(result: Result<Option<Arc<Node>>, String>, warning: &mut 
 pub struct Lighting {
     /// The directional lights ([`vectorcraft_three_d::Revolve::active_lights`]).
     pub lights: Vec<Light>,
+    /// Each light's shadow diffusion in points, in the same order as `lights`.
+    pub diffusion: Vec<f64>,
     /// The ambient light, 0 to 2.
     pub ambient: f64,
     /// Shading on: off, the solids show their paint unlit, as the shaded faces do.
     pub shade: bool,
+    /// Shadows on: each light that lights the art casts shadows on the solids and on
+    /// [`Lighting::receiver`]. Off, no light casts one.
+    pub shadows: bool,
+    /// The part of the shadow plane the shadows fall on, as four corners in mesh space (y up), in
+    /// order round it ([`receiver`]); `None` without one.
+    pub receiver: Option<[[f64; 3]; 4]>,
+}
+
+impl Lighting {
+    /// Does light `l` cast shadows in the image: Shading and Shadows are on and it lights the art?
+    fn casts(&self, l: &Light) -> bool {
+        self.shade && self.shadows && l.intensity > 0.0
+    }
+}
+
+/// The opacity of the black the shadow plane shows where a shadow falls, as the effect's vector
+/// shadow paints it.
+const PLANE_SHADOW: f32 = 0.5;
+
+/// How far the shadow plane reaches past the shadows on it, as a share of the solids' largest size,
+/// so a soft edge is not cut. VectorCraft's own value.
+const PLANE_MARGIN: f64 = 0.05;
+
+/// `lighting` with the part of the shadow plane the shadows of the faces in `faces` of `caster`
+/// fall on, with settings `shadow`, for every light that casts one ([`Lighting::casts`]).
+pub(crate) fn with_receiver(
+    mut lighting: Lighting,
+    caster: &vectorcraft_three_d::ShadowCaster,
+    shadow: vectorcraft_three_d::Shadow,
+    faces: &[std::ops::Range<usize>],
+) -> Lighting {
+    let toward: Vec<[f64; 3]> = lighting.lights.iter().filter(|l| lighting.casts(l)).map(|l| l.direction()).collect();
+    lighting.diffusion = lighting
+        .lights
+        .iter()
+        .map(|l| caster.shadow_blur(vectorcraft_three_d::Shadow { softness: l.softness, ..shadow }, faces).unwrap_or(0.0))
+        .collect();
+    let softness = lighting.lights.iter().filter(|l| lighting.casts(l)).map(|l| l.softness).fold(0.0, f64::max);
+    let shadow = vectorcraft_three_d::Shadow { softness, ..shadow };
+    lighting.receiver = caster.receiver(shadow, faces, &toward, PLANE_MARGIN).map(|q| q.map(|[x, y, z]| [x, -y, z]));
+    lighting
 }
 
 /// A rendered image: `cols` × `rows` straight-alpha sRGB RGBA8 pixels covering `rect` on the page,
@@ -97,12 +171,13 @@ pub fn render(
     limits: &Limits,
 ) -> Result<Rendered, String> {
     let too_large = || TOO_LARGE.to_string();
-    let Measured { projection, rect, z, clip, cols, rows, samples: k, low } = measure(meshes, settings, doc_ppi, draft, limits)?;
-    let mut scene = scene(meshes, lighting, projection, z, clip, (cols * k, rows * k)).ok_or_else(too_large)?;
+    let Measured { projection, rect, z, clip, cols, rows, samples: k, low } = measure(meshes, lighting, settings, doc_ppi, draft, limits)?;
+    let scale = f64::from(cols * k) / rect.width();
+    let mut scene = scene(meshes, lighting, projection, z, clip, (cols * k, rows * k), scale).ok_or_else(too_large)?;
     scene.ssaa = k;
     #[cfg(test)]
     RASTERIZATIONS.with(|n| n.set(n.get() + 1));
-    if lighting.shade {
+    if scene.lights.iter().any(|l| l.shadow >= 0) {
         try_shadow_maps(&mut scene, low, limits).map_err(|_| too_large())?;
     }
     let (mut image, _) = try_render_cpu(&scene, limits).map_err(|_| too_large())?;
@@ -138,14 +213,22 @@ struct Measured {
     low: bool,
 }
 
-/// Measure the image and choose its samples without building a scene or producing pixels.
-fn measure(meshes: &[SolidMesh], settings: RenderSettings, doc_ppi: f64, draft: bool, limits: &Limits) -> Result<Measured, String> {
+/// Measure the image of `meshes` and the shadow plane `lighting` places, and choose its samples,
+/// without building a scene or producing pixels.
+fn measure(
+    meshes: &[SolidMesh],
+    lighting: &Lighting,
+    settings: RenderSettings,
+    doc_ppi: f64,
+    draft: bool,
+    limits: &Limits,
+) -> Result<Measured, String> {
     let too_large = || TOO_LARGE.to_string();
     let projection = meshes.first().and_then(|m| m.projection).ok_or_else(too_large)?;
     if meshes.iter().any(|m| m.projection != Some(projection)) {
         return Err(too_large());
     }
-    let (bounds, z) = extent(meshes, projection).ok_or_else(too_large)?;
+    let (bounds, z) = extent(meshes, receiver(lighting), projection).ok_or_else(too_large)?;
     let cell = 72.0 / settings.resolution.unwrap_or(doc_ppi).clamp(1.0, 2400.0);
     let (cols, rows) = ((bounds.width() / cell).ceil().max(1.0), (bounds.height() / cell).ceil().max(1.0));
     let pixels = cols * rows;
@@ -164,15 +247,16 @@ fn measure(meshes: &[SolidMesh], settings: RenderSettings, doc_ppi: f64, draft: 
 }
 
 /// Check scene limits without allocating raster or shadow depth buffers. The counts follow
-/// craft-raster3d at 64383b5906b5a0a14fa4bea21dac379f2deae4bc: lib.rs:178-223,
+/// craft-raster3d at 2680a3b3fe464c7afa3d260b33a828fa94e12f6d: lib.rs:178-223,
 /// scene.rs:242-278,325-328, raster.rs:245-281,307-385,740-747 and
 /// shadow.rs:109-135,262-276,316-356,413-449,500-515,533-538,576-657.
-/// Measured solids lie inside the clip volume and use opaque, visible materials and directional
-/// lights only, so each source triangle contributes one bounding box, without clipping or an
-/// alpha-discard search. Raster and shadow work have separate budgets, as in the renderer.
+/// Measured solids and the shadow plane lie inside the clip volume, the solids use opaque, visible
+/// materials, the plane's two triangles hold no texture and the lights are directional, so each
+/// source triangle contributes one bounding box, without clipping or an alpha-discard search. Raster and shadow work have separate budgets, as in the renderer.
 fn check(meshes: &[SolidMesh], lighting: &Lighting, settings: RenderSettings, ppi: f64, limits: &Limits) -> Result<(), String> {
-    let m = measure(meshes, settings, ppi, false, limits)?;
-    let s = scene(meshes, lighting, m.projection, m.z, m.clip, (m.cols * m.samples, m.rows * m.samples)).ok_or(TOO_LARGE)?;
+    let m = measure(meshes, lighting, settings, ppi, false, limits)?;
+    let size = (m.cols * m.samples, m.rows * m.samples);
+    let s = scene(meshes, lighting, m.projection, m.z, m.clip, size, f64::from(size.0) / m.rect.width()).ok_or(TOO_LARGE)?;
     limits.check(s.width, s.height).map_err(|_| TOO_LARGE)?;
     if s.indices.len() as u64 / 3 > limits.max_triangles || s.vertices.len() as u64 > limits.max_vertices || s.lights.len() > limits.max_lights {
         return Err(TOO_LARGE.into());
@@ -206,7 +290,15 @@ fn check(meshes: &[SolidMesh], lighting: &Lighting, settings: RenderSettings, pp
             return Err(TOO_LARGE.into());
         }
     }
-    if s.lights.is_empty() || s.indices.is_empty() {
+    // Shadow maps are made only for the lights that cast shadows, from the triangles that cast them.
+    let casters: Vec<&[u32; 3]> = s
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|t| s.materials.get(s.vertices[t[0] as usize].material as usize).is_some_and(|m| m.casts_shadows))
+        .collect();
+    if casters.is_empty() || s.lights.iter().all(|l| l.shadow < 0) {
         return Ok(());
     }
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -218,10 +310,15 @@ fn check(meshes: &[SolidMesh], lighting: &Lighting, settings: RenderSettings, pp
     }
     let center = [0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5);
     let radius = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt() * 0.5 + 1.0;
-    let sizes = craft_raster3d::shadow_sizes(s.width, s.height, m.low, &vec![1; s.lights.len()]);
+    let kinds: Vec<u32> = s.lights.iter().map(|l| u32::from(l.shadow >= 0)).chain(std::iter::once(0)).collect();
+    let sizes = craft_raster3d::shadow_sizes(s.width, s.height, m.low, &kinds);
+    let maps = sizes.iter().flatten().count() as u64;
+    if maps.saturating_mul(casters.len() as u64) > limits.max_work {
+        return Err(TOO_LARGE.into());
+    }
     let mut work = 0u64;
     for (light, size) in s.lights.iter().zip(sizes) {
-        let Some(size) = size else { continue };
+        let (Some(size), true) = (size, light.shadow >= 0) else { continue };
         let dir = light.dir.map(f64::from);
         let eye = [0, 1, 2].map(|k| center[k] - dir[k] * radius * 2.0);
         let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -236,7 +333,7 @@ fn check(meshes: &[SolidMesh], lighting: &Lighting, settings: RenderSettings, pp
         ]);
         let view = [right, down].map(|row| [row[0] as f32, row[1] as f32, row[2] as f32, (-dot(row, eye)) as f32]);
         let focal = (f64::from(size) * 0.5 / radius) as f32;
-        for tri in s.indices.as_chunks::<3>().0 {
+        for tri in &casters {
             let points = [0, 1, 2].map(|k| {
                 let p = s.vertices[tri[k] as usize].pos;
                 [0, 1].map(|r| f64::from(transform(&view, p, r) * focal + size as f32 * 0.5))
@@ -268,12 +365,19 @@ fn bounding_work(points: [[f64; 2]; 3], size: [u32; 2]) -> u64 {
         .product()
 }
 
-/// The page bounds the points of `meshes` project to, and the range of their depths. `None` with no
-/// point, a point that isn't finite, or one at or behind the eye.
-fn extent(meshes: &[SolidMesh], projection: MeshProjection) -> Option<(Rect, [f64; 2])> {
+/// The corners of the shadow plane of `lighting`, in mesh space; none without one.
+fn receiver(lighting: &Lighting) -> &[[f64; 3]] {
+    lighting.receiver.as_ref().map_or(&[], |q| q.as_slice())
+}
+
+/// The page bounds the points of `meshes` and the shadow plane's corners `plane` project to, and
+/// the range of their depths. `None` with no mesh point, a point that isn't finite, or one at or
+/// behind the eye.
+fn extent(meshes: &[SolidMesh], plane: &[[f64; 3]], projection: MeshProjection) -> Option<(Rect, [f64; 2])> {
     let mut bounds: Option<Rect> = None;
     let mut z = [f64::INFINITY, f64::NEG_INFINITY];
-    for p in meshes.iter().flat_map(|m| &m.mesh.positions) {
+    meshes.iter().flat_map(|m| &m.mesh.positions).next()?;
+    for p in meshes.iter().flat_map(|m| &m.mesh.positions).chain(plane) {
         if !p.iter().all(|v| v.is_finite()) || projection.eye.is_some_and(|e| p[2] >= e * NEAREST) {
             return None;
         }
@@ -312,8 +416,17 @@ fn clip(projection: MeshProjection, rect: Rect, z: [f64; 2]) -> Option<[[f32; 4]
 /// The scene of `meshes` for an image `size` raster pixels with clip matrix `clip`: every triangle in world
 /// space (mesh space with y down, as the page is), opaque ones first, then
 /// those of see-through solids from back to front; one material for each mesh; one parallel light,
-/// casting shadows, for each of `lighting`'s lights.
-fn scene(meshes: &[SolidMesh], lighting: &Lighting, projection: MeshProjection, z: [f64; 2], clip: [[f32; 4]; 4], size: (u32, u32)) -> Option<Scene> {
+/// casting shadows, for each of `lighting`'s lights. `scale` is raster pixels per point, including
+/// the samples per image pixel.
+fn scene(
+    meshes: &[SolidMesh],
+    lighting: &Lighting,
+    projection: MeshProjection,
+    z: [f64; 2],
+    clip: [[f32; 4]; 4],
+    size: (u32, u32),
+    scale: f64,
+) -> Option<Scene> {
     let eye = projection.eye.unwrap_or(z[1] + 1.0);
     let mut vertices = vec![];
     let mut opaque: Vec<[u32; 3]> = vec![];
@@ -357,15 +470,48 @@ fn scene(meshes: &[SolidMesh], lighting: &Lighting, projection: MeshProjection, 
         }
     }
     clear.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // The shadow plane: drawn only where a shadow falls on it, black at the vector shadow's
+    // opacity, behind every surface, so first in the see-through range.
+    let mut plane = vec![];
+    if let Some(q) = lighting.receiver.filter(|_| lighting.shade && lighting.shadows) {
+        let edge = |a: [f64; 3], b: [f64; 3]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let (e1, e2) = (edge(q[0], q[1]), edge(q[0], q[3]));
+        let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if len.is_finite() && len > 0.0 {
+            let material = materials.len() as u32;
+            materials.push(craft_raster3d::Material {
+                base: [0.0, 0.0, 0.0, 1.0],
+                opacity: PLANE_SHADOW,
+                double_sided: true,
+                shadows_only: true,
+                receives_shadows: true,
+                casts_shadows: false,
+                ..Default::default()
+            });
+            let base = vertices.len() as u32;
+            for p in q {
+                vertices.push(Vertex {
+                    pos: [p[0] as f32, -p[1] as f32, p[2] as f32],
+                    normal: [(n[0] / len) as f32, (-n[1] / len) as f32, (n[2] / len) as f32],
+                    uv: [0.0; 2],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                    material,
+                });
+            }
+            plane = vec![[base, base + 1, base + 2], [base, base + 2, base + 3]];
+        }
+    }
     // Later meshes paint over earlier ones in the shaded faces. Submit their opaque triangles
     // first so the strict depth test keeps that paint when surfaces share a depth.
     let opaque_count = (opaque.len() * 3) as u32;
-    let indices = opaque.into_iter().rev().flatten().chain(clear.into_iter().flat_map(|(t, _)| t)).collect();
+    let indices = opaque.into_iter().rev().flatten().chain(plane.into_iter().flatten()).chain(clear.into_iter().flat_map(|(t, _)| t)).collect();
     let lights = lighting
         .lights
         .iter()
+        .enumerate()
         .filter(|_| lighting.shade)
-        .map(|l| {
+        .map(|(i, l)| {
             // The direction the light travels: away from it.
             let [x, y, z] = l.direction().map(|v| -v);
             let len = (x * x + y * y + z * z).sqrt();
@@ -379,9 +525,10 @@ fn scene(meshes: &[SolidMesh], lighting: &Lighting, projection: MeshProjection, 
                 falloff: 0,
                 radius: 0.0,
                 falloff_distance: 0.0,
-                shadow: 0,
+                // With Shadows off no light casts one, on the solids or on a plane.
+                shadow: if lighting.casts(l) { 0 } else { -1 },
                 shadow_darkness: 1.0,
-                shadow_diffusion: l.softness as f32,
+                shadow_diffusion: lighting.diffusion.get(i).map_or(l.softness, |blur| blur * scale) as f32,
             }
         })
         .collect();
@@ -417,12 +564,17 @@ fn scene(meshes: &[SolidMesh], lighting: &Lighting, projection: MeshProjection, 
 /// `image` as an image object of `id`'s art, holding its pixels as a PNG; `None` when it can't be
 /// encoded.
 pub fn image_node(id: NodeId, image: &Rendered) -> Option<Arc<Node>> {
+    Some(Arc::new(Node::new(id, NodeKind::Image(Box::new(image_object(image)?)))))
+}
+
+/// `image` as an image object holding its pixels as a PNG; `None` when it can't be encoded.
+fn image_object(image: &Rendered) -> Option<ImageObject> {
     let raw = image::RgbaImage::from_raw(image.cols, image.rows, image.pixels.clone())?;
     let mut png = vec![];
     raw.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
     let blob = ImageBlob::png(png);
     let cell = image.rect.width() / f64::from(image.cols);
-    let object = ImageObject {
+    Some(ImageObject {
         key: blob.content_key(),
         width: image.cols,
         height: image.rows,
@@ -430,8 +582,7 @@ pub fn image_node(id: NodeId, image: &Rendered) -> Option<Arc<Node>> {
         link: None,
         placement: Default::default(),
         pixels: Some(Arc::new(blob)),
-    };
-    Some(Arc::new(Node::new(id, NodeKind::Image(Box::new(object)))))
+    })
 }
 
 /// The image a 3D effect with `settings` draws for object `id` from `meshes`, lit by `lighting`, with
@@ -456,7 +607,115 @@ pub(crate) fn art(
         check(meshes, lighting, settings, ppi, &Limits::default())?;
         return Ok(None);
     }
-    image_node(id, &render(meshes, lighting, settings, ppi, false, &Limits::default())?).map(Some).ok_or_else(|| TOO_LARGE.into())
+    let key = image_key(meshes, lighting, settings, ppi);
+    let made = match cached(key) {
+        Some(made) => made,
+        None => {
+            let made = render(meshes, lighting, settings, ppi, false, &Limits::default())
+                .and_then(|image| image_object(&image).ok_or_else(|| TOO_LARGE.to_string()));
+            keep(key, &made);
+            made
+        }
+    };
+    made.map(|object| Some(Arc::new(Node::new(id, NodeKind::Image(Box::new(object))))))
+}
+
+/// Most rendered images [`art`] keeps for reuse, and most PNG bytes they hold together. VectorCraft's
+/// own values.
+const KEPT_IMAGES: usize = 32;
+const KEPT_BYTES: usize = 64 << 20;
+
+/// What [`art`] made, newest last, under the key of what it was made from ([`image_key`]).
+type Kept = Vec<(u128, Result<ImageObject, String>)>;
+
+#[cfg(not(test))]
+static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+thread_local! {
+    /// Each test thread keeps its own images, so a test's count of rasterizations doesn't depend on
+    /// what other tests drew.
+    static KEPT: std::cell::RefCell<Kept> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `f` on the kept images; `None` when they can't be reached.
+fn with_kept<T>(f: impl FnOnce(&mut Kept) -> T) -> Option<T> {
+    #[cfg(not(test))]
+    {
+        KEPT.lock().ok().map(|mut kept| f(&mut kept))
+    }
+    #[cfg(test)]
+    {
+        KEPT.with(|kept| kept.try_borrow_mut().ok().map(|mut kept| f(&mut kept)))
+    }
+}
+
+/// The image kept under `key`, moved to the newest place.
+fn cached(key: u128) -> Option<Result<ImageObject, String>> {
+    with_kept(|kept| {
+        let at = kept.iter().position(|(k, _)| *k == key)?;
+        let entry = kept.remove(at);
+        let made = entry.1.clone();
+        kept.push(entry);
+        Some(made)
+    })
+    .flatten()
+}
+
+/// Keep `made` under `key`, letting the oldest go past [`KEPT_IMAGES`] or [`KEPT_BYTES`].
+fn keep(key: u128, made: &Result<ImageObject, String>) {
+    let bytes = |m: &Result<ImageObject, String>| m.as_ref().ok().and_then(|o| o.pixels.as_ref()).map_or(0, |b| b.bytes.len());
+    if bytes(made) > KEPT_BYTES {
+        return;
+    }
+    with_kept(|kept| {
+        kept.retain(|(k, _)| *k != key);
+        kept.push((key, made.clone()));
+        while kept.len() > KEPT_IMAGES || kept.iter().map(|(_, m)| bytes(m)).sum::<usize>() > KEPT_BYTES {
+            drop(kept.remove(0));
+        }
+    });
+}
+
+/// A 128-bit hash of everything a rendered image is made from: every mesh's points, normals,
+/// texture coordinates, triangles, color, material and projection, the lights, ambient light,
+/// shading, shadows and shadow plane, the render settings and the resolution. Moving, turning or
+/// reshaping the object, or changing any setting, changes it; panning and redrawing do not.
+fn image_key(meshes: &[SolidMesh], lighting: &Lighting, settings: RenderSettings, ppi: f64) -> u128 {
+    use std::hash::{Hash, Hasher};
+    let half = |seed: u8| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        seed.hash(&mut h);
+        let mut f = |v: f64| v.to_bits().hash(&mut h);
+        for m in meshes {
+            let mesh = &m.mesh;
+            mesh.positions.iter().chain(&mesh.normals).flatten().for_each(|v| f(*v));
+            mesh.uvs.iter().flatten().for_each(|v| f(*v));
+            m.color.iter().for_each(|c| f(f64::from(*c)));
+            f(m.material.roughness());
+            f(m.material.metallic());
+            if let Some(p) = m.projection {
+                [p.origin.x, p.origin.y, p.eye.unwrap_or(f64::NAN)].into_iter().for_each(&mut f);
+            }
+            f(mesh.positions.len() as f64);
+            f(mesh.triangles.len() as f64);
+        }
+        for l in &lighting.lights {
+            [l.rotation, l.height, l.intensity, l.softness, f64::from(u8::from(l.behind))].into_iter().chain(l.color).for_each(&mut f);
+        }
+        lighting.receiver.iter().flatten().flatten().for_each(|v| f(*v));
+        lighting.diffusion.iter().for_each(|v| f(*v));
+        f(lighting.diffusion.len() as f64);
+        [lighting.ambient, f64::from(u8::from(lighting.shade)), f64::from(u8::from(lighting.shadows)), lighting.lights.len() as f64]
+            .into_iter()
+            .for_each(&mut f);
+        [settings.quality as f64, settings.resolution.unwrap_or(f64::NAN), f64::from(u8::from(settings.white)), ppi].into_iter().for_each(&mut f);
+        for m in meshes {
+            m.mesh.triangles.hash(&mut h);
+        }
+        h.finish()
+    };
+    (u128::from(half(1)) << 64) | u128::from(half(2))
 }
 
 /// Can the solids of `items` be drawn as a rendered image: is each painted with a solid color (or
@@ -476,13 +735,22 @@ pub(crate) fn takes<'a>(items: impl IntoIterator<Item = &'a vectorcraft_doc::App
 /// The lights a 3D effect with parameters `p` shades its faces with: Revolve's ([`crate::revolve_options`])
 /// for Revolve, the other effects' ([`super::view_options`]) otherwise.
 pub(crate) fn lighting(id: &str, p: &serde_json::Value) -> Lighting {
-    if id == crate::REVOLVE {
+    let (lights, ambient, shade) = if id == crate::REVOLVE {
         let o = crate::revolve_options(p);
-        Lighting { lights: o.active_lights(), ambient: o.ambient, shade: o.shade }
+        (o.active_lights(), o.ambient, o.shade)
     } else {
         let v = super::view_options(p);
-        Lighting { lights: v.active_lights(), ambient: v.ambient, shade: v.shade }
-    }
+        (v.active_lights(), v.ambient, v.shade)
+    };
+    let lit = lights.iter().any(|l| l.intensity > 0.0);
+    let shadows = super::shadow::rendered_options(p, lit).is_some();
+    Lighting { lights, diffusion: vec![], ambient, shade, shadows, receiver: None }
+}
+
+/// The shadow settings a rendered image of a 3D effect with parameters `p` and lights `lighting`
+/// draws its shadow plane with; `None` with Shadows off or no light lighting the art.
+pub(crate) fn plane_settings(p: &serde_json::Value, lighting: &Lighting) -> Option<vectorcraft_three_d::Shadow> {
+    super::shadow::rendered_options(p, lighting.lights.iter().any(|l| l.intensity > 0.0))
 }
 
 #[cfg(test)]

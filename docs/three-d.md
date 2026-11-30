@@ -59,10 +59,20 @@ pages describe it.
   page describes Render Settings customizing rendering quality. Choosing a quality also turns Rendered on, and each
   choice is one undo step for every selected Extrude & Bevel, Revolve, Inflate and Rotate (`effect.setParams` with
   `render`). The image is drawn with a depth buffer, so solids that pass through each other show where they meet;
-  every light lights it with its color and intensity, with the Roughness and Metallic of the material, and each
-  light casts shadows on the solid with shadow maps. The effect's shadow ([Shadows](#shadows)) is drawn behind the
-  image. Low takes one sample a pixel, Medium 2 × 2 and High 3 × 3 (VectorCraft's own values), at the effect's
-  `resolution` or, without one, at Document Raster Effects Settings › Resolution. A quality whose samples would pass
+  every light lights it with its color and intensity, with the Roughness and Metallic of the material. With
+  [Shadows](#shadows) on, every light with an Intensity above 0 casts shadows, on the solid itself and on the plane
+  the effect's Position, Distance and Shadow Bounds place, where they show in black at 50% (VectorCraft's own value);
+  the public
+  [Create 3D vector artwork](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/create-3d-vector-artwork.html)
+  page describes the shadows of all the lights appearing in a full render, while the preview shows one. With Shadows
+  off, no light casts a shadow. Low takes one sample a pixel, Medium 2 × 2 and High 3 × 3 (VectorCraft's own
+  values), at the effect's `resolution` or, without one, at Document Raster Effects Settings › Resolution.
+  **Render Settings › Raster Settings…** sets Use Document Raster Effects Resolution, Resolution (1 to 2400 ppi) and
+  Background (Transparent or White) for every selected object in one undo step, as the Render 3D vector artwork page
+  describes Raster Settings changing the resolution and background. A setting the selected objects hold differently
+  opens blank and is left as each object has it; Rendered and the qualities show unchecked for such a selection.
+  The selection box, Use Preview Bounds, Align, hit testing and snapping measure the shaded faces, and the image is
+  made only when the object is drawn, then reused until an input to it changes. A quality whose samples would pass
   16,777,216 pixels takes fewer; past that limit at one sample a pixel, or when the solid can't be placed in one
   image, the effect draws its shaded faces. The image keeps transparency where no surface is, or is white with
   `background: white`. The image shows opaque solid colors only: a solid painted with a gradient or a pattern, one

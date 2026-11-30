@@ -804,7 +804,7 @@ fn three_d_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>> {
         return None;
     }
     let doc = Some(symbols.document());
-    let art = effects::revolve_art_in(doc, n).or_else(|| effects::solid_art_in(doc, n))?;
+    let art = effects::three_d_bounds_art_in(doc, n)?;
     Some(three_d_art_bounds(symbols, &art))
 }
 
