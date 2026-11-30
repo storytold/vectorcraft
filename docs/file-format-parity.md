@@ -59,9 +59,9 @@ Ordinary File > Save offers Save As when its own location refuses writes with a 
 
 | | Illustrator | VectorCraft | Notes |
 |---|---:|---:|---|
-| Formats opened or placed | ~30 | 34 | missing: FreeHand, DWG |
+| Formats opened or placed | ~30 | 36 | missing: FreeHand, DWG |
 | Formats saved (Save As) | 6 (AI, AIT, PDF, EPS, SVG, SVGZ) | 6 + native | `.ai` written PDF-compatible (with an editing copy of the art: layers, groups, paths, colors, gradients, patterns, images, type, symbols, artboards, transparency, opacity masks, clipping, text wrap options) or as legacy version 7 (layers and groups, one artboard per file) |
-| Formats exported | ~16 | 18 | missing: DWG; extra: GIF/PNG-8 palette export, DXF up to 2018, layered PSD |
+| Formats exported | ~16 | 20 | missing: DWG; extra: GIF/PNG-8 palette export, DXF up to 2018, layered PSD |
 | **Overall (weighted by use)** | | **~75%** | `.ai` and PDF dominate the weighting |
 
 EPS editing-data follow-up (2026-10-16): both mesh-corner layouts (with and without opacity)
@@ -331,7 +331,7 @@ private editing data. VectorCraft:
   An image whose color space `XC` sets to one ink (`n [… (name) /Separation] XC`) comes in as a grayscale image of
   its tints (black at 100 %) colorized by the ink (its spot swatch, or a process plate's CMYK color), its alpha channel
   as its opacity mask (#6350).
-- Estimate: **~65%** for real exchange with Illustrator users (open: ~75%; save: PDF-compatible, or legacy
+- Estimate: **~65%** for real exchange with Illustrator users (open: ~75%; save: PDF-compatible with an editing copy of the art (`editingData`, on by default), or legacy
   version 7 with layers and groups; not yet tested by users who hand files back).
   Closing the open-side issues: 10–20 h with users' files.
 

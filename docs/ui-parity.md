@@ -168,18 +168,18 @@ forbids launching or measuring Illustrator, so there has been **no side-by-side 
 
 | Area | % | Remaining (h) | Kind |
 |---|---:|---:|---|
-| Pen, Curvature and anchor tools | 85% | 6–10 | estimated |
-| Direct Selection, handles and anchors | 85% | 5–8 | estimated |
-| Smart guides and snapping | 70% | 8–12 | estimated |
-| Transform handles, bounding box, Free Transform | 80% | 5–8 | estimated |
+| Pen, Curvature and anchor tools | 90% | 6–10 | estimated |
+| Direct Selection, handles and anchors | 90% | 5–8 | estimated |
+| Smart guides and snapping | 85% | 8–12 | estimated |
+| Transform handles, bounding box, Free Transform | 90% | 5–8 | estimated |
 | Nudging, numeric entry, precision, units | 85% | 3–5 | estimated |
-| Modifier keys and temporary tools | 80% | 5–8 | estimated |
-| Keyboard shortcuts (default set) | 70% | 6–10 | estimated; optional Switch Selection Tools is user-bindable with no default key (#7645), so default-set coverage is unchanged |
-| Cursors | 75% | 3–5 | estimated |
-| Panels, Control bar, Properties, context menus | 70% | 15–25 | estimated |
+| Modifier keys and temporary tools | 85% | 5–8 | estimated |
+| Keyboard shortcuts (default set) | 75% | 6–10 | estimated; optional Switch Selection Tools is user-bindable with no default key (#7645), so default-set coverage is unchanged |
+| Cursors | 80% | 3–5 | estimated |
+| Panels, Control bar, Properties, context menus | 80% | 15–25 | estimated |
 | Look and feel (layout, theme, metrics) | 80% | 5–10 | measured once against public screenshots on 2026-10-02; panels added since not re-measured |
-| Accessibility (screen reader, keyboard-only canvas) | 20% | 15–25 | estimated: AccessKit on by default for egui widgets; canvas and custom panels not described, never tested with a screen reader |
-| **UI/UX overall** | **~55%** | **~70–110** (overlaps the feature areas) | estimated |
+| Accessibility (screen reader, keyboard-only canvas) | 25% | 15–25 | estimated: AccessKit on by default for egui widgets; canvas and custom panels not described, never tested with a screen reader |
+| **UI/UX overall** | **~60%** | **~70–110** (overlaps the feature areas) | estimated |
 
 The overall figure is lower than the rows because what users notice first (small differences across many
 tools, never checked side by side) isn't captured row by row.
