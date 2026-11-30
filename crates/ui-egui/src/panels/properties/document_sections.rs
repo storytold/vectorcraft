@@ -72,7 +72,8 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
     memoized("properties-quick-actions", Language { lang }, quick_actions_section, ui);
 }
 
-/// Shows `section` in a `MemoView` with `id`, keyed on `props`. Tests can show it directly instead, to compare where
+/// Shows `section` in a `MemoView` with `id`, keyed on `props`. A section scrolled out of view still runs or replays, so
+/// its controls keep their focus stops and accessibility nodes. Tests can show it directly instead, to compare where
 /// the memoized sections land with where direct ones do.
 fn memoized<P: MemoProps>(id: &'static str, props: P, section: fn(&mut P, &mut Ui), ui: &mut Ui) {
     #[cfg(test)]
@@ -81,7 +82,7 @@ fn memoized<P: MemoProps>(id: &'static str, props: P, section: fn(&mut P, &mut U
         section(&mut props, ui);
         return;
     }
-    let _ = MemoView::new(id, props, section).show(ui);
+    let _ = MemoView::new(id, props, section).shown_out_of_view().show(ui);
 }
 
 /// The Document section: its header and [`document_body`].
@@ -317,6 +318,22 @@ mod tests {
         }
         let memoized = panel_texts(false);
         assert_eq!(memoized, direct, "memoized sections land where direct ones do");
+    }
+
+    /// In a panel too short for every section, the sections below the fold still register their controls, so Tab
+    /// and a screen reader reach them before the panel scrolls.
+    #[test]
+    fn sections_below_the_fold_keep_their_controls() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let mut panel = Panel::new(app, super::super::show);
+        panel.room(egui::vec2(300.0, 200.0));
+        panel.frame();
+        panel.frame();
+        for name in ["Keyboard Increment", "Scale Strokes & Effects", "Snap to Grid"] {
+            assert!(panel.shows(name), "the panel registers {name:?} below the fold");
+            assert!(panel.rect(name).top() > 200.0, "{name:?} is below the fold of a 200 pt panel");
+        }
     }
 
     #[test]
