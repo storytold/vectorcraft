@@ -1,5 +1,4 @@
 //! Ellipse arrow keys edit the anchor count of the shape actually being dragged.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeId};
