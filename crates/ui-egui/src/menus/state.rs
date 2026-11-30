@@ -153,13 +153,14 @@ pub(super) fn hidden_when_disabled(id: &str) -> bool {
 
 /// Menu items another item stands in for right now: Envelope Distort's Reset with Warp and Reset
 /// with Mesh take the place of Make with Warp and Make with Mesh while an envelope is selected.
-fn swapped_out(app: &VectorcraftApp, id: &str) -> bool {
+/// `why_off` answers [`why_off`] for Release's id.
+fn swapped_out(id: &str, why_off: &mut dyn FnMut(&str) -> Option<Option<String>>) -> bool {
     let reset = match id {
         "object.envelope.makeWithWarp" | "object.envelope.makeWithMesh" => false,
         "object.envelope.resetWithWarp" | "object.envelope.resetWithMesh" => true,
         _ => return false,
     };
-    enabled(app, "object.envelope.release") != reset
+    why_off("object.envelope.release").is_none() != reset
 }
 
 /// Menu items shown only with Preferences › Type › Show East Asian Options on: Type › Composite
@@ -173,16 +174,21 @@ fn east_asian_hidden(app: &VectorcraftApp, id: &str) -> bool {
 /// another stands in for ([`swapped_out`]) or an East Asian item with those options hidden
 /// ([`east_asian_hidden`]).
 pub fn shown_state(app: &VectorcraftApp, id: &str, p: &Value) -> Option<(bool, Option<bool>)> {
-    shown_state_with(app, id, p, &why_off(app, id))
+    shown_state_with(app, id, p, &mut |id| why_off(app, id))
 }
 
-/// [`shown_state`] from `why`, what [`why_off`] answered for `id`: a caller that also writes the reason a dimmed row
-/// gives runs the command's check once.
-pub(crate) fn shown_state_with(app: &VectorcraftApp, id: &str, p: &Value, why: &Option<Option<String>>) -> Option<(bool, Option<bool>)> {
-    let en = why.is_none()
+/// [`shown_state`] with `why_off` answering [`why_off`] for each command id it asks about: a caller that keeps the
+/// answers runs each command's check once.
+pub(crate) fn shown_state_with(
+    app: &VectorcraftApp,
+    id: &str,
+    p: &Value,
+    why_off: &mut dyn FnMut(&str) -> Option<Option<String>>,
+) -> Option<(bool, Option<bool>)> {
+    let en = why_off(id).is_none()
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
-    if (!en && hidden_when_disabled(id)) || swapped_out(app, id) || east_asian_hidden(app, id) {
+    if (!en && hidden_when_disabled(id)) || swapped_out(id, why_off) || east_asian_hidden(app, id) {
         return None;
     }
     Some((en, checked(app, id, p)))
@@ -295,7 +301,28 @@ pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> 
             Err(why) => Some(Some(why)),
         };
     }
+    if id == "ui.expandDialog" {
+        return expand_dialog_off(app);
+    }
     (!ui_enabled(app, id)).then_some(None)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`expand_dialog_off`] walked the selection's appearance on this thread.
+    pub(crate) static APPEARANCE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Why Object › Expand… can't open now: dimmed with nothing selected, and with
+/// [`crate::dialogs::expand::appearance_first`] for appearance attributes, which Expand Appearance expands first
+/// (#3089). The selection's appearance is walked once, for the row's state and its tooltip together.
+fn expand_dialog_off(app: &VectorcraftApp) -> Option<Option<String>> {
+    if !app.session.active().is_some_and(|d| !d.selection.is_empty()) {
+        return Some(None);
+    }
+    #[cfg(test)]
+    APPEARANCE_WALKS.set(APPEARANCE_WALKS.get() + 1);
+    vectorcraft_engine::cmd::expand::has_appearance(&app.session).then(|| Some(crate::dialogs::expand::appearance_first().to_string()))
 }
 
 /// Can UI command `id` run now?
@@ -388,10 +415,6 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         id if id.starts_with(crate::panels::symbols::USER_SLOT) => crate::panels::symbols::user_library(app, id).is_some(),
         "ui.saveBrushLibrary" => crate::panels::brushes::has_brushes(app),
         id if id.starts_with(crate::panels::brushes::USER_SLOT) => crate::panels::brushes::user_library(app, id).is_some(),
-        // Dimmed for appearance attributes, which Expand Appearance expands first (#3089).
-        "ui.expandDialog" => {
-            app.session.active().is_some_and(|d| !d.selection.is_empty()) && !vectorcraft_engine::cmd::expand::has_appearance(&app.session)
-        }
         "ui.spotColors" => app.session.active().is_some(),
         "ui.menuDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.simplifyAuto" | "ui.simplifyMoreOptions" => crate::dialogs::simplify_slider::showing(app),
