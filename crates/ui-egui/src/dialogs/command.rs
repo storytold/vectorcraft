@@ -1193,10 +1193,10 @@ mod tests {
         assert_eq!(length_range("object.path.cleanUp", "sliverWidth"), Some(vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE));
     }
 
-    /// The dialogs `ui.inspect` lists, by kind.
+    /// The dialogs `ui.inspect` lists, by id and key.
     fn inspected_kinds(app: &VectorcraftApp) -> Vec<Value> {
         let dialogs = app.dialogs().unwrap().with(|host| craft::automation::dialogs::inspect(host));
-        dialogs.as_array().unwrap().iter().map(|d| d["kind"].clone()).collect()
+        dialogs.as_array().unwrap().iter().map(|d| json!([d["id"], d["key"]])).collect()
     }
 
     /// `ui.paramDialog` without a command it can open, or with a label or params of the wrong type, is an error that
@@ -1223,11 +1223,16 @@ mod tests {
         app.run("ui.paramDialog", json!({"command": "gradient.presets.save", "label": "Gradient Preset", "params": {"name": "a"}})).unwrap();
         pump(&mut app);
         let (id, kinds) = (id_of(&app), inspected_kinds(&app));
+        // Which opening of the dialog shows: the host numbers every open, so a dialog opened again has a new number.
+        let shown_serial = |app: &VectorcraftApp, id: DialogId| app.dialogs().unwrap().with(|host| host.open_serial(id));
+        let serial = shown_serial(&app, id);
         assert_eq!(kinds.len(), 1, "{kinds:?}");
+        assert!(serial.is_some());
         for (params, want) in &refused {
             let e = app.run("ui.paramDialog", params.clone()).unwrap_err();
             assert!(e.contains(want), "{params}: {e}");
             assert_eq!(id_of(&app), id, "{params}: the open dialog stays");
+            assert_eq!(shown_serial(&app, id), serial, "{params}: the same opening of the dialog stays");
             assert_eq!(inspected_kinds(&app), kinds, "{params}: ui.inspect lists the same dialog");
         }
     }
