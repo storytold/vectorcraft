@@ -282,10 +282,6 @@ fn first_mark(app: &VectorcraftApp, id: NodeId) -> Vec<(f64, f64)> {
     mark.path_data().unwrap().subpaths[0].anchors.iter().map(|a| (a.p.x, a.p.y)).collect()
 }
 
-fn steps(app: &VectorcraftApp) -> usize {
-    app.session.doc().unwrap().history.undo.len()
-}
-
 #[test]
 fn real_mark_bounds_edits_reach_the_preview_ok_keeps_them_and_cancel_drops_them() {
     let (app, a, b) = app();

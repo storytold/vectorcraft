@@ -111,7 +111,7 @@ fn length_weight_color_and_the_rectangle_style() {
     select(&mut s, &[a]);
     let r = s.execute(COMMAND, &json!({"length": 40, "weight": 2.5, "color": "#0000ff"})).unwrap();
     let marks = ids_of(&r);
-    // A leg is never longer than half its side, so opposite marks do not meet.
+    // A leg is never longer than half its side, so opposite marks do not overlap.
     assert_eq!(lines(&s, marks[0])[0], vec![(15.0, 0.0), (0.0, 0.0), (0.0, 40.0)]);
     let group = node(&s, marks[0]);
     let ap = &group.children().unwrap()[0].appearance;
@@ -123,6 +123,23 @@ fn length_weight_color_and_the_rectangle_style() {
     assert!(rect.children().is_none() && rect.path_data().unwrap().subpaths[0].closed, "one closed path");
     assert_eq!(rect.name.as_deref(), Some("Bounds"));
     assert!(near(marks_bounds(&s, mark), (0.0, 0.0, 30.0, 100.0)));
+}
+
+#[test]
+fn a_leg_is_at_most_half_the_side_it_runs_along_vertically() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 200.0, 20.0);
+    select(&mut s, &[a]);
+    let r = s.execute(COMMAND, &json!({"length": 30})).unwrap();
+    assert_eq!(
+        lines(&s, ids_of(&r)[0]),
+        vec![
+            vec![(30.0, 0.0), (0.0, 0.0), (0.0, 10.0)],
+            vec![(170.0, 0.0), (200.0, 0.0), (200.0, 10.0)],
+            vec![(170.0, 20.0), (200.0, 20.0), (200.0, 10.0)],
+            vec![(30.0, 20.0), (0.0, 20.0), (0.0, 10.0)],
+        ]
+    );
 }
 
 #[test]
