@@ -16870,7 +16870,9 @@ Commands:
   larger radius or gap only when the largest (1,000% or 1,000 pt) would bridge the circles. The outline replaces the two
   circles, painted as the upper one (a plain path), unless `keepOriginals` is true: then it goes directly above the
   upper circle, painted as it, and the circles stay. The outline is selected. Two circles are bridged however far apart
-  their outlines are; `reach` does not apply to them.
+  their outlines are; `reach` does not apply to them. When outlines replace circles (with any number of circles), a group
+  or compound path that the circles leave with nothing in it is removed, and so is each group above it left empty in
+  turn; layers stay.
   With three or more circles, every two whose outlines are at most `reach` apart (0 to 10,000 pt, 10 by default;
   overlapping ones included) are bridged the same way, and the bridges that connect are united into one shape each,
   which can have holes where bridges enclose space; holes smaller than 1% of the smallest circle's area are filled. A
