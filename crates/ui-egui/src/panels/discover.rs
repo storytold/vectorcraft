@@ -52,7 +52,12 @@ pub struct View {
 
 /// The text of a tool's shortcut in the window's keymap, empty when it has none.
 fn tool_shortcut(app: &VectorcraftApp, id: &str) -> String {
-    menus::shortcut_of(app, &format!("tool:{id}")).map_or_else(String::new, |chord| chord.display(crate::keymap::platform()))
+    tool_shortcut_in(&menus::command_shortcuts(app), id)
+}
+
+/// [`tool_shortcut`] looked up in `chord` ([`menus::command_shortcuts`]).
+fn tool_shortcut_in(chord: &dyn Fn(&craft::keymap::CommandRef) -> Option<craft::keymap::Chord>, id: &str) -> String {
+    chord(&crate::keymap::command_of(&format!("tool:{id}"))).map_or_else(String::new, |chord| chord.display(crate::keymap::platform()))
 }
 
 /// Updates the retained results' labels, menu paths and shortcuts after the menu state changes (a
@@ -109,6 +114,7 @@ fn refresh(app: &mut VectorcraftApp) {
 /// The tools, each with the entry the search ranks it by.
 fn tool_hits(app: &VectorcraftApp) -> Vec<(HelpEntry, Hit)> {
     let lang = crate::i18n::current();
+    let chord = menus::command_shortcuts(app);
     vectorcraft_tools::catalog::all_tools()
         .map(|tool| {
             let label: String = crate::i18n::tr(lang, tool.label).into();
@@ -120,7 +126,7 @@ fn tool_hits(app: &VectorcraftApp) -> Vec<(HelpEntry, Hit)> {
                 id: tool.id.into(),
                 label,
                 path: vec![],
-                shortcut: tool_shortcut(app, tool.id),
+                shortcut: tool_shortcut_in(&chord, tool.id),
                 english_label: tool.label.into(),
                 english_path: vec![],
                 params: Value::Null,
