@@ -396,15 +396,36 @@ fn read_command_line(
 /// Whether the window opens through XWayland, for Linux Display Server `pref` (`main`).
 #[cfg(target_os = "linux")]
 fn opens_through_xwayland(pref: Option<&str>) -> bool {
-    if !xwayland::wanted(pref, |name| std::env::var_os(name), xwayland::pen_attached) {
+    use xwayland::Choice;
+    let choice = xwayland::choose(pref, |name| std::env::var_os(name), xwayland::pen_attached);
+    // On native Wayland winit 0.30 receives no pen input, so the log says why the window stays there.
+    match &choice {
+        Choice::NotWayland | Choice::Chosen | Choice::Pen(_) => {}
+        Choice::NoXDisplay { x11: true } => {
+            log::warn!("Linux Display Server is X11, but there is no X display (DISPLAY is unset): opening the window on Wayland")
+        }
+        Choice::NoXDisplay { x11: false } => log::info!(
+            "opening the window on Wayland, where a pen does not reach it: there is no X display (DISPLAY is unset) to open it through XWayland"
+        ),
+        Choice::NativeWayland => log::info!("VECTORCRAFT_NATIVE_WAYLAND is set: opening the window on Wayland, where a pen does not reach it"),
+        Choice::NoPen => log::info!("no pen in /proc/bus/input/devices: opening the window on Wayland"),
+        Choice::NoDeviceList(e) => log::warn!("can't look for a pen ({e}): opening the window on Wayland, where a pen does not reach it"),
+    }
+    if !choice.xwayland() {
         return false;
     }
     if !xwayland::x11_libraries_found() {
-        log::warn!("Linux Display Server is X11, but the X11 libraries aren't all installed: opening the window on Wayland");
+        if let Choice::Pen(name) = &choice {
+            log::warn!(
+                "pen found ({name}), but the X11 libraries aren't all installed: opening the window on Wayland, where the pen does not reach it"
+            );
+        } else {
+            log::warn!("Linux Display Server is X11, but the X11 libraries aren't all installed: opening the window on Wayland");
+        }
         return false;
     }
-    if pref != Some("x11") {
-        log::info!("pen found: opening the window through XWayland, where the pen works (VECTORCRAFT_NATIVE_WAYLAND=1 keeps Wayland)");
+    if let Choice::Pen(name) = &choice {
+        log::info!("pen found ({name}): opening the window through XWayland, where the pen works (VECTORCRAFT_NATIVE_WAYLAND=1 keeps Wayland)");
     } else {
         log::info!("opening the window through XWayland (Preferences › Performance › Linux Display Server)");
     }
