@@ -186,6 +186,47 @@ fn offset_measures_visual_bounds_and_clipping_groups_by_their_mask() {
 }
 
 #[test]
+fn offset_chains_pixel_aligned_objects_from_where_they_snap() {
+    let mut s = session();
+    let ids: Vec<NodeId> = (0..4).map(|i| rect(&mut s, 100.0 * f64::from(i), 0.0, 10.0, 10.0)).collect();
+    select(&mut s, &ids);
+    s.execute("object.setPixelAligned", &json!({})).unwrap();
+    s.execute("addon.arrange.offset", &json!({"gap": 0.25})).unwrap();
+    let b: Vec<Rect> = ids.iter().map(|i| bounds(&s, *i)).collect();
+    let gaps: Vec<f64> = b.windows(2).map(|w| w[1].x0 - w[0].x1).collect();
+    assert!(gaps.iter().all(|g| *g < 2.0), "they moved together: {gaps:?}");
+    // Each one starts from where the one before it snapped to, so every gap is the same.
+    assert!(gaps.iter().all(|g| (g - gaps[0]).abs() < 1e-6), "{gaps:?}");
+    // Touching objects that all snap back where they were: no undo step.
+    let mut s = session();
+    let ids: Vec<NodeId> = (0..4).map(|i| rect(&mut s, 10.0 * f64::from(i), 0.0, 10.0, 10.0)).collect();
+    select(&mut s, &ids);
+    s.execute("object.setPixelAligned", &json!({})).unwrap();
+    let n = steps(&s);
+    s.execute("addon.arrange.offset", &json!({"gap": 0.25})).unwrap();
+    assert_eq!(steps(&s), n);
+}
+
+#[test]
+fn offset_chains_from_where_a_pixel_aligned_symbol_instance_snaps() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    rect(&mut s, 100.0, 0.0, 10.0, 10.0);
+    let b = NodeId(s.execute("symbol.new", &json!({"name": "Pixel", "alignToPixelGrid": true})).unwrap()["id"].as_u64().unwrap());
+    let c = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[a, b, c]);
+    let gap = 0.25;
+    let n = steps(&s);
+    s.execute("addon.arrange.offset", &json!({"gap": gap})).unwrap();
+    let (a, b, c) = (bounds(&s, a), bounds(&s, b), bounds(&s, c));
+    assert!((b.x0 - a.x1 - gap).abs() > 1e-6, "the instance snapped: {a:?} {b:?}");
+    assert!((c.x0 - b.x1 - gap).abs() < 1e-6, "the next gap is {gap}: {b:?} {c:?}");
+    assert_eq!(steps(&s), n + 1);
+    s.execute("addon.arrange.offset", &json!({"gap": gap})).unwrap();
+    assert_eq!(steps(&s), n + 1, "snapping back in place adds no undo step");
+}
+
+#[test]
 fn offset_makes_no_step_when_nothing_moves_and_skips_locked_objects() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);

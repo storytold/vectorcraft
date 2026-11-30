@@ -419,6 +419,30 @@ pub(crate) fn keep_aligned_in(doc: &mut Document, ids: &[NodeId]) {
     }
 }
 
+/// The natural-size transform of each symbol aligned to the pixel grid, by name.
+pub(crate) fn aligned_symbol_transforms(doc: &Document) -> HashMap<String, Affine> {
+    doc.pixel_aligned_symbols()
+        .into_iter()
+        .map(|name| {
+            let xf = doc.symbol_natural_xf(&name);
+            (name, xf)
+        })
+        .collect()
+}
+
+/// Snap the natural-size instances of the symbols in `natural` that object `id` holds to the pixel
+/// grid again, except in a symbol's editing layer, whose instances the outer symbol places.
+pub(crate) fn keep_symbol_instances_aligned(doc: &mut Document, id: NodeId, natural: &HashMap<String, Affine>) {
+    if natural.is_empty() || doc.symbol_edit.as_ref().is_some_and(|e| doc.layer_of(id) == Some(e.layer)) {
+        return;
+    }
+    if doc.node(id).is_some_and(|n| holds_instance(n, natural))
+        && let Some(n) = doc.node_mut(id)
+    {
+        snap_instances_in(n, natural);
+    }
+}
+
 /// The objects of `after` that differ from their counterparts in `before` (or are new) and are
 /// pixel-aligned or hold pixel-aligned art in a linked opacity mask. Inside such an object the
 /// walk stops: [`keep_pixel_aligned`] visits what it holds.

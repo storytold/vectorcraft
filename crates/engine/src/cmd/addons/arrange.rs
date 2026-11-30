@@ -26,7 +26,9 @@ use super::super::colorcmds::edit_if_changed;
 use super::super::edit::selected_roots;
 use super::super::graph::{capture_series_object_opacity, series_groups_among};
 use super::super::menucmds::whole_or;
-use super::super::object::{choice, object_bounds_transform, scaling, transform_node, transform_patterns};
+use super::super::object::{
+    aligned_symbol_transforms, choice, keep_symbol_instances_aligned, object_bounds_transform, scaling, transform_node, transform_patterns,
+};
 use super::super::typecmd::refresh_bounds_of;
 use super::super::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, has_multi, has_selection, number_or, switch_or};
 use crate::{EngineError, Result, Session};
@@ -58,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Offset Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{direction?: \"row\" (left to right) | \"column\" (top to bottom) (\"row\"), gap?: pt −1000000..1000000 (10; negative: the objects overlap), order?: \"stacking\" (stacking order, from the back) | \"position\" (by left edge in a row, by top edge in a column; equal edges keep their stacking order) (\"stacking\"), reverse?: false (true: the order runs the other way)} chain the selected objects (the top-level ones) one after another in that order, as one undo step: the first stays where it is, and each later one moves only along the direction, so that its left (top) edge is `gap` past the right (bottom) edge of the one before it; its place across the direction stays. Everything is measured by visual bounds (strokes and effects as drawn; a clipping group by its mask). A run that moves nothing makes no step → {count}",
+            "{direction?: \"row\" (left to right) | \"column\" (top to bottom) (\"row\"), gap?: pt −1000000..1000000 (10; negative: the objects overlap), order?: \"stacking\" (stacking order, from the back) | \"position\" (by left edge in a row, by top edge in a column; equal edges keep their stacking order) (\"stacking\"), reverse?: false (true: the order runs the other way)} chain the selected objects (the top-level ones) one after another in that order, as one undo step: the first stays where it is, and each later one moves only along the direction, so that its left (top) edge is `gap` past the right (bottom) edge of the one before it; its place across the direction stays. An object aligned to the pixel grid snaps to it after it moves, so the gap before it can differ from `gap`, and the next one starts from where it snapped. Everything is measured by visual bounds (strokes and effects as drawn; a clipping group by its mask). A run that moves nothing makes no step → {count}",
             has_multi,
             offset
         ),
@@ -262,15 +264,44 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The first stays; each later one starts `gap` past where the one before it now ends.
     let mut end: Option<f64> = None;
-    let xfs: Vec<(NodeId, Affine)> = items
-        .iter()
-        .map(|&(id, start, finish)| {
+    let mut moves = false;
+    for &(_, start, finish) in &items {
+        let shift = end.map_or(0.0, |e| e + gap - start);
+        moves |= shift.abs() > 1e-9;
+        end = Some(finish + shift);
+    }
+    if !moves {
+        return Ok(json!({ "count": items.len() }));
+    }
+    let p = json!({ "strokes": false });
+    let ids: Vec<NodeId> = items.iter().map(|(id, _, _)| *id).collect();
+    let mut sc = scaling(s, &p);
+    sc.patterns = transform_patterns(s, &p, &ids)?;
+    let last = items.len().saturating_sub(1);
+    let natural = aligned_symbol_transforms(&s.doc()?.doc);
+    edit_if_changed(s, "Offset Objects", |before, d| {
+        // Each one is moved (a pixel-aligned object snaps as it moves) and measured again, so the
+        // next one starts from where the one before it ends up.
+        let mut end: Option<f64> = None;
+        let mut changed = false;
+        for (i, &(id, start, finish)) in items.iter().enumerate() {
             let shift = end.map_or(0.0, |e| e + gap - start);
-            end = Some(finish + shift);
-            (id, Affine::translate(if row { Vec2::new(shift, 0.0) } else { Vec2::new(0.0, shift) }))
-        })
-        .collect();
-    transform_each(s, "Offset Objects", false, &xfs)?;
+            if shift.abs() <= 1e-9 {
+                end = Some(finish);
+                continue;
+            }
+            if let Some(n) = d.node_mut(id) {
+                transform_node(n, Affine::translate(if row { Vec2::new(shift, 0.0) } else { Vec2::new(0.0, shift) }), sc, true);
+            }
+            keep_symbol_instances_aligned(d, id, &natural);
+            changed |= before.node(id) != d.node(id);
+            if i < last {
+                let now = effects::preview::bounds_of(d, &[id], true).map(|b| if row { b.x1 } else { b.y1 });
+                end = Some(now.unwrap_or(finish + shift));
+            }
+        }
+        Ok(((), changed))
+    })?;
     Ok(json!({ "count": items.len() }))
 }
 
