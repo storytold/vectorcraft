@@ -580,6 +580,119 @@ fn group_rows_measures_clipping_groups_by_their_mask() {
 }
 
 #[test]
+fn group_rows_keeps_clipping_masks_first_in_groups_and_layers() {
+    for clipping_layer in [false, true] {
+        let mut s = session();
+        let mask = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+        let b = rect(&mut s, 40.0, 10.0, 20.0, 20.0);
+        select(&mut s, &[mask, a, b]);
+        let parent = if clipping_layer {
+            s.doc().unwrap().doc.layers[0].id
+        } else {
+            s.execute("object.group", &json!({})).unwrap();
+            s.doc().unwrap().selection.objects[0]
+        };
+        s.edit("Set clipping", |d, _| {
+            d.node_mut(parent).unwrap().set_clips(true);
+            Ok(())
+        })
+        .unwrap();
+        select(&mut s, &[mask, a]);
+        let n = steps(&s);
+        let r = s.execute("addon.arrange.groupRows", &json!({})).unwrap();
+        assert_eq!((r["grouped"].clone(), steps(&s)), (json!(0), n));
+        assert_eq!(children(&s, parent), [mask, a, b]);
+        select(&mut s, &[mask, a, b]);
+        let before = s.doc().unwrap().doc.clone();
+        let r = s.execute("addon.arrange.groupRows", &json!({})).unwrap();
+        let groups = ids_of(&r["groups"]);
+        assert_eq!(r["grouped"], json!(2));
+        assert_eq!(children(&s, parent), [mask, groups[0]]);
+        assert_eq!(children(&s, groups[0]), [a, b]);
+        assert!(s.doc().unwrap().selection.objects.contains(&mask));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(*s.doc().unwrap().doc == *before);
+    }
+}
+
+#[test]
+fn group_rows_refuses_explicitly_selected_live_blend_keys() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    let b = rect(&mut s, 30.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, b]);
+    s.execute("object.blend.make", &json!({})).unwrap();
+    let blend = s.doc().unwrap().selection.objects[0];
+    let c = rect(&mut s, 60.0, 0.0, 20.0, 20.0);
+    let d = rect(&mut s, 90.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a, b]);
+    refuses(&mut s, "addon.arrange.groupRows", &[json!({})]);
+    select(&mut s, &[a, b, c, d]);
+    refuses(&mut s, "addon.arrange.groupRows", &[json!({})]);
+    assert_eq!(children(&s, blend), [a, b]);
+}
+
+#[test]
+fn group_rows_skips_explicitly_selected_locked_and_hidden_objects() {
+    for command in ["object.lock", "object.hide"] {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+        let b = rect(&mut s, 30.0, 0.0, 20.0, 20.0);
+        let c = rect(&mut s, 60.0, 0.0, 20.0, 20.0);
+        select(&mut s, &[b]);
+        s.execute(command, &json!({})).unwrap();
+        select(&mut s, &[a, b, c]);
+        assert!(s.doc().unwrap().selection.objects.contains(&b));
+        let r = s.execute("addon.arrange.groupRows", &json!({})).unwrap();
+        let groups = ids_of(&r["groups"]);
+        assert_eq!(r["grouped"], json!(2));
+        assert_eq!(children(&s, groups[0]), [a, c]);
+        assert_eq!(s.doc().unwrap().doc.parent_of(b), Some(s.doc().unwrap().doc.layers[0].id));
+    }
+}
+
+#[test]
+fn group_rows_leaves_objects_outside_all_artboards_ungrouped() {
+    for direction in ["row", "column"] {
+        let mut s = session();
+        let a = rect(&mut s, 500.0, 500.0, 20.0, 20.0);
+        let b = rect(&mut s, 505.0, 505.0, 20.0, 20.0);
+        select(&mut s, &[a, b]);
+        let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+        let r = s.execute("addon.arrange.groupRows", &json!({"direction": direction})).unwrap();
+        assert_eq!((r["grouped"].clone(), steps(&s)), (json!(0), n));
+        assert!(*s.doc().unwrap().doc == *before);
+        let c = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+        let d = rect(&mut s, 5.0, 5.0, 20.0, 20.0);
+        select(&mut s, &[a, b, c, d]);
+        let r = s.execute("addon.arrange.groupRows", &json!({"direction": direction})).unwrap();
+        let groups = ids_of(&r["groups"]);
+        assert_eq!(r["grouped"], json!(2));
+        assert_eq!(children(&s, groups[0]), [c, d]);
+        assert_eq!(layer_children(&s), [a, b, groups[0]]);
+        let sel = &s.doc().unwrap().selection.objects;
+        assert!(sel.contains(&a) && sel.contains(&b));
+    }
+}
+
+#[test]
+fn group_rows_documents_and_excludes_raster_effects_from_bounds() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    select(&mut s, &[a]);
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": {"x": 0, "y": 5, "blur": 0}})).unwrap();
+    let b = rect(&mut s, 0.0, 21.0, 20.0, 20.0);
+    select(&mut s, &[a, b]);
+    let n = steps(&s);
+    let r = s.execute("addon.arrange.groupRows", &json!({})).unwrap();
+    assert_eq!((r["grouped"].clone(), steps(&s)), (json!(0), n));
+    assert_eq!(layer_children(&s), [a, b]);
+    let spec = super::specs().into_iter().find(|c| c.id == "addon.arrange.groupRows").unwrap();
+    assert!(spec.params.contains("excludes raster effects"));
+}
+
+#[test]
 fn group_rows_is_off_with_one_object_skips_locked_ones_and_refuses_bad_params() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
@@ -589,7 +702,11 @@ fn group_rows_is_off_with_one_object_skips_locked_ones_and_refuses_bad_params() 
     let c = rect(&mut s, 60.0, 0.0, 20.0, 20.0);
     select(&mut s, &[a, b, c]);
     assert!(enabled(&s, "addon.arrange.groupRows"));
-    refuses(&mut s, "addon.arrange.groupRows", &[json!({"direction": "diagonal"}), json!({"direction": 3}), json!({"direction": true})]);
+    refuses(
+        &mut s,
+        "addon.arrange.groupRows",
+        &[json!({"direction": "diagonal"}), json!({"direction": 3}), json!({"direction": true}), json!({"direction": null})],
+    );
     select(&mut s, &[b]);
     s.execute("object.lock", &json!({})).unwrap();
     s.execute("select.all", &json!({})).unwrap();
