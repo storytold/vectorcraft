@@ -404,7 +404,9 @@ fn joined_by_two(word: &str, by: &[Arc<Holder>]) -> bool {
     by.iter().map(Arc::as_ref).any(|(at, (a, b), first)| {
         let Some(head) = first.last().filter(|h| word.len() > h.len() && word.starts_with(h.as_str())) else { return false };
         let tail = &word[head.len()..];
-        by.iter().map(Arc::as_ref).any(|(next, _, second)| (next.x - at.x) * a + (next.y - at.y) * b > 0.0 && second.first().is_some_and(|w| w == tail))
+        by.iter()
+            .map(Arc::as_ref)
+            .any(|(next, _, second)| (next.x - at.x) * a + (next.y - at.y) * b > 0.0 && second.first().is_some_and(|w| w == tail))
     })
 }
 
