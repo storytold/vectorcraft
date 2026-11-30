@@ -1,5 +1,4 @@
 //! Blend edits invalidate every pixel they change, including keys aligned to a curved spine.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 
