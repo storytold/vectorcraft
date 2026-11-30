@@ -166,10 +166,14 @@ const SIZES: &[u8] = br#"{
         "size.page.button_side": 16,
         "size.page.link": 24
     },
+    "comfortable": {
+        "size.icon.lg": 26
+    },
     "compact": {
         "size.control.md": 26,
         "size.button": 24,
         "size.icon.glyph_md": 16,
+        "size.icon.lg": 24,
         "size.rail.width": 38,
         "size.dock.column": 310,
         "size.bar.column": 14,
