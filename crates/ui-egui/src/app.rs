@@ -139,6 +139,7 @@ impl VectorcraftApp {
                 spelling: Default::default(),
                 text_nodes: Default::default(),
                 momentary: None,
+                hand: None,
                 selection_box: None,
                 selection_bounds: None,
                 selection_marks: None,
@@ -716,7 +717,13 @@ impl VectorcraftApp {
         export_progress::show(self, ui);
         // After every window this pass may open, and before the palette's field takes the keyboard.
         panel_docking::close_overlays_for_modal(self, &ctx);
+        let drawn_document = self.session.active().map(|st| (st.uid, st.revision));
         dialogs::host::pump(self, &ctx);
+        // The canvas has already painted. A dialog can apply or roll back its preview
+        // on the final input frame, with no further mouse movement to wake the window.
+        if self.session.active().map(|st| (st.uid, st.revision)) != drawn_document {
+            ctx.request_repaint();
+        }
         prefs_dialog::show(self, ui);
         crate::shortcut_editor::show(self, ui);
         credits::open_taken_link(self);
@@ -823,6 +830,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.escape_leaves_fields = true;
     // A held key repeats its command (Cmd+= keeps zooming in).
     root.shortcuts_repeat = true;
+    // The wheel steps a focused number field only while the pointer is over it; elsewhere it scrolls what is under the
+    // pointer.
+    root.pointer_scoped_field_wheel = true;
     root
 }
 
