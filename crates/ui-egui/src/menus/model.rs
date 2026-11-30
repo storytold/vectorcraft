@@ -95,9 +95,11 @@ pub(crate) fn translate_label(english: &'static str) -> String {
 /// button pressed or released or a key pressed ([`last_press`]), changes once for each, which covers what the hash
 /// doesn't list (panels shown, a tool picked). While an
 /// interaction is open (for example a move, scale or shape drag, a dialog's or the font menu's
-/// preview, or a typing session), the revision, which each of its previews changes, is left out:
-/// the hash changes as the interaction begins and as it ends. The window's keymap, which the shown
-/// shortcuts are read from, is in the hash too.
+/// preview, or a typing session), the hash takes the revision the interaction began from in place of the current one,
+/// which each of its previews changes, and changes as it ends. The hash stays the same as a tool's drag begins. An
+/// interaction that a dialog, a panel or the font menu begins changes the hash as it begins, since commands that check
+/// for an open interaction change state then and the menus stay open while it previews. The window's keymap, which the
+/// shown shortcuts are read from, is in the hash too.
 pub(crate) fn state_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     let mut h = DefaultHasher::new();
     (rows_key(app, input), keymap_addr(app)).hash(&mut h);
@@ -115,8 +117,9 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     let s = &app.session;
     (s.journal.len(), s.active_index(), s.clipboard.is_empty(), s.tool_composing()).hash(&mut h);
     if let Some(d) = s.active() {
-        let revision = d.interaction.is_none().then_some(d.revision);
-        (d.uid, revision, d.history.undo.len(), d.history.redo.len(), d.transparency_grid, d.print_tiling).hash(&mut h);
+        let revision = d.interaction.as_ref().map_or(d.revision, |it| it.revision);
+        let previewing = d.interaction.as_ref().is_some_and(|it| !it.by_tool());
+        (d.uid, revision, previewing, d.history.undo.len(), d.history.redo.len(), d.transparency_grid, d.print_tiling).hash(&mut h);
     }
     (app.system_paste, app.last_effect.is_some(), app.ui.recent_files.len(), app.ui.recent_files.first(), app.recent_fonts().len()).hash(&mut h);
     // Apply Last Filter and Last Filter… are named after the filter that ran last.
