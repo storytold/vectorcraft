@@ -238,3 +238,40 @@ fn saves_and_exports_while_recording_are_recorded_steps() {
     let steps: Vec<String> = set_actions(&app, 0).last().unwrap().steps.iter().map(|s| s.command.clone()).collect();
     assert_eq!(steps, ["file.saveAs", "document.export"]);
 }
+
+/// A save whose panel is canceled while an action records is not a step of the action.
+#[test]
+fn a_save_whose_panel_is_canceled_is_not_recorded() {
+    let mut app = crate::testing::windowed(app_with_sets());
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    with_files(&mut app, "");
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    assert_eq!(app.run("file.saveAs", json!({})).unwrap(), json!({"pending": "fileDialog"}));
+    picker.cancel();
+    crate::tests::picks::poll(&mut app, &ctx);
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert!(set_actions(&app, 0).last().is_none_or(|a| a.steps.is_empty()), "a canceled save must not be a step");
+}
+
+/// A save whose panel is answered while an action records is a step of the action with the path
+/// the panel picked.
+#[test]
+fn a_save_whose_panel_is_answered_is_recorded_with_the_picked_path() {
+    let mut app = crate::testing::windowed(app_with_sets());
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    with_files(&mut app, "");
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    assert_eq!(app.run("file.saveAs", json!({})).unwrap(), json!({"pending": "fileDialog"}));
+    picker.answer_saved("/docs/Picked.vectorcraft", None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    let options = crate::tests::picks::open_dialogs(&app).into_iter().rfind(|d| d.key.as_deref() == Some("saveOptions")).expect("the save options follow");
+    crate::tests::picks::answer_dialog(&mut app, options.id, &[], true);
+    crate::tests::picks::poll(&mut app, &ctx);
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let steps = set_actions(&app, 0).last().unwrap().steps.clone();
+    assert_eq!(steps, [ActionStep::new("file.saveAs", json!({"path": "/docs/Picked.vectorcraft"}))]);
+}

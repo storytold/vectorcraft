@@ -94,6 +94,9 @@ impl Saves {
 /// Calls the `then` of the document's save, once.
 #[cfg(not(target_arch = "wasm32"))]
 fn terminate(app: &mut VectorcraftApp, uid: u64, r: Result<Value, String>) {
+    if app.ui.recorded_pending_save.as_ref().is_some_and(|(doc, ..)| *doc == uid) {
+        app.ui.recorded_pending_save = None;
+    }
     if let Some(then) = app.saves.done.remove(&uid).and_then(|d| d.then) {
         then(app, r);
     }
@@ -105,6 +108,14 @@ fn terminate(app: &mut VectorcraftApp, uid: u64, r: Result<Value, String>) {
 #[cfg(not(target_arch = "wasm32"))]
 fn finish(app: &mut VectorcraftApp, uid: u64, retargets: bool, out: &Result<Value, String>) {
     let written = out.as_ref().ok().filter(|v| v.get("cancelled").is_none() && v.get("pending").is_none());
+    if let Some(path) = written.and_then(|v| v["path"].as_str())
+        && app.ui.recorded_pending_save.as_ref().is_some_and(|(doc, ..)| *doc == uid)
+        && let Some((_, engine, mut step)) = app.ui.recorded_pending_save.take()
+    {
+        step["path"] = json!(path);
+        app.session.journal_performed(engine, &step);
+        crate::panels::actions::after_journaled_edit(app);
+    }
     let flow = app.saves.flows.entry(uid).or_default();
     match written.and_then(|v| v["path"].as_str()) {
         Some(path) if flow.is_busy() || retargets => flow.written(&mut app.saves.watch, uid, Path::new(path)),

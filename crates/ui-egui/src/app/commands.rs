@@ -15,6 +15,18 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
     }
 }
 
+/// The step an action records for command `id` with `params`: the PNG export's format is the engine
+/// command's own, so the step carries it, and the recording check measures the step as journaled.
+fn recorded_step(id: &str, params: &Value) -> Value {
+    let mut step = params.clone();
+    if id == "file.export.png"
+        && let Some(o) = step.as_object_mut()
+    {
+        o.insert("format".into(), serde_json::json!("png"));
+    }
+    step
+}
+
 /// The engine command that a save or an export the app writes itself stands for, which an action
 /// records as ([`vectorcraft_engine::Session::journal_performed`]). `file.save` runs `document.save`,
 /// and `file.export.png` runs `document.export` as PNG.
@@ -157,6 +169,20 @@ impl VectorcraftApp {
         }
     }
 
+    /// Journals a save or an export the app wrote, as `engine`, with its `step`. A save whose panel
+    /// is still open is journaled when its write completes, with the path the panel picked.
+    fn journal_written(&mut self, engine: &'static str, step: Value, r: &Result<Value, String>) {
+        match r {
+            Ok(v) if v.get("pending").is_some() => {
+                if let Some(uid) = self.session.active().map(|d| d.uid) {
+                    self.ui.recorded_pending_save = Some((uid, engine, step));
+                }
+            }
+            Ok(_) => self.session.journal_performed(engine, &step),
+            Err(_) => {}
+        }
+    }
+
     /// [`Self::run`]'s work.
     fn run_now(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.run_count = self.run_count.wrapping_add(1);
@@ -174,8 +200,9 @@ impl VectorcraftApp {
         // A save or an export the app writes itself never reaches the engine's journal, so an
         // action records it here: the check a recorded command gets, then the journal entry.
         let written = written_command(id);
+        let step = recorded_step(id, &params);
         if let Some(engine) = written
-            && let Err(e) = panels::actions::before_recorded_command(self, engine, &params)
+            && let Err(e) = panels::actions::before_recorded_command(self, engine, &step)
         {
             self.ui.status = e.clone();
             return Err(e);
@@ -183,16 +210,7 @@ impl VectorcraftApp {
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             let r = match written {
                 Some(engine) => {
-                    if r.is_ok() {
-                        let mut step = params.clone();
-                        // The PNG export's format is the engine command's own; the step records it.
-                        if id == "file.export.png"
-                            && let Some(o) = step.as_object_mut()
-                        {
-                            o.insert("format".into(), serde_json::json!("png"));
-                        }
-                        self.session.journal_performed(engine, &step);
-                    }
+                    self.journal_written(engine, step, &r);
                     panels::actions::after_recorded_command(self, r)
                 }
                 None => r,
