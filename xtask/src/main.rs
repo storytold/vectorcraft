@@ -34,9 +34,10 @@ commands:
   brands          check that user-visible text (labels, params docs, MCP, docs, packaging) names no other vendor's products
   cursors         warn about Cursor values with no entry in crates/tools/src/cursors.toml (never fails)
   test-lint [--base <rev>] [--all]
-                  fail on weak tests (unguarded .all(), only is_ok/is_some checks, no assertion, early
-                  returns, unset env gates, sleeps...) in the lines changed since the base
-                  (xtask/src/test_lint.rs); --all lists every hit by crate and never fails
+                  weak tests in the lines changed since the base: fail on only is_ok/is_some checks,
+                  self-compares, reasonless #[ignore] and sleeps; list unguarded .all(), no assertion,
+                  early returns, unset env gates... (xtask/src/test_lint.rs); --all lists every hit
+                  by crate and never fails
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift
