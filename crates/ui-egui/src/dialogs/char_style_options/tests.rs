@@ -1079,6 +1079,38 @@ fn new_character_style_refuses_size_and_leading_errors_at_ok() {
     }
 }
 
+/// Character Style Options and New Character Style opened on a tab other than General still show that tab after
+/// their first frames, which measure the dialog before its body runs.
+#[test]
+fn a_style_dialog_opened_on_a_later_tab_keeps_it_through_its_first_frames() {
+    use egui::{Pos2, RawInput, Rect, vec2};
+
+    let mut app = app();
+    app.run("charStyle.new", json!({"name": "Body", "attrs": {}})).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 500.0));
+    let mut time = 0.0;
+    let mut frame = |app: &mut VectorcraftApp| {
+        time += 0.25;
+        crate::testing::app_frame(app, &ctx, RawInput { time: Some(time), screen_rect: Some(screen), ..Default::default() });
+    };
+    frame(&mut app);
+    open(&mut app, "Body");
+    set::<Existing>(&app, "tab", json!("advanced"));
+    for _ in 0..5 {
+        frame(&mut app);
+    }
+    assert_eq!(fields::<Existing>(&app)["tab"], json!("advanced"), "Character Style Options left Advanced Character Formats");
+    cancel::<Existing>(&mut app);
+
+    app.run("ui.newCharStyle", json!({})).unwrap();
+    set::<Fresh>(&app, "tab", json!("color"));
+    for _ in 0..5 {
+        frame(&mut app);
+    }
+    assert_eq!(fields::<Fresh>(&app)["tab"], json!("color"), "New Character Style left Character Color");
+}
+
 #[test]
 fn invalid_number_keeps_last_valid_preview() {
     let mut app = app();
