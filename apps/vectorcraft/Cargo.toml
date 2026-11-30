@@ -130,3 +130,5 @@ winresource = "0.1"
 
 [dev-dependencies]
 tempfile = "3"
+# The framework's test frames (`craft::ui::testing`), for the Alt-code hook's tests.
+craft = { workspace = true, features = ["ui-testing"] }

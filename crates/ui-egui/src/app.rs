@@ -11,7 +11,7 @@ use craft::ui::docking::IconGroupSeparator;
 use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::MenuTitleLook;
 use craft::ui::patterns::form_dialogs::PresetCardLook;
-use craft::ui::runtime::env::{RootEnv, Scale, ScrubDrags, WindowKey};
+use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::runtime::toast::{self, Toast};
 use craft::ui::runtime::windows::WindowHost;
@@ -823,6 +823,10 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.escape_leaves_fields = true;
     // A held key repeats its command (Cmd+= keeps zooming in).
     root.shortcuts_repeat = true;
+    // On Windows and Linux only the keypad digits type an Alt code, and Alt with a top-row digit stays a key press for
+    // the shortcuts (macOS has no Alt codes). On Windows the app reads keypad codes from the system's key messages
+    // (the app's `windows_alt_codes`).
+    root.alt_code_keys = AltCodeKeys::Keypad;
     root
 }
 
