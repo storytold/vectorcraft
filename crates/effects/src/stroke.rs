@@ -21,8 +21,8 @@ use kurbo::{BezPath, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape
 use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
 pub(crate) use vectorcraft_geom::bez::{kink, segments, subpaths, tangent, unit};
 
-pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
 pub(crate) use arrow::push_seg;
+pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
 pub use dash::{Dashed, Dot, dash, dash_kept, dot_outline};
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices};
 pub use outline::{OUTLINE_TOL, Written, WrittenShape, for_writer, is_plain, outline_region};

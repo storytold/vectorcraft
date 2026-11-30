@@ -17,7 +17,6 @@ use craft::ui::layout_components::{Grid, Row};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::Select;
-use craft::ui::popover::Popover;
 use craft::ui::primitives::{ContentPainterCx, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
@@ -55,8 +54,6 @@ pub(crate) struct StrokePanel {
     pub scale_linked: bool,
     /// The cache of [`brush_keeps_size`], keyed by (document uid, revision, active Appearance row).
     pub brushed: Option<(BrushedKey, Option<bool>)>,
-    /// The Stroke popover of the weight's link label is open.
-    pub link_open: bool,
 }
 
 /// The stroke a weight edit goes to.
@@ -358,8 +355,15 @@ pub(crate) fn apply_weight(app: &mut VectorcraftApp, out: &NumberOutput, target:
 
 /// The weight field in a row labelled `label` with the side label `side`: the output of the number field, none when
 /// the row's body did not run.
-fn weight_row(app: &VectorcraftApp, ui: &mut Ui, label: &'static str, side: SideLabel, weight: Option<f64>) -> Option<NumberOutput> {
-    Field::new(label).side(side).id_salt("weight").sizing(Sizing::Content).show(ui, |ui, _| weight_number(app, weight).show(ui)).inner
+fn weight_row(
+    app: &VectorcraftApp,
+    ui: &mut Ui,
+    label: &'static str,
+    side: SideLabel,
+    weight: Option<f64>,
+) -> (egui::Response, Option<NumberOutput>) {
+    let field = Field::new(label).side(side).id_salt("weight").sizing(Sizing::Content).show(ui, |ui, _| weight_number(app, weight).show(ui));
+    (field.output, field.inner)
 }
 
 /// The weight field whose link side label (`label`: the Control bar's "Stroke:", the Properties panel's "Stroke")
@@ -367,13 +371,11 @@ fn weight_row(app: &VectorcraftApp, ui: &mut Ui, label: &'static str, side: Side
 /// the label beside the Stroke chip says which paint it is the weight of.
 pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>) {
     let side = SideLabel::new().scrub(true).link().role(FieldLabelRole::Describes).tooltip(TooltipSpec::new(tl!("Stroke options")));
-    let mut open = app.ui.stroke_panel.link_open;
-    if let Some(out) = weight_row(app, ui, label, side, weight) {
+    let (opener, out) = weight_row(app, ui, label, side, weight);
+    if let Some(out) = out {
         apply_weight(app, &out, WeightTarget::Shown);
-        open ^= out.link;
+        super::linked_panel(app, ui, &opener, out.link, tl!("Stroke"), show);
     }
-    Popover::new(tl!("Stroke"), Bind::bound(&mut open)).show(ui, |ui, _| show(app, ui));
-    app.ui.stroke_panel.link_open = open;
 }
 
 /// The Stroke panel: the weight, the stroke editor (cap, corner, align, dashes), arrowheads, scale, align and the
@@ -401,7 +403,7 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     let st = current_stroke(app);
     let mixed = stroke_mixed(app, ui.ctx());
     let weight = shown_weight(app, st.as_ref(), &mixed);
-    if let Some(out) = weight_row(app, ui, tl!("Weight"), SideLabel::new().scrub(true), weight) {
+    if let Some(out) = weight_row(app, ui, tl!("Weight"), SideLabel::new().scrub(true), weight).1 {
         apply_weight(app, &out, WeightTarget::Shown);
     }
     if app.ui.stroke_panel.hide_options {
