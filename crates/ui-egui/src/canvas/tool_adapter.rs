@@ -629,6 +629,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     // the release, and a pointer over another window for the pointer to come in.
     if ui.ctx().current_pass_index() == 0
         && app.canvas.grab.is_none()
+        && !ToolHost::in_gesture(ui.ctx(), pass.id)
         && ui.input(|i| i.pointer.has_pointer())
         && crate::stylus::sync_eraser_tool(app)
     {
@@ -650,7 +651,18 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     let mut picked = ToolHostResponse::default();
     let mut response = if crate::dialogs::recolor::edit_tab::with_theme_pick(app, |app, tool| picked = host_run(app, ui, pass, tool)) {
         picked
+    } else if app.session.tool_id() == "hand" && app.ui.screen_mode != 3 && app.ui.rearrange_placement.is_none() {
+        let options = crate::app::view::navigation(&app.session.prefs);
+        let mut hand = app.canvas.hand.take().unwrap_or_else(|| craft::ui::canvas::HandTool::new(options));
+        hand.options = options;
+        let response = host_run(app, ui, pass, &mut hand);
+        if response.gesture.is_some() && !view_tool_held(app) && ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()) {
+            crate::shortcuts::note_tool_use(app);
+        }
+        app.canvas.hand = Some(hand);
+        response
     } else {
+        app.canvas.hand = None;
         let mut tool = SessionTool::new(app, view_info, ui);
         let response = host_run_session(&mut tool, ui, pass);
         drop(tool);
