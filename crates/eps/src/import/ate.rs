@@ -1222,6 +1222,10 @@ fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
         return 0.0;
     }
     let (from, to) = (from * length, to * length);
+    // A corner where the stretch starts or ends is one the type doesn't run round, except where a
+    // closed path's whole length is the stretch: it starts and ends at that corner, and counts it once.
+    let near = length * 1e-9;
+    let whole = closed && to - from >= length - near;
     let laps = if closed { 2 } else { 1 };
     let mut total = 0.0;
     let mut at = 0.0;
@@ -1236,8 +1240,8 @@ fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
                 None
             };
             if let Some(b) = before
-                && at >= from
-                && at < to
+                && (at > from + near || (whole && at >= from - near))
+                && at < to - near
             {
                 total += b.cross(*d).atan2(b.dot(*d));
             }
@@ -2562,6 +2566,15 @@ mod tests {
         let mut two = cw.clone();
         two.extend(line.iter());
         assert!((turn_under(&two, 0.0, 1.0) - whole_cw).abs() < 0.01);
+        // A stretch that starts at a corner doesn't run round it: only the corner after it counts.
+        let mut bent = BezPath::new();
+        bent.move_to((0.0, 0.0));
+        bent.line_to((100.0, 0.0));
+        bent.line_to((100.0, 100.0));
+        bent.line_to((160.0, 180.0));
+        let after = -(0.6_f64.atan2(0.8));
+        assert!((turn_under(&bent, 1.0 / 3.0, 1.0) - after).abs() < 1e-9, "{}", turn_under(&bent, 1.0 / 3.0, 1.0));
+        assert!((turn_under(&bent, 0.0, 1.0) - (PI / 2.0 + after)).abs() < 1e-9);
     }
 
     /// Key 11's codes for the effect and the alignment, each read on its own. The defaults are the
