@@ -355,7 +355,8 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
 /// stays, nothing changes. Words another text object took (from where the page draws them, so
 /// two text objects stacked on one word don't take two), words drawn elsewhere along the piece,
 /// and words written another way (other case, other marks) aren't taken: type the page doesn't
-/// draw there stays unmarked, to be weighed against the page (see `prune_unseen`).
+/// draw there stays unmarked, to be weighed against the page (see `prune_unseen`). Past `MAX_PAIRS`
+/// comparisons in all, the objects still left aren't looked at this way.
 fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], lines: bool) -> Option<usize> {
     let texts = |o: &[Arc<Node>]| o.iter().filter_map(|n| if let NodeKind::Text(_) = &n.kind { Some(n.clone()) } else { None }).collect::<Vec<_>>();
     // Each object's pieces of type, and the words of them that no made type holding it has yet.
@@ -427,6 +428,12 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], lines: bool)
         // All of the object's words that are left, or none: a piece the text objects only partly
         // account for isn't theirs (the page may be of another state of the file).
         let page = shown.get(k).map_or_else(Vec::new, |o| words_drawn(o));
+        // Each text object looks at every run of the page's words and copies the words left where
+        // one matches: past `MAX_PAIRS` in all, the pass stops, and the objects it doesn't reach
+        // are weighed as they are.
+        let cost = loose.iter().fold(0usize, |sum, (.., written)| sum.saturating_add(written.len().max(1).saturating_add(words.len())));
+        let Some(rest) = budget.checked_sub(cost.saturating_mul(page.len())) else { break };
+        budget = rest;
         let (mut left, mut claimed, mut takers) = (words.clone(), vec![false; page.len()], vec![]);
         for (i, (_, drawn, turned, written)) in loose.iter().enumerate() {
             if take_words_drawn_at(&page, &mut claimed, &mut left, written, *drawn, *turned) {
@@ -527,9 +534,21 @@ fn take_words_drawn_at(
             continue;
         }
         // Where the made type draws holds half of each word (so type stacked where the page sets
-        // the words along a line doesn't take them), and the words half of where it draws.
+        // the words along a line doesn't take them), and the words half of where it draws. A word's
+        // box, a line high, can reach past the type's ink across its line, so that way it is taken
+        // round as far as strokes reach; along the line it isn't, so the word just past the end of
+        // stacked type isn't one it draws.
+        let (sin, cos) = turned.sin_cos();
+        let across = if sin.abs() < 0.1 {
+            (0.0, OUTLINE_REACH)
+        } else if cos.abs() < 0.1 {
+            (OUTLINE_REACH, 0.0)
+        } else {
+            (OUTLINE_REACH, OUTLINE_REACH)
+        };
+        let holds = |r: Rect| drawn.inflate(across.0, across.1).intersect(r).area() >= 0.5 * r.area().max(1e-9);
         let Some(place) = run.iter().map(|(_, r, _)| *r).reduce(|a, b| a.union(b)) else { continue };
-        if !run.iter().all(|(_, r, _)| half(drawn, *r)) || !half(place, drawn) {
+        if !run.iter().all(|(_, r, _)| holds(*r)) || !half(place, drawn) {
             continue;
         }
         // Every word of the run is still left, as many times as the run has it.
@@ -814,5 +833,15 @@ mod tests {
         assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, Rect::new(20.0, 0.0, 34.0, 31.5), 0.0));
         // Set along the line, it does.
         assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, Rect::new(20.0, 0.0, 56.0, 17.5), 0.0));
+        // Nor does it draw a "24" set a point past its end: strokes reach round it across its line,
+        // not along it.
+        let page = [
+            ("20".to_string(), Rect::new(20.0, 0.0, 28.0, 10.0), 0.0),
+            ("24".to_string(), Rect::new(29.0, 0.0, 37.0, 10.0), 0.0),
+            ("28".to_string(), Rect::new(100.0, 0.0, 108.0, 10.0), 0.0),
+        ];
+        let (mut left, mut claimed) = (vec!["20".to_string(), "24".to_string(), "28".to_string()], vec![false; 3]);
+        assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, Rect::new(20.0, 0.0, 28.0, 20.0), 0.0));
+        assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, Rect::new(20.0, 0.0, 37.0, 10.0), 0.0));
     }
 }
