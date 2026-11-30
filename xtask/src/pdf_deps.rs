@@ -5,7 +5,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-const REV: &str = "186a229c8da8db5916f8a863dfd894f1879af735";
+const REV: &str = "891f4060c4aefe2679a65afc9e76bb5ce345de31";
 const PACKAGES: &[(&str, &str, &str)] = &[
     ("craft-pdf", "0.1.0", REV),
     ("krilla", "0.8.2", REV),
