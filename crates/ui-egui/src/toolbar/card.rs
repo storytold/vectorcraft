@@ -27,6 +27,8 @@ pub(crate) struct Cards {
     on: bool,
     /// The Zoom tool zooms with a drag (its hint differs).
     animated_zoom: bool,
+    /// Whether a dark theme is on, which picks the selection tools' arrows.
+    dark: bool,
 }
 
 impl Cards {
@@ -34,7 +36,11 @@ impl Cards {
     /// the rail holds the cards.
     pub(crate) fn new(app: &VectorcraftApp) -> Self {
         let prefs = &app.session.prefs;
-        Cards { on: prefs.show_tool_cards && prefs.show_tool_tips, animated_zoom: crate::canvas::animated_zoom(prefs) }
+        Cards {
+            on: prefs.show_tool_cards && prefs.show_tool_tips,
+            animated_zoom: crate::canvas::animated_zoom(prefs),
+            dark: app.ui.brightness.is_dark(),
+        }
     }
 }
 
@@ -47,17 +53,17 @@ impl ToolTips<String> for Cards {
         if let Some(info) = tool_info(tool)
             && let Some(description) = tool_description(info.id)
         {
-            card(ui, info, description, self.animated_zoom);
+            card(ui, info, description, self.animated_zoom, self.dark);
         }
     }
 }
 
 /// The card: icon, name and shortcut; what the tool does; one line per action of its hint, its
 /// keys in bold. Every line wraps inside the card's width, long translated names included.
-fn card(ui: &mut Ui, tool: &ToolInfo, description: &'static str, animated_zoom: bool) {
+fn card(ui: &mut Ui, tool: &ToolInfo, description: &'static str, animated_zoom: bool, dark: bool) {
     let name = super::tip(ui.ctx(), tool);
     Row::new().show(ui, |ui, _| {
-        Icon::new(IconSpec::svg(IconId::new(icons::tool_icon(tool.icon)))).show(ui);
+        Icon::new(IconSpec::svg(IconId::new(icons::themed(icons::tool_icon(tool.icon), dark)))).show(ui);
         Text::new(name.clone()).role(TypeRole::BodyStrong).show(ui);
     });
     Text::new(tl!(description)).show(ui);

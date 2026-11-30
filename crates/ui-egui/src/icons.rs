@@ -2,20 +2,34 @@
 
 use craft::ui::primitives::{AppIcons, icon_names};
 
-use crate::icon_data::{DC_ARROW_FILL, ICONS};
-
-/// The fills of the Selection and Direct Selection arrows: black and white whatever the theme, as users
-/// know them, under an outline in the theme's colour.
-const FILLS: &[(&str, &[u8], [u8; 4])] = &[("dc-selection", DC_ARROW_FILL, [0, 0, 0, 255]), ("dc-direct", DC_ARROW_FILL, [255, 255, 255, 255])];
+use crate::icon_data::ICONS;
 
 /// The app's icons, for `register_app_icons`.
-pub static APP_ICONS: AppIcons = AppIcons::new("vectorcraft", Some(1.6), ICONS).with_fills(FILLS);
+pub static APP_ICONS: AppIcons = AppIcons::new("vectorcraft", Some(1.6), ICONS);
 
-/// Map tool-catalogue icon names to the names of icons that resolve.
+/// The selection arrow filled with the icon colour: the Selection tool's in the light themes, Direct Selection's in
+/// the dark ones.
+pub const ARROW_SOLID: &str = "dc-arrow-solid";
+/// The selection arrow drawn as an outline only: Direct Selection's in the light themes, the Selection tool's in the
+/// dark ones.
+pub const ARROW_HOLLOW: &str = "dc-arrow-hollow";
+
+/// `icon` as the theme shows it: in the dark themes (`dark`) the Selection and Direct Selection tools trade their
+/// arrows, so the filled one is Direct Selection's. Every other icon is the same in every theme.
+pub fn themed(icon: &'static str, dark: bool) -> &'static str {
+    match (icon, dark) {
+        (ARROW_SOLID, true) => ARROW_HOLLOW,
+        (ARROW_HOLLOW, true) => ARROW_SOLID,
+        _ => icon,
+    }
+}
+
+/// Map tool-catalogue icon names to the names of icons that resolve, as the light themes show them; [`themed`]
+/// gives the icon a theme shows.
 pub fn tool_icon(name: &str) -> &'static str {
     match name {
-        "tool-selection" => "dc-selection",
-        "tool-direct" => "dc-direct",
+        "tool-selection" => ARROW_SOLID,
+        "tool-direct" => ARROW_HOLLOW,
         "tool-group-select" => "dc-group-select",
         "tool-magic-wand" => "wand_sparkles",
         "tool-lasso" => "dc-lasso",
@@ -320,6 +334,31 @@ mod tests {
         }
         let shared: Vec<_> = users.iter().filter(|(_, tools)| tools.len() > 1).collect();
         assert!(shared.is_empty(), "tools that share an icon: {shared:?}");
+    }
+
+    /// The Selection tool's arrow is filled and Direct Selection's hollow in the light themes; the dark themes swap
+    /// them. Both are drawn in the icon colour like every other icon: the same outline, one of them filled with it,
+    /// and no fill of a fixed black or white under them (Medium Dark drew a white outline over a black fill).
+    #[test]
+    fn the_selection_arrows_swap_in_the_dark_themes() {
+        let (selection, direct) = (tool_icon("tool-selection"), tool_icon("tool-direct"));
+        for brightness in crate::theme::Brightness::ALL {
+            let dark = brightness.is_dark();
+            let shown = (themed(selection, dark), themed(direct, dark));
+            let expected = if dark { (ARROW_HOLLOW, ARROW_SOLID) } else { (ARROW_SOLID, ARROW_HOLLOW) };
+            assert_eq!(shown, expected, "{brightness:?}");
+            assert!(resolves(shown.0) && resolves(shown.1), "{brightness:?}");
+            assert_eq!(themed("dc-group-select", dark), "dc-group-select", "other icons are the same in {brightness:?}");
+        }
+        assert!(APP_ICONS.fills.is_empty(), "no icon is filled in a fixed colour");
+        let svg = |name: &str| {
+            let (_, bytes) = crate::icon_data::ICONS.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name} isn't an icon"));
+            String::from_utf8_lossy(bytes).into_owned()
+        };
+        let (solid, hollow) = (svg(ARROW_SOLID), svg(ARROW_HOLLOW));
+        assert!(solid.contains(r#"fill="currentColor""#), "the solid arrow is filled with the icon colour: {solid}");
+        assert!(!hollow.contains(r#"fill="currentColor""#), "the hollow arrow is an outline: {hollow}");
+        assert_eq!(solid.replace(r#"fill="currentColor"/>"#, r#"fill="none"/>"#), hollow, "the two arrows have the same outline");
     }
 
     /// An unresolved name draws the fallback square silently, and the registration only logs a refused

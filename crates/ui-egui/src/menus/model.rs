@@ -123,6 +123,8 @@ pub(crate) fn state_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     (app.outline_view(), s.guides_locked(), s.slices_hidden()).hash(&mut h);
     // The Align To choice: Object › Align's checks and the Distribute buttons with the Artboard tool.
     app.ui.align_to.hash(&mut h);
+    // A dark theme swaps the Selection and Direct Selection tools' icons in the catalog.
+    app.ui.brightness.is_dark().hash(&mut h);
     crate::panels::actions::menu::key(app).hash(&mut h);
     crate::panels::script_console::key(app).hash(&mut h);
     h.finish()
@@ -213,11 +215,12 @@ fn role(title: &str) -> MenuRole {
 }
 
 /// The hash of what the catalog's rows depend on, which moves its generation: `plays` are the
-/// actions' function keys, a row each, and `type_keys` the chords the Type tool's commands take.
-fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], type_keys: &[(&str, Vec<Binding>)]) -> u64 {
+/// actions' function keys, a row each, `type_keys` the chords the Type tool's commands take, and
+/// `dark` whether a dark theme is on, which picks the selection tools' icons.
+fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], type_keys: &[(&str, Vec<Binding>)], dark: bool) -> u64 {
     let mut h = DefaultHasher::new();
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), vectorcraft_text::FontDb::global().generation()).hash(&mut h);
-    (listed, plays, type_keys).hash(&mut h);
+    (listed, plays, type_keys, dark).hash(&mut h);
     h.finish()
 }
 
@@ -280,7 +283,8 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
         plays: crate::panels::actions::function_keys(&app.ui.actions),
         refs,
         overrides: app.shortcut_overrides.clone(),
-        generation: generation(&listed, &[], &[]),
+        generation: generation(&listed, &[], &[], app.ui.brightness.is_dark()),
+        dark: app.ui.brightness.is_dark(),
     };
     let rows = match app.menus.rows.take().filter(|rows| rows.accepted && rows.inputs == inputs) {
         Some(rows) => rows,
@@ -317,13 +321,15 @@ struct CatalogInputs {
     refs: Vec<(CommandRef, String, bool)>,
     overrides: std::sync::Arc<craft::keymap::Overrides>,
     generation: u64,
+    /// Whether a dark theme is on: the Selection and Direct Selection tools' icons trade places there.
+    dark: bool,
 }
 
 impl PartialEq for CatalogInputs {
     fn eq(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.snapshot, &other.snapshot)
             && std::sync::Arc::ptr_eq(&self.overrides, &other.overrides)
-            && (self.platform, self.generation) == (other.platform, other.generation)
+            && (self.platform, self.generation, self.dark) == (other.platform, other.generation, other.dark)
             && self.plays == other.plays
             && self.refs == other.refs
     }
@@ -359,7 +365,7 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
     });
     let mut defs: Vec<CommandDef> = plays
         .chain(crate::keymap::catalog_defs(inputs.platform, &inputs.snapshot).into_iter().map(|d| match crate::panels::command_icon(&d.command.id) {
-            Some(icon) => d.with_icon(icon),
+            Some(icon) => d.with_icon(crate::icons::themed(icon, inputs.dark)),
             None => d,
         }))
         .collect();
@@ -379,7 +385,7 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
 fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft::keymap::Chord)], defs: Vec<CommandDef>) -> Option<AppCatalog> {
     let type_keys = crate::type_editing::app_keys(&defs, &app.shortcut_overrides);
     let (defs, linked_keys) = without_linked(defs);
-    match AppCatalog::new(defs, generation(listed, plays, &type_keys)) {
+    match AppCatalog::new(defs, generation(listed, plays, &type_keys, app.ui.brightness.is_dark())) {
         Ok(catalog) => {
             // While a text field has the keys no shortcut runs, as in production; the text-editing chords still edit it,
             // and the Type tool's commands run while it types.

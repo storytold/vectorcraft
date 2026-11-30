@@ -480,10 +480,13 @@ fn home_bar(app: &VectorcraftApp) -> std::borrow::Cow<'_, MenuBar> {
 }
 
 /// The kind of result `id` is: the icon its row starts with, and the word for the kind in the UI
-/// language. A tool shows its own icon.
-fn kind_of(id: &str) -> (&'static str, &'static str) {
+/// language. A tool shows its own icon, as the theme shows it (`dark`).
+fn kind_of(id: &str, dark: bool) -> (&'static str, &'static str) {
     match id.split_once(':') {
-        Some(("tool", tool)) => (vectorcraft_tools::tool_info(tool).map_or("square-dashed", |t| crate::icons::tool_icon(t.icon)), tl!("Tool")),
+        Some(("tool", tool)) => {
+            let icon = vectorcraft_tools::tool_info(tool).map_or("square-dashed", |t| crate::icons::themed(crate::icons::tool_icon(t.icon), dark));
+            (icon, tl!("Tool"))
+        }
         Some(("panel", _)) => ("layout-grid", tl!("Panel")),
         Some(("effect", _)) => ("dc-fx", tl!("Effect")),
         Some(("plugin", _)) => ("dc-filter", tl!("Filter")),
@@ -615,7 +618,7 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
                 .with_english(plain.clone())
                 .with_path(segments)
                 .with_home(home_text(app, d, home))
-                .with_icon(IconSpec::svg(IconId::new(kind_of(&d.id).0)))
+                .with_icon(IconSpec::svg(IconId::new(kind_of(&d.id, app.ui.brightness.is_dark()).0)))
                 .with_ids(std::iter::once(d.id.clone()).chain(wrapped))
                 .with_tie_order(tie_order(&d.id, home.is_some()));
             // The name in English matches too where the manifest's own text differs from it.
@@ -1057,6 +1060,28 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| built = Some(build(app, ui)));
         out.textures_delta.clear();
         built.expect("the pass ran")
+    }
+
+    /// The Selection tool's result shows the arrow the theme shows, also after the theme changes: the palette's
+    /// kept index is built again for the new theme (it was kept, with the old theme's arrow, as the catalog's
+    /// generation did not move).
+    #[test]
+    fn the_selection_tool_result_shows_the_arrow_of_the_current_theme() {
+        use crate::theme::Brightness;
+        let mut app = app_on(Session::new());
+        let ctx = app.ui_ctx.clone().unwrap();
+        for brightness in [Brightness::Light, Brightness::MediumDark, Brightness::Light] {
+            app.ui.brightness = brightness;
+            crate::menus::model::refresh(&mut app, &ctx);
+            let mut icon = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let built = kept_build(&mut app, ui);
+                icon = entry(&built.entries, "tool:selection").icon().cloned();
+            });
+            out.textures_delta.clear();
+            let arrow = crate::icons::themed(crate::icons::ARROW_SOLID, brightness.is_dark());
+            assert_eq!(icon, Some(IconSpec::svg(IconId::new(arrow))), "{brightness:?}");
+        }
     }
 
     /// The ids of the results `query` lists, best first, with no recent picks or pick counts.
@@ -2183,7 +2208,7 @@ mod tests {
             crate::menus::model::refresh(&mut app, &crate::testing::ui_context());
             let mut seen = std::collections::HashMap::new();
             for e in &entries(&app, lang) {
-                let row = (kind_of(id_of(e)).0, e.label().as_str().to_string(), e.home().map(|h| h.as_str().to_string()));
+                let row = (kind_of(id_of(e), false).0, e.label().as_str().to_string(), e.home().map(|h| h.as_str().to_string()));
                 if let Some(other) = seen.insert(row.clone(), id_of(e).to_string())
                     && other != id_of(e)
                 {
