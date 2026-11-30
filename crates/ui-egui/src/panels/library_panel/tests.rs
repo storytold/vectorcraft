@@ -182,6 +182,37 @@ fn modifier_clicks_select_and_add_to_swatches_adds_the_selection() {
     assert!(selected_names(&app, "library:swatches:brights").is_empty());
 }
 
+#[test]
+fn adding_selected_library_items_requires_an_open_drawing() {
+    let mut app = app();
+    let ctx = context();
+    app.run("window.swatchLibrary", json!({"library": "earth-tones"})).unwrap();
+    let panel = "library:swatches:earth-tones";
+    click(&mut app, &ctx, "Clay 3", Modifiers::COMMAND, 0.0);
+    assert_eq!(selected_names(&app, panel), ["Clay 3"]);
+    let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, panel);
+    let command = CommandRef::with_params("ui.libraryPanel.add", json!({"panel": panel}));
+    let menu_enabled = |app: &VectorcraftApp| {
+        let mut states = CommandStates::new();
+        menu_states(app, panel, &mut states);
+        states.get(&command).is_some_and(CommandState::is_enabled)
+    };
+    assert!(control(&mut app, &ctx, &draw, "Add to Swatches").0);
+    assert!(menu_enabled(&app));
+
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    assert!(!control(&mut app, &ctx, &draw, "Add to Swatches").0);
+    assert!(!menu_enabled(&app));
+    assert_eq!(selected_names(&app, panel), ["Clay 3"], "the library remains browsable");
+    assert!(app.run("ui.libraryPanel.add", json!({"panel": panel})).is_err());
+
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    assert!(control(&mut app, &ctx, &draw, "Add to Swatches").0);
+    assert!(menu_enabled(&app));
+    app.run("ui.libraryPanel.add", json!({"panel": panel})).unwrap();
+    assert!(app.session.active().unwrap().doc.swatch("Clay 3").is_some());
+}
+
 const SWATCH_IDS: [&str; 9] = [
     "web-safe-216",
     "grays-neutrals",
@@ -736,14 +767,12 @@ fn built_in_library_swatches_are_listed_in_the_ui_language() {
     let panel = shown(&app);
     app.run("ui.libraryPanel", json!({"panel": panel, "view": "smallList"})).unwrap();
     let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &panel);
-    let mut texts = vec![];
-    for _ in 0..2 {
-        let out = draw_frame(&mut app, &ctx, &draw, vec![]);
-        texts =
-            out.shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_string()) } else { None }).collect();
-    }
-    assert!(texts.iter().any(|t| t == "Argile") && texts.iter().any(|t| t == "Argile 1"), "{texts:?}");
-    assert!(!texts.iter().any(|t| t == "Clay" || t == "Clay 1"), "{texts:?}");
+    draw_frame(&mut app, &ctx, &draw, vec![]);
+    let out = draw_frame(&mut app, &ctx, &draw, vec![]);
+    let painted = crate::tests_labels::shapes_text(&out);
+    let texts: Vec<_> = painted.lines().collect();
+    assert!(texts.contains(&"Argile") && texts.contains(&"Argile 1"), "{texts:?}");
+    assert!(!texts.contains(&"Clay") && !texts.contains(&"Clay 1"), "{texts:?}");
     let lib = SwatchLibraries::get(&app, "earth-tones").unwrap().1;
     // The browser's Find matches the shown name and the stored one.
     let rows = SwatchLibraries::rows(&lib, "earth-tones");

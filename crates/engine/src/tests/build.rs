@@ -4046,6 +4046,26 @@ fn live_paint_bucket_refuses_a_bad_target_or_aligned() {
     }
 }
 
+/// With nothing selected, Invert and Complement refuse a bad `target` or `aligned` and leave the
+/// default fill and stroke as they are.
+#[test]
+fn invert_and_complement_refuse_a_bad_target_or_aligned_with_nothing_selected() {
+    let mut s = session();
+    s.execute("paint.setFill", &json!({"color": "#336699", "defaultsOnly": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let before = (s.paint.fill.clone(), s.paint.stroke.clone());
+    for cmd in ["paint.invert", "paint.complement"] {
+        for p in
+            [json!({"stroke": false, "target": "content"}), json!({"stroke": false, "aligned": "yes"}), json!({"stroke": true, "target": "bogus"})]
+        {
+            assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
+            assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone()), before, "{cmd} {p}");
+        }
+    }
+    s.execute("paint.invert", &json!({"stroke": false})).unwrap();
+    assert_ne!(s.paint.fill, before.0, "a good call still inverts the default");
+}
+
 /// While the Live Paint Bucket is active, each preview of a paint command in one interaction starts
 /// from the colors the interaction began with, so previewing a swap twice and committing swaps once.
 #[test]

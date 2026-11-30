@@ -138,6 +138,39 @@ fn define_grid_applies_only_to_the_document_where_it_opened() {
 }
 
 #[test]
+fn define_grid_requires_a_fresh_opening_after_native_revert() {
+    let mut app = app();
+    let dir = vectorcraft_testkit::TempDir::new("define-grid-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("perspective.grid.define", json!({"rightColor": "#123456"})).unwrap();
+    app.run("file.saveAs", json!({"path": dir.join("Grid.vectorcraft")})).unwrap();
+    app.run("perspective.grid.define", json!({"rightColor": "#765432"})).unwrap();
+    let source = app.session.active().unwrap();
+    let (uid, reverts) = (source.uid, source.reverts);
+    app.run("ui.perspectiveGridDialog", json!({})).unwrap();
+    set(&mut app, "rightColor", json!("#abcdef")).unwrap();
+
+    app.run("file.revert", json!({"confirmed": true})).unwrap();
+    let restored = app.session.active().unwrap();
+    assert_eq!((restored.uid, restored.reverts), (uid, reverts + 1));
+    let undo = restored.history.undo.len();
+    ok(&mut app);
+    assert_eq!(grid(&app).right_color.hex(), "#123456");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    let id = dialog_id(super::perspective_grid::KIND);
+    assert!(matches!(host(&app, |h| h.held_state(id)), Some(HeldOk::Refused(_))));
+
+    let ctx = window(&app);
+    assert!(host(&app, |h| h.cancel_by_id(&ctx, id)));
+    frame(&mut app);
+    app.run("ui.perspectiveGridDialog", json!({})).unwrap();
+    set(&mut app, "rightColor", json!("#abcdef")).unwrap();
+    ok(&mut app);
+    assert_eq!(grid(&app).right_color.hex(), "#abcdef");
+}
+
+#[test]
 fn define_grid_loads_and_saves_presets() {
     let mut app = app();
     app.run("ui.perspectiveGridDialog", json!({})).unwrap();
@@ -188,6 +221,42 @@ fn enter(app: &mut VectorcraftApp) {
     crate::tests::synthetic::key_frame(app, &ctx, vec![key(false)]);
     frame(app);
     frame(app);
+}
+
+/// Define Grid's Type, Units and Scale: an entry highlighted with the arrow keys changes no field, Escape closes the
+/// list with the dialog open and its fields as they were, and Enter applies the entry.
+#[test]
+fn a_highlighted_define_grid_choice_applies_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("ui.perspectiveGridDialog", json!({})).unwrap();
+    panel.frame();
+    panel.frame();
+    let fields = |panel: &Panel| host(&panel.app(), |h| h.open_dialogs().pop().and_then(|d| d.fields));
+    for name in ["Type:", "Units:", "Scale:"] {
+        let before = fields(&panel);
+        panel.click_role(name, Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(fields(&panel), before, "a highlighted {name} entry changes no field");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(kind(&panel.app()).as_deref(), Some(super::perspective_grid::KIND), "Escape closes the list, not the dialog");
+        assert_eq!(fields(&panel), before, "Escape leaves the fields as they were");
+        panel.click_role(name, Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(kind(&panel.app()).as_deref(), Some(super::perspective_grid::KIND), "Enter in the list keeps the dialog open");
+        assert_ne!(fields(&panel), before, "Enter applies the {name} entry");
+    }
 }
 
 #[test]

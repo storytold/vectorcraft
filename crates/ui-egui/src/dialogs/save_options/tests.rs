@@ -513,6 +513,104 @@ fn eps_save_transparency_follows_the_color_preview() {
     assert_eq!(dialog(&mut app).bool("embedFonts"), Some(true));
 }
 
+/// The open dialog's labelled controls with their bounds, as a screen reader is told them, after a few frames of a
+/// 1440x900 window.
+fn labelled_controls(app: &mut VectorcraftApp) -> Vec<(String, egui::Rect)> {
+    let ctx = app.ui_ctx.clone().unwrap();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+    let mut nodes = Vec::new();
+    for _ in 0..4 {
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        nodes = crate::testing::app_frame(app, &ctx, input).platform_output.accesskit_update.map_or_else(Vec::new, |u| u.nodes);
+    }
+    nodes
+        .iter()
+        .filter_map(|(_, node)| {
+            let b = node.bounds()?;
+            Some((node.label()?.to_string(), egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))))
+        })
+        .collect()
+}
+
+/// The bounds of the control labelled `label` in `controls`, with or without a final colon. A check box and the text of
+/// its label are two nodes with the same name side by side, so the bounds take in every node so named on the first
+/// one's line.
+fn control(controls: &[(String, egui::Rect)], label: &str) -> egui::Rect {
+    let bare = |l: &str| l.trim_end_matches(':').to_string();
+    let named: Vec<egui::Rect> = controls.iter().filter(|(l, _)| bare(l) == bare(label)).map(|(_, r)| *r).collect();
+    let first =
+        *named.first().unwrap_or_else(|| panic!("no control labelled {label:?} in {:?}", controls.iter().map(|(l, _)| l).collect::<Vec<_>>()));
+    named.iter().filter(|r| r.top() < first.bottom() && first.top() < r.bottom()).fold(first, |all, r| all.union(*r))
+}
+
+/// The All and Range radios stand right under the artboard check box, and EPS's Transparent and Opaque radios right
+/// under the Preview menu, with no empty caption over them: an empty caption leaves a band about a row tall.
+#[test]
+fn save_options_radios_have_no_empty_caption_over_them() {
+    for (picked, check) in [("art.eps", "Use Artboards"), ("art.ai", "Save each artboard to a separate file")] {
+        let (mut app, _, _) = desktop(picked);
+        save_as(&mut app, "file.saveAs");
+        let controls = labelled_controls(&mut app);
+        let (check, all, range) = (control(&controls, check), control(&controls, "All"), control(&controls, "Range:"));
+        assert!(all.top() - check.bottom() <= check.height() / 2.0, "{picked}: All at {all:?}, the check box at {check:?}");
+        assert!(range.top() - all.bottom() <= all.height() / 2.0, "{picked}: Range at {range:?}, All at {all:?}");
+        if picked == "art.eps" {
+            let transparent = control(&controls, "Transparent");
+            // The Preview menu: the nearest control so named above the radios (the window has other Preview controls).
+            let preview = controls
+                .iter()
+                .filter(|(l, r)| l.trim_end_matches(':') == "Preview" && r.bottom() <= transparent.top())
+                .map(|(_, r)| *r)
+                .max_by(|a, b| a.bottom().total_cmp(&b.bottom()))
+                .expect("the Preview menu above Transparent");
+            assert!(transparent.top() - preview.bottom() <= check.height() / 2.0, "Transparent at {transparent:?}, Preview at {preview:?}");
+        }
+    }
+}
+
+/// The All and Range radios start where the artboard check box above them starts, in the control column past the
+/// captions, and EPS's Transparent and Opaque radios start where the Preview menu starts.
+#[test]
+fn save_options_radios_start_in_the_control_column() {
+    for (picked, check) in [("art.eps", "Use Artboards"), ("art.ai", "Save each artboard to a separate file")] {
+        let (mut app, _, _) = desktop(picked);
+        save_as(&mut app, "file.saveAs");
+        let controls = labelled_controls(&mut app);
+        let (check, all, range) = (control(&controls, check), control(&controls, "All"), control(&controls, "Range:"));
+        assert!((all.left() - check.left()).abs() < 1.0, "{picked}: All at {all:?}, the check box at {check:?}");
+        assert!((range.left() - check.left()).abs() < 1.0, "{picked}: Range at {range:?}, the check box at {check:?}");
+        if picked == "art.eps" {
+            let (transparent, opaque) = (control(&controls, "Transparent"), control(&controls, "Opaque"));
+            let preview = controls
+                .iter()
+                .filter(|(l, r)| l.trim_end_matches(':') == "Preview" && r.bottom() <= transparent.top())
+                .map(|(_, r)| *r)
+                .max_by(|a, b| a.bottom().total_cmp(&b.bottom()))
+                .expect("the Preview menu above Transparent");
+            assert!((transparent.left() - preview.left()).abs() < 1.0, "Transparent at {transparent:?}, Preview at {preview:?}");
+            assert!((opaque.left() - preview.left()).abs() < 1.0, "Opaque at {opaque:?}, Preview at {preview:?}");
+        }
+    }
+}
+
+#[test]
+fn a_native_save_options_draft_cannot_redirect_its_path_to_another_drawing() {
+    let (mut app, written, _) = desktop("original.vectorcraft");
+    assert_eq!(save_as(&mut app, "file.saveAs").as_deref(), Some(KIND));
+    let draft_path = dialog(&mut app).text("path").unwrap().to_owned();
+    app.run("file.new", json!({"width": 200, "height": 120})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    assert!(!ok(&mut app));
+    assert_eq!(dialog(&mut app).text("path"), Some(draft_path.as_str()));
+    assert!(written.borrow().is_empty());
+    assert!(app.session.active().unwrap().path.is_none());
+
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    assert!(ok(&mut app), "{}", app.ui.status);
+    assert_eq!(written.borrow()[0].0, draft_path);
+    assert!(app.session.documents()[1].path.is_none());
+}
+
 /// #4931: a native file's Version is a menu of the versions VectorCraft writes, the current one
 /// first and chosen, each named by the releases that read it. An older version without
 /// compression saves plain, whatever Use Compression held.
@@ -556,4 +654,45 @@ fn a_refused_save_says_so_in_an_alert() {
     assert!(written.borrow().is_empty());
     let st = app.session.active().unwrap();
     assert!(st.is_dirty() && st.path.is_none(), "not saved");
+}
+
+#[test]
+fn native_save_options_do_not_write_a_copy_after_file_revert() {
+    use craft::ui::dialog::HeldOk;
+
+    for accepted_before_revert in [false, true] {
+        let (mut app, written, _) = desktop("revision-copy.vectorcraft");
+        let dir = vectorcraft_testkit::TempDir::new("save-options-revert");
+        let source = dir.join("source.vectorcraft");
+        let record_outcome = app.services.write.take();
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.run("file.saveAs", json!({"path": source})).unwrap();
+        app.services.write = record_outcome;
+        app.run("shape.ellipse", json!({"x": 10, "y": 10, "width": 15, "height": 15})).unwrap();
+        assert_eq!(save_as(&mut app, "file.saveAs").as_deref(), Some(KIND));
+        let (ctx, id) = (app.ui_ctx.clone().unwrap(), top(&mut app));
+        assert!(!host(&app, |h| h.confirm_by_id(&ctx, id)));
+        assert_eq!(host(&app, |h| h.held_state(id)), Some(HeldOk::Waiting));
+        if accepted_before_revert {
+            super::super::host::pump(&mut app, &ctx);
+            assert_eq!(host(&app, |h| h.held_state(id)), Some(HeldOk::Accepted));
+            assert!(host(&app, |h| h.confirm_by_id(&ctx, id)));
+        }
+        assert!(written.borrow().is_empty());
+
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        super::super::host::pump(&mut app, &ctx);
+        assert!(written.borrow().is_empty(), "the old options must not write restored contents");
+        if accepted_before_revert {
+            assert!(app.ui.status.contains("document was reverted"));
+        } else {
+            assert!(matches!(host(&app, |h| h.held_state(id)), Some(HeldOk::Refused(_))));
+            host(&app, |h| h.cancel_by_id(&ctx, id));
+            super::super::host::pump(&mut app, &ctx);
+        }
+        assert_eq!(save_as(&mut app, "file.saveAs").as_deref(), Some(KIND));
+        assert!(ok(&mut app));
+        assert_eq!(written.borrow()[0].0, "revision-copy.vectorcraft");
+    }
 }
