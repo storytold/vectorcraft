@@ -88,7 +88,9 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
         if files.len() > 1 {
             for (p, _) in &files {
                 super::may_write(p)?;
+                super::access::regular_write_target(p)?;
             }
+            distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
         }
         for (p, bytes) in &files {
             write_file(p, bytes)?;
@@ -106,6 +108,18 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
         out["linked"] = linked.iter().map(row).collect();
     }
     Ok(merge(out, extra))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn distinct_write_targets<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let mut targets = std::collections::HashSet::new();
+    for path in paths {
+        let real = crate::file_access::resolve(path).map_err(EngineError::Other)?;
+        if !targets.insert(real) {
+            return Err(EngineError::Other("output destinations resolve to the same file".into()));
+        }
+    }
+    Ok(())
 }
 
 /// `a` with the fields of `b`.

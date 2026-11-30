@@ -2886,6 +2886,8 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
     }
     std::mem::swap(s, &mut *cell.borrow_mut());
     s.script_in_run = false;
+    // A panic in a member that opened the fence for one command skips its own reset.
+    s.script_unfenced = None;
     job.world.swap(s);
     s.depth = depth;
     s.sync_front_profiles();
@@ -2952,6 +2954,8 @@ thread_local! {
     pub(crate) static TEST_RESULT_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: makes the next slice panic.
     pub(crate) static PANIC_IN_SLICE: Cell<bool> = const { Cell::new(false) };
+    /// Tests: makes the next command a member runs past the script fence panic before it runs.
+    pub(crate) static PANIC_WHILE_UNFENCED: Cell<bool> = const { Cell::new(false) };
     /// Tests: the objects a run may add in place of [`GROWTH_OBJECTS`].
     pub(crate) static TEST_GROWTH: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: the bytes a run may keep in place of [`GROWTH_BYTES`].

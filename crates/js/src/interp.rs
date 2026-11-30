@@ -352,6 +352,8 @@ pub(crate) struct Interp {
     /// the same one give the same object. It is not a root: an entry whose object was collected is
     /// dropped after each collection.
     pub(crate) host_objects: crate::host_classes::Made,
+    /// Host objects with assigned Files stay reachable until the next script run.
+    pub(crate) host_file_objects: Vec<ObjId>,
     /// `UnitValue`, once a host has added it ([`crate::Realm::add_unit_values`]). Until then the
     /// operators take no object as a measurement.
     pub(crate) unit_values: Option<crate::unit_value::Classes>,
@@ -679,6 +681,7 @@ impl Interp {
             host_classes: Vec::new(),
             write_hosted: false,
             host_objects: crate::host_classes::Made::default(),
+            host_file_objects: Vec::new(),
             unit_values: None,
             date_host: crate::date_builtins::DateHost::default(),
             held: Rc::default(),
@@ -964,6 +967,7 @@ impl Interp {
         roots.objects.extend(self.script_ui.iter().flat_map(crate::scriptui::Classes::objects));
         roots.objects.extend(self.xmp.iter().flat_map(crate::xmp_classes::Classes::objects));
         roots.objects.extend(self.host_classes.iter().flat_map(crate::host_classes::Entry::objects));
+        roots.objects.extend(self.host_file_objects.iter().copied());
         roots.values.extend(self.symbols.root_values());
         roots.objects.extend(self.symbols.root_objects());
         roots.objects.extend(self.unit_values.iter().map(crate::unit_value::Classes::object));

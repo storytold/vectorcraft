@@ -117,6 +117,8 @@ pub struct HostClass {
 pub(crate) struct HostObj {
     pub(crate) class: u32,
     pub(crate) handle: Rc<[f64]>,
+    /// The assigned File objects and the paths last sent to their setters.
+    pub(crate) files: Vec<(Rc<str>, Value, String)>,
 }
 
 /// The estimated bytes an object of a host class holds beyond [`crate::heap::OBJECT_BYTES`] for a
@@ -146,6 +148,7 @@ pub(crate) struct Entry {
     unavailable: Rc<HashSet<Key>>,
     /// The class's own members as `reflect` lists them.
     members: Rc<[Reflected]>,
+    pub(crate) file_setters: Vec<(Rc<str>, HostFunction)>,
 }
 
 /// How a script may use a member of a host class.
@@ -304,7 +307,7 @@ impl Interp {
         }
         let extra = handle_bytes(handle.len());
         self.reserve_heap(crate::heap::OBJECT_BYTES.saturating_add(extra))?;
-        let mut o = Object::new(Class::Host(HostObj { class, handle: handle.into() }), Some(proto));
+        let mut o = Object::new(Class::Host(HostObj { class, handle: handle.into(), files: Vec::new() }), Some(proto));
         o.extensible = false;
         let id = self.heap.alloc_object(o);
         self.heap.bytes = self.heap.bytes.saturating_add(extra);
@@ -478,6 +481,17 @@ fn install_class(i: &mut Interp, class: HostClass) -> JsResult<()> {
         own: Rc::new(names(own_members)),
         unavailable: Rc::new(names(unavailable)),
         members,
+        file_setters: class
+            .members
+            .iter()
+            .filter_map(|(name, member)| {
+                let HostMember::Property { set, .. } = member else { return None };
+                if !class.info.iter().any(|(n, info)| n == name && info.data_type == "File") {
+                    return None;
+                }
+                Some((format!("{}.{name}", class.name).into(), set.clone()))
+            })
+            .collect(),
     });
     let global = i.global;
     i.define(global, key(&class.name), Prop::Data { value: Value::Object(ctor), flags: crate::heap::HIDDEN })
@@ -526,9 +540,11 @@ fn fill_class(i: &mut Interp, proto: ObjId, class: &HostClass) -> JsResult<ObjId
         let prop = match member {
             HostMember::Get(f) => Prop::Accessor { get: Some(hosted_function(i, f.clone(), &full)), set: None, flags: ENUMERABLE },
             HostMember::Property { get, set } => {
-                let get = hosted_function(i, get.clone(), &full);
+                let file = class.info.iter().any(|(n, info)| n == name && info.data_type == "File");
+                let get = hosted_function_read(i, get.clone(), &full, if file { ArgRead::HostedFileGet } else { ArgRead::Hosted });
                 i.temp_roots.push(Value::Object(get));
-                Prop::Accessor { get: Some(get), set: Some(hosted_function(i, set.clone(), &full)), flags: ENUMERABLE }
+                let set = hosted_function_read(i, set.clone(), &full, if file { ArgRead::HostedFileSet } else { ArgRead::Hosted });
+                Prop::Accessor { get: Some(get), set: Some(set), flags: ENUMERABLE }
             }
             HostMember::Method(f) => Prop::Data { value: Value::Object(hosted_function(i, f.clone(), &full)), flags: 0 },
             HostMember::Unavailable(f) => {
@@ -551,6 +567,10 @@ fn fill_class(i: &mut Interp, proto: ObjId, class: &HostClass) -> JsResult<ObjId
 }
 
 fn hosted_function(i: &mut Interp, f: HostFunction, name: &str) -> ObjId {
+    hosted_function_read(i, f, name, ArgRead::Hosted)
+}
+
+fn hosted_function_read(i: &mut Interp, f: HostFunction, name: &str, read: ArgRead) -> ObjId {
     let proto = i.intrinsics.function_proto;
-    i.heap.alloc_object(Object::new(Class::Function(Func::Data { f, name: name.into(), read: ArgRead::Hosted }), Some(proto)))
+    i.heap.alloc_object(Object::new(Class::Function(Func::Data { f, name: name.into(), read }), Some(proto)))
 }

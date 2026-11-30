@@ -119,6 +119,16 @@ pub(crate) enum ArgRead {
     /// [`Data`], objects of host classes in them as [`crate::host_ref`] gives them; the objects of
     /// host classes in the result are made from theirs.
     Hosted,
+    /// A read of a host property whose reflected type is `File`.
+    HostedFileGet,
+    /// An assignment to a host property whose reflected type is `File`.
+    HostedFileSet,
+}
+
+impl ArgRead {
+    fn hosted(&self) -> bool {
+        matches!(self, Self::Hosted | Self::HostedFileGet | Self::HostedFileSet)
+    }
 }
 
 /// A member of an object the host adds to the global environment.
@@ -275,6 +285,7 @@ impl Interp {
         if r.ancestors.len() >= r.limits.depth {
             return Err(self.data_error(r, ErrorType::Range, "is nested too deep"));
         }
+        // A `File` reads as its path ([`crate::FILE_REF_KEY`]).
         if r.hosted
             && let Some(path) = crate::file_classes::file_path(self, id)?
         {
@@ -285,7 +296,7 @@ impl Interp {
             Class::Host(_) if r.hosted => return self.read_host_ref(id, r),
             Class::Host(_) => return Err(self.data_error(r, ErrorType::Type, "is an object of a host class, not plain data")),
             Class::Array { length, .. } => Shape::Array(*length),
-            Class::Ordinary | Class::FsEntry(_) => {
+            Class::Ordinary | Class::FsEntry(..) => {
                 let o = self.object(id)?;
                 if o.props.len() > r.limits.entries {
                     return Err(self.data_error(r, ErrorType::Range, "has too many entries"));
@@ -349,7 +360,7 @@ impl Interp {
             self.use_fuel()?;
             self.charge_reading(r, k.len().saturating_mul(3).saturating_add(8))?;
             let name = String::from_utf16_lossy(&k);
-            if r.hosted && (name == crate::HOST_REF_KEY || name == crate::FILE_REF_KEY) {
+            if r.hosted && (name == crate::HOST_REF_KEY || name == crate::FILE_REF_KEY || name == crate::FOLDER_REF_KEY) {
                 return Err(self.data_error(r, ErrorType::Type, "is not plain data"));
             }
             r.path.push(Step::Name(k));
@@ -373,6 +384,14 @@ impl Interp {
         if depth > self.data_limits.depth {
             return Err(self.throw(ErrorType::Range, "a host value is nested too deep"));
         }
+        // A host member's `File` or `Folder` ([`crate::file_ref`], [`crate::folder_ref`]).
+        if self.write_hosted
+            && let Data::Object(items) = &d
+            && let [(k, Data::String(path))] = items.as_slice()
+            && (k == crate::FILE_REF_KEY || k == crate::FOLDER_REF_KEY)
+        {
+            return self.write_fs_ref(path, k == crate::FOLDER_REF_KEY);
+        }
         Ok(match d {
             Data::Undefined => Value::Undefined,
             Data::Null => Value::Null,
@@ -389,12 +408,6 @@ impl Interp {
             }
             Data::Object(items) if self.write_hosted && matches!(items.as_slice(), [(k, _)] if k == crate::HOST_REF_KEY) => {
                 self.write_host_ref(&Data::Object(items))?
-            }
-            Data::Object(items) if self.write_hosted && matches!(items.as_slice(), [(k, Data::String(_))] if k == crate::FILE_REF_KEY) => {
-                match items.into_iter().next() {
-                    Some((_, Data::String(path))) => self.write_file_ref(&path)?,
-                    _ => Value::Undefined,
-                }
             }
             Data::Object(items) => self.write_container(items.into_iter().map(|(k, d)| (Slot::Name(k), d)).collect(), false, depth, frozen)?,
         })
@@ -436,9 +449,12 @@ impl Interp {
     /// Calls host function `f`: reads its arguments as `how` says, runs it, and gives its result to
     /// the script.
     pub(crate) fn call_data(&mut self, f: &crate::heap::DataFn, name: &Rc<str>, this: &Value, args: &[Value], how: &ArgRead) -> JsResult<Value> {
+        if how.hosted() {
+            self.sync_host_files()?;
+        }
         let data = match how {
             ArgRead::Site => site_data(self.call_site()),
-            ArgRead::Hosted => self.read_args(name, Some(this), args, how)?,
+            how if how.hosted() => self.read_args(name, Some(this), args, how)?,
             _ => self.read_args(name, None, args, how)?,
         };
         // Only the script's own code, in a run that can pause, can wait for a result, and a host
@@ -447,18 +463,84 @@ impl Interp {
         self.can_wait.set(can_wait);
         let result = f(data);
         self.can_wait.set(false);
+        if result.is_ok()
+            && let Some(id) = this.as_object()
+        {
+            if matches!(how, ArgRead::HostedFileSet) {
+                let file = args.first().cloned().unwrap_or(Value::Undefined);
+                self.keep_host_file(id, name.clone(), file)?;
+            } else if matches!(how, ArgRead::HostedFileGet)
+                && let Class::Host(h) = &self.object(id)?.class
+                && let Some((_, file, _)) = h.files.iter().find(|(n, _, _)| n == name)
+            {
+                return Ok(file.clone());
+            }
+        }
         match result {
-            Ok(d) if matches!(how, ArgRead::Hosted) => self.write_hosted(d),
+            Ok(d) if how.hosted() => self.write_hosted(d),
             Ok(d) => self.write_data(d, 0, matches!(how, ArgRead::Frozen)),
             Err(HostError::Wait) if can_wait => {
                 self.waiting = true;
-                self.waiting_hosted = matches!(how, ArgRead::Hosted);
+                self.waiting_hosted = how.hosted();
                 self.pause.set(true);
                 Ok(Value::Undefined)
             }
             Err(HostError::Wait) => Err(Abrupt::Internal(format!("{name} waited for its result where the run cannot pause"))),
             Err(e) => Err(self.host_error(e)?),
         }
+    }
+
+    fn keep_host_file(&mut self, id: ObjId, name: Rc<str>, file: Value) -> JsResult<()> {
+        let path = match file.as_object() {
+            Some(file) => crate::file_classes::file_path(self, file)?,
+            None => None,
+        };
+        let Class::Host(h) = &self.object(id)?.class else { return Ok(()) };
+        let before = h.files.iter().find(|(n, _, _)| n == &name).map_or(0, |(n, _, p)| PROP_BYTES + n.len() + p.len());
+        let after = path.as_ref().map_or(0, |p| PROP_BYTES + name.len() + p.len());
+        if after > before {
+            self.reserve_heap(after - before)?;
+        }
+        self.heap.bytes = self.heap.bytes.saturating_sub(before).saturating_add(after);
+        if let Class::Host(h) = &mut self.object_mut(id)?.class {
+            h.files.retain(|(n, _, _)| n != &name);
+            if let Some(path) = path {
+                h.files.push((name, file, path));
+            }
+        }
+        if after > 0 && !self.host_file_objects.contains(&id) {
+            self.host_file_objects.push(id);
+        } else if after == 0 && matches!(&self.object(id)?.class, Class::Host(h) if h.files.is_empty()) {
+            self.host_file_objects.retain(|&kept| kept != id);
+        }
+        Ok(())
+    }
+
+    fn sync_host_files(&mut self) -> JsResult<()> {
+        let mut updates = Vec::new();
+        for id in self.host_file_objects.clone() {
+            self.use_fuel()?;
+            let Some(object) = self.heap.object(id) else { continue };
+            let Class::Host(h) = &object.class else { continue };
+            let Some(class) = self.host_classes.get(h.class as usize) else { continue };
+            for (name, file, previous) in &h.files {
+                let Some(file_id) = file.as_object() else { continue };
+                if crate::file_classes::file_path(self, file_id)?.as_ref() != Some(previous)
+                    && let Some((_, set)) = class.file_setters.iter().find(|(n, _)| n == name)
+                {
+                    updates.push((id, name.clone(), file.clone(), set.clone()));
+                }
+            }
+        }
+        for (id, name, file, set) in updates {
+            self.use_fuel()?;
+            let data = self.read_args(&name, Some(&Value::Object(id)), std::slice::from_ref(&file), &ArgRead::Hosted)?;
+            if let Err(error) = set(data) {
+                return Err(self.host_error(error)?);
+            }
+            self.keep_host_file(id, name, file)?;
+        }
+        Ok(())
     }
 
     /// Where the innermost frame of the script's code is: its source's tag and the line and column
@@ -548,7 +630,7 @@ impl Interp {
             ancestors: Vec::new(),
             path: Vec::new(),
             function: name.clone(),
-            hosted: matches!(how, ArgRead::Hosted),
+            hosted: how.hosted(),
         };
         let args = match how {
             ArgRead::Each(list) => args.get(..list.len().min(args.len())).unwrap_or(args),
@@ -564,14 +646,20 @@ impl Interp {
         }
         // A conversion can run the script's own `toString`, which may collect garbage.
         let mark = self.temp_roots.len();
-        if !matches!(how, ArgRead::Data | ArgRead::DataWithin(_) | ArgRead::Frozen | ArgRead::Hosted) {
+        if !matches!(how, ArgRead::Data | ArgRead::DataWithin(_) | ArgRead::Frozen) && !how.hosted() {
             self.temp_roots.extend(args.iter().cloned());
         }
         let mut read = Ok(());
         for (i, a) in args.iter().enumerate() {
             reading.path.push(Step::Index(u32::try_from(i).unwrap_or(u32::MAX)));
             let d = match how {
-                ArgRead::Data | ArgRead::DataWithin(_) | ArgRead::Frozen | ArgRead::Site | ArgRead::Hosted => self.read_data(a, &mut reading),
+                ArgRead::Data
+                | ArgRead::DataWithin(_)
+                | ArgRead::Frozen
+                | ArgRead::Site
+                | ArgRead::Hosted
+                | ArgRead::HostedFileGet
+                | ArgRead::HostedFileSet => self.read_data(a, &mut reading),
                 ArgRead::Text => self.read_text(a, &mut reading),
                 ArgRead::Each(list) => match list.get(i) {
                     Some(Arg::TextOrUndefined) if matches!(a, Value::Undefined) => Ok(Data::Undefined),

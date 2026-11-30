@@ -267,14 +267,76 @@ pub(crate) fn may_write(path: &str) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Other)
 }
 
+/// The most a file read during a script command holds, the limit an importer reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SCRIPT_OPEN_MAX_BYTES: usize = vectorcraft_plugins::import::MAX_INPUT_BYTES;
+/// The error of a file past [`SCRIPT_OPEN_MAX_BYTES`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SCRIPT_OPEN_TOO_LARGE: &str = "file exceeds 128 MiB";
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn regular_write_target(path: &str) -> Result<()> {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Err(EngineError::Other(format!("{path}: not a file")));
+    }
+    Ok(())
+}
+
+thread_local! {
+    static READ_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) const READ_TOO_LARGE: &str = "File exceeds scoped read limit";
+
+pub(crate) fn with_read_limit<T>(max: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            READ_LIMIT.with(|limit| limit.set(self.0));
+        }
+    }
+    let _restore = Restore(READ_LIMIT.with(|limit| limit.replace(Some(limit.get().map_or(max, |outer| outer.min(max))))));
+    f()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
     may_read(path)?;
     // A device or pipe may never end: only a regular file is read to its end.
     if !std::fs::metadata(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?.is_file() {
         return Err(EngineError::Other(format!("{path}: not a file")));
     }
-    std::fs::read(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    // A script command reads at most `SCRIPT_OPEN_MAX_BYTES`, and a scoped limit
+    // (`with_read_limit`) at most its own count, whichever is smaller.
+    let script = crate::file_access::in_script_command().then_some(SCRIPT_OPEN_MAX_BYTES);
+    let scoped = READ_LIMIT.with(std::cell::Cell::get);
+    let Some(cap) = [script, scoped].into_iter().flatten().min() else {
+        return std::fs::read(path).map_err(|e| EngineError::Other(format!("{path}: {e}")));
+    };
+    let too_large = |bytes: u64| {
+        if script.is_some_and(|max| bytes > max as u64) {
+            Some(EngineError::Other(format!("{path}: {SCRIPT_OPEN_TOO_LARGE}")))
+        } else if scoped.is_some_and(|max| bytes > max as u64) {
+            Some(EngineError::Other(READ_TOO_LARGE.into()))
+        } else {
+            None
+        }
+    };
+    let file = std::fs::File::open(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let meta = file.metadata().map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    if !meta.is_file() {
+        return Err(EngineError::Other(format!("{path}: not a file")));
+    }
+    if let Some(e) = too_large(meta.len()) {
+        return Err(e);
+    }
+    let mut bytes = Vec::new();
+    file.take(cap as u64 + 1).read_to_end(&mut bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    match too_large(bytes.len() as u64) {
+        Some(e) => Err(e),
+        None => Ok(bytes),
+    }
 }
 
 /// The first `max` bytes of the file at `path` (all of it when it is shorter). Anything but a
@@ -679,6 +741,28 @@ pub(crate) fn write_new_file(path: &str, _: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::file_access::{AutomationRoots, confine};
+
+    #[test]
+    fn scoped_read_limit_bounds_reads_and_restores_the_previous_limit() {
+        let path = std::env::temp_dir().join(format!("vc-access-read-limit-{}", std::process::id()));
+        std::fs::write(&path, b"12345").unwrap();
+        let path_text = path.to_str().unwrap();
+        assert_eq!(read_file(path_text).unwrap(), b"12345");
+        with_read_limit(5, || {
+            assert_eq!(read_file(path_text).unwrap(), b"12345");
+            with_read_limit(4, || {
+                assert_eq!(read_file(path_text).unwrap_err().to_string(), READ_TOO_LARGE);
+                with_read_limit(6, || assert!(read_file(path_text).is_err()));
+            });
+            assert_eq!(read_file(path_text).unwrap(), b"12345");
+            std::fs::write(&path, b"123456").unwrap();
+            assert_eq!(read_file(path_text).unwrap_err().to_string(), READ_TOO_LARGE);
+        });
+        assert_eq!(read_file(path_text).unwrap(), b"123456");
+        let _ = std::panic::catch_unwind(|| with_read_limit(0, || panic!("test unwind")));
+        assert_eq!(read_file(path_text).unwrap(), b"123456");
+        std::fs::remove_file(path).unwrap();
+    }
 
     /// An error about a path the client did not give, under roots that don't let it be read: the
     /// path is named by its file name (after a `/` or a `\`), or as [`UNNAMED`] when it ends in no

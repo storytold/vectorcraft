@@ -501,7 +501,7 @@ pub(crate) fn finish_recording_writes(succeeded: bool) -> Vec<String> {
 
 /// `path` made absolute with its links followed; for a path that doesn't exist (yet), its nearest
 /// existing folder's links followed and the rest appended.
-fn resolve(path: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve(path: &str) -> Result<PathBuf, String> {
     if path.is_empty() {
         return Err("automation path rejected: path is empty".into());
     }
@@ -1211,14 +1211,17 @@ mod tests {
         };
         let (kept, fresh) = (s(out.clone()), s(base.join("out/new.svg")));
         let check = |p: &str| with_script_gate(gate.clone(), || (check_write(p).is_ok(), check_read(p).is_ok()));
+        // The open document's file is the only grant: no folder scope covers it.
+        let documents = ScriptGate { write: ScriptScope::default(), documents: vec![kept.clone()], ..gate.clone() };
+        let document_write = || with_script_gate(documents.clone(), || check_write(&kept).is_ok());
         assert_eq!(check(&kept), (true, true));
+        assert!(document_write(), "an open document's file is written");
         let mut perms = std::fs::metadata(&out).unwrap().permissions();
         perms.set_readonly(true);
         std::fs::set_permissions(&out, perms.clone()).unwrap();
         assert_eq!(check(&kept), (false, true), "a read-only file is read but not written");
         assert!(check(&fresh).0, "a new file next to it is written");
-        let documents = ScriptGate { documents: vec![kept.clone()], ..gate.clone() };
-        assert!(!with_script_gate(documents, || check_write(&kept).is_ok()), "also when it is an open document's file");
+        assert!(!document_write(), "also when it is an open document's file");
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         std::fs::set_permissions(&out, perms).unwrap();

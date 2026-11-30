@@ -51,6 +51,7 @@ pub(crate) struct IncludeRef {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Known {
     pub bound: HashMap<String, String>,
+    pub bound_dom: HashMap<String, String>,
     pub files: HashSet<String>,
     pub folders: HashSet<String>,
     /// A file gives names values the analysis doesn't read ([`Declared::unsure`]): no object counts
@@ -59,10 +60,11 @@ pub(crate) struct Known {
 }
 
 impl Known {
-    /// The names known, a name that may hold a File object counting twice: a Folder that becomes a
-    /// possible File object ([`Known::add`]) changes it too.
+    /// The names known, a chain's document-model form counting as one more and a name that may hold
+    /// a File object counting twice: a Folder that becomes a possible File object ([`Known::add`])
+    /// changes it too.
     pub fn len(&self) -> usize {
-        self.bound.len() + self.files.len().saturating_mul(2).saturating_sub(self.folders.len()) + usize::from(self.unsure)
+        self.bound.len() + self.bound_dom.len() + self.files.len().saturating_mul(2).saturating_sub(self.folders.len()) + usize::from(self.unsure)
     }
 
     /// No variable holds a member chain or a File or Folder object. [`Known::unsure`] may be set.
@@ -76,8 +78,13 @@ impl Known {
     pub fn add(&mut self, other: Known, entries: usize) {
         self.unsure |= other.unsure;
         for (name, chain) in other.bound {
-            if self.bound.len() < entries || self.bound.contains_key(&name) {
-                self.bound.entry(name).or_insert(chain);
+            if self.bound.len() < entries
+                && let std::collections::hash_map::Entry::Vacant(entry) = self.bound.entry(name.clone())
+            {
+                if let Some(dom) = other.bound_dom.get(&name) {
+                    self.bound_dom.insert(name, dom.clone());
+                }
+                entry.insert(chain);
             }
         }
         for name in other.files {
@@ -277,10 +284,69 @@ struct Assign {
     after_new: bool,
 }
 
+/// `name = {`: an object literal assigned to a variable.
+struct ObjectValue {
+    name: String,
+    /// The bracket depth inside its `{`.
+    depth: usize,
+    /// The document methods writing a file that it defines with a single function expression as the
+    /// key's whole value, a bit each ([`Analyzer::writers`]).
+    bits: u8,
+    /// It is the value of the first name a `var` statement declares, and the statement is directly
+    /// in a function body or the global code, not in a block and not after `if (…)`, `else`, `do` or
+    /// a loop's parentheses: only then does the variable hold `bits` after it.
+    whole: bool,
+    /// The bit of the method whose value is being read, and how far that value has been read.
+    value: Option<(u8, Value)>,
+}
+
+/// How far the value of an object literal's key that names a document method writing a file has been
+/// read, by the tokens directly inside the literal's braces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Value {
+    /// `function`.
+    Function,
+    /// The function expression's name.
+    Name,
+    /// The `(` of its parameters.
+    Params,
+    /// The `{` of its body: the value is the function expression when `,` or the literal's `}` comes
+    /// next.
+    Body,
+    /// Anything else, or anything after the body.
+    Other,
+}
+
+impl ObjectValue {
+    /// `t`, a token directly inside the literal's braces: a `,` or the closing `}` ends the value
+    /// being read, and gives the literal the method only when the value is a single function
+    /// expression (`function () {} && d.saveAs`, `function () {}(f)` and `function () {}.call` give
+    /// it nothing).
+    fn step(&mut self, t: &Sig) {
+        let Some((bit, value)) = self.value else { return };
+        if t.is(",") || t.is("}") {
+            if value == Value::Body {
+                self.bits |= bit;
+            } else {
+                self.bits &= !bit;
+            }
+            self.value = None;
+            return;
+        }
+        let next = match value {
+            Value::Function if t.kind == T::Ident => Value::Name,
+            Value::Function | Value::Name if t.is("(") => Value::Params,
+            Value::Params if t.is("{") => Value::Body,
+            _ => Value::Other,
+        };
+        self.value = Some((bit, next));
+    }
+}
+
 /// What a value the check follows holds: a member chain, or a File or Folder object (`folder` when it
 /// is a Folder object whatever the path names: [`Operand::file_step`]).
 enum Held {
-    Chain(String),
+    Chain { path: String, dom: Option<String> },
     File { folder: bool },
 }
 
@@ -414,12 +480,22 @@ struct Chain {
     assign: Option<String>,
     /// The grouped value ([`Group::id`]) whose operand starts with the chain.
     group: Option<usize>,
+    /// The chain as the document model reads it, for telling which method is called on what: as
+    /// `path`, without the echo limit, but with a string literal in brackets that names a member
+    /// written as that member (`app['activeDocument']` is `app.activeDocument`). `None` once it
+    /// passes [`DOM_KEY_MAX`] characters.
+    dom: Option<String>,
 }
+
+/// The most characters [`Chain::dom`] holds.
+const DOM_KEY_MAX: usize = 256;
 
 impl Chain {
     fn new(root: String, bare: bool, line: usize) -> Self {
         let (chars, cut) = (root.chars().count(), root.ends_with('…'));
+        let dom = (!cut && chars <= DOM_KEY_MAX).then(|| root.clone());
         Chain {
+            dom,
             path: root,
             chars,
             cut,
@@ -451,10 +527,23 @@ impl Chain {
         }
     }
 
+    /// Adds `s` to [`Chain::dom`], which ends when it would pass [`DOM_KEY_MAX`] characters.
+    fn append_dom(&mut self, s: &str) {
+        if let Some(dom) = &mut self.dom {
+            if dom.chars().count() + s.chars().count() > DOM_KEY_MAX {
+                self.dom = None;
+            } else {
+                dom.push_str(s);
+            }
+        }
+    }
+
     fn member(&mut self, name: &str, cap: usize) {
         self.segments += 1;
         self.append(".", cap);
         self.append(name, cap);
+        self.append_dom(".");
+        self.append_dom(name);
         self.last_change = name.starts_with("set") || name.starts_with("remove");
     }
 
@@ -463,6 +552,28 @@ impl Chain {
         self.change_call |= call && self.last_change;
         self.last_change = false;
         self.append(if call { "()" } else { "[]" }, cap);
+        self.append_dom(if call { "()" } else { "[]" });
+    }
+
+    /// The index `[]` just closed held only the string literal `name`, read whole. When `name` is
+    /// an identifier and the index is not one of a collection (`documents['Draft']` looks a
+    /// document up by its name), [`Chain::dom`] reads `.name` there, as a member reached with a
+    /// dot does. The shown `path` keeps `[]`.
+    fn named_index(&mut self, name: &str) {
+        let mut chars = name.chars();
+        let identifier = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+        let Some(dom) = &mut self.dom else { return };
+        let Some(before) = dom.strip_suffix("[]") else { return };
+        let collection = before.rsplit('.').next().unwrap_or(before);
+        let lookup = !catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name)
+            && catalog::DOM_COLLECTIONS.iter().any(|(c, members)| collection == *c && !members.contains(&name));
+        if !identifier || lookup {
+            return;
+        }
+        dom.truncate(before.len());
+        self.append_dom(".");
+        self.append_dom(name);
     }
 }
 
@@ -472,6 +583,8 @@ impl Chain {
 /// member chain or a File object assigned in it to an outer name stays.
 struct Scope {
     depth: usize,
+    /// The offset of the body's `{` in the text, which [`Declared::looped`] names it by.
+    start: usize,
     saved: HashMap<String, Saved>,
     /// The bracket depth of the `var` statement the body is in, if any: it goes on when the body
     /// closes.
@@ -493,6 +606,8 @@ struct Catch {
 struct Saved {
     /// The member chain assigned to it.
     chain: Option<String>,
+    /// The document-model form of the saved chain when it differs from the shown path.
+    dom: Option<String>,
     /// It held a File or Folder object.
     file: bool,
     /// It held a Folder object.
@@ -507,6 +622,8 @@ struct Saved {
     shadowed: Option<bool>,
     /// It was a platform name the script had a meaning of its own for.
     own: bool,
+    /// What it held in [`Analyzer::writers`], 0 for nothing.
+    writer: u8,
 }
 
 /// The open brackets and their lines, up to [`crate::Limits::nesting`]; the brackets past that are
@@ -556,6 +673,8 @@ struct Analyzer<'s, 'a, 'l> {
     file: Option<&'a str>,
     /// The four significant tokens before this one, the latest first.
     h: [Option<Sig<'s>>; 4],
+    /// The significant token before the four of [`Self::h`].
+    h4: Option<Sig<'s>>,
     brackets: Brackets,
     /// Nesting too deep to follow was reported: it is reported once.
     deep: bool,
@@ -568,6 +687,9 @@ struct Analyzer<'s, 'a, 'l> {
     shadowed: [bool; 4],
     /// Variables assigned from a member chain, and the chain.
     bound: HashMap<String, String>,
+    /// For a variable in `bound`, the chain as the document model reads it ([`Chain::dom`]) when it
+    /// differs from the chain shown.
+    bound_dom: HashMap<String, String>,
     /// Variables holding a File or Folder object.
     files: HashSet<String>,
     /// The variables in `files` holding a Folder object whatever the path names ([`Held::File`]).
@@ -578,6 +700,25 @@ struct Analyzer<'s, 'a, 'l> {
     maybe_files: HashSet<String>,
     /// `maybe_files` ran out of room: no variable counts as holding a Folder object.
     maybe_files_full: bool,
+    /// The variables holding an object literal of the script's own that defines a method named as a
+    /// document method that writes a file (`{saveAs: …}`), each with a bit per method it defines (bit
+    /// `i` for `catalog::DOM_FILE_WRITES[i]`): a call of that method on them writes nothing.
+    writers: HashMap<String, u8>,
+    /// The object literals being assigned to a variable, the innermost last, up to
+    /// [`crate::Limits::nesting`] of them.
+    objects: Vec<ObjectValue>,
+    /// An object literal whose `}` the last token was, with the methods it defines: the variable
+    /// holds them when the next token ends the `var` statement's value.
+    closed: Option<(String, u8)>,
+    /// What the receiver before the last `[` read defines in [`Analyzer::writers`], 0 for a receiver
+    /// that is not such a variable.
+    index_receiver: u8,
+    /// The variables that may get another value when code read elsewhere runs: assigned inside a
+    /// function body that does not declare them, or as a property of `this` ([`Analyzer::reassigned_later`]).
+    /// None of them joins [`Analyzer::writers`].
+    later: HashSet<String>,
+    /// `later` ran out of room: no variable joins [`Analyzer::writers`].
+    later_full: bool,
     /// This file or what the scan started with gives names values the analysis doesn't read
     /// ([`Declared::unsure`]): no object counts as a Folder object whatever the path names.
     unsure: bool,
@@ -641,6 +782,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             acc,
             file,
             h: [None; 4],
+            h4: None,
             brackets: Brackets::default(),
             deep: false,
             active: None,
@@ -648,12 +790,19 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             suspend: false,
             shadowed: [false; 4],
             bound: known.bound.clone(),
+            bound_dom: known.bound_dom.clone(),
             files: known.files.clone(),
             folders: known.folders.clone(),
             // A variable of the same name as a property a member assignment writes may be that
             // property of the global object.
             maybe_files: known.files.difference(&known.folders).chain(declared.rebound.iter()).cloned().collect(),
             maybe_files_full: false,
+            writers: HashMap::new(),
+            objects: vec![],
+            closed: None,
+            index_receiver: 0,
+            later: HashSet::new(),
+            later_full: false,
             unsure: known.unsure || declared.unsure,
             own_names: HashSet::new(),
             scopes: vec![],
@@ -738,6 +887,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         // `t` ends, holds the value, or nothing the check follows, before `t` starts a member chain or
         // closes a function body.
         self.settle_groups(&t);
+        self.settle_literal(&t);
         // A line break ends a `var` statement when it is outside the statement's brackets, and the
         // tokens on either side of it don't go on with the expression.
         if t.nl && self.var_depth == Some(self.depth()) && !goes_on_after(self.h[0]) && !goes_on_with(&t) {
@@ -760,9 +910,11 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         self.group_step(&t, started, before);
         self.paren_step(&t, before);
         self.assignment(&t, started);
+        self.object_key(&t, before);
         self.features(&t);
         self.newer(&t);
         self.module_check(&t);
+        self.h4 = self.h[3];
         self.h = [Some(t), self.h[0], self.h[1], self.h[2]];
     }
 
@@ -806,7 +958,11 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         } else {
             return false;
         };
-        self.active = Some(Chain::new(root, bare, t.line));
+        let mut c = Chain::new(root, bare, t.line);
+        if let Some(dom) = self.bound_dom.get(t.text).filter(|_| self.bound.contains_key(t.text)) {
+            c.dom = Some(dom.clone());
+        }
+        self.active = Some(c);
         true
     }
 
@@ -844,22 +1000,28 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             && g.id == id
             && matches!(g.operand, Operand::Chain)
         {
-            g.operand = Operand::Done(Held::Chain(c.path.clone()));
+            g.operand = Operand::Done(Held::Chain { path: c.path.clone(), dom: c.dom.clone() });
         }
         if let Some(name) = c.assign {
             let ends = ending.is_none_or(ends_value);
             if ends && !key {
-                self.bind(name, c.path);
+                self.bind(name, c.path, c.dom);
             } else {
                 self.unbind(&name);
             }
         }
     }
 
-    fn bind(&mut self, name: String, path: String) {
+    /// `name` holds the chain `path`, which the document model reads as `dom` when that differs.
+    fn bind(&mut self, name: String, path: String, dom: Option<String>) {
         self.files.remove(&name);
         self.folders.remove(&name);
+        self.writers.remove(&name);
+        self.bound_dom.remove(&name);
         if self.bound.contains_key(&name) || self.acc.room(self.bound.len()) {
+            if let Some(dom) = dom.filter(|d| *d != path) {
+                self.bound_dom.insert(name.clone(), dom);
+            }
             self.bound.insert(name, path);
         }
     }
@@ -867,7 +1029,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// `name` holds a File or Folder object (`folder` for a Folder object whatever the path names).
     fn hold_file(&mut self, name: String, folder: bool) {
         self.bound.remove(&name);
+        self.bound_dom.remove(&name);
         self.folders.remove(&name);
+        self.writers.remove(&name);
         if !folder && !self.maybe_files.contains(&name) {
             if self.acc.room(self.maybe_files.len()) {
                 self.maybe_files.insert(name.clone());
@@ -985,20 +1149,26 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         let shadowed = catalog::DOM_ROOTS.iter().position(|r| *r == name).and_then(|i| self.shadowed.get(i).copied());
         Saved {
             chain: self.bound.get(name).cloned(),
+            dom: self.bound_dom.get(name).cloned(),
             file: self.files.contains(name),
             folder: self.folders.contains(name),
             maybe_file: self.maybe_files.contains(name),
             local: false,
             shadowed,
             own: self.own_names.contains(name),
+            writer: self.writers.get(name).copied().unwrap_or(0),
         }
     }
 
     /// `name` holds `saved` again.
     fn restore(&mut self, name: String, saved: Saved) {
         self.acc.steps = self.acc.steps.saturating_add(1);
+        self.bound_dom.remove(&name);
         match saved.chain {
             Some(chain) => {
+                if let Some(dom) = saved.dom {
+                    self.bound_dom.insert(name.clone(), dom);
+                }
                 self.bound.insert(name.clone(), chain);
             }
             None => {
@@ -1024,6 +1194,14 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             self.own_names.insert(name.clone());
         } else {
             self.own_names.remove(&name);
+        }
+        // An outer variable the body assigned keeps only the methods it still has: the body may have
+        // given it another value.
+        let writer = if saved.local { saved.writer } else { saved.writer & self.writers.get(&name).copied().unwrap_or(0) };
+        if writer != 0 {
+            self.writers.insert(name.clone(), writer);
+        } else {
+            self.writers.remove(&name);
         }
         if let Some(hidden) = saved.shadowed
             && let Some(i) = catalog::DOM_ROOTS.iter().position(|r| *r == name)
@@ -1072,8 +1250,10 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     fn empty(&mut self, name: &str) {
         self.make_own(name);
         self.bound.remove(name);
+        self.bound_dom.remove(name);
         self.files.remove(name);
         self.folders.remove(name);
+        self.writers.remove(name);
         self.hide_root(name);
     }
 
@@ -1134,7 +1314,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 if body {
                     let params = self.params.take().map(|(_, names)| names).unwrap_or_default();
                     if self.scopes.len() < self.acc.limits.nesting {
-                        self.scopes.push(Scope { depth: self.depth(), saved: HashMap::new(), var_depth: self.var_depth.take() });
+                        self.scopes.push(Scope { depth: self.depth(), start: t.start, saved: HashMap::new(), var_depth: self.var_depth.take() });
                         // The parameters are the body's own names, and so are the names it declares.
                         for name in params {
                             self.acc.steps = self.acc.steps.saturating_add(1);
@@ -1156,6 +1336,19 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                     }
                     if self.suspended.last().is_some_and(|c| c.wait == self.depth()) {
                         self.active = self.suspended.pop();
+                        // `app['activeDocument']` reads as `app.activeDocument` in the chain's
+                        // `dom`. A key longer than `DOM_KEY_MAX` characters is not read whole.
+                        if t.text == "]"
+                            && is(self.h[1], "[")
+                            && let Some(s) = self.h[0].filter(|s| s.kind == T::Str)
+                        {
+                            let name = unquote(s.text, DOM_KEY_MAX + 1);
+                            if name.chars().count() <= DOM_KEY_MAX
+                                && let Some(c) = self.active.as_mut()
+                            {
+                                c.named_index(&name);
+                            }
+                        }
                     }
                     self.close_scopes();
                     let grouped = self.close_parens(t);
@@ -1261,12 +1454,14 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         let Some(c) = self.catches.get_mut(i) else { return };
         let empty = Saved {
             chain: None,
+            dom: None,
             file: false,
             folder: false,
             maybe_file: false,
             local: false,
             shadowed: catalog::DOM_ROOTS.contains(&name).then_some(true),
             own: platform_name(name),
+            writer: 0,
         };
         let outside = std::mem::replace(&mut c.saved, empty);
         if let Some(scope) = self.scopes.last_mut() {
@@ -1290,6 +1485,21 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 self.start_value(a.name, Operand::Done(Held::File { folder: false }));
             } else if !a.after_new && t.is("(") {
                 self.start_group(a.name);
+            } else if !a.after_new && t.is("{") {
+                // An object literal: its keys are read at the depth inside its `{` ([`Self::object_key`]).
+                self.unbind(&a.name);
+                let [_, _, declaration, before] = self.h;
+                let depth = self.depth();
+                let body = self.scopes.last().map_or(0, |s| s.depth);
+                let starts = before.is_none()
+                    || [";", "{", "}"].iter().any(|p| is(before, p))
+                    // A line break after a label's `:` does not end the statement the label may be
+                    // the body of (`if (c) l:` before the line).
+                    || (declaration.is_some_and(|d| d.nl) && !is(before, ")") && !is(before, ":") && !word(before, "else") && !word(before, "do"));
+                let whole = word(declaration, "var") && starts && depth.checked_sub(1) == Some(body);
+                if self.objects.len() < self.acc.limits.nesting {
+                    self.objects.push(ObjectValue { name: a.name, depth, bits: 0, whole, value: None });
+                }
             } else {
                 self.unbind(&a.name);
             }
@@ -1316,8 +1526,17 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             // A name after `.`, `..`, `.@`, `::` or `@` is a property's or an attribute's; any other
             // name before `=` is a variable, at the start of a statement or inside an expression.
             if !member_mark(h1) && !is(h1, "@") {
+                if !self.scopes.is_empty() && !self.declared_in_body(name.text) {
+                    self.reassigned_later(name.text);
+                }
                 self.assign = Some(Assign { name: name.text.to_string(), after_new: false });
             }
+        }
+        if let Some((name, _)) = self.updated(t)
+            && !self.scopes.is_empty()
+            && !self.declared_in_body(name)
+        {
+            self.reassigned_later(name);
         }
         match self.updated(t) {
             // The value on the right is read at this depth, and the name holds nothing the check
@@ -1326,6 +1545,85 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             Some((name, false)) => self.unbind(name),
             None => {}
         }
+    }
+
+    /// The variable of the [`ObjectValue::whole`] literal whose `}` the token before `t` was joins
+    /// [`Analyzer::writers`] when `t` ends the value (`;`, `,` or a line break). It is read before `t`
+    /// closes a function body, so a literal given to the body's own variable stays inside the body.
+    /// Calls inside a loop that assigns the variable use [`Declared::looped`] to classify its methods.
+    fn settle_literal(&mut self, t: &Sig<'s>) {
+        if let Some((name, bits)) = self.closed.take()
+            && (t.is(";") || t.is(",") || (t.nl && !goes_on_with(t)))
+            && !self.later_full
+            && !self.later.contains(&name)
+            && !self.declared.looped_full
+            && (self.writers.contains_key(&name) || self.acc.room(self.writers.len()))
+        {
+            self.writers.insert(name, bits);
+        }
+    }
+
+    /// `name` may get another value when code read elsewhere runs: a function body assigns it without
+    /// declaring it, and the function may be called before or after any line, or it is assigned as a
+    /// property of `this`. Its object literal's methods are no longer known, now or later.
+    fn reassigned_later(&mut self, name: &str) {
+        self.writers.remove(name);
+        if !self.later.contains(name) {
+            if self.acc.room(self.later.len()) {
+                self.later.insert(name.to_string());
+            } else {
+                self.later_full = true;
+            }
+        }
+    }
+
+    /// The global variable `name` is assigned as a property of `this`: as [`Self::reassigned_later`],
+    /// and when a function body's own variable hides it, the global's methods saved for the body's
+    /// end are no longer known either.
+    pub(super) fn reassigned_global(&mut self, name: &str) {
+        self.reassigned_later(name);
+        if let Some(saved) = self.scopes.iter_mut().find_map(|s| s.saved.get_mut(name)) {
+            saved.writer = 0;
+        }
+    }
+
+    /// Whether `name` is declared in the innermost function body (`var name`, `function
+    /// name`, a parameter).
+    fn declared_in_body(&self, name: &str) -> bool {
+        self.scopes.last().is_some_and(|s| s.saved.get(name).is_some_and(|v| v.local))
+    }
+
+    /// `t` in an object literal assigned to a variable, `before` the bracket depth before `t`: a single
+    /// function expression directly inside its braces as the whole value of a key that names a
+    /// document method writing a file (`{saveAs: function … {…}, …}`, `{'exportFile': function … {…}}`)
+    /// counts the method for the literal, and any other value of that key (`{saveAs: d.saveAs}`,
+    /// `{saveAs: function () {} && d.saveAs}`) takes it out again ([`ObjectValue::step`]). A closing
+    /// brace ends the literals it closes. The variable joins [`Analyzer::writers`] only after the
+    /// literal ([`Analyzer::settle_literal`]), so a call inside the literal, and a value that goes on
+    /// (`{…} && d`), see the variable as it was.
+    fn object_key(&mut self, t: &Sig<'s>, before: usize) {
+        if let Some(o) = self.objects.last_mut().filter(|o| o.depth == before) {
+            o.step(t);
+        }
+        let depth = self.depth();
+        while let Some(o) = self.objects.pop_if(|o| o.depth > depth) {
+            if o.whole && o.bits != 0 && o.depth == depth.saturating_add(1) {
+                self.closed = Some((o.name, o.bits));
+            }
+        }
+        let [h0, h1, h2, _] = self.h;
+        if !is(h0, ":") || !(is(h2, "{") || is(h2, ",")) {
+            return;
+        }
+        let key = match h1 {
+            Some(k) if k.kind == T::Ident => Cow::Borrowed(k.text),
+            Some(k) if k.kind == T::Str => Cow::Owned(unquote(k.text, 32)),
+            _ => return,
+        };
+        let Some(i) = catalog::DOM_FILE_WRITES.iter().position(|m| *m == key.as_ref()) else { return };
+        // A value that starts with a bracket has opened it already: the key is at the depth before it.
+        let Some(o) = self.objects.last_mut().filter(|o| o.depth == before) else { return };
+        o.value = Some((1 << i, if t.word("function") { Value::Function } else { Value::Other }));
     }
 
     /// The variable that `t` changes to a number or a string, nothing the check follows, and whether
@@ -1501,7 +1799,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     fn settle(&mut self, g: Group, ends: bool) {
         let complete = (g.closed || g.bare) && ends;
         match g.operand {
-            Operand::Done(Held::Chain(path)) if complete => self.bind(g.name, path),
+            Operand::Done(Held::Chain { path, dom }) if complete => self.bind(g.name, path, dom),
             Operand::Done(Held::File { folder }) | Operand::FileName { new: true, folder } if complete => self.hold_file(g.name, folder),
             _ => self.unbind(&g.name),
         }
@@ -1542,6 +1840,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         self.var_depth = None;
         self.conds.clear();
         self.h = [None; 4];
+        self.h4 = None;
         self.acc.steps = self.acc.steps.saturating_add(1);
         let d = directives::parse(t.text);
         let Some(name) = d.known else {
@@ -1588,7 +1887,13 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
         // A variable that any assignment gave a value that may be a File object leaves as one.
         let folders = self.folders.iter().filter(|name| self.folder(name)).cloned().collect();
-        let known = Known { bound: std::mem::take(&mut self.bound), files: std::mem::take(&mut self.files), folders, unsure: self.unsure };
+        let known = Known {
+            bound: std::mem::take(&mut self.bound),
+            bound_dom: std::mem::take(&mut self.bound_dom),
+            files: std::mem::take(&mut self.files),
+            folders,
+            unsure: self.unsure,
+        };
         (std::mem::take(&mut self.includes), module, known)
     }
 }

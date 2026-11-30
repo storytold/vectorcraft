@@ -94,10 +94,16 @@ use vectorcraft_js::{
 use super::{HISTORY_LOST, Host, Link, Savepoint, command, command_value, current, data_size};
 use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 
+mod print;
+mod save_open;
 mod tags;
 mod text;
 mod variables;
 
+#[cfg(test)]
+pub(crate) use print::postscript_name;
+#[cfg(test)]
+pub(crate) use save_open::with_extension;
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 
 /// What [`after_command`] compares with, taken before each command a script runs
@@ -114,8 +120,6 @@ pub(super) fn after_command(h: &Host, before: Option<(u64, Vec<crate::doc::DataS
 mod colors;
 mod defaults;
 mod paths;
-mod print;
-mod save_open;
 
 #[cfg(test)]
 pub(crate) use paths::POINT_LOOKS;
@@ -2934,8 +2938,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     document.extend(defaults::document_members(l));
     document.extend(text::styles::doc_members(l));
-    document
-        .extend(["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer", "close"].into_iter().map(|m| later(l, "Document", m)));
+    document.extend(["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer"].into_iter().map(|m| later(l, "Document", m)));
     document.extend(variables::document_members(l));
     document.push(("tags".into(), get(l, tags::doc_tags), MemberInfo { collection: true, ..typed("Tags") }));
     document.extend(save_open::document_members(l));

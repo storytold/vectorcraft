@@ -30,6 +30,7 @@
 //! - A property the help pages list that is not mapped accepts the default its help page gives
 //!   and throws an error that says it is not available yet at any other value.
 //! - `fitToPage` set to true wins over the scale factors and the tiling mode.
+//!   With no scale or tiling assigned, false clears a base fit mode and preserves other base scaling modes.
 //! - With `printAllArtboards` set to false, `artboardRange` picks the artboards; without a range
 //!   every artboard prints. With `printAllArtboards` not assigned, an assigned `artboardRange`
 //!   replaces the range of the settings `print` starts from, which prints when those settings
@@ -65,8 +66,8 @@ use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostMember, Membe
 
 use super::save_open::{exactly, file_path, plain, refused};
 use super::{
-    Answer, Described, Doc, Host, Link, MAX_LISTED, MAX_TEXT_BYTES, arg, command, current, float, get, given, later, method, named, num, on_doc,
-    returns, text, this_doc, typed, whole, with_doc,
+    Answer, Described, Doc, Host, Link, MAX_LISTED, MAX_TEXT_BYTES, arg, class, command, current, float, get, given, later, method, named, num,
+    on_doc, returns, text, this_doc, typed, whole, with_doc,
 };
 use crate::cmd::flatten::FlattenOptions;
 
@@ -116,8 +117,8 @@ const PDF_OVERPRINT: &[&str] = &["DISCARDPDFOVERPRINT", "PRESERVEPDFOVERPRINT"];
 const POSTSCRIPT_IMAGE_COMPRESSION: &[&str] = &["IMAGECOMPRESSIONNONE", "JPEG", "RLE"];
 const POSTSCRIPT_LEVEL: &[&str] = &["PSLEVEL1", "PSLEVEL2", "PSLEVEL3"];
 
-/// The enumerations these members use, as `dom`'s are made. `PDFOverprint` comes from
-/// [`super::save_open::ENUMS`].
+/// The enumerations these members use, as `dom`'s are made. `PDFOverprint` and `PageMarksTypes`
+/// come from [`super::save_open::ENUMS`].
 pub(super) const ENUMS: &[(&str, &[&str])] = &[
     ("PrintColorProfile", PRINT_COLOR_PROFILE),
     ("PrintColorIntent", PRINT_COLOR_INTENT),
@@ -129,7 +130,6 @@ pub(super) const ENUMS: &[(&str, &[&str])] = &[
     ("PrintingBounds", PRINTING_BOUNDS),
     ("PrintFontDownloadMode", PRINT_FONT_DOWNLOAD_MODE),
     ("FontSubstitutionPolicy", FONT_SUBSTITUTION_POLICY),
-    ("PageMarksTypes", PAGE_MARKS_TYPES),
     ("PostScriptImageCompressionType", POSTSCRIPT_IMAGE_COMPRESSION),
     ("PrinterPostScriptLevelEnum", POSTSCRIPT_LEVEL),
 ];
@@ -149,6 +149,20 @@ enum Kind {
     /// An option object of the class named.
     Child(&'static str),
     File,
+}
+
+impl Kind {
+    /// What `reflect` tells of a property that takes this.
+    fn info(self) -> MemberInfo {
+        match self {
+            Kind::Bool => typed("boolean"),
+            Kind::Number(min, max) => MemberInfo { min: Some(min), max: Some(max), ..typed("number") },
+            Kind::Whole(min, max) => MemberInfo { min: Some(min as f64), max: Some(max as f64), ..typed("number") },
+            Kind::Text => typed("string"),
+            Kind::Choice(name, ..) | Kind::Child(name) => typed(name),
+            Kind::File => typed("File"),
+        }
+    }
 }
 
 /// The default a property reads as before it is assigned.
@@ -275,11 +289,11 @@ const COORDINATE: Class = Class {
     fields: &[
         f("emulsion", Kind::Bool, Start::Bool(false)),
         f("fitToPage", Kind::Bool, Start::Bool(false)),
-        f("horizontalScale", Kind::Number(1.0, 10_000.0), Start::Num(100.0)),
+        f("horizontalScale", Kind::Number(1.0, MAX_PRINT_SCALE), Start::Num(100.0)),
         f("orientation", choice("PrintOrientation", PRINT_ORIENTATION, PRINT_ORIENTATION), Start::Member("PORTRAIT")),
         f("position", choice("PrintPosition", PRINT_POSITION, PRINT_POSITION), Start::Member("TRANSLATECENTER")),
         f("tiling", choice("PrintTiling", PRINT_TILING, PRINT_TILING), Start::Member("TILESINGLEFULLPAGE")),
-        f("verticalScale", Kind::Number(1.0, 10_000.0), Start::Num(100.0)),
+        f("verticalScale", Kind::Number(1.0, MAX_PRINT_SCALE), Start::Num(100.0)),
     ],
 };
 
@@ -495,6 +509,7 @@ fn property(link: &Link, class: usize, field: usize) -> HostMember {
 /// What a `PrintOptions` asks `file.print` for.
 #[derive(Default)]
 struct Job {
+    clear_fit: bool,
     preset: Option<String>,
     file: Option<Data>,
     level: Option<u64>,
@@ -509,6 +524,7 @@ struct Job {
     paper_size: bool,
     /// `colorProfileMode` is `SOURCEPROFILE`: the colors print as they are, whatever `name` says.
     source: bool,
+    custom: bool,
     /// `printArea` is assigned: the artboards print even when the base settings ignore them.
     print_area: bool,
     /// The groups of `settings`: the top level and each nested object by its key.
@@ -647,6 +663,9 @@ fn map_job(h: &Host, slot: usize, job: &mut Job) {
                 if let Some(range) = job.range.as_ref().filter(|_| value("printAllArtboards").is_none()) {
                     s.insert("range".into(), json!(range));
                 }
+                if job.range.is_none() && value("printAllArtboards").is_none() {
+                    s.insert("artboards".into(), json!("all"));
+                }
             }
             "printArea" => job.print_area = true,
             _ => {}
@@ -659,6 +678,7 @@ fn map_color(h: &Host, slot: usize, job: &mut Job) {
     let source = set.iter().any(|(k, v)| *k == "colorProfileMode" && member_of(v) == "SOURCEPROFILE");
     job.profile = set.iter().find(|(k, _)| *k == "name").map(|(_, v)| string_of(v));
     job.source = source;
+    job.custom = set.iter().any(|(k, v)| *k == "colorProfileMode" && member_of(v) == "CUSTOMPROFILE");
     let g = job.group("color");
     for (k, v) in &set {
         if *k == "intent" {
@@ -716,11 +736,12 @@ fn map_coordinate(h: &Host, slot: usize, job: &mut Job) -> std::result::Result<(
         Some(t)
     } else if scaled {
         Some("custom")
-    } else if fit.is_some() || tiling.is_some() {
+    } else if tiling.is_some() {
         Some("none")
     } else {
         None
     };
+    job.clear_fit = fit == Some(false) && scaling.is_none();
     if let Some(scaling) = scaling {
         job.top.insert("scaling".into(), json!(scaling));
     }
@@ -834,6 +855,10 @@ fn map_postscript(h: &Host, slot: usize, job: &mut Job) {
     }
 }
 
+pub(crate) fn postscript_name(path: &str, windows: bool) -> bool {
+    super::save_open::filename_for_suffix(path, windows).to_lowercase().ends_with(".ps")
+}
+
 /// `document.print(options?)`: `file.print` of the document to the file `jobOptions.file` names,
 /// with the assigned options over the document's print settings.
 fn doc_print(h: &Host, a: &[Data]) -> Answer {
@@ -849,13 +874,13 @@ fn doc_print(h: &Host, a: &[Data]) -> Answer {
     let Some(file) = job.file.take() else { return Err(HostError::Error(NO_PRINTER.into())) };
     check_names(h, doc, &mut job)?;
     let path = file_path(&file, "print")?;
+    // The format follows the name `jobOptions.file` gives, not the real path a link leads to.
+    let postscript = job.level.is_some() || postscript_name(path, cfg!(windows));
     let real = h.disk.borrow().save_target(path).map_err(|m| refused(m, path))?;
     let mut p = Map::new();
     if let Some(preset) = job.preset.take() {
         p.insert("preset".into(), json!(preset));
     }
-    // The format follows the name `jobOptions.file` gives, not the real path a link leads to.
-    let postscript = job.level.is_some() || crate::cmd::fileio::extension(path) == "ps";
     p.insert("format".into(), json!(if postscript { "postscript" } else { "pdf" }));
     // PostScript prints at the level the options read as: an unassigned `postScriptLevel` is `PSLEVEL2`.
     if postscript {
@@ -865,7 +890,7 @@ fn doc_print(h: &Host, a: &[Data]) -> Answer {
     if !settings.is_empty() {
         p.insert("settings".into(), Value::Object(settings));
     }
-    p.insert("path".into(), json!(plain(real)));
+    p.insert("path".into(), json!(plain(real)?));
     let printed = exactly(h, || on_doc(h, doc.uid, false, |h| unfenced(h, PRINT, &Value::Object(p))))?;
     // What the job lost or how its options apply: one Script Console line each.
     let warnings = match &printed {
@@ -888,20 +913,28 @@ fn doc_print(h: &Host, a: &[Data]) -> Answer {
 /// name (any case) and a paper by its id or label. An empty name, or one with a path separator or
 /// a control character, throws.
 fn check_names(h: &Host, doc: Doc, job: &mut Job) -> std::result::Result<(), HostError> {
-    let (count, saved_ignore) = with_doc(h, doc, |_, st| {
+    let (count, saved_ignore, saved_fit, mut base_profile) = with_doc(h, doc, |_, st| {
         let mode = st.doc.print_setup.as_ref().and_then(|v| v.get("artboards")).and_then(Value::as_str);
-        (st.doc.artboards.len(), mode == Some("ignore"))
+        let fit = st.doc.print_setup.as_ref().and_then(|v| v.get("scaling")).and_then(Value::as_str) == Some("fit");
+        let profile = st.doc.print_setup.as_ref().and_then(|v| v.get("color")).and_then(|v| v.get("profile")).and_then(Value::as_str);
+        (st.doc.artboards.len(), mode == Some("ignore"), fit, profile.unwrap_or("").to_string())
     });
     if let Some(range) = &job.range {
         vectorcraft_doc::range::parse_range(range, count).map_err(|e| HostError::Range(format!("PrintJobOptions.artboardRange: {e}")))?;
     }
     let s = h.session.borrow();
     let mut base_ignore = saved_ignore;
+    let mut base_fit = saved_fit;
     if let Some(name) = job.preset.take() {
         let n = plain_name("PrintOptions.printPreset", "print preset", &name)?;
         let preset = s.print_preset_settings(n).ok_or_else(|| no_such("PrintOptions.printPreset", "print preset", &name))?;
         base_ignore = matches!(preset.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
+        base_fit = matches!(preset.scaling, vectorcraft_pdf::PrintScaling::Fit);
+        base_profile.clone_from(&preset.color.profile);
         job.preset = Some(n.to_string());
+    }
+    if job.clear_fit && base_fit {
+        job.top.insert("scaling".into(), json!("none"));
     }
     // An assigned `printArea` prints by artboard when the base settings ignore the artboards: the
     // assigned `artboardRange` when there is one, otherwise every artboard.
@@ -927,6 +960,8 @@ fn check_names(h: &Host, doc: Doc, job: &mut Job) -> std::result::Result<(), Hos
         if !job.source {
             job.group("color").insert("profile".into(), json!(profile.name));
         }
+    } else if job.custom && base_profile.trim().is_empty() {
+        return Err(HostError::Error("PrintColorManagementOptions.name must name a color profile for CUSTOMPROFILE".into()));
     }
     if let Some(name) = job.paper.take() {
         let n = plain_name("PrintPaperOptions.name", "paper", &name)?;
@@ -967,6 +1002,10 @@ const PRINT: &str = "file.print";
 /// only `id` passes the fence, and only for this one command.
 fn unfenced(h: &Host, id: &'static str, params: &Value) -> Answer {
     h.session.borrow_mut().script_unfenced = Some(id);
+    #[cfg(test)]
+    if crate::script::PANIC_WHILE_UNFENCED.with(std::cell::Cell::get) {
+        panic!("a command past the fence failed");
+    }
     let r = command(h, id, params);
     h.session.borrow_mut().script_unfenced = None;
     r
@@ -997,17 +1036,6 @@ pub(super) fn document_members(l: &Link) -> Vec<Described> {
     named(vec![("print", method(l, doc_print), returns("undefined", &[("options", "PrintOptions")]))])
 }
 
-/// The type `reflect` gives for a property of the kind `kind`.
-fn kind_type(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Bool => "boolean",
-        Kind::Number(..) | Kind::Whole(..) => "number",
-        Kind::Text => "string",
-        Kind::Choice(name, ..) | Kind::Child(name) => name,
-        Kind::File => "File",
-    }
-}
-
 /// The option classes: each `new Name()` gives a new option object with nothing assigned.
 pub(super) fn classes(link: &Link) -> Vec<HostClass> {
     CLASSES
@@ -1023,10 +1051,10 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
             let mut members = vec![("typename".to_string(), super::typename_of(c.name), typed("string"))];
             // `reflect` leaves out a property that is not mapped: it takes only its default.
             members.extend(c.fields.iter().enumerate().map(|(i, field)| {
-                let info = MemberInfo { unavailable: !field.mapped, ..typed(kind_type(field.kind)) };
+                let info = MemberInfo { unavailable: !field.mapped, ..field.kind.info() };
                 (field.name.to_string(), property(link, index, i), info)
             }));
-            HostClass { construct: Some(construct), ..super::class(c.name, None, members, None) }
+            HostClass { construct: Some(construct), ..class(c.name, None, members, None) }
         })
         .collect()
 }

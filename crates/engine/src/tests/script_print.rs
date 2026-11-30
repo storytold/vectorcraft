@@ -9,6 +9,23 @@ use crate::*;
 
 const DENIED: &str = "Script file access denied";
 
+#[test]
+fn postscript_suffix_recognizes_windows_filename_aliases() {
+    use crate::script::dom::postscript_name;
+
+    for suffix in [".", " ", ". .  ", "..."] {
+        for prefix in ["", "/exports/", "C:\\exports\\"] {
+            let name = format!("{prefix}proof.PS{suffix}");
+            assert!(postscript_name(&name, true), "{name}");
+            assert!(!postscript_name(&name, false), "{name}");
+        }
+    }
+    for name in ["proof.pdf", "proof.ps\t", "proof.ps\u{a0}", "folder.ps/proof", "folder.ps\\proof"] {
+        assert!(!postscript_name(name, true), "{name}");
+    }
+    assert!(postscript_name("proof.ps", false));
+}
+
 /// A fresh folder for test `name`, by its real path, with `main` for the script.
 fn folder(name: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("vc-script-print-{name}-{}", std::process::id()));
@@ -55,6 +72,95 @@ fn quoted(p: &Path) -> String {
 fn pages(path: &Path) -> Vec<(f64, f64)> {
     let info = vectorcraft_pdf::info(&std::fs::read(path).unwrap(), None).unwrap();
     info.pages.iter().map(|p| (p.width.round(), p.height.round())).collect()
+}
+
+#[test]
+fn print_blank_assigned_range_clears_the_saved_range() {
+    let base = folder("blank-range");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("print.setup", &json!({"settings": {"artboards": "range", "range": "1"}})).unwrap();
+    for (name, range) in [("empty.pdf", ""), ("spaces.pdf", "   ")] {
+        logged(
+            &mut s,
+            &base,
+            &format!(
+                "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({});
+                 o.jobOptions.artboardRange = '{}'; app.activeDocument.print(o);",
+                quoted(&dir.join(name)),
+                range
+            ),
+        );
+        assert_eq!(pages(&dir.join(name)).len(), s.active().unwrap().doc.artboards.len());
+    }
+    assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["range"], json!("1"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn print_uses_the_assigned_file_object_after_its_path_changes() {
+    let base = folder("file-reference");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var o = new PrintOptions(), f = new File({}); o.jobOptions.file = f;
+             vc.log(o.jobOptions.file === f); vc.log(f.changePath({}));
+             app.activeDocument.print(o); vc.log(o.jobOptions.file === f);
+             vc.log(f.rename('renamed.pdf')); app.activeDocument.print(o);
+             o.jobOptions.file = null; vc.log(o.jobOptions.file == null);",
+            quoted(&dir.join("old.pdf")),
+            quoted(&dir.join("new.ps"))
+        ),
+    );
+    assert_eq!(out, json!([true, true, true, true, true]));
+    assert!(!dir.join("old.pdf").exists());
+    assert!(!dir.join("new.ps").exists());
+    assert!(std::fs::read(dir.join("renamed.pdf")).unwrap().starts_with(b"%PDF"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn print_custom_profile_requires_an_assigned_or_base_profile() {
+    let base = folder("custom-profile-required");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let path = dir.join("custom.pdf");
+    std::fs::write(&path, "original").unwrap();
+    let script = format!(
+        "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({});
+         o.colorManagementOptions.colorProfileMode = PrintColorProfile.CUSTOMPROFILE; app.activeDocument.print(o);",
+        quoted(&path)
+    );
+    let error = failure(&mut s, &base, &script);
+    assert!(error.contains("must name a color profile for CUSTOMPROFILE"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    s.execute("print.setup", &json!({"settings": {"color": {"profile": "sRGB IEC61966-2.1"}}})).unwrap();
+    logged(&mut s, &base, &script);
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF"));
+    let preset_script = script.replace("app.activeDocument.print(o);", "o.printPreset = '[Default]'; app.activeDocument.print(o);");
+    let error = failure(&mut s, &base, &preset_script);
+    assert!(error.contains("must name a color profile for CUSTOMPROFILE"), "{error}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn print_dot_ps_file_names_write_postscript() {
+    let base = folder("dot-ps");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    for name in [".ps", ".PS"] {
+        let path = dir.join(name);
+        logged(
+            &mut s,
+            &base,
+            &format!("Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({}); app.activeDocument.print(o);", quoted(&path)),
+        );
+        assert!(std::fs::read(&path).unwrap().starts_with(b"%!PS"));
+    }
+    let _ = std::fs::remove_dir_all(base);
 }
 
 #[test]
@@ -118,6 +224,22 @@ fn print_writes_the_file_with_the_assigned_options_over_the_saved_settings() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A panic while `print` has the fence open for `file.print` closes it again for the next run.
+#[test]
+fn a_panic_while_printing_leaves_the_fence_closed() {
+    let base = folder("panic-unfenced");
+    let mut s = session(&base);
+    let print = "var o = new PrintOptions(); o.jobOptions.file = new File(Folder.userData.fsName + '/p.pdf'); app.activeDocument.print(o);";
+    crate::script::PANIC_WHILE_UNFENCED.with(|p| p.set(true));
+    let r = run(&mut s, &base, print);
+    crate::script::PANIC_WHILE_UNFENCED.with(|p| p.set(false));
+    let e = r.map(|r| panic!("the print ran: {r}")).unwrap_err().to_string();
+    assert!(e.contains("a command past the fence failed"), "the run ends at the panic: {e}");
+    let e = failure(&mut s, &base, "vc.run('file.print', {});");
+    assert!(e.contains("a script cannot run"), "{e}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn print_without_a_file_does_not_print() {
     let base = folder("no-file");
@@ -135,6 +257,92 @@ fn print_without_a_file_does_not_print() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+#[test]
+fn a_print_job_file_can_be_read_and_assigned_to_another_job() {
+    let base = folder("file-getter");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let path = dir.join("proof 100%.pdf");
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var first = new PrintJobOptions(), second = new PrintJobOptions();
+             first.file = new File({}); second.file = first.file;
+             vc.log([second.file instanceof File, second.file.fsName === first.file.fsName]);
+             var o = new PrintOptions(); o.jobOptions = second; app.activeDocument.print(o);",
+            quoted(&path)
+        ),
+    );
+    assert_eq!(out[0], json!([true, true]));
+    assert!(!pages(&path).is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn print_scale_assignment_and_reflection_share_the_supported_range() {
+    let base = folder("scale-range");
+    let mut s = session(&base);
+    let out = logged(
+        &mut s,
+        &base,
+        "var c = new PrintCoordinateOptions();
+         var names = ['horizontalScale', 'verticalScale'];
+         for (var i = 0; i < names.length; i++) {
+             var name = names[i], info = c.reflect.find(name);
+             c[name] = info.max;
+             try { c[name] = info.max + 0.01; vc.log('accepted'); }
+             catch (e) { vc.log([e.name, c[name] === info.max, info.max === 1000]); }
+         }",
+    );
+    assert_eq!(out, json!([["RangeError", true, true], ["RangeError", true, true]]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn disabling_fit_preserves_other_base_scaling_modes() {
+    let base = folder("fit-false");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let boxes = |path: &Path| {
+        let mut boxes = Vec::new();
+        vectorcraft_pdf::import(&std::fs::read(path).unwrap()).unwrap().walk(|node| {
+            if let Some(bounds) = node.path_data().and_then(|p| p.bounds()) {
+                boxes.push(bounds);
+            }
+        });
+        boxes
+    };
+    for mode in ["tileFull", "tileImageable", "custom", "fit"] {
+        let settings = json!({"scaling": mode, "scale": {"width": 500, "height": 500}});
+        s.execute("print.setup", &json!({"settings": settings})).unwrap();
+        s.execute("print.presets.save", &json!({"name": "Base", "settings": settings})).unwrap();
+        let override_settings = if mode == "fit" { json!({"scaling": "none"}) } else { json!({}) };
+        let want = s.execute("file.print", &json!({"settings": override_settings, "path": dir.join("want.pdf").to_string_lossy()})).unwrap();
+        for preset in [false, true] {
+            if preset {
+                s.execute("print.setup", &json!({"settings": {"scaling": "none"}})).unwrap();
+            }
+            let out = dir.join(format!("{mode}-{preset}.pdf"));
+            let select = if preset { "o.printPreset = 'Base';" } else { "" };
+            logged(
+                &mut s,
+                &base,
+                &format!(
+                    "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({});
+                     {select} o.coordinateOptions.fitToPage = false; app.activeDocument.print(o);",
+                    quoted(&out)
+                ),
+            );
+            let expected = boxes(&dir.join("want.pdf"));
+            assert!(!expected.is_empty());
+            assert_eq!(boxes(&out), expected, "{mode}, preset: {preset}");
+            assert_eq!(pages(&out).len() as u64, want["pages"].as_u64().unwrap());
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Bad values throw when they are assigned, and nothing prints.
 #[test]
 fn print_options_refuse_bad_values() {
@@ -149,8 +357,10 @@ fn print_options_refuse_bad_values() {
         ("j.collate = 1;", "TypeError", "collate must be true or false"),
         ("c.horizontalScale = NaN;", "TypeError", "horizontalScale"),
         ("c.horizontalScale = Infinity;", "TypeError", "horizontalScale"),
-        ("c.verticalScale = 20000;", "RangeError", "verticalScale must be from 1 to 10000"),
-        ("c.verticalScale = 0;", "RangeError", "verticalScale must be from 1 to 10000"),
+        ("c.verticalScale = 20000;", "RangeError", "verticalScale must be from 1 to 1000"),
+        ("c.verticalScale = 0;", "RangeError", "verticalScale must be from 1 to 1000"),
+        ("c.horizontalScale = 1000.01;", "RangeError", "horizontalScale must be from 1 to 1000"),
+        ("c.verticalScale = 1000.01;", "RangeError", "verticalScale must be from 1 to 1000"),
         ("m.trimMarksWeight = -1;", "RangeError", "trimMarksWeight must be from 0"),
         ("c.orientation = 'PrintOrientation.SIDEWAYS';", "TypeError", "orientation must be a PrintOrientation value"),
         ("c.orientation = 'PrintTiling.TILEFULLPAGES';", "TypeError", "orientation must be a PrintOrientation value"),
@@ -194,10 +404,7 @@ fn options_that_are_not_available_throw() {
         ("o.paperOptions.offset = 10;", "PrintPaperOptions.offset is not available yet"),
         ("o.postScriptOptions.postScriptLevel = PrinterPostScriptLevelEnum.PSLEVEL1;", "PSLEVEL1 is not available yet"),
         ("o.postScriptOptions.binaryPrinting = true;", "PrintPostScriptOptions.binaryPrinting is not available yet"),
-        (
-            &format!("{file} o.coordinateOptions.horizontalScale = 2000; app.activeDocument.print(o);"),
-            "horizontalScale above 1000 is not available yet",
-        ),
+        (&format!("{file} o.coordinateOptions.horizontalScale = 2000; app.activeDocument.print(o);"), "horizontalScale must be from 1 to 1000"),
     ];
     let prefix = "Folder.userData; var o = new PrintOptions(), j = o.jobOptions;";
     for (case, part) in cases {

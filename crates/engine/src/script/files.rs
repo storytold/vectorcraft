@@ -108,6 +108,9 @@ pub const MAX_MASK_STEPS: usize = 1 << 24;
 
 pub(crate) const ACCESS_DENIED: &str = "Script file access denied";
 pub(crate) const TOO_LARGE: &str = "Script file exceeds 8 MiB";
+/// The largest document `app.open` reads, checked before the file is read.
+pub(crate) const MAX_OPEN_BYTES: u64 = 256 << 20;
+pub(crate) const OPEN_TOO_LARGE: &str = "Script document exceeds 256 MiB";
 pub(crate) const NOT_OPEN: &str = "Script file is not open";
 pub(crate) const UNDECODABLE: &str = "Script file cannot be decoded";
 pub(crate) const NOT_REGULAR: &str = "Script file is not a regular file";
@@ -475,7 +478,7 @@ impl Disk {
     /// the run began link to them, `linked`, but not the files its `File` objects hold open for writing.
     pub(crate) fn gate(&self, documents: Vec<String>, linked: crate::file_access::LinkedFiles) -> crate::file_access::ScriptGate {
         // A save, export or open of a `File` the script names reads and writes as its `File` would.
-        let documents = if self.exact { Vec::new() } else { documents };
+        let (documents, linked) = if self.exact { (Vec::new(), Default::default()) } else { (documents, linked) };
         let held = self.open.values().filter_map(|o| o.target.clone()).collect();
         crate::file_access::ScriptGate { read: self.scope.clone(), write: self.writes.clone(), documents, held, linked, also: None }
     }
@@ -723,8 +726,12 @@ impl Disk {
             Err(ScriptRead::Refused | ScriptRead::TooLarge) => return Err(ACCESS_DENIED),
             Err(ScriptRead::Failed(_)) => return Err(READ_FAILED),
         };
-        if !real.is_file() {
+        let meta = std::fs::metadata(&real).map_err(|_| READ_FAILED)?;
+        if !meta.is_file() {
             return Err(NOT_REGULAR);
+        }
+        if meta.len() > MAX_OPEN_BYTES {
+            return Err(OPEN_TOO_LARGE);
         }
         Ok(real)
     }
