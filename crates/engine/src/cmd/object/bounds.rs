@@ -45,7 +45,13 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Option<(
 /// `object.setBounds` measures them (Use Preview Bounds, `strokes`, `reference`, `proportional`),
 /// whatever anchors are direct-selected. The art keeps at least 1e-4 of its width and height.
 pub(crate) fn object_bounds_transform(s: &Session, p: &Value, id: NodeId) -> Result<Affine> {
-    match bounds_transform(s, p, vec![id], 1e-4, false)? {
+    object_bounds_transform_keeping(s, p, id, 1e-4)
+}
+
+/// [`object_bounds_transform`] with the art keeping at least `least` of its width and height
+/// (0: any scale the values ask for).
+pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId, least: f64) -> Result<Affine> {
+    match bounds_transform(s, p, vec![id], least, false)? {
         Bounds::Objects(_, xf) => Ok(xf),
         Bounds::Anchors(..) => Err(EngineError::Other("no bounds".into())),
     }
@@ -163,7 +169,7 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
         // smaller than that reach. Strokes and effects that scale shrink the reach with the art, so
         // the search then starts from the size wanted over the size as drawn.
         let seed = |s: f64, size: f64, now: f64| if s <= 0.0 && size > 0.0 && now > 1e-9 { size / now } else { s };
-        refit_drawn(measure, refi, [w, h], (seed(sx, w, v.width()), seed(sy, h, v.height())), [g.width() > 1e-9, g.height() > 1e-9])
+        refit_drawn(measure, refi, [w, h], (seed(sx, w, v.width()), seed(sy, h, v.height())), [g.width() > 1e-9, g.height() > 1e-9], None)
     } else {
         Spans::measure(d, &ids, &frame, strokes).refit(rp, refi, [w, h], (sx, sy, new_rp))
     };
@@ -187,23 +193,26 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
 /// scale that `free` marks false stays as it is. The search stops when both sizes are within 1e-9
 /// of the sizes wanted (of the largest of 1 and those sizes), when no scale moves, when `measure`
 /// finds no box, or after 16 steps, and returns the scales that came nearest. `None` when `measure`
-/// finds no box for `start`.
-fn refit_drawn(
+/// finds no box for `start`. Each stopping tolerance in `tolerances`, when given, is capped at
+/// the default tolerance.
+pub(crate) fn refit_drawn(
     measure: impl Fn(f64, f64) -> Option<Rect>,
     refi: usize,
     size: [f64; 2],
     start: (f64, f64),
     free: [bool; 2],
+    tolerances: Option<[f64; 2]>,
 ) -> Option<(f64, f64, Point)> {
     let [w, h] = size;
     let tolerance = 1e-9 * w.max(h).max(1.0);
+    let tolerances = tolerances.unwrap_or([tolerance; 2]).map(|t| t.min(tolerance));
     let miss = |b: Rect| (b.width() - w).abs() + (b.height() - h).abs();
     let (mut sx, mut sy) = start;
     let mut b = measure(sx, sy)?;
     let mut best = (sx, sy, b);
     for _ in 0..16 {
         let f = [b.width() - w, b.height() - h];
-        if f[0].abs() <= tolerance && f[1].abs() <= tolerance {
+        if f[0].abs() <= tolerances[0] && f[1].abs() <= tolerances[1] {
             break;
         }
         // How the width and the height change with the x scale (`a`) and the y scale (`c`).
