@@ -642,7 +642,8 @@ Paint values (`fill`, `stroke`) accept `"#rrggbb"`, `"none"`, `[r,g,b]` (0..1), 
 or a full `paint.setFill` params object (`{"gradient": …}`, `{"swatch": "name"}`).
 A color read this way (a fill or stroke color, a swatch's, an artboard's or new type's color, and the other colors
 commands read in these forms) that is given as a hex color with an alpha part (`#rrggbbaa` or `#rgba`, with or without
-the `#`) is an error and changes nothing, as VectorCraft's own rule. The `color` of Drop Shadow, Inner Glow, Outer Glow
+the `#`) is an error and changes nothing, as VectorCraft's own rule. So is a color with a component too large to store
+as a 32-bit float, such as `{"c": 1e300, "m": 0, "y": 0, "k": 0}`. The `color` of Drop Shadow, Inner Glow, Outer Glow
 and Shift to Color is read differently and takes `#rrggbbaa`, as described below.
 For `draw_shape` and `draw_path`, omitted paint fields inherit the current [new-art appearance](#new-art). Both
 also style the new object in the same call: `dash` (lengths, or null for solid), `cap`
@@ -821,7 +822,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `pathfinder` | `{operation, ids?}` | `unite`, `minusFront`, `intersect`, `exclude`, `divide`, `trim`, `merge`, `crop`, `outline`, `minusBack`. For a live version, apply the `pathfinder.*` effect to a group (`effect.apply` groups several loose selected objects first). In remote desktop mode, `run_command` and `invoke_menu` can both call `pathfinder.repeat` with `{}`. Successful panel operations, direct `object.pathfinder.*` commands, and `command.batch` steps (including Actions panel playback) set its history. Repeat applies it to the current selection using current Pathfinder Options. Trap, compound-shape edits, live effects and `action.batch` do not set history. With no history it returns "no Pathfinder operation applied yet". |
 | `transform` | `{ids?, dx?, dy?, rotate?, scale?, scaleX?, scaleY?, reflect?, shear?, origin?, copy?}` | Runs move, rotate, scale, reflect, shear in that order. `rotate` is in degrees counter-clockwise; a positive `shear` moves the top to the right. With `copy`, the first step duplicates. A `scale`, `reflect` or `shear` that its command would refuse returns that error before any step runs; nothing changes and no undo step is recorded. The same holds for a step that is neither a number nor null, a `reflect` that is not a string, a `copy` that is not true or false, and an `origin` that is not two numbers. A null `rotate`, `scale`, `scaleX`, `scaleY`, `shear`, `reflect`, `copy` or `origin` is left out; a null `dx` or `dy` counts as 0, so it still runs the move. |
 | `create_graph` | `{type?, x, y, width, height, csv? \| series?, categories?, rows?}` | The nine Illustrator graph types: column, stacked column, bar, stacked bar, line, area, scatter, pie and radar. An empty CSV cell or a `null` in `rows` is a blank value; a number in straight quotes is a label. Edit later with `graph.setData` / `graph.setType` via `run_command`. `graph.column {design, columnType: vertical\|uniform\|repeating\|sliding, each, fractions: chop\|scale}` draws the columns or bars of the series picked with Group Selection (or `seriesIndexes`, or all of them) with a graph design saved by `graph.design`; with no `design` it returns the series' current design and options. Type in the design that holds a `%` followed by two digits shows each column's value, with at least the first digit's places before the decimal point and the second digit's places after it. |
-| `text_wrap` | `{ids?, offset?, invert?, release?}` | Area type below the objects (same layer) flows around them. `offset` is in points, from -1000 to 1000 (default 6). An offset outside that range or not a number, or an `invert` or `release` that is not true or false, is an error and changes nothing; `object.textWrap.make` and `object.textWrap.options` refuse the same values. |
+| `text_wrap` | `{ids?, offset?, invert?, release?}` | Area type below the objects (same layer) flows around them. A type object in `ids` with another of them above it in its layer is the text to wrap, not a wrap object, so the objects and the type can be selected together. The reply has a `warning` when no area type lies below any of the wrap objects. `offset` is in points, from -1000 to 1000 (default 6). An offset outside that range or not a number, or an `invert` or `release` that is not true or false, is an error and changes nothing; `object.textWrap.make` and `object.textWrap.options` refuse the same values. |
 | `undo` / `redo` | `{}` | Many calls that change nothing record no undo step, for example `object.align` with nothing to move, `object.move` by 0 without `copy`, `path.moveAnchors` by 0, `layer.setProps` with every row already as given and `object.showAll` with nothing hidden. `undo` (`edit.undo`) after such a call undoes the step before it. Settings that change without an undo step stay as they are when `undo` or `redo` brings back a step that did not change them: the perspective grid's view options and active plane, the grid preferences (`gridlineEvery`, `gridSubdivisions`), the export settings (`assets.settings.set`), and the current brush and symbol. A step that changed one of them, such as a perspective grid preset that shows the grid, takes that change back. The point Automatic Plane Positioning holds comes back with the step, and is let go when the active plane kept is another one. `inspect_document` lists the undo steps as `history`. `run_command` with `edit.clearHistory` removes every undo and redo step of the active document and returns `{cleared}`, the number of steps removed; the document stays as it is, and the command records no undo step. `run_command` with `edit.newDocumentFromState` and `{index?, created?}` makes a new document holding the art as it was at that state and makes it the active document, and returns `{index, title}`. `index` is a row of the History panel, with 0 the oldest state kept, and an omitted or null `index` uses the current state. An `index` that names no state fails with `no history state N`, one that is not a whole number with `` `index` must be a whole number ``, and either changes nothing. `created` is File Info's created date in Unix seconds or null, and defaults to now. The new document takes the next `Untitled-N` name, is marked unsaved, has nothing selected and has no steps to undo or redo. It is out of symbol, opacity-mask and pattern editing, and the art drawn in a pattern's tile is stored in the pattern, as `object.pattern.done` stores it. The source document and its steps stay as they are, except that typing or a drag in progress is first kept as a step. When a command keeps a drag whose preview Real-time Drawing off had not applied yet (`edit.undo`, `edit.redo`, `edit.clearHistory`, `edit.newDocumentFromState` and the other commands that end a drag first), and applying that preview gives a warning, the command's result carries it as `previewWarning`, and as `warning` too when the command gives no warning of its own; the app's status bar shows `warning`. Any other command that changes the document during a tool's drag, from `run_command`, a panel or a menu, records its own undo step before the drag's. The command acts on the document without the drag's preview, and the drag then continues from the command's result: with Real-time Drawing on, the drag's preview is applied again at once, and with it off, the release applies it as before. The release records the drag's step after the command's, `undo` takes back the drag first and the command next, and Escape cancels only the drag. The drag acts on the objects it started with, so a selection the command makes (`select.all`, `edit.duplicate`) does not change what the drag moves, and the drag's release and Escape set the selection as they do without the command (with Real-time Drawing on, so does each move of the drag); a command that records no undo step, such as `select.none`, adds no step. When the command deletes or changes the art being dragged, the drag continues with the art the command left, and a drag left with nothing to change records no step. A warning or an error from the drag's preview applied again after the command is in the command's result as `previewWarning`. Typing in progress is kept as a step of its own before the command. Two cases run the command inside the drag, which then keeps the command's edit as part of its own step: a press of the Quick Pen (an edit to its path ends the path), and `object.transform` with `copy` during an Alt-drag, which copies the art as the drag's move left it. A command run while a dialog's or a panel's preview is open runs inside that preview. While the Type tool edits type, `undo` and `redo` put its caret, with no characters selected, at the end of the text the step changed: after the text it puts back or retypes, or where the text it takes out was. A step that changes no characters, such as a formatting change, leaves the caret and the selection where they are. |
 
 For example, create editable Japanese area type with the engine's vertical writing mode:
@@ -985,6 +986,8 @@ Cmd+Alt+/ runs `appearance.addStroke` (`press_key {key: "/", mods: {cmd: true, a
 `item` to edit one of them; `run_command appearance.setActiveItem {"index": n}` makes that row the target of later
 calls that omit `item` (as clicking the row in the Appearance panel does) until the selection changes; the proxy of
 its kind (`paint.proxies`) and the Gradient tool's annotator then show that row.
+An `appearance.setActiveItem` call made outside a drag's preview keeps its selected row, including an explicit
+`index: null`, when the preview is replaced or canceled.
 `inspect_document` reports it as `paint.appearanceItem`. `paint.setFill` and `paint.setStroke` also take `opacity`
 (0 to 100, a percentage as in `transparency.set`), which sets the opacity of the fill or stroke row they paint, with
 or without a new paint, as one undo step. An opacity that no target takes is an error and also leaves the paint
@@ -2231,9 +2234,10 @@ in a replayed journal or action too, and nothing changes.
 
 The `color` of Drop Shadow, Inner Glow, Outer Glow and Shift to Color must be one the effect can read: a hex color
 (`#rrggbb`, `#rgb` or `#rrggbbaa`, with or without the `#`), `black`, `white`, `red`, `green` or `blue`, `[r, g, b]`
-(three numbers, each read on a 0 to 1 scale), or a color object (`{"model": "rgb", "r": 1, "g": 0, "b": 0}`).
-`effect.apply` and `effect.setParams` refuse any other value themselves (where the parameter check runs first, a number
-or a boolean is refused as not a string), so the app's effect dialogs and Appearance panel, a step of
+(three numbers, each read on a 0 to 1 scale), or a color object (`{"model": "rgb", "r": 1, "g": 0, "b": 0}`), with no
+number too large to store as a 32-bit float (`[1e300, 0, 0]` is refused). `effect.apply` and `effect.setParams`
+refuse any other value themselves (where the parameter check runs first, a number or a boolean is refused as not a
+string), so the app's effect dialogs and Appearance panel, a step of
 `command.batch` and a replayed journal get the same error, and the document and its undo history stay as they were:
 
 ```json
@@ -2745,9 +2749,11 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   while 4,096 other `[` are open, assign a property in brackets whose name is a string literal of more than 256
   characters, assign properties of more than 1,000 different names on members (`o.d = …`, `o['d'] = …`), or
   assign or declare `Folder`; a variable whose name a member assignment writes counts as one that may hold a File
-  object; a document's `exportVariables` counts too; the same objects left out are not counted for the File-only
-  functions `open`, `read`, `readch`, `readln`, `write`, `writeln`, `copy`, `createAlias`, `openDlg` and `saveDlg`,
-  which a Folder object does not have), `filesOpened` (files opened in other apps), `network`,
+  object; the same objects left out are not counted for the File-only functions `open`, `read`, `readch`,
+  `readln`, `write`, `writeln`, `copy`, `createAlias`, `openDlg` and `saveDlg`, which a Folder object does not
+  have; a document's `saveAs`, `exportFile` or `exportVariables` counts too, and so does `SaveOptions.SAVECHANGES`
+  wherever the script reads it, since `close` given it saves the document to its file), `filesOpened` (files opened
+  in other apps), `network`,
   `nativeCode`, `otherApps` (messages to other apps), `environment` (environment variables), `unseenCode` (`eval`,
   `new Function` and `$.evalFile`) and `preferences` (the reference app's preferences changed).
 - `problems` lists what would stop the script loading as written (strings, comments, regular expressions,
@@ -3170,6 +3176,92 @@ through `$`:
   `vc.run`, also inside `command.batch` or an action), with the clipboard still holding what the Copy or Cut put
   there and not what a `clipboard.import…` command put there since, has `copied: true` in its report, and the desktop
   app then offers the clipboard to other apps as Edit › Copy does.
+- `Document.saveAs(file, options?)` runs `file.saveAs`, and the document then has the new file.
+  When the format is selected by a `.vctemplate` path, `saveAs` writes a template copy and leaves the document's
+  file and saved state unchanged.
+  `Document.exportFile(file, exportType, options?)` runs `document.export` and leaves the document's file as it is.
+  `app.open(file, documentColorSpace?, options?)` runs `document.open` and gives the new `Document`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Document/, https://ai-scripting.docsforadobe.dev/jsobjref/Application/).
+  `file` is a `File`. `new IllustratorSaveOptions()`, `new EPSSaveOptions()` and `new PDFSaveOptions()` pick the
+  format (https://ai-scripting.docsforadobe.dev/jsobjref/IllustratorSaveOptions/,
+  https://ai-scripting.docsforadobe.dev/jsobjref/EPSSaveOptions/, https://ai-scripting.docsforadobe.dev/jsobjref/PDFSaveOptions/);
+  without options the path's extension picks it. Without options, `saveAs` to a `.ai`, `.eps` or `.pdf` path and
+  `exportFile` as `PNG24`, `JPEG` or `SVG` use the defaults a new options object of that class holds. `saveAs` maps `compressed`, `pdfCompatible`, `embedICCProfile` and
+  `compatibility` (`ILLUSTRATOR17` and `ILLUSTRATOR19`), `saveMultipleArtboards` and `artboardRange` of `.ai`;
+  `cmykPostScript`, `includeDocumentThumbnails`, `postScript`, `preview`, `overprint`, `compatibility`,
+  `saveMultipleArtboards` and `artboardRange` of EPS; and `pDFPreset`, `compatibility` (`ACROBAT4` to
+  `ACROBAT8` as PDF 1.3 to 1.7), `artboardRange`, `preserveEditability`, `acrobatLayers` and `compressArt` of PDF.
+  As the `.ai` and EPS help pages say, `artboardRange` is used only with `saveMultipleArtboards` true, and an
+  empty range means every artboard. `Document.fullName` is a `File` for the document's file, `Document.saved` is
+  true when the document has no unsaved changes and can be set, and `Document.close(saveOptions?)` closes the
+  document with the given `SaveOptions` (https://ai-scripting.docsforadobe.dev/jsobjref/Document/).
+  `exportType` is an `ExportType`: `PNG24`, `JPEG` and `SVG` take `new ExportOptionsPNG24()`, `new ExportOptionsJPEG()`
+  and `new ExportOptionsSVG()` (https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsPNG24/,
+  https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsJPEG/, https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsSVG/),
+  with `antiAliasing`, `artBoardClipping`, `horizontalScale` and `verticalScale` (the same value, from 1 to
+  776.19; 100 writes one pixel per point whatever the raster effects resolution), `transparency` (PNG24), `qualitySetting` (0 to 100) and `optimization` (JPEG), and
+  `coordinatePrecision` (1 to 7), `embedRasterImages`, `compressed`, `preserveEditability` and
+  `includeVariablesAndDatasets` (SVG); `PNG8`, `GIF` and `TIFF` take no options. `app.open`'s
+  `options` is a `PDFFileOptions` record (https://ai-scripting.docsforadobe.dev/jsobjref/PDFFileOptions/) with
+  `pageToOpen` and `pDFCropToBox`. These options require PDF content, including PDF-compatible `.ai` and `.ait` files.
+  `app.open` rejects a file over 128 MiB before reading it.
+  Optional arguments to `saveAs`, `exportFile`, `app.open` and `close` use defaults when omitted or `undefined`;
+  explicit `null` throws a type error. `app.userInteractionLevel` is `UserInteractionLevel.DISPLAYALERTS` at the start of
+  each run. The enumerations `ExportType`, `Compatibility`, `PDFCompatibility`, `PDFBoxType`, `EPSPreview`,
+  `EPSPostScriptLevelEnum`, `PDFOverprint`, `SaveOptions` and `UserInteractionLevel` hold strings such as
+  `"ExportType.PNG24"`. The enumerations of the options that keep their defaults (`OutputFlattening`,
+  `CompressionQuality`, `ColorConversion`, `ColorDestination`, `ColorProfile`, `DownsampleMethod`,
+  `MonochromeCompression`, `PageMarksTypes`, `PDFChangesAllowedEnum`, `PDFPrintAllowedEnum`, `PDFTrimMarkWeight`,
+  `PDFXStandard`, `SVGCSSPropertyLocation`, `SVGDocumentEncoding`, `SVGDTDVersion`, `SVGFontSubsetting` and
+  `SVGFontType`) are defined too: the default member is accepted, and another member throws as not available yet. A
+  path whose real file name is not valid UTF-8 throws `Script file path is not valid UTF-8` before anything is written
+  or opened.
+  VectorCraft's own rules: each path is checked as a `File` opened for reading or writing is checked, before the
+  command runs. A path outside the script's folders throws `Script file access denied`, also when it is an open
+  document's file, a link that leads outside them, or the settings folder; a read-only file throws `Script file is
+  read-only`; a file a `File` object holds open for writing throws `Script file is open for writing` on `saveAs`
+  and `exportFile`, and `Script file access denied` when a command would write it besides the file named; and the
+  files a command reads or writes besides the one named, such as an SVG's linked files, are
+  read and written only where the script's folders allow. `userInteractionLevel` does not change what a command
+  does or where it may read and write, since a command a script runs never shows a dialog. `exportFile` adds the
+  format's extension unless the name already ends with it (`.jpg` or `.jpeg`, `.tif` or `.tiff`, `.svgz` with
+  `compressed`), and writes one file: the active artboard with `artBoardClipping`, otherwise the bounds of the
+  visible art. An SVG with `embedRasterImages` false also writes the document's embedded images beside it, and
+  when the script's folders refuse one of those files, none of them is written; a write that fails once the
+  first file is in place leaves the files written before it. A listed option that is not mapped is accepted at its help page's default, and any other value throws
+  an error that says it is not available yet, as do `ExportType.FLASH` and `ExportType.AutoCAD`. A property the help
+  pages do not list throws an error that names it (`PDFFileOptions` also accepts its read-only `typename` and
+  `parent`), and an `undefined` one is left out. With `pDFPreset` named, a `PDFSaveOptions` option still at a new object's default
+  keeps the preset's value. A `pDFPreset` in square brackets, such as `[Smallest File Size]`, names the built-in
+  preset of the name inside them; the default preset's name in brackets names VectorCraft Default, and
+  `[PDF/X-4:2008]` names PDF/X-4:2010. Any other name throws `unknown PDF preset`. `artboardRange` takes
+  a whole number from 1 as well as a string, read as `String(number)` reads it; any other number throws. With `saveMultipleArtboards` true, a `.ai` range
+  (every artboard when it is empty) goes to `file.saveAs`'s `separateArtboards`, which also writes each of its
+  artboards to `<name>-<artboard name>.ai`, and an EPS range goes to `useArtboards`, which writes
+  `<name>_<artboard name>.eps` for each of two or more artboards beside the file at the path, and for one artboard
+  writes only the file at the path, holding that artboard. Without `saveMultipleArtboards`, a `.ai` or EPS
+  `artboardRange` is not checked against the document's artboards, but one that is not written as a range of
+  artboard numbers (such as `abc` or `0-`) throws. `Document.path` is a `Folder` for the folder of the document's
+  file. A document that has no file has a `fullName` of a `File` for its name in `Folder.current` and a `path` of
+  `""`. `fullName` and `path` of a document whose file the automation read roots do not allow throw
+  `Script file access denied`. Changing `saved` runs `document.setSaved`: `true` records the document as saved
+  without saving it, so `close()` then closes it, and `false` records it as having unsaved changes; neither adds an
+  undo step. Assigning its current value runs no command and adds no journal entry.
+  With unsaved changes, `close` closes without them with `SaveOptions.DONOTSAVECHANGES`;
+  `SaveOptions.SAVECHANGES` first saves them to the document's file with `file.saveAs`, in the format the document
+  was last saved in and after the same write-access check of the path as `saveAs`, and throws an error
+  and leaves the document open when the document has no file (a converted or recovered document included) or when
+  the save would omit artboards. These refusals occur before writing any files. An SVG or SVGZ save of several
+  artboards requires Preserve Editing Capabilities to close with `SaveOptions.SAVECHANGES`. A PDF last saved with
+  `useArtboards: false` omits artboards; a native file saved with `separateArtboards` and a `.ai` or `.ait` file other
+  than a version 7 `.ai` file keep every artboard whatever their range names. An SVG file saved with Preserve
+  Editing Capabilities carries the native document with every artboard, so `close(SaveOptions.SAVECHANGES)` does not
+  refuse it for omitted artboards. The SVG drawing still shows one artboard, or the art bounds with
+  `useArtboards: false`, and the SVG save still refuses a range that selects several artboards.
+  `SaveOptions.PROMPTTOSAVECHANGES`, the default, throws an error and leaves the document open, since a script cannot
+  show the prompt. A bad value throws an error before anything is written. The warnings of the save or export that
+  `saveAs`, `exportFile`, `app.open` and `close` run go to the console, each after the method's name
+  (`saveAs: …`).
 - `Document.pathItems` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItems/) lists the document's paths in the
   order of `pageItems`, paths inside groups and compound paths included, with `length`, `[i]`, `index(key)`,
   `getByName(name)`, `removeAll()`, `add()` (a path with no points, from `path.create`, painted as new art; when new
@@ -10616,7 +10708,9 @@ document. With no document open they fail with "no document open". `document.act
 the current one. `document.move {from?, to}` reorders open documents the way dragging a document tab along the tab strip
 does: `from` defaults to the current document, `to` is the destination index, documents between them shift by one, the
 current document stays current, and each document keeps its own view (#5663). It is an engine command, so headless and
-remote `command_list` both list it. `file.close {index}` on a document other than the current one leaves the current
+remote `command_list` both list it. `document.setSaved {index?, saved}` records a document as saved (`true`) or as
+having unsaved changes (`false`) without saving it and without an undo step; a script's `Document.saved = value` runs
+it. `file.close {index}` on a document other than the current one leaves the current
 document current, and its tool keeps its state; closing the current document makes the document in the next tab
 current, or the one before it when it was the last tab. In the desktop app a modified document comes to the front first,
 to ask whether to save it.
@@ -16926,8 +17020,9 @@ Commands:
   drawn, and the path's fills stay on it, below its dashes (a path without fills goes). A compound path's dashes are
   plain paths with its appearance. Paths without a dashed stroke stay as they are, and it is an error if none has one.
   The dashes are selected; more than 100,000 (or a pattern too fine to draw) is refused. → `{ids, dashes}`.
-- `addon.pathtools.bridge {radius?, gap?, reach?, keepOriginals?, ids?}` joins circles (`ids`, default: the selection;
-  paths whose outline is a circle, not hidden or locked) into metaball (aka meatball) shapes, as one undo step (Object ›
+- `addon.pathtools.bridge {radius?, gap?, reach?, keepOriginals?, ids?}` joins circles (`ids`, default: the selection,
+  with a group other than a clipping group giving the objects inside it at any depth, which must all be circles; paths
+  whose outline is a circle, not hidden or locked) into metaball (aka meatball) shapes, as one undo step (Object ›
   Plug-ins › Path Precision Tools › Smooth Bridge…). Two circles become one closed outline that goes around each circle
   on its side away from the other and along two concave arcs, one on each side of the line through the centers, each
   touching both circles from outside, so every anchor is smooth. `radius` is the arcs' radius as a percentage of the
@@ -16936,12 +17031,19 @@ Commands:
   circle of the smaller circle's size about the arc's center. For equal circles that gap apart, that center is where a
   third circle the gap from both would sit, as in a triangular grid, so the channels around an empty place in such a
   grid are one width; in a square grid they are not. Giving both `radius` and `gap` is an error. Overlapping and
-  touching circles are joined at every radius. One circle inside the other is an error, and so are circles too far apart
+  touching circles are joined at every radius. An object that is not a circle is an error that says why: an ellipse whose
+  width and height differ, a compound path, an object that is hidden or locked, or another object. More than 2,000
+  objects (with each group other than a clipping group counted as the objects inside it, and a clipping group as one
+  object, which is not a circle) are refused as more than 2,000 circles before any of them is
+  checked, so that error does not say which object is not a circle. One circle inside the
+  other is an error, and so are circles too far apart
   for the radius or gap: the arcs would not reach both circles, or would cross before they do. The error suggests a
   larger radius or gap only when the largest (1,000% or 1,000 pt) would bridge the circles. The outline replaces the two
   circles, painted as the upper one (a plain path), unless `keepOriginals` is true: then it goes directly above the
   upper circle, painted as it, and the circles stay. The outline is selected. Two circles are bridged however far apart
-  their outlines are; `reach` does not apply to them.
+  their outlines are; `reach` does not apply to them. When outlines replace circles (with any number of circles), a group
+  or compound path that the circles leave with nothing in it is removed, and so is each group above it left empty in
+  turn; layers stay.
   With three or more circles, every two whose outlines are at most `reach` apart (0 to 10,000 pt, 10 by default;
   overlapping ones included) are bridged the same way, and the bridges that connect are united into one shape each,
   which can have holes where bridges enclose space; holes smaller than 1% of the smallest circle's area are filled. A
@@ -16953,7 +17055,8 @@ Commands:
   only when the largest would bridge a pair of them under these rules), when no two circles are within reach, and above 2,000 circles or 8,000 bridges. → `{ids, alone}`:
   the shapes and the circles left as they are, with `id` as well for two circles. Smooth Bridge… opens a dialog
   (`ui.menuDialog {command}`, kind `smoothBridge`) with Constant Gap (a Gap field in place of the Radius field in
-  percent), Reach (unavailable with two circles selected), Keep Originals and Preview.
+  percent), Reach (unavailable when the selection, a selected group's objects counted, holds two objects), Keep Originals
+  and Preview.
 - `addon.pathtools.tangentCircle {ids?, radius?, circle?}` draws the circles that touch two paths or compound paths
   and have `radius` (0.01 to 1,000,000 pt, needed with two), or that touch three (which set the radius themselves, so
   `radius` is then an error), as one undo step (Object › Plug-ins › Path Precision Tools › Tangent Circle…). `ids`
@@ -17539,6 +17642,31 @@ The status bar says what was selected and what was left out, e.g. "Selected 9 mi
 locked". Select by Link Status… lists every image and placed document with its name, status and format, searches by
 name and filters by status (Show), chooses rows with checkboxes (All / None act on the rows shown), and on Select
 selects the rows chosen, zooming to them when Zoom to Selection is on (the default).
+
+`addon.select.editPointsOnly {segmentEnds?}` (Edit Points Only…) narrows the selection to paths and their selected
+anchor points. A path with selected anchor points keeps them.
+A path with selected segments drops the segments and keeps its other selected anchor points; the points at the ends of
+the segments leave the selection unless `segmentEnds` is `true` (default `false`), which keeps them as selected anchor
+points. A path selected whole stays selected whole and still receives object transforms, including stroke and effect
+scaling when enabled. A group or compound path selected whole is replaced by the paths
+inside it, each selected whole unless it has an explicit anchor pick. Explicit anchor picks take precedence regardless
+of selection order. The command leaves out hidden and locked paths, a Shaper Group's original shapes and, while
+guides are locked, paths made into guides. Type,
+images, symbols, meshes and other objects without anchor points, and ruler guides, leave the selection. The command
+does not add an undo step. It returns `{changed, count, points}`: `changed` is `false` when the
+selection already held only anchor points, `count` is the number of paths left selected and `points` the number of
+anchor points selected on them. Nothing selected, no anchor point left to keep ("no anchor points are selected"), or a
+`segmentEnds` that is not `true` or `false` (including `null`) is an error, and the selection is left as it was.
+
+```json
+{"name":"run_command","arguments":{"command":"addon.select.editPointsOnly","params":{"segmentEnds":false}}}
+```
+
+In the desktop app, Object › Plug-ins › Selection Tools › Edit Points Only… opens a dialog with Keep Ends of Selected
+Segments (off). With Preview on, the canvas shows the narrowed selection; OK keeps it and Cancel puts the selection
+back.
+After a failed preview, a successful preview or OK clears the dialog's error only if that error is still the current
+status message. Messages from other commands stay displayed.
 
 ### Vector Halftone (live)
 
