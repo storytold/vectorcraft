@@ -191,6 +191,7 @@ mod script_include;
 mod script_io;
 mod script_modules;
 mod script_run;
+mod script_save_open;
 mod script_scriptui;
 mod script_styles;
 mod script_tags;
