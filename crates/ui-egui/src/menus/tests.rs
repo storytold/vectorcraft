@@ -1784,6 +1784,7 @@ fn trim_view_greys_out_show_guides_and_show_grid() {
     }
     app.run("view.guides", json!({})).unwrap();
     assert!(!app.ui.view.guides);
+}
 
 #[test]
 fn cloud_commands_refuse_without_a_service() {
