@@ -168,16 +168,23 @@ try:
         wait(lambda: object_count()==count, f"{path.name} should contain {count} rectangles")
         print(path.name,path.stat().st_size,digest(path),"objects:",count,flush=True)
     engine("file.new",width=700,height=500)
+    engine("shape.rectangle",x=240,y=170,width=120,height=80)
+    engine("select.none")
+    for _ in range(3):
+        engine("view.zoomIn")
     engine("tool.select",tool="selection")
-    call("ui.key",key="h")
+    user=ctypes.WinDLL("user32",use_last_error=True)
+    user.keybd_event(0x48,0,0,0)
+    time.sleep(.08)
+    user.keybd_event(0x48,0,2,0)
     wait(lambda: state()["tool"]=="hand","H failed to select Hand")
     time.sleep(.6)
     # Send a real Windows mouse drag in the dedicated runner desktop; the drawing host reads
     # native cursor location between egui frames while its Hand gesture is held.
     view=state()
     x,y,w,h=view["canvasRect"]
-    print("Native Hand drag in canvas",view["canvasRect"],"of window",view["window"],flush=True)
-    user=ctypes.WinDLL("user32",use_last_error=True)
+    print("Native Hand drag with tool",view["tool"],"in canvas",view["canvasRect"],"of window",view["window"],flush=True)
+    assert view["tool"]=="hand",view["tool"]
     hwnd=user.GetForegroundWindow()
     owner=wintypes.DWORD()
     user.GetWindowThreadProcessId(hwnd,ctypes.byref(owner))
