@@ -806,6 +806,26 @@ fn trace_stop_rolls_back_long_work() {
 }
 
 #[test]
+fn trace_stop_rolls_back_a_handed_in_trace() {
+    let base = folder("stop-hand-off");
+    let (mut s, image) = session(&base, false);
+    let before = top(&s);
+    let p = json!({"id": image.0});
+    let run = cmd::TraceRun::prepare(&s, "imageTrace.make", &p).unwrap();
+    run.run(&|_, _| true).unwrap().hand_in(&mut s);
+    s.script_in_run = true;
+    let stop = s.script_interrupt();
+    stop.set();
+    let r = s.execute("imageTrace.make", &p);
+    stop.clear();
+    s.script_in_run = false;
+    assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+    assert_eq!(top(&s), before);
+    assert!(traces(&s).is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn image_trace_refuses_the_source_image_of_a_trace() {
     let base = folder("source");
     let (mut s, image) = session(&base, false);

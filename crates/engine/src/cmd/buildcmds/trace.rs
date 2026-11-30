@@ -1112,6 +1112,11 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     for (rgb, paint) in &library {
         by_color.entry(*rgb).or_insert(paint);
     }
+    // A stop asked for after the trace's last check, or while a handed-in trace is applied, does
+    // not commit the trace.
+    if stop.as_ref().is_some_and(|i| i.is_set()) {
+        return Err(EngineError::Cancelled);
+    }
     let id = s.edit(label, |d, sel| {
         let src = d.node(target).cloned().ok_or(EngineError::NoNode(target))?;
         let mut image = if is_trace_group(&src) {
