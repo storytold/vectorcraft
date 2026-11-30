@@ -129,18 +129,26 @@ class Jobs(unittest.TestCase):
         jobs = [{"name": "gate / test 1/5 (ubuntu-24.04)"}, {"name": "gate / build (${{ matrix.os }})"}, {"name": WARM}]
         self.assertEqual(clear.warm_job(jobs), jobs[2])
 
-    def test_a_rerun_of_this_job_alone_skips_a_leg_that_succeeded(self):
-        self.assertTrue(clear.not_in_attempt(ME, {1: earlier("success")}))
-        self.assertTrue(clear.not_in_attempt(ME, {1: earlier("success"), 2: [{"name": "cold cache clear"}]}))
-        self.assertTrue(clear.not_in_attempt(ME, {1: earlier("failure"), 2: [{"name": "cold cache clear"}], 3: earlier("success")}))
+    def test_a_rerun_of_failed_jobs_skips_a_leg_that_succeeded(self):
+        grace = clear.RERUN_GRACE_SECONDS
+        failed_shard = [{"name": "gate / test 3/6 (ubuntu-24.04)", "status": "in_progress"}]
+        self.assertTrue(clear.not_in_attempt(ME, {1: earlier("success")}, grace))
+        self.assertTrue(clear.not_in_attempt(ME + failed_shard, {1: earlier("success")}, grace))
+        self.assertTrue(clear.not_in_attempt(ME, {1: earlier("success"), 2: [{"name": "cold cache clear"}]}, grace))
+        self.assertTrue(clear.not_in_attempt(ME, {1: earlier("failure"), 2: [{"name": "cold cache clear"}], 3: earlier("success")}, grace))
+
+    def test_an_attempt_is_watched_for_the_grace_period_first(self):
+        self.assertFalse(clear.not_in_attempt(ME, {1: earlier("success")}, clear.RERUN_GRACE_SECONDS - 1))
 
     def test_a_leg_that_did_not_succeed_is_waited_for(self):
-        self.assertFalse(clear.not_in_attempt(ME, {1: earlier("cancelled")}))
-        self.assertFalse(clear.not_in_attempt(ME, {}))
-        self.assertFalse(clear.not_in_attempt(ME, {1: earlier("success"), 2: earlier("failure")}))
+        grace = clear.RERUN_GRACE_SECONDS
+        self.assertFalse(clear.not_in_attempt(ME, {1: earlier("cancelled")}, grace))
+        self.assertFalse(clear.not_in_attempt(ME, {}, grace))
+        self.assertFalse(clear.not_in_attempt(ME, {1: earlier("success"), 2: earlier("failure")}, grace))
 
     def test_a_rerun_of_all_jobs_is_waited_for(self):
-        self.assertFalse(clear.not_in_attempt(ME + [{"name": "cache prune", "status": "in_progress"}], {1: earlier("success")}))
+        select = [{"name": "gate / select legs", "status": "queued"}]
+        self.assertFalse(clear.not_in_attempt(ME + select, {1: earlier("success")}, clear.GIVE_UP_SECONDS))
 
     def test_a_failed_select_or_build_stops_the_wait(self):
         done = lambda n, c: {"name": n, "status": "completed", "conclusion": c}
