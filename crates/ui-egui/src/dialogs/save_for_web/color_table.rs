@@ -243,7 +243,7 @@ pub(crate) fn restore(table: &mut Value) {
     set_table(table, "customPalette", json!([]));
 }
 
-/// What the table shows of `table`: its locked, transparent and shifted colours. An entry that is
+/// What the table shows of `table`: its locked, transparent, shifted and web-shifted colors. An entry that is
 /// not a colour is skipped, and a colour written more than once in a list is listed once.
 pub(crate) fn marks(table: &Value) -> TableMarks {
     let colors = |key: &str| {
@@ -255,11 +255,13 @@ pub(crate) fn marks(table: &Value) -> TableMarks {
         }
         out
     };
-    let shifted = shifts(table).iter().filter_map(|(k, v)| Some((parse(k)?, parse(v.as_str()?)?))).collect();
-    // PLAN: TableMarks lacks `web_shifted` (ex.W9 request); the Web Shift/Unshift label needs it.
+    let shifted: Vec<([u8; 3], [u8; 3])> = shifts(table).iter().filter_map(|(k, v)| Some((parse(k)?, parse(v.as_str()?)?))).collect();
+    // A color shifted by hand is not web-shifted, as the engine reports it.
+    let web_shifted = colors("webShift").into_iter().filter(|c| !shifted.iter().any(|(from, to)| from == c && to != c)).collect();
     let mut marks = TableMarks::default();
     marks.locked = colors("locked");
     marks.transparent = colors("transparent");
     marks.shifted = shifted;
+    marks.web_shifted = Some(web_shifted);
     marks
 }
