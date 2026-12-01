@@ -590,10 +590,17 @@ fn more_settings_rows(ui: &mut egui::Ui, s: &mut DocSettings, lengths: LengthUni
 
 /// The columns More Settings shows: for a grid by column made with `file.new`'s `rows`, the columns
 /// those rows give the current number of artboards, as `file.new` lays them out; otherwise the
-/// stored count. At most one for each artboard.
+/// stored count, where a stored 0 shows the columns `file.new` lays out for the layout. At most
+/// one for each artboard.
 fn shown_columns(s: &DocSettings) -> u32 {
     let n = s.artboards.max(1);
-    if s.layout == ArtboardLayout::GridByColumn && s.rows > 0 { u32::try_from(s.grid_columns()).unwrap_or(n) } else { s.columns.max(1).min(n) }
+    if s.layout == ArtboardLayout::GridByColumn && s.rows > 0 {
+        u32::try_from(s.grid_columns()).unwrap_or(n)
+    } else if s.columns == 0 {
+        u32::try_from(s.grid_columns()).unwrap_or(n).clamp(1, n)
+    } else {
+        s.columns.min(n)
+    }
 }
 
 /// Chooses a layout in More Settings. Another layout replaces a preset's rows and keeps the column
@@ -1279,6 +1286,21 @@ mod tests {
         set_columns(&mut s, 2);
         assert_eq!((s.layout, s.columns, s.rows), (ArtboardLayout::GridByColumn, 2, 0));
         assert_eq!(s.grid_columns(), 2);
+    }
+
+    /// A stored column count of 0 shows the one row of all the artboards that `file.new` lays out, so
+    /// entering 1 is stored and the same count as the row changes nothing.
+    #[test]
+    fn a_column_count_without_rows_is_stored() {
+        let mut s = DocSettings { artboards: 4, layout: ArtboardLayout::GridByRow, columns: 0, rows: 0, ..DocSettings::default() };
+        assert_eq!(shown_columns(&s), u32::try_from(s.grid_columns()).unwrap_or(0));
+        set_columns(&mut s, 4);
+        assert_eq!((s.columns, s.rows), (0, 0), "4 is what the row shows");
+        set_columns(&mut s, 1);
+        assert_eq!((s.columns, s.rows), (1, 0));
+        assert_eq!(s.grid_columns(), 1);
+        let column = DocSettings { artboards: 4, layout: ArtboardLayout::Column, columns: 0, rows: 0, ..DocSettings::default() };
+        assert_eq!(shown_columns(&column), 1, "the Column layout is one column");
     }
 
     /// The preset keeps the artboard layout, spacing and columns More Settings set (#4893); an empty
