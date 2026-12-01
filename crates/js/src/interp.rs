@@ -3442,11 +3442,7 @@ impl Interp {
             state.pos += 1;
             let object = state.object;
             let Some(o) = object else { continue };
-            let visit = if self.options.e4x && self.is_xml(&Value::Object(o)) {
-                self.scope_has(o, &k)?
-            } else {
-                self.for_in_still_has(o, &k, skip)?
-            };
+            let visit = if self.options.e4x && self.is_xml(&Value::Object(o)) { self.scope_has(o, &k)? } else { self.for_in_still_has(o, &k, skip)? };
             if visit {
                 return self.push(Value::String(Str::from_rc(k)));
             }
