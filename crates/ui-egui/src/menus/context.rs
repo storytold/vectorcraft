@@ -118,6 +118,9 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
         if any(|k| matches!(k, NodeKind::Compound { .. })) {
             v.push(c("Release Compound Path", "object.compoundPath.release"));
         }
+        if vectorcraft_engine::can_create_outlines(&app.session) {
+            v.push(c("Create Outlines", "type.createOutlines"));
+        }
         // The paragraphs of the selected type, or those the Type tool's selection touches.
         if crate::panels::character::text_style(app).is_some() {
             v.push(sub("Bullets and Numbering", vec![c("Apply Bullets", "type.applyBullets"), c("Apply Numbers", "type.applyNumbers")]));
