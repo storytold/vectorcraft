@@ -101,6 +101,8 @@ fn dialog_lengths_show_in_the_general_unit() {
     window.type_text("10 mm");
     window.key(egui::Key::Tab, egui::Modifiers::NONE);
     confirm_dialog(&mut window.app());
+    // The Move dialog holds its OK, so it leaves the stack in the next frame.
+    window.frame();
     let square = {
         let app = window.app();
         let st = app.session.active().unwrap();

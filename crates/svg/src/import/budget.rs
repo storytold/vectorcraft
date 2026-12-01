@@ -6,8 +6,9 @@
 //! sheets and the `style` attribute give the element, so a long style on an element that `<use>`s
 //! copy, again and again in a chain, or that a style sheet rule gives to many elements, takes more
 //! memory than the file holds many times over. usvg stops past 1,000,000 elements, but only after
-//! it has made them and copied their styles. An SVG past [`MAX_SVG_ELEMENTS`] elements or
-//! [`MAX_COPIED_STYLES`] bytes of copied styles is refused here instead.
+//! it has made them and copied their styles. An SVG past [`max_elements`] elements (fewer than
+//! [`MAX_SVG_ELEMENTS`] when the machine's memory has room for fewer) or [`MAX_COPIED_STYLES`]
+//! bytes of copied styles is refused here instead.
 //!
 //! The copies are counted, never made: each element's count is worked out once and added up, so a
 //! `<use>` of an element costs one addition, however many elements its copy holds. References
@@ -42,6 +43,32 @@ use crate::{MAX_ELEMENT_DEPTH, SvgError};
 /// Most elements usvg may make of an SVG: [`MAX_NODES`], and below the 1,000,000 elements past
 /// which usvg stops (its count includes a root of its own).
 pub(crate) const MAX_SVG_ELEMENTS: usize = if MAX_NODES < 999_999 { MAX_NODES } else { 999_999 };
+
+/// Memory an element takes, about, from reading the SVG to drawing what is made of it (bytes): a
+/// 400,000-path SVG converted to PNG peaked at about 4.4 KB a path (#10165), with room to spare.
+const ELEMENT_BYTES: u64 = 8 << 10;
+
+/// Most elements usvg may make of an SVG on this machine: [`MAX_SVG_ELEMENTS`], fewer when the
+/// installed memory (or the process's cgroup limit) has room for fewer, so a large SVG is refused
+/// with an error instead of running out of memory.
+pub(crate) fn max_elements() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| elements_for(vectorcraft_render::installed_memory()))
+}
+
+/// [`max_elements`] with `memory` bytes installed (`None` or 0: not known).
+fn elements_for(memory: Option<u64>) -> u64 {
+    memory.filter(|&m| m > 0).map_or(MAX_SVG_ELEMENTS as u64, |m| (m / ELEMENT_BYTES).min(MAX_SVG_ELEMENTS as u64))
+}
+
+/// The error for an SVG past [`max_elements`]: naming the memory when that is what limits it.
+fn too_many_elements() -> SvgError {
+    let most = max_elements();
+    match vectorcraft_render::installed_memory() {
+        Some(memory) if most < MAX_SVG_ELEMENTS as u64 => SvgError::TooLargeForMemory(most as usize, memory >> 20),
+        _ => SvgError::TooLarge(MAX_SVG_ELEMENTS),
+    }
+}
 
 /// Most bytes of style values usvg may copy into the elements of an SVG and the SVG images it
 /// shows, all together: VectorCraft's own limit.
@@ -209,7 +236,9 @@ pub(crate) struct Cost {
 
 impl Cost {
     /// The most an SVG and the SVG images it shows may cost together.
-    pub(crate) const LIMITS: Cost = Cost { elements: MAX_SVG_ELEMENTS as u64, bytes: MAX_COPIED_STYLES, tests: MAX_SELECTOR_TESTS };
+    pub(crate) fn limits() -> Cost {
+        Cost { elements: max_elements(), bytes: MAX_COPIED_STYLES, tests: MAX_SELECTOR_TESTS }
+    }
 
     pub(crate) fn add(self, other: Cost) -> Cost {
         Cost {
@@ -408,7 +437,7 @@ pub(super) fn check(xml: &roxmltree::Document, left: Cost, depth: usize) -> Resu
 pub(super) fn check_spending(xml: &roxmltree::Document, left: Cost, depth: usize) -> (Result<Cost, SvgError>, u64) {
     let (result, tests) = measure_spending(xml, left, depth);
     let result = result.map_err(|past| match past {
-        Past::Elements => SvgError::TooLarge(MAX_SVG_ELEMENTS),
+        Past::Elements => too_many_elements(),
         Past::Bytes => SvgError::StylesTooLarge((MAX_COPIED_STYLES >> 20) as usize),
         Past::Tests => SvgError::StylesTooComplex,
         Past::Depth => SvgError::TooDeep(MAX_ELEMENT_DEPTH),
@@ -563,6 +592,19 @@ mod tests {
     }
 
     #[test]
+    fn less_memory_reads_fewer_elements_up_to_the_element_limit() {
+        let most = MAX_SVG_ELEMENTS as u64;
+        assert_eq!(elements_for(None), most, "unknown memory");
+        assert_eq!(elements_for(Some(0)), most, "unknown memory");
+        assert_eq!(elements_for(Some(1 << 40)), most, "plenty of memory");
+        // A 1 GiB container can't hold the 400,000 paths that took 1.77 GB (#10165).
+        let small = elements_for(Some(1 << 30));
+        assert!(small < 400_000, "{small}");
+        assert!(elements_for(Some(512 << 20)) < small);
+        assert!(max_elements() <= most);
+    }
+
+    #[test]
     fn style_sheet_rules_count_where_they_match() {
         let groups = "<g class='a'/>".repeat(4);
         // `g` matches the four groups (16 + 3 each), `.b` none, `svg` the root (16 + 4); the
@@ -614,7 +656,7 @@ mod tests {
         let xml = roxmltree::Document::parse(&deep).unwrap();
         assert_eq!(measure(&xml, NO_LIMITS, MAX_ELEMENT_DEPTH).err(), Some(Past::Depth));
         assert!(super::super::depth::height(&xml, MAX_ELEMENT_DEPTH).is_none());
-        assert!(matches!(check(&xml, Cost::LIMITS, MAX_ELEMENT_DEPTH), Err(SvgError::TooDeep(_))));
+        assert!(matches!(check(&xml, Cost::limits(), MAX_ELEMENT_DEPTH), Err(SvgError::TooDeep(_))));
         for text in [chain(5, ""), svg("<g><g><use href='#r'/></g></g><rect id='r'/>")] {
             let xml = roxmltree::Document::parse(&text).unwrap();
             let height = super::super::depth::height(&xml, usize::MAX).unwrap_or(0);
@@ -674,7 +716,7 @@ mod tests {
     fn a_selector_that_never_matches_stops_at_the_test_limit() {
         let never = nested(60, &format!(".missing{} {{fill:red}}", " g".repeat(20)));
         let xml = roxmltree::Document::parse(&never).unwrap();
-        assert_eq!(measure(&xml, Cost::LIMITS, usize::MAX).err(), Some(Past::Tests));
+        assert_eq!(measure(&xml, Cost::limits(), usize::MAX).err(), Some(Past::Tests));
         let before = super::super::css::selector_tests();
         let err = super::super::import(&never, &crate::ImportOptions::default(), MAX_NODES).err();
         assert!(matches!(err, Some(SvgError::StylesTooComplex)), "{err:?}");
