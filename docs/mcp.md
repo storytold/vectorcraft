@@ -3032,14 +3032,21 @@ through `$`:
   copy the same way; without one, the copy stays where `edit.duplicate` puts it. The relative object is a page item or a layer of the same
   document; `ElementPlacement.INSIDE` and `PLACEATBEGINNING` (the default) put the object on top of a layer's or a
   group's contents, `PLACEATEND` under them, `PLACEBEFORE` directly above the relative object and `PLACEAFTER`
-  directly below it. An object of another document throws `Cross-document placement is not available`, and when
+  directly below it. The clipping path of a clip group or clipping layer stays at its bottom: `PLACEATEND` puts the
+  object directly above the clipping path, and `PLACEAFTER` with the clipping path as the relative object throws
+  `an object cannot go below a clipping mask` and moves or copies nothing (VectorCraft's own rule). The one exception
+  is `mask.move(mask, ElementPlacement.PLACEAFTER)` on the clipping path itself, which succeeds and leaves the
+  document unchanged; `mask.duplicate(mask, ElementPlacement.PLACEAFTER)` still throws. An object of
+  another document throws `Cross-document placement is not available`, and when
   `node.move` refuses the place of a copy, `duplicate` throws that error and leaves the documents, the selection and
   the undo history as they were before the call. `move` on an object that is hidden or locked, inside a hidden or
   locked layer or group, or on a locked artboard throws `Cannot move` and moves nothing. `duplicate` on such an
   object, with or without a relative object, throws `Cannot duplicate` and makes no copy. Assigning `hidden`,
   `locked`, `opacity`, `blendingMode`, `position`, `left`, `top`, `width` or `height` to an object in a hidden or locked layer or on a locked artboard
   throws `Cannot edit` and changes nothing, even when the value is the one the object has, and `zOrder()` on such
-  an object throws `Cannot edit` too. The one exception is `opacity` or `blendingMode` given the value the object already has, which
+  an object throws `Cannot edit` too. `zOrder()` that would leave the object where it is runs no command: bringing
+  forward the topmost art of a layer whose ruler guides are above it, sending backward the lowest object above a
+  clipping path, or any method on the clipping path itself. The one exception is `opacity` or `blendingMode` given the value the object already has, which
   changes nothing and does not throw; on a graph's mark or label whose series or kind keeps another opacity or blend mode, that
   value would still change the graph, so it throws `Cannot edit` as well. Its `name` and `note` still change, and an
   object that is hidden or locked itself takes `hidden`, `locked`, `opacity` and `blendingMode` (VectorCraft's own rule). Position,
@@ -3279,8 +3286,9 @@ through `$`:
   `resize(100, 100)`, checks its arguments and runs no command, on a path with no points too. The transforms take one setting for fill and stroke patterns, so `changeFillPatterns` and
   `changeStrokePattern` given as different values throw an error, and `changeFillGradients` false and `ellipse` with
   `inscribed` true throw an error that says they are not available yet. A change to the geometry or paint of a path
-  that is hidden or locked, or that is in a hidden or locked layer or group, throws `Cannot edit` with nothing
-  changed. A path in a compound path or compound shape reads the fill, stroke and overprint of that compound path or
+  that is hidden or locked, that is in a hidden or locked layer or group, or that is on a locked artboard throws
+  `Cannot edit` with nothing changed, and `pathItems.removeAll()` when any path is on a locked artboard throws
+  `cannot delete objects on a locked artboard` and deletes nothing. A path in a compound path or compound shape reads the fill, stroke and overprint of that compound path or
   shape, which the paint commands paint in its place. A change to a path's paint or stroke leaves the paint for new
   art, the active Fill or Stroke proxy and Recent Colors as they were. `transform`, `polarity` and the gradient stops
   are not available yet.
