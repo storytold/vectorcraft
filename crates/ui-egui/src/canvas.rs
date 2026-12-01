@@ -418,7 +418,7 @@ fn clear_of_scroll_bars(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui
     if app.ui.screen_mode >= 2 {
         return rect;
     }
-    CanvasScrollbars::clear_of(ui, rect, false, false)
+    CanvasScrollbars::clear_of(ui, rect, false, Default::default())
 }
 
 /// The scroll bars along the right and bottom edges (Normal and Full Screen with Menu Bar): the view
