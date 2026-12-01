@@ -298,8 +298,8 @@ struct PathFrame {
     /// Key 0: the type is flipped across its path. The frame's path runs as it did before the flip,
     /// from the start of its range.
     flip: bool,
-    /// Key 4 (key 18 keeps the same number), in the text document's units; 0 where the frame
-    /// leaves it out. It is what the file spaces type on a path round curves by (see
+    /// Key 4, or key 18 where key 4 is left out (files that keep both keep the same number there),
+    /// in the text document's units; 0 where the frame leaves both out. It is what the file spaces type on a path round curves by (see
     /// [`Story::space_on_path`]). In the files read so far it is a whole number that is mostly the
     /// line's ascent at baseline alignment (its layout's key 14, rounded), though not always (a line
     /// set larger since keeps its number): whether it is Type on a Path Options › Spacing isn't
