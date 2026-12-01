@@ -38,7 +38,13 @@
 //!   reads do not;
 //! * `sleep`: `thread::sleep` in test code, or a bare `sleep(…)` in a file that imports it;
 //! * `reads-source`: test code that reads Rust source (`include_str!` of a `.rs` file, or a walk
-//!   that keeps files ending in `.rs`), outside the source audits in [`SOURCE_AUDITS`].
+//!   that keeps files ending in `.rs`), outside the source audits in [`SOURCE_AUDITS`];
+//! * `census`: a test that loops over a whole table (a `SCREAMING_CASE` constant, `Type::ALL`,
+//!   `Type::iter()`, or a call named `all`, `catalog`, `registry`, `presets`, `swatches`,
+//!   `entries`, `variants`, `commands`, `builtins` or `palette`, or ending or starting with one of
+//!   those after `_`) where every assertion in the loop only checks presence (`is_some`, `is_ok`,
+//!   `is_empty`, `contains`, `starts_with`, `is_finite`, `len() > 0`) or compares with a lookup or
+//!   parse of the entry, or asserts `.all(…)` of such a predicate over a whole table.
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -120,10 +126,11 @@ pub enum Rule {
     EnvGateUnset,
     Sleep,
     ReadsSource,
+    Census,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 10] = [
+    pub const ALL: [Rule; 11] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -134,6 +141,7 @@ impl Rule {
         Rule::EnvGateUnset,
         Rule::Sleep,
         Rule::ReadsSource,
+        Rule::Census,
     ];
 
     pub fn id(self) -> &'static str {
@@ -148,6 +156,7 @@ impl Rule {
             Rule::EnvGateUnset => "env-gate-unset",
             Rule::Sleep => "sleep",
             Rule::ReadsSource => "reads-source",
+            Rule::Census => "census",
         }
     }
 
@@ -163,6 +172,7 @@ impl Rule {
             Rule::EnvGateUnset => "set the variable in a CI leg, or make the test run without it",
             Rule::Sleep => "wait on a handshake (channel, barrier) or a controllable clock",
             Rule::ReadsSource => "test the behavior, or add the file to SOURCE_AUDITS in xtask/src/test_lint.rs if it audits the source tree",
+            Rule::Census => "test one or a few representative entries and the edge cases (or generate inputs), not every entry of the table",
         }
     }
 
@@ -1230,6 +1240,7 @@ fn test_hits(file: &File, t: &TestFn, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(self_compare(&v));
     hits.extend(early_returns(&v));
     hits.extend(env_gates(&v, ctx));
+    hits.extend(census(&v, helpers));
     hits.extend([only_weak(&v), exit_status_only(&v), no_assertion(&v)].into_iter().flatten());
     hits
 }
@@ -1318,6 +1329,134 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
             h
         })
         .collect()
+}
+
+/// A loop over a whole table (`for x in TABLE`, `for c in Color::ALL`, `assert!(presets().iter().all(…))`)
+/// whose assertions only check presence, non-emptiness or a round trip.
+fn census(v: &View, helpers: &HashSet<String>) -> Vec<Hit> {
+    let m = &v.file.exec;
+    let weak_in = |from: usize, to: usize, var: &str| {
+        let inside: Vec<&MacroCall> = v.asserts.iter().filter(|a| a.at > from && a.at < to).collect();
+        let helper = calls(m, from, to).iter().any(|(n, method)| !(n.ends_with('!') && is_assert_macro(n)) && is_helper_call(n, *method, helpers));
+        !helper
+            && !inside.is_empty()
+            && inside.iter().all(|a| weak_census_check(&a.name, &a.args.iter().map(|&(f, t)| norm(&m[f..t])).collect::<Vec<_>>(), var))
+    };
+    for at in words(m, b"for", v.t.open, v.t.close) {
+        let Some(&kw) = words(m, b"in", at, v.t.close).first() else { continue };
+        let Some(open) = loop_open(m, kw + 2, v.t.close) else { continue };
+        let Some(close) = matching(m, open) else { continue };
+        let pattern = String::from_utf8_lossy(&m[at + 3..kw]);
+        let var = pattern.split_whitespace().last().unwrap_or("").trim_start_matches('&');
+        if whole_table(&norm(&m[kw + 2..open])) && weak_in(open, close, var) {
+            return vec![v.whole(Rule::Census, "loops over every entry of a table and checks only presence or a round trip".into())];
+        }
+    }
+    for a in v.asserts.iter().filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str())) {
+        let cond = v.first_arg(a);
+        let Some(i) = cond.find(".all(") else { continue };
+        let receiver = cond[..i].trim_end_matches(".iter()").trim_end_matches(".into_iter()");
+        let rest = &cond[i + ".all(".len()..];
+        let pred = &rest[..arg_end(rest)];
+        if whole_table(receiver) && weak_predicate(pred) {
+            return vec![v.whole(Rule::Census, "checks .all(…) over every entry of a table for presence only".into())];
+        }
+    }
+    vec![]
+}
+
+/// The `{` that opens a `for` loop's body: the first one outside brackets after `from`.
+fn loop_open(m: &[u8], from: usize, to: usize) -> Option<usize> {
+    let mut i = from;
+    while i < to {
+        match m[i] {
+            b'{' => return Some(i),
+            b'(' | b'[' => i = matching(m, i)? + 1,
+            b';' => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Calls whose name says they return a whole table.
+const TABLE_CALLS: &[&str] = &["all", "catalog", "registry", "presets", "swatches", "entries", "variants", "commands", "builtins", "palette"];
+
+/// Whether a (whitespace-free) loop source names a whole table: a `SCREAMING_CASE` constant, an
+/// `ALL`, `all()`, `iter()` or `variants()` on a type, or a call named like a catalog.
+fn whole_table(src: &str) -> bool {
+    let src = src.trim_start_matches('&');
+    let head: &str = src.split(['.', '(', '[']).next().unwrap_or("");
+    let restricted = [".take(", ".skip(", ".filter(", ".step_by(", ".nth(", ".first(", ".last(", ".rev().take(", "["];
+    if restricted.iter().any(|r| src[head.len()..].contains(r)) {
+        return false;
+    }
+    let last = head.rsplit("::").next().unwrap_or("");
+    let screaming = last.len() > 1
+        && last.bytes().any(|c| c.is_ascii_uppercase())
+        && last.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_');
+    let segments: Vec<&str> = head.split("::").collect();
+    let on_type = segments.len() > 1 && segments[segments.len() - 2].starts_with(|c: char| c.is_ascii_uppercase());
+    let type_table = on_type && matches!(last, "ALL" | "all" | "iter" | "variants" | "VARIANTS" | "value_variants");
+    let named = src[head.len()..].starts_with("()")
+        && TABLE_CALLS.iter().any(|n| last == *n || last.ends_with(&format!("_{n}")) || last.starts_with(&format!("{n}_")));
+    screaming || type_table || named
+}
+
+/// Predicates and comparisons that every entry passes by construction.
+const PRESENCE: &[&str] = &[".is_some()", ".is_ok()", ".is_empty()", ".contains(", ".contains_key(", ".len()>0", ".starts_with(", ".is_finite()"];
+
+/// Calls on one side of an equality that turn an entry back into itself.
+const ROUND_TRIP: &[&str] = &["parse", "from_str", "from_id", "from_name", "from_key", "by_id", "by_name", "lookup", "find"];
+
+/// Whether every operand of a (whitespace-free) condition or closure is a presence check alone.
+fn weak_predicate(pred: &str) -> bool {
+    let pred = pred.strip_prefix('|').and_then(|r| r.split_once('|')).map_or(pred, |(_, body)| body);
+    if pred.starts_with('(') && matching(pred.as_bytes(), 0) == Some(pred.len() - 1) {
+        return weak_predicate(&pred[1..pred.len() - 1]);
+    }
+    if let Some(at) = boolean_split(pred) {
+        return weak_predicate(&pred[..at]) && weak_predicate(&pred[at + 2..]);
+    }
+    let pred = pred.trim_start_matches('!');
+    if let Some(list) = pred.strip_suffix(".len()>0") {
+        return !list.contains(['=', '<', '>']);
+    }
+    let compares = pred.contains("==") || pred.contains("!=") || pred.contains(['<', '>']) && !pred.contains("::<");
+    !compares
+        && PRESENCE.iter().any(|p| match p.strip_suffix('(') {
+            Some(call) => pred.rfind(p).is_some_and(|at| matching(pred.as_bytes(), at + call.len()) == Some(pred.len() - 1)),
+            None => pred.ends_with(p),
+        })
+}
+
+/// Whether an assertion in a loop over entries bound to `var` checks only presence, or compares
+/// a lookup or parse with the entry itself.
+fn weak_census_check(name: &str, args: &[String], var: &str) -> bool {
+    match guard_arg_count(name) {
+        1 => args.first().is_some_and(|a| weak_predicate(a)),
+        2 => match args {
+            [a, b, ..] => (round_trip_call(a) && is_entry(b, var)) || (round_trip_call(b) && is_entry(a, var)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether a (whitespace-free) operand calls one of [`ROUND_TRIP`] by its whole name.
+fn round_trip_call(op: &str) -> bool {
+    ROUND_TRIP.iter().any(|r| op.match_indices(&format!("{r}(")).any(|(at, _)| !op.as_bytes()[..at].last().copied().is_some_and(is_ident)))
+}
+
+/// Whether an operand is the loop entry itself: `x`, `*x`, `&x`, `Some(x)`, `Ok(x)` or `x.clone()`.
+fn is_entry(op: &str, var: &str) -> bool {
+    let mut op = op.trim_start_matches(['&', '*']);
+    for wrap in ["Some(", "Ok("] {
+        if let Some(inner) = op.strip_prefix(wrap).and_then(|r| r.strip_suffix(')')) {
+            op = inner.trim_start_matches(['&', '*']);
+        }
+    }
+    !var.is_empty() && op.trim_end_matches(".clone()") == var
 }
 
 /// The number of condition or compared operands in a standard assertion macro.
@@ -2616,6 +2755,43 @@ mod tests {
         assert_eq!(hits(indexed), [(3, "all-unguarded")]);
         let mixed = "#[test]\nfn t() {\n    assert!(f().iter().all(|x| x.0 != 1 && x.1 > 2));\n}\n";
         assert_eq!(hits(mixed), [(3, "all-unguarded")]);
+    }
+
+    #[test]
+    fn census_loops_over_whole_tables_are_reported() {
+        let census = |src: &str| hits(src).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        let consts = "#[test]\nfn t() {\n    for c in COLORS.iter() {\n        assert!(!c.name.is_empty());\n    }\n}\n";
+        assert_eq!(census(consts), [(2, "census")]);
+        let round = "#[test]\nfn t() {\n    for k in Kind::ALL {\n        assert_eq!(Kind::from_id(k.id()), Some(k));\n    }\n}\n";
+        assert_eq!(census(round), [(2, "census")]);
+        let call = "#[test]\nfn t() {\n    for p in builtin_presets() {\n        assert!(lookup(&p.name).is_some());\n    }\n}\n";
+        assert_eq!(census(call), [(2, "census")]);
+        let all = "#[test]\nfn t() {\n    assert!(Swatch::iter().all(|s| s.rgb().is_some()));\n}\n";
+        assert_eq!(census(all), [(2, "census")]);
+        let behavior = "#[test]\nfn t() {\n    for k in Kind::ALL {\n        assert_eq!(apply(k, 2), 4);\n    }\n}\n";
+        assert_eq!(census(behavior), [], "a computed result for each entry is a real check");
+        let mixed = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(c.is_some());\n        assert_eq!(blend(c), WHITE);\n    }\n}\n";
+        assert_eq!(census(mixed), [], "one real assertion in the loop keeps it");
+        let joined = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(c.is_some() && blend(c) == WHITE);\n    }\n    assert!(Swatch::iter().all(|s| s.rgb().is_some() && s.rgb() != BLACK));\n}\n";
+        assert_eq!(census(joined), [], "a presence guard joined to a real check");
+        let both = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(c.is_some() && !c.name.is_empty());\n    }\n}\n";
+        assert_eq!(census(both), [(2, "census")]);
+        let few = "#[test]\nfn t() {\n    for c in COLORS.iter().take(2) {\n        assert!(c.is_some());\n    }\n    for c in &COLORS[..2] {\n        assert!(c.is_some());\n    }\n}\n";
+        assert_eq!(census(few), [], "a few representative entries");
+        let expected = "#[test]\nfn t() {\n    for case in CASES {\n        assert_eq!(parse(case.input), case.expected);\n        assert_eq!(sparse(case), case);\n    }\n}\n";
+        assert_eq!(census(expected), [], "an expected value written in the table, and a name that only ends in parse");
+        let helper = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(c.is_some());\n        check_render(c);\n    }\n}\n";
+        assert_eq!(census(helper), [], "an asserting helper in the loop");
+        let local = "#[test]\nfn t() {\n    for x in xs.iter() {\n        assert!(x.is_some());\n    }\n}\n";
+        assert_eq!(census(local), [], "a local collection is not a table");
+        let allowed = "// test-lint: allow census every command needs a menu path\n#[test]\nfn t() {\n    for c in COMMANDS {\n        assert!(menu(c).is_some());\n    }\n}\n";
+        assert_eq!(census(allowed), []);
+    }
+
+    #[test]
+    fn census_is_report_only() {
+        assert!(!Rule::Census.fails());
+        assert_eq!(Rule::from_id("census"), Some(Rule::Census));
     }
 
     #[test]
