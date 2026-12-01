@@ -1037,17 +1037,17 @@ fn symbol_duplicate(h: &Host, kind: Kind, a: &[Data]) -> Answer {
 
 /// The ids of a document's symbol instances, in the order of its page items, and how many page
 /// items it looked at.
-fn instances(h: &Host, st: &DocState) -> (Vec<NodeId>, usize) {
-    let items = page_items(h, st);
+fn instances(h: &Host, st: &DocState) -> std::result::Result<(Vec<NodeId>, usize), HostError> {
+    let items = page_items(h, st)?;
     let ids = items.iter().copied().filter(|i| st.doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }))).collect();
-    (ids, items.len())
+    Ok((ids, items.len()))
 }
 
 /// The document of `SymbolItems` and its symbol instances; the page items scanned for them are
 /// charged to the run.
 fn instances_of(h: &Host, a: &[Data]) -> std::result::Result<(Doc, Vec<NodeId>), HostError> {
     let doc = doc_of(h, arg(a, 0), "SymbolItems")?;
-    let (ids, scanned) = with_doc(h, doc, |_, st| instances(h, st));
+    let (ids, scanned) = with_doc(h, doc, |_, st| instances(h, st))?;
     h.charge_call(scanned as u64)?;
     Ok((doc, ids))
 }
