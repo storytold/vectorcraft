@@ -243,6 +243,9 @@ pub struct Prefs {
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
     pub tool_group_labels: bool,
+    /// User Interface › Tool Icons: "current" (the default) or "classic", the pictures the tools
+    /// had in 0.24, which the toolbar, its flyouts, tool cards and the command palette show.
+    pub ui_tool_icons: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
     pub ui_scaling: f64,
@@ -636,6 +639,7 @@ impl Default for Prefs {
             canvas_color: s("matchUi"),
             auto_collapse_icon_panels: false,
             tool_group_labels: false,
+            ui_tool_icons: s("current"),
             open_documents_as_tabs: true,
             large_tabs: false,
             ui_scaling: 1.0,

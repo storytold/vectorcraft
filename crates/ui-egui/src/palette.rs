@@ -480,10 +480,10 @@ fn home_bar(app: &VectorcraftApp) -> std::borrow::Cow<'_, MenuBar> {
 }
 
 /// The kind of result `id` is: the icon its row starts with, and the word for the kind in the UI
-/// language. A tool shows its own icon.
-fn kind_of(id: &str) -> (&'static str, &'static str) {
+/// language. A tool shows its own icon, from the set `tools` (Tool Icons).
+fn kind_of(id: &str, tools: crate::icons::ToolIcons) -> (&'static str, &'static str) {
     match id.split_once(':') {
-        Some(("tool", tool)) => (vectorcraft_tools::tool_info(tool).map_or("square-dashed", |t| crate::icons::tool_icon(t.icon)), tl!("Tool")),
+        Some(("tool", tool)) => (vectorcraft_tools::tool_info(tool).map_or("square-dashed", |t| tools.tool_icon(t.icon)), tl!("Tool")),
         Some(("panel", _)) => ("layout-grid", tl!("Panel")),
         Some(("effect", _)) => ("dc-fx", tl!("Effect")),
         Some(("plugin", _)) => ("dc-filter", tl!("Filter")),
@@ -584,6 +584,7 @@ fn is_tool(e: &HelpEntry) -> bool {
 /// the menu bar as it is shown now.
 fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
     let homes = menu_homes(&home_bar(app));
+    let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let drafts = named_drafts(lang);
     let params = params_texts(&drafts);
     drafts
@@ -615,7 +616,7 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
                 .with_english(plain.clone())
                 .with_path(segments)
                 .with_home(home_text(app, d, home))
-                .with_icon(IconSpec::svg(IconId::new(kind_of(&d.id).0)))
+                .with_icon(IconSpec::svg(IconId::new(kind_of(&d.id, tools).0)))
                 .with_ids(std::iter::once(d.id.clone()).chain(wrapped))
                 .with_tie_order(tie_order(&d.id, home.is_some()));
             // The name in English matches too where the manifest's own text differs from it.
@@ -2183,7 +2184,8 @@ mod tests {
             crate::menus::model::refresh(&mut app, &crate::testing::ui_context());
             let mut seen = std::collections::HashMap::new();
             for e in &entries(&app, lang) {
-                let row = (kind_of(id_of(e)).0, e.label().as_str().to_string(), e.home().map(|h| h.as_str().to_string()));
+                let row =
+                    (kind_of(id_of(e), crate::icons::ToolIcons::Current).0, e.label().as_str().to_string(), e.home().map(|h| h.as_str().to_string()));
                 if let Some(other) = seen.insert(row.clone(), id_of(e).to_string())
                     && other != id_of(e)
                 {
