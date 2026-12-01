@@ -872,6 +872,11 @@ fn an_object_cannot_go_behind_a_clipping_path() {
     let e = failure(&mut s, "var p = app.activeDocument.pageItems; p.getByName('art').move(p.getByName('mask'), ElementPlacement.PLACEAFTER);");
     assert!(e.contains("an object cannot go below a clipping mask"), "{e}");
     assert_eq!(kids(&s), before);
+    // The clipping path moved directly below the object above it stays where it is.
+    let steps = undo_steps(&s);
+    log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('mask').move(p.getByName('art'), ElementPlacement.PLACEAFTER);");
+    assert_eq!(kids(&s), before);
+    assert_eq!(undo_steps(&s), steps);
     let c = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
     s.execute("object.setProps", &json!({"id": c.0, "name": "c"})).unwrap();
     log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('c').move(p.getByName('art').parent, ElementPlacement.PLACEATEND);");
@@ -3191,6 +3196,68 @@ fn set_active_artboard_index_is_reported_without_an_undo_step() {
     assert_eq!(out, [json!([0, 0, 200, 200])]);
     let r = run(&mut s, "app.activeDocument.artboards.setActiveArtboardIndex(1);").unwrap();
     assert!(r.get("activeArtboards").is_none());
+}
+
+/// Choosing the artboard that is already active by default keeps that artboard active when another
+/// is inserted before it.
+#[test]
+fn choosing_the_default_active_artboard_follows_it_past_an_insert() {
+    let (mut s, _, _) = doc();
+    run(&mut s, "app.activeDocument.artboards.add([500, 300, 700, 100]);").unwrap();
+    let first = s.active().unwrap().doc.artboards[0].id;
+    let out = log(
+        &mut s,
+        "var A = app.activeDocument.artboards; A.setActiveArtboardIndex(0); A.insert([800, 300, 900, 100], 0); vc.log(A.getActiveArtboardIndex());",
+    );
+    assert_eq!(out, [json!(1)]);
+    assert_eq!(s.active().unwrap().active_artboard, Some(first));
+    // In a document the run opens, the report gives the chosen artboard's index at the end.
+    let r = run(&mut s, "var d = app.documents.add(); d.artboards.setActiveArtboardIndex(0); d.artboards.insert([800, 300, 900, 100], 0);").unwrap();
+    let boards = r["activeArtboards"].as_array().cloned().unwrap_or_default();
+    assert!(boards.iter().any(|b| b["document"] == json!(1) && b["artboard"] == json!(1)), "{r}");
+}
+
+/// A stale container's `pageItems.index(n)` and `groupItems.index(n)` throw the stale error for
+/// every number, a negative one included.
+#[test]
+fn a_stale_containers_list_throws_its_stale_error_for_any_index() {
+    let (mut s, ..) = doc();
+    let folder = vectorcraft_testkit::TempDir::new("script-dom-stale-index");
+    let path = folder.join("saved.vectorcraft");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    for list in ["pageItems", "groupItems"] {
+        let source =
+            format!("var d = app.activeDocument, p = d.layers[0].{list}; d.pageItems[0].name = 'changed'; vc.run('file.revert'); p.index(-1);");
+        let e = failure(&mut s, &source);
+        assert!(e.contains("Stale page item"), "{list}: {e}");
+    }
+}
+
+/// `removeAll()` on a clip group releases its mask, so an object added to the group afterwards is
+/// not its clipping path; the run's one undo step puts everything back.
+#[test]
+fn remove_all_on_a_clip_group_releases_its_mask() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let steps = undo_steps(&s);
+    let out =
+        log(&mut s, "var g = app.activeDocument.groupItems[0]; g.pageItems.removeAll(); vc.log(g.clipped); g.groupItems.add(); vc.log(g.clipped);");
+    assert_eq!(out, [json!(false), json!(false)]);
+    assert!(!s.active().unwrap().doc.node(g).unwrap().clips());
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(undo_steps(&s), steps);
+    let st = s.active().unwrap();
+    assert!(st.doc.node(g).unwrap().clips());
+    assert_eq!(st.doc.node(g).unwrap().children().unwrap().len(), 2);
+    // `groupItems.removeAll()` leaves the clipping path, and the group keeps its mask.
+    let out = log(
+        &mut s,
+        "var g = app.activeDocument.groupItems[0]; g.groupItems.add(); g.groupItems.removeAll(); vc.log(g.clipped); vc.log(g.pageItems.length);",
+    );
+    assert_eq!(out, [json!(true), json!(2)]);
 }
 
 #[test]

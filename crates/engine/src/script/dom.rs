@@ -2239,10 +2239,7 @@ fn items_index(h: &Host, a: &[Data]) -> Answer {
     match arg(a, 1) {
         Data::String(_) => items_by_name(h, a),
         // A number is a position only; a scoped list answers its own positions.
-        Data::Number(n) if layers::is_scoped(a) => match position(*n).map(|_| layers::scoped_at(h, a)).transpose()? {
-            None | Some(Data::Undefined) => Err(HostError::Error(NOT_FOUND.into())),
-            Some(d) => Ok(d),
-        },
+        Data::Number(_) if layers::is_scoped(a) => layers::scoped_index(h, a),
         Data::Number(n) => {
             let doc = items_doc(h, a)?;
             match position(*n).map(|i| item_at(h, doc, i)).transpose()? {
@@ -2808,6 +2805,8 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
         let from = d.position(id);
         let count = d.children(Some(to.parent)).map_or(0, Vec::len) - usize::from(from.is_some_and(|(p, ..)| p == Some(to.parent)));
         let clips = d.node(to.parent).is_some_and(crate::doc::Node::clips) && count > 0;
+        // The clipping path itself, put back where it is, stays the clipping path.
+        let mask_stays = from.is_some_and(|(p, j, _)| p == Some(to.parent) && j == 0);
         let at = match (to.how, to.beside) {
             (Placement::Top, _) => count,
             (Placement::Bottom, _) => 0,
@@ -2822,14 +2821,15 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
                 let at = if how == Placement::Above { i + 1 } else { i };
                 // A place behind a clipping path is refused; an object put into the clip group
                 // itself goes directly above the clipping path.
-                if clips && at == 0 {
+                if clips && at == 0 && !mask_stays {
                     return Err(HostError::Error("an object cannot go below a clipping mask".into()));
                 }
                 at
             }
             (_, None) => count,
         };
-        Ok::<_, HostError>(if clips { at.max(1) } else { at })
+        let stays = mask_stays && at == 0 && to.how != Placement::Bottom;
+        Ok::<_, HostError>(if clips && !stays { at.max(1) } else { at })
     })?;
     let now = with_doc(h, doc, |_, st| st.doc.position(id));
     if now.is_some_and(|(p, i, _)| p == Some(to.parent) && i == index) {

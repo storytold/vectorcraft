@@ -741,8 +741,11 @@ fn art_named(h: &Host, doc: Doc, c: Option<NodeId>, kind: Kind, name: &str) -> A
 fn art_index(h: &Host, a: &[Data], kind: Kind) -> Answer {
     match arg(a, 1) {
         Data::String(_) => art_by_name(h, a, kind),
-        // A number is a position only.
-        Data::Number(n) if whole(*n).is_none_or(|i| i >= u64::from(u32::MAX)) => Err(HostError::Error(NOT_FOUND.into())),
+        // A number is a position only. A stale collection throws its stale error first.
+        Data::Number(n) if whole(*n).is_none_or(|i| i >= u64::from(u32::MAX)) => {
+            art_scope(h, arg(a, 0), kind.class())?;
+            Err(HostError::Error(NOT_FOUND.into()))
+        }
         Data::Number(_) => match art_at(h, a, kind)? {
             Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
             d => Ok(d),
@@ -780,7 +783,27 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
     if !ids.is_empty() {
         // The container stays, empty, as a compound path whose last path `remove()` takes out does.
         let params = json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "keepEmpty": c.is_some()});
-        on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &params))?;
+        // An emptied clipping group releases its mask, so an object added to it later is not
+        // made its clipping path.
+        // Only a deletion that takes every object of the group, its clipping path included, does.
+        let clipped = c.filter(|c| {
+            with_doc(h, doc, |_, st| {
+                st.doc.node(*c).is_some_and(|n| {
+                    matches!(n.kind, NodeKind::Group { .. })
+                        && n.clips()
+                        && n.children().is_some_and(|k| {
+                            let gone: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+                            k.iter().all(|k| gone.contains(&k.id))
+                        })
+                })
+            })
+        });
+        on_doc(h, doc.uid, true, |h| {
+            if let Some(g) = clipped {
+                command(h, "layer.clippingMask.toggle", &json!({"id": g.0}))?;
+            }
+            command(h, "edit.clear", &params)
+        })?;
     }
     Ok(Data::Undefined)
 }
@@ -797,6 +820,10 @@ pub(super) fn scoped_parent(h: &Host, a: &[Data]) -> Answer {
 
 pub(super) fn scoped_at(h: &Host, a: &[Data]) -> Answer {
     art_at(h, a, Kind::Any)
+}
+
+pub(super) fn scoped_index(h: &Host, a: &[Data]) -> Answer {
+    art_index(h, a, Kind::Any)
 }
 
 pub(super) fn scoped_by_name(h: &Host, a: &[Data]) -> Answer {
@@ -1368,11 +1395,17 @@ fn boards_set_active(h: &Host, a: &[Data]) -> Answer {
     let doc = boards_doc(h, a)?;
     let (len, now) = with_doc(h, doc, |_, st| (st.doc.artboards.len(), active_artboard(st)));
     let i = board_index_arg(arg(a, 1), len, "index")?;
-    if i != now {
+    // The artboard's id is stored on every call, so an artboard inserted before it later does not
+    // change which artboard is active.
+    {
         let mut s = h.session.borrow_mut();
         let st = s.document_mut(doc.uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?;
         st.active_artboard = st.doc.artboards.get(i).map(|ab| ab.id);
-        drop(s);
+    }
+    // A document the run opened is reported whenever an artboard is chosen in it, since the report
+    // has no start index for it to compare with.
+    let new_doc = !h.dom.boards_at_start.iter().any(|(uid, _)| *uid == doc.uid);
+    if i != now || new_doc {
         let mut moved = h.dom.active_artboards.borrow_mut();
         if !moved.contains(&doc.uid) {
             moved.push(doc.uid);
