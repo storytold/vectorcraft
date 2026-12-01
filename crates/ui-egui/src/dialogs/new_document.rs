@@ -18,7 +18,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Background, ColorMode, Unit};
-use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, RASTER_PPI};
+use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, ProfileFile, RASTER_PPI};
 
 use craft::behavior::{ColumnWidth, IconId};
 use craft::ui::buttons::Button;
@@ -155,8 +155,8 @@ impl<'de> Deserialize<'de> for VcNewDocument {
 pub(crate) struct Setup {
     /// The name of the next untitled document.
     untitled: String,
-    /// The New Document profiles, each with whether it was edited.
-    profiles: Vec<(&'static str, bool)>,
+    /// The New Document profiles, each with what is at its file.
+    profiles: Vec<(&'static str, ProfileFile)>,
     /// Whether profiles can be edited (the web build and runs without preferences have no folder).
     has_profile_folder: bool,
     /// Numbers Without Units Are Points.
@@ -168,7 +168,7 @@ impl Setup {
     fn of(app: &VectorcraftApp) -> Self {
         Self {
             untitled: app.session.peek_untitled().to_string(),
-            profiles: newdoc::profile_names().map(|name| (name, app.session.new_doc_profile_customized(name))).collect(),
+            profiles: newdoc::profile_names().map(|name| (name, app.session.new_doc_profile_file(name))).collect(),
             has_profile_folder: app.session.new_doc_profile_dir().is_some(),
             bare_points: app.session.prefs.numbers_without_units_are_points,
         }
@@ -618,12 +618,22 @@ fn manage_profiles(ui: &mut egui::Ui, setup: &Setup, action: &mut Option<String>
         Text::new(text(tl!("NEW DOCUMENT PROFILES"))).role(TypeRole::SectionCaption).shade(Shade::Muted).show(ui);
         // The names in one column and the Edit and Reset buttons in columns of their own, so the buttons line up.
         Grid::new(&PROFILE_COLUMNS).gap(Gap::Item).show(ui, |ui, _| {
-            for (name, customized) in &setup.profiles {
-                Text::new(text(tl!(name))).id_salt(("profile", name)).show(ui);
-                if clicked(&Button::new(text(tl!("Edit"))).id_salt(("edit", name)).enabled(setup.has_profile_folder).show(ui)) {
+            for (name, file) in &setup.profiles {
+                // A link or a folder in the profile's place is not read: its name is dimmed and says why, Edit
+                // is off, and Reset removes a link but not a folder.
+                let unusable = matches!(file, ProfileFile::NotPlain | ProfileFile::Folder);
+                let mut shown = Text::new(text(tl!(name))).id_salt(("profile", name));
+                if unusable {
+                    let why = tl!("The profile's file is a link or a folder, so new documents get the default settings");
+                    shown = shown.shade(Shade::Muted).tooltip(text(why));
+                }
+                shown.show(ui);
+                let edit = Button::new(text(tl!("Edit"))).id_salt(("edit", name)).enabled(setup.has_profile_folder && !unusable);
+                if clicked(&edit.show(ui)) {
                     *action = Some(format!("{EDIT_PROFILE}:{name}"));
                 }
-                if clicked(&Button::new(text(tl!("Reset"))).id_salt(("reset", name)).enabled(*customized).show(ui)) {
+                let reset = Button::new(text(tl!("Reset"))).id_salt(("reset", name)).enabled(file.resettable());
+                if clicked(&reset.show(ui)) {
                     *action = Some(format!("{RESET_PROFILE}:{name}"));
                 }
             }
@@ -1307,7 +1317,8 @@ mod tests {
         let mut app = app();
         open(&mut app);
         set(&app, "artboards", json!(5)).unwrap();
-        set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 3.6, "spacing": 10})).unwrap();
+        assert!(set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 3.6, "spacing": 10})).is_err(), "a fraction is refused");
+        set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 4, "spacing": 10})).unwrap();
         assert_eq!(fields(&app)["artboardLayout"]["rows"], json!(4));
         create(&mut app);
         let st = app.session.active().unwrap();
@@ -1427,11 +1438,11 @@ mod tests {
         let setup = Setup::of(&app);
         assert!(setup.has_profile_folder);
         assert_eq!(setup.profiles.len(), newdoc::profile_names().count());
-        assert!(setup.profiles.iter().all(|(_, customized)| !customized));
+        assert!(setup.profiles.iter().all(|(_, file)| *file == ProfileFile::None));
         assert!(profile_action(&mut app, "profile.edit:Print"), "Edit closes the dialog");
         assert_eq!(app.session.active().unwrap().doc.title, "Print");
         assert!(dir.join("Print.vectorcraft").is_file());
-        assert!(Setup::of(&app).profiles.iter().any(|(name, customized)| *name == "Print" && *customized));
+        assert!(Setup::of(&app).profiles.iter().any(|(name, file)| *name == "Print" && *file == ProfileFile::Plain));
         assert!(!profile_action(&mut app, "profile.reset:Print"), "Reset leaves the dialog open");
         assert!(!dir.join("Print.vectorcraft").exists());
         let _ = std::fs::remove_dir_all(&dir);

@@ -644,6 +644,24 @@ fn a_link_out_of_the_granted_folder_is_refused() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Without options, `saveAs` takes the format from the path the script names, not from the file a
+/// link at that path leads to.
+#[cfg(unix)]
+#[test]
+fn save_as_takes_the_format_of_the_named_path_through_a_link() {
+    let base = folder("link-format");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    std::fs::write(dir.join("target.pdf"), "old").unwrap();
+    std::os::unix::fs::symlink(dir.join("target.pdf"), dir.join("drawing.svg")).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&dir.join("drawing.svg"))));
+    let written = std::fs::read(dir.join("target.pdf")).unwrap();
+    assert!(!written.starts_with(b"%PDF"), "the named .svg path writes SVG, not PDF");
+    assert!(String::from_utf8_lossy(&written).contains("<svg"), "an SVG file");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// Bad arguments throw before anything is written or opened.
 #[test]
 fn bad_arguments_are_refused_with_an_error() {
