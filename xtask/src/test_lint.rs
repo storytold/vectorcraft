@@ -307,7 +307,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let files: Vec<String> = repo.into_iter().filter(|p| is_scanned(p)).collect();
     if opts.all {
         let sources = read_all(root, &files)?;
-        let overrides = path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
+        let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
         let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs };
         let hits: Vec<Hit> = sources.iter().flat_map(|(p, s)| lint_file(p, s, &ctx)).collect();
@@ -321,15 +321,16 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let helper_files: Vec<String> = files.iter().filter(|p| crates.contains(&crate_of(p))).cloned().collect();
     let present: Vec<String> = changed.keys().filter(|p| root.join(p).is_file()).cloned().collect();
     // Files that load a module through `#[path]`, found with `git grep` (untracked files included)
-    // instead of reading the tree.
-    let overrides = discover_path_overrides(root, None, &read_work);
+    // instead of reading the tree, and the target roots beside a shared `tests/<dir>/mod.rs`.
+    let overrides = with_root_routes(discover_path_overrides(root, None, &read_work), &files);
     let read_base = cached_read(|p| git(root, &["show", &format!("{base}:{p}")]).ok().filter(|s| s.len() as u64 <= MAX_FILE));
-    let base_overrides = discover_path_overrides(root, Some(&base), &read_base);
+    let base_overrides = with_root_routes(discover_path_overrides(root, Some(&base), &read_base), &files);
     // Files a changed file loads, directly or through other modules: a `cfg` added to their `mod`
     // declaration can turn their tests off without a change to them.
     // Deleted files seed the walk too: a module they loaded at the base may have lost its only CI route.
     let seeds: Vec<String> = changed.keys().cloned().collect();
-    let below: Vec<String> = descendants(&seeds, &files, &overrides, &base_overrides).into_iter().filter(|p| !changed.contains_key(p)).collect();
+    let below: Vec<String> =
+        descendants(&seeds, &files, &overrides, &base_overrides, &read_work).into_iter().filter(|p| !changed.contains_key(p)).collect();
     let gated: Vec<String> = present.iter().chain(&below).cloned().collect();
     let gates = module_gates(&gated, &read_work, &overrides);
     let module_cfgs = gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
@@ -376,20 +377,36 @@ fn already_off(base: &[Hit], hit: &Hit) -> bool {
 }
 
 /// The directory holding the modules that the file `p` declares by name: its own directory for
-/// `mod.rs`, `lib.rs` and `main.rs`, and the directory named after it otherwise.
+/// `mod.rs`, `lib.rs`, `main.rs` and crate roots ([`owns_its_dir`]), and the directory named after
+/// it otherwise.
 fn module_dir(p: &str) -> String {
-    let (dir, file) = p.rsplit_once('/').unwrap_or(("", p));
-    if ["mod.rs", "lib.rs", "main.rs"].contains(&file) { format!("{dir}/") } else { format!("{}/", p.trim_end_matches(".rs")) }
+    let dir = p.rsplit_once('/').map_or("", |(d, _)| d);
+    if owns_its_dir(p) { format!("{dir}/") } else { format!("{}/", p.trim_end_matches(".rs")) }
 }
 
 /// The files of `files` that the files `start` load, directly or through modules in between: the
 /// files under their module directories and the files their current or base `#[path]` declarations load.
-fn descendants(start: &[String], files: &[String], overrides: &Overrides, base_overrides: &Overrides) -> Vec<String> {
+/// A file loaded through `#[path]` also loads the modules it declares by name from its own directory
+/// (`mod child;` in `impl/platform.rs` loads `impl/child.rs`), read through `read`.
+fn descendants(
+    start: &[String],
+    files: &[String],
+    overrides: &Overrides,
+    base_overrides: &Overrides,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<String> {
     let mut seen: BTreeSet<String> = start.iter().cloned().collect();
     let mut frontier: Vec<String> = start.to_vec();
     let mut out = vec![];
     while !frontier.is_empty() {
-        let dirs: Vec<String> = frontier.iter().map(|p| module_dir(p)).collect();
+        let beside = |p: &String| -> Vec<String> {
+            if owns_its_dir(p) || !(overrides.contains_key(p) || base_overrides.contains_key(p)) {
+                return vec![];
+            }
+            let dir = p.rsplit_once('/').map_or("", |(d, _)| d);
+            read(p).map_or(vec![], |src| declared_names(&src).into_iter().flat_map(|n| [format!("{dir}/{n}.rs"), format!("{dir}/{n}/")]).collect())
+        };
+        let dirs: Vec<String> = frontier.iter().map(|p| module_dir(p)).chain(frontier.iter().flat_map(beside)).collect();
         let next: Vec<String> = files
             .iter()
             .filter(|p| !seen.contains(*p))
@@ -404,6 +421,19 @@ fn descendants(start: &[String], files: &[String], overrides: &Overrides, base_o
         frontier = next;
     }
     out
+}
+
+/// The names of the modules `src` declares, by file (`mod child;`) or inline (`mod platform { … }`).
+fn declared_names(src: &str) -> Vec<String> {
+    let m = mask(src);
+    words(&m, b"mod", 0, m.len())
+        .into_iter()
+        .filter_map(|at| {
+            let start = skip_ws(&m, at + 3);
+            let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
+            (end > start && matches!(m.get(skip_ws(&m, end)), Some(b';' | b'{'))).then(|| String::from_utf8_lossy(&m[start..end]).into_owned())
+        })
+        .collect()
 }
 
 /// The command line: `--all`, `--base <rev>`.
@@ -1291,6 +1321,8 @@ struct File<'a> {
     tests: Vec<TestFn>,
     /// The test code ([`test_regions`]).
     regions: Vec<(usize, usize)>,
+    /// The `cfg` attributes and the items they cover ([`cfg_spans`]).
+    cfgs: Vec<CfgSpan>,
 }
 
 impl File<'_> {
@@ -1329,7 +1361,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     let tests = tests_in(&m);
     let regions = test_regions(path, &m, &tests);
     let exec = executed(&m, &tests);
-    let file = File { path, src: src.as_bytes(), m, exec, lines: Lines::new(src), tests, regions };
+    let cfgs = cfg_spans(&m, src.as_bytes());
+    let file = File { path, src: src.as_bytes(), m, exec, lines: Lines::new(src), tests, regions, cfgs };
     let mut hits: Vec<Hit> = file.tests.iter().flat_map(|t| test_hits(&file, t, ctx)).collect();
     hits.extend(ignore_hits(&file));
     hits.extend(sleep_hits(&file));
@@ -1721,12 +1754,21 @@ const ROUND_TRIP: &[&str] = &["parse", "from_str", "from_id", "from_name", "from
 
 /// Whether every operand of a (whitespace-free) condition or closure is a presence check alone.
 fn weak_predicate(pred: &str) -> bool {
+    weak_predicate_within(pred, 0)
+}
+
+/// [`weak_predicate`] for at most 64 levels of nesting; deeper conditions are not judged, as in
+/// [`census_condition`].
+fn weak_predicate_within(pred: &str, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
     let pred = pred.strip_prefix('|').and_then(|r| r.split_once('|')).map_or(pred, |(_, body)| body);
     if pred.starts_with('(') && matching(pred.as_bytes(), 0) == Some(pred.len() - 1) {
-        return weak_predicate(&pred[1..pred.len() - 1]);
+        return weak_predicate_within(&pred[1..pred.len() - 1], depth + 1);
     }
     if let Some(at) = boolean_split(pred) {
-        return weak_predicate(&pred[..at]) && weak_predicate(&pred[at + 2..]);
+        return weak_predicate_within(&pred[..at], depth + 1) && weak_predicate_within(&pred[at + 2..], depth + 1);
     }
     let negated = (pred.len() - pred.trim_start_matches('!').len()) % 2 == 1;
     let pred = pred.trim_start_matches('!');
@@ -1778,7 +1820,7 @@ fn round_trip_call(op: &str, var: &str) -> bool {
         op.match_indices(&format!("{r}(")).any(|(at, _)| {
             let open = at + r.len();
             !op.as_bytes()[..at].last().copied().is_some_and(is_ident)
-                && !op[..at].contains(['+', '-', '*', '/', '%', '^', '|', '!', '=', ','])
+                && !op[..at].contains(['+', '-', '*', '/', '%', '^', '|', '!', '=', ',', '&'])
                 && matching(op.as_bytes(), open).is_some_and(|close| only_unwraps(&op[close + 1..]) && reads_ident(&op[open + 1..close], var))
         })
     })
@@ -3092,12 +3134,19 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
             let literal = raw.unwrap_or(&arg);
             let rs = match word {
                 b"ends_with" => literal == "\".rs\"",
-                // The last path literal in the argument names the file read: `root.join("src/lib.rs")`,
-                // `concat!(…, "/x.rs")`, but not `root.join("fixtures.rs").join("data.json")`. A final
-                // component that is not a literal (`.join(name)`) names an unknown file.
+                // The final path step names the file read: the last literal of `root.join("src/lib.rs")`
+                // or `concat!(…, "/x.rs")`, but not `root.join("fixtures.rs").join("data.json")`; the
+                // extension of a final `.with_extension("json")`. A final step whose argument is not a
+                // literal (`.join(name)`, `.with_extension(ext)`) names an unknown file.
                 b"read_to_string" => {
-                    let last = arg.rfind(".join(").and_then(|at| matching(arg.as_bytes(), at + 5).map(|close| &arg[at + 6..close]));
-                    last_literal(last.unwrap_or(&arg)).is_some_and(|l| l.ends_with(".rs\""))
+                    let step = |s: &'static str| {
+                        arg.rfind(s).and_then(|at| matching(arg.as_bytes(), at + s.len() - 1).map(|close| (at, s, &arg[at + s.len()..close])))
+                    };
+                    match [".join(", ".with_file_name(", ".with_extension("].map(step).into_iter().flatten().max_by_key(|&(at, _, _)| at) {
+                        Some((_, ".with_extension(", ext)) => ext.trim_start_matches('r').trim_matches('#') == "\"rs\"",
+                        Some((_, _, last)) => last_literal(last).is_some_and(|l| l.ends_with(".rs\"")),
+                        None => last_literal(&arg).is_some_and(|l| l.ends_with(".rs\"")),
+                    }
                 }
                 _ => arg.trim_end_matches('#').ends_with(".rs\""),
             };
@@ -3362,13 +3411,62 @@ fn reaching_init(body: &[u8], name: &str, before: usize) -> Option<Option<(Strin
         let pattern = norm(pattern.as_bytes());
         open < before && before < close && !words(pattern.as_bytes(), name.as_bytes(), 0, pattern.len()).is_empty()
     });
-    // A match arm's pattern binds its names inside that arm only.
-    let inner = loop_at.max(arm_binding(body, name, before));
+    // A match arm's pattern binds its names inside that arm only, and a closure's parameters
+    // inside its body only.
+    let inner = loop_at.max(arm_binding(body, name, before)).max(closure_binding(body, name, before));
     match (inner, &found) {
         (Some(l), Some((_, at))) if *at > l => found.map(|(init, _)| init),
         (Some(_), _) => Some(None),
         (None, _) => found.map(|(init, _)| init),
     }
+}
+
+/// The offset of the parameter list of the innermost closure whose parameters bind `name` and whose
+/// body holds `before`: `for_each(|n| assert_eq!(n, 1))` binds `n`.
+fn closure_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
+    let mut found = None;
+    let mut i = 0;
+    while i < before.min(body.len()) {
+        if body[i] != b'|' {
+            i += 1;
+            continue;
+        }
+        // A closure's `|` follows an opening bracket, a separator, `=` or `move`; `a | b` and
+        // `a || b` follow an operand.
+        let lead = body[..i].trim_ascii_end();
+        let opens = lead.last().is_none_or(|&c| matches!(c, b'(' | b'[' | b'{' | b',' | b'=' | b';')) || lead.ends_with(b"move");
+        let Some(close) = body[i + 1..].iter().position(|&c| c == b'|').map(|p| p + i + 1) else { break };
+        if !opens || close == i + 1 {
+            i = if opens { close + 1 } else { i + 1 };
+            continue;
+        }
+        let params = &body[i + 1..close];
+        let from = skip_ws(body, close + 1);
+        let end = match body.get(from) {
+            Some(b'{') => matching(body, from),
+            _ => {
+                let mut depth = 0usize;
+                (from..body.len()).find(|&k| match body[k] {
+                    b'(' | b'[' | b'{' => {
+                        depth += 1;
+                        false
+                    }
+                    b')' | b']' | b'}' if depth == 0 => true,
+                    b')' | b']' | b'}' => {
+                        depth -= 1;
+                        false
+                    }
+                    b',' | b';' => depth == 0,
+                    _ => false,
+                })
+            }
+        };
+        if !words(params, name.as_bytes(), 0, params.len()).is_empty() && from <= before && end.is_some_and(|end| before < end) {
+            found = Some(i);
+        }
+        i = close + 1;
+    }
+    found
 }
 
 /// The offset of the `=>` of the innermost match arm whose pattern binds `name` and whose body
@@ -3593,6 +3691,37 @@ fn unescape(s: &str) -> String {
     out
 }
 
+/// The offsets of the commas in an attribute's argument list `s` that separate its arguments:
+/// outside brackets and outside string literals, so `target_os = "("` and `path = "a,b.rs"` stay
+/// whole.
+fn attr_commas(s: &str) -> Vec<usize> {
+    let b = s.as_bytes();
+    let (mut depth, mut i, mut out) = (0i32, 0, vec![]);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                // A raw string (`r#"…"#`) ends at a quote followed by as many `#` as it opened with,
+                // and has no escapes.
+                let hashes = b[..i].iter().rev().take_while(|&&c| c == b'#').count();
+                let raw = b[..i - hashes].last() == Some(&b'r');
+                let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', if raw { hashes } else { 0 })).collect();
+                i += 1;
+                while i < b.len() && !b[i..].starts_with(&close) {
+                    i += if !raw && b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += close.len();
+                continue;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => out.push(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Whether a (whitespace-free) `cfg` predicate holds on `t`: `None` when it depends on something
 /// else (a feature, `debug_assertions`, an unknown key).
 fn cfg_value(p: &str, t: &Target) -> Option<bool> {
@@ -3600,7 +3729,7 @@ fn cfg_value(p: &str, t: &Target) -> Option<bool> {
         if let Some(args) = p.strip_prefix(head).and_then(|a| a.strip_suffix(')')) {
             let mut parts = vec![];
             let mut start = 0;
-            for at in top_level_at(args, ",").into_iter().chain([args.len()]) {
+            for at in attr_commas(args).into_iter().chain([args.len()]) {
                 if at > start {
                     parts.push(cfg_value(&args[start..at], t));
                 }
@@ -3687,7 +3816,7 @@ fn cfg_attrs(m: &[u8], src: &[u8], from: usize, to: usize) -> Vec<CfgAttr> {
 /// `any(not(<conditions>),<predicate>)`. A nested `cfg_attr` adds its condition to the enclosing
 /// ones: `cfg_attr(unix, cfg_attr(test, cfg(p)))` gives `any(not(all(unix,test)),p)`.
 fn cfg_attr_preds(text: &str, outer: Option<&str>) -> Vec<String> {
-    let cuts = top_level_at(text, ",");
+    let cuts = attr_commas(text);
     let Some(&first) = cuts.first() else { return vec![] };
     let cond = match outer {
         Some(o) => format!("all({o},{})", &text[..first]),
@@ -3713,9 +3842,23 @@ fn pred_text(src: &[u8]) -> String {
     norm(&mask_parts(&String::from_utf8_lossy(src), true, false))
 }
 
-/// The predicates of the `cfg` attributes ([`cfg_attrs`]) whose item holds `pos`, each with the
-/// offsets where its attribute starts and ends. `m` is the masked text of `src`.
-fn cfgs_over(m: &[u8], src: &[u8], pos: usize) -> Vec<(String, usize, usize)> {
+/// The predicates of the `cfg` attributes of [`cfg_spans`] whose item holds `pos`, each with the
+/// offsets where its attribute starts and ends.
+fn cfgs_at(spans: &[CfgSpan], pos: usize) -> Vec<(String, usize, usize)> {
+    spans.iter().filter(|s| s.span.0 <= pos && pos <= s.span.1).map(|s| (s.pred.clone(), s.at, s.end)).collect()
+}
+
+/// A `cfg` attribute and the item it covers, from its start to its closing brace.
+struct CfgSpan {
+    pred: String,
+    at: usize,
+    end: usize,
+    span: (usize, usize),
+}
+
+/// Every `cfg` attribute in `src` ([`cfg_attrs`]) with the item it covers, read once per file and
+/// queried for each test or declaration with [`cfgs_at`].
+fn cfg_spans(m: &[u8], src: &[u8]) -> Vec<CfgSpan> {
     let mut out = vec![];
     for CfgAttr { pred, at, end, inner } in cfg_attrs(m, src, 0, m.len()) {
         let span = if inner {
@@ -3723,36 +3866,79 @@ fn cfgs_over(m: &[u8], src: &[u8], pos: usize) -> Vec<(String, usize, usize)> {
             let enclosing = m[..at].iter().rposition(|&c| c == b'{');
             enclosing.and_then(|o| matching(m, o).map(|c| (o, c))).unwrap_or((0, m.len()))
         } else {
-            let after = end + 1;
+            // Later attributes can hold `;` (`#[test_case(1; "one")]`); skip them whole, as `fn_after` does.
+            let mut after = end + 1;
+            while m[skip_ws(m, after)..].starts_with(b"#[") {
+                let Some(close) = matching(m, skip_ws(m, after) + 1) else { break };
+                after = close + 1;
+            }
             let Some(open) = m[after..].iter().position(|&c| c == b'{' || c == b';').map(|p| p + after) else { continue };
             match (m[open], matching(m, open)) {
                 (b'{', Some(close)) => (at, close),
                 _ => continue,
             }
         };
-        if span.0 <= pos && pos <= span.1 {
-            out.push((pred, at, end));
-        }
+        out.push(CfgSpan { pred, at, end, span });
     }
     out
 }
 
+/// Whether the files directly in `dir` are crate target roots: `tests`, `benches` or `examples`
+/// beside a crate's `src`, or `src/bin`.
+fn is_root_dir(dir: &str) -> bool {
+    let outside_src = |d: &str| dir.strip_suffix(d).is_some_and(|crate_dir| !crate_dir.split('/').any(|s| s == "src"));
+    ["/tests", "/benches", "/examples"].iter().any(|d| outside_src(d)) || dir.ends_with("/src/bin")
+}
+
+/// Whether the modules the file `path` declares by name sit in its own directory: `mod.rs`,
+/// `lib.rs`, `main.rs` and every crate root (`tests/smoke.rs`, `build.rs`).
+fn owns_its_dir(path: &str) -> bool {
+    let file = path.rsplit_once('/').map_or(path, |(_, f)| f);
+    ["mod.rs", "lib.rs", "main.rs"].contains(&file) || module_parent(path).is_none()
+}
+
+/// Whether `path` is a `mod.rs` one directory below a target directory (`tests/common/mod.rs`).
+fn beside_roots(path: &str) -> bool {
+    path.rsplit_once('/').is_some_and(|(dir, file)| file == "mod.rs" && dir.rsplit_once('/').is_some_and(|(up, _)| is_root_dir(up)))
+}
+
+/// The routes to each [`beside_roots`] file of `files`: every target root in the directory above it
+/// (`tests/smoke.rs` for `tests/common/mod.rs`) may load it with `mod common;`.
+fn root_routes(files: &[String]) -> Overrides {
+    let mut out: Overrides = HashMap::new();
+    for child in files.iter().filter(|p| beside_roots(p)) {
+        let Some((up, _)) = child.rsplit_once('/').and_then(|(d, _)| d.rsplit_once('/')) else { continue };
+        let roots = files.iter().filter(|p| p.rsplit_once('/').is_some_and(|(d, f)| d == up && f.ends_with(".rs")));
+        out.entry(child.clone()).or_default().extend(roots.map(|r| (r.clone(), vec![])));
+    }
+    out
+}
+
+/// `overrides` with the routes of [`root_routes`] added.
+fn with_root_routes(mut overrides: Overrides, files: &[String]) -> Overrides {
+    for (child, routes) in root_routes(files) {
+        let known = overrides.entry(child).or_default();
+        for route in routes {
+            if !known.contains(&route) {
+                known.push(route);
+            }
+        }
+    }
+    overrides
+}
+
 /// The module name a file declares and the files that may declare it with `mod <name>;`, or `None`
 /// for a crate root (`lib.rs`, `main.rs`, `build.rs`, a file directly in `tests`, `benches` or
-/// `examples` beside a crate's `src`, or a file directly in `src/bin`), and for a `mod.rs` one
-/// directory below those, which their roots load (`tests/common/mod.rs`). A `tests` directory under
-/// `src` holds modules, not test targets.
+/// `examples` beside a crate's `src`, or a file directly in `src/bin`). A `tests` directory under
+/// `src` holds modules, not test targets. A `mod.rs` one directory below a target directory
+/// (`tests/common/mod.rs`) has no candidates here: the target roots beside that directory load it
+/// (`tests/smoke.rs` with `mod common;`), and [`root_routes`] lists them.
 fn module_parent(path: &str) -> Option<(&str, Vec<String>)> {
     let (dir, file) = path.rsplit_once('/')?;
-    let is_root_dir = |dir: &str| {
-        let outside_src = |d: &str| dir.strip_suffix(d).is_some_and(|crate_dir| !crate_dir.split('/').any(|s| s == "src"));
-        ["/tests", "/benches", "/examples"].iter().any(|d| outside_src(d)) || dir.ends_with("/src/bin")
-    };
-    let root_dir = is_root_dir(dir);
-    // `tests/common/mod.rs` is loaded by the target roots beside it (`tests/smoke.rs` with
-    // `mod common;`), which are not listed here, so it counts as reached like a root.
-    let beside_roots = file == "mod.rs" && dir.rsplit_once('/').is_some_and(|(up, _)| is_root_dir(up));
-    if ["lib.rs", "main.rs", "build.rs"].contains(&file) || (root_dir && file != "mod.rs") || beside_roots {
+    if beside_roots(path) {
+        return Some((dir.rsplit_once('/')?.1, vec![]));
+    }
+    if ["lib.rs", "main.rs", "build.rs"].contains(&file) || (is_root_dir(dir) && file != "mod.rs") {
         return None;
     }
     let (name, parent) = if file == "mod.rs" { dir.rsplit_once('/').map(|(p, n)| (n, p))? } else { (file.strip_suffix(".rs")?, dir) };
@@ -3773,23 +3959,34 @@ struct Loaded<'a> {
 /// `mod <name>;` declarations that load it (by name, or through a `#[path]` override) and on the
 /// items, inline modules and file around them, with the 1-based lines of those declarations and
 /// attributes. Several declarations that load the file join into one `any(all(…), …)`. `None`
-/// when `src` loads no such file.
-fn declared_cfgs(src: &str, parent: &str, want: &Loaded) -> Option<(Vec<String>, Vec<usize>)> {
+/// when `src` loads no such file. `owns_dir` reads `parent` as loaded through `#[path]`, which
+/// declares its modules in its own directory, as a `mod.rs` or a crate root does.
+fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool) -> Option<(Vec<String>, Vec<usize>)> {
     let m = mask(src);
     let lines = Lines::new(src);
     let (dir, file) = parent.rsplit_once('/').unwrap_or(("", parent));
-    let mod_rs = ["mod.rs", "lib.rs", "main.rs"].contains(&file);
+    let mod_rs = owns_dir || owns_its_dir(parent);
     let mut default_dir = if mod_rs { dir.to_owned() } else { join_path(dir, file.strip_suffix(".rs").unwrap_or(file)) };
     for seg in want.chain {
         default_dir = join_path(&default_dir, seg);
     }
     let (mut each, mut at_lines) = (vec![], vec![]);
+    // The file's `cfg` attributes, read on the first declaration that loads `want`.
+    let mut spans: Option<Vec<CfgSpan>> = None;
     for at in words(&m, b"mod", 0, m.len()) {
         let start = skip_ws(&m, at + 3);
         let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
-        if end == start || m.get(skip_ws(&m, end)) != Some(&b';') || inline_mods(&m, src.as_bytes(), at) != want.chain {
+        if end == start || m.get(skip_ws(&m, end)) != Some(&b';') {
             continue;
         }
+        // The conditions under which the inline modules around the declaration resolve to `want.chain`.
+        let mut via_chain: Vec<Vec<String>> =
+            inline_routes(&m, src.as_bytes(), at).into_iter().filter(|(c, _)| c == want.chain).map(|(_, k)| k).collect();
+        let inline_cond = match via_chain.len() {
+            0 => continue,
+            1 => via_chain.pop().filter(|k| !k.is_empty()).map(|k| format!("all({})", k.join(","))),
+            _ => Some(format!("any({})", via_chain.iter().map(|k| format!("all({})", k.join(","))).collect::<Vec<_>>().join(","))),
+        };
         let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
         // A `cfg_attr` override loads its path where its condition holds, and the default (or a
         // plain `#[path]`) elsewhere.
@@ -3813,7 +4010,7 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded) -> Option<(Vec<String>,
             (false, true, _) => continue,
             (false, false, _) => Some(format!("any({})", selected.join(","))),
         };
-        // Inner attributes cover the file, and [`cfgs_over`] reads them.
+        // Inner attributes cover the file, and [`cfgs_at`] reads them.
         let attrs: Vec<CfgAttr> = cfg_attrs(&m, src.as_bytes(), item, at).into_iter().filter(|a| !a.inner).collect();
         at_lines.push(lines.of(at));
         // Every line of a multiline attribute counts: an edit inside its predicate changes it.
@@ -3823,7 +4020,8 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded) -> Option<(Vec<String>,
             preds.push(route);
             at_lines.extend(lines.of(skip_ws(&m, item))..=lines.of(at));
         }
-        for (p, a, e) in cfgs_over(&m, src.as_bytes(), at) {
+        preds.extend(inline_cond);
+        for (p, a, e) in cfgs_at(spans.get_or_insert_with(|| cfg_spans(&m, src.as_bytes())), at) {
             preds.push(p);
             at_lines.extend(lines.of(a)..=lines.of(e));
         }
@@ -3856,7 +4054,7 @@ fn override_path(dir: &str, file: &str, mod_rs: bool, chain: &[String], rel: &st
 fn path_children(src: &str, parent: &str) -> Vec<(String, Vec<String>)> {
     let m = mask(src);
     let (dir, file) = parent.rsplit_once('/').unwrap_or(("", parent));
-    let mod_rs = ["mod.rs", "lib.rs", "main.rs"].contains(&file);
+    let mod_rs = owns_its_dir(parent);
     let mut out = vec![];
     for at in words(&m, b"mod", 0, m.len()) {
         let start = skip_ws(&m, at + 3);
@@ -3867,9 +4065,11 @@ fn path_children(src: &str, parent: &str) -> Vec<(String, Vec<String>)> {
         let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
         let rels =
             path_attr(&m, src.as_bytes(), item, at).into_iter().chain(cfg_attr_paths(&m, src.as_bytes(), item, at).into_iter().map(|(_, r)| r));
+        let chains: Vec<Vec<String>> = inline_routes(&m, src.as_bytes(), at).into_iter().map(|(chain, _)| chain).collect();
         for rel in rels {
-            let chain = inline_mods(&m, src.as_bytes(), at);
-            out.push((override_path(dir, file, mod_rs, &chain, &rel), chain));
+            for chain in &chains {
+                out.push((override_path(dir, file, mod_rs, chain, &rel), chain.clone()));
+            }
         }
     }
     out
@@ -3950,7 +4150,7 @@ fn cfg_attr_paths(m: &[u8], src: &[u8], from: usize, to: usize) -> Vec<(String, 
         let open = skip_ws(m, at + "cfg_attr".len());
         let Some(close) = (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten() else { continue };
         let text = pred_text(&src[open + 1..close]);
-        let cuts = top_level_at(&text, ",");
+        let cuts = attr_commas(&text);
         let Some(&first) = cuts.first() else { continue };
         let mut start = first + 1;
         for cut in cuts[1..].iter().copied().chain([text.len()]) {
@@ -3982,9 +4182,12 @@ fn join_path(base: &str, rel: &str) -> String {
 /// The directory segments of the inline `mod <name> { … }` blocks around `at` in the masked text
 /// `m` (`src` unmasked), outermost first. A `mod x;` inside them loads a file under their directory
 /// instead of a sibling file. A block's directory is its name, or the value of a `#[path]` on it
-/// (`#[path = "platform_impl"] mod platform { mod child; }` loads `platform_impl/child.rs`).
-fn inline_mods(m: &[u8], src: &[u8], at: usize) -> Vec<String> {
-    let mut dir = String::new();
+/// (`#[path = "platform_impl"] mod platform { mod child; }` loads `platform_impl/child.rs`). A
+/// `#[cfg_attr(<condition>, path = "…")]` on a block gives one route per directory: its path where
+/// the condition holds, and the default elsewhere. Each route comes with the conditions it needs;
+/// at most [`MAX_INLINE_ROUTES`] are kept.
+fn inline_routes(m: &[u8], src: &[u8], at: usize) -> Vec<(Vec<String>, Vec<String>)> {
+    let mut routes: Vec<(String, Vec<String>)> = vec![(String::new(), vec![])];
     for open in (0..at).filter(|&open| m[open] == b'{' && matching(m, open).is_some_and(|close| close > at)) {
         let head = m[..open].trim_ascii_end();
         let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
@@ -3995,10 +4198,22 @@ fn inline_mods(m: &[u8], src: &[u8], at: usize) -> Vec<String> {
         let kw = before.len() - 3;
         let item = m[..kw].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
         let seg = path_attr(m, src, item, kw).unwrap_or_else(|| String::from_utf8_lossy(&head[head.len() - name..]).into_owned());
-        dir = join_path(&dir, &seg);
+        let conditional = cfg_attr_paths(m, src, item, kw);
+        let mut options: Vec<(String, Vec<String>)> = conditional.iter().map(|(c, rel)| (rel.clone(), vec![c.clone()])).collect();
+        let fallback =
+            (!conditional.is_empty()).then(|| format!("not(any({}))", conditional.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>().join(",")));
+        options.push((seg, fallback.into_iter().collect()));
+        routes = routes
+            .iter()
+            .flat_map(|(dir, conds)| options.iter().map(move |(seg, c)| (join_path(dir, seg), conds.iter().chain(c).cloned().collect())))
+            .take(MAX_INLINE_ROUTES)
+            .collect();
     }
-    dir.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect()
+    routes.into_iter().map(|(dir, conds)| (dir.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect(), conds)).collect()
 }
+
+/// The most routes [`inline_routes`] follows through nested conditional directories.
+const MAX_INLINE_ROUTES: usize = 16;
 
 /// For each of `paths`, the `cfg` predicates on the `mod` declarations of its module and the
 /// modules above it, read through `read`.
@@ -4025,19 +4240,29 @@ fn module_gates(paths: &[String], read: &dyn Fn(&str) -> Option<String>, overrid
     paths
         .iter()
         .filter_map(|path| {
-            let gates = module_gate(path, &read, overrides, 0);
+            let gates = module_gate(path, &read, overrides, 0, Via::Any);
             (!gates.preds.is_empty()).then(|| (path.clone(), gates))
         })
         .collect()
 }
 
+/// Which routes to a file [`module_gate`] follows: a file that is not a `mod.rs` or a crate root
+/// declares its modules in a directory named after it when a `mod <name>;` loads it (`Named`), and
+/// in its own directory when a `#[path]` loads it (`Path`).
+#[derive(Clone, Copy, PartialEq)]
+enum Via {
+    Any,
+    Named,
+    Path,
+}
+
 /// Resolve each route's ancestors before joining routes, with a bound for cyclic module paths.
-fn module_gate(at: &str, read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides, depth: usize) -> Gates {
+fn module_gate(at: &str, read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides, depth: usize, via: Via) -> Gates {
     let mut gates = Gates::default();
     if depth >= 16 {
         return gates;
     }
-    let by_path = overrides.get(at).map_or(&[][..], Vec::as_slice);
+    let by_path = if via == Via::Named { &[][..] } else { overrides.get(at).map_or(&[][..], Vec::as_slice) };
     // A crate root runs independently of any module declarations that also load it.
     let Some((name, mut candidates)) = module_parent(at) else {
         gates.reached = true;
@@ -4054,29 +4279,45 @@ fn module_gate(at: &str, read: &dyn Fn(&str) -> Option<String>, overrides: &Over
         return gates;
     };
     let mut chain: Vec<String> = vec![];
+    // Each file that loads the module, what it declares, and the routes to it that load the module
+    // from there.
     let mut found = vec![];
     // Whether a file that could declare the module exists: when none does, the module's parent is
     // unknown and the file counts as reached.
     let mut parent_read = false;
+    // A parent that is neither a `mod.rs` nor a crate root loads the module only through its
+    // `mod <name>;` routes.
+    let named = |c: &str| if owns_its_dir(c) { Via::Any } else { Via::Named };
     for _ in 0..4 {
         let want = Loaded { path: at, name: &name, chain: &chain };
         // Every file that loads the module is another way in (a library and a binary root
         // can both load it): its tests are off only when every one of them leaves them out.
-        found.extend(
-            candidates
-                .iter()
-                .filter_map(|c| read(c).inspect(|_| parent_read = true).and_then(|s| declared_cfgs(&s, c, &want)).map(|f| (c.clone(), f))),
-        );
+        if via != Via::Path {
+            found.extend(candidates.iter().filter_map(|c| {
+                read(c).inspect(|_| parent_read = true).and_then(|s| declared_cfgs(&s, c, &want, false)).map(|f| (c.clone(), f, named(c)))
+            }));
+        }
         if chain.is_empty() {
             for (c, inline) in by_path {
                 // A candidate was read with no inline modules; another route through the
                 // same file still counts.
-                if inline.is_empty() && candidates.contains(c) {
+                if via != Via::Path && inline.is_empty() && candidates.contains(c) {
                     continue;
                 }
                 let want = Loaded { path: at, name: &name, chain: inline };
-                found.extend(read(c).and_then(|s| declared_cfgs(&s, c, &want)).map(|f| (c.clone(), f)));
+                found.extend(read(c).and_then(|s| declared_cfgs(&s, c, &want, false)).map(|f| (c.clone(), f, Via::Any)));
             }
+            // A file loaded through `#[path]` owns its directory like a `mod.rs`: its `mod child;`
+            // loads the `child.rs` beside it (`impl/platform.rs` loads `impl/child.rs`).
+            let path_loaded = overrides
+                .keys()
+                .filter(|k| via != Via::Path && k.as_str() != at && !owns_its_dir(k) && k.rsplit_once('/').is_some_and(|(d, _)| d == module_dir));
+            for owner in path_loaded {
+                found.extend(read(owner).and_then(|s| declared_cfgs(&s, owner, &want, true)).map(|f| (owner.clone(), f, Via::Path)));
+            }
+        }
+        if via == Via::Path || beside_roots(at) {
+            break;
         }
         let Some((up, seg)) = module_dir.rsplit_once('/').map(|(u, s)| (u.to_owned(), s.to_owned())) else { break };
         let Some((_, next)) = module_parent(&format!("{module_dir}.rs")) else { break };
@@ -4085,9 +4326,10 @@ fn module_gate(at: &str, read: &dyn Fn(&str) -> Option<String>, overrides: &Over
         module_dir = up;
     }
     let mut each = vec![];
-    gates.reached = found.is_empty() && !parent_read;
-    for (parent, (mut preds, lines)) in found {
-        let ancestors = module_gate(&parent, read, overrides, depth + 1);
+    // Through `#[path]` alone, a file no `#[path]` declaration loads is not reached.
+    gates.reached = found.is_empty() && !parent_read && via != Via::Path;
+    for (parent, (mut preds, lines), parent_via) in found {
+        let ancestors = module_gate(&parent, read, overrides, depth + 1, parent_via);
         // A parent that no crate target loads (a file left on disk after its `mod` line was
         // removed) is not a route, so it cannot stand in for an ungated one.
         if !ancestors.reached {
@@ -4109,16 +4351,20 @@ fn module_gate(at: &str, read: &dyn Fn(&str) -> Option<String>, overrides: &Over
 
 /// A test that a `cfg` compiles out on every target CI runs tests on.
 fn never_run(v: &View, ctx: &Ctx) -> Option<Hit> {
-    let local = cfgs_over(&v.file.m, v.file.src, v.t.fn_at);
+    let local = cfgs_at(&v.file.cfgs, v.t.fn_at);
     // A change to an attribute that turns the test off counts as a change to the test, on any line
     // of a multiline attribute.
-    let attr_lines: Vec<usize> = local.iter().flat_map(|&(_, at, end)| v.file.lines.of(at)..=v.file.lines.of(end)).collect();
+    // An attribute whose predicate holds on every target CI tests on (`unix` without Windows) does
+    // not turn the test off, so its lines do not count.
+    let windows = windows_runs(v.file.path).then_some(&WINDOWS_TARGET);
+    let excludes = |p: &str| !CI_TARGETS.iter().chain(windows).all(|t| cfg_value(p, t) == Some(true));
+    let attr_lines: Vec<usize> =
+        local.iter().filter(|(p, _, _)| excludes(p)).flat_map(|&(_, at, end)| v.file.lines.of(at)..=v.file.lines.of(end)).collect();
     let mut preds: Vec<String> = local.into_iter().map(|(p, _, _)| p).collect();
     preds.extend(ctx.module_cfgs.get(v.file.path).into_iter().flatten().cloned());
     if preds.is_empty() {
         return None;
     }
-    let windows = windows_runs(v.file.path).then_some(&WINDOWS_TARGET);
     let off = |t: &Target| preds.iter().any(|p| cfg_value(p, t) == Some(false));
     if CI_TARGETS.iter().chain(windows).all(off) {
         let shown: Vec<String> = preds.iter().filter(|p| p.as_str() != "test").map(|p| format!("cfg({p})")).collect();
@@ -4179,8 +4425,14 @@ fn names_rect(op: &str) -> bool {
             while let Some(r) = RECT_PARTS.iter().chain(&[".x", ".y"]).find_map(|p| rest.strip_prefix(p)) {
                 rest = r;
             }
-            let lead = op[..i].trim_start_matches(['&', '*', '(']);
-            if rest.trim_start_matches(')').is_empty() && !lead.contains(['+', '-', '*', '/', '%', ',']) {
+            // Only grouping parentheses may surround it: in `count_items(button_rect)` the rect is a
+            // call's argument, and the operand is what the call returns.
+            let lead = op[..i].trim_start_matches(['&', '*']);
+            let lb = lead.as_bytes();
+            let call = (1..lb.len()).any(|k| lb[k] == b'(' && (is_ident(lb[k - 1]) || matches!(lb[k - 1], b'!' | b'>')));
+            let groups = lead.matches('(').count();
+            let path = lead.trim_start_matches(['&', '*', '(']);
+            if !call && rest.len() == groups && rest.bytes().all(|c| c == b')') && !path.contains(['+', '-', '*', '/', '%', ',', '(']) {
                 return true;
             }
         }
@@ -4336,6 +4588,20 @@ mod tests {
         assert_eq!(census(all_joined), [], "an .all(…) presence check joined to a real check");
         let subsets = "#[test]\nfn t() {\n    for c in COLORS.iter().filter_map(|c| c.alt) {\n        assert!(c.is_some());\n    }\n    for c in COLORS.iter().take_while(|c| c.light) {\n        assert!(c.is_some());\n    }\n    for c in COLORS.iter().skip_while(|c| c.light) {\n        assert!(c.is_some());\n    }\n    for c in COLORS.iter().map_while(|c| c.alt) {\n        assert!(c.is_some());\n    }\n}\n";
         assert_eq!(census(subsets), [], "subset adapters pick a few entries");
+    }
+
+    #[test]
+    fn census_skips_derived_lookups_and_deep_nesting() {
+        let census = |src: &str| hits(src).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        let offset = "#[test]\nfn t() {\n    for n in COUNTS {\n        assert_eq!(offset + lookup(n).unwrap(), n);\n    }\n}\n";
+        assert_eq!(census(offset), [], "an operator before the lookup derives a value");
+        let referenced = "#[test]\nfn t() {\n    for n in COUNTS {\n        assert_eq!(mask & lookup(n).unwrap(), n);\n    }\n}\n";
+        assert_eq!(census(referenced), [], "a bitwise and before the lookup derives a value");
+        let qualified = "#[test]\nfn t() {\n    for k in Kind::ALL {\n        assert_eq!(Kind::parse(k.name()).unwrap(), k);\n    }\n}\n";
+        assert_eq!(census(qualified), [(2, "census")]);
+        let deep =
+            format!("#[test]\nfn t() {{\n    for c in COLORS {{\n        assert!({}c.is_some(){});\n    }}\n}}\n", "(".repeat(66), ")".repeat(66));
+        assert_eq!(census(&deep), [], "nesting deeper than the limit is not judged");
     }
 
     #[test]
@@ -5951,7 +6217,7 @@ mod tests {
     #[test]
     fn never_run_follows_the_cfg_around_the_mod_declaration() {
         let child = Loaded { path: "src/child.rs", name: "child", chain: &[] };
-        let declared = |src: &str, want: &Loaded| declared_cfgs(src, "src/lib.rs", want).map(|(p, _)| p);
+        let declared = |src: &str, want: &Loaded| declared_cfgs(src, "src/lib.rs", want, false).map(|(p, _)| p);
         let inner = "#![cfg(target_os = \"macos\")]\nmod child;\n";
         assert_eq!(declared(inner, &child), Some(vec!["target_os=\"macos\"".to_owned()]));
         let block = "#[cfg(windows)]\nmod platform {\n    mod child;\n}\n";
@@ -6095,10 +6361,76 @@ mod tests {
         .into_iter()
         .collect();
         let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
-        let overrides = path_overrides(files.iter().map(|(p, s)| (*p, *s)));
+        let paths: Vec<String> = files.keys().map(|p| (*p).to_owned()).collect();
+        let overrides = with_root_routes(path_overrides(files.iter().map(|(p, s)| (*p, *s))), &paths);
         let shared = "crates/x/tests/common/mod.rs".to_owned();
         let shared_ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&shared), &read, &overrides), ..self::ctx() };
         assert_eq!(hits_in(&shared, test, &shared_ctx), [], "a test target beside it loads the shared module on every target");
+        // Only a macOS-gated declaration in the target beside it loads the helper.
+        let gated: HashMap<&str, &str> = [
+            ("crates/x/tests/smoke.rs", "#[cfg(target_os = \"macos\")]\nmod common;\n"),
+            ("crates/x/tests/other.rs", "fn main() {}\n"),
+            ("crates/x/tests/common/mod.rs", ""),
+        ]
+        .into_iter()
+        .collect();
+        let read = |p: &str| gated.get(p).map(|s| (*s).to_owned());
+        let paths: Vec<String> = gated.keys().map(|p| (*p).to_owned()).collect();
+        let overrides = with_root_routes(Overrides::new(), &paths);
+        let gated_ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&shared), &read, &overrides), ..self::ctx() };
+        assert_eq!(hits_in(&shared, test, &gated_ctx), [(2, "never-run")], "the only target that loads it is macOS-only");
+        let child = "crates/x/tests/common/helpers.rs".to_owned();
+        let with_child: HashMap<&str, &str> =
+            gated.iter().map(|(p, s)| (*p, *s)).chain([("crates/x/tests/common/mod.rs", "mod helpers;\n")]).collect();
+        let read = |p: &str| with_child.get(p).map(|s| (*s).to_owned());
+        let child_ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&child), &read, &overrides), ..self::ctx() };
+        assert_eq!(hits_in(&child, test, &child_ctx), [(2, "never-run")], "a module below the helper inherits the gate");
+        let ungated: HashMap<&str, &str> = gated.iter().map(|(p, s)| (*p, *s)).chain([("crates/x/tests/other.rs", "mod common;\n")]).collect();
+        let read = |p: &str| ungated.get(p).map(|s| (*s).to_owned());
+        let ungated_ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&shared), &read, &overrides), ..self::ctx() };
+        assert_eq!(hits_in(&shared, test, &ungated_ctx), [], "another target loads it on every target");
+    }
+
+    #[test]
+    fn a_cfg_attr_path_on_an_inline_module_is_a_conditional_route() {
+        let lib = "#[cfg(target_os = \"macos\")]\n#[cfg_attr(target_os = \"macos\", path = \"generated\")]\nmod platform {\n    mod child;\n}\n";
+        let files: HashMap<&str, &str> = [("crates/x/src/lib.rs", lib)].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        let generated = "crates/x/src/generated/child.rs".to_owned();
+        let ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&generated), &read, &Overrides::new()), ..self::ctx() };
+        assert_eq!(hits_in(&generated, test, &ctx), [(2, "never-run")], "loaded only where the macOS override applies");
+        let unix = lib.replace("#[cfg(target_os = \"macos\")]\n#[cfg_attr(target_os = \"macos\"", "#[cfg_attr(unix");
+        let files: HashMap<&str, &str> = [("crates/x/src/lib.rs", unix.as_str())].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&generated), &read, &Overrides::new()), ..self::ctx() };
+        assert_eq!(hits_in(&generated, test, &ctx), [], "the override applies on Linux and FreeBSD");
+        let default = "crates/x/src/platform/child.rs".to_owned();
+        let ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&default), &read, &Overrides::new()), ..self::ctx() };
+        assert_eq!(hits_in(&default, test, &ctx), [(2, "never-run")], "the default directory is used only on Windows");
+    }
+
+    #[test]
+    fn a_path_loaded_file_declares_its_modules_beside_it() {
+        let files: HashMap<&str, &str> = [
+            ("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\n#[path = \"impl/platform.rs\"]\nmod platform;\n"),
+            ("crates/x/src/impl/platform.rs", "mod child;\n"),
+            ("crates/x/src/impl/child.rs", ""),
+        ]
+        .into_iter()
+        .collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let overrides = path_overrides(files.iter().map(|(p, s)| (*p, *s)));
+        let child = "crates/x/src/impl/child.rs".to_owned();
+        let ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&child), &read, &overrides), ..self::ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits_in(&child, test, &ctx), [(2, "never-run")], "impl/platform.rs loads impl/child.rs");
+        let below = "crates/x/src/impl/platform/child.rs".to_owned();
+        let ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&below), &read, &overrides), ..self::ctx() };
+        assert_eq!(hits_in(&below, test, &ctx), [], "the path-loaded file does not load impl/platform/child.rs");
+        let seeds = ["crates/x/src/impl/platform.rs".to_owned()];
+        let all: Vec<String> = files.keys().map(|p| (*p).to_owned()).collect();
+        assert!(descendants(&seeds, &all, &overrides, &Overrides::new(), &read).contains(&child), "a change to platform.rs reaches child.rs");
     }
 
     #[test]
@@ -6262,7 +6594,7 @@ mod tests {
             let base_ctx = Ctx { module_cfgs: module_cfgs(&paths, &read_base, &base_overrides), ..ctx() };
             let files = work_files.iter().map(|(p, _)| (*p).to_owned()).chain(paths.iter().cloned()).collect::<Vec<_>>();
             assert!(
-                descendants(&[a.to_owned()], &files, &overrides, &base_overrides).contains(&child.to_owned()),
+                descendants(&[a.to_owned()], &files, &overrides, &base_overrides, &|_| None).contains(&child.to_owned()),
                 "the removed route still reaches the shared tests"
             );
             for lines in [Some(BTreeSet::new()), Some([20].into_iter().collect()), None] {
@@ -6373,7 +6705,7 @@ mod tests {
         let base: Overrides = [("crates/x/src/shared.rs".to_owned(), vec![("crates/x/src/bin/tool.rs".to_owned(), vec![])])].into_iter().collect();
         let seeds: Vec<String> = got.keys().cloned().collect();
         let files = ["crates/x/src/shared.rs".to_owned()];
-        assert_eq!(descendants(&seeds, &files, &Overrides::new(), &base), ["crates/x/src/shared.rs"]);
+        assert_eq!(descendants(&seeds, &files, &Overrides::new(), &base, &|_| None), ["crates/x/src/shared.rs"]);
     }
 
     #[test]
@@ -6382,11 +6714,13 @@ mod tests {
             .into_iter()
             .map(String::from)
             .collect();
-        let overrides = path_overrides([
+        let sources = [
             ("src/solids/graphics.rs", "#[path = \"map_art.rs\"]\nmod art;\n"),
             ("src/solids/map_art.rs", "#[path = \"tests_map_art.rs\"]\nmod tests;\n"),
-        ]);
-        let found = descendants(&["src/solids/graphics.rs".to_owned()], &files, &overrides, &Overrides::new());
+        ];
+        let overrides = path_overrides(sources);
+        let read = |p: &str| sources.iter().find(|(f, _)| *f == p).map(|(_, s)| (*s).to_owned());
+        let found = descendants(&["src/solids/graphics.rs".to_owned()], &files, &overrides, &Overrides::new(), &read);
         assert_eq!(found, ["src/solids/map_art.rs", "src/solids/tests_map_art.rs"], "through map_art.rs, and not other.rs");
     }
 
@@ -6397,6 +6731,32 @@ mod tests {
         let found = lint_file("crates/x/src/tests.rs", src, &ctx());
         let hit = found.iter().find(|h| h.rule == Rule::NeverRun).unwrap();
         assert!(touches(hit, Some(&[3].into_iter().collect())), "an edit inside the predicate");
+    }
+
+    #[test]
+    fn never_run_skips_later_attributes_and_true_gates() {
+        let case = "#[cfg(windows)]\n#[test_case(1; \"one\")]\nfn t(n: usize) {\n    assert_eq!(f(n), 2);\n}\n";
+        assert_eq!(only("never-run", case), [(3, "never-run")], "a `;` inside a later attribute");
+        let commented = "#[cfg(target_os = /* supported */ \"linux\")]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", commented), [], "a comment inside the predicate");
+        let unix = "#[cfg(unix)]\nmod u {\n    #[cfg(target_os = \"macos\")]\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\n";
+        let found = lint_file("crates/x/src/tests.rs", unix, &ctx());
+        let hit = found.iter().find(|h| h.rule == Rule::NeverRun).unwrap();
+        assert!(!touches(hit, Some(&[1].into_iter().collect())), "cfg(unix) holds on Linux and FreeBSD");
+        assert!(touches(hit, Some(&[3].into_iter().collect())), "the macOS-only cfg on the test");
+    }
+
+    #[test]
+    fn never_run_takes_every_declaration_of_a_module() {
+        let files: HashMap<&str, &str> = [("crates/x/src/lib.rs", "#[cfg(windows)]\nmod child;\n#[cfg(unix)]\nmod child;\n")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let both = Ctx { module_cfgs: module_cfgs(&["crates/x/src/child.rs".to_owned()], &read, &Overrides::new()), ..ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits_in("crates/x/src/child.rs", test, &both), [], "the unix declaration builds it on Linux");
+        let files: HashMap<&str, &str> = [("crates/x/src/lib.rs", "#[cfg(windows)]\nmod child;\n")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let windows = Ctx { module_cfgs: module_cfgs(&["crates/x/src/child.rs".to_owned()], &read, &Overrides::new()), ..ctx() };
+        assert_eq!(hits_in("crates/x/src/child.rs", test, &windows), [(2, "never-run")]);
     }
 
     #[test]
@@ -6434,6 +6794,10 @@ mod tests {
         assert_eq!(px("assert_eq!(dock_rect.width(), 120.0);"), [(4, "exact-pixel")], "a name that only starts with doc");
         assert_eq!(px("assert_eq!((rect.x0, rect.y0), (200.0, 200.0));"), [], "document corners");
         assert_eq!(px("assert_eq!(rgb8(&fill_color(&app, rect)), [255, 255, 255]);"), [], "a rect passed on");
+        assert_eq!(px("assert_eq!(count_items(button_rect), 3);"), [], "a rect passed to a call");
+        assert_eq!(px("assert_eq!(column_for_x(button_rect.min.x), 2);"), [], "a coordinate passed to a call");
+        assert_eq!(px("assert_eq!((button_rect.width()), 120.0);"), [(4, "exact-pixel")], "grouping parentheses");
+        assert_eq!(px("assert_eq!(button_rect.width() / panel_rect.width(), 0.5);"), [], "a ratio");
         let engine = "#[test]\nfn t() {\n    assert_eq!(art_rect.width(), 10.0);\n}\n";
         assert_eq!(only("exact-pixel", engine), [], "document geometry outside UI code");
     }
@@ -6453,6 +6817,12 @@ mod tests {
         let joined =
             "#[test]\nfn t() {\n    let s = fs::read_to_string(root.join(\"src\").join(\"lib.rs\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
         assert_eq!(only("reads-source", joined), [(3, "reads-source")], "a final join that names a .rs file");
+        let extension = "#[test]\nfn t() {\n    let s = fs::read_to_string(root.join(\"sample.rs\").with_extension(\"json\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", extension), [], "a final extension that is not rs");
+        let to_rs = "#[test]\nfn t() {\n    let s = fs::read_to_string(root.join(\"lib.txt\").with_extension(\"rs\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", to_rs), [(3, "reads-source")], "a final extension of rs");
+        let ext_var = "#[test]\nfn t() {\n    let s = fs::read_to_string(root.join(\"sample.rs\").with_extension(ext)).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", ext_var), [], "a final extension that is not a literal");
         let formatted = "#[test]\nfn t() {\n    let s = fs::read_to_string(format!(\"fixtures/{}.txt\", \"lib.rs\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
         assert_eq!(only("reads-source", formatted), [], "a format argument is not the file read");
         let format_rs =
@@ -6463,6 +6833,15 @@ mod tests {
         let hit = found.iter().find(|h| h.rule == Rule::ReadsSource).unwrap();
         assert_eq!((hit.line, hit.last), (3, 5), "the span runs through the path on the next line");
         assert!(touches(hit, Some(&[4].into_iter().collect())));
+    }
+
+    #[test]
+    fn weak_predicates_keep_the_polarity_of_a_negation() {
+        assert!(weak_predicate("parse(input).is_ok()"));
+        assert!(weak_predicate("!xs.is_empty()"));
+        assert!(!weak_predicate("!parse(input).is_ok()"), "a rejection");
+        assert!(!weak_predicate("!x.is_some()"), "an absence");
+        assert!(weak_predicate("!!x.is_some()"));
     }
 
     #[test]
@@ -6482,11 +6861,27 @@ mod tests {
     }
 
     #[test]
+    fn a_closure_parameter_shadows_the_outer_binding_in_its_body() {
+        let closure = "#[test]\nfn t() {\n    let n = 0;\n    results().into_iter().for_each(|n| assert_eq!(n, 1));\n}\n";
+        assert_eq!(only("fixture-only", closure), []);
+        let block = "#[test]\nfn t() {\n    let n = 0;\n    results().into_iter().for_each(move |n| {\n        assert_eq!(n, 1);\n    });\n}\n";
+        assert_eq!(only("fixture-only", block), [], "a block body");
+        let captured = "#[test]\nfn t() {\n    let n = 0;\n    results().into_iter().for_each(|m| assert_eq!(n, 0));\n}\n";
+        assert_eq!(only("fixture-only", captured), [(2, "fixture-only")], "an unshadowed name is the captured fixture");
+    }
+
+    #[test]
     fn nested_cfg_attr_gates_apply() {
         let nested = "#[cfg_attr(unix, cfg_attr(test, cfg(target_os = \"macos\")))]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
         assert_eq!(only("never-run", nested), [(3, "never-run")]);
         let unknown = "#[cfg_attr(unix, cfg_attr(feature = \"gpu\", cfg(target_os = \"macos\")))]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
         assert_eq!(only("never-run", unknown), []);
+        let bracket = "#[cfg(any(target_os = \"(\", unix))]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", bracket), [], "a bracket inside a string value");
+        let comma = "#[cfg_attr(target_os = \",\", cfg(windows))]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", comma), [], "a comma inside the condition's value");
+        let src = "#[cfg_attr(unix, path = \"a,b.rs\")]\nmod x;\n";
+        assert_eq!(cfg_attr_paths(&mask(src), src.as_bytes(), 0, src.len()), [("unix".to_owned(), "a,b.rs".to_owned())]);
     }
 
     #[test]
