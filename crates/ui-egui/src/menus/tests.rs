@@ -1092,7 +1092,7 @@ fn graph_menu_requires_a_live_graph_and_explicit_ids_still_work() {
     assert!(enabled(&app, "graph.design"));
 
     let graph = app.run("graph.create", json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 120})).unwrap();
-    let graph = vectorcraft_engine::NodeId(graph["id"].as_u64().unwrap());
+    let graph = vectorcraft_doc::NodeId(graph["id"].as_u64().unwrap());
     let state = app.session.active().unwrap();
     let member = state.doc.node(graph).unwrap().children().unwrap()[0].id;
     assert!(commands.iter().all(|id| enabled(&app, id)));
