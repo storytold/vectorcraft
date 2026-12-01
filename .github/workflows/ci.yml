@@ -47,6 +47,9 @@ jobs:
       test-shards: 6
       shard-command: cargo xtask ci shard
       warm-command: cargo xtask ci warm
+      # The warm build runs as one `cache warm <k>/6` leg per shard, in parallel (each builds what
+      # its shard builds), and `cache warm` puts their files into the one entry it saves.
+      warm-split: true
       # The dependency cache also keeps the compiled workspace crates and test executables, so a
       # pull request's shards rebuild only the crates its changes reach. Each main run's `cache
       # warm` leg saves a rolling entry of its own, every leg restores the newest one, and
@@ -65,14 +68,17 @@ jobs:
   # the old entries when the `cache warm` leg starts saving (scripts/ci-clear-rolling-cache.py).
   # When the leg fails or is canceled, before its save or during it, this job fails too, so "Re-run
   # failed jobs" runs it again beside the re-run leg. The leg starts after `gate / select legs` and a
-  # free runner: the script fails when the leg has not started within 120 minutes, and then waits
-  # up to 160 minutes from the leg's start. This job's timeout is longer than both together, so the
-  # script reports a leg that starts late with its own error before the job times out.
+  # free runner, and with `warm-split` after every `cache warm <k>/6` leg. The script suspends its
+  # start deadline while any split leg is queued or running, then allows 180 minutes from the last
+  # split completion for the saving leg to start. Without split legs, it allows 180 minutes from
+  # the script's start. A failed split leg fails this job too. The script then waits up to 160
+  # minutes from the saving leg's start. GitHub's 360-minute job limit can end this job before the
+  # script's deadlines expire when split builds or runner waits take too long.
   cold-cache-clear:
     name: cold cache clear
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 290
+    timeout-minutes: 360
     permissions:
       actions: write
     steps:
