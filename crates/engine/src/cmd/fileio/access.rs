@@ -267,14 +267,43 @@ pub(crate) fn may_write(path: &str) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Other)
 }
 
+/// The most a file read during a script command holds, the limit an importer reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SCRIPT_OPEN_MAX_BYTES: usize = vectorcraft_plugins::import::MAX_INPUT_BYTES;
+/// The error of a file past [`SCRIPT_OPEN_MAX_BYTES`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SCRIPT_OPEN_TOO_LARGE: &str = "file exceeds 128 MiB";
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_file(path: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
     may_read(path)?;
     // A device or pipe may never end: only a regular file is read to its end.
     if !std::fs::metadata(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?.is_file() {
         return Err(EngineError::Other(format!("{path}: not a file")));
     }
-    std::fs::read(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    if crate::file_access::in_script_command() {
+        let max = SCRIPT_OPEN_MAX_BYTES;
+        let read = || -> std::io::Result<Vec<u8>> {
+            let file = std::fs::File::open(path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(std::io::Error::other("not a file"));
+            }
+            if meta.len() > max as u64 {
+                return Err(std::io::Error::other(SCRIPT_OPEN_TOO_LARGE));
+            }
+            let mut bytes = Vec::new();
+            file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > max {
+                return Err(std::io::Error::other(SCRIPT_OPEN_TOO_LARGE));
+            }
+            Ok(bytes)
+        };
+        read().map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    } else {
+        std::fs::read(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    }
 }
 
 /// The first `max` bytes of the file at `path` (all of it when it is shorter). Anything but a

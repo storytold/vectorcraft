@@ -18,6 +18,7 @@ mod sha256;
 mod shards;
 mod stats;
 mod test262;
+mod test_lint;
 mod ui_commands;
 mod version;
 mod web_fonts;
@@ -32,6 +33,11 @@ commands:
   assets          check that every icon/image/font/asset is attributed in ASSETS.md
   brands          check that user-visible text (labels, params docs, MCP, docs, packaging) names no other vendor's products
   cursors         warn about Cursor values with no entry in crates/tools/src/cursors.toml (never fails)
+  test-lint [--base <rev>] [--all]
+                  weak tests in the lines changed since the base: fail on self-compares, reasonless
+                  #[ignore] and sleeps; list only is_ok/is_some checks, unguarded .all(), no assertion,
+                  early returns, unset env gates... (xtask/src/test_lint.rs); --all lists every hit
+                  by crate and never fails
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift
@@ -39,7 +45,7 @@ commands:
   layers          enforce the crate dependency layering (plan/architecture.md §3)
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
-  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, pdf-deps, assets, brands, cursors (warnings only), ui-commands --check, layers, wasm (stops at first failure)
+  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, pdf-deps, assets, brands, cursors (warnings only), test-lint, ui-commands --check, layers, wasm (stops at first failure)
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci (xtask/src/shards.rs): a test shard runs
                   the tests and doctests of its crates, the last shard the other steps
   ci warm         build what every shard builds, without running it (fills the gate's cache); with
@@ -74,6 +80,7 @@ fn main() -> ExitCode {
         Some("assets") => assets::run(&root()),
         Some("brands") => brands::run(&root()),
         Some("cursors") => cursors::run(&root()),
+        Some("test-lint") => test_lint::run(&root(), &rest),
         Some("i18n-report") => cmd_i18n_report(),
         Some("ui-commands") => ui_commands::run(&root(), rest.contains(&"--check")),
         Some("layers") => cmd_layers(),
@@ -118,13 +125,13 @@ pub fn root() -> PathBuf {
 pub fn repo_files(root: &Path) -> Result<Vec<String>, String> {
     let out = Command::new("git")
         .current_dir(root)
-        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
         .output()
         .map_err(|e| format!("git ls-files: {e}"))?;
     if !out.status.success() {
         return Err(format!("git ls-files failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).lines().filter(|l| root.join(l).exists()).map(str::to_owned).collect())
+    Ok(String::from_utf8_lossy(&out.stdout).split('\0').filter(|l| !l.is_empty() && root.join(l).exists()).map(str::to_owned).collect())
 }
 
 /// A `cargo` command (the one running xtask, else `cargo` on the PATH) run in the workspace root.
@@ -267,10 +274,14 @@ fn cmd_test() -> Result<(), String> {
     test_packages(&["--workspace".to_owned()], "--workspace", None)
 }
 
+/// The test targets that [`test_packages`] runs and `ci warm` builds.
+const TARGETS: [&str; 3] = ["--lib", "--bins", "--tests"];
+
 /// [`cmd_test`] for the packages `select` picks (`--workspace` or `-p` ids), shown as `shown`;
 /// with `part`, only that part's share of their tests (xtask/src/shards.rs), which needs nextest.
+/// A part runs its counted share, then its pinned tests, each with nextest's default thread count.
+/// Every run finishes before the first error is returned.
 fn test_packages(select: &[String], shown: &str, part: Option<shards::Part>) -> Result<(), String> {
-    const TARGETS: [&str; 3] = ["--lib", "--bins", "--tests"];
     if let Some(part) = part {
         if !has_nextest() {
             return Err(format!("cargo nextest run {shown}: a shard that runs part of a crate's tests needs cargo-nextest"));
@@ -294,32 +305,12 @@ fn test_packages(select: &[String], shown: &str, part: Option<shards::Part>) -> 
             let quoted = args.iter().map(|a| if a.contains(' ') { format!("'{a}'") } else { a.clone() }).collect::<Vec<_>>().join(" ");
             (c, format!("cargo nextest run {shown} --lib --bins --tests {quoted}"))
         };
-        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-        let pinned_threads = part.pins().max(1).min(cpus.saturating_sub(1).max(1));
-        let counted_threads = if part.pins() == 0 { cpus } else { cpus.saturating_sub(pinned_threads).max(1) };
-        let mut runs = part.runs().into_iter();
-        let mut counted = runs.next().ok_or_else(|| format!("cargo nextest run {shown}: no counted run"))?;
-        counted.extend(["--test-threads".to_owned(), counted_threads.to_string()]);
-        let pinned = runs
-            .next()
-            .map(|mut args| {
-                args.extend(["--test-threads".to_owned(), pinned_threads.to_string()]);
-                let (mut c, what) = command(args);
-                eprintln!("$ {what}");
-                c.spawn().map(|child| (child, what.clone())).map_err(|e| format!("{what}: failed to spawn: {e}"))
-            })
-            .transpose()?;
-        let (c, what) = command(counted);
-        let counted_result = run(c, &what);
-        let pinned_result = match pinned {
-            None => Ok(()),
-            Some((mut child, what)) => match child.wait() {
-                Ok(status) if status.success() => Ok(()),
-                Ok(status) => Err(format!("{what}: exited with {status}")),
-                Err(e) => Err(format!("{what}: failed to wait: {e}")),
-            },
-        };
-        return counted_result.and(pinned_result);
+        let mut result = Ok(());
+        for args in part.runs() {
+            let (c, what) = command(args);
+            result = result.and(run(c, &what));
+        }
+        return result;
     }
     let mut c = cargo();
     if has_nextest() {
@@ -334,13 +325,18 @@ fn test_packages(select: &[String], shown: &str, part: Option<shards::Part>) -> 
 
 /// The doctests, which nextest doesn't run.
 fn cmd_doctests() -> Result<(), String> {
-    doctest_packages(&["--workspace".to_owned()], "--workspace")
+    doctest_packages(&shards::members(&metadata()?)?)
 }
 
-/// [`cmd_doctests`] for the packages `select` picks, shown as `shown`.
-fn doctest_packages(select: &[String], shown: &str) -> Result<(), String> {
+/// [`cmd_doctests`] for the crates of `crates` that have doc tests.
+fn doctest_packages(crates: &[shards::Member]) -> Result<(), String> {
+    let crates = shards::with_doctests(crates);
+    if crates.is_empty() {
+        return Ok(());
+    }
+    let shown = crates.iter().map(|m| format!("-p {}", m.name)).collect::<Vec<_>>().join(" ");
     let mut c = cargo();
-    c.arg("test").args(select).arg("--doc");
+    c.arg("test").args(shards::select(&crates)).arg("--doc");
     run(c, &format!("cargo test {shown} --doc"))
 }
 
@@ -390,9 +386,9 @@ fn cmd_ci_shard() -> Result<(), String> {
             steps.push(("test", Box::new(move || test_packages(&s, &w, part))));
             // The doctests and the i18n report run once, on a split's first part.
             let first = part.is_none_or(|p| p.is_first());
-            let (s, w) = (select.clone(), shown.clone());
             if first {
-                steps.push(("doctests", Box::new(move || doctest_packages(&s, &w))));
+                let c = crates.clone();
+                steps.push(("doctests", Box::new(move || doctest_packages(&c))));
             }
             if first && crates.iter().any(|m| m.name == "vectorcraft-ui-egui") {
                 steps.push(("i18n-report", Box::new(move || i18n_report_packages(&select, &shown))));
@@ -406,11 +402,13 @@ fn cmd_ci_shard() -> Result<(), String> {
     run_steps(&steps)
 }
 
-/// `cargo xtask ci warm`: for each test shard, builds its crates' library and binary tests without
-/// running them, then builds what the checks shard builds, so one dependency-cache entry holds the
-/// dependencies of every shard with the features that shard builds them with (cargo resolves
-/// features over the packages each command selects). The integration tests are left out: they
-/// build no dependency that the library tests do not, since both take the crate's dev-dependencies.
+/// `cargo xtask ci warm`: for each test shard, builds its crates' library, binary and integration
+/// tests without running them, then builds what the checks shard builds, so one dependency-cache
+/// entry holds the dependencies of every shard with the features that shard builds them with (cargo
+/// resolves features over the packages each command selects). The test builds select the same
+/// targets as the test shards ([`TARGETS`]), so the cache also holds the test executables the
+/// shards run, and cargo does not warn (`cargo::unused_dependencies`) about a dev-dependency that
+/// only an integration test uses.
 ///
 /// In a leg that saves the cache, every build records its units in `CRAFT_CACHE_UNITS`
 /// (xtask/src/cache_units.rs), xtask's own build included.
@@ -427,9 +425,8 @@ fn cmd_ci_warm() -> Result<(), String> {
             steps.push((
                 "build tests",
                 Box::new(move || {
-                    let mut c = cargo();
-                    c.arg("test").args(shards::select(&crates)).args(["--lib", "--bins", "--no-run"]);
-                    cache_units::run(c, &format!("cargo test --lib --bins --no-run ({})", shards::names(&crates)))
+                    let (c, what) = warm_tests(&crates);
+                    cache_units::run(c, &what)
                 }),
             ));
         }
@@ -458,6 +455,13 @@ fn cmd_ci_warm() -> Result<(), String> {
     ));
     steps.push(("wasm", Box::new(cmd_wasm)));
     run_steps(&steps)
+}
+
+/// The command `ci warm` builds one test shard's tests with, and its description.
+fn warm_tests(crates: &[shards::Member]) -> (Command, String) {
+    let mut c = cargo();
+    c.arg("test").args(shards::select(crates)).args(TARGETS).arg("--no-run");
+    (c, format!("cargo test {} --no-run ({})", TARGETS.join(" "), shards::names(crates)))
 }
 
 /// Runs `steps` in turn, stopping at the first that fails; the summary names the steps that passed
@@ -528,6 +532,7 @@ fn ci_steps() -> Vec<Step> {
         ("assets", Box::new(|| assets::run(&root()))),
         ("brands", Box::new(|| brands::run(&root()))),
         ("cursors", Box::new(|| cursors::run(&root()))),
+        ("test-lint", Box::new(|| test_lint::run(&root(), &[]))),
         ("i18n-report", Box::new(cmd_ci_i18n_report)),
         ("ui-commands", Box::new(|| ui_commands::run(&root(), true))),
         ("layers", Box::new(cmd_layers)),
@@ -600,4 +605,21 @@ fn i18n_report_packages(select: &[String], shown: &str) -> Result<(), String> {
     let mut c = cargo();
     c.arg("test").args(select).args(["--lib", "--bins", "--tests", "--", "i18n::tests::untranslated_report", "--exact", "--nocapture"]);
     run(c, &format!("cargo test {shown} --lib --bins --tests -- i18n::tests::untranslated_report --exact --nocapture"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_builds_the_test_targets_the_shards_run() {
+        let crates = [shards::Member { name: "a".into(), id: "path+file:///w/a#0.1.0".into(), version: "0.1.0".into(), doctests: true }];
+        let (c, what) = warm_tests(&crates);
+        let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["test", "-p", "path+file:///w/a#0.1.0", "--lib", "--bins", "--tests", "--no-run"]);
+        for target in TARGETS {
+            assert!(args.iter().any(|a| a == target), "ci warm does not build {target}");
+        }
+        assert_eq!(what, "cargo test --lib --bins --tests --no-run (a)");
+    }
 }

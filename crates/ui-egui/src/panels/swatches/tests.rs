@@ -1623,3 +1623,35 @@ fn the_swatch_libraries_menu_fits_its_rows_like_a_library_panels_menu() {
     let panel_menu = panel.rect_role("Swatch Libraries Menu", Role::MENU);
     assert_eq!(footer_menu.width(), panel_menu.width(), "footer menu {footer_menu:?}, library panel menu {panel_menu:?}");
 }
+
+/// Frames that change nothing replay the swatch rows instead of running them again; deleting a swatch and undoing it
+/// each run them, the rows show the change, and the frames after replay them again.
+#[test]
+fn idle_frames_replay_the_swatch_rows() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::testing::{MemoRun, last_frame_memo_runs};
+    let runs =
+        |panel: &Panel| last_frame_memo_runs(panel.ctx()).iter().filter(|(name, _, run)| name.contains("ListProps") && *run == MemoRun::Ran).count();
+    let idle = |panel: &mut Panel, after: &str| {
+        panel.frame();
+        panel.frame();
+        for _ in 0..5 {
+            panel.frame();
+            assert_eq!(runs(panel), 0, "an idle frame {after} replays the swatch rows");
+        }
+    };
+    let red = "Red, #ed1c24";
+    let mut panel = Panel::new(app(), show);
+    idle(&mut panel, "of a new document");
+    assert!(panel.shows(red), "the rows show Red");
+    panel.app().run("swatch.delete", json!({"names": ["Red"]})).unwrap();
+    panel.frame();
+    assert!(runs(&panel) > 0, "deleting a swatch runs the rows");
+    assert!(!panel.shows(red), "and they no longer show it");
+    idle(&mut panel, "after a delete");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.frame();
+    assert!(runs(&panel) > 0, "an undo runs the rows");
+    assert!(panel.shows(red), "and they show the swatch again");
+    idle(&mut panel, "after an undo");
+}

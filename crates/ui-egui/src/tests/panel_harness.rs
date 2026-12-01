@@ -126,6 +126,12 @@ impl Panel {
         self.aim(name, target)
     }
 
+    /// Moves the pointer over `name` without pressing a button.
+    pub(crate) fn hover(&mut self, name: &str) {
+        let at = self.find_aimed(name).center();
+        self.frame_with(vec![Event::PointerMoved(at)]);
+    }
+
     /// Clicks the control named `name`.
     pub(crate) fn click(&mut self, name: &str) {
         let target = self.find_aimed(name);
@@ -397,14 +403,8 @@ impl Panel {
         let images = paint.textures_delta.set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |delta| (*id, delta.image.clone()))).collect();
         // The test reads the images; no renderer applies them.
         paint.textures_delta.clear();
-        let mut shapes = Vec::new();
-        let mut open: Vec<egui::Shape> = paint.shapes.into_iter().map(|clipped| clipped.shape).collect();
-        while let Some(shape) = open.pop() {
-            match shape {
-                egui::Shape::Vec(nested) => open.extend(nested),
-                shape => shapes.push(shape),
-            }
-        }
+        // Last painted first.
+        let shapes = crate::tests_labels::flat_painted_shapes(&paint.shapes).into_iter().rev().collect();
         (shapes, images)
     }
 

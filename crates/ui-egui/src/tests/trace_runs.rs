@@ -77,14 +77,7 @@ fn undos(app: &VectorcraftApp) -> usize {
 fn progress(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64) -> String {
     let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| export_progress::show(app, ui));
     out.textures_delta.clear();
-    let mut texts = String::new();
-    for shape in out.shapes {
-        if let egui::epaint::Shape::Text(t) = shape.shape {
-            texts.push_str(t.galley.text());
-            texts.push('\n');
-        }
-    }
-    texts
+    crate::tests_labels::shapes_text(&out)
 }
 
 /// Object › Image Trace › Make traces in the background, the status bar saying so, and its result is
