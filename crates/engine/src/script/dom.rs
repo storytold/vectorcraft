@@ -1013,13 +1013,13 @@ fn app_set_coords(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Undefined)
 }
 
-/// A path as `getIsFileOpen` compares it: `\` and `/` alike, and on Windows paths (a drive letter
-/// or a `\`) letters in one case.
+/// A path as `getIsFileOpen` compares it. A Windows path (any path on Windows, or one that starts
+/// with a drive letter) takes `\` and `/` alike and letters in one case. On other systems `\` is a
+/// character of a file name, so `/work/a\b.ai` and `/work/a/b.ai` are different files.
 fn path_key(p: &str) -> String {
-    let windows = p.contains('\\') || p.as_bytes().get(1) == Some(&b':');
-    let p = p.replace('\\', "/");
-    let p = p.trim_end_matches('/').to_string();
-    if windows { p.to_lowercase() } else { p }
+    let b = p.as_bytes();
+    let windows = cfg!(windows) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+    if windows { p.replace('\\', "/").trim_end_matches('/').to_lowercase() } else { p.trim_end_matches('/').to_string() }
 }
 
 /// `app.redraw()`: returns without changing anything. The app draws a frame between the run's
@@ -1503,6 +1503,13 @@ fn docs_add_document(h: &Host, a: &[Data]) -> Answer {
     })
 }
 
+/// `documents.addDocumentNoUI(startupPreset)`: a new document from the New Document profile
+/// `startupPreset` names, as `addDocument(startupPreset)` makes it, without the New Document
+/// dialog. Arguments after `startupPreset` are ignored.
+fn docs_add_document_no_ui(h: &Host, a: &[Data]) -> Answer {
+    docs_add_document(h, &a[..a.len().min(2)])
+}
+
 /// `new DocumentPreset()`: a record of new-document settings with the defaults the help page
 /// <https://ai-scripting.docsforadobe.dev/jsobjref/DocumentPreset/> gives; the other settings are
 /// left out. The settings stay with the run, which hands the script an object of the
@@ -1579,6 +1586,19 @@ fn preset_of(h: &Host, d: &Data) -> Option<usize> {
     }
     let i = usize::try_from(whole(*i)?).ok()?;
     (i < h.dom.presets.borrow().len()).then_some(i)
+}
+
+/// `DocumentPreset.typename`: a `TypeError` for a preset from an earlier run, as its settings give.
+fn preset_typename(h: &Host, a: &[Data]) -> Answer {
+    preset_of(h, arg(a, 0)).ok_or_else(|| HostError::Type("this is not a DocumentPreset".into()))?;
+    Ok(text("DocumentPreset"))
+}
+
+/// `DocumentPreset.toString()`: `[DocumentPreset]`, or a `TypeError` for a preset from an earlier
+/// run.
+fn preset_to_string(h: &Host, a: &[Data]) -> Answer {
+    preset_of(h, arg(a, 0)).ok_or_else(|| HostError::Type("this is not a DocumentPreset".into()))?;
+    Ok(text("[DocumentPreset]"))
 }
 
 /// The enumeration whose values the `DocumentPreset` setting `key` takes, when it takes one.
@@ -2964,8 +2984,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
             new_preset(&h)
         });
         let mut members = vec![
-            ("typename".to_string(), typename_of("DocumentPreset"), typed("string")),
-            ("toString".to_string(), class_text("DocumentPreset"), returns("string", &[])),
+            ("typename".to_string(), get(link, preset_typename), typed("string")),
+            ("toString".to_string(), method(link, preset_to_string), returns("string", &[])),
         ];
         members.extend(PRESET_FIELDS.iter().map(|k| (k.to_string(), preset_field(link, k), typed(preset_type(k)))));
         HostClass { construct: Some(f), ..class("DocumentPreset", None, members, None) }
@@ -3003,6 +3023,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
                     method(l, docs_add_document),
                     returns("Document", &[("startupPreset", "string"), ("presetSettings", "DocumentPreset"), ("showOptionsDialog", "boolean")]),
                 ),
+                ("addDocumentNoUI", method(l, docs_add_document_no_ui), returns("Document", &[("startupPreset", "string")])),
                 ("toString", class_text("Documents"), returns("string", &[])),
             ]),
             Some(function(l, docs_at)),
