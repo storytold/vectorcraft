@@ -5,11 +5,12 @@
 //! the range is much longer than the object has properties (a sparse array such as
 //! `new Array(4294967295)`), so a long empty range costs nothing and no index is allocated for
 //! it. The list of indices is made again whenever a script adds an index property to any object
-//! while the method runs. Every index visited takes a unit of fuel.
+//! while the method runs. An object of a host class with an indexer has every index of the range
+//! visited, since its elements are not properties. Every index visited takes a unit of fuel.
 
 use super::{
-    Builder, ELEMENT_BYTES, arg, constructor, create_at, delete_at, get_at, has_at, length_of, method, native, new_array, object_to_string, put_at,
-    require_callable, to_integer,
+    Builder, ELEMENT_BYTES, arg, constructor, create_at, delete_at, element_at, get_at, length_of, method, native, new_array, object_to_string,
+    put_at, require_callable, to_integer,
 };
 use crate::heap::{Class, NativeKind, ObjId};
 use crate::interp::{Abrupt, Interp, JsResult, strict_eq};
@@ -125,7 +126,10 @@ fn chain(interp: &Interp, obj: ObjId) -> Option<Vec<(ObjId, usize)>> {
 impl Indices {
     fn new(interp: &mut Interp, obj: ObjId, lo: u64, hi: u64, ascending: bool, maps: Vec<Map>) -> JsResult<Self> {
         let mut it = Indices { obj, lo, hi, ascending, maps, sparse: None };
+        // An object of a host class with an indexer holds its elements in the host, not in
+        // properties, so every index of the range is visited.
         if hi.saturating_sub(lo) > DENSE_SPAN
+            && interp.host_indexer(obj)?.is_none()
             && let Some(links) = chain(interp, obj)
         {
             let present: usize = links.iter().map(|(_, n)| *n).fold(0, usize::saturating_add);
@@ -213,11 +217,7 @@ impl Indices {
 
 /// The element at `k` when the object or its prototypes have one.
 fn element(interp: &mut Interp, o: ObjId, k: u64) -> JsResult<Option<Value>> {
-    let k = k as f64;
-    if !has_at(interp, o, k)? {
-        return Ok(None);
-    }
-    get_at(interp, o, k).map(Some)
+    element_at(interp, o, k as f64)
 }
 
 /// ToObject of `this`, kept reachable while `f` runs.

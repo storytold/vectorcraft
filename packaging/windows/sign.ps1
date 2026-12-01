@@ -9,7 +9,8 @@
                                           AZURE_SIGNING_ENDPOINT (e.g. https://eus.codesigning.azure.net),
                                           AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE
   With neither, it prints a warning and leaves the files unsigned (exit code 0), so test builds
-  still produce installers. Nightly callers require signing with -Required and can check the
+  still produce installers. A caller that builds unsigned on purpose sets CRAFT_ALLOW_UNSIGNED=1,
+  and the message is then a notice instead of a warning. Nightly callers require signing with -Required and can check the
   signing configuration with -Required -CheckOnly. Compilation uses the separate
   -CheckBuildEnvironment mode, which refuses any signing material without importing a key.
 
@@ -38,6 +39,10 @@ function Write-Warn([string] $Message) {
   if ($env:GITHUB_ACTIONS) { Write-Output "::warning::$Message" } else { Write-Warning $Message }
 }
 
+function Write-Note([string] $Message) {
+  if ($env:GITHUB_ACTIONS) { Write-Output "::notice::$Message" } else { Write-Output $Message }
+}
+
 function Find-SignTool {
   if ($env:SIGNTOOL) { return $env:SIGNTOOL }
   $onPath = Get-Command signtool.exe -ErrorAction SilentlyContinue
@@ -64,6 +69,11 @@ if ($CheckBuildEnvironment) {
   }
   return
 }
+$allowUnsigned = switch -CaseSensitive ([string]$env:CRAFT_ALLOW_UNSIGNED) {
+  '' { $false }
+  '1' { $true }
+  default { throw "CRAFT_ALLOW_UNSIGNED must be 1 or unset, got '$env:CRAFT_ALLOW_UNSIGNED'" }
+}
 $haveCert = [bool]$env:WINDOWS_CERTIFICATE
 $haveAzure = -not ($azureVars | Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
 
@@ -78,7 +88,8 @@ if (-not $Files) { throw 'At least one file is required for signing' }
 $Files = $Files | ForEach-Object { (Resolve-Path $_).Path }
 
 if (-not $haveCert -and -not $haveAzure) {
-  Write-Warn "Windows signing secrets not set (WINDOWS_CERTIFICATE or AZURE_*): leaving unsigned: $($Files -join ', ')"
+  $message = "Windows signing secrets not set (WINDOWS_CERTIFICATE or AZURE_*): leaving unsigned: $($Files -join ', ')"
+  if ($allowUnsigned) { Write-Note $message } else { Write-Warn $message }
   exit 0
 }
 
