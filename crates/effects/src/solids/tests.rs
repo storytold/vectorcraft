@@ -1642,17 +1642,36 @@ fn polygon_node(id: u64, corners: usize) -> Node {
     Node::path(NodeId(id), path, Appearance::basic(Paint::solid(RED), Paint::None, 0.0))
 }
 
+/// Sets the faces the solids of one object keep together ([`OBJECT_FACE_LIMIT`]) to a lower limit
+/// on this thread, and sets [`MAX_OBJECT_FACES`] again when dropped, so that a test of the limit
+/// builds small solids.
+struct FaceLimit(usize);
+
+impl FaceLimit {
+    fn set(limit: usize) -> Self {
+        Self(OBJECT_FACE_LIMIT.with(|l| l.replace(limit)))
+    }
+}
+
+impl Drop for FaceLimit {
+    fn drop(&mut self) {
+        OBJECT_FACE_LIMIT.with(|l| l.set(self.0));
+    }
+}
+
 /// A group whose members' solids each fit, but not all of them together, draws its source art, and
 /// the commands that check the effect report the error, as do its mesh and its wireframe; one
-/// member fewer, within the limit, draws.
+/// member fewer, exactly at the limit, draws. The limit is lowered to three members' faces.
 #[test]
 fn a_groups_solids_together_past_the_limit_draw_the_source() {
-    let member = polygon_node(1, 16_384);
+    let member = polygon_node(1, 64);
     let mut alone = member.clone();
     alone.appearance.effects.push(fx(EXTRUDE, json!({})));
     let [Ok(Some(each))] = solid_faces(EXTRUDE, &alone, MAX_OBJECT_FACES)[..] else { panic!("one solid") };
+    let limit = 3 * each;
+    let _limit = FaceLimit::set(limit);
     // Members stacked in one place each build the same solid.
-    let fits = MAX_OBJECT_FACES / each;
+    let fits = limit / each;
     let group = |count: usize| {
         let members = (0..count)
             .map(|k| {
@@ -1703,16 +1722,19 @@ fn an_inflate_frame_places_no_handle_when_a_fill_is_past_the_limits() {
 }
 
 /// A fill and strokes whose solids each fit, but not all of them together, draw the source art,
-/// and the strokes after the one past the limit are not left out to make room.
+/// and the strokes after the one past the limit are not left out to make room. The limit is
+/// lowered to the fill's faces and three strokes'.
 #[test]
 fn a_fill_and_strokes_together_past_the_limit_draw_the_source() {
-    let mut n = polygon_node(1, 16_384);
+    let mut n = polygon_node(1, 64);
     n.appearance.effects.push(fx(EXTRUDE, json!({})));
     let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(BLUE), 20.0));
     n.appearance.items.push(stroke.clone());
     // Strokes alike each build the same solid.
     let [Ok(Some(fill)), Ok(Some(each))] = solid_faces(EXTRUDE, &n, MAX_OBJECT_FACES)[..] else { panic!("a fill's solid and a stroke's") };
-    let fits = (MAX_OBJECT_FACES - fill) / each;
+    let limit = fill + 3 * each;
+    let _limit = FaceLimit::set(limit);
+    let fits = (limit - fill) / each;
     assert!(fits >= 2, "{fill} + {fits} × {each}");
     n.appearance.items.extend(std::iter::repeat_n(stroke, fits - 1));
     assert!(validate_solid(&n, EXTRUDE, &json!({})).is_ok(), "{fill} + {fits} × {each}");

@@ -22,10 +22,21 @@ pub(crate) fn install(ctx: &egui::Context) {
 /// `app` shown in a window of its own: its context is the one every frame of the test runs on, so its dialogs open on
 /// the window's host, focus and drags last from frame to frame, and the access tree is on for the tests that find a
 /// control by its role.
-pub(crate) fn windowed(mut app: crate::VectorcraftApp) -> crate::VectorcraftApp {
+pub(crate) fn windowed(app: crate::VectorcraftApp) -> crate::VectorcraftApp {
+    windowed_in(app, &window_context())
+}
+
+/// The context of a window [`windowed`] shows an app in, with the access tree on. A test that makes a new app for each
+/// item can show each one in the same window with [`windowed_in`].
+pub(crate) fn window_context() -> egui::Context {
     let ctx = ui_context();
     ctx.enable_accesskit();
-    app.ui_ctx = Some(ctx);
+    ctx
+}
+
+/// `app` shown in the window of `ctx`, as [`windowed`] shows it in a window of its own.
+pub(crate) fn windowed_in(mut app: crate::VectorcraftApp, ctx: &egui::Context) -> crate::VectorcraftApp {
+    app.ui_ctx = Some(ctx.clone());
     app
 }
 

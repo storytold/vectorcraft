@@ -314,8 +314,21 @@ fn get_at(interp: &mut Interp, o: ObjId, k: f64) -> JsResult<Value> {
     interp.get_from(o, &key_of(k), &Value::Object(o))
 }
 
-fn has_at(interp: &mut Interp, o: ObjId, k: f64) -> JsResult<bool> {
-    interp.has_property_indexed(o, &key_of(k))
+/// The element at `k` when the object or its prototypes have one: [[HasProperty]], then [[Get]].
+/// An object of a host class with an indexer answers an array index with one call of the indexer,
+/// made as `k in object` makes it, and has the element when the answer is not `undefined`.
+fn element_at(interp: &mut Interp, o: ObjId, k: f64) -> JsResult<Option<Value>> {
+    let key = key_of(k);
+    if crate::value::array_index(&key).is_some()
+        && let Some(f) = interp.host_indexer(o)?
+    {
+        let v = interp.host_index(&f, o, crate::Data::Number(k), true)?;
+        return Ok((!matches!(v, Value::Undefined)).then_some(v));
+    }
+    if !interp.has_property_indexed(o, &key)? {
+        return Ok(None);
+    }
+    interp.get_from(o, &key, &Value::Object(o)).map(Some)
 }
 
 /// The estimated bytes a new element adds.

@@ -73,15 +73,20 @@ pub(super) fn home(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
     }
 }
 
-/// What the start screen's user did.
+/// What the start screen's user did. A command that fails says why in the status bar (#6160).
 fn run_action(app: &mut VectorcraftApp, action: StartAction) {
+    fn run(app: &mut VectorcraftApp, id: &str, params: serde_json::Value) {
+        if let Err(e) = app.run(id, params) {
+            app.status(e);
+        }
+    }
     match action {
-        StartAction::New => drop(app.run("file.newDialog", json!({}))),
-        StartAction::Open => drop(app.run("file.open", json!({}))),
+        StartAction::New => run(app, "file.newDialog", json!({})),
+        StartAction::Open => run(app, "file.open", json!({})),
         // A failure is reported to the user there.
         StartAction::OpenRecent(path) => drop(crate::io::open_reporting(app, &path.to_string_lossy())),
-        StartAction::UseTemplate(name) => drop(app.run("file.new", json!({ "preset": name }))),
-        StartAction::ClearRecent => drop(app.run("file.clearRecent", json!({}))),
+        StartAction::UseTemplate(name) => run(app, "file.new", json!({ "preset": name })),
+        StartAction::ClearRecent => run(app, "file.clearRecent", json!({})),
         StartAction::RemoveRecent(path) => app.ui.recent_files.retain(|recent| std::path::Path::new(recent) != path),
         StartAction::RevealRecent(path) => {
             // PLAN: `io::export` is a private module of `io`; `reveal_path` needs a re-export from io.rs (unowned).
