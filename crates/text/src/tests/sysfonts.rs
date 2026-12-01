@@ -547,7 +547,8 @@ fn the_menu_family_list_now_does_not_wait_for_the_scan() {
     let generation = db.generation();
     db.scan_in_background();
     // The background scan is running and held in the lister.
-    entered.recv().expect("the background scan calls the lister");
+    // A scan that never starts fails the test after 10 s instead of hanging it.
+    entered.recv_timeout(std::time::Duration::from_secs(10)).expect("the background scan calls the lister");
     let ready = db.installed_fonts_ready();
     let listed = db.menu_family_list_now();
     drop(returned);
