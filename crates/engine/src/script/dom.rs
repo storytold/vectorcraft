@@ -53,8 +53,8 @@
 //! - `app.selectTool(name)` takes a tool's id, its label, or a name of the list cited at
 //!   [`TOOL_NAME_PREFIX`], and the tool becomes the current tool when the run ends without an
 //!   error. A run that fails leaves the tool as it was.
-//! - `controlBounds` is the visible bounds, widened to take in the direction points of every path
-//!   in the object.
+//! - `controlBounds` is the visible bounds, widened to take in the direction points of the paths
+//!   those bounds take in.
 //! - `Document.views` holds the document's drawn windows ([`crate::Session::window_views`]),
 //!   in view-number order, and none without one. View objects keep their window's identity when
 //!   windows are renumbered. The screen mode is the app's:
@@ -567,6 +567,15 @@ fn doc_of(h: &Host, d: &Data, class: &str) -> std::result::Result<Doc, HostError
 fn node_handle(h: &Host, st: &DocState, id: NodeId) -> [f64; 5] {
     let [high, low] = id_parts(id);
     [float(h.run), float(st.uid), high, low, float(st.reverts)]
+}
+
+/// The handle of a collection that lists the art of the layer, group or compound path `id` in the
+/// document `uid`, with the document's revert count as [`node_handle`] gives it, so that a
+/// collection read before File > Revert is stale.
+fn scoped_handle(h: &Host, uid: u64, id: NodeId) -> [f64; 5] {
+    let [high, low] = id_parts(id);
+    let reverts = h.session.borrow().documents().iter().find(|d| d.uid == uid).map_or(0, |d| d.reverts);
+    [float(h.run), float(uid), high, low, float(reverts)]
 }
 
 fn node_of(h: &Host, handle: &[f64]) -> Option<(Doc, NodeId)> {
@@ -1596,21 +1605,16 @@ fn docs_add_document(h: &Host, a: &[Data]) -> Answer {
         let full = first.clone().with_params(&Value::Object(p.clone()), "file.new").map_err(|e| HostError::Error(e.to_string()))?;
         let shadowed = h.session.borrow().prefs.new_doc_presets.iter().any(|q| q.name.trim().eq_ignore_ascii_case(first.name.trim()));
         if shadowed {
+            // `file.new` would find the saved preset of that name first, so the name is left out
+            // and the built-in preset's settings, with `presetSettings` over them, go as params.
             shadowed_by = Some(first.clone());
-            // `file.new` would find the saved preset of that name first: the built-in preset's
-            // settings go as params instead, under the ones `presetSettings` gives.
-            if let Value::Object(base) = first.to_json() {
-                for (k, v) in base.into_iter().filter(|(k, _)| !matches!(k.as_str(), "name" | "size" | "orientation" | "profile")) {
-                    p.entry(k).or_insert(v);
-                }
-            }
         } else {
             p.insert("preset".into(), json!(first.name));
-            if let Value::Object(settings) = full.to_json() {
-                for key in BUILT_IN_SETTINGS {
-                    if let Some(v) = settings.get(*key) {
-                        p.insert((*key).into(), v.clone());
-                    }
+        }
+        if let Value::Object(settings) = full.to_json() {
+            for key in BUILT_IN_SETTINGS {
+                if let Some(v) = settings.get(*key) {
+                    p.insert((*key).into(), v.clone());
                 }
             }
         }

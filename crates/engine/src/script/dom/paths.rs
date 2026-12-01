@@ -475,8 +475,7 @@ pub(super) fn doc_path_items(h: &super::Host, a: &[Data]) -> Answer {
 
 /// The `pathItems` of the layer or group `id` in the document `uid`.
 pub(super) fn held_path_items(h: &super::Host, uid: u64, id: NodeId) -> Data {
-    let [high, low] = id_parts(id);
-    host_ref("PathItems", &[float(h.run), float(uid), high, low])
+    host_ref("PathItems", &super::scoped_handle(h, uid, id))
 }
 
 /// The document of a `PathItems` object, and the layer, group or compound path it lists the paths
@@ -485,9 +484,9 @@ fn items_scope(h: &super::Host, a: &[Data]) -> std::result::Result<(Doc, Option<
     let Some(handle) = handle_of(arg(a, 0), "PathItems") else { return Err(HostError::Type("this is not a PathItems".into())) };
     match handle.as_slice() {
         [run, uid] => Ok((find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(super::STALE_DOCUMENT.into()))?, None)),
-        [run, uid, high, low] => {
-            let doc = find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
-            let id = id_of(*high, *low).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+        [_, _, _, _, _] => {
+            // A collection read before its document was reverted is stale, as its container is.
+            let (doc, id) = super::node_of(h, &handle).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
             let holds = with_doc(h, doc, |_, st| {
                 st.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. }))
             });
@@ -2083,7 +2082,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             named(vec![
                 ("typename", get(l, items_typename), typed("string")),
                 ("length", get(l, items_length), typed("number")),
-                ("parent", get(l, items_parent), typed("Document")),
+                ("parent", get(l, items_parent), typed("*")),
                 ("index", method(l, items_index), returns("PathItem", &[("itemKey", "*")])),
                 ("getByName", method(l, items_by_name), returns("PathItem", &[("name", "string")])),
                 ("removeAll", method(l, items_remove_all), returns("undefined", &[])),

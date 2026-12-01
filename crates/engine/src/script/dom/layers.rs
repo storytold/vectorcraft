@@ -41,9 +41,9 @@ use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, host_ref, host_ref_
 
 use super::{
     Answer, Described, Doc, Item, MAX_LISTED, MAX_TEXT_BYTES, NOT_FOUND, ON_LOCKED_ARTBOARD, Placement, STALE_DOCUMENT, STALE_ITEM, active_artboard,
-    arg, boolean, class_text, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, id_parts, item_of,
-    item_ref, later, method, named, named_text, num, number, on_doc, on_doc_layer, page_items, placement_of, property, returns, text, typed,
-    typename, whole, with_doc,
+    arg, boolean, class_text, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, item_of, item_ref,
+    later, method, named, named_text, num, number, on_doc, on_doc_layer, page_items, placement_of, property, returns, text, typed, typename, whole,
+    with_doc,
 };
 use crate::script::{Host, Link};
 use crate::{DocState, Document, NodeId, NodeKind};
@@ -294,9 +294,9 @@ fn layer_typename(h: &Host, a: &[Data]) -> Answer {
 fn layer_z_position(h: &Host, a: &[Data]) -> Answer {
     let (doc, id) = this_layer(h, a)?;
     let at = with_doc(h, doc, |_, st| {
-        let list = layer_list(&st.doc, st.doc.parent_of(id));
-        list.iter().position(|l| *l == id).map(|i| list.len() - i)
-    });
+        let list = layer_ids(h, st, st.doc.parent_of(id))?;
+        Ok::<_, HostError>(list.iter().position(|l| *l == id).map(|i| list.len() - i))
+    })?;
     at.map(|i| num(float(i as u64))).ok_or_else(|| HostError::Error(STALE_LAYER.into()))
 }
 
@@ -476,9 +476,9 @@ fn layers_scope(h: &Host, d: &Data) -> Result<(Doc, Option<NodeId>)> {
     let Some(handle) = handle_of(d, "Layers") else { return Err(type_error("Layers")) };
     match handle.as_slice() {
         [run, uid] => Ok((find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?, None)),
-        [run, uid, high, low] => {
-            let doc = find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_LAYER.into()))?;
-            let id = id_of(*high, *low).ok_or_else(|| HostError::Error(STALE_LAYER.into()))?;
+        [_, _, _, _, _] => {
+            // A collection read before its document was reverted is stale, as its layer is.
+            let (doc, id) = super::node_of(h, &handle).ok_or_else(|| HostError::Error(STALE_LAYER.into()))?;
             let (doc, id) = held_layer(h, doc, id)?;
             Ok((doc, Some(id)))
         }
@@ -530,8 +530,7 @@ fn layer_ids(h: &Host, st: &DocState, parent: Option<NodeId>) -> Result<Rc<Vec<N
 
 fn layers_of(h: &Host, a: &[Data]) -> Answer {
     let (doc, id) = this_layer(h, a)?;
-    let [high, low] = id_parts(id);
-    Ok(host_ref("Layers", &[float(h.run), float(doc.uid), high, low]))
+    Ok(host_ref("Layers", &super::scoped_handle(h, doc.uid, id)))
 }
 
 fn layers_length(h: &Host, a: &[Data]) -> Answer {
@@ -622,9 +621,9 @@ fn art_scope(h: &Host, d: &Data, class: &str) -> Result<(Doc, Option<NodeId>)> {
     let Some(handle) = handle_of(d, class) else { return Err(type_error(class)) };
     match handle.as_slice() {
         [run, uid] => Ok((find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?, None)),
-        [run, uid, high, low] => {
-            let doc = find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
-            let id = id_of(*high, *low).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+        [_, _, _, _, _] => {
+            // A collection read before its document was reverted is stale, as its container is.
+            let (doc, id) = super::node_of(h, &handle).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
             let holds = with_doc(h, doc, |_, st| {
                 st.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. }))
             });
@@ -684,12 +683,12 @@ fn art_list(h: &Host, st: &DocState, kind: Kind, container: Option<NodeId>) -> R
 /// The `PageItems` of a layer, group or compound path: a [`super`] `PageItems` object whose handle
 /// names the container.
 pub(super) fn is_scoped(a: &[Data]) -> bool {
-    host_ref_parts(arg(a, 0)).is_some_and(|(c, handle)| c == "PageItems" && handle.len() == 4)
+    host_ref_parts(arg(a, 0)).is_some_and(|(c, handle)| c == "PageItems" && handle.len() == 5)
 }
 
 fn collection(h: &Host, kind: Kind, container: Option<NodeId>, uid: u64) -> Data {
     match container {
-        Some(c) => host_ref(kind.class(), &[float(h.run), float(uid), id_parts(c)[0], id_parts(c)[1]]),
+        Some(c) => host_ref(kind.class(), &super::scoped_handle(h, uid, c)),
         None => host_ref(kind.class(), &[float(h.run), float(uid)]),
     }
 }

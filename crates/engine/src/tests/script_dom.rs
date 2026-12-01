@@ -1642,11 +1642,25 @@ fn add_document_starts_from_the_built_in_preset_when_a_saved_one_has_its_name() 
 #[test]
 fn a_profile_starts_from_its_built_in_preset_and_not_a_saved_one_of_the_same_name() {
     let mut s = Session::new();
-    s.execute("file.newPresets.save", &json!({"name": "Letter", "width": 100, "height": 50, "units": "Millimeters", "colorMode": "rgb"})).unwrap();
+    s.execute(
+        "file.newPresets.save",
+        &json!({"name": "Letter", "width": 100, "height": 50, "units": "Millimeters", "colorMode": "rgb", "artboardLayout": "row"}),
+    )
+    .unwrap();
     let out = log(&mut s, "var d = app.documents.addDocument('Print'); vc.log([d.width, d.height, d.documentColorSpace]);");
     assert_eq!(out, vec![json!([612, 792, "DocumentColorSpace.CMYK"])]);
     let out = log(&mut s, "var p = new DocumentPreset(); p.width = 300; var d = app.documents.addDocument('Print', p); vc.log([d.width, d.height]);");
     assert_eq!(out, vec![json!([300, 792])], "presetSettings goes over the built-in preset");
+    // Several artboards are laid out as the built-in preset lays them out when no saved preset
+    // has its name, and the title is kept.
+    let three = "var p = new DocumentPreset(); p.numArtboards = 3; p.title = 'Three';\
+         p.artboardLayout = undefined; p.artboardRowsOrCols = undefined; p.artboardSpacing = undefined; var d = app.documents.addDocument('Print', p);\
+         var r = []; for (var i = 0; i < d.artboards.length; i++) r.push(d.artboards[i].artboardRect); vc.log([d.name, r]);";
+    let out = log(&mut s, three);
+    let unshadowed = log(&mut Session::new(), three);
+    assert_eq!(out[0][0], json!("Three"));
+    assert_eq!(out[0][1].as_array().map(Vec::len), Some(3), "{out:?}");
+    assert_eq!(out, unshadowed, "the saved preset changes nothing");
 }
 
 #[test]
@@ -1964,6 +1978,23 @@ fn wrappers_go_stale_after_revert() {
     ] {
         let source = format!("{held} try {{ {operation}; vc.log('ran'); }} catch (e) {{ vc.log(e.message); }} vc.log(d.pageItems.length);");
         assert_eq!(log(&mut s, &source), vec![json!("Stale page item"), json!(2)], "{operation}");
+    }
+}
+
+/// A layer's collections read before File › Revert do not list the loaded document's art, even
+/// where the loaded layer has the same id.
+#[test]
+fn a_layers_collections_read_before_a_revert_are_stale() {
+    let (mut s, ..) = doc();
+    let folder = vectorcraft_testkit::TempDir::new("script-dom-revert-lists");
+    let path = folder.join("saved.vectorcraft");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    for list in ["pathItems", "pageItems", "groupItems", "compoundPathItems", "layers"] {
+        let source = format!(
+            "var d = app.activeDocument, c = d.layers[0].{list}; vc.log(c.length >= 0); d.pageItems[0].name = 'changed'; vc.run('file.revert');\
+             try {{ c.length; vc.log('ran'); }} catch (e) {{ vc.log('stale'); }} vc.log(d.layers[0].{list}.length >= 0);"
+        );
+        assert_eq!(log(&mut s, &source), vec![json!(true), json!("stale"), json!(true)], "{list}");
     }
 }
 
@@ -2872,6 +2903,18 @@ fn compound_path_items_add_makes_an_empty_compound_path_that_takes_paths() {
         assert!(failure(&mut s, src).contains("only paths"), "{src}");
     }
     assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
+    // Caught inside the run, the refused move leaves the object where it was and the compound
+    // path's members as they were.
+    for (make, to) in
+        [("d.groupItems.add()", "C"), ("d.groupItems.add()", "C.pathItems[0], ElementPlacement.PLACEBEFORE"), ("d.compoundPathItems.add()", "C")]
+    {
+        let src = format!(
+            "var d = app.activeDocument, C = d.compoundPathItems.getByName('C'), o = {make};\
+             try {{ o.move({to}); vc.log('moved'); }} catch (e) {{ vc.log(String(e).indexOf('only paths') >= 0); }}\
+             vc.log(o.parent.typename); vc.log(C.pathItems.length); vc.log(C.pathItems[0].parent.typename);"
+        );
+        assert_eq!(log(&mut s, &src), [json!(true), json!("Layer"), json!(2), json!("CompoundPathItem")], "{src}");
+    }
     assert!(s.execute("object.newGroup", &json!({"compound": 1})).unwrap_err().to_string().contains("true or false"));
 }
 
