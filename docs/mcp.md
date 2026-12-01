@@ -3696,9 +3696,17 @@ var columnSpacing = 42;
 var rowSpacing = 32;
 var size = 16;
 
-if (!isFinite(count) || count < 1 || count !== Math.floor(count) ||
-    !isFinite(columns) || columns < 1 || columns !== Math.floor(columns)) {
-    throw new Error("Count and columns must be positive whole numbers.");
+if (count < 1 || count > 1000 || count !== Math.floor(count)) {
+    throw new Error("Count must be a whole number from 1 to 1000.");
+}
+if (!isFinite(columns) || columns < 1 || columns !== Math.floor(columns)) {
+    throw new Error("Columns must be a positive whole number.");
+}
+var maxInteger = 9007199254740991;
+var lastNumber = firstNumber + (count - 1);
+if (firstNumber !== Math.floor(firstNumber) ||
+    Math.abs(firstNumber) > maxInteger || Math.abs(lastNumber) > maxInteger) {
+    throw new Error("The first and last label number must be safe integers.");
 }
 
 for (var i = 0; i < count; i++) {
@@ -3711,7 +3719,8 @@ for (var i = 0; i < count; i++) {
 }
 ```
 
-Make more room between larger labels by increasing `columnSpacing`.
+This example creates up to 1,000 labels in one run. Make more room between larger labels by increasing
+`columnSpacing`.
 
 ### Script engines
 
