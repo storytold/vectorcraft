@@ -1395,6 +1395,7 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
 /// The row titles of a category, which are the panel's words, with the check on the shown one. A
 /// form no face of the selection has a feature for is disabled ([`form_faces`]).
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
+    states.set(CommandRef::new("ui.glyphs.useTextFont"), CommandState::new().title(tl!("Use the Selected Text's Font")));
     let (_, _, face) = browsed_face(app);
     let cats = categories(face.as_deref());
     let current = current_category(app, &cats);

@@ -207,7 +207,6 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::graph_design::pump,
         super::perspective_grid::pump,
         super::perspective_presets::pump,
-        super::slices::pump,
         super::blend_options::pump,
         super::saved_names::pump,
         super::object_mosaic::pump,

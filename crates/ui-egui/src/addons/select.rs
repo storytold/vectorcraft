@@ -1,8 +1,8 @@
 //! Selection Tools in the interface: its submenu (Object › Plug-ins › Selection Tools) and the
 //! Select by Artboards dialog (#5548), which lists the artboards with their number, name and size,
 //! filters them by name, picks several, fits one in the window on double-click (#5549), and on OK
-//! runs `addon.select.byArtboards` with the relation chosen; and Select by Link Status
-//! ([`link_status`], #5526).
+//! runs `addon.select.byArtboards` with the relation chosen; Select by Link Status
+//! ([`link_status`], #5526); and Edit Points Only ([`points_only`]).
 
 use craft::behavior::{Selection, keyed};
 use craft::i18n::Folder;
@@ -27,6 +27,7 @@ use crate::VectorcraftApp;
 use crate::menus::{Sep, cp};
 
 pub mod link_status;
+pub mod points_only;
 
 /// Select by Artboards, and its dialog's kind.
 pub const COMMAND: &str = "addon.select.byArtboards";
@@ -40,6 +41,8 @@ const LIST_ROWS: u16 = 9;
 pub fn menu() -> Vec<Node> {
     let mut v = vec![cp("Select by Artboards…", COMMAND, Value::Null), Sep];
     v.extend(link_status::menu());
+    v.push(Sep);
+    v.extend(points_only::menu());
     v
 }
 

@@ -1265,7 +1265,7 @@ fn access_frame(a: &mut VectorcraftApp, events: Vec<egui::Event>) -> (Vec<(Strin
         script_access::show(a, &mut w.script_access, ui);
         a.prefs = Some(w);
     });
-    (crate::tests_removeanchors::shapes_text(&out.shapes.iter().map(|c| c.shape.clone()).collect::<Vec<_>>()), out)
+    (crate::tests_removeanchors::shapes_text(&crate::tests_labels::flat_painted_shapes(&out.shapes)), out)
 }
 
 /// The texts of General › Script File Access after the frames it lays itself out in.

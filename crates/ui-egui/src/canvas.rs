@@ -278,8 +278,8 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     pressed
 }
 
-/// The body of the canvas in order: controls that take presses first, the tool host, the selection's marks, the
-/// picture last.
+/// The body of the canvas in order: controls that take presses first, the tool host, the selection's marks and the
+/// display-only widgets over it, the picture last.
 fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: Option<&ToolPass>, win: Win, kind: BodyKind) -> Body {
     let live = kind == BodyKind::Live;
     let presenting = app.ui.screen_mode == 3;
@@ -299,11 +299,12 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: O
         crate::dialogs::simplify_slider::show(app, ui, &space.view);
     }
     guides::show(app, ui, space, win, kind);
-    widgets::show_hollow_corners(app, ui, space, kind);
-    // The selection's marks paint here, under the widgets and bars, and are drawn after the tool host has taken this
-    // frame's pointer event, from the document as the event leaves it.
+    // The hollow Live Corners, the selection's marks, and the bounding box, Live Corners and shape widgets paint here
+    // in that order, under the 3D handles and the bars. All of them are display only and are drawn after the tool host
+    // has taken this frame's pointer event, from the document as the event leaves it.
+    let hollow = PaintSlot::reserve(ui.painter());
     let marks = PaintSlot::reserve(ui.painter());
-    widgets::show(app, ui, space, win, kind);
+    let shown_widgets = PaintSlot::reserve(ui.painter());
     if !presenting && !revolve_editing(app) {
         crate::panels::three_d::handles::show(app, ui, space);
     }
@@ -339,12 +340,19 @@ fn show_body(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, pass: O
             crate::type_editing::show(app, ui);
         }
     }
-    let after = PaintSlot::reserve(ui.painter());
-    selection::show(app, ui, space, win, kind);
-    marks.extend(ui.ctx(), after.take_after(ui.ctx()));
+    paint_into(ui, hollow, |ui| widgets::show_hollow_corners(app, ui, space, kind));
+    paint_into(ui, marks, |ui| selection::show(app, ui, space, win, kind));
+    paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
     drops::show(app, ui, win, kind);
     raster::picture(app, ui, space, win, kind);
     out
+}
+
+/// Runs `draw` now and moves the shapes it paints on `ui`'s layer to `slot`, their place in the paint order.
+fn paint_into(ui: &mut Ui, slot: PaintSlot, draw: impl FnOnce(&mut Ui)) {
+    let after = PaintSlot::reserve(ui.painter());
+    draw(ui);
+    slot.extend(ui.ctx(), after.take_after(ui.ctx()));
 }
 
 /// The keys held now, as the engine's tools read them, with `space` set while Space is down.
@@ -405,15 +413,12 @@ fn compass(app: &VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<Can
     })
 }
 
-/// `rect` without the strip the vertical scroll bar takes along its right edge (the bar's thickness and its margin,
-/// the sizes `CanvasScrollbars` draws with), in the screen modes that show the scroll bars.
+/// `rect` without the strips the scroll bars take, in the screen modes that show them ([`scroll_bars`]).
 fn clear_of_scroll_bars(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui::Rect {
     if app.ui.screen_mode >= 2 {
         return rect;
     }
-    let env = Env::of(ui);
-    let strip = env.tokens.size.icon.md + env.tokens.space.gap.tight;
-    egui::Rect::from_min_max(rect.min, egui::pos2((rect.right() - strip).max(rect.left()), rect.bottom()))
+    CanvasScrollbars::clear_of(ui, rect, false, false)
 }
 
 /// The scroll bars along the right and bottom edges (Normal and Full Screen with Menu Bar): the view

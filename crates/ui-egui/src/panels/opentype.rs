@@ -447,7 +447,7 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let style = text_style(app);
     let has = style.is_some();
-    states.set(CommandRef::new(RESET), CommandState::new().enabled(has));
+    states.set(CommandRef::new(RESET), CommandState::new().enabled(has).title(tl!("Reset OpenType Features")));
     let sets = style.map(|(st, _)| set_entries(app, &st)).unwrap_or_default();
     for (set, flag, on) in &sets {
         if let Some(tag) = flag.tag() {
@@ -872,7 +872,7 @@ mod tests {
         assert_eq!(text_style(&app).unwrap().0.features, ["smcp"]);
         app.session.execute("select.set", &json!({"ids": []})).unwrap();
         assert!(!menu_rows(&app).iter().any(|row| matches!(row, PanelRow::Submenu(..))), "the submenu is left out with no text selected");
-        assert_eq!(state_of(&app, &CommandRef::new(RESET)), Some(CommandState::new().enabled(false)));
+        assert_eq!(state_of(&app, &CommandRef::new(RESET)), Some(CommandState::new().enabled(false).title("Reset OpenType Features")));
         assert_eq!(run(&mut app, "ui.openType.nothing", &json!({})), None);
     }
 

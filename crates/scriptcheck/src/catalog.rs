@@ -77,7 +77,13 @@ pub(crate) const REFLECT: &str = "reflect";
 pub(crate) const DOM_ROOTS: [&str; 4] = ["app", "activeDocument", "documents", "selection"];
 
 // Document methods that write the file they are given: https://ai-scripting.docsforadobe.dev/jsobjref/Document/
-pub(crate) const DOM_FILE_WRITES: &[&str] = &["exportVariables"];
+pub(crate) const DOM_FILE_WRITES: &[&str] = &["exportFile", "exportVariables", "saveAs"];
+
+// The save option of `Document.close` that saves the document to its own file:
+// https://ai-scripting.docsforadobe.dev/jsobjref/Document/ and
+// https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/ (SaveOptions).
+pub(crate) const SAVE_CHANGES: &str = "SAVECHANGES";
+pub(crate) const SAVE_OPTIONS: &str = "SaveOptions";
 
 // Application methods that page doesn't list, named in public forum posts:
 // https://community.adobe.com/t5/illustrator-discussions/changes-in-cs6/td-p/4173362 (executeMenuCommand,
@@ -202,7 +208,7 @@ features! {
     ScriptuiDrawing "scriptui.drawing" Dialogs,
     ScriptuiPalette "scriptui.palette" HostOnly,
     ScriptuiWindow "scriptui.window" Dialogs,
-    SelectTool "selectTool" HostOnly,
+    SelectTool "selectTool" Dom,
     Socket "socket" HostOnly,
     UnitValue "unitValue" Language,
     Xml "xml" Language,

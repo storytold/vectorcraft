@@ -10,9 +10,11 @@ fn selected(app: &VectorcraftApp) -> Vec<Justify> {
     row.map(|r| r.0).into_iter().collect()
 }
 
-/// Whether `states` holds `r` with exactly the state `state(enabled, checked)` makes.
+/// Whether `states` holds `r` with the enabled and checked flags `state(enabled, checked)` makes. The row's name is
+/// checked in `tests_menu_names`.
 fn has_state(states: &CommandStates, r: &CommandRef, enabled: bool, checked: Option<bool>) -> bool {
-    format!("{:?}", states.get(r)) == format!("{:?}", Some(&state(enabled, checked)))
+    let want = state(enabled, checked);
+    states.get(r).is_some_and(|s| s.is_enabled() == want.is_enabled() && s.is_checked() == want.is_checked())
 }
 
 fn editing_text(text: &str) -> (VectorcraftApp, Value) {

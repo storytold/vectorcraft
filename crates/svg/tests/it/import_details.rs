@@ -892,11 +892,22 @@ fn styles_that_expand_past_the_limit_are_refused() {
     assert_eq!(art(&d).len(), 5000);
 }
 
+/// `err` refuses an SVG past the element limit: the most usvg reads, or fewer on a machine whose
+/// memory has room for fewer (#10165).
+fn past_the_element_limit(err: &SvgError) -> bool {
+    let most = vectorcraft_svg::MAX_NODES.min(999_999);
+    match *err {
+        SvgError::TooLarge(n) => n == most,
+        SvgError::TooLargeForMemory(n, _) => n < most && n == vectorcraft_svg::max_elements(),
+        _ => false,
+    }
+}
+
 /// A chain of `<use>`s that makes more elements than usvg reads is refused before usvg makes them.
 #[test]
 fn a_use_chain_past_the_elements_usvg_reads_is_refused() {
     let err = import_with(&use_chain(20, ""), &ImportOptions::default()).unwrap_err();
-    assert!(matches!(err, SvgError::TooLarge(n) if n == vectorcraft_svg::MAX_NODES.min(999_999)), "{err:?}");
+    assert!(past_the_element_limit(&err), "{err:?}");
 }
 
 /// An SVG image whose styles expand past the limit refuses the SVG showing it, and the SVG images
@@ -927,9 +938,13 @@ fn svg_images_share_the_element_limit() {
     assert_ne!(chain, unshown);
     let image = image_of("image/svg+xml", &unshown);
     let rect = r#"<rect width="1" height="1"/>"#;
-    assert!(import_with(&svg(&format!("{rect}{image}")), &ImportOptions::default()).is_ok());
+    // One image fits, unless this machine's memory has room for fewer elements than it makes.
+    match import_with(&svg(&format!("{rect}{image}")), &ImportOptions::default()) {
+        Ok(_) => {}
+        Err(err) => assert!(vectorcraft_svg::max_elements() < 700_000 && past_the_element_limit(&err), "{err:?}"),
+    }
     let err = import_with(&svg(&format!("{rect}{}", image.repeat(2))), &ImportOptions::default()).unwrap_err();
-    assert!(matches!(err, SvgError::TooLarge(n) if n == vectorcraft_svg::MAX_NODES.min(999_999)), "{err:?}");
+    assert!(past_the_element_limit(&err), "{err:?}");
 }
 
 /// A `:not()` rule, which only the import's own style cascade reads, counts toward the style limit
