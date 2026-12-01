@@ -43,7 +43,7 @@ pub(crate) fn catalog() -> Vec<EffectInfo> {
         id: HALFTONE,
         label: "Vector Halftone…",
         menu: &["Effect", "Color Effects"],
-        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\" (circle; euclidean: round dots that meet corner to corner at 50%, then round holes; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean at 0°, gridAngle euclidean at 45°, gridDots circle at 0°, gridDotsAngle circle at 45°), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
+        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\" (circle; euclidean: round dots that meet corner to corner at 50%, then round holes; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean at 0°, gridAngle euclidean at 45°, gridDots circle at 0°, gridDotsAngle circle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
         defaults: json!({"shape": "circle", "style": "custom", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true}),
         raster: false,
         lengths: Lengths::default(),
@@ -311,20 +311,27 @@ fn spot(t: f64, h: f64, kind: SpotKind) -> BezPath {
         return four_quadrants(&spot_quadrant(t, h, kind));
     }
     let mut bp = BezPath::new();
-    let mut add = |curves: Vec<CubicBez>, first: bool| {
+    let mut end: Option<Point> = None;
+    // Corners that meet at a point on the cell's side are joined without an anchor of their own.
+    let mut add = |curves: Vec<CubicBez>| {
         for (k, c) in curves.iter().enumerate() {
             if k == 0 {
-                if first { bp.move_to(c.p0) } else { bp.line_to(c.p0) }
+                match end {
+                    None => bp.move_to(c.p0),
+                    Some(e) if e.distance(c.p0) < 1e-9 => {}
+                    Some(_) => bp.line_to(c.p0),
+                }
             }
             bp.curve_to(c.p1, c.p2, c.p3);
+            end = Some(c.p3);
         }
     };
     // Round the corners counterclockwise, each one's hole the dot of the opposite tone.
     let q1 = spot_quadrant(1.0 - t.min(1.0), h, kind);
-    add(reversed(&mapped(&q1, |p| Point::new(h - p.x, h - p.y))), true);
-    add(mapped(&q1, |p| Point::new(p.x - h, h - p.y)), false);
-    add(reversed(&mapped(&q1, |p| Point::new(p.x - h, p.y - h))), false);
-    add(mapped(&q1, |p| Point::new(h - p.x, p.y - h)), false);
+    add(reversed(&mapped(&q1, |p| Point::new(h - p.x, h - p.y))));
+    add(mapped(&q1, |p| Point::new(p.x - h, h - p.y)));
+    add(reversed(&mapped(&q1, |p| Point::new(p.x - h, p.y - h))));
+    add(mapped(&q1, |p| Point::new(h - p.x, p.y - h)));
     bp.close_path();
     bp
 }
@@ -427,22 +434,36 @@ fn cell_dot(t: f64, h: f64, kind: CellKind) -> PathData {
 }
 
 /// The closed path through `q1` (from the x axis to the y axis) and its mirror images in the other
-/// three quadrants, counterclockwise.
+/// three quadrants, counterclockwise. Quadrants that meet on an axis are joined without an anchor
+/// of their own at the join.
 fn four_quadrants(q1: &[CubicBez]) -> BezPath {
     let mut bp = BezPath::new();
-    let mut add = |curves: Vec<CubicBez>, first: bool| {
-        for (k, c) in curves.iter().enumerate() {
+    let mut end: Option<Point> = None;
+    // A piece lying on an axis would be drawn back over by its mirror image, so it is left out.
+    let on_axis = |c: &CubicBez| {
+        let pts = [c.p0, c.p1, c.p2, c.p3];
+        pts.iter().all(|p| p.x.abs() < 1e-9) || pts.iter().all(|p| p.y.abs() < 1e-9)
+    };
+    let mut add = |curves: Vec<CubicBez>| {
+        for (k, c) in curves.iter().filter(|c| !on_axis(c)).enumerate() {
             if k == 0 {
-                if first { bp.move_to(c.p0) } else { bp.line_to(c.p0) }
+                match end {
+                    None => bp.move_to(c.p0),
+                    Some(e) if e.distance(c.p0) < 1e-9 => {}
+                    Some(_) => bp.line_to(c.p0),
+                }
             }
             bp.curve_to(c.p1, c.p2, c.p3);
+            end = Some(c.p3);
         }
     };
-    add(q1.to_vec(), true);
-    add(reversed(&mapped(q1, |p| Point::new(-p.x, p.y))), false);
-    add(mapped(q1, |p| Point::new(-p.x, -p.y)), false);
-    add(reversed(&mapped(q1, |p| Point::new(p.x, -p.y))), false);
-    bp.close_path();
+    add(q1.to_vec());
+    add(reversed(&mapped(q1, |p| Point::new(-p.x, p.y))));
+    add(mapped(q1, |p| Point::new(-p.x, -p.y)));
+    add(reversed(&mapped(q1, |p| Point::new(p.x, -p.y))));
+    if end.is_some() {
+        bp.close_path();
+    }
     bp
 }
 
@@ -782,6 +803,35 @@ mod tests {
         let h = Halftone::of(&effect(info.defaults)).unwrap();
         assert_eq!((h.shape, h.frequency, h.angle, h.mono, h.from_art, h.invert, h.clip), (DotShape::Circle, 20.0, 45.0, true, false, false, true));
         assert_eq!(h.color, Color::BLACK);
+    }
+
+    /// Dots whose quadrants meet on the axes have no extra anchors at the joins: a Circle dot small
+    /// enough to stay inside its cell has the anchors of its arcs only, all distinct.
+    #[test]
+    fn dot_quadrants_join_without_extra_anchors() {
+        let dot = DotShape::Circle.path(0.2, 10.0);
+        let anchors: Vec<Point> = dot.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)).collect();
+        for (i, a) in anchors.iter().enumerate() {
+            assert!(anchors[i + 1..].iter().all(|b| a.distance(*b) > 1e-6), "{anchors:?}");
+        }
+        for shape in [DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical] {
+            for t in [0.2, 0.6, 0.9] {
+                for sp in &shape.path(t, 10.0).subpaths {
+                    let n = sp.anchors.len();
+                    for i in 0..n {
+                        let (a, b) = (sp.anchors[i].p, sp.anchors[(i + 1) % n].p);
+                        assert!(n < 2 || a.distance(b) > 1e-6, "{shape:?} at {t}: {:?}", sp.anchors);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_tone_quadrant_dots_have_empty_paths() {
+        for shape in [DotShape::Circle, DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical] {
+            assert!(shape.path(0.0, 10.0).is_empty(), "{shape:?}");
+        }
     }
 
     #[test]

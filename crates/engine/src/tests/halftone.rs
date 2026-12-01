@@ -92,6 +92,23 @@ fn halftone_styles_set_the_shape_and_angle_unless_given() {
     assert_eq!(s.doc().unwrap().doc, before);
 }
 
+/// The live effect refuses an unknown style when applied or edited, and leaves the document as it
+/// was; a known style in another letter case is taken.
+#[test]
+fn halftone_effect_refuses_an_unknown_style() {
+    const HALFTONE: &str = "addon.color.halftone";
+    let mut s = session();
+    red_rect(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(s.execute("effect.apply", &json!({"effect": HALFTONE, "params": {"style": "gridDot"}})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.execute("effect.apply", &json!({"effect": HALFTONE, "params": {"style": "GRIDDOTS"}})).unwrap();
+    let applied = s.doc().unwrap().doc.clone();
+    assert!(s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "gridDot"}})).is_err());
+    assert_eq!(s.doc().unwrap().doc, applied);
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"style": "custom"}})).unwrap();
+}
+
 #[test]
 fn halftone_refuses_a_param_of_the_wrong_type() {
     for bad in [
