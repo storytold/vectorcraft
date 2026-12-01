@@ -17777,10 +17777,6 @@ with strokes and vector effects included and raster effects left out (see its ro
 Swap Objects, Replace with Top Object, Set Size of Each, Match Objects, and Sort Objects scale corner radii according
 to the `corners` parameter, which defaults to the Scale Corners preference. For these commands, the journal entry
 records the value used, and a replay of that entry scales corners the same way whatever the preference is then.
-=======
-as `object.setBounds` measures them (Use Preview Bounds), except Arrange in Grid and Offset Objects, which use visual bounds, and Group by Row, which always uses visual bounds
-with strokes and vector effects included and raster effects left out (see its row).
->>>>>>> refs/check/threads10203-main
 
 | Command | Parameters (default) | Does |
 |---|---|---|
