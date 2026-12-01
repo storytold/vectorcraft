@@ -166,7 +166,7 @@ fn images(h: &Host, st: &DocState, placed: bool) -> Result<Rc<Vec<NodeId>>, Host
     {
         return Ok(pick(l));
     }
-    let all = page_items(h, st);
+    let all = page_items(h, st)?;
     h.charge_call(all.len() as u64)?;
     let (mut linked, mut embedded) = (Vec::new(), Vec::new());
     for id in all.iter() {
