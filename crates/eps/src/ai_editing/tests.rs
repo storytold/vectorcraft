@@ -8,7 +8,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Artboard, Dash, Document, FillLayer, ImageBlob, ImageObject, Knockout, LayerColor, LineCap, LineJoin, Node, NodeKind,
     OpacityMask, StrokeLayer, Symbol,
 };
-use vectorcraft_geom::{Affine, FillRule, PathData, Rect, shapes};
+use vectorcraft_geom::{Affine, FillRule, PathData, Rect, Shape, shapes};
 
 use super::*;
 
@@ -1018,6 +1018,167 @@ fn hidden_layers_open_hidden() {
     doc.layers.push(Arc::new(hidden));
     let text = program(&doc);
     assert!(text.contains("%AI5_NumLayers: 3\n%AI5_OpenViewLayers: 776\n"), "{text}");
+}
+
+fn dash_painted_nodes(nodes: &[Arc<Node>], out: &mut Vec<Node>) {
+    for n in nodes {
+        match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => out.push((**n).clone()),
+            _ => {
+                if let Some(children) = n.children() {
+                    dash_painted_nodes(children, out);
+                }
+            }
+        }
+    }
+}
+
+/// Original synthetic rectangle, independent of the artwork in #10476.
+fn dash_compat_document(pattern: Vec<f64>) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    let mut stroke = StrokeLayer::new(solid(Color::BLACK), 4.0);
+    stroke.dash = Some(Dash { pattern, offset: 2.5, align_corners: false });
+    stroke.overprint = true;
+    let ap = Appearance {
+        items: vec![AppearanceItem::Fill(FillLayer::new(solid(Color::rgb(0.0, 1.0, 0.0)))), AppearanceItem::Stroke(stroke)],
+        ..Appearance::default()
+    };
+    let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 180.0, 80.0)), ap);
+    doc.insert(Some(doc.layers[0].id), usize::MAX, n).unwrap();
+    doc
+}
+
+fn ai_dash_outputs(doc: &Document) -> Vec<(String, Vec<String>, Document)> {
+    let out = export_ai_editing(doc, &opts()).unwrap();
+    let legacy = crate::export_legacy_ai(doc, &crate::LegacyAiOptions::default()).unwrap();
+    let legacy_back = crate::import(&legacy.bytes).unwrap().document;
+    vec![
+        (String::from_utf8(out.program).unwrap().replace("\r\n", "\n"), out.warnings, read_back(doc)),
+        (String::from_utf8(legacy.bytes).unwrap().replace("\r\n", "\n"), legacy.warnings, legacy_back),
+    ]
+}
+
+#[test]
+fn ai_dash_lists_reduce_repetitions_and_keep_small_patterns_editable() {
+    for (pattern, emitted) in [
+        (vec![33.5673; 5], "[33.5673] 2.5 d"),
+        (vec![33.5673; 10], "[33.5673] 2.5 d"),
+        (vec![3.0, 2.0, 1.0, 3.0, 2.0, 1.0, 3.0, 2.0, 1.0], "[3 2 1] 2.5 d"),
+        (vec![0.25], "[0.25] 2.5 d"),
+        (vec![0.25, 0.5], "[0.25 0.5] 2.5 d"),
+        (vec![3.0, 2.0, 1.0], "[3 2 1] 2.5 d"),
+        (vec![3.0, 2.0, 1.0, 2.0, 3.0, 4.0], "[3 2 1 2 3 4] 2.5 d"),
+    ] {
+        let doc = dash_compat_document(pattern.clone());
+        for (text, warnings, back) in ai_dash_outputs(&doc) {
+            assert!(text.contains(emitted), "{pattern:?}: missing {emitted}: {text}");
+            assert!(warnings.is_empty(), "{pattern:?}: {warnings:?}");
+            let mut art = vec![];
+            dash_painted_nodes(&back.layers, &mut art);
+            assert_eq!(art.len(), 1);
+            let st = art[0].appearance.stroke().unwrap();
+            assert_eq!(st.width, 4.0);
+            assert!(st.overprint);
+            assert_eq!(st.dash.as_ref().unwrap().offset, 2.5);
+            let got = &st.dash.as_ref().unwrap().pattern;
+            for i in 0..pattern.len() * got.len() * 2 {
+                assert_eq!(pattern[i % pattern.len()], got[i % got.len()]);
+            }
+            assert!(art[0].appearance.fill().is_some());
+        }
+        assert_eq!(doc.layers[0].children().unwrap()[0].appearance.stroke().unwrap().dash.as_ref().unwrap().pattern, pattern);
+    }
+}
+
+#[test]
+fn ai_dash_lists_that_exceed_six_effective_lengths_are_outlined_with_a_warning() {
+    for pattern in [vec![3.0, 2.0, 1.0, 2.0, 3.0], vec![3.0, 2.0, 1.0, 2.0, 3.0, 4.0, 5.0], vec![3.0, 2.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]] {
+        let doc = dash_compat_document(pattern);
+        let original = &doc.layers[0].children().unwrap()[0];
+        let path = original.path_data().unwrap();
+        let expected = vectorcraft_effects::stroke::outline_region(path, FillRule::NonZero, original.appearance.stroke().unwrap()).to_bezpath();
+        for (text, warnings, back) in ai_dash_outputs(&doc) {
+            assert!(warnings.iter().any(|w| w.contains("filled outlines")), "{warnings:?}");
+            assert!(
+                !text.lines().filter(|l| l.ends_with(" d")).any(|l| {
+                    let array = l.rsplit_once('[').unwrap().1.split(']').next().unwrap();
+                    let n = array.split_whitespace().count();
+                    n > 6 || (n % 2 == 1 && n * 2 > 6)
+                }),
+                "{text}"
+            );
+            let mut art = vec![];
+            dash_painted_nodes(&back.layers, &mut art);
+            assert!(art.iter().all(|n| n.appearance.stroke().is_none()), "{art:?}");
+            assert_eq!(art.len(), 2, "fill and outlined stroke keep their paint order");
+            assert_eq!(art[0].appearance.fill().unwrap().paint, solid(Color::rgb(0.0, 1.0, 0.0)));
+            let fill = art[1].appearance.fill().unwrap();
+            assert_eq!(fill.paint, solid(Color::BLACK));
+            assert!(fill.overprint);
+            let got = art[1].stroke_path().unwrap();
+            for y in 5..85 {
+                for x in 5..185 {
+                    let p = vectorcraft_geom::Point::new(f64::from(x) + 0.123, f64::from(y) + 0.123);
+                    assert_eq!(got.winding(p) != 0, expected.winding(p) != 0, "at {p:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ai_dash_lists_in_linked_styles_also_respect_the_reader_limit() {
+    for (pattern, live) in [(vec![3.0, 2.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], false), (vec![33.5673; 5], true)] {
+        let mut doc = dash_compat_document(pattern);
+        let n = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+        n.appearance.stroke_mut().unwrap().overprint = false;
+        n.extras_mut().graphic_style = Some(7);
+        let mut style = vectorcraft_doc::GraphicStyle::new("Dashed", (*n.appearance).clone());
+        style.id = 7;
+        doc.graphic_styles.push(style);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let text = String::from_utf8(out.program).unwrap();
+        assert!(!text.contains("[3 2 1 2 3 4 5 6]"), "a style dictionary must not keep an incompatible dash list");
+        if live {
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            assert!(text.contains("1 (Dashed) XW"), "an equivalent dash representation keeps the style link");
+            assert!(text.contains("[33.5673] 2.5 d"));
+        } else {
+            assert!(out.warnings.iter().any(|w| w.contains("filled outlines")), "{:?}", out.warnings);
+        }
+    }
+}
+
+#[test]
+fn ai_dash_lists_in_legacy_text_reduce_or_outline_without_becoming_solid() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+    // Existing licensed test face, with original single-letter artwork.
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    for (pattern, live) in [(vec![33.5673; 5], true), (vec![3.0, 2.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let st = CharStyle {
+            font_family: HEIGHT_FAMILY.into(),
+            size: 48.0,
+            fill: solid(Color::rgb(0.0, 1.0, 0.0)),
+            stroke: solid(Color::BLACK),
+            stroke_width: 2.0,
+            stroke_dash: Some(Dash { pattern, offset: 2.5, align_corners: false }),
+            ..CharStyle::default()
+        };
+        let t = TextObject::point(vectorcraft_geom::Point::new(20.0, 60.0), "T", st);
+        let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        doc.insert(Some(doc.layers[0].id), usize::MAX, n).unwrap();
+        let out = crate::export_legacy_ai(&doc, &crate::LegacyAiOptions::default()).unwrap();
+        let text = String::from_utf8(out.bytes).unwrap().replace("\r\n", "\n");
+        assert_eq!(text.contains("0 To\n"), live, "irreducible type strokes must take the outline fallback");
+        if live {
+            assert!(text.contains("[33.5673] 2.5 d"));
+        } else {
+            assert!(out.warnings.iter().any(|w| w.contains("filled outlines")), "{:?}", out.warnings);
+            assert!(text.matches("\nf\n").count() >= 2, "the glyph's fill and dashed stroke are both painted");
+        }
+    }
 }
 
 /// A 200 × 100 document of a gradient fill, a compound path, an image and a symbol instance, and
