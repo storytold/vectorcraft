@@ -308,16 +308,8 @@ fn resolve_kids(
     layout: &mut dyn FnMut(&mut TextObject),
     changed: &mut Vec<NodeId>,
 ) -> Vec<(usize, Arc<Node>)> {
-    let mut by_id: Option<HashMap<NodeId, &Arc<Node>>> = None;
     let mut out = vec![];
-    for (i, c) in kids.iter().enumerate() {
-        let o = old.and_then(|old| match old.get(i) {
-            Some(b) if b.id == c.id => Some(b),
-            _ => by_id.get_or_insert_with(|| old.iter().map(|b| (b.id, b)).collect()).get(&c.id).copied(),
-        });
-        if o.is_some_and(|o| Arc::ptr_eq(o, c)) {
-            continue;
-        }
+    for (i, c, o) in crate::changed_nodes(old.unwrap_or_default(), kids) {
         let mut c = c.clone();
         if resolve_since(o.map(|o| &**o), &mut c, bounds, layout, changed) {
             out.push((i, c));

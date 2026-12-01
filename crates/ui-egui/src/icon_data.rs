@@ -4,31 +4,8 @@
 /// The Selection and Direct Selection arrows' fill, painted black or white under their outline.
 pub const DC_ARROW_FILL: &[u8] = include_bytes!("../../../assets/icons/dc-arrow-fill.svg");
 
+/// VectorCraft's own `dc-*` icons, drawn with 1.5-unit strokes in a 24-unit view box.
 pub static ICONS: &[(&str, &[u8])] = &[
-    ("align-center-horizontal", include_bytes!("../../../assets/icons/align-center-horizontal.svg")),
-    ("align-center-vertical", include_bytes!("../../../assets/icons/align-center-vertical.svg")),
-    ("align-end-horizontal", include_bytes!("../../../assets/icons/align-end-horizontal.svg")),
-    ("align-end-vertical", include_bytes!("../../../assets/icons/align-end-vertical.svg")),
-    ("align-horizontal-justify-center", include_bytes!("../../../assets/icons/align-horizontal-justify-center.svg")),
-    ("align-horizontal-justify-end", include_bytes!("../../../assets/icons/align-horizontal-justify-end.svg")),
-    ("align-horizontal-justify-start", include_bytes!("../../../assets/icons/align-horizontal-justify-start.svg")),
-    ("align-start-horizontal", include_bytes!("../../../assets/icons/align-start-horizontal.svg")),
-    ("align-start-vertical", include_bytes!("../../../assets/icons/align-start-vertical.svg")),
-    ("align-vertical-justify-center", include_bytes!("../../../assets/icons/align-vertical-justify-center.svg")),
-    ("align-vertical-justify-end", include_bytes!("../../../assets/icons/align-vertical-justify-end.svg")),
-    ("align-vertical-justify-start", include_bytes!("../../../assets/icons/align-vertical-justify-start.svg")),
-    ("arrow-left-right", include_bytes!("../../../assets/icons/arrow-left-right.svg")),
-    ("arrow-up-down", include_bytes!("../../../assets/icons/arrow-up-down.svg")),
-    ("chart-column", include_bytes!("../../../assets/icons/chart-column.svg")),
-    ("chevron-down", include_bytes!("../../../assets/icons/chevron-down.svg")),
-    ("chevron-left", include_bytes!("../../../assets/icons/chevron-left.svg")),
-    ("chevron-right", include_bytes!("../../../assets/icons/chevron-right.svg")),
-    ("chevrons-left", include_bytes!("../../../assets/icons/chevrons-left.svg")),
-    ("chevrons-right", include_bytes!("../../../assets/icons/chevrons-right.svg")),
-    // PLAN: circle-off.svg is plugins-w11's file; the row waits for it.
-    ("circle-off", include_bytes!("../../../assets/icons/circle-off.svg")),
-    ("clipboard-paste", include_bytes!("../../../assets/icons/clipboard-paste.svg")),
-    ("combine", include_bytes!("../../../assets/icons/combine.svg")),
     ("dc-actions", include_bytes!("../../../assets/icons/dc-actions.svg")),
     ("dc-al-bottom", include_bytes!("../../../assets/icons/dc-al-bottom.svg")),
     ("dc-al-center", include_bytes!("../../../assets/icons/dc-al-center.svg")),
@@ -244,6 +221,34 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-wrinkle", include_bytes!("../../../assets/icons/dc-wrinkle.svg")),
     ("dc-zoom-large", include_bytes!("../../../assets/icons/dc-zoom-large.svg")),
     ("dc-zoom-small", include_bytes!("../../../assets/icons/dc-zoom-small.svg")),
+];
+
+/// Lucide icons the built-in catalog lacks, drawn with Lucide's 2-unit strokes in a 24-unit view box.
+pub static LUCIDE_ICONS: &[(&str, &[u8])] = &[
+    ("align-center-horizontal", include_bytes!("../../../assets/icons/align-center-horizontal.svg")),
+    ("align-center-vertical", include_bytes!("../../../assets/icons/align-center-vertical.svg")),
+    ("align-end-horizontal", include_bytes!("../../../assets/icons/align-end-horizontal.svg")),
+    ("align-end-vertical", include_bytes!("../../../assets/icons/align-end-vertical.svg")),
+    ("align-horizontal-justify-center", include_bytes!("../../../assets/icons/align-horizontal-justify-center.svg")),
+    ("align-horizontal-justify-end", include_bytes!("../../../assets/icons/align-horizontal-justify-end.svg")),
+    ("align-horizontal-justify-start", include_bytes!("../../../assets/icons/align-horizontal-justify-start.svg")),
+    ("align-start-horizontal", include_bytes!("../../../assets/icons/align-start-horizontal.svg")),
+    ("align-start-vertical", include_bytes!("../../../assets/icons/align-start-vertical.svg")),
+    ("align-vertical-justify-center", include_bytes!("../../../assets/icons/align-vertical-justify-center.svg")),
+    ("align-vertical-justify-end", include_bytes!("../../../assets/icons/align-vertical-justify-end.svg")),
+    ("align-vertical-justify-start", include_bytes!("../../../assets/icons/align-vertical-justify-start.svg")),
+    ("arrow-left-right", include_bytes!("../../../assets/icons/arrow-left-right.svg")),
+    ("arrow-up-down", include_bytes!("../../../assets/icons/arrow-up-down.svg")),
+    ("chart-column", include_bytes!("../../../assets/icons/chart-column.svg")),
+    ("chevron-down", include_bytes!("../../../assets/icons/chevron-down.svg")),
+    ("chevron-left", include_bytes!("../../../assets/icons/chevron-left.svg")),
+    ("chevron-right", include_bytes!("../../../assets/icons/chevron-right.svg")),
+    ("chevrons-left", include_bytes!("../../../assets/icons/chevrons-left.svg")),
+    ("chevrons-right", include_bytes!("../../../assets/icons/chevrons-right.svg")),
+    // PLAN: circle-off.svg is plugins-w11's file; the row waits for it.
+    ("circle-off", include_bytes!("../../../assets/icons/circle-off.svg")),
+    ("clipboard-paste", include_bytes!("../../../assets/icons/clipboard-paste.svg")),
+    ("combine", include_bytes!("../../../assets/icons/combine.svg")),
     ("ellipsis", include_bytes!("../../../assets/icons/ellipsis.svg")),
     ("eye-off", include_bytes!("../../../assets/icons/eye-off.svg")),
     ("file-plus", include_bytes!("../../../assets/icons/file-plus.svg")),

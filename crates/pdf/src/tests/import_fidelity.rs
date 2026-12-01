@@ -507,6 +507,39 @@ fn a_form_drawn_many_times_reads_its_font_resources_once() {
     assert_eq!(walk.fonts.len(), 1);
 }
 
+/// Inline images with the same dictionary but other samples come in with their own pixels: the
+/// stencil glyphs of a Type 3 font (#9247) and raster images on the page.
+#[test]
+fn inline_images_with_the_same_dictionary_keep_their_own_pixels() {
+    let n = first_extra(1);
+    let glyph = |hex: &str| {
+        stream("", &format!("1000 0 0 0 1000 1000 d1 q 1000 0 0 1000 0 0 cm BI /IM true /W 8 /H 8 /BPC 1 /D [1 0] /F /AHx ID\n{hex}>\nEI Q"))
+    };
+    let objects = [
+        format!(
+            "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a {} 0 R /b {} 0 R >> /Encoding << /Type /Encoding /Differences [97 /a /b] >> /FirstChar 97 /LastChar 98 /Widths [1000 1000] /Resources << >> >>",
+            n + 1,
+            n + 2
+        ),
+        glyph("1818181818181818"),
+        glyph("000000FFFF000000"),
+    ];
+    let raster = |hex: &str| format!("q 10 0 0 10 0 0 cm BI /W 2 /H 1 /CS /RGB /BPC 8 /F /AHx ID\n{hex}>\nEI Q ");
+    let content = format!("BT /T3 24 Tf 10 30 Td (ab) Tj ET {}{}", raster("FF000000FF00"), raster("0000FFFFFFFF"));
+    let extra: Vec<&str> = objects.iter().map(String::as_str).collect();
+    let d = open(&one_page(&content, &format!("/Font << /T3 {n} 0 R >>"), &extra));
+    let blobs: Vec<Arc<Vec<u8>>> = all(&d)
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Image(im) => Some(d.images[&im.key].bytes.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blobs.len(), 4, "two glyphs and two raster images");
+    let distinct: std::collections::HashSet<&Arc<Vec<u8>>> = blobs.iter().collect();
+    assert_eq!(distinct.len(), blobs.len(), "each image has its own pixels");
+}
+
 /// A Type 3 font that every page lists in a font dictionary of its own, and a form lists in its
 /// resources, has its glyph procedures read once for the document. Each page still maps the font's
 /// glyphs, and the font whose glyphs set their own color (`d0`) is told from the one whose glyphs
