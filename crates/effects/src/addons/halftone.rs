@@ -43,7 +43,7 @@ pub(crate) fn catalog() -> Vec<EffectInfo> {
         id: HALFTONE,
         label: "Vector Halftone…",
         menu: &["Effect", "Color Effects"],
-        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\" (circle; euclidean: round dots that meet corner to corner at 50%, then round holes; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; cellDot: round dots cut flat by their cell's sides, solid at 100%), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean at 0°, gridAngle euclidean at 45°, gridDots cellDot at 0°, gridDotsAngle cellDot at 45°), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
+        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\" (circle; euclidean: round dots that meet corner to corner at 50%, then round holes; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean at 0°, gridAngle euclidean at 45°, gridDots circle at 0°, gridDotsAngle circle at 45°), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
         defaults: json!({"shape": "circle", "style": "custom", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true}),
         raster: false,
         lengths: Lengths::default(),
@@ -69,17 +69,14 @@ pub enum DotShape {
     /// Elongated dots that join along their long side at 40% into chains, along their short side
     /// at 60%, then elongated holes.
     Elliptical,
-    /// Round dots clipped to their cell: a circle up to the tone where it touches the cell's
-    /// sides, then a circle cut flat at the sides until the cell is solid at 100%.
-    CellDot,
 }
 
 /// The named styles: each sets a dot shape and a screen angle.
 pub const STYLES: [(&str, DotShape, f64); 4] = [
     ("grid", DotShape::Euclidean, 0.0),
     ("gridAngle", DotShape::Euclidean, 45.0),
-    ("gridDots", DotShape::CellDot, 0.0),
-    ("gridDotsAngle", DotShape::CellDot, 45.0),
+    ("gridDots", DotShape::Circle, 0.0),
+    ("gridDotsAngle", DotShape::Circle, 45.0),
 ];
 
 /// The shape and angle of style `s`: `Some(None)` for `custom` (the shape and angle as given),
@@ -101,7 +98,6 @@ impl DotShape {
             "line" | "lines" => DotShape::Line,
             "euclidean" => DotShape::Euclidean,
             "elliptical" => DotShape::Elliptical,
-            "celldot" => DotShape::CellDot,
             _ => return None,
         })
     }
@@ -119,60 +115,8 @@ impl DotShape {
             DotShape::Line => shapes::rectangle(Rect::from_center_size(Point::ZERO, (s * 1.001, s * t))),
             DotShape::Euclidean => PathData::from_bezpath(&spot(t, s / 2.0, SpotKind::Euclidean)),
             DotShape::Elliptical => PathData::from_bezpath(&spot(t, s / 2.0, SpotKind::Elliptical)),
-            DotShape::CellDot => cell_dot(t, s / 2.0),
         }
     }
-}
-
-/// The area of the circle of radius `r` inside the quadrant [0, h]², for `h <= r <= h√2`: two
-/// triangles from the origin to where the circle meets the sides, and the sector between them.
-fn cell_dot_area(r: f64, h: f64) -> f64 {
-    let t0 = (h / r).acos();
-    h * (r * r - h * h).max(0.0).sqrt() + r * r * (std::f64::consts::FRAC_PI_4 - t0)
-}
-
-/// The [`DotShape::CellDot`] dot for tone `t` (0..1) in a cell of half side `h` centered on the
-/// origin, its area the tone of the cell.
-fn cell_dot(t: f64, h: f64) -> PathData {
-    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
-    let t = t.clamp(0.0, 1.0);
-    if t <= FRAC_PI_4 {
-        let r = 2.0 * h * (t / PI).sqrt();
-        return shapes::ellipse(Rect::from_center_size(Point::ZERO, (2.0 * r, 2.0 * r)));
-    }
-    // A quadrant of the cell has area h²; past touching the sides the circle is cut flat by them.
-    let target = t * h * h;
-    let (mut lo, mut hi) = (h, h * SQRT_2);
-    for _ in 0..60 {
-        let mid = (lo + hi) / 2.0;
-        if cell_dot_area(mid, h) < target { lo = mid } else { hi = mid }
-    }
-    let r = (lo + hi) / 2.0;
-    let t0 = (h / r).acos();
-    if t >= 1.0 || t0 >= FRAC_PI_4 - 1e-9 {
-        return shapes::rectangle(Rect::from_center_size(Point::ZERO, (2.0 * h, 2.0 * h)));
-    }
-    let y0 = r * t0.sin();
-    let mut q = vec![segment(Point::new(h, 0.0), Point::new(h, y0))];
-    ellipse_arc(&mut q, r, r, t0, FRAC_PI_2 - t0);
-    q.push(segment(Point::new(y0, h), Point::new(0.0, h)));
-    let mut bp = BezPath::new();
-    let quads = [
-        q.clone(),
-        reversed(&mapped(&q, |p| Point::new(-p.x, p.y))),
-        mapped(&q, |p| Point::new(-p.x, -p.y)),
-        reversed(&mapped(&q, |p| Point::new(p.x, -p.y))),
-    ];
-    for (k, curves) in quads.iter().enumerate() {
-        for (i, c) in curves.iter().enumerate() {
-            if i == 0 {
-                if k == 0 { bp.move_to(c.p0) } else { bp.line_to(c.p0) }
-            }
-            bp.curve_to(c.p1, c.p2, c.p3);
-        }
-    }
-    bp.close_path();
-    PathData::from_bezpath(&bp)
 }
 
 /// The Elliptical dot's height over its width: a dot as wide as its cell covers 40% of it
@@ -877,22 +821,14 @@ mod tests {
     }
 
     #[test]
-    fn cell_dots_cover_the_tone_and_go_solid_at_full() {
-        for t in [0.1, 0.5, 0.785, 0.8, 0.9, 0.97] {
-            let area = DotShape::CellDot.path(t, 2.0).to_bezpath().area().abs() / 4.0;
-            assert!((area - t).abs() < 2e-3, "at {t}: {area}");
-            let b = DotShape::CellDot.path(t, 2.0).control_bounds().unwrap();
-            assert!(b.x0 >= -1.0 - 1e-9 && b.x1 <= 1.0 + 1e-9 && b.y0 >= -1.0 - 1e-9 && b.y1 <= 1.0 + 1e-9, "at {t}: {b:?}");
+    fn grid_dots_fill_the_cell_at_full_tone() {
+        for name in ["gridDots", "gridDotsAngle"] {
+            let Some(Some((shape, _))) = style(name) else { panic!("{name} is not a style") };
+            // At 100% the cell's corners are covered, so neighboring cells leave no holes.
+            assert!(covers(shape, 1.0, (0.49, 0.49)) && covers(shape, 1.0, (-0.49, 0.49)), "{name}");
+            // Below it the corners stay light.
+            assert!(!covers(shape, 0.9, (0.49, 0.49)), "{name}");
         }
-        // Up to touching the cell's sides it is the Circle dot.
-        assert_eq!(DotShape::CellDot.path(0.5, 1.0), DotShape::Circle.path(0.5, 1.0));
-        // Near and at full tone the cell's corners are covered; the Circle dot leaves them open.
-        let corner = (0.49, 0.49);
-        assert!(covers(DotShape::CellDot, 1.0, corner) && covers(DotShape::CellDot, 0.9999, (0.45, 0.45)));
-        assert!(!covers(DotShape::Circle, 1.0, corner));
-        // Past touching, the dot meets the next cell along each side and leaves the corners light.
-        assert!(covers(DotShape::CellDot, 0.9, (0.499, 0.0)) && !covers(DotShape::CellDot, 0.9, corner));
-        assert_eq!(DotShape::parse("cellDot"), Some(DotShape::CellDot));
     }
 
     #[test]
@@ -905,10 +841,11 @@ mod tests {
             (h.shape, h.angle)
         };
         assert_eq!(with("grid"), (DotShape::Euclidean, 0.0));
-        assert_eq!(with("gridDotsAngle"), (DotShape::CellDot, 45.0));
+        assert_eq!(with("gridAngle"), (DotShape::Euclidean, 45.0));
+        assert_eq!(with("gridDots"), (DotShape::Circle, 0.0));
         assert_eq!(with("custom"), (DotShape::Circle, 45.0));
         assert_eq!(with("checker"), (DotShape::Circle, 45.0));
-        assert_eq!((style("GRIDDOTS"), style("custom"), style("checker")), (Some(Some((DotShape::CellDot, 0.0))), Some(None), None));
+        assert_eq!((style("GRIDDOTS"), style("custom"), style("checker")), (Some(Some((DotShape::Circle, 0.0))), Some(None), None));
     }
 
     #[test]

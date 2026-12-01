@@ -55,7 +55,6 @@ pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
         ("line", "Line"),
         ("euclidean", "Euclidean"),
         ("elliptical", "Elliptical"),
-        ("cellDot", "Cell Dot"),
     ];
     let styles =
         [("custom", "Custom"), ("grid", "Grid"), ("gridAngle", "Grid Angle"), ("gridDots", "Grid Dots"), ("gridDotsAngle", "Grid Dots Angle")];

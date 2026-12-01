@@ -78,7 +78,7 @@ fn dots_of(params: serde_json::Value) -> vectorcraft_geom::PathData {
 
 #[test]
 fn halftone_styles_set_the_shape_and_angle_unless_given() {
-    assert_eq!(dots_of(json!({"frequency": 18, "style": "gridDots"})), dots_of(json!({"frequency": 18, "shape": "cellDot", "angle": 0})));
+    assert_eq!(dots_of(json!({"frequency": 18, "style": "gridDots"})), dots_of(json!({"frequency": 18, "shape": "circle", "angle": 0})));
     assert_eq!(dots_of(json!({"frequency": 18, "style": "gridAngle"})), dots_of(json!({"frequency": 18, "shape": "euclidean", "angle": 45})));
     assert_ne!(dots_of(json!({"frequency": 18, "style": "grid"})), dots_of(json!({"frequency": 18})));
     // A given shape or angle wins over the style's.
