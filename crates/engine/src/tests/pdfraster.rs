@@ -105,6 +105,27 @@ fn assert_written(what: &str, d: &Document) {
 }
 
 #[test]
+fn raster_pass_keeps_layers_and_a_previously_generated_image() {
+    use crate::cmd::rasterfx::effect_image;
+
+    let mut d = Document::new(200.0, 200.0);
+    let art = rect(&mut d, Rect::new(40.0, 40.0, 80.0, 80.0), Color::rgb(1.0, 0.0, 0.0));
+    let original_layer = Arc::clone(&d.layers[0]);
+    let first = effect_image(&mut d, &art, None, 1.0).unwrap();
+    let second = effect_image(&mut d, &first, None, 1.0).unwrap();
+
+    assert_eq!(d.layers.len(), 1);
+    assert!(Arc::ptr_eq(&d.layers[0], &original_layer));
+    assert_eq!(d.images.len(), 2);
+
+    add(&mut d, second);
+    let rendered = render(&d);
+    let at = (60 * rendered.width as usize + 60) * 4;
+    let pixel = &rendered.pixels[at..at + 4];
+    assert!(pixel[0] > 240 && pixel[1] < 15 && pixel[2] < 15, "the second pass still reads the first pass's image: {pixel:?}");
+}
+
+#[test]
 fn groups_layers_type_images_and_symbols_keep_their_raster_effects() {
     // A group's shadow (one shadow of both members).
     let mut d = Document::new(200.0, 200.0);
