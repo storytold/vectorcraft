@@ -1382,7 +1382,12 @@ mod tests {
                 "{n}: {b:?}"
             );
             let area = p.subpaths[0].area().abs();
-            assert!((area - PI * 50.0 * 30.0).abs() / area < if n == 2 { 0.1 } else { 0.01 }, "{n}: {area}");
+            if n == 2 {
+                // Two cubics with handles 4/3 of the half height long: each encloses 2/5 of the box.
+                assert!((area - 0.8 * 100.0 * 60.0).abs() < 1e-8, "{n}: {area}");
+            } else {
+                assert!((area - PI * 50.0 * 30.0).abs() / area < 0.01, "{n}: {area}");
+            }
         }
         // A box with no height leaves the path flat rather than dividing by zero.
         let flat = ellipse_with_anchors(Rect::new(0.0, 5.0, 40.0, 5.0), 6);
