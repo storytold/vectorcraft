@@ -855,7 +855,8 @@ mod tests {
         let mut app = selected_text();
         let Some((st, _)) = text_style(&app) else { panic!("no text style") };
         let sets = set_entries(&app, &st);
-        // Builds without the bundled fonts have no face that offers sets.
+        // With the bundled fonts, the text's face offers sets. Without them, an installed face may.
+        assert!(!cfg!(feature = "bundled-fonts") || !sets.is_empty(), "the bundled face of the text offers stylistic sets");
         let Some((first, flag, _)) = sets.first() else { return };
         let (label, tag) = (set_label(first), flag.tag().unwrap());
         set(&mut app, OtFeatures { small_caps: true, ..Default::default() });
