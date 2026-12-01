@@ -302,10 +302,12 @@ fn reads_editing_copy(opts: &LoadOptions) -> bool {
 
 /// May a file opened with `opts` open from the editor's own copy of its art without its PDF part
 /// being imported ([`vectorcraft_eps::ai_layers_alone`]): it reads the editor's copy, on the pages'
-/// trim boxes (the crop box asked for, as a file with the editor's copy opens on them), with its
-/// type as text?
+/// trim boxes by default, with its type as text?
 fn reads_layers_alone(opts: &LoadOptions) -> bool {
-    reads_editing_copy(opts) && opts.crop == vectorcraft_pdf::CropTo::Crop && opts.text_as != vectorcraft_pdf::TextAs::Outlines
+    reads_editing_copy(opts)
+        && !opts.explicit_crop_box
+        && opts.crop == vectorcraft_pdf::CropTo::Crop
+        && opts.text_as != vectorcraft_pdf::TextAs::Outlines
 }
 
 /// The editor's own copy of its art that `opened` carries, decoded ([`decoded_copy`]), when `opts`
@@ -469,8 +471,8 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             // The file is read and checked once, for the document it carries, its pages, the
             // editor's copy and its File Info.
             let opened = vectorcraft_pdf::open_pdf(bytes, opts.password.as_deref());
-            // Saved with Preserve Editing: the document it carries, unless some pages are picked.
-            let editing = (opts.pages.is_none() && opts.native)
+            // Restore the preserved document when opening all pages at their original size.
+            let editing = (opts.pages.is_none() && opts.native && !opts.explicit_crop_box)
                 .then(|| opened.as_ref().ok().and_then(|o| o.editing()))
                 .flatten()
                 .map(|e| (e.intact, move || Some(e.data)));
@@ -518,7 +520,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                             }
                             None => None,
                         };
-                        let alone = (r.only_text || empty)
+                        let alone = (!opts.explicit_crop_box && (r.only_text || empty))
                             .then(copy_alone)
                             .flatten()
                             .and_then(|read| read.ok())
