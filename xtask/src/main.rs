@@ -35,8 +35,9 @@ commands:
   cursors         warn about Cursor values with no entry in crates/tools/src/cursors.toml (never fails)
   test-lint [--base <rev>] [--all]
                   weak tests in the lines changed since the base: fail on self-compares, reasonless
-                  #[ignore] and sleeps; list only is_ok/is_some checks, unguarded .all(), no assertion,
-                  early returns, unset env gates... (xtask/src/test_lint.rs); --all lists every hit
+                  #[ignore], sleeps, reads of Rust source and tests no CI target runs; list only
+                  is_ok/is_some checks, unguarded .all(), no assertion, early returns, unset env
+                  gates, constant echoes, exact pixels... (xtask/src/test_lint.rs); --all lists every hit
                   by crate and never fails
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
@@ -49,6 +50,7 @@ commands:
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci (xtask/src/shards.rs): a test shard runs
                   the tests and doctests of its crates, the last shard the other steps
   ci warm         build what every shard builds, without running it (fills the gate's cache); with
+                  GATE_SHARD of GATE_SHARDS set, only what that shard builds; with
                   CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for each build to that file
   shards          list the crates each shard tests; fails when a member is in no shard or in two,
                   or builds with other features in its shard than in the whole workspace
@@ -410,18 +412,26 @@ fn cmd_ci_shard() -> Result<(), String> {
 /// shards run, and cargo does not warn (`cargo::unused_dependencies`) about a dev-dependency that
 /// only an integration test uses.
 ///
+/// With `GATE_SHARD` and `GATE_SHARDS` set (the gate's split warm legs), it builds only what that
+/// shard builds: a test shard's tests, or the checks shard's builds. A split's later parts build
+/// nothing in either case, since part 1 builds the same tests.
+///
 /// In a leg that saves the cache, every build records its units in `CRAFT_CACHE_UNITS`
 /// (xtask/src/cache_units.rs), xtask's own build included.
 fn cmd_ci_warm() -> Result<(), String> {
+    let var = |key: &str| match std::env::var(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("ci warm: {key} is not valid Unicode")),
+    };
+    let (shard, count) = (var("GATE_SHARD")?, var("GATE_SHARDS")?);
+    let only = shards::warm_only(shard.as_deref(), count.as_deref())?;
     cache_units::record_xtask()?;
     let checked = shards::run()?;
+    let (tests, checks) = shards::warm_plan(&checked, only);
     let mut steps: Vec<Step> = Vec::new();
-    for shard in checked {
-        // A split's later parts build the same tests as its first.
-        if let shards::Shard::Tests(crates, part) = shard {
-            if part.is_some_and(|p| !p.is_first()) {
-                continue;
-            }
+    for i in tests {
+        if let shards::Shard::Tests(crates, _) = checked[i].clone() {
             steps.push((
                 "build tests",
                 Box::new(move || {
@@ -431,6 +441,14 @@ fn cmd_ci_warm() -> Result<(), String> {
             ));
         }
     }
+    if checks {
+        push_warm_checks(&mut steps);
+    }
+    run_steps(&steps)
+}
+
+/// The builds of the checks shard that [`cmd_ci_warm`] runs.
+fn push_warm_checks(steps: &mut Vec<Step>) {
     steps.push((
         "clippy",
         Box::new(|| {
@@ -454,7 +472,6 @@ fn cmd_ci_warm() -> Result<(), String> {
         }),
     ));
     steps.push(("wasm", Box::new(cmd_wasm)));
-    run_steps(&steps)
 }
 
 /// The command `ci warm` builds one test shard's tests with, and its description.

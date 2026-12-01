@@ -169,6 +169,64 @@ fn stacking(panel: &Harness) -> Vec<NodeId> {
     panel.app().session.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect()
 }
 
+/// [`app`] with a third rectangle, c, in b's row and a's column; all three selected.
+fn rows_app() -> (VectorcraftApp, NodeId, NodeId, NodeId) {
+    let (mut app, a, b) = app();
+    let c = NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 100, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.all", json!({})).unwrap();
+    (app, a, b, c)
+}
+
+fn parent(panel: &Harness, id: NodeId) -> Option<NodeId> {
+    panel.app().session.doc().unwrap().doc.parent_of(id)
+}
+
+#[test]
+fn real_group_by_row_keyboard_choice_reaches_the_preview_and_ok_groups_as_one_step() {
+    let (app, a, b, c) = rows_app();
+    let n = steps(&app);
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Group by Row…");
+    panel.frame();
+    let layer = panel.app().session.doc().unwrap().doc.layers[0].id;
+    // Rows: b and c share one, a is alone in its own.
+    assert_eq!(parent(&panel, b), parent(&panel, c), "the preview groups b's row");
+    assert_ne!(parent(&panel, b), Some(layer));
+    assert_eq!(parent(&panel, a), Some(layer));
+    panel.click_role("Group By", Role::COMBO_BOX);
+    panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    panel.frame();
+    let id = host::dialog_id(&panel.app());
+    assert_eq!(host::read(&panel.app(), id, |f| f.text("direction").map(str::to_owned)), Some("column".to_owned()));
+    // Columns: a and c share one, b is alone in its own.
+    assert_eq!(parent(&panel, a), parent(&panel, c), "the preview follows the keyboard choice");
+    assert_ne!(parent(&panel, a), Some(layer));
+    assert_eq!(parent(&panel, b), Some(layer));
+    panel.click("OK");
+    panel.frame();
+    let group = parent(&panel, a).unwrap();
+    assert_eq!(stacking(&panel), vec![b, group], "the group takes c's place, in front of b");
+    assert_eq!(parent(&panel, c), Some(group));
+    assert_eq!(steps(&panel.app()), n + 1, "one undo step");
+    assert!(!panel.app().any_dialog_open());
+}
+
+#[test]
+fn real_group_by_row_cancel_leaves_the_objects_ungrouped() {
+    let (app, a, b, c) = rows_app();
+    let n = steps(&app);
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Group by Row…");
+    panel.frame();
+    assert_eq!(stacking(&panel).len(), 2, "the preview groups b and c");
+    panel.click("Cancel");
+    panel.frame();
+    assert_eq!(stacking(&panel), vec![a, b, c]);
+    assert_eq!(steps(&panel.app()), n);
+    assert!(!panel.app().any_dialog_open());
+}
+
 #[test]
 fn real_replace_edits_reach_the_preview_and_confirmed_copies() {
     let (app, a, b) = app();
@@ -321,4 +379,66 @@ fn zoom_to_selection_fits_the_selection_in_the_view() {
     app.run("select.none", json!({})).unwrap();
     assert!(!menus::enabled(&app, ZOOM));
     assert!(app.run(ZOOM, json!({})).is_err());
+}
+
+/// The objects of the first layer, from the back.
+fn layer(app: &VectorcraftApp) -> Vec<NodeId> {
+    app.session.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect()
+}
+
+/// The points of the first corner mark in the marks group `id`.
+fn first_mark(app: &VectorcraftApp, id: NodeId) -> Vec<(f64, f64)> {
+    let doc = &app.session.doc().unwrap().doc;
+    let mark = &doc.node(id).unwrap().children().unwrap()[0];
+    mark.path_data().unwrap().subpaths[0].anchors.iter().map(|a| (a.p.x, a.p.y)).collect()
+}
+
+#[test]
+fn real_mark_bounds_edits_reach_the_preview_ok_keeps_them_and_cancel_drops_them() {
+    let (app, a, b) = app();
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    let before = steps(&panel.app());
+    click(&mut panel.app(), "Mark Bounds of Each…");
+    type_number(&mut panel, "Length", "4");
+    let id = host::dialog_id(&panel.app());
+    assert_eq!(host::read(&panel.app(), id, |f| f.number("length")), Some(4.0));
+    // The preview: corner marks directly above each rectangle, their legs 4 pt long.
+    let preview = layer(&panel.app());
+    assert_eq!((preview.len(), preview[0], preview[2]), (4, a, b), "{preview:?}");
+    assert_eq!(first_mark(&panel.app(), preview[1]), vec![(4.0, 0.0), (0.0, 0.0), (0.0, 4.0)]);
+    panel.click("OK");
+    panel.frame();
+    {
+        let app = panel.app();
+        assert!(!app.any_dialog_open());
+        assert_eq!(layer(&app), preview);
+        assert_eq!(steps(&app), before + 1, "one undo step");
+    }
+    panel.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+    click(&mut panel.app(), "Mark Bounds of Each…");
+    type_number(&mut panel, "Length", "2");
+    assert_eq!(layer(&panel.app()).len(), 5, "the preview adds marks above a");
+    panel.click("Cancel");
+    panel.frame();
+    let app = panel.app();
+    assert_eq!(layer(&app), preview, "Cancel takes the preview away");
+    assert_eq!(steps(&app), before + 1);
+}
+
+#[test]
+fn mark_bounds_sends_the_dialog_values_to_its_command() {
+    let (mut app, a, _) = app();
+    click(&mut app, "Mark Bounds of Each…");
+    let id = host::dialog_id(&app);
+    let opened = host::read(&app, id, |f| (f.text("style").map(str::to_owned), f.text("bounds").map(str::to_owned), f.number("weight")));
+    assert_eq!(opened, (Some("corners".to_owned()), Some("geometric".to_owned()), Some(1.0)));
+    host::set(&app, id, "style", json!("rectangle"));
+    host::set(&app, id, "weight", json!(3));
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    let marks = layer(&app);
+    let doc = &app.session.doc().unwrap().doc;
+    let rect = doc.node(marks[1]).unwrap();
+    assert_eq!((marks[0], rect.name.as_deref(), rect.appearance.stroke_width()), (a, Some("Bounds"), 3.0));
+    assert_eq!(rect.geometric_bounds().unwrap(), vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 10.0));
 }
