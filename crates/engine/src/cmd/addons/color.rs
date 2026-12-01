@@ -5,12 +5,14 @@
 //! Print Ink Fixes ([`print_fixes`]) prepares a CMYK document's inks for print, Find Nearest
 //! Swatch ([`nearest`]) matches colours to a swatch library's, Create Swatch Legend
 //! ([`legend`]) draws labelled chips of the document's swatches, and Apply Fill to Stroke and Apply
-//! Stroke to Fill ([`copy_paint`]) copy each object's own paint across. Its panel and its submenu,
+//! Stroke to Fill ([`copy_paint`]) copy each object's own paint across, and Randomize Fill Colors
+//! ([`random_fill`]) gives each filled path its own color at random. Its panel and its submenu,
 //! Object › Plug-ins › Color Effects, are the UI's.
 
 pub mod legend;
 mod nearest;
 mod print_fixes;
+mod random_fill;
 #[cfg(test)]
 mod tests;
 
@@ -91,6 +93,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids?|id?, skipNone?: bool} each target's top fill takes its own top stroke's paint, as addon.color.fillToStroke does the other way; the stroke itself is unchanged. The default fill takes the default stroke → {objects}",
             has_doc,
             |s, p| copy_paint(s, p, false)
+        ),
+        cmd!(
+            "addon.color.randomFill",
+            "Randomize Fill Colors",
+            ["Object", "Plug-ins", "Color Effects"],
+            None,
+            "{scheme?: \"color\" (any color: red, green and blue each at random, in the document's color mode) | \"tint\" (a tint of `swatch`, linked to it) | \"gray\" (a gray) (\"color\"), swatch?: a global or spot color swatch's name (tint only, and needed there; a tint swatch gives tints of its base, which must still support tints), min?: % 0..100 (0), max?: % 0..100 (100; not less than min) (tint and gray only: the tint, or the gray's black, ranges from min to max), seed?: whole number (0; the same seed, objects and settings give the same colors; colors are drawn in the order of ids, a repeated id counting once and an id inside a listed group taking its color with that group's objects, so another order can give each object a different color), ids?: [id…] (default: the selection)} give each selected filled path, compound path and live compound shape, and each one inside the selected groups, its own top fill color, picked at random and evenly within the scheme, as one undo step (none when no fill changes). Compound paths and live compound shapes take one color and keep their members' fills. An id naming a nested member targets the outermost compound. Paths, compound paths and live compound shapes with no fill, clipping paths, hidden and locked objects (and objects in hidden or locked groups and layers, or on a locked artboard, also when given in ids, except new art made there while it is still selected), generated graph design art, paths a user groups inside a graph series, type, images, symbol instances, blends and envelopes keep their fills; a gradient or pattern fill becomes the color. On paths directly in a graph series whose fill changes, the graph stores the fill of the frontmost of them for its next redraw, which gives every mark of the series that one color (docs/mcp.md) → {count: objects whose fill changed}",
+            has_selection,
+            random_fill::run
         ),
     ]
     .into_iter()

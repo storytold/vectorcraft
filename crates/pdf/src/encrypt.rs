@@ -6,7 +6,7 @@
 //! algorithm follows the compatibility ([`Encryption`]): 40-bit RC4 for PDF 1.3 (revision 2),
 //! 128-bit RC4 for PDF 1.4 (revision 3) and 1.5 (revision 4), 128-bit AES for 1.6 (revision 4) and
 //! 256-bit AES for 1.7 and 2.0 (revision 6). The random file key, salts and initialisation vectors
-//! come from a SHA-256 stream seeded with the process's random hash keys, the time and the file
+//! come from a SHA-256 stream seeded with the OS random source, the time and the file
 //! itself. A linearised file is encrypted between its two steps ([`protect_keeping`]): what
 //! encrypted it then encrypts the hint stream written last ([`Cipher`]).
 //!
@@ -168,14 +168,49 @@ struct Entropy {
     counter: u64,
 }
 
+/// What the OS random source returned, and the time.
+type SeedSources = (Result<[u8; 32], getrandom::Error>, i64);
+
+#[cfg(test)]
+thread_local! {
+    /// What the OS random source and the clock return to [`Entropy::new`] on this thread, when set.
+    pub(crate) static TEST_SEED_SOURCES: std::cell::Cell<Option<SeedSources>> = const { std::cell::Cell::new(None) };
+}
+
+/// 32 bytes from the OS random source, and the time.
+fn seed_sources() -> SeedSources {
+    test_seed_sources().unwrap_or_else(|| {
+        let mut os = [0u8; 32];
+        let os = getrandom::fill(&mut os).map(|()| os);
+        (os, vectorcraft_doc::metadata::now_unix().unwrap_or_default())
+    })
+}
+
+/// What a test set in `TEST_SEED_SOURCES`.
+#[cfg(test)]
+fn test_seed_sources() -> Option<SeedSources> {
+    TEST_SEED_SOURCES.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn test_seed_sources() -> Option<SeedSources> {
+    None
+}
+
 impl Entropy {
     /// Seeded from the OS random source, with the time and `material` mixed in.
     fn new(material: &[&[u8]]) -> Result<Self, PdfError> {
-        let mut os = [0u8; 32];
-        getrandom::fill(&mut os).map_err(|e| failed(&format!("no random numbers ({e})")))?;
+        let (os, now) = seed_sources();
+        Self::seeded(os, now, material)
+    }
+
+    /// [`Entropy::new`] from what the OS random source returned and the time. Nothing else goes
+    /// into the seed, and a failed OS read is an error.
+    fn seeded(os: Result<[u8; 32], getrandom::Error>, now: i64, material: &[&[u8]]) -> Result<Self, PdfError> {
+        let os = os.map_err(|e| failed(&format!("no random numbers ({e})")))?;
         let mut h = Sha256::new();
         h.update(os);
-        h.update(vectorcraft_doc::metadata::now_unix().unwrap_or_default().to_le_bytes());
+        h.update(now.to_le_bytes());
         for m in material {
             h.update((m.len() as u64).to_le_bytes());
             h.update(m);

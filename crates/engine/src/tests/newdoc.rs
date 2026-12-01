@@ -1168,6 +1168,70 @@ fn a_profile_that_is_a_link_is_not_followed() {
     assert!(r.get("profile").is_none(), "{r}");
 }
 
+/// The listing entry of profile `name`.
+fn listed_profile(s: &mut Session, name: &str) -> Value {
+    let listed = s.execute("file.newProfiles", &json!({})).unwrap();
+    listed["profiles"].as_array().unwrap().iter().find(|p| p["name"] == name).cloned().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_profile_is_listed_as_unusable_and_reset_removes_the_link() {
+    use crate::cmd::newdoc::ProfileFile;
+    let (mut s, dir, root) = with_profiles("linked-listing");
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    assert_eq!(s.new_doc_profile_file("Print"), ProfileFile::Plain);
+    assert!(listed_profile(&mut s, "Print").get("unusable").is_none());
+    let outside = root.join("outside.vectorcraft");
+    std::fs::rename(dir.join("Print.vectorcraft"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("Print.vectorcraft")).unwrap();
+
+    // file.new does not read it, so the listing says so, and Edit does not open it.
+    assert_eq!(s.new_doc_profile_file("Print"), ProfileFile::NotPlain);
+    assert!(ProfileFile::NotPlain.resettable());
+    let p = listed_profile(&mut s, "Print");
+    assert_eq!((&p["customized"], &p["unusable"]), (&json!(true), &json!("not a plain file")), "{p}");
+    let e = s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap_err().to_string();
+    assert!(e.contains("not a plain file"), "{e}");
+    // Reset removes the link and leaves the file it led to.
+    assert_eq!(s.execute("file.newProfiles.reset", &json!({"name": "Print"})).unwrap()["reset"], true);
+    assert!(std::fs::symlink_metadata(dir.join("Print.vectorcraft")).is_err() && outside.is_file());
+    assert_eq!(s.new_doc_profile_file("Print"), ProfileFile::None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_profile_link_to_nothing_is_listed_and_edit_does_not_write_through_it() {
+    let (mut s, dir, root) = with_profiles("dangling");
+    std::fs::create_dir_all(&dir).unwrap();
+    let outside = root.join("outside.vectorcraft");
+    std::os::unix::fs::symlink(&outside, dir.join("Web.vectorcraft")).unwrap();
+    let p = listed_profile(&mut s, "Web");
+    assert_eq!((&p["customized"], &p["unusable"]), (&json!(true), &json!("not a plain file")), "{p}");
+    assert!(s.execute("file.newProfiles.edit", &json!({"name": "Web"})).is_err());
+    assert!(!outside.exists(), "Edit wrote the shipped profile where the link leads");
+    assert_eq!(s.execute("file.newProfiles.reset", &json!({"name": "Web"})).unwrap()["reset"], true);
+}
+
+#[test]
+fn a_folder_in_a_profiles_place_is_listed_as_unusable() {
+    let (mut s, dir, _root) = with_profiles("folder");
+    std::fs::create_dir_all(dir.join("Mobile.vectorcraft")).unwrap();
+    let p = listed_profile(&mut s, "Mobile");
+    assert_eq!((&p["customized"], &p["unusable"]), (&json!(true), &json!("not a plain file")), "{p}");
+    let e = s.execute("file.newProfiles.edit", &json!({"name": "Mobile"})).unwrap_err().to_string();
+    assert!(e.contains("not a plain file"), "{e}");
+    let r = s.execute("file.new", &json!({"profile": "Mobile"})).unwrap();
+    assert_eq!(r["profileError"]["reason"], "not a plain file", "{r}");
+    // Reset does not delete a folder, and Manage Profiles turns it off.
+    let file = s.new_doc_profile_file("Mobile");
+    assert_eq!(file, crate::cmd::newdoc::ProfileFile::Folder);
+    assert!(file.customized() && !file.resettable());
+    let e = s.execute("file.newProfiles.reset", &json!({"name": "Mobile"})).unwrap_err().to_string();
+    assert!(e.contains("a folder"), "{e}");
+    assert!(dir.join("Mobile.vectorcraft").is_dir());
+}
+
 #[test]
 fn profile_names_are_checked_and_editing_needs_the_folder() {
     let mut s = Session::new();
