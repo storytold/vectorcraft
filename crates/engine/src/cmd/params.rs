@@ -388,6 +388,7 @@ const EXCLUSIVE_KEYS: &[(&str, &str, &str)] = &[
     ("addon.pathtools.cornerSet", "items", "ids"),
     ("addon.pathtools.cornerRemove", "items", "ids"),
     ("addon.pathtools.bridge", "radius", "gap"),
+    ("addon.pathtools.commonTangents", "radius", "gap"),
     ("links.unembed", "id", "ids"),
     ("links.unembed", "path", "folder"),
 ];
