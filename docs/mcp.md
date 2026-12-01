@@ -3034,7 +3034,9 @@ through `$`:
   group's contents, `PLACEATEND` under them, `PLACEBEFORE` directly above the relative object and `PLACEAFTER`
   directly below it. The clipping path of a clip group or clipping layer stays at its bottom: `PLACEATEND` puts the
   object directly above the clipping path, and `PLACEAFTER` with the clipping path as the relative object throws
-  `an object cannot go below a clipping mask` and moves or copies nothing (VectorCraft's own rule). An object of
+  `an object cannot go below a clipping mask` and moves or copies nothing (VectorCraft's own rule). The one exception
+  is `mask.move(mask, ElementPlacement.PLACEAFTER)` on the clipping path itself, which succeeds and leaves the
+  document unchanged; `mask.duplicate(mask, ElementPlacement.PLACEAFTER)` still throws. An object of
   another document throws `Cross-document placement is not available`, and when
   `node.move` refuses the place of a copy, `duplicate` throws that error and leaves the documents, the selection and
   the undo history as they were before the call. `move` on an object that is hidden or locked, inside a hidden or
