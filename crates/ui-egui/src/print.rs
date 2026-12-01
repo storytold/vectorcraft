@@ -1,9 +1,11 @@
 //! Printing through the platform. The host app installs a [`PrintService`] ([`crate::Services`]):
 //! the desktop hands the job to the system's print spooler, the web to the browser's print dialog.
-//! `file.print` with settings sends the engine's print-ready PDF (`file.print` in the engine) to
-//! it, or saves the PDF when asked to (`toFile`, `path`) or when there is no print service; a
-//! PostScript file (`format: "postscript"`, or a `.ps` path) is always saved. `print.printers`
-//! lists the printers.
+//! `file.print` with settings sends the engine's print-ready data to it: PostScript for a printer
+//! whose driver is a PostScript driver ([`PrintService::uses_postscript`], which the desktop reads
+//! from the driver so a VersaWorks queue keeps `CutContour` and other named inks), a PDF to every
+//! other printer, or saves the PDF when asked to (`toFile`, `path`) or when there is no print
+//! service; a PostScript file (`format: "postscript"`, or a `.ps` path) is always saved.
+//! `print.printers` lists the printers.
 //!
 //! A script run started in the app gets the printers of a service that lets scripts print
 //! ([`PrintService::scripts_may_print`], the desktop's), as names only. The jobs a script prepares
@@ -19,16 +21,22 @@ use crate::{VectorcraftApp, io};
 
 pub use craft::print::ui::Printer;
 
-/// A print job: a print-ready PDF, every copy and page in it.
+/// A print job: a print-ready PDF, or PostScript when its printer takes PostScript, every copy
+/// and page in it.
 pub struct PrintJob<'a> {
     /// The printer; `None` = the system's default (the web: the browser's print dialog).
     pub printer: Option<&'a str>,
     /// The job's name in the print queue.
     pub title: &'a str,
+    /// The print-ready PDF; empty when [`Self::postscript`] carries the job.
     pub pdf: &'a [u8],
     /// The printer driver's keyword for the paper the job prints on (`Letter`, `CR80`, `iso_a4_210x297mm`), sent to
     /// CUPS as the job's `media`; `None` leaves the paper to the queue.
     pub paper: Option<&'a str>,
+    /// The job as PostScript, when the printer's driver is a PostScript driver: the printer's
+    /// own interpreter gets the pages, with their named inks (a `CutContour` separation and
+    /// the like) instead of the process colours a PDF rendered through GDI/Direct2D leaves.
+    pub postscript: Option<&'a [u8]>,
     /// Send the PDF to the printer's own PDF interpreter over its RAW TCP port instead of
     /// spooling it through the platform driver (Windows).
     pub direct_pdf: bool,
@@ -49,6 +57,21 @@ pub trait PrintService {
     /// Whether the service applies the job's paper keyword when printing through the driver.
     fn applies_paper(&self) -> bool {
         false
+    }
+    /// Whether `printer` (`None`: the default printer) has a PostScript driver. Then the job is
+    /// composed as PostScript and spooled as-is, as Illustrator prints to a PostScript RIP:
+    /// named inks such as a `CutContour` spot colour survive, where a PDF rendered through
+    /// GDI/Direct2D would reach the printer as process colour. `None`: the driver could not be
+    /// read, so the caller must not guess — a PDF would print a cut line instead of cutting it.
+    fn uses_postscript(&mut self, _printer: Option<&str>) -> Option<bool> {
+        Some(false)
+    }
+    /// The queue `printer` names, or the service's default queue's name when it is `None`.
+    /// `file.print` resolves the destination once, so the driver it probes and the queue it spools
+    /// to are the same one, even if the default printer changes meanwhile. The browser's print
+    /// dialog picks its own printer, so the web keeps `None`.
+    fn resolve_printer(&mut self, printer: Option<&str>) -> Option<String> {
+        printer.map(str::to_string)
     }
     /// Desktop services can submit on the existing background worker; browser services stay
     /// on the UI thread to invoke their print dialog.
@@ -521,7 +544,7 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
 fn send_each(submit: &mut dyn FnMut(&PrintJob<'_>) -> Result<String, String>, jobs: &[PreparedPrint]) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     for (sent, job) in jobs.iter().enumerate() {
-        match submit(&PrintJob { printer: Some(&job.printer), title: &job.title, pdf: &job.pdf, paper: None, direct_pdf: false }) {
+        match submit(&PrintJob { printer: Some(&job.printer), title: &job.title, pdf: &job.pdf, paper: None, postscript: None, direct_pdf: false }) {
             Ok(note) => notes.push(note),
             Err(e) if sent == 0 => return Err(e),
             Err(e) => return Err(format!("{e} ({sent} of {} print jobs were sent)", jobs.len())),
@@ -548,13 +571,14 @@ pub fn is_paper_keyword(k: &str) -> bool {
 /// `file.print` with settings: print the active document with `settings` (over the document's, or
 /// over those of the print preset `preset` names) on `printer` (default: the system's default), or
 /// save the job as a PDF at `path` (else a picked file, the web downloads it) with `toFile`, a
-/// `path` or no print service. A PostScript file
+/// `path` or no print service. A PostScript printer (a PostScript driver, as VersaWorks has) gets
+/// the job as PostScript, so named inks such as `CutContour` reach its RIP. A PostScript file
 /// (`format: "postscript"` or a `.ps` path, at `level`, flattened with `flattenerPreset`) is saved
 /// the same way.
 pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
-    let postscript = s("format").as_deref() == Some("postscript") || s("path").is_some_and(|path| fileio::extension(&path) == "ps");
-    let to_file = p.get("toFile").and_then(Value::as_bool).unwrap_or(false) || s("path").is_some() || postscript;
+    let file_postscript = s("format").as_deref() == Some("postscript") || s("path").is_some_and(|path| fileio::extension(&path) == "ps");
+    let to_file = p.get("toFile").and_then(Value::as_bool).unwrap_or(false) || s("path").is_some() || file_postscript;
     let paper = paper_param(p)?;
     let direct_pdf = p.get("directPdf").and_then(Value::as_bool).unwrap_or(false);
     if paper.is_some() && (to_file || direct_pdf || !app.services.print.as_ref().is_some_and(|s| s.applies_paper())) {
@@ -567,7 +591,7 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             q[k] = v.clone();
         }
     }
-    if postscript {
+    if file_postscript {
         // The path is taken off before the engine runs: it can't tell the format from it.
         q["format"] = json!("postscript");
     }
@@ -575,7 +599,7 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         if let Some(path) = s("path") {
             q["path"] = json!(path);
         }
-        return io::run_to_file(app, "file.print", if postscript { "ps" } else { "pdf" }, q, move |app, path, mut v| {
+        return io::run_to_file(app, "file.print", if file_postscript { "ps" } else { "pdf" }, q, move |app, path, mut v| {
             io::report_saved(app, &path, &v);
             if !to_file {
                 app.ui.status.push_str(" (printing isn't available here: the job was saved as a PDF)");
@@ -584,6 +608,33 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             v["printed"] = json!(false);
             Ok(v)
         });
+    }
+    let mut printer = s("printer").filter(|n| !n.is_empty());
+    // A PostScript driver gets PostScript, as Illustrator prints: the RIP reads the named inks
+    // (CutContour and the like) from the PostScript colour resources, not from process pixels.
+    // Only an unspecified format is chosen here; an explicit one (PDF or a bad value the engine
+    // refuses) keeps its existing meaning. The drivers were prefetched when the dialog listed
+    // the printers, so this normally reads a cache rather than querying the spooler.
+    let format_given = p.get("format").is_some_and(|v| !v.is_null());
+    // `Some`: an answer (an explicit format or no print service also answer "PDF"); `None`: the
+    // driver could not be read, and a PDF would print the cut line instead of cutting it.
+    let capability = if direct_pdf || format_given {
+        Some(false)
+    } else if let Some(service) = app.services.print.as_mut() {
+        // Resolve the destination once: the driver probed here must be the queue the job goes to.
+        if let Some(name) = service.resolve_printer(printer.as_deref()) {
+            printer = Some(name);
+        }
+        service.uses_postscript(printer.as_deref())
+    } else {
+        Some(false)
+    };
+    let spool_postscript = capability.ok_or_else(|| {
+        let to = printer.as_deref().unwrap_or("the default printer");
+        format!("the print driver of {to} could not be read, so the job was not sent: try printing again")
+    })?;
+    if spool_postscript {
+        q["format"] = json!("postscript");
     }
     if app.services.print.as_ref().is_some_and(|s| !s.turns_landscape()) {
         q["forPrinter"] = json!(true);
@@ -594,9 +645,8 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         return Ok(v);
     }
     let data = v.as_object_mut().and_then(|o| o.remove("dataBase64"));
-    let pdf = data.as_ref().and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or("the print job has no data")?;
+    let data = data.as_ref().and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or("the print job has no data")?;
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
-    let printer = s("printer").filter(|n| !n.is_empty());
     let service = app.services.print.as_mut().ok_or("no print service")?;
     if let Some(submit) = service.shared_print() {
         let pending_printer = printer.clone();
@@ -606,8 +656,15 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             format!("Printing {title}"),
             None,
             move |_| {
-                submit(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, paper: paper.as_deref(), direct_pdf })
-                    .map(|note| json!({ "note": note, "printer": printer }))
+                let job = PrintJob {
+                    printer: printer.as_deref(),
+                    title: &title,
+                    pdf: if spool_postscript { &data[..0] } else { &data[..] },
+                    paper: paper.as_deref(),
+                    postscript: spool_postscript.then_some(data.as_slice()),
+                    direct_pdf,
+                };
+                submit(&job).map(|note| json!({ "note": note, "printer": printer }))
             },
             move |app, result| {
                 let receipt = result?;
@@ -628,7 +685,15 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         }
         return Ok(v);
     }
-    let done = service.print(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, paper: paper.as_deref(), direct_pdf })?;
+    let job = PrintJob {
+        printer: printer.as_deref(),
+        title: &title,
+        pdf: if spool_postscript { &data[..0] } else { &data[..] },
+        paper: paper.as_deref(),
+        postscript: spool_postscript.then_some(data.as_slice()),
+        direct_pdf,
+    };
+    let done = service.print(&job)?;
     app.status(done);
     v["printer"] = json!(printer);
     v["printed"] = json!(true);

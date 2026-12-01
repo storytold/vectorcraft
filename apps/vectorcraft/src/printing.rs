@@ -4,6 +4,7 @@ use std::process::Command;
 use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer};
 
 mod direct_pdf;
+mod postscript;
 
 #[derive(Default)]
 pub struct SystemPrint {
@@ -13,17 +14,32 @@ pub struct SystemPrint {
 
 impl PrintService for SystemPrint {
     fn printers(&mut self) -> Vec<Printer> {
-        system::printers()
+        let printers = system::printers();
+        // Probe PostScript drivers while the print dialog is open; the print path then reads
+        // the cache instead of blocking the UI on a slow network queue.
+        postscript::prefetch(&printers.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
+        printers
     }
     fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        let note = system::print(job)?;
-        Ok(sent(job.title, job.printer, &note))
+        submit(job)
     }
     fn shared_printers(&self) -> Option<vectorcraft_ui_egui::print::SharedPrintersFn> {
-        Some(std::sync::Arc::new(system::queues))
+        // The dialog lists queues on a worker; probe the drivers there too, so the print path
+        // reads the cache instead of asking the spooler.
+        Some(std::sync::Arc::new(|| {
+            let queues = system::queues();
+            postscript::prefetch(&queues.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
+            queues
+        }))
+    }
+    fn uses_postscript(&mut self, printer: Option<&str>) -> Option<bool> {
+        postscript::is_postscript(printer)
+    }
+    fn resolve_printer(&mut self, printer: Option<&str>) -> Option<String> {
+        postscript::resolve(printer)
     }
     fn shared_print(&self) -> Option<vectorcraft_ui_egui::print::SharedPrintFn> {
-        Some(std::sync::Arc::new(|job| system::print(job).map(|note| sent(job.title, job.printer, &note))))
+        Some(std::sync::Arc::new(submit))
     }
     fn applies_paper(&self) -> bool {
         !cfg!(windows)
@@ -135,6 +151,17 @@ fn installed_papers(printer: &str) -> Vec<Paper> {
         return Vec::new();
     }
     system::papers(printer)
+}
+
+/// Send `job`: its PostScript through the RAW transport, every other job through craft-print.
+/// The direct call and the worker callback both go through here, so a PostScript job never
+/// reaches `system::print`, which only knows the PDF payload.
+fn submit(job: &PrintJob) -> Result<String, String> {
+    let note = match job.postscript {
+        Some(ps) => postscript::send(job.printer, job.title, ps)?,
+        None => system::print(job)?,
+    };
+    Ok(sent(job.title, job.printer, &note))
 }
 
 /// The status after the job `title` went to `printer` (the default one without a name), with the
@@ -478,8 +505,20 @@ mod system {
 
 #[cfg(all(test, windows))]
 mod tests {
+    use super::SystemPrint;
     use super::system::setup_command;
     use std::ffi::OsStr;
+    use vectorcraft_ui_egui::print::{PrintJob, PrintService};
+
+    /// The dialog submits through `shared_print`; a PostScript job must reach the PostScript
+    /// transport there too, not fall through to craft-print, which only knows the PDF payload.
+    #[test]
+    fn a_postscript_job_reaches_the_postscript_transport_on_the_worker() {
+        let job = PrintJob { printer: Some("Office"), title: "Job", pdf: b"", paper: None, postscript: Some(b""), direct_pdf: false };
+        let submit = SystemPrint::default().shared_print().unwrap();
+        let err = submit(&job).unwrap_err();
+        assert!(err.starts_with("PostScript print:"), "{err}");
+    }
 
     #[test]
     fn setup_command_uses_printui_for_specified_printer() {
@@ -809,7 +848,7 @@ mod job_settings_tests {
     use vectorcraft_ui_egui::print::PrintJob;
 
     fn job(paper: Option<&str>) -> PrintJob<'_> {
-        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", paper, direct_pdf: false }
+        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", paper, postscript: None, direct_pdf: false }
     }
 
     #[test]
