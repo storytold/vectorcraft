@@ -405,6 +405,31 @@ fn a_row_in_a_stored_brushs_art_finds_its_object() {
     assert!(matches!(found[0].1.kind, vectorcraft_doc::NodeKind::Image(_)), "{:?}", found[0].1.kind);
 }
 
+/// The rows of a linked and an embedded image in the layer tree find their objects, and their
+/// thumbnails show the images.
+#[test]
+fn the_rows_of_images_in_the_layer_tree_have_thumbnails() {
+    use craft::ui::primitives::textures::{ThumbRender, ThumbRequest, ThumbSource as _};
+    let dir = Folder::new("tree-thumbs");
+    let (app, linked, embedded) = app(&dir);
+    let h = rig(app);
+    let st = h.state().session.active().unwrap();
+    let doc = std::sync::Arc::new(st.doc.clone());
+    let cache = std::sync::Arc::clone(&h.state().ui.links.cache);
+    let thumbs = super::layers::NodeThumbs::new(&doc, |id| cache.row_node(&doc, id));
+    let request = ThumbRequest::for_cell(24.0, 1.0);
+    for id in [linked, embedded] {
+        let node = cache.row_node(&doc, vectorcraft_doc::NodeId(id)).unwrap_or_else(|| panic!("row {id} finds its object"));
+        assert!(matches!(node.kind, vectorcraft_doc::NodeKind::Image(_)), "{:?}", node.kind);
+        let key = super::layers::NodeThumb { uid: st.uid, node: vectorcraft_doc::NodeId(id) };
+        match thumbs.render(&key, &request) {
+            ThumbRender::Ready(img) => assert!(img.pixels.iter().any(|p| p.a() > 0), "row {id}'s thumbnail shows the image"),
+            ThumbRender::Later(_) => {}
+            _ => panic!("row {id}'s thumbnail is blank"),
+        }
+    }
+}
+
 #[test]
 fn edit_original_and_show_in_folder_hand_the_file_to_the_system() {
     let dir = Folder::new("open");

@@ -15,7 +15,8 @@
 //! part builds the same tests and runs its share of them: the tests its `pinned` list names, and
 //! every other test of the crates by nextest's counted partition (`--partition count:<k>/<n>`
 //! with the pinned tests filtered out, so each of them runs once). The doctests and the i18n
-//! report run on part 1.
+//! report run on part 1. A part runs its counted share and then its pinned tests, each with
+//! nextest's default thread count, and runs both even when the first fails.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,8 +52,8 @@ impl Split {
     }
 }
 
-/// vectorcraft-ui-egui's tests, on two shards. The pinned tests took 23 to 74 s each in CI
-/// (run 46256086023), and each part's pinned tests add up to about 120 to 130 s.
+/// vectorcraft-ui-egui's tests, on two shards. The pinned tests took 18 to 44 s each in CI
+/// run 46267439238.
 pub static UI_EGUI: Split = Split {
     crates: &["vectorcraft-ui-egui"],
     pinned: &[
@@ -60,11 +61,11 @@ pub static UI_EGUI: Split = Split {
             "panels::actions::tests_edits::every_listed_menu_item_runs_from_the_menu_what_its_step_holds",
             "dialogs::revolve::tests::a_3d_row_sets_its_param_previews_and_applies_in_one_step",
             "shortcuts::tests::alt_chords_type_special_characters_while_editing_text",
+            "menus::tests::help_f1_opens_discover_without_a_document",
         ],
         &[
             "palette::tests::the_palette_leaves_out_the_commands_a_pick_cannot_run",
             "chrome::tests::the_control_bar_leaves_members_out_in_its_priority_order",
-            "menus::tests::help_f1_opens_discover_without_a_document",
         ],
     ],
 };
@@ -87,6 +88,10 @@ pub struct Member {
     /// against this repo's geom and pathops by git, so the graph holds a second copy of each.
     pub id: String,
     pub version: String,
+    /// Whether `cargo test --doc` can select this package without a warning: it has no library
+    /// target, or one of `lib`, `rlib` or `proc-macro` kind. Cargo warns for a selected package
+    /// whose library is only a `cdylib`, `dylib` or `staticlib`.
+    pub doctests: bool,
 }
 
 /// What one shard runs, with its crates resolved; a shard of a [`Split`] carries its part.
@@ -104,11 +109,6 @@ pub struct Part {
 }
 
 impl Part {
-    /// The number of tests this part pins.
-    pub fn pins(&self) -> usize {
-        self.split.pinned[self.index - 1].len()
-    }
-
     /// The arguments `cargo nextest run` takes after the package and target selection, once for
     /// each run this part makes: the counted share (`--partition count:<k>/<n>`, with every
     /// pinned test filtered out when the split pins any), then the tests this part pins.
@@ -163,13 +163,31 @@ pub fn members(meta: &Value) -> Result<Vec<Member>, String> {
         .filter(|p| p["id"].as_str().is_some_and(|id| ids.contains(id)))
         .map(|p| {
             let field = |key: &str| p[key].as_str().map(str::to_owned).ok_or_else(|| format!("cargo metadata: a workspace package has no `{key}`"));
-            Ok(Member { name: field("name")?, id: field("id")?, version: field("version")? })
+            Ok(Member { name: field("name")?, id: field("id")?, version: field("version")?, doctests: has_doctests(p) })
         })
         .collect::<Result<_, String>>()?;
     if members.is_empty() {
         return Err("cargo metadata lists no workspace members".into());
     }
     Ok(members)
+}
+
+/// [`Member::doctests`] for the `cargo metadata` package `p`.
+fn has_doctests(p: &Value) -> bool {
+    let kinds = |t: &Value| t["kind"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+    let libraries: Vec<Vec<String>> = p["targets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(kinds)
+        .filter(|k| k.iter().any(|k| matches!(k.as_str(), "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro")))
+        .collect();
+    libraries.is_empty() || libraries.iter().flatten().any(|k| matches!(k.as_str(), "lib" | "rlib" | "proc-macro"))
+}
+
+/// The crates of `crates` that `cargo test --doc` can select (see [`Member::doctests`]).
+pub fn with_doctests(crates: &[Member]) -> Vec<Member> {
+    crates.iter().filter(|m| m.doctests).cloned().collect()
 }
 
 /// Each group of `groups` with its crates: a named crate must be a workspace member and named
@@ -351,7 +369,24 @@ mod tests {
     use super::*;
 
     fn m(name: &str) -> Member {
-        Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into() }
+        Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into(), doctests: true }
+    }
+
+    #[test]
+    fn the_doc_tests_leave_out_only_packages_whose_library_cargo_cannot_doc_test() {
+        let package = |kinds: &[&str]| serde_json::json!({ "targets": [{ "kind": kinds }, { "kind": ["bin"] }] });
+        assert!(has_doctests(&package(&["lib"])));
+        assert!(has_doctests(&package(&["rlib"])));
+        assert!(has_doctests(&package(&["proc-macro"])));
+        assert!(has_doctests(&package(&["cdylib", "rlib"])));
+        assert!(has_doctests(&package(&["bin"])));
+        assert!(has_doctests(&serde_json::json!({ "targets": [] })));
+        assert!(!has_doctests(&package(&["cdylib"])));
+        assert!(!has_doctests(&package(&["dylib"])));
+        assert!(!has_doctests(&package(&["staticlib"])));
+        let mut cdylib = m("cdylib");
+        cdylib.doctests = false;
+        assert_eq!(with_doctests(&[m("a"), cdylib, m("b")]).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
     }
 
     fn crates(shard: &Shard) -> Vec<&str> {
@@ -516,6 +551,15 @@ mod tests {
         all.sort_unstable();
         assert_eq!(tested, all);
         assert_eq!(shards.iter().filter(|s| **s == Shard::Checks).count(), 1);
+    }
+
+    #[test]
+    fn the_workspace_doc_tests_skip_the_cdylib_thumbnail_handler() {
+        let ws = members(&crate::metadata().unwrap()).unwrap();
+        let doctests = |name: &str| ws.iter().find(|m| m.name == name).map(|m| m.doctests);
+        assert_eq!(doctests("vectorcraft-thumbnail-handler"), Some(false));
+        assert_eq!(doctests("vectorcraft-geom"), Some(true));
+        assert_eq!(doctests("vectorcraft-cli"), Some(true));
     }
 
     #[test]

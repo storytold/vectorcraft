@@ -774,39 +774,43 @@ fn menu_lines(app: &VectorcraftApp) -> Vec<MenuLine> {
     let picked = !marked(app).is_empty();
     let inst = instance_flags(app);
     let name = json!({ "name": sel });
-    let row = |id: &str, params: Value, enabled: bool| MenuLine::Command(CommandRef::with_params(id, params), CommandState::new().enabled(enabled));
+    // Each row is named here: several share a command (New Symbol… and Symbol Options…), and most take params that
+    // the catalog's rows do not list.
+    let row = |id: &str, params: Value, enabled: bool, label: &str| {
+        MenuLine::Command(CommandRef::with_params(id, params), CommandState::new().enabled(enabled).title(tl!(label)))
+    };
     let view = app.ui.symbols_view;
-    let views = View::ALL.iter().map(|&(v, _)| {
+    let views = View::ALL.iter().map(|&(v, label)| {
         let params = json!({ "panel": "symbols", "view": v });
-        MenuLine::Command(CommandRef::with_params("ui.panelView", params), CommandState::new().checked(view == v))
+        MenuLine::Command(CommandRef::with_params("ui.panelView", params), CommandState::new().checked(view == v).title(tl!(label)))
     });
     let mut lines = vec![
         // Shift on New Symbol… and Redefine Symbol keeps the selected art as ordinary art
         // ([`fired_params`]).
-        row("ui.symbolOptions", json!({}), has_sel),
-        row("symbol.update", name.clone(), has_sel && sel.is_some()),
-        row("symbol.duplicate", name.clone(), sel.is_some()),
+        row("ui.symbolOptions", json!({}), has_sel, "New Symbol…"),
+        row("symbol.update", name.clone(), has_sel && sel.is_some(), "Redefine Symbol"),
+        row("symbol.duplicate", name.clone(), sel.is_some(), "Duplicate Symbol"),
         // Asks first, as the panel's button does; the menu row has no Alt shortcut.
-        row(ROW_DELETE, Value::Null, sel.is_some() || picked),
-        row("ui.symbolOptions", json!({ "edit": true, "name": sel }), sel.is_some()),
+        row(ROW_DELETE, Value::Null, sel.is_some() || picked, "Delete Symbol"),
+        row("ui.symbolOptions", json!({ "edit": true, "name": sel }), sel.is_some(), "Symbol Options…"),
         // The selected instance's symbol, else the symbol selected in the panel.
-        row("symbol.edit", if inst.any { json!({}) } else { name.clone() }, inst.any || sel.is_some()),
-        row("symbol.place", name.clone(), sel.is_some()),
-        row("symbol.replace", name.clone(), inst.any && sel.is_some()),
-        row("symbol.breakLink", json!({}), inst.any),
-        row("symbol.instance.reset", json!({}), inst.changed),
-        row("symbol.instance.resetTransform", json!({}), inst.transformed),
-        row("symbol.selectInstances", name, sel.is_some()),
+        row("symbol.edit", if inst.any { json!({}) } else { name.clone() }, inst.any || sel.is_some(), "Edit Symbol"),
+        row("symbol.place", name.clone(), sel.is_some(), "Place Symbol Instance"),
+        row("symbol.replace", name.clone(), inst.any && sel.is_some(), "Replace Symbol"),
+        row("symbol.breakLink", json!({}), inst.any, "Break Link to Symbol"),
+        row("symbol.instance.reset", json!({}), inst.changed, "Reset Symbol Instance"),
+        row("symbol.instance.resetTransform", json!({}), inst.transformed, "Reset Transformation"),
+        row("symbol.selectInstances", name, sel.is_some(), "Select All Instances"),
         MenuLine::Separator,
         // Select All Unused (#4918): the symbols nothing places show selected, and Delete Symbol
         // deletes them all.
-        row(ROW_SELECT_UNUSED, Value::Null, symbols > 0),
+        row(ROW_SELECT_UNUSED, Value::Null, symbols > 0, "Select All Unused"),
         // The document's symbols in name order, as one undo step.
-        row("symbol.sortByName", json!({}), symbols > 1),
+        row("symbol.sortByName", json!({}), symbols > 1, "Sort by Name"),
         MenuLine::Separator,
     ];
     lines.extend(views);
-    lines.extend([MenuLine::Separator, MenuLine::Libraries, row(ROW_SAVE_LIBRARY, Value::Null, symbols > 0)]);
+    lines.extend([MenuLine::Separator, MenuLine::Libraries, row(ROW_SAVE_LIBRARY, Value::Null, symbols > 0, "Save Symbol Library…")]);
     lines
 }
 

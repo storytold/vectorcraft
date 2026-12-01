@@ -297,13 +297,11 @@ fn the_clipboard_keys_in_a_focused_field_edit_its_text() {
 
 /// The rectangle of the text `text` painted last in a frame's output.
 fn text_rect(out: &egui::FullOutput, text: &str) -> Rect {
-    out.shapes
-        .iter()
+    crate::tests_labels::text_shapes(out)
+        .into_iter()
         .rev()
-        .find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2())),
-            _ => None,
-        })
+        .find(|(shape, ..)| shape.galley.text() == text)
+        .map(|(shape, transform)| transform * shape.galley.rect.translate(shape.pos.to_vec2()))
         .unwrap_or_else(|| panic!("no {text:?} painted"))
 }
 
@@ -567,12 +565,11 @@ fn panel_text_copied_before_the_art_formats_are_written_stays_on_the_clipboard()
 /// The centre of the text `label` painted last (in the topmost layer) in a frame's output; with
 /// `title`, the first one painted (the menu bar's).
 fn text_at(out: &egui::FullOutput, label: &str, title: bool) -> Pos2 {
-    let mut shapes: Box<dyn Iterator<Item = _>> = if title { Box::new(out.shapes.iter()) } else { Box::new(out.shapes.iter().rev()) };
-    shapes
-        .find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text().trim() == label => Some(Rect::from_min_size(t.pos, t.galley.size()).center()),
-            _ => None,
-        })
+    let shapes = crate::tests_labels::text_shapes(out);
+    let label_matches = |(shape, _): &(&egui::epaint::TextShape, egui::emath::TSTransform)| shape.galley.text().trim() == label;
+    let found = if title { shapes.into_iter().find(label_matches) } else { shapes.into_iter().rev().find(label_matches) };
+    found
+        .map(|(shape, transform)| transform * Rect::from_min_size(shape.pos, shape.galley.size()).center())
         .unwrap_or_else(|| panic!("no {label:?} painted"))
 }
 

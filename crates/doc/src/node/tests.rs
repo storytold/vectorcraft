@@ -947,3 +947,37 @@ fn try_walk_ends_at_the_break() {
     assert_eq!(flow, ControlFlow::Break(NodeId(3)));
     assert_eq!(seen, [NodeId(1), NodeId(2), NodeId(3)]);
 }
+
+/// After an edit of one node in a list of 1,000, `changed_nodes` gives that node and a new one
+/// with their counterparts, and looks a counterpart up for those two only: the 999 nodes that are
+/// the same nodes in the same places are passed over by their pointers.
+#[test]
+fn changed_nodes_looks_up_only_the_nodes_that_changed() {
+    let leaf = |id| Arc::new(Node::group(NodeId(id), vec![]));
+    let before: Vec<Arc<Node>> = (0..1000).map(leaf).collect();
+    let mut after = before.clone();
+    let mut edited = (*after[500]).clone();
+    edited.name = Some("edited".into());
+    after[500] = Arc::new(edited);
+    after.push(leaf(5000));
+    COUNTERPART_LOOKUPS.with(|c| c.set(0));
+    let changed: Vec<_> = changed_nodes(&before, &after).map(|(i, a, b)| (i, a.id, b.map(|b| b.id))).collect();
+    assert_eq!(changed, [(500, NodeId(500), Some(NodeId(500))), (1000, NodeId(5000), None)]);
+    assert_eq!(COUNTERPART_LOOKUPS.with(|c| c.get()), 2);
+}
+
+/// A node that moved to another place in the list is paired with itself by its id and left out
+/// when it is the same node; a changed node that moved is paired with its old node, and a node
+/// that is gone from the list gives nothing.
+#[test]
+fn changed_nodes_pairs_moved_nodes_by_id() {
+    let leaf = |id| Arc::new(Node::group(NodeId(id), vec![]));
+    let before = vec![leaf(1), leaf(2), leaf(3), leaf(4)];
+    let mut edited = (*before[0]).clone();
+    edited.locked = true;
+    let after = vec![Arc::clone(&before[2]), Arc::clone(&before[1]), Arc::new(edited)];
+    let changed: Vec<_> = changed_nodes(&before, &after).map(|(i, a, b)| (i, a.id, b.map(|b| b.id))).collect();
+    assert_eq!(changed, [(2, NodeId(1), Some(NodeId(1)))]);
+    assert!(changed_nodes(&[], &after).map(|(_, _, b)| b).all(|b| b.is_none()), "every node is new against an empty list");
+    assert_eq!(changed_nodes(&[], &after).count(), 3);
+}

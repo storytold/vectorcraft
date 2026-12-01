@@ -809,6 +809,221 @@ fn removing_a_point_keeps_the_direct_selection_on_the_same_anchors() {
     assert!(!s.active().unwrap().selection.objects.contains(&a));
 }
 
+/// Removing the last anchor of a closed path with only its closing segment selected takes the
+/// segment's other end, the first anchor, out of the selection too.
+#[test]
+fn removing_the_last_point_deselects_the_closing_segment_and_its_first_anchor() {
+    let (mut s, a, _) = doc();
+    s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 3]], "mode": "set"})).unwrap();
+    log(&mut s, "app.activeDocument.pathItems[0].pathPoints[3].remove();");
+    assert_eq!(selected_anchors(&s, a), None, "the first anchor is not selected");
+    assert!(!s.active().unwrap().selection.objects.contains(&a));
+}
+
+/// Removing a point that renumbers the selected anchors keeps the new-art stroke width a script
+/// set, so the next path it draws gets it.
+#[test]
+fn removing_a_point_keeps_the_default_stroke_width_a_script_set() {
+    let (mut s, a, _) = doc();
+    s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": [[0, 2]]}], "mode": "set"})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument; d.defaultStrokeWidth = 7; d.pathItems[0].pathPoints[0].remove();\
+         vc.log(d.pathItems.rectangle(10, 10, 5, 5).strokeWidth);",
+    );
+    assert_eq!(selected_anchors(&s, a), Some(vec![(0, 1)]));
+    assert_eq!(out, [json!(7)]);
+}
+
+/// Removals that leave the direct selection as it was are written together, with one
+/// `path.setAnchors`.
+#[test]
+fn removals_that_keep_the_selection_are_written_together() {
+    let (mut s, a, _) = doc();
+    s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": [[0, 0]]}], "mode": "set"})).unwrap();
+    let start = s.journal.len();
+    log(&mut s, "var q = app.activeDocument.pathItems[0].pathPoints; q[3].remove(); q[2].remove();");
+    let writes = s.journal.iter().skip(start).filter(|(id, _)| id == "path.setAnchors").count();
+    assert_eq!(writes, 1);
+    assert_eq!(node(&s, a).path_data().unwrap().subpaths[0].anchors.len(), 2);
+    assert_eq!(selected_anchors(&s, a), Some(vec![(0, 0)]));
+}
+
+#[test]
+fn removing_a_replacement_point_clears_selection_of_a_missing_subpath() {
+    for segments in [false, true] {
+        let (mut s, a, _) = doc();
+        let anchors: Vec<Value> = (0..3).map(|x| json!({"x": x, "y": 0, "in": [x, 0], "out": [x, 0], "smooth": false})).collect();
+        s.execute("path.setAnchors", &json!({"id": a.0, "subpaths": [{"anchors": anchors, "closed": false}, {"anchors": anchors, "closed": false}]}))
+            .unwrap();
+        if segments {
+            s.execute("select.segments", &json!({"id": a.0, "segments": [[1, 0]], "mode": "set"})).unwrap();
+        } else {
+            s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": [[1, 0]]}], "mode": "set"})).unwrap();
+        }
+        let out = log(
+            &mut s,
+            "var p = app.activeDocument.pathItems[0]; p.setEntirePath([[0, 0], [10, 0], [20, 0], [30, 0]]);\
+             p.pathPoints[3].remove(); vc.log(p.selected); vc.log(p.selectedPathPoints.length);",
+        );
+        assert_eq!(out, [json!(false), json!(0)], "segments: {segments}");
+        let path = node(&s, a);
+        let subs = &path.path_data().unwrap().subpaths;
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].anchors.len(), 3);
+        assert_eq!(selected_anchors(&s, a), None);
+        let sel = &s.active().unwrap().selection;
+        assert!(!sel.segments.contains_key(&a));
+        assert!(!sel.objects.contains(&a));
+    }
+}
+
+#[test]
+fn reading_an_unrelated_path_keeps_point_edits_written_together() {
+    let (mut s, a, b) = doc();
+    let before = node(&s, b);
+    let start = s.journal.len();
+    let out = log(
+        &mut s,
+        "var P = app.activeDocument.pathItems, p = P[0].pathPoints, q = P[1].pathPoints;\
+         p[0].anchor = [20, 30]; vc.log(q.length); vc.log(q[0].anchor); p[1].anchor = [50, 30];",
+    );
+    let writes = s.journal.iter().skip(start).filter(|(id, _)| id == "path.setAnchors").count();
+    assert_eq!(writes, 1);
+    assert_eq!(out, [json!(4), json!([100, 200])]);
+    assert_eq!(node(&s, b), before);
+    let edited = node(&s, a);
+    let anchors = &edited.path_data().unwrap().subpaths[0].anchors;
+    assert_eq!(anchors[0].p, vectorcraft_geom::Point::new(20.0, 270.0));
+    assert_eq!(anchors[1].p, vectorcraft_geom::Point::new(50.0, 270.0));
+}
+
+/// Removing the one point that was not direct-selected leaves every point selected, which
+/// selects the path whole.
+#[test]
+fn removing_the_only_unselected_point_selects_the_path_whole() {
+    let (mut s, a, _) = doc();
+    s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": [[0, 0], [0, 1], [0, 2]]}], "mode": "set"})).unwrap();
+    log(&mut s, "app.activeDocument.pathItems[0].pathPoints[3].remove();");
+    assert_eq!(selected_anchors(&s, a), None);
+    assert!(s.active().unwrap().selection.objects.contains(&a));
+}
+
+/// Removing a point of a direct-selected member of an Objects on Path group writes it at once, so
+/// its points read where the group places it.
+#[test]
+fn removing_a_point_of_a_selected_member_reads_where_the_group_places_it() {
+    let (mut s, b) = doc_on_path();
+    s.execute("select.anchorsMany", &json!({"items": [{"id": b.0, "anchors": [[0, 0]]}], "mode": "set"})).unwrap();
+    let out = log(
+        &mut s,
+        "var P = app.activeDocument.pathItems, m = P.getByName('m');\
+         m.pathPoints[3].remove(); m.pathPoints[2].remove(); vc.log(m.pathPoints[0].anchor);\
+         P.rectangle(0, 0, 1, 1); vc.log(P.getByName('m').pathPoints[0].anchor);",
+    );
+    assert_eq!(out[0], out[1], "the member read where it is after the run");
+}
+
+/// [`doc`] with path `drive`, the path of an Objects on Path group that holds `b`, named `m`.
+fn doc_on_path() -> (Session, NodeId) {
+    let (mut s, _, b) = doc();
+    let c = rect(&mut s, 200.0, 50.0, 100.0, 100.0);
+    log(&mut s, "var p = app.activeDocument.pathItems; p[0].name = 'drive'; p[2].name = 'm';");
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    s.execute("object.objectsOnPath.attach", &json!({"path": c.0, "ids": [b.0]})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    (s, b)
+}
+
+/// Reading the points of a path writes the waiting point changes of another path first, so a
+/// member of an Objects on Path group reads where the group's edited path moved it.
+#[test]
+fn reading_a_member_point_after_editing_its_group_path_reads_where_it_moved() {
+    let (mut s, _) = doc_on_path();
+    let out = log(
+        &mut s,
+        "var P = app.activeDocument.pathItems, g = P.getByName('drive'), m = P.getByName('m');\
+         var x = m.pathPoints[0].anchor[0];\
+         for (var i = 0; i < g.pathPoints.length; i++) { var q = g.pathPoints[i]; q.anchor = [q.anchor[0] + 50, q.anchor[1]]; }\
+         vc.log(m.pathPoints[0].anchor[0] - x);\
+         P.rectangle(0, 0, 1, 1); vc.log(P.getByName('m').pathPoints[0].anchor[0] - x);",
+    );
+    assert_ne!(out[1], json!(0), "the member moved");
+    assert_eq!(out[0], out[1], "the member read where it is after the run");
+}
+
+/// A member point read before the group's path is edited is stale afterwards, as the engine moved
+/// the member, even when an undo puts the member back.
+#[test]
+fn a_member_point_read_before_its_group_path_changes_is_stale() {
+    let (mut s, _) = doc_on_path();
+    let e = failure(
+        &mut s,
+        "var P = app.activeDocument.pathItems, g = P.getByName('drive'), m = P.getByName('m');\
+         var mp = m.pathPoints[0]; mp.anchor;\
+         var q = g.pathPoints[0]; q.anchor = [q.anchor[0] + 50, q.anchor[1]]; app.undo();\
+         mp.anchor;",
+    );
+    assert!(e.contains("Stale path point"), "{e}");
+}
+
+#[test]
+fn a_point_in_a_nested_member_is_stale_after_another_path_changes_and_undoes() {
+    let (mut s, a, b) = doc();
+    log(&mut s, "var P = app.activeDocument.pathItems; P[0].name = 'edit'; P[1].name = 'm';");
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let group = s.active().unwrap().doc.parent_of(a).unwrap();
+    let drive = rect(&mut s, 200.0, 50.0, 100.0, 100.0);
+    s.execute("object.objectsOnPath.attach", &json!({"path": drive.0, "ids": [group.0]})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let before = art(&s);
+    let e = failure(
+        &mut s,
+        "var P = app.activeDocument.pathItems, p = P.getByName('edit'), m = P.getByName('m');\
+         var mp = m.pathPoints[0]; mp.anchor;\
+         var q = p.pathPoints[0]; q.anchor = [q.anchor[0] - 50, q.anchor[1]]; app.undo();\
+         mp.anchor;",
+    );
+    assert!(e.contains("Stale path point"), "{e}");
+    assert_eq!(art(&s), before);
+}
+
+#[test]
+fn a_point_outside_an_inner_objects_on_path_group_is_stale_after_its_path_changes_and_undoes() {
+    let (mut s, a, b) = doc();
+    log(&mut s, "app.activeDocument.pathItems[0].name = 'drive';");
+    s.execute("object.objectsOnPath.attach", &json!({"path": a.0, "ids": [b.0]})).unwrap();
+    let inner = s.active().unwrap().doc.parent_of(a).unwrap();
+    let sibling = rect(&mut s, 100.0, 200.0, 50.0, 50.0);
+    s.execute("object.setProps", &json!({"ids": [sibling.0], "name": "m"})).unwrap();
+    s.execute("select.set", &json!({"ids": [inner.0, sibling.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let group = s.active().unwrap().doc.parent_of(inner).unwrap();
+    let outer_drive = rect(&mut s, 200.0, 50.0, 100.0, 100.0);
+    s.execute("object.objectsOnPath.attach", &json!({"path": outer_drive.0, "ids": [group.0]})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let before = art(&s);
+    let out = log(
+        &mut s,
+        "var P = app.activeDocument.pathItems, p = P.getByName('drive'), m = P.getByName('m');\
+         vc.log(m.pathPoints[0].anchor);\
+         var q = p.pathPoints[0]; q.anchor = [q.anchor[0] - 50, q.anchor[1]];\
+         vc.log(m.pathPoints[0].anchor); app.undo();",
+    );
+    assert_ne!(out[0], out[1], "the sibling outside the inner group moved");
+    assert_eq!(art(&s), before);
+    let e = failure(
+        &mut s,
+        "var P = app.activeDocument.pathItems, p = P.getByName('drive'), m = P.getByName('m');\
+         var mp = m.pathPoints[0]; mp.anchor;\
+         var q = p.pathPoints[0]; q.anchor = [q.anchor[0] - 50, q.anchor[1]]; app.undo();\
+         mp.anchor;",
+    );
+    assert!(e.contains("Stale path point"), "{e}");
+    assert_eq!(art(&s), before);
+}
+
 /// [`doc`] with pattern `Dots` and spot swatch `Ink`, and path `a` with no fill or stroke.
 fn doc_with_paints() -> (Session, NodeId) {
     let (mut s, a, _) = doc();

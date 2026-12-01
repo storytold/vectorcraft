@@ -548,6 +548,34 @@ fn the_app_bar_keeps_its_right_hand_controls_an_item_gap_apart() {
     }
 }
 
+/// The app bar's Home is a small control (`size.control.sm` high), and each menu title keeps `space.pad.control`
+/// between its text and the edges of its highlight.
+#[test]
+fn the_app_bar_home_is_small_and_menu_titles_pad_their_text() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let read = Rc::new(std::cell::Cell::new((0.0_f32, 0.0_f32)));
+    let set = Rc::clone(&read);
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 600.0), move |app, ui| {
+        let tokens = &craft::ui::runtime::env::Env::of(ui).tokens;
+        set.set((tokens.size.control.sm, tokens.space.pad.control));
+        app.ui(ui);
+    });
+    bar.frame(Vec::new()).frame(Vec::new());
+    let (small, pad) = read.get();
+    assert!(small > 0.0 && pad > 0.0, "the sizes are read from the theme");
+    let home = bar.starting("Home").unwrap_or_else(|| panic!("Home shows in {:?}", bar.names())).rect;
+    assert!(home.height() <= small + 0.5, "Home is {} high, over the small control height {small}", home.height());
+    let texts = bar.texts();
+    for title in ["File", "Edit", "Object"] {
+        let rect = bar.find(title).unwrap_or_else(|| panic!("{title} shows in {:?}", bar.names())).rect;
+        let text =
+            texts.iter().find(|t| t.text == title && rect.contains(t.bounds.center())).unwrap_or_else(|| panic!("{title}'s text in {texts:?}"));
+        let (left, right) = (text.bounds.left() - rect.left(), rect.right() - text.bounds.right());
+        assert!(left >= pad - 0.5 && right >= pad - 0.5, "{title}'s text is {left} and {right} from its edges, under {pad}");
+    }
+}
+
 /// A text the status bar painted, with where it lies.
 #[derive(Debug)]
 struct StatusText {
@@ -3292,13 +3320,6 @@ struct StyleFace {
 /// The Style field of the settled bar. `textures` holds the textures the frames uploaded since the fixture began
 /// recording; the uploads of these frames are applied to it.
 fn style_face(bar: &mut Shown, textures: &mut std::collections::HashMap<egui::TextureId, egui::ColorImage>) -> StyleFace {
-    fn flat(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
-        if let egui::Shape::Vec(shapes) = shape {
-            shapes.into_iter().for_each(|s| flat(s, out));
-        } else {
-            out.push(shape);
-        }
-    }
     let field = bar.settle().named("Graphic Styles").rect;
     let mut paint = bar.fixture.take_paint().expect("the fixture records what it paints");
     for (id, delta) in paint.textures_delta.set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |delta| (id, delta))) {
@@ -3320,10 +3341,7 @@ fn style_face(bar: &mut Shown, textures: &mut std::collections::HashMap<egui::Te
     }
     // The uploads are applied to `textures`, not to a renderer.
     paint.textures_delta.clear();
-    let mut shapes = Vec::new();
-    for clipped in std::mem::take(&mut paint.shapes) {
-        flat(clipped.shape, &mut shapes);
-    }
+    let shapes = crate::tests_labels::flat_painted_shapes(&paint.shapes);
     let mut face = StyleFace { field, pictures: Vec::new(), fills: Vec::new() };
     for shape in shapes {
         match shape {
