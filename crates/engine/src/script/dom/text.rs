@@ -1233,18 +1233,21 @@ pub(super) fn doc_text_frames(link: &Link) -> HostMember {
 }
 
 /// The ids of the document's type objects, topmost first as `pageItems` lists them, kept while the
-/// document is unchanged.
-fn frame_ids(h: &Host, st: &DocState) -> Rc<Vec<NodeId>> {
+/// document is unchanged. Building the list again counts the page items it looks through against
+/// the run's host-call allowance.
+fn frame_ids(h: &Host, st: &DocState) -> std::result::Result<Rc<Vec<NodeId>>, HostError> {
     if let Some((uid, doc, ids)) = &*h.dom.text.list.borrow()
         && *uid == st.uid
         && std::ptr::eq(doc.as_ptr(), Arc::as_ptr(&st.doc))
     {
-        return ids.clone();
+        return Ok(ids.clone());
     }
-    let ids: Vec<NodeId> = page_items(h, st).iter().copied().filter(|i| text_of(st, *i).is_some()).collect();
+    let all = page_items(h, st)?;
+    h.charge_call(all.len() as u64)?;
+    let ids: Vec<NodeId> = all.iter().copied().filter(|i| text_of(st, *i).is_some()).collect();
     let ids = Rc::new(ids);
     *h.dom.text.list.borrow_mut() = Some((st.uid, Arc::downgrade(&st.doc), ids.clone()));
-    ids
+    Ok(ids)
 }
 
 fn frames_doc(h: &Host, a: &[Data]) -> std::result::Result<Doc, HostError> {
@@ -1253,7 +1256,7 @@ fn frames_doc(h: &Host, a: &[Data]) -> std::result::Result<Doc, HostError> {
 
 fn frames_length(h: &Host, a: &[Data]) -> Answer {
     let doc = frames_doc(h, a)?;
-    Ok(num(float(with_doc(h, doc, |_, st| frame_ids(h, st).len()) as u64)))
+    Ok(num(float(with_doc(h, doc, |_, st| frame_ids(h, st).map(|ids| ids.len()))? as u64)))
 }
 
 fn frames_parent(h: &Host, a: &[Data]) -> Answer {
@@ -1265,14 +1268,14 @@ fn frames_at(h: &Host, a: &[Data]) -> Answer {
     let doc = frames_doc(h, a)?;
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = usize_of(*n) else { return Ok(Data::Undefined) };
-    Ok(with_doc(h, doc, |_, st| frame_ids(h, st).get(i).map_or(Data::Undefined, |id| item_ref(h, st, *id))))
+    with_doc(h, doc, |_, st| Ok(frame_ids(h, st)?.get(i).map_or(Data::Undefined, |id| item_ref(h, st, *id))))
 }
 
 fn frames_by_name(h: &Host, a: &[Data]) -> Answer {
     let doc = frames_doc(h, a)?;
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     with_doc(h, doc, |_, st| {
-        let ids = frame_ids(h, st);
+        let ids = frame_ids(h, st)?;
         h.charge_call(ids.len() as u64)?;
         let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name.as_str()));
         id.map(|id| item_ref(h, st, *id)).ok_or_else(|| HostError::Error(NOT_FOUND.into()))
@@ -1364,13 +1367,13 @@ fn frames_path_text(h: &Host, a: &[Data]) -> Answer {
 fn frames_remove_all(h: &Host, a: &[Data]) -> Answer {
     let doc = frames_doc(h, a)?;
     let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
-        let ids = frame_ids(h, st);
+        let ids = frame_ids(h, st)?;
         let ok = |id: &NodeId| editable(&st.doc, *id) && st.doc.node(*id).is_some_and(all_editable);
         let refused: Vec<u64> = ids.iter().filter(|i| !ok(i)).map(|i| i.0).take(20).collect();
         let locks = st.doc.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        (ids, refused, on_locked)
-    });
+        Ok::<_, HostError>((ids, refused, on_locked))
+    })?;
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("cannot delete hidden or locked type: {list}")));

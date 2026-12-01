@@ -33,9 +33,11 @@ use std::cell::RefCell;
 
 use egui::{Event, Key};
 
+#[cfg(windows)]
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
+#[cfg(windows)]
 const WM_SYSCHAR: u32 = 0x0106;
 /// `VK_NUMPAD0` to `VK_NUMPAD9` (`winuser.h`): keypad digits with NumLock on.
 const VK_NUMPAD0: usize = 0x60;
@@ -78,9 +80,9 @@ fn keypad_digit(wparam: usize, lparam: isize) -> Option<usize> {
 
 impl AltCodes {
     /// Note a keyboard message `message` with `wparam` (the virtual-key code, or a UTF-16 unit)
-    /// and `lparam` (its flags).
+    /// and `lparam` (its flags). Windows sends a key pressed or released with Alt held as a system
+    /// key.
     fn message(&mut self, message: u32, wparam: usize, lparam: isize) {
-        // Windows sends a key pressed with Alt held as a system key.
         if matches!(message, WM_SYSKEYDOWN | WM_SYSKEYUP)
             && let Some(d) = keypad_digit(wparam, lparam)
         {
@@ -156,9 +158,10 @@ pub fn raw_input_hook(ctx: &egui::Context, raw: &mut egui::RawInput) {
 mod tests {
     use super::*;
 
+    const ALT: usize = 0x12;
+    const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
     const WM_CHAR: u32 = 0x0102;
-    const ALT: usize = 0x12;
 
     /// Alt held, keypad digits `code`, Alt released, and the character Windows then posts.
     fn alt_code(c: &mut AltCodes, code: &str, posted: u16) {
@@ -247,6 +250,19 @@ mod tests {
         assert!(events.is_empty(), "{events:?}");
     }
 
+    #[test]
+    fn alt_with_another_key_keeps_its_shortcut() {
+        let mut c = AltCodes::default();
+        c.message(WM_SYSKEYDOWN, ALT, 0);
+        c.message(WM_SYSKEYDOWN, VK_NUMPAD0 + 1, 0);
+        // Alt+F: a shortcut, not a code.
+        c.message(WM_SYSKEYDOWN, 0x46, 0);
+        c.message(WM_KEYUP, ALT, 0);
+        let mut events = vec![keypad(1, true, true), key(Key::F, true, true)];
+        c.drain(&mut events);
+        assert_eq!(events, vec![key(Key::F, true, true)]);
+    }
+
     /// Alt held, keypad digits `code` with NumLock off (keypad Insert, End, …, flags without the
     /// extended-key bit), Alt released, and the character Windows then posts.
     fn alt_code_numlock_off(c: &mut AltCodes, code: &str, posted: u16) {
@@ -261,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn with_numlock_off_the_keypad_keys_type_the_code_and_leave_the_caret_alone() {
+    fn with_numlock_off_the_keypad_keys_leave_the_caret_alone() {
         let mut c = AltCodes::default();
         alt_code_numlock_off(&mut c, "0176", 0xB0);
         // What egui reports for keypad 0, 1, 7 and 6 with NumLock off and Alt held, a press and a
