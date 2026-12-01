@@ -965,10 +965,7 @@ fn is_helper_call(name: &str, method: bool, helpers: &HashSet<String>) -> bool {
 /// `expect_err`.
 fn checks_itself(m: &[u8], from: usize, to: usize) -> bool {
     let body = &m[from..to];
-    contains(body, b"panic!")
-        || contains(body, b".unwrap_err()")
-        || contains(body, b".expect_err(")
-        || macro_calls(m, from, to).iter().any(|c| is_assert_macro(&c.name))
+    contains(body, b"panic!") || rejects(body) || macro_calls(m, from, to).iter().any(|c| is_assert_macro(&c.name))
 }
 
 /// `tests.rs`, `tests_*.rs`, `*_tests.rs`, files in a `tests` or `benches` folder, and
@@ -1347,9 +1344,8 @@ fn census(v: &View, helpers: &HashSet<String>) -> Vec<Hit> {
     let weak_in = |from: usize, to: usize, var: &str| {
         let inside: Vec<&MacroCall> = v.asserts.iter().filter(|a| a.at > from && a.at < to).collect();
         let body = &unmessaged[from - v.t.open..to - v.t.open];
-        let rejects = contains(body, b".unwrap_err()") || contains(body, b".expect_err(");
         helpers_in(from, to).is_empty()
-            && !rejects
+            && !rejects(body)
             && !inside.is_empty()
             && inside.iter().all(|a| weak_census_check(&a.name, &a.args.iter().map(|&(f, t)| norm(&m[f..t])).collect::<Vec<_>>(), var))
     };
@@ -1389,7 +1385,7 @@ fn census_condition(cond: &str, depth: usize, helpers: &[String]) -> (bool, bool
             if s.contains(".all(") { census_condition(s, depth + 1, helpers) } else { (weak_predicate(s) && !calls_any(s, helpers), false) }
         };
         let (l, r) = (side(&cond[..at]), side(&cond[at + 2..]));
-        let r = if or.is_some() && calls_any(&cond[..at], helpers) { (false, false) } else { r };
+        let r = if or.is_some() && (calls_any(&cond[..at], helpers) || rejects(&cond.as_bytes()[..at])) { (false, false) } else { r };
         if or.is_none() {
             (l.0 && r.0, l.1 || r.1)
         } else if l == (true, true) || r == (true, true) {
@@ -1441,7 +1437,15 @@ fn weak_table_all(op: &str, helpers: &[String]) -> bool {
     let receiver = op[..i].trim_end_matches(".iter()").trim_end_matches(".into_iter()");
     let rest = &op[i + ".all(".len()..];
     let end = arg_end(rest);
-    rest[end..] == *")" && whole_table(receiver) && presence_only(&rest[..end], helpers, 0)
+    // A rejection call checks something only on the branches that run it, like an asserting helper.
+    let checks: Vec<String> = helpers.iter().cloned().chain(["unwrap_err".into(), "expect_err".into()]).collect();
+    rest[end..] == *")" && whole_table(receiver) && presence_only(&rest[..end], &checks, 0)
+}
+
+/// Whether `body` calls `.unwrap_err()` or `.expect_err(`, with any whitespace inside the call.
+fn rejects(body: &[u8]) -> bool {
+    let tight: Vec<u8> = body.iter().copied().filter(|c| !c.is_ascii_whitespace()).collect();
+    contains(&tight, b".unwrap_err()") || contains(&tight, b".expect_err(")
 }
 
 /// The `{` that opens a `for` loop's body: the first one outside brackets after `from`.
@@ -1483,11 +1487,16 @@ fn whole_table(src: &str) -> bool {
     ];
     let chain = &src[head.len()..];
     // A `zip` stops at its shorter side and a `flat_map` yields what its closure's iterator yields,
-    // so a restricted iterator inside either bounds the loop too.
+    // so a restricted iterator inside either bounds the loop too, as does a range zipped in.
     let bounded_inside = [".zip(", ".flat_map("].iter().any(|adapter| {
         top_level_at(chain, adapter).into_iter().any(|at| {
             let open = at + adapter.len() - 1;
-            matching(chain.as_bytes(), open).is_none_or(|close| restricted.iter().any(|r| chain[open + 1..close].contains(r)))
+            matching(chain.as_bytes(), open).is_none_or(|close| {
+                let inner = &chain[open + 1..close];
+                let range = unparenthesized(inner.trim_end_matches(','));
+                restricted.iter().any(|r| inner.contains(r))
+                    || *adapter == ".zip(" && top_level_at(range, "..").first().is_some_and(|&at| !range[at + 2..].trim_start_matches('=').is_empty())
+            })
         })
     });
     if bounded_inside || restricted.iter().any(|r| top_level_contains(chain, r)) {
@@ -2520,7 +2529,7 @@ fn only_weak(v: &View) -> Option<Hit> {
     let all_weak = v.asserts.iter().all(|a| PLAIN_ASSERTS.contains(&a.name.as_str()) && is_weak(&v.first_arg(a)));
     // Failure messages run only after an assertion has failed, so a check there does not count.
     let body = v.body_without_messages();
-    let other = contains(&body, b"panic!") || contains(&body, b".unwrap_err()") || contains(&body, b".expect_err(");
+    let other = contains(&body, b"panic!") || rejects(&body);
     if v.asserts.is_empty() || !all_weak || other || v.delegates || v.should_panic {
         return None;
     }
@@ -2966,10 +2975,6 @@ mod tests {
         assert_eq!(census(inner), [(2, "census")]);
         let accented = "#[test]\nfn t() {\n    for c in COLORS.iter().clonés() {\n        assert!(c.is_some());\n    }\n}\n";
         assert_eq!(census(accented), [(2, "census")], "a non-ASCII method name is read without panicking");
-        let zipped = "#[test]\nfn t() {\n    for (c, l) in COLORS.iter().zip(labels.iter().take(2)) {\n        assert!(c.is_some());\n    }\n}\n";
-        assert_eq!(census(zipped), [], "a bounded iterator zipped in bounds the loop");
-        let flat = "#[test]\nfn t() {\n    for e in GROUPS.iter().flat_map(|g| g.es.iter().take(1)) {\n        assert!(e.is_some());\n    }\n}\n";
-        assert_eq!(census(flat), [], "a bounded iterator returned by flat_map bounds the loop");
         let nested = "#[test]\nfn t() {\n    assert!(COLORS.iter().map(|c| c.parts.iter().all(|p| p.ok)).all(|c| c.is_some()));\n}\n";
         assert_eq!(census(nested), [(2, "census")]);
         let wrapped = "#[test]\nfn t() {\n    for k in Kind::ALL {\n        assert_eq!(Some(Kind::parse(k.name()).unwrap()), Some(k));\n    }\n}\n";
@@ -2985,10 +2990,33 @@ mod tests {
     }
 
     #[test]
+    fn census_skips_loops_bounded_by_zip_or_flat_map() {
+        let census = |src: &str| hits(src).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        let zipped = "#[test]\nfn t() {\n    for (c, l) in COLORS.iter().zip(labels.iter().take(2)) {\n        assert!(c.is_some());\n    }\n}\n";
+        assert_eq!(census(zipped), [], "a bounded iterator zipped in bounds the loop");
+        let ranged = "#[test]\nfn t() {\n    for (c, i) in COLORS.iter().zip(0..2) {\n        assert!(c.is_some());\n    }\n}\n";
+        assert_eq!(census(ranged), [], "a range zipped in bounds the loop");
+        for range in ["0..", "0..,", "(0..)", "((0..)),", "std::iter::repeat(0..2)"] {
+            let open = format!("#[test]\nfn t() {{\n    for (c, i) in COLORS.iter().zip({range}) {{\n        assert!(c.is_some());\n    }}\n}}\n");
+            assert_eq!(census(&open), [(2, "census")], "an open-ended range zipped in visits every entry: {range}");
+        }
+        let flat = "#[test]\nfn t() {\n    for e in GROUPS.iter().flat_map(|g| g.es.iter().take(1)) {\n        assert!(e.is_some());\n    }\n}\n";
+        assert_eq!(census(flat), [], "a bounded iterator returned by flat_map bounds the loop");
+    }
+
+    #[test]
     fn census_counts_rejections_and_helpers_as_checks() {
         let census_in = |src: &str, ctx: &Ctx| hits_in("crates/x/src/tests.rs", src, ctx).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
         let rejected = "#[test]\nfn t() {\n    for case in CASES {\n        assert!(parse(case.valid).is_ok());\n        parse(case.invalid).unwrap_err();\n    }\n    for case in CASES {\n        assert!(parse(case.valid).is_ok());\n        parse(case.invalid).expect_err(\"rejects\");\n    }\n}\n";
         assert_eq!(census_in(rejected, &ctx()), [], "an unwrap_err or expect_err in the loop checks a rejection");
+        let spaced = "#[test]\nfn t() {\n    for case in CASES {\n        assert!(parse(case.valid).is_ok());\n        parse(case.invalid).unwrap_err ();\n    }\n    for case in CASES {\n        assert!(parse(case.valid).is_ok());\n        parse(case.invalid).expect_err (\"rejects\");\n    }\n}\n";
+        assert_eq!(census_in(spaced, &ctx()), [], "whitespace inside the rejection call");
+        let all_rejects = "#[test]\nfn t() {\n    assert!(CASES.iter().all(|c| parse(c.bad).unwrap_err().contains(\"bad\")));\n    assert!(CASES.iter().all(|c| parse(c.bad).expect_err(\"rejects\").contains(\"bad\")));\n}\n";
+        assert_eq!(census_in(all_rejects, &ctx()), [], "an unwrap_err or expect_err in the .all(…) predicate checks a rejection");
+        let skips = "#[test]\nfn t() {\n    assert!(CASES.iter().all(|c| c.is_some() || parse(c.bad).unwrap_err().contains(\"bad\")));\n}\n";
+        assert_eq!(census_in(skips, &ctx()), [(2, "census")], "a rejection after a presence check on an || can be skipped");
+        let first = "#[test]\nfn t() {\n    assert!(parse(invalid).unwrap_err().contains(\"bad\") || CASES.iter().all(|c| c.is_some()));\n}\n";
+        assert_eq!(census_in(first, &ctx()), [], "a rejection on the left of an || always runs");
         let only_ok = "#[test]\nfn t() {\n    for case in CASES {\n        assert!(parse(case.valid).is_ok());\n    }\n}\n";
         assert_eq!(census_in(only_ok, &ctx()), [(2, "census")]);
         let all_helper = "#[test]\nfn t() {\n    assert!(COLORS.iter().all(|c| exercise(c).is_some()));\n}\nfn exercise(c: &Color) -> Option<()> {\n    assert_eq!(blend(c), WHITE);\n    Some(())\n}\n";
