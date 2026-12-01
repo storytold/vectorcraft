@@ -23,6 +23,7 @@ mod numfields;
 mod overprint;
 mod paintchips;
 pub(crate) mod panel_harness;
+mod panel_scroll;
 mod pastechords;
 mod pathtype;
 mod pdfoutput;
