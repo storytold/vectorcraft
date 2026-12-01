@@ -79,8 +79,8 @@ mod kept_patterns;
 mod readout;
 
 pub use context::{
-    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
-    nudge_step, ordinary_isolation,
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, anchor_size_delta,
+    box_handle_side, in_isolation, nudge_step, ordinary_isolation,
 };
 pub use cursor::Cursor;
 pub(crate) use input::PressCmd;
