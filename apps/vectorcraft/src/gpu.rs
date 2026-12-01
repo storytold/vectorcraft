@@ -74,13 +74,18 @@ pub fn preferred_compositor(preference: &Preference, env: Option<PowerPreference
     if automatic(preference, env) { crate::compositor_gpu::compositor_gpu() } else { None }
 }
 
+/// The adapter name requested for this launch.
+pub fn adapter_name_override() -> Option<String> {
+    std::env::var(NAME_ENV).ok().filter(|name| !name.is_empty())
+}
+
 /// The app's safe backend mask. Shared adapter selection still decides which device draws.
-/// A power override bypasses a saved adapter; its backend must not be enumerated solely for it.
+/// Power and name overrides each bypass the backend implied by a saved adapter.
 pub fn instance_backends(
     native: Backends,
     windows: bool,
     saved: &Preference,
-    power_override: bool,
+    debug: (Option<PowerPreference>, Option<&str>),
     backend_override: Option<Backends>,
     opengl_recovery: impl FnOnce() -> bool,
 ) -> Backends {
@@ -90,11 +95,12 @@ pub fn instance_backends(
     if !windows {
         return native;
     }
+    let use_saved = debug.0.is_none() && debug.1.is_none_or(str::is_empty);
     let mut backends = Backends::DX12;
-    if !power_override && matches!(saved, Preference::Adapter(key) if key.backend == "vulkan") {
+    if use_saved && matches!(saved, Preference::Adapter(key) if key.backend == "vulkan") {
         backends |= Backends::VULKAN;
     }
-    let saved_gl = !power_override && matches!(saved, Preference::Adapter(key) if key.backend == "gl");
+    let saved_gl = use_saved && matches!(saved, Preference::Adapter(key) if key.backend == "gl");
     if saved_gl || opengl_recovery() {
         backends |= Backends::GL;
     }
@@ -912,19 +918,18 @@ pub fn watch_first_frame(startup: Arc<Startup>) {
 /// `inventory` retains actual keys and surface/shared-policy eligibility for Preferences; notices are retained on Startup.
 pub fn selector(
     preference: Preference,
-    env_power: Option<PowerPreference>,
+    debug: (Option<PowerPreference>, Option<String>),
     displays: Vec<DisplayGpu>,
     compositor: Option<(u32, u32)>,
     crashed: Vec<String>,
     startup: Arc<Startup>,
     inventory: Arc<Mutex<Vec<Candidate>>>,
 ) -> NativeAdapterSelectorMethod {
-    let named = std::env::var(NAME_ENV).ok();
     let skip = skipped();
     Arc::new(move |adapters, surface| {
         let candidates: Vec<Candidate> = adapters.iter().map(|a| Candidate::of(a, surface)).collect();
         *inventory.lock().unwrap_or_else(PoisonError::into_inner) = eligible_inventory(&candidates);
-        let inputs = selection_inputs(&candidates, &preference, (env_power, named.as_deref()), &displays, compositor, &skip, &crashed);
+        let inputs = selection_inputs(&candidates, &preference, (debug.0, debug.1.as_deref()), &displays, compositor, &skip, &crashed);
         if inputs.retried {
             log::warn!("every usable graphics adapter crashed an earlier start: trying those again, keeping this restart's exclusions");
         }

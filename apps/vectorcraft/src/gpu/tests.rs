@@ -956,14 +956,31 @@ fn oversized_complete_identities_fit_and_roundtrip_the_recovery_record() {
 #[test]
 fn power_overrides_bypass_saved_api_enumeration_without_disabling_recovery() {
     let saved = Preference::Adapter(AdapterKey { backend: "vulkan".into(), name: "Saved GPU".into(), ..Default::default() });
-    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, false, None, || false), Backends::DX12 | Backends::VULKAN);
-    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, true, None, || false), Backends::DX12);
+    let power = (Some(PowerPreference::LowPower), None);
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, (None, None), None, || false), Backends::DX12 | Backends::VULKAN);
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, power, None, || false), Backends::DX12);
     let saved_gl = Preference::Adapter(AdapterKey { backend: "gl".into(), name: "Saved GL".into(), ..Default::default() });
-    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved_gl, true, None, || false), Backends::DX12);
-    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved_gl, true, None, || true), Backends::DX12 | Backends::GL);
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved_gl, power, None, || false), Backends::DX12);
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved_gl, power, None, || true), Backends::DX12 | Backends::GL);
     assert_eq!(
-        instance_backends(Backends::PRIMARY, true, &saved, true, Some(Backends::VULKAN), || panic!("override needs no probe")),
+        instance_backends(Backends::PRIMARY, true, &saved, power, Some(Backends::VULKAN), || panic!("override needs no probe")),
         Backends::VULKAN
     );
-    assert_eq!(instance_backends(Backends::METAL, false, &saved, false, None, || panic!("not Windows")), Backends::METAL);
+    assert_eq!(instance_backends(Backends::METAL, false, &saved, (None, None), None, || panic!("not Windows")), Backends::METAL);
+}
+
+#[test]
+fn named_adapter_override_uses_vulkan_only_with_an_explicit_backend() {
+    let saved = Preference::Adapter(AdapterKey { backend: "vulkan".into(), name: "Saved GPU".into(), ..Default::default() });
+    let named = (None, Some("Other GPU"));
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, named, None, || true), Backends::DX12 | Backends::GL);
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &Preference::Auto, named, None, || true), Backends::DX12 | Backends::GL);
+    let named_with_power = (Some(PowerPreference::HighPerformance), named.1);
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, named_with_power, None, || true), Backends::DX12 | Backends::GL);
+    assert_eq!(
+        instance_backends(Backends::PRIMARY, true, &saved, named, Some(Backends::VULKAN), || panic!("override needs no probe")),
+        Backends::VULKAN
+    );
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, named, Some(Backends::DX12), || panic!("override needs no probe")), Backends::DX12);
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, (None, Some("")), None, || false), Backends::DX12 | Backends::VULKAN);
 }

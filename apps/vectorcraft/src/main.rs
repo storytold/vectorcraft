@@ -842,15 +842,7 @@ fn main() -> std::process::ExitCode {
         log::info!("requested window surface: {}", presentation::describe(&options.wgpu_options.surface, &presentation, low_latency_drawing));
         // Only adapters that can show the window, in the order `gpu` gives (#306, #502).
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
-            create.native_adapter_selector = Some(gpu::selector(
-                gpu_pref.clone(),
-                power_env,
-                displays,
-                compositor,
-                left_out.adapters.clone(),
-                startup.clone(),
-                graphics_adapters.clone(),
-            ));
+            let named_adapter = gpu::adapter_name_override();
             create.instance_descriptor = craft_gpu_device::native_descriptor();
             // Windows drivers can crash while Vulkan enumerates, before shared selection can
             // reject an unsafe adapter (#806). Keep ordinary starts on DX12; an explicit saved
@@ -859,10 +851,19 @@ fn main() -> std::process::ExitCode {
                 create.instance_descriptor.backends,
                 cfg!(windows),
                 &gpu_pref,
-                power_env.is_some(),
+                (power_env, named_adapter.as_deref()),
                 eframe::wgpu::Backends::from_env(),
                 || gpu::windows_opengl(&left_out),
             );
+            create.native_adapter_selector = Some(gpu::selector(
+                gpu_pref.clone(),
+                (power_env, named_adapter),
+                displays,
+                compositor,
+                left_out.adapters.clone(),
+                startup.clone(),
+                graphics_adapters.clone(),
+            ));
             // Nothing draws or dispatches indirectly (#651). Keep the app's existing validation
             // and Windows recovery policy without duplicating the saved-adapter chooser.
             create.instance_descriptor.flags =
