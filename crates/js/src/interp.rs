@@ -254,8 +254,10 @@ pub(crate) type PausableFn = fn(&mut Interp, Value, &[Value]) -> JsResult<Pause>
 /// resume function gives.
 pub(crate) type ResumeFn = fn(&mut Interp, &[Value], Value) -> JsResult<Value>;
 
-/// What a [`Pause`] does with its kept values when its host call fails.
-pub(crate) type FailFn = fn(&mut Interp, &[Value]);
+/// What a [`Pause`] does with its kept values when its host call fails. An error it gives that is
+/// not thrown (a stop, such as a host's Abort) ends the run in place of a thrown failure; a thrown
+/// one gives way to the failure.
+pub(crate) type FailFn = fn(&mut Interp, &[Value]) -> JsResult<()>;
 
 /// The host call a [`PausableFn`] makes: the host function `host` with `args`. Its answer goes to
 /// `resume` with `keep`, at once when the host answers at once. When the host waits
@@ -274,6 +276,23 @@ pub(crate) struct Pause {
 pub(crate) struct Resumption {
     resume: ResumeFn,
     keep: Vec<Value>,
+    /// Runs when the answer cannot be read, so the resume function never gets it.
+    failed: Option<FailFn>,
+}
+
+impl Resumption {
+    /// The built-in does not get the host's answer: its failure function runs with its kept
+    /// values, which `thrown` is kept from collection with. → the stop the failure function
+    /// gave, which ends the run in place of `thrown`.
+    pub(crate) fn fail(self, interp: &mut Interp, thrown: &Value) -> JsResult<()> {
+        let Some(failed) = self.failed else { return Ok(()) };
+        let mark = interp.temp_roots.len();
+        interp.temp_roots.extend(self.keep.iter().cloned());
+        interp.temp_roots.push(thrown.clone());
+        let r = failed(interp, &self.keep);
+        interp.temp_roots.truncate(mark);
+        r
+    }
 }
 
 pub(crate) struct Interp {
@@ -378,6 +397,10 @@ pub(crate) struct Interp {
     /// The call that waits is a member of a host class ([`crate::host::ArgRead::Hosted`]): its
     /// answer is read as such a member's result is ([`Interp::write_hosted`]).
     pub(crate) waiting_hosted: bool,
+    /// The answer to the call that waited could not be read as a value
+    /// ([`crate::Realm::answer`]): the value on top of the stack is the exception, which the next
+    /// step throws at that call.
+    pub(crate) answer_throws: bool,
     /// A host class's constructor runs with `new`: it may not wait for its result.
     pub(crate) constructing: bool,
     /// The built-in that waits with the host's call ([`Pause::Ask`]): it takes the answer before
@@ -521,7 +544,29 @@ fn index_names_bytes(len: usize, per_entry: usize) -> usize {
 /// random source (the browser's crypto on the web), or the standard library's randomly keyed
 /// hasher when that fails; never zero.
 fn random_seed() -> u64 {
-    random_seed_from(getrandom::u64())
+    random_seed_from(os_random())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the OS random source returns to realms made on this thread, when set.
+    pub(crate) static TEST_OS_RANDOM: std::cell::Cell<Option<Result<u64, getrandom::Error>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The OS random source (in tests, what `TEST_OS_RANDOM` holds when set).
+fn os_random() -> Result<u64, getrandom::Error> {
+    test_os_random().unwrap_or_else(getrandom::u64)
+}
+
+/// What a test set in `TEST_OS_RANDOM`.
+#[cfg(test)]
+fn test_os_random() -> Option<Result<u64, getrandom::Error>> {
+    TEST_OS_RANDOM.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn test_os_random() -> Option<Result<u64, getrandom::Error>> {
+    None
 }
 
 /// [`random_seed`] from what the OS random source returned.
@@ -690,6 +735,7 @@ impl Interp {
             can_wait: Rc::default(),
             waiting: false,
             waiting_hosted: false,
+            answer_throws: false,
             constructing: false,
             resuming: None,
             again: None,
@@ -1031,6 +1077,11 @@ impl Interp {
 
     fn step(&mut self) -> JsResult<Option<Value>> {
         self.tick()?;
+        // An answer that could not be read is thrown at the call that waited for it.
+        if std::mem::take(&mut self.answer_throws) {
+            let thrown = self.pop()?;
+            return Err(Abrupt::Throw(thrown));
+        }
         // A built-in that waited for the host takes the answer on top of the stack before the
         // instruction after its call runs; what it throws is thrown at that call.
         if let Some(r) = self.resuming.take() {
@@ -3560,6 +3611,7 @@ impl Interp {
                 Some(Func::Data { f, name, read }) => self.call_data(&f, &name, &Value::Undefined, &args, &read),
                 _ => self.call(&host, &Value::Undefined, &args),
             };
+            let mut stop = Ok(());
             if let Err(e) = &answer
                 && let Some(failed) = failed
             {
@@ -3567,11 +3619,15 @@ impl Interp {
                 if let Abrupt::Throw(v) = e {
                     self.temp_roots.push(v.clone());
                 }
-                failed(self, &keep);
+                stop = failed(self, &keep);
             }
             self.temp_roots.truncate(mark);
+            // A stop from `failed` is not masked by a thrown error the script could catch.
+            if matches!(answer, Err(Abrupt::Throw(_))) {
+                stop?;
+            }
             let answer = answer?;
-            let r = Resumption { resume, keep };
+            let r = Resumption { resume, keep, failed };
             if self.waiting && !was_waiting {
                 self.resuming = Some(r);
                 return Ok(answer);

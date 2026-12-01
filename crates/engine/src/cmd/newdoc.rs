@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Document Profiles",
             [],
             None,
-            "{} the New Document profiles, one per built-in category of file.newPresets: native documents in the New Document Profiles folder next to the preferences, whose swatches, swatch groups, graphic styles, brushes, symbols, patterns, character and paragraph styles, composite fonts, SVG filters, graph designs, ruler origin and mode, transparency grid, document setup (other than bleed, background and Align New Objects to Pixel Grid), assigned color profiles, Document Raster Effects Settings (other than the resolution) and print settings a new document of that category starts with → {profiles: [{name, customized?: a profile file exists (else the shipped profile, today's defaults, applies), path?; both left out for a request that may not read the folder}], folder?: the folder (none in runs without preferences and on the web)}",
+            "{} the New Document profiles, one per built-in category of file.newPresets: native documents in the New Document Profiles folder next to the preferences, whose swatches, swatch groups, graphic styles, brushes, symbols, patterns, character and paragraph styles, composite fonts, SVG filters, graph designs, ruler origin and mode, transparency grid, document setup (other than bleed, background and Align New Objects to Pixel Grid), assigned color profiles, Document Raster Effects Settings (other than the resolution) and print settings a new document of that category starts with → {profiles: [{name, customized?: a profile file exists (else the shipped profile, today's defaults, applies), unusable?: why file.new does not read it (a link or a folder: new documents get the defaults, and file.newProfiles.edit refuses it), path?; customized, unusable and path left out for a request that may not read the folder}], folder?: the folder (none in runs without preferences and on the web)}",
             always,
             list_profiles
         ),
@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Profile",
             [],
             None,
-            "{name: a built-in category of file.newPresets (not Recent or Saved)} open the category's New Document profile as a document to edit (File › Save keeps the changes for the next file.new); a category without a profile file gets the shipped profile written first; under automation roots it needs write and read access to the file, and an error names the file by its file name outside the read roots → document.open's result",
+            "{name: a built-in category of file.newPresets (not Recent or Saved)} open the category's New Document profile as a document to edit (File › Save keeps the changes for the next file.new); a category without a profile file gets the shipped profile written first; an error when its file is a link or a folder, which file.new does not read either; under automation roots it needs write and read access to the file, and an error names the file by its file name outside the read roots → document.open's result",
             always,
             edit_profile
         ),
@@ -72,7 +72,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Profile",
             [],
             None,
-            "{name: a built-in category of file.newPresets (not Recent or Saved)} delete the category's profile file, so the shipped profile (today's defaults) applies again; an open copy of it stays open; under automation roots it needs write access to the file, and an error names the file by its file name outside the read roots → {name, reset: whether a file was deleted}",
+            "{name: a built-in category of file.newPresets (not Recent or Saved)} delete the category's profile file, so the shipped profile (today's defaults) applies again (a link is removed, not the file it leads to; a folder is not deleted, an error); an open copy of it stays open; under automation roots it needs write access to the file, and an error names the file by its file name outside the read roots → {name, reset: whether a file was deleted}",
             always,
             reset_profile
         ),
@@ -299,7 +299,11 @@ impl DocSettings {
     }
 
     /// These settings with `p`'s changes (the params of `file.new`) → validated.
-    pub fn with_params(mut self, p: &Value, cmd: &str) -> Result<Self> {
+    pub fn with_params(self, p: &Value, cmd: &str) -> Result<Self> {
+        self.with_params_inner(p, cmd, false)
+    }
+
+    fn with_params_inner(mut self, p: &Value, cmd: &str, replaying: bool) -> Result<Self> {
         if let Some(u) = p.get("units").filter(|v| !v.is_null()) {
             let u = u.as_str().unwrap_or("");
             self.units = Unit::named(u).ok_or_else(|| bad(cmd, format!("unknown units `{u}`")))?;
@@ -329,11 +333,11 @@ impl DocSettings {
             Some(o) => return Err(bad(cmd, format!("orientation must be portrait or landscape, not `{o}`"))),
         }
         if let Some(n) = p.get("artboards").filter(|v| !v.is_null()) {
-            let n = n.as_f64().filter(|n| n.is_finite()).ok_or_else(|| bad(cmd, "artboards must be a number"))?;
-            self.artboards = n.round().clamp(1.0, MAX_ARTBOARDS as f64) as u32;
+            self.artboards = if replaying { n.as_f64().map(|n| n.round().clamp(1.0, f64::from(MAX_ARTBOARDS)) as u32) } else { count(n) }
+                .ok_or_else(|| bad(cmd, format!("artboards must be a whole number from 1 to {MAX_ARTBOARDS}")))?;
         }
         if let Some(l) = p.get("artboardLayout").filter(|v| !v.is_null()) {
-            self.layout_params(l, cmd)?;
+            self.layout_params(l, cmd, replaying)?;
         }
         if let Some(b) = p.get("bleed").filter(|v| !v.is_null()) {
             self.bleed = super::docsetup::bleed_param(b, self.bleed, cmd)?;
@@ -371,7 +375,7 @@ impl DocSettings {
     }
 
     /// `artboardLayout: {layout?, columns?, rows?, spacing?, rightToLeft?}` or just a layout id.
-    fn layout_params(&mut self, l: &Value, cmd: &str) -> Result<()> {
+    fn layout_params(&mut self, l: &Value, cmd: &str, replaying: bool) -> Result<()> {
         let bad_layout = || bad(cmd, "artboardLayout.layout must be gridByRow, gridByColumn, row or column");
         if let Some(id) = l.as_str() {
             self.layout = ArtboardLayout::parse(id).ok_or_else(bad_layout)?;
@@ -380,25 +384,22 @@ impl DocSettings {
             }
             return Ok(());
         }
-        let o = l.as_object().ok_or_else(|| bad(cmd, "artboardLayout must be {layout?, columns?, spacing?, rightToLeft?}"))?;
+        let o = l.as_object().ok_or_else(|| bad(cmd, "artboardLayout must be {layout?, columns?, rows?, spacing?, rightToLeft?}"))?;
         for (k, v) in o {
             match k.as_str() {
                 "layout" => self.layout = v.as_str().and_then(ArtboardLayout::parse).ok_or_else(bad_layout)?,
                 "columns" => {
-                    self.columns = v
-                        .as_f64()
-                        .filter(|c| c.is_finite() && *c >= 1.0)
-                        .ok_or_else(|| bad(cmd, "artboardLayout.columns must be 1 or more"))?
-                        .round()
-                        .min(MAX_ARTBOARDS as f64) as u32
+                    self.columns =
+                        if replaying { v.as_f64().filter(|n| *n >= 1.0).map(|n| n.round().min(f64::from(MAX_ARTBOARDS)) as u32) } else { count(v) }
+                            .ok_or_else(|| bad(cmd, format!("artboardLayout.columns must be a whole number from 1 to {MAX_ARTBOARDS}")))?
                 }
                 "rows" => {
-                    self.rows = v
-                        .as_f64()
-                        .map(f64::round)
-                        .filter(|r| (1.0..=MAX_ARTBOARDS as f64).contains(r))
-                        .map(|r| r as u32)
-                        .ok_or_else(|| bad(cmd, format!("artboardLayout.rows must be from 1 to {MAX_ARTBOARDS}")))?
+                    self.rows = if replaying {
+                        v.as_f64().map(f64::round).filter(|n| (1.0..=f64::from(MAX_ARTBOARDS)).contains(n)).map(|n| n as u32)
+                    } else {
+                        count(v)
+                    }
+                    .ok_or_else(|| bad(cmd, format!("artboardLayout.rows must be a whole number from 1 to {MAX_ARTBOARDS}")))?
                 }
                 "spacing" => {
                     self.spacing = v
@@ -407,7 +408,7 @@ impl DocSettings {
                         .ok_or_else(|| bad(cmd, format!("artboardLayout.spacing must be 0–{MAX_SPACING} pt")))?
                 }
                 "rightToLeft" => self.right_to_left = v.as_bool().ok_or_else(|| bad(cmd, "artboardLayout.rightToLeft must be true or false"))?,
-                _ => return Err(bad(cmd, format!("unknown artboardLayout key `{k}` (layout, columns, spacing, rightToLeft)"))),
+                _ => return Err(bad(cmd, format!("unknown artboardLayout key `{k}` (layout, columns, rows, spacing, rightToLeft)"))),
             }
         }
         if o.contains_key("rows") && self.layout != ArtboardLayout::GridByColumn {
@@ -608,6 +609,12 @@ fn de_artboards<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u
 /// place) stays 0.
 fn de_rows<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
     Ok(u32::deserialize(d)?.min(MAX_ARTBOARDS))
+}
+
+/// A count `file.new` takes (artboards, columns, rows): a whole number, written `4` or `4.0`, from 1
+/// to [`MAX_ARTBOARDS`]; anything else is `None`.
+fn count(v: &Value) -> Option<u32> {
+    v.as_f64().filter(|n| n.fract() == 0.0 && (1.0..=f64::from(MAX_ARTBOARDS)).contains(n)).map(|n| n as u32)
 }
 
 /// A saved or Recent preset's artboard spacing, kept to 0 to [`MAX_SPACING`] points.
@@ -871,7 +878,7 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     // A preset keeps its name in Recent unless its size changed (turning it doesn't count).
     let sorted = |d: &DocSettings| (d.width.min(d.height), d.width.max(d.height), d.units);
     let size = str_param(p, "preset").map(|_| sorted(&base));
-    let mut settings = base.with_params(p, C)?;
+    let mut settings = base.with_params_inner(p, C, s.replaying())?;
     if size != Some(sorted(&settings)) {
         settings.name = "Custom".into();
     }
@@ -956,7 +963,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         Some(from) => find(s, from).ok_or_else(|| bad(C, format!("no preset called `{from}` (see file.newPresets)")))?,
         None => s.default_settings(),
     };
-    let mut preset = base.with_params(p, C)?;
+    let mut preset = base.with_params_inner(p, C, s.replaying())?;
     preset.name = name.to_string();
     let saved = &mut s.prefs.new_doc_presets;
     match saved.iter_mut().find(|q| q.name.eq_ignore_ascii_case(name)) {
@@ -996,6 +1003,44 @@ pub fn profile_names() -> impl Iterator<Item = &'static str> {
     CATEGORIES.iter().map(|c| c.0)
 }
 
+/// What is at a New Document profile's file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfileFile {
+    /// Nothing: the shipped profile applies.
+    None,
+    /// A plain file, which `file.new` reads.
+    Plain,
+    /// A link or another entry that is not a plain file or a folder: `file.new` does not read it (the
+    /// new document has the defaults), `file.newProfiles.edit` does not open it and
+    /// `file.newProfiles.reset` removes it (a link, not what it leads to).
+    NotPlain,
+    /// A folder, which `file.new` does not read and `file.newProfiles.edit` does not open either.
+    /// `file.newProfiles.reset` does not delete a folder.
+    Folder,
+}
+
+impl ProfileFile {
+    /// Whether the category has a file in place of the shipped profile.
+    pub fn customized(self) -> bool {
+        self != Self::None
+    }
+
+    /// Whether `file.newProfiles.reset` removes what is there.
+    pub fn resettable(self) -> bool {
+        matches!(self, Self::Plain | Self::NotPlain)
+    }
+}
+
+/// What is at `path`, looked at without following a link.
+fn profile_file(path: &std::path::Path) -> ProfileFile {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if crate::store::is_plain(&m) => ProfileFile::Plain,
+        Ok(m) if m.is_dir() && !crate::store::is_link_entry(&m) => ProfileFile::Folder,
+        Ok(_) => ProfileFile::NotPlain,
+        Err(_) => ProfileFile::None,
+    }
+}
+
 /// The profile `v` names (a built-in category, any case).
 fn profile_name(v: &Value, cmd: &str) -> Result<&'static str> {
     let name = v.as_str().map(str::trim).unwrap_or_default();
@@ -1022,9 +1067,9 @@ impl Session {
         Some(self.new_doc_profile_dir()?.join(format!("{name}.{}", vectorcraft_format::EXTENSION)))
     }
 
-    /// Whether profile `name` has a file, which `file.newProfiles.reset` deletes.
-    pub fn new_doc_profile_customized(&self, name: &str) -> bool {
-        self.profile_path(name).is_some_and(|p| p.is_file())
+    /// What is at profile `name`'s file, looked at without following a link.
+    pub fn new_doc_profile_file(&self, name: &str) -> ProfileFile {
+        self.profile_path(name).map_or(ProfileFile::None, |p| profile_file(&p))
     }
 
     /// Profile `name`'s document, its file's path and a warning for each color profile the file
@@ -1045,7 +1090,7 @@ impl Session {
             match std::fs::symlink_metadata(&path) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 // A link is refused: the script's gate does not check where it leads.
-                Ok(m) if !m.file_type().is_file() => return Err(crate::store::NOT_PLAIN.to_string()),
+                Ok(m) if !crate::store::is_plain(&m) => return Err(crate::store::NOT_PLAIN.to_string()),
                 _ => {}
             }
             crate::file_access::check_read(&file).map_err(denied)?;
@@ -1088,7 +1133,11 @@ fn list_profiles(s: &mut Session, _: &Value) -> Result<Value> {
                 // A request that may not read the folder learns nothing of its files.
                 Some(path) => {
                     if let Some(p) = shown(&path) {
-                        v["customized"] = json!(path.is_file());
+                        let file = profile_file(&path);
+                        v["customized"] = json!(file.customized());
+                        if matches!(file, ProfileFile::NotPlain | ProfileFile::Folder) {
+                            v["unusable"] = json!(crate::store::NOT_PLAIN);
+                        }
                         v["path"] = json!(p);
                     }
                 }
@@ -1121,12 +1170,19 @@ fn edit_profile(s: &mut Session, p: &Value) -> Result<Value> {
     let path = file.to_string_lossy().to_string();
     // document.open reads it next: a profile it can't open is not written either.
     crate::file_access::check_read(&path).map_err(|e| profile_error(e, &path))?;
-    if !file.exists() {
-        let bytes = vectorcraft_format::save(&shipped_profile(s, name), false);
-        file.parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&file, bytes))
-            .map_err(|e| profile_error(format!("{path}: {e}"), &path))?;
+    match profile_file(&file) {
+        ProfileFile::Plain => {}
+        // file.new does not read a link or a folder, so it is not opened as the profile either.
+        ProfileFile::NotPlain | ProfileFile::Folder => return Err(profile_error(format!("{path}: {}", crate::store::NOT_PLAIN), &path)),
+        // Made new, so a dangling link put there since is not written through.
+        ProfileFile::None => {
+            let bytes = vectorcraft_format::save(&shipped_profile(s, name), false);
+            file.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).open(&file))
+                .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))
+                .map_err(|e| profile_error(format!("{path}: {e}"), &path))?;
+        }
     }
     s.execute("document.open", &json!({ "path": path }))
 }
@@ -1136,9 +1192,14 @@ fn reset_profile(s: &mut Session, p: &Value) -> Result<Value> {
     let name = profile_name(p.get("name").unwrap_or(&Value::Null), C)?;
     let file = writable_profile(s, name, C)?;
     let path = file.to_string_lossy().to_string();
+    if profile_file(&file) == ProfileFile::Folder {
+        return Err(profile_error(format!("{path}: a folder, which Reset does not delete"), &path));
+    }
     let reset = match std::fs::remove_file(&file) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        // On Windows a link to a folder, or a junction, is removed as a folder; what it leads to stays.
+        Err(_) if std::fs::symlink_metadata(&file).is_ok_and(|m| crate::store::is_link_entry(&m)) && std::fs::remove_dir(&file).is_ok() => true,
         Err(e) => return Err(profile_error(format!("{path}: {e}"), &path)),
     };
     Ok(json!({ "name": name, "reset": reset }))

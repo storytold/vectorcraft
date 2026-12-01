@@ -215,8 +215,10 @@ fn filter_dialog_previews_and_commits_one_undo_step() {
     set_field(&mut h, "amount", json!(50)).unwrap();
     step(&mut h);
     assert!(h.state().session.in_interaction(), "previewing");
-    let [r, g, _] = fill_rgb(h.state(), id);
-    assert!(r < 1.0 && g > 0.0, "half desaturated on the canvas: {r} {g}");
+    let [r, g, b] = fill_rgb(h.state(), id);
+    for (got, want) in [(r, 0.6063), (g, 0.1063), (b, 0.1063)] {
+        assert!((got - want).abs() < 1e-4, "half desaturated on the canvas: {r} {g} {b}");
+    }
     step(&mut h);
     let (shown, _) = h.state().canvas.shown.as_ref().expect("a rendered canvas frame");
     let shown_fill = shown.node(id).unwrap().appearance.fill_paint().color().unwrap().to_rgb_uncalibrated();
