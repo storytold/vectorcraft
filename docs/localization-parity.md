@@ -102,6 +102,7 @@ font for the web build.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-11-24 | minor | Norwegian (Bokmål) (`nb`): 7,355-row machine-assisted catalog on the embedded-catalog structure; menus, literals and messages complete under the tests; one/other plurals; AI-drafted from the English meaning, so the wording follows the sibling catalog; native review welcome. Scores and estimates unchanged. |
 | 2026-11-14 | minor | Gujarati (#6613): contributor proofreading completed for all 387 additions, with 11 wording corrections; 4,673 reviewed catalog rows. Status/error messages remain partial; web selection requires a bundled Gujarati face. Scores and estimates unchanged. |
 | 2026-11-12 | minor | Gujarati (`gu`): reviewed by a native speaker; zero/one singular plurals (CLDR); Gujarati craft-fonts faces join the UI fonts; strings added on main since branching translated (4,286 rows) |
 | 2026-11-11 | minor | Gujarati (`gu`): 4,235-row machine-assisted interface catalog, one/other plurals, desktop Gujarati font fallback and a glyph-coverage filter; status and error messages not yet translated; native review pending |
