@@ -133,6 +133,148 @@ fn thin_strokes_drawn_as_lines_keep_both_turns_of_a_curve() {
     assert!(bounds.x1 <= turn + past && bounds.x0 >= -turn - past, "the outline spans {bounds:?}");
 }
 
+/// A path with a bend at (10, 0) and then six smooth anchors `gap` apart, each with handles
+/// `handle` and 1.7 times `handle` long, scaled by `zoom`, and its points flattened within 0.001.
+fn close_smooth_anchors(gap: f64, handle: f64, zoom: f64) -> (BezPath, Vec<kurbo::Point>) {
+    let path = close_smooth_path(gap, handle, zoom);
+    let mut line = Vec::new();
+    vectorcraft_geom::flatten(path.iter(), 1e-3, |el| {
+        if let kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) = el {
+            line.push(p);
+        }
+    });
+    (path, line)
+}
+
+/// How far `q` is from the nearest point of `path`.
+fn from_curve(path: &BezPath, q: kurbo::Point) -> f64 {
+    use kurbo::ParamCurveNearest;
+    path.segments().map(|s| s.nearest(q, 1e-9).distance_sq.sqrt()).fold(f64::INFINITY, f64::min)
+}
+
+/// The path of [`close_smooth_anchors`].
+fn close_smooth_path(gap: f64, handle: f64, zoom: f64) -> BezPath {
+    use vectorcraft_geom::path::{Anchor, AnchorKind, PathData, SubPath};
+    let dir = kurbo::Vec2::new(0.8, 0.6);
+    let mut anchors = vec![
+        Anchor::corner(kurbo::Point::new(0.0, 0.0)),
+        Anchor::with_handles(kurbo::Point::new(10.0, 0.0), kurbo::Point::new(10.0, 0.0), kurbo::Point::new(10.0, 5.0)),
+    ];
+    let mut x = 10.0;
+    for i in 0..6 {
+        x += gap;
+        let p = kurbo::Point::new(x, 1.0 + if i % 2 == 0 { 0.3 } else { -0.2 } * gap);
+        anchors.push(Anchor { p, h_in: p - dir * handle, h_out: p + dir * handle * 1.7, kind: AnchorKind::Smooth });
+    }
+    anchors.push(Anchor::smooth(kurbo::Point::new(x + 20.0, 0.0), kurbo::Point::new(x + 25.0, -4.0)));
+    kurbo::Affine::scale(zoom) * PathData::single(SubPath::new(anchors, false)).to_bezpath()
+}
+
+/// A thin stroke along smooth anchors that sit close together after a bend follows the curve: its
+/// outline has no point farther than a stroke's width from the curve, and covers the curve. The
+/// lines such a curve is drawn with are short beside the stroke and turn sharply, so offsetting
+/// them drew the stroke's miter joins as spikes.
+#[test]
+fn thin_strokes_follow_smooth_anchors_close_together() {
+    for gap in [0.1, 1.0] {
+        let (path, line) = close_smooth_anchors(gap, 1.0, 1.0);
+        for w in [0.6, 0.9] {
+            let st = StrokeLayer::new(Paint::solid(Color::BLACK), w);
+            let o = raster_stroke_outline(&path, &st, w, 0.25);
+            for el in o.elements() {
+                if let kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) = *el {
+                    let d = from_curve(&path, p);
+                    assert!(d <= w, "gap {gap}, width {w}: outline point {p:?} is {d} from the curve");
+                }
+            }
+            for p in line.iter().step_by(7) {
+                assert!(o.winding(*p) != 0, "gap {gap}, width {w}: the curve at {p:?} is not covered");
+            }
+        }
+    }
+}
+
+/// A thin stroke's outline stays within the stroke's width of its curve where the lines the curve is
+/// drawn with turn sharply, as near a cusp: they meet with a round join, not the stroke's miter.
+/// 200 cubic curves, each about 100 device pixels across.
+#[test]
+fn thin_strokes_meet_round_where_a_curves_lines_turn_sharply() {
+    let mut seed: u64 = 7;
+    let mut r = |lo: f64, hi: f64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        lo + (hi - lo) * ((seed >> 11) as f64 / (1u64 << 53) as f64)
+    };
+    let w = 0.5;
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), w);
+    st.join = LineJoin::Miter;
+    st.miter_limit = 10.0;
+    for _ in 0..200 {
+        let (x, y) = (r(20.0, 980.0), r(20.0, 980.0));
+        let mut q = [kurbo::Point::ZERO; 3];
+        for p in &mut q {
+            *p = kurbo::Point::new((x + r(-30.0, 30.0)) * 1.71, (y + r(-30.0, 30.0)) * 1.71);
+        }
+        let mut path = BezPath::new();
+        path.move_to((x * 1.71, y * 1.71));
+        path.curve_to(q[0], q[1], q[2]);
+        let o = raster_stroke_outline(&path, &st, w, 0.25);
+        for el in o.elements() {
+            if let kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) = *el {
+                let d = from_curve(&path, p);
+                assert!(d <= w, "outline point {p:?} is {d} from the curve {path:?}");
+            }
+        }
+    }
+}
+
+/// A thin stroke along smooth anchors close together, with handles long beside the gaps between
+/// them, covers what the curve's own outline covers: at every point of a grid more than 0.25 pixels
+/// nearer or farther than half the stroke's width from the curve, both outlines agree. The miter
+/// joins drawn where the curve's lines turned sharply covered points well outside the stroke.
+#[test]
+fn thin_strokes_along_long_handles_cover_the_curve_outline() {
+    let tol = 0.25;
+    for (gap, w) in [(1.0, 0.6), (1.0, 0.9), (0.1, 0.6)] {
+        let path = close_smooth_path(gap, 10.0, 4.0);
+        let st = StrokeLayer::new(Paint::solid(Color::BLACK), w);
+        let o = raster_stroke_outline(&path, &st, w, tol);
+        let fine = (tol / 8.0).min(w / 32.0);
+        let mut want = BezPath::new();
+        vectorcraft_geom::flatten(crate::effects::stroke::line_outline(&path, &st, w, fine).iter(), fine, |el| want.push(el));
+        let bb = want.bounding_box().inflate(w, w);
+        for i in 0..90 {
+            for j in 0..90 {
+                let q = kurbo::Point::new(bb.x0 + bb.width() * f64::from(i) / 90.0, bb.y0 + bb.height() * f64::from(j) / 90.0);
+                let d = from_curve(&path, q);
+                if (d - w / 2.0).abs() > 0.25 {
+                    assert_eq!(o.winding(q) != 0, want.winding(q) != 0, "gap {gap}, width {w}: at {q:?}, {d} from the curve");
+                }
+            }
+        }
+    }
+}
+
+/// A corner of one subpath does not change the join where the lines of another subpath's curve
+/// meet at the same point: the first subpath's outline is the same with or without the second.
+#[test]
+fn thin_strokes_take_corners_from_their_own_subpath() {
+    let w = 0.5;
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), w);
+    st.join = LineJoin::Miter;
+    st.miter_limit = 10.0;
+    let mut alone = BezPath::new();
+    alone.move_to((-1.0, 0.0));
+    alone.line_to((0.0, 0.0));
+    alone.curve_to((0.000001, 0.0), (-1.0, 0.5), (-2.0, 1.0));
+    let mut both = alone.clone();
+    both.move_to((-10.0, -10.0));
+    both.line_to((0.0, 0.0));
+    both.line_to((-10.0, 10.0));
+    let one = raster_stroke_outline(&alone, &st, w, 0.25);
+    let two = raster_stroke_outline(&both, &st, w, 0.25);
+    assert_eq!(two.elements().get(..one.elements().len()), Some(one.elements()), "the second subpath changed the first one's outline");
+}
+
 /// Independently integrate coverage in radial/angle bins of an original notched ring. Checking
 /// only the outline geometry misses raster flattening that cancels its two nearby contours.
 #[test]
