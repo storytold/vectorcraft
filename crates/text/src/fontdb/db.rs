@@ -34,6 +34,20 @@ impl FontDb {
         Self::new(catalog)
     }
 
+    /// [`FontDb::with_font_dirs`] whose every scan first calls `hook`, for tests that hold a scan
+    /// part way.
+    #[cfg(test)]
+    pub(crate) fn with_font_dirs_and_scan_hook(font_dirs: Vec<PathBuf>, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        let catalog = Catalog::new(FontEnv { os: Os::None, ..FontEnv::default() }).with_font_service(false);
+        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = font_dirs.into_iter().partition(|p| p.is_dir());
+        let catalog = catalog.with_lister(Arc::new(move || {
+            hook();
+            files.clone()
+        }));
+        catalog.set_app_dirs(folders);
+        Self::new(catalog)
+    }
+
     /// Same scan paths as [`FontDb::global`] (platform lister and font folders), for tests.
     #[cfg(test)]
     pub(crate) fn for_system_scan_test() -> Self {

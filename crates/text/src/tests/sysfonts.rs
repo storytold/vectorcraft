@@ -524,30 +524,36 @@ fn a_background_scan_serves_the_first_lookup() {
 /// for the scan of the installed fonts: a large library would hold the first frame past the
 /// first-frame watchdog, and the app would never show its window (#5483). Once the scan ends, the
 /// list has the installed fonts.
-#[cfg(unix)]
 #[test]
 fn the_menu_family_list_now_does_not_wait_for_the_scan() {
     let dir = font_dir("held-scan");
-    // A named pipe with a font's name: the scan opens it and waits there until something writes.
-    let pipe = dir.join("Held.ttf");
-    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
-    let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs(vec![dir])));
+    // The scan reports that it has started, then waits in its file lister until the calls below
+    // have returned and the sender is dropped. Every later scan proceeds with the sender disconnected.
+    // The gate CI runs has no test timeout, so a list that waited for the scan would hang its shard:
+    // after 120 s the lister lets the scan go on and records it, and the test fails on that record.
+    // A passing run never reaches the bound.
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+    let (started, scanning) = std::sync::mpsc::channel::<()>();
+    let (returned, waiting) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new((started, waiting));
+    let gave_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gave_up_in_scan = gave_up.clone();
+    let hold = move || {
+        if let Ok(held) = held.lock() {
+            let _ = held.0.send(());
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = held.1.recv_timeout(BOUND) {
+                gave_up_in_scan.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    };
+    let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs_and_scan_hook(vec![dir], hold)));
     let generation = db.generation();
     db.scan_in_background();
-    // The scan can't end until the pipe is opened for writing, so a list that waited for it would
-    // hold the installed fonts. This thread lets the scan go on once the calls return, or after 10 s
-    // if they are still waiting, so that such a test fails instead of hanging.
-    let (returned, waiting) = std::sync::mpsc::channel::<()>();
-    let release = pipe.clone();
-    let guard = std::thread::spawn(move || {
-        let _ = waiting.recv_timeout(std::time::Duration::from_secs(10));
-        // The pipe is opened and closed with nothing written.
-        drop(std::fs::OpenOptions::new().write(true).open(&release).unwrap());
-    });
+    scanning.recv_timeout(BOUND).expect("the background scan started");
     let ready = db.installed_fonts_ready();
     let listed = db.menu_family_list_now();
     drop(returned);
-    guard.join().unwrap();
+    assert!(!gave_up.load(std::sync::atomic::Ordering::SeqCst), "the list waited for the held scan");
     assert!(!ready && !has(&listed, FAMILY), "before the scan ends, only the fonts already loaded");
     // Waits for the scan.
     assert!(has(&db.menu_family_list(), FAMILY));
