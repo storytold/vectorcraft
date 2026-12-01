@@ -40,7 +40,18 @@ jobs:
         run: |
           git diff --exit-code 85b5b5c5b048815bca9da64679e2466190976469 HEAD -- . ':(exclude).github/workflows/wayland-docking-qa.yml' ':(exclude).github/qa/wayland-docking*' ':(exclude).github/qa/wayland-pointer.c'
           cargo build --locked -p vectorcraft
-          sha256sum target/debug/vectorcraft
+          mkdir -p "$RUNNER_TEMP/wayland-binary"
+          cp target/debug/vectorcraft "$RUNNER_TEMP/wayland-binary/vectorcraft"
+          (cd "$RUNNER_TEMP/wayland-binary" && sha256sum vectorcraft > SHA256SUMS)
+          git rev-parse HEAD > "$RUNNER_TEMP/wayland-binary/verification-head"
+          echo 85b5b5c5b048815bca9da64679e2466190976469 > "$RUNNER_TEMP/wayland-binary/product-source"
+      - name: Retain the checked candidate build for QA retries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: vectorcraft-wayland-85b5b5c5-binary
+          path: ${{ runner.temp }}/wayland-binary
+          if-no-files-found: error
+          retention-days: 7
       - name: Drag floating panels on native Wayland
         run: dbus-run-session -- bash .github/qa/wayland-docking.sh
       - if: always()

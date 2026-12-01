@@ -38,10 +38,16 @@ with connection, connection.makefile("rwb") as stream:
     if len(matches) != 1 or not matches[0].get("focused") or matches[0].get("shell") != "xdg_shell":
         raise RuntimeError("expected one focused native Wayland xdg_shell window")
     window = matches[0]["rect"]
+    client = matches[0].get("window_rect") or {}
+    if client.get("width", 0) <= 0 or client.get("height", 0) <= 0:
+        raise RuntimeError(f"Sway did not report client geometry: {client}")
     view = call("ui.inspect")
     width, height = view["window"]
+    (out / "sway-tree.json").write_text(json.dumps(tree, indent=2))
+    (out / "inspect.json").write_text(json.dumps(view, indent=2))
     def position(x, y):
-        return (round(window["x"] + x * window["width"] / width), round(window["y"] + y * window["height"] / height))
+        return (round(window["x"] + client["x"] + x * client["width"] / width),
+                round(window["y"] + client["y"] + y * client["height"] / height))
     def has_panel(value, panel):
         if isinstance(value, dict):
             return value.get("panel") == panel or panel in value.get("panels", []) or any(has_panel(v, panel) for v in value.values())
@@ -54,47 +60,92 @@ with connection, connection.makefile("rwb") as stream:
         if len(found) != 1 or found[0].get("native") is not None:
             raise RuntimeError(f"{panel}: expected one embedded float: {found}")
         return found[0]["rect"]
-    def drag(x, y, dx, dy):
+    def seat_snapshot(name):
+        seats = json.loads(subprocess.check_output(["swaymsg", "-rt", "get_seats"]))
+        (out / f"{name}-seats.json").write_text(json.dumps(seats, indent=2))
+        subprocess.run(["grim", "-c", str(out / f"{name}.png")], check=True)
+    def drag(panel, x, y, dx, dy):
         sx, sy = position(x, y)
         ex, ey = position(x + dx, y + dy)
         p = subprocess.Popen([str(Path(os.environ["RUNNER_TEMP"]) / "test-pointer"), str(sx), str(sy), "1600", "1000"], stdin=subprocess.PIPE)
         def send(s):
             p.stdin.write((s + "\n").encode()); p.stdin.flush(); time.sleep(0.1)
         time.sleep(0.3)
+        seat_snapshot(f"{panel}-pointer-before")
         send("P")
+        seat_snapshot(f"{panel}-pressed")
         for n in range(1, 13):
             send(f"M {sx + (ex-sx)*n//12} {sy + (ey-sy)*n//12}")
+        seat_snapshot(f"{panel}-drag-held")
         send("R")
+        seat_snapshot(f"{panel}-released")
         p.stdin.close()
         if p.wait(timeout=10) != 0:
             raise RuntimeError("virtual pointer failed")
-    evidence = {"shell": matches[0]["shell"], "window": window, "panels": {},
+    evidence = {"shell": matches[0]["shell"], "window": window, "client": client, "view_size": [width, height], "panels": {},
                 "scope": "physical pointer move; redock by command, not pointer"}
+    failures = []
     for panel in ("tools", "layers"):
-        call("engine.execute", command="window.panel.float", params={"panel": panel, "x": 400, "y": 180})
-        time.sleep(1)
-        before = floating(panel)
-        # The embedded float has a top resize band followed by its title/grip row.
-        x, y, w, h = before
-        drag(x + w * 0.5, y + 15, 110, 90)
-        time.sleep(1)
-        after = floating(panel)
-        if abs(after[0] - before[0]) < 30 or abs(after[1] - before[1]) < 30:
-            raise RuntimeError(f"{panel} did not move from title/grip: {before} -> {after}")
-        if after[0] < 0 or after[1] < 0 or after[0] + after[2] > width or after[1] + after[3] > height:
-            raise RuntimeError(f"{panel} left the app window: {after}")
-        evidence["panels"][panel] = {"before": before, "after": after}
-        subprocess.run(["grim", str(out / f"{panel}.png")], check=True)
-        # No stable drop target geometry is exposed by this candidate. This verifies the
-        # command redock state; it is not evidence that a pointer drop redocks.
-        call("engine.execute", command="window.panel.dock", params={"panel": panel})
-        time.sleep(0.5)
-        state = call("ui.docking")
-        layout = state["layout"]
-        if any(has_panel(w, panel) for w in layout["floating"]) or not has_panel(layout["root"], panel):
-            raise RuntimeError(f"{panel}: command did not redock into root: {layout}")
-        evidence["panels"][panel]["command_redocked"] = True
-        subprocess.run(["grim", str(out / f"{panel}-redocked.png")], check=True)
-        (out / "docking.json").write_text(json.dumps(evidence, indent=2))
+        try:
+            call("engine.execute", command="window.panel.float", params={"panel": panel, "x": 400, "y": 180})
+            time.sleep(1)
+            before = floating(panel)
+            # Stored layout width is not necessarily the rendered width: a stepped Tools rail
+            # uses its fitted grid size. Record accessible matches before choosing a point.
+            x, y, w, h = before
+            nodes = []
+            for name in ("Tools" if panel == "tools" else "Layers", "Move panel window"):
+                for index in range(8):
+                    try:
+                        node = call("ui.find", name=name, index=index)
+                    except RuntimeError:
+                        break
+                    nodes.append(node)
+            (out / f"{panel}-nodes.json").write_text(json.dumps(nodes, indent=2))
+            # Prefer an accessible move-band rectangle on this float when present; otherwise
+            # use a point near the leading edge, not the centre of its possibly stale width.
+            bands = [n["rect"] for n in nodes if n.get("name") == "Move panel window" and n.get("rect")
+                     and abs(n["rect"][0] - x) < 30 and abs(n["rect"][1] - y) < 40]
+            if bands:
+                bx, by, bw, bh = bands[0]
+                point = (bx + bw / 2, by + bh / 2)
+            else:
+                point = (x + min(20, w / 2), y + 15)
+            evidence["panels"][panel] = {"before": before, "attempt_point": point, "move_bands": bands}
+            (out / "docking.json").write_text(json.dumps(evidence, indent=2))
+            seat_snapshot(f"{panel}-before")
+            drag(panel, *point, 110, 90)
+            time.sleep(1)
+            after = floating(panel)
+            evidence["panels"][panel]["after"] = after
+            (out / "docking.json").write_text(json.dumps(evidence, indent=2))
+            if abs(after[0] - before[0]) < 30 or abs(after[1] - before[1]) < 30:
+                raise RuntimeError(f"{panel} did not move from title/grip: {before} -> {after}")
+            if after[0] < 0 or after[1] < 0 or after[0] + after[2] > width or after[1] + after[3] > height:
+                raise RuntimeError(f"{panel} left the app window: {after}")
+            subprocess.run(["grim", str(out / f"{panel}.png")], check=True)
+            # No stable drop target geometry is exposed by this candidate. This verifies the
+            # command redock state; it is not evidence that a pointer drop redocks.
+            call("engine.execute", command="window.panel.dock", params={"panel": panel})
+            time.sleep(0.5)
+            state = call("ui.docking")
+            layout = state["layout"]
+            if any(has_panel(w, panel) for w in layout["floating"]) or not has_panel(layout["root"], panel):
+                raise RuntimeError(f"{panel}: command did not redock into root: {layout}")
+            evidence["panels"][panel]["command_redocked"] = True
+            subprocess.run(["grim", str(out / f"{panel}-redocked.png")], check=True)
+            (out / "docking.json").write_text(json.dumps(evidence, indent=2))
+        except Exception as error:
+            failures.append(f"{panel}: {error}")
+            evidence["panels"].setdefault(panel, {})["error"] = str(error)
+            (out / "docking.json").write_text(json.dumps(evidence, indent=2))
+            try:
+                seat_snapshot(f"{panel}-failure")
+                call("engine.execute", command="window.panel.dock", params={"panel": panel})
+            except Exception as cleanup_error:
+                failures.append(f"{panel} cleanup: {cleanup_error}")
     (out / "docking.json").write_text(json.dumps(evidence, indent=2))
     print(json.dumps(evidence))
+
+    if failures:
+        raise RuntimeError("; ".join(failures))
