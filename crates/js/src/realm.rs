@@ -210,11 +210,13 @@ impl Realm {
     }
 
     /// A realm whose `Math.random` starts from the seed made of `os`, as if the OS random source
-    /// had returned it.
+    /// had returned it. The realm is made by [`Realm::new`], so its seed comes through the same
+    /// path as any other realm's.
     #[cfg(test)]
     pub(crate) fn with_os_random(os: Result<u64, getrandom::Error>) -> Self {
-        let mut realm = Self::new();
-        realm.interp.random = crate::interp::random_seed_from(os);
+        crate::interp::TEST_OS_RANDOM.with(|c| c.set(Some(os)));
+        let realm = Self::new();
+        crate::interp::TEST_OS_RANDOM.with(|c| c.set(None));
         realm
     }
 

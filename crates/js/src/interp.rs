@@ -544,7 +544,25 @@ fn index_names_bytes(len: usize, per_entry: usize) -> usize {
 /// random source (the browser's crypto on the web), or the standard library's randomly keyed
 /// hasher when that fails; never zero.
 fn random_seed() -> u64 {
-    random_seed_from(getrandom::u64())
+    random_seed_from(os_random())
+}
+
+/// The OS random source.
+#[cfg(not(test))]
+fn os_random() -> Result<u64, getrandom::Error> {
+    getrandom::u64()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the OS random source returns to realms made on this thread, when set.
+    pub(crate) static TEST_OS_RANDOM: std::cell::Cell<Option<Result<u64, getrandom::Error>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The OS random source, or what a test set in [`TEST_OS_RANDOM`].
+#[cfg(test)]
+fn os_random() -> Result<u64, getrandom::Error> {
+    TEST_OS_RANDOM.with(std::cell::Cell::get).unwrap_or_else(getrandom::u64)
 }
 
 /// [`random_seed`] from what the OS random source returned.
