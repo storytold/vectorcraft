@@ -3215,8 +3215,9 @@ through `$`:
   `null`, `embedded` is `true` and takes only `true`, and `status` is `RasterLinkState.NODATA`. `transparent` is true
   for an image with an alpha channel or a transparent palette entry. `matrix` is a record of `mValueA` to `mValueTY`
   that maps the image's pixels, row 0 at the top, to script coordinates, and a distorted image has none. Assigning
-  `matrix` runs `object.transform`; a value that is not finite, a matrix with no area and one that puts a corner of
-  the image outside the canvas throw an error with nothing changed. `boundingBox` is the pixel rectangle at one point
+  `matrix` runs `object.transform`, except that a matrix equal to the one `matrix` reads runs no command; a value
+  that is not finite, a matrix with no area, one that puts a corner of the image outside the canvas and one that a
+  nearly singular image cannot reach exactly throw an error with nothing changed. `boundingBox` is the pixel rectangle at one point
   a pixel. `removeAll()` refuses images as `pageItems.removeAll()` refuses objects, and so throws `cannot delete
   objects on a locked artboard` and deletes nothing when an image is on one. Assigning `file` or `matrix` checks the
   item before the value, so a stale item throws `Stale page item` whatever the value. Assigning `matrix` to an `add()`

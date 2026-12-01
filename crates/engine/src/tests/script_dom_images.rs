@@ -369,6 +369,55 @@ fn image_matrix_assignment_transforms_the_image() {
 }
 
 #[test]
+fn a_tiny_matrix_change_still_transforms_the_image() {
+    let base = folder("matrix-tiny");
+    let g = base.join("main/g.png");
+    std::fs::write(&g, gray_png(10, 20)).unwrap();
+    let mut s = session();
+    let id = place(&mut s, &g, false);
+    let before = undo_steps(&s);
+    let tx = |s: &Session| match &s.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Image(im) => im.xf.as_coeffs()[4],
+        _ => panic!("not an image"),
+    };
+    let old = tx(&s);
+    log(&mut s, &base, "var r = app.activeDocument.rasterItems[0], m = r.matrix; m.mValueTX = m.mValueTX + 5e-10; r.matrix = m;");
+    assert_eq!(undo_steps(&s), before + 1);
+    assert!(tx(&s) != old, "the image did not move");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_stale_placed_item_is_not_a_relative_object() {
+    let base = folder("stale-relative");
+    let a = base.join("main/a.png");
+    std::fs::write(&a, gray_png(4, 4)).unwrap();
+    let mut s = session();
+    place(&mut s, &a, true);
+    place(&mut s, &a, true);
+    place(&mut s, &a, true);
+    let out = log(
+        &mut s,
+        &base,
+        &format!(
+            "var d = app.activeDocument, p = d.placedItems[0], q = d.placedItems[1], r = d.placedItems[2], m = [];\
+             r.move(q, ElementPlacement.PLACEBEFORE); m.push('live');\
+             var n = d.placedItems.add(); n.file = new File('{}'); r.move(n, ElementPlacement.PLACEAFTER); m.push('added');\
+             p.embed();\
+             try {{ r.move(p, ElementPlacement.PLACEBEFORE); }} catch (e) {{ m.push(e.message); }}\
+             try {{ r.duplicate(p, ElementPlacement.PLACEAFTER); }} catch (e) {{ m.push(e.message); }}\
+             n.embed();\
+             try {{ r.move(n, ElementPlacement.PLACEBEFORE); }} catch (e) {{ m.push(e.message); }}\
+             try {{ r.duplicate(n, ElementPlacement.PLACEAFTER); }} catch (e) {{ m.push(e.message); }}\
+             vc.log(m);",
+            js_path(&a)
+        ),
+    );
+    assert_eq!(out, vec![json!(["live", "added", "Stale page item", "Stale page item", "Stale page item", "Stale page item"])]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn image_matrix_refuses_bad_values_without_changing_the_image() {
     let base = folder("matrix-bad");
     let g = base.join("main/g.png");
@@ -489,16 +538,19 @@ fn stale_and_foreign_placed_items_are_refused() {
     std::fs::write(&a, gray_png(4, 4)).unwrap();
     let mut s = session();
     let id = place(&mut s, &a, true);
+    place(&mut s, &a, false);
     let out = log(
         &mut s,
         &base,
         "var p = app.activeDocument.placedItems[0], m = []; p.remove();\
          try { p.relink(null); } catch (e) { m.push(e.message); }\
-         try { app.activeDocument.placedItems.add().file; RasterItem.prototype.embedded.call(1); } catch (e) { m.push(e.name); }\
+         var g = Object.getOwnPropertyDescriptor(RasterItem.prototype, 'embedded').get;\
+         try { g.call(1); } catch (e) { m.push(e.name); }\
+         m.push(g.call(app.activeDocument.rasterItems[0]));\
          try { PlacedItem.prototype.embed.call(app.activeDocument); } catch (e) { m.push(e.message); }\
          vc.log(m);",
     );
-    assert_eq!(out, vec![json!(["Stale page item", "TypeError", "this is not a PlacedItem"])]);
+    assert_eq!(out, vec![json!(["Stale page item", "TypeError", true, "this is not a PlacedItem"])]);
     assert!(s.active().unwrap().doc.node(id).is_none());
     let _ = std::fs::remove_dir_all(base);
 }

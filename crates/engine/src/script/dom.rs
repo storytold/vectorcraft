@@ -2635,6 +2635,7 @@ fn destination(h: &Host, item: Item, target: &Data, how: &Data) -> std::result::
     let how = placement_of(how)?;
     let beside = matches!(how, Placement::Above | Placement::Below);
     let pending = images::pending_as_item(h, target)?.map(|p| p.to_vec());
+    let is_pending = pending.is_some();
     let handle = pending.or_else(|| handle_of(target, "PageItem")).or_else(|| handle_of(target, "Layer"));
     let Some(handle) = handle.filter(|parts| parts.len() == 5) else {
         if handle_of(target, "Document").is_some() {
@@ -2642,7 +2643,14 @@ fn destination(h: &Host, item: Item, target: &Data, how: &Data) -> std::result::
         }
         return Err(HostError::Type("the relative object must be a page item or a layer".into()));
     };
-    let (doc, target) = node_of(h, &handle).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+    let (doc, target) = if is_pending || handle_of(target, "PageItem").is_some() {
+        // A page item, an `add()` result included, must still be of its class: an embedded
+        // `PlacedItem`'s old object is stale.
+        let it = item_of(h, target)?;
+        (it.doc, it.id)
+    } else {
+        node_of(h, &handle).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?
+    };
     if doc.uid != item.doc.uid {
         return Err(HostError::Error(CROSS_DOCUMENT.into()));
     }
