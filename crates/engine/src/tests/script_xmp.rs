@@ -729,7 +729,9 @@ fn a_temporary_file_starts_private() {
 }
 
 /// A replaced sidecar that had no access ACL takes none from its folder's default ACL, whose named
-/// users the sidecar's group bits would let in. (Skipped where `setfacl` or ACLs are missing.)
+/// users the sidecar's group bits would let in. The default ACL is set through its extended
+/// attribute, so the test runs where the `acl` tools are not installed. (Skipped on a file system
+/// without ACLs.)
 #[cfg(target_os = "linux")]
 #[test]
 fn a_replaced_sidecar_takes_no_inherited_acl() {
@@ -741,11 +743,28 @@ fn a_replaced_sidecar_takes_no_inherited_acl() {
         &format!("var p = Folder.userData.fsName + '/a.xmp'; var f = new File(p); f.open('w'); f.write({PACKET:?}); f.close(); vc.log(p);"),
     );
     let path = PathBuf::from(log[0].as_str().unwrap());
-    let set = std::process::Command::new("setfacl").args(["-d", "-m", "u:nobody:rw"]).arg(path.parent().unwrap()).status();
-    if !set.is_ok_and(|s| s.success()) {
-        let _ = std::fs::remove_dir_all(base);
-        return;
+    let parent = path.parent().unwrap();
+    // `u::rw-,u:nobody:rw-,g::r--,m::rw-,o::r--` as the kernel's attribute: version 2, then tag,
+    // permissions and id per entry.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in [(0x01u16, 6u16, u32::MAX), (0x02, 6, 65534), (0x04, 4, u32::MAX), (0x10, 6, u32::MAX), (0x20, 4, u32::MAX)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
     }
+    match rustix::fs::setxattr(parent, "system.posix_acl_default", &acl, rustix::fs::XattrFlags::empty()) {
+        Ok(()) => {}
+        Err(e) if e == rustix::io::Errno::NOTSUP => {
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
+        Err(e) => panic!("setting the default ACL: {e}"),
+    }
+    let mut buf = vec![0u8; 4096];
+    let probe = parent.join("probe");
+    std::fs::write(&probe, b"").unwrap();
+    assert!(rustix::fs::getxattr(&probe, "system.posix_acl_access", &mut buf[..]).is_ok(), "a new file takes the default ACL");
+    std::fs::remove_file(&probe).unwrap();
     logged(
         &mut s,
         &base,
@@ -753,9 +772,11 @@ fn a_replaced_sidecar_takes_no_inherited_acl() {
          var m = x.getXMP(); m.setProperty(XMPConst.NS_DC, 'format', 'changed'); x.putXMP(m); x.closeFile();",
     );
     assert!(std::fs::read_to_string(&path).unwrap().contains("<dc:format>changed</dc:format>"));
-    let acl = std::process::Command::new("getfacl").args(["--omit-header", "--absolute-names"]).arg(&path).output().unwrap();
-    let acl = String::from_utf8_lossy(&acl.stdout);
-    assert!(!acl.contains("nobody"), "the replacement takes no ACL entry the sidecar lacked: {acl}");
+    assert_eq!(
+        rustix::fs::getxattr(&path, "system.posix_acl_access", &mut buf[..]),
+        Err(rustix::io::Errno::NODATA),
+        "the replacement takes no ACL entry the sidecar lacked"
+    );
     let _ = std::fs::remove_dir_all(base);
 }
 

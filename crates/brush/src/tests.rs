@@ -894,7 +894,7 @@ fn trimmed_bristle_strands_read_pressure_where_they_begin() {
         }
         let (_, neutral_width) = start(neutral);
         let expected = 0.5 + x / 80.0;
-        assert!(width / neutral_width > expected - 0.08, "strand at {x}: {width} vs {neutral_width}, expected ratio {expected}");
+        assert!((width / neutral_width - expected).abs() < 0.02, "strand at {x}: {width} vs {neutral_width}, expected ratio {expected}");
         checked = true;
     }
     assert!(checked, "at least one strand begins past the pressure ramp's first eighth");
@@ -1967,7 +1967,8 @@ fn pressure_varies_angle_and_roundness() {
         let b = Brush { name: "r".into(), kind: BrushKind::Calligraphic(vertical.clone()) };
         bounds(&stroke_pieces(&Document::new(1.0, 1.0), &b, &line(0.0, 0.0, 0.0, 100.0), &pressed(vec![(0.0, p), (1.0, p)]))).width()
     };
-    assert!(near(wide(0.0), 0.1, 0.05), "{}", wide(0.0));
+    // Roundness 1% of the 10 pt size.
+    assert!(near(wide(0.0), 0.1, 1e-6), "{}", wide(0.0));
     assert!(near(wide(1.0), 10.0, 0.05), "{}", wide(1.0));
     // The angle turns on past 180°: 170 + 40 is 210°, the nib at 30° (not stopped at 180°).
     let turned = Calligraphic { angle: 170.0, roundness: 10.0, variation: [40.0, 0.0, 0.0], ..c([Pressure, Fixed, Fixed]) };

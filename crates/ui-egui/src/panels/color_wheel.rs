@@ -334,9 +334,11 @@ fn deserialize_category<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Catego
 }
 
 /// A pinned background as saved (`{model, …}`) or as `ui.colorWheel` takes it (any color the
-/// paint commands take); anything else reads as no pin.
+/// paint commands take); anything else, a color with a component too large to store included,
+/// reads as no pin.
 fn background_value(v: &Value) -> Option<Color> {
-    serde_json::from_value(v.clone()).ok().or_else(|| vectorcraft_engine::cmd::color_value(v))
+    let saved = serde_json::from_value(v.clone()).ok().filter(vectorcraft_engine::cmd::color_is_finite);
+    saved.or_else(|| vectorcraft_engine::cmd::color_value(v))
 }
 
 fn deserialize_background<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Color>, D::Error> {

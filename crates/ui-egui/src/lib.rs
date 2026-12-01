@@ -373,13 +373,22 @@ pub struct VectorcraftApp {
 
 impl VectorcraftApp {
     /// Whether a layer that takes the keys (a modal dialog, a popup) showed in the last pass, or a
-    /// modal dialog opened since: a command or a canvas gesture waits while one does. A modeless
-    /// dialog blocks nothing, and the job progress window does not count (its layer has the
-    /// progress role). False before the app has a context.
+    /// modal dialog opened since: a command or a canvas gesture waits while one does. This includes
+    /// job progress, which is a modal layer.
     pub(crate) fn any_dialog_open(&self) -> bool {
+        self.dialog_open(OpenFilter::Modal)
+    }
+
+    /// Whether a question or popup is open. Applying a job's result can close its progress window.
+    pub(crate) fn asking_dialog_open(&self) -> bool {
+        self.dialog_open(OpenFilter::Asks)
+    }
+
+    /// Whether a layer matching the filter, a popup or a pending app modal is open.
+    fn dialog_open(&self, filter: OpenFilter) -> bool {
         // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
         let popup = |ctx: &egui::Context| overlay::top(ctx).and_then(|id| overlay::entry(ctx, id)).is_some_and(|e| e.rank == overlay::Rank::Popup);
-        self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, OpenFilter::Modal) || popup(ctx))
+        self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, filter) || popup(ctx))
             || self.dialogs().is_some_and(|d| d.with(|h| h.shows_modal()))
     }
 
