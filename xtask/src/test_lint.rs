@@ -1353,16 +1353,45 @@ fn census(v: &View, helpers: &HashSet<String>) -> Vec<Hit> {
         }
     }
     for a in v.asserts.iter().filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str())) {
-        let cond = v.first_arg(a);
-        let Some(i) = cond.find(".all(") else { continue };
-        let receiver = cond[..i].trim_end_matches(".iter()").trim_end_matches(".into_iter()");
-        let rest = &cond[i + ".all(".len()..];
-        let pred = &rest[..arg_end(rest)];
-        if whole_table(receiver) && weak_predicate(pred) {
+        if census_condition(&v.first_arg(a), 0) == (true, true) {
             return vec![v.whole(Rule::Census, "checks .all(…) over every entry of a table for presence only".into())];
         }
     }
     vec![]
+}
+
+/// For a (whitespace-free) assertion condition: whether it holds on presence checks alone, and
+/// whether one of those is a [`weak_table_all`]. Operands joined by `&&` all have to be weak, while
+/// one weak side of an `||` is enough, since the assertion passes on that side alone. Conditions
+/// nested deeper than 64 operators are not judged.
+fn census_condition(cond: &str, depth: usize) -> (bool, bool) {
+    if depth > 64 || !cond.contains(".all(") {
+        return (false, false);
+    }
+    if cond.starts_with('(') && matching(cond.as_bytes(), 0) == Some(cond.len() - 1) {
+        return census_condition(&cond[1..cond.len() - 1], depth + 1);
+    }
+    let or = top_level_at(cond, "||").first().copied();
+    if let Some(at) = or.or_else(|| top_level_at(cond, "&&").first().copied()) {
+        let side = |s: &str| if s.contains(".all(") { census_condition(s, depth + 1) } else { (weak_predicate(s), false) };
+        let (l, r) = (side(&cond[..at]), side(&cond[at + 2..]));
+        return if or.is_some() {
+            if l == (true, true) || r == (true, true) { (true, true) } else { (l.0 || r.0, false) }
+        } else {
+            (l.0 && r.0, l.1 || r.1)
+        };
+    }
+    let table = weak_table_all(cond);
+    (table || weak_predicate(cond), table)
+}
+
+/// Whether a (whitespace-free) operand is exactly `TABLE.iter().all(…)` with a presence-only predicate.
+fn weak_table_all(op: &str) -> bool {
+    let Some(&i) = top_level_at(op, ".all(").last() else { return false };
+    let receiver = op[..i].trim_end_matches(".iter()").trim_end_matches(".into_iter()");
+    let rest = &op[i + ".all(".len()..];
+    let end = arg_end(rest);
+    rest[end..] == *")" && whole_table(receiver) && weak_predicate(&rest[..end])
 }
 
 /// The `{` that opens a `for` loop's body: the first one outside brackets after `from`.
@@ -1387,8 +1416,31 @@ const TABLE_CALLS: &[&str] = &["all", "catalog", "registry", "presets", "swatche
 fn whole_table(src: &str) -> bool {
     let src = src.trim_start_matches('&');
     let head: &str = src.split(['.', '(', '[']).next().unwrap_or("");
-    let restricted = [".take(", ".skip(", ".filter(", ".step_by(", ".nth(", ".first(", ".last(", ".rev().take(", "["];
-    if restricted.iter().any(|r| src[head.len()..].contains(r)) {
+    let restricted = [
+        ".take(",
+        ".skip(",
+        ".filter(",
+        ".filter_map(",
+        ".take_while(",
+        ".skip_while(",
+        ".map_while(",
+        ".step_by(",
+        ".nth(",
+        ".first(",
+        ".last(",
+        ".rev().take(",
+        "[",
+    ];
+    let chain = &src[head.len()..];
+    // A `zip` stops at its shorter side and a `flat_map` yields what its closure's iterator yields,
+    // so a restricted iterator inside either bounds the loop too.
+    let bounded_inside = [".zip(", ".flat_map("].iter().any(|adapter| {
+        top_level_at(chain, adapter).into_iter().any(|at| {
+            let open = at + adapter.len() - 1;
+            matching(chain.as_bytes(), open).is_none_or(|close| restricted.iter().any(|r| chain[open + 1..close].contains(r)))
+        })
+    });
+    if bounded_inside || restricted.iter().any(|r| top_level_contains(chain, r)) {
         return false;
     }
     let last = head.rsplit("::").next().unwrap_or("");
@@ -1401,6 +1453,30 @@ fn whole_table(src: &str) -> bool {
     let named = src[head.len()..].starts_with("()")
         && TABLE_CALLS.iter().any(|n| last == *n || last.ends_with(&format!("_{n}")) || last.starts_with(&format!("{n}_")));
     screaming || type_table || named
+}
+
+/// Whether `pat` starts at a position of `s` outside every bracket, so an adapter inside a closure
+/// does not count as one on the outer iterator chain.
+fn top_level_contains(s: &str, pat: &str) -> bool {
+    !top_level_at(s, pat).is_empty()
+}
+
+/// The byte offsets where `pat` starts in `s` outside every bracket.
+fn top_level_at(s: &str, pat: &str) -> Vec<usize> {
+    let (s, pat) = (s.as_bytes(), pat.as_bytes());
+    let mut depth = 0i32;
+    let mut found = vec![];
+    for (i, c) in s.iter().enumerate() {
+        if depth == 0 && s[i..].starts_with(pat) {
+            found.push(i);
+        }
+        depth += match c {
+            b'(' | b'[' | b'{' => 1,
+            b')' | b']' | b'}' => -1,
+            _ => 0,
+        };
+    }
+    found
 }
 
 /// Predicates and comparisons that every entry passes by construction.
@@ -1435,6 +1511,7 @@ fn weak_predicate(pred: &str) -> bool {
 fn weak_census_check(name: &str, args: &[String], var: &str) -> bool {
     match guard_arg_count(name) {
         1 => args.first().is_some_and(|a| weak_predicate(a)),
+        2 if name.ends_with("_ne") => false,
         2 => match args {
             [a, b, ..] => (round_trip_call(a) && is_entry(b, var)) || (round_trip_call(b) && is_entry(a, var)),
             _ => false,
@@ -1443,9 +1520,43 @@ fn weak_census_check(name: &str, args: &[String], var: &str) -> bool {
     }
 }
 
-/// Whether a (whitespace-free) operand calls one of [`ROUND_TRIP`] by its whole name.
+/// Whether a (whitespace-free) operand is the result of one of [`ROUND_TRIP`], called by its whole
+/// name and followed only by unwrapping (`.unwrap()`, `.ok()`, `.expect(…)`, `?` and the like), so
+/// the operand is the parsed or looked-up entry itself and not a value derived from it.
 fn round_trip_call(op: &str) -> bool {
-    ROUND_TRIP.iter().any(|r| op.match_indices(&format!("{r}(")).any(|(at, _)| !op.as_bytes()[..at].last().copied().is_some_and(is_ident)))
+    let mut op = op.trim_start_matches(['&', '*']);
+    loop {
+        let wraps = |w: &&str| op.starts_with(*w) && matching(op.as_bytes(), w.len() - 1) == Some(op.len() - 1);
+        let inner = ["Some(", "Ok(", "("].iter().find(|w| wraps(w)).map(|w| &op[w.len()..op.len() - 1]);
+        match inner {
+            Some(inner) => op = inner.trim_start_matches(['&', '*']),
+            None => break,
+        }
+    }
+    ROUND_TRIP.iter().any(|r| {
+        op.match_indices(&format!("{r}(")).any(|(at, _)| {
+            let open = at + r.len();
+            !op.as_bytes()[..at].last().copied().is_some_and(is_ident)
+                && matching(op.as_bytes(), open).is_some_and(|close| only_unwraps(&op[close + 1..]))
+        })
+    })
+}
+
+/// Whether a (whitespace-free) call suffix only unwraps or copies the call's result.
+fn only_unwraps(mut rest: &str) -> bool {
+    const UNWRAPS: &[&str] = &[".unwrap()", ".ok()", ".copied()", ".cloned()", ".clone()", ".as_ref()", ".as_deref()", "?"];
+    loop {
+        let next = match UNWRAPS.iter().find_map(|s| rest.strip_prefix(s)) {
+            Some(r) => Some(r),
+            None if rest.starts_with(".expect(") => matching(rest.as_bytes(), ".expect".len()).map(|close| &rest[close + 1..]),
+            None => None,
+        };
+        match next {
+            _ if rest.is_empty() => break true,
+            Some(r) => rest = r,
+            None => break false,
+        }
+    }
 }
 
 /// Whether an operand is the loop entry itself: `x`, `*x`, `&x`, `Some(x)`, `Ok(x)` or `x.clone()`.
@@ -2786,6 +2897,41 @@ mod tests {
         assert_eq!(census(local), [], "a local collection is not a table");
         let allowed = "// test-lint: allow census every command needs a menu path\n#[test]\nfn t() {\n    for c in COMMANDS {\n        assert!(menu(c).is_some());\n    }\n}\n";
         assert_eq!(census(allowed), []);
+        for ne in ["assert_ne!(Kind::from_id(k.id()), Some(k))", "debug_assert_ne!(lookup(k), k)", "prop_assert_ne!(Kind::parse(k.name()), Ok(k))"] {
+            let rejects = format!("#[test]\nfn t() {{\n    for k in Kind::ALL {{\n        {ne};\n    }}\n}}\n");
+            assert_eq!(census(&rejects), [], "an inequality is not a round trip: {ne}");
+        }
+        let borrowed = "#[test]\nfn t() {\n    for k in &Kind::ALL {\n        assert_eq!(Kind::from_id(k.id()).as_ref(), Some(k));\n    }\n}\n";
+        assert_eq!(census(borrowed), [(2, "census")]);
+        let both_all = "#[test]\nfn t() {\n    assert!(COLORS.iter().all(|c| c.is_some()) && LABELS.iter().all(|s| !s.is_empty()));\n}\n";
+        assert_eq!(census(both_all), [(2, "census")]);
+        let either = "#[test]\nfn t() {\n    assert!(COLORS.iter().all(|c| c.is_some()) || actual == expected);\n}\n";
+        assert_eq!(census(either), [(2, "census")], "an || lets the presence branch pass alone");
+        let long = format!(
+            "#[test]\nfn t() {{\n    assert!(COLORS.iter().all(|c| c.is_some()){});\n}}\n",
+            "&&COLORS.iter().all(|c|c.is_some())".repeat(200)
+        );
+        assert_eq!(census(&long), [], "a chain deeper than the limit is not judged");
+        let inner = "#[test]\nfn t() {\n    for a in COLORS.iter().map(|c| c.aliases.iter().filter_map(|a| a.id()).next()) {\n        assert!(a.is_some());\n    }\n}\n";
+        assert_eq!(census(inner), [(2, "census")]);
+        let accented = "#[test]\nfn t() {\n    for c in COLORS.iter().clonés() {\n        assert!(c.is_some());\n    }\n}\n";
+        assert_eq!(census(accented), [(2, "census")], "a non-ASCII method name is read without panicking");
+        let zipped = "#[test]\nfn t() {\n    for (c, l) in COLORS.iter().zip(labels.iter().take(2)) {\n        assert!(c.is_some());\n    }\n}\n";
+        assert_eq!(census(zipped), [], "a bounded iterator zipped in bounds the loop");
+        let flat = "#[test]\nfn t() {\n    for e in GROUPS.iter().flat_map(|g| g.es.iter().take(1)) {\n        assert!(e.is_some());\n    }\n}\n";
+        assert_eq!(census(flat), [], "a bounded iterator returned by flat_map bounds the loop");
+        let nested = "#[test]\nfn t() {\n    assert!(COLORS.iter().map(|c| c.parts.iter().all(|p| p.ok)).all(|c| c.is_some()));\n}\n";
+        assert_eq!(census(nested), [(2, "census")]);
+        let wrapped = "#[test]\nfn t() {\n    for k in Kind::ALL {\n        assert_eq!(Some(Kind::parse(k.name()).unwrap()), Some(k));\n    }\n}\n";
+        assert_eq!(census(wrapped), [(2, "census")]);
+        let derived = "#[test]\nfn t() {\n    for n in COUNTS {\n        assert_eq!(parse(&src(n)).unwrap().children.len(), n);\n    }\n}\n";
+        assert_eq!(census(derived), [], "a value derived from the parsed entry is a real check");
+        let unwrapped = "#[test]\nfn t() {\n    for k in Kind::ALL {\n        assert_eq!(Kind::parse(k.name()).unwrap(), k);\n    }\n}\n";
+        assert_eq!(census(unwrapped), [(2, "census")]);
+        let all_joined = "#[test]\nfn t() {\n    assert!(COLORS.iter().all(|c| c.is_some()) && actual == expected);\n}\n";
+        assert_eq!(census(all_joined), [], "an .all(…) presence check joined to a real check");
+        let subsets = "#[test]\nfn t() {\n    for c in COLORS.iter().filter_map(|c| c.alt) {\n        assert!(c.is_some());\n    }\n    for c in COLORS.iter().take_while(|c| c.light) {\n        assert!(c.is_some());\n    }\n    for c in COLORS.iter().skip_while(|c| c.light) {\n        assert!(c.is_some());\n    }\n    for c in COLORS.iter().map_while(|c| c.alt) {\n        assert!(c.is_some());\n    }\n}\n";
+        assert_eq!(census(subsets), [], "subset adapters pick a few entries");
     }
 
     #[test]
