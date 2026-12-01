@@ -195,15 +195,24 @@ fn the_same_file_and_passwords_get_fresh_keys_each_time() {
 fn the_file_key_is_seeded_from_the_os_random_source() {
     // The OS bytes, the time and the file are the whole seed: equal inputs give equal streams, so
     // no other source (such as `RandomState`, whose keys are fixed on the web) is mixed in, and
-    // other OS bytes alone give another stream.
-    use crate::encrypt::Entropy;
-    let file: &[&[u8]] = &[b"%PDF-2.0 same file"];
-    let stream = |os: [u8; 32]| match Entropy::seeded(Ok(os), 1_700_000_000, file) {
-        Ok(mut e) => e.bytes::<48>(),
+    // other OS bytes alone give another stream. The exports set what the OS and the clock return.
+    use crate::encrypt::TEST_SEED_SOURCES;
+    let mut opts = PdfOptions::default();
+    opts.settings.compatibility = Compatibility::Pdf20;
+    let plain = export(&doc(), &opts).unwrap();
+    opts.settings.security = security("pw", "own");
+    let protect_with = |os: Result<[u8; 32], getrandom::Error>| {
+        TEST_SEED_SOURCES.with(|c| c.set(Some((os, 1_700_000_000))));
+        let out = protect(plain.clone(), &opts.settings);
+        TEST_SEED_SOURCES.with(|c| c.set(None));
+        out
+    };
+    let dict = |os: [u8; 32]| match protect_with(Ok(os)) {
+        Ok(bytes) => encrypt_dict(&bytes),
         Err(e) => panic!("{e:?}"),
     };
-    assert_eq!(stream([7; 32]), stream([7; 32]));
-    assert_ne!(stream([7; 32]), stream([8; 32]));
+    assert_eq!(dict([7; 32]), dict([7; 32]));
+    assert_ne!(dict([7; 32]), dict([8; 32]));
     // A failed OS read is an error, not a weaker seed.
-    assert!(Entropy::seeded(Err(getrandom::Error::UNSUPPORTED), 1_700_000_000, file).is_err());
+    assert!(protect_with(Err(getrandom::Error::UNSUPPORTED)).is_err());
 }

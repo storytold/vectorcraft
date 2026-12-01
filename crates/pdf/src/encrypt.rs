@@ -163,22 +163,50 @@ fn hash6(password: &[u8], salt: &[u8], udata: &[u8]) -> Result<[u8; 32], PdfErro
 }
 
 /// Unpredictable bytes: SHA-256 of a seed and a counter.
-pub(crate) struct Entropy {
+struct Entropy {
     seed: [u8; 32],
     counter: u64,
+}
+
+/// What the OS random source returned, and the time.
+type SeedSources = (Result<[u8; 32], getrandom::Error>, i64);
+
+#[cfg(test)]
+thread_local! {
+    /// What the OS random source and the clock return to [`Entropy::new`] on this thread, when set.
+    pub(crate) static TEST_SEED_SOURCES: std::cell::Cell<Option<SeedSources>> = const { std::cell::Cell::new(None) };
+}
+
+/// 32 bytes from the OS random source, and the time.
+fn seed_sources() -> SeedSources {
+    test_seed_sources().unwrap_or_else(|| {
+        let mut os = [0u8; 32];
+        let os = getrandom::fill(&mut os).map(|()| os);
+        (os, vectorcraft_doc::metadata::now_unix().unwrap_or_default())
+    })
+}
+
+/// What a test set in `TEST_SEED_SOURCES`.
+#[cfg(test)]
+fn test_seed_sources() -> Option<SeedSources> {
+    TEST_SEED_SOURCES.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn test_seed_sources() -> Option<SeedSources> {
+    None
 }
 
 impl Entropy {
     /// Seeded from the OS random source, with the time and `material` mixed in.
     fn new(material: &[&[u8]]) -> Result<Self, PdfError> {
-        let mut os = [0u8; 32];
-        let os = getrandom::fill(&mut os).map(|()| os);
-        Self::seeded(os, vectorcraft_doc::metadata::now_unix().unwrap_or_default(), material)
+        let (os, now) = seed_sources();
+        Self::seeded(os, now, material)
     }
 
     /// [`Entropy::new`] from what the OS random source returned and the time. Nothing else goes
     /// into the seed, and a failed OS read is an error.
-    pub(crate) fn seeded(os: Result<[u8; 32], getrandom::Error>, now: i64, material: &[&[u8]]) -> Result<Self, PdfError> {
+    fn seeded(os: Result<[u8; 32], getrandom::Error>, now: i64, material: &[&[u8]]) -> Result<Self, PdfError> {
         let os = os.map_err(|e| failed(&format!("no random numbers ({e})")))?;
         let mut h = Sha256::new();
         h.update(os);
@@ -190,7 +218,7 @@ impl Entropy {
         Ok(Self { seed: h.finalize().into(), counter: 0 })
     }
 
-    pub(crate) fn bytes<const N: usize>(&mut self) -> [u8; N] {
+    fn bytes<const N: usize>(&mut self) -> [u8; N] {
         let mut out = [0u8; N];
         for chunk in out.chunks_mut(32) {
             self.counter += 1;
