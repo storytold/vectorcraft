@@ -8573,7 +8573,6 @@ version = "0.25.1"
 dependencies = [
  "craft-affinity",
  "craft-image-codecs",
- "crc32fast",
  "proptest",
  "vectorcraft-affinity",
 ]
