@@ -2465,8 +2465,11 @@ fn review_598046_pan_final_up_then_handle(expected: Option<((Point, f64, f64), P
     let hover = up + vec2(17.0, 13.0);
     let expected_graphics = {
         // The separate-frame camera supplies the real final coordinate mapping for both variants.
-        let xf = vectorcraft_ui_egui::state::View { center: camera.0, zoom: camera.1, rotation: camera.2, ..*s.app.view().unwrap() }
-            .canvas(s.ctx.zoom_factor(), s.rect());
+        let mut expected_view = *s.app.view().unwrap();
+        expected_view.center = camera.0;
+        expected_view.zoom = camera.1;
+        expected_view.rotation = camera.2;
+        let xf = expected_view.canvas(s.ctx.zoom_factor(), s.rect());
         let doc = &s.app.session.active().unwrap().doc;
         let node = doc.node(s.rectangle).unwrap();
         let frame = vectorcraft_effects::graphic_frame_at(Some(doc), node, None, 0).unwrap();

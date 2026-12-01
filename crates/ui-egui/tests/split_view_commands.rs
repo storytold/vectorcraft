@@ -67,10 +67,8 @@ fn split_view_defaults_legacy_state_and_saved_camera_remain_off() {
     let old: View = serde_json::from_value(old_wire).unwrap();
     assert_eq!(old.split, SplitView::default());
     assert_eq!(serde_json::from_value::<SplitView>(json!({})).unwrap(), SplitView::default());
-    let configured = View {
-        split: SplitView { enabled: true, orientation: SplitOrientation::Horizontal, fraction: 0.25, comparison: SplitMode::PixelPreview },
-        ..view
-    };
+    let mut configured = view;
+    configured.split = SplitView { enabled: true, orientation: SplitOrientation::Horizontal, fraction: 0.25, comparison: SplitMode::PixelPreview };
     let wire = serde_json::to_value(configured).unwrap();
     assert_eq!(wire["split"]["orientation"], "horizontal");
     assert_eq!(wire["split"]["comparison"], "pixelPreview");
