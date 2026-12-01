@@ -49,6 +49,9 @@
 //!   `No active document`.
 //! - Assigning `Document.selection` takes one object, a list of them, `null` or `[]`; every object
 //!   must be one of that document's that can be selected, or nothing changes. `undefined` throws.
+//! - `app.selectTool(name)` takes a tool's id, its label, or a name of the list cited at
+//!   [`TOOL_NAME_PREFIX`], and the tool becomes the current tool when the run ends without an
+//!   error. A run that fails leaves the tool as it was.
 //! - `controlBounds` is the visible bounds, widened to take in the direction points of every path
 //!   in the object.
 //! - `Document.views` holds the document's drawn windows ([`crate::Session::window_views`]),
@@ -94,6 +97,7 @@ use vectorcraft_js::{
 use super::{HISTORY_LOST, Host, Link, Savepoint, command, command_value, current, data_size};
 use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 
+mod save_open;
 mod tags;
 mod text;
 mod variables;
@@ -172,7 +176,8 @@ const ARTBOARD_COORDS: &str = "CoordinateSystem.ARTBOARDCOORDINATESYSTEM";
 /// written yet, how many times each path's points went stale and each path as the run last saw its
 /// points, whether a call's own savepoint ([`atomically`]) is open, the settings of each
 /// `DocumentPreset` the run made, with the size of the values they hold now and the most they may
-/// hold (the run's heap), and the `Variable` and `Dataset` objects it gave out.
+/// hold (the run's heap), the `Variable` and `Dataset` objects it gave out, and the tool
+/// `app.selectTool` chose last.
 #[derive(Default)]
 pub(super) struct State {
     coords: Cell<Coords>,
@@ -202,11 +207,14 @@ pub(super) struct State {
     editing: Cell<Option<Item>>,
     locked: RefCell<Vec<LockedList>>,
     saving: Cell<bool>,
+    /// `app.userInteractionLevel` ([`save_open`]).
+    save_options: save_open::State,
     text: text::TextState,
     presets: RefCell<Vec<Vec<(String, Data)>>>,
     preset_bytes: Cell<u64>,
     preset_limit: u64,
     vars: variables::Handles,
+    tool: Cell<Option<&'static str>>,
 }
 
 impl State {
@@ -218,6 +226,12 @@ impl State {
     /// Whether a call's own savepoint is open: its commands take none of their own.
     pub(super) fn saving(&self) -> bool {
         self.saving.get()
+    }
+
+    /// The id of the tool `app.selectTool` chose last in the run, which becomes the current tool
+    /// when the run ends without an error.
+    pub(super) fn chosen_tool(&self) -> Option<&'static str> {
+        self.tool.get()
     }
 }
 
@@ -844,8 +858,20 @@ fn restore_layer(h: &Host, uid: u64, layer: Option<NodeId>, rows: &[NodeId]) -> 
 /// commands changed it (commands given ids select them first), direct-selected anchors, segments,
 /// ruler guides, slices, the key, a Layers panel target and an object chosen inside a dynamic
 /// symbol instance or an Objects on Path group included, less the objects that are now deleted,
-/// hidden or locked.
+/// hidden or locked. `f`'s commands and the steps that put things back succeed or fail together
+/// ([`atomically`]): when putting back the selection, the layer or the active document fails, `f`'s
+/// changes are undone as well.
 fn on_doc<T>(
+    h: &Host,
+    uid: u64,
+    keep_selection: bool,
+    f: impl FnOnce(&Host) -> std::result::Result<T, HostError>,
+) -> std::result::Result<T, HostError> {
+    atomically(h, |h| on_doc_steps(h, uid, keep_selection, f))
+}
+
+/// The steps of [`on_doc`].
+fn on_doc_steps<T>(
     h: &Host,
     uid: u64,
     keep_selection: bool,
@@ -987,13 +1013,13 @@ fn app_set_coords(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Undefined)
 }
 
-/// A path as `getIsFileOpen` compares it: `\` and `/` alike, and on Windows paths (a drive letter
-/// or a `\`) letters in one case.
+/// A path as `getIsFileOpen` compares it. A Windows path (any path on Windows, or one that starts
+/// with a drive letter) takes `\` and `/` alike and letters in one case. On other systems `\` is a
+/// character of a file name, so `/work/a\b.ai` and `/work/a/b.ai` are different files.
 fn path_key(p: &str) -> String {
-    let windows = p.contains('\\') || p.as_bytes().get(1) == Some(&b':');
-    let p = p.replace('\\', "/");
-    let p = p.trim_end_matches('/').to_string();
-    if windows { p.to_lowercase() } else { p }
+    let b = p.as_bytes();
+    let windows = cfg!(windows) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+    if windows { p.replace('\\', "/").trim_end_matches('/').to_lowercase() } else { p.trim_end_matches('/').to_string() }
 }
 
 /// `app.redraw()`: returns without changing anything. The app draws a frame between the run's
@@ -1019,6 +1045,69 @@ fn app_is_open(h: &Host, a: &[Data]) -> Answer {
     let s = h.session.borrow();
     let open = s.documents().iter().filter_map(|d| d.path.as_deref()).any(|p| path_key(p) == key && crate::file_access::check_read(p).is_ok());
     Ok(Data::Bool(open))
+}
+
+/// The start of the tool names that scripts pass to `app.selectTool`, as the list at
+/// <https://community.adobe.com/questions-652/what-s-new-in-illustrator-scripting-cc2020-769942> gives them.
+const TOOL_NAME_PREFIX: &str = "Adobe "; // brand-ok: the start of the tool names scripts pass
+
+/// The names on that list, without [`TOOL_NAME_PREFIX`], whose words differ from the label of the
+/// VectorCraft tool they choose, with that tool's id. Names whose words are a VectorCraft tool's
+/// label (`Pen Tool`) choose that tool without a row here. The pairs are VectorCraft's own.
+const TOOL_NAMES: &[(&str, &str)] = &[
+    ("Select Tool", "selection"),
+    ("Direct Select Tool", "directSelection"),
+    ("Direct Object Select Tool", "groupSelection"),
+    ("Direct Lasso Tool", "lasso"),
+    ("Path Type Tool", "typeOnPath"),
+    ("Vertical Path Type Tool", "verticalTypeOnPath"),
+    ("Line Tool", "lineSegment"),
+    ("Shape Construction Regular Polygon Tool", "polygon"),
+    ("Shape Construction Star Tool", "star"),
+    ("Shape Construction Spiral Tool", "spiral"),
+    ("Brush Tool", "paintbrush"),
+    ("Freehand Tool", "pencil"),
+    ("Freehand Smooth Tool", "smooth"),
+    ("Freehand Erase Tool", "pathEraser"),
+    ("Corner Join Tool", "join"),
+    ("Knife Tool", "knife"),
+    ("New Twirl Tool", "twirl"),
+    ("Cyrstallize Tool", "crystallize"),
+    ("Planar Paintbucket Tool", "livePaintBucket"),
+    ("Planar Face Select Tool", "livePaintSelection"),
+    ("Mesh Editing Tool", "mesh"),
+    ("Gradient Vector Tool", "gradient"),
+    ("Crop Tool", "artboard"),
+    ("Slice Select Tool", "sliceSelection"),
+    ("Scroll Tool", "hand"),
+    ("Page Tool", "printTiling"),
+];
+
+/// The id of the tool `name` names: a tool's id (`pen`), its label (`Pen Tool`), or a name of the
+/// list [`TOOL_NAME_PREFIX`] cites.
+fn tool_named(name: &str) -> Option<&'static str> {
+    let tools = || vectorcraft_tools::catalog::all_tools();
+    if let Some(t) = tools().find(|t| t.id == name || t.label == name) {
+        return Some(t.id);
+    }
+    let rest = name.strip_prefix(TOOL_NAME_PREFIX)?;
+    if let Some((_, id)) = TOOL_NAMES.iter().find(|(n, _)| *n == rest) {
+        return vectorcraft_tools::tool_info(id).map(|t| t.id);
+    }
+    tools().find(|t| t.label == rest).map(|t| t.id)
+}
+
+/// `app.selectTool(name)`: chooses the tool `name` names ([`tool_named`]) and gives `true`. The
+/// tool becomes the current tool when the run ends without an error, as a choice on the toolbar
+/// does; the tool chosen last in a run is the one that counts. A name no tool has throws.
+fn app_select_tool(h: &Host, a: &[Data]) -> Answer {
+    let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("selectTool needs a tool name, as a string".into())) };
+    if name.len() > MAX_TEXT_BYTES {
+        return Err(HostError::Range("the tool name is too long".into()));
+    }
+    let id = tool_named(name).ok_or_else(|| HostError::Error(format!("No tool is named \"{name}\"")))?;
+    h.dom.tool.set(Some(id));
+    Ok(Data::Bool(true))
 }
 
 /// The menu command strings `app.executeMenuCommand` takes, each with the command it runs. The
@@ -1414,6 +1503,13 @@ fn docs_add_document(h: &Host, a: &[Data]) -> Answer {
     })
 }
 
+/// `documents.addDocumentNoUI(startupPreset)`: a new document from the New Document profile
+/// `startupPreset` names, as `addDocument(startupPreset)` makes it, without the New Document
+/// dialog. Arguments after `startupPreset` are ignored.
+fn docs_add_document_no_ui(h: &Host, a: &[Data]) -> Answer {
+    docs_add_document(h, &a[..a.len().min(2)])
+}
+
 /// `new DocumentPreset()`: a record of new-document settings with the defaults the help page
 /// <https://ai-scripting.docsforadobe.dev/jsobjref/DocumentPreset/> gives; the other settings are
 /// left out. The settings stay with the run, which hands the script an object of the
@@ -1490,6 +1586,19 @@ fn preset_of(h: &Host, d: &Data) -> Option<usize> {
     }
     let i = usize::try_from(whole(*i)?).ok()?;
     (i < h.dom.presets.borrow().len()).then_some(i)
+}
+
+/// `DocumentPreset.typename`: a `TypeError` for a preset from an earlier run, as its settings give.
+fn preset_typename(h: &Host, a: &[Data]) -> Answer {
+    preset_of(h, arg(a, 0)).ok_or_else(|| HostError::Type("this is not a DocumentPreset".into()))?;
+    Ok(text("DocumentPreset"))
+}
+
+/// `DocumentPreset.toString()`: `[DocumentPreset]`, or a `TypeError` for a preset from an earlier
+/// run.
+fn preset_to_string(h: &Host, a: &[Data]) -> Answer {
+    preset_of(h, arg(a, 0)).ok_or_else(|| HostError::Type("this is not a DocumentPreset".into()))?;
+    Ok(text("[DocumentPreset]"))
 }
 
 /// The enumeration whose values the `DocumentPreset` setting `key` takes, when it takes one.
@@ -2224,9 +2333,9 @@ fn item_set_opacity(h: &Host, a: &[Data]) -> Answer {
     if !(0.0..=100.0).contains(&v) {
         return Err(HostError::Range("opacity must be from 0 to 100".into()));
     }
-    // A value the getter reports for the item's opacity sends the opacity it has, and
-    // `object.setProps` finds the no-op itself: an opacity a graph mark or label already has still
-    // replaces the one the graph keeps for its series or kind.
+    // A value the getter reports for the item's opacity runs no command, unless the item is a graph
+    // mark or label whose graph keeps another opacity for its series or kind: then the opacity the
+    // item has is sent, and replaces the one the graph keeps.
     // The opacity the item already has may be assigned while its layer is hidden or locked, unless
     // it would still replace the opacity a graph keeps for the item's series or kind.
     let (now, keeps_other) = with_doc(h, item.doc, |_, st| {
@@ -2240,7 +2349,7 @@ fn item_set_opacity(h: &Host, a: &[Data]) -> Answer {
     if now.is_none() || keeps_other {
         refuse_protected_edit(h, item)?;
     }
-    set_props(h, a, |_| false, json!({"opacity": now.unwrap_or(v)}))
+    set_props(h, a, |_| now.is_some() && !keeps_other, json!({"opacity": now.unwrap_or(v)}))
 }
 
 /// The members of `BlendModes` with the blend mode each one names.
@@ -2812,7 +2921,7 @@ const ENUMS: &[(&str, &[&str])] = &[
 /// holds.
 pub(super) fn install(realm: &mut Realm, link: &Link) -> std::result::Result<(), RunError> {
     text::install_enums(realm)?;
-    for (name, members) in ENUMS {
+    for (name, members) in ENUMS.iter().chain(save_open::ENUMS) {
         let items = members.iter().map(|m| (m.to_string(), HostItem::Value(text(format!("{name}.{m}"))))).collect();
         realm.define_host_object(name, items)?;
     }
@@ -2842,6 +2951,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("coordinateSystem", property(l, app_coords, app_set_coords), typed("CoordinateSystem")),
         ("getIsFileOpen", method(l, app_is_open), returns("boolean", &[("filePath", "string")])),
         ("redraw", method(l, app_redraw), returns("undefined", &[])),
+        ("selectTool", method(l, app_select_tool), returns("boolean", &[("toolName", "string")])),
         ("undo", method(l, app_undo), returns("undefined", &[])),
         ("redo", method(l, app_redo), returns("undefined", &[])),
         ("executeMenuCommand", method(l, app_menu_command), returns("undefined", &[("menuCommandString", "string")])),
@@ -2849,6 +2959,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     application.push(("textFonts".into(), text::app_text_fonts(l), MemberInfo { collection: true, ..typed("TextFonts") }));
     application.push(later(l, "Application", "beep"));
+    application.extend(save_open::application_members(l));
     application.extend(super::actions::app_members(l));
     let preset = {
         let l = link.clone();
@@ -2858,8 +2969,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
             new_preset(&h)
         });
         let mut members = vec![
-            ("typename".to_string(), typename_of("DocumentPreset"), typed("string")),
-            ("toString".to_string(), class_text("DocumentPreset"), returns("string", &[])),
+            ("typename".to_string(), get(link, preset_typename), typed("string")),
+            ("toString".to_string(), method(link, preset_to_string), returns("string", &[])),
         ];
         members.extend(PRESET_FIELDS.iter().map(|k| (k.to_string(), preset_field(link, k), typed(preset_type(k)))));
         HostClass { construct: Some(f), ..class("DocumentPreset", None, members, None) }
@@ -2897,6 +3008,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
                     method(l, docs_add_document),
                     returns("Document", &[("startupPreset", "string"), ("presetSettings", "DocumentPreset"), ("showOptionsDialog", "boolean")]),
                 ),
+                ("addDocumentNoUI", method(l, docs_add_document_no_ui), returns("Document", &[("startupPreset", "string")])),
                 ("toString", class_text("Documents"), returns("string", &[])),
             ]),
             Some(function(l, docs_at)),
@@ -2926,9 +3038,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     document.extend(defaults::document_members(l));
     document.extend(text::styles::doc_members(l));
-    document.extend(
-        ["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer", "saveAs", "close"].into_iter().map(|m| later(l, "Document", m)),
-    );
+    document.extend(["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer"].into_iter().map(|m| later(l, "Document", m)));
+    document.extend(save_open::document_members(l));
     document.extend(variables::document_members(l));
     document.push(("tags".into(), get(l, tags::doc_tags), MemberInfo { collection: true, ..typed("Tags") }));
     classes.push(class("Document", None, document, None));
@@ -3039,6 +3150,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     classes.extend(colors::classes(l));
     classes.extend(text::classes(l));
     classes.extend(variables::classes(l));
+    classes.extend(save_open::classes(l));
     classes.push(class(
         "Layer",
         None,
