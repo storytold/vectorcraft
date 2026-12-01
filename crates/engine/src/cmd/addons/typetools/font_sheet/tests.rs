@@ -179,6 +179,8 @@ fn a_right_to_left_sample_stays_inside_its_column() {
     // Alone, and under a left-to-right label: each line starts at the column's left edge.
     for labels in [false, true] {
         let r = s.execute(COMMAND, &json!({"families": BUNDLED, "columns": 3, "margin": 50, "gap": 12, "labels": labels, "text": rtl})).unwrap();
+        assert_eq!(r["fallback"], json!(BUNDLED), "no bundled font has Hebrew glyphs, so each entry is named");
+        assert!(r["warning"].as_str().is_some_and(|w| w.contains("lack glyphs") && w.contains("Inter")), "{r}");
         for (name, t) in &entries(&group(&s, &r)) {
             let x = origin(t).0;
             assert!((x - board.x0 - 50.0).abs() < 1e-9, "{name}: {x}");
@@ -188,6 +190,48 @@ fn a_right_to_left_sample_stays_inside_its_column() {
                 assert!(left > board.x0 + 50.0 - 1e-6, "{name}, labels {labels}: a line starts at {left}, left of the column's edge");
             }
         }
+    }
+}
+
+#[test]
+fn a_variation_selector_does_not_require_a_separate_glyph() {
+    let mut s = session();
+    let face = FontDb::global().face("Inter", "Regular").unwrap();
+    assert!(face.covers('A'));
+    assert!(!face.covers('\u{fe0f}'));
+    let text = "A\u{fe0f}";
+    let r = s.execute(COMMAND, &json!({"families": ["Inter"], "labels": false, "text": text})).unwrap();
+    assert_eq!(r["count"], 1);
+    assert_eq!(r["skipped"], json!([]));
+    assert_eq!(r["fallback"], json!([]));
+    assert!(r.get("warning").is_none(), "{r}");
+    let e = entries(&group(&s, &r));
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0].1.plain_text(), text);
+}
+
+#[test]
+fn coverage_uses_the_samples_numeral_system() {
+    let mut s = session();
+    let face = FontDb::global().face("Inter", "Regular").unwrap();
+    assert!(face.covers('1'));
+    assert!(!face.covers('\u{661}'));
+    for (digits, text, missing) in [("hindi", "1", true), ("arabic", "\u{661}", false)] {
+        s.execute("charStyle.edit", &json!({"name": "[Normal Character Style]", "to": "[Normal Character Style]", "attrs": {"digits": digits}}))
+            .unwrap();
+        let r = s.execute(COMMAND, &json!({"families": ["Inter"], "labels": false, "text": text})).unwrap();
+        assert_eq!(r["count"], 1);
+        assert_eq!(r["skipped"], json!([]));
+        assert_eq!(r["fallback"], if missing { json!(["Inter"]) } else { json!([]) }, "{digits}: {r}");
+        if missing {
+            assert!(r["warning"].as_str().is_some_and(|w| w.contains("lack glyphs") && w.contains("Inter")), "{r}");
+        } else {
+            assert!(r.get("warning").is_none(), "{r}");
+        }
+        let e = entries(&group(&s, &r));
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].1.plain_text(), text);
+        assert_eq!(e[0].1.runs[0].style.digits.id(), digits);
     }
 }
 
@@ -313,6 +357,19 @@ fn rows_fit_the_laid_out_ink_of_a_composite_font() {
         let sample_top = y1 + vectorcraft_text::layout(FontDb::global(), &sample).ink_bounds().unwrap().y0;
         assert!(sample_top >= label_bottom - 1e-6, "{name}: the sample reaches into its label: {sample_top} < {label_bottom}");
     }
+}
+
+/// A composite font named in other letter case, accented letters included, is found by its own name.
+#[test]
+fn a_composite_font_named_in_other_case_is_set() {
+    let mut s = session();
+    let font = json!({"name": "\u{c9}preuve Sheet", "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Inter"}}});
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font]})).unwrap();
+    let r = s.execute(COMMAND, &json!({"families": ["\u{e9}preuve sheet"], "text": "Hamburg"})).unwrap();
+    assert_eq!((r["skipped"].clone(), r["count"].clone()), (json!([]), json!(1)), "{r}");
+    assert_eq!(entries(&group(&s, &r))[0].0, "\u{c9}preuve Sheet");
+    let twice = s.execute(COMMAND, &json!({"families": ["\u{c9}preuve Sheet", "\u{e9}PREUVE SHEET"]})).unwrap_err().to_string();
+    assert!(twice.contains("twice"), "{twice}");
 }
 
 /// A composite font whose part setting the sample names a font that doesn't load is left out and

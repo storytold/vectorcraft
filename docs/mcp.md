@@ -18262,6 +18262,8 @@ the fonts can be compared on the artboard or printed.
   with `allStyles` a style that can't (it would be drawn in the family's closest style), is left out, listed in
   `skipped` and named in `warning`, which the status bar shows. A composite font is left out the same way when a part
   that sets the sample text names a font or style that can't be loaded.
+- **Missing glyphs:** an entry whose font lacks a glyph needed by the sample text stays on the sheet, and is listed
+  in `fallback` and named in `warning`.
 - Each row is as tall as the tallest laid-out entry needs, so a composite font whose part enlarges or raises the
   sample does not overlap the entry above it or reach into the margin.
 - The sheet is one group named Font Sheet, made in one undo step and selected. It goes where new art goes: the current
@@ -18290,7 +18292,8 @@ Artboard, Delete Empty Artboards and Artwork Cleanup's Empty Artboards return an
 would delete the artboard the dialog opened on, and so does a running script's `vc.run` of one of them (a script
 that does not catch the error ends with it); close the dialog first.
 
-→ `{id, count, skipped: [family, or family and style…], artboards: [index…] (the artboards added), warning?}`. Create Font Sheet… opens a dialog
+→ `{id, count, skipped: [family, or family and style…], fallback: [entry name…], artboards: [index…] (the artboards added), warning?}`.
+`fallback` lists entries kept on the sheet whose font lacks a glyph needed by the sample. Create Font Sheet… opens a dialog
 (`ui.menuDialog {command}`) whose fields are the command's parameters except `families`, `artboard` and `activeArtboard` (it lays the sheet out on the artboard that was active when it opened), with Preview, which starts
 off: switched on, it sets the whole sheet again after each change. OK is off while the sample text is empty. Plug-ins can't call the command, since the sheet lists the installed fonts as
 `text.fontList` does.

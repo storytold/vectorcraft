@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Create Font Sheet",
         ["Object", "Plug-ins", "Type Tools"],
         None,
-        "{text?: one line of sample text of at most 1000 characters without line or paragraph breaks or other control characters (\"The quick brown fox jumps over the lazy dog\"), size?: pt 1..1296 (12), filter?: text (only the families whose name contains it, in any case; empty: every family), families?: [family name…] (instead of filter: these families, in this order; each must be available and named once; an error with any filter, an empty one included), allStyles?: false (true: one entry for each style of each family; false: the family's Regular, else its closest style), labels?: true (each entry starts with a line naming its font, at the sample's size up to 9 pt, in the document's normal type font), columns?: 1..50 (2), gap?: pt 0..1000 (12, between entries and between columns), margin?: pt 0..1000 (36, inside each page), newArtboards?: true (false: the pages after the first are laid out in the same places without artboards), artboard?: n (0-based; the artboard the first page is; default: the active one), activeArtboard?: n (the journal records that default here, for a replay; `artboard` goes ahead of it)} set the sample text once in every family the font menus list (the bundled, added and installed fonts), as point type labeled with the font's name, every line aligned left (right-to-left samples too), flowed down the columns of the active artboard, or artboard `artboard` (inset by `margin`) and on to new artboards of the same size to the right of the rightmost artboard when it fills, as one group named Font Sheet in the current layer (else the topmost layer shown and unlocked), in one undo step; the group is selected. Each row is as tall as the tallest laid-out entry. A sample wider than its column runs on past it. A family whose font can't be loaded, or with allStyles a style that can't, or a composite font with a part setting the sample whose font or style can't, is left out, listed in `skipped` and named in `warning`. An error, with nothing changed, when no font matches, when there are more than 5000 entries, when no font loads, or when the margin, gap and columns leave no room for an entry → {id, count, skipped: [family, or family and style…], artboards: [index…] (the artboards added), warning?}",
+        "{text?: one line of sample text of at most 1000 characters without line or paragraph breaks or other control characters (\"The quick brown fox jumps over the lazy dog\"), size?: pt 1..1296 (12), filter?: text (only the families whose name contains it, in any case; empty: every family), families?: [family name…] (instead of filter: these families, in this order; each must be available and named once; an error with any filter, an empty one included), allStyles?: false (true: one entry for each style of each family; false: the family's Regular, else its closest style), labels?: true (each entry starts with a line naming its font, at the sample's size up to 9 pt, in the document's normal type font), columns?: 1..50 (2), gap?: pt 0..1000 (12, between entries and between columns), margin?: pt 0..1000 (36, inside each page), newArtboards?: true (false: the pages after the first are laid out in the same places without artboards), artboard?: n (0-based; the artboard the first page is; default: the active one), activeArtboard?: n (the journal records that default here, for a replay; `artboard` goes ahead of it)} set the sample text once in every family the font menus list (the bundled, added and installed fonts), as point type labeled with the font's name, every line aligned left (right-to-left samples too), flowed down the columns of the active artboard, or artboard `artboard` (inset by `margin`) and on to new artboards of the same size to the right of the rightmost artboard when it fills, as one group named Font Sheet in the current layer (else the topmost layer shown and unlocked), in one undo step; the group is selected. Each row is as tall as the tallest laid-out entry. A sample wider than its column runs on past it. A family whose font can't be loaded, or with allStyles a style that can't, or a composite font with a part setting the sample whose font or style can't, is left out, listed in `skipped` and named in `warning`. An entry whose font lacks a glyph needed by the sample stays on the sheet, and is listed in `fallback` and named in `warning`. An error, with nothing changed, when no font matches, when there are more than 5000 entries, when no font loads, or when the margin, gap and columns leave no room for an entry → {id, count, skipped: [family, or family and style…], fallback: [entry name…], artboards: [index…] (the artboards added), warning?}",
         has_doc,
         font_sheet
     )]
@@ -99,19 +99,18 @@ fn families(p: &Value, db: &FontDb) -> Result<Vec<String>> {
     if listed.is_empty() {
         return Err(bad(COMMAND, "`families` must name at least one family"));
     }
-    let composites = db.composite_font_names();
     let mut out: Vec<String> = Vec::with_capacity(listed.len());
     for f in listed {
         let f = f.as_str().map(str::trim).filter(|f| !f.is_empty()).ok_or_else(|| bad(COMMAND, "`families` must be a list of font family names"))?;
         if !db.has_family(f) {
             return Err(bad(COMMAND, format!("font family `{f}` is not available")));
         }
-        // The name as the font menus spell it.
-        let name = match composites.iter().find(|c| c.eq_ignore_ascii_case(f)) {
-            Some(c) => c.clone(),
+        // The name as the font menus spell it, looked up as the database compares names.
+        let name = match db.composite_font(f) {
+            Some(c) => c.name.clone(),
             None => db.canonical(f, "").0,
         };
-        if out.iter().any(|o| o.eq_ignore_ascii_case(&name)) {
+        if out.iter().any(|o| o.to_lowercase() == name.to_lowercase()) {
             return Err(bad(COMMAND, format!("`families` names `{name}` twice")));
         }
         out.push(name);
@@ -200,7 +199,8 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     // Each entry laid out at the origin, and how far its laid-out ink reaches above and below its first baseline.
     let mut laid: Vec<(String, TextObject, (f64, f64))> = Vec::with_capacity(fonts.len());
     let mut skipped: Vec<String> = vec![];
-    let composites = db.composite_font_names();
+    // The entries whose font lacks a glyph needed by the sample.
+    let mut fallback: Vec<String> = vec![];
     for (family, style) in fonts {
         let mut sample = new_type_style(s, &json!({ "size": size, "font": family, "style": style }), C)?;
         sample.leading = Some(size * 1.2);
@@ -211,17 +211,24 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
         // A font that doesn't load is drawn in the fallback font, and a style that doesn't in the
         // family's closest style: either is left out. A composite font is left out when a part
         // that sets the sample names a font or style that doesn't load.
-        let composite = composites.iter().any(|c| c.eq_ignore_ascii_case(&family));
-        let loads = if composite {
-            db.composite_coverage(&family, &[text.as_str()]).is_some_and(|c| c.status == FontMatch::Exact)
+        let composite = db.composite_font(&family).is_some();
+        let (loads, covers) = if composite {
+            (db.composite_coverage(&family, &[text.as_str()]).is_some_and(|c| c.status == FontMatch::Exact), true)
         } else {
             let wanted = db.canonical(&family, "").0;
-            db.face(&sample.font_family, &sample.font_style)
-                .is_some_and(|face| face.family.eq_ignore_ascii_case(&wanted) && style.as_ref().is_none_or(|st| face.style.eq_ignore_ascii_case(st)))
+            match db.face(&sample.font_family, &sample.font_style) {
+                Some(face) if face.family.eq_ignore_ascii_case(&wanted) && style.as_ref().is_none_or(|st| face.style.eq_ignore_ascii_case(st)) => {
+                    (true, vectorcraft_text::drawn_chars(&text, sample.digits).all(|c| face.covers(c)))
+                }
+                _ => (false, true),
+            }
         };
         if !loads {
             skipped.push(name);
             continue;
+        }
+        if !covers {
+            fallback.push(name.clone());
         }
         let (first, more) = if labels {
             (TextRun::new(format!("{name}\n"), label_style.clone()), Some(TextRun::new(text.clone(), sample)))
@@ -289,11 +296,23 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
         sel.set([gid]);
         Ok((gid, added))
     })?;
-    let mut out = json!({ "id": gid.0, "count": count, "skipped": skipped, "artboards": added });
-    if let Some(warning) = skipped_warning(&skipped) {
-        out["warning"] = json!(warning);
+    let mut out = json!({ "id": gid.0, "count": count, "skipped": skipped, "fallback": fallback, "artboards": added });
+    let warnings: Vec<String> = skipped_warning(&skipped).into_iter().chain(fallback_warning(&fallback)).collect();
+    if !warnings.is_empty() {
+        out["warning"] = json!(warnings.join("; "));
     }
     Ok(out)
+}
+
+/// The warning a sheet with entries whose font lacks a glyph of the sample gives, naming the first few.
+fn fallback_warning(fallback: &[String]) -> Option<String> {
+    const NAMED: usize = 5;
+    let (first, more) = (fallback.iter().take(NAMED).cloned().collect::<Vec<_>>(), fallback.len().saturating_sub(NAMED));
+    match (first.is_empty(), more) {
+        (true, _) => None,
+        (false, 0) => Some(format!("{} font(s) lack glyphs for the sample: {}", fallback.len(), first.join(", "))),
+        (false, more) => Some(format!("{} font(s) lack glyphs for the sample: {} and {more} more", fallback.len(), first.join(", "))),
+    }
 }
 
 /// Point type set in `first` and then `more`, with its first baseline at the origin, laid out.
