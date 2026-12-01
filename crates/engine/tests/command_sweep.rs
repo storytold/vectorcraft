@@ -1034,6 +1034,8 @@ fn structured_junk() {
         ("addon.arrange.match", json!({"source": "key", "rotate": true})),
         ("addon.arrange.match", json!({"source": "nope", "size": 3, "rotate": "x", "reference": u64::MAX})),
         ("addon.arrange.groupOverlapping", json!({"ids": "x", "junk": f64::MAX})),
+        ("addon.arrange.groupRows", json!({"direction": "column"})),
+        ("addon.arrange.groupRows", json!({"direction": "diagonal", "junk": f64::MAX})),
         ("addon.arrange.randomizeOpacity", json!({"min": 0, "max": 100, "seed": u64::MAX})),
         ("addon.arrange.randomizeOpacity", json!({"min": f64::MAX, "max": -1e308, "seed": -1, "ids": [u64::MAX]})),
         ("addon.arrange.randomizeOpacity", json!({"min": 100, "max": 0, "seed": 1e308, "ids": []})),
