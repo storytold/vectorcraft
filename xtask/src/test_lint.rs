@@ -3224,9 +3224,9 @@ fn cfg_value(p: &str, t: &Target) -> Option<bool> {
     }
 }
 
-/// The predicates of the `#[cfg(…)]` and `#![cfg(…)]` attributes whose item holds `pos`.
-fn cfgs_over(file: &File, pos: usize) -> Vec<String> {
-    let m = &file.m;
+/// The predicates of the `#[cfg(…)]` and `#![cfg(…)]` attributes whose item holds `pos`, each with
+/// the offset of its attribute. `m` is the masked text of `src`.
+fn cfgs_over(m: &[u8], src: &[u8], pos: usize) -> Vec<(String, usize)> {
     let mut out = vec![];
     for at in words(m, b"cfg", 0, m.len()) {
         let before = m[..at].trim_ascii_end();
@@ -3255,7 +3255,7 @@ fn cfgs_over(file: &File, pos: usize) -> Vec<String> {
         };
         if span.0 <= pos && pos <= span.1 {
             // The source text: masking blanks the string literals `target_os = "macos"` needs.
-            out.push(file.src_norm((open + 1, close)));
+            out.push((norm(&src[open + 1..close]), at));
         }
     }
     out
@@ -3276,8 +3276,8 @@ fn module_parent(path: &str) -> Option<(&str, Vec<String>)> {
     Some((name, candidates))
 }
 
-/// The predicates of the `#[cfg(…)]` attributes on a `mod <name>;` declaration in `src`, or `None`
-/// when `src` declares no such module.
+/// The predicates of the `#[cfg(…)]` attributes on a `mod <name>;` declaration in `src` and on the
+/// items and file around it, or `None` when `src` declares no such module.
 fn declared_cfgs(src: &str, name: &str) -> Option<Vec<String>> {
     let m = mask(src);
     let decl = words(&m, b"mod", 0, m.len()).into_iter().find(|&at| {
@@ -3294,6 +3294,7 @@ fn declared_cfgs(src: &str, name: &str) -> Option<Vec<String>> {
             out.push(norm(&src.as_bytes()[open + 1..close]));
         }
     }
+    out.extend(cfgs_over(&m, src.as_bytes(), decl).into_iter().map(|(p, _)| p));
     Some(out)
 }
 
@@ -3320,7 +3321,10 @@ fn module_cfgs(paths: &[String], read: &dyn Fn(&str) -> Option<String>) -> HashM
 
 /// A test that a `cfg` compiles out on every target CI runs tests on.
 fn never_run(v: &View, ctx: &Ctx) -> Option<Hit> {
-    let mut preds = cfgs_over(v.file, v.t.fn_at);
+    let local = cfgs_over(&v.file.m, v.file.src, v.t.fn_at);
+    // A change to an attribute that turns the test off counts as a change to the test.
+    let first_attr = local.iter().map(|&(_, at)| at).min();
+    let mut preds: Vec<String> = local.into_iter().map(|(p, _)| p).collect();
     preds.extend(ctx.module_cfgs.get(v.file.path).into_iter().flatten().cloned());
     if preds.is_empty() {
         return None;
@@ -3329,7 +3333,11 @@ fn never_run(v: &View, ctx: &Ctx) -> Option<Hit> {
     let off = |t: &Target| preds.iter().any(|p| cfg_value(p, t) == Some(false));
     if CI_TARGETS.iter().chain(windows).all(off) {
         let shown: Vec<String> = preds.iter().filter(|p| p.as_str() != "test").map(|p| format!("cfg({p})")).collect();
-        return Some(v.whole(Rule::NeverRun, format!("{} leaves it out of every target CI tests on", shown.join(", "))));
+        let mut hit = v.whole(Rule::NeverRun, format!("{} leaves it out of every target CI tests on", shown.join(", ")));
+        if let Some(at) = first_attr {
+            hit.first = hit.first.min(v.file.lines.of(at));
+        }
+        return Some(hit);
     }
     None
 }
@@ -5026,6 +5034,24 @@ mod tests {
         let test = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\n";
         assert_eq!(hits_in("crates/x/src/mac/inner.rs", test, &ctx), [(4, "never-run")]);
         assert_eq!(hits_in("crates/x/src/plain.rs", test, &ctx), []);
+    }
+
+    #[test]
+    fn never_run_follows_the_cfg_around_the_mod_declaration() {
+        let inner = "#![cfg(target_os = \"macos\")]\nmod child;\n";
+        assert_eq!(declared_cfgs(inner, "child"), Some(vec!["target_os=\"macos\"".to_owned()]));
+        let block = "#[cfg(windows)]\nmod platform {\n    mod child;\n}\n";
+        assert_eq!(declared_cfgs(block, "child"), Some(vec!["windows".to_owned()]));
+        assert_eq!(declared_cfgs("mod child;\n", "child"), Some(vec![]));
+    }
+
+    #[test]
+    fn never_run_hits_cover_the_attribute_that_turns_the_test_off() {
+        let src = "#[cfg(target_os = \"macos\")]\nmod mac {\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\n";
+        let found = lint_file("crates/x/src/tests.rs", src, &ctx());
+        let hit = found.iter().find(|h| h.rule == Rule::NeverRun).map(|h| (h.first, h.line));
+        assert_eq!(hit, Some((1, 4)));
+        assert!(touches(found.iter().find(|h| h.rule == Rule::NeverRun).unwrap(), Some(&[1].into_iter().collect())), "a change to the cfg alone");
     }
 
     #[test]
