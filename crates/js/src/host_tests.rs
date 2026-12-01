@@ -501,7 +501,7 @@ fn an_evaluator_with_site_is_told_where_it_is_called() {
     assert_eq!(given.len(), 2, "{given:?}");
     assert_eq!(given[0].len(), 4, "{given:?}");
     assert_eq!((&given[0][..2], &given[0][3]), (&[Data::Number(tag), Data::Number(3.0)][..], &Data::String("x".into())), "{given:?}");
-    assert!(matches!(given[0][2], Data::Number(c) if c >= 1.0), "{given:?}");
+    assert_eq!(given[0][2], Data::Number(3.0), "{given:?}");
     assert_eq!(given[1], vec![Data::String("y".into())]);
 }
 
@@ -640,7 +640,7 @@ fn an_error_says_where_in_the_source_it_was_raised() {
     r.start("var a = 1;\n  throw new TypeError('no');").unwrap();
     let e = finish(&mut r, 1).0.unwrap_err();
     assert_eq!((e.kind, e.line), (RunErrorKind::Thrown, 2));
-    assert!(e.column >= 3, "{}", e.column);
+    assert_eq!(e.column, 3);
     assert_eq!(e.message, "TypeError: no");
 }
 
