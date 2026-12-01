@@ -215,6 +215,9 @@ pub(crate) struct ArgMap {
 #[derive(Clone, Debug)]
 pub(crate) struct ForIn {
     pub(crate) keys: Vec<Key>,
+    /// For each name, how many proxies came before the object that first listed it on the
+    /// chain; empty when no name came after a proxy. A missing entry counts as 0.
+    pub(crate) starts: Vec<u32>,
     pub(crate) pos: usize,
     pub(crate) object: Option<ObjId>,
 }
@@ -1180,6 +1183,7 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
         Class::ForIn(state) => {
             work.extend(state.object.iter().map(|o| o.0));
             strings.bytes += state.keys.iter().map(|k| string_bytes(k.len())).sum::<usize>();
+            strings.bytes += state.starts.len() * crate::interp::SOURCE_ENTRY_BYTES;
         }
         Class::Symbol(s) => strings.add_symbol(s),
         Class::IterRecord(r) => {

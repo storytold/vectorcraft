@@ -176,10 +176,32 @@ impl Interp {
     }
 
     /// `new.target`'s `prototype` when it is an object, otherwise `fallback` (section 9.1.14).
+    /// Before falling back it runs GetFunctionRealm (section 7.3.22) on `new.target`, which
+    /// throws a `TypeError` for a revoked proxy in its bound or proxy chain.
     pub(crate) fn prototype_from(&mut self, new_target: ObjId, fallback: ObjId) -> JsResult<ObjId> {
         match self.get_from(new_target, &key("prototype"), &Value::Object(new_target))? {
             Value::Object(p) => Ok(p),
-            _ => Ok(fallback),
+            _ => {
+                self.function_realm(new_target)?;
+                Ok(fallback)
+            }
+        }
+    }
+
+    /// GetFunctionRealm (section 7.3.22). There is one realm, so this only walks the bound
+    /// and proxy chain of `f` and throws a `TypeError` when it reaches a revoked proxy.
+    /// Each hop takes a unit of fuel.
+    fn function_realm(&mut self, mut f: ObjId) -> JsResult<()> {
+        loop {
+            let next = match self.symbol_lookup_target(f)? {
+                Some(t) => t,
+                None => match self.func_of(&Value::Object(f)) {
+                    Some(Func::Bound { target, .. }) => target,
+                    _ => return Ok(()),
+                },
+            };
+            self.use_fuel()?;
+            f = next;
         }
     }
 
@@ -313,7 +335,7 @@ impl Interp {
             Some(Func::Native { f: native, constructor: true, name, .. }) => {
                 // `Proxy` does not read `new.target` (section 26.2.1.1).
                 let subclass = nt != callee && name != "Proxy";
-                if !boundary && subclass && !forwarding && self.unwrapped_proxy_target(nt)? != callee && !self.subclassable(callee)? {
+                if !boundary && subclass && !forwarding && !self.subclassable(callee)? && self.unwrapped_proxy_target(nt)? != callee {
                     return Err(self.type_error("this built-in cannot be subclassed"));
                 }
                 let intrinsic = match self.get_own_property(callee, &key("prototype"))? {

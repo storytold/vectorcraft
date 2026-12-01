@@ -477,6 +477,8 @@ impl Interp {
             match v {
                 Value::String(s) => {
                     held.add(self, string_bytes(s.len()).saturating_add(3 * KEY_ENTRY_BYTES))?;
+                    // Flattening and hashing the name read every code unit of it.
+                    crate::string_builtins::charge_units(self, s.len())?;
                     let k = s.flat();
                     if !seen.insert(k.clone()) && duplicate.is_none() {
                         duplicate = Some(PropKey::Str(k.clone()));
@@ -530,9 +532,14 @@ impl Interp {
             if extensible && fixed.is_empty() {
                 return Ok(());
             }
+            // Building the set and each lookup in it hash every code unit of the name.
+            for k in keys {
+                crate::string_builtins::charge_units(self, k.len())?;
+            }
             let mut unchecked: HashSet<&[u16]> = keys.iter().map(|k| &**k).collect();
             let mut unchecked_syms: HashSet<usize> = syms.iter().map(Sym::addr).collect();
             for k in &fixed {
+                charge_lookup(self, k)?;
                 if !take(&mut unchecked, &mut unchecked_syms, k) {
                     let name = self.pk_name(k)?;
                     return Err(self.invariant("ownKeys", &format!("left out the non-configurable property '{name}' of its target")));
@@ -542,6 +549,7 @@ impl Interp {
                 return Ok(());
             }
             for k in &configurable {
+                charge_lookup(self, k)?;
                 if !take(&mut unchecked, &mut unchecked_syms, k) {
                     let name = self.pk_name(k)?;
                     return Err(self.invariant("ownKeys", &format!("left out the property '{name}' of its non-extensible target")));
@@ -765,6 +773,14 @@ fn pk_root(k: &PropKey) -> Value {
     match k {
         PropKey::Str(name) => Value::String(Str::from_rc(name.clone())),
         PropKey::Sym(s) => Value::Symbol(s.clone()),
+    }
+}
+
+/// Takes the fuel for hashing the name `k` to look it up; a Symbol is looked up by address.
+fn charge_lookup(interp: &mut Interp, k: &PropKey) -> JsResult<()> {
+    match k {
+        PropKey::Str(name) => crate::string_builtins::charge_units(interp, name.len()),
+        PropKey::Sym(_) => Ok(()),
     }
 }
 

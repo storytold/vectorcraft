@@ -1743,11 +1743,11 @@ fn binary_constructors_validate_arguments_before_reading_new_target_prototype() 
              return false;
          });
          var buffer = new ArrayBuffer(4);
-         ok = ok && [function () { Reflect.construct(DataView, [{}], nt); },
-             function () { Reflect.construct(DataView, [buffer, -1], nt); },
-             function () { Reflect.construct(DataView, [buffer, 5], nt); },
-             function () { Reflect.construct(DataView, [buffer, 0, 5], nt); }].every(function (f) {
-                 try { f(); } catch (e) { return (e instanceof RangeError || e instanceof TypeError) && reads === 0; }
+         ok = ok && [[TypeError, function () { Reflect.construct(DataView, [{}], nt); }],
+             [RangeError, function () { Reflect.construct(DataView, [buffer, -1], nt); }],
+             [RangeError, function () { Reflect.construct(DataView, [buffer, 5], nt); }],
+             [RangeError, function () { Reflect.construct(DataView, [buffer, 0, 5], nt); }]].every(function (c) {
+                 try { c[1](); } catch (e) { return e instanceof c[0] && reads === 0; }
                  return false;
              });
          var a = Reflect.construct(ArrayBuffer, [2], nt), u = Reflect.construct(Uint8Array, ['2'], nt);
@@ -1763,6 +1763,67 @@ fn binary_constructors_validate_arguments_before_reading_new_target_prototype() 
          Reflect.construct(ArrayBuffer, [length], nt);
          Reflect.construct(DataView, [new ArrayBuffer(4), offset, length], nt);
          log.join() === 'length,prototype,offset,length,prototype'",
+    );
+}
+
+#[test]
+fn a_new_target_revoked_while_its_prototype_is_read_is_a_type_error() {
+    type_errors(&[
+        "var r = Proxy.revocable(function () {}, { get: function () { r.revoke(); return 1; } });
+         var ran = false;
+         Reflect.construct(function () { ran = true; }, [], r.proxy);",
+        "var r = Proxy.revocable(function () {}, { get: function () { r.revoke(); return 1; } });
+         Reflect.construct(Array, [], r.proxy);",
+    ]);
+    truth(
+        "var proto = {};
+         var r = Proxy.revocable(function () {}, { get: function () { r.revoke(); return proto; } });
+         Object.getPrototypeOf(Reflect.construct(function () {}, [], r.proxy)) === proto",
+    );
+}
+
+#[test]
+fn long_names_from_an_own_keys_trap_take_fuel_by_length() {
+    let src = "var k = 'x'; while (k.length < 262144) k += k;
+         var p = new Proxy({}, { ownKeys: function () { return [k]; } });
+         for (var i = 0; i < 20; i++) Reflect.ownKeys(p);";
+    assert_eq!(limit(src, Limits { fuel: 200_000, ..Limits::default() }), LimitKind::Fuel);
+}
+
+#[test]
+fn for_in_over_a_proxy_visits_an_inherited_name_the_proxy_did_not_list() {
+    truth(
+        "var proto = { x: 1 };
+         var p = new Proxy(Object.create(proto), {
+             ownKeys: function () { return []; },
+             getOwnPropertyDescriptor: function () { return { value: 0, enumerable: false, configurable: true }; },
+             getPrototypeOf: function () { return proto; }
+         });
+         var seen = [];
+         for (var name in p) seen.push(name);
+         seen.join() === 'x'",
+    );
+    truth(
+        "var b = new Proxy({ x: 1 }, {});
+         var a = new Proxy(Object.create(b), {
+             ownKeys: function () { return ['x']; },
+             getOwnPropertyDescriptor: function () { return undefined; },
+             getPrototypeOf: function () { return b; }
+         });
+         var seen = [];
+         for (var name in a) seen.push(name);
+         seen.join() === 'x'",
+    );
+}
+
+#[test]
+fn a_subclassable_built_in_does_not_unwrap_a_revoked_new_target() {
+    truth(
+        "class C extends Number { constructor(v) { r.revoke(); super(v); } }
+         var r = Proxy.revocable(C, {});
+         var thrown = {}, caught;
+         try { Reflect.construct(C, [{ valueOf: function () { throw thrown; } }], r.proxy); } catch (e) { caught = e; }
+         caught === thrown",
     );
 }
 

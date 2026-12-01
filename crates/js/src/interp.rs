@@ -571,6 +571,9 @@ pub(crate) const MAX_APPLY_ARGS: usize = 1 << 16;
 /// The estimated bytes of a name's entries in the list and the set `for-in` builds.
 pub(crate) const KEY_ENTRY_BYTES: usize = 32;
 
+/// The bytes of one entry in the list of proxy counts `for-in` keeps for each name.
+pub(crate) const SOURCE_ENTRY_BYTES: usize = std::mem::size_of::<u32>();
+
 /// The most units of a computed property name an error about a property of `null` or `undefined`
 /// names; a longer name is left out of the message.
 const NAMED_KEY_UNITS: usize = 256;
@@ -3298,9 +3301,12 @@ impl Interp {
     ///
     /// For a String object, the heap budget for all its index names is checked before any is
     /// built. Each index name and each property visited takes a unit of fuel.
-    fn enumerable_keys(&mut self, id: ObjId) -> JsResult<Vec<Key>> {
+    ///
+    /// The second list holds, for each name, how many proxies came before the object that
+    /// listed it. It is empty or shorter than the names when the missing entries are 0.
+    fn enumerable_keys(&mut self, id: ObjId) -> JsResult<(Vec<Key>, Vec<u32>)> {
         if self.options.e4x && self.is_xml(&Value::Object(id)) {
-            return self.xml_enumerate(id);
+            return Ok((self.xml_enumerate(id)?, Vec::new()));
         }
         let slot = self.temp_roots.len();
         self.temp_roots.push(Value::Undefined);
@@ -3313,12 +3319,15 @@ impl Interp {
     /// `ownKeys` trap and the next object with its `getPrototypeOf` trap.
     /// `temp_roots[slot]` roots the current proxy through that lookup, then the returned prototype.
     /// Descriptors are checked when iteration reaches each name.
-    fn enumerable_keys_from(&mut self, id: ObjId, slot: usize) -> JsResult<Vec<Key>> {
+    fn enumerable_keys_from(&mut self, id: ObjId, slot: usize) -> JsResult<(Vec<Key>, Vec<u32>)> {
         let mut seen = std::collections::HashSet::new();
         let mut held = HeldBytes::new(self);
         let mut out = Vec::new();
+        let mut starts: Vec<u32> = Vec::new();
+        let mut proxies = 0u32;
         let mut cur = Some(id);
         while let Some(o) = cur {
+            let before = out.len();
             if self.is_proxy(o) {
                 if let Some(root) = self.temp_roots.get_mut(slot) {
                     *root = Value::Object(o);
@@ -3333,6 +3342,8 @@ impl Interp {
                     seen.insert(k.clone());
                     out.push(k);
                 }
+                self.note_listed(&mut starts, &mut held, before, out.len(), proxies)?;
+                proxies = proxies.saturating_add(1);
                 cur = self.get_prototype_of(o)?;
                 if let Some(root) = self.temp_roots.get_mut(slot) {
                     *root = cur.map_or(Value::Undefined, Value::Object);
@@ -3379,14 +3390,28 @@ impl Interp {
                 }
             }
             cur = obj.proto;
+            self.note_listed(&mut starts, &mut held, before, out.len(), proxies)?;
         }
-        Ok(out)
+        Ok((out, starts))
+    }
+
+    /// Records that the names from `before` to `len` came after `proxies` proxies, counting
+    /// the new entries. Nothing is recorded when `proxies` is 0 or no name was added, since a
+    /// missing entry counts as 0.
+    fn note_listed(&mut self, starts: &mut Vec<u32>, held: &mut HeldBytes, before: usize, len: usize, proxies: u32) -> JsResult<()> {
+        if proxies == 0 || len == before {
+            return Ok(());
+        }
+        held.add(self, len.saturating_sub(starts.len()).saturating_mul(SOURCE_ENTRY_BYTES))?;
+        starts.resize(before, 0);
+        starts.resize(len, proxies);
+        Ok(())
     }
 
     fn op_for_in_start(&mut self) -> JsResult<()> {
         let v = self.peek(0)?;
-        let (keys, object) = if v.is_nullish() {
-            (Vec::new(), None)
+        let ((keys, starts), object) = if v.is_nullish() {
+            ((Vec::new(), Vec::new()), None)
         } else {
             let o = self.to_object(&v)?;
             // A wrapper made by ToObject is not on the stack; a collection while the names are
@@ -3395,16 +3420,16 @@ impl Interp {
             self.temp_roots.push(Value::Object(o));
             // Listing a namespace object's exports does not read them (ECMA-262 2015 section
             // 9.4.6.11, [[Enumerate]]), so an export still in its temporal dead zone is listed.
-            let keys = self.enumerable_keys(o).and_then(|keys| {
-                let bytes = keys.iter().map(|k| string_bytes(k.len())).sum::<usize>();
+            let keys = self.enumerable_keys(o).and_then(|(keys, starts)| {
+                let bytes = keys.iter().map(|k| string_bytes(k.len())).sum::<usize>() + starts.len() * SOURCE_ENTRY_BYTES;
                 self.reserve_heap(bytes)?;
                 self.heap.bytes = self.heap.bytes.saturating_add(bytes);
-                Ok(keys)
+                Ok((keys, starts))
             });
             self.temp_roots.truncate(saved);
             (keys?, Some(o))
         };
-        let iter = self.heap.alloc_object(Object::new(Class::ForIn(Box::new(ForIn { keys, pos: 0, object })), None));
+        let iter = self.heap.alloc_object(Object::new(Class::ForIn(Box::new(ForIn { keys, starts, pos: 0, object })), None));
         self.replace(1, Value::Object(iter))
     }
 
@@ -3413,10 +3438,15 @@ impl Interp {
         loop {
             let Class::ForIn(state) = &mut self.object_mut(iter)?.class else { return internal("not a for-in iterator") };
             let Some(k) = state.keys.get(state.pos).cloned() else { return self.jump_to(target) };
+            let skip = state.starts.get(state.pos).copied().unwrap_or(0);
             state.pos += 1;
             let object = state.object;
             let Some(o) = object else { continue };
-            let visit = if self.options.e4x && self.is_xml(&Value::Object(o)) { self.scope_has(o, &k)? } else { self.for_in_still_has(o, &k)? };
+            let visit = if self.options.e4x && self.is_xml(&Value::Object(o)) {
+                self.scope_has(o, &k)?
+            } else {
+                self.for_in_still_has(o, &k, skip)?
+            };
             if visit {
                 return self.push(Value::String(Str::from_rc(k)));
             }
@@ -3429,16 +3459,21 @@ impl Interp {
     /// the objects that follow it are searched. A name deleted or made non-enumerable after the
     /// names were listed is skipped, on an ordinary object as on a proxy. A proxy's `has` trap is
     /// not asked. Each proxy on the chain takes a unit of fuel.
-    fn for_in_still_has(&mut self, o: ObjId, k: &Key) -> JsResult<bool> {
+    ///
+    /// `skip` is how many proxies came before the object that first listed `k`. Those proxies
+    /// did not list `k`, so the first `skip` proxies the walk reaches are not asked through
+    /// their `getOwnPropertyDescriptor` trap and cannot hide an inherited name.
+    fn for_in_still_has(&mut self, o: ObjId, k: &Key, skip: u32) -> JsResult<bool> {
         // One root slot holds the prototype the walk has reached; each hop replaces it.
         let mark = self.temp_roots.len();
         self.temp_roots.push(Value::Undefined);
-        let r = self.for_in_still_has_rooted(o, k, mark);
+        let r = self.for_in_still_has_rooted(o, k, skip, mark);
         self.temp_roots.truncate(mark);
         r
     }
 
-    fn for_in_still_has_rooted(&mut self, mut cur: ObjId, k: &Key, slot: usize) -> JsResult<bool> {
+    fn for_in_still_has_rooted(&mut self, mut cur: ObjId, k: &Key, skip: u32, slot: usize) -> JsResult<bool> {
+        let mut passed = 0u32;
         loop {
             let p = match self.lookup(cur, k)? {
                 Lookup::Found(prop) => return Ok(prop.enumerable()),
@@ -3446,7 +3481,9 @@ impl Interp {
                 Lookup::Proxy(p) => p,
             };
             self.use_fuel()?;
-            if let Some(prop) = self.get_own_property(p, k)? {
+            let asked = passed >= skip;
+            passed = passed.saturating_add(1);
+            if asked && let Some(prop) = self.get_own_property(p, k)? {
                 return Ok(prop.enumerable());
             }
             let Some(next) = self.get_prototype_of(p)? else { return Ok(false) };
