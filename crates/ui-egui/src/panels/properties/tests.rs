@@ -1605,6 +1605,19 @@ fn a_symbol_instance_turns_about_its_registration_point() {
     assert!(near(bx.reference_point(8), vectorcraft_geom::Point::new(200.0, 160.0)), "the registration point moved to {:?}", bx.reference_point(8));
 }
 
+/// With nothing selected the panel's heading is No Selection and "Document" appears once, as the
+/// Document section's title, not also as the heading above it.
+#[test]
+fn nothing_selected_shows_document_once() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    assert!(panel.shows("No Selection"));
+    let documents = panel.texts().iter().filter(|(text, _)| text == "Document").count();
+    assert_eq!(documents, 1, "\"Document\" is shown once");
+}
+
 /// Ruler guides selected on their own (a click on one) show a Guides heading and a Transform
 /// section, where X moves the vertical ones and Y the horizontal ones; with art selected too, the
 /// panel shows the art's sections.

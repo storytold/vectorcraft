@@ -37,12 +37,12 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
     ("Folder.prototype.remove", "var d = new Folder(p); d.remove();", "filesWritten"),
     ("Folder.prototype.rename", "var d = new Folder(p); d.rename(q);", "filesWritten"),
     ("Folder.prototype.execute", "var d = new Folder(p); d.execute();", "filesOpened"),
+    ("Document.prototype.print", "var o = new PrintOptions(); o.jobOptions.file = new File(p); app.activeDocument.print(o);", "filesWritten"),
     ("Document.prototype.exportVariables", "app.activeDocument.exportVariables(f);", "filesWritten"),
     ("ExternalObject", "var lib = new ExternalObject(n);", "nativeCode"),
     ("Document.prototype.saveAs", "app.activeDocument.saveAs(f);", "filesWritten"),
     ("Document.prototype.exportFile", "app.activeDocument.exportFile(f, ExportType.PNG24);", "filesWritten"),
     ("SaveOptions.SAVECHANGES", "app.activeDocument.close(SaveOptions.SAVECHANGES);", "filesWritten"),
-    ("Document.prototype.print", "var o = new PrintOptions(); o.jobOptions.file = new File(p); app.activeDocument.print(o);", "filesWritten"),
 ];
 
 /// The names the host adds that stay inside the document and the run, by the object that has them.
@@ -97,9 +97,9 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "Application.prototype.",
         "activeDocument activeDocument= beep beep= constructor coordinateSystem coordinateSystem= documents doScript \
-         executeMenuCommand getIsFileOpen loadAction loadAction= open PPDFileList printPresetsList printerList printerList= \
-         redo redraw selection selection= selectTool textFonts toString typename undo unloadAction unloadAction= \
-         userInteractionLevel userInteractionLevel=",
+         executeMenuCommand getIsFileOpen loadAction loadAction= open PPDFileList printPresetsList printerList redo redraw \
+         selection selection= selectTool textFonts toString typename undo unloadAction unloadAction= userInteractionLevel \
+         userInteractionLevel=",
     ),
     ("DocumentPreset.", "prototype"),
     (
@@ -110,7 +110,7 @@ const INSIDE: &[(&str, &str)] = &[
          toString transparencyGrid transparencyGrid= typename units units= width width=",
     ),
     ("Documents.", "prototype"),
-    ("Documents.prototype.", "add addDocument constructor getByName index length parent toString typename"),
+    ("Documents.prototype.", "add addDocument addDocumentNoUI constructor getByName index length parent toString typename"),
     ("Document.", "prototype"),
     (
         "Document.prototype.",
@@ -250,8 +250,10 @@ const INSIDE: &[(&str, &str)] = &[
          PrintColorManagementOptions PrintColorProfile PrintColorSeparationMode PrintColorSeparationOptions \
          PrintCoordinateOptions PrintFlattenerOptions PrintFontDownloadMode PrintFontOptions PrintJobOptions PrintOptions \
          PrintOrientation PrintPageMarksOptions PrintPaperOptions PrintPosition PrintPostScriptOptions PrintTiling \
-         PrinterPostScriptLevelEnum PrintingBounds",
+         Printer PrinterPostScriptLevelEnum PrintingBounds",
     ),
+    ("Printer.", "prototype"),
+    ("Printer.prototype.", "constructor name printerInfo printerInfo= typename"),
     ("PrintOptions.", "prototype"),
     (
         "PrintOptions.prototype.",
