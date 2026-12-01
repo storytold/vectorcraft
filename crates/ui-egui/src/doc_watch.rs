@@ -11,10 +11,10 @@
 //!   identical bytes) is not a change: the hash of the contents VectorCraft last read or wrote is
 //!   kept, taken off the UI thread.
 //! - **A half-written file** isn't read: the watcher reads a version once it has stopped changing,
-//!   and an SVG must then end with `</svg>`, a PDF, `.ai` or EPS hold `%%EOF` near its end. The
-//!   writer's next version is looked at again.
-//! - **Not while busy:** nothing is applied while a dialog is open, during a drag, or while a save of
-//!   any document is being written; the next frame after looks again.
+//!   and an SVG must then end its root element (comments and processing instructions may follow),
+//!   a PDF, `.ai` or EPS hold `%%EOF` near its end. The writer's next version is looked at again.
+//! - **Not while busy:** nothing is applied while a dialog is open, during a drag, while a script
+//!   runs, or while a save of any document is being written; the next frame after looks again.
 //! - Documents restored by Data Recovery aren't watched: their file isn't what they hold. The web
 //!   build has no files, so this module is desktop only.
 
@@ -66,14 +66,42 @@ pub(crate) fn read_policy() -> ReadPolicy {
 
 /// Whether `bytes` end as a whole file of `path`'s format does; formats without a known ending
 /// are whole once the file stopped changing.
-fn is_whole(path: &str, bytes: &[u8]) -> bool {
+pub(crate) fn is_whole(path: &str, bytes: &[u8]) -> bool {
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
-    let tail = bytes.get(bytes.len().saturating_sub(1024)..).unwrap_or(bytes);
     match ext.as_str() {
-        "svg" => tail.trim_ascii_end().ends_with(b"</svg>"),
-        "pdf" | "ai" | "eps" => tail.windows(5).any(|w| w == b"%%EOF"),
+        "svg" => svg_is_whole(bytes),
+        "pdf" | "ai" | "eps" => bytes.get(bytes.len().saturating_sub(1024)..).unwrap_or(bytes).windows(5).any(|w| w == b"%%EOF"),
         _ => true,
     }
+}
+
+/// Whether an SVG's last tag, after any whitespace, comments and processing instructions, ends
+/// its root: `</svg>` (or a prefixed `</x:svg>`), or a root `<svg …/>` with no content. A nested
+/// `<svg/>` that a writer paused after looks the same; its reload then fails and is reported, and
+/// the writer's next version reloads.
+fn svg_is_whole(bytes: &[u8]) -> bool {
+    let rfind = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).rposition(|w| w == needle);
+    let mut end = bytes.trim_ascii_end();
+    loop {
+        let open: &[u8] = if end.ends_with(b"-->") {
+            b"<!--"
+        } else if end.ends_with(b"?>") {
+            b"<?"
+        } else {
+            break;
+        };
+        let Some(i) = rfind(end, open) else { return false };
+        end = end.get(..i).unwrap_or_default().trim_ascii_end();
+    }
+    let Some(start) = end.iter().rposition(|b| *b == b'<') else { return false };
+    let tag = end.get(start + 1..).unwrap_or_default();
+    let (name, closing) = match tag.strip_prefix(b"/") {
+        Some(name) => (name, true),
+        None => (tag, false),
+    };
+    let name = name.split(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>').next().unwrap_or_default();
+    let is_svg = name == b"svg" || name.ends_with(b":svg");
+    is_svg && end.ends_with(b">") && (closing || end.ends_with(b"/>"))
 }
 
 fn hash(bytes: &[u8]) -> u64 {
@@ -127,9 +155,10 @@ impl VectorcraftApp {
             docs.iter().filter(|d| !d.recovered).filter_map(|d| Some((d.uid, d.path.as_deref()?.into()))).collect();
         self.saves.watch.set(watched);
         self.saves.watch.tick();
-        // Not while a dialog may be working on a document, during a drag, or while a save is being
-        // written (the watcher then learns of the new version first); the changes wait in the watcher.
-        if self.any_dialog_open() || self.session.in_interaction() || self.saves.writing() {
+        // Not while a dialog may be working on a document, during a drag, while a script runs (it
+        // goes on with the document it started with), or while a save is being written (the
+        // watcher then learns of the new version first); the changes wait in the watcher.
+        if self.any_dialog_open() || self.session.in_interaction() || self.session.script_running() || self.saves.writing() {
             return;
         }
         for change in self.saves.watch.take_changes() {

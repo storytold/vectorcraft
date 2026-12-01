@@ -138,3 +138,18 @@ fn a_half_written_svg_waits_for_the_whole_file() {
     frames(&mut app);
     assert!(objects(&app) > one, "the finished file is");
 }
+
+// An SVG is whole once its root element ends, whatever whitespace, comments and processing
+// instructions follow it, and a truncated one isn't.
+#[test]
+fn an_svg_is_whole_once_its_root_ends() {
+    let whole = |s: &str| crate::doc_watch::is_whole("a.svg", s.as_bytes());
+    let doc = svg(2);
+    assert!(whole(&doc));
+    assert!(whole(&format!("{doc}\n<!-- saved by a script -->\n<?app done?>\n")));
+    assert!(whole(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#));
+    assert!(whole(r#"<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:rect width="1" height="1"/></s:svg>"#));
+    assert!(!whole(&doc[..doc.len() - 6]), "cut inside the closing tag");
+    assert!(!whole(&doc[..doc.find("<rect").unwrap() + 40]), "cut after a child");
+    assert!(!whole(&format!("{doc}<!-- unfinished")), "an unfinished comment after it");
+}
