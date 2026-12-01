@@ -2524,7 +2524,7 @@ The transform, Align, Object Properties and Live Shape Properties commands refus
 that is not true or false with `` `strokes` must be true or false ``, naming the key, and leave the document and its
 undo history as they were: the options `copy`, `strokes`, `corners`, `patterns`, `objects` and `typeAreas` in
 `object.transform`, `object.move`, `object.nudge`, `object.rotate`, `object.scale`, `object.reflect`, `object.shear`,
-`object.transformAgain` and `object.setBounds`; `anchors`, `releaseOutside` and `drawBehind` in `object.transform`; `big` in `object.nudge`;
+`object.transformAgain` and `object.setBounds`; `anchors`, `releaseOutside` and `drawBehind` in `object.transform`; `big` and `fine` in `object.nudge`;
 `absolute` in `object.rotate`; `proportional` in `object.setBounds`; `patterns` in `object.align`, `object.distribute`
 and `object.distributeSpacing`; `visible`, `locked`, `isolate` and `knockoutShape` in `object.setProps`; and
 `invertPie`, `makeSidesEqual`, `relativeRadii`, `strokes` and `patterns` in `object.setLiveShape`. A null is read as a
@@ -2969,8 +2969,10 @@ through `$`:
   name in that thread chooses is VectorCraft's own reading; names with no VectorCraft tool throw. `app.documents`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Documents/) has `length`, `[i]`, `index(key)`, `getByName(name)`
   and `add(colorSpace?, width?, height?, numArtBoards?, artboardLayout?, artboardSpacing?, artboardRowsOrCols?)`,
-  which runs `file.new` (`artboardRowsOrCols` is the number of rows for `GridByCol` and `RLGridByCol`, and of
-  columns for the other layouts), and `addDocument(startupPreset, presetSettings?, showOptionsDialog?)`, which runs `file.new`
+  which runs `file.new` (`artboardRowsOrCols` is the number of rows for `GridByCol` and `RLGridByCol` and the number
+  of columns for `GridByRow` and `RLGridByRow`; `Row`, `RLRow` and `Column` put the artboards in one row or column and
+  do not use it; a supplied value must still be a whole number from 1 to `numArtBoards`, which is 1 when omitted, or
+  `add` throws a `RangeError`), and `addDocument(startupPreset, presetSettings?, showOptionsDialog?)`, which runs `file.new`
   with the New Document profile `startupPreset` names (`Print`, `Web`, `Mobile`, `Video`, another profile of
   `file.newPresets`, or `Basic CMYK` and `Basic RGB` for no profile), starting from the first preset
   `file.newPresets` lists for that profile, and the settings of a `new DocumentPreset()`
@@ -2990,7 +2992,10 @@ through `$`:
   profile and the reason, and makes no document. Each warning from reading the profile's file (a color profile in it
   that cannot be used, for example) goes to the Script Console as a line `addDocument: <warning>`. A `previewMode` of
   `DocumentPreviewMode.PixelPreview` throws an error that says it is not available yet, and no document is made.
-  `showOptionsDialog` true throws `Dialog unavailable` with no document made. A `Document` (https://ai-scripting.docsforadobe.dev/jsobjref/Document/) has `name`,
+  `showOptionsDialog` true throws `Dialog unavailable` with no document made. `addDocumentNoUI(startupPreset)`
+  makes the document `addDocument(startupPreset)` makes and ignores any further arguments. A `DocumentPreset` kept
+  from an earlier run (with `#targetengine`) throws a `TypeError` when its settings are read or assigned and when its `typename`
+  or `toString()` is read. A `Document` (https://ai-scripting.docsforadobe.dev/jsobjref/Document/) has `name`,
   `width`, `height`, `rulerUnits`, `documentColorSpace`, `rulerOrigin`, `convertCoordinate(point, source,
   destination)`, `pageItems`, `selection` and `views`. `views` (https://ai-scripting.docsforadobe.dev/jsobjref/Views/)
   lists each window, tab, or tiled pane the desktop app has drawn for the document, in view-number order. Each view
@@ -3022,8 +3027,9 @@ through `$`:
   object that is hidden or locked, in a hidden or locked layer or group, or on a locked artboard), `zOrderPosition`,
   `duplicate(relativeObject?, insertionLocation?)`,
   `move(relativeObject, insertionLocation?)`, `remove()` and `zOrder(method)`
-  (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItem/). `move` runs `node.move`, and `duplicate` runs
-  `edit.duplicate` and then `node.move` on the copy. The relative object is a page item or a layer of the same
+  (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItem/). `move` runs `node.move` unless the object is already in
+  the place it names. `duplicate` runs `edit.duplicate`, and with a relative object it then runs `node.move` on the
+  copy the same way; without one, the copy stays where `edit.duplicate` puts it. The relative object is a page item or a layer of the same
   document; `ElementPlacement.INSIDE` and `PLACEATBEGINNING` (the default) put the object on top of a layer's or a
   group's contents, `PLACEATEND` under them, `PLACEBEFORE` directly above the relative object and `PLACEAFTER`
   directly below it. An object of another document throws `Cross-document placement is not available`, and when
@@ -3093,7 +3099,9 @@ through `$`:
   nothing changed. While View › Guides › Lock Guides is on, a path made into a guide cannot be selected this way or
   with `selected`. Assigning a page item's `selected` leaves the direct-selected anchors and segments of the other
   selected objects selected. `getIsFileOpen` compares the path with the open documents' files as text (in a Windows path,
-  letter case is ignored and `\` matches `/`) and does not resolve the path it is given. A document counts only when
+  letter case is ignored and `\` matches `/`) and does not resolve the path it is given. On Windows every path is a
+  Windows path; on macOS and Linux only a path that starts with a drive letter is, and in the others `\` is a
+  character of a file name. A document counts only when
   the automation read roots allow its file, and that check can look the document's file up on disk. A path with
   `..`, a network path, a NUL character or more than 4,096 bytes throws an error. `app.redraw()` returns `undefined`
   and does not change the documents or add an undo step. In the app, the documents are drawn as they were before the
@@ -4504,8 +4512,9 @@ or unknown id leaves the document unchanged. An empty `ids` array does nothing. 
 are kept, and selecting an ancestor together with its descendants deletes that subtree once.
 Without `ids`, direct-selected anchors or selected ruler guides retain their usual Clear behavior.
 With `ids`, `guides: true` also deletes the selected ruler guides. The command rejects a `guides` value that is not a
-boolean. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps it, empty,
-also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean is rejected.
+boolean or `null`. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps
+it, empty, also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean or `null`
+is rejected. `null` for `guides`, `keepEmpty` or `keepJoined` counts as leaving the key out.
 Without `ids`, `keepJoined: true` removes the direct-selected anchors of each path that has no selected segment as
 `path.removeAnchors` does (see Removing anchor points): the path stays joined, and the next anchor along is selected
 (the one before at an open path's end). When no subpath that lost an anchor keeps two anchors, the path stays selected
@@ -4513,7 +4522,7 @@ whole, as `path.removeAnchors` leaves it, so the next Delete removes the whole p
 cut there, and their selected anchors stay in the path, as with `keepJoined: false`; and objects selected whole are deleted, in the
 same undo step. `keepJoined` defaults to the `deleteKeepsPathsJoined` preference, and the value used joins the journal
 entry; a saved step without it opens the paths, as it did when it was recorded. With `ids`, `keepJoined` has no
-effect. A `keepJoined` value that is not a boolean is an error, with or without `ids`.
+effect. A `keepJoined` value that is not a boolean or `null` is an error, with or without `ids`.
 
 `edit.copy` takes a compound-path member selected on its own (whole or in part, with Direct or Group Selection) as an
 ordinary path with the compound's paint, transparency, opacity mask and fill rule. The path is linked to the compound's
@@ -8667,9 +8676,12 @@ A path with only lone anchors selected, and every path with `wholePaths: true`, 
 {"name":"run_command","arguments":{"command":"object.path.simplify","params":{"auto":true}}}
 ```
 
-In the desktop app, Object › Path › Simplify opens the slider (`ui.menuDialog {command: "object.path.simplify"}`,
-dialog `simplifySlider` with field `level`) at the Auto-Simplify level for the selection and previews the result until
-`ui.dialog.confirm`. `ui.simplifyAuto` moves the open slider back to the Auto-Simplify level, and `ui.simplifyMoreOptions`
+In the desktop app, unless retained settings select the Simplify dialog (see below), Object › Path › Simplify opens a
+canvas popover (`ui.menuDialog {command: "object.path.simplify"}`) with a slider for `level` (0..100) at the Auto-Simplify level for the selection. The canvas previews the result.
+Enter or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise; Escape restores the paths. `ui.inspect` lists
+the popover as dialog `simplifySlider` with field `level`. `ui.dialog.set` moves the slider and refuses a level outside
+0..100, `ui.dialog.confirm` keeps the result as Enter does, and `ui.dialog.cancel` restores the paths as Escape does.
+`ui.simplifyAuto` moves the open slider back to the Auto-Simplify level, and `ui.simplifyMoreOptions`
 opens the Simplify dialog at the slider's tolerance. When OK confirms the dialog with `retain` ticked, the menu item opens
 the dialog on those settings next time.
 
@@ -8755,9 +8767,11 @@ are VectorCraft's own.
 
 In the desktop app, Object › Path › Smooth, the canvas context menu's Smooth… (listed while the selection holds a
 path) and the Contextual Task Bar's Smooth (with a path selected whole with the Direct Selection tool) open the
-slider (`ui.menuDialog {command: "object.path.smooth"}`, dialog `smoothSlider` with field `level`) at the
-Auto-Smooth level, and the slider previews the result until `ui.dialog.confirm`; `ui.smoothAuto` moves the open
-slider back to the Auto-Smooth level.
+canvas popover (`ui.menuDialog {command: "object.path.smooth"}`) with a slider for `level` (0..100) at the
+Auto-Smooth level. The canvas previews the result. Enter or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise;
+Escape restores the paths. `ui.inspect` lists the popover as dialog `smoothSlider` with field `level`. `ui.dialog.set`
+moves the slider and refuses a level outside 0..100, `ui.dialog.confirm` keeps the result as Enter does, and
+`ui.dialog.cancel` restores the paths as Escape does. `ui.smoothAuto` moves the open slider back to the Auto-Smooth level.
 
 ## Circle through two or three points
 
@@ -10781,13 +10795,17 @@ preferences (VectorCraft's own place and form). A category without a file has th
 defaults. Runs without preferences (`VECTORCRAFT_NO_PREFS`) and the web build have no folder, so every document starts
 with the defaults.
 
-- `file.newProfiles` lists `{profiles: [{name, customized?, path?}], folder?}`. `customized` is true when the category
-  has a file. A request whose read roots leave out the folder gets neither `customized` nor `path`.
+- `file.newProfiles` lists `{profiles: [{name, customized?, unusable?, path?}], folder?}`. `customized` is true when the
+  category has a file. `unusable` is `"not a plain file"` when that file is a link or a folder: `file.new` does not
+  read it, so new documents of the category get the defaults. Manage Profiles dims its name and turns Edit off; Reset
+  stays on for a link and is off for a folder. A request whose read roots leave out the folder gets none of
+  `customized`, `unusable` and `path`.
 - `file.newProfiles.edit {name}` opens the profile as a document and returns `document.open`'s result. A category
   without a file gets the shipped profile written first. File › Save keeps the changes, and the next `file.new` reads
-  them.
+  them. A profile whose file is a link or a folder gives an error instead.
 - `file.newProfiles.reset {name}` deletes the category's file, so the shipped profile applies again, and returns
-  `{name, reset}`. `reset` is false when there was no file. A copy of the profile that is open stays open.
+  `{name, reset}`. `reset` is false when there was no file. A link is removed and the file it leads to is kept; a
+  folder is not deleted, and the command gives an error. A copy of the profile that is open stays open.
 - `file.newProfiles.applyDefaults {name}` (Use Profile Defaults, VectorCraft's own command) gives the active document
   the default fill and stroke and the default font of another profile. The document's Default Graphic Style takes the
   fills, strokes, effects and transparency of the profile's, and its [Normal Character Style] takes the profile's
@@ -11095,7 +11113,7 @@ Artboard tool has selected, else its active one. One artboard takes `name`, trim
 order, `name-1`, `name-2` and so on. A locked artboard is renamed too. An empty name fails with
 `` `name` must not be empty ``, a name that is not a string fails with `` `name` must be a string ``, and an artboard
 that is not in the document fails with `no such artboard`. When every artboard already has its new name, the command
-records no undo step → `{renamed: [index…]}`. With no params, a menu click opens the `renameArtboards` dialog (fields
+records no undo step → `{renamed: [index…]}`. With no params, a menu click opens the `artboard.rename` dialog (fields
 `name` and `indices`), and OK with an empty name changes nothing. The Artboards panel's name field runs this command too.
 
 Switch Orientation: `artboard.switchOrientation {index? | indices?, scaleArt?, patterns?, lockedAndHidden?}` swaps the width and height of each
@@ -11200,7 +11218,7 @@ The reply adds `indices` and `moved`, the number of artboards that moved; with n
 locked, or already in place) no undo step is recorded. Without `indices` the command lays out every artboard, and its
 reply is `{artboards, rows, columns}`; `at` there puts the grid's top-left at `at` too. In the desktop app, the
 Artboard tool's canvas menu and Contextual Task Bar (Rearrange), and while the Artboard tool is in use the Artboards
-panel's menu (Rearrange…), open the Rearrange dialog (kind `rearrangeArtboards` with field `indices`) for the
+panel's menu (Rearrange…), open the Rearrange dialog (key `artboard.rearrange` with field `indices`) for the
 artboards the tool has selected, showing their count. With another tool Rearrange… is off. The panel's Rearrange
 button stays Rearrange All Artboards. Its OK changes nothing yet: the grid's outline follows the pointer, and the
 next press on the canvas runs `artboard.rearrange` with `indices` and `at` at the press, as one undo step. Enter, when
@@ -15574,7 +15592,7 @@ effects keep their colours.
 ## Vector halftone
 
 `object.vectorHalftone` turns the selection into vector dots, lines or shapes sized by its
-tone (mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. An image in the
+tone (the `shape` values are those of the live effect below, Euclidean and Elliptical dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. An image in the
 art that can't be decoded is sampled as blank (no dots, or full dots with `invert`), and the result carries the
 `warning` that Flatten Transparency gives:
 
@@ -16161,8 +16179,8 @@ edge also lands only when it ends within a quarter cell of a gridline: a horizon
 edge on its own axis, and a 45° move lands the edge on the axis whose nonzero correction is smaller. When no edge on
 those axes is that close, the move does not snap. A perpendicular move does not snap.
 `press_key` Escape during a move, a resize or a plane widget drag cancels it and puts the objects and the
-grid back. The arrow keys nudge a selection in perspective by the keyboard increment (`perspective.nudge`; Shift ×10, Alt
-copies). Object › Transform › Transform Again repeats the last perspective move or scale in plane space.
+grid back. The arrow keys nudge a selection in perspective by the keyboard increment (`perspective.nudge`; Shift ×10,
+Ctrl/Cmd ÷10 (`fine`), Shift+Ctrl/Cmd one increment, Alt copies); Snap to Grid doesn't pull a nudge onto the gridlines. Object › Transform › Transform Again repeats the last perspective move or scale in plane space.
 
 ```json
 {"name":"pointer_gesture","arguments":{"tool":"perspectiveSelection","events":[{"kind":"down","x":480,"y":410},{"kind":"drag","x":470,"y":405}]}}
@@ -16174,8 +16192,8 @@ copies). Object › Transform › Transform Again repeats the last perspective m
 
 The perspective, width point, Liquify and Puppet Warp commands refuse a string, a number or another value that is not
 true or false with `` `copy` must be true or false ``, naming the key, and leave the document and its undo history as
-they were: `copy`, `perpendicular` and `snap` in `perspective.move`; `copy` in `perspective.transform`; `big` and
-`copy` in `perspective.nudge`; `snap` in `perspective.draw`; `reproject` in `perspective.grid.set`; `visible` in
+they were: `copy`, `perpendicular` and `snap` in `perspective.move`; `copy` in `perspective.transform`; `big`, `fine`
+and `copy` in `perspective.nudge`; `snap` in `perspective.draw`; `reproject` in `perspective.grid.set`; `visible` in
 `perspective.grid.show`; `adjustAdjoining` in `stroke.widthPoint.set`; `usePressure`, `simplifyOn`, `affectAnchors`,
 `affectIn` and `affectOut` in `object.liquify`, with any `tool`; and `rest` in `object.puppetWarp`. A null is read as
 a key left out.
@@ -16935,7 +16953,7 @@ Commands:
   With `fit`, every run between corners and ends holds a whole number of dashes, all stretched or squeezed alike so it
   starts and ends on a dash (a closed path with no corner holds whole periods); otherwise the lengths are exact and the
   last piece of each run is what is left. The pieces are selected; more than 100,000 is refused. → `{ids, dashes}`.
-  Divide into Dashes… opens a dialog (`ui.menuDialog {command}`, kind `divideDashes`) whose fields are these
+  Divide into Dashes… opens a dialog (`ui.menuDialog {command}`, key `addon.pathtools.divideDashes`) whose fields are these
   parameters, with Preview.
 - `addon.pathtools.expandDashes {ids?}` turns the dashed stroke of each path and compound path under `ids` (default:
   the selection) into separate open paths, one per dash, as one undo step (Object › Plug-ins › Path Precision Tools ›
@@ -16982,7 +17000,7 @@ Commands:
   reach has one circle inside the other, when no pair within reach can be bridged (suggesting a larger radius or gap
   only when the largest would bridge a pair of them under these rules), when no two circles are within reach, and above 2,000 circles or 8,000 bridges. → `{ids, alone}`:
   the shapes and the circles left as they are, with `id` as well for two circles. Smooth Bridge… opens a dialog
-  (`ui.menuDialog {command}`, kind `smoothBridge`) with Constant Gap (a Gap field in place of the Radius field in
+  (`ui.menuDialog {command}`, key `addon.pathtools.bridge`) with Constant Gap (a Gap field in place of the Radius field in
   percent), Reach (unavailable when the selection, a selected group's objects counted, holds two objects), Keep Originals
   and Preview.
 - `addon.pathtools.tangentCircle {ids?, radius?, circle?}` draws the circles that touch two paths or compound paths
@@ -17003,7 +17021,7 @@ Commands:
   circles), when `circle` is past the last one, when `ids` names an object twice, when the shapes lie at one point or
   are too small for the radius, above 2,000 segments in all, and when the search for other shapes goes past its
   limits. → `{ids, found}` (`found`: how many circles touch the shapes). Tangent Circle… opens a dialog
-  (`ui.menuDialog {command}`, kind `tangentCircle`) with the radius (used with two shapes selected; 36 pt to start), a
+  (`ui.menuDialog {command}`, key `addon.pathtools.tangentCircle`) with the radius (used with two shapes selected; 36 pt to start), a
   Circle menu (All, or one circle by number, as many as the last preview found) and Preview, which starts on.
 - `addon.pathtools.cornerSet {ids?, anchors?, items?, radius, kind?, every?, minAngle?, maxAngle?}` cuts live corners, the ones Direct Selection's
   corner widgets and the Corners dialog edit, as one undo step. `ids` (default: the selection) are the paths and
@@ -17590,8 +17608,8 @@ anchor points selected on them. Nothing selected, no anchor point left to keep (
 {"name":"run_command","arguments":{"command":"addon.select.editPointsOnly","params":{"segmentEnds":false}}}
 ```
 
-In the desktop app, Object › Plug-ins › Selection Tools › Edit Points Only… opens a dialog with Keep Ends of Selected
-Segments (off). With Preview on, the canvas shows the narrowed selection; OK keeps it and Cancel puts the selection
+In the desktop app, Object › Plug-ins › Selection Tools › Edit Points Only… opens a dialog (`ui.menuDialog {command}`, key
+`addon.select.editPointsOnly`) with Keep Ends of Selected Segments (off). With Preview on, the canvas shows the narrowed selection; OK keeps it and Cancel puts the selection
 back.
 After a failed preview, a successful preview or OK clears the dialog's error only if that error is still the current
 status message. Messages from other commands stay displayed.
@@ -17605,7 +17623,7 @@ Object › Vector Halftone without Keep Original, and the Appearance panel reope
 
 | Parameter | Values (default) | Does |
 |---|---|---|
-| `shape` | `circle`, `ellipse`, `square`, `diamond`, `line` (`circle`) | The dot shape; lines join along a row |
+| `shape` | `circle`, `ellipse`, `square`, `diamond`, `line`, `euclidean`, `elliptical` (`circle`) | The dot shape; lines join along a row; `euclidean` dots are round, meet corner to corner at 50% and turn into round holes past it; `elliptical` dots are long, join into chains along their length at 40% and on every side at 60%, then turn into long holes |
 | `frequency` | lines per inch 1…300 (20) | Cells per inch of the screen |
 | `angle` | degrees (45) | The screen angle; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it |
 | `mode` | `mono`, `cmyk` (`mono`) | One screen following lightness, or four ink screens following the art's ink amounts, multiplied over each other |
@@ -17730,7 +17748,7 @@ as `object.setBounds` measures them (Use Preview Bounds), except Arrange in Grid
 Zoom to Selection is the UI command `addon.arrange.zoomSelection {}` (remote mode only): it zooms and centres the
 active view so the selection's visual bounds fill the window with a margin, as `view.fitArtboard` fits the artboard,
 and fails with nothing selected. Arrange in Grid…, Replace with Top Object…, Set Size of Each…, Randomize Opacity… and Sort Objects… open dialogs
-(`ui.menuDialog {command}`, dialog kinds `arrangeGrid`, `arrangeReplace`, `arrangeSize`, `arrangeOpacity` and `arrangeSort`) whose
+(`ui.menuDialog {command}`; each dialog's `key` is its command id, such as `addon.arrange.grid`) whose
 fields are the command's parameters, with Preview (Randomize Opacity's seed, and Sort Objects' `seed`, which is not shown, start new whenever the document has changed); Set Size of Each's `__width` and `__height` say which sizes OK applies.
 Match Objects… opens a dialog of its own in the same way, keyed by its command, whose fields are the command's
 parameters, with Preview; it opens on the key object when the selection has one, else on the top object, and OK is
@@ -17933,7 +17951,7 @@ are skipped as `addon.packaging.setRole` skips them; cut lines and objects witho
 command fails when the objects hold no Crease, Partial Cut or Perforation line it can change, and with an angle outside
 the range or one that is not a number. One undo step, none when nothing changes. Result: `{ids, changed, skipped}`.
 
-Set Fold Angle… opens its options (`ui.menuDialog {command: "addon.packaging.setFoldAngle"}`, kind `command`) on the
+Set Fold Angle… opens its options (`ui.menuDialog {command: "addon.packaging.setFoldAngle"}`, key `addon.packaging.setFoldAngle`) on the
 angle that the selected lines it can change fold at (90° when they differ), shown with every decimal place it has.
 While the selection holds no such line, `ui.menuDialog` fails with the reason the command gives. While the selection
 holds such lines, the Fold Lines panel shows a Fold Angle field with that angle, empty when they differ. Typing an angle there sets it as it is typed, as one undo step; canceling the edit restores the lines' angles and leaves no undo step. The Reset button beside it takes their own angles away.
@@ -18122,8 +18140,8 @@ A `start` or `end` byte inside a character rounds down to that character's start
 | `seed` | whole number (0): `random` with the same seed and text gives the same values |
 | `skipSpaces` | true: spaces and line breaks keep their values and don't count |
 
-→ `{count (characters changed), ids}`. Text Tweaker… opens a dialog (`ui.menuDialog {command}`, dialog kind
-`textTweaker`) whose fields are the command's parameters, with Preview; another attribute starts from its own
+→ `{count (characters changed), ids}`. Text Tweaker… opens a dialog (`ui.menuDialog {command}`, dialog key
+`addon.type.textTweaker`) whose fields are the command's parameters, with Preview; another attribute starts from its own
 default values, and the seed starts new whenever the document has changed.
 
 ```json
