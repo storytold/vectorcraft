@@ -235,7 +235,7 @@ pub struct Hit {
     /// The first and last line of what the hit covers: the test, from its attribute to its closing
     /// brace, for a rule about a whole test or `all-unguarded`, through the second operand for
     /// `self-compare`, through the variable's name for `env-gate-unset`, through the attribute's
-    /// `]` for `ignore-without-reason`, else `line`. This span
+    /// `]` for `ignore-without-reason`, through the call's `)` for `reads-source`, else `line`. This span
     /// controls changed-line detection; `all-unguarded` and `self-compare` exemptions still apply
     /// only near `line`.
     pub first: usize,
@@ -3029,7 +3029,10 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
                 _ => arg.trim_end_matches('#').ends_with(".rs\""),
             };
             if rs {
-                out.push(file.hit(at, Rule::ReadsSource, file.test_at(at), note.into()));
+                // Through the call's `)`, so a change to a path on a later line is a change to the hit.
+                let mut hit = file.hit(at, Rule::ReadsSource, file.test_at(at), note.into());
+                hit.last = file.lines.of(close);
+                out.push(hit);
             }
         }
     }
@@ -3374,7 +3377,12 @@ fn cfgs_over(m: &[u8], src: &[u8], pos: usize) -> Vec<(String, usize, usize)> {
             let enclosing = m[..at].iter().rposition(|&c| c == b'{');
             enclosing.and_then(|o| matching(m, o).map(|c| (o, c))).unwrap_or((0, m.len()))
         } else {
-            let after = end + 1;
+            // Later attributes can hold `;` (`#[test_case(1; "one")]`); skip them whole, as `fn_after` does.
+            let mut after = end + 1;
+            while m[skip_ws(m, after)..].starts_with(b"#[") {
+                let Some(close) = matching(m, skip_ws(m, after) + 1) else { break };
+                after = close + 1;
+            }
             let Some(open) = m[after..].iter().position(|&c| c == b'{' || c == b';').map(|p| p + after) else { continue };
             match (m[open], matching(m, open)) {
                 (b'{', Some(close)) => (at, close),
@@ -5289,6 +5297,16 @@ mod tests {
         assert_eq!(hits_in("crates/x/src/tests.rs", win, &ctx()), [(3, "never-run")]);
         let other = "#[cfg(target_os = \"macos\")]\nfn helper() {}\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
         assert_eq!(only("never-run", other), [], "a cfg on another item");
+        let case = "#[cfg(windows)]\n#[test_case(1; \"one\")]\nfn t(n: usize) {\n    assert_eq!(f(n), 2);\n}\n";
+        assert_eq!(only("never-run", case), [(3, "never-run")], "a `;` inside a later attribute");
+    }
+
+    #[test]
+    fn reads_source_spans_reach_a_path_on_a_later_line() {
+        let src = "#[test]\nfn t() {\n    let s = fs::read_to_string(\n        root.join(\"src/lib.rs\"),\n    )\n    .unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        let found: Vec<Hit> = lint_file("crates/x/src/tests.rs", src, &ctx()).into_iter().filter(|h| h.rule == Rule::ReadsSource).collect();
+        assert_eq!(found.iter().map(|h| (h.line, h.first, h.last)).collect::<Vec<_>>(), [(3, 3, 5)]);
+        assert!(touches(&found[0], Some(&[4].into_iter().collect())), "a change to the path alone");
     }
 
     #[test]
