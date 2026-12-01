@@ -1088,15 +1088,24 @@ fn color_halftone_draws_dark_dots_on_light_rgb() {
 }
 
 #[test]
-fn color_halftone_full_coverage_does_not_fill_an_empty_neighbor() {
+fn color_halftone_full_coverage_only_overlaps_the_edge_of_an_empty_neighbor() {
     let (w, h) = (96, 64);
     let source = image(w, h, |x, _| grey(if x < w / 2 { 0 } else { 255 }));
     let mut screened = source.clone();
     fx("pixelate.colorHalftone", json!({"maxRadius": 8, "channel1": 0, "channel2": 0, "channel3": 0})).apply(&mut screened, w, h, &space(w, h));
     let half_cell = (8.0 * std::f64::consts::SQRT_2 / 2.0) as usize;
-    let (x, y) = (w / 2 + half_cell, h / 2 + half_cell);
-    assert_eq!(at(&screened, w, x, y), at(&source, w, x, y), "the empty cell keeps its center beside a full cell");
-    assert_eq!(at(&screened, w, w / 2 - half_cell, y), at(&source, w, w / 2 - half_cell, y), "the full cell keeps its center");
+    let (edge, y) = (w / 2, h / 2 + half_cell);
+    assert_eq!(at(&screened, w, edge - half_cell, y), grey(0), "the full cell keeps its center");
+    assert_eq!(at(&screened, w, edge, y), grey(0), "the round dot crosses the straight cell edge");
+    let fringe = at(&screened, w, edge + 2, y)[0];
+    assert!(fringe > 0 && fringe < 255, "the last overlapping column is antialiased: {fringe}");
+    // With an 8 px radius and the grid aligned to this edge, the circle and its antialiasing
+    // can reach only the first three columns of white. Check every row, including cell corners.
+    for y in 0..h {
+        for x in edge + 3..w {
+            assert_eq!(at(&screened, w, x, y), grey(255), "unexpected ink at ({x}, {y})");
+        }
+    }
 }
 
 #[test]
