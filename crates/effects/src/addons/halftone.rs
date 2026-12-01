@@ -43,7 +43,7 @@ pub(crate) fn catalog() -> Vec<EffectInfo> {
         id: HALFTONE,
         label: "Vector Halftone…",
         menu: &["Effect", "Color Effects"],
-        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\" (circle; euclidean: round dots that meet corner to corner at 50%, then round holes; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean at 0°, gridAngle euclidean at 45°, gridDots circle at 0°, gridDotsAngle circle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
+        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\" (circle; euclidean: round dots that meet corner to corner at 50%, then round holes; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; at full tone every shape but line is the cell's square), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean at 0°, gridAngle euclidean at 45°, gridDots circle at 0°, gridDotsAngle circle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
         defaults: json!({"shape": "circle", "style": "custom", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true}),
         raster: false,
         lengths: Lengths::default(),
@@ -106,6 +106,10 @@ impl DotShape {
     /// running along x.
     fn path(self, t: f64, s: f64) -> PathData {
         let square = |side: f64| shapes::rectangle(Rect::from_center_size(Point::ZERO, (side, side)));
+        // A full-tone dot is the cell itself; Line keeps its overlap along the row.
+        if t >= 1.0 && self != DotShape::Line {
+            return square(s);
+        }
         match self {
             DotShape::Circle => cell_dot(t, s / 2.0, CellKind::Circle),
             DotShape::Ellipse => cell_dot(t, s / 2.0, CellKind::Ellipse),
@@ -878,6 +882,23 @@ mod tests {
             assert!(covers(shape, 1.0, (0.49, 0.49)) && covers(shape, 1.0, (-0.49, 0.49)), "{name}");
             // Below it the corners stay light.
             assert!(!covers(shape, 0.9, (0.49, 0.49)), "{name}");
+        }
+    }
+
+    #[test]
+    fn full_tone_dots_have_exactly_the_cell_corners() {
+        let Some(Some((grid_dots, _))) = style("gridDots") else { panic!("gridDots is not a style") };
+        let corners = [Point::new(-5.0, -5.0), Point::new(5.0, -5.0), Point::new(5.0, 5.0), Point::new(-5.0, 5.0)];
+        for shape in [grid_dots, DotShape::Ellipse, DotShape::Square, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical] {
+            let dot = shape.path(1.0, 10.0);
+            assert_eq!(dot.subpaths.len(), 1, "{shape:?}");
+            let sp = &dot.subpaths[0];
+            assert!(sp.closed, "{shape:?}");
+            let anchors: Vec<Point> = sp.anchors.iter().map(|a| a.p).collect();
+            assert_eq!(anchors.len(), 4, "{shape:?}: {anchors:?}");
+            for corner in corners {
+                assert!(anchors.contains(&corner), "{shape:?}: {anchors:?}");
+            }
         }
     }
 

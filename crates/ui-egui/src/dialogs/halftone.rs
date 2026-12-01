@@ -36,6 +36,19 @@ pub fn fields() -> Value {
     json!({"style": "custom", "shape": "circle", "frequency": 20, "angle": 45, "mode": "mono", "color": "#000000", "invert": false, "clip": true, "keepOriginal": false})
 }
 
+/// The Style picker's choices: their ids and labels.
+const STYLES: [(&str, &str); 5] =
+    [("custom", "Custom"), ("grid", "Grid"), ("gridAngle", "Grid Angle"), ("gridDots", "Grid Dots"), ("gridDotsAngle", "Grid Dots Angle")];
+
+/// Spells a stored `style` as the picker's id, matched in any letter case as the effect reads it,
+/// so the picker shows it selected and the choice ids stay the ones the dialog accepts.
+pub(crate) fn canonical_style(values: &mut serde_json::Map<String, Value>) {
+    let Some(stored) = values.get("style").and_then(Value::as_str) else { return };
+    if let Some((id, _)) = STYLES.iter().find(|(id, _)| id.eq_ignore_ascii_case(stored)) {
+        values.insert("style".into(), json!(id));
+    }
+}
+
 /// A choice's options from `(id, label)` pairs, the labels translated.
 pub(super) fn options<I: AsRef<str>>(list: &[(I, &str)]) -> Vec<(String, Label)> {
     list.iter().map(|(id, label)| (id.as_ref().to_string(), Label::from(tl!(label).to_owned()))).collect()
@@ -56,8 +69,7 @@ pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
         ("euclidean", "Euclidean"),
         ("elliptical", "Elliptical"),
     ];
-    let styles =
-        [("custom", "Custom"), ("grid", "Grid"), ("gridAngle", "Grid Angle"), ("gridDots", "Grid Dots"), ("gridDotsAngle", "Grid Dots Angle")];
+    let styles = STYLES;
     // A named style sets the shape and the angle, so their rows show only for Custom.
     let custom = fields.text("style").is_none_or(|s| s.eq_ignore_ascii_case("custom"));
     let mut rows = vec![Param::new("style", tl!("Style"), ParamKind::choice(options(&styles), Some("custom".into())))];
@@ -307,6 +319,24 @@ mod tests {
             let sent = command_params(&f);
             assert_eq!(sent.get("style"), Some(&json!(style)));
             assert_eq!((sent.contains_key("shape"), sent.contains_key("angle")), (shown, shown), "{style}: {sent:?}");
+        }
+    }
+
+    #[test]
+    fn style_picker_selects_stored_styles_in_any_case() {
+        for (style, label) in [("GRIDDOTS", "Grid Dots"), ("CUSTOM", "Custom")] {
+            let mut values = fields();
+            values["style"] = json!(style);
+            let mut values = values.as_object().unwrap().clone();
+            canonical_style(&mut values);
+            let f = fields_of(&screen_params(false, &DialogFields::new()), &values);
+            let rows = screen_params(false, &f);
+            let row = rows.iter().find(|p| p.key == "style").unwrap();
+            let ParamKind::Choice { options, .. } = &row.kind else { panic!("Style is not a choice") };
+            let ids: Vec<&str> = options.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(ids, STYLES.map(|(id, _)| id), "{style}: the choice ids stay as the dialog accepts them");
+            let selected = options.iter().find(|(id, _)| Some(id.as_str()) == f.text("style"));
+            assert_eq!(selected.map(|(_, label)| label.as_str()), Some(label), "{style}");
         }
     }
 

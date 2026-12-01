@@ -2,6 +2,15 @@ use super::*;
 use crate::i18n::LangExt as _;
 use crate::tests::panel_harness::Panel;
 
+#[test]
+fn halftone_inline_editor_normalizes_stored_style_case() {
+    let mut app = app_with_a_selected_rectangle();
+    let effect = vectorcraft_effects::addons::halftone::HALFTONE;
+    app.run("effect.apply", json!({"effect": effect, "item": null, "params": {"style": "GRIDDOTS"}})).unwrap();
+    let n = node(&app);
+    assert_eq!(editor_params(&n.appearance.effects[0])["style"], json!("gridDots"));
+}
+
 /// A selected rectangle, for the panel's rows and footer.
 fn app_with_a_selected_rectangle() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
