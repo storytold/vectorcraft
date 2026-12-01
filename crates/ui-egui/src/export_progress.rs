@@ -228,4 +228,31 @@ mod tests {
         assert!(r.as_ref().is_ok_and(|r| r.get("background").is_none()), "{r:?}");
         assert!(app.background.jobs.is_empty() && !frame(&mut app, &ctx).contains("Saving"));
     }
+
+    /// A progress window has the progress layer role and does not count as another modal dialog in
+    /// `any_dialog_open`: once shown on a live context, it stays shown on every frame after instead
+    /// of hiding itself every other frame.
+    #[test]
+    fn stays_shown_across_consecutive_frames_without_hiding_itself() {
+        let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut app = app(go.clone());
+        let p = Progress::new();
+        background::run_with_progress(&mut app, true, "Exporting c.png".into(), None, Some(p), |w| w("/c.png", b"x").map(|()| json!({})), |_, r| r)
+            .unwrap();
+        let ctx = crate::testing::ui_context();
+        age(&mut app);
+        let texts = |app: &mut VectorcraftApp| {
+            let out = crate::testing::part_frame(app, &ctx, egui::RawInput::default(), super::show);
+            crate::tests_labels::text_shapes(&out).into_iter().map(|(t, _)| t.galley.text().to_owned()).collect::<Vec<_>>().join("\n")
+        };
+        // First pass opens the layer; every frame after must keep showing it.
+        let _ = texts(&mut app);
+        for pass in 1..=4 {
+            let shown = texts(&mut app);
+            assert!(shown.contains("Exporting c.png"), "frame {pass} hid the progress window: {shown:?}");
+            assert!(!app.any_dialog_open(), "frame {pass}: progress window must not count as an asking dialog");
+        }
+        go.store(true, std::sync::atomic::Ordering::SeqCst);
+        background::wait_all(&mut app);
+    }
 }
