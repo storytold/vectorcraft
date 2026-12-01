@@ -1355,7 +1355,8 @@ fn census(v: &View, helpers: &HashSet<String>) -> Vec<Hit> {
         let Some(close) = matching(m, open) else { continue };
         let pattern = String::from_utf8_lossy(&m[at + 3..kw]);
         let var = pattern.split_whitespace().last().unwrap_or("").trim_start_matches('&');
-        if whole_table(&norm(&m[kw + 2..open])) && weak_in(open, close, var) {
+        // A `break` in the body can end the loop before it reaches every entry.
+        if whole_table(&norm(&m[kw + 2..open])) && words(m, b"break", open, close).is_empty() && weak_in(open, close, var) {
             return vec![v.whole(Rule::Census, "loops over every entry of a table and checks only presence or a round trip".into())];
         }
     }
@@ -1382,7 +1383,11 @@ fn census_condition(cond: &str, depth: usize, helpers: &[String]) -> (bool, bool
         census_condition(&cond[1..cond.len() - 1], depth + 1, helpers)
     } else if let Some(at) = or.or_else(|| top_level_at(cond, "&&").first().copied()) {
         let side = |s: &str| {
-            if s.contains(".all(") { census_condition(s, depth + 1, helpers) } else { (weak_predicate(s) && !calls_any(s, helpers), false) }
+            if s.contains(".all(") {
+                census_condition(s, depth + 1, helpers)
+            } else {
+                (weak_predicate(s) && !calls_any(s, helpers) && !rejects(s.as_bytes()), false)
+            }
         };
         let (l, r) = (side(&cond[..at]), side(&cond[at + 2..]));
         let r = if or.is_some() && (calls_any(&cond[..at], helpers) || rejects(&cond.as_bytes()[..at])) { (false, false) } else { r };
@@ -3017,6 +3022,11 @@ mod tests {
         assert_eq!(census_in(skips, &ctx()), [(2, "census")], "a rejection after a presence check on an || can be skipped");
         let first = "#[test]\nfn t() {\n    assert!(parse(invalid).unwrap_err().contains(\"bad\") || CASES.iter().all(|c| c.is_some()));\n}\n";
         assert_eq!(census_in(first, &ctx()), [], "a rejection on the left of an || always runs");
+        let and_rejects = "#[test]\nfn t() {\n    assert!(CASES.iter().all(|c| c.is_some()) && parse(invalid).unwrap_err().is_empty());\n}\n";
+        assert_eq!(census_in(and_rejects, &ctx()), [], "a rejection on the other side of an && always runs");
+        let broken = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(c.is_some());\n        break;\n    }\n}\n";
+        assert_eq!(census_in(broken, &ctx()), [], "a break can end the loop before the last entry");
+        assert_eq!(census_in(&broken.replace("        break;\n", ""), &ctx()), [(2, "census")]);
         let only_ok = "#[test]\nfn t() {\n    for case in CASES {\n        assert!(parse(case.valid).is_ok());\n    }\n}\n";
         assert_eq!(census_in(only_ok, &ctx()), [(2, "census")]);
         let all_helper = "#[test]\nfn t() {\n    assert!(COLORS.iter().all(|c| exercise(c).is_some()));\n}\nfn exercise(c: &Color) -> Option<()> {\n    assert_eq!(blend(c), WHITE);\n    Some(())\n}\n";
