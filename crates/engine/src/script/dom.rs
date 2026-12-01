@@ -2730,8 +2730,9 @@ struct Destination {
 
 /// The object a relative object of `move` or `duplicate` names: a page item or a layer of the
 /// same document as `item`. An object may go directly above or below itself: a copy goes there, as
-/// `layer.move` puts copies, and a move there leaves the object where it is.
-fn destination(h: &Host, item: Item, target: &Data, how: &Data) -> std::result::Result<Destination, HostError> {
+/// `layer.move` puts copies, and a move there leaves the object where it is. A copy (`copy`) of a
+/// clipping path cannot go below it.
+fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> std::result::Result<Destination, HostError> {
     let how = placement_of(how)?;
     let beside = matches!(how, Placement::Above | Placement::Below);
     // A page item is looked up as its class names it (a wrapper whose object changed class is
@@ -2770,6 +2771,15 @@ fn destination(h: &Host, item: Item, target: &Data, how: &Data) -> std::result::
                 (parent, Some(target))
             }
         };
+        // The clipping path stays at the bottom of its clip group or clipping layer. Moving the
+        // clipping path below itself leaves it where it is.
+        if how == Placement::Below
+            && (target != item.id || copy)
+            && d.node(parent).is_some_and(crate::doc::Node::clips)
+            && d.position(target).is_some_and(|(_, i, _)| i == 0)
+        {
+            return Err(HostError::Error("an object cannot go below a clipping mask".into()));
+        }
         if !editable(d, parent) {
             return Err(HostError::Error("the layer or group is hidden or locked".into()));
         }
@@ -2832,7 +2842,7 @@ fn item_move(h: &Host, a: &[Data]) -> Answer {
     if matches!(arg(a, 1), Data::Undefined) {
         return Err(HostError::Type("move needs a relative object".into()));
     }
-    let to = destination(h, item, arg(a, 1), arg(a, 2))?;
+    let to = destination(h, item, arg(a, 1), arg(a, 2), false)?;
     if to.beside != Some(item.id) {
         place(h, item.doc, item.id, &to)?;
     }
@@ -2873,7 +2883,7 @@ fn item_duplicate(h: &Host, a: &[Data]) -> Answer {
             }
             None
         }
-        target => Some(destination(h, item, target, arg(a, 2))?),
+        target => Some(destination(h, item, target, arg(a, 2), true)?),
     };
     let id = atomically(h, |h| {
         let (_, made) = on_doc(h, item.doc.uid, true, |h| command_value(h, "edit.duplicate", &json!({"ids": [item.id.0]})))?;
@@ -2905,32 +2915,35 @@ fn item_z_order(h: &Host, a: &[Data]) -> Answer {
     }
     refuse_protected_edit(h, item)?;
     selection_ids(h, item.doc, arg(a, 0))?;
-    let (before, after, parent, source, in_trace) = with_doc(h, item.doc, |_, st| {
-        let d = &st.doc;
-        let at = d.position(item.id);
-        let count = at.and_then(|(p, ..)| d.children(p).map(Vec::len)).unwrap_or(0);
-        let parent = d.parent_of(item.id);
-        let in_trace = parent.and_then(|p| d.node(p)).is_some_and(crate::cmd::is_trace_group);
-        (at.map(|(_, i, _)| i), count, parent, crate::cmd::is_trace_source(d, item.id), in_trace)
-    });
-    let Some(i) = before else { return Err(HostError::Error(STALE_ITEM.into())) };
+    // The Arrange commands keep a clipping path at the bottom of its parent and the art below the
+    // parent's ruler guides, so the item's place is counted among the art above the clipping path.
     // The source image an Image Trace object keeps first stays first, and the other objects in it
     // stay above it.
+    let (before, floor, art, parent, source, in_trace) = with_doc(h, item.doc, |_, st| {
+        let d = &st.doc;
+        let at = d.position(item.id);
+        let parent = at.and_then(|(p, ..)| p);
+        let in_trace = parent.and_then(|p| d.node(p)).is_some_and(crate::cmd::is_trace_group);
+        let clips = parent.and_then(|p| d.node(p)).is_some_and(crate::doc::Node::clips);
+        let floor = usize::from(clips || in_trace);
+        let art = at.and_then(|(p, ..)| d.children(p)).map_or(0, |c| crate::doc::Node::guide_run_start(c));
+        (at.map(|(_, i, _)| i), floor, art, parent, crate::cmd::is_trace_source(d, item.id), in_trace)
+    });
+    let Some(i) = before else { return Err(HostError::Error(STALE_ITEM.into())) };
     if source {
         return Ok(Data::Undefined);
     }
-    let bottom = usize::from(in_trace);
-    let top = i + 1 >= after;
-    let unchanged = match id {
-        "object.arrange.bringToFront" | "object.arrange.bringForward" => top,
-        _ => i <= bottom,
-    };
+    let unchanged = i < floor
+        || match id {
+            "object.arrange.bringToFront" | "object.arrange.bringForward" => i + 1 >= art,
+            _ => i <= floor,
+        };
     if unchanged {
         return Ok(Data::Undefined);
     }
     match parent {
         Some(p) if in_trace && id == "object.arrange.sendToBack" => {
-            edit_item(h, item, "node.move", &json!({"id": item.id.0, "parent": p.0, "index": bottom}))?;
+            edit_item(h, item, "node.move", &json!({"id": item.id.0, "parent": p.0, "index": floor}))?;
         }
         _ => {
             edit_item(h, item, id, &json!({"ids": [item.id.0]}))?;
