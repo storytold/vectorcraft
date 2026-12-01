@@ -801,7 +801,7 @@ fn digits_unnamed(text: &str) -> Vec<u8> {
     out
 }
 
-/// #708, #811: a glyph whose ToUnicode value is U+FFFD isn't type showing "�". This subset font
+/// #708, #811: a glyph whose ToUnicode value is U+FFFD isn't type showing `\u{FFFD}`. This subset font
 /// has no character map of its own, but the font is installed: each digit is found by its outline
 /// there, so the whole text stays one type object, with no outlines left behind.
 #[test]
