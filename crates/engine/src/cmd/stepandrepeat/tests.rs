@@ -132,6 +132,46 @@ fn rejects_bad_params_and_a_selection_that_does_not_fit() {
 }
 
 #[test]
+fn rejects_a_negative_margin_and_gaps_that_fold_the_grid_back() {
+    let (mut s, _) = setup();
+    let steps = undo_steps(&s);
+    assert!(s.execute(CMD, &json!({"fill": true, "margin": -5})).is_err());
+    assert!(s.execute(CMD, &json!({"rows": 1, "columns": 3, "gapX": -50})).is_err());
+    assert!(s.execute(CMD, &json!({"rows": 3, "columns": 1, "gapY": -40})).is_err());
+    assert!(s.execute(CMD, &json!({"fill": true, "gap": -50})).is_err());
+    assert_eq!(undo_steps(&s), steps, "a refusal records no undo step");
+    let r = s.execute(CMD, &json!({"rows": 1, "columns": 2, "gapX": -10})).unwrap();
+    assert_eq!(bounds(&s, r["ids"][1].as_u64().unwrap()), (40.0, 0.0, 90.0, 30.0), "a gap above minus the width overlaps neighbors");
+}
+
+#[test]
+fn copies_go_in_with_one_walk_of_the_document_whatever_the_count() {
+    let walks = |columns: u64| {
+        let (mut s, _) = setup();
+        for i in 0..50 {
+            s.execute("shape.rectangle", &json!({"x": 0, "y": 100 + i, "width": 5, "height": 5})).unwrap();
+        }
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 2, "height": 2})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let before = vectorcraft_doc::tree_walks();
+        let r = s.execute(CMD, &json!({"rows": 1, "columns": columns, "gap": 1})).unwrap();
+        assert_eq!(r["count"], json!(columns));
+        vectorcraft_doc::tree_walks() - before
+    };
+    assert_eq!(walks(40), walks(2), "the walks of the document do not grow with the number of copies");
+}
+
+#[test]
+fn the_last_cells_copy_sits_directly_above_the_original() {
+    let (mut s, id) = setup();
+    let r = s.execute(CMD, &json!({"rows": 1, "columns": 3, "gap": 1})).unwrap();
+    let ids: Vec<u64> = r["ids"].as_array().unwrap().iter().map(|i| i.as_u64().unwrap()).collect();
+    let d = &s.doc().unwrap().doc;
+    let order: Vec<u64> = d.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
+    assert_eq!(order, [id, ids[2], ids[1]]);
+}
+
+#[test]
 fn fill_ignores_explicit_counts() {
     let (mut s, _) = setup();
     let r = s.execute(CMD, &json!({"fill": true, "rows": 0, "columns": 0, "gap": 3})).unwrap();

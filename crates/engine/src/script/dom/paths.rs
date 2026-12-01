@@ -421,16 +421,18 @@ fn keeping_paint<T>(h: &super::Host, f: impl FnOnce() -> T) -> T {
 
 // ---- Document.pathItems ----
 
-/// The ids of a document's paths, in the order of its page items.
-fn path_items(h: &super::Host, st: &DocState) -> Rc<Vec<NodeId>> {
+/// The ids of a document's paths, in the order of its page items. Building the list again counts
+/// the page items it looks through against the run's host-call allowance.
+fn path_items(h: &super::Host, st: &DocState) -> Result<Rc<Vec<NodeId>>, HostError> {
     if let Some(ids) = super::kept_list(&h.dom.paths, st) {
-        return ids;
+        return Ok(ids);
     }
-    let all = super::page_items(h, st);
+    let all = super::page_items(h, st)?;
+    h.charge_call(all.len() as u64)?;
     let ids: Rc<Vec<NodeId>> =
         Rc::new(all.iter().copied().filter(|i| st.doc.node(*i).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. }))).collect());
     super::keep_list(&h.dom.paths, st, &ids);
-    ids
+    Ok(ids)
 }
 
 pub(super) fn doc_path_items(h: &super::Host, a: &[Data]) -> Answer {
@@ -450,7 +452,7 @@ fn items_typename(h: &super::Host, a: &[Data]) -> Answer {
 
 fn items_length(h: &super::Host, a: &[Data]) -> Answer {
     let doc = items_doc(h, a)?;
-    Ok(num(float(with_doc(h, doc, |_, st| path_items(h, st).len()) as u64)))
+    Ok(num(float(with_doc(h, doc, |_, st| path_items(h, st).map(|ids| ids.len()))? as u64)))
 }
 
 fn items_parent(h: &super::Host, a: &[Data]) -> Answer {
@@ -474,7 +476,7 @@ fn items_at(h: &super::Host, a: &[Data]) -> Answer {
             r => r,
         };
     };
-    Ok(with_doc(h, doc, |_, st| path_items(h, st).get(i).map_or(Data::Undefined, |id| super::item_ref(h, st, *id))))
+    with_doc(h, doc, |_, st| Ok(path_items(h, st)?.get(i).map_or(Data::Undefined, |id| super::item_ref(h, st, *id))))
 }
 
 fn items_by_name(h: &super::Host, a: &[Data]) -> Answer {
@@ -485,7 +487,7 @@ fn items_by_name(h: &super::Host, a: &[Data]) -> Answer {
 
 fn items_named(h: &super::Host, doc: Doc, name: &str) -> Answer {
     with_doc(h, doc, |_, st| {
-        let ids = path_items(h, st);
+        let ids = path_items(h, st)?;
         h.charge_call(ids.len() as u64)?;
         let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name));
         id.map(|id| super::item_ref(h, st, *id)).ok_or_else(|| HostError::Error(NOT_FOUND.into()))
@@ -510,7 +512,7 @@ fn items_index(h: &super::Host, a: &[Data]) -> Answer {
 fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     let doc = items_doc(h, a)?;
     let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
-        let ids = path_items(h, st);
+        let ids = path_items(h, st)?;
         if h.session.borrow().menu.guides_locked
             && let Some(id) = ids.iter().find(|id| st.doc.node(**id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: true, .. })))
         {
@@ -519,7 +521,7 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
         let refused: Vec<u64> = ids.iter().filter(|i| !editable(&st.doc, **i)).map(|i| i.0).take(20).collect();
         let locks = st.doc.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        Ok((ids, refused, on_locked))
+        Ok::<_, HostError>((ids, refused, on_locked))
     })?;
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
