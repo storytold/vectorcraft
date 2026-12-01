@@ -696,6 +696,12 @@ fn the_printer_options_section_lists_the_chosen_printers_options_and_prints_with
     assert_eq!(fields(&app)["printerOptions"]["InputSlot"], "Tray2", "{}", fields(&app));
     // The other option stays on the printer's own choice.
     assert!(fields(&app)["printerOptions"].get("MediaType").is_none(), "{}", fields(&app)["printerOptions"]);
+    // Printer Default leaves the tray to the printer again, and Tray 2 is picked back.
+    press_control(&mut app, json!({"name": "Paper Source", "role": "ComboBox"}));
+    press(&mut app, "Printer Default");
+    assert_eq!(fields(&app)["printerOptions"]["InputSlot"], "", "{}", fields(&app));
+    press_control(&mut app, json!({"name": "Paper Source", "role": "ComboBox"}));
+    press(&mut app, "Tray 2");
     confirm(&mut app);
     assert!(!is_open(&app), "Print closes the dialog: {}", app.ui.status);
     let sent = jobs.borrow()[0].clone();
@@ -756,6 +762,12 @@ fn automation_lists_sends_checks_and_keeps_printer_options() {
     app.run("print.presets.save", json!({"name": "Labels", "settings": {"printerOptions": {"InputSlot": "Tray2"}}})).unwrap();
     app.run("file.print", json!({"printer": "Office", "preset": "Labels"})).unwrap();
     assert_eq!(jobs.borrow()[2].1, [("InputSlot".to_string(), "Tray2".to_string())]);
+    // Settings whose printerOptions isn't an object are refused, not replaced or crashed on.
+    for settings in [json!({"printerOptions": "invalid"}), json!("invalid")] {
+        let e = app.run("file.print", json!({"printer": "Office", "settings": settings, "printerOptions": {"InputSlot": "Tray2"}})).unwrap_err();
+        assert!(e.contains("must be an object"), "{e}");
+    }
+    assert_eq!(jobs.borrow().len(), 3, "nothing more was sent");
     // A keyword the spooler would read as more than one option is refused.
     assert!(app.run("print.setup", json!({"settings": {"printerOptions": {"InputSlot=Tray2 -o x": "y"}}})).is_err());
 }

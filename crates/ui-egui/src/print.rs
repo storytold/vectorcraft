@@ -148,8 +148,16 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     match p.get("printerOptions") {
         None | Some(Value::Null) => {}
         Some(Value::Object(over)) => {
-            if !q["settings"].is_object() {
-                q["settings"] = json!({});
+            // Only a missing settings or printerOptions is made: any other value is refused, not replaced.
+            match q.get("settings") {
+                None => q["settings"] = json!({}),
+                Some(Value::Object(_)) => {}
+                Some(_) => return Err("settings must be an object".into()),
+            }
+            match q["settings"].get("printerOptions") {
+                None | Some(Value::Null) => q["settings"]["printerOptions"] = json!({}),
+                Some(Value::Object(_)) => {}
+                Some(_) => return Err("settings.printerOptions must be an object: {InputSlot: \"Tray2\", …}".into()),
             }
             for (k, v) in over {
                 q["settings"]["printerOptions"][k] = v.clone();

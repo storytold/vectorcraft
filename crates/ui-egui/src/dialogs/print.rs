@@ -552,11 +552,15 @@ fn printer_options_rows(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut cr
                     Text::new(g.to_string()).shade(Shade::Muted).show(ui);
                 }
                 group = g;
-                let entries: Vec<Entry<String>> = option["choices"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|c| Some(Entry::new(c["choice"].as_str()?.to_string(), c["label"].as_str()?.to_string())))
+                // The first entry, empty, leaves the option to the printer again (not sent with the job).
+                let entries: Vec<Entry<String>> = std::iter::once(Entry::new(String::new(), tl!("Printer Default").to_string()))
+                    .chain(
+                        option["choices"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|c| Some(Entry::new(c["choice"].as_str()?.to_string(), c["label"].as_str()?.to_string()))),
+                    )
                     .collect();
                 let current = chosen.get(key).and_then(Value::as_str).or(option["default"].as_str()).unwrap_or_default().to_string();
                 let picked = Field::new(label.to_string())
