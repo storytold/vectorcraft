@@ -68,6 +68,10 @@ impl Saves {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             flows: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            watch: if cfg!(test) { FileWatch::new(wake).inline() } else { FileWatch::new(wake) }.read(crate::doc_watch::read_policy()),
+            // The web has no files to watch.
+            #[cfg(target_arch = "wasm32")]
             watch: FileWatch::new(wake),
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
@@ -80,6 +84,12 @@ impl Saves {
     fn start(&mut self, files: &dyn Files, document: SaveDocument<u64>, target: SaveTarget) -> SaveStep<u64> {
         let Self { flows, watch, .. } = self;
         flows.entry(document.key).or_default().start(files, watch, document, target)
+    }
+
+    /// Whether a save is between its start and its end (asking where, or writing).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn writing(&self) -> bool {
+        self.flows.values().any(SaveFlow::is_busy)
     }
 
     /// Frees the document's flow after a write that wrote nothing.
@@ -107,7 +117,10 @@ fn finish(app: &mut VectorcraftApp, uid: u64, retargets: bool, out: &Result<Valu
     let written = out.as_ref().ok().filter(|v| v.get("cancelled").is_none() && v.get("pending").is_none());
     let flow = app.saves.flows.entry(uid).or_default();
     match written.and_then(|v| v["path"].as_str()) {
-        Some(path) if flow.is_busy() || retargets => flow.written(&mut app.saves.watch, uid, Path::new(path)),
+        Some(path) if flow.is_busy() || retargets => {
+            flow.written(&mut app.saves.watch, uid, Path::new(path));
+            crate::doc_watch::note_contents(app, uid, Path::new(path));
+        }
         _ => flow.failed(&uid),
     }
     if !matches!(out, Ok(v) if v.get("pending").is_some()) {
