@@ -22,6 +22,7 @@ use super::{
 pub(crate) use paint::{CONTROL_BOXES_MEASURED, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
 
 mod images;
+pub(crate) use images::image_tint;
 mod nodes;
 mod paint;
 mod text;
@@ -106,6 +107,10 @@ impl Renderer {
             isolation_settled: false,
             proof_art: None,
             hairline: 1.0,
+            stacks: None,
+            stacked: None,
+            stacked_page: 0,
+            bilevel: HashMap::new(),
         }
     }
 
@@ -390,9 +395,14 @@ impl Renderer {
         // Page Isolated Blending / Page Knockout Group: the page is a group of its own.
         let page_group = !f.opts.outline && (doc.page_isolate || doc.page_knockout);
         let knockout = page_group && doc.page_knockout;
+        // Colorized images stacked on one grid are drawn as a stack ([`Self::stack_of`]) on a
+        // page drawn whole: not while an opacity mask is edited or in a knockout page.
+        let stacked_page = if mask_layer.is_none() && !knockout { std::ptr::from_ref(doc) as usize } else { 0 };
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| {
             r.knockout = knockout;
+            let outer = std::mem::replace(&mut r.stacked_page, stacked_page);
             r.draw_children(c, fr, &layers, knockout);
+            r.stacked_page = outer;
             r.knockout = false;
         };
         if page_group {

@@ -698,6 +698,7 @@ mod tests {
             plates: 0,
             mip: 0,
             tile: None,
+            stack: 0,
         };
         let pm =
             Arc::new(Pixmap::from_parts(vec![PremulRgba8 { r: 204, g: 102, b: 51, a: 255 }, PremulRgba8 { r: 102, g: 51, b: 26, a: 128 }], 2, 1));
@@ -731,6 +732,7 @@ mod tests {
             plates: 0,
             mip: 0,
             tile: None,
+            stack: 0,
         };
         let pm = Arc::new(Pixmap::from_parts(vec![PremulRgba8 { r: 204, g: 102, b: 51, a: 255 }], 1, 1));
         let (k, p) = ink_image(&key, &pm, dark, None, false);

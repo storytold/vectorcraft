@@ -271,6 +271,18 @@ pub struct Renderer {
     /// a supersampled render draws its larger frame, so outlines stay one output pixel wide. Type
     /// outlines and dotted guides scale by it too.
     hairline: f64,
+    /// The colorized images stacked on one pixel grid in the document last drawn
+    /// ([`Self::stack_of`]).
+    stacks: Option<stacked::Stacks>,
+    /// The stack of the image node being drawn, set for [`Self::draw_image_in`] by its caller
+    /// ([`Self::stack_of`]).
+    stacked: Option<stacked::Stack>,
+    /// The address of the document whose page is being drawn ([`Self::draw_page`]), 0 when none:
+    /// images are drawn as stacks only there ([`Self::stack_of`]).
+    stacked_page: usize,
+    /// Whether the decoded pixels of an image, by their key, are all black or white
+    /// ([`images::bilevel`]).
+    bilevel: HashMap<images::ImageKey, bool>,
 }
 
 impl Default for Renderer {
@@ -291,6 +303,7 @@ mod kept_paths;
 mod node_checks;
 mod options;
 mod renderer;
+mod stacked;
 mod text_geom;
 mod threads;
 
