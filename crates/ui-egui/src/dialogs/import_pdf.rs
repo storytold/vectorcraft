@@ -220,9 +220,12 @@ impl State {
         let opened = vectorcraft_pdf::open_pdf(&self.file.bytes, self.password().as_deref()).map_err(|e| e.to_string())?;
         self.locked = false;
         self.page_count = opened.page_count();
-        if self.crop == self.start_crop && self.place.is_none() {
-            self.crop = opening_crop(Some(&opened));
-            self.start_crop = self.crop;
+        if self.place.is_none() {
+            let start_crop = opening_crop(Some(&opened));
+            if self.crop == self.start_crop {
+                self.crop = start_crop;
+            }
+            self.start_crop = start_crop;
         }
         Ok(self.page_count > 1 && !self.password_only)
     }

@@ -442,6 +442,15 @@ fn opening_a_pdf_with_editing_data_keeps_its_trim_boxes_unless_a_box_is_picked()
     assert_eq!((field(&app, "__locked"), field(&app, "cropTo")), (json!(false), json!("trim")), "unlocked");
 
     let mut app = self::app();
+    assert!(import_pdf::offer(&mut app, "locked.pdf", &trimmed(Some("pw")), None, None));
+    set(&mut app, "cropTo", json!("media"));
+    set(&mut app, "password", json!("pw"));
+    confirm(&mut app).unwrap();
+    set(&mut app, "cropTo", json!("crop"));
+    confirm(&mut app).unwrap();
+    assert_eq!(artboard_widths(&app), [100.0, 200.0]);
+
+    let mut app = self::app();
     assert!(import_pdf::offer(&mut app, "two.pdf", &trimmed(None), None, Some(&json!({}))));
     assert_eq!(field(&app, "cropTo"), "crop", "a place");
 }
