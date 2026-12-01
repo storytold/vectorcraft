@@ -305,7 +305,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let (module_cfgs, module_sites) = module_ctx(&files, &read);
     let governed: Vec<String> = module_sites
         .iter()
-        .filter(|(p, sites)| !changed.contains_key(*p) && sites.iter().any(|(decl, _, _)| changed.contains_key(decl)))
+        .filter(|(p, sites)| !changed.contains_key(*p) && sites.iter().any(|(decl, _, _, _)| changed.contains_key(decl)))
         .map(|(p, _)| p.clone())
         .collect();
     let ctx = Ctx { helpers: asserting_helpers(&read_all(root, &helper_files)?), ci_env, module_cfgs, module_sites };
@@ -1636,7 +1636,12 @@ fn weak_predicate_within(pred: &str, depth: usize) -> bool {
     if let Some(at) = boolean_split(pred) {
         return weak_predicate_within(&pred[..at], depth + 1) && weak_predicate_within(&pred[at + 2..], depth + 1);
     }
-    let pred = pred.trim_start_matches('!');
+    let bare = pred.trim_start_matches('!');
+    if (pred.len() - bare.len()) % 2 == 1 {
+        // A negated check is a presence check only for `!xs.is_empty()`; `!parse(x).is_ok()` asserts a rejection.
+        return bare.ends_with(".is_empty()") && !bare.contains(['=', '<', '>']);
+    }
+    let pred = bare;
     if let Some(list) = pred.strip_suffix(".len()>0") {
         return !list.contains(['=', '<', '>']);
     }
@@ -2954,6 +2959,13 @@ fn sleep_hits(file: &File) -> Vec<Hit> {
         .collect()
 }
 
+/// The contents of the last string literal in `s`, without its quotes.
+fn last_literal(s: &str) -> Option<&str> {
+    let close = s.rfind('"')?;
+    let open = s[..close].rfind('"')?;
+    Some(&s[open + 1..close])
+}
+
 fn reads_source_hits(file: &File) -> Vec<Hit> {
     if SOURCE_AUDITS.contains(&file.path) {
         return vec![];
@@ -2976,8 +2988,9 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
             let literal = raw.unwrap_or(&arg);
             let rs = match word {
                 b"ends_with" => literal == "\".rs\"",
-                // A path literal anywhere in the argument: `root.join("src/lib.rs")`, `concat!(…, "/x.rs")`.
-                b"read_to_string" => arg.contains(".rs\""),
+                // The last path literal in the argument: `root.join("src/lib.rs")`, `concat!(…, "/x.rs")`, but not
+                // `root.join("fixtures.rs").join("input.json")`.
+                b"read_to_string" => last_literal(&arg).is_some_and(|l| l.ends_with(".rs")),
                 _ => arg.trim_end_matches('#').ends_with(".rs\""),
             };
             if rs {
@@ -3278,6 +3291,10 @@ fn cfg_value(p: &str, t: &Target) -> Option<bool> {
     }
     // An ordinary or raw string value: `"linux"`, `r"linux"`, `r#"linux"#`.
     let (key, value) = p.split_once('=').map_or((p, ""), |(k, v)| (k, v.strip_prefix('r').unwrap_or(v).trim_matches('#').trim_matches('"')));
+    // An escape in an ordinary string (`"lin\x75x"`) is not decoded, so its value is unknown.
+    if p.split_once('=').is_some_and(|(_, v)| !v.starts_with('r') && v.contains('\\')) {
+        return None;
+    }
     match key {
         "test" => Some(true),
         "unix" => Some(t.family == "unix"),
@@ -3339,8 +3356,9 @@ fn cfgs_over(m: &[u8], src: &[u8], pos: usize) -> Vec<(String, usize, usize)> {
 
 /// A file that may declare a module, and the inline module it must be declared in, if any.
 type Candidate = (String, Option<String>);
-/// The predicates on a `mod` declaration and the first and last line of each attribute.
-type Declared = (Vec<String>, Vec<(usize, usize)>);
+/// The predicates on a `mod` declaration and the first and last line of each attribute, with the
+/// predicate that attribute contributes.
+type Declared = (Vec<String>, Vec<(usize, usize, String)>);
 /// A file that declares a module, whether it does so in an inline module, and what it declares.
 type Owner = (String, bool, Declared);
 
@@ -3386,28 +3404,54 @@ fn declared_cfg_spans(src: &str, name: &str, within: Option<&str>) -> Option<Dec
     let blocks: Option<Vec<(usize, usize)>> = within.map(|w| {
         words(&m, b"mod", 0, m.len()).into_iter().filter_map(|at| named(at, w, b'{').and_then(|o| matching(&m, o).map(|c| (o, c)))).collect()
     });
-    let decl = words(&m, b"mod", 0, m.len())
+    let decls: Vec<usize> = words(&m, b"mod", 0, m.len())
         .into_iter()
-        .find(|&at| named(at, name, b';').is_some() && blocks.as_ref().is_none_or(|bs| bs.iter().any(|&(o, c)| o < at && at < c)))?;
-    let item = m[..decl].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
-    let (mut preds, mut lines) = (vec![], vec![]);
-    for at in words(&m, b"cfg", item, decl) {
-        let open = skip_ws(&m, at + 3);
-        let attr = m[..at].trim_ascii_end().strip_suffix(b"[").is_some_and(|b| b.trim_ascii_end().ends_with(b"#"));
-        if let Some(close) = (attr && m.get(open) == Some(&b'(')).then(|| matching(&m, open)).flatten() {
-            preds.push(cfg_text(&src.as_bytes()[open + 1..close]));
-            lines.push((line_at(&m, at), line_at(&m, close)));
-        }
+        .filter(|&at| named(at, name, b';').is_some() && blocks.as_ref().is_none_or(|bs| bs.iter().any(|&(o, c)| o < at && at < c)))
+        .collect();
+    let mut each = decls.iter().map(|&decl| decl_cfg_spans(&m, src, decl));
+    let first = each.next()?;
+    let rest: Vec<Declared> = each.collect();
+    if rest.iter().all(|(p, _)| *p == first.0) {
+        let mut lines = first.1;
+        lines.extend(rest.into_iter().flat_map(|(_, l)| l));
+        return Some((first.0, lines));
     }
-    for (p, at, end) in cfgs_over(&m, src.as_bytes(), decl) {
-        preds.push(p);
-        lines.push((line_at(&m, at), line_at(&m, end)));
+    // Declarations under different `cfg`s (`#[cfg(windows)] mod child;` and `#[cfg(unix)] mod child;`):
+    // the module is compiled where any of them holds.
+    let (mut alts, mut spans) = (vec![], vec![]);
+    for (p, l) in std::iter::once(first).chain(rest) {
+        alts.push(format!("all({})", p.join(",")));
+        spans.extend(l.into_iter().map(|(a, b, _)| (a, b)));
     }
-    Some((preds, lines))
+    let any = format!("any({})", alts.join(","));
+    let lines = spans.into_iter().map(|(a, b)| (a, b, any.clone())).collect();
+    Some((vec![any], lines))
 }
 
-/// Where a module's `cfg` attributes are: the declaring file and the attribute's first and last line.
-pub type CfgSite = (String, usize, usize);
+/// The predicates of the `#[cfg(…)]` attributes on the `mod` declaration at `decl` of masked `m`
+/// and on the items and file around it, with the first and last line of each attribute.
+fn decl_cfg_spans(m: &[u8], src: &str, decl: usize) -> Declared {
+    let item = m[..decl].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+    let (mut preds, mut lines) = (vec![], vec![]);
+    for at in words(m, b"cfg", item, decl) {
+        let open = skip_ws(m, at + 3);
+        let attr = m[..at].trim_ascii_end().strip_suffix(b"[").is_some_and(|b| b.trim_ascii_end().ends_with(b"#"));
+        if let Some(close) = (attr && m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten() {
+            let p = cfg_text(&src.as_bytes()[open + 1..close]);
+            lines.push((line_at(m, at), line_at(m, close), p.clone()));
+            preds.push(p);
+        }
+    }
+    for (p, at, end) in cfgs_over(m, src.as_bytes(), decl) {
+        lines.push((line_at(m, at), line_at(m, end), p.clone()));
+        preds.push(p);
+    }
+    (preds, lines)
+}
+
+/// Where a module's `cfg` attributes are: the declaring file, the attribute's first and last line,
+/// and its predicate.
+pub type CfgSite = (String, usize, usize, String);
 
 /// For each of `paths`, the `cfg` predicates on the `mod` declarations of its module and the
 /// modules above it, read through `read`, with where those attributes are. When several files
@@ -3437,7 +3481,7 @@ fn module_walk(paths: &[String], read: &dyn Fn(&str) -> Option<String>) -> HashM
             }
             preds.extend(first.2.0.iter().cloned());
             for o in &owners {
-                sites.extend(o.2.1.iter().map(|&(a, b)| (o.0.clone(), a, b)));
+                sites.extend(o.2.1.iter().map(|(a, b, p)| (o.0.clone(), *a, *b, p.clone())));
             }
             at = first.0.clone();
         }
@@ -3470,8 +3514,11 @@ fn never_run(v: &View, ctx: &Ctx) -> Option<Hit> {
         // A change to an attribute that turns the test off counts as a change to the test; the
         // lines between that attribute and the test do not.
         let lines = &v.file.lines;
-        hit.also.extend(local.iter().map(|&(_, at, end)| (v.file.path.to_owned(), lines.of(at), lines.of(end))));
-        hit.also.extend(ctx.module_sites.get(v.file.path).into_iter().flatten().cloned());
+        // An attribute whose predicate holds on every target CI tests on (`unix` without Windows)
+        // does not turn the test off.
+        let excludes = |p: &str| !CI_TARGETS.iter().chain(windows).all(|t| cfg_value(p, t) == Some(true));
+        hit.also.extend(local.iter().filter(|(p, _, _)| excludes(p)).map(|&(_, at, end)| (v.file.path.to_owned(), lines.of(at), lines.of(end))));
+        hit.also.extend(ctx.module_sites.get(v.file.path).into_iter().flatten().filter(|s| excludes(&s.3)).map(|(f, a, b, _)| (f.clone(), *a, *b)));
         return Some(hit);
     }
     None
@@ -3522,15 +3569,32 @@ fn names_rect(op: &str) -> bool {
             let rest = &op[after..];
             // The access must end the operand or a tuple or array item: `rect.width() / panel.width()`
             // is a ratio, not a pixel size.
+            // A `)` must close a tuple group: in `column_for_x(rect.min.x)` it closes a call's arguments.
             let ends = |r: &str| {
                 let r = r.strip_prefix(".x").or_else(|| r.strip_prefix(".y")).unwrap_or(r);
-                r.is_empty() || r.starts_with([',', ')', ']'])
+                r.is_empty() || r.starts_with([',', ']']) || (r.starts_with(')') && !closes_call(b, op.len() - r.len()))
             };
             if rest.is_empty() || RECT_PARTS.iter().any(|p| rest.strip_prefix(p).is_some_and(ends)) {
                 return true;
             }
         }
         i = end;
+    }
+    false
+}
+
+/// Whether the `)` at `close` ends the argument list of a call (`f(…)`, `f!(…)`, `x.f(…)`) rather
+/// than a tuple or a parenthesized group.
+fn closes_call(b: &[u8], close: usize) -> bool {
+    let mut depth = 0i32;
+    for i in (0..close).rev() {
+        match b[i] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' if depth > 0 => depth -= 1,
+            b'(' => return i > 0 && (is_ident(b[i - 1]) || b[i - 1] == b'!' || b[i - 1] == b'>'),
+            b'[' | b'{' => return false,
+            _ => {}
+        }
     }
     false
 }
@@ -5267,6 +5331,8 @@ mod tests {
         assert_eq!(px("assert_eq!(doc.artboards[1].rect.width(), 100.0);"), [], "document geometry in a UI test");
         assert_eq!(px("assert_eq!((rect.x0, rect.y0), (200.0, 200.0));"), [], "document corners");
         assert_eq!(px("assert_eq!(rgb8(&fill_color(&app, rect)), [255, 255, 255]);"), [], "a rect passed on");
+        assert_eq!(px("assert_eq!(column_for_x(button_rect.min.x), 2);"), [], "a coordinate passed on");
+        assert_eq!(px("assert_eq!((button_rect.min.x, button_rect.min.y), (1.0, 2.0));"), [(4, "exact-pixel")], "a tuple of coordinates");
         let engine = "#[test]\nfn t() {\n    assert_eq!(art_rect.width(), 10.0);\n}\n";
         assert_eq!(only("exact-pixel", engine), [], "document geometry outside UI code");
     }
@@ -5279,5 +5345,58 @@ mod tests {
         assert_eq!(only("reads-source", data), []);
         let commented = "#[test]\nfn t() {\n    let s = fs::read_to_string(/* formerly \"src/lib.rs\" */ \"fixture.json\").unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
         assert_eq!(only("reads-source", commented), [], "a path in a comment");
+        let dir = "#[test]\nfn t() {\n    let s = fs::read_to_string(root.join(\"fixtures.rs\").join(\"input.json\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", dir), [], "a directory whose name ends in .rs");
+    }
+
+    #[test]
+    fn weak_predicates_keep_the_polarity_of_a_negation() {
+        assert!(weak_predicate("parse(input).is_ok()"));
+        assert!(weak_predicate("!xs.is_empty()"));
+        assert!(!weak_predicate("!parse(input).is_ok()"), "a rejection");
+        assert!(!weak_predicate("!x.is_some()"), "an absence");
+        assert!(weak_predicate("!!x.is_some()"));
+    }
+
+    #[test]
+    fn never_run_reads_escaped_values_as_unknown() {
+        let escaped = "#[cfg(target_os = \"lin\\x75x\")]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", escaped), []);
+    }
+
+    #[test]
+    fn never_run_takes_every_declaration_of_a_module() {
+        let files: HashMap<&str, &str> =
+            [("crates/x/src/lib.rs", "#[cfg(windows)]\nmod child;\n#[cfg(unix)]\nmod child;\n"), ("crates/x/src/child.rs", "")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let (module_cfgs, module_sites) = module_ctx(&["crates/x/src/child.rs".to_owned()], &read);
+        let both = Ctx { module_cfgs, module_sites, ..ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits_in("crates/x/src/child.rs", test, &both), [], "the unix declaration builds it on Linux");
+        let files: HashMap<&str, &str> = [("crates/x/src/lib.rs", "#[cfg(windows)]\nmod child;\n")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let (module_cfgs, module_sites) = module_ctx(&["crates/x/src/child.rs".to_owned()], &read);
+        let windows = Ctx { module_cfgs, module_sites, ..ctx() };
+        assert_eq!(hits_in("crates/x/src/child.rs", test, &windows), [(2, "never-run")]);
+    }
+
+    #[test]
+    fn never_run_does_not_count_a_cfg_true_on_every_target() {
+        let files: HashMap<&str, &str> = [("crates/x/src/lib.rs", "#[cfg(unix)]\nmod child;\n")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let (module_cfgs, module_sites) = module_ctx(&["crates/x/src/child.rs".to_owned()], &read);
+        let unix = Ctx { module_cfgs, module_sites, ..ctx() };
+        let test = "#[cfg(target_os = \"macos\")]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        let found = lint_file("crates/x/src/child.rs", test, &unix);
+        let hit = found.iter().find(|h| h.rule == Rule::NeverRun).unwrap();
+        let changed = BTreeMap::from([("crates/x/src/lib.rs".to_owned(), Some([1].into_iter().collect()))]);
+        assert!(!touches_in(hit, &changed), "cfg(unix) holds on Linux and FreeBSD");
+        let files: HashMap<&str, &str> = [("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\nmod child;\n")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let (module_cfgs, module_sites) = module_ctx(&["crates/x/src/child.rs".to_owned()], &read);
+        let mac = Ctx { module_cfgs, module_sites, ..ctx() };
+        let found = lint_file("crates/x/src/child.rs", test, &mac);
+        let hit = found.iter().find(|h| h.rule == Rule::NeverRun).unwrap();
+        assert!(touches_in(hit, &changed), "a macOS-only module cfg");
     }
 }
