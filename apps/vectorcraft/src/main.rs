@@ -981,14 +981,22 @@ fn main() -> std::process::ExitCode {
                     .map(|_| (format!("{:?}", requested_surface.present_mode), requested_surface.desired_maximum_frame_latency));
                 #[cfg(not(feature = "wgpu"))]
                 let surface = None;
+                let facts = hang_watch::Facts::new(
+                    |name| std::env::var(name).ok(),
+                    std::path::Path::new("/.flatpak-info").exists(),
+                    hang_watch::window_system(winit_window.as_deref()),
+                    app.graphics_adapter.clone(),
+                    hang_watch::surface(surface),
+                );
+                #[cfg(feature = "wgpu")]
+                let facts = if let Some(rs) = &cc.wgpu_render_state {
+                    let info = rs.adapter.get_info();
+                    facts.with_graphics_driver(&info.driver, &info.driver_info)
+                } else {
+                    facts
+                };
                 let hang = std::sync::Arc::new(hang_watch::Shared {
-                    facts: hang_watch::Facts::new(
-                        |name| std::env::var(name).ok(),
-                        std::path::Path::new("/.flatpak-info").exists(),
-                        hang_watch::window_system(winit_window.as_deref()),
-                        app.graphics_adapter.clone(),
-                        hang_watch::surface(surface),
-                    ),
+                    facts,
                     started: std::time::Instant::now(),
                     last: std::sync::Mutex::new(None),
                     previous: previous_hang.clone(),
