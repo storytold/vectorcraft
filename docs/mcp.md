@@ -8669,8 +8669,9 @@ A path with only lone anchors selected, and every path with `wholePaths: true`, 
 
 In the desktop app, unless retained settings select the Simplify dialog (see below), Object › Path › Simplify opens a
 canvas popover (`ui.menuDialog {command: "object.path.simplify"}`) with a slider for `level` (0..100) at the Auto-Simplify level for the selection. The canvas previews the result.
-Enter or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise; Escape restores the paths. `ui.inspect` does not list
-the popover as a dialog, and `ui.dialog.set`, `ui.dialog.confirm` and `ui.dialog.cancel` do not control it.
+Enter or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise; Escape restores the paths. `ui.inspect` lists
+the popover as dialog `simplifySlider` with field `level`. `ui.dialog.set` moves the slider and refuses a level outside
+0..100, `ui.dialog.confirm` keeps the result as Enter does, and `ui.dialog.cancel` restores the paths as Escape does.
 `ui.simplifyAuto` moves the open slider back to the Auto-Simplify level, and `ui.simplifyMoreOptions`
 opens the Simplify dialog at the slider's tolerance. When OK confirms the dialog with `retain` ticked, the menu item opens
 the dialog on those settings next time.
@@ -8759,8 +8760,9 @@ In the desktop app, Object › Path › Smooth, the canvas context menu's Smooth
 path) and the Contextual Task Bar's Smooth (with a path selected whole with the Direct Selection tool) open the
 canvas popover (`ui.menuDialog {command: "object.path.smooth"}`) with a slider for `level` (0..100) at the
 Auto-Smooth level. The canvas previews the result. Enter or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise;
-Escape restores the paths. `ui.inspect` does not list the popover as a dialog, and `ui.dialog.set`, `ui.dialog.confirm`
-and `ui.dialog.cancel` do not control it. `ui.smoothAuto` moves the open slider back to the Auto-Smooth level.
+Escape restores the paths. `ui.inspect` lists the popover as dialog `smoothSlider` with field `level`. `ui.dialog.set`
+moves the slider and refuses a level outside 0..100, `ui.dialog.confirm` keeps the result as Enter does, and
+`ui.dialog.cancel` restores the paths as Escape does. `ui.smoothAuto` moves the open slider back to the Auto-Smooth level.
 
 ## Circle through two or three points
 
@@ -17593,8 +17595,8 @@ anchor points selected on them. Nothing selected, no anchor point left to keep (
 {"name":"run_command","arguments":{"command":"addon.select.editPointsOnly","params":{"segmentEnds":false}}}
 ```
 
-In the desktop app, Object › Plug-ins › Selection Tools › Edit Points Only… opens a dialog with Keep Ends of Selected
-Segments (off). With Preview on, the canvas shows the narrowed selection; OK keeps it and Cancel puts the selection
+In the desktop app, Object › Plug-ins › Selection Tools › Edit Points Only… opens a dialog (`ui.menuDialog {command}`, key
+`addon.select.editPointsOnly`) with Keep Ends of Selected Segments (off). With Preview on, the canvas shows the narrowed selection; OK keeps it and Cancel puts the selection
 back.
 After a failed preview, a successful preview or OK clears the dialog's error only if that error is still the current
 status message. Messages from other commands stay displayed.

@@ -1059,13 +1059,12 @@ fn names(clause: &str, id: &str) -> bool {
 
 /// Each command `ui.menuDialog`'s params text lists opens the dialog that text names, by the `key` `ui.inspect`
 /// reports: the command id unless the text names another key for that command, none for the commands the text says
-/// have no key, and no dialog for the commands the text says show a slider. Every key the text names is one a listed
-/// command opens.
+/// have no key, and the slider's key for Smooth and Simplify, whose sliders show over the canvas. Every key the text
+/// names is one a listed command opens.
 #[test]
 fn menu_dialog_opens_the_dialog_keys_its_params_text_names() {
     let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.menuDialog").expect("registered").3;
     let list = doc.strip_prefix("{command: ").and_then(|rest| rest.split_once('}')).expect("a command list").0;
-    let sliders = clause(doc, "not a dialog, for ", &[';']);
     let keyless = clause(doc, "the dialogs of ", &[';']);
     let except = clause(doc, "is the command id, except ", &[';']);
     let mut opened = Vec::new();
@@ -1086,21 +1085,16 @@ fn menu_dialog_opens_the_dialog_keys_its_params_text_names() {
         );
         let keys: Vec<String> = entries.into_iter().flatten().collect();
         match keys.last() {
-            None if names(keyless, id) => {}
-            None => {
-                assert!(names(sliders, id), "{id} opens no dialog, and the params text does not say it shows a slider");
-                let showing = match id {
-                    "object.path.simplify" => crate::dialogs::simplify_slider::showing(&app),
-                    "object.path.smooth" => crate::dialogs::smooth_slider::showing(&app),
-                    _ => false,
-                };
-                assert!(showing, "{id}: its slider is not showing");
-            }
-            Some(key) => {
-                assert!(!names(sliders, id), "{id} opens a dialog, and the params text says it shows a slider");
-                assert_eq!(key, expected, "{id}: its dialog key differs from the params text");
-            }
+            None => assert!(names(keyless, id), "{id} opens no dialog"),
+            Some(key) => assert_eq!(key, expected, "{id}: its dialog key differs from the params text"),
         }
+        // Smooth and Simplify open the slider over the canvas, which ui.inspect lists under its own key.
+        let showing = match id {
+            "object.path.simplify" => crate::dialogs::simplify_slider::showing(&app),
+            "object.path.smooth" => crate::dialogs::smooth_slider::showing(&app),
+            _ => true,
+        };
+        assert!(showing, "{id}: its slider is not showing");
         opened.extend(keys);
     }
     for named in except.split('`').skip(1).step_by(2) {
