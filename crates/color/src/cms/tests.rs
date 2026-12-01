@@ -323,6 +323,7 @@ fn bad_icc_rejected() {
 }
 
 #[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
 #[test]
 fn loads_system_cmyk_icc() {
     let path = std::path::Path::new("/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc");

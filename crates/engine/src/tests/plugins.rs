@@ -4110,6 +4110,7 @@ fn a_removal_deletes_only_folders_it_marked() {
 /// Windows keeps a file another program holds open without delete sharing, so the last grant can't
 /// be removed by deleting `grants.json`.
 #[cfg(windows)]
+// test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
 #[test]
 fn a_grants_file_that_cannot_be_deleted_keeps_the_stored_module() {
     use std::os::windows::fs::OpenOptionsExt;
