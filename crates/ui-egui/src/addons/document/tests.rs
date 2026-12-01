@@ -299,6 +299,37 @@ fn flood_fill_typed_layer_name_previews_and_ok_applies_one_step() {
 }
 
 #[test]
+fn flood_fill_active_artboard_records_a_relative_action_target() {
+    let mut app = boards();
+    let start = app.session.journal.len();
+    let opening_board = app.session.doc().unwrap().doc.artboards[1].rect;
+    click(&mut app, "Flood Fill Artboards…");
+    let id = host::dialog_id(&app);
+    let params = host::read(&app, id, super::flood_params);
+    assert_eq!(params["activeArtboard"], json!(1));
+    assert!(params.get("artboards").is_none());
+    app.view_mut().unwrap().artboard = 2;
+    host::set(&app, id, "layer", json!("Paper"));
+    host::frame(&mut app);
+    assert_eq!(bottom_art(&app)[0].0, opening_board);
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    assert_eq!(bottom_art(&app)[0].0, opening_board);
+    let journal = app.session.journal.since(start);
+    let (_, params) = journal.iter().find(|(cmd, _)| cmd == super::FLOOD_FILL).unwrap();
+    assert_eq!(params["activeArtboard"], json!(1));
+    let steps = app.session.journal_for_action(start);
+    let (command, params) = steps.iter().find(|(cmd, _)| cmd == super::FLOOD_FILL).unwrap();
+    assert!(params.get("activeArtboard").is_none());
+    assert!(params.get("artboards").is_none());
+    app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+    app.sync_views();
+    let playback_board = app.session.doc().unwrap().doc.artboards[0].rect;
+    app.run(command, params.clone()).unwrap();
+    assert_eq!(bottom_art(&app)[0].0, playback_board);
+}
+
+#[test]
 fn flood_fill_cancel_rolls_the_preview_back() {
     let app = boards();
     let (undo, doc) = (undo_len(&app), app.session.doc().unwrap().doc.clone());

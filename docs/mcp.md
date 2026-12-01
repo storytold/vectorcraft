@@ -17835,7 +17835,8 @@ already exists keeps its lock and visibility. The rectangles are selected unless
 in which case the prior selection stays. The current layer stays as it was. Params must be an object or null (omitted options). Null option values and values
 of the wrong type are errors, except for an ignored `activeArtboard`. The command is refused in isolation mode or while a symbol, pattern or opacity mask is edited.
 The desktop app's Flood Fill Artboards… dialog picks the active artboard or all of them, the
-current fill or a color, and the layer, and previews on the canvas. The dialog disables OK for an empty or overlong
+current fill or a color, and the layer, and previews on the canvas. With Active Artboard selected, the dialog previews
+and journals the artboard that was active when it opened. Recorded actions fill the artboard active at playback. The dialog disables OK for an empty or overlong
 trimmed layer name, a destination layer that holds a clipping mask, or Current Fill when there is no current fill.
 Color opens on the current fill's color; for an RGB current fill, while that color is left unchanged, the dialog sends
 the fill's own working RGB components, also those outside the sRGB gamut, with `keepModel: true`, so the fill stays RGB

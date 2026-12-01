@@ -83,7 +83,7 @@ fn working_rgb(srgb: [f32; 3]) -> Value {
 fn flood_params(fields: &DialogFields) -> Value {
     let mut p = match fields.text("artboards") {
         Some("all") => json!({ "all": true }),
-        _ => json!({ "artboards": [fields.int("board").unwrap_or(0)] }),
+        _ => json!({ "activeArtboard": fields.int("board").unwrap_or(0) }),
     };
     if fields.text("fill") == Some("color") {
         let picked = fields.color("color").unwrap_or(GRAY);
