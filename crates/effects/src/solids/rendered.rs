@@ -22,6 +22,19 @@ pub const TOO_LARGE: &str = "The 3D render is too large; showing the shaded face
 /// blending, or with graphics; the effect then draws its shaded faces.
 pub const OPAQUE_ONLY: &str = "The 3D render shows opaque solid colors only; showing the shaded faces instead";
 
+/// The message for a later geometry effect that reshapes paths but leaves images unchanged.
+pub const PATHS_ONLY: &str = "A later effect reshapes the 3D object's paths; showing the shaded faces instead";
+
+/// Do any visible effects reshape paths without also reshaping images in `reshape_leaves`?
+pub(crate) fn reshapes_paths_only(effects: &[vectorcraft_doc::Effect]) -> bool {
+    effects.iter().any(|e| {
+        e.visible
+            && crate::is_geometry(&e.id)
+            && e.id != "distort.transform"
+            && e.id.strip_prefix("warp.").and_then(crate::warp::WarpStyle::from_id).is_none()
+    })
+}
+
 /// The message for Revolve on a group or on a fill or stroke, which draws its shaded faces.
 pub const OBJECTS_ONLY: &str = "Revolve renders on a single object only; showing the shaded faces instead";
 

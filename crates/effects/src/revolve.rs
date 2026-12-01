@@ -1119,7 +1119,9 @@ pub(crate) fn art_reporting(doc: Option<&Document>, n: &Node, expand: bool, buil
         // Rendered, the surface's image, with the shadows of every light on the surface and on the
         // shadow plane; the shaded faces when it can't be made, and for vector measurements.
         let image = crate::render_settings(&fx.id, &p).filter(|_| build != Build::Vector).and_then(|settings| {
-            let result = if crate::mapped_graphics(&p).is_empty() && crate::solids::rendered::takes([item], false) {
+            let result = if crate::solids::rendered::reshapes_paths_only(&n.appearance.effects[index + 1..]) {
+                Err(crate::solids::rendered::PATHS_ONLY.into())
+            } else if crate::mapped_graphics(&p).is_empty() && crate::solids::rendered::takes([item], false) {
                 let b = path.bounds()?;
                 let (paint, opacity, _) = paint_of(item);
                 let options = rule_options(fx, rule);

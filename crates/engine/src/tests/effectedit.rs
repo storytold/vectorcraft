@@ -326,15 +326,37 @@ fn covered(s: &Session) -> (Vec<u8>, [u32; 4]) {
     (img.pixels, b)
 }
 
-/// Effects after a rendered 3D effect apply to its image: Gaussian Blur spreads it past its edges,
-/// Transform moves it, and Roughen leaves it as it is.
+/// Gaussian Blur spreads a rendered 3D image past its edges and Transform moves it. Roughen
+/// draws the shaded faces instead and reports why.
 #[test]
-fn effects_after_a_rendered_3d_effect_apply_to_its_image() {
-    let (plain, at) = covered(&rendered_square(&[]));
+fn effects_after_a_rendered_3d_effect_keep_the_image_or_reshape_the_faces() {
+    let (_, at) = covered(&rendered_square(&[]));
     let (_, blurred) = covered(&rendered_square(&[("blur.gaussian", json!({"radius": 5.0}))]));
     assert!(blurred[0] + 2 <= at[0] && blurred[2] >= at[2] + 2, "blurred {blurred:?} against {at:?}");
     let (_, moved) = covered(&rendered_square(&[("distort.transform", json!({"moveH": 50.0}))]));
     assert_eq!([moved[0], moved[2]], [at[0] + 50, at[2] + 50], "moved {moved:?} against {at:?}");
-    let (rough, _) = covered(&rendered_square(&[("distort.roughen", json!({"size": 5.0}))]));
-    assert!(rough == plain, "Roughen changes the rendered image");
+    let rough = rendered_square(&[("distort.roughen", json!({"size": 5.0}))]);
+    let doc = &rough.doc().unwrap().doc;
+    let mut object = None;
+    for layer in &doc.layers {
+        layer.walk(&mut |n| {
+            if n.appearance.effects.iter().any(|e| e.id == "threeD.extrude") {
+                object = Some(n.clone());
+            }
+        });
+    }
+    let object = object.unwrap();
+    let art = vectorcraft_render::effects::solid_art_drawn_in(Some(doc), &object).unwrap();
+    let mut has_image = false;
+    let mut has_faces = false;
+    art.walk(&mut |n| {
+        has_image |= matches!(n.kind, vectorcraft_doc::NodeKind::Image(_));
+        has_faces |= n.path_data().is_some();
+    });
+    assert!(!has_image);
+    assert!(has_faces);
+    assert_eq!(
+        vectorcraft_render::effects::rendered_warning(doc, &object).as_deref(),
+        Some("A later effect reshapes the 3D object's paths; showing the shaded faces instead")
+    );
 }

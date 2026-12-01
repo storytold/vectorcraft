@@ -6459,7 +6459,8 @@ effect's shadow plane, drawn in the image; with it off, none does. `render` then
 values), `resolution` (`null` for Document Raster Effects Settings › Resolution, the default, or 1..2400 ppi) and
 `background` (`"transparent"`, the default, or `"white"`). A quality whose samples would pass 16,777,216 pixels
 takes fewer, and an image past that limit at one sample a pixel draws the shaded faces, as do solids painted with
-a gradient, a pattern, graphics, an opacity below 100% or a blending mode other than Normal. The status bar and
+a gradient, a pattern, graphics, an opacity below 100% or a blending mode other than Normal, or a later geometry
+effect that reshapes paths but leaves images unchanged. The status bar and
 the command result's `warning` field report when the shaded faces are drawn instead. A `render` that is not an
 object, another key, another value, and `render` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic)
 are refused before the document changes. In wireframe mode the graphics' art is not checked against the graphics

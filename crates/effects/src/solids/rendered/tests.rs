@@ -109,6 +109,35 @@ fn rendered_mode_draws_one_image_over_the_shaded_faces() {
     }
 }
 
+/// Later path deformations keep shaded faces for drawing and bounds and report the fallback.
+/// Hidden deformations, Gaussian Blur, Transform and Warp keep the rendered image.
+#[test]
+fn later_geometry_keeps_shaded_faces_only_when_images_cannot_take_it() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in [super::super::EXTRUDE, crate::REVOLVE] {
+        let mut n = solid_square(id, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered", "quality": "low"}}));
+        n.appearance.effects.push(crate::new_effect("distort.puckerBloat", &json!({"amount": 20.0})).unwrap());
+        let art = drawn(&n);
+        assert!(images(&art).is_empty(), "{id}");
+        assert!(faces_bounds(&art).is_some(), "{id}");
+        assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(PATHS_ONLY), "{id}");
+        let measured = crate::three_d_bounds_art_in(Some(&doc), &n).unwrap();
+        assert!(images(&measured).is_empty(), "{id}: bounds use shaded faces");
+        assert!(faces_bounds(&measured).is_some(), "{id}");
+
+        n.appearance.effects[1].visible = false;
+        assert_eq!(images(&drawn(&n)).len(), 1, "{id}: hidden deformation");
+        assert!(crate::rendered_warning(&doc, &n).is_none(), "{id}");
+        for (later, params) in
+            [("blur.gaussian", json!({"radius": 5.0})), ("distort.transform", json!({"moveH": 10.0})), ("warp.arc", json!({"bend": 20.0}))]
+        {
+            n.appearance.effects[1] = crate::new_effect(later, &params).unwrap();
+            assert_eq!(images(&drawn(&n)).len(), 1, "{id}: {later}");
+            assert!(crate::rendered_warning(&doc, &n).is_none(), "{id}: {later}");
+        }
+    }
+}
+
 /// With ambient light alone at 100 %, the rendered surface shows its paint unchanged, as the shaded
 /// faces do (brightness 1 times the paint); with no light at all it is black, as they are.
 #[test]

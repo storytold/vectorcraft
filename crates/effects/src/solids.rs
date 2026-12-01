@@ -2044,11 +2044,12 @@ type ShadowAndSurfaces = (Vec<Arc<Node>>, Vec<Arc<Node>>);
 fn art_for(
     doc: Option<&Document>,
     n: &Node,
-    fx: &Effect,
+    effects: &[Effect],
     shapes: &[Profile],
     build: Build,
     warning: &mut Option<String>,
 ) -> Option<ShadowAndSurfaces> {
+    let (fx, later) = effects.split_first()?;
     if build == Build::Check && !crate::renders_image(fx) {
         return Some((vec![], vec![]));
     }
@@ -2062,7 +2063,9 @@ fn art_for(
     if build != Build::Vector
         && let Some(settings) = wireframe::render_settings(&fx.id, &p)
     {
-        let image = if mapped_graphics(&p).is_empty() && rendered::takes(shapes.iter().flat_map(|s| &s.items), has_masks(shapes)) {
+        let image = if rendered::reshapes_paths_only(later) {
+            Err(rendered::PATHS_ONLY.into())
+        } else if mapped_graphics(&p).is_empty() && rendered::takes(shapes.iter().flat_map(|s| &s.items), has_masks(shapes)) {
             meshes_for(fx, shapes, &mut 0, MAX_MESH_TRIANGLES).and_then(|meshes| {
                 let lighting = rendered::lighting(&fx.id, &p);
                 let lighting = match cast_shadow_with(&fx.id, &p, shapes, rendered::plane_settings(&p, &lighting))? {
@@ -2901,9 +2904,10 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
     let (sources, paints) = solid_paint_sources(n);
     let mut children = vec![];
     let remaining: Vec<Effect>;
-    if let Some((index, fx)) = solid(&n.appearance.effects) {
+    if let Some((index, _)) = solid(&n.appearance.effects) {
         let path = geometry(&path, n.appearance.effects.get(..index)?, &ctx);
-        let (shadow, surfaces) = art_for(doc, n, fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }], build, warning)?;
+        let (shadow, surfaces) =
+            art_for(doc, n, &n.appearance.effects[index..], &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }], build, warning)?;
         children.extend(shadow.into_iter().chain(surfaces));
         // Later geometry effects act on the projected art as a whole.
         remaining = past_effect(&n.appearance.effects, index);
@@ -2917,10 +2921,16 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
         // Every item's shadow goes behind every item's art.
         let mut shadows = vec![];
         for (source, item) in sources.into_iter().zip(&paints) {
-            if let Some((index, fx)) = solid(item.effects()) {
+            if let Some((index, _)) = solid(item.effects()) {
                 let p = geometry(&path, item.effects().get(..index)?, &ctx.item(source.unwrap_or(item)));
-                let (shadow, surfaces) =
-                    art_for(doc, n, fx, &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }], build, warning)?;
+                let (shadow, surfaces) = art_for(
+                    doc,
+                    n,
+                    &item.effects()[index..],
+                    &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }],
+                    build,
+                    warning,
+                )?;
                 let later: Vec<Effect> = item.effects().iter().skip(index + 1).filter(|e| !is_three_d(&e.id)).cloned().collect();
                 let with_later = |mut art: Arc<Node>| {
                     Arc::make_mut(&mut art).appearance.effects = later.clone();
@@ -2950,10 +2960,10 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
 /// group's own fills and strokes are not drawn. `None` when the effect is only on one of the
 /// group's own fills or strokes, or when its members can't become solids.
 fn group_solid_art(doc: Option<&Document>, n: &Node, build: Build, warning: &mut Option<String>) -> Option<Node> {
-    let (index, fx) = solid(&n.appearance.effects)?;
+    let (index, _) = solid(&n.appearance.effects)?;
     let mut shapes = members(n, "").ok()?;
     reshape_members(n, n.appearance.effects.get(..index)?, &mut shapes);
-    let (shadow, surfaces) = art_for(doc, n, fx, &shapes, build, warning)?;
+    let (shadow, surfaces) = art_for(doc, n, &n.appearance.effects[index..], &shapes, build, warning)?;
     let children = shadow.into_iter().chain(surfaces).collect();
     let remaining = past_effect(&n.appearance.effects, index);
     let mut art = n.clone();
