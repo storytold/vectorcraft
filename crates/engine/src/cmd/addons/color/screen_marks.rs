@@ -321,9 +321,16 @@ fn screen_marks(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let layer = marks_layer(&st.doc).map(|l| (l.id, l.children().cloned().unwrap_or_default()));
     let drawn: Vec<Node> = boards.iter().map(|(r, board)| marks.group(*r, *board, &mut || NodeId(0))).collect();
-    let reach = marks.weight;
-    let beyond = |b: Rect| [b.x0 - reach, b.y0 - reach, b.x1 + reach, b.y1 + reach].iter().any(|v| !v.is_finite() || v.abs() > MAX_COORD);
-    if drawn.iter().any(|g| g.geometric_bounds().is_some_and(beyond)) {
+    // Only the stroked targets reach past their paths by the target weight. The lines of type have
+    // no stroke; their glyphs' ink, underline and strikethrough bars included, is checked as well.
+    let past = |b: Rect, reach: f64| [b.x0 - reach, b.y0 - reach, b.x1 + reach, b.y1 + reach].iter().any(|v| !v.is_finite() || v.abs() > MAX_COORD);
+    let beyond = |n: &Node| match &n.kind {
+        NodeKind::Text(t) => {
+            n.geometric_bounds().is_some_and(|b| past(b, 0.0)) || t.ink().flatten().is_some_and(|ink| past(t.xf.transform_rect_bbox(ink), 0.0))
+        }
+        _ => n.geometric_bounds().is_some_and(|b| past(b, marks.weight)),
+    };
+    if drawn.iter().any(|g| g.children().is_some_and(|kids| kids.iter().any(|k| beyond(k)))) {
         return Err(bad(C, format!("the marks would reach past the edge of the canvas (±{MAX_COORD} pt)")));
     }
     if let Some((layer, kids)) = &layer {

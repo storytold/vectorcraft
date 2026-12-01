@@ -182,6 +182,16 @@ fn marks_past_the_canvas_edge_are_refused() {
 }
 
 #[test]
+fn the_target_weight_does_not_pad_lines_of_type_at_the_canvas_edge() {
+    let mut s = session();
+    // The artboard ends 10 pt inside the canvas edge.
+    s.execute("artboard.new", &json!({"x": 3999090, "y": 0, "width": 900, "height": 100})).unwrap();
+    let p = json!({"artboard": 1, "positions": [], "info": true, "textAlign": "right", "inset": 0, "weight": 20});
+    let r = run(&mut s, p);
+    assert_eq!(lines(&node(&s, r["ids"][0].as_u64().unwrap())).len(), 1);
+}
+
+#[test]
 fn every_artboard_gets_its_group_and_one_artboard_rerun_keeps_the_others() {
     let mut s = session();
     s.execute("artboard.new", &json!({"x": 800, "y": 0, "width": 200, "height": 100})).unwrap();
