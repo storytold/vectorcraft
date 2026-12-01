@@ -1031,7 +1031,7 @@ pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui) -> Option<Color> 
         .spacing(SwatchSpacing::Spaced)
         .drag_payload(move |drag: &ListDrag<usize>| dragged.get(drag.grabbed).map(|c| PanelDrag::paint(Paint::solid(*c))))
         .show(ui);
-    // The stored colour of the cell clicked, in its own model: colours in two models can draw alike.
+    // The stored color of the cell clicked, in its own model: colors in two models can draw alike.
     out.picked_swatch.and_then(|i| stored.get(i).copied())
 }
 
