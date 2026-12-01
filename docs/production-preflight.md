@@ -77,6 +77,9 @@ WebAssembly Clippy run also encounters existing target-specific lints in unchang
 (`drop_non_drop`) and `font_menu.rs` (`unnecessary_lazy_evaluations`); the WebAssembly typecheck and
 the native Clippy run above pass without source changes for those findings.
 
+The engine preflight tests now live in the `it` test binary. Run them with
+`cargo test -p vectorcraft-engine --test it preflight::`.
+
 ### Review follow-up on `main` at `ee60c51fd`
 
 The exact-threshold and locked-artboard regressions were first run against the original
