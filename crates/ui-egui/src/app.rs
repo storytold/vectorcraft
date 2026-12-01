@@ -9,7 +9,7 @@ use craft::ui::choice::ChoiceLook;
 use craft::ui::contract::{Bind, CaptionInk, GlyphColon, LinkLabelInk, LinkLabelUnderline, MoveBandCursor, QuietHeader, SectionRhythm};
 use craft::ui::docking::IconGroupSeparator;
 use craft::ui::list::{CommandHighlight, ThumbRows};
-use craft::ui::menu::MenuTitleLook;
+use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
 use craft::ui::runtime::env::{RootEnv, Scale, ScrubDrags, WindowKey};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
@@ -67,7 +67,7 @@ impl VectorcraftApp {
     /// once, gives Data Recovery the host's store and makes a view for each open document.
     pub fn new(mut session: Session, mut services: Services) -> Self {
         // Every entry point (desktop, web, tests) makes the app before its first pass.
-        craft::ui::primitives::register_app_icons(&super::icons::APP_ICONS);
+        super::icons::register();
         craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
         craft::ui::primitives::register_app_icons(&super::cursors::CURSOR_ICONS);
         // The font menus and the first file opened need the installed fonts: catalog them now.
@@ -819,8 +819,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(ThumbRows::Tight);
     // The Layers Objects search field fills the filter bar up to its Filter button, as production's did.
     root.values.set(ObjectsSearch::Fill);
-    // The menu bar's titles are production's egui buttons: a push button high, 2 points beside the text, rounded.
-    root.values.set(MenuTitleLook::Button);
+    // The menu bar's titles are menu rows with the control padding (`space.pad.control`) on each side of the text.
+    root.values.set(MenuTitleLook::Row);
+    root.values.set(MenuTitlePad::Control);
     // The title bar and the panel headers keep the arrow, over the menu titles too, as production's did.
     root.values.set(MoveBandCursor::Arrow);
     // Document tabs show their title and its `*` in the label's semibold face, as production drew them.

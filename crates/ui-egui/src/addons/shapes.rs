@@ -713,7 +713,7 @@ mod cancel_tests {
 #[cfg(test)]
 mod tests {
     use craft::behavior::IconId;
-    use craft::ui::primitives::{has_icon, register_app_icons};
+    use craft::ui::primitives::has_icon;
 
     use super::{ToolIcons, icon_for_shape};
 
@@ -722,8 +722,8 @@ mod tests {
     /// the toolbar's icon of that set.
     #[test]
     fn every_shape_button_shows_its_tools_icon() {
-        register_app_icons(&crate::icons::APP_ICONS);
-        register_app_icons(&crate::icons::CLASSIC_ICONS);
+        crate::icons::register();
+        craft::ui::primitives::register_app_icons(&crate::icons::CLASSIC_ICONS);
         for set in [ToolIcons::Current, ToolIcons::Classic] {
             for id in ["box3d", "rectangle", "ellipse", "polygon", "star", "spiral"] {
                 let tool = vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool"));

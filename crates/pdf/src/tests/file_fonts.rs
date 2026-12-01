@@ -10,7 +10,7 @@ use kurbo::{Point, Rect, Shape};
 use vectorcraft_doc::{Document, FILE_FONT_MIME, TextObject};
 use vectorcraft_text::{FontDb, FontMatch};
 
-use crate::tests::live_text::{SOURCE_SERIF, outlines, texts, uninstalled_serif};
+use crate::tests::live_text::{SOURCE_SERIF, outlines, renamed, texts, uninstalled_serif};
 use crate::*;
 
 /// Lines of (x, y from the top, size, text): kerned pairs, a long line, two sizes.
@@ -273,4 +273,30 @@ fn two_glyphs_for_one_character_both_survive_import() {
         }
     };
     close(&glyph_ink(db, &imported), "imported");
+}
+
+/// The license flags (OS/2 `fsType`) of the font a PDF carries go with the font the document keeps:
+/// a restricted font (0x0002) still draws its type, and a PDF saved from the document draws that
+/// type as outlines with the license warning instead of embedding the font again.
+#[test]
+fn a_restricted_font_the_file_carries_is_not_embedded_again() {
+    let mut font = renamed(SOURCE_SERIF, &[("SourceSerif4", "SourceSerif7"), ("Source Serif 4", "Source Serif 7")]);
+    let tables = usize::from(u16::from_be_bytes([font[4], font[5]]));
+    let os2 = (0..tables).map(|i| 12 + 16 * i).find(|r| &font[*r..*r + 4] == b"OS/2").unwrap();
+    let at = u32::from_be_bytes(font[os2 + 8..os2 + 12].try_into().unwrap()) as usize;
+    font[at + 8..at + 10].copy_from_slice(&0x0002u16.to_be_bytes());
+
+    let carried = import(&page_pdf(font));
+    let t = texts(&carried.document);
+    assert!(t.iter().any(|t| t.file_fonts.is_some()), "the file's font draws its type");
+
+    let saved = export_with_report(&carried.document, &PdfOptions::default()).unwrap();
+    assert!(saved.warnings.iter().any(|w| w.contains("Source Serif 7") && w.contains("doesn't allow embedding")), "{:?}", saved.warnings);
+    let back = import(&saved.bytes);
+    assert!(
+        texts(&back.document).is_empty(),
+        "no type in the saved file: {:?}",
+        texts(&back.document).iter().map(TextObject::plain_text).collect::<Vec<_>>()
+    );
+    assert!(!back.document.images.values().any(|b| b.mime == FILE_FONT_MIME), "no font in the saved file");
 }
