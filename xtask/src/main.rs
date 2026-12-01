@@ -271,23 +271,21 @@ fn has_nextest() -> bool {
 /// The workspace's unit and integration tests, without examples (clippy still checks those).
 /// nextest runs each test in its own process, in parallel across all test binaries.
 fn cmd_test() -> Result<(), String> {
-    test_packages(&["--workspace".to_owned()], "--workspace", None)
+    test_packages(&["--workspace".to_owned()], "--workspace", shards::Targets::All, None)
 }
 
-/// The test targets that [`test_packages`] runs and `ci warm` builds.
-const TARGETS: [&str; 3] = ["--lib", "--bins", "--tests"];
-
-/// [`cmd_test`] for the packages `select` picks (`--workspace` or `-p` ids), shown as `shown`;
-/// with `part`, only that part's share of their tests (xtask/src/shards.rs), which needs nextest.
-/// A part runs its counted share, then its pinned tests, each with nextest's default thread count.
-/// Every run finishes before the first error is returned.
-fn test_packages(select: &[String], shown: &str, part: Option<shards::Part>) -> Result<(), String> {
+/// [`cmd_test`] for the `targets` of the packages `select` picks (`--workspace` or `-p` ids),
+/// shown as `shown`; with `part`, only that part's share of their tests (xtask/src/shards.rs),
+/// which needs nextest. A part runs its counted share, then its pinned tests, each with
+/// nextest's default thread count. Every run finishes before the first error is returned.
+fn test_packages(select: &[String], shown: &str, targets: shards::Targets, part: Option<shards::Part>) -> Result<(), String> {
+    let (listed, targets) = (targets.shown(), targets.args());
     if let Some(part) = part {
         if !has_nextest() {
             return Err(format!("cargo nextest run {shown}: a shard that runs part of a crate's tests needs cargo-nextest"));
         }
         let mut c = cargo();
-        c.args(["nextest", "list", "--color", "never", "--message-format", "json"]).args(select).args(TARGETS);
+        c.args(["nextest", "list", "--color", "never", "--message-format", "json"]).args(select).args(targets);
         let out = c.stderr(Stdio::inherit()).output().map_err(|e| format!("cargo nextest list {shown}: failed to spawn: {e}"))?;
         if !out.status.success() {
             return Err(format!("cargo nextest list {shown}: exited with {}", out.status));
@@ -301,9 +299,9 @@ fn test_packages(select: &[String], shown: &str, part: Option<shards::Part>) -> 
         }
         let command = |args: Vec<String>| {
             let mut c = cargo();
-            c.args(["nextest", "run"]).args(select).args(TARGETS).args(&args);
+            c.args(["nextest", "run"]).args(select).args(targets).args(&args);
             let quoted = args.iter().map(|a| if a.contains(' ') { format!("'{a}'") } else { a.clone() }).collect::<Vec<_>>().join(" ");
-            (c, format!("cargo nextest run {shown} --lib --bins --tests {quoted}"))
+            (c, format!("cargo nextest run {shown} {listed} {quoted}"))
         };
         let mut result = Ok(());
         for args in part.runs() {
@@ -314,12 +312,12 @@ fn test_packages(select: &[String], shown: &str, part: Option<shards::Part>) -> 
     }
     let mut c = cargo();
     if has_nextest() {
-        c.args(["nextest", "run"]).args(select).args(TARGETS);
-        run(c, &format!("cargo nextest run {shown} --lib --bins --tests"))
+        c.args(["nextest", "run"]).args(select).args(targets);
+        run(c, &format!("cargo nextest run {shown} {listed}"))
     } else {
         eprintln!("note: cargo-nextest is not installed; running cargo test (cargo install cargo-nextest for faster runs)");
-        c.arg("test").args(select).args(TARGETS);
-        run(c, &format!("cargo test {shown} --lib --bins --tests"))
+        c.arg("test").args(select).args(targets);
+        run(c, &format!("cargo test {shown} {listed}"))
     }
 }
 
@@ -375,22 +373,33 @@ fn cmd_ci_shard() -> Result<(), String> {
     let checked = shards::run()?;
     let mut steps: Vec<Step> = Vec::new();
     match &checked[shard - 1] {
-        shards::Shard::Tests(crates, part) => {
-            let names = shards::names(crates);
+        shards::Shard::Tests(runs, part) => {
             let share = part.map(|p| format!(" (part {} of {})", p.index, p.split.parts())).unwrap_or_default();
-            eprintln!("ci shard {shard}/{count}: the tests of {names}{share}");
-            let select = shards::select(crates);
-            let shown = crates.iter().map(|m| format!("-p {}", m.name)).collect::<Vec<_>>().join(" ");
+            eprintln!("ci shard {shard}/{count}: the tests of {}{share}", shards::describe(runs));
+            let shown = |crates: &[shards::Member]| crates.iter().map(|m| format!("-p {}", m.name)).collect::<Vec<_>>().join(" ");
             let part = *part;
-            let (s, w) = (select.clone(), shown.clone());
-            steps.push(("test", Box::new(move || test_packages(&s, &w, part))));
+            let tests: Vec<(Vec<String>, String, shards::Targets)> =
+                runs.iter().map(|r| (shards::select(&r.crates), shown(&r.crates), r.targets)).collect();
+            // Each run finishes before the first error is returned.
+            steps.push((
+                "test",
+                Box::new(move || {
+                    let mut result = Ok(());
+                    for (s, w, t) in &tests {
+                        result = result.and(test_packages(s, w, *t, part));
+                    }
+                    result
+                }),
+            ));
             // The doctests and the i18n report run once, on a split's first part.
             let first = part.is_none_or(|p| p.is_first());
             if first {
-                let c = crates.clone();
+                let c = shards::unit_crates(runs);
                 steps.push(("doctests", Box::new(move || doctest_packages(&c))));
             }
-            if first && crates.iter().any(|m| m.name == "vectorcraft-ui-egui") {
+            let all = runs.iter().find(|r| r.targets == shards::Targets::All && r.crates.iter().any(|m| m.name == "vectorcraft-ui-egui"));
+            if let Some(r) = all.filter(|_| first) {
+                let (select, shown) = (shards::select(&r.crates), shown(&r.crates));
                 steps.push(("i18n-report", Box::new(move || i18n_report_packages(&select, &shown))));
             }
         }
@@ -402,13 +411,11 @@ fn cmd_ci_shard() -> Result<(), String> {
     run_steps(&steps)
 }
 
-/// `cargo xtask ci warm`: for each test shard, builds its crates' library, binary and integration
-/// tests without running them, then builds what the checks shard builds, so one dependency-cache
-/// entry holds the dependencies of every shard with the features that shard builds them with (cargo
-/// resolves features over the packages each command selects). The test builds select the same
-/// targets as the test shards ([`TARGETS`]), so the cache also holds the test executables the
-/// shards run, and cargo does not warn (`cargo::unused_dependencies`) about a dev-dependency that
-/// only an integration test uses.
+/// `cargo xtask ci warm`: for each run of each test shard, builds the test targets it runs without
+/// running them, then builds what the checks shard builds, so one dependency-cache entry holds the
+/// dependencies of every shard with the features that shard builds them with (cargo resolves
+/// features over the packages each command selects). The test builds select the same crates and
+/// targets as the test shards' runs, so the cache also holds the test executables the shards run.
 ///
 /// In a leg that saves the cache, every build records its units in `CRAFT_CACHE_UNITS`
 /// (xtask/src/cache_units.rs), xtask's own build included.
@@ -418,17 +425,19 @@ fn cmd_ci_warm() -> Result<(), String> {
     let mut steps: Vec<Step> = Vec::new();
     for shard in checked {
         // A split's later parts build the same tests as its first.
-        if let shards::Shard::Tests(crates, part) = shard {
+        if let shards::Shard::Tests(runs, part) = shard {
             if part.is_some_and(|p| !p.is_first()) {
                 continue;
             }
-            steps.push((
-                "build tests",
-                Box::new(move || {
-                    let (c, what) = warm_tests(&crates);
-                    cache_units::run(c, &what)
-                }),
-            ));
+            for r in runs {
+                steps.push((
+                    "build tests",
+                    Box::new(move || {
+                        let (c, what) = warm_tests(&r);
+                        cache_units::run(c, &what)
+                    }),
+                ));
+            }
         }
     }
     steps.push((
@@ -457,11 +466,11 @@ fn cmd_ci_warm() -> Result<(), String> {
     run_steps(&steps)
 }
 
-/// The command `ci warm` builds one test shard's tests with, and its description.
-fn warm_tests(crates: &[shards::Member]) -> (Command, String) {
+/// The command `ci warm` builds the tests of one run of a test shard with, and its description.
+fn warm_tests(r: &shards::Run) -> (Command, String) {
     let mut c = cargo();
-    c.arg("test").args(shards::select(crates)).args(TARGETS).arg("--no-run");
-    (c, format!("cargo test {} --no-run ({})", TARGETS.join(" "), shards::names(crates)))
+    c.arg("test").args(shards::select(&r.crates)).args(r.targets.args()).arg("--no-run");
+    (c, format!("cargo test {} --no-run ({})", r.targets.shown(), shards::names(&r.crates)))
 }
 
 /// Runs `steps` in turn, stopping at the first that fails; the summary names the steps that passed
@@ -613,13 +622,14 @@ mod tests {
 
     #[test]
     fn warm_builds_the_test_targets_the_shards_run() {
-        let crates = [shards::Member { name: "a".into(), id: "path+file:///w/a#0.1.0".into(), version: "0.1.0".into(), doctests: true }];
-        let (c, what) = warm_tests(&crates);
-        let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(args, ["test", "-p", "path+file:///w/a#0.1.0", "--lib", "--bins", "--tests", "--no-run"]);
-        for target in TARGETS {
-            assert!(args.iter().any(|a| a == target), "ci warm does not build {target}");
-        }
-        assert_eq!(what, "cargo test --lib --bins --tests --no-run (a)");
+        let a = shards::Member { name: "a".into(), id: "path+file:///w/a#0.1.0".into(), version: "0.1.0".into(), doctests: true };
+        let args = |r: &shards::Run| warm_tests(r).0.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<String>>();
+        let all = shards::Run::all(vec![a.clone()]);
+        assert_eq!(args(&all), ["test", "-p", "path+file:///w/a#0.1.0", "--lib", "--bins", "--tests", "--no-run"]);
+        assert_eq!(warm_tests(&all).1, "cargo test --lib --bins --tests --no-run (a)");
+        let units = shards::Run { targets: shards::Targets::Units, crates: vec![a.clone()] };
+        assert_eq!(args(&units), ["test", "-p", "path+file:///w/a#0.1.0", "--lib", "--bins", "--no-run"]);
+        let integration = shards::Run { targets: shards::Targets::Integration, crates: vec![a] };
+        assert_eq!(args(&integration), ["test", "-p", "path+file:///w/a#0.1.0", "--test", "*", "--no-run"]);
     }
 }
