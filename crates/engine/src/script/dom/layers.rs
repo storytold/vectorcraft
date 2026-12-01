@@ -624,7 +624,7 @@ fn art_list(h: &Host, st: &DocState, kind: Kind, container: Option<NodeId>) -> R
     kept_list(h, st, kind as u8, container, || {
         Ok(match container {
             None => {
-                let all = page_items(h, st);
+                let all = page_items(h, st)?;
                 h.charge_call(all.len() as u64)?;
                 all.iter().copied().filter(|i| st.doc.node(*i).is_some_and(|n| kind.holds(n))).collect()
             }

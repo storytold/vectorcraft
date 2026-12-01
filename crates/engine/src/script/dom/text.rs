@@ -1299,18 +1299,21 @@ pub(super) fn doc_text_frames(link: &Link) -> HostMember {
 }
 
 /// The ids of the document's type objects, topmost first as `pageItems` lists them, kept while the
-/// document is unchanged.
-fn frame_ids(h: &Host, st: &DocState) -> Rc<Vec<NodeId>> {
+/// document is unchanged. Building the list again counts the page items it looks through against
+/// the run's host-call allowance.
+fn frame_ids(h: &Host, st: &DocState) -> std::result::Result<Rc<Vec<NodeId>>, HostError> {
     if let Some((uid, doc, ids)) = &*h.dom.text.list.borrow()
         && *uid == st.uid
         && std::ptr::eq(doc.as_ptr(), Arc::as_ptr(&st.doc))
     {
-        return ids.clone();
+        return Ok(ids.clone());
     }
-    let ids: Vec<NodeId> = page_items(h, st).iter().copied().filter(|i| text_of(st, *i).is_some()).collect();
+    let all = page_items(h, st)?;
+    h.charge_call(all.len() as u64)?;
+    let ids: Vec<NodeId> = all.iter().copied().filter(|i| text_of(st, *i).is_some()).collect();
     let ids = Rc::new(ids);
     *h.dom.text.list.borrow_mut() = Some((st.uid, Arc::downgrade(&st.doc), ids.clone()));
-    ids
+    Ok(ids)
 }
 
 /// The document and the layer or group (`None`: the whole document) a `TextFrames` lists.
@@ -1326,7 +1329,7 @@ fn frames_doc(h: &Host, a: &[Data]) -> std::result::Result<Doc, HostError> {
 /// directly in a layer or group, topmost first.
 fn listed(h: &Host, st: &DocState, container: Option<NodeId>) -> std::result::Result<Rc<Vec<NodeId>>, HostError> {
     match container {
-        None => Ok(frame_ids(h, st)),
+        None => frame_ids(h, st),
         Some(c) => super::layers::text_list(h, st, c),
     }
 }
