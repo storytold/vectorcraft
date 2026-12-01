@@ -186,10 +186,10 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     let c2 = b.center().to_vec2() * 2.0;
     let turn = if aligned && alt != Alternate::None {
         let mut rounded = Vec2::new(whole(c2.x), whole(c2.y));
-        if rounded.x < c2.x {
+        if rounded.x < c2.x - EPS {
             rounded.x += 1.0;
         }
-        if rounded.y < c2.y {
+        if rounded.y < c2.y - EPS {
             rounded.y += 1.0;
         }
         rounded - c2
@@ -202,7 +202,15 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
         Alternate::Rows => Vec2::new(0.0, turn.y),
         Alternate::None => Vec2::ZERO,
     };
-    let (gx, gy) = if aligned { (whole(w + gx + clearance.x).max(1.0) - w, whole(h + gy + clearance.y).max(1.0) - h) } else { (gx, gy) };
+    let (gx, gy) = if aligned {
+        let pitch = |v: f64| {
+            let rounded = whole(v).max(1.0);
+            if rounded < v - EPS { rounded + 1.0 } else { rounded }
+        };
+        (pitch(w + gx + clearance.x) - w, pitch(h + gy + clearance.y) - h)
+    } else {
+        (gx, gy)
+    };
     let origin = anchor.map_or(Vec2::ZERO, |(sh, m)| {
         let raw = Vec2::new(sh.x0 + m - b.x0, sh.y0 + m - b.y0);
         let mut origin = Vec2::new(whole(raw.x), whole(raw.y));

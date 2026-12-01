@@ -349,6 +349,41 @@ fn fractional_gaps_are_exact_except_for_pixel_aligned_objects_which_stay_on_the_
 }
 
 #[test]
+fn pixel_aligned_pitch_preserves_requested_gaps_near_whole_points() {
+    for gap in [0.0, 0.25, -0.25] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 210, "height": 297})).unwrap();
+        let params = json!({"x": 0, "y": 0, "width": 50.0000005 - gap, "height": 30.0000005 - gap});
+        let cut = s.execute("shape.rectangle", &params).unwrap()["id"].as_u64().unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.setPixelAligned", &json!({"ids": [art], "on": true})).unwrap();
+        s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
+        let r = s.execute(CMD, &json!({"rows": 2, "columns": 2, "gap": gap, "cutId": cut})).unwrap();
+        assert_eq!(r["count"], json!(4));
+        let d = &s.doc().unwrap().doc;
+        let cut_bounds = |id: &Value| {
+            let group = d.node(NodeId(id.as_u64().unwrap())).unwrap();
+            group.children().unwrap()[0].geometric_bounds().unwrap()
+        };
+        let ids = r["ids"].as_array().unwrap();
+        for row in 0..2 {
+            let left = cut_bounds(&ids[row * 2]);
+            let right = cut_bounds(&ids[row * 2 + 1]);
+            assert!(right.x0 - left.x1 >= gap - EPS, "the horizontal gap shrank: {left:?} {right:?}");
+            let pitch = right.x0 - left.x0;
+            assert!((pitch - pitch.round()).abs() < EPS);
+        }
+        for col in 0..2 {
+            let top = cut_bounds(&ids[col]);
+            let bottom = cut_bounds(&ids[col + 2]);
+            assert!(bottom.y0 - top.y1 >= gap - EPS, "the vertical gap shrank: {top:?} {bottom:?}");
+            let pitch = bottom.y0 - top.y0;
+            assert!((pitch - pitch.round()).abs() < EPS);
+        }
+    }
+}
+
+#[test]
 fn a_pixel_aligned_cut_keeps_its_place_against_its_artwork_in_every_copy() {
     let (mut s, cut) = setup();
     s.execute("object.setPixelAligned", &json!({"ids": [cut], "on": true})).unwrap();
@@ -446,6 +481,31 @@ fn fill_keeps_rounded_turn_offsets_inside_the_sheet_near_whole_points() {
         for id in r["ids"].as_array().unwrap() {
             let (x0, y0, x1, y1) = bounds(&s, id.as_u64().unwrap());
             assert!(x0 >= -1e-9 && y0 >= -1e-9 && x1 <= 100.0 + 1e-9 && y1 <= height + 1e-9, "a cell runs past the sheet");
+        }
+    }
+}
+
+#[test]
+fn fill_accepts_exact_fit_when_the_doubled_turn_center_has_roundoff() {
+    for (rotate, x, y, width, height, sw, sh, rows, columns) in
+        [("columns", 0.0, 0.1, 50.0, 29.8, 100.0, 29.8, 1, 2), ("rows", 0.1, 0.0, 29.8, 50.0, 29.8, 100.0, 2, 1)]
+    {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 210, "height": 297})).unwrap();
+        let params = json!({"x": x, "y": y, "width": width, "height": height});
+        let cut = s.execute("shape.rectangle", &params).unwrap()["id"].as_u64().unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 10, "y": 5, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.setPixelAligned", &json!({"ids": [art], "on": true})).unwrap();
+        s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
+        let b = s.doc().unwrap().doc.node(NodeId(cut)).unwrap().geometric_bounds().unwrap();
+        let c2 = if rotate == "columns" { b.center().y * 2.0 } else { b.center().x * 2.0 };
+        assert!(c2 > c2.round() && c2 - c2.round() < EPS);
+        let sheet = json!({"x": x, "y": y, "width": sw, "height": sh});
+        let r = s.execute(CMD, &json!({"fill": true, "rotate": rotate, "cutId": cut, "sheet": sheet})).unwrap();
+        assert_eq!((r["rows"].clone(), r["columns"].clone(), r["count"].clone()), (json!(rows), json!(columns), json!(2)));
+        for id in r["ids"].as_array().unwrap() {
+            let (x0, y0, x1, y1) = bounds(&s, id.as_u64().unwrap());
+            assert!(x0 >= x - EPS && y0 >= y - EPS && x1 <= x + sw + EPS && y1 <= y + sh + EPS, "a cell runs past the sheet");
         }
     }
 }
