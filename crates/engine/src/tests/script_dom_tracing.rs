@@ -1124,6 +1124,33 @@ fn a_group_holding_an_image_cannot_take_the_tracing_name() {
 }
 
 #[test]
+fn an_image_cannot_move_first_into_a_group_named_as_a_tracing() {
+    let base = folder("move-into-trace-name");
+    let (mut s, _) = session(&base, false);
+    let before = undo_steps(&s);
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, r = d.rasterItems[0], m = [];\
+         d.selection = [d.pathItems.rectangle(10, 10, 20, 20)]; vc.run('object.group'); var g = d.pageItems[0];\
+         g.name = 'Image Trace';\
+         try { r.move(g, ElementPlacement.PLACEATEND); m.push('moved'); } catch (e) { m.push(e.message); }\
+         try { r.duplicate(g, ElementPlacement.PLACEATEND); m.push('copied'); } catch (e) { m.push(e.message); }\
+         vc.log(m); vc.log(d.rasterItems.length); vc.log(g.typename);\
+         r.move(g, ElementPlacement.PLACEATBEGINNING); vc.log(g.typename);",
+    );
+    let refused = json!("Only Image Trace can make a tracing");
+    assert_eq!(out, [json!([refused, refused]), json!(1), json!("GroupItem"), json!("GroupItem")]);
+    assert!(traces(&s).is_empty());
+    let d = &s.active().unwrap().doc;
+    let g = top(&s)[0];
+    let kids: Vec<bool> = d.children(Some(g)).unwrap().iter().map(|n| matches!(n.kind, crate::doc::NodeKind::Image(_))).collect();
+    assert_eq!(kids, [false, true], "the image went in above the rectangle");
+    assert_eq!(undo_steps(&s), before + 1, "the run is one step");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn retrace_keeps_the_tracing_opacity_and_blend_mode() {
     let base = folder("retrace-appearance");
     let (mut s, _) = session(&base, false);

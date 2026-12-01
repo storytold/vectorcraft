@@ -2788,7 +2788,32 @@ fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> s
             let name = d.node(item.id).and_then(typename).unwrap_or("page item");
             return Err(HostError::Error(format!("Cannot move {name} {}", item.id.0)));
         }
+        // Checked here as well as in `place`, so `duplicate` refuses before it makes the copy. A
+        // tracing's source image moved out keeps the error `place` gives it.
+        let image = d.node(item.id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_)));
+        if image && (copy || !crate::cmd::is_trace_source(d, item.id)) && named_as_tracing(d, parent) {
+            // Where the image comes from: its index in `parent` when it is already there.
+            let own = d.position(item.id).and_then(|(p, i, _)| (p == Some(parent)).then_some(i)).filter(|_| !copy);
+            let count = d.children(Some(parent)).map_or(0, Vec::len);
+            let first = match how {
+                Placement::Bottom => true,
+                Placement::Top => count == usize::from(own.is_some()),
+                Placement::Below => beside.and_then(|b| d.position(b)).is_some_and(|(_, i, _)| i == 0 || (i == 1 && own == Some(0))),
+                Placement::Above => false,
+            };
+            if first {
+                return Err(HostError::Error(NOT_A_TRACING.into()));
+            }
+        }
         Ok(Destination { parent, beside, how })
+    })
+}
+
+/// Whether `id` is an ordinary group named as an Image Trace object that is not one: an image put
+/// first in it would make it a tracing.
+fn named_as_tracing(d: &Document, id: NodeId) -> bool {
+    d.node(id).is_some_and(|p| {
+        !crate::cmd::is_trace_group(p) && matches!(p.kind, NodeKind::Group { clip: false, .. }) && p.name.as_deref() == Some(crate::cmd::TRACE_NAME)
     })
 }
 
@@ -2822,7 +2847,12 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
             }
             (_, None) => count,
         };
-        Ok::<_, HostError>(if clips { at.max(1) } else { at })
+        let at = if clips { at.max(1) } else { at };
+        // An image put first in an ordinary group named as a tracing would make that group one.
+        if at == 0 && d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))) && named_as_tracing(d, to.parent) {
+            return Err(HostError::Error(NOT_A_TRACING.into()));
+        }
+        Ok::<_, HostError>(at)
     })?;
     let now = with_doc(h, doc, |_, st| st.doc.position(id));
     if now.is_some_and(|(p, i, _)| p == Some(to.parent) && i == index) {

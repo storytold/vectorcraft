@@ -3039,7 +3039,9 @@ through `$`:
   is `mask.move(mask, ElementPlacement.PLACEAFTER)` on the clipping path itself, which succeeds and leaves the
   document unchanged; `mask.duplicate(mask, ElementPlacement.PLACEAFTER)` still throws. Moving a tracing's visible,
   unlocked source image (`TracingObject.sourceArt`) out of its tracing throws `a tracing's source image cannot leave
-  its tracing` and changes nothing; a hidden source image (the default) throws `Cannot move`. An object of
+  its tracing` and changes nothing; a hidden source image (the default) throws `Cannot move`. Moving or duplicating
+  an image to the bottom of an ordinary group named `Image Trace` throws `Only Image Trace can make a tracing` before
+  the document changes, as renaming such a group does. An object of
   another document throws `Cross-document placement is not available`, and when
   `node.move` refuses the place of a copy, `duplicate` throws that error and leaves the documents, the selection and
   the undo history as they were before the call. `move` on an object that is hidden or locked, inside a hidden or

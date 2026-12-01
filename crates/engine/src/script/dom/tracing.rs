@@ -121,6 +121,8 @@ const NOT_IMPLEMENTED: &[&str] = &[
 #[derive(Default)]
 pub(super) struct State {
     next: RefCell<HashMap<(u64, u64), u64>>,
+    /// `next` the other way round: for each replacing object, the object it replaced.
+    prev: RefCell<HashMap<(u64, u64), u64>>,
     sources: RefCell<HashMap<(u64, u64), NodeId>>,
     descendants: RefCell<HashMap<(u64, u64), HashSet<NodeId>>>,
     retraces: Cell<usize>,
@@ -154,12 +156,12 @@ pub(super) fn follow(h: &Host, uid: u64, id: NodeId) -> NodeId {
 /// in the chain resolves to it.
 pub(super) fn origin(h: &Host, uid: u64, id: NodeId) -> NodeId {
     let first = {
-        let next = h.dom.tracing.next.borrow();
+        let prev = h.dom.tracing.prev.borrow();
         let mut first = id;
         // Each object replaces one made before it, so the steps end; the bound holds them anyway.
-        for _ in 0..next.len() {
-            match next.iter().find(|((u, _), n)| *u == uid && **n == first.0) {
-                Some(((_, old), _)) => first = NodeId(*old),
+        for _ in 0..prev.len() {
+            match prev.get(&(uid, first.0)) {
+                Some(old) => first = NodeId(*old),
                 None => break,
             }
         }
@@ -170,7 +172,14 @@ pub(super) fn origin(h: &Host, uid: u64, id: NodeId) -> NodeId {
 
 /// Records that `new` replaced `old` in the document `uid`.
 fn replaced(h: &Host, uid: u64, old: NodeId, new: NodeId) {
-    h.dom.tracing.next.borrow_mut().insert((uid, old.0), new.0);
+    let mut prev = h.dom.tracing.prev.borrow_mut();
+    // A second replacement of `old` takes the place of the first in both directions.
+    if let Some(earlier) = h.dom.tracing.next.borrow_mut().insert((uid, old.0), new.0)
+        && prev.get(&(uid, earlier)) == Some(&old.0)
+    {
+        prev.remove(&(uid, earlier));
+    }
+    prev.insert((uid, new.0), old.0);
 }
 
 pub(super) fn remember_source(h: &Host, uid: u64, group: &Node) {
@@ -413,10 +422,27 @@ struct Counts {
     visited: u64,
 }
 
-fn anchors_of(n: &Node) -> u64 {
+/// Which of a tracing's counts a read needs; the others are not worked out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Metric {
+    Paths,
+    Anchors,
+    Colors,
+}
+
+/// The anchor points of `n` and every path in it, adding each object looked at below `n` to
+/// `visited`.
+fn anchors_of(n: &Node, visited: &mut u64) -> u64 {
     match &n.kind {
         NodeKind::Path { path, .. } => path.anchor_count() as u64,
-        _ => n.children().map_or(0, |c| c.iter().map(|m| anchors_of(m)).sum()),
+        _ => n.children().map_or(0, |c| {
+            c.iter()
+                .map(|m| {
+                    *visited += 1;
+                    anchors_of(m, visited)
+                })
+                .sum()
+        }),
     }
 }
 
@@ -425,8 +451,10 @@ fn anchors_of(n: &Node) -> u64 {
 /// are a clip group directly in the tracing that [`crate::cmd::is_seam_fills`] accepts, or, for a
 /// trace made before seam fills were clipped, the lowest item above the source image when it
 /// accepts that. A group nested deeper, or an unclipped group higher up, is counted. An Image
-/// Trace object inside `g` leaves out its own seam fills the same way.
-fn counts(g: &Node) -> Counts {
+/// Trace object inside `g` leaves out its own seam fills the same way. Only the count `metric`
+/// names is worked out; a compound path counts as one path, and the paths inside it are looked at
+/// (and counted in `visited`) only for its anchor points.
+fn counts(g: &Node, metric: Metric) -> Counts {
     let mut c = Counts::default();
     let mut paints = HashSet::new();
     let mut todo: Vec<&Arc<Node>> = g.children().map(|ch| ch.iter().skip(1).collect()).unwrap_or_default();
@@ -443,12 +471,17 @@ fn counts(g: &Node) -> Counts {
             NodeKind::Path { clipping: true, .. } => {}
             NodeKind::Path { .. } | NodeKind::Compound { .. } => {
                 c.paths += 1;
-                c.anchors += anchors_of(n);
-                for paint in [n.appearance.fill_paint(), n.appearance.stroke_paint()] {
-                    if paint != vectorcraft_color::Paint::None
-                        && let Ok(key) = serde_json::to_string(&paint)
-                    {
-                        paints.insert(key);
+                match metric {
+                    Metric::Paths => {}
+                    Metric::Anchors => c.anchors += anchors_of(n, &mut c.visited),
+                    Metric::Colors => {
+                        for paint in [n.appearance.fill_paint(), n.appearance.stroke_paint()] {
+                            if paint != vectorcraft_color::Paint::None
+                                && let Ok(key) = serde_json::to_string(&paint)
+                            {
+                                paints.insert(key);
+                            }
+                        }
                     }
                 }
             }
@@ -472,23 +505,27 @@ fn seam_fills_of(g: &Node) -> HashSet<NodeId> {
 }
 
 /// Reads the counts of the tracing `this` names with `f`.
-fn count(h: &Host, a: &[Data], f: fn(&Counts) -> u64) -> Answer {
+fn count(h: &Host, a: &[Data], metric: Metric) -> Answer {
     let (item, _) = tracing_of(h, arg(a, 0), "TracingObject")?;
-    let c = read_group(h, item, |_, g| Ok(counts(g)))?;
+    let c = read_group(h, item, |_, g| Ok(counts(g, metric)))?;
     h.charge_call(c.visited)?;
-    Ok(num(float(f(&c))))
+    Ok(num(float(match metric {
+        Metric::Paths => c.paths,
+        Metric::Anchors => c.anchors,
+        Metric::Colors => c.colors,
+    })))
 }
 
 fn tracing_paths(h: &Host, a: &[Data]) -> Answer {
-    count(h, a, |c| c.paths)
+    count(h, a, Metric::Paths)
 }
 
 fn tracing_anchors(h: &Host, a: &[Data]) -> Answer {
-    count(h, a, |c| c.anchors)
+    count(h, a, Metric::Anchors)
 }
 
 fn tracing_colors(h: &Host, a: &[Data]) -> Answer {
-    count(h, a, |c| c.colors)
+    count(h, a, Metric::Colors)
 }
 
 fn tracing_areas(h: &Host, a: &[Data]) -> Answer {
