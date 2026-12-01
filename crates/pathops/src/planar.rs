@@ -41,8 +41,8 @@ pub use live_paint::{find_gaps, live_paint, live_paint_with_gaps};
 pub use map::interior_point;
 pub(crate) use map::{Map, Rest, map};
 pub use shape_builder::{
-    BuilderArrangement, SHAPE_BUILDER_MAX_GAP, SHAPE_BUILDER_MAX_SEGMENTS, cut_out, encloses_area, has_open_path, run_around, shape_builder,
-    shape_builder_with_gap,
+    BuilderArrangement, SHAPE_BUILDER_MAX_GAP, SHAPE_BUILDER_MAX_MAP_EDGES, SHAPE_BUILDER_MAX_SEGMENTS, cut_out, encloses_area, has_open_path,
+    run_around, shape_builder, shape_builder_with_gap,
 };
 pub(crate) use shape_builder::{builder, gap_inputs};
 
