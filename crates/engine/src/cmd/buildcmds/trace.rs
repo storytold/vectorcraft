@@ -1234,6 +1234,10 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
                 t["split"] = split.clone();
             }
             g.extras_mut().trace = Some(Box::new(t));
+            // Records the objects this trace made: every object in the tracing.
+            let mut made = vec![];
+            g.walk(&mut |n| made.push(n.id));
+            g.set_trace_made(&vectorcraft_doc::TraceMade::of(made.into_iter().filter(|i| *i != gid)));
         }
         let (par, idx, _) = d.position(target).ok_or(EngineError::NoNode(target))?;
         d.remove(target)?;

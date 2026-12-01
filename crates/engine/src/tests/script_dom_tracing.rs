@@ -380,6 +380,132 @@ fn copied_traces_remap_child_records_without_accepting_added_artwork() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// The objects in the object `id` of the active document, without it, in order.
+fn members(s: &Session, id: NodeId) -> Vec<NodeId> {
+    let mut out = vec![];
+    if let Some(n) = s.active().unwrap().doc.node(id) {
+        n.walk(&mut |m| {
+            if m.id != id {
+                out.push(m.id);
+            }
+        });
+    }
+    out
+}
+
+/// A new session with the active document of `s`, saved and opened again.
+fn reopened(s: &Session) -> Session {
+    let bytes = vectorcraft_format::save(&s.active().unwrap().doc, false);
+    let mut o = Session::new();
+    o.execute("document.open", &json!({"name": "traced.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
+    o
+}
+
+/// Traces the Image Trace object `index` of the active document's page items again with a
+/// threshold of 90, and logs the error, or `""`.
+fn retrace_item(index: usize) -> String {
+    format!(
+        "(function () {{ var items = app.activeDocument.pageItems, found = [];\
+         for (var i = 0; i < items.length; i++) if (items[i].typename === 'PluginItem') found.push(items[i]);\
+         var o = found[{index}].tracing.tracingOptions, m = '';\
+         try {{ o.threshold = 90; }} catch (e) {{ m = e.message; }} vc.log(m); }})();"
+    )
+}
+
+const ADDED_ARTWORK: &str = "Cannot retrace a tracing containing added artwork";
+
+#[test]
+fn retrace_refuses_artwork_added_before_the_run() {
+    let base = folder("retrace-earlier-artwork");
+    for by_command in [false, true] {
+        for reopen in [false, true] {
+            let (mut s, image) = session(&base, false);
+            let trace = if by_command {
+                s.execute("imageTrace.make", &json!({"id": image.0})).unwrap();
+                "var p = app.activeDocument.pageItems[0];"
+            } else {
+                "var p = app.activeDocument.rasterItems[0].trace();"
+            };
+            log(&mut s, &base, &format!("{trace} app.activeDocument.pathItems.rectangle(20, 20, 10, 10).move(p, ElementPlacement.PLACEATEND);"));
+            let mut s = if reopen { reopened(&s) } else { s };
+            let before = vectorcraft_format::save(&s.active().unwrap().doc, false);
+            let steps = undo_steps(&s);
+            let out = log(&mut s, &base, &retrace_item(0));
+            assert_eq!(out, [json!(ADDED_ARTWORK)], "by command: {by_command}, reopened: {reopen}");
+            assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before, "by command: {by_command}, reopened: {reopen}");
+            assert_eq!(undo_steps(&s), steps);
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn retrace_takes_a_tracing_whose_traced_objects_were_edited() {
+    let base = folder("retrace-edited-artwork");
+    for reopen in [false, true] {
+        let (mut s, image) = session(&base, false);
+        let group = NodeId(s.execute("imageTrace.make", &json!({"id": image.0})).unwrap()["id"].as_u64().unwrap());
+        let made = s.active().unwrap().doc.node(group).and_then(|g| g.trace_made()).expect("the trace records what it made");
+        let held = members(&s, group);
+        assert!(held.len() > 1 && held.iter().all(|m| made.contains(*m)), "{held:?} {made:?}");
+        assert!(!made.contains(group));
+        let path = held[held.len() - 1];
+        s.execute("object.move", &json!({"ids": [path.0], "dx": 5, "dy": 0})).unwrap();
+        let mut s = if reopen { reopened(&s) } else { s };
+        let out = log(&mut s, &base, &format!("{} vc.log(app.activeDocument.pageItems[0].tracing.tracingOptions.threshold);", retrace_item(0)));
+        assert_eq!(out, [json!(""), json!(90)], "reopened: {reopen}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_copied_tracing_retraces_in_a_later_run() {
+    let base = folder("retrace-copy-later");
+    for added in [false, true] {
+        for reopen in [false, true] {
+            let (mut s, _) = session(&base, false);
+            let artwork = if added { "app.activeDocument.pathItems.rectangle(20, 20, 10, 10).move(copy, ElementPlacement.PLACEATEND);" } else { "" };
+            log(&mut s, &base, &format!("var p = app.activeDocument.rasterItems[0].trace(), copy = p.duplicate(); {artwork}"));
+            let groups = traces(&s);
+            assert_eq!(groups.len(), 2);
+            let records: Vec<_> = groups.iter().map(|g| s.active().unwrap().doc.node(*g).and_then(|n| n.trace_made()).unwrap()).collect();
+            for (k, g) in groups.iter().enumerate() {
+                assert!(members(&s, *g).iter().all(|m| !records[1 - k].contains(*m)), "a tracing records none of the other's objects");
+            }
+            let mut s = if reopen { reopened(&s) } else { s };
+            let out = log(&mut s, &base, &format!("{} {}", retrace_item(0), retrace_item(1)));
+            let message = if added { ADDED_ARTWORK } else { "" };
+            assert_eq!(out, [json!(message), json!("")], "added: {added}, reopened: {reopen}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_tracing_saved_without_its_record_is_checked_only_within_a_run() {
+    let base = folder("retrace-legacy");
+    for same_run in [false, true] {
+        let (mut s, image) = session(&base, false);
+        let group = NodeId(s.execute("imageTrace.make", &json!({"id": image.0})).unwrap()["id"].as_u64().unwrap());
+        let doc = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc);
+        let trace = doc.node_mut(group).and_then(|g| g.extras_if_any()).and_then(|e| e.trace.as_deref_mut()).unwrap();
+        trace.as_object_mut().unwrap().remove(crate::doc::trace::TRACE_MADE);
+        let add = "var r = app.activeDocument.pathItems.rectangle(20, 20, 10, 10); r.name = 'added'; r.move(app.activeDocument.pageItems[1], ElementPlacement.PLACEATEND);";
+        let out = if same_run {
+            log(&mut s, &base, &format!("{add} {}", retrace_item(0)))
+        } else {
+            log(&mut s, &base, add);
+            log(&mut s, &base, &retrace_item(0))
+        };
+        let message = if same_run { ADDED_ARTWORK } else { "" };
+        assert_eq!(out, [json!(message)], "same run: {same_run}");
+        let mut named = false;
+        s.active().unwrap().doc.walk(|n| named |= n.name.as_deref() == Some("added"));
+        assert_eq!(named, same_run, "tracing again drops what was added, as before");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn engine_trace_can_be_retraced_by_a_script() {
     let base = folder("retrace-engine-artwork");

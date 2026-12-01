@@ -3243,7 +3243,11 @@ through `$`:
   across and down. Assigning an option, or `loadFromPreset(name)`, traces again with `imageTrace.make`, keeps the
   source image and the view, and a value the tracing already has runs no command. Assigning `viewRaster` or
   `viewVector` does not trace again: it runs `imageTrace.setView`. The `PluginItem`, `TracingObject`
-  and `TracingOptions` follow the new object, and a run traces again at most 10,000 times. `threshold` takes a whole
+  and `TracingOptions` follow the new object, and a run traces again at most 10,000 times. Tracing again throws
+  `Cannot retrace a tracing containing added artwork`, with nothing changed, when the tracing holds an object its trace
+  did not make, whether this run, an earlier run or a command added it. `imageTrace.make` records the objects it made in
+  the tracing's `trace` settings as `made`, ranges of ids `[[first, last], ...]`, and a copy of the tracing records
+  their copies. A tracing saved without `made` is checked only for objects added in the same run. `threshold` takes a whole
   number from 0 to 255, `maxColors` from 2 to 256 and `minArea` (the Noise setting, in pixels) from 0 to the largest
   image the tracer reads; `fills` and `strokes` cannot both be `false`; `palette` is `""` (automatic), `"Limited"`,
   `"Full Tone"` or `"Document Library"`; `viewRaster` and `viewVector` take only the pairs that match an Image Trace
