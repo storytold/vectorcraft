@@ -1277,6 +1277,7 @@ mod tests {
             captions.iter().filter(|(t, r)| t == text && f64::from(r.top()) >= y - 1.0).map(|(_, r)| f64::from(r.top())).fold(f64::INFINITY, f64::min)
         };
         let height_caption = caption_below("Height", width.y1);
+        assert!(height_caption.is_finite(), "no Height caption stands below the Width field {width:?}");
         let gap = height_caption - width.y1;
         assert!(gap + 0.5 >= f64::from(stack), "the Height caption stands {gap} below Width, at least the stack gap {stack}");
         let bleed_caption = caption_below("Bleed", height.y1);
