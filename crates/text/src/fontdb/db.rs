@@ -40,6 +40,12 @@ impl FontDb {
         Self::new(system_catalog())
     }
 
+    /// A database whose scans use `catalog`, for tests that set up the catalog themselves.
+    #[cfg(test)]
+    pub(crate) fn with_catalog(catalog: Catalog) -> Self {
+        Self::new(catalog)
+    }
+
     fn new(catalog: Catalog) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         catalog.set_confined_dirs(confined_font_dirs());

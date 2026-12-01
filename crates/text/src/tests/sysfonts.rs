@@ -524,30 +524,33 @@ fn a_background_scan_serves_the_first_lookup() {
 /// for the scan of the installed fonts: a large library would hold the first frame past the
 /// first-frame watchdog, and the app would never show its window (#5483). Once the scan ends, the
 /// list has the installed fonts.
-#[cfg(unix)]
 #[test]
 fn the_menu_family_list_now_does_not_wait_for_the_scan() {
+    use craft::font_catalog::{Catalog, FontEnv, Os};
     let dir = font_dir("held-scan");
-    // A named pipe with a font's name: the scan opens it and waits there until something writes.
-    let pipe = dir.join("Held.ttf");
-    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
-    let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs(vec![dir])));
+    // The scan calls this lister and can't end until it returns, so a list that waited for the scan
+    // would hold the installed fonts. The lister returns once the calls below return, or after 10 s
+    // if they are still waiting, so that such a test fails instead of hanging. Later scans don't wait.
+    let (returned, waiting) = std::sync::mpsc::channel::<()>();
+    let (entering, entered) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new((waiting, entering));
+    let hold = move || {
+        if let Ok(h) = held.lock() {
+            let _ = h.1.send(());
+            let _ = h.0.recv_timeout(std::time::Duration::from_secs(10));
+        }
+        Vec::new()
+    };
+    let catalog = Catalog::new(FontEnv { os: Os::None, ..FontEnv::default() }).with_font_service(false).with_lister(Arc::new(hold));
+    catalog.set_app_dirs(vec![dir]);
+    let db: &'static FontDb = Box::leak(Box::new(FontDb::with_catalog(catalog)));
     let generation = db.generation();
     db.scan_in_background();
-    // The scan can't end until the pipe is opened for writing, so a list that waited for it would
-    // hold the installed fonts. This thread lets the scan go on once the calls return, or after 10 s
-    // if they are still waiting, so that such a test fails instead of hanging.
-    let (returned, waiting) = std::sync::mpsc::channel::<()>();
-    let release = pipe.clone();
-    let guard = std::thread::spawn(move || {
-        let _ = waiting.recv_timeout(std::time::Duration::from_secs(10));
-        // The pipe is opened and closed with nothing written.
-        drop(std::fs::OpenOptions::new().write(true).open(&release).unwrap());
-    });
+    // The background scan is running and held in the lister.
+    entered.recv().expect("the background scan calls the lister");
     let ready = db.installed_fonts_ready();
     let listed = db.menu_family_list_now();
     drop(returned);
-    guard.join().unwrap();
     assert!(!ready && !has(&listed, FAMILY), "before the scan ends, only the fonts already loaded");
     // Waits for the scan.
     assert!(has(&db.menu_family_list(), FAMILY));
