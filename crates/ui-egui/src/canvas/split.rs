@@ -6,7 +6,7 @@ use crate::{
     state::{SplitMode, SplitOrientation, SplitView},
 };
 use craft::behavior::PixelSize;
-use craft::behavior::{Axis, CancelReason, CanvasView, Metrics, PartKey, PointerEvent, PressPhase, Sense};
+use craft::behavior::{Axis, CancelReason, CanvasView, EditEvent, Metrics, PartKey, PointerEvent, PressPhase, Sense};
 use craft::ui::canvas::{AppPaint, CanvasSpace, RasterDisplay};
 use craft::ui::contract::{
     Access, Bind, BindMut, Common, Component, Cx, Edit as _, EditResponse, PaintUi, PartsCx, Pointer as _, Props, Role, Show as _,
@@ -188,17 +188,33 @@ pub(super) fn control(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     }
     let Some(mut split) = doc_windows::view(app, win).map(|v| v.split) else { return };
     let id = super::canvas_id(win).with(("comparison", split.orientation == SplitOrientation::Horizontal));
-    let owns = ui.ctx().data(|d| d.get_temp::<Motion>(id.with("axis-motion")).is_some());
+    let motion = id.with("axis-motion");
+    let owns = ui.ctx().data(|d| d.get_temp::<Motion>(motion).is_some());
     let (space_down, middle, mods) = ui.input(|i| (i.key_down(egui::Key::Space), i.pointer.middle_down(), i.modifiers));
     // A selected Hand/Zoom tool still yields its seam press to the divider. Space lends navigation;
     // while Type edits text only Cmd+Space does, as on the ordinary canvas.
     let view_tool = space_down && (!app.session.tool_wants_text() || mods.command);
     let admit = owns || !middle && !view_tool;
-    let shown = ComparisonDivider { common: Common::new(), fraction: Bind::bound(&mut split.fraction), orientation: split.orientation, admit }
+    let shown = ComparisonDivider { common: Common::new(), fraction: Bind::given(split.fraction), orientation: split.orientation, admit }
         .label(tl!("Split View divider"))
         .id(id)
         .show_at(ui, space.view.rect);
-    let _ = shown;
+    let mut removed = false;
+    for event in shown.output.events.iter() {
+        match event {
+            // Leaving this view ends its drag at the last value. Escape still rolls it back.
+            EditEvent::Cancel { reason: CancelReason::Removed, .. } => removed = true,
+            EditEvent::Begin { .. } => removed = false,
+            _ => {
+                if let Some(fraction) = event.landed() {
+                    split.fraction = *fraction;
+                }
+            }
+        }
+    }
+    if removed {
+        ui.ctx().data_mut(|d| d.remove::<Motion>(motion));
+    }
     if let Some(view) = doc_windows::view_mut(app, win) {
         view.split.fraction = split.ratio();
     }

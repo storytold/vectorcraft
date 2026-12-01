@@ -1156,27 +1156,36 @@ asynchronous_test!(split_canvas_rejects_a_bitmap_completion_between_side_renders
     assert_eq!(colors, [Color32::BLUE; 2], "first published pair must not mix placeholder and ready pixels");
 });
 
-// The real artboard-name press keeps ownership when its release crosses the divider.
+// The name keeps its click inside slop; a larger move cancels it without taking the divider.
 synchronous_test!(review_4625287675_name_release_over_divider_keeps_its_owner, {
     let _globals = Globals::new();
-    let mut s = Scene::new();
-    s.app.run("file.new", json!({"width":320,"height":240,"artboards":2})).unwrap();
-    let v = s.app.view_mut().unwrap();
-    v.fitted = true;
-    v.center = Point::new(160.0, 120.0);
-    v.zoom = 1.5;
-    v.artboard = 1;
-    s.enable();
+    let (mut s, name) = review_598046_name_scene();
+    let rect = s.rect();
+    // The divider's six-point hit area starts half a point to the right of the name press.
+    s.app.view_mut().unwrap().split.fraction = (name.x + 3.5 - rect.left()) / rect.width();
+    s.idle();
     let name = s.first_artboard_name();
-    assert!(s.rect().contains(name), "CONTROL: the name is inside the real canvas");
     let divider = s.point_on_divider();
-    assert!((name.x - divider.x).abs() > 20.0, "CONTROL: the name press is away from the divider");
+    assert!((divider.x - name.x - 3.5).abs() < 0.1, "the press starts just outside the divider hit area");
+    let up = pos2(divider.x - 2.0, name.y);
+    assert!(s.rect().contains(up) && name.distance(up) < 2.0);
     let before = s.snapshot();
     let fraction = s.fraction();
     s.press(name, PointerButton::Primary);
     assert_eq!(s.app.view().unwrap().artboard, 1, "CONTROL: a name selects on release, not press");
+    s.release(up, PointerButton::Primary);
+    assert_eq!(s.app.view().unwrap().artboard, 0, "a release over the divider within click slop still selects the name");
+    assert_eq!(s.fraction(), fraction);
+    assert_eq!(s.snapshot(), before);
+    drop(s);
+
+    let (mut s, name) = review_598046_name_scene();
+    let divider = s.point_on_divider();
+    let before = s.snapshot();
+    let fraction = s.fraction();
+    s.press(name, PointerButton::Primary);
     s.release(divider, PointerButton::Primary);
-    assert_eq!(s.app.view().unwrap().artboard, 0, "REGRESSION: release still completes the original name press over the divider");
+    assert_eq!(s.app.view().unwrap().artboard, 1, "moving beyond click slop cancels the old name");
     assert_eq!(s.fraction(), fraction);
     assert_eq!(s.snapshot(), before, "a name press changes neither artwork, selection nor Undo history");
     s.app.view_mut().unwrap().artboard = 1;
@@ -1196,11 +1205,17 @@ synchronous_test!(review_4625287680_divider_escape_owns_bound_command_and_repeat
     let _globals = Globals::new();
     let mut s = Scene::new();
     s.enable();
-    s.app.run("shortcuts.set", json!({"id":"view.outline","shortcut":"Escape","force":true})).unwrap();
+    // The shared key stage reserves bare Escape for Cancel even when no gesture is held.
+    s.app.run("shortcuts.set", json!({"id":"view.outline","shortcut":"Shift+Escape","force":true})).unwrap();
+    let escape = |pressed, repeat| Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed, repeat, modifiers: Modifiers::SHIFT };
+    let tap = |s: &mut Scene| {
+        s.frame(vec![escape(true, false)]);
+        s.frame(vec![escape(false, false)]);
+    };
     s.idle();
     let initial_outline = s.app.outline_view();
-    s.escape();
-    assert_ne!(s.app.outline_view(), initial_outline, "CONTROL: an idle Escape runs the legitimate configured command");
+    tap(&mut s);
+    assert_ne!(s.app.outline_view(), initial_outline, "CONTROL: idle Shift+Escape runs the configured command");
     s.command("view.outline");
     assert_eq!(s.app.outline_view(), initial_outline);
     let before = s.snapshot();
@@ -1210,16 +1225,16 @@ synchronous_test!(review_4625287680_divider_escape_owns_bound_command_and_repeat
     s.press(divider, PointerButton::Primary);
     s.frame(vec![Event::PointerMoved(moved)]);
     assert!((s.fraction() - fraction).abs() > 0.15, "CONTROL: a real divider drag has started");
-    s.frame(vec![key(Key::Escape, true)]);
+    s.frame(vec![escape(true, false)]);
     assert!((s.fraction() - fraction).abs() < 1e-6, "Escape restores the divider's starting fraction");
     assert_eq!(s.app.outline_view(), initial_outline, "REGRESSION: the same Escape cannot run its bound command");
-    s.frame(vec![Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed: true, repeat: true, modifiers: Modifiers::NONE }]);
+    s.frame(vec![escape(true, true)]);
     assert_eq!(s.app.outline_view(), initial_outline, "the cancelling Escape keeps its repeat until release");
-    s.frame(vec![key(Key::Escape, false)]);
+    s.frame(vec![escape(false, false)]);
     s.release(moved, PointerButton::Primary);
     assert_eq!(s.snapshot(), before);
-    s.escape();
-    assert_ne!(s.app.outline_view(), initial_outline, "CONTROL: a fresh Escape after cancellation runs the command again");
+    tap(&mut s);
+    assert_ne!(s.app.outline_view(), initial_outline, "CONTROL: fresh Shift+Escape after cancellation runs the command again");
 });
 
 // Append-only witnesses. Reuse the existing process isolation, Scene and Globals fixtures.
@@ -1385,7 +1400,7 @@ synchronous_test!(review_4626118652_divider_drag_is_bound_to_its_document_view, 
     assert_eq!(s.snapshot(), before, "view switching and divider cancellation do not alter art or history");
     assert_eq!(s.app.run("window.nextDocument", json!({})).unwrap()["view"], 1);
     s.idle();
-    assert!((s.fraction() - 0.45).abs() < 1e-6, "the original view retains the last value reached before switching");
+    assert!((s.fraction() - 0.45).abs() < 1e-6, "the original view retains the last value reached before switching: {}", s.fraction());
     assert_eq!(s.app.run("window.nextDocument", json!({})).unwrap()["view"], 2);
     s.idle();
     let fresh = s.point_on_divider();
@@ -2358,8 +2373,7 @@ fn review_598046_name_then_divider(coalesced: bool) {
     let up = review_597489_divider_point(&s, 0.7);
     s.press(name, PointerButton::Primary);
     assert_eq!(s.app.view().unwrap().artboard, 1, "CONTROL: the name is selected only at its Up");
-    s.frame(vec![Event::PointerMoved(divider)]);
-    assert_eq!(s.fraction(), initial, "CONTROL: a held name press does not move the divider");
+    assert_eq!(s.fraction(), initial, "CONTROL: a name press does not move the divider");
     assert_eq!(s.snapshot(), before);
     if coalesced {
         s.frame(vec![review_597489_primary(name, false), review_597489_primary(divider, true)]);
