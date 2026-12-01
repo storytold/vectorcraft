@@ -1507,6 +1507,10 @@ fn a_document_preset_is_an_instance_of_its_class() {
     let mut s = Session::new();
     let out = log(&mut s, "var p = new DocumentPreset(); vc.log(p instanceof DocumentPreset); vc.log(p.typename); vc.log(p.width);");
     assert_eq!(out, vec![json!(true), json!("DocumentPreset"), json!(612)]);
+    // A named engine keeps the preset, but in a later run its type name throws, as its settings do.
+    run(&mut s, "#targetengine keep\nvar held = new DocumentPreset();").unwrap();
+    let e = failure(&mut s, "#targetengine keep\nheld.typename;");
+    assert!(e.contains("this is not a DocumentPreset"), "{e}");
 }
 
 /// A preset kept from an earlier run throws from `typename` and `toString()` as it does from its

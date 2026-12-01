@@ -94,12 +94,13 @@ use vectorcraft_js::{
     ArgInfo, Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref, host_ref_parts,
 };
 
-use super::{HISTORY_LOST, Host, Link, Savepoint, command, command_value, current, data_size};
+use super::{HISTORY_LOST, Host, Link, Savepoint, command, command_kept, command_value, current, data_size};
 use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 
 mod clipboard;
 mod matrix;
 pub mod preferences;
+mod print;
 mod save_open;
 mod tags;
 mod text;
@@ -213,6 +214,8 @@ pub(super) struct State {
     saving: Cell<bool>,
     /// `app.userInteractionLevel` ([`save_open`]).
     save_options: save_open::State,
+    /// The print option objects ([`print`]).
+    printing: print::State,
     text: text::TextState,
     presets: RefCell<Vec<Vec<(String, Data)>>>,
     preset_bytes: Cell<u64>,
@@ -230,6 +233,17 @@ impl State {
     /// Whether a call's own savepoint is open: its commands take none of their own.
     pub(super) fn saving(&self) -> bool {
         self.saving.get()
+    }
+
+    /// Gives the run the printers the frontend listed (`None`: none can be printed to here), and
+    /// whether jobs an earlier run prepared still wait.
+    pub(super) fn start_printing(&self, printers: Option<super::printing::Printers>, waiting: bool) {
+        self.printing.start(printers, waiting);
+    }
+
+    /// The jobs the run prepared for a printer, which the run no longer holds.
+    pub(super) fn take_prints(&self) -> Vec<super::printing::PreparedPrint> {
+        self.printing.take_jobs()
     }
 
     /// The id of the tool `app.selectTool` chose last in the run, which becomes the current tool
@@ -2995,7 +3009,7 @@ const ENUMS: &[(&str, &[&str])] = &[
 /// holds.
 pub(super) fn install(realm: &mut Realm, link: &Link) -> std::result::Result<(), RunError> {
     text::install_enums(realm)?;
-    for (name, members) in ENUMS.iter().chain(save_open::ENUMS) {
+    for (name, members) in ENUMS.iter().chain(save_open::ENUMS).chain(print::ENUMS) {
         let items = members.iter().map(|m| (m.to_string(), HostItem::Value(text(format!("{name}.{m}"))))).collect();
         realm.define_host_object(name, items)?;
     }
@@ -3037,6 +3051,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     application.extend(matrix::app_members(l));
     application.extend(clipboard::app_members(l));
     application.extend(save_open::application_members(l));
+    application.extend(print::application_members(l));
     application.extend(super::actions::app_members(l));
     let preset = {
         let l = link.clone();
@@ -3117,8 +3132,9 @@ fn classes(link: &Link) -> Vec<HostClass> {
     document.extend(defaults::document_members(l));
     document.extend(text::styles::doc_members(l));
     document.extend(["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer"].into_iter().map(|m| later(l, "Document", m)));
-    document.extend(save_open::document_members(l));
     document.extend(variables::document_members(l));
+    document.extend(save_open::document_members(l));
+    document.extend(print::document_members(l));
     document.push(("tags".into(), get(l, tags::doc_tags), MemberInfo { collection: true, ..typed("Tags") }));
     classes.push(class("Document", None, document, None));
     classes.push(class(
@@ -3288,6 +3304,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     classes.extend(text::classes(l));
     classes.extend(variables::classes(l));
     classes.extend(save_open::classes(l));
+    classes.extend(print::classes(l));
     classes.push(class(
         "Layer",
         None,
