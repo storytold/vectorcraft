@@ -9,7 +9,7 @@ use craft::ui::choice::ChoiceLook;
 use craft::ui::contract::{Bind, CaptionInk, GlyphColon, LinkLabelInk, LinkLabelUnderline, MoveBandCursor, QuietHeader, SectionRhythm};
 use craft::ui::docking::IconGroupSeparator;
 use craft::ui::list::{CommandHighlight, ThumbRows};
-use craft::ui::menu::MenuTitleLook;
+use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
 use craft::ui::runtime::env::{RootEnv, Scale, ScrubDrags, WindowKey};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
@@ -67,7 +67,7 @@ impl VectorcraftApp {
     /// once, gives Data Recovery the host's store and makes a view for each open document.
     pub fn new(mut session: Session, mut services: Services) -> Self {
         // Every entry point (desktop, web, tests) makes the app before its first pass.
-        craft::ui::primitives::register_app_icons(&super::icons::APP_ICONS);
+        super::icons::register();
         craft::ui::primitives::register_app_icons(&super::cursors::CURSOR_ICONS);
         // The font menus and the first file opened need the installed fonts: catalog them now.
         vectorcraft_text::FontDb::global().scan_in_background();
@@ -134,12 +134,16 @@ impl VectorcraftApp {
                 print_tiling: None,
                 live_paint_gaps: None,
                 find_font: None,
+                missing_fonts: vec![],
                 hidden_chars: Default::default(),
                 spelling: Default::default(),
                 text_nodes: Default::default(),
                 momentary: None,
+                hand: None,
+                zoom_tool: None,
                 selection_box: None,
                 selection_bounds: None,
+                selection_marks: None,
                 content_bounds: Vec::new(),
                 variable_rows: None,
                 three_d_exportable: None,
@@ -148,6 +152,7 @@ impl VectorcraftApp {
                 plugin_keys: Default::default(),
                 placed_keys: Default::default(),
                 view_moved: None,
+                hover_cursor: None,
                 hover_object: None,
                 grab: None,
                 carry_target: None,
@@ -244,7 +249,6 @@ impl VectorcraftApp {
             three_d_dialog: None,
             three_d: Default::default(),
             export_dialogs: Default::default(),
-            slice_dialogs: Default::default(),
             package_document: None,
             web_export: Default::default(),
             flattener_preview: Default::default(),
@@ -377,7 +381,12 @@ impl VectorcraftApp {
     }
 
     /// A window's raw input, before egui and the keys read it (the host's `raw_input_hook`).
-    pub fn raw_input(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+    pub fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // AppKit consumes the key-down and winit can already have queued its key-up.
+        // Poll before the runtime orders the press and release in this frame's input.
+        if let Some(menu) = self.services.native_menu.as_mut() {
+            menu.poll(ctx);
+        }
         crate::type_editing::keep_layout_text(self, ctx, raw);
     }
 
@@ -552,6 +561,11 @@ impl VectorcraftApp {
         // what waits for them. They install after the control requests are drained, so the frame
         // after the last one opens the files held for them (the desktop app does that before this
         // pass) before a control request waiting for them runs.
+        // A Language pack installed or removed lays the documents out again; while one downloads
+        // the host keeps coming back to look.
+        if self.session.poll_language_packs() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -709,7 +723,13 @@ impl VectorcraftApp {
         export_progress::show(self, ui);
         // After every window this pass may open, and before the palette's field takes the keyboard.
         panel_docking::close_overlays_for_modal(self, &ctx);
+        let drawn_document = self.session.active().map(|st| (st.uid, st.revision));
         dialogs::host::pump(self, &ctx);
+        // The canvas has already painted. A dialog can apply or roll back its preview
+        // on the final input frame, with no further mouse movement to wake the window.
+        if self.session.active().map(|st| (st.uid, st.revision)) != drawn_document {
+            ctx.request_repaint();
+        }
         prefs_dialog::show(self, ui);
         crate::shortcut_editor::show(self, ui);
         credits::open_taken_link(self);
@@ -798,8 +818,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(ThumbRows::Tight);
     // The Layers Objects search field fills the filter bar up to its Filter button, as production's did.
     root.values.set(ObjectsSearch::Fill);
-    // The menu bar's titles are production's egui buttons: a push button high, 2 points beside the text, rounded.
-    root.values.set(MenuTitleLook::Button);
+    // The menu bar's titles are menu rows with the control padding (`space.pad.control`) on each side of the text.
+    root.values.set(MenuTitleLook::Row);
+    root.values.set(MenuTitlePad::Control);
     // The title bar and the panel headers keep the arrow, over the menu titles too, as production's did.
     root.values.set(MoveBandCursor::Arrow);
     // Document tabs show their title and its `*` in the label's semibold face, as production drew them.
@@ -808,14 +829,17 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(TabCloseLook::Glyph);
     // A collapsed panel column's icon groups stand apart by a hairline, as production drew them.
     root.values.set(IconGroupSeparator::Rule);
-    // New Document's preset cards show blank paper on a flat card, as production drew them.
-    root.values.set(PresetCardLook::Page);
+    // New Document's preset cards show blank paper on a card that rests on a tile, as production drew them.
+    root.values.set(PresetCardLook::PageTile);
     // A bare Tab on the canvas, or with nothing focused, toggles the panels (`window.dock`) instead of moving focus.
     root.tab_toggles_chrome = true;
     // Escape in a text field gives up its focus, reverting any typing, so the next keys are the window's.
     root.escape_leaves_fields = true;
     // A held key repeats its command (Cmd+= keeps zooming in).
     root.shortcuts_repeat = true;
+    // The wheel steps a focused number field only while the pointer is over it; elsewhere it scrolls what is under the
+    // pointer.
+    root.pointer_scoped_field_wheel = true;
     root
 }
 

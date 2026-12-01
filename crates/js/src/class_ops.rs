@@ -67,6 +67,27 @@ impl Interp {
         }
     }
 
+    /// The `new.target` of the function the running code is in, for a direct `eval` it calls:
+    /// `None` outside a function. A function that calls `eval` keeps its `new.target` in a hidden
+    /// binding ([`Interp::function_bindings`]). Each scope looked at takes a unit of fuel.
+    pub(crate) fn caller_new_target(&mut self) -> JsResult<Option<Value>> {
+        let mut cur = Some(self.frame()?.env);
+        while let Some(e) = cur {
+            self.use_fuel()?;
+            cur = match self.heap.env(e) {
+                Some(Env::Decl { bindings, outer }) => {
+                    if bindings.contains(NEW_TARGET) {
+                        return self.binding_value(e, NEW_TARGET).map(Some);
+                    }
+                    *outer
+                }
+                Some(Env::Obj { outer, .. }) => *outer,
+                None => None,
+            };
+        }
+        Ok(None)
+    }
+
     /// Adds the hidden bindings of a call to `code` to its function environment `env`: a derived
     /// class constructor's `this`, function object and `new.target`, and the `new.target` of a
     /// function whose arrow functions read it. Gives the environment of a derived constructor's

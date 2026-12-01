@@ -203,6 +203,20 @@ fn opening_the_panel_on_the_selected_image_leaves_another_document_alone() {
     assert_eq!(h.state().ui.links.show, None, "the request is dropped");
 }
 
+/// A Show filter that hides every image titles the empty panel "No matching images", since the
+/// document still holds images; "No images" stays for a document with none.
+#[test]
+fn a_filter_that_hides_every_image_says_no_matching_images() {
+    let dir = Folder::new("empty-filter-title");
+    let (app, _, _) = app(&dir);
+    let mut h = rig(app);
+    command(&mut h, "ui.links.show", json!({"show": "missing"}));
+    assert!(shown(&h, "No matching images"), "Show Missing with nothing missing");
+    assert!(!shown(&h, "No images"), "the document holds two images");
+    command(&mut h, "ui.links.show", json!({"show": "all"}));
+    assert!(shown(&h, "linked.png") && !shown(&h, "No matching images"), "Show All lists the rows");
+}
+
 /// A frame that fetches nothing keeps the stored rows and Link Info as they are, without a copy; the
 /// two-second recheck, another first selected image and an edit each store a new cache.
 #[test]
@@ -389,6 +403,31 @@ fn a_row_in_a_stored_brushs_art_finds_its_object() {
     let found = super::links::stored_objects(doc, [row].into());
     assert_eq!(found.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [row]);
     assert!(matches!(found[0].1.kind, vectorcraft_doc::NodeKind::Image(_)), "{:?}", found[0].1.kind);
+}
+
+/// The rows of a linked and an embedded image in the layer tree find their objects, and their
+/// thumbnails show the images.
+#[test]
+fn the_rows_of_images_in_the_layer_tree_have_thumbnails() {
+    use craft::ui::primitives::textures::{ThumbRender, ThumbRequest, ThumbSource as _};
+    let dir = Folder::new("tree-thumbs");
+    let (app, linked, embedded) = app(&dir);
+    let h = rig(app);
+    let st = h.state().session.active().unwrap();
+    let doc = std::sync::Arc::new(st.doc.clone());
+    let cache = std::sync::Arc::clone(&h.state().ui.links.cache);
+    let thumbs = super::layers::NodeThumbs::new(&doc, |id| cache.row_node(&doc, id));
+    let request = ThumbRequest::for_cell(24.0, 1.0);
+    for id in [linked, embedded] {
+        let node = cache.row_node(&doc, vectorcraft_doc::NodeId(id)).unwrap_or_else(|| panic!("row {id} finds its object"));
+        assert!(matches!(node.kind, vectorcraft_doc::NodeKind::Image(_)), "{:?}", node.kind);
+        let key = super::layers::NodeThumb { uid: st.uid, node: vectorcraft_doc::NodeId(id) };
+        match thumbs.render(&key, &request) {
+            ThumbRender::Ready(img) => assert!(img.pixels.iter().any(|p| p.a() > 0), "row {id}'s thumbnail shows the image"),
+            ThumbRender::Later(_) => {}
+            _ => panic!("row {id}'s thumbnail is blank"),
+        }
+    }
 }
 
 #[test]

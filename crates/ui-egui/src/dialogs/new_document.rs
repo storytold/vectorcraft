@@ -18,7 +18,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Background, ColorMode, Unit};
-use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, RASTER_PPI};
+use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, ProfileFile, RASTER_PPI};
 
 use craft::behavior::{ColumnWidth, IconId};
 use craft::ui::buttons::Button;
@@ -26,6 +26,7 @@ use craft::ui::choice::{Checkbox, Segmented};
 use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, clicked};
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
+use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::patterns::form_dialogs::{
     CardCx, CardSource, DetailsCx, DocumentCard, DocumentSettings, HostedNewDocument, NewDocumentDialog, Orientation, PresetCategory,
@@ -154,8 +155,8 @@ impl<'de> Deserialize<'de> for VcNewDocument {
 pub(crate) struct Setup {
     /// The name of the next untitled document.
     untitled: String,
-    /// The New Document profiles, each with whether it was edited.
-    profiles: Vec<(&'static str, bool)>,
+    /// The New Document profiles, each with what is at its file.
+    profiles: Vec<(&'static str, ProfileFile)>,
     /// Whether profiles can be edited (the web build and runs without preferences have no folder).
     has_profile_folder: bool,
     /// Numbers Without Units Are Points.
@@ -167,7 +168,7 @@ impl Setup {
     fn of(app: &VectorcraftApp) -> Self {
         Self {
             untitled: app.session.peek_untitled().to_string(),
-            profiles: newdoc::profile_names().map(|name| (name, app.session.new_doc_profile_customized(name))).collect(),
+            profiles: newdoc::profile_names().map(|name| (name, app.session.new_doc_profile_file(name))).collect(),
             has_profile_folder: app.session.new_doc_profile_dir().is_some(),
             bare_points: app.session.prefs.numbers_without_units_are_points,
         }
@@ -299,10 +300,8 @@ impl DocumentSettings for VcNewDocument {
                 }
             });
         });
-        // Three shares: the grid stacks the three fields when the column has no room for them side by side, so
-        // Artboards is never cut off at its right edge.
-        Grid::new(&THIRDS).fill().show(ui, |ui, _| {
-            Field::new(height.clone()).layout(FieldLayout::Above).id_salt("height").show(ui, |ui, _| size_field(ui, &height, &mut s.height, lengths));
+        let compact = compact_details(ui);
+        let mut orientation_field = |ui: &mut egui::Ui| {
             Field::new(orientation.clone()).layout(FieldLayout::Above).id_salt("orientation").show(ui, |ui, _| {
                 let entries = [
                     Entry::new(Orientation::Portrait, portrait.clone()).icon(IconId::new("orientation_portrait")),
@@ -310,6 +309,15 @@ impl DocumentSettings for VcNewDocument {
                 ];
                 picked = Segmented::new(orientation.clone(), Bind::given(current), &entries).show(ui).events.committed().cloned();
             });
+        };
+        // A wide column holds Height, Orientation and Artboards in one row. A narrow one holds Height and Artboards in
+        // two equal shares and Orientation under them, so its two buttons stay side by side.
+        let columns: &'static [ColumnWidth] = if compact { &HALVES } else { &THIRDS };
+        Grid::new(columns).fill().cells(CellAlign::Top).show(ui, |ui, _| {
+            Field::new(height.clone()).layout(FieldLayout::Above).id_salt("height").show(ui, |ui, _| size_field(ui, &height, &mut s.height, lengths));
+            if !compact {
+                orientation_field(ui);
+            }
             Field::new(artboards.clone()).layout(FieldLayout::Above).id_salt("artboards").show(ui, |ui, _| {
                 let field = NumberField::new(artboards.clone(), Bind::given(Some(f64::from(s.artboards))))
                     .range(1.0..=f64::from(MAX_ARTBOARDS))
@@ -321,6 +329,9 @@ impl DocumentSettings for VcNewDocument {
                 }
             });
         });
+        if compact {
+            orientation_field(ui);
+        }
         if let Some(o) = picked
             && o != current
         {
@@ -329,7 +340,7 @@ impl DocumentSettings for VcNewDocument {
         }
 
         let bleed = text(tl!("Bleed"));
-        Field::new(bleed.clone()).layout(FieldLayout::Above).id_salt("bleed").show(ui, |ui, _| bleed_row(ui, s, &mut memory, lengths));
+        Field::new(bleed.clone()).layout(FieldLayout::Above).id_salt("bleed").show(ui, |ui, _| bleed_row(ui, s, &mut memory, lengths, compact));
 
         Field::new(background.clone()).layout(FieldLayout::Above).id_salt("background").show(ui, |ui, _| {
             let entries: Vec<Entry<Background>> = BACKGROUNDS.iter().map(|(b, name)| Entry::new(*b, text(tl!(name)))).collect();
@@ -419,36 +430,55 @@ fn pixels_per_inch() -> f64 {
     72.0 / Unit::Pixels.to_pt(1.0)
 }
 
-/// The four Bleed fields in one row, each under its side's name, and the link button at the end; linked, an edit to
-/// one side sets all four, and turning the link on sets all four to Top's. Each field is as wide as the widest bleed it
-/// takes, and the row wraps when the column has no room for all of them.
-fn bleed_row(ui: &mut egui::Ui, s: &mut DocSettings, memory: &mut Memory, lengths: LengthUnits) {
+/// The four Bleed fields, each under its side's name, and the link button at the end; linked, an edit to one side sets
+/// all four, and turning the link on sets all four to Top's. Each field is as wide as the widest bleed it takes. A wide
+/// column holds them in one row. A narrow (`compact`) column holds them in two rows, Top and Bottom above Left and
+/// Right, with the link button after Right.
+fn bleed_row(ui: &mut egui::Ui, s: &mut DocSettings, memory: &mut Memory, lengths: LengthUnits, compact: bool) {
     let mut linked = !memory.bleed_split;
     let link = LinkMode::Equal.label(&Env::of(ui).words::<LinkedWords>());
     let sides = [text(tl!("Top")), text(tl!("Bottom")), text(tl!("Left")), text(tl!("Right"))];
     let mut edited = None;
-    Row::new().wrap(true).show(ui, |ui, _| {
-        for (i, side) in sides.iter().enumerate() {
-            // A drag on the side's name scrubs its field.
-            let field = Field::new(side.clone()).layout(FieldLayout::Above).side(SideLabel::new().scrub(true)).sizing(Sizing::Content);
-            field.id_salt(("bleed", i)).show(ui, |ui, _| {
-                let field = NumberField::length(side.clone(), Bind::given(Some(s.bleed[i])), lengths)
-                    .range(0.0..=vectorcraft_doc::setup::MAX_BLEED)
-                    .scrub_by_label()
-                    .sizing(Sizing::Content);
-                if let Some(v) = field.show(ui).edit.events.committed().copied().flatten().filter(|v| v.is_finite()) {
-                    edited = Some((i, v.clamp(0.0, vectorcraft_doc::setup::MAX_BLEED)));
-                }
-            });
-        }
-        // Turning the link on sets every side to Top's bleed.
-        if let Some(on) = link_toggle(link.clone(), Bind::given(linked)).id_salt("bleed-link").show(ui).value().copied() {
-            linked = on;
-            if on {
-                s.bleed = [s.bleed[0]; 4];
+    let mut side_field = |ui: &mut egui::Ui, i: usize| {
+        // A drag on the side's name scrubs its field.
+        let field = Field::new(sides[i].clone()).layout(FieldLayout::Above).side(SideLabel::new().scrub(true)).sizing(Sizing::Content);
+        field.id_salt(("bleed", i)).show(ui, |ui, _| {
+            let field = NumberField::length(sides[i].clone(), Bind::given(Some(s.bleed[i])), lengths)
+                .range(0.0..=vectorcraft_doc::setup::MAX_BLEED)
+                .scrub_by_label()
+                .sizing(Sizing::Content);
+            if let Some(v) = field.show(ui).edit.events.committed().copied().flatten().filter(|v| v.is_finite()) {
+                edited = Some((i, v.clamp(0.0, vectorcraft_doc::setup::MAX_BLEED)));
             }
+        });
+    };
+    let mut turned_on = None;
+    // Turning the link on sets every side to Top's bleed.
+    let mut link_button = |ui: &mut egui::Ui| {
+        if let Some(on) = link_toggle(link.clone(), Bind::given(linked)).id_salt("bleed-link").show(ui).value().copied() {
+            turned_on = Some(on);
         }
-    });
+    };
+    if compact {
+        Stack::new().show(ui, |ui, _| {
+            Row::new().show(ui, |ui, _| (0..2).for_each(|i| side_field(ui, i)));
+            Row::new().show(ui, |ui, _| {
+                (2..4).for_each(|i| side_field(ui, i));
+                link_button(ui);
+            });
+        });
+    } else {
+        Row::new().wrap(true).show(ui, |ui, _| {
+            (0..sides.len()).for_each(|i| side_field(ui, i));
+            link_button(ui);
+        });
+    }
+    if let Some(on) = turned_on {
+        linked = on;
+        if on {
+            s.bleed = [s.bleed[0]; 4];
+        }
+    }
     if let Some((i, v)) = edited {
         if linked {
             s.bleed = follow_equal(s.bleed, i, v);
@@ -459,9 +489,20 @@ fn bleed_row(ui: &mut egui::Ui, s: &mut DocSettings, memory: &mut Memory, length
     memory.bleed_split = !linked;
 }
 
-/// The Height, Orientation and Artboards row. Orientation's share keeps its two buttons side by side in a 900-point
-/// window.
+/// The Height, Orientation and Artboards row of a wide details column.
 const THIRDS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0), ColumnWidth::fill(1.4), ColumnWidth::fill(1.0)];
+
+/// The Height and Artboards row of a narrow details column.
+const HALVES: [ColumnWidth; 2] = [ColumnWidth::fill(1.0), ColumnWidth::fill(1.0)];
+
+/// The least width of a wide details column, in control heights: the four Bleed fields and the link button in one row,
+/// and Orientation's two buttons side by side between Height and Artboards.
+const WIDE_DETAILS: f32 = 11.0;
+
+/// Whether the details column is narrower than [`WIDE_DETAILS`] control heights.
+fn compact_details(ui: &egui::Ui) -> bool {
+    ui.available_width() < WIDE_DETAILS * Env::of(ui).tokens.size.control.md
+}
 
 /// A side of the page in points, shown in the chosen units.
 fn size_field(ui: &mut egui::Ui, name: &Label, points: &mut f64, lengths: LengthUnits) {
@@ -577,12 +618,22 @@ fn manage_profiles(ui: &mut egui::Ui, setup: &Setup, action: &mut Option<String>
         Text::new(text(tl!("NEW DOCUMENT PROFILES"))).role(TypeRole::SectionCaption).shade(Shade::Muted).show(ui);
         // The names in one column and the Edit and Reset buttons in columns of their own, so the buttons line up.
         Grid::new(&PROFILE_COLUMNS).gap(Gap::Item).show(ui, |ui, _| {
-            for (name, customized) in &setup.profiles {
-                Text::new(text(tl!(name))).id_salt(("profile", name)).show(ui);
-                if clicked(&Button::new(text(tl!("Edit"))).id_salt(("edit", name)).enabled(setup.has_profile_folder).show(ui)) {
+            for (name, file) in &setup.profiles {
+                // A link or a folder in the profile's place is not read: its name is dimmed and says why, Edit
+                // is off, and Reset removes a link but not a folder.
+                let unusable = matches!(file, ProfileFile::NotPlain | ProfileFile::Folder);
+                let mut shown = Text::new(text(tl!(name))).id_salt(("profile", name));
+                if unusable {
+                    let why = tl!("The profile's file is a link or a folder, so new documents get the default settings");
+                    shown = shown.shade(Shade::Muted).tooltip(text(why));
+                }
+                shown.show(ui);
+                let edit = Button::new(text(tl!("Edit"))).id_salt(("edit", name)).enabled(setup.has_profile_folder && !unusable);
+                if clicked(&edit.show(ui)) {
                     *action = Some(format!("{EDIT_PROFILE}:{name}"));
                 }
-                if clicked(&Button::new(text(tl!("Reset"))).id_salt(("reset", name)).enabled(*customized).show(ui)) {
+                let reset = Button::new(text(tl!("Reset"))).id_salt(("reset", name)).enabled(file.resettable());
+                if clicked(&reset.show(ui)) {
                     *action = Some(format!("{RESET_PROFILE}:{name}"));
                 }
             }
@@ -939,6 +990,10 @@ mod tests {
         canceled_detail_number("Height", "150");
     }
     #[test]
+    fn canceled_new_document_artboards_preserve_preset() {
+        canceled_detail_number("Artboards", "3");
+    }
+    #[test]
     fn canceled_new_document_bleed_preserves_preset() {
         canceled_detail_number("Top", "3");
     }
@@ -1043,16 +1098,13 @@ mod tests {
     /// did; before, it showed the words, and Landscape, cut short, ran into Artboards.
     #[test]
     fn orientation_shows_two_page_icons_beside_artboards() {
-        fn texts(s: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect().center())),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-                _ => {}
-            }
-        }
         let mut app = app();
         open(&mut app);
         let out = laid_out(&mut app);
+        let drawn: Vec<(String, egui::Pos2)> = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), (transform * t.visual_bounding_rect()).center()))
+            .collect();
         let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
         let bounds = |label: &str, role: egui::accesskit::Role| {
             let (_, n) = nodes.iter().find(|(_, n)| n.label() == Some(label) && n.role() == role).unwrap_or_else(|| panic!("no {role:?} {label}"));
@@ -1063,13 +1115,57 @@ mod tests {
         // Artboards follows Landscape on its line, or wraps below it when the column has no room for it.
         assert!(landscape.x1 <= artboards.x0 || landscape.y1 <= artboards.y0, "Landscape {landscape:?} stays clear of Artboards {artboards:?}");
         let group = bounds("Orientation", egui::accesskit::Role::RadioGroup);
-        let mut drawn = Vec::new();
-        out.shapes.iter().for_each(|s| texts(&s.shape, &mut drawn));
         let inside: Vec<_> = drawn
             .iter()
             .filter(|(_, at)| (group.x0..=group.x1).contains(&f64::from(at.x)) && (group.y0..=group.y1).contains(&f64::from(at.y)))
             .collect();
         assert!(inside.is_empty(), "the segments draw icons, not words: {inside:?}");
+    }
+
+    /// Each preset card rests on a tile, a light veil of the scrim over the dialog's surface, with its paper on it, so a
+    /// card that is not selected still stands apart from the dialog.
+    #[test]
+    fn resting_preset_cards_stand_on_a_tile() {
+        use craft::ui::runtime::env::Env;
+        use craft::ui::style::rgba_color;
+        let mut scrim = egui::Color32::TRANSPARENT;
+        let mut theme =
+            crate::testing::ui_context().run_ui(Default::default(), |ui| scrim = rgba_color(Env::of(ui).tokens.tokens().color.surface.scrim));
+        // The test reads the theme; no renderer applies the frame's textures.
+        theme.textures_delta.clear();
+        let mut app = app();
+        open(&mut app);
+        let out = laid_out(&mut app);
+        let nodes = out.platform_output.accesskit_update.as_ref().map(|u| u.nodes.clone()).unwrap_or_default();
+        // The Home screen's own document cards stand behind the dialog, and the update lists nodes in no fixed order:
+        // the card is looked for under the dialog only.
+        let by_id: std::collections::HashMap<_, _> = nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let mut in_dialog = Vec::new();
+        let mut stack: Vec<_> = nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Dialog).map(|(id, _)| *id).collect();
+        while let Some(id) = stack.pop() {
+            if let Some(node) = by_id.get(&id) {
+                in_dialog.push(*node);
+                stack.extend(node.children().iter().copied());
+            }
+        }
+        let cards: Vec<_> = in_dialog
+            .iter()
+            .filter(|n| n.role() == egui::accesskit::Role::ListItem && n.label().is_some_and(|l| !l.is_empty()) && n.is_selected() == Some(false))
+            .filter_map(|n| n.bounds())
+            .map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
+            .collect();
+        assert!(!cards.is_empty(), "a preset card that is not selected");
+        let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
+        let rects: Vec<_> = shapes.iter().filter_map(|shape| if let egui::Shape::Rect(rect) = shape { Some(rect) } else { None }).collect();
+        let veil = |fill: egui::Color32| fill.a() > 0 && fill.a() < scrim.a() && fill.to_opaque() == scrim.to_opaque();
+        for card in cards {
+            assert!(
+                rects.iter().any(|rect| veil(rect.fill) && rect.rect.contains_rect(card.shrink(1.0)) && card.expand(1.0).contains_rect(rect.rect)),
+                "a veil of the scrim {scrim:?} covers the resting card {card:?}: {:?}",
+                rects.iter().filter(|rect| card.expand(1.0).contains_rect(rect.rect)).map(|rect| (rect.rect, rect.fill)).collect::<Vec<_>>()
+            );
+            assert!(rects.iter().any(|rect| rect.fill == egui::Color32::WHITE && card.contains_rect(rect.rect)), "the card's paper is on the tile");
+        }
     }
 
     /// Recent shows each entry as it was made: a portrait and a landscape A3 are two documents, and
@@ -1341,11 +1437,11 @@ mod tests {
         let setup = Setup::of(&app);
         assert!(setup.has_profile_folder);
         assert_eq!(setup.profiles.len(), newdoc::profile_names().count());
-        assert!(setup.profiles.iter().all(|(_, customized)| !customized));
+        assert!(setup.profiles.iter().all(|(_, file)| *file == ProfileFile::None));
         assert!(profile_action(&mut app, "profile.edit:Print"), "Edit closes the dialog");
         assert_eq!(app.session.active().unwrap().doc.title, "Print");
         assert!(dir.join("Print.vectorcraft").is_file());
-        assert!(Setup::of(&app).profiles.iter().any(|(name, customized)| *name == "Print" && *customized));
+        assert!(Setup::of(&app).profiles.iter().any(|(name, file)| *name == "Print" && *file == ProfileFile::Plain));
         assert!(!profile_action(&mut app, "profile.reset:Print"), "Reset leaves the dialog open");
         assert!(!dir.join("Print.vectorcraft").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1512,6 +1608,32 @@ mod tests {
             }
             let (portrait, landscape) = (node(&nodes, "Portrait", Role::RadioButton), node(&nodes, "Landscape", Role::RadioButton));
             assert!(portrait.y0 == landscape.y0 && portrait.x1 <= landscape.x0, "{width}x{height}: Portrait and Landscape side by side");
+        }
+    }
+
+    /// In small windows Height and Artboards share a row, Orientation's two buttons stand side by side under them, and
+    /// the Bleed fields form two rows of two, Top and Bottom above Left and Right, with the link button after Right;
+    /// before, at 800 by 600 Orientation's buttons stood one above the other between Height and Artboards.
+    #[test]
+    fn new_document_details_stay_in_rows_in_small_windows() {
+        use egui::accesskit::Role;
+        for (width, height) in [(800.0, 600.0), (640.0, 500.0), (900.0, 700.0)] {
+            let nodes = dialog_nodes(width, height);
+            let at = format!("{width}x{height}");
+            let dialog = nodes.iter().find(|(r, _, _)| *r == Role::Dialog).map(|(_, _, b)| *b).expect("the dialog");
+            let (portrait, landscape) = (node(&nodes, "Portrait", Role::RadioButton), node(&nodes, "Landscape", Role::RadioButton));
+            assert!(portrait.y0 == landscape.y0 && portrait.x1 <= landscape.x0, "{at}: Portrait {portrait:?} beside Landscape {landscape:?}");
+            let (h, a) = (node(&nodes, "Height", Role::SpinButton), node(&nodes, "Artboards", Role::SpinButton));
+            assert!(h.y0 == a.y0 && h.x1 <= a.x0, "{at}: Height {h:?} and Artboards {a:?} share a row");
+            assert!(a.y1 <= portrait.y0 || landscape.x1 <= a.x0, "{at}: Orientation {landscape:?} stays clear of Artboards {a:?}");
+            let [top, bottom, left, right] = ["Top", "Bottom", "Left", "Right"].map(|side| node(&nodes, side, Role::SpinButton));
+            assert!(top.y0 == bottom.y0 && left.y0 == right.y0 && top.y1 <= left.y0, "{at}: two Bleed rows: {top:?} {bottom:?} {left:?} {right:?}");
+            assert!(
+                top.x0 == left.x0 && bottom.x0 == right.x0 && top.x1 <= bottom.x0,
+                "{at}: two Bleed columns: {top:?} {bottom:?} {left:?} {right:?}"
+            );
+            let link = node(&nodes, "Make all settings the same", Role::Button);
+            assert!(right.x1 <= link.x0 && link.x1 <= dialog.x1, "{at}: the link button {link:?} follows Right {right:?} inside {dialog:?}");
         }
     }
 }

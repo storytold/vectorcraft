@@ -1753,7 +1753,8 @@ fn shape_builder_swatches_keep_the_current_fill_and_the_first_covered_objects_lo
 }
 
 /// The Shape Builder tool sends the point where the drag started first and the point where it
-/// ended last, so a drag from the hole into the square takes the square's look.
+/// ended last, so with Pick Color From Artwork a drag from the hole into the square takes the
+/// square's look.
 #[test]
 fn shape_builder_tool_drag_from_the_hole_takes_the_look_where_it_ends() {
     let mut s = session();
@@ -1762,6 +1763,7 @@ fn shape_builder_tool_drag_from_the_hole_takes_the_look_where_it_ends() {
     select_ids(&mut s, &bars.iter().copied().chain([red]).collect::<Vec<_>>());
     let v = ViewInfo::default();
     s.select_tool("shapeBuilder", v).unwrap();
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"pickColorFrom": "artwork"}})).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Down, 50.0, 50.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 85.0, 50.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 120.0, 50.0), v).unwrap();
@@ -1853,6 +1855,7 @@ fn shape_builder_arrow_keys_step_the_current_fill_through_the_swatches() {
     let v = ViewInfo::default();
     s.select_tool("shapeBuilder", v).unwrap();
     let chips = |s: &mut Session| s.overlays(v).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Swatch { .. })).count();
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"pickColorFrom": "artwork"}})).unwrap();
     assert!(!s.tool_claims_key(ToolKey::Right, v), "Artwork leaves the arrows to nudging");
     let values = json!({"pickColorFrom": "swatches", "cursorSwatchPreview": true});
     s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": values})).unwrap();
@@ -2069,6 +2072,31 @@ fn shape_builder_fill_preview_is_put_back_by_a_cancel() {
     s.select_tool("selection", ViewInfo::default()).unwrap();
     s.cancel_interaction().unwrap();
     assert_eq!(s.paint.fill, before, "the cancel puts the fill back");
+}
+
+/// With the Shape Builder's default options, a fill picked while it is active (a swatch or a
+/// color) fills the next merge: the tool sends `pickColorFrom: "swatches"`, and the merged shape
+/// is not the red or blue of the art.
+#[test]
+fn shape_builder_default_merge_fills_with_the_picked_fill() {
+    let v = ViewInfo::default();
+    for pick in [json!({"swatch": "Leaf"}), json!({"color": "#ff8800"})] {
+        let mut s = session();
+        two(&mut s);
+        s.execute("swatch.new", &json!({"name": "Leaf", "color": "#00ff00"})).unwrap();
+        s.select_tool("shapeBuilder", v).unwrap();
+        s.execute("paint.setFill", &pick).unwrap();
+        let picked = s.paint.fill.clone();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 25.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 75.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 125.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 125.0, 50.0), v).unwrap();
+        let (cmd, params) = s.journal.last().unwrap().clone();
+        assert_eq!((cmd.as_str(), &params["pickColorFrom"]), ("shapeBuilder.merge", &json!("swatches")), "{pick}");
+        let d = &s.doc().unwrap().doc;
+        let fills: Vec<Paint> = d.children(d.default_layer()).into_iter().flatten().map(|n| n.appearance.fill_paint()).collect();
+        assert_eq!(fills, vec![picked], "{pick}: the two squares merged into one shape with the picked fill");
+    }
 }
 
 /// With Pick Color From Color Swatches, a merge fills with the fill chosen while the Shape Builder
@@ -4044,6 +4072,26 @@ fn live_paint_bucket_refuses_a_bad_target_or_aligned() {
             assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width), before, "{tool}: {cmd} {p}");
         }
     }
+}
+
+/// With nothing selected, Invert and Complement refuse a bad `target` or `aligned` and leave the
+/// default fill and stroke as they are.
+#[test]
+fn invert_and_complement_refuse_a_bad_target_or_aligned_with_nothing_selected() {
+    let mut s = session();
+    s.execute("paint.setFill", &json!({"color": "#336699", "defaultsOnly": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let before = (s.paint.fill.clone(), s.paint.stroke.clone());
+    for cmd in ["paint.invert", "paint.complement"] {
+        for p in
+            [json!({"stroke": false, "target": "content"}), json!({"stroke": false, "aligned": "yes"}), json!({"stroke": true, "target": "bogus"})]
+        {
+            assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
+            assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone()), before, "{cmd} {p}");
+        }
+    }
+    s.execute("paint.invert", &json!({"stroke": false})).unwrap();
+    assert_ne!(s.paint.fill, before.0, "a good call still inverts the default");
 }
 
 /// While the Live Paint Bucket is active, each preview of a paint command in one interaction starts

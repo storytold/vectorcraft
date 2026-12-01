@@ -1032,13 +1032,16 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
     split_row(app, ui);
 
     let data = RowsData::of(app);
-    let main = rows::main_rows(ui, &mut st.params, &data, RowsHost::Panel);
     let sampler = Sampler { enabled: t.is_trace || t.is_image, armed: app.ui.trace_ignore_sampler.is_some() };
-    let advanced = Section::new(tl!("Advanced"))
-        .open(Bind::bound(&mut app.ui.image_trace_advanced))
-        .show(ui, |ui, _| rows::advanced_rows(ui, &mut st.params, &data, RowsHost::Panel, Some(sampler)))
-        .inner
-        .unwrap_or_default();
+    let (main, advanced) = rows::settings_group(ui, |ui| {
+        let main = rows::main_rows(ui, &mut st.params, &data, RowsHost::Panel);
+        let advanced = Section::new(tl!("Advanced"))
+            .open(Bind::bound(&mut app.ui.image_trace_advanced))
+            .show(ui, |ui, _| rows::advanced_rows(ui, &mut st.params, &data, RowsHost::Panel, Some(sampler)))
+            .inner
+            .unwrap_or_default();
+        (main, advanced)
+    });
     // A setting is settled when its pick, check or drag ends. Switching to Custom while a slider
     // still drags would remove the preset's Enhanced row from under it.
     for RowsOutput { committed, .. } in [main, advanced] {
@@ -1083,6 +1086,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         let state = states.get(&command).cloned().unwrap_or_else(CommandState::new).enabled(enabled);
         states.set(command, state);
     }
+    states.set(CommandRef::new("ui.imageTrace.reset"), CommandState::new().title(tl!("Reset to Default")));
 }
 
 /// The panel's own menu commands.

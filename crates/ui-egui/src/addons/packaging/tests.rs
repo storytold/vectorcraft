@@ -229,7 +229,6 @@ fn canceling_a_fold_angle_edit_restores_the_angle_and_enter_is_one_undo_step() {
             let doc = panel.app().session.active().unwrap().doc.clone();
             let angle = read_rows(&mut panel.app()).angle;
             let undo = undo_len(&panel.app());
-            // The role list fills the panel's height, so the field below it takes the focus as a screen reader gives it.
             panel.focus("Fold Angle");
             panel.key(Key::A, Modifiers::COMMAND);
             panel.type_text(text);
@@ -248,5 +247,24 @@ fn canceling_a_fold_angle_edit_restores_the_angle_and_enter_is_one_undo_step() {
                 assert_eq!(undo_len(&app), undo + 1, "{second:?} {text}: the edit is one undo step");
             }
         }
+    }
+}
+
+/// At the size the panel floats at, the role list is as tall as its rows, and the Fold Angle row,
+/// Check and Fold Preview under it lie inside the panel.
+#[test]
+fn the_fold_angle_row_check_and_fold_preview_show_under_the_roles() {
+    let (mut app, a, _) = app();
+    app.run(SET_ROLE, json!({"role": "crease", "ids": [a]})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let room = crate::panel_docking::floating_size(ID);
+    panel.room(room).frame();
+    panel.frame();
+    let (list, last) = (panel.rect("Fold line roles"), panel.rect("Perforation Line"));
+    assert!(list.bottom() <= last.bottom() + 8.0, "the list ends at its last role: {list:?} {last:?}");
+    for name in ["Fold Angle", "Check", "Fold Preview"] {
+        let rect = panel.rect(name);
+        assert!(rect.top() >= list.bottom() && rect.bottom() <= room.y, "{name} at {rect:?} lies under the list {list:?}, inside {room:?}");
     }
 }

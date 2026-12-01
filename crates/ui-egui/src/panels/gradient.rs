@@ -846,7 +846,9 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         open_popover(app, request.index, at);
     }
     // A colour swatch dropped on the slider: a global or spot colour (or a tint of one) stays linked.
+    // Swatch rows held across File › Revert change no stop.
     if let Some((place, drag)) = &out.dropped
+        && !drag.stale_rows(app.session.active().map(|st| (st.uid, st.reverts)))
         && let Some(c) = drag.color()
     {
         let link = match drag {

@@ -58,6 +58,8 @@ fn thumb_px(size: f32, pixels_per_point: f32) -> u32 {
 pub(crate) struct SymbolKey {
     /// The uid of the document whose Symbols panel showed the symbol.
     pub doc: u64,
+    /// The document's revert count: a drag held across File › Revert names a symbol of contents that are gone.
+    pub reverts: u64,
     /// The symbol's name.
     pub name: String,
 }
@@ -496,6 +498,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
 #[derive(MemoProps)]
 struct SymbolSource<'a> {
     uid: u64,
+    reverts: u64,
     revision: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's symbols are fixed")]
     doc: &'a Document,
@@ -506,7 +509,11 @@ struct SymbolSource<'a> {
 /// The panel's presets: a row per symbol of the document, in its order, each with its thumbnail.
 fn symbol_source(inputs: SymbolSource<'_>) -> PresetSource<'_, SymbolKey> {
     let fns = PresetFns::<SymbolSource<'_>, SymbolKey>::new(|s, _| {
-        s.doc.symbols.iter().map(|sym| PresetRow::item(SymbolKey { doc: s.uid, name: sym.name.clone() }, sym.name.clone(), 0)).collect()
+        s.doc
+            .symbols
+            .iter()
+            .map(|sym| PresetRow::item(SymbolKey { doc: s.uid, reverts: s.reverts, name: sym.name.clone() }, sym.name.clone(), 0))
+            .collect()
     })
     .thumb(|s, cx, rect, info| paint_symbol(cx, rect, s.doc, s.keys, &info.key.name));
     PresetSource::new(inputs, fns)
@@ -540,8 +547,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let marked = marked(app);
     let inst = has_instances_selected(app);
     let linked = linked_symbols(app);
-    let key = |name: &str| SymbolKey { doc: uid, name: name.to_string() };
-    let source = symbol_source(SymbolSource { uid, revision, doc: &doc, keys: &keys });
+    let key = |name: &str| SymbolKey { doc: uid, reverts, name: name.to_string() };
+    let source = symbol_source(SymbolSource { uid, reverts, revision, doc: &doc, keys: &keys });
     // The symbols drawn selected: the ones Select All Unused picked, which further picks change,
     // else the current one.
     let (mut selection, select) = if marked.is_empty() {
@@ -552,8 +559,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (view, zoom) = app.ui.symbols_view.preset();
     let browser_id = ui.make_persistent_id("symbols-browser");
     let list = PresetBrowser::<SymbolKey>::list_id(browser_id);
-    // A symbol dragged from this panel's list, of the document it shows.
-    let ours = move |drag: &ListDrag<SymbolKey>| drag.list == list && drag.grabbed.doc == uid;
+    // A symbol dragged from this panel's list, of the contents of the document it shows.
+    let ours = move |drag: &ListDrag<SymbolKey>| drag.list == list && (drag.grabbed.doc, drag.grabbed.reverts) == (uid, reverts);
     let svg = |name: &'static str| IconSpec::svg(IconId::new(name));
     let actions = [
         FooterAction::new(svg("library"), tl!(SymbolLibraries::MENU))
@@ -578,9 +585,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             // Art dropped anywhere on the list becomes a symbol; dropped on a symbol, the browser's
             // own target takes it.
             DropAction::<PanelDrag>::new(move |drag| art_of(drag, uid, reverts).is_some()).show(ui, |ui, _| {
+                // With no symbols the body says how to make one, as the other panels' empty states do.
+                if doc.symbols.is_empty() {
+                    super::empty_state(ui, "spray-can", tl!("No symbols in this document"), tl!("Select art and click New Symbol to make one."));
+                    return None;
+                }
                 let mut state = PresetState::new();
                 state.zoom = zoom;
-                PresetBrowser::new(tl!("Symbols"), Bind::bound(&mut state), &source)
+                let shown = PresetBrowser::new(tl!("Symbols"), Bind::bound(&mut state), &source)
                     .browser_id(browser_id)
                     .selection(Bind::given(selection.clone()))
                     .select(select)
@@ -591,13 +603,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     .takes_drop(PresetDrop::new::<PanelDrag>(DropPlace::Onto, move |drag: &PanelDrag, _: &DropAt<SymbolKey>| {
                         art_of(drag, uid, reverts).is_some()
                     }))
-                    .empty(tl!("No symbols in this document"))
-                    .show(ui)
+                    .show(ui);
+                Some(shown)
             })
         });
     let taken = shown.settle(|_, list| {
         let dropped = list.output.dropped.take().map(|drag| (drag, list.output.mods));
-        (dropped, list.inner.take().map(|out| out.events).unwrap_or_default())
+        (dropped, list.inner.take().flatten().map(|out| out.events).unwrap_or_default())
     });
     let footer = footer.into_inner();
     if let Some(opener) = footer.as_ref().and_then(|out| out.responses.get(AT_LIBRARY)) {
@@ -651,7 +663,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(out) = footer else { return };
     match &out.dropped {
         Some(dropped) => {
-            let Some(drag) = dropped.payload::<ListDrag<SymbolKey>>() else { return };
+            // A symbol of other contents, another document's or the ones File › Revert replaced, drops nothing.
+            let Some(drag) = dropped.payload::<ListDrag<SymbolKey>>().filter(|drag| ours(drag)) else { return };
             let name = &drag.grabbed.name;
             // A symbol deleted while it was dragged drops nothing.
             if !doc.symbols.iter().any(|s| s.name == *name) {
@@ -761,39 +774,43 @@ fn menu_lines(app: &VectorcraftApp) -> Vec<MenuLine> {
     let picked = !marked(app).is_empty();
     let inst = instance_flags(app);
     let name = json!({ "name": sel });
-    let row = |id: &str, params: Value, enabled: bool| MenuLine::Command(CommandRef::with_params(id, params), CommandState::new().enabled(enabled));
+    // Each row is named here: several share a command (New Symbol… and Symbol Options…), and most take params that
+    // the catalog's rows do not list.
+    let row = |id: &str, params: Value, enabled: bool, label: &str| {
+        MenuLine::Command(CommandRef::with_params(id, params), CommandState::new().enabled(enabled).title(tl!(label)))
+    };
     let view = app.ui.symbols_view;
-    let views = View::ALL.iter().map(|&(v, _)| {
+    let views = View::ALL.iter().map(|&(v, label)| {
         let params = json!({ "panel": "symbols", "view": v });
-        MenuLine::Command(CommandRef::with_params("ui.panelView", params), CommandState::new().checked(view == v))
+        MenuLine::Command(CommandRef::with_params("ui.panelView", params), CommandState::new().checked(view == v).title(tl!(label)))
     });
     let mut lines = vec![
         // Shift on New Symbol… and Redefine Symbol keeps the selected art as ordinary art
         // ([`fired_params`]).
-        row("ui.symbolOptions", json!({}), has_sel),
-        row("symbol.update", name.clone(), has_sel && sel.is_some()),
-        row("symbol.duplicate", name.clone(), sel.is_some()),
+        row("ui.symbolOptions", json!({}), has_sel, "New Symbol…"),
+        row("symbol.update", name.clone(), has_sel && sel.is_some(), "Redefine Symbol"),
+        row("symbol.duplicate", name.clone(), sel.is_some(), "Duplicate Symbol"),
         // Asks first, as the panel's button does; the menu row has no Alt shortcut.
-        row(ROW_DELETE, Value::Null, sel.is_some() || picked),
-        row("ui.symbolOptions", json!({ "edit": true, "name": sel }), sel.is_some()),
+        row(ROW_DELETE, Value::Null, sel.is_some() || picked, "Delete Symbol"),
+        row("ui.symbolOptions", json!({ "edit": true, "name": sel }), sel.is_some(), "Symbol Options…"),
         // The selected instance's symbol, else the symbol selected in the panel.
-        row("symbol.edit", if inst.any { json!({}) } else { name.clone() }, inst.any || sel.is_some()),
-        row("symbol.place", name.clone(), sel.is_some()),
-        row("symbol.replace", name.clone(), inst.any && sel.is_some()),
-        row("symbol.breakLink", json!({}), inst.any),
-        row("symbol.instance.reset", json!({}), inst.changed),
-        row("symbol.instance.resetTransform", json!({}), inst.transformed),
-        row("symbol.selectInstances", name, sel.is_some()),
+        row("symbol.edit", if inst.any { json!({}) } else { name.clone() }, inst.any || sel.is_some(), "Edit Symbol"),
+        row("symbol.place", name.clone(), sel.is_some(), "Place Symbol Instance"),
+        row("symbol.replace", name.clone(), inst.any && sel.is_some(), "Replace Symbol"),
+        row("symbol.breakLink", json!({}), inst.any, "Break Link to Symbol"),
+        row("symbol.instance.reset", json!({}), inst.changed, "Reset Symbol Instance"),
+        row("symbol.instance.resetTransform", json!({}), inst.transformed, "Reset Transformation"),
+        row("symbol.selectInstances", name, sel.is_some(), "Select All Instances"),
         MenuLine::Separator,
         // Select All Unused (#4918): the symbols nothing places show selected, and Delete Symbol
         // deletes them all.
-        row(ROW_SELECT_UNUSED, Value::Null, symbols > 0),
+        row(ROW_SELECT_UNUSED, Value::Null, symbols > 0, "Select All Unused"),
         // The document's symbols in name order, as one undo step.
-        row("symbol.sortByName", json!({}), symbols > 1),
+        row("symbol.sortByName", json!({}), symbols > 1, "Sort by Name"),
         MenuLine::Separator,
     ];
     lines.extend(views);
-    lines.extend([MenuLine::Separator, MenuLine::Libraries, row(ROW_SAVE_LIBRARY, Value::Null, symbols > 0)]);
+    lines.extend([MenuLine::Separator, MenuLine::Libraries, row(ROW_SAVE_LIBRARY, Value::Null, symbols > 0, "Save Symbol Library…")]);
     lines
 }
 

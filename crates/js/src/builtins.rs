@@ -314,8 +314,21 @@ fn get_at(interp: &mut Interp, o: ObjId, k: f64) -> JsResult<Value> {
     interp.get_from(o, &key_of(k), &Value::Object(o))
 }
 
-fn has_at(interp: &mut Interp, o: ObjId, k: f64) -> JsResult<bool> {
-    interp.has_property_indexed(o, &key_of(k))
+/// The element at `k` when the object or its prototypes have one: [[HasProperty]], then [[Get]].
+/// An object of a host class with an indexer answers an array index with one call of the indexer,
+/// made as `k in object` makes it, and has the element when the answer is not `undefined`.
+fn element_at(interp: &mut Interp, o: ObjId, k: f64) -> JsResult<Option<Value>> {
+    let key = key_of(k);
+    if crate::value::array_index(&key).is_some()
+        && let Some(f) = interp.host_indexer(o)?
+    {
+        let v = interp.host_index(&f, o, crate::Data::Number(k), true)?;
+        return Ok((!matches!(v, Value::Undefined)).then_some(v));
+    }
+    if !interp.has_property_indexed(o, &key)? {
+        return Ok(None);
+    }
+    interp.get_from(o, &key, &Value::Object(o)).map(Some)
 }
 
 /// The estimated bytes a new element adds.
@@ -591,15 +604,7 @@ fn object_value_of(interp: &mut Interp, this: Value, _: &[Value], _: bool) -> Js
 fn has_own_property(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let k = interp.to_prop_key(&arg(args, 0))?;
     let o = interp.to_object(&this)?;
-    Ok(Value::Bool(interp.get_own_pk(o, &k)?.is_some() || is_host_member_pk(interp, o, &k)?))
-}
-
-/// [`Interp::is_host_member`] for either kind of key: a Symbol never names a host member.
-fn is_host_member_pk(interp: &Interp, o: ObjId, k: &crate::symbol::PropKey) -> JsResult<bool> {
-    match k {
-        crate::symbol::PropKey::Str(name) => interp.is_host_member(o, name),
-        crate::symbol::PropKey::Sym(_) => Ok(false),
-    }
+    Ok(Value::Bool(interp.own_pk(o, &k)?.is_some() || interp.is_host_member_pk(o, &k)?))
 }
 
 fn is_prototype_of(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
@@ -618,7 +623,7 @@ fn is_prototype_of(interp: &mut Interp, this: Value, args: &[Value], _: bool) ->
 fn property_is_enumerable(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let k = interp.to_prop_key(&arg(args, 0))?;
     let o = interp.to_object(&this)?;
-    Ok(Value::Bool(interp.get_own_pk(o, &k)?.is_some_and(|p| p.enumerable()) || is_host_member_pk(interp, o, &k)?))
+    Ok(Value::Bool(interp.own_pk(o, &k)?.is_some_and(|p| p.enumerable()) || interp.is_host_member_pk(o, &k)?))
 }
 
 // ---- Function ----

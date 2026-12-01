@@ -40,23 +40,32 @@ const MASK_STEPS: usize = 32;
 /// through the bend to within [`fit_tol`] of `doc_tol`, the flattening tolerance in document
 /// space, so the art keeps its curves (#3926). Where that cannot be done in no more anchors than
 /// chords would take, the path is flattened with `flat_tol` (art space) and subdivided so no chord
-/// is longer than `max_du` along x, as it always was. Stroke widths scale by `width_scale`.
-/// Text, images and symbol instances can't bend and are dropped. The art of a linked opacity mask
-/// bends with the object it masks.
-pub(crate) fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, flat_tol: f64, max_du: f64, doc_tol: f64, width_scale: f64) -> Option<Node> {
+/// is longer than `max_du` along x, as it always was. Both routes also split the art where it
+/// crosses each of `breaks` (art x, in order), so a turn of the map there is not stepped over.
+/// Stroke widths scale by `width_scale`. Text, images and symbol instances can't bend and are
+/// dropped. The art of a linked opacity mask bends with the object it masks.
+pub(crate) fn warp_node(
+    n: &Node,
+    f: &dyn Fn(Point) -> Point,
+    flat_tol: f64,
+    max_du: f64,
+    doc_tol: f64,
+    width_scale: f64,
+    breaks: &[f64],
+) -> Option<Node> {
     let mut out = n.clone();
     out.appearance.scale_strokes(width_scale);
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
             *live = None;
-            *path = warp_path(path, f, flat_tol, max_du, fit_tol(doc_tol));
+            *path = warp_path(path, f, flat_tol, max_du, fit_tol(doc_tol), breaks);
             if path.is_empty() {
                 return None;
             }
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => {
             let kids: Vec<Arc<Node>> =
-                children.iter().filter_map(|c| warp_node(c, f, flat_tol, max_du, doc_tol, width_scale)).map(Arc::new).collect();
+                children.iter().filter_map(|c| warp_node(c, f, flat_tol, max_du, doc_tol, width_scale, breaks)).map(Arc::new).collect();
             if kids.is_empty() {
                 return None;
             }
@@ -64,7 +73,7 @@ pub(crate) fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, flat_tol: f64, max
         }
         _ => return None,
     }
-    map_mask(&mut out, |art| warp_node(art, f, flat_tol, max_du, doc_tol, width_scale));
+    map_mask(&mut out, |art| warp_node(art, f, flat_tol, max_du, doc_tol, width_scale, breaks));
     Some(out)
 }
 
@@ -80,12 +89,13 @@ fn map_mask(n: &mut Node, map: impl FnOnce(&Node) -> Option<Node>) {
 }
 
 /// Each subpath of `p` through `f`: fitted cubics when they take no more anchors than the chords
-/// would, else the chords. Points `f` cannot place (not finite) are left out of the chords.
-fn warp_path(p: &PathData, f: &dyn Fn(Point) -> Point, flat_tol: f64, max_du: f64, fit_tol: f64) -> PathData {
+/// would, else the chords, both split at `breaks` ([`warp_node`]). Points `f` cannot place (not
+/// finite) are left out of the chords.
+fn warp_path(p: &PathData, f: &dyn Fn(Point) -> Point, flat_tol: f64, max_du: f64, fit_tol: f64, breaks: &[f64]) -> PathData {
     let mut subs = vec![];
     for sp in &p.subpaths {
-        let Some(dense) = densified(sp, flat_tol, max_du) else { continue };
-        if let Some(fit) = fitted(sp, f, fit_tol, dense.len()) {
+        let Some(dense) = densified(sp, flat_tol, max_du, breaks) else { continue };
+        if let Some(fit) = fitted(sp, f, fit_tol, dense.len(), breaks) {
             subs.push(fit);
             continue;
         }
@@ -98,8 +108,9 @@ fn warp_path(p: &PathData, f: &dyn Fn(Point) -> Point, flat_tol: f64, max_du: f6
 }
 
 /// `sp` flattened with `flat_tol` and its chords subdivided so none is longer than `max_du` along
-/// x, in art space: the points the chord route maps. `None` below two points.
-fn densified(sp: &SubPath, flat_tol: f64, max_du: f64) -> Option<Vec<Point>> {
+/// x, in art space, with a point where a chord crosses each of `breaks` (art x, in order): the
+/// points the chord route maps. `None` below two points.
+fn densified(sp: &SubPath, flat_tol: f64, max_du: f64, breaks: &[f64]) -> Option<Vec<Point>> {
     let mut bp = BezPath::new();
     sp.to_bezpath_into(&mut bp);
     let mut pts = vec![];
@@ -118,14 +129,55 @@ fn densified(sp: &SubPath, flat_tol: f64, max_du: f64) -> Option<Vec<Point>> {
     let mut dense = vec![*pts.first()?];
     for (i, (&a, &b)) in pts.iter().zip(pts.iter().cycle().skip(1)).take(segs).enumerate() {
         let k = (((b.x - a.x).abs() / max_du).ceil() as usize).clamp(1, MAX_SUB);
+        // The breaks the chord crosses, as parameters along it in order, go in among the even ones.
+        let mut cuts: Vec<f64> = crossed(breaks, a.x, b.x).iter().map(|&x| (x - a.x) / (b.x - a.x)).collect();
+        cuts.sort_by(f64::total_cmp);
+        let mut cuts = cuts.into_iter().peekable();
         for j in 1..=k {
+            let even = j as f64 / k as f64;
+            while let Some(t) = cuts.next_if(|&t| t < even) {
+                dense.push(a.lerp(b, t));
+            }
             if sp.closed && i == segs - 1 && j == k {
                 break;
             }
-            dense.push(a.lerp(b, j as f64 / k as f64));
+            dense.push(a.lerp(b, even));
         }
     }
     Some(dense)
+}
+
+/// The values of `breaks` (in order) strictly between `a` and `b`, either way round.
+fn crossed(breaks: &[f64], a: f64, b: f64) -> &[f64] {
+    let (lo, hi) = (a.min(b), a.max(b));
+    let from = breaks.partition_point(|&x| x <= lo);
+    let to = from + breaks[from..].partition_point(|&x| x < hi);
+    &breaks[from..to]
+}
+
+/// The parameters of `c` (in order, strictly between its ends) where its x is one of `breaks`;
+/// `line` when `c` is a line with its handles at thirds, whose x runs evenly.
+fn crossings(c: &CubicBez, line: bool, breaks: &[f64]) -> Vec<f64> {
+    let xs = [c.p0.x, c.p1.x, c.p2.x, c.p3.x];
+    let (lo, hi) = xs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+    let inside = crossed(breaks, lo, hi);
+    if inside.is_empty() {
+        return vec![];
+    }
+    let [a, b, cc, d] = xs;
+    let mut ts: Vec<f64> = vec![];
+    for &x in inside {
+        if line {
+            ts.push((x - a) / (d - a));
+        } else {
+            ts.extend(kurbo::common::solve_cubic(a - x, 3.0 * (b - a), 3.0 * (cc - 2.0 * b + a), d - 3.0 * cc + 3.0 * b - a));
+        }
+    }
+    // Pieces are no shorter than the step the fit reads their ends' directions over.
+    ts.retain(|t| t.is_finite() && *t > FIT_DT && *t < 1.0 - FIT_DT);
+    ts.sort_by(f64::total_cmp);
+    ts.dedup_by(|t, prev| *t - *prev <= FIT_DT);
+    ts
 }
 
 /// Times an art segment is halved at most while looking for cubics that fit it.
@@ -156,7 +208,10 @@ fn fit_tol(doc_tol: f64) -> f64 {
 /// bend at the same parameters, so the distance measured is never less than the true one. The
 /// halving is our own rather than kurbo's `fit_to_bezpath`, which halves until the floats run out
 /// on a map that never fits; the depth and the anchor count bound this one.
-fn fitted(sp: &SubPath, f: &dyn Fn(Point) -> Point, tol: f64, most: usize) -> Option<SubPath> {
+///
+/// A segment is first split where its x crosses one of `breaks` (art x, in order), so a turn of
+/// the map there lands on an anchor rather than between the checked positions.
+fn fitted(sp: &SubPath, f: &dyn Fn(Point) -> Point, tol: f64, most: usize, breaks: &[f64]) -> Option<SubPath> {
     if !(tol.is_finite() && tol > 0.0) {
         return None;
     }
@@ -174,7 +229,11 @@ fn fitted(sp: &SubPath, f: &dyn Fn(Point) -> Point, tol: f64, most: usize) -> Op
         // A line's handles sit on its ends, which stalls its parameter there; thirds keep it even.
         let c = if line { CubicBez::new(c.p0, c.p0.lerp(c.p3, 1.0 / 3.0), c.p0.lerp(c.p3, 2.0 / 3.0), c.p3) } else { c };
         let at = |t: f64| Some(f(c.eval(t))).filter(|q| q.is_finite());
-        fit_into(&at, (0.0, 1.0), line, tol, FIT_DEPTH, &mut bp, &mut room)?;
+        let mut t0 = 0.0;
+        for t1 in crossings(&c, line, breaks).into_iter().chain([1.0]) {
+            fit_into(&at, (t0, t1), line, tol, FIT_DEPTH, &mut bp, &mut room)?;
+            t0 = t1;
+        }
     }
     if sp.closed {
         bp.close_path();
@@ -316,6 +375,16 @@ impl AlongMap {
     fn max_scale(&self) -> f64 {
         (0..3).map(|i| self.slope(i).abs()).fold(1e-6, f64::max)
     }
+
+    /// The art x (offset from the art's left edge) that [`AlongMap::at`] takes to arc length `s`,
+    /// when a piece with width spans it.
+    fn x_at(&self, s: f64) -> Option<f64> {
+        (0..3).find_map(|i| {
+            let ((x0, x1), (s0, s1)) = ((self.xs[i], self.xs[i + 1]), (self.ss[i], self.ss[i + 1]));
+            let spans = x1 - x0 > 1e-12 && (s1 - s0).abs() > 1e-12 && s0.min(s1) <= s && s <= s0.max(s1);
+            spans.then(|| x0 + (s - s0) / (s1 - s0) * (x1 - x0))
+        })
+    }
 }
 
 /// The affine that reproduces `f` over `b` to within `tol`, if one does.
@@ -414,12 +483,14 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
     {
         return affine_node(art, a, cross.abs());
     }
-    warp_node(art, &f, flat_tol, MAX_SEG / along.max_scale(), flat_tol * scale, cross.abs())
+    warp_node(art, &f, flat_tol, MAX_SEG / along.max_scale(), flat_tol * scale, cross.abs(), &[])
 }
 
 /// [`bend`], with the cross scale at arc length `s` multiplied by `widen(s)` (0..=1). The strokes
-/// of each object in the art take the factor at the middle of the object.
-fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, widen: &dyn Fn(f64) -> f64) -> Option<Node> {
+/// of each object in the art take the factor at the middle of the object. `marks` are the arc
+/// lengths (in order) of the recorded pen samples `widen` runs in a straight line between; the art
+/// is split where `widen` turns at one by more than the bent outline's tolerance ([`pen_breaks`]).
+fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, widen: &dyn Fn(f64) -> f64, marks: &[f64]) -> Option<Node> {
     let cy = b.center().y;
     let x0 = b.x0;
     let f = move |p: Point| {
@@ -430,7 +501,45 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
     let art = widen_strokes(art, &factor);
     let scale = along.max_scale().max(cross.abs()).max(1e-6);
     let flat_tol = tolerance(b.height().max(b.width()) * scale) / scale;
-    warp_node(&art, &f, flat_tol, MAX_SEG / along.max_scale(), flat_tol * scale, cross.abs())
+    // A change of `dw` in `widen` moves the art's top and bottom edges `dw × reach` across.
+    let reach = b.height() / 2.0 * cross.abs();
+    let mut breaks: Vec<f64> =
+        pen_breaks(marks, along.span(), widen, fit_tol(flat_tol * scale) / reach).into_iter().filter_map(|s| along.x_at(s)).map(|x| x + x0).collect();
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
+    warp_node(&art, &f, flat_tol, MAX_SEG / along.max_scale(), flat_tol * scale, cross.abs(), &breaks)
+}
+
+/// The arc lengths among `marks` (in order) strictly within `(s0, s1)` at which the art is split:
+/// those where `widen` is more than `tol` from the straight line between the ones kept on either
+/// side (the span's ends to begin with), chosen by splitting at the farthest one until every
+/// sample left out is within `tol` of that line. `widen` runs straight between samples, so it
+/// is then within `tol` of the line between kept samples all along, and samples on a straight
+/// course add no splits.
+fn pen_breaks(marks: &[f64], (s0, s1): (f64, f64), widen: &dyn Fn(f64) -> f64, tol: f64) -> Vec<f64> {
+    if !(s1 > s0 && tol > 0.0) {
+        return vec![];
+    }
+    let inside = {
+        let from = marks.partition_point(|&s| s <= s0);
+        &marks[from..from + marks[from..].partition_point(|&s| s < s1)]
+    };
+    if inside.is_empty() {
+        return vec![];
+    }
+    let pts: Vec<(f64, f64)> = std::iter::once(s0).chain(inside.iter().copied()).chain([s1]).map(|s| (s, widen(s))).collect();
+    let mut keep = vec![false; pts.len()];
+    let mut spans = vec![(0, pts.len() - 1)];
+    while let Some((i, j)) = spans.pop() {
+        let ((sa, wa), (sb, wb)) = (pts[i], pts[j]);
+        let off = |&(s, w): &(f64, f64)| (w - if sb > sa { wa + (wb - wa) * (s - sa) / (sb - sa) } else { wa }).abs();
+        let far = (i + 1..j).map(|k| (k, off(&pts[k]))).filter(|&(_, d)| d > tol).max_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((k, _)) = far {
+            keep[k] = true;
+            spans.extend([(i, k), (k, j)]);
+        }
+    }
+    pts.iter().zip(keep).filter(|&(_, k)| k).map(|(p, _)| p.0).collect()
 }
 
 /// `n` with the strokes of it and of everything inside it scaled by `factor` of the object they
@@ -465,8 +574,17 @@ fn art_runs(t: &Track) -> Vec<(f64, f64)> {
     bounds.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
-/// The art on [s0, s1] of `t`, `cross` across where `widen` (0..=1, by arc length) is 1.
-fn art_on_run(t: &Track, (s0, s1): (f64, f64), a: &ArtBrush, (art, b): (&Node, Rect), cross: f64, widen: &dyn Fn(f64) -> f64) -> Option<Node> {
+/// The art on [s0, s1] of `t`, `cross` across where `widen` (0..=1, by arc length) is 1 (`marks`
+/// as [`bend_widened`] takes them).
+fn art_on_run(
+    t: &Track,
+    (s0, s1): (f64, f64),
+    a: &ArtBrush,
+    (art, b): (&Node, Rect),
+    cross: f64,
+    widen: &dyn Fn(f64) -> f64,
+    marks: &[f64],
+) -> Option<Node> {
     let l = s1 - s0;
     if l <= 1e-9 {
         return None;
@@ -489,7 +607,7 @@ fn art_on_run(t: &Track, (s0, s1): (f64, f64), a: &ArtBrush, (art, b): (&Node, R
             }
         }
     };
-    bend_widened(t, art, b, along, cross, widen)
+    bend_widened(t, art, b, along, cross, widen, marks)
 }
 
 /// An art brush's art along `bp`. With a width that follows the pen (its pressure, tilt, bearing
@@ -515,9 +633,13 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer)
             let p = a.width_mode.and_then(|m| PenAt::of(stroke, at / l).control(m)).unwrap_or(0.5);
             (light + (heavy - light) * p) / width
         };
+        let marks = match a.width_mode {
+            Some(m) if light != heavy && width > 0.0 => pen_marks(stroke, m, l),
+            _ => vec![],
+        };
         let runs = if a.overlap { art_runs(&t) } else { vec![(0.0, l)] };
         for run in runs {
-            if let Some(n) = art_on_run(&t, run, a, (&art, b), cross, &widen) {
+            if let Some(n) = art_on_run(&t, run, a, (&art, b), cross, &widen, &marks) {
                 out.push(n);
             }
         }
@@ -671,7 +793,7 @@ fn tile_scaled(t: &Track, tile: &(Node, Rect), s0: f64, s1: f64, k: &dyn Fn(f64)
     if mid <= 0.0 || marks.is_none_or(even) {
         return tile_on(t, tile, s0, s1, mid);
     }
-    bend_widened(t, &tile.0, tile.1, AlongMap::linear(tile.1.width(), s0, s1), mid, &|s| k(s) / mid)
+    bend_widened(t, &tile.0, tile.1, AlongMap::linear(tile.1.width(), s0, s1), mid, &|s| k(s) / mid, marks.unwrap_or_default())
 }
 
 /// The most side tiles a run of a pattern brush places.
@@ -966,7 +1088,7 @@ fn auto_corner(t: &Track, i: usize, source: CornerSource, side: &(Node, Rect), k
     }
     let s = if tw > 1e-9 { len / tw } else { 1.0 };
     let max_du = MAX_SEG / (2.0 * k * s.max(1.0));
-    let warp = |f: &dyn Fn(Point) -> Point| warp_node(art, f, flat_tol, max_du, flat_tol * k, k);
+    let warp = |f: &dyn Fn(Point) -> Point| warp_node(art, f, flat_tol, max_du, flat_tol * k, k, &[]);
     // Art point → (distance along from the left edge, stretched to `len`, and offset across).
     let along = move |q: Point| {
         let (x, y) = local(q);
@@ -1393,7 +1515,7 @@ mod tests {
         let f = |p: Point| t.map(along.at(p.x - x0), p.y - cy);
         let tol = tolerance(b.height().max(b.width()));
         let exact = traced(art, &f, 1000);
-        let chords: Vec<Point> = densified(art, tol, MAX_SEG).expect("the tile flattens").into_iter().map(f).collect();
+        let chords: Vec<Point> = densified(art, tol, MAX_SEG, &[]).expect("the tile flattens").into_iter().map(f).collect();
         let curves = traced(sp, &|p| p, 200);
         let (e_curves, e_chords) = (apart(&curves, &exact), apart(&chords, &exact));
         // Checked at eight points a piece, so a little room between them.
@@ -1419,7 +1541,7 @@ mod tests {
         let allowed: usize = path
             .subpaths
             .iter()
-            .filter_map(|sp| densified(sp, 0.25, 1.5))
+            .filter_map(|sp| densified(sp, 0.25, 1.5, &[]))
             .map(|dense| 1 + (FIT_CHECKS + 3) * (2 * dense.len() + FIT_DEPTH as usize + 1) + dense.len())
             .sum();
         let finite = |n: &Node| match &n.kind {
@@ -1441,7 +1563,7 @@ mod tests {
                 calls.set(calls.get() + 1);
                 if calls.get() > allowed { Point::new(f64::NAN, f64::NAN) } else { f(p) }
             };
-            let out = warp_node(&tile, &counted, 0.25, 1.5, 0.25, 1.0);
+            let out = warp_node(&tile, &counted, 0.25, 1.5, 0.25, 1.0, &[]);
             assert!(calls.get() <= allowed, "map {i} was called {} times, {allowed} allowed", calls.get());
             match (i, &out) {
                 (3, out) => assert!(out.is_none(), "a map that places nothing draws nothing"),
@@ -1491,7 +1613,7 @@ mod tests {
             let mask = out.extras().mask.as_ref().expect("the mask is kept");
             assert_eq!(*mask.art, stroked(1), "{name} run: an unlinked mask stays where it was");
 
-            let out = bend_widened(t, &masked(true), b, along, 2.0, &|_| 0.5).expect("the art is drawn");
+            let out = bend_widened(t, &masked(true), b, along, 2.0, &|_| 0.5, &[]).expect("the art is drawn");
             let mask = out.extras().mask.as_ref().expect("the mask is kept");
             assert_eq!(mask.art.kind, out.kind, "{name} run, widened: the mask's art bends with the art");
             assert_eq!(mask.art.appearance, out.appearance, "{name} run, widened: the mask's strokes narrow with the art's");

@@ -398,21 +398,26 @@ pub(crate) fn painted<'a>(n: &'a Node, top: bool, stroke: bool, out: &mut Vec<&'
 thread_local! {
     /// Tests: how many fills [`SelectionPaints`] read or took out on this thread.
     pub(crate) static PAINTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many stroke weights [`SelectionPaints`] read or took out on this thread.
+    pub(crate) static WEIGHTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The objects that reading objects `ids` meets, one item each ([`SelectionPaints::reads_no_more_than`]):
 /// each id, and the contents of a group, a layer, a Live Paint group or a container inside a group,
-/// as [`painted`] expands them. An id with no object and a ruler guide count once each.
+/// as [`painted`] expands them. An id with no object and a ruler guide count once each. A type
+/// object counts once for each of its runs, since the stroke weights are read run by run.
 struct Reads<'a> {
     doc: &'a Document,
     ids: std::slice::Iter<'a, NodeId>,
     /// The contents not counted yet of the objects met, innermost last.
     left: Vec<std::slice::Iter<'a, std::sync::Arc<Node>>>,
+    /// The runs not counted yet of the type object met last.
+    runs: usize,
 }
 
 impl<'a> Reads<'a> {
     fn new(doc: &'a Document, ids: &'a [NodeId]) -> Self {
-        Self { doc, ids: ids.iter(), left: vec![] }
+        Self { doc, ids: ids.iter(), left: vec![], runs: 0 }
     }
 }
 
@@ -420,6 +425,10 @@ impl Iterator for Reads<'_> {
     type Item = ();
 
     fn next(&mut self) -> Option<()> {
+        if self.runs > 0 {
+            self.runs -= 1;
+            return Some(());
+        }
         loop {
             let (n, top) = match self.left.last_mut() {
                 Some(contents) => match contents.next() {
@@ -446,6 +455,9 @@ impl Iterator for Reads<'_> {
             };
             if let Some(contents) = n.children().filter(|_| expand) {
                 self.left.push(contents.iter());
+            }
+            if let NodeKind::Text(t) = &n.kind {
+                self.runs = t.runs.len().saturating_sub(1);
             }
             return Some(());
         }
@@ -618,6 +630,8 @@ impl SelectionPaints {
                     NodeKind::Text(t) => t.runs.iter().map(|r| r.style.stroke_layer().width).collect(),
                     _ => n.appearance.stroke().map(|s| s.width).into_iter().collect(),
                 };
+                #[cfg(test)]
+                WEIGHTS_READ.with(|c| c.set(c.get() + widths.len()));
                 for w in widths {
                     if add {
                         self.weight.add(w, |a, b| a == b);
@@ -899,9 +913,9 @@ fn set_paint(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
     apply_paint_opacity(s, p, paint, opacity, fill)
 }
 
-/// The `opacity` param of `paint.setFill` and `paint.setStroke` (a percentage) as 0..1; `None`
-/// when it is left out or null.
-fn opacity_param(p: &Value, cmd: &str) -> Result<Option<f32>> {
+/// The `opacity` param of `paint.setFill`, `paint.setStroke` and `color.format` (a percentage) as
+/// 0..1; `None` when it is left out or null.
+pub(crate) fn opacity_param(p: &Value, cmd: &str) -> Result<Option<f32>> {
     match p.get("opacity") {
         None | Some(Value::Null) => Ok(None),
         Some(v) => match v.as_f64() {
@@ -1456,12 +1470,13 @@ fn in_live_paint(d: &Document, id: NodeId) -> bool {
 
 impl DocState {
     /// [`live_paint_covered`] for `ids`, the selected objects or the selection's subjects: none
-    /// when the [`SelectionPaints`] of the selection say no selected object is in a Live Paint group.
+    /// when the [`SelectionPaints`] of the selection say no selected object is in a Live Paint group,
+    /// else as [`DocState::live_paint_covered_kept`] keeps it for this version of the document.
     pub(crate) fn selection_live_paint_covered(&self, ids: &[NodeId]) -> std::collections::HashSet<NodeId> {
         if self.selection_paints().is_some_and(|p| !p.in_live_paint()) {
             return std::collections::HashSet::new();
         }
-        live_paint_covered(&self.doc, ids)
+        self.live_paint_covered_kept(ids)
     }
 }
 
@@ -1986,6 +2001,8 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
         Some(ids) => ids,
         None => super::edit::selected_roots(s)?,
     };
+    // Read before the default is recolored, so that a bad `target` or `aligned` is refused with nothing selected too.
+    let item = item_target(s, p, cmd)?;
     if ids.is_empty() {
         let def = if stroke { &mut s.paint.stroke } else { &mut s.paint.fill };
         let changed = super::colorcmds::map_paint(def, f);
@@ -1993,7 +2010,7 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
         s.remember_paint(&shown);
         return Ok(json!({ "changed": changed as usize }));
     }
-    let item = item_target(s, p, cmd)?.of_kind(s, !stroke);
+    let item = item.of_kind(s, !stroke);
     // Read before the check below, so that a bad param (such as `target` or `aligned`, or an explicit `item` the art has
     // no row for) is still an error.
     let targets = super::appearance::drop_design_art_rows(s, item.targets_for(s, p, !stroke)?, item, !stroke, cmd)?;

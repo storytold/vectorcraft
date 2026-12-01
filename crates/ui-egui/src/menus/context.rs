@@ -300,6 +300,25 @@ fn prune(app: &VectorcraftApp, mut items: Vec<Node>) -> Vec<Node> {
     items
 }
 
+/// Gives each item of `items` (and of its submenus, at every depth) the label the menus draw for it
+/// ([`super::shown_label`]): Undo and Redo name the step, as the Edit menu does. The English label stays for the
+/// item's letter.
+pub(crate) fn shown_labels(app: &VectorcraftApp, items: &mut [Node]) {
+    for n in items {
+        match n {
+            Node::Item(i) => {
+                let shown = super::shown_label(app, &i.command.id, &i.command.params, &i.label);
+                if shown != i.label {
+                    i.english.get_or_insert_with(|| i.label.clone());
+                    i.label = shown;
+                }
+            }
+            Node::Submenu { children, .. } => shown_labels(app, children),
+            _ => {}
+        }
+    }
+}
+
 /// Drops the items of `items` (and of its submenus, at every depth) whose command can't run now.
 fn retain_runnable(app: &VectorcraftApp, items: &mut Vec<Node>) {
     items.retain_mut(|n| match n {

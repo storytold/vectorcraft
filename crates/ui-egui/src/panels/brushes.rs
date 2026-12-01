@@ -312,6 +312,8 @@ pub(crate) struct BrushesView {
 pub(crate) struct BrushKey {
     /// The uid of the document whose brush it is: a drag from another document's panel names another brush.
     pub doc: u64,
+    /// The document's revert count: a drag held across File › Revert names a brush of contents that are gone.
+    pub reverts: u64,
     /// The brush's name, or the group's type.
     pub name: String,
     /// Whether the row is a type's group.
@@ -319,15 +321,15 @@ pub(crate) struct BrushKey {
 }
 
 impl BrushKey {
-    fn brush(doc: u64, name: &str) -> Self {
-        Self { doc, name: name.to_string(), group: false }
+    fn brush((doc, reverts): (u64, u64), name: &str) -> Self {
+        Self { doc, reverts, name: name.to_string(), group: false }
     }
 }
 
 /// The panel's rows: a group per shown type in [`KINDS`] order, without the `hidden` types, each over its brushes of
 /// `shown` in library order. Of two brushes with one name only the first, the one a stroke that names it draws with,
 /// has a row, so row keys stay unique.
-fn rows(doc: u64, shown: &[Shown], hidden: &[String]) -> Vec<PresetRow<BrushKey>> {
+fn rows(doc: (u64, u64), shown: &[Shown], hidden: &[String]) -> Vec<PresetRow<BrushKey>> {
     let first = by_name(shown);
     let mut rows = Vec::new();
     for (ty, label) in KINDS.iter().filter(|(ty, _)| !hidden.iter().any(|h| h == ty)) {
@@ -335,7 +337,7 @@ fn rows(doc: u64, shown: &[Shown], hidden: &[String]) -> Vec<PresetRow<BrushKey>
         if of_type.is_empty() {
             continue;
         }
-        rows.push(PresetRow::group(BrushKey { doc, name: ty.to_string(), group: true }, tl!(label), 0));
+        rows.push(PresetRow::group(BrushKey { doc: doc.0, reverts: doc.1, name: ty.to_string(), group: true }, tl!(label), 0));
         rows.extend(of_type.into_iter().map(|b| PresetRow::item(BrushKey::brush(doc, &b.name), b.name.clone(), 1)));
     }
     rows
@@ -346,6 +348,7 @@ fn rows(doc: u64, shown: &[Shown], hidden: &[String]) -> Vec<PresetRow<BrushKey>
 #[derive(MemoProps)]
 struct BrushSource<'a> {
     uid: u64,
+    reverts: u64,
     revision: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's brushes and resources are fixed")]
     doc: Option<&'a Document>,
@@ -356,8 +359,11 @@ struct BrushSource<'a> {
 
 /// The panel's presets: [`rows`]; a brush moves only among those of its type, and paints its stroke preview.
 fn brush_source(inputs: BrushSource<'_>) -> PresetSource<'_, BrushKey> {
-    let fns = PresetFns::<BrushSource<'_>, BrushKey>::new(|s, _| rows(s.uid, s.shown, &s.hidden))
+    let fns = PresetFns::<BrushSource<'_>, BrushKey>::new(|s, _| rows((s.uid, s.reverts), s.shown, &s.hidden))
         .accepts(|s, drag, over, _| {
+            if (drag.grabbed.doc, drag.grabbed.reverts) != (s.uid, s.reverts) {
+                return false;
+            }
             let first = by_name(s.shown);
             over.and_then(|over| type_of(&first, over)).is_some_and(|ty| type_of(&first, &drag.grabbed) == Some(ty))
         })
@@ -531,7 +537,7 @@ fn names_of(sel: &Selection<BrushKey>, doc: u64) -> Selection<String> {
 }
 
 /// The keys of the brushes `sel` names in the document `doc`.
-fn keys_of(sel: &Selection<String>, doc: u64) -> Selection<BrushKey> {
+fn keys_of(sel: &Selection<String>, doc: (u64, u64)) -> Selection<BrushKey> {
     let key = |name: &String| BrushKey::brush(doc, name);
     Selection::new(sel.items.iter().map(key).collect(), sel.lead.as_ref().map(key), sel.anchor.as_ref().map(key))
 }
@@ -558,8 +564,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let sel_brush = selected_brush(app);
     let highlighted = sel_brush.clone().or_else(|| current.clone());
     let given = match &multi {
-        Some(sel) => keys_of(sel, uid),
-        None => highlighted.as_deref().map(|name| Selection::single(BrushKey::brush(uid, name))).unwrap_or_default(),
+        Some(sel) => keys_of(sel, (uid, reverts)),
+        None => highlighted.as_deref().map(|name| Selection::single(BrushKey::brush((uid, reverts), name))).unwrap_or_default(),
     };
     let hidden = app.ui.brushes_view.hidden.clone();
     let view = if app.ui.brushes_view.list { PresetView::List } else { PresetView::Grid };
@@ -572,7 +578,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let ctx = ui.ctx().clone();
     let (doc, first, multi_ref, list_ref) = (doc.as_deref(), &first, multi.as_ref(), list.as_slice());
-    let source = brush_source(BrushSource { uid, revision, doc, shown: &memo, hidden: hidden.clone() });
+    let source = brush_source(BrushSource { uid, reverts, revision, doc, shown: &memo, hidden: hidden.clone() });
     let browser = |ui: &mut Ui| {
         let mut state = PresetState::new();
         let ctx = ctx.clone();
@@ -639,7 +645,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
             }
             PresetEvent::Menu { target, command, .. } => item_command(app, &target, &command, multi.as_ref()),
-            PresetEvent::Reorder(edit) => move_brush(app, &rows(uid, &memo, &hidden), first, &edit),
+            PresetEvent::Reorder(edit) => move_brush(app, &rows((uid, reverts), &memo, &hidden), first, &edit),
             PresetEvent::Dropped { at, payload, .. } => {
                 if let (DropAt::Onto(key), Some(ids)) = (&at, payload.get::<PanelDrag>().and_then(|p| art_of(p, uid, reverts))) {
                     crate::dialogs::brush_replace_art::replace(app, &key.name, &ids);
@@ -761,6 +767,25 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(CommandRef::new(THUMBNAIL_VIEW), on(true).checked(!view.list));
     states.set(CommandRef::new(LIST_VIEW), on(true).checked(view.list));
     states.set(CommandRef::new(SAVE_LIBRARY), on(!list.is_empty()));
+    let names = [
+        (new_brush("calligraphic"), "New Calligraphic Brush"),
+        (new_brush("bristle"), "New Bristle Brush"),
+        (new_brush("art"), "New Art Brush from Selection"),
+        (new_brush("scatter"), "New Scatter Brush from Selection"),
+        (new_brush("pattern"), "New Pattern Brush from Selection"),
+        (CommandRef::new(DUPLICATE), "Duplicate Brush"),
+        (CommandRef::new(DELETE_BRUSH), "Delete Brush"),
+        (CommandRef::new(SELECT_UNUSED), "Select All Unused"),
+        (CommandRef::new(THUMBNAIL_VIEW), "Thumbnail View"),
+        (CommandRef::new(LIST_VIEW), "List View"),
+        (CommandRef::new(SAVE_LIBRARY), "Save Brush Library…"),
+    ];
+    super::name_rows(states, names);
+    for (ty, label) in KINDS {
+        let title = crate::i18n::fmt(tl!("Show {kind} Brushes"), &[("kind", tl!(label))]);
+        let state = states.get(&show_kind(ty)).cloned().unwrap_or_default();
+        states.set(show_kind(ty), state.title(title));
+    }
 }
 
 /// Runs the panel menu's own row `id`; `None` for an id that is not one of them.

@@ -230,6 +230,16 @@ fn curves_and_a_circle_crossed_by_a_line() {
     assert_eq!(edges.iter().filter(|e| e.key == 0).count(), 2, "two arcs");
 }
 
+/// Two copies of one circle are one filled face.
+#[test]
+fn two_copies_of_a_circle_are_one_filled_face() {
+    let mut a = circle(25.0, 65.0, 15.0, 0);
+    a.rule = FillRule::EvenOdd;
+    let (faces, _) = live_paint(&[a.clone(), a]);
+    let filled: f64 = faces.iter().filter(|f| !f.sources.is_empty()).map(area).sum();
+    assert!((filled - std::f64::consts::PI * 225.0).abs() < 1.0, "{filled}: {faces:?}");
+}
+
 /// Coincident curved boundaries retain the fill coverage of the regions they separate.
 #[test]
 fn coincident_curves_keep_their_source_faces() {
@@ -591,6 +601,49 @@ fn shape_builder_offers_the_gaps_closed_shapes_enclose() {
     // Shapes apart or overlapping without a hole enclose no gap.
     let s = [circle(50.0, 50.0, 50.0, 0), circle(250.0, 50.0, 50.0, 1), rect(80.0, 0.0, 220.0, 60.0, 2)];
     assert!(shape_builder(&s, false).regions.iter().all(|r| !r.sources.is_empty()));
+}
+
+/// `n` horizontal and `n` vertical lines across one square, every one crossing every other.
+fn line_grid(n: usize) -> Vec<Shape> {
+    let at = |k: usize| 10.0 + k as f64 * 980.0 / n as f64;
+    let across = (0..n).map(|k| line((0.0, at(k)), (1000.0, at(k)), k as u64));
+    let down = (0..n).map(|k| line((at(k), 0.0), (at(k), 1000.0), (n + k) as u64));
+    across.chain(down).collect()
+}
+
+/// `n` horizontal and `n` vertical bars across one square, every one crossing every other.
+fn bar_grid(n: usize) -> Vec<Shape> {
+    let at = |k: usize| 10.0 + k as f64 * 980.0 / n as f64;
+    let across = (0..n).map(|k| rect(0.0, at(k), 1000.0, at(k) + 1.0, k as u64));
+    let down = (0..n).map(|k| rect(at(k), 0.0, at(k) + 1.0, 1000.0, (n + k) as u64));
+    across.chain(down).collect()
+}
+
+#[test]
+fn a_map_past_its_edge_cap_is_not_built() {
+    // 20 lines each way: each line is cut into 21 pieces, 840 in all.
+    let s = line_grid(20);
+    assert!(map::map_within(&s, false, DEFAULT_PRECISION, 1000).is_some());
+    assert!(map::map_within(&s, false, DEFAULT_PRECISION, 500).is_none());
+    let bars = bar_grid(20);
+    assert!(crate::pathfinder::regions_capped(&bars, DEFAULT_PRECISION, 100_000).is_some_and(|r| r.len() > 400));
+    assert!(crate::pathfinder::regions_capped(&bars, DEFAULT_PRECISION, 1000).is_none());
+}
+
+#[test]
+fn shape_builder_builds_no_regions_past_its_edge_cap() {
+    // 300 lines each way cross 90,000 times with 600 segments: the sweep cuts them into about
+    // 180,000 pieces, past the cap, and nothing is built from them.
+    let s = line_grid(300);
+    let started = work_done();
+    let BuilderArrangement { regions, lines, edges, lines_under } = shape_builder(&s, true);
+    assert!(regions.is_empty() && lines.is_empty() && edges.is_empty() && lines_under.is_empty(), "{} regions", regions.len());
+    assert_eq!(work_done() - started, 0, "no face or edge was looked up");
+    // Bars, closed paths only, each edge crossing 300 others: their filled areas are not built
+    // either.
+    assert!(shape_builder(&bar_grid(150), true).regions.is_empty());
+    // Under the cap, the same grid is built.
+    assert_eq!(shape_builder(&line_grid(20), false).regions.len(), 19 * 19);
 }
 
 #[test]

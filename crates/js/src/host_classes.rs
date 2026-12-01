@@ -21,7 +21,10 @@
 //! has. Names the engine looks up itself, such as `toJSON` in `JSON.stringify`, do not go to the
 //! indexer. Assigning to such a name reads it with the indexer first, so the assignment throws what
 //! the read throws; otherwise the value is not kept. `k in object` calls the indexer with `true` as
-//! a third argument, and is true when it gives a value other than `undefined`.
+//! a third argument, and is true when it gives a value other than `undefined`. The `Array.prototype`
+//! methods that skip missing elements, such as `forEach` and `map`, read each index of such an
+//! object with that one call and take its answer as the element, so an indexer called with `true`
+//! gives the element itself, or `undefined` when there is none.
 //!
 //! `hasOwnProperty` and `propertyIsEnumerable` are true on an object of a host class for each
 //! member of its class and of the classes it descends from, apart from the members that are not
@@ -40,6 +43,7 @@ use std::rc::Rc;
 use crate::heap::{CONFIGURABLE, Class, ENUMERABLE, Func, Key, ObjId, Object, Prop, key};
 use crate::host::ArgRead;
 use crate::interp::{Abrupt, ErrorType, Interp, JsResult};
+use crate::symbol::PropKey;
 use crate::value::Value;
 use crate::{Data, HostError, HostFunction};
 
@@ -104,7 +108,10 @@ pub struct HostClass {
     /// What `reflect` tells of the members, each under the name of one of `members`. A member
     /// without an entry has the type `unknown` and nothing else.
     pub info: Vec<(String, MemberInfo)>,
-    /// What `object[i]` gives for an array index `i`.
+    /// What `object[i]` gives for an array index `i`. Called with `true` as a third argument, it
+    /// gives the same element, or `undefined` when there is none. The `Array.prototype` methods that
+    /// skip missing elements, such as `forEach` and `map`, make that call and use its answer as the
+    /// element; reads without the third argument, such as those of `join`, are ordinary reads.
     pub index: Option<HostFunction>,
     /// What `new Name(...)` and `Name(...)` give; without it both throw a `TypeError`.
     pub construct: Option<HostFunction>,
@@ -245,6 +252,22 @@ impl Interp {
         Ok(false)
     }
 
+    /// [`Self::is_host_member`] for a property key. A Symbol names no host member.
+    pub(crate) fn is_host_member_pk(&self, id: ObjId, k: &PropKey) -> JsResult<bool> {
+        match k {
+            PropKey::Str(name) => self.is_host_member(id, name),
+            PropKey::Sym(_) => Ok(false),
+        }
+    }
+
+    /// [`Self::has_property_indexed`] for a property key. A Symbol does not go to the indexer.
+    pub(crate) fn has_pk_indexed(&mut self, id: ObjId, k: &PropKey) -> JsResult<bool> {
+        match k {
+            PropKey::Str(name) => self.has_property_indexed(id, name),
+            PropKey::Sym(_) => self.has_pk(id, k),
+        }
+    }
+
     /// The [`Data`] for the object of a host class `id`, or `None` when it is not one.
     pub(crate) fn host_ref_of(&self, id: ObjId) -> JsResult<Option<Data>> {
         let Class::Host(h) = &self.object(id)?.class else { return Ok(None) };
@@ -253,6 +276,8 @@ impl Interp {
         Ok(Some(host_ref(&name, &h.handle)))
     }
 
+    /// The length of the class name and of the handle of the object of a host class `id`, or `None`
+    /// when it is not one.
     pub(crate) fn host_ref_size(&self, id: ObjId) -> JsResult<Option<(usize, usize)>> {
         let Class::Host(h) = &self.object(id)?.class else { return Ok(None) };
         let name = self.host_classes.get(h.class as usize).map(|e| e.name.len()).ok_or_else(|| Abrupt::Internal("host class out of range".into()))?;
@@ -346,7 +371,8 @@ impl Interp {
 
     /// `object[k]` of an object of a host class, which its class's indexer `f` answers: `k` is an
     /// array index as a number, or a name as a string. With `probe`, for `k in object`, the indexer
-    /// gets `true` as a third argument.
+    /// gets `true` as a third argument and gives the element itself, or `undefined` when there is
+    /// none, not a marker.
     pub(crate) fn host_index(&mut self, f: &HostFunction, id: ObjId, k: Data, probe: bool) -> JsResult<Value> {
         self.use_fuel()?;
         if self.host_ref_size(id)?.is_none() {

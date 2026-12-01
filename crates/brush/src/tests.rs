@@ -2626,6 +2626,83 @@ fn pattern_brush_scale_from_the_pen_fits_start_and_end_tiles_where_the_scale_fal
     }
 }
 
+/// How far from y = 0 the outlines under `nodes` reach where they cross the vertical line at `x`.
+fn reach_at(nodes: &[Node], x: f64) -> f64 {
+    let mut reach = 0.0f64;
+    for n in nodes {
+        n.walk(&mut |c| {
+            for sp in c.path_data().into_iter().flat_map(|p| &p.subpaths) {
+                for i in 0..sp.segment_count() {
+                    let s = sp.segment(i);
+                    let (a, b, c, d) = (s.p0.x, s.p1.x, s.p2.x, s.p3.x);
+                    let roots = kurbo::common::solve_cubic(a - x, 3.0 * (b - a), 3.0 * (c - 2.0 * b + a), d - 3.0 * c + 3.0 * b - a);
+                    for t in roots.into_iter().filter(|t| (-1e-9..=1.0 + 1e-9).contains(t)) {
+                        reach = reach.max(kurbo::ParamCurve::eval(&s, t.clamp(0.0, 1.0)).y.abs());
+                    }
+                }
+            }
+        });
+    }
+    reach
+}
+
+/// A pattern tile whose scale follows the pen is as tall as the scale at a short peak of the
+/// pressure, even where the peak falls between the positions the bent outline is checked at.
+#[test]
+fn pattern_brush_scale_from_the_pen_keeps_a_short_peak() {
+    let doc = Document::new(1.0, 1.0);
+    let b = scaled_pattern(PatternFit::Stretch, false, 100.0, Some(Variation::Pressure), Some(300.0));
+    // One 10 × 4 pt tile on a 10 pt path: 100 % (2 pt either side) but for a peak at 2.2 pt, where
+    // the scale reaches 300 % (6 pt either side).
+    let peak = pressed(vec![(0.0, 0.0), (0.21, 0.0), (0.22, 1.0), (0.23, 0.0), (1.0, 0.0)]);
+    let out = stroke_pieces(&doc, &b, &line(0.0, 0.0, 10.0, 0.0), &peak);
+    // At the peak 300 %, half way up it 200 %, and 100 % on either side of it.
+    for (x, want) in [(2.2, 6.0), (2.15, 4.0), (2.25, 4.0), (1.0, 2.0), (2.05, 2.0), (2.4, 2.0), (8.0, 2.0)] {
+        assert!(near(reach_at(&out, x), want, 0.05), "at {x} pt: {} pt either side, not {want}", reach_at(&out, x));
+    }
+}
+
+/// An art brush whose width follows the pen is as wide as the pen gives at a short peak of the
+/// pressure, even where the peak falls between the positions the bent outline is checked at.
+#[test]
+fn art_brush_width_from_the_pen_keeps_a_short_peak() {
+    let mut b = art_brush(rect_art(10.0, 4.0), ArtScale::Stretch);
+    if let BrushKind::Art(a) = &mut b.kind {
+        (a.width, a.width_mode, a.width_max) = (100.0, Some(Variation::Pressure), Some(300.0));
+    }
+    // 4 pt art on a 100 pt path: 2 pt either side but for a peak at 22 pt, where it is 6 pt.
+    let peak = pressed(vec![(0.0, 0.0), (0.21, 0.0), (0.22, 1.0), (0.23, 0.0), (1.0, 0.0)]);
+    let out = stroke_pieces(&Document::new(1.0, 1.0), &b, &line(0.0, 0.0, 100.0, 0.0), &peak);
+    for (x, want) in [(22.0, 6.0), (21.5, 4.0), (22.5, 4.0), (10.0, 2.0), (20.5, 2.0), (24.0, 2.0), (80.0, 2.0)] {
+        assert!(near(reach_at(&out, x), want, 0.05), "at {x} pt: {} pt either side, not {want}", reach_at(&out, x));
+    }
+}
+
+/// A pen recording sampled many times along a straight ramp draws as many anchors as the ramp's
+/// two ends do: samples that leave the scale on the same straight course are not split at.
+#[test]
+fn pen_samples_on_a_straight_ramp_add_no_anchors() {
+    let doc = Document::new(1.0, 1.0);
+    let bp = line(0.0, 0.0, 1000.0, 0.0);
+    let ramp = |n: usize| pressed((0..=n).map(|i| (i as f64 / n as f64, i as f64 / n as f64)).collect());
+    let anchors = |out: &[Node]| {
+        let mut count = 0;
+        for n in out {
+            n.walk(&mut |c| count += c.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>()));
+        }
+        count
+    };
+    let pattern = scaled_pattern(PatternFit::Stretch, false, 50.0, Some(Variation::Pressure), Some(300.0));
+    let mut art = art_brush(rect_art(10.0, 4.0), ArtScale::Stretch);
+    if let BrushKind::Art(a) = &mut art.kind {
+        (a.width, a.width_mode, a.width_max) = (50.0, Some(Variation::Pressure), Some(300.0));
+    }
+    for b in [&pattern, &art] {
+        let (few, many) = (stroke_pieces(&doc, b, &bp, &ramp(1)), stroke_pieces(&doc, b, &bp, &ramp(2000)));
+        assert_eq!(anchors(&many), anchors(&few), "{}", b.name);
+    }
+}
+
 /// On a closed path, a tile that Approximate Path starts before the path's start takes the scale
 /// recorded at the end of the stroke there, where the tile is drawn.
 #[test]

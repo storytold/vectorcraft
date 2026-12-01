@@ -1,5 +1,5 @@
 use super::{ROTATE_VIEW_ANGLES, Ui, VectorcraftApp, json};
-use craft::behavior::kurbo::Size;
+use craft::behavior::kurbo::{Point, Size};
 use craft::behavior::{CanvasView, IconId};
 use craft::ui::bars::{Bar, BarKind, StatusMessage, StatusProgress};
 use craft::ui::buttons::{Button, IconButton};
@@ -14,6 +14,7 @@ use craft::ui::pickers::{Select, SelectLook};
 use craft::ui::runtime::env::Env;
 use craft::ui::style::TypeRole;
 use craft::ui::text::ZoomField;
+use vectorcraft_engine::WindowView;
 
 /// Shows the status bar: zoom, rotation, artboard navigator, the info field with its Show menu, the readouts, Stop,
 /// the background-work progress and last the message, so a narrow bar elides the message before anything else.
@@ -30,7 +31,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let view = app.view();
     let rotation = view.map_or(0.0, |v| v.rotation);
     let lang = crate::i18n::current();
-    let canvas_view = app.canvas_view();
+    let canvas_zoom = app.canvas_view().map(|v| v.zoom);
     // PLAN: assumed Artboard::rect has `width()` and `height()`.
     let document = st.and_then(|d| d.doc.artboards.get(cur)).map_or(Size::new(1.0, 1.0), |a| Size::new(a.rect.width(), a.rect.height()));
     let scaling = app.ui_scaling();
@@ -47,6 +48,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let render = crate::i18n::tr_ctx(lang, "diagnostics", "render");
     let ui_name = crate::i18n::tr_ctx(lang, "diagnostics", "ui");
     let busy = busy_labels(app);
+    let shown_zoom = view.map(|v| crate::state::zoom_display_percent(v.zoom, print));
 
     let (mut show_pick, mut stop) = (None, false);
     let mut snapping = None;
@@ -90,20 +92,10 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     // PLAN: assumed VectorcraftApp::canvas_view() -> Option<CanvasView> (cv.S4) and the label msgid "Status Bar".
     Bar::new(tl!("Status Bar"), BarKind::Status).trailing(readouts).show(ui, |ui, _| {
-        let navigation = Navigation {
-            view: canvas_view,
-            document,
-            scaling,
-            print,
-            has_view: view.is_some(),
-            turned,
-            degrees,
-            cur,
-            revision,
-            artboards,
-            lang,
-            picked: Outbox::new(&mut picks),
-        };
+        let zoom =
+            ZoomControls { zoom: canvas_zoom, document, scaling, print, shown_zoom, has_view: view.is_some(), lang, picked: Outbox::new(&mut picks) };
+        let _ = MemoView::new("status-bar-zoom", zoom, show_zoom).show(ui);
+        let navigation = Navigation { has_view: view.is_some(), turned, degrees, cur, revision, artboards, lang, picked: Outbox::new(&mut picks) };
         let _ = MemoView::new("status-bar-navigation", navigation, show_navigation).show(ui);
         Divider::vertical().show(ui);
         // An empty readout shows a dash.
@@ -140,11 +132,12 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         crate::menus::invoke(app, id, params);
     }
     // The last choice of each kind counts, as the controls report one choice of each in a pass.
-    let (mut zoom_to, mut invalid_zoom, mut rotate_to, mut go) = (None, None, None, None);
+    let (mut zoom_to, mut invalid_zoom, mut preset_pick, mut rotate_to, mut go) = (None, None, None, None, None);
     for pick in picks {
         match pick {
             NavigationPick::Zoom(zoom) => zoom_to = Some(zoom),
             NavigationPick::InvalidZoom(message) => invalid_zoom = Some(message),
+            NavigationPick::Preset(preset) => preset_pick = Some(preset),
             NavigationPick::Rotate(i) => rotate_to = Some(i),
             NavigationPick::Artboard(to) => go = Some(to),
         }
@@ -152,6 +145,18 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     // It fails only without a document, when there is no view to turn or zoom.
     if let Some(zoom) = zoom_to {
         app.run("view.setZoom", json!({"zoom": zoom})).ok();
+    }
+    match preset_pick {
+        Some(ZoomPreset::Percent(zoom)) => {
+            app.run("view.setZoom", json!({ "zoom": zoom })).ok();
+        }
+        Some(ZoomPreset::FitOnScreen) => {
+            app.run("view.fitArtboard", json!({})).ok();
+        }
+        Some(ZoomPreset::FitAll) => {
+            app.run("view.fitAll", json!({})).ok();
+        }
+        None => {}
     }
     if let Some(&(_, angle)) = rotate_to.and_then(|i| ROTATE_VIEW_ANGLES.get(i)) {
         app.run("view.rotate", json!({"angle": angle})).ok();
@@ -171,19 +176,59 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// What the status bar's navigation controls read: the Zoom field, the Rotation menu and the artboard navigator. The
-/// bar replays them while these hold still and nothing reaches them (`MemoView`), as most frames only move the
-/// readouts.
+/// What the status bar's Zoom field and Zoom Presets menu read. The bar replays them while these hold still and
+/// nothing reaches them (`MemoView`). The canvas view's center is not among them, so a pan replays them.
 #[derive(MemoProps)]
-struct Navigation<'a> {
-    /// The canvas view the Zoom field shows and edits.
-    view: Option<CanvasView>,
+struct ZoomControls<'a> {
+    /// The canvas view's zoom (`CanvasView::zoom`), which the Zoom field shows and edits.
+    zoom: Option<f64>,
     /// The size of the artboard the navigator shows, which the Zoom field fits.
     document: Size,
     /// UI Scaling, which divides the canvas view's zoom.
     scaling: f32,
     /// The density zoom percentages count from ([`VectorcraftApp::print_ppi`]).
     print: Option<f64>,
+    /// The view's zoom percentage, which the Zoom Presets menu checks.
+    shown_zoom: Option<f64>,
+    /// Whether the active document has a view to zoom.
+    has_view: bool,
+    #[memo_props(hash = "an interface language: an index into the languages offered")]
+    lang: crate::i18n::Lang,
+    /// What the controls chose in the pass.
+    picked: Outbox<'a, NavigationPick>,
+}
+
+/// The Zoom field and the Zoom Presets menu of the status bar, from [`ZoomControls`].
+fn show_zoom(p: &mut ZoomControls<'_>, ui: &mut Ui) {
+    #[cfg(test)]
+    tests::ZOOM_RUNS.with(|n| n.set(n.get() + 1));
+    // The field reads only the view's zoom, and the bar reads only the zoom of the view it commits.
+    let view = p.zoom.map(|zoom| CanvasView::new(egui::Rect::ZERO, Point::ZERO, zoom));
+    let document = p.document;
+    let zoom = Field::new(tl!("Zoom"))
+        .side(SideLabel::new().kind(LabelKind::Hidden))
+        .show(ui, |ui, _| ZoomField::new(tl!("Zoom"), view, document).scrub(true).status_bar().show(ui));
+    // The field edits the canvas view, whose zoom is divided by UI Scaling; `view.setZoom` takes the view's zoom.
+    if let Some(zoom) = zoom.inner {
+        if let Some(view) = zoom.view.committed() {
+            let percent = crate::state::zoom_display_percent(crate::state::View::zoom_of_canvas(view, p.scaling), p.print);
+            p.picked.send(NavigationPick::Zoom(percent));
+        }
+        if let Some(invalid) = zoom.invalid_zoom {
+            p.picked.send(NavigationPick::InvalidZoom(invalid.message(&Env::of(ui))));
+        }
+    }
+    let presets = zoom_presets(p.shown_zoom, p.print);
+    let open_presets = IconButton::new(IconId::new("chevron_down")).label(tl!("Zoom Presets")).enabled(p.has_view).show(ui);
+    if let Some(preset) = Menu::new(tl!("Zoom Presets")).values().opened_by(open_presets.response(), Trigger::Press).pick(ui, &presets).picked {
+        p.picked.send(NavigationPick::Preset(preset));
+    }
+}
+
+/// What the status bar's Rotation menu and artboard navigator read. The bar replays them while these hold still and
+/// nothing reaches them (`MemoView`), as most frames only move the readouts, and a pan or a zoom leaves them alone.
+#[derive(MemoProps)]
+struct Navigation<'a> {
     /// Whether the active document has a view to turn.
     has_view: bool,
     /// The Rotate View preset the view is turned to, else `usize::MAX`.
@@ -208,30 +253,18 @@ enum NavigationPick {
     Zoom(f64),
     /// The message of a zoom the Zoom field could not read.
     InvalidZoom(String),
+    /// The entry chosen in the Zoom Presets menu.
+    Preset(ZoomPreset),
     /// The Rotate View preset chosen (an index into [`ROTATE_VIEW_ANGLES`]).
     Rotate(usize),
     /// The `index` of `view.goToArtboard`: an artboard's index, or first, previous, next or last.
     Artboard(serde_json::Value),
 }
 
-/// The Zoom field, the Rotation menu and the artboard navigator of the status bar, from [`Navigation`].
+/// The Rotation menu and the artboard navigator of the status bar, from [`Navigation`].
 fn show_navigation(p: &mut Navigation<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::NAVIGATION_RUNS.with(|n| n.set(n.get() + 1));
-    let (view, document) = (p.view, p.document);
-    let zoom = Field::new(tl!("Zoom"))
-        .side(SideLabel::new().kind(LabelKind::Hidden))
-        .show(ui, |ui, _| ZoomField::new(tl!("Zoom"), view, document).scrub(true).show(ui));
-    // The field edits the canvas view, whose zoom is divided by UI Scaling; `view.setZoom` takes the view's zoom.
-    if let Some(zoom) = zoom.inner {
-        if let Some(view) = zoom.view.committed() {
-            let percent = crate::state::zoom_display_percent(crate::state::View::zoom_of_canvas(view, p.scaling), p.print);
-            p.picked.send(NavigationPick::Zoom(percent));
-        }
-        if let Some(invalid) = zoom.invalid_zoom {
-            p.picked.send(NavigationPick::InvalidZoom(invalid.message(&Env::of(ui))));
-        }
-    }
     let angles: Vec<Entry<usize>> = ROTATE_VIEW_ANGLES.iter().enumerate().map(|(i, (label, _))| Entry::new(i, *label)).collect();
     let (turned, angle, has_view) = (p.turned, format!("{}°", p.degrees), p.has_view);
     let mut rotate_to = None;
@@ -287,6 +320,7 @@ fn show_navigation(p: &mut Navigation<'_>, ui: &mut Ui) {
 mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
+    use craft::ui::canvas::ViewCommands;
     use craft::ui::contract::Role;
 
     #[test]
@@ -362,13 +396,15 @@ mod tests {
     thread_local! {
         /// How many times this thread ran the status bar's navigation controls ([`show_navigation`]).
         pub(super) static NAVIGATION_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// How many times this thread ran the status bar's Zoom field and Zoom Presets menu ([`show_zoom`]).
+        pub(super) static ZOOM_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
-    /// Frames that change nothing the navigation controls show replay them instead of laying them out again; a new
-    /// zoom or a new artboard runs them once, and they show it.
+    /// Frames that change nothing the zoom and navigation controls show replay them instead of laying them out again;
+    /// a new zoom or a new artboard runs them once, and they show it.
     #[test]
     fn idle_frames_replay_the_navigation_controls() {
-        let runs = || NAVIGATION_RUNS.with(std::cell::Cell::get);
+        let runs = || ZOOM_RUNS.with(std::cell::Cell::get) + NAVIGATION_RUNS.with(std::cell::Cell::get);
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
         app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
@@ -397,6 +433,132 @@ mod tests {
         assert!(panel.enabled("Next Artboard") || panel.enabled("Previous Artboard"), "the navigator counts the new artboard");
     }
 
+    /// Scrolling the view moves its center and nothing the navigation controls show, so frames of a wheel pan replay
+    /// them; a new zoom runs only the Zoom field and its presets, not the Rotation menu and the artboard navigator.
+    #[test]
+    fn wheel_frames_run_only_the_controls_that_show_what_changed() {
+        let runs = || (ZOOM_RUNS.with(std::cell::Cell::get), NAVIGATION_RUNS.with(std::cell::Cell::get));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let mut panel = Panel::new(app, status_bar);
+        panel.room(egui::vec2(1200.0, 300.0));
+        panel.frame();
+        panel.frame();
+        let before = runs();
+        for i in 0..10 {
+            panel.app().view_mut().unwrap().center.y += if i % 2 == 0 { 40.0 } else { -25.0 };
+            panel.frame();
+        }
+        assert_eq!(runs(), before, "a pan runs neither the zoom controls nor the navigation controls");
+        for i in 0..4 {
+            panel.app().run("view.setZoom", json!({"zoom": 150 + 25 * i})).unwrap();
+            panel.frame();
+        }
+        let after = runs();
+        assert!(after.0 > before.0, "a new zoom runs the zoom controls");
+        assert_eq!(after.1, before.1, "a new zoom does not run the Rotation menu and the artboard navigator");
+        assert_eq!(panel.value("Zoom").as_deref(), Some("225%"), "the field shows the last zoom");
+    }
+
+    #[test]
+    fn the_zoom_presets_menu_sets_a_stop_and_fits_the_view() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        app.run("view.setZoom", json!({"zoom": 800})).unwrap();
+        app.view_mut().unwrap().request = None;
+        // The canvas applies a fit on its next frame; the status bar alone leaves the request queued.
+        let requested = |panel: &Panel| panel.app().view().and_then(|v| v.request.map(|(r, _)| r.command()));
+        let document = app.session.active().unwrap().doc.clone();
+        let undo = app.session.active().unwrap().history.undo.len();
+        let mut panel = Panel::new(app, status_bar);
+        // Room for the whole menu, so the entries at its foot are on screen.
+        panel.room(egui::vec2(1200.0, 1600.0));
+
+        panel.click_role("Zoom Presets", Role::BUTTON);
+        panel.click_role("200%", Role::MENU_ITEM_RADIO);
+        let print = panel.app().print_ppi();
+        assert!((crate::state::zoom_display_percent(panel.app().view().unwrap().zoom, print) - 200.0).abs() < 1e-6, "a stop sets its zoom");
+
+        panel.click_role("Zoom Presets", Role::BUTTON);
+        panel.click_role("Fit on Screen", Role::MENU_ITEM_RADIO);
+        assert_eq!(requested(&panel), Some(ViewCommands::FitArtboard), "Fit on Screen runs view.fitArtboard");
+        panel.app().view_mut().unwrap().request = None;
+
+        panel.click_role("Zoom Presets", Role::BUTTON);
+        panel.click_role("Fit All", Role::MENU_ITEM_RADIO);
+        assert_eq!(requested(&panel), Some(ViewCommands::FitOnScreen), "Fit All runs view.fitAll");
+
+        let app = panel.app();
+        assert_eq!(app.session.active().unwrap().doc, document);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "zooming records no undo step");
+    }
+
+    #[test]
+    fn the_zoom_presets_list_the_stops_from_the_highest_and_check_the_shown_zoom() {
+        let presets = zoom_presets(Some(200.0), None);
+        let labels: Vec<String> = presets.iter().filter(|e| e.is_item()).map(|e| e.label().as_str().to_owned()).collect();
+        assert_eq!(labels.first().map(String::as_str), Some("64000%"));
+        assert_eq!(labels.iter().rev().take(3).rev().map(String::as_str).collect::<Vec<_>>(), ["3.13%", "Fit on Screen", "Fit All"]);
+        let checked: Vec<_> = presets.iter().filter(|e| e.is_checked()).filter_map(|e| e.value().copied()).collect();
+        assert_eq!(checked, [ZoomPreset::Percent(200.0)]);
+        assert!(zoom_presets(None, None).iter().all(|e| !e.is_checked()), "without a view no stop is checked");
+    }
+
+    /// With Display Print Size on, 100% is more or less than one screen point per document point, so the stops at
+    /// the ends of the list can fall outside the view's zoom range; the menu lists only the stops a pick sets exactly.
+    #[test]
+    fn the_zoom_presets_leave_out_stops_outside_the_zoom_range_at_print_size() {
+        let percents = |print: Option<f64>| -> Vec<f64> {
+            zoom_presets(None, print)
+                .iter()
+                .filter_map(|e| match e.value() {
+                    Some(ZoomPreset::Percent(pct)) => Some(*pct),
+                    _ => None,
+                })
+                .collect()
+        };
+        let stops: Vec<f64> = crate::state::zoom_stop_percents().collect();
+        let n = stops.len();
+        assert_eq!(percents(None).len(), n, "at 1:1 every stop is in range");
+        let dense = crate::state::print_ppi(true, Some(96.0));
+        assert_eq!(percents(dense).first(), Some(&stops[n - 2]), "64000% at 96 PPI is past the highest zoom, 25600% is not");
+        assert_eq!(percents(dense).last(), Some(&stops[0]), "3.13% at 96 PPI is in range");
+        let sparse = crate::state::print_ppi(true, Some(40.0));
+        assert_eq!(percents(sparse).first(), Some(&stops[n - 1]), "64000% at 40 PPI is in range");
+        assert_eq!(percents(sparse).last(), Some(&stops[2]), "3.13% and 4.17% at 40 PPI are below the lowest zoom, 6.25% is not");
+        let (min, max) = WindowView::ZOOM_RANGE;
+        for print in [None, dense, sparse] {
+            for pct in percents(print) {
+                let zoom = crate::state::zoom_from_display_percent(pct, print);
+                let set = crate::state::zoom_display_percent(zoom.clamp(min, max), print);
+                assert!((set - pct).abs() < 1e-6, "{pct}% at {print:?} sets {set}%");
+            }
+        }
+    }
+
+    /// The Zoom field draws in the status bar's look: no outline while it does not have the focus.
+    #[test]
+    fn the_zoom_field_draws_in_the_status_bars_look() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let mut panel = Panel::new(app, status_bar);
+        panel.room(egui::vec2(1200.0, 300.0));
+        panel.frame();
+        let field = panel.rect("Zoom");
+        let (shapes, _) = panel.paint_at(1.0);
+        let outlines = shapes
+            .iter()
+            .filter(|shape| match shape {
+                egui::Shape::Rect(rect) => rect.stroke.width > 0.0 && rect.stroke.color.a() > 0 && rect.rect.intersects(field),
+                _ => false,
+            })
+            .count();
+        assert_eq!(outlines, 0, "the status bar's Zoom field draws no outline");
+    }
+
     #[test]
     fn with_no_document_the_artboard_navigator_shows_a_dash() {
         let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
@@ -418,6 +580,41 @@ fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
         .chain(app.opening.pending.iter().map(|p| p.label.as_str()))
         .chain(app.placing.pending.iter().map(|p| p.label.as_str()))
         .collect()
+}
+
+/// An entry of the Zoom Presets menu beside the status bar's zoom field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ZoomPreset {
+    /// A zoom stop, in the percent `view.setZoom` takes.
+    Percent(f64),
+    /// Fit on Screen (`view.fitArtboard`).
+    FitOnScreen,
+    /// Fit All (`view.fitAll`).
+    FitAll,
+}
+
+/// The Zoom Presets menu: the zoom stops from the highest, the one at the `shown` percent checked, then Fit on Screen
+/// and Fit All. A stop whose zoom falls outside the view's zoom range ([`WindowView::ZOOM_RANGE`]) at the `print`
+/// setting is left out, since `view.setZoom` would set the nearest end of the range instead.
+fn zoom_presets(shown: Option<f64>, print: Option<f64>) -> Vec<Entry<ZoomPreset>> {
+    let (min, max) = WindowView::ZOOM_RANGE;
+    let reachable = |pct: &f64| {
+        let zoom = crate::state::zoom_from_display_percent(*pct, print);
+        zoom >= min * (1.0 - 1e-9) && zoom <= max * (1.0 + 1e-9)
+    };
+    let stops = crate::state::zoom_stop_percents();
+    let mut entries: Vec<Entry<ZoomPreset>> = stops
+        .rev()
+        .filter(reachable)
+        .map(|pct| {
+            let label = crate::state::zoom_label(crate::state::zoom_from_display_percent(pct, print), print);
+            Entry::new(ZoomPreset::Percent(pct), label).checked(shown.is_some_and(|s| (s - pct).abs() < 0.01))
+        })
+        .collect();
+    entries.push(Entry::separator());
+    entries.push(Entry::new(ZoomPreset::FitOnScreen, tl!("Fit on Screen")));
+    entries.push(Entry::new(ZoomPreset::FitAll, tl!("Fit All")));
+    entries
 }
 
 /// What the status bar's info field shows, chosen from the Show menu that a click on the field

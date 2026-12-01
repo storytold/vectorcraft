@@ -433,7 +433,7 @@ fn a_site_getter_is_told_where_the_code_that_reads_it_is() {
         Ok(Data::Number(f64::from(s.line)))
     });
     let source: HostFunction = Rc::new(|_| Ok(Data::String("\n\nfunction inEval() { return host.site; }".into())));
-    let load = HostItem::Evaluator { source, end: Rc::new(|| {}), strict_writes: Rc::new(|| None) };
+    let load = HostItem::Evaluator { source, end: Rc::new(|| {}), strict_writes: Rc::new(|| None), site: false };
     r.define_host_object("host", vec![("site".into(), HostItem::SiteGetter(site)), ("load".into(), load)]).unwrap();
     r.run("function early() {\n  return  host.site;\n}\nhost.load();").unwrap();
     let first = r.script_tag();
@@ -453,6 +453,31 @@ fn a_site_getter_is_told_where_the_code_that_reads_it_is() {
     // A getter a built-in calls is at the place of the code that called the built-in.
     assert_eq!(r.run("\nObject.getOwnPropertyDescriptor(host, 'site').get.call(host)").unwrap(), JsValue::Number(2.0));
     assert_eq!(seen.borrow().first().map(|s| s.source), Some(r.script_tag()));
+}
+
+/// An evaluator made with `site` is given the place of the code that calls it before its
+/// arguments; one made without it is given only the arguments.
+#[test]
+fn an_evaluator_with_site_is_told_where_it_is_called() {
+    let mut r = realm(10_000_000);
+    let given: Rc<RefCell<Vec<Vec<Data>>>> = Rc::default();
+    let evaluator = |site: bool| {
+        let log = given.clone();
+        let source: HostFunction = Rc::new(move |a| {
+            log.borrow_mut().push(a);
+            Ok(Data::String("1".into()))
+        });
+        HostItem::Evaluator { source, end: Rc::new(|| {}), strict_writes: Rc::new(|| None), site }
+    };
+    r.define_host_object("host", vec![("at".into(), evaluator(true)), ("plain".into(), evaluator(false))]).unwrap();
+    r.run("\n\n  host.at('x');\nhost.plain('y');").unwrap();
+    let tag = f64::from(r.script_tag());
+    let given = given.borrow();
+    assert_eq!(given.len(), 2, "{given:?}");
+    assert_eq!(given[0].len(), 4, "{given:?}");
+    assert_eq!((&given[0][..2], &given[0][3]), (&[Data::Number(tag), Data::Number(3.0)][..], &Data::String("x".into())), "{given:?}");
+    assert!(matches!(given[0][2], Data::Number(c) if c >= 1.0), "{given:?}");
+    assert_eq!(given[1], vec![Data::String("y".into())]);
 }
 
 #[test]
@@ -849,6 +874,63 @@ fn the_answer_to_a_waiting_member_of_a_host_class_is_an_object_of_its_class() {
     assert_eq!(finish(&mut r, 1_000).0.unwrap(), JsValue::String("true,2,true,false".into()));
 }
 
+/// An answer that cannot be read as a value, for a global function or a member of a host class,
+/// is thrown at the call that waited, where the script catches it, and the run goes on.
+#[test]
+fn an_answer_that_cannot_be_read_is_thrown_at_the_waiting_call() {
+    let mut nested = Data::Null;
+    for _ in 0..20 {
+        nested = Data::Array(vec![nested]);
+    }
+    for call in ["ask('x')", "thing.fetch()"] {
+        let source = format!("var m = 'none'; try {{ {call}; }} catch (e) {{ m = e.name + '|' + e.message; }} m + '|after'");
+        let mut r = realm(1_000_000);
+        with_ask(&mut r);
+        with_thing(&mut r, None);
+        r.set_data_limits(DataLimits { depth: 8, bytes: 16 << 20, entries: 1_000 });
+        r.start(&source).unwrap();
+        assert_eq!(r.advance(1_000).unwrap(), Progress::Paused);
+        assert!(r.waits());
+        r.answer(nested.clone()).unwrap();
+        let JsValue::String(out) = finish(&mut r, 1_000).0.unwrap() else { panic!("{call}: not a string") };
+        assert!(out.starts_with("RangeError|") && out.contains("nested too deep") && out.ends_with("|after"), "{call}: {out}");
+    }
+}
+
+/// A realm with the host class `Thing`: `make(n)` gives the `Thing` whose handle is `n` followed by
+/// zeros, `len` numbers in all, and `take()` gives `undefined`; and the global `thing`, the `Thing`
+/// with the handle `[0]`.
+fn with_long_things(r: &mut Realm, len: usize) {
+    let make: HostFunction = Rc::new(move |a| {
+        let mut handle = vec![if let Some(Data::Number(n)) = a.get(1) { *n } else { 0.0 }];
+        handle.resize(len, 0.0);
+        Ok(host_ref("Thing", &handle))
+    });
+    let take: HostFunction = Rc::new(|_| Ok(Data::Undefined));
+    let members = vec![("make".to_string(), HostMember::Method(make)), ("take".to_string(), HostMember::Method(take))];
+    let class = HostClass { name: "Thing".into(), parent: None, members, info: Vec::new(), index: None, construct: None };
+    r.define_host_classes(vec![class], vec![("thing".into(), host_ref("Thing", &[0.0]))]).unwrap();
+}
+
+#[test]
+fn the_handles_of_host_objects_given_to_the_host_count_toward_the_data_limits() {
+    let mut r = realm(100_000_000);
+    with_long_things(&mut r, 1024);
+    // 100 references to an object with a handle of 1,024 numbers are more than 100,000 entries.
+    r.set_data_limits(DataLimits { depth: 64, bytes: 16 << 20, entries: 100_000 });
+    let probe = "var t = thing.make(1), list = []; for (var i = 0; i < 100; i++) list.push(t); var m = 'none'; \
+                 try { thing.take(list); } catch (e) { m = e.name + '|' + e.message; } m";
+    let JsValue::String(out) = r.run(probe).unwrap() else { panic!("not a string") };
+    assert!(out.starts_with("RangeError|") && out.contains("too many entries"), "{out}");
+    // The object a member is called on counts too.
+    r.set_data_limits(DataLimits { depth: 64, bytes: 16 << 20, entries: 1_000 });
+    let probe = "var m = 'none'; try { thing.make(2).take(); } catch (e) { m = e.name + '|' + e.message; } m";
+    let JsValue::String(out) = r.run(probe).unwrap() else { panic!("not a string") };
+    assert!(out.starts_with("RangeError|") && out.contains("too many entries"), "{out}");
+    // Short handles stay within the limits.
+    assert_eq!(r.run("thing.take([thing, thing]) === undefined").unwrap(), JsValue::Bool(true));
+}
+
 #[test]
 fn a_host_class_constructor_called_with_new_cannot_wait() {
     let mut r = realm(1_000_000);
@@ -908,6 +990,26 @@ fn objects_of_a_host_class_report_its_available_members_as_their_own() {
 }
 
 #[test]
+fn an_unavailable_member_hides_the_member_its_parent_class_has() {
+    let mut r = realm(1_000_000);
+    let value: HostFunction = Rc::new(|_| Ok(Data::Number(1.0)));
+    let missing: HostFunction = Rc::new(|_| Err(HostError::Error("not here yet".into())));
+    let class = |name: &str, parent: Option<&str>, member: HostMember| HostClass {
+        name: name.into(),
+        parent: parent.map(Into::into),
+        members: vec![("size".to_string(), member)],
+        info: Vec::new(),
+        index: None,
+        construct: None,
+    };
+    let classes = vec![class("Base", None, HostMember::Get(value)), class("Leaf", Some("Base"), HostMember::Unavailable(missing))];
+    let objects = vec![("it".into(), host_ref("Leaf", &[1.0])), ("base".into(), host_ref("Base", &[2.0]))];
+    r.define_host_classes(classes, objects).unwrap();
+    r.start("[it.hasOwnProperty('size'), it.propertyIsEnumerable('size'), base.hasOwnProperty('size')].join()").unwrap();
+    assert_eq!(finish(&mut r, 1_000_000).0.unwrap(), JsValue::String("false,false,true".into()));
+}
+
+#[test]
 fn a_member_a_class_declares_unavailable_is_not_its_own_when_its_parent_has_it() {
     let mut r = realm(1_000_000);
     let value: HostFunction = Rc::new(|_| Ok(Data::Number(1.0)));
@@ -956,6 +1058,49 @@ fn assigning_a_name_a_prototype_has_does_not_call_the_indexer() {
     assert_eq!(calls.get(), 1);
 }
 
+/// A realm with `it`, a host collection of `len` numbers whose element `i` is `i`, and the count
+/// of the indexer's calls.
+fn numbers(len: usize) -> (Realm, Rc<Cell<u32>>) {
+    let mut r = realm(10_000_000);
+    let calls: Rc<Cell<u32>> = Rc::default();
+    let seen = calls.clone();
+    let index: HostFunction = Rc::new(move |a| {
+        seen.set(seen.get() + 1);
+        match a.get(1) {
+            Some(Data::Number(n)) if *n < len as f64 => Ok(Data::Number(*n)),
+            _ => Ok(Data::Undefined),
+        }
+    });
+    let length: HostFunction = Rc::new(move |_| Ok(Data::Number(len as f64)));
+    let class = HostClass {
+        name: "Numbers".into(),
+        parent: None,
+        members: vec![("length".into(), HostMember::Get(length))],
+        info: Vec::new(),
+        index: Some(index),
+        construct: None,
+    };
+    r.define_host_classes(vec![class], vec![("it".into(), host_ref("Numbers", &[1.0]))]).unwrap();
+    (r, calls)
+}
+
+#[test]
+fn array_methods_visit_every_element_of_a_long_host_collection() {
+    let (mut r, _) = numbers(5000);
+    let source = "var n = 0; Array.prototype.forEach.call(it, function () { n++; }); \
+                  var m = Array.prototype.map.call(it, function (x) { return x; }); \
+                  [n, m.length, m[4999], Array.prototype.lastIndexOf.call(it, 0), Array.prototype.indexOf.call(it, 4999)].join()";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("5000,5000,4999,0,4999".into()));
+}
+
+#[test]
+fn array_methods_call_the_indexer_once_for_each_element() {
+    let (mut r, calls) = numbers(3);
+    let source = "var s = 0; Array.prototype.forEach.call(it, function (x) { s += x; }); s";
+    assert_eq!(r.run(source).unwrap(), JsValue::Number(3.0));
+    assert_eq!(calls.get(), 3);
+}
+
 #[test]
 fn a_converted_function_reads_each_argument_as_its_list_says() {
     let mut r = realm(1_000_000);
@@ -978,7 +1123,7 @@ fn a_converted_function_reads_each_argument_as_its_list_says() {
 fn error_sources_count_from_the_last_script_and_code_from_an_earlier_one_is_unknown() {
     let mut r = realm(10_000_000);
     let source: HostFunction = Rc::new(|_| Ok(Data::String("\nthrow new Error('in eval')".into())));
-    let load = HostItem::Evaluator { source, end: Rc::new(|| {}), strict_writes: Rc::new(|| None) };
+    let load = HostItem::Evaluator { source, end: Rc::new(|| {}), strict_writes: Rc::new(|| None), site: false };
     r.define_host_object("host", vec![("load".into(), load)]).unwrap();
     r.run("function late() { throw new Error('late'); }").unwrap();
     assert!(r.run("host.load()").is_err());
@@ -1000,7 +1145,7 @@ fn the_code_observer_sees_every_source_evaluated_at_run_time() {
     let s = seen.clone();
     r.observe_code(move |units| s.borrow_mut().push(String::from_utf16_lossy(units)));
     let source: HostFunction = Rc::new(|_| Ok(Data::String("40 + 2".into())));
-    let load = HostItem::Evaluator { source, end: Rc::new(|| {}), strict_writes: Rc::new(|| None) };
+    let load = HostItem::Evaluator { source, end: Rc::new(|| {}), strict_writes: Rc::new(|| None), site: false };
     r.define_host_object("host", vec![("load".into(), load)]).unwrap();
     let out = r.run("function f() { return eval('1 + 1'); } f() + (0, eval)('2') + Function('a', 'return a')(3) + host.load()").unwrap();
     assert_eq!(out, JsValue::Number(49.0));
@@ -1015,7 +1160,7 @@ fn the_code_observer_sees_every_source_evaluated_at_run_time() {
 fn error_tags_stay_the_same_from_run_to_run_and_are_never_shared() {
     let mut r = realm(10_000_000);
     let source: HostFunction = Rc::new(|_| Ok(Data::String("function inEval() { throw new Error('in eval'); }".into())));
-    let load = HostItem::Evaluator { source, end: Rc::new(|| {}), strict_writes: Rc::new(|| None) };
+    let load = HostItem::Evaluator { source, end: Rc::new(|| {}), strict_writes: Rc::new(|| None), site: false };
     r.define_host_object("host", vec![("load".into(), load)]).unwrap();
     assert_eq!(r.script_tag(), UNKNOWN_SOURCE, "no script yet");
     r.run("function late() { throw new Error('late'); }\nhost.load(); host.load();").unwrap();
@@ -1048,7 +1193,7 @@ fn an_evaluators_source_takes_fuel_before_it_is_parsed() {
     let ends = Rc::new(Cell::new(0));
     let ended = ends.clone();
     let source: HostFunction = Rc::new(|_| Ok(Data::String(format!("{}7", " ".repeat(1 << 17)))));
-    let item = HostItem::Evaluator { source, end: Rc::new(move || ended.set(ended.get() + 1)), strict_writes: Rc::new(|| None) };
+    let item = HostItem::Evaluator { source, end: Rc::new(move || ended.set(ended.get() + 1)), strict_writes: Rc::new(|| None), site: false };
     let mut r = realm(10_000);
     r.define_host_object("host", vec![("evaluate".into(), item)]).unwrap();
     let e = r.run("host.evaluate()").unwrap_err();
@@ -1069,7 +1214,7 @@ fn an_evaluators_whole_source_must_fit_in_the_heap_before_it_is_parsed() {
     // The source does not parse, so a parse would throw a syntax error instead.
     let n = (1 << 17) + 1;
     let source: HostFunction = Rc::new(move |_| Ok(Data::String(format!("{}(", " ".repeat(n - 1)))));
-    let item = HostItem::Evaluator { source, end: Rc::new(|| {}), strict_writes: Rc::new(|| None) };
+    let item = HostItem::Evaluator { source, end: Rc::new(|| {}), strict_writes: Rc::new(|| None), site: false };
     let mut r = realm(1_000_000);
     r.define_host_object("host", vec![("evaluate".into(), item)]).unwrap();
     r.interp().collect_for_room();

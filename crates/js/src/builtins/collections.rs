@@ -8,18 +8,20 @@
 //! entries hold their key weakly: the collector removes an entry once its key is reachable only
 //! through it ([`crate::heap::Heap::collect`]), and they have no size and cannot be listed.
 //!
-//! The language has no iterators yet, so the constructors read their argument by index: an
-//! array or an object with a `length`, or a string by code point. Every entry added is checked
-//! against the heap limit before it is added, and every entry visited takes a unit of fuel.
+//! The constructors read their argument through its `@@iterator` method (GetIterator, section
+//! 7.4.1), and close the iterator when adding an entry throws (IteratorClose, section 7.4.6).
+//! `Map.prototype[@@iterator]` is `entries`, `Set.prototype[@@iterator]` is `values`, and the
+//! iterators inherit from `%IteratorPrototype%`. Every entry added is checked against the heap
+//! limit before it is added, and every entry visited takes a unit of fuel.
 
-use super::{arg, constructor, create_at, key_of, method, native, new_array, require_callable};
+use super::{arg, constructor, create_at, method, native, new_array, require_callable};
 use crate::heap::{
     COLL_ENTRY_BYTES, CONFIGURABLE, Class, Coll, CollKey, IterKind, IterSource, IterState, NativeFn, NativeKind, OBJECT_BYTES, OPEN, ObjId, Object,
     PROP_BYTES, Prop, VIEW_BYTES, WEAK_ENTRY_BYTES, WeakColl, key, string_bytes,
 };
 use crate::interp::{Abrupt, Interp, JsResult};
 use crate::string_builtins::flat_charged;
-use crate::value::{Str, Value};
+use crate::value::Value;
 
 /// The ECMAScript 2015 intrinsics the built-ins make their objects with, whatever a script does
 /// to the globals.
@@ -137,7 +139,14 @@ pub(super) fn install(interp: &mut Interp) -> JsResult<()> {
     getter(interp, set_proto, "get size", set_size)?;
     // `Set.prototype.keys` is the same function object as `values` (section 23.2.3.8).
     let values = interp.get_from(set_proto, &key("values"), &Value::Object(set_proto))?;
-    interp.define(set_proto, key("keys"), Prop::Data { value: values, flags: crate::heap::HIDDEN })?;
+    interp.define(set_proto, key("keys"), Prop::Data { value: values.clone(), flags: crate::heap::HIDDEN })?;
+    // `Map.prototype[@@iterator]` is `entries` and `Set.prototype[@@iterator]` is `values`
+    // (sections 23.1.3.12 and 23.2.3.11).
+    if let Some(iterator) = interp.well_known(|w| &w.iterator) {
+        let entries = interp.get_from(map_proto, &key("entries"), &Value::Object(map_proto))?;
+        interp.define_sym(map_proto, iterator.clone(), Prop::Data { value: entries, flags: crate::heap::HIDDEN })?;
+        interp.define_sym(set_proto, iterator, Prop::Data { value: values, flags: crate::heap::HIDDEN })?;
+    }
 
     let weak_map_proto = new_proto(interp, object_proto);
     interp.intrinsics.es2015.weak_map_proto = weak_map_proto;
@@ -158,8 +167,12 @@ pub(super) fn install(interp: &mut Interp) -> JsResult<()> {
         method(interp, weak_set_proto, name, f, length)?;
     }
 
+    // The iterators' prototypes inherit from `%IteratorPrototype%` (sections 23.1.5.2, 23.2.5.2
+    // and 22.1.5.2), whose `@@iterator` gives the iterator itself.
+    let iterator_proto =
+        interp.symbols.objects.and_then(|o| interp.heap.object(o.array_iterator_proto).and_then(|p| p.proto)).unwrap_or(object_proto);
     for source in [IterSource::Map, IterSource::Set, IterSource::Array] {
-        let proto = new_proto(interp, object_proto);
+        let proto = new_proto(interp, iterator_proto);
         let next: NativeFn = match source {
             IterSource::Map => map_iterator_next,
             IterSource::Set => set_iterator_next,
@@ -209,56 +222,10 @@ pub(crate) fn length_of(interp: &mut Interp, o: ObjId) -> JsResult<u64> {
     Ok(if n <= 0.0 { 0 } else { n.min(9_007_199_254_740_991.0) as u64 })
 }
 
-/// Calls `f` with each item of `list`, read by index: an object's elements up to its `length`,
-/// or a string's code points. Any other value is a `TypeError`, and so is an object without a
-/// `length` when `need_length` is true. Each item takes a unit of fuel.
-pub(crate) fn for_each_item(
-    interp: &mut Interp,
-    list: &Value,
-    need_length: bool,
-    mut f: impl FnMut(&mut Interp, Value) -> JsResult<()>,
-) -> JsResult<()> {
-    match list {
-        Value::Object(o) => {
-            if need_length && !interp.has_property(*o, &key("length"))? {
-                return Err(interp.type_error("the value is not an array, a string or an object with a length"));
-            }
-            let len = length_of(interp, *o)?;
-            let mut i = 0u64;
-            while i < len {
-                interp.use_fuel()?;
-                #[allow(clippy::cast_precision_loss)]
-                let item = interp.get_from(*o, &key_of(i as f64), list)?;
-                f(interp, item)?;
-                i += 1;
-            }
-            Ok(())
-        }
-        Value::String(s) => {
-            let units = flat_charged(interp, s)?;
-            let mut i = 0;
-            while i < units.len() {
-                interp.use_fuel()?;
-                let width = match (units.get(i), units.get(i + 1)) {
-                    (Some(hi), Some(lo)) if (0xD800..0xDC00).contains(hi) && (0xDC00..0xE000).contains(lo) => 2,
-                    _ => 1,
-                };
-                let piece = units.get(i..i + width).unwrap_or_default().to_vec();
-                let bytes = string_bytes(piece.len());
-                interp.reserve_heap(bytes)?;
-                interp.heap.bytes = interp.heap.bytes.saturating_add(bytes);
-                f(interp, Value::String(Str::from_units(piece)))?;
-                i += width;
-            }
-            Ok(())
-        }
-        _ => Err(interp.type_error("the value is not an array, a string or an object with a length")),
-    }
-}
-
-/// Adds the items of `list` to the new collection `target` with its `adder` method, as the
-/// constructors do (sections 23.1.1.1, 23.2.1.1, 23.3.1.1 and 23.4.1.1); `pairs` reads each item
-/// as a `[key, value]` entry.
+/// Adds the values the iterator of `list` gives to the new collection `target` with its `adder`
+/// method, as the constructors do (sections 23.1.1.1, 23.2.1.1, 23.3.1.1 and 23.4.1.1); `pairs`
+/// reads each value as a `[key, value]` entry, which must be an object. When reading an entry
+/// or adding it throws, the iterator is closed.
 fn fill(interp: &mut Interp, target: ObjId, list: &Value, adder: &str, pairs: bool) -> JsResult<()> {
     if list.is_nullish() {
         return Ok(());
@@ -268,7 +235,8 @@ fn fill(interp: &mut Interp, target: ObjId, list: &Value, adder: &str, pairs: bo
         let add = interp.get_from(target, &key(adder), &this)?;
         require_callable(interp, &add, adder)?;
         interp.rooted(std::slice::from_ref(&add), |interp| {
-            for_each_item(interp, list, true, |interp, item| {
+            let rec = interp.get_iterator(list)?;
+            interp.for_each_value(rec, |interp, item| {
                 if !pairs {
                     return interp.call(&add, &this, &[item]).map(drop);
                 }
