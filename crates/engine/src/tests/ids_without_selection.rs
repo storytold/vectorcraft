@@ -523,6 +523,7 @@ fn ids_null_takes_the_selection_in_every_command_that_falls_back_to_it() {
         ("addon.cleanup.deepUngroup", json!({}), rect),
         ("addon.cleanup.rejoin", json!({}), rect),
         ("addon.color.nearestSwatch", json!({}), rect),
+        ("addon.color.randomFill", json!({"seed": 1}), rect),
         ("addon.pathtools.cornerSet", json!({"radius": 2}), rect),
         ("addon.pathtools.cornerRemove", json!({}), rect),
         ("addon.pathtools.shape.convert", json!({}), rect),
