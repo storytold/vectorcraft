@@ -1,5 +1,5 @@
 //! Images decoded through craft-image-codecs as the image crate gave them (#778): the renderer,
-//! File › Open and Place, SVG import, and embedded and linked images read their pixels with
+//! File â€º Open and Place, SVG import, and embedded and linked images read their pixels with
 //! [`decode_image`] and [`decode_within`], and size them from their header with [`decoded_layout`].
 
 thread_local! {
@@ -18,15 +18,45 @@ pub type DecodedImage = (image::DynamicImage, Option<Vec<u8>>);
 
 /// `bytes` decoded as `format` within `allowance` bytes, the pixels as stored (not turned
 /// upright) and as the image crate gave them ([`dynamic`]), with the ICC profile the file embeds.
-/// The renderer, File › Open and Place, SVG import, and embedded and linked images read images
+/// The renderer, File â€º Open and Place, SVG import, and embedded and linked images read images
 /// with it.
 pub fn decode_image(format: craft_image_codecs::Format, bytes: &[u8], allowance: u64) -> Result<DecodedImage, craft_image_codecs::CodecError> {
     DECODES.with(|n| n.set(n.get() + 1));
+    decoded_image(decode_source(format, bytes, allowance)?)
+}
+
+/// The two Photoshop tags associated with a selected TIFF image containing layers.
+pub struct TiffPhotoshopLayers {
+    /// Tag 37724, carrying the Photoshop layers.
+    pub layers: Vec<u8>,
+    /// Tag 34377, carrying the Photoshop image resources.
+    pub image_resources: Option<Vec<u8>>,
+}
+
+/// The TIFF pixels and optional Photoshop layer data from the same selected directory.
+pub fn decode_tiff_with_photoshop_layers(
+    bytes: &[u8],
+    allowance: u64,
+) -> Result<(DecodedImage, Option<TiffPhotoshopLayers>), craft_image_codecs::CodecError> {
+    let mut image = decode_source(craft_image_codecs::Format::Tiff, bytes, allowance)?;
+    let photoshop =
+        image.meta.photoshop_layers.take().map(|layers| TiffPhotoshopLayers { layers, image_resources: image.meta.photoshop_resources.take() });
+    Ok((decoded_image(image)?, photoshop))
+}
+
+fn decode_source(
+    format: craft_image_codecs::Format,
+    bytes: &[u8],
+    allowance: u64,
+) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError> {
     let opts = craft_image_codecs::DecodeOptions {
         limits: craft_image_codecs::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: u64::MAX, max_alloc: allowance },
         keep_orientation: true,
     };
-    let mut img = craft_image_codecs::decode_as_with(format, bytes, &opts)?;
+    craft_image_codecs::decode_as_with(format, bytes, &opts)
+}
+
+fn decoded_image(mut img: craft_image_codecs::Image) -> Result<DecodedImage, craft_image_codecs::CodecError> {
     let icc = img.icc.take();
     let img = dynamic(img).ok_or_else(|| craft_image_codecs::CodecError::InvalidImage("the decoded samples don't fit the image".into()))?;
     Ok((img, icc))
