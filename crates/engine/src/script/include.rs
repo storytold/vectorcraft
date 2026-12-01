@@ -527,8 +527,7 @@ impl Files {
         let fail = |kind, message: String| Failure { kind, message, index: 0, file: current.clone(), line: 0, column: 0 };
         let dir = module_dir.or_else(|| self.frames.last().and_then(|f| f.dir.clone()));
         let native = if cfg!(windows) {
-            crate::script::files::windows_drive_uri(path)
-                .map_err(|()| fail(FailKind::Error, format!("script file read refused: {path}")))?
+            crate::script::files::windows_drive_uri(path).map_err(|()| fail(FailKind::Error, format!("script file read refused: {path}")))?
         } else {
             None
         };
