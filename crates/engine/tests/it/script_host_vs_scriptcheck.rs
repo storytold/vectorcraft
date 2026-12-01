@@ -108,7 +108,7 @@ const INSIDE: &[(&str, &str)] = &[
          toString transparencyGrid transparencyGrid= typename units units= width width=",
     ),
     ("Documents.", "prototype"),
-    ("Documents.prototype.", "add addDocument constructor getByName index length parent toString typename"),
+    ("Documents.prototype.", "add addDocument addDocumentNoUI constructor getByName index length parent toString typename"),
     ("Document.", "prototype"),
     (
         "Document.prototype.",
