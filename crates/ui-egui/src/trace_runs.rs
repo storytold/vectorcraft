@@ -140,7 +140,7 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
 /// dialog is open (its OK acts on the active document, which a trace's result changes), nor while
 /// an interaction is open or a tool drags with the pointer button held, as [`crate::placing::poll`].
 pub fn poll(app: &mut VectorcraftApp) {
-    if app.any_dialog_open() || app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()) {
+    if app.asking_dialog_open() || app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()) {
         return;
     }
     let mut i = 0;

@@ -164,10 +164,22 @@ fn menu_access_custom_shortcut_typing_tool_altgr_and_cancel_ownership() {
     assert_eq!(s.app.session.tool_id(), "pen", "after the dismissal the letter selects its tool");
     s.app.select_tool("selection");
 
-    // While the bar holds the keys after a lone Alt, the letter does not reach the tool either.
+    // A lone Alt over the canvas is a tool modifier let go: the bar does not take the keys, and the next tool
+    // letters choose their tools instead of opening View or Window.
     s.bare_alt();
     s.settle();
-    assert!(is_focused(&s.ctx), "a lone Alt gives the bar the keys");
+    assert!(!is_focused(&s.ctx) && !is_open(&s.ctx), "a lone Alt over the canvas leaves the bar alone");
+    s.letter(Key::V, "v", Modifiers::NONE);
+    assert!(!is_open(&s.ctx), "V after a lone Alt opens no menu");
+    s.letter(Key::P, "p", Modifiers::NONE);
+    assert_eq!(s.app.session.tool_id(), "pen", "P after a lone Alt chooses the Pen");
+    s.app.select_tool("selection");
+
+    // While the bar holds the keys after F10, the letter does not reach the tool.
+    s.frame(vec![key(Key::F10, true, Modifiers::NONE)]);
+    s.frame(vec![key(Key::F10, false, Modifiers::NONE)]);
+    s.settle();
+    assert!(is_focused(&s.ctx), "F10 gives the bar the keys");
     s.letter(Key::P, "p", Modifiers::NONE);
     assert_eq!(s.app.session.tool_id(), "selection", "a focused bar takes the letter");
     s.click(outside);
