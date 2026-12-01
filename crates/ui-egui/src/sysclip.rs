@@ -67,8 +67,17 @@ fn deferred_flavour(f: Flavor) -> Option<Flavour> {
 fn rgba8_fits(data: &[u8]) -> bool {
     let Some(([w0, w1, w2, w3, h0, h1, h2, h3], pixels)) = data.split_first_chunk::<8>() else { return false };
     let (width, height) = (u32::from_le_bytes([*w0, *w1, *w2, *w3]), u32::from_le_bytes([*h0, *h1, *h2, *h3]));
-    let needed = u64::from(width).checked_mul(u64::from(height)).and_then(|n| n.checked_mul(4));
-    needed.is_some_and(|n| u64::try_from(pixels.len()).is_ok_and(|len| n <= len))
+    rgba8_len(width, height).is_some_and(|n| n <= pixels.len())
+}
+
+/// The byte count of `width` × `height` RGBA8 pixels; `None` for an empty size or one that
+/// overflows.
+fn rgba8_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let n = u64::from(width).checked_mul(u64::from(height))?.checked_mul(4)?;
+    usize::try_from(n).ok()
 }
 
 /// The bitmap of `f`, a flavour that imports as an image ([`imports_as_image`]), read as
@@ -84,12 +93,15 @@ pub(crate) fn read_bitmap(f: Flavour) -> (&'static str, Result<ImageRead, String
 }
 
 /// A raw bitmap (width and height as little-endian `u32`s, then straight RGBA8 pixels) as an
-/// image; `None` when the pixels don't fill the size.
+/// image; `None` when the size is empty or the pixels don't fill it. Bytes past the pixels are
+/// dropped.
 fn rgba8_image(mut data: Vec<u8>) -> Option<image::RgbaImage> {
     let (header, _) = data.split_first_chunk::<8>()?;
     let [w0, w1, w2, w3, h0, h1, h2, h3] = *header;
     let (width, height) = (u32::from_le_bytes([w0, w1, w2, w3]), u32::from_le_bytes([h0, h1, h2, h3]));
+    let len = rgba8_len(width, height)?;
     data.drain(..8);
+    data.truncate(len);
     image::RgbaImage::from_raw(width, height, data)
 }
 
