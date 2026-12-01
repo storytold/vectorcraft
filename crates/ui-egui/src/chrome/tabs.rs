@@ -158,11 +158,13 @@ pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The tab at the top of window `w`'s floating OS window ([`crate::doc_windows`]): a strip with the
-/// window's tab, without its ×. Dragged onto the main strip it docks there ([`doc_tabs`]); the
-/// window moves by its title bar, so a tear-off is ignored. → the strip's response.
-pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win) -> egui::Response {
-    let tabs = [DocumentTab::new(w, document_window_title(app, w).unwrap_or_default()).closable(false)];
-    DocumentTabs::new(tl!("Window"), &tabs).selected(w).reorderable(true).tear_off(true).large(app.session.prefs.large_tabs).show(ui).response
+/// window's tab and its ×, as the tab has under the main strip. Dragged onto the main strip it
+/// docks there ([`doc_tabs`]); the window moves by its title bar, so a tear-off is ignored. →
+/// whether the tab's × or a middle click asked to close the window.
+pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win) -> bool {
+    let tabs = [DocumentTab::new(w, document_window_title(app, w).unwrap_or_default())];
+    let strip = DocumentTabs::new(tl!("Window"), &tabs).selected(w).reorderable(true).tear_off(true).large(app.session.prefs.large_tabs);
+    strip.show(ui).events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w))
 }
 
 /// Makes document `i` the current one, as a click on its tab does: the Home screen closes, and

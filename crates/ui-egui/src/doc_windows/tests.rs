@@ -602,12 +602,15 @@ fn a_document_made_current_in_presentation_mode_comes_to_the_front_after_it() {
 /// A stand-in for the window system of the documents' OS windows: it runs each one's frame and asks
 /// each to close while `close` is set. Each
 /// window is 500 × 400 points with its top-left corner at `origin` on the screen, and its next
-/// frame takes `events`.
+/// frame takes `events`. `commands` gathers the commands the windows' frames sent, and `strip` is where the last
+/// window drew its tab strip, in its own points.
 #[derive(Default)]
 struct Host {
     close: bool,
     origin: Pos2,
     events: Vec<egui::Event>,
+    commands: Vec<egui::ViewportCommand>,
+    strip: Option<egui::Rect>,
 }
 
 fn native_host() -> std::rc::Rc<std::cell::RefCell<Host>> {
@@ -638,6 +641,14 @@ fn native_host() -> std::rc::Rc<std::cell::RefCell<Host>> {
         let input = egui::RawInput { viewport_id: id, viewports, screen_rect: Some(rect), events, ..Default::default() };
         let mut full = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
         full.textures_delta.clear();
+        let mut shared = shared.borrow_mut();
+        shared.commands.extend(full.viewport_output.values().flat_map(|out| out.commands.iter().cloned()));
+        let nodes = full.platform_output.accesskit_update.as_ref().map_or(&[][..], |u| &u.nodes[..]);
+        let strip =
+            nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::TabList && n.label() == Some("Window")).and_then(|(_, n)| n.bounds());
+        if let Some(b) = strip {
+            shared.strip = Some(egui::Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)));
+        }
     });
     host
 }
@@ -664,6 +675,79 @@ fn closing_an_os_window_keeps_it_while_its_unsaved_document_stays_open() {
     assert!(is_floating(&app, 1), "the document still floats");
     frame(&mut app, &ctx, vec![]);
     assert_eq!(app.ui.floating.len(), 1, "its window is still shown");
+}
+
+/// [`crate::testing::ui_context`] with the frame the desktop host gives a window on Windows: no OS title bar, so the
+/// app draws the title bar and its caption buttons.
+fn integrated_frame_context() -> egui::Context {
+    use craft::window::policy::{Backend, Desktop, Os, Runtime, TitleBarPref, WindowKind, decide};
+    let desktop = Desktop::detect(Backend::X11);
+    let decision = decide(Os::Windows, Runtime::Native, Backend::X11, &desktop, WindowKind::Main, TitleBarPref::Integrated, None);
+    assert!(matches!(decision.frame, Frame::Integrated(_)), "{:?}", decision.frame);
+    let ctx = egui::Context::default();
+    craft::ui::shell::embed::install(&ctx, craft::ui::testing::install_spec().frame(decision), &crate::ui_fonts()).expect("the runtime installs");
+    craft::ui::testing::windows::set_os(&ctx, Os::Windows);
+    let prefs = vectorcraft_engine::Prefs::default();
+    let print = crate::state::print_ppi(prefs.display_print_size, None);
+    craft::ui::runtime::frame::set_input(&ctx, craft::ui::runtime::frame::FrameInput::new(crate::app::root_env(&prefs, 1.0, print)));
+    ctx
+}
+
+/// A floating document's OS window without an OS title bar moves when the free part of the bar holding its tab is
+/// dragged.
+#[test]
+fn a_floating_os_window_without_an_os_title_bar_moves_by_the_bar_of_its_tab() {
+    let host = native_host();
+    let ctx = integrated_frame_context();
+    ctx.set_embed_viewports(false);
+    let mut app = app_with(2);
+    if !WindowHost::of(&ctx).viewports_available() {
+        // Wayland: the windows are inside the main window, where the layer's title row moves them.
+        return;
+    }
+    frame(&mut app, &ctx, vec![]);
+    app.run("window.arrange.floatInWindow", json!({"index": 1})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    host.borrow_mut().commands.clear();
+    // Just right of the tab strip, on the bar's free band, in the window's own points.
+    let strip = host.borrow().strip.expect("the window drew its tab strip");
+    let at = pos2(strip.right() + 8.0, strip.center().y);
+    let mut commands = Vec::new();
+    for events in [
+        vec![egui::Event::PointerMoved(at)],
+        vec![button(at, true)],
+        vec![egui::Event::PointerMoved(at + vec2(10.0, 4.0))],
+        vec![egui::Event::PointerMoved(at + vec2(30.0, 12.0))],
+        vec![button(at + vec2(30.0, 12.0), false)],
+    ] {
+        host.borrow_mut().events = events;
+        let out = run_frame(&mut app, &ctx, vec![]);
+        commands.extend(out.viewport_output.values().flat_map(|v| v.commands.iter().cloned()));
+    }
+    commands.append(&mut host.borrow_mut().commands);
+    assert!(commands.contains(&egui::ViewportCommand::StartDrag), "the drag moves the window: {commands:?}");
+    assert!(is_floating(&app, 1), "the document still floats");
+}
+
+/// A floating document's tab keeps its close button: a middle click on it, as on a tab under the main strip, closes
+/// the window and its document.
+#[test]
+fn a_floating_documents_tab_closes_its_window() {
+    let mut app = app_with(2);
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    app.run("window.arrange.floatInWindow", json!({"index": 0})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    let shapes = frame(&mut app, &ctx, vec![]);
+    let title = app.session.documents()[0].title();
+    let tab = window_tab_at(&shapes, &title, window_of(&app, &ctx, 0));
+    let middle = |pressed| egui::Event::PointerButton { pos: tab, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(tab), middle(true)]);
+    frame(&mut app, &ctx, vec![middle(false)]);
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.documents().len(), 1, "its document closed");
+    assert!(app.ui.floating.is_empty(), "its window closed");
 }
 
 /// The update prompt, opening on its own, takes the keyboard once from a document's OS window that
