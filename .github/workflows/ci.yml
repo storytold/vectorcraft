@@ -23,9 +23,7 @@ concurrency:
 jobs:
   gate:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
-    # Pinned to storytold/craft-common-actions#408 (the gate's warm-split input) until it merges;
-    # this goes back to @main before this pull request merges.
-    uses: dotCooCoo/craft-common-actions/.github/workflows/gate.yml@2dccde94f9052f8cd613ab1a35b251a58a1193a2
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
