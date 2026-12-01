@@ -632,6 +632,11 @@ of `appearance.setItem`, `anchor` of `path.removeAnchor` and `addon.pen.removePo
 value such as `"3"`, `2.5`, `-1` or `true` with `` `index` must be a whole number ``, naming the key, and reports a key
 left out or null as missing (such as `` missing integer `index` ``). An optional one, such as `subpath`, keeps its default when
 left out or null; `appearance.setActiveItem` reads a null `index` as clearing the active item.
+`file.new` refuses a number given for `artboards`, `artboardLayout.columns` or `artboardLayout.rows` that is not a
+whole number from 1 to 1000, such as `2.4`, `0` or `1001`, and opens no document. A null `artboards` keeps the
+default or the preset's count; a null `columns` or `rows` is an error. A `file.new` step replayed from a journal or
+played from the Actions panel keeps the earlier rules: `artboards` is rounded and kept within 1 to 1000, a `columns` of
+1 or more is rounded and kept to at most 1000, and a `rows` is rounded and must then be from 1 to 1000.
 A command that leaves out an object selected inside a
 selected group also leaves it out when `ids` list it together with a group that holds it. Every command that takes
 `ids` (or `slices`, for the slice commands) refuses a list with an entry that is not a non-negative integer, or a value
@@ -4824,7 +4829,7 @@ shows no notice.
 
 ## Navigator panel options
 
-The Navigator panel menu's Panel Options… opens the `navigatorPanelOptions` dialog (fields `color`, `solidDashes`),
+The Navigator panel menu's Panel Options… opens the `ui.navigatorPanelOptions` dialog (fields `color`, `solidDashes`),
 and `ui.navigatorPanelOptions {color?, solidDashes?, viewArtboardContentsOnly?}` sets the options without it →
 `{color, solidDashes, viewArtboardContentsOnly}`; with none of the keys it opens the dialog. `color` is the color the
 panel's view box is drawn in: `#rrggbb` or a preset name.
@@ -5217,8 +5222,9 @@ already walks Image Trace. Short agent entry points:
   of it in one undo step; with `keepArt: true` the art stays ordinary art in its place, with its ids, and stays selected
   unless it is hidden or locked, and the result's `id` is null; a `keepArt` other than true or false is an error; art that holds an instance of the symbol (opacity masks included), directly or through the art
   of the symbols it holds instances of, is refused and nothing changes; the Symbols panel menu's Redefine Symbol sends `keepArt: true` when it
-  is chosen with Shift held, and the panel sends it with the dragged art's `ids` when art dragged
-  off the canvas is released on a symbol's tile or row with Alt (Option on macOS) held),
+  is chosen with Shift held, and the panel sends `symbol.update` with the dragged art's `ids` when art dragged
+  off the canvas is released on a symbol's tile or row with Alt (Option on macOS) held, with `keepArt: true` when Shift
+  is held too),
   `symbol.edit {id?, ids?, name?, x?, y?, artboard?, viewCenter?}` (symbol editing mode: the symbol's art on a temporary
   isolated layer, where the instance `id` shows it or centered on (x, y), by default on the center of artboard
   `artboard`, the active one the app passes, or in a document without artboards on `viewCenter`, the view's center the
@@ -5999,7 +6005,7 @@ already walks Image Trace. Short agent entry points:
   next free number when its name is in use (`Default Actions 2`), and keeps the current set and the selection.
   Omitted params count as `{}`. Params of another type, another key, another `mode`, or a reset while an action
   records or plays (also while it waits at a stop) is an error and changes nothing. Reset records no undo step. The panel menu's Reset
-  Actions is disabled while an action records or plays; it opens a `resetActions` question (fields `message`,
+  Actions is disabled while an action records or plays; it opens an `actionsQuestion` question (fields `message`,
   `detail`, `append`): OK runs this with `replace`, Append with `append`, and `ui.dialog.cancel` changes nothing.
   `ui.actionSet.clear {ids?: [id]}` is Clear Actions, and returns `{cleared}`, the number of sets deleted. It deletes
   every set in the panel with its actions, the built-in Default Actions set included, so no set is current or
@@ -7880,14 +7886,14 @@ and `layerRows`, the rows highlighted in the panel.
   `object.setProps` return an error when they would give either name to another path directly in the group, and a
   path pasted directly into the group under either name loses its name.
 - **Dialogs and panel state** (control channel and the app's MCP): `ui.layerOptions {ids?}` and `ui.newLayer
-  {sublayer?}` open Layer Options (dialog `layerOptions`: name, color, template, locked, visible, printable, preview,
+  {sublayer?}` open Layer Options (dialog `ui.layerOptions`: name, color, template, locked, visible, printable, preview,
   dimImages, dimPercent; for existing rows, unchanged approval adds no undo step; an edit is one undo step.
   Existing rows keep their stored names unless Name is edited or explicitly set through `ui.dialog.set`, so generated labels remain automatic.
   `ui.dialog.set` of `template` also sets `locked` and `dimImages`, as the
   checkbox does, except a Dim Images set before it; for several `ids` the dialog shows the first row's settings, and OK sends only the fields set with a
   control or `ui.dialog.set`; Cmd/Ctrl+Alt+L runs `ui.newLayer` for a new layer; in isolation mode `ui.newLayer` for a
   layer that would be outside the isolated art is an error, OK in the dialog checks again and returns the same error,
-  and the Layers panel's New Layer and New Sublayer are off then), `ui.layersPanelOptions` opens Panel Options (`layersPanelOptions`:
+  and the Layers panel's New Layer and New Sublayer are off then), `ui.layersPanelOptions` opens Panel Options (`ui.layersPanelOptions`:
   layersOnly, locateSelected, rowSize small|medium|large|other, otherSize, thumbLayers, thumbGroups, thumbObjects), and
   `ui.layersExpand {ids?, open?}` opens or closes rows as their triangles do (Alt-click: everything inside).
   With `locateSelected` on (Locate Selected Objects, off by default), when the last selected object changes on the canvas
@@ -10646,7 +10652,7 @@ and goes back to Document Setup, whose OK runs `document.setup`; its Cancel goes
 
 `file.new` takes everything New Document sets: `preset` (a name from `file.newPresets`), `name`, `width`/`height`
 (points, or lengths such as `"210 mm"`), `units`, `orientation`, `artboards` with `artboardLayout {layout, columns,
-rows, spacing, rightToLeft}` (`rows`, 1 to 1000 and rounded to a whole number, gives a `gridByColumn` layout that many rows, at most one for each artboard, in place of `columns`, and is
+rows, spacing, rightToLeft}` (`artboards`, `columns` and `rows` are whole numbers from 1 to 1000, and any other number is an error; `rows` gives a `gridByColumn` layout that many rows, at most one for each artboard, in place of `columns`, and is
 an error with another layout; a preset keeps the rows, and `file.newPresets` lists them as set even when there are
 fewer artboards, until `columns` without `rows`, or another layout, is given; New Document's Columns shows the columns
 the rows give the current number of artboards, and New Document drops the rows when Columns or the layout changes),
