@@ -235,15 +235,14 @@ pub struct Hit {
     /// The first and last line of what the hit covers: the test, from its attribute to its closing
     /// brace, for a rule about a whole test or `all-unguarded`, through the second operand for
     /// `self-compare`, through the variable's name for `env-gate-unset`, through the attribute's
-    /// `]` for `ignore-without-reason`, else `line`. This span
+    /// `]` for `ignore-without-reason`, through the call's `)` for `reads-source`, else `line`. This span
     /// controls changed-line detection; `all-unguarded` and `self-compare` exemptions still apply
     /// only near `line`.
     pub first: usize,
     pub last: usize,
-    /// The first line an allow comment may sit on to exempt the hit, when it differs from `first`:
-    /// a `never-run` hit spans an enclosing module's `cfg`, but only an allow at the test's own
-    /// attributes exempts it.
-    pub allow_from: Option<usize>,
+    /// Lines outside `first..=last` that also count as changes to the hit: the enclosing `cfg`
+    /// attributes of a `never-run` test. An allow comment there does not exempt it.
+    pub gates: Vec<usize>,
 }
 
 impl Hit {
@@ -311,11 +310,20 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let gates = module_gates(&gated, &|p| read_small(root, p));
     let module_cfgs = gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
     let ctx = Ctx { helpers: asserting_helpers(&read_all(root, &helper_files)?), ci_env, module_cfgs };
+    // The gates the parent declarations gave at the base: a parent edit counts against a child's
+    // test only when the test ran in CI before it.
+    let read_base = |p: &str| git(root, &["show", &format!("{base}:{p}")]).ok().filter(|s| s.len() as u64 <= MAX_FILE);
+    let base_cfgs = module_gates(&gated, &read_base).into_iter().map(|(p, g)| (p, g.preds)).collect();
+    let base_ctx = Ctx { helpers: ctx.helpers.clone(), ci_env: ctx.ci_env.clone(), module_cfgs: base_cfgs };
+    let newly_off =
+        |path: &str, src: &str, hit: &Hit| !lint_file(path, src, &base_ctx).iter().any(|h| h.rule == Rule::NeverRun && h.test == hit.test);
     let (mut counted, mut older) = (vec![], 0usize);
     for (path, src) in read_all(root, &present)? {
         let parent_changed = gate_changed(gates.get(&path), &changed);
         for hit in lint_file(&path, &src, &ctx) {
-            if touches(&hit, changed.get(&path).and_then(Option::as_ref)) || (hit.rule == Rule::NeverRun && parent_changed) {
+            if touches(&hit, changed.get(&path).and_then(Option::as_ref))
+                || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit))
+            {
                 counted.push(hit);
             } else {
                 older += 1;
@@ -324,7 +332,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
     for path in below.iter().filter(|p| gate_changed(gates.get(*p), &changed)) {
         let Some(src) = read_small(root, path) else { continue };
-        counted.extend(lint_file(path, &src, &ctx).into_iter().filter(|h| h.rule == Rule::NeverRun));
+        counted.extend(lint_file(path, &src, &ctx).into_iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)));
     }
     finish(&counted, older, present.len(), &base)
 }
@@ -575,7 +583,7 @@ fn hunk_range(hunk: &str) -> Option<(usize, usize)> {
 
 /// Whether `hit` covers a changed line (`None`: the whole file is new).
 fn touches(hit: &Hit, changed: Option<&BTreeSet<usize>>) -> bool {
-    changed.is_none_or(|lines| lines.range(hit.first..=hit.last).next().is_some())
+    changed.is_none_or(|lines| lines.range(hit.first..=hit.last).next().is_some() || hit.gates.iter().any(|l| lines.contains(l)))
 }
 
 // ---- What CI sets ----
@@ -1214,7 +1222,7 @@ struct File<'a> {
 impl File<'_> {
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
         let line = self.lines.of(at);
-        Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line, allow_from: None }
+        Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line, gates: vec![] }
     }
 
     fn test_at(&self, pos: usize) -> &str {
@@ -1254,7 +1262,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(reads_source_hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
-        let first = if h.rule == Rule::AllUnguarded { h.line } else { h.allow_from.unwrap_or(h.first) };
+        let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !allows.iter().any(|&(line, rule)| rule == h.rule && line + 1 >= first && line <= h.line)
     });
     hits.sort();
@@ -1624,7 +1632,12 @@ fn weak_predicate(pred: &str) -> bool {
     if let Some(at) = boolean_split(pred) {
         return weak_predicate(&pred[..at]) && weak_predicate(&pred[at + 2..]);
     }
+    let negated = pred.starts_with('!');
     let pred = pred.trim_start_matches('!');
+    // A negated membership or presence check forbids a value; only `!….is_empty()` stays a presence check.
+    if negated && !pred.ends_with(".is_empty()") {
+        return false;
+    }
     if let Some(list) = pred.strip_suffix(".len()>0") {
         return !list.contains(['=', '<', '>']);
     }
@@ -2976,16 +2989,27 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
             let literal = raw.unwrap_or(&arg);
             let rs = match word {
                 b"ends_with" => literal == "\".rs\"",
-                // A path literal anywhere in the argument: `root.join("src/lib.rs")`, `concat!(…, "/x.rs")`.
-                b"read_to_string" => arg.contains(".rs\""),
+                // The last path literal in the argument names the file read: `root.join("src/lib.rs")`,
+                // `concat!(…, "/x.rs")`, but not `root.join("fixtures.rs").join("data.json")`.
+                b"read_to_string" => last_literal(&arg).is_some_and(|l| l.ends_with(".rs\"")),
                 _ => arg.trim_end_matches('#').ends_with(".rs\""),
             };
             if rs {
-                out.push(file.hit(at, Rule::ReadsSource, file.test_at(at), note.into()));
+                let mut hit = file.hit(at, Rule::ReadsSource, file.test_at(at), note.into());
+                // The span runs through the argument, so a change to a path on a later line counts.
+                hit.last = file.lines.of(close);
+                out.push(hit);
             }
         }
     }
     out
+}
+
+/// The last string literal in a (whitespace-free) expression, quotes included.
+fn last_literal(arg: &str) -> Option<&str> {
+    let close = arg.rfind('"')?;
+    let open = arg[..close].rfind('"')?;
+    Some(&arg[open..=close])
 }
 
 // ---- Mirrors, echoes, never-run tests and exact pixels ----
@@ -3133,6 +3157,24 @@ fn inert(op: &str, local: &dyn Fn(&str) -> Option<bool>) -> Option<bool> {
 /// none, `Some(None)` when the reaching binding is `mut`, a pattern or has no initializer. The
 /// initializer comes with the offset of its `let`, where the names it reads are resolved.
 fn reaching_init(body: &[u8], name: &str, before: usize) -> Option<Option<(String, usize)>> {
+    let found = let_init(body, name, before);
+    // A `for` pattern binds its names inside the loop body only, to values the loop produces.
+    let loop_at = words(body, b"for", 0, before).into_iter().rev().find(|&at| {
+        let Some((open, close)) = let_body(body, at + 3) else { return false };
+        let head = String::from_utf8_lossy(&body[at + 3..open]);
+        let Some((pattern, _)) = head.split_once(" in ") else { return false };
+        let pattern = norm(pattern.as_bytes());
+        open < before && before < close && !words(pattern.as_bytes(), name.as_bytes(), 0, pattern.len()).is_empty()
+    });
+    match (loop_at, &found) {
+        (Some(l), Some((_, at))) if *at > l => found.map(|(init, _)| init),
+        (Some(_), _) => Some(None),
+        (None, _) => found.map(|(init, _)| init),
+    }
+}
+
+/// [`reaching_init`] over `let` bindings alone, with the position of the binding that decides it.
+fn let_init(body: &[u8], name: &str, before: usize) -> Option<(Option<(String, usize)>, usize)> {
     let mut found = None;
     for at in words(body, b"let", 0, before) {
         let start = skip_ws(body, at + 3);
@@ -3148,7 +3190,7 @@ fn reaching_init(body: &[u8], name: &str, before: usize) -> Option<Option<(Strin
                 let pattern = norm(&body[n0..open]);
                 let pattern = pattern.split_once('=').map_or(pattern.as_str(), |(p, _)| p);
                 if open < before && before < close && !words(pattern.as_bytes(), name.as_bytes(), 0, pattern.len()).is_empty() {
-                    found = Some(None);
+                    found = Some((None, at));
                 }
             }
             continue;
@@ -3161,13 +3203,13 @@ fn reaching_init(body: &[u8], name: &str, before: usize) -> Option<Option<(Strin
         let plain = n1 > n0 && (rest.is_empty() || rest.starts_with(':') || rest.starts_with('='));
         if plain && &body[n0..n1] == name.as_bytes() {
             let init = rest.split_once('=').filter(|(ty, _)| ty.is_empty() || ty.starts_with(':')).map(|(_, init)| (init.to_owned(), at));
-            found = Some(if is_mut { None } else { init });
+            found = Some((if is_mut { None } else { init }, at));
         } else if !plain {
             // A pattern that binds the name (`let (a, b) = …`, `let Foo { a, .. } = …`).
             let pattern = norm(&body[n0..stop]);
             let pattern = pattern.split_once('=').map_or(pattern.as_str(), |(p, _)| p);
             if !words(pattern.as_bytes(), name.as_bytes(), 0, pattern.len()).is_empty() {
-                found = Some(None);
+                found = Some((None, at));
             }
         }
     }
@@ -3334,19 +3376,36 @@ fn cfg_attrs(m: &[u8], src: &[u8], from: usize, to: usize) -> Vec<CfgAttr> {
                 out.push(CfgAttr { pred: text, at, end, inner });
                 continue;
             }
-            let cuts = top_level_at(&text, ",");
-            let Some(&first) = cuts.first() else { continue };
-            let cond = &text[..first];
-            let mut start = first + 1;
-            for cut in cuts[1..].iter().copied().chain([text.len()]) {
-                if let Some(p) = text.get(start..cut).and_then(|p| p.strip_prefix("cfg(")).and_then(|p| p.strip_suffix(')')) {
-                    out.push(CfgAttr { pred: format!("any(not({cond}),{p})"), at, end, inner });
-                }
-                start = cut + 1;
+            for pred in cfg_attr_preds(&text, None) {
+                out.push(CfgAttr { pred, at, end, inner });
             }
         }
     }
     out.sort_by_key(|a| a.at);
+    out
+}
+
+/// The `cfg` predicates inside the arguments of a `cfg_attr(<condition>, …)`, each made
+/// `any(not(<conditions>),<predicate>)`. A nested `cfg_attr` adds its condition to the enclosing
+/// ones: `cfg_attr(unix, cfg_attr(test, cfg(p)))` gives `any(not(all(unix,test)),p)`.
+fn cfg_attr_preds(text: &str, outer: Option<&str>) -> Vec<String> {
+    let cuts = top_level_at(text, ",");
+    let Some(&first) = cuts.first() else { return vec![] };
+    let cond = match outer {
+        Some(o) => format!("all({o},{})", &text[..first]),
+        None => text[..first].to_owned(),
+    };
+    let mut out = vec![];
+    let mut start = first + 1;
+    for cut in cuts[1..].iter().copied().chain([text.len()]) {
+        let arg = text.get(start..cut).unwrap_or("");
+        if let Some(p) = arg.strip_prefix("cfg(").and_then(|p| p.strip_suffix(')')) {
+            out.push(format!("any(not({cond}),{p})"));
+        } else if let Some(n) = arg.strip_prefix("cfg_attr(").and_then(|p| p.strip_suffix(')')) {
+            out.extend(cfg_attr_preds(n, Some(&cond)));
+        }
+        start = cut + 1;
+    }
     out
 }
 
@@ -3539,11 +3598,18 @@ fn module_gates(paths: &[String], read: &dyn Fn(&str) -> Option<String>) -> Hash
             let mut chain: Vec<String> = vec![];
             for _ in 0..4 {
                 let want = Loaded { path: &at, name: &name, chain: &chain };
-                if let Some((parent, (preds, lines))) =
-                    candidates.into_iter().find_map(|c| read(&c).and_then(|s| declared_cfgs(&s, &c, &want)).map(|f| (c, f)))
-                {
-                    gates.preds.extend(preds);
-                    gates.sources.push((parent.clone(), lines));
+                // Every file that loads the module is another way in (a library and a binary root
+                // can both load it): its tests are off only when every one of them leaves them out.
+                let found: Vec<_> =
+                    candidates.iter().filter_map(|c| read(c).and_then(|s| declared_cfgs(&s, c, &want)).map(|f| (c.clone(), f))).collect();
+                if let Some(parent) = found.first().map(|(p, _)| p.clone()) {
+                    if let [(_, (preds, _))] = found.as_slice() {
+                        gates.preds.extend(preds.iter().cloned());
+                    } else {
+                        let each: Vec<String> = found.iter().map(|(_, (p, _))| format!("all({})", p.join(","))).collect();
+                        gates.preds.push(format!("any({})", each.join(",")));
+                    }
+                    gates.sources.extend(found.into_iter().map(|(p, (_, lines))| (p, lines)));
                     at = parent;
                     continue 'up;
                 }
@@ -3566,7 +3632,7 @@ fn module_gates(paths: &[String], read: &dyn Fn(&str) -> Option<String>) -> Hash
 fn never_run(v: &View, ctx: &Ctx) -> Option<Hit> {
     let local = cfgs_over(&v.file.m, v.file.src, v.t.fn_at);
     // A change to an attribute that turns the test off counts as a change to the test.
-    let first_attr = local.iter().map(|&(_, at)| at).min();
+    let attr_lines: Vec<usize> = local.iter().map(|&(_, at)| v.file.lines.of(at)).collect();
     let mut preds: Vec<String> = local.into_iter().map(|(p, _)| p).collect();
     preds.extend(ctx.module_cfgs.get(v.file.path).into_iter().flatten().cloned());
     if preds.is_empty() {
@@ -3577,10 +3643,9 @@ fn never_run(v: &View, ctx: &Ctx) -> Option<Hit> {
     if CI_TARGETS.iter().chain(windows).all(off) {
         let shown: Vec<String> = preds.iter().filter(|p| p.as_str() != "test").map(|p| format!("cfg({p})")).collect();
         let mut hit = v.whole(Rule::NeverRun, format!("{} leaves it out of every target CI tests on", shown.join(", ")));
-        if let Some(at) = first_attr {
-            hit.allow_from = Some(hit.first);
-            hit.first = hit.first.min(v.file.lines.of(at));
-        }
+        // Enclosing attributes count as separate lines, so an edit to code between them and the
+        // test does not count.
+        hit.gates = attr_lines.into_iter().filter(|&l| l < hit.first).collect();
         return Some(hit);
     }
     None
@@ -5355,9 +5420,14 @@ mod tests {
     fn never_run_hits_cover_the_attribute_that_turns_the_test_off() {
         let src = "#[cfg(target_os = \"macos\")]\nmod mac {\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\n";
         let found = lint_file("crates/x/src/tests.rs", src, &ctx());
-        let hit = found.iter().find(|h| h.rule == Rule::NeverRun).map(|h| (h.first, h.line));
-        assert_eq!(hit, Some((1, 4)));
+        let hit = found.iter().find(|h| h.rule == Rule::NeverRun).map(|h| (h.first, h.line, h.gates.clone()));
+        assert_eq!(hit, Some((3, 4, vec![1])));
         assert!(touches(found.iter().find(|h| h.rule == Rule::NeverRun).unwrap(), Some(&[1].into_iter().collect())), "a change to the cfg alone");
+        let helper =
+            "#[cfg(target_os = \"macos\")]\nmod mac {\n    fn helper() {}\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\n";
+        let found = lint_file("crates/x/src/tests.rs", helper, &ctx());
+        let hit = found.iter().find(|h| h.rule == Rule::NeverRun).unwrap();
+        assert!(!touches(hit, Some(&[3].into_iter().collect())), "a helper between the module cfg and the test");
         let two = "#[cfg(target_os = \"macos\")]\nmod mac {\n    // test-lint: allow never-run checks the macOS menu bar\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n    #[test]\n    fn u() {\n        assert_eq!(f(), 1);\n    }\n}\n";
         let left: Vec<usize> = lint_file("crates/x/src/tests.rs", two, &ctx()).iter().filter(|h| h.rule == Rule::NeverRun).map(|h| h.line).collect();
         assert_eq!(left, [9], "an allow above one test leaves the next one reported");
@@ -5391,5 +5461,51 @@ mod tests {
         assert_eq!(only("reads-source", data), []);
         let comment = "#[test]\nfn t() {\n    let s = fs::read_to_string(/* formerly \"input.rs\" */ \"data.json\").unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
         assert_eq!(only("reads-source", comment), [], "a Rust path only in a comment");
+        let dir = "#[test]\nfn t() {\n    let s = fs::read_to_string(root.join(\"fixtures.rs\").join(\"data.json\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", dir), [], "a directory named like a Rust file");
+        let split = "#[test]\nfn t() {\n    let s = fs::read_to_string(\n        \"src/lib.rs\",\n    )\n    .unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        let found = lint_file("crates/x/src/tests.rs", split, &ctx());
+        let hit = found.iter().find(|h| h.rule == Rule::ReadsSource).unwrap();
+        assert_eq!((hit.line, hit.last), (3, 5), "the span runs through the path on the next line");
+        assert!(touches(hit, Some(&[4].into_iter().collect())));
+    }
+
+    #[test]
+    fn negated_membership_checks_are_not_presence_checks() {
+        assert!(!weak_predicate("!errors_for(c).contains(&Error::Unexpected)"));
+        assert!(!weak_predicate("!map.contains_key(&k)"));
+        assert!(weak_predicate("!items.is_empty()"));
+        assert!(weak_predicate("errors_for(c).contains(&Error::Expected)"));
+    }
+
+    #[test]
+    fn a_for_binding_shadows_the_outer_one_in_its_body() {
+        let looped = "#[test]\nfn t() {\n    let n = 0;\n    for n in results() {\n        assert_eq!(n, 1);\n    }\n}\n";
+        assert_eq!(only("fixture-only", looped), []);
+        let after = "#[test]\nfn t() {\n    let n = 0;\n    for n in results() {\n        consume(n);\n    }\n    assert_eq!(n, 0);\n}\n";
+        assert_eq!(only("fixture-only", after), [(2, "fixture-only")], "the outer binding after the loop");
+    }
+
+    #[test]
+    fn nested_cfg_attr_gates_apply() {
+        let nested = "#[cfg_attr(unix, cfg_attr(test, cfg(target_os = \"macos\")))]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", nested), [(3, "never-run")]);
+        let unknown = "#[cfg_attr(unix, cfg_attr(feature = \"gpu\", cfg(target_os = \"macos\")))]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", unknown), []);
+    }
+
+    #[test]
+    fn a_module_loaded_by_two_roots_runs_if_either_runs_it() {
+        let files: HashMap<&str, &str> = [
+            ("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\nmod shared;\n"),
+            ("crates/x/src/main.rs", "mod shared;\n"),
+            ("crates/x/src/shared.rs", ""),
+        ]
+        .into_iter()
+        .collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let ctx = Ctx { module_cfgs: module_cfgs(&["crates/x/src/shared.rs".to_owned()], &read), ..ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits_in("crates/x/src/shared.rs", test, &ctx), []);
     }
 }
