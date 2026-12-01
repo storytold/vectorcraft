@@ -8,7 +8,7 @@ use crate::*;
 fn transparency_grid_is_per_document_view_state() {
     let mut s = Session::new();
     s.execute("file.new", &json!({})).unwrap();
-    let grid = |s: &Session| s.doc().unwrap().transparency_grid;
+    let grid = |s: &Session| s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default);
     assert!(!grid(&s));
     assert_eq!(s.execute("view.transparencyGrid", &json!({})).unwrap(), json!({"on": true}));
     assert!(grid(&s));
@@ -34,7 +34,7 @@ fn invalid_transparency_grid_parameters_leave_the_view_unchanged() {
     for params in [json!({"on": "false"}), json!({"on": 1})] {
         assert!(s.execute("view.transparencyGrid", &params).is_err(), "accepted {params}");
         let st = s.doc().unwrap();
-        assert!(!st.transparency_grid, "changed the grid for {params}");
+        assert_eq!(st.transparency_grid, None, "changed the grid for {params}");
         assert!(st.history.undo.is_empty() && !st.is_dirty(), "recorded an edit for {params}");
     }
     // Left out, or null as for every command, it toggles.

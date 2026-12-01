@@ -201,15 +201,24 @@ fn the_transparency_grid_follows_each_document_and_the_view_menu_label() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    assert!(!shows_transparency_grid(app.session.active().unwrap()));
+    let visible = |app: &VectorcraftApp| shows_transparency_grid(app, app.session.active().unwrap());
+    assert!(!visible(&app));
     assert_eq!(menus::dynamic_label(&app, "view.transparencyGrid", ""), "Show Transparency Grid");
     assert_eq!(app.run("view.transparencyGrid", json!({})).unwrap(), json!({"on": true}));
-    assert!(shows_transparency_grid(app.session.active().unwrap()));
+    assert!(visible(&app));
     assert!(frames_of(&app, false).iter().all(|f| matches!(f.fill, Some(PageFill::Checker(_)))));
     assert_eq!(menus::dynamic_label(&app, "view.transparencyGrid", ""), "Hide Transparency Grid");
     app.run("document.activate", json!({"index": 0})).unwrap();
-    assert!(!shows_transparency_grid(app.session.active().unwrap()));
+    assert!(!visible(&app));
     assert_eq!(menus::dynamic_label(&app, "view.transparencyGrid", ""), "Show Transparency Grid");
+    app.run("prefs.set", json!({"key": "transparencyGridByDefault", "value": true})).unwrap();
+    assert!(visible(&app));
+    assert!(frames_of(&app, false).iter().all(|f| matches!(f.fill, Some(PageFill::Checker(_)))));
+    assert!(frames_of(&app, true).iter().all(|f| !matches!(f.fill, Some(PageFill::Checker(_)))));
+    assert_eq!(menus::dynamic_label(&app, "view.transparencyGrid", ""), "Hide Transparency Grid");
+    assert_eq!(app.run("view.transparencyGrid", json!({})).unwrap(), json!({"on": false}));
+    assert!(!visible(&app));
     app.run("document.activate", json!({"index": 1})).unwrap();
-    assert!(shows_transparency_grid(app.session.active().unwrap()));
+    app.run("prefs.set", json!({"key": "transparencyGridByDefault", "value": false})).unwrap();
+    assert!(visible(&app));
 }
