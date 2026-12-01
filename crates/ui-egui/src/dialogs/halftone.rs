@@ -2,7 +2,7 @@
 //! or CMYK screens, Invert, Clip to Art and Keep Original, previewed live on the canvas; OK keeps
 //! the preview as one undo step (`object.vectorHalftone`).
 //!
-//! Fields: `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`, `keepOriginal` (the
+//! Fields: `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`, `keepOriginal` (the
 //! command's parameters). The live effect's dialog shows the same rows but Keep Original
 //! ([`screen_params`]).
 
@@ -33,7 +33,7 @@ pub(crate) struct Open {
 
 /// The dialog's fields as it opens: the command's defaults.
 pub fn fields() -> Value {
-    json!({"shape": "circle", "frequency": 20, "angle": 45, "mode": "mono", "color": "#000000", "invert": false, "clip": true, "keepOriginal": false})
+    json!({"style": "custom", "shape": "circle", "frequency": 20, "angle": 45, "mode": "mono", "color": "#000000", "invert": false, "clip": true, "keepOriginal": false})
 }
 
 /// A choice's options from `(id, label)` pairs, the labels translated.
@@ -55,13 +55,21 @@ pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
         ("line", "Line"),
         ("euclidean", "Euclidean"),
         ("elliptical", "Elliptical"),
+        ("cellDot", "Cell Dot"),
     ];
-    let mut rows = vec![
-        Param::new("shape", tl!("Shape"), ParamKind::choice(options(&shapes), Some("circle".into()))),
-        Param::new("frequency", tl!("Frequency"), ParamKind::range(1.0, 150.0, 20.0, SliderScale::Linear)).unit(UnitKind::LinesPerInch),
-        Param::new("angle", tl!("Angle"), ParamKind::range(-90.0, 90.0, 45.0, SliderScale::Linear)).unit(UnitKind::Degrees),
-        Param::new("mode", tl!("Screens"), ParamKind::choice(options(&[("mono", "Mono"), ("cmyk", "CMYK")]), Some("mono".into()))),
-    ];
+    let styles =
+        [("custom", "Custom"), ("grid", "Grid"), ("gridAngle", "Grid Angle"), ("gridDots", "Grid Dots"), ("gridDotsAngle", "Grid Dots Angle")];
+    // A named style sets the shape and the angle, so their rows show only for Custom.
+    let custom = fields.text("style").is_none_or(|s| s == "custom");
+    let mut rows = vec![Param::new("style", tl!("Style"), ParamKind::choice(options(&styles), Some("custom".into())))];
+    if custom {
+        rows.push(Param::new("shape", tl!("Shape"), ParamKind::choice(options(&shapes), Some("circle".into()))));
+    }
+    rows.push(Param::new("frequency", tl!("Frequency"), ParamKind::range(1.0, 150.0, 20.0, SliderScale::Linear)).unit(UnitKind::LinesPerInch));
+    if custom {
+        rows.push(Param::new("angle", tl!("Angle"), ParamKind::range(-90.0, 90.0, 45.0, SliderScale::Linear)).unit(UnitKind::Degrees));
+    }
+    rows.push(Param::new("mode", tl!("Screens"), ParamKind::choice(options(&[("mono", "Mono"), ("cmyk", "CMYK")]), Some("mono".into()))));
     if live {
         rows.push(Param::new("fromArt", tl!("Dot Color from Art"), ParamKind::bool(false)).visible_when("mode", "mono"));
     }
@@ -98,7 +106,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             };
             return Err(why.into());
         }
-        let params = Value::Object(json_of(&screen_params(false, &result.fields), &result.fields));
+        let params = Value::Object(command_params(&result.fields));
         let mut open = app.effect_dialogs.halftone.take().ok_or("the dialog is closed")?;
         let done = std::mem::take(&mut open.preview).commit(app, CMD, params);
         if done.is_err() {
@@ -119,6 +127,17 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
+/// The command's parameters from the dialog's fields. With a named style, the stored Shape and
+/// Angle are left out so that the style's own shape and angle apply.
+pub(crate) fn command_params(fields: &DialogFields) -> serde_json::Map<String, Value> {
+    let mut params = json_of(&screen_params(false, fields), fields);
+    if params.get("style").and_then(Value::as_str).is_some_and(|s| s != "custom") {
+        params.remove("shape");
+        params.remove("angle");
+    }
+    params
+}
+
 /// Runs or ends the open dialog's preview for this frame.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(mut open) = app.effect_dialogs.halftone.take() else { return };
@@ -130,7 +149,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let shown = app.dialogs().and_then(|host| {
         host.with(|h| {
             h.get_by_id::<HostedParamDialog>(open.id).map(|d| {
-                let params = json_of(&screen_params(false, d.fields()), d.fields());
+                let params = command_params(d.fields());
                 (d.is_previewing(), Value::Object(params))
             })
         })
@@ -276,6 +295,20 @@ mod tests {
         assert!(panel.app().effect_dialogs.halftone.is_none(), "the reopened dialog applies");
         assert_ne!(doc(&panel), restored, "the reopened dialog changes the restored drawing");
         assert_eq!(undo_steps(&panel), undo + 1, "the reopened dialog's OK is one undo step");
+    }
+
+    /// A named style sends no Shape or Angle, so the style's own apply; Custom sends both.
+    #[test]
+    fn a_named_style_hides_shape_and_angle() {
+        for (style, shown) in [("custom", true), ("gridDots", false)] {
+            let mut values = fields();
+            values["style"] = json!(style);
+            let rows = screen_params(false, &DialogFields::new());
+            let f = fields_of(&rows, values.as_object().unwrap());
+            let sent = command_params(&f);
+            assert_eq!(sent.get("style"), Some(&json!(style)));
+            assert_eq!((sent.contains_key("shape"), sent.contains_key("angle")), (shown, shown), "{style}: {sent:?}");
+        }
     }
 
     /// With Preview off, OK after File > Revert is refused and leaves the restored drawing as it is.
