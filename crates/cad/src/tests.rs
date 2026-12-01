@@ -1543,13 +1543,103 @@ fn export_bytes_match_shared_writer_goldens() {
         let out = export(&doc, &DxfOptions { version, ..opts(&doc) }).unwrap();
         let got = std::str::from_utf8(&out.bytes).expect("UTF-8 DXF");
         let path = dir.join(name);
-        if std::env::var_os("WRITE_DXF_GOLDENS").is_some() {
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(&path, got).unwrap();
-            continue;
-        }
         let expected = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        assert_eq!(got, expected, "DXF bytes changed versus {}", path.display());
+        assert_holds_shapes_doc(&expected, version);
+        if got != expected {
+            // Written for review only; a golden file changes by hand after its drawing checks pass.
+            let actual = std::env::temp_dir().join(format!("{name}.actual"));
+            let saved = std::fs::write(&actual, got).map_or_else(|e| format!("not saved: {e}"), |()| format!("saved to {}", actual.display()));
+            panic!("DXF bytes changed versus {} (output {saved})", path.display());
+        }
+    }
+}
+
+/// Checks that a golden file holds [`shapes_doc`] as the DXF Reference describes it, in a 200 × 100 pt
+/// region with y up: the red fill and the black 1 pt stroke of the rectangle (10, 40)–(110, 90), and
+/// the blue 2 pt circle of radius 30 around (150, 50). ACI colors 1, 5 and 7 are red, blue and
+/// black/white; code 420 holds 0xRRGGBB; code 370 is lineweight in hundredths of a millimeter
+/// (1 pt = 0.3528 mm gives 35, 2 pt gives 70); a POLYLINE vertex's bulge is tan(arc angle / 4).
+fn assert_holds_shapes_doc(golden: &str, version: DxfVersion) {
+    let ents = section(&pairs(golden.as_bytes()), "ENTITIES");
+    let colored = |aci: &str| -> Vec<&Pairs> { ents.iter().filter(|e| get(e, 62) == Some(aci)).collect() };
+    // Every drawn point of the entities in one color; (0, 0) is the elevation point of POLYLINE
+    // and HATCH headers, which no shape of the drawing reaches.
+    let points = |aci: &str| -> Vec<(f64, f64)> {
+        colored(aci).iter().flat_map(|e| all(e, 10).into_iter().zip(all(e, 20))).filter(|p| *p != (0.0, 0.0)).collect()
+    };
+    let bbox = |pts: &[(f64, f64)]| {
+        pts.iter().fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |b, p| (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)))
+    };
+    for aci in ["1", "7"] {
+        let pts = points(aci);
+        assert_eq!(pts.len() % 4, 0, "{version:?} ACI {aci}: rectangle corners {pts:?}");
+        assert_eq!(bbox(&pts), (10.0, 40.0, 110.0, 90.0), "{version:?} ACI {aci}");
+        // Each run of four points is one outline of the rectangle: all four corners, each joined to
+        // the next (and the last to the first) by a horizontal or vertical edge.
+        let corners = [(10.0, 40.0), (110.0, 40.0), (110.0, 90.0), (10.0, 90.0)];
+        for quad in pts.chunks(4) {
+            assert!(corners.iter().all(|c| quad.contains(c)), "{version:?} ACI {aci}: corners {quad:?}");
+            for (i, a) in quad.iter().enumerate() {
+                let b = quad[(i + 1) % 4];
+                assert!((a.0 == b.0) != (a.1 == b.1), "{version:?} ACI {aci}: edge {a:?} to {b:?} in {quad:?}");
+            }
+        }
+    }
+    let circle = colored("5");
+    assert!(!circle.is_empty(), "{version:?}: the blue circle");
+    if let Some(c) = circle.iter().find(|e| kind(e) == "CIRCLE") {
+        assert_eq!((all(c, 10), all(c, 20), all(c, 40)), (vec![150.0], vec![50.0], vec![30.0]), "{version:?}");
+    } else {
+        let pts = points("5");
+        assert!(pts.len() >= 2, "{version:?}: circle vertices {pts:?}");
+        for (x, y) in &pts {
+            assert!(((x - 150.0).hypot(y - 50.0) - 30.0).abs() < 1e-4, "{version:?}: vertex ({x}, {y}) off the circle");
+        }
+        let turn: f64 = circle.iter().flat_map(|e| all(e, 42)).map(|b| 4.0 * b.atan()).sum();
+        assert!((turn.abs() - std::f64::consts::TAU).abs() < 1e-4, "{version:?}: bulges sweep {turn} rad");
+        // Each segment, the closing one included, is an arc of the circle: the point halfway along it,
+        // which lies bulge × chord / 2 to the right of the chord's middle, is on the circle too.
+        let mut verts: Vec<((f64, f64), f64)> = Vec::new();
+        for e in &circle {
+            let mut x = None;
+            for (c, v) in e.iter() {
+                let n = || v.trim().parse::<f64>().expect("a number");
+                match c {
+                    10 => x = Some(n()),
+                    20 => {
+                        let p = (x.take().unwrap_or(f64::NAN), n());
+                        if p != (0.0, 0.0) {
+                            verts.push((p, 0.0));
+                        }
+                    }
+                    42 => {
+                        if let Some(last) = verts.last_mut() {
+                            last.1 = n();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (i, &((px, py), b)) in verts.iter().enumerate() {
+            let (qx, qy) = verts[(i + 1) % verts.len()].0;
+            let (mx, my) = (px + (qx - px) / 2.0 + b * (qy - py) / 2.0, py + (qy - py) / 2.0 - b * (qx - px) / 2.0);
+            assert!(
+                ((mx - 150.0).hypot(my - 50.0) - 30.0).abs() < 1e-4,
+                "{version:?}: segment ({px}, {py}) to ({qx}, {qy}) with bulge {b} leaves the circle at ({mx}, {my})"
+            );
+        }
+    }
+    if version >= DxfVersion::R2000 {
+        let code = |aci: &str, c: i32| -> Vec<String> { colored(aci).iter().filter_map(|e| get(e, c)).map(str::to_string).collect() };
+        assert!(code("1", 420).iter().all(|v| v == "16711680") && !code("1", 420).is_empty(), "{version:?}: red true color");
+        assert_eq!(code("7", 420), ["0"], "{version:?}: black true color");
+        assert_eq!(code("5", 420), ["255"], "{version:?}: blue true color");
+        assert_eq!(code("7", 370), ["35"], "{version:?}: 1 pt stroke");
+        assert_eq!(code("5", 370), ["70"], "{version:?}: 2 pt stroke");
+    } else {
+        let stroke = colored("7");
+        assert_eq!((all(stroke[0], 40), all(stroke[0], 41)), (vec![1.0], vec![1.0]), "{version:?}: 1 pt polyline width");
     }
 }
 
