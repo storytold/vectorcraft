@@ -3102,7 +3102,14 @@ fn polls_or_releases(m: &[u8], at: usize) -> bool {
         return words(head, b"spawn", 0, head.len()).into_iter().any(|s| head.get(skip_ws(head, s + "spawn".len())) == Some(&b'(') && dropped(s));
     }
     let close = matching(m, open).unwrap_or(m.len());
-    calls(m, start, close).iter().any(|(name, _)| !name.ends_with('!') && !TIME_CALLS.contains(&name.as_str()))
+    // `new` builds a time only as `Duration::new`; any other `new` call counts as a condition.
+    let span = &m[start..close];
+    let only_duration_new = words(span, b"new", 0, span.len())
+        .into_iter()
+        .all(|s| span[..s].trim_ascii_end().strip_suffix(b"::").is_some_and(|p| p.trim_ascii_end().ends_with(b"Duration")));
+    calls(m, start, close)
+        .iter()
+        .any(|(name, _)| !name.ends_with('!') && !TIME_CALLS.contains(&name.as_str()) && !(name == "new" && only_duration_new))
 }
 
 /// The contents of the last string literal in `s`, without its quotes.
@@ -5327,6 +5334,7 @@ mod tests {
             "fn start() -> JoinHandle<()> {\n    return std::thread::spawn(move || {\n        std::thread::sleep(D);\n    });\n}\n",
             "fn wait() {\n    let t0 = Instant::now();\n    while t0.elapsed() < Duration::from_millis(50) {\n        thread::sleep(Duration::from_millis(5));\n    }\n}\n",
             "fn wait() {\n    let t0 = Instant::now();\n    while t0.elapsed().as_millis() < 50 {\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait() {\n    let t0 = Instant::now();\n    while t0.elapsed() < Duration::new(1, 0) {\n        thread::sleep(D);\n    }\n}\n",
             "fn wait() {\n    let mut n = 0;\n    loop {\n        thread::sleep(D);\n        n += 1;\n        if n == 3 {\n            break;\n        }\n    }\n}\n",
             "fn wait(g: &G) {\n    if g.ready() {\n        thread::sleep(D);\n    }\n}\n",
             "fn wait() {\n    let t0 = Instant::now();\n    loop {\n        thread::sleep(D);\n        println!(\"{:?}\", t0.elapsed());\n        if t0.elapsed() > D {\n            break;\n        }\n    }\n}\n",
