@@ -114,7 +114,7 @@ fn assert_tiff_layer_alpha(bytes: &[u8], linked_path: Option<&str>, expected: &[
     let NodeKind::Image(image) = &doc.node(id).unwrap().kind else { panic!("an image") };
     let blob = doc.images.get(&image.key).unwrap();
     let decoded = craft_image_codecs::decode(&blob.bytes).unwrap().to_rgba8();
-    assert_eq!(decoded.pixels().map(|pixel| pixel[3]).collect::<Vec<_>>(), expected);
+    assert_eq!(decoded.as_chunks::<4>().0.iter().map(|pixel| pixel[3]).collect::<Vec<_>>(), expected);
 }
 
 #[test]
