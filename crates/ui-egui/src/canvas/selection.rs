@@ -129,8 +129,9 @@ pub(super) fn outline_revision(paths: &[BezPath], key: Option<&BezPath>, extra: 
     hasher.finish()
 }
 
-/// The Path Options the anchors layer draws with: Selection & Anchor Display › Size (1–7, one point per step) and
-/// Handles. One builder, so every overlay reads the preference the same way.
+/// The Path Options the anchors layer draws with: Selection & Anchor Display › Size (1–7: 1.5 pt per step below the
+/// default Size 3 so Size 1 reaches 2.0 pt, and 1.0 pt per step above up to 9.0 pt) and Handles. One builder, so every
+/// overlay reads the preference the same way.
 #[allow(clippy::field_reassign_with_default)] // `PathOptionsSettings` is non-exhaustive: no struct literal outside its crate
 pub(super) fn path_options(prefs: &Prefs) -> PathOptionsSettings {
     let mut options = PathOptionsSettings::default();
@@ -143,9 +144,11 @@ pub(super) fn path_options(prefs: &Prefs) -> PathOptionsSettings {
     options
 }
 
-/// Points bigger (or smaller) than the default size, per step of Size.
+/// Points bigger (or smaller) than the default size (Size 3 = 5.0 pt): steps down by 1.5 pt for Sizes 1–2
+/// (`2.0 pt` and `3.5 pt`) and up by 1.0 pt for Sizes 4–7 (`6.0–9.0 pt`).
 fn grow(prefs: &Prefs) -> f32 {
-    prefs.anchor_size.clamp(1, 7) as f32 - DEFAULT_SIZE as f32
+    let step = prefs.anchor_size.clamp(1, 7) as f32 - DEFAULT_SIZE as f32;
+    if step < 0.0 { step * 1.5 } else { step }
 }
 
 /// The mark rules do not apply: Halftone Preview selects its dots, whose marks would hide the art.
