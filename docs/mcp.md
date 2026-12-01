@@ -17552,6 +17552,35 @@ on the object or on one of its fills or strokes; a group carrying one is selecte
 `grayImages` (images whose pixels are RGB, CMYK, or grayscale or 1-bit, read from the image's header). It returns the
 `count` selected.
 
+`addon.color.randomFill {scheme?, swatch?, min?, max?, seed?, ids?}` (Object › Plug-ins › Color Effects › Randomize
+Fill Colors…) gives each selected filled path, compound path and live compound shape, and each one inside the selected groups and clipping
+groups, a top fill color of its own, picked at random and evenly, as one undo step (none when no fill changes):
+
+| `scheme` | Each fill becomes |
+|---|---|
+| `color` (the default) | A color with red, green and blue each at random, in the document's color mode |
+| `tint` | A tint of `swatch`, a global or spot color swatch, linked to it, from `min` to `max` percent |
+| `gray` | A gray from `min` to `max` percent black |
+
+`min` and `max` are 0 to 100 (0 and 100 when left out) and go with `tint` and `gray` only; `swatch` goes with `tint`
+only and is needed there (a tint swatch gives tints of its base, which must still support tints). The same `seed` (a whole number, 0 when left out),
+objects and settings give the same colors. The colors are drawn in the order `ids` lists the objects, a repeated id counting once and an id inside a listed group
+taking its color when that group's objects are colored,
+so with the ids in another order the same seed can give each object a different color. Compound paths and live compound shapes take one color and keep their members' fills.
+An id naming a nested member targets the outermost compound.
+Paths, compound paths and live compound shapes with no fill, clipping paths (a compound path that
+clips included), hidden and locked objects and the objects in hidden or locked groups and layers or on a locked artboard (also when `ids` names them; new art made there while it is still selected takes a color), generated graph design art, paths a user groups inside a graph series, type, images, symbol instances, blends and envelopes keep their fills; a gradient or pattern fill is replaced by
+the color. On paths directly in a graph series whose fill changes, the graph stores the fill of the frontmost of them
+for its next redraw, so after the redraw every mark of the series has that one color. It returns the
+`count` of objects whose fill changed. An unknown scheme, `min` or `max` with `color`, `swatch` without `tint`, a
+percent outside 0 to 100, `min` above `max`, a missing or process swatch, a tint swatch whose base cannot produce tints and a seed that is not a whole number are
+errors, and the document is left as it was. The dialog's seed starts new whenever the document has changed, and its
+Swatch choice lists the document's global and spot swatches.
+
+```json
+{"name":"run_command","arguments":{"command":"addon.color.randomFill","params":{"scheme":"tint","swatch":"Ink","min":20,"max":80,"seed":7}}}
+```
+
 ### Selection Tools
 
 Selection Tools is a built-in add-on: its commands are `addon.select.*`, and in the desktop app it lives in Object ›
