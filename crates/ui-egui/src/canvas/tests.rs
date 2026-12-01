@@ -426,6 +426,23 @@ fn a_click_activates_its_artboard_and_paste_in_place_goes_onto_it() {
     assert_eq!((b.x0, b.y0), (boards[2].x0 + 10.0, boards[2].y0 + 15.0));
 }
 
+/// Copy uses the active board as its origin even when selected art lies on a different board.
+#[test]
+fn copy_and_paste_use_the_active_source_and_destination_artboards() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 3})).unwrap();
+    let boards: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let origin = Point::new(boards[1].x0 + 10.0, boards[1].y0 + 15.0);
+    app.run("shape.rectangle", json!({"x": origin.x, "y": origin.y, "width": 20, "height": 20})).unwrap();
+    app.views[0].artboard = 0;
+    app.run("edit.copy", json!({})).unwrap();
+    app.views[0].artboard = 2;
+    let pasted = app.run("edit.pasteInPlace", json!({})).unwrap();
+    let id = vectorcraft_doc::NodeId(pasted["ids"][0].as_u64().unwrap());
+    let bounds = app.session.active().unwrap().doc.bounds_of(&[id], false).unwrap();
+    assert_eq!(bounds.origin(), origin + (boards[2].origin() - boards[0].origin()));
+}
+
 /// A Shift-click with the Selection tool on an empty spot inside an artboard makes it the active
 /// one and keeps the selection, and Align to Artboard then aligns the objects to it unless the
 /// call names another artboard.
@@ -878,6 +895,58 @@ fn the_move_of_a_releasing_frame_counts_for_the_tool_drag() {
     };
     assert_eq!(draw(false), Rect::new(100.0, 100.0, 160.0, 130.0), "the last move sizes the rectangle");
     assert_eq!(draw(true), Rect::new(130.0, 115.0, 160.0, 130.0), "with Space held through the release the last move moves it");
+}
+
+/// A Selection tool move builds the menus' states again twice, in the frame of its press and in the frame of its
+/// release, which commits the move. The frame the move begins in and the frames of its previews, which change the
+/// document's revision, keep them. The menus are also built again when a process-wide catalog changes, so the fonts
+/// and plug-ins are held steady against tests running alongside for the whole run, and the move runs again on a new
+/// app, at most 20 times, until the other catalogs held still through it.
+#[test]
+fn a_selection_move_rebuilds_the_menus_for_its_press_and_release_only() {
+    let fonts = vectorcraft_text::FontDb::global();
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
+    let catalogs = || {
+        (
+            crate::menus::plugin_revision(),
+            fonts.generation(),
+            fonts.installed_fonts_ready(),
+            crate::scripts_menu::revision(),
+            crate::dialogs::proof_setup::saved_revision(),
+        )
+    };
+    let run = || {
+        let (mut app, ctx, xf) = rectangle_tool();
+        let id = app.session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 60, "height": 30})).unwrap()["id"].as_u64().unwrap();
+        app.select_tool("selection");
+        app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let (from, to) = (xf.to_screen(Point::new(130.0, 115.0)), xf.to_screen(Point::new(170.0, 135.0)));
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
+        for _ in 0..2 {
+            app_step(&mut app, &ctx, vec![]);
+        }
+        let none = egui::Modifiers::NONE;
+        let mut steps = vec![vec![primary(from, true, none)]];
+        steps.extend((1..=8).map(|i| vec![egui::Event::PointerMoved(from.lerp(to, i as f32 / 8.0))]));
+        steps.push(vec![primary(to, false, none)]);
+        steps.extend([vec![], vec![], vec![]]);
+        let mut rebuilt = vec![];
+        for events in steps {
+            let before = app.menus.rebuilds;
+            app_step(&mut app, &ctx, events);
+            rebuilt.push(app.menus.rebuilds - before);
+        }
+        (app, rebuilt)
+    };
+    let (app, rebuilt) = (0..20)
+        .find_map(|_| {
+            let before = catalogs();
+            let out = run();
+            (catalogs() == before).then_some(out)
+        })
+        .unwrap_or_else(|| panic!("tests running alongside kept changing the font and plug-in catalogs"));
+    assert_eq!(drawn_paths(&app), vec![Rect::new(140.0, 120.0, 200.0, 150.0)], "the drag moves the rectangle");
+    assert_eq!(rebuilt, [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0], "rebuilds in each frame: press, 8 moves, release, 3 idle");
 }
 
 /// #6369: only the selection box remains over the temporary halftone, and the original

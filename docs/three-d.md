@@ -597,7 +597,8 @@ These rules are VectorCraft's own:
   0.0284 and 0.0118.
 - Export 3D Object writes the material's roughness and metallic factors into glTF (`roughnessFactor`,
   `metallicFactor`) and USD (`inputs:roughness`, and `inputs:metallic` when it is not 0). OBJ has no such factors.
-- Without Shading (`shade` false) the material has no effect.
+- Without Shading (`shade` false) the material has no effect. In Wireframe mode the material does not change the
+  drawn edges, and Export 3D Object still writes its factors.
 
 ## Graphics
 
