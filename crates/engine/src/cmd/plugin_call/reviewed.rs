@@ -6,6 +6,8 @@
 pub(super) const ALLOWED: &[&str] = &[
     "addon.arrange.grid",
     "addon.arrange.groupOverlapping",
+    "addon.arrange.groupRows",
+    "addon.arrange.markBounds",
     "addon.arrange.match",
     "addon.arrange.offset",
     "addon.arrange.randomizeOpacity",
@@ -30,6 +32,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.color.fillToStroke",
     "addon.color.filter",
     "addon.color.nearestSwatch",
+    "addon.color.randomFill",
     "addon.color.select",
     "addon.color.strokeToFill",
     "addon.color.swatchLegend",

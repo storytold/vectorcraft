@@ -36,6 +36,7 @@ impl Serialize for Node {
             e.wrap.is_none(),
             e.graph.is_none(),
             e.series_index.is_none(),
+            is_default(&e.graph_design_art),
             is_default(&e.type_outlines),
             is_default(&e.pixelated),
             e.shaper.is_none(),
@@ -86,6 +87,7 @@ impl Serialize for Node {
         field!("wrap", &e.wrap);
         field!("graph", &e.graph);
         field!("series_index", &e.series_index);
+        field!("graph_design_art", &e.graph_design_art);
         field!("type_outlines", &e.type_outlines);
         field!("pixelated", &e.pixelated);
         field!("shaper", &e.shaper);
@@ -219,6 +221,8 @@ pub(super) struct NodeWire {
     graph: Option<Box<crate::graph::GraphSpec>>,
     #[serde(default)]
     series_index: Option<u32>,
+    #[serde(default)]
+    graph_design_art: bool,
     #[serde(default)]
     type_outlines: bool,
     #[serde(default)]
@@ -480,6 +484,7 @@ impl From<NodeWire> for Node {
             wrap: w.wrap,
             graph: w.graph,
             series_index: w.series_index,
+            graph_design_art: w.graph_design_art,
             type_outlines: w.type_outlines,
             pixelated: w.pixelated,
             shaper: w.shaper,

@@ -603,6 +603,49 @@ fn shape_builder_offers_the_gaps_closed_shapes_enclose() {
     assert!(shape_builder(&s, false).regions.iter().all(|r| !r.sources.is_empty()));
 }
 
+/// `n` horizontal and `n` vertical lines across one square, every one crossing every other.
+fn line_grid(n: usize) -> Vec<Shape> {
+    let at = |k: usize| 10.0 + k as f64 * 980.0 / n as f64;
+    let across = (0..n).map(|k| line((0.0, at(k)), (1000.0, at(k)), k as u64));
+    let down = (0..n).map(|k| line((at(k), 0.0), (at(k), 1000.0), (n + k) as u64));
+    across.chain(down).collect()
+}
+
+/// `n` horizontal and `n` vertical bars across one square, every one crossing every other.
+fn bar_grid(n: usize) -> Vec<Shape> {
+    let at = |k: usize| 10.0 + k as f64 * 980.0 / n as f64;
+    let across = (0..n).map(|k| rect(0.0, at(k), 1000.0, at(k) + 1.0, k as u64));
+    let down = (0..n).map(|k| rect(at(k), 0.0, at(k) + 1.0, 1000.0, (n + k) as u64));
+    across.chain(down).collect()
+}
+
+#[test]
+fn a_map_past_its_edge_cap_is_not_built() {
+    // 20 lines each way: each line is cut into 21 pieces, 840 in all.
+    let s = line_grid(20);
+    assert!(map::map_within(&s, false, DEFAULT_PRECISION, 1000).is_some());
+    assert!(map::map_within(&s, false, DEFAULT_PRECISION, 500).is_none());
+    let bars = bar_grid(20);
+    assert!(crate::pathfinder::regions_capped(&bars, DEFAULT_PRECISION, 100_000).is_some_and(|r| r.len() > 400));
+    assert!(crate::pathfinder::regions_capped(&bars, DEFAULT_PRECISION, 1000).is_none());
+}
+
+#[test]
+fn shape_builder_builds_no_regions_past_its_edge_cap() {
+    // 300 lines each way cross 90,000 times with 600 segments: the sweep cuts them into about
+    // 180,000 pieces, past the cap, and nothing is built from them.
+    let s = line_grid(300);
+    let started = work_done();
+    let BuilderArrangement { regions, lines, edges, lines_under } = shape_builder(&s, true);
+    assert!(regions.is_empty() && lines.is_empty() && edges.is_empty() && lines_under.is_empty(), "{} regions", regions.len());
+    assert_eq!(work_done() - started, 0, "no face or edge was looked up");
+    // Bars, closed paths only, each edge crossing 300 others: their filled areas are not built
+    // either.
+    assert!(shape_builder(&bar_grid(150), true).regions.is_empty());
+    // Under the cap, the same grid is built.
+    assert_eq!(shape_builder(&line_grid(20), false).regions.len(), 19 * 19);
+}
+
 #[test]
 fn shape_builder_stays_quick_up_to_its_cap() {
     // A wavy ring of nearly the most segments the map takes, crossed by a few lines.

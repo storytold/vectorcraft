@@ -1343,10 +1343,11 @@ fn transform_copies_of_images_stop_at_the_reach_limit() {
 fn pucker_bloat_moves_anchors_in_opposite_directions() {
     let bloat = run("distort.puckerBloat", json!({"amount": 50}), &square());
     let a = bloat.subpaths[0].anchors[0].p;
-    assert!(a.x > 0.0 && a.y > 0.0, "bloat pulls corners in: {a:?}");
+    // Half the amount of the way to the centre (50, 50): 25% of 50 pt.
+    assert!((a.x - 12.5).abs() < 1e-9 && (a.y - 12.5).abs() < 1e-9, "bloat pulls corners in: {a:?}");
     let pucker = run("distort.puckerBloat", json!({"amount": -50}), &square());
     let a = pucker.subpaths[0].anchors[0].p;
-    assert!(a.x < 0.0 && a.y < 0.0, "pucker pushes corners out: {a:?}");
+    assert!((a.x + 12.5).abs() < 1e-9 && (a.y + 12.5).abs() < 1e-9, "pucker pushes corners out: {a:?}");
     assert_eq!(run("distort.puckerBloat", json!({"amount": 0}), &square()), square());
 }
 
