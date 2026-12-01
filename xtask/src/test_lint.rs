@@ -81,7 +81,7 @@
 //! changed. Hits on unchanged lines are counted but do not fail it. `--all` lists every hit in the
 //! workspace by crate and rule, and does not fail.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
@@ -272,20 +272,43 @@ fn gate_changed(gates: Option<&Gates>, changed: &BTreeMap<String, Option<BTreeSe
         .any(|(parent, lines)| changed.get(parent).is_some_and(|c| c.as_ref().is_none_or(|set| lines.iter().any(|l| set.contains(l)))))
 }
 
+/// Whether a change touches the declarations that gate the module file `path` now
+/// ([`gate_changed`]), or any file that declared it at the base: an edit there can remove a way for
+/// its tests to run, and the base lines may no longer match.
+fn route_gate_changed(
+    path: &str,
+    gates: Option<&Gates>,
+    base_gates: Option<&Gates>,
+    base_overrides: &Overrides,
+    changed: &BTreeMap<String, Option<BTreeSet<usize>>>,
+) -> bool {
+    gate_changed(gates, changed)
+        || base_gates.is_some_and(|g| g.sources.iter().any(|(parent, _)| changed.contains_key(parent)))
+        || base_overrides.get(path).is_some_and(|routes| routes.iter().any(|(parent, _)| changed.contains_key(parent)))
+}
+
 /// A source file read from the work tree, or `None` when it is missing or larger than [`MAX_FILE`].
 fn read_small(root: &Path, path: &str) -> Option<String> {
     let full = root.join(path);
     (std::fs::metadata(&full).ok()?.len() <= MAX_FILE).then(|| std::fs::read_to_string(full).ok()).flatten()
 }
 
+/// Cache successful and missing reads for one source tree.
+fn cached_read(read: impl Fn(&str) -> Option<String>) -> impl Fn(&str) -> Option<String> {
+    let cache = RefCell::new(HashMap::<String, Option<String>>::new());
+    move |path| cache.borrow_mut().entry(path.to_owned()).or_insert_with(|| read(path)).clone()
+}
+
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let opts = Options::parse(args)?;
+    let read_work = cached_read(|p| read_small(root, p));
     let repo = crate::repo_files(root)?;
     let ci_env = ci_env(root, &repo)?;
     let files: Vec<String> = repo.into_iter().filter(|p| is_scanned(p)).collect();
     if opts.all {
         let sources = read_all(root, &files)?;
-        let module_cfgs = module_cfgs(&files, &|p| read_small(root, p));
+        let overrides = path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
+        let module_cfgs = module_cfgs(&files, &read_work, &overrides);
         let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs };
         let hits: Vec<Hit> = sources.iter().flat_map(|(p, s)| lint_file(p, s, &ctx)).collect();
         print!("{}", report(&hits, sources.len()));
@@ -297,31 +320,27 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain([TESTKIT.to_owned()]).collect();
     let helper_files: Vec<String> = files.iter().filter(|p| crates.contains(&crate_of(p))).cloned().collect();
     let present: Vec<String> = changed.keys().filter(|p| root.join(p).is_file()).cloned().collect();
-    // Files under the module of a changed file: a `cfg` added to their `mod` declaration can turn
-    // their tests off without a change to them.
-    let module_dirs: Vec<String> = present
-        .iter()
-        .map(|p| {
-            let (dir, file) = p.rsplit_once('/').unwrap_or(("", p));
-            if ["mod.rs", "lib.rs", "main.rs"].contains(&file) { format!("{dir}/") } else { format!("{}/", p.trim_end_matches(".rs")) }
-        })
-        .collect();
-    let below: Vec<String> =
-        files.iter().filter(|p| !changed.contains_key(*p) && module_dirs.iter().any(|d| p.starts_with(d.as_str()))).cloned().collect();
+    // Files that load a module through `#[path]`, found with `git grep` (untracked files included)
+    // instead of reading the tree.
+    let overrides = discover_path_overrides(root, None, &read_work);
+    let read_base = cached_read(|p| git(root, &["show", &format!("{base}:{p}")]).ok().filter(|s| s.len() as u64 <= MAX_FILE));
+    let base_overrides = discover_path_overrides(root, Some(&base), &read_base);
+    // Files a changed file loads, directly or through other modules: a `cfg` added to their `mod`
+    // declaration can turn their tests off without a change to them.
+    let below: Vec<String> = descendants(&present, &files, &overrides, &base_overrides).into_iter().filter(|p| !changed.contains_key(p)).collect();
     let gated: Vec<String> = present.iter().chain(&below).cloned().collect();
-    let gates = module_gates(&gated, &|p| read_small(root, p));
+    let gates = module_gates(&gated, &read_work, &overrides);
     let module_cfgs = gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
     let ctx = Ctx { helpers: asserting_helpers(&read_all(root, &helper_files)?), ci_env, module_cfgs };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test only when the test ran in CI before it.
-    let read_base = |p: &str| git(root, &["show", &format!("{base}:{p}")]).ok().filter(|s| s.len() as u64 <= MAX_FILE);
-    let base_cfgs = module_gates(&gated, &read_base).into_iter().map(|(p, g)| (p, g.preds)).collect();
+    let base_gates = module_gates(&gated, &read_base, &base_overrides);
+    let base_cfgs = base_gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
     let base_ctx = Ctx { helpers: ctx.helpers.clone(), ci_env: ctx.ci_env.clone(), module_cfgs: base_cfgs };
-    let newly_off =
-        |path: &str, src: &str, hit: &Hit| !lint_file(path, src, &base_ctx).iter().any(|h| h.rule == Rule::NeverRun && h.test == hit.test);
+    let newly_off = |path: &str, src: &str, hit: &Hit| !already_off(&lint_file(path, src, &base_ctx), hit);
     let (mut counted, mut older) = (vec![], 0usize);
     for (path, src) in read_all(root, &present)? {
-        let parent_changed = gate_changed(gates.get(&path), &changed);
+        let parent_changed = route_gate_changed(&path, gates.get(&path), base_gates.get(&path), &base_overrides, &changed);
         for hit in lint_file(&path, &src, &ctx) {
             if touches(&hit, changed.get(&path).and_then(Option::as_ref))
                 || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit))
@@ -332,11 +351,48 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             }
         }
     }
-    for path in below.iter().filter(|p| gate_changed(gates.get(*p), &changed)) {
-        let Some(src) = read_small(root, path) else { continue };
+    for path in below.iter().filter(|p| route_gate_changed(p, gates.get(*p), base_gates.get(*p), &base_overrides, &changed)) {
+        let Some(src) = read_work(path) else { continue };
         counted.extend(lint_file(path, &src, &ctx).into_iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)));
     }
     finish(&counted, older, present.len(), &base)
+}
+
+/// Whether `base`, the hits of the same source under the base's gates, has a `never-run` hit for the
+/// test of `hit`. Tests of one name in different inline modules are told apart by their line.
+fn already_off(base: &[Hit], hit: &Hit) -> bool {
+    base.iter().any(|h| h.rule == Rule::NeverRun && h.test == hit.test && h.line == hit.line)
+}
+
+/// The directory holding the modules that the file `p` declares by name: its own directory for
+/// `mod.rs`, `lib.rs` and `main.rs`, and the directory named after it otherwise.
+fn module_dir(p: &str) -> String {
+    let (dir, file) = p.rsplit_once('/').unwrap_or(("", p));
+    if ["mod.rs", "lib.rs", "main.rs"].contains(&file) { format!("{dir}/") } else { format!("{}/", p.trim_end_matches(".rs")) }
+}
+
+/// The files of `files` that the files `start` load, directly or through modules in between: the
+/// files under their module directories and the files their current or base `#[path]` declarations load.
+fn descendants(start: &[String], files: &[String], overrides: &Overrides, base_overrides: &Overrides) -> Vec<String> {
+    let mut seen: BTreeSet<String> = start.iter().cloned().collect();
+    let mut frontier: Vec<String> = start.to_vec();
+    let mut out = vec![];
+    while !frontier.is_empty() {
+        let dirs: Vec<String> = frontier.iter().map(|p| module_dir(p)).collect();
+        let next: Vec<String> = files
+            .iter()
+            .filter(|p| !seen.contains(*p))
+            .filter(|p| {
+                dirs.iter().any(|d| p.starts_with(d.as_str()))
+                    || overrides.get(*p).into_iter().chain(base_overrides.get(*p)).flatten().any(|(parent, _)| frontier.contains(parent))
+            })
+            .cloned()
+            .collect();
+        seen.extend(next.iter().cloned());
+        out.extend(next.iter().cloned());
+        frontier = next;
+    }
+    out
 }
 
 /// The command line: `--all`, `--base <rev>`.
@@ -3365,6 +3421,8 @@ fn cfg_value(p: &str, t: &Target) -> Option<bool> {
         }
     }
     if let Some(arg) = p.strip_prefix("not(").and_then(|a| a.strip_suffix(')')) {
+        let arg = arg.trim();
+        let arg = arg.strip_suffix(',').unwrap_or(arg).trim_end();
         return cfg_value(arg, t).map(|v| !v);
     }
     // An ordinary or raw string value: `"linux"`, `r"linux"`, `r#"linux"#`.
@@ -3455,8 +3513,8 @@ fn pred_text(src: &[u8]) -> String {
 }
 
 /// The predicates of the `cfg` attributes ([`cfg_attrs`]) whose item holds `pos`, each with the
-/// offset of its attribute. `m` is the masked text of `src`.
-fn cfgs_over(m: &[u8], src: &[u8], pos: usize) -> Vec<(String, usize)> {
+/// offsets where its attribute starts and ends. `m` is the masked text of `src`.
+fn cfgs_over(m: &[u8], src: &[u8], pos: usize) -> Vec<(String, usize, usize)> {
     let mut out = vec![];
     for CfgAttr { pred, at, end, inner } in cfg_attrs(m, src, 0, m.len()) {
         let span = if inner {
@@ -3472,7 +3530,7 @@ fn cfgs_over(m: &[u8], src: &[u8], pos: usize) -> Vec<(String, usize)> {
             }
         };
         if span.0 <= pos && pos <= span.1 {
-            out.push((pred, at));
+            out.push((pred, at, end));
         }
     }
     out
@@ -3480,10 +3538,12 @@ fn cfgs_over(m: &[u8], src: &[u8], pos: usize) -> Vec<(String, usize)> {
 
 /// The module name a file declares and the files that may declare it with `mod <name>;`, or `None`
 /// for a crate root (`lib.rs`, `main.rs`, `build.rs`, a file directly in `tests`, `benches` or
-/// `examples`).
+/// `examples` beside a crate's `src`, or a file directly in `src/bin`). A `tests` directory under
+/// `src` holds modules, not test targets.
 fn module_parent(path: &str) -> Option<(&str, Vec<String>)> {
     let (dir, file) = path.rsplit_once('/')?;
-    let root_dir = ["/tests", "/benches", "/examples"].iter().any(|d| dir.ends_with(d));
+    let outside_src = |d: &str| dir.strip_suffix(d).is_some_and(|crate_dir| !crate_dir.split('/').any(|s| s == "src"));
+    let root_dir = ["/tests", "/benches", "/examples"].iter().any(|d| outside_src(d)) || dir.ends_with("/src/bin");
     if ["lib.rs", "main.rs", "build.rs"].contains(&file) || (root_dir && file != "mod.rs") {
         return None;
     }
@@ -3511,6 +3571,10 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded) -> Option<(Vec<String>,
     let lines = Lines::new(src);
     let (dir, file) = parent.rsplit_once('/').unwrap_or(("", parent));
     let mod_rs = ["mod.rs", "lib.rs", "main.rs"].contains(&file);
+    let mut default_dir = if mod_rs { dir.to_owned() } else { join_path(dir, file.strip_suffix(".rs").unwrap_or(file)) };
+    for seg in want.chain {
+        default_dir = join_path(&default_dir, seg);
+    }
     let (mut each, mut at_lines) = (vec![], vec![]);
     for at in words(&m, b"mod", 0, m.len()) {
         let start = skip_ws(&m, at + 3);
@@ -3520,19 +3584,11 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded) -> Option<(Vec<String>,
         }
         let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
         let loads = match path_attr(&m, src.as_bytes(), item, at) {
-            Some(rel) => {
-                // A `#[path]` outside inline modules is relative to the file's directory; inside them,
-                // to the inline modules' directory under the file's module.
-                let mut base = dir.to_owned();
-                if !want.chain.is_empty() && !mod_rs {
-                    base = join_path(&base, file.strip_suffix(".rs").unwrap_or(file));
-                }
-                for seg in want.chain {
-                    base = join_path(&base, seg);
-                }
-                join_path(&base, &rel) == want.path
+            Some(rel) => override_path(dir, file, mod_rs, want.chain, &rel) == want.path,
+            None => {
+                &m[start..end] == want.name.as_bytes()
+                    && [format!("{}.rs", want.name), format!("{}/mod.rs", want.name)].iter().any(|rel| join_path(&default_dir, rel) == want.path)
             }
-            None => &m[start..end] == want.name.as_bytes(),
         };
         if !loads {
             continue;
@@ -3540,11 +3596,12 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded) -> Option<(Vec<String>,
         // Inner attributes cover the file, and [`cfgs_over`] reads them.
         let attrs: Vec<CfgAttr> = cfg_attrs(&m, src.as_bytes(), item, at).into_iter().filter(|a| !a.inner).collect();
         at_lines.push(lines.of(at));
-        at_lines.extend(attrs.iter().map(|a| lines.of(a.at)));
+        // Every line of a multiline attribute counts: an edit inside its predicate changes it.
+        at_lines.extend(attrs.iter().flat_map(|a| lines.of(a.at)..=lines.of(a.end)));
         let mut preds: Vec<String> = attrs.into_iter().map(|a| a.pred).collect();
-        for (p, a) in cfgs_over(&m, src.as_bytes(), at) {
+        for (p, a, e) in cfgs_over(&m, src.as_bytes(), at) {
             preds.push(p);
-            at_lines.push(lines.of(a));
+            at_lines.extend(lines.of(a)..=lines.of(e));
         }
         each.push(preds);
     }
@@ -3554,6 +3611,90 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded) -> Option<(Vec<String>,
         _ => vec![format!("any({})", each.iter().map(|p| format!("all({})", p.join(","))).collect::<Vec<_>>().join(","))],
     };
     Some((preds, at_lines))
+}
+
+/// The file a `#[path = "<rel>"]` declaration in the file `dir/file` loads. Outside inline modules
+/// `rel` is relative to the file's directory; inside them (`chain`, outermost first), to the inline
+/// modules' directory under the file's module.
+fn override_path(dir: &str, file: &str, mod_rs: bool, chain: &[String], rel: &str) -> String {
+    let mut base = dir.to_owned();
+    if !chain.is_empty() && !mod_rs {
+        base = join_path(&base, file.strip_suffix(".rs").unwrap_or(file));
+    }
+    for seg in chain {
+        base = join_path(&base, seg);
+    }
+    join_path(&base, rel)
+}
+
+/// The files that `#[path]` declarations in `src`, the file `parent`, load, each with the inline
+/// modules its declaration sits in.
+fn path_children(src: &str, parent: &str) -> Vec<(String, Vec<String>)> {
+    let m = mask(src);
+    let (dir, file) = parent.rsplit_once('/').unwrap_or(("", parent));
+    let mod_rs = ["mod.rs", "lib.rs", "main.rs"].contains(&file);
+    let mut out = vec![];
+    for at in words(&m, b"mod", 0, m.len()) {
+        let start = skip_ws(&m, at + 3);
+        let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
+        if end == start || m.get(skip_ws(&m, end)) != Some(&b';') {
+            continue;
+        }
+        let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+        if let Some(rel) = path_attr(&m, src.as_bytes(), item, at) {
+            let chain = inline_mods(&m, at);
+            out.push((override_path(dir, file, mod_rs, &chain, &rel), chain));
+        }
+    }
+    out
+}
+
+/// The files that load a module file through `#[path]`, keyed by the file they load: a sibling such
+/// as `graphics.rs` loading `tests_graphics.rs` is not among the files [`module_parent`] names.
+type Overrides = HashMap<String, Vec<(String, Vec<String>)>>;
+
+/// Find the files carrying `#[path]` in the work tree or at `base`, then read that tree's sources.
+fn discover_path_overrides(root: &Path, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Overrides {
+    let with_path = match base {
+        Some(base) => git(root, &["grep", "-l", "-w", "path", base, "--", "*.rs"]),
+        None => git(root, &["grep", "--untracked", "-l", "-w", "path", "--", "*.rs"]),
+    }
+    .unwrap_or_default();
+    listed_path_overrides(&with_path, base, read)
+}
+
+/// Read paths from `git grep -l`, removing the revision prefix for a base-tree listing.
+fn listed_path_overrides(list: &str, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Overrides {
+    let prefix = base.map(|b| format!("{b}:"));
+    let sources: Vec<(String, String)> = list
+        .lines()
+        .filter_map(|p| match &prefix {
+            Some(prefix) => p.strip_prefix(prefix),
+            None => Some(p),
+        })
+        .filter(|p| is_scanned(p))
+        .filter_map(|p| read(p).map(|s| (p.to_owned(), s)))
+        .collect();
+    path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str())))
+}
+
+/// [`Overrides`] for the files `sources`, as `(path, source)` pairs.
+fn path_overrides<'a>(sources: impl IntoIterator<Item = (&'a str, &'a str)>) -> Overrides {
+    let mut out: Overrides = HashMap::new();
+    for (parent, src) in sources {
+        if !src.contains("path") {
+            continue;
+        }
+        for (child, chain) in path_children(src, parent) {
+            // One entry per parent and inline modules: [`declared_cfgs`] joins the declarations of
+            // one file in one module.
+            let routes = out.entry(child).or_default();
+            if !routes.iter().any(|(p, c)| p == parent && *c == chain) {
+                routes.push((parent.to_owned(), chain));
+            }
+        }
+    }
+    out
 }
 
 /// The string value of a `#[path = "…"]` attribute in `m[from..to]`.
@@ -3604,8 +3745,8 @@ fn inline_mods(m: &[u8], at: usize) -> Vec<String> {
 
 /// For each of `paths`, the `cfg` predicates on the `mod` declarations of its module and the
 /// modules above it, read through `read`.
-fn module_cfgs(paths: &[String], read: &dyn Fn(&str) -> Option<String>) -> HashMap<String, Vec<String>> {
-    module_gates(paths, read).into_iter().map(|(p, g)| (p, g.preds)).collect()
+fn module_cfgs(paths: &[String], read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) -> HashMap<String, Vec<String>> {
+    module_gates(paths, read, overrides).into_iter().map(|(p, g)| (p, g.preds)).collect()
 }
 
 /// The `cfg` predicates a module file inherits ([`module_cfgs`]) and, for each file that declares
@@ -3617,62 +3758,85 @@ struct Gates {
 }
 
 /// [`Gates`] for each of `paths` that inherits a predicate. A file is looked up in the files that
-/// may declare its module and, when none does, in the files above them through inline modules
-/// (`mod platform { mod child; }` loads `platform/child.rs`).
-fn module_gates(paths: &[String], read: &dyn Fn(&str) -> Option<String>) -> HashMap<String, Gates> {
-    let mut out = HashMap::new();
-    for path in paths {
-        let (mut gates, mut at) = (Gates::default(), path.clone());
-        'up: for _ in 0..16 {
-            let Some((name, mut candidates)) = module_parent(&at) else { break };
-            let name = name.to_owned();
-            let file = at.rsplit_once('/').map_or(at.as_str(), |(_, f)| f);
-            let Some(mut module_dir) = (if file == "mod.rs" {
-                at.rsplit_once('/').and_then(|(d, _)| d.rsplit_once('/')).map(|(p, _)| p.to_owned())
-            } else {
-                at.rsplit_once('/').map(|(d, _)| d.to_owned())
-            }) else {
-                break;
-            };
-            let mut chain: Vec<String> = vec![];
-            for _ in 0..4 {
-                let want = Loaded { path: &at, name: &name, chain: &chain };
-                // Every file that loads the module is another way in (a library and a binary root
-                // can both load it): its tests are off only when every one of them leaves them out.
-                let found: Vec<_> =
-                    candidates.iter().filter_map(|c| read(c).and_then(|s| declared_cfgs(&s, c, &want)).map(|f| (c.clone(), f))).collect();
-                if let Some(parent) = found.first().map(|(p, _)| p.clone()) {
-                    if let [(_, (preds, _))] = found.as_slice() {
-                        gates.preds.extend(preds.iter().cloned());
-                    } else {
-                        let each: Vec<String> = found.iter().map(|(_, (p, _))| format!("all({})", p.join(","))).collect();
-                        gates.preds.push(format!("any({})", each.join(",")));
-                    }
-                    gates.sources.extend(found.into_iter().map(|(p, (_, lines))| (p, lines)));
-                    at = parent;
-                    continue 'up;
-                }
-                let Some((up, seg)) = module_dir.rsplit_once('/').map(|(u, s)| (u.to_owned(), s.to_owned())) else { break 'up };
-                let Some((_, next)) = module_parent(&format!("{module_dir}.rs")) else { break 'up };
-                chain.insert(0, seg);
-                candidates = next;
-                module_dir = up;
-            }
-            break;
-        }
-        if !gates.preds.is_empty() {
-            out.insert(path.clone(), gates);
-        }
+/// may declare its module and in the files above them through inline modules
+/// (`mod platform { mod child; }` loads `platform/child.rs`), and in the files of `overrides` that
+/// load it through `#[path]`.
+fn module_gates(paths: &[String], read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) -> HashMap<String, Gates> {
+    let read = cached_read(read);
+    paths
+        .iter()
+        .filter_map(|path| {
+            let gates = module_gate(path, &read, overrides, 0);
+            (!gates.preds.is_empty()).then(|| (path.clone(), gates))
+        })
+        .collect()
+}
+
+/// Resolve each route's ancestors before joining routes, with a bound for cyclic module paths.
+fn module_gate(at: &str, read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides, depth: usize) -> Gates {
+    let mut gates = Gates::default();
+    if depth >= 16 {
+        return gates;
     }
-    out
+    let by_path = overrides.get(at).map_or(&[][..], Vec::as_slice);
+    // A crate root runs independently of any module declarations that also load it.
+    let Some((name, mut candidates)) = module_parent(at) else { return gates };
+    let name = name.to_owned();
+    let file = at.rsplit_once('/').map_or(at, |(_, f)| f);
+    let Some(mut module_dir) = (if file == "mod.rs" {
+        at.rsplit_once('/').and_then(|(d, _)| d.rsplit_once('/')).map(|(p, _)| p.to_owned())
+    } else {
+        at.rsplit_once('/').map(|(d, _)| d.to_owned())
+    }) else {
+        return gates;
+    };
+    let mut chain: Vec<String> = vec![];
+    let mut found = vec![];
+    for _ in 0..4 {
+        let want = Loaded { path: at, name: &name, chain: &chain };
+        // Every file that loads the module is another way in (a library and a binary root
+        // can both load it): its tests are off only when every one of them leaves them out.
+        found.extend(candidates.iter().filter_map(|c| read(c).and_then(|s| declared_cfgs(&s, c, &want)).map(|f| (c.clone(), f))));
+        if chain.is_empty() {
+            for (c, inline) in by_path {
+                // A candidate was read with no inline modules; another route through the
+                // same file still counts.
+                if inline.is_empty() && candidates.contains(c) {
+                    continue;
+                }
+                let want = Loaded { path: at, name: &name, chain: inline };
+                found.extend(read(c).and_then(|s| declared_cfgs(&s, c, &want)).map(|f| (c.clone(), f)));
+            }
+        }
+        let Some((up, seg)) = module_dir.rsplit_once('/').map(|(u, s)| (u.to_owned(), s.to_owned())) else { break };
+        let Some((_, next)) = module_parent(&format!("{module_dir}.rs")) else { break };
+        chain.insert(0, seg);
+        candidates = next;
+        module_dir = up;
+    }
+    let mut each = vec![];
+    for (parent, (mut preds, lines)) in found {
+        let ancestors = module_gate(&parent, read, overrides, depth + 1);
+        preds.extend(ancestors.preds);
+        gates.sources.push((parent, lines));
+        gates.sources.extend(ancestors.sources);
+        each.push(preds);
+    }
+    gates.preds = match each.len() {
+        0 => vec![],
+        1 => each.pop().unwrap_or_default(),
+        _ => vec![format!("any({})", each.iter().map(|p| format!("all({})", p.join(","))).collect::<Vec<_>>().join(","))],
+    };
+    gates
 }
 
 /// A test that a `cfg` compiles out on every target CI runs tests on.
 fn never_run(v: &View, ctx: &Ctx) -> Option<Hit> {
     let local = cfgs_over(&v.file.m, v.file.src, v.t.fn_at);
-    // A change to an attribute that turns the test off counts as a change to the test.
-    let attr_lines: Vec<usize> = local.iter().map(|&(_, at)| v.file.lines.of(at)).collect();
-    let mut preds: Vec<String> = local.into_iter().map(|(p, _)| p).collect();
+    // A change to an attribute that turns the test off counts as a change to the test, on any line
+    // of a multiline attribute.
+    let attr_lines: Vec<usize> = local.iter().flat_map(|&(_, at, end)| v.file.lines.of(at)..=v.file.lines.of(end)).collect();
+    let mut preds: Vec<String> = local.into_iter().map(|(p, _, _)| p).collect();
     preds.extend(ctx.module_cfgs.get(v.file.path).into_iter().flatten().cloned());
     if preds.is_empty() {
         return None;
@@ -5367,6 +5531,18 @@ mod tests {
     }
 
     #[test]
+    fn never_run_accepts_trailing_commas_in_cfg_predicates() {
+        for pred in ["not(unix,)", "not( unix , )", "all(not(unix,),)", "any(not(unix,),)"] {
+            let src = format!("#[cfg({pred})]\n#[test]\nfn t() {{\n    assert_eq!(f(), 1);\n}}\n");
+            assert_eq!(only("never-run", &src), [(3, "never-run")], "{pred}");
+        }
+        for pred in ["all(unix,)", "any(unix,)"] {
+            let src = format!("#[cfg({pred})]\n#[test]\nfn t() {{\n    assert_eq!(f(), 1);\n}}\n");
+            assert_eq!(only("never-run", &src), [], "{pred}");
+        }
+    }
+
+    #[test]
     fn never_run_tests_are_compiled_out_on_every_ci_target() {
         let mac = "#[cfg(target_os = \"macos\")]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
         assert_eq!(only("never-run", mac), [(3, "never-run")]);
@@ -5392,6 +5568,27 @@ mod tests {
     }
 
     #[test]
+    fn module_gates_reads_each_candidate_once() {
+        let paths: Vec<String> = (0..32).map(|i| format!("crates/x/src/parent/child{i}.rs")).collect();
+        let parent = (0..32).map(|i| format!("mod child{i};\n")).collect::<String>();
+        let files = [("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\nmod parent;\n"), ("crates/x/src/parent.rs", parent.as_str())];
+        let reads = RefCell::new(HashMap::<String, usize>::new());
+        let read = |p: &str| {
+            *reads.borrow_mut().entry(p.to_owned()).or_default() += 1;
+            files.iter().find(|(path, _)| *path == p).map(|(_, s)| (*s).to_owned())
+        };
+        let gates = module_gates(&paths, &read, &Overrides::new());
+        assert_eq!(gates.len(), paths.len(), "every child inherits the parent gate");
+        let reads = reads.borrow();
+        assert_eq!(reads.get("crates/x/src/lib.rs"), Some(&1), "a shared ancestor");
+        assert_eq!(reads.get("crates/x/src/parent.rs"), Some(&1), "a shared parent");
+        assert_eq!(reads.get("crates/x/src/parent/mod.rs"), Some(&1), "a missing candidate");
+        for (path, count) in reads.iter() {
+            assert_eq!(*count, 1, "candidate {path}");
+        }
+    }
+
+    #[test]
     fn never_run_follows_the_cfg_of_the_mod_declaration() {
         let files: HashMap<&str, &str> = [
             ("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\nmod mac;\nmod plain;\n"),
@@ -5405,7 +5602,7 @@ mod tests {
             .into_iter()
             .map(String::from)
             .collect();
-        let cfgs = module_cfgs(&paths, &read);
+        let cfgs = module_cfgs(&paths, &read, &Overrides::new());
         assert_eq!(cfgs.get("crates/x/src/mac.rs").map(Vec::as_slice), Some(&["target_os=\"macos\"".to_owned()][..]));
         assert!(cfgs.contains_key("crates/x/src/mac/inner.rs"), "inherited through mac.rs");
         assert!(!cfgs.contains_key("crates/x/src/plain.rs") && !cfgs.contains_key("crates/x/tests/it.rs"));
@@ -5461,13 +5658,299 @@ mod tests {
         let files: HashMap<&str, &str> =
             [("crates/x/src/lib.rs", "mod plain;\n#[cfg(target_os = \"macos\")]\nmod child;\n"), ("crates/x/src/child.rs", "")].into_iter().collect();
         let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
-        let gates = module_gates(&["crates/x/src/child.rs".to_owned()], &read);
+        let gates = module_gates(&["crates/x/src/child.rs".to_owned()], &read, &Overrides::new());
         let lib = |lines: &[usize]| -> BTreeMap<String, Option<BTreeSet<usize>>> {
             [("crates/x/src/lib.rs".to_owned(), Some(lines.iter().copied().collect()))].into_iter().collect()
         };
         assert!(gate_changed(gates.get("crates/x/src/child.rs"), &lib(&[2])), "the cfg line");
         assert!(gate_changed(gates.get("crates/x/src/child.rs"), &lib(&[3])), "the declaration line");
         assert!(!gate_changed(gates.get("crates/x/src/child.rs"), &lib(&[1])), "another declaration");
+        let multiline: HashMap<&str, &str> = [
+            ("crates/x/src/lib.rs", "#[cfg(all(\n    unix,\n    target_os = \"macos\",\n))]\nmod child;\nmod plain;\n"),
+            ("crates/x/src/child.rs", ""),
+        ]
+        .into_iter()
+        .collect();
+        let read = |p: &str| multiline.get(p).map(|s| (*s).to_owned());
+        let gates = module_gates(&["crates/x/src/child.rs".to_owned()], &read, &Overrides::new());
+        assert!(gate_changed(gates.get("crates/x/src/child.rs"), &lib(&[3])), "a line inside a multiline predicate");
+        assert!(!gate_changed(gates.get("crates/x/src/child.rs"), &lib(&[6])), "another declaration");
+        let enclosing: HashMap<&str, &str> = [
+            ("crates/x/src/lib.rs", "#[cfg(all(\n    unix,\n    target_os = \"macos\",\n))]\nmod platform {\n    mod child;\n}\nmod plain;\n"),
+            ("crates/x/src/platform/child.rs", ""),
+        ]
+        .into_iter()
+        .collect();
+        let read = |p: &str| enclosing.get(p).map(|s| (*s).to_owned());
+        let gates = module_gates(&["crates/x/src/platform/child.rs".to_owned()], &read, &Overrides::new());
+        assert!(gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[3])), "a line inside the inline module's predicate");
+        assert!(!gate_changed(gates.get("crates/x/src/platform/child.rs"), &lib(&[8])), "a declaration outside the inline module");
+    }
+
+    #[test]
+    fn never_run_follows_a_path_override_in_a_sibling_file() {
+        let files: HashMap<&str, &str> = [
+            ("crates/x/src/lib.rs", "mod solids;\n"),
+            ("crates/x/src/solids/mod.rs", "mod graphics;\n"),
+            ("crates/x/src/solids/graphics.rs", "#[cfg(target_os = \"macos\")]\n#[path = \"tests_graphics.rs\"]\nmod tests;\n"),
+            ("crates/x/src/solids/tests_graphics.rs", ""),
+        ]
+        .into_iter()
+        .collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let overrides = path_overrides(files.iter().map(|(p, s)| (*p, *s)));
+        let child = "crates/x/src/solids/tests_graphics.rs".to_owned();
+        let gates = module_gates(std::slice::from_ref(&child), &read, &overrides);
+        assert_eq!(gates.get(&child).map(|g| g.preds.clone()), Some(vec!["target_os=\"macos\"".to_owned()]));
+        let changed: BTreeMap<String, Option<BTreeSet<usize>>> =
+            [("crates/x/src/solids/graphics.rs".to_owned(), Some([1].into_iter().collect()))].into_iter().collect();
+        assert!(gate_changed(gates.get(&child), &changed), "a cfg added to the sibling's declaration");
+    }
+
+    #[test]
+    fn never_run_keeps_crate_roots_independent_of_path_overrides() {
+        for child in [
+            "crates/x/tests/shared.rs",
+            "crates/x/src/lib.rs",
+            "crates/x/src/main.rs",
+            "crates/x/src/bin/tool.rs",
+            "crates/x/examples/demo.rs",
+            "crates/x/benches/speed.rs",
+            "crates/x/build.rs",
+        ] {
+            let declaration = format!("#[cfg(target_os = \"macos\")]\n#[path = \"{}\"]\nmod shared;\n", child.strip_prefix("crates/x/").unwrap());
+            let files = [("crates/x/other.rs", declaration.as_str())];
+            let read = |p: &str| files.iter().find(|(path, _)| *path == p).map(|(_, s)| (*s).to_owned());
+            let overrides = path_overrides(files);
+            let ctx = Ctx { module_cfgs: module_cfgs(&[child.to_owned()], &read, &overrides), ..ctx() };
+            let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+            assert_eq!(hits_in(child, test, &ctx), [], "the crate root runs independently: {child}");
+            let gated = format!("#[cfg(target_os = \"macos\")]\n{test}");
+            assert_eq!(hits_in(child, &gated, &ctx), [(3, "never-run")], "the root's own cfg still applies: {child}");
+        }
+    }
+
+    #[test]
+    fn a_namesake_already_off_does_not_hide_a_newly_off_test() {
+        let src = "#[cfg(target_os = \"macos\")]\nmod a {\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\nmod b {\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\n";
+        let path = "crates/x/src/child.rs";
+        let base = lint_file(path, src, &ctx());
+        let now =
+            lint_file(path, src, &Ctx { module_cfgs: [(path.to_owned(), vec!["target_os=\"macos\"".to_owned()])].into_iter().collect(), ..ctx() });
+        let off: Vec<usize> = now.iter().filter(|h| h.rule == Rule::NeverRun && !already_off(&base, h)).map(|h| h.line).collect();
+        assert_eq!(off.len(), 1, "only the test in `b` is newly off: {off:?}");
+    }
+
+    #[test]
+    fn never_run_follows_a_tests_module_directory_under_src() {
+        let files: HashMap<&str, &str> =
+            [("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\nmod tests;\n"), ("crates/x/src/tests.rs", "mod fonts;\n")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let child = "crates/x/src/tests/fonts.rs".to_owned();
+        let ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&child), &read, &Overrides::new()), ..ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits_in(&child, test, &ctx), [(2, "never-run")], "src/tests holds modules, not test targets");
+        assert_eq!(module_parent("crates/x/tests/fonts.rs"), None, "a test target beside src");
+    }
+
+    #[test]
+    fn path_override_discovery_accepts_attribute_whitespace_in_both_trees() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("test-lint-path-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(root.join("crates/x/src")).unwrap();
+        git(&root, &["init", "--quiet"]).unwrap();
+        let files = [
+            ("crates/x/src/a.rs", "#[cfg(target_os = \"macos\")]\n#[ path = \"shared.rs\"]\nmod s;\n"),
+            ("crates/x/src/b.rs", "#[cfg(target_os = \"macos\")]\n#[\npath = \"shared.rs\"]\nmod s;\n"),
+            ("crates/x/src/decoy.rs", "// path is not a module attribute\nmod other;\n"),
+        ];
+        for (path, src) in files {
+            std::fs::write(root.join(path), src).unwrap();
+        }
+        git(&root, &["add", "."]).unwrap();
+        let base = git(&root, &["write-tree"]).unwrap();
+        for revision in [None, Some(base.as_str())] {
+            let read = |p: &str| match revision {
+                Some(base) => git(&root, &["show", &format!("{base}:{p}")]).ok(),
+                None => read_small(&root, p),
+            };
+            let overrides = discover_path_overrides(&root, revision, &read);
+            let child = "crates/x/src/shared.rs";
+            let parents: BTreeSet<&str> = overrides.get(child).into_iter().flatten().map(|(p, _)| p.as_str()).collect();
+            assert_eq!(parents, [files[0].0, files[1].0].into_iter().collect(), "both whitespace forms: {revision:?}");
+            let ctx = Ctx { module_cfgs: module_cfgs(&[child.to_owned()], &read, &overrides), ..ctx() };
+            let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+            assert_eq!(hits_in(child, test, &ctx), [(2, "never-run")], "the discovered gates apply: {revision:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn never_run_joins_inline_and_override_routes() {
+        for (lib, child) in [
+            ("mod platform { mod child; }\nmod a;\n", "crates/x/src/platform/child.rs"),
+            ("mod platform { mod nested { mod child; } }\nmod a;\n", "crates/x/src/platform/nested/child.rs"),
+        ] {
+            let a = format!("#[cfg(target_os = \"macos\")]\n#[path = \"{}\"]\nmod other;\n", child.strip_prefix("crates/x/src/").unwrap_or(child));
+            let files = [("crates/x/src/lib.rs", lib), ("crates/x/src/a.rs", a.as_str())];
+            let read = |p: &str| files.iter().find(|(path, _)| *path == p).map(|(_, s)| (*s).to_owned());
+            let overrides = path_overrides(files);
+            let gates = module_gates(&[child.to_owned()], &read, &overrides);
+            let ctx = Ctx { module_cfgs: gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect(), ..ctx() };
+            let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+            assert_eq!(hits_in(child, test, &ctx), [], "the ungated inline route runs it");
+            for parent in ["crates/x/src/lib.rs", "crates/x/src/a.rs"] {
+                let changed = [(parent.to_owned(), Some([1].into_iter().collect()))].into_iter().collect();
+                assert!(gate_changed(gates.get(child), &changed), "both routes contribute their source lines: {parent}");
+            }
+        }
+    }
+
+    #[test]
+    fn never_run_keeps_default_and_override_files_separate() {
+        let files = [
+            ("crates/x/src/lib.rs", "mod a;\n"),
+            ("crates/x/src/a.rs", "mod shared;\n#[cfg(target_os = \"macos\")]\n#[path = \"shared.rs\"]\nmod other;\n"),
+        ];
+        let read = |p: &str| files.iter().find(|(path, _)| *path == p).map(|(_, s)| (*s).to_owned());
+        let overrides = path_overrides(files);
+        let paths = ["crates/x/src/shared.rs".to_owned(), "crates/x/src/a/shared.rs".to_owned()];
+        let gates = module_gates(&paths, &read, &overrides);
+        let ctx = Ctx { module_cfgs: gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect(), ..ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits_in(&paths[0], test, &ctx), [(2, "never-run")], "only the macOS override loads this file");
+        assert_eq!(hits_in(&paths[1], test, &ctx), [], "the default declaration loads the file under a/");
+        let changed = [("crates/x/src/a.rs".to_owned(), Some([1].into_iter().collect()))].into_iter().collect();
+        assert!(!gate_changed(gates.get(&paths[0]), &changed), "the default declaration belongs to the other file");
+    }
+
+    #[test]
+    fn never_run_resolves_every_routes_ancestors() {
+        for (a, b, child) in [
+            ("#[path = \"shared.rs\"]\nmod s;\n", "#[path = \"shared.rs\"]\nmod s;\n", "crates/x/src/shared.rs"),
+            ("mod shared;\n", "#[path = \"a/shared.rs\"]\nmod s;\n", "crates/x/src/a/shared.rs"),
+        ] {
+            for target in ["linux", "macos"] {
+                let lib = format!("#[cfg(target_os = \"macos\")]\nmod a;\n#[cfg(target_os = \"{target}\")]\nmod b;\n");
+                let files = [("crates/x/src/lib.rs", lib.as_str()), ("crates/x/src/a.rs", a), ("crates/x/src/b.rs", b)];
+                let read = |p: &str| files.iter().find(|(path, _)| *path == p).map(|(_, s)| (*s).to_owned());
+                let overrides = path_overrides(files);
+                let gates = module_gates(&[child.to_owned()], &read, &overrides);
+                let ctx = Ctx { module_cfgs: gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect(), ..ctx() };
+                let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+                let expected = if target == "linux" { vec![] } else { vec![(2, "never-run")] };
+                assert_eq!(hits_in(child, test, &ctx), expected, "the second route's ancestors decide whether Linux runs it");
+                for (parent, line) in [
+                    ("crates/x/src/a.rs", if a.starts_with("#[path") { 2 } else { 1 }),
+                    ("crates/x/src/b.rs", 2),
+                    ("crates/x/src/lib.rs", 2),
+                    ("crates/x/src/lib.rs", 4),
+                ] {
+                    let changed = [(parent.to_owned(), Some([line].into_iter().collect()))].into_iter().collect();
+                    assert!(gate_changed(gates.get(child), &changed), "every route and its ancestors: {parent}:{line}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn removed_module_routes_count_only_newly_off_tests() {
+        let a = "crates/x/src/a.rs";
+        let child = "crates/x/src/shared.rs";
+        let declaration = "#[path = \"shared.rs\"]\nmod s;\n";
+        let mac = "#[cfg(target_os = \"macos\")]\n#[path = \"shared.rs\"]\nmod s;\n";
+        let work_files = [("crates/x/src/lib.rs", "mod a;\nmod b;\n"), (a, ""), ("crates/x/src/b.rs", mac)];
+        let read_work = |p: &str| work_files.iter().find(|(path, _)| *path == p).map(|(_, s)| (*s).to_owned());
+        let overrides = path_overrides(work_files);
+        let paths = [child.to_owned()];
+        let gates = module_gates(&paths, &read_work, &overrides);
+        let work_ctx = Ctx { module_cfgs: module_cfgs(&paths, &read_work, &overrides), ..ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        let hit = lint_file(child, test, &work_ctx).into_iter().find(|h| h.rule == Rule::NeverRun).unwrap();
+        for (before, ran) in [(declaration, true), (mac, false)] {
+            let base_files = [("crates/x/src/lib.rs", work_files[0].1), (a, before), ("crates/x/src/b.rs", mac)];
+            let read_base = |p: &str| base_files.iter().find(|(path, _)| *path == p).map(|(_, s)| (*s).to_owned());
+            let base_overrides = path_overrides(base_files);
+            let base_gates = module_gates(&paths, &read_base, &base_overrides);
+            let base_ctx = Ctx { module_cfgs: module_cfgs(&paths, &read_base, &base_overrides), ..ctx() };
+            let files = work_files.iter().map(|(p, _)| (*p).to_owned()).chain(paths.iter().cloned()).collect::<Vec<_>>();
+            assert!(
+                descendants(&[a.to_owned()], &files, &overrides, &base_overrides).contains(&child.to_owned()),
+                "the removed route still reaches the shared tests"
+            );
+            for lines in [Some(BTreeSet::new()), Some([20].into_iter().collect()), None] {
+                let changed = [(a.to_owned(), lines)].into_iter().collect();
+                assert!(!gate_changed(gates.get(child), &changed), "the surviving route was not edited");
+                let parent_changed = route_gate_changed(child, gates.get(child), base_gates.get(child), &base_overrides, &changed);
+                assert!(parent_changed, "deletions and shifted lines still change a base route");
+                assert_eq!(parent_changed && !already_off(&lint_file(child, test, &base_ctx), &hit), ran);
+                assert!(
+                    route_gate_changed(child, gates.get(child), None, &base_overrides, &changed),
+                    "a base route parent counts even without inherited predicates"
+                );
+            }
+            let changed = [("crates/x/src/lib.rs".to_owned(), Some([20].into_iter().collect()))].into_iter().collect();
+            assert!(
+                route_gate_changed(child, gates.get(child), base_gates.get(child), &base_overrides, &changed),
+                "an edited base ancestor counts even when its old line numbers do not match"
+            );
+        }
+    }
+
+    #[test]
+    fn base_path_overrides_follow_declarations_before_a_move() {
+        let a = "crates/x/src/a.rs";
+        let b = "crates/x/src/b.rs";
+        let child = "crates/x/src/shared.rs";
+        let lib = "#[cfg(target_os = \"macos\")]\nmod a;\n#[cfg(target_os = \"macos\")]\nmod b;\n";
+        let declaration = "#[path = \"shared.rs\"]\nmod s;\n";
+        let base_files = [("crates/x/src/lib.rs", lib), (a, declaration), (b, "")];
+        let work_files = [("crates/x/src/lib.rs", lib), (a, ""), (b, declaration)];
+        let read_base = |p: &str| base_files.iter().find(|(path, _)| *path == p).map(|(_, s)| (*s).to_owned());
+        let read_work = |p: &str| work_files.iter().find(|(path, _)| *path == p).map(|(_, s)| (*s).to_owned());
+        let base_overrides = listed_path_overrides(&format!("before:{a}\n"), Some("before"), &read_base);
+        let work_overrides = listed_path_overrides(&format!("{b}\n"), None, &read_work);
+        let paths = [child.to_owned()];
+        let base_ctx = Ctx { module_cfgs: module_cfgs(&paths, &read_base, &base_overrides), ..ctx() };
+        let work_ctx = Ctx { module_cfgs: module_cfgs(&paths, &read_work, &work_overrides), ..ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits_in(child, test, &work_ctx), [(2, "never-run")]);
+        assert_eq!(hits_in(child, test, &base_ctx), [(2, "never-run")], "the test was already off before the equally gated declaration moved");
+    }
+
+    #[test]
+    fn never_run_joins_two_inline_routes_from_one_file() {
+        let a = "#[cfg(target_os = \"macos\")]\nmod m {\n    #[path = \"../shared.rs\"]\n    mod s;\n}\nmod n {\n    #[path = \"../shared.rs\"]\n    mod s;\n}\n";
+        let files: HashMap<&str, &str> = [("crates/x/src/lib.rs", "mod a;\n"), ("crates/x/src/a.rs", a)].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let overrides = path_overrides(files.iter().map(|(p, s)| (*p, *s)));
+        let shared = "crates/x/src/a/shared.rs".to_owned();
+        let ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&shared), &read, &overrides), ..ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits_in(&shared, test, &ctx), [], "the ungated route through `n` runs it");
+    }
+
+    #[test]
+    fn a_changed_file_reaches_the_files_its_path_loaded_modules_load() {
+        let files: Vec<String> = ["src/solids/graphics.rs", "src/solids/map_art.rs", "src/solids/tests_map_art.rs", "src/solids/other.rs"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let overrides = path_overrides([
+            ("src/solids/graphics.rs", "#[path = \"map_art.rs\"]\nmod art;\n"),
+            ("src/solids/map_art.rs", "#[path = \"tests_map_art.rs\"]\nmod tests;\n"),
+        ]);
+        let found = descendants(&["src/solids/graphics.rs".to_owned()], &files, &overrides, &Overrides::new());
+        assert_eq!(found, ["src/solids/map_art.rs", "src/solids/tests_map_art.rs"], "through map_art.rs, and not other.rs");
+    }
+
+    #[test]
+    fn never_run_counts_every_line_of_a_multiline_test_gate() {
+        let src =
+            "#[cfg(all(\n    unix,\n    target_os = \"macos\",\n))]\nmod mac {\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\n";
+        let found = lint_file("crates/x/src/tests.rs", src, &ctx());
+        let hit = found.iter().find(|h| h.rule == Rule::NeverRun).unwrap();
+        assert!(touches(hit, Some(&[3].into_iter().collect())), "an edit inside the predicate");
     }
 
     #[test]
@@ -5558,7 +6041,7 @@ mod tests {
         .into_iter()
         .collect();
         let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
-        let ctx = Ctx { module_cfgs: module_cfgs(&["crates/x/src/shared.rs".to_owned()], &read), ..ctx() };
+        let ctx = Ctx { module_cfgs: module_cfgs(&["crates/x/src/shared.rs".to_owned()], &read, &Overrides::new()), ..ctx() };
         let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
         assert_eq!(hits_in("crates/x/src/shared.rs", test, &ctx), []);
     }
