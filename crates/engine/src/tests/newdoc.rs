@@ -173,6 +173,79 @@ fn ppi_overprint_preview_and_bad_params() {
     }
 }
 
+/// Artboard counts, columns and rows are whole numbers in range: a fraction or a count outside
+/// 1 to 1000 is an error, not rounded or clamped to one.
+#[test]
+fn counts_that_are_not_whole_or_out_of_range_are_errors() {
+    for p in [
+        json!({"artboards": 2.4}),
+        json!({"artboards": 0}),
+        json!({"artboards": -0.5}),
+        json!({"artboards": 1001}),
+        json!({"artboardLayout": {"columns": 2.4}}),
+        json!({"artboardLayout": {"columns": 1001}}),
+        json!({"artboardLayout": {"layout": "gridByColumn", "rows": 2.4}}),
+        json!({"artboardLayout": {"layout": "gridByColumn", "rows": 0.6}}),
+        json!({"artboardLayout": {"layout": "gridByColumn", "rows": 1000.4}}),
+    ] {
+        let mut s = Session::new();
+        assert!(s.execute("file.new", &p).is_err(), "{p}");
+        assert!(s.active().is_none(), "{p}: no document on an error");
+    }
+    let s = new_doc(json!({"artboards": 6.0, "artboardLayout": {"layout": "gridByColumn", "rows": 2.0}}));
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 6, "a whole number written 6.0 is a count");
+}
+
+#[test]
+fn replaying_a_journal_rounds_an_older_artboard_count() {
+    let mut recorded = new_doc(json!({"artboards": 2}));
+    recorded.journal.last_mut().unwrap().1["artboards"] = json!(2.4);
+    let mut s = Session::new();
+    for (id, p) in &recorded.journal {
+        s.replay(id, p).unwrap();
+    }
+    assert_eq!(boards(&s), boards(&recorded));
+    assert_eq!(boards(&s).len(), 2);
+    assert!(s.execute("file.new", &json!({"artboards": 2.4})).is_err());
+}
+
+#[test]
+fn replayed_counts_keep_their_rounding_and_range_rules() {
+    for (key, value, expected) in [
+        ("artboards", 0.0, 1),
+        ("artboards", 1001.0, 1000),
+        ("columns", 2.4, 2),
+        ("columns", 1001.0, 1000),
+        ("rows", 2.4, 2),
+        ("rows", 0.6, 1),
+        ("rows", 1000.4, 1000),
+    ] {
+        let mut p = json!({"width": 10, "height": 10, "artboards": 4,
+            "artboardLayout": {"layout": "gridByColumn", "spacing": 0}});
+        if key == "artboards" {
+            p[key] = json!(value);
+        } else {
+            p["artboardLayout"][key] = json!(value);
+        }
+        let mut s = Session::new();
+        s.replay("file.new", &p).unwrap();
+        assert!(s.execute("file.new", &p).is_err(), "{p}");
+        if key == "artboards" {
+            p[key] = json!(expected);
+        } else {
+            p["artboardLayout"][key] = json!(expected);
+        }
+        assert_eq!(boards(&s), boards(&new_doc(p)));
+    }
+    for layout in [json!({"columns": 0.6}), json!({"rows": 0.4}), json!({"rows": 1000.6})] {
+        let mut p = json!({"artboardLayout": layout});
+        p["artboardLayout"]["layout"] = json!("gridByColumn");
+        let mut s = Session::new();
+        assert!(s.replay("file.new", &p).is_err(), "{p}");
+        assert!(s.active().is_none(), "{p}");
+    }
+}
+
 #[test]
 fn categories_list_generated_presets_with_neutral_names() {
     let mut s = Session::new();
