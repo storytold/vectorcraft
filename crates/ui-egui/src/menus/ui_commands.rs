@@ -1980,13 +1980,19 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.print",
         "Print…",
         "Cmd+P",
-        "{} open the Print dialog (dialog `print`: the print.setup settings, preset (setting it loads that print preset; Save Preset… saves them as one), printer, toFile; Print keeps the settings with the document and prints, Done (discard: true) only keeps them); with params {preset? (a print preset's name: its settings instead of the document's), settings? (over the document's or the preset's), printer? (print.printers name; \"\" the default), toFile?, path?, format?: pdf|postscript, level?, flattenerPreset? (as engine file.print)} print without it: the print-ready PDF (engine file.print) goes to the printer → {pages, printer, printed: true, warnings}; with toFile, a path or no printing here (no print service) it is saved as a PDF at path (else a picked file, the web downloads it) → {path, pages, printed: false, warnings}; a PostScript file (format postscript, or a .ps path) is always saved that way",
+        "{} open the Print dialog (dialog `print`: the print.setup settings, preset (setting it loads that print preset; Save Preset… saves them as one), printer, toFile; Print keeps the settings with the document and prints, Done (discard: true) only keeps them); with params {preset? (a print preset's name: its settings instead of the document's), settings? (over the document's or the preset's), printer? (print.printers name; \"\" the default), toFile?, path?, format?: pdf|postscript, level?, flattenerPreset? (as engine file.print), printerOptions?: {InputSlot: \"Tray2\", …} (the printer driver's options, over the settings' printerOptions; print.printerOptions lists them)} print without it: the print-ready PDF (engine file.print) goes to the printer with the driver options the printer offers (a choice it doesn't have is refused, naming its choices; an option it doesn't offer is left out and listed in ignoredPrinterOptions) → {pages, printer, printed: true, printerOptions? (the options sent), ignoredPrinterOptions?, warnings}; with toFile, a path or no printing here (no print service) it is saved as a PDF at path (else a picked file, the web downloads it) → {path, pages, printed: false, warnings}; a PostScript file (format postscript, or a .ps path) is always saved that way",
     ),
     (
         "print.printers",
         "Printers",
         "",
         "{} → {printers: [{name, default}] (the system's printers), service (printing is available; else Print saves a PDF), setup (print.printerSetup can open the printer settings)}",
+    ),
+    (
+        "print.printerOptions",
+        "Printer Options",
+        "",
+        "{printer? (print.printers name; default: the system's default printer)} → {printer, options: [{key (InputSlot), label (Paper tray), group, choices: [{choice (Tray2), label (Tray 2)}], default (the printer's current choice)}]}: the printer driver's own job options (macOS and Linux: the printer's PPD and its saved defaults; none on Windows and the web), which the print settings' printerOptions choose",
     ),
     ("print.printerSetup", "Printer Setup…", "", "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop)"),
     (

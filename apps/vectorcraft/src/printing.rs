@@ -1,7 +1,7 @@
 //! Desktop printer transport. VectorCraft composes every page and copy before submission;
 //! craft-print owns discovery and spooling.
 use std::process::Command;
-use vectorcraft_ui_egui::print::{PrintJob, PrintService, Printer};
+use vectorcraft_ui_egui::print::{PrintJob, PrintService, Printer, PrinterOption};
 
 mod direct_pdf;
 
@@ -16,6 +16,10 @@ impl PrintService for SystemPrint {
     }
     fn shared_print(&self) -> Option<vectorcraft_ui_egui::print::SharedPrintFn> {
         Some(std::sync::Arc::new(|job| SystemPrint.print(job)))
+    }
+    fn printer_options(&mut self, printer: &str) -> Vec<PrinterOption> {
+        // CUPS (macOS, Linux): the printer's PPD with the queue's defaults; none on Windows.
+        craft::print::printer_options(printer)
     }
     fn turns_landscape(&self) -> bool {
         // macOS's `lp` doesn't turn a landscape page to the paper: it cuts it off on upright
@@ -50,8 +54,11 @@ mod system {
         }
         // Copies, layout, marks and colour management are already in the PDF. Preserve its
         // physical sheet size and the queue's duplex default without printing copies twice.
-        let settings = craft::print::Job { printer: job.printer.map(str::to_string), title: job.title.into(), ..Default::default() };
-        craft::print::submit(job.pdf, &settings).map_err(|e| e.to_string())
+        craft::print::submit(job.pdf, &settings(job)).map_err(|e| e.to_string())
+    }
+    /// The spooler's job for `job`: its printer, title and driver options (the paper tray…).
+    pub(crate) fn settings(job: &PrintJob) -> craft::print::Job {
+        craft::print::Job { printer: job.printer.map(str::to_string), title: job.title.into(), options: job.options.to_vec(), ..Default::default() }
     }
     #[cfg(windows)]
     pub(crate) fn setup_command(printer: Option<&str>, default_printer: Option<&str>) -> Command {
@@ -127,6 +134,23 @@ mod tests {
         assert_eq!(cmd.get_program(), "explorer");
         let args: Vec<&OsStr> = cmd.get_args().collect();
         assert_eq!(args, ["ms-settings:printers"]);
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::system::settings;
+    use vectorcraft_ui_egui::print::PrintJob;
+
+    /// The driver options chosen in the Print dialog reach the spooler's command line.
+    #[test]
+    fn the_chosen_driver_options_go_to_the_spooler() {
+        let options = [("InputSlot".to_string(), "Tray2".to_string()), ("MediaType".to_string(), "Glossy".to_string())];
+        let job = PrintJob { printer: Some("Office"), title: "Poster", pdf: b"%PDF", direct_pdf: false, options: &options };
+        let args = craft::print::lp_args(&settings(&job));
+        for wanted in ["InputSlot=Tray2", "MediaType=Glossy"] {
+            assert!(args.windows(2).any(|w| w[0] == "-o" && w[1] == wanted), "{wanted} in {args:?}");
+        }
     }
 }
 
