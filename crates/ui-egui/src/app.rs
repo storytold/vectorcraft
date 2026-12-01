@@ -67,7 +67,7 @@ impl VectorcraftApp {
     /// once, gives Data Recovery the host's store and makes a view for each open document.
     pub fn new(mut session: Session, mut services: Services) -> Self {
         // Every entry point (desktop, web, tests) makes the app before its first pass.
-        craft::ui::primitives::register_app_icons(&super::icons::APP_ICONS);
+        super::icons::register();
         craft::ui::primitives::register_app_icons(&super::cursors::CURSOR_ICONS);
         // The font menus and the first file opened need the installed fonts: catalog them now.
         vectorcraft_text::FontDb::global().scan_in_background();

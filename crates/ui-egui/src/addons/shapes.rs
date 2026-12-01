@@ -709,7 +709,7 @@ mod cancel_tests {
 #[cfg(test)]
 mod tests {
     use craft::behavior::IconId;
-    use craft::ui::primitives::{has_icon, register_app_icons};
+    use craft::ui::primitives::has_icon;
 
     use super::icon_for_shape;
 
@@ -717,7 +717,7 @@ mod tests {
     /// would show the placeholder instead of the toolbar's icon.
     #[test]
     fn every_shape_button_shows_its_tools_icon() {
-        register_app_icons(&crate::icons::APP_ICONS);
+        crate::icons::register();
         for id in ["box3d", "rectangle", "ellipse", "polygon", "star", "spiral"] {
             let tool = vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool"));
             assert_eq!(icon_for_shape(id), crate::icons::tool_icon(tool.icon), "{id}");

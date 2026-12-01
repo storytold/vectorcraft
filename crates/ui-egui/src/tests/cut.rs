@@ -11,7 +11,7 @@ fn the_cut_tools_have_their_own_icons_and_toolbar_slot() {
         let info = vectorcraft_tools::tool_info(tool).unwrap();
         assert_eq!(icons::tool_icon(info.icon), icon);
         // The app registers its icons at start; a test run alone in its process must too.
-        craft::ui::primitives::register_app_icons(&icons::APP_ICONS);
+        icons::register();
         assert!(craft::ui::primitives::has_icon(&IconId::new(icon)), "{icon}");
         assert!(crate::toolbar::BASIC.iter().flat_map(|(_, slots)| slots.iter()).any(|s| s.contains(&tool) && s.contains(&"knife")));
     }
