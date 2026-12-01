@@ -364,6 +364,8 @@ struct Feed {
     swatches: Vec<(String, Color)>,
     /// The entry of `swatches` the target's colour comes from.
     selected_swatch: Option<usize>,
+    /// Picking the displayed swatch changes at least one edited paint.
+    displayed_swatch_changes_paints: bool,
     /// `swatches` as the palette draws them, in the same order.
     tiles: Vec<(Label, Srgba)>,
     shown: ColorPanelShown,
@@ -573,9 +575,11 @@ fn swatches(ui: &mut Ui, feed: &Feed, filed: &mut Filed) {
     // the same colour, such as a spot ink an unlinked stop has the colour of, is not.
     let shown =
         SwatchPalette::new("Swatches", Bind::given(feed.current), &feed.tiles).selected_swatch(feed.selected_swatch).select_by_color(false).show(ui);
-    // A click on a swatch other than the one shown as the target's, also one of the colour the target already has. A
-    // click on the one shown changes nothing.
-    if let Some(swatch) = shown.picked_swatch.filter(|i| Some(*i) != feed.selected_swatch).and_then(|i| feed.swatches.get(i)) {
+    // A click on the displayed swatch applies only when an edited paint differs at this stop or point.
+    // Other swatches apply even when they have the same color.
+    if let Some(swatch) =
+        shown.picked_swatch.filter(|i| feed.displayed_swatch_changes_paints || Some(*i) != feed.selected_swatch).and_then(|i| feed.swatches.get(i))
+    {
         filed.swatch = Some(swatch.clone());
     }
 }
@@ -650,6 +654,18 @@ fn refresh(app: &VectorcraftApp, ctx: &egui::Context, id: DialogId, target: &Tar
         tiles: swatches.iter().map(|(name, c)| (Label::from(name.clone()), Srgba::from(c32(c)))).collect(),
         swatches,
         selected_swatch,
+        displayed_swatch_changes_paints: app.session.gradient_edit_paints(!app.session.fill_active).map_or(true, |paints| {
+            !paints.all_paints_match(|paint| {
+                let Paint::Gradient(paint) = paint else { return false };
+                match target {
+                    Target::Stop(shown, i) => paint.gradient.stops.get(*i).is_some_and(|stop| {
+                        let shown = &shown.gradient.stops[*i];
+                        stop.swatch == shown.swatch && stop.tint == shown.tint && stop.color == shown.color
+                    }),
+                    Target::Point(_, shown, i) => shown_points(paint).points.get(*i).is_some_and(|point| point.color == shown.color),
+                }
+            })
+        }),
         shown,
     };
     let at = place(app, ctx, anchor);
@@ -1182,6 +1198,60 @@ mod tests {
         panel.click("Green ink");
         let stop = stops(&panel.app())[1].clone();
         assert_eq!((stop.swatch.as_deref(), stop.tint), (Some("Green ink"), 1.0));
+    }
+
+    #[test]
+    fn picking_the_displayed_swatch_recolors_every_selected_objects_stop() {
+        let mut app = app();
+        let first = app.session.active().unwrap().selection.objects[0];
+        let mut second_stops = stops(&app);
+        second_stops[1].set_color(Color::from_hex("#0000ff").unwrap(), None);
+        let second = app.run("shape.rectangle", json!({"x": 230, "y": 80, "width": 50, "height": 90})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"gradient": {"stops": vectorcraft_tools::params::stops_json(&second_stops)}})).unwrap();
+        app.run("swatch.new", json!({"name": "Stop green", "color": "#00ff00"})).unwrap();
+        app.run("select.set", json!({"ids": [first.0, second]})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let mut panel = swatches_view(app);
+        assert_eq!(shown_swatch(&mut panel).as_deref(), Some("Stop green"));
+        panel.click("Stop green");
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        for id in &st.selection.objects {
+            let Paint::Gradient(paint) = st.doc.node(*id).unwrap().appearance.paint_at(None, true).unwrap() else {
+                panic!("expected a gradient");
+            };
+            assert_eq!(paint.gradient.stops[1].color.to_hex(), "#00ff00");
+        }
+        assert_eq!(st.selection.objects.len(), 2);
+    }
+
+    #[test]
+    fn picking_the_displayed_swatch_keeps_every_selected_objects_gradient_swatch_link() {
+        let mut app = app();
+        let first = app.session.active().unwrap().selection.objects[0];
+        app.run("swatch.new", json!({"name": "Stop green", "color": stops(&app)[1].color.to_hex()})).unwrap();
+        let mut params = crate::panels::swatch_paint_params(&active_paint(&app));
+        params["name"] = json!("Linked gradient");
+        app.run("swatch.new", params).unwrap();
+        app.run("paint.setFill", json!({"swatch": "Linked gradient"})).unwrap();
+        let second = app.run("shape.rectangle", json!({"x": 230, "y": 80, "width": 50, "height": 90})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"swatch": "Linked gradient"})).unwrap();
+        app.run("select.set", json!({"ids": [first.0, second]})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let mut panel = swatches_view(app);
+        assert_eq!(shown_swatch(&mut panel).as_deref(), Some("Stop green"));
+        let undo = panel.app().session.active().unwrap().history.undo.len();
+        panel.click("Stop green");
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.selection.objects.len(), 2);
+        for id in &st.selection.objects {
+            let Paint::Gradient(paint) = st.doc.node(*id).unwrap().appearance.paint_at(None, true).unwrap() else {
+                panic!("expected a gradient");
+            };
+            assert_eq!(paint.swatch.as_deref(), Some("Linked gradient"));
+        }
+        assert_eq!(st.history.undo.len(), undo, "the displayed swatch changes no paint");
     }
 
     #[test]

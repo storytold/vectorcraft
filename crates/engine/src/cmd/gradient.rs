@@ -128,6 +128,13 @@ impl StopOwner {
 #[derive(PartialEq)]
 pub struct GradientEditPaints(Vec<EditedPaint>);
 
+impl GradientEditPaints {
+    /// Whether every edited paint, including every text run's paint, satisfies `matches`.
+    pub fn all_paints_match(&self, matches: impl FnMut(&Paint) -> bool) -> bool {
+        self.0.iter().flat_map(|target| &target.paints).all(matches)
+    }
+}
+
 #[derive(PartialEq)]
 struct EditedPaint {
     id: NodeId,
