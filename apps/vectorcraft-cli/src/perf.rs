@@ -654,8 +654,7 @@ mod tests {
         let held = rss_mb();
         drop(buffer);
         let (Some((held, _)), Some((now, peak))) = (held, rss_mb()) else {
-            eprintln!("no memory reading (Linux without `ps`): nothing to check");
-            return;
+            panic!("rss_mb gave no memory reading");
         };
         assert!(peak.is_some_and(|peak| peak > held - 16.0), "holding 64 MB: {held:.1} MB, after freeing it: {now:.1} MB, peak {peak:?}");
     }
