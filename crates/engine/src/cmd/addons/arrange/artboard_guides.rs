@@ -7,7 +7,7 @@ mod tests;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Anchor, PathData, Point, Rect, shapes};
+use vectorcraft_geom::{PathData, Point, Rect, shapes};
 
 use super::super::super::panelcmds::{artboard_at, listed_artboards};
 use super::super::super::{CommandSpec, bad, cmd, has_doc, switch_or};
@@ -57,11 +57,14 @@ fn holds_guide(d: &Document, layer: Option<NodeId>, rect: Rect) -> bool {
     let r = rect.abs();
     let corners = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
     layer.and_then(|id| d.node(id)).is_some_and(|n| {
-        let mut found = false;
-        n.walk(&mut |c| {
-            found |= matches!(&c.kind, NodeKind::Path { path: p, guide: true, .. } if traces(p, &corners));
-        });
-        found
+        n.try_walk(&mut |c| {
+            if matches!(&c.kind, NodeKind::Path { path: p, guide: true, .. } if traces(p, &corners)) {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        })
+        .is_break()
     })
 }
 
@@ -71,9 +74,9 @@ fn traces(path: &PathData, corners: &[Point; 4]) -> bool {
     if !sp.closed || sp.anchors.len() != 4 {
         return false;
     }
-    let anchors: Vec<&Anchor> = sp.anchors.iter().collect();
-    let [first, second, ..] = anchors[..] else { return false };
-    if anchors.iter().any(|a| a.h_in != a.p || a.h_out != a.p) {
+    let mut anchors = sp.anchors.iter();
+    let (Some(first), Some(second)) = (anchors.next(), anchors.next()) else { return false };
+    if sp.anchors.iter().any(|a| a.h_in != a.p || a.h_out != a.p) {
         return false;
     }
     let (Some(start), Some(next)) = (corners.iter().position(|&c| c == first.p), corners.iter().position(|&c| c == second.p)) else {
@@ -81,7 +84,7 @@ fn traces(path: &PathData, corners: &[Point; 4]) -> bool {
     };
     // 1 runs the way `corners` does, 3 the other way.
     let step = (next + 4 - start) % 4;
-    (step == 1 || step == 3) && anchors.iter().enumerate().all(|(k, a)| a.p == corners[(start + k * step) % 4])
+    (step == 1 || step == 3) && sp.anchors.iter().enumerate().all(|(k, a)| a.p == corners[(start + k * step) % 4])
 }
 
 fn artboard_guides(s: &mut Session, p: &Value) -> Result<Value> {
