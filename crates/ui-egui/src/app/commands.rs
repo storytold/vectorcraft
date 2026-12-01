@@ -129,11 +129,12 @@ impl VectorcraftApp {
     /// document without artboards they get neither.
     fn add_active_artboard(&self, id: &str, params: &mut Value) {
         let paste = matches!(id, "edit.pasteInPlace" | "edit.pasteInFront" | "edit.pasteInBack");
+        let clipboard_command = paste || matches!(id, "edit.copy" | "edit.cut");
         if (vectorcraft_engine::ON_ACTIVE_ARTBOARD.contains(&id) || id == "command.batch")
             && params.get("artboard").is_none()
             && !(paste && params.get("artboards").is_some())
             && self.view().is_some()
-            && let Some(n) = self.session.active().map(|d| d.doc.artboards.len()).filter(|n| *n > 0 || !paste)
+            && let Some(n) = self.session.active().map(|d| d.doc.artboards.len()).filter(|n| *n > 0 || !clipboard_command)
             && let Some(p) = params.as_object_mut()
         {
             let picked = panels::artboards::picked(self, n);

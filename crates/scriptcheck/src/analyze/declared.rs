@@ -1,6 +1,6 @@
 //! The names declared, read before the analysis.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::{Acc, Brackets, Lexer, LineBreaks, Read, Sig, T, catalog, for_in, goes_on_after, goes_on_with, is, member_mark, unquote, word};
 
@@ -14,9 +14,40 @@ const UNREAD_BINDINGS: &[&str] = &["with", "eval", "Function", catalog::DOLLAR_E
 /// The property a function reaches `Function` through.
 const CONSTRUCTOR: &str = "constructor";
 
+/// The statements whose parentheses the rest of the statement follows, so a line break after them
+/// does not end a loop's body without braces.
+const HEADS: &[&str] = &["if", "while", "for", "with", "switch"];
+
 /// The longest property name, in characters, that [`Declared::rebound`] keeps. A string literal in
 /// brackets that spells a longer one sets [`Declared::unsure`].
 const PROPERTY_CHARS: usize = 256;
+
+#[cfg(not(test))]
+type LoopSpans = Vec<(usize, usize)>;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct LoopSpans {
+    spans: Vec<(usize, usize)>,
+    reads: std::cell::Cell<usize>,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for LoopSpans {
+    type Target = Vec<(usize, usize)>;
+
+    fn deref(&self) -> &Self::Target {
+        self.reads.set(self.reads.get() + 1);
+        &self.spans
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for LoopSpans {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.spans
+    }
+}
 
 /// The names a file's function bodies and its global code declare, read before the analysis. A
 /// function's `var` statements and the function declarations directly in its body make the names
@@ -36,6 +67,16 @@ pub(crate) struct Declared<'s> {
     /// The property names a member assignment writes (`o.d = …`, `o['d'] = …`). The object may be
     /// the global object, so a variable of that name may get a value the analysis doesn't read.
     pub(super) rebound: HashSet<String>,
+    /// The variables assigned inside a loop, its parentheses included (`name = …`), each by the
+    /// offset of the `{` of the function body that declares it (`None`: the global code's), with the
+    /// outermost loops that assign it, entries of `loop_spans`.
+    pub(super) looped: HashMap<(Option<usize>, &'s str), Vec<usize>>,
+    /// For each outermost loop, the offsets in the text where it starts and ends (`usize::MAX`: at
+    /// the end of the text).
+    pub(super) loop_spans: LoopSpans,
+    /// `looped` or `loop_spans` ran out of room, or loops nest past [`crate::Limits::nesting`]: any
+    /// variable may be assigned in a loop.
+    pub(super) looped_full: bool,
     /// The file gives names values the analysis doesn't read in other ways ([`UNREAD_BINDINGS`] or
     /// a `constructor` property used, a property read, called or assigned whose name in brackets is
     /// not one string or number literal, which may be a variable's name on the global object
@@ -46,14 +87,23 @@ pub(crate) struct Declared<'s> {
     pub(super) unsure: bool,
 }
 
+#[cfg(test)]
+impl Declared<'_> {
+    pub(crate) fn loop_span_reads(&self) -> usize {
+        self.loop_spans.reads.get()
+    }
+}
+
 /// A function body [`Declarations`] is reading: the bracket depth inside it, its entry in
 /// [`Declared::bodies`], the names it declares so far, and the bracket depth of the `var` statement
-/// the body is in, which goes on when the body closes.
+/// the body is in, which goes on when the body closes, and the names assigned in a loop inside it
+/// so far, each with its loops ([`Declared::looped`]).
 struct Body<'s> {
     depth: usize,
     index: usize,
     names: HashSet<&'s str>,
     var_depth: Option<usize>,
+    looped: HashMap<&'s str, Vec<usize>>,
 }
 
 /// A `[` [`Declarations`] is reading: the bracket depth inside it, whether a property's name in
@@ -87,7 +137,44 @@ struct Declarations<'s, 'a, 'l> {
     untracked: Option<usize>,
     /// The `[` brackets being read, the innermost last, up to [`crate::Limits::nesting`].
     keys: Vec<Key>,
+    /// The loops being read, the innermost last, up to [`crate::Limits::nesting`].
+    loops: Vec<Loop>,
     out: Declared<'s>,
+}
+
+/// A loop [`Declarations`] is reading: the bracket depth of its keyword, how far it has been read,
+/// and, for a body without braces, whether the last `{` at that depth opened a block (not an object
+/// literal), whether an `if`, `while`, `for` or `with` at that depth waits for its `)`, and whether
+/// the last token was that `)`.
+struct Loop {
+    depth: usize,
+    stage: Stage,
+    block: bool,
+    head: bool,
+    after_head: bool,
+    /// The loop starts with `do` and has a trailing condition.
+    do_loop: bool,
+}
+
+/// How far a [`Loop`] has been read.
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    /// The parentheses after `for` or `while`.
+    Head,
+    /// The parentheses after the `while` of a `do` loop.
+    DoHead,
+    /// The `)` of a `do` loop's `while` was read: the loop ends with the `;` after it, or before the
+    /// next token.
+    DoEnd,
+    /// The body's first token is next.
+    Start,
+    /// A body in braces.
+    Block,
+    /// A body that is one statement without braces.
+    Statement,
+    /// The statement of a body without braces has reached its end: the loop ends at the next token,
+    /// unless it is `else`, `catch` or `finally`, which go on with the statement.
+    Tail,
 }
 
 /// What `src` declares ([`Declared`]), read in one pass over its tokens.
@@ -103,6 +190,7 @@ pub(crate) fn declarations<'s>(src: &'s str, acc: &mut Acc) -> Declared<'s> {
         bodies: vec![],
         untracked: None,
         keys: vec![],
+        loops: vec![],
         out: Declared::default(),
     };
     let mut breaks = LineBreaks::default();
@@ -113,7 +201,15 @@ pub(crate) fn declarations<'s>(src: &'s str, acc: &mut Acc) -> Declared<'s> {
             Read::Token(sig) => d.token(sig),
         }
     }
+    // A body the file does not close keeps its names assigned in a loop as well.
+    while let Some(body) = d.bodies.pop() {
+        d.settle_looped(body);
+    }
     let mut out = d.out;
+    for ids in out.looped.values_mut() {
+        ids.sort_unstable();
+        ids.dedup();
+    }
     out.unsure |= out.rebound.contains(catalog::FOLDER);
     acc.steps = acc.steps.saturating_add(lexer.steps);
     out
@@ -138,12 +234,22 @@ impl<'s> Declarations<'s, '_, '_> {
         if t.nl && self.var_depth == Some(self.depth()) && !goes_on_after(h0) && !goes_on_with(&t) {
             self.var_depth = None;
         }
+        self.loop_start(&t);
         if t.kind == T::Punct {
             self.bracket(&t);
         } else if t.kind == T::Ident {
             self.declaration(&t);
         }
         let depth = self.depth();
+        self.loop_end(&t, depth);
+        if t.is("=")
+            && !self.loops.is_empty()
+            && !member_mark(h1)
+            && !is(h1, "@")
+            && let Some(name) = h0.filter(|s| s.kind == T::Ident)
+        {
+            self.looped(name.text);
+        }
         if let Some(after_new) = self.assign.take() {
             if t.word("new") && !after_new {
                 self.assign = Some(true);
@@ -165,6 +271,209 @@ impl<'s> Declarations<'s, '_, '_> {
             self.function = Some(depth);
         }
         self.h = [Some(t), h0, h1];
+    }
+
+    /// `t`, a token before the brackets are followed past it: the body of the innermost loop starts
+    /// at it, and `for`, `while` and `do` start a loop. Past [`crate::Limits::nesting`] loops, any
+    /// variable may be assigned in one ([`Declared::looped_full`]).
+    fn loop_start(&mut self, t: &Sig<'s>) {
+        let [h0, h1, ..] = self.h;
+        let depth = self.depth();
+        while let Some(l) = self.loops.last_mut() {
+            let after_head = std::mem::take(&mut l.after_head);
+            match l.stage {
+                Stage::Start => {
+                    l.stage = if t.is("{") { Stage::Block } else { Stage::Statement };
+                    l.head = HEADS.iter().any(|w| t.word(w)) && !member_mark(h0);
+                    break;
+                }
+                // A line break ends a body of one statement where the tokens on either side of it
+                // don't go on with it, as in [`Analyzer::token`], and it does not follow the
+                // parentheses of an `if` or another statement that the body goes on with.
+                Stage::Statement
+                    if t.nl
+                        && depth == l.depth
+                        && !goes_on_after(h0)
+                        && !goes_on_with(t)
+                        && !after_head
+                        && !["else", "do", "catch", "finally"].iter().any(|w| word(h0, w) && !member_mark(h1)) =>
+                {
+                    l.stage = Stage::Tail;
+                }
+                Stage::Statement => {
+                    if depth == l.depth {
+                        if t.is("{") {
+                            l.block = t.stmt || after_head || word(h0, "else") || (word(h0, "finally") && !member_mark(h1));
+                        } else if HEADS.iter().any(|w| t.word(w)) && !member_mark(h0) {
+                            l.head = true;
+                        }
+                    }
+                    break;
+                }
+                Stage::Tail if l.do_loop && t.word("while") => {
+                    l.stage = Stage::DoHead;
+                    return;
+                }
+                Stage::Tail if t.word("else") => {
+                    l.stage = Stage::Statement;
+                    break;
+                }
+                // The `catch` and `finally` of a `try` statement that is the body go on with it.
+                Stage::Tail if t.word("catch") || t.word("finally") => {
+                    l.stage = Stage::Statement;
+                    l.head = t.word("catch");
+                    break;
+                }
+                Stage::DoEnd if t.is(";") && depth == l.depth => break,
+                Stage::Tail | Stage::DoEnd => {
+                    self.pop_loop(t.start);
+                    // A body of one statement that is this loop ends with it.
+                    if let Some(outer) = self.loops.last_mut()
+                        && outer.stage == Stage::Statement
+                        && outer.depth == depth
+                    {
+                        outer.stage = Stage::Tail;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let stage = if (t.word("for") || t.word("while")) && !member_mark(h0) {
+            Stage::Head
+        } else if t.word("do") && !member_mark(h0) {
+            Stage::Start
+        } else {
+            return;
+        };
+        if self.loops.len() >= self.acc.limits.nesting || (self.loops.is_empty() && !self.acc.room(self.out.loop_spans.len())) {
+            self.out.looped_full = true;
+        } else {
+            if self.loops.is_empty() {
+                self.out.loop_spans.push((t.start, usize::MAX));
+            }
+            self.loops.push(Loop { depth, stage, block: false, head: false, after_head: false, do_loop: t.word("do") });
+        }
+    }
+
+    /// Ends the innermost loop at offset `at`, which ends the outermost one in
+    /// [`Declared::loop_spans`].
+    fn pop_loop(&mut self, at: usize) {
+        self.loops.pop();
+        if self.loops.is_empty()
+            && let Some((_, end)) = self.out.loop_spans.last_mut()
+        {
+            *end = at;
+        }
+    }
+
+    /// `t`, after the brackets are followed past it to `depth`: the parentheses of a loop end at the
+    /// `)` back at its depth, and a body in braces at the `}` back at it. A body of one statement
+    /// reaches its end ([`Stage::Tail`]) at a `;` at the loop's depth, at a `}` there that closes a
+    /// block, or with a loop that is that statement. A bracket closing below a loop's depth ends it.
+    fn loop_end(&mut self, t: &Sig<'s>, depth: usize) {
+        let mut inner = false;
+        while let Some(l) = self.loops.last_mut() {
+            let ended = depth < l.depth
+                || match l.stage {
+                    Stage::Head => {
+                        if t.is(")") && depth == l.depth {
+                            l.stage = Stage::Start;
+                        }
+                        false
+                    }
+                    Stage::DoHead => {
+                        if t.is(")") && depth == l.depth {
+                            l.stage = Stage::DoEnd;
+                        }
+                        false
+                    }
+                    Stage::DoEnd => t.is(";") && depth == l.depth,
+                    Stage::Block => {
+                        if t.is("}") && depth == l.depth && l.do_loop {
+                            l.stage = Stage::Tail;
+                            false
+                        } else {
+                            t.is("}") && depth == l.depth
+                        }
+                    }
+                    Stage::Statement => {
+                        if depth == l.depth {
+                            if t.is(";") || (t.is("}") && l.block) || inner {
+                                l.stage = Stage::Tail;
+                            } else if t.is(")") && l.head {
+                                l.head = false;
+                                l.after_head = true;
+                            }
+                        }
+                        false
+                    }
+                    Stage::Start | Stage::Tail => false,
+                };
+            if !ended {
+                break;
+            }
+            self.pop_loop(t.start);
+            inner = true;
+        }
+    }
+
+    /// `name` is assigned in the loops being read: kept with the outermost one for the innermost
+    /// function body that declares it when that body closes ([`Self::settle_looped`]), or for the
+    /// global code.
+    fn looped(&mut self, name: &'s str) {
+        let id = self.out.loop_spans.len().saturating_sub(1);
+        match self.bodies.last_mut() {
+            Some(body) if body.looped.contains_key(name) || self.acc.room(body.looped.len()) => {
+                let ids = body.looped.entry(name).or_default();
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            Some(_) => self.out.looped_full = true,
+            None => self.keep_looped(None, name, vec![id]),
+        }
+    }
+
+    /// The names assigned in a loop inside `body`, which is closing: the body's own are kept for it,
+    /// and the others go to the body around it, or to the global code.
+    fn settle_looped(&mut self, body: Body<'s>) {
+        let start = self.out.bodies.get(body.index).map(|(at, _)| *at);
+        for (name, ids) in body.looped {
+            if body.names.contains(name) {
+                self.keep_looped(start, name, ids);
+            } else if let Some(outer) = self.bodies.last_mut() {
+                if outer.looped.contains_key(name) || self.acc.room(outer.looped.len()) {
+                    let kept = outer.looped.entry(name).or_default();
+                    for id in ids {
+                        if !kept.contains(&id) {
+                            kept.push(id);
+                        }
+                    }
+                } else {
+                    self.out.looped_full = true;
+                }
+            } else {
+                self.keep_looped(None, name, ids);
+            }
+        }
+    }
+
+    /// Keeps `name` of `body` as assigned in outermost loops `ids`.
+    fn keep_looped(&mut self, body: Option<usize>, name: &'s str, ids: Vec<usize>) {
+        let len = self.out.looped.len();
+        match self.out.looped.get_mut(&(body, name)) {
+            Some(kept) => {
+                for id in ids {
+                    if !kept.contains(&id) {
+                        kept.push(id);
+                    }
+                }
+            }
+            None if self.acc.room(len) => {
+                self.out.looped.insert((body, name), ids);
+            }
+            None => self.out.looped_full = true,
+        }
     }
 
     /// `t`, a token before the brackets are followed past it: notes in [`Declared::rebound`] and
@@ -234,7 +543,13 @@ impl<'s> Declarations<'s, '_, '_> {
                 if self.bodies.len() < self.acc.limits.nesting {
                     let index = self.out.bodies.len();
                     self.out.bodies.push((t.start, vec![]));
-                    self.bodies.push(Body { depth: self.depth(), index, names: HashSet::new(), var_depth: self.var_depth.take() });
+                    self.bodies.push(Body {
+                        depth: self.depth(),
+                        index,
+                        names: HashSet::new(),
+                        var_depth: self.var_depth.take(),
+                        looped: HashMap::new(),
+                    });
                 } else if self.untracked.is_none() {
                     self.untracked = Some(self.depth());
                 }
@@ -261,6 +576,7 @@ impl<'s> Declarations<'s, '_, '_> {
                 }
                 while let Some(body) = self.bodies.pop_if(|b| depth < b.depth) {
                     self.var_depth = body.var_depth;
+                    self.settle_looped(body);
                 }
                 if self.untracked.is_some_and(|d| depth < d) {
                     self.untracked = None;

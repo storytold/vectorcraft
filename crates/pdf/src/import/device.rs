@@ -246,8 +246,13 @@ impl<'a> Device<'a> for Builder<'_> {
                 // replaces DeviceCMYK, so it is cached apart from the same image drawn where one does.
                 let intent = !white && self.intent_cmyk.is_some() && self.scan.cmyk_defaults.get(&r.stream().dict().obj_id()) == Some(&false);
                 // Inside an alpha mask the same image is read again, white (its own cache key).
-                let key = craft::pdf::interpret::CacheKey::cache_key(&r) ^ if white { WHITE_KEY } else { 0 } ^ if intent { INTENT_KEY } else { 0 };
                 let st = r.stream();
+                // An inline image (no object of its own) is keyed by its samples too: the
+                // interpreter keys an image by its dictionary, the same for inline images of one
+                // size and encoding (#9247).
+                let inline = if st.dict().obj_id().is_none() { crate::import_scan::hash128(&*st.raw_data()) } else { 0 };
+                let key =
+                    craft::pdf::interpret::CacheKey::cache_key(&r) ^ inline ^ if white { WHITE_KEY } else { 0 } ^ if intent { INTENT_KEY } else { 0 };
                 let (w, h) = (r.width(), r.height());
                 // CMYK images keep their samples (read once per image).
                 let known = !white && self.cmyk_keys.contains(&key);
@@ -370,6 +375,9 @@ impl<'a> Device<'a> for Builder<'_> {
                     None,
                 );
                 let Some((px, w, h, sf)) = decoded else { return };
+                // Keyed by its pixels too, as an inline raster image is by its samples: a stencil
+                // doesn't show its stream, and inline ones of one size share a dictionary (#9247).
+                let key = key ^ crate::import_scan::hash128(&px);
                 let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
                 match colorize {
                     // Its own key: its pixels are the gray ones, whatever color paints it.

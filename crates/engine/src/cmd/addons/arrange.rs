@@ -7,9 +7,11 @@
 //! objects the size, bounding-box angle and stacking place of one of them. Group Overlapping Objects groups the
 //! objects whose visual bounds overlap, Randomize Opacity gives each selected object a random
 //! opacity, and Sort Objects sorts the selected objects by one attribute and gives them another in
-//! that order. Its submenu (Object › Plug-ins › Arrange Tools), its dialogs and Zoom to Selection
-//! (a view command) are the UI's.
+//! that order. Mark Bounds of Each ([`marks`]) draws marks on the bounds of each selected object.
+//! Its submenu (Object › Plug-ins › Arrange Tools), its dialogs and Zoom to Selection (a view
+//! command) are the UI's.
 
+pub mod marks;
 #[cfg(test)]
 mod tests;
 
@@ -129,6 +131,9 @@ pub fn specs() -> Vec<CommandSpec> {
             sort
         ),
     ]
+    .into_iter()
+    .chain(marks::specs())
+    .collect()
 }
 
 /// Exactly two objects are selected (Swap Objects).

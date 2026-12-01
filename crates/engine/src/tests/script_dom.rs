@@ -155,6 +155,27 @@ fn page_item_size_setters_on_a_rotated_object_give_the_page_aligned_size() {
     assert_eq!(format!("{:?}", s.active().unwrap().doc.node(b)), other, "the other object stays as it was");
 }
 
+/// `controlBounds` holds a curve's handles, which reach past the curve; for a rectangle it is the
+/// visible bounds.
+#[test]
+fn control_bounds_hold_the_handles_of_a_curve() {
+    let (mut s, _, _) = doc();
+    s.execute("path.create", &json!({"d": "M100 200 C100 100 200 100 200 200"})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pageItems, c = p[0], r = p[1];\
+         function h(b) { return b[1] - b[3]; }\
+         vc.log([h(c.visibleBounds), h(c.controlBounds), c.controlBounds[0] <= c.visibleBounds[0]]);\
+         vc.log(String(r.controlBounds) === String(r.visibleBounds));",
+    );
+    let heights = out[0].as_array().unwrap();
+    let (visible, control) = (heights[0].as_f64().unwrap(), heights[1].as_f64().unwrap());
+    // The curve rises 75 pt and its handles 100 pt; half the stroke's weight reaches above the curve.
+    assert!(control - visible > 20.0 && control - visible <= 25.0 + 1e-6, "{out:?}");
+    assert_eq!(heights[2], json!(true), "{out:?}");
+    assert_eq!(out[1], json!(true), "{out:?}");
+}
+
 #[test]
 fn convert_coordinate_pair_is_inverse_and_y_up() {
     let mut s = Session::new();
@@ -500,6 +521,7 @@ fn assigning_the_reported_opacity_changes_nothing() {
     assert_eq!(out, vec![json!(33.3333)]);
     assert_eq!(s.active().unwrap().doc.node(a).unwrap().opacity, before);
     assert_eq!(undo_steps(&s), steps);
+    assert_eq!(s.script_report().unwrap()["slowestCommands"], json!([]), "the assignment runs no command");
     // A value close to the reported one but not equal to it is still applied.
     s.execute("object.setProps", &json!({"id": a.0, "opacity": 50})).unwrap();
     let (before, steps) = (s.active().unwrap().doc.node(a).unwrap().opacity, undo_steps(&s));
@@ -559,6 +581,14 @@ fn selection_assignment_is_atomic_across_invalid_items() {
     s.execute("object.setProps", &json!({"ids": [b.0], "locked": true})).unwrap();
     let e = failure(&mut s, "var p = app.activeDocument.pageItems; app.activeDocument.selection = [p[0], p[1]];");
     assert!(e.contains("Cannot select PathItem"), "{e}");
+    assert!(s.active().unwrap().selection.objects.is_empty());
+    // With the valid item first and the error caught, the run sees the selection unchanged.
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, p = d.pageItems; try { d.selection = [p[1], p[0]]; vc.log('assigned'); }\
+         catch (e) { vc.log(String(e).indexOf('Cannot select PathItem') >= 0); } vc.log(d.selection.length);",
+    );
+    assert_eq!(out, vec![json!(true), json!(0)]);
     assert!(s.active().unwrap().selection.objects.is_empty());
     s.execute("object.setProps", &json!({"ids": [b.0], "locked": false})).unwrap();
     let out = log(
@@ -865,6 +895,87 @@ fn a_path_inside_a_compound_path_is_not_reordered() {
     assert_eq!(out, vec![json!([1, 2])]);
 }
 
+/// [`doc`] with `a`, `b` and a rectangle `c` on top made into a clip group `g`, clipped by `c`. The
+/// page items are `g`, `b`, `a` and `c`, topmost first.
+fn clip_group() -> (Session, NodeId, NodeId, NodeId, NodeId) {
+    let (mut s, a, b) = doc();
+    let c = rect(&mut s, 0.0, 0.0, 200.0, 200.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0, c.0]})).unwrap();
+    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(children_of(&s, g), [c, a, b], "the clipping path is at the bottom");
+    (s, g, a, b, c)
+}
+
+/// The ids of the children of `id`, bottom first.
+fn children_of(s: &Session, id: NodeId) -> Vec<NodeId> {
+    s.active().unwrap().doc.node(id).unwrap().children().unwrap().iter().map(|n| n.id).collect()
+}
+
+#[test]
+fn nothing_is_placed_below_a_clipping_path() {
+    let (mut s, g, a, b, c) = clip_group();
+    let d = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
+    s.execute("select.none", &json!({})).unwrap();
+    let (before, steps) = (format!("{:?}", s.active().unwrap().doc.layers), undo_steps(&s));
+    // From outside the group, from above the clipping path inside it, a copy, and a copy of the
+    // clipping path below itself.
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pageItems, mask = p[4], out = [];\
+         var tries = [function () { p[0].move(mask, ElementPlacement.PLACEAFTER); },\
+           function () { p[3].move(mask, ElementPlacement.PLACEAFTER); },\
+           function () { p[0].duplicate(mask, ElementPlacement.PLACEAFTER); },\
+           function () { mask.duplicate(mask, ElementPlacement.PLACEAFTER); }];\
+         for (var i = 0; i < tries.length; i++) { try { tries[i](); out.push('ran'); } catch (e) { out.push(e.message); } }\
+         vc.log(out);",
+    );
+    let messages = out[0].as_array().cloned().unwrap_or_default();
+    assert_eq!(messages.len(), 4, "{out:?}");
+    for m in &messages {
+        assert!(m.as_str().is_some_and(|m| m.contains("an object cannot go below a clipping mask")), "{out:?}");
+    }
+    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
+    assert_eq!(undo_steps(&s), steps);
+    // Directly above the clipping path is allowed, and so is moving the clipping path beside itself.
+    log(&mut s, "var p = app.activeDocument.pageItems; p[0].move(p[4], ElementPlacement.PLACEBEFORE);");
+    assert_eq!(children_of(&s, g), [c, d, a, b]);
+    let steps = undo_steps(&s);
+    log(&mut s, "var p = app.activeDocument.pageItems; p[4].move(p[4], ElementPlacement.PLACEAFTER);");
+    assert_eq!((children_of(&s, g), undo_steps(&s)), (vec![c, d, a, b], steps));
+}
+
+#[test]
+fn zorder_that_leaves_an_object_in_place_runs_no_command() {
+    // The topmost art of a layer with a ruler guide above it.
+    let (mut s, a, b) = doc();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    s.execute("guide.add", &json!({"vertical": true, "pos": 50, "layer": layer.0})).unwrap();
+    let kids = s.active().unwrap().doc.layers[0].children().unwrap().clone();
+    assert!(kids.len() == 3 && kids[2].is_ruler_guide(), "the guide is above the art");
+    let steps = undo_steps(&s);
+    let r =
+        run(&mut s, "var p = app.activeDocument.pageItems; p[0].zOrder(ZOrderMethod.BRINGTOFRONT); p[0].zOrder(ZOrderMethod.BRINGFORWARD);").unwrap();
+    assert_eq!((&r["slowestCommands"], undo_steps(&s)), (&json!([]), steps));
+    assert_eq!(layer_order(&s)[..2], [a, b]);
+    // The lowest object above a clipping path, and the clipping path itself.
+    let (mut s, g, a, b, c) = clip_group();
+    let steps = undo_steps(&s);
+    let r = run(
+        &mut s,
+        "var p = app.activeDocument.pageItems, ways = [ZOrderMethod.BRINGTOFRONT, ZOrderMethod.BRINGFORWARD,\
+           ZOrderMethod.SENDBACKWARD, ZOrderMethod.SENDTOBACK];\
+         p[2].zOrder(ZOrderMethod.SENDBACKWARD); p[2].zOrder(ZOrderMethod.SENDTOBACK);\
+         for (var k = 0; k < ways.length; k++) p[3].zOrder(ways[k]);",
+    )
+    .unwrap();
+    assert_eq!((&r["slowestCommands"], undo_steps(&s)), (&json!([]), steps));
+    assert_eq!(children_of(&s, g), [c, a, b]);
+    // A change still runs the command.
+    log(&mut s, "app.activeDocument.pageItems[1].zOrder(ZOrderMethod.SENDTOBACK);");
+    assert_eq!((children_of(&s, g), undo_steps(&s)), (vec![c, b, a], steps + 1));
+}
+
 #[test]
 fn moving_the_last_path_out_of_a_compound_path_keeps_the_compound_path() {
     let (mut s, a, b) = doc();
@@ -940,7 +1051,11 @@ fn clearing_anchors_with_keep_empty_keeps_the_compound_path() {
         s.execute("edit.clear", &json!({"keepEmpty": keep})).unwrap();
         let d = &s.active().unwrap().doc;
         assert!(d.node(a).is_none() && d.node(b).is_none(), "keepEmpty {keep}: both paths are deleted");
-        assert_eq!(d.node(compound).is_some_and(|n| n.children().is_some_and(|c| c.is_empty())), keep, "keepEmpty {keep}");
+        if keep {
+            assert!(d.node(compound).is_some_and(|n| n.children().is_some_and(|c| c.is_empty())), "keepEmpty true keeps it, empty");
+        } else {
+            assert!(d.node(compound).is_none(), "keepEmpty false deletes the compound path");
+        }
     }
 }
 
@@ -972,11 +1087,23 @@ fn a_grid_by_column_takes_the_number_of_rows() {
         let distinct = |mut v: Vec<i64>| {
             v.sort_unstable();
             v.dedup();
-            v.len()
+            v
         };
         let tops = distinct(boards.iter().map(|b| b.rect.y0.round() as i64).collect());
         let lefts = distinct(boards.iter().map(|b| b.rect.x0.round() as i64).collect());
-        assert_eq!((tops, lefts), (rows, cols), "{layout} {count}");
+        assert_eq!((tops.len(), lefts.len()), (rows, cols), "{layout} {count}");
+        // Each artboard's row and column, counted from the top and from the left: a grid by column
+        // fills each column top to bottom, and the right-to-left grid starts at the rightmost column.
+        let index = |v: &[i64], x: f64| v.iter().position(|&t| t == x.round() as i64);
+        let placed: Vec<_> = boards.iter().map(|b| (index(&tops, b.rect.y0), index(&lefts, b.rect.x0))).collect();
+        let expected: Vec<_> = (0..count)
+            .map(|i| match layout {
+                "GridByRow" => (Some(i / cols), Some(i % cols)),
+                "GridByCol" => (Some(i % rows), Some(i / rows)),
+                _ => (Some(i % rows), Some(cols - 1 - i / rows)),
+            })
+            .collect();
+        assert_eq!(placed, expected, "{layout} {count}");
     }
 }
 
@@ -1352,6 +1479,18 @@ fn a_document_preset_is_an_instance_of_its_class() {
     assert_eq!(out, vec![json!(true), json!("DocumentPreset"), json!(612)]);
 }
 
+/// A preset kept from an earlier run throws from `typename` and `toString()` as it does from its
+/// settings.
+#[test]
+fn a_document_preset_from_an_earlier_run_throws_from_typename_and_to_string() {
+    let mut s = Session::new();
+    run(&mut s, "#targetengine keep\nvar p = new DocumentPreset();").unwrap();
+    for member in ["p.width", "p.typename", "p.toString()", "String(p)"] {
+        let e = failure(&mut s, &format!("#targetengine keep\n{member};"));
+        assert!(e.contains("TypeError") && e.contains("not a DocumentPreset"), "{member}: {e}");
+    }
+}
+
 /// The values the presets hold count against the run's heap, a value assigned again in place of
 /// the one before it.
 #[test]
@@ -1529,6 +1668,23 @@ fn headless_add_document_dialog_fails_without_creating() {
     assert_eq!(s.documents().len(), 1);
 }
 
+/// `addDocumentNoUI(startupPreset)` makes the document `addDocument(startupPreset)` makes, and
+/// ignores the arguments after the preset's name.
+#[test]
+fn add_document_no_ui_makes_the_startup_presets_document() {
+    let mut s = Session::new();
+    let out = log(
+        &mut s,
+        "var a = app.documents.addDocument('Web'); var p = new DocumentPreset(); p.width = 333;\
+         var b = app.documents.addDocumentNoUI('Web', p, true);\
+         vc.log([b.typename, b.width === a.width, b.height === a.height, b.width === 333, app.documents.length]);",
+    );
+    assert_eq!(out, vec![json!(["Document", true, true, false, 2])]);
+    let e = failure(&mut s, "app.documents.addDocumentNoUI('No Such Preset');");
+    assert!(e.contains("no startup preset called No Such Preset"), "{e}");
+    assert_eq!(s.documents().len(), 2);
+}
+
 #[test]
 fn setting_selected_keeps_how_the_other_objects_are_selected() {
     let (mut s, a, b) = doc();
@@ -1568,16 +1724,19 @@ fn add_document_takes_only_a_document_preset() {
 
 #[test]
 fn add_document_applies_the_profile_file_and_throws_when_it_cannot_be_read() {
-    let dir = std::env::temp_dir().join(format!("vc-script-add-document-profile-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let root = vectorcraft_testkit::TempDir::new("script-add-document-profile");
+    let dir = root.join("profiles");
     let mut s = Session::new();
     s.attach_new_doc_profiles(dir.clone());
     // A profile with no file gives the defaults.
     let out = log(&mut s, "vc.log(app.documents.addDocument('Web').typename);");
     assert_eq!(out, vec![json!("Document")]);
     assert_eq!(s.doc().unwrap().links_from, None);
-    // A script reads the profile's file in the app's own folder.
+    // A script reads the profile's file in the app's own folder, with no document open from it.
     s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    while !s.documents().is_empty() {
+        s.execute("file.close", &json!({})).unwrap();
+    }
     let file = dir.join("Print.vectorcraft").to_string_lossy().to_string();
     log(&mut s, "app.documents.addDocument('Print');");
     assert_eq!(s.doc().unwrap().links_from.as_deref(), Some(file.as_str()));
@@ -1604,13 +1763,12 @@ fn add_document_applies_the_profile_file_and_throws_when_it_cannot_be_read() {
     // A startup preset with no profile reads no file.
     let out = log(&mut s, "vc.log(app.documents.addDocument('Basic RGB').documentColorSpace);");
     assert_eq!(out, vec![json!("DocumentColorSpace.RGB")]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn add_document_names_a_color_profile_of_the_profile_file_that_cannot_be_used() {
-    let dir = std::env::temp_dir().join(format!("vc-script-add-document-warning-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let root = vectorcraft_testkit::TempDir::new("script-add-document-warning");
+    let dir = root.join("profiles");
     let mut s = Session::new();
     s.attach_new_doc_profiles(dir.clone());
     s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
@@ -1628,7 +1786,6 @@ fn add_document_names_a_color_profile_of_the_profile_file_that_cannot_be_used() 
     let named = lines.iter().filter_map(Value::as_str).any(|l| l.starts_with("addDocument: ") && l.contains(&broken));
     assert!(named, "{lines:?}");
     assert_eq!(s.documents().len(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1731,8 +1888,7 @@ fn setters_on_a_stale_item_report_it_before_a_bad_value() {
 fn objects_read_before_a_revert_are_stale_and_ones_read_after_are_the_loaded_ones() {
     // `pageItems[0]` is the topmost object, the one made last.
     let (mut s, _, b) = doc();
-    let dir = std::env::temp_dir().join(format!("vc-dom-revert-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("dom-revert");
     let path = dir.join("saved.vectorcraft");
     s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
     for read in ["i.name", "i.name = 'after'", "app.activeDocument.selection = i", "l.name"] {
@@ -1748,7 +1904,6 @@ fn objects_read_before_a_revert_are_stale_and_ones_read_after_are_the_loaded_one
     );
     assert_eq!(out, vec![json!(2)]);
     assert_eq!(s.active().unwrap().doc.node(b).unwrap().name.as_deref(), Some("loaded"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2016,6 +2171,21 @@ fn get_is_file_open_cannot_probe_outside_script_scope() {
     assert!(failure(&mut s, "app.getIsFileOpen(new Array(5000).join('a'));").contains("too long"));
 }
 
+/// Outside Windows a `\` is part of a file name: `<dir>/a\b.svg` is not the open `<dir>/a/b.svg`.
+#[test]
+fn get_is_file_open_keeps_a_backslash_in_a_unix_file_name() {
+    let (mut s, _, _) = doc();
+    let fixture = vectorcraft_testkit::TempDir::new("script-file-open-backslash");
+    let dir = fixture.join("a");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("b.svg");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let same = serde_json::to_string(&path.to_string_lossy()).unwrap();
+    let backslash = serde_json::to_string(&format!("{}\\b.svg", dir.to_string_lossy())).unwrap();
+    let out = log(&mut s, &format!("vc.log(app.getIsFileOpen({same})); vc.log(app.getIsFileOpen({backslash}));"));
+    assert_eq!(out, vec![json!(true), json!(cfg!(windows))]);
+}
+
 #[test]
 fn a_menu_command_runs_its_command_on_the_selection() {
     let (mut s, a, b) = doc();
@@ -2114,6 +2284,35 @@ fn prototype_changes_cannot_forge_a_page_item() {
     );
     assert_eq!(out, vec![json!("this is not a page item"), json!("this is not a page item"), json!(true), json!(2), json!("TypeError")]);
     assert_eq!(s.active().unwrap().doc.node(a).unwrap().name, None);
+}
+
+#[test]
+fn select_tool_makes_the_named_tool_current_when_the_run_ends() {
+    let (mut s, _, _) = doc();
+    assert_eq!(s.tool_id(), "selection");
+    // A tool's id, its label and a name in the form scripts pass all choose it; the last one counts.
+    assert_eq!(log(&mut s, "vc.log(app.selectTool('pen'));"), vec![json!(true)]);
+    assert_eq!(s.tool_id(), "pen");
+    log(&mut s, "app.selectTool('Rectangle Tool');");
+    assert_eq!(s.tool_id(), "rectangle");
+    log(&mut s, "app.selectTool('Adobe Ellipse Tool'); app.selectTool('Adobe Direct Select Tool');");
+    assert_eq!(s.tool_id(), "directSelection");
+    log(&mut s, "app.selectTool('Adobe Select Tool');");
+    assert_eq!(s.tool_id(), "selection");
+    // An unknown name throws, a caught error chooses nothing, and a run that fails leaves the tool.
+    assert!(failure(&mut s, "app.selectTool('No Such Tool');").contains("No tool is named \"No Such Tool\""));
+    assert!(failure(&mut s, "app.selectTool('Adobe ');").contains("No tool is named"));
+    let out = log(&mut s, "try { app.selectTool('pencil tool'); } catch (e) { vc.log(e.message); }");
+    assert_eq!(out, vec![json!("No tool is named \"pencil tool\"")]);
+    assert!(failure(&mut s, "app.selectTool('pen'); throw new Error('stop');").contains("stop"));
+    let out = log(&mut s, "try { app.selectTool(5); } catch (e) { vc.log(e.name); }");
+    assert_eq!(out, vec![json!("TypeError")]);
+    assert!(failure(&mut s, "app.selectTool(new Array(5000).join('a'));").contains("too long"));
+    assert_eq!(s.tool_id(), "selection");
+    // With no document open the tool is chosen too.
+    let mut empty = Session::new();
+    log(&mut empty, "app.selectTool('Adobe Freehand Tool');");
+    assert_eq!(empty.tool_id(), "pencil");
 }
 
 #[test]
@@ -2309,8 +2508,17 @@ fn the_selection_follows_page_items_and_costs_the_same_in_a_large_document() {
     assert_eq!(out[0][0].as_array().map(Vec::len), Some(3));
     // Each pass edits the document, so nothing kept from the last read can be reused.
     let edits = "var d = app.activeDocument; for (var i = 0; i < 50; i++) d.selection[0].opacity = 50 + i % 2;";
+    // The script's fuel, and the host's calls and the bytes they count, which hold the work the
+    // host does for them: 64 KiB is less than one list of the large document's objects.
+    let cost = |s: &mut Session| {
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+        let r = run(s, edits);
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        let r = r.unwrap_or_else(|e| panic!("the reads went over: {e}"));
+        (r["fuelUsed"].as_u64().unwrap(), r["hostCalls"].as_u64().unwrap())
+    };
     s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
-    let small = run(&mut s, edits).unwrap()["fuelUsed"].as_u64().unwrap();
+    let small = cost(&mut s);
     // 3 objects doubled 11 times: 6,144.
     s.execute("select.all", &json!({})).unwrap();
     for _ in 0..11 {
@@ -2318,11 +2526,39 @@ fn the_selection_follows_page_items_and_costs_the_same_in_a_large_document() {
         s.execute("select.all", &json!({})).unwrap();
     }
     s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
-    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
-    let large = run(&mut s, edits);
+    assert_eq!(small, cost(&mut s));
+}
+
+/// Building a collection's list again after an edit counts the objects it lists against the
+/// run's allowance, so a loop that edits and reads `pageItems`, `pathItems` or `textFrames` in a
+/// large document ends with the limit instead of walking the document each time for nothing.
+#[test]
+fn rebuilding_a_collection_after_an_edit_counts_against_the_run() {
+    let (mut s, a, _) = doc();
+    let source = |list: &str| {
+        format!("var d = app.activeDocument, it = d.pageItems[0]; for (var i = 0; i < 40; i++) {{ it.opacity = 50 + i % 2; d.{list}.length; }}")
+    };
+    let lists = ["pageItems", "pathItems", "textFrames"];
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 20)));
+    let small: Vec<bool> = lists.iter().map(|l| run(&mut s, &source(l)).is_ok()).collect();
     crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
-    let large = large.unwrap_or_else(|e| panic!("the reads in a large document went over: {e}"))["fuelUsed"].as_u64().unwrap();
-    assert_eq!(small, large);
+    assert_eq!(small, vec![true; 3], "a small document stays under 1 MiB");
+    // 2 objects doubled 11 times: 4,096, a list of 64 KiB each time it is built again.
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    for _ in 0..11 {
+        s.execute("edit.duplicate", &json!({})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+    }
+    // Nothing selected, so putting the selection back after each edit passes no list of ids.
+    s.execute("select.none", &json!({})).unwrap();
+    for list in lists {
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 20)));
+        let r = run(&mut s, &source(list));
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        let e = r.map(|r| panic!("{list}: 40 lists of 4,096 objects stayed under 1 MiB: {r}")).unwrap_err().to_string();
+        assert!(e.contains("passed more data to and from commands"), "{list}: {e}");
+    }
 }
 
 /// A collection read with a name gives what `getByName` gives, and throws as it does for no match.
@@ -2340,6 +2576,9 @@ fn a_collection_read_with_a_name_gives_the_named_object() {
          vc.log(m);",
     );
     assert_eq!(out, vec![json!([true, "n", true, false, true]), json!([true, true, false]), json!(["Not found", "Not found"])]);
+    // A name the collection inherits is not looked up as an object's name when it is assigned.
+    let out = log(&mut s, "Object.prototype.tag = 1; var p = app.activeDocument.pageItems; p.tag = 2; vc.log(p.tag);");
+    assert_eq!(out, vec![json!(1)]);
 }
 
 /// A collection read with a name that is the text of a number but not an array index, such as `-1`
