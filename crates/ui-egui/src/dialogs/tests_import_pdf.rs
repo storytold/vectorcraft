@@ -118,6 +118,20 @@ fn pdf_page_footer_ok_opens_the_chosen_range() {
 }
 
 #[test]
+fn confirming_a_desktop_pdf_import_queues_the_read_and_closes_the_dialog() {
+    crate::opening::tests::with_threads(|| {
+        let mut app = app();
+        io::open_bytes(&mut app, "three.pdf", &three_pages(), Some("three.pdf".into())).unwrap();
+        set(&mut app, "allPages", json!(false));
+        set(&mut app, "range", json!("2-3"));
+        confirm(&mut app).unwrap();
+        assert!(!is_open(&app));
+        assert_eq!(app.opening.pending.len(), 1);
+        assert_eq!(app.opening.pending[0].path, "three.pdf");
+    });
+}
+
+#[test]
 fn opening_a_multi_page_pdf_asks_for_the_pages() {
     let mut app = app();
     io::open_bytes(&mut app, "three.pdf", &three_pages(), Some("/tmp/three.pdf".into())).unwrap();

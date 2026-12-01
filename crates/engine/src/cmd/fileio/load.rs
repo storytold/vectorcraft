@@ -818,7 +818,7 @@ pub fn read_for_open_asking(
         (linked_pages(name, bytes, path.as_deref(), &opts)?, None)
     } else {
         match super::importer::pick(name, bytes, p)? {
-            Some(plugin) => (super::importer::load(name, bytes, &plugin, p)?, None),
+            Some(plugin) => (super::importer::load(name, bytes, &plugin, p)?, opts.color_mode),
             // The color mode `p` asks for converts the colors after the policies did, through the
             // profiles the document keeps.
             None => (load_with(name, bytes, &LoadOptions { color_mode: None, ..opts.clone() })?, opts.color_mode),
@@ -1096,6 +1096,21 @@ pub(super) fn open(s: &mut Session, p: &Value) -> Result<Value> {
             source(p, "document.open")?
         }
     };
+    let given = |keys: &[&str]| keys.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    let (options, aliases) = (given(&["page", "cropTo"]), given(&["pages", "crop"]));
+    if crate::file_access::in_script_command() && (options || aliases) {
+        // An importer plug-in receives only the params, so it cannot apply the pages or the crop
+        // box; `linkPages` reads the file with the built-in reader before any importer.
+        let link_pages = p.get("linkPages").and_then(Value::as_bool) == Some(true);
+        let built_in = link_pages || super::importer::pick(src.name, &src.bytes, p)?.is_none();
+        let pdf = built_in
+            && (!options
+                || (detect(src.name, &src.bytes).is_some_and(|f| matches!(f.id, "pdf" | "ai" | "ait"))
+                    && !vectorcraft_pdf::is_postscript(&src.bytes)));
+        if !pdf {
+            return Err(bad("document.open", "PDF open options require a PDF file"));
+        }
+    }
     // A relative path is the file in the working directory: its folder is where relative links
     // are found (a bare file name has no folder of its own).
     let path = src.path.map(super::absolute_path);

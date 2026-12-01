@@ -394,9 +394,11 @@ pub enum DimensionSource {
     /// it is vertical. Versions without this source do not open the file.
     Extent {
         node: NodeId,
-        /// Placed with Use Preview Bounds on: the points are moved out to the outside of the
-        /// strokes the path paints ([`preview_extents`]), the width or height that W and H show.
-        /// Versions without it measure between the outermost points themselves.
+        /// The points are moved out to the outside of the strokes the path paints
+        /// ([`preview_extents`]), the width or height that W and H show with Use Preview Bounds on.
+        /// The Dimension tool sets it on every dimension of a whole path it places. Without it,
+        /// as in files saved before the tool set it and in versions without it, the dimension
+        /// measures between the outermost points themselves.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         preview: bool,
     },
@@ -431,9 +433,9 @@ impl DimensionSource {
     }
     /// Whether a path it measures differs between `before` and `after`, or is in only one of them.
     /// A node without a path, or missing from both, counts as changed. For a dimension of a whole
-    /// path placed with Use Preview Bounds on, so does a change to the strokes the path paints
-    /// ([`stroked_by`]): their appearance, the node they come from, or which arrowheads they draw
-    /// on it, and the path being made into a guide or released from one.
+    /// path measured to the outside of its strokes (`preview`), so does a change to the strokes the
+    /// path paints ([`stroked_by`]): their appearance, the node they come from, or which arrowheads
+    /// they draw on it, and the path being made into a guide or released from one.
     pub fn art_changed(&self, before: &Document, after: &Document) -> bool {
         let strokes = matches!(self, Self::Extent { preview: true, .. });
         self.nodes().into_iter().any(|id| match (before.node(id), after.node(id)) {
