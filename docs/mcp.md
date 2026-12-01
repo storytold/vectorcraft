@@ -10816,13 +10816,17 @@ preferences (VectorCraft's own place and form). A category without a file has th
 defaults. Runs without preferences (`VECTORCRAFT_NO_PREFS`) and the web build have no folder, so every document starts
 with the defaults.
 
-- `file.newProfiles` lists `{profiles: [{name, customized?, path?}], folder?}`. `customized` is true when the category
-  has a file. A request whose read roots leave out the folder gets neither `customized` nor `path`.
+- `file.newProfiles` lists `{profiles: [{name, customized?, unusable?, path?}], folder?}`. `customized` is true when the
+  category has a file. `unusable` is `"not a plain file"` when that file is a link or a folder: `file.new` does not
+  read it, so new documents of the category get the defaults. Manage Profiles dims its name and turns Edit off; Reset
+  stays on for a link and is off for a folder. A request whose read roots leave out the folder gets none of
+  `customized`, `unusable` and `path`.
 - `file.newProfiles.edit {name}` opens the profile as a document and returns `document.open`'s result. A category
   without a file gets the shipped profile written first. File › Save keeps the changes, and the next `file.new` reads
-  them.
+  them. A profile whose file is a link or a folder gives an error instead.
 - `file.newProfiles.reset {name}` deletes the category's file, so the shipped profile applies again, and returns
-  `{name, reset}`. `reset` is false when there was no file. A copy of the profile that is open stays open.
+  `{name, reset}`. `reset` is false when there was no file. A link is removed and the file it leads to is kept; a
+  folder is not deleted, and the command gives an error. A copy of the profile that is open stays open.
 - `file.newProfiles.applyDefaults {name}` (Use Profile Defaults, VectorCraft's own command) gives the active document
   the default fill and stroke and the default font of another profile. The document's Default Graphic Style takes the
   fills, strokes, effects and transparency of the profile's, and its [Normal Character Style] takes the profile's
@@ -15609,7 +15613,7 @@ effects keep their colours.
 ## Vector halftone
 
 `object.vectorHalftone` turns the selection into vector dots, lines or shapes sized by its
-tone (mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. An image in the
+tone (the `shape` values are those of the live effect below, Euclidean and Elliptical dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. An image in the
 art that can't be decoded is sampled as blank (no dots, or full dots with `invert`), and the result carries the
 `warning` that Flatten Transparency gives:
 
@@ -17640,7 +17644,7 @@ Object › Vector Halftone without Keep Original, and the Appearance panel reope
 
 | Parameter | Values (default) | Does |
 |---|---|---|
-| `shape` | `circle`, `ellipse`, `square`, `diamond`, `line` (`circle`) | The dot shape; lines join along a row |
+| `shape` | `circle`, `ellipse`, `square`, `diamond`, `line`, `euclidean`, `elliptical` (`circle`) | The dot shape; lines join along a row; `euclidean` dots are round, meet corner to corner at 50% and turn into round holes past it; `elliptical` dots are long, join into chains along their length at 40% and on every side at 60%, then turn into long holes |
 | `frequency` | lines per inch 1…300 (20) | Cells per inch of the screen |
 | `angle` | degrees (45) | The screen angle; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it |
 | `mode` | `mono`, `cmyk` (`mono`) | One screen following lightness, or four ink screens following the art's ink amounts, multiplied over each other |
