@@ -14,7 +14,9 @@ pub const SHAPE_BUILDER_MAX_SEGMENTS: usize = 65_536;
 /// paths that cross nothing make at that cap. Paths that cross many times make far more pieces
 /// than they have segments (400 circles stacked nearly on top of each other, 1,600 segments, make
 /// about 320,000), and the regions and edges built from them took minutes and gigabytes of memory.
-/// Past this the Shape Builder finds no regions.
+/// Past this the Shape Builder skips the full map and keeps only the regions of the filled areas,
+/// which are capped on their own: when the open paths alone cross too often, a filled shape apart
+/// from them still has its region.
 pub const SHAPE_BUILDER_MAX_MAP_EDGES: usize = 2 * SHAPE_BUILDER_MAX_SEGMENTS;
 
 /// The Shape Builder's arrangement: see [`shape_builder`].
@@ -48,8 +50,9 @@ pub fn has_open_path(shapes: &[Shape]) -> bool {
 /// nothing fills, and each path with no closed subpath comes back cut wherever another path meets
 /// it, as pieces keyed by its index in `shapes`. Outlines are cut the same way. With more than
 /// [`SHAPE_BUILDER_MAX_SEGMENTS`] segments or a map that can't be built, only the filled areas
-/// count and there are no pieces. When the sweep cuts the paths into more than
-/// [`SHAPE_BUILDER_MAX_MAP_EDGES`] pieces, there are no regions either.
+/// count and there are no pieces. The same happens when the sweep cuts the paths into more than
+/// [`SHAPE_BUILDER_MAX_MAP_EDGES`] pieces; the filled areas are then capped on their own, so they
+/// have no regions only when they alone are cut into more pieces than that.
 pub fn shape_builder(shapes: &[Shape], edges: bool) -> BuilderArrangement {
     shape_builder_with_gap(shapes, edges, 0.0)
 }
