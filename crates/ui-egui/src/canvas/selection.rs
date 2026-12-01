@@ -639,6 +639,7 @@ pub(crate) struct SampledColor {
     at: Point,
     zoom: f64,
     outline: bool,
+    /// Guides are hittable: shown, and not locked. The sampler skips them otherwise.
     guides: bool,
     sample_size: u32,
     /// Selection Tolerance, in pixels. The hit test uses it, so a change with the pointer still must sample again.
@@ -682,6 +683,7 @@ fn sampled_color(app: &mut VectorcraftApp, at: Point) -> Option<vectorcraft_colo
     let doc = (st.uid, st.revision);
     let isolation = st.isolation;
     let view = app.view_info();
+    let guides = view.guides && !app.session.guides_locked();
     let sample_size = app.session.prefs.eyedropper.sample_size;
     let tolerance = app.session.prefs.selection_tolerance;
     if let Some(kept) = app.canvas.sample_color
@@ -690,13 +692,13 @@ fn sampled_color(app: &mut VectorcraftApp, at: Point) -> Option<vectorcraft_colo
         && kept.at == at
         && kept.zoom == view.zoom
         && kept.outline == view.outline
-        && kept.guides == view.guides
+        && kept.guides == guides
         && kept.sample_size == sample_size
         && kept.tolerance == tolerance
     {
         return kept.color;
     }
-    let (zoom, outline, guides) = (view.zoom, view.outline, view.guides);
+    let (zoom, outline) = (view.zoom, view.outline);
     let color = app.session.eyedropper_sample_color(at, view);
     app.canvas.sample_color = Some(SampledColor { doc, isolation, at, zoom, outline, guides, sample_size, tolerance, color });
     color
