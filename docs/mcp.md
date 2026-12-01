@@ -3153,7 +3153,9 @@ through `$`:
   `scaleY` is `scaleX`; quarter turns are exact; each value `concatenateMatrix` gives is its exact sum of products
   rounded once; a matrix whose determinant is 0 is singular, and `invertMatrix` of one
   throws; `isEqualMatrix` compares the six values exactly. A value that is not a finite number throws a `TypeError`,
-  and a result too large for a number throws a `RangeError`.
+  and a result too large for a number throws a `RangeError`. `invertMatrix` decides overflow from each value's exact
+  quotient: when its magnitude is below the halfway point between `Number.MAX_VALUE` and 2^1024 the value is a finite
+  number, and at that point or past it the call throws a `RangeError`.
 - `app.copy()`, `app.cut()` and `app.paste()` (https://ai-scripting.docsforadobe.dev/jsobjref/Application/) run
   `edit.copy`, `edit.cut` and `edit.paste` on the active document inside the run's transaction. With nothing selected
   `copy` and `cut` do nothing, and with the clipboard empty `paste` does nothing; `paste` with no document open throws

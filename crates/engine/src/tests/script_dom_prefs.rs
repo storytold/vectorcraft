@@ -467,6 +467,31 @@ fn a_turn_just_short_of_a_negative_quarter_turn_is_not_rounded_to_it() {
 }
 
 #[test]
+fn an_inverse_translation_next_to_the_overflow_midpoint_rounds_once() {
+    let mut s = Session::new();
+    // The x-translation's numerator is MAX + 2^970, the overflow midpoint. With b = 2^-53 the
+    // determinant is 1 + 2^-53, so the exact quotient is MAX - 2^970 + about 2^917, which rounds
+    // to MAX, while the rounded determinant 1 gives infinity. With b = 0 the quotient is the
+    // midpoint itself, which rounds to infinity. With a = 1 + 2^-51 and the numerator
+    // 2^1024 + 3·2^971, the rounded quotient overflows while the exact one is MAX - 2^971 and a
+    // little more, which rounds to the number below MAX. With b = -2^-54 and ty = -2^969 the rounded
+    // quotient is MAX, while the exact one is past the overflow midpoint.
+    let out = log(
+        &mut s,
+        "function mat(v) { return {mValueA: v[0], mValueB: v[1], mValueC: v[2], mValueD: v[3], mValueTX: v[4], mValueTY: v[5]}; }\
+         var i = app.invertMatrix(mat([1, Math.pow(2, -53), -1, 1, -Number.MAX_VALUE, -Math.pow(2, 970)]));\
+         vc.log(i.mValueTX === Number.MAX_VALUE);\
+         try { app.invertMatrix(mat([1, 0, -1, 1, -Number.MAX_VALUE, -Math.pow(2, 970)])); vc.log('finite'); }\
+         catch (e) { vc.log(e.name); }\
+         var j = app.invertMatrix(mat([1 + Math.pow(2, -51), Math.pow(2, -53), -1, 1, -Math.pow(2, 1023), -(Math.pow(2, 1023) + 3 * Math.pow(2, 971))]));\
+         vc.log(j.mValueTX === Number.MAX_VALUE - Math.pow(2, 971));\
+         try { app.invertMatrix(mat([1, -Math.pow(2, -54), -1, 1, -Number.MAX_VALUE, -Math.pow(2, 969)])); vc.log('finite'); }\
+         catch (e) { vc.log(e.name); }",
+    );
+    assert_eq!(out, vec![json!(true), json!("RangeError"), json!(true), json!("RangeError")]);
+}
+
+#[test]
 fn inverse_singular_and_equal_matrices() {
     let mut s = Session::new();
     let out = log(
