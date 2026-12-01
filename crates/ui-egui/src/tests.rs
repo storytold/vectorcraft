@@ -44,6 +44,7 @@ mod saveext;
 mod screenmode;
 mod script_check;
 mod script_dialogs;
+mod script_print;
 mod script_run;
 mod script_window;
 mod scripts_menu;
