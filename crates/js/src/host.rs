@@ -284,7 +284,7 @@ impl Interp {
                 Data::Object(items) => items.iter().map(|(_, v)| if let Data::String(p) = v { p.len() } else { 0 }).sum(),
                 _ => 0,
             };
-            self.charge_reading(r, len.saturating_mul(3).saturating_add(2))?;
+            self.charge_reading(r, len.saturating_add(16))?;
             return Ok(file);
         }
         let shape = match &self.object(id)?.class {

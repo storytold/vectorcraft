@@ -237,7 +237,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             } else if of(catalog::FOLDER) && catalog::FOLDER_PLACES.contains(&n) {
                 self.acc.feature(FeatureId::FilePlaces, line);
             }
-            if n == catalog::SAVE_CHANGES {
+            if n == catalog::SAVE_CHANGES && of(catalog::SAVE_OPTIONS) {
                 self.save_changes(line);
             }
             if n == catalog::ON_DRAW {
@@ -312,13 +312,20 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             "]" if is(h1, "[") && h0.is_some_and(|s| s.kind == T::Str) => {
                 let name = h0.map(|s| unquote(s.text, 16)).unwrap_or_default();
                 self.setter(&name, h2, h3, line);
+                if name == catalog::SAVE_CHANGES
+                    && word(h2, catalog::SAVE_OPTIONS)
+                    && !member_mark(h3)
+                    && !self.own_names.contains(catalog::SAVE_OPTIONS)
+                {
+                    self.save_changes(line);
+                }
             }
             // `local['saveAs']`: what the object before the bracket defines, for a call that may follow.
             "[" => {
-                self.index_receiver = self.writer_bits(h0, h1);
+                self.index_receiver = self.writer_bits(h0, h1, Some(t.start));
                 self.index_stable = h0.is_some_and(|r| self.stable(r.text));
             }
-            "(" => self.call(line),
+            "(" => self.call(t, line),
             // `Name.prototype["+"] = …` defines an operator.
             "=" => {
                 let operator = || h1.filter(|s| s.kind == T::Str).is_some_and(|s| catalog::OPERATORS.contains(&unquote(s.text, 4).as_str()));
@@ -333,7 +340,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     }
 
     /// What the call whose `(` is the current token reaches.
-    fn classify_call(&mut self, line: Option<usize>) {
+    fn classify_call(&mut self, t: &Sig<'s>, line: Option<usize>) {
         let [h0, h1, h2, h3] = self.h;
         // `doc['saveAs'](f)`: a document method named by a string literal in brackets.
         if is(h0, "]")
@@ -367,7 +374,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             } else if catalog::FOLDER_READS.contains(&n) || (file && catalog::FILE_READS.contains(&n)) {
                 self.acc.feature(FeatureId::FileRead, line);
             } else if (file && catalog::FILE_WRITES.contains(&n))
-                || (catalog::DOM_FILE_WRITES.contains(&n) && !(h2.is_some_and(|r| self.stable(r.text)) && Self::defines(self.writer_bits(h2, h3), n)))
+                || (catalog::DOM_FILE_WRITES.contains(&n)
+                    && !(h2.is_some_and(|r| self.stable(r.text)) && Self::defines(self.writer_bits(h2, h3, Some(t.start)), n)))
             {
                 self.acc.feature(FeatureId::FileWrite, line);
                 self.acc.outside(OutsideId::FilesWritten, line, None);
@@ -391,9 +399,6 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
     }
 
-    /// The methods that `receiver`, which `before` comes before, defines when it is a variable holding
-    /// an object literal of the script's own ([`Analyzer::writers`]), not a property of the same name;
-    /// 0 for anything else. A receiver the check does not follow may be a document.
     /// Whether a call of `name`'s own method may be left out: the call is in the global code, or in a
     /// function body that declares `name` itself. A body that reads `name` from outside may run
     /// after the variable was given another value, so its calls are not known. Inside the body of a
@@ -470,9 +475,26 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
     }
 
-    fn writer_bits(&self, receiver: Option<Sig<'s>>, before: Option<Sig<'s>>) -> u8 {
+    /// The methods that `receiver`, which `before` comes before, defines when it is a variable holding
+    /// an object literal of the script's own ([`Analyzer::writers`]), not a property of the same name;
+    /// 0 for anything else. A receiver the check does not follow may be a document.
+    /// At call offset `at`, a variable assigned in a loop containing that offset may be a document.
+    fn writer_bits(&self, receiver: Option<Sig<'s>>, before: Option<Sig<'s>>, at: Option<usize>) -> u8 {
         match receiver {
-            Some(r) if r.kind == T::Ident && !member_mark(before) => self.writers.get(r.text).copied().unwrap_or(0),
+            Some(r) if !self.unsure && r.kind == T::Ident && !member_mark(before) => {
+                let Some(bits) = self.writers.get(r.text).copied() else { return 0 };
+                if at.is_some() && !self.scopes.is_empty() && !self.declared_in_body(r.text) {
+                    return 0;
+                }
+                let looped = at.is_some_and(|at| {
+                    self.declared.looped_full
+                        || self.declared.looped.get(&(self.scopes.last().map(|s| s.start), r.text)).is_some_and(|ids| {
+                            let next = self.declared.loop_spans.partition_point(|(start, _)| *start <= at);
+                            next.checked_sub(1).is_some_and(|id| at < self.declared.loop_spans[id].1 && ids.binary_search(&id).is_ok())
+                        })
+                });
+                if looped { 0 } else { bits }
+            }
             _ => 0,
         }
     }
@@ -500,9 +522,26 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             self.global_index_closed = self.global_indexes.last() == Some(&(depth + 1));
             self.global_indexes.retain(|d| *d <= depth);
         }
-        let writer = |s: Option<Sig<'s>>, before: Option<Sig<'s>>| s.filter(|s| self.writer_bits(Some(*s), before) != 0).map(|s| s.text);
         let changes = t.kind == T::Punct && (t.text == "=" || COMPOUND.contains(&t.text) || matches!(t.text, "++" | "--"));
         let key = t.is(":") && (is(h1, "{") || is(h1, ","));
+        // `this.local = …` or `this['local'] = …`: `this` is the global object in the global code and in a
+        // function called without a receiver (ECMA-262 3rd edition, sections 10.2.1 and 10.2.3), so the
+        // global variable of that name may get another value.
+        if changes {
+            // `this`, not a property named `this` (`holder.this.d`).
+            let global = if is(h1, ".") && word(h2, "this") && !member_mark(h3) {
+                h0.filter(|s| s.kind == T::Ident).map(|s| s.text.to_string())
+            } else if is(h0, "]") && is(h2, "[") && word(h3, "this") && !member_mark(self.h4) {
+                h1.filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 64))
+            } else {
+                None
+            };
+            if let Some(name) = global {
+                self.reassigned_global(&name);
+            }
+        }
+        let h4 = self.h4;
+        let writer = |s: Option<Sig<'s>>, before: Option<Sig<'s>>| s.filter(|s| self.writer_bits(Some(*s), before, None) != 0).map(|s| s.text);
         let escape = |writer: &dyn Fn(Option<Sig<'s>>, Option<Sig<'s>>) -> Option<&'s str>| -> Option<&'s str> {
             if word(h0, "delete") {
                 // `delete local…`
@@ -520,8 +559,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 // `local['name' + k]`.
                 writer(h2, h3).filter(|_| !t.is("]"))
             } else if is(h0, "]") && is(h2, "[") && changes && h1.is_some_and(|m| catalog::DOM_FILE_WRITES.contains(&unquote(m.text, 32).as_str())) {
-                // `local['saveAs'] = …`
-                writer(h3, None)
+                // `local['saveAs'] = …`, not `other.local['saveAs'] = …`.
+                writer(h3, h4)
             } else {
                 None
             }
@@ -555,9 +594,12 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             self.share_early(r.text);
         }
         if changes {
-            let rebound = if is(h1, ".") {
+            // A property of the global object: `this.local`, `globalThis.local` or `$.global.local`, not
+            // `holder.this.local`; `$.global['local']` and the other indexes of the global object.
+            let global = ((word(h2, "this") || word(h2, "globalThis")) && !member_mark(h3)) || (word(h2, "global") && is(h3, ".") && word(h4, "$"));
+            let rebound = if is(h1, ".") && global {
                 h0.filter(|s| s.kind == T::Ident).map(|s| s.text.to_string())
-            } else if is(h0, "]") && is(h2, "[") {
+            } else if global_index_closed && is(h0, "]") && is(h2, "[") {
                 h1.filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 256))
             } else {
                 None
@@ -575,9 +617,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// [`Analyzer::writers`]'s method other than the `saveAs` or `exportFile` its literal defines
     /// (`local.install()`, `local['install']()`) may replace the object's methods through `this`, so
     /// after the call they are no longer known.
-    fn call(&mut self, line: Option<usize>) {
+    fn call(&mut self, t: &Sig<'s>, line: Option<usize>) {
         let [h0, h1, h2, h3] = self.h;
-        let bits = self.writer_bits(h2, h3);
+        let bits = self.writer_bits(h2, h3, None);
         let receiver = if is(h1, ".") && bits != 0 && h0.is_some_and(|s| s.kind == T::Ident && !Self::defines(bits, s.text)) {
             h2
         } else if is(h0, "]")
@@ -589,7 +631,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         } else {
             None
         };
-        self.classify_call(line);
+        self.classify_call(t, line);
         if let Some(r) = receiver {
             self.writers.remove(r.text);
         }
@@ -622,11 +664,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         if t.text.contains(catalog::ACTION_TEXT) {
             self.acc.feature(FeatureId::Actions, line);
         }
-        // `SaveOptions['SAVECHANGES']`, or the value written as the string `"SaveOptions.SAVECHANGES"`.
+        // The value written as the string `"SaveOptions.SAVECHANGES"`.
         let value = unquote(t.text, 32);
-        if (value == catalog::SAVE_CHANGES && is(h0, "[") && word(h1, catalog::SAVE_OPTIONS))
-            || value.strip_prefix(catalog::SAVE_OPTIONS).and_then(|r| r.strip_prefix('.')) == Some(catalog::SAVE_CHANGES)
-        {
+        if value.strip_prefix(catalog::SAVE_OPTIONS).and_then(|r| r.strip_prefix('.')) == Some(catalog::SAVE_CHANGES) {
             self.save_changes(line);
         }
         let compares = h0.is_some_and(|s| s.kind == T::Punct && matches!(s.text, "==" | "===" | "!=" | "!=="));

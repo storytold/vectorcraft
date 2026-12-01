@@ -531,6 +531,8 @@ impl Chain {
 /// member chain or a File object assigned in it to an outer name stays.
 struct Scope {
     depth: usize,
+    /// The offset of the body's `{` in the text, which [`Declared::looped`] names it by.
+    start: usize,
     saved: HashMap<String, Saved>,
     /// The bracket depth of the `var` statement the body is in, if any: it goes on when the body
     /// closes.
@@ -617,6 +619,8 @@ struct Analyzer<'s, 'a, 'l> {
     file: Option<&'a str>,
     /// The four significant tokens before this one, the latest first.
     h: [Option<Sig<'s>>; 4],
+    /// The significant token before the four of [`Self::h`].
+    h4: Option<Sig<'s>>,
     brackets: Brackets,
     /// Nesting too deep to follow was reported: it is reported once.
     deep: bool,
@@ -677,6 +681,12 @@ struct Analyzer<'s, 'a, 'l> {
     /// A `with` statement had no room in [`Analyzer::withs`]: no call of a literal's own method is
     /// known from then on.
     withs_full: bool,
+    /// The variables that may get another value when code read elsewhere runs: assigned inside a
+    /// function body that does not declare them, or as a property of `this` ([`Analyzer::reassigned_later`]).
+    /// None of them joins [`Analyzer::writers`].
+    later: HashSet<String>,
+    /// `later` ran out of room: no variable joins [`Analyzer::writers`].
+    later_full: bool,
     /// This file or what the scan started with gives names values the analysis doesn't read
     /// ([`Declared::unsure`]): no object counts as a Folder object whatever the path names.
     unsure: bool,
@@ -740,6 +750,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             acc,
             file,
             h: [None; 4],
+            h4: None,
             brackets: Brackets::default(),
             deep: false,
             active: None,
@@ -765,6 +776,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             with_head: None,
             withs: vec![],
             withs_full: false,
+            later: HashSet::new(),
+            later_full: false,
             unsure: known.unsure || declared.unsure,
             own_names: HashSet::new(),
             scopes: vec![],
@@ -876,6 +889,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         self.features(&t);
         self.newer(&t);
         self.module_check(&t);
+        self.h4 = self.h[3];
         self.h = [Some(t), self.h[0], self.h[1], self.h[2]];
     }
 
@@ -1259,7 +1273,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 if body {
                     let params = self.params.take().map(|(_, names)| names).unwrap_or_default();
                     if self.scopes.len() < self.acc.limits.nesting {
-                        self.scopes.push(Scope { depth: self.depth(), saved: HashMap::new(), var_depth: self.var_depth.take() });
+                        self.scopes.push(Scope { depth: self.depth(), start: t.start, saved: HashMap::new(), var_depth: self.var_depth.take() });
                         // The parameters are the body's own names, and so are the names it declares.
                         for name in params {
                             self.acc.steps = self.acc.steps.saturating_add(1);
@@ -1424,6 +1438,8 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 let body = self.scopes.last().map_or(0, |s| s.depth);
                 let starts = before.is_none()
                     || [";", "{", "}"].iter().any(|p| is(before, p))
+                    // A line break after a label's `:` does not end the statement the label may be
+                    // the body of (`if (c) l:` before the line).
                     || (declaration.is_some_and(|d| d.nl) && !is(before, ")") && !is(before, ":") && !word(before, "else") && !word(before, "do"));
                 let whole = word(declaration, "var") && starts && depth.checked_sub(1) == Some(body);
                 if self.objects.len() < self.acc.limits.nesting {
@@ -1458,12 +1474,18 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             // A name after `.`, `..`, `.@`, `::` or `@` is a property's or an attribute's; any other
             // name before `=` is a variable, at the start of a statement or inside an expression.
             if !member_mark(h1) && !is(h1, "@") {
+                if !self.scopes.is_empty() && !self.declared_in_body(name.text) {
+                    self.reassigned_later(name.text);
+                }
                 self.assign = Some(Assign { name: name.text.to_string(), after_new: false });
             }
         }
         let updated = self.updated(t);
         if let Some((name, _)) = updated {
             self.share_early(name);
+            if !self.scopes.is_empty() && !self.declared_in_body(name) {
+                self.reassigned_later(name);
+            }
         }
         match updated {
             // The value on the right is read at this depth, and the name holds nothing the check
@@ -1477,15 +1499,49 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// The variable of the [`ObjectValue::whole`] literal whose `}` the token before `t` was joins
     /// [`Analyzer::writers`] when `t` ends the value (`;`, `,` or a line break). It is read before `t`
     /// closes a function body, so a literal given to the body's own variable stays inside the body.
+    /// Calls inside a loop that assigns the variable use [`Declared::looped`] to classify its methods.
     fn settle_literal(&mut self, t: &Sig<'s>) {
         if let Some((name, bits)) = self.closed.take()
             && (t.is(";") || t.is(",") || (t.nl && !goes_on_with(t)))
             && !self.shared_full
             && self.shared_early.get(&name).is_none_or(|&open| open <= self.scopes.len())
+            && !self.later_full
+            && !self.later.contains(&name)
+            && !self.declared.looped_full
             && (self.writers.contains_key(&name) || self.acc.room(self.writers.len()))
         {
             self.writers.insert(name, bits);
         }
+    }
+
+    /// `name` may get another value when code read elsewhere runs: a function body assigns it without
+    /// declaring it, and the function may be called before or after any line, or it is assigned as a
+    /// property of `this`. Its object literal's methods are no longer known, now or later.
+    fn reassigned_later(&mut self, name: &str) {
+        self.writers.remove(name);
+        if !self.later.contains(name) {
+            if self.acc.room(self.later.len()) {
+                self.later.insert(name.to_string());
+            } else {
+                self.later_full = true;
+            }
+        }
+    }
+
+    /// The global variable `name` is assigned as a property of `this`: as [`Self::reassigned_later`],
+    /// and when a function body's own variable hides it, the global's methods saved for the body's
+    /// end are no longer known either.
+    pub(super) fn reassigned_global(&mut self, name: &str) {
+        self.reassigned_later(name);
+        if let Some(saved) = self.scopes.iter_mut().find_map(|s| s.saved.get_mut(name)) {
+            saved.writer = 0;
+        }
+    }
+
+    /// Whether `name` is declared in the innermost function body (`var name`, `function
+    /// name`, a parameter).
+    fn declared_in_body(&self, name: &str) -> bool {
+        self.scopes.last().is_some_and(|s| s.saved.get(name).is_some_and(|v| v.local))
     }
 
     /// `t` in an object literal assigned to a variable, `before` the bracket depth before `t`: a single
@@ -1746,6 +1802,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         self.var_depth = None;
         self.conds.clear();
         self.h = [None; 4];
+        self.h4 = None;
         self.acc.steps = self.acc.steps.saturating_add(1);
         let d = directives::parse(t.text);
         let Some(name) = d.known else {

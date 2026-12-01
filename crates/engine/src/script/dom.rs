@@ -2901,7 +2901,9 @@ const ENUMS: &[(&str, &[&str])] = &[
 /// holds.
 pub(super) fn install(realm: &mut Realm, link: &Link) -> std::result::Result<(), RunError> {
     text::install_enums(realm)?;
-    for (name, members) in ENUMS.iter().chain(save_open::ENUMS).chain(save_open::screens::ENUMS) {
+    // An enumeration the save options also define (`SVGFontType`) is defined once, with every member.
+    let screens = save_open::screens::ENUMS.iter().filter(|(n, _)| !save_open::ENUMS.iter().any(|(m, _)| m == n));
+    for (name, members) in ENUMS.iter().chain(save_open::ENUMS).chain(screens) {
         let items = members.iter().map(|m| (m.to_string(), HostItem::Value(text(format!("{name}.{m}"))))).collect();
         realm.define_host_object(name, items)?;
     }

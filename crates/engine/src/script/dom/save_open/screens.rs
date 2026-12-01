@@ -45,8 +45,8 @@ use serde_json::{Map, Value, json};
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
 
 use super::{
-    Answer, Default, Described, Host, Link, MAX_TEXT_BYTES, OptionClass, arg, boolean, builtin_preset_name, current, exactly, file_command, fresh,
-    given, member, method, named, num, on_doc, plain, refused, returns, text, this_doc, typename, whole, whole_in, written_as_range,
+    Answer, Default, Described, Host, Link, MAX_TEXT_BYTES, OptionClass, arg, boolean, builtin_preset_name, current, exactly, fresh, given, member,
+    method, named, num, on_doc, plain, refused, returns, text, this_doc, typename, warned, whole, whole_in, written_as_range,
 };
 
 /// The enumerations these members use, as `dom`'s are made.
@@ -462,7 +462,7 @@ fn doc_export_for_screens(h: &Host, a: &[Data]) -> Answer {
     };
     let real = h.disk.borrow().folder_target(folder).map_err(|m| refused(m, folder))?;
     let mut base = Map::new();
-    base.insert("folder".into(), json!(plain(real, folder)?));
+    base.insert("folder".into(), json!(plain(real)?));
     base.insert("folders".into(), json!("none"));
     base.insert("formats".into(), json!([Value::Object(row)]));
     if let Some(prefix) = prefix {
@@ -474,7 +474,7 @@ fn doc_export_for_screens(h: &Host, a: &[Data]) -> Answer {
         for items in exports {
             let mut p = base.clone();
             p.extend(items);
-            exactly(h, || on_doc(h, doc.uid, false, |h| file_command(h, "document.exportForScreens", &Value::Object(p))))?;
+            exactly(h, || on_doc(h, doc.uid, false, |h| warned(h, "exportForScreens", "document.exportForScreens", &Value::Object(p))))?;
         }
         Ok(Data::Undefined)
     })
