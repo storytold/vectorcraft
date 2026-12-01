@@ -1051,3 +1051,63 @@ fn a_move_of_the_selection_moves_its_marks_without_building_them() {
     assert_eq!(frames(&mut app, 3), 1, "an undo");
     assert!(kept_marks_are_current(&app), "after an undo");
 }
+
+/// The hex of a sampled colour, or none.
+fn hex(color: Option<vectorcraft_color::Color>) -> Option<String> {
+    color.map(|c| c.to_hex())
+}
+
+/// Shift's sampling ring takes one colour from the art under the pointer, a point on a gradient included, and the
+/// solid the click replaces. Reading it leaves the document as it is. The outline stays a separate question: Shift
+/// still outlines the sampled object.
+#[test]
+fn shift_sampling_ring_takes_one_color_and_leaves_the_document() {
+    let mut app = blank();
+    let gradient = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]});
+    let id = id_of(&app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 10})).unwrap());
+    app.run("paint.setFill", json!({"ids": [id.0], "gradient": gradient})).unwrap();
+    // A new rectangle has a 1 pt black stroke. The ends of the box are that stroke, so the sample
+    // would be black there until the stroke is cleared and the fill shows.
+    app.run("paint.setStroke", json!({"ids": [id.0], "none": true})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    app.select_tool("eyedropper");
+    let revision = app.session.active().unwrap().revision;
+    let left = sampling_colors(&mut app, Point::new(0.0, 5.0));
+    let right = sampling_colors(&mut app, Point::new(100.0, 5.0));
+    assert_eq!(hex(left.0), Some("#ffffff".to_string()), "the start of the gradient");
+    assert_eq!(hex(right.0), Some("#000000".to_string()), "the end of the gradient");
+    assert_eq!(hex(left.1), Some("#ff0000".to_string()), "the solid the click replaces");
+    assert_eq!(hex(right.1), Some("#ff0000".to_string()));
+    assert_eq!(sampling_colors(&mut app, Point::new(400.0, 400.0)).0, None, "empty canvas has no sample");
+    assert_eq!(app.session.active().unwrap().revision, revision, "a sample changes nothing");
+    assert_eq!(hex(sampling_colors(&mut app, Point::new(0.0, 5.0)).0), Some("#ffffff".to_string()), "the same point again");
+}
+
+/// The ring is hidden when the click would not sample into the active fill or stroke. Shift on its own shows it.
+#[test]
+fn sampling_ring_hides_when_the_click_would_not_sample() {
+    let mut app = blank();
+    app.select_tool("eyedropper");
+    let shift = held(true, false, false, false);
+    assert!(!sampling_ring_hidden(&app, &shift), "Shift samples");
+    assert!(sampling_ring_hidden(&app, &held(true, true, false, false)), "Shift+Alt appends");
+    assert!(sampling_ring_hidden(&app, &held(true, false, false, true)), "Space pans or turns the view");
+    assert!(sampling_ring_hidden(&app, &held(true, false, true, false)), "Cmd lends a selection tool");
+    assert!(sampling_ring_hidden(&app, &NO_KEYS), "without Shift the click copies the appearance");
+    app.ui.screen_mode = 3;
+    assert!(sampling_ring_hidden(&app, &shift), "Presentation Mode");
+    app.ui.screen_mode = 0;
+    app.session.set_tool_option("imageTraceIgnoreColor", &json!({"binding": 1}));
+    assert!(sampling_ring_hidden(&app, &shift), "an armed Ignore Color pick");
+    app.session.set_tool_option("imageTraceIgnoreColor", &serde_json::Value::Null);
+    app.session.set_tool_option("brushKeyColor", &json!(true));
+    assert!(sampling_ring_hidden(&app, &shift), "an armed Key Color pick");
+    app.session.set_tool_option("brushKeyColor", &json!(false));
+    app.run("prefs.set", json!({"key": "showSamplingRing", "value": false})).unwrap();
+    assert!(sampling_ring_hidden(&app, &shift), "Show Sampling Ring is off");
+    app.run("prefs.set", json!({"key": "showSamplingRing", "value": true})).unwrap();
+    assert!(!sampling_ring_hidden(&app, &shift), "Show Sampling Ring is on");
+    app.select_tool("selection");
+    assert!(sampling_ring_hidden(&app, &shift), "another tool");
+}
