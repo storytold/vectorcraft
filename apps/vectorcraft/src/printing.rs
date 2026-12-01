@@ -4,6 +4,7 @@ use std::process::Command;
 use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer};
 
 mod direct_pdf;
+mod postscript;
 
 #[derive(Default)]
 pub struct SystemPrint {
@@ -47,8 +48,16 @@ fn print_with_kept(job: &PrintJob, kept: &[craft::print::DriverSettings], defaul
     let kept: &[craft::print::DriverSettings] = if job.direct_pdf { &[] } else { kept };
     let printer = job_printer(job.printer, kept, default);
     let printer = printer.as_deref();
-    let job =
-        PrintJob { printer, title: job.title, pdf: job.pdf, copies: job.copies, collate: job.collate, paper: job.paper, direct_pdf: job.direct_pdf };
+    let job = PrintJob {
+        printer,
+        title: job.title,
+        pdf: job.pdf,
+        copies: job.copies,
+        collate: job.collate,
+        paper: job.paper,
+        postscript: job.postscript,
+        direct_pdf: job.direct_pdf,
+    };
     system::print(&job, printer.and_then(|p| kept_for(kept, p)))
 }
 
@@ -155,19 +164,49 @@ impl SystemPrint {
 
 impl PrintService for SystemPrint {
     fn printers(&mut self) -> Vec<Printer> {
-        system::printers()
+        let printers = system::printers();
+        // Probe PostScript drivers while the print dialog is open; the print path then reads
+        // the cache instead of blocking the UI on a slow network queue.
+        postscript::prefetch(&printers.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
+        printers
     }
     fn print(&mut self, job: &PrintJob) -> Result<String, String> {
-        let note = print_with_kept(job, &kept(&self.driver), default_printer)?;
-        Ok(sent(job.title, job.printer, &note))
+        submit(job, &kept(&self.driver))
     }
     fn shared_printers(&self) -> Option<vectorcraft_ui_egui::print::SharedPrintersFn> {
-        Some(std::sync::Arc::new(system::queues))
+        // The dialog lists queues on a worker; probe the drivers there too, so the print path
+        // reads the cache instead of asking the spooler.
+        Some(std::sync::Arc::new(|| {
+            let queues = system::queues();
+            postscript::prefetch(&queues.iter().map(|p| p.name.clone()).collect::<Vec<_>>());
+            queues
+        }))
+    }
+    fn uses_postscript(&mut self, printer: Option<&str>) -> Option<bool> {
+        postscript::is_postscript(printer)
+    }
+    fn resolve_printer(&mut self, printer: Option<&str>) -> Option<String> {
+        postscript::resolve(printer)
+    }
+    fn cached_postscript(&mut self, printer: Option<&str>) -> Option<Option<bool>> {
+        postscript::cached(printer)
+    }
+    fn shared_postscript(&self) -> Option<vectorcraft_ui_egui::print::SharedPostscriptFn> {
+        // The worker resolves the queue once and probes that name, so the probed queue is the one
+        // the job goes to; `file.print` composed a PDF and a PostScript copy for it to choose.
+        Some(std::sync::Arc::new(|printer| {
+            let name = postscript::resolve(printer);
+            let verdict = match name.as_deref() {
+                Some(name) => postscript::is_postscript(Some(name)),
+                None => postscript::is_postscript(None),
+            };
+            (name, verdict)
+        }))
     }
     fn shared_print(&self) -> Option<vectorcraft_ui_egui::print::SharedPrintFn> {
         // The settings as they are when the job is queued: a later Setup… does not change a job already waiting.
         let driver = kept(&self.driver);
-        Some(std::sync::Arc::new(move |job| print_with_kept(job, &driver, default_printer).map(|note| sent(job.title, job.printer, &note))))
+        Some(std::sync::Arc::new(move |job| submit(job, &driver)))
     }
     fn applies_paper(&self) -> bool {
         !cfg!(windows)
@@ -311,6 +350,20 @@ fn installed_papers(printer: &str) -> Vec<Paper> {
         return Vec::new();
     }
     system::papers(printer)
+}
+
+/// Send `job`: its PostScript through the RAW transport, every other job through craft-print with
+/// the driver settings kept for its printer. The direct call and the worker callback both go
+/// through here, so a PostScript job never reaches `system::print`, which only knows the PDF
+/// payload. A raw PostScript job skips the driver, so the kept Setup… tray, media and duplex
+/// settings do not apply to it; the engine writes the paper, marks and inks into the PostScript
+/// itself.
+fn submit(job: &PrintJob, kept: &[craft::print::DriverSettings]) -> Result<String, String> {
+    let note = match job.postscript {
+        Some(ps) => postscript::send(job.printer, job.title, ps)?,
+        None => print_with_kept(job, kept, default_printer)?,
+    };
+    Ok(sent(job.title, job.printer, &note))
 }
 
 /// The status after the job `title` went to `printer` (the default one without a name), with the
@@ -739,8 +792,29 @@ mod setup_tests {
 
 #[cfg(all(test, windows))]
 mod tests {
+    use super::SystemPrint;
     use super::system::setup_command;
     use std::ffi::OsStr;
+    use vectorcraft_ui_egui::print::{PrintJob, PrintService};
+
+    /// The dialog submits through `shared_print`; a PostScript job must reach the PostScript
+    /// transport there too, not fall through to craft-print, which only knows the PDF payload.
+    #[test]
+    fn a_postscript_job_reaches_the_postscript_transport_on_the_worker() {
+        let job = PrintJob {
+            printer: Some("Office"),
+            title: "Job",
+            pdf: b"",
+            copies: 1,
+            collate: true,
+            paper: None,
+            postscript: Some(b""),
+            direct_pdf: false,
+        };
+        let submit = SystemPrint::default().shared_print().unwrap();
+        let err = submit(&job).unwrap_err();
+        assert!(err.starts_with("PostScript print:"), "{err}");
+    }
 
     #[test]
     fn setup_command_uses_printui_for_specified_printer() {
@@ -1070,7 +1144,7 @@ mod job_settings_tests {
     use vectorcraft_ui_egui::print::PrintJob;
 
     fn job(paper: Option<&str>) -> PrintJob<'_> {
-        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", copies: 1, collate: true, paper, direct_pdf: false }
+        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", copies: 1, collate: true, paper, postscript: None, direct_pdf: false }
     }
 
     fn pdf_field<'a>(bytes: &'a mut [u8], open: &str, close: &str) -> &'a mut [u8] {
@@ -1186,6 +1260,20 @@ mod job_settings_tests {
         // A job on the default printer takes them too; craft-print checks that printer's name when it prints.
         let default = PrintJob { printer: None, ..job(None) };
         assert!(settings(&default, Some(&chosen)).driver_settings == Some(chosen));
+    }
+
+    /// Kept Setup… settings name their printer, but a raw PostScript job skips the driver: the job
+    /// still goes to the RAW transport, with the paper and marks in the PostScript itself.
+    #[test]
+    fn a_postscript_job_with_kept_settings_still_takes_the_raw_transport() {
+        let kept = [driver("Card", 1)];
+        let job = PrintJob { printer: Some("Card"), postscript: Some(b""), ..job(None) };
+        let err = super::submit(&job, &kept).unwrap_err();
+        // Either way the RAW transport answered, not `print_with_kept`.
+        #[cfg(windows)]
+        assert!(err.starts_with("PostScript print:"), "the RAW transport answered: {err}");
+        #[cfg(not(windows))]
+        assert!(err.contains("only available on Windows"), "the RAW transport answered: {err}");
     }
 
     #[test]
