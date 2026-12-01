@@ -28,7 +28,7 @@ jobs:
           dialogs::live_paint_gaps::tests::a_failed_preview_draws_no_earlier_gaps
         )
         log="$RUNNER_TEMP/vectorcraft-divide-hotfix.txt"
-        cargo test --locked -p vectorcraft-pathops -p vectorcraft-engine -p vectorcraft-ui-egui --lib \
+        cargo test --locked -p vectorcraft-pathops@0.25.2 -p vectorcraft-engine -p vectorcraft-ui-egui --lib \
           -- --exact --test-threads=1 --color never "${cases[@]}" | tee "$log"
         for test in "${cases[@]}"; do
           grep -Fqx "test $test ... ok" "$log"
