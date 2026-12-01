@@ -48,7 +48,9 @@
 //!   parse of the entry, or asserts `.all(…)` of such a predicate over a whole table;
 //! * `mirror`: `assert_eq!(f(a), f(b) <op> …)`, where the expected side derives its value from a
 //!   second call of the same function (same path) with arithmetic, so a fault in `f` moves both
-//!   sides; builders and conversions (`new`, `from`, `to_string` …) are left out;
+//!   sides; builders and conversions (`new`, `from`, `to_string` …) are left out, as are the same
+//!   arithmetic on both sides and two reads that differ only in the entry they name (a string or
+//!   integer literal, a local or an indexed element);
 //! * `constant-echo`: every assertion of the test compares only constants, literals and enum
 //!   variants;
 //! * `fixture-only`: every assertion reads only constants, literals and immutable locals of the
@@ -3066,22 +3068,59 @@ fn head_call(op: &str) -> Option<&str> {
     }
 }
 
-/// `assert_eq!(f(a), f(b))`: both sides start by calling the same function, so a fault in `f` can
-/// move both sides together. Identical sides are `self-compare`'s.
+/// The offset of the first top-level `+`, `-`, `*` or `/` in a whitespace-free operand.
+fn first_arithmetic(op: &str) -> Option<usize> {
+    ["+", "-", "*", "/"].iter().flat_map(|o| top_level_at(op, o)).min()
+}
+
+/// The whitespace-free source text of the arguments of the call an operand starts with, read from
+/// the unmasked source so string literals keep their text.
+fn head_args(f: &File, (from, to): (usize, usize)) -> Option<Vec<String>> {
+    let open = from + f.m.get(from..to)?.iter().position(|&c| c == b'(')?;
+    let close = matching(&f.m, open)?;
+    Some(split_args(&f.m, open + 1, close).into_iter().map(|(a, b)| norm(&f.src[a..b])).collect())
+}
+
+/// An argument that names an entry rather than a quantity: a string or integer literal, or a local,
+/// field or indexed element (`"Swatches"`, `3`, `&doc`, `front[0]`).
+fn key_like(arg: &str) -> bool {
+    let arg = arg.trim_start_matches("&mut").trim_start_matches('&');
+    match arg.as_bytes().first() {
+        Some(b'"') => arg.len() > 1 && arg.ends_with('"'),
+        Some(c) if c.is_ascii_digit() => arg.bytes().all(|c| c.is_ascii_digit() || c == b'_'),
+        Some(_) => arg.bytes().all(|c| is_ident(c) || matches!(c, b'.' | b'[' | b']' | b':')),
+        None => false,
+    }
+}
+
+/// `assert_eq!(f(a), f(b) <op> …)`: the expected side derives its value from a second call of the
+/// same function with arithmetic, so a fault in `f` can move both sides together. Identical sides
+/// are `self-compare`'s. Left out: the same arithmetic on both sides (`f(a) * v == f(b) * v`
+/// checks that two inputs agree, as a periodicity check does), and two reads at different entries
+/// (`at("B") == at("A") + 1`, `bounds(&s, copy) == bounds(&s, id) + dv`), which relate two entries.
 fn mirrors(v: &View) -> Vec<Hit> {
     v.asserts
         .iter()
         .filter(|a| a.name.ends_with("_eq"))
         .filter_map(|a| {
-            let (l, r) = (norm(&v.file.m[a.args.first()?.0..a.args.first()?.1]), norm(&v.file.m[a.args.get(1)?.0..a.args.get(1)?.1]));
+            let (lr, rr) = (*a.args.first()?, *a.args.get(1)?);
+            let (l, r) = (norm(&v.file.m[lr.0..lr.1]), norm(&v.file.m[rr.0..rr.1]));
             let (l, r) = (l.trim_start_matches('&'), r.trim_start_matches('&'));
             let name = head_call(l)?;
-            // The expected side derives its value from a second call with arithmetic; two calls
-            // compared as they are check that two inputs agree, which is a real check.
-            let derived = ["+", "-", "*", "/"].iter().any(|op| !top_level_at(r, op).is_empty());
+            // Two calls compared as they are check that two inputs agree, which is a real check.
+            let derived = match (first_arithmetic(l), first_arithmetic(r)) {
+                (_, None) => false,
+                (Some(i), Some(j)) => l[i..] != r[j..],
+                (None, Some(_)) => true,
+            };
             let last = name.rsplit("::").next().unwrap_or(name);
-            (l != r && derived && head_call(r) == Some(name) && !MIRROR_NEUTRAL.contains(&last))
-                .then(|| v.hit(a.at, Rule::Mirror, format!("{}! calls `{name}` on both sides", a.name)))
+            if l == r || !derived || head_call(r) != Some(name) || MIRROR_NEUTRAL.contains(&last) {
+                return None;
+            }
+            let (la, ra) = (head_args(v.file, lr)?, head_args(v.file, rr)?);
+            let mut differing = la.iter().zip(&ra).filter(|(x, y)| x != y).peekable();
+            let entries = la.len() == ra.len() && differing.peek().is_some() && differing.all(|(x, y)| key_like(x) && key_like(y));
+            (!entries).then(|| v.hit(a.at, Rule::Mirror, format!("{}! calls `{name}` on both sides", a.name)))
         })
         .collect()
 }
@@ -5279,6 +5318,21 @@ mod tests {
         assert_eq!(only("mirror", ne), [], "two inputs that must differ");
         let allowed = "#[test]\nfn t() {\n    // test-lint: allow mirror scaling is linear by definition\n    assert_eq!(scale(p, 2.0), scale(p, 1.0) * 2.0);\n}\n";
         assert_eq!(only("mirror", allowed), [], "the allow removes the hit `bad` reports");
+        let derived_arg = "#[test]\nfn t() {\n    assert_eq!(area(grow(s, 2.0)), area(s) * 4.0);\n}\n";
+        assert_eq!(only("mirror", derived_arg), [(3, "mirror")], "a computed input is a quantity, not an entry");
+    }
+
+    #[test]
+    fn mirrors_leave_out_reads_at_two_entries_and_shared_arithmetic() {
+        let order = "#[test]\nfn t() {\n    assert_eq!(at(\"Graphic styles\"), at(\"Swatches\") + 1);\n    assert_eq!(at(front[0]), at(a) + 1);\n}\n";
+        assert_eq!(only("mirror", order), [], "positions of two entries in one list");
+        let offset =
+            "#[test]\nfn t() {\n    assert_eq!(bounds(&s, copies[0]), bounds(&s, id) + dv);\n    assert_eq!(board(&s, 3), board(&s, 2) + step);\n}\n";
+        assert_eq!(only("mirror", offset), [], "two objects of one document, one moved from the other");
+        let period = "#[test]\nfn t() {\n    assert_eq!(rotate_deg(-270.0) * v, rotate_deg(90.0) * v);\n}\n";
+        assert_eq!(only("mirror", period), [], "the same arithmetic on both sides");
+        let tails = "#[test]\nfn t() {\n    assert_eq!(rotate_deg(-270.0) * v, rotate_deg(90.0) * w);\n}\n";
+        assert_eq!(only("mirror", tails), [(3, "mirror")], "different arithmetic on each side still derives one from the other");
     }
 
     #[test]
