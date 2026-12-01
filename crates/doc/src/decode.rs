@@ -1,5 +1,5 @@
 //! Images decoded through craft-image-codecs as the image crate gave them (#778): the renderer,
-//! File â€º Open and Place, SVG import, and embedded and linked images read their pixels with
+//! File › Open and Place, SVG import, and embedded and linked images read their pixels with
 //! [`decode_image`] and [`decode_within`], and size them from their header with [`decoded_layout`].
 
 thread_local! {
@@ -18,7 +18,7 @@ pub type DecodedImage = (image::DynamicImage, Option<Vec<u8>>);
 
 /// `bytes` decoded as `format` within `allowance` bytes, the pixels as stored (not turned
 /// upright) and as the image crate gave them ([`dynamic`]), with the ICC profile the file embeds.
-/// The renderer, File â€º Open and Place, SVG import, and embedded and linked images read images
+/// The renderer, File › Open and Place, SVG import, and embedded and linked images read images
 /// with it.
 pub fn decode_image(format: craft_image_codecs::Format, bytes: &[u8], allowance: u64) -> Result<DecodedImage, craft_image_codecs::CodecError> {
     DECODES.with(|n| n.set(n.get() + 1));
