@@ -271,7 +271,7 @@ fn invisible_text_is_type_whatever_its_glyphs_look_like() {
 }
 
 /// `font` with each of `names` (`from`, `to`, the same length) replaced, in ASCII and UTF-16.
-fn renamed(font: &[u8], names: &[(&str, &str)]) -> Vec<u8> {
+pub(crate) fn renamed(font: &[u8], names: &[(&str, &str)]) -> Vec<u8> {
     let mut bytes = font.to_vec();
     let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
     for &(from, to) in names {

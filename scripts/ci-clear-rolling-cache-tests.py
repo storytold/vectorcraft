@@ -36,6 +36,11 @@ def earlier(conclusion):
     return [{"name": WARM, "conclusion": conclusion}, {"name": "cold cache clear", "conclusion": "failure"}]
 
 
+def split_job(shard, status, completed_at=None):
+    return {"name": f"gate / cache warm {shard}/5 (ubuntu-24.04)", "status": status,
+            "conclusion": "success" if status == "completed" else None, "completed_at": completed_at}
+
+
 class SaveStep(unittest.TestCase):
     def test_the_leg_is_saving_once_its_save_step_starts(self):
         self.assertFalse(clear.saving(warm_job("in_progress", steps=[("Setup", "completed", "success"), ("Gate", "in_progress", None)])))
@@ -99,6 +104,34 @@ class Deadline(unittest.TestCase):
         self.assertFalse(clear.started_late(warm_job("queued"), self.began))
         self.assertFalse(clear.started_late(None, self.began))
 
+    def test_split_progress_suspends_the_start_deadline(self):
+        for status in ("queued", "in_progress"):
+            with self.subTest(status=status):
+                jobs = [split_job(1, "completed", "2026-11-28T06:00:00Z"), split_job(2, status)]
+                ready = clear.start_wait_began(jobs, self.began)
+                self.assertIsNone(ready)
+                now = self.began + timedelta(seconds=clear.START_SECONDS + 60)
+                self.assertFalse(clear.start_overdue(None, now, ready))
+                self.assertFalse(clear.started_late(warm_job("in_progress", started_at=now.isoformat()), ready))
+
+    def test_the_last_split_completion_starts_the_wait(self):
+        jobs = [split_job(1, "completed", "2026-11-28T08:00:00Z"),
+                split_job(2, "completed", "2026-11-28T07:00:00Z")]
+        ready = clear.start_wait_began(jobs, self.began)
+        self.assertEqual(ready, clear.parse_time("2026-11-28T08:00:00Z"))
+        self.assertFalse(clear.start_overdue(None, ready + timedelta(seconds=clear.START_SECONDS), ready))
+        self.assertTrue(clear.start_overdue(None, ready + timedelta(seconds=clear.START_SECONDS + 1), ready))
+        self.assertFalse(clear.started_late(warm_job("in_progress", started_at="2026-11-28T08:01:00Z"), ready))
+        late = warm_job("in_progress", started_at=(ready + timedelta(seconds=clear.START_SECONDS + 1)).isoformat())
+        self.assertTrue(clear.started_late(late, ready))
+
+    def test_without_split_legs_the_script_start_starts_the_wait(self):
+        self.assertEqual(clear.start_wait_began([], self.began), self.began)
+        self.assertEqual(clear.start_wait_began(ME + [warm_job("queued")], self.began), self.began)
+
+    def test_a_split_completion_without_a_timestamp_does_not_start_the_wait(self):
+        self.assertIsNone(clear.start_wait_began([split_job(1, "completed")], self.began))
+
 
 class Workflow(unittest.TestCase):
     ci = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml").read_text()
@@ -116,9 +149,16 @@ class Workflow(unittest.TestCase):
         self.fail(f"no timeout-minutes under {job}")
 
     def test_the_job_outlasts_the_start_wait_and_the_save_wait(self):
-        # Five minutes are left for the steps before the script and for the deletion.
+        # Without split legs, five minutes remain for setup and deletion.
         spare = self.timeout_minutes("cold-cache-clear") * 60 - clear.START_SECONDS - clear.GIVE_UP_SECONDS
         self.assertGreaterEqual(spare, 5 * 60)
+
+    def test_the_job_allows_both_warm_builds_within_the_hosted_job_limit(self):
+        # Runner waits and the full start allowance may exceed the 360-minute job limit.
+        timeout = self.timeout_minutes("cold-cache-clear")
+        spare = timeout * 60 - self.timeout_minutes("gate") * 60 - clear.GIVE_UP_SECONDS
+        self.assertGreaterEqual(spare, 5 * 60)
+        self.assertEqual(timeout, 360)
 
     def test_the_save_wait_outlasts_the_gate(self):
         self.assertGreater(clear.GIVE_UP_SECONDS, self.timeout_minutes("gate") * 60)
@@ -156,6 +196,9 @@ class Jobs(unittest.TestCase):
         self.assertTrue(clear.legs_stopped([done("gate / select legs", "success"), done("gate / build (ubuntu-24.04)", "cancelled")]))
         self.assertFalse(clear.legs_stopped([done("gate / select legs", "success"), done("gate / build (${{ matrix.os }})", "skipped")]))
         self.assertFalse(clear.legs_stopped([done("gate / test 1/5 (ubuntu-24.04)", "failure")]))
+        # With warm-split, the saving `cache warm (<os>)` leg also needs every `cache warm <k>/<N>` leg.
+        self.assertTrue(clear.legs_stopped([done("gate / cache warm 2/5 (ubuntu-24.04)", "failure")]))
+        self.assertFalse(clear.legs_stopped([done("gate / cache warm 2/5 (ubuntu-24.04)", "success")]))
 
 
 class Caches(unittest.TestCase):
@@ -190,6 +233,60 @@ class Clock(datetime):
     @classmethod
     def now(cls, tz=None):
         return datetime(2026, 11, 28, 4, 0, tzinfo=timezone.utc)
+
+
+class BeforeSaving(unittest.TestCase):
+    def run_main(self, polls):
+        began = Clock.now()
+        current = began
+        remaining = iter(polls)
+
+        class PollClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return current
+
+        def gh(url):
+            nonlocal current
+            if "/jobs?" in url:
+                minutes, jobs = next(remaining)
+                current = began + timedelta(minutes=minutes)
+                return {"jobs": ME + jobs}
+            if "/caches?" in url:
+                return {"actions_caches": []}
+            return {"run_started_at": began.isoformat()}
+
+        env = {"GITHUB_REPOSITORY": "storytold/vectorcraft", "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1"}
+        with mock.patch.object(clear, "gh", gh), mock.patch.object(clear.time, "sleep"), \
+                mock.patch.object(clear, "datetime", PollClock), mock.patch.dict(os.environ, env), \
+                mock.patch.object(clear.subprocess, "run") as delete, contextlib.redirect_stdout(io.StringIO()):
+            status = clear.main()
+        delete.assert_not_called()
+        return status
+
+    def test_queued_and_running_split_legs_can_outlast_the_original_start_deadline(self):
+        done = split_job(1, "completed", "2026-11-28T07:40:00Z")
+        saved = warm_job("completed", "success", [("Post Setup", "completed", "success")],
+                         started_at="2026-11-28T07:50:00Z")
+        self.assertFalse(self.run_main([
+            (181, [split_job(1, "queued")]),
+            (201, [split_job(1, "in_progress"), warm_job("queued")]),
+            (220, [done, warm_job("queued")]),
+            (230, [done, saved]),
+        ]))
+
+    def test_a_saving_leg_that_never_starts_expires_after_the_last_split_completion(self):
+        done = split_job(1, "completed", "2026-11-28T07:40:00Z")
+        self.assertEqual(self.run_main([
+            (220, [done, warm_job("queued")]),
+            (401, [done, warm_job("queued")]),
+        ]), 1)
+
+    def test_a_late_start_after_split_completion_is_rejected_even_if_already_saving(self):
+        done = split_job(1, "completed", "2026-11-28T07:40:00Z")
+        late = warm_job("in_progress", steps=[("Post Setup", "in_progress", None)],
+                        started_at="2026-11-28T10:40:01Z")
+        self.assertEqual(self.run_main([(401, [done, late])]), 1)
 
 
 class AfterDeletion(unittest.TestCase):
@@ -230,9 +327,17 @@ class AfterDeletion(unittest.TestCase):
         canceled = warm_job("completed", "cancelled", [("Gate", "completed", "success"), ("Post Setup", "completed", "cancelled")])
         self.assertEqual(self.run_main(canceled), 1)
 
+    def test_a_saving_leg_skipped_after_a_failed_split_warm_leg_fails_this_job(self):
+        skipped = warm_job("completed", conclusion="skipped")
+        failed = {"name": "gate / cache warm 2/5 (ubuntu-24.04)", "status": "completed", "conclusion": "failure"}
+        env = {"GITHUB_REPOSITORY": "storytold/vectorcraft", "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1"}
+        with mock.patch.object(clear, "gh", lambda url: {"jobs": ME + [failed, skipped]}), mock.patch.object(clear.time, "sleep"), \
+                mock.patch.object(clear, "datetime", Clock), mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(clear.main(), 1)
+
     def test_a_leg_that_starts_late_and_saves_deletes_nothing(self):
-        # Clock.now() is 04:00, so the leg starts 120 minutes 5 seconds after the script.
-        late = warm_job("in_progress", steps=self.SAVING, started_at="2026-11-28T06:00:05Z")
+        # Clock.now() is 04:00, so the leg starts 180 minutes 5 seconds after the script.
+        late = warm_job("in_progress", steps=self.SAVING, started_at="2026-11-28T07:00:05Z")
         deleted = []
 
         def run(args, **kwargs):
