@@ -1777,6 +1777,23 @@ fn path_changes_refuse_paths_on_a_locked_artboard() {
     assert_ne!(art(&s), before);
 }
 
+/// An empty path in a group on a locked artboard refuses `closed = true`, and keeps allowing an
+/// assignment of the value it has.
+#[test]
+fn closing_an_empty_path_refuses_one_on_a_locked_artboard() {
+    let (mut s, a, _) = doc();
+    let empty = NodeId(s.execute("path.create", &json!({"d": ""})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.group", &json!({"ids": [a.0, empty.0]})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let pick = "var d = app.activeDocument, p; for (var i = 0; i < d.pathItems.length; i++) { if (d.pathItems[i].pathPoints.length == 0) p = d.pathItems[i]; }";
+    log(&mut s, &format!("{pick} p.closed = false;"));
+    let e = failure(&mut s, &format!("{pick} p.closed = true;"));
+    assert!(e.contains(&format!("Cannot edit PathItem {}: it is on a locked artboard", empty.0)), "{e}");
+    assert_eq!(log(&mut s, &format!("{pick} vc.log(p.closed);")), vec![json!(false)]);
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": false})).unwrap();
+    assert_eq!(log(&mut s, &format!("{pick} p.closed = true; vc.log(p.closed);")), vec![json!(true)]);
+}
+
 fn is_guide(s: &Session, id: NodeId) -> bool {
     matches!(node(s, id).kind, NodeKind::Path { guide: true, .. })
 }

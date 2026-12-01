@@ -783,9 +783,7 @@ fn path_set_closed(h: &super::Host, a: &[Data]) -> Answer {
         subs.is_empty()
     })?;
     if empty && is_closed(h, item)? != closed {
-        if !with_doc(h, item.doc, |_, st| editable(&st.doc, item.id)) {
-            return Err(cannot_edit(item.id));
-        }
+        with_doc(h, item.doc, |_, st| refuse_path_edit(h, st, item.id))?;
         let key = closed_key(h, item);
         let mut held = h.dom.closed_empty.borrow_mut();
         if closed {

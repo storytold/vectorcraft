@@ -3234,6 +3234,8 @@ through `$`:
   a path aligned to the pixel grid, or in an object that is, is written at each change, so its points
   read as the grid snaps them. Assigning `closed` on an empty path records a setting instead of
   writing `path.setAnchors`; the first points added by `setEntirePath` or `pathPoints.add()` use that setting.
+  An assignment that changes the setting on an empty path that is hidden or locked, in a hidden or locked layer or group, or on a locked
+  artboard throws `Cannot edit`; an assignment of the value it already has does not.
   `pathPoints`
   (https://ai-scripting.docsforadobe.dev/jsobjref/PathPoints/) has `length`, `[i]`, `index(i)`, `add()` and
   `removeAll()`, and each `PathPoint` (https://ai-scripting.docsforadobe.dev/jsobjref/PathPoint/) has `anchor`,
