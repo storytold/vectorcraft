@@ -355,7 +355,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             let file = held.is_some();
             if n == catalog::MENU_COMMAND {
                 self.pending = Pending::Menu(line);
-            } else if n == catalog::OPEN && word(h2, "app") && !member_mark(h3) && !self.shadowed[0] {
+            } else if n == catalog::OPEN && word(h2, "app") && !member_mark(h3) && !self.shadowed[0] && !file {
                 self.acc.feature(FeatureId::FileRead, line);
             } else if n == catalog::OPEN && file {
                 self.pending = Pending::Open(line);

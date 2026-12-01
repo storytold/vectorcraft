@@ -63,6 +63,7 @@ const FEATURE_CASES: &[(&str, &str, &str)] = &[
     ("file.read", "var all = folder.getFiles();", "var all = folder.files;"),
     ("file.read", "var s = File(p).read();", "var s = Cache(p).read();"),
     ("file.write", "var f = new File(p); f.open('w');", "var f = new File(p); f.open('r');"),
+    ("file.write", "var app = new File(p); app.open('w');", "var app = new File(p); app.open('r');"),
     ("file.write", "var f = File.saveDialog(); f.write(s);", "var f = picker(); f.write(s);"),
     ("file.write", "new File(p).remove();", "new Thing(p).remove();"),
     ("file.write", "var a = new File(p); var b = a; b.remove();", "var a = new File(p); var b = a.parent; b.remove();"),
