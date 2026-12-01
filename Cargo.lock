@@ -8584,7 +8584,7 @@ dependencies = [
  "serde_json",
  "vectorcraft-color",
  "vectorcraft-doc",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
 ]
 
 [[package]]
@@ -8601,8 +8601,8 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
- "vectorcraft-geom 0.25.1",
- "vectorcraft-pathops 0.25.1",
+ "vectorcraft-geom 0.25.2",
+ "vectorcraft-pathops 0.25.2",
  "vectorcraft-text",
 ]
 
@@ -8619,7 +8619,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-engine",
  "vectorcraft-format",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
  "vectorcraft-mcp",
  "vectorcraft-render",
  "vectorcraft-svg",
@@ -8663,7 +8663,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tiff",
  "vectorcraft-color",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
  "zune-jpeg",
 ]
 
@@ -8679,8 +8679,8 @@ dependencies = [
  "svgtypes 0.16.1",
  "vectorcraft-color",
  "vectorcraft-doc",
- "vectorcraft-geom 0.25.1",
- "vectorcraft-pathops 0.25.1",
+ "vectorcraft-geom 0.25.2",
+ "vectorcraft-pathops 0.25.2",
  "vectorcraft-plugins",
  "vectorcraft-text",
  "vectorcraft-three-d",
@@ -8737,10 +8737,10 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-eps",
  "vectorcraft-format",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
  "vectorcraft-js",
  "vectorcraft-metafile",
- "vectorcraft-pathops 0.25.1",
+ "vectorcraft-pathops 0.25.2",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
@@ -8781,9 +8781,9 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-effects",
  "vectorcraft-eps",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
  "vectorcraft-metafile",
- "vectorcraft-pathops 0.25.1",
+ "vectorcraft-pathops 0.25.2",
  "vectorcraft-pdf",
  "vectorcraft-render",
  "vectorcraft-testkit",
@@ -8804,7 +8804,7 @@ dependencies = [
  "thiserror 2.0.21",
  "vectorcraft-brush",
  "vectorcraft-doc",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
  "vectorcraft-testkit",
 ]
 
@@ -8854,7 +8854,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-engine",
  "vectorcraft-format",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
  "vectorcraft-render",
  "vectorcraft-svg",
  "vectorcraft-testkit",
@@ -8873,7 +8873,7 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
  "vectorcraft-text",
 ]
 
@@ -8896,7 +8896,7 @@ dependencies = [
  "linesweeper",
  "proptest",
  "thiserror 2.0.21",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
  "vectorcraft-testkit",
 ]
 
@@ -8931,7 +8931,7 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
  "vectorcraft-pdf",
  "vectorcraft-testkit",
  "vectorcraft-text",
@@ -8961,7 +8961,7 @@ dependencies = [
  "thiserror 2.0.21",
  "vectorcraft-color",
  "vectorcraft-doc",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
  "vectorcraft-js",
  "vectorcraft-plugins",
  "wasmi",
@@ -8990,7 +8990,7 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
  "vectorcraft-plugins",
  "vectorcraft-testkit",
  "vectorcraft-text",
@@ -9035,8 +9035,8 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
- "vectorcraft-geom 0.25.1",
- "vectorcraft-pathops 0.25.1",
+ "vectorcraft-geom 0.25.2",
+ "vectorcraft-pathops 0.25.2",
  "vectorcraft-testkit",
  "vectorcraft-text",
 ]
@@ -9054,7 +9054,7 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-engine",
  "vectorcraft-format",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
  "vectorcraft-render",
  "vectorcraft-svg",
 ]
@@ -9079,7 +9079,7 @@ dependencies = [
  "unicode-script",
  "unicode-segmentation",
  "vectorcraft-doc",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
  "vello_cpu",
  "write-fonts",
 ]
@@ -9089,8 +9089,8 @@ name = "vectorcraft-three-d"
 version = "0.25.2"
 dependencies = [
  "proptest",
- "vectorcraft-geom 0.25.1",
- "vectorcraft-pathops 0.25.1",
+ "vectorcraft-geom 0.25.2",
+ "vectorcraft-pathops 0.25.2",
 ]
 
 [[package]]
@@ -9114,8 +9114,8 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
- "vectorcraft-geom 0.25.1",
- "vectorcraft-pathops 0.25.1",
+ "vectorcraft-geom 0.25.2",
+ "vectorcraft-pathops 0.25.2",
  "vectorcraft-text",
  "vectorcraft-tools",
 ]
@@ -9130,7 +9130,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
 ]
 
 [[package]]
@@ -9159,7 +9159,7 @@ dependencies = [
  "vectorcraft-engine",
  "vectorcraft-eps",
  "vectorcraft-format",
- "vectorcraft-geom 0.25.1",
+ "vectorcraft-geom 0.25.2",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
