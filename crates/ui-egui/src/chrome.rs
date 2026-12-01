@@ -5,6 +5,7 @@ use std::cell::RefCell;
 
 use craft::behavior::IconId;
 use craft::menu::MenuBarUi;
+use craft::theme::ControlSize;
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
 use craft::ui::contract::{Bind, BodyCx, Gap, Props, Show, ShowContainer};
 use craft::ui::display::Picture;
@@ -101,8 +102,9 @@ fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
     }
     let mut home = menus::home_showing(app);
     let before = home;
-    // The title bar's Home has no rule after it, as an options bar's `BarHome` does.
-    ToggleButton::new(tl!("Home"), Bind::bound(&mut home)).icon(IconSpec::svg(IconId::new("home"))).icon_only().show(ui);
+    // The title bar's Home has no rule after it, as an options bar's `BarHome` does. It is a small control: its square
+    // and glyph take the small sizes (`size.control.sm`, `size.icon.glyph_sm`).
+    ToggleButton::new(tl!("Home"), Bind::bound(&mut home)).icon(IconSpec::svg(IconId::new("home"))).icon_only().size(ControlSize::Sm).show(ui);
     if home != before {
         app.run("app.home", json!({})).ok();
     }

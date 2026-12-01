@@ -646,10 +646,12 @@ fn item_ref(h: &Host, st: &DocState, id: NodeId) -> Data {
 }
 
 /// The ids of a document's page items, topmost first, each group or compound path before the
-/// objects in it ([`State`] keeps the lists of the last documents read).
-fn page_items(h: &Host, st: &DocState) -> Rc<Vec<NodeId>> {
+/// objects in it ([`State`] keeps the lists of the last documents read). Building the list again,
+/// after an edit or for another document, counts against the run's host-call allowance as a list
+/// of that many objects does ([`list_charge`]).
+fn page_items(h: &Host, st: &DocState) -> std::result::Result<Rc<Vec<NodeId>>, HostError> {
     if let Some(ids) = kept_items(&h.dom.items.borrow(), st.uid, &st.doc) {
-        return ids;
+        return Ok(ids);
     }
     fn walk(nodes: &[Arc<crate::doc::Node>], out: &mut Vec<NodeId>) {
         for n in nodes.iter().rev() {
@@ -670,9 +672,16 @@ fn page_items(h: &Host, st: &DocState) -> Rc<Vec<NodeId>> {
     }
     let mut ids = Vec::new();
     walk(&st.doc.layers, &mut ids);
+    h.charge_call(list_charge(ids.len()))?;
     let ids = Rc::new(ids);
     keep_items(&mut h.dom.items.borrow_mut(), (st.uid, st.doc.clone(), ids.clone()));
-    ids
+    Ok(ids)
+}
+
+/// The bytes a list of `n` objects that a collection builds again counts against the run's
+/// host-call allowance, as the selection's list counts them ([`selection_of`]).
+pub(super) fn list_charge(n: usize) -> u64 {
+    16u64.saturating_mul(n as u64)
 }
 
 /// The objects directly in the layers and sublayers of a document: what deleting every page item
@@ -932,8 +941,8 @@ fn on_doc_steps<T>(
             restored = restore_layer(h, uid, layer.0, &layer.1);
         }
     }
-    // The document that was active is active again before any error is given: `f`'s error first,
-    // then the selection's, then the switch back's.
+    // The document that was active is active again before any error is given: an error that ends
+    // the run first, then `f`'s error, then the selection's, then the switch back's.
     let back = match active {
         Some(a) if switch => command(h, "document.activate", &json!({"index": a})).map(drop),
         _ => Ok(()),
@@ -945,10 +954,33 @@ fn on_doc_steps<T>(
     {
         st.activated = activated;
     }
+    first_error(r, restored, back)
+}
+
+/// [`on_doc`]'s result from `f`'s result `r`, then putting back the selection and the layer
+/// (`restored`) and the active document (`back`): an error that ends the run first, since a
+/// script could catch `f`'s ordinary error, then the first error in that order.
+fn first_error<T>(
+    r: std::result::Result<T, HostError>,
+    restored: std::result::Result<(), HostError>,
+    back: std::result::Result<(), HostError>,
+) -> std::result::Result<T, HostError> {
+    if !r.as_ref().is_err_and(ends_run) {
+        restored.as_ref().err().into_iter().chain(back.as_ref().err()).find(|e| ends_run(e)).map_or(Ok(()), |e| Err(e.clone()))?;
+    }
     let v = r?;
     restored?;
     back?;
     Ok(v)
+}
+
+/// Whether `e` ends the run, so that a script cannot catch it.
+fn ends_run(e: &HostError) -> bool {
+    match e {
+        HostError::Abort(_) => true,
+        HostError::Marked { error, .. } => ends_run(error),
+        _ => false,
+    }
 }
 
 /// Marks stale the style objects whose styles a command the run ran removed or renamed.
@@ -2112,7 +2144,7 @@ fn items_doc(h: &Host, a: &[Data]) -> std::result::Result<Doc, HostError> {
 
 fn items_length(h: &Host, a: &[Data]) -> Answer {
     let doc = items_doc(h, a)?;
-    let n = with_doc(h, doc, |_, st| page_items(h, st).len());
+    let n = with_doc(h, doc, |_, st| page_items(h, st).map(|ids| ids.len()))?;
     Ok(num(float(n as u64)))
 }
 
@@ -2153,7 +2185,7 @@ fn items_at(h: &Host, a: &[Data]) -> Answer {
             r => r,
         },
         Data::Number(n) => match position(*n) {
-            Some(i) => Ok(item_at(h, doc, i)),
+            Some(i) => item_at(h, doc, i),
             None => match items_named(h, doc, &vectorcraft_js::number_to_string(*n)) {
                 Err(HostError::Error(e)) if e == NOT_FOUND => Ok(Data::Undefined),
                 r => r,
@@ -2164,8 +2196,8 @@ fn items_at(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The object at position `i` of `pageItems`, or `undefined` past the end.
-fn item_at(h: &Host, doc: Doc, i: usize) -> Data {
-    with_doc(h, doc, |_, st| page_items(h, st).get(i).map_or(Data::Undefined, |id| item_ref(h, st, *id)))
+fn item_at(h: &Host, doc: Doc, i: usize) -> Answer {
+    with_doc(h, doc, |_, st| Ok(page_items(h, st)?.get(i).map_or(Data::Undefined, |id| item_ref(h, st, *id))))
 }
 
 fn items_by_name(h: &Host, a: &[Data]) -> Answer {
@@ -2177,7 +2209,7 @@ fn items_by_name(h: &Host, a: &[Data]) -> Answer {
 /// The first object of `pageItems` named `name`, or `Not found`.
 fn items_named(h: &Host, doc: Doc, name: &str) -> Answer {
     with_doc(h, doc, |_, st| {
-        let ids = page_items(h, st);
+        let ids = page_items(h, st)?;
         h.charge_call(ids.len() as u64)?;
         let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name));
         id.map(|id| item_ref(h, st, *id)).ok_or_else(|| HostError::Error(NOT_FOUND.into()))
@@ -2189,7 +2221,7 @@ fn items_index(h: &Host, a: &[Data]) -> Answer {
         Data::String(_) => items_by_name(h, a),
         Data::Number(n) => {
             let doc = items_doc(h, a)?;
-            match position(*n).map(|i| item_at(h, doc, i)) {
+            match position(*n).map(|i| item_at(h, doc, i)).transpose()? {
                 None | Some(Data::Undefined) => Err(HostError::Error(NOT_FOUND.into())),
                 Some(d) => Ok(d),
             }
@@ -3267,6 +3299,24 @@ mod tests {
         // An internal failure or a stop ends the run instead of being taken for a refusal.
         assert_eq!(done_unless_refused(Err(HostError::Abort("canceled".into()))), Err(HostError::Abort("canceled".into())));
         assert_eq!(done_unless_refused(Err(HostError::Range("too large".into()))), Err(HostError::Range("too large".into())));
+    }
+
+    /// A stop from putting back the selection or the active document is not hidden by the edit's
+    /// own error, which a script could catch; ordinary errors keep their order.
+    #[test]
+    fn an_edit_gives_a_stop_ahead_of_its_own_error() {
+        let error = |m: &str| HostError::Error(m.into());
+        let stop = || HostError::Abort("stop".into());
+        let marked = || HostError::Marked { error: Box::new(stop()), mark: 0 };
+        assert_eq!(first_error::<()>(Err(error("edit")), Err(stop()), Ok(())), Err(stop()));
+        assert_eq!(first_error::<()>(Err(error("edit")), Ok(()), Err(stop())), Err(stop()));
+        assert_eq!(first_error::<()>(Err(error("edit")), Err(error("selection")), Err(marked())), Err(marked()));
+        assert_eq!(first_error(Ok(1), Ok(()), Err(stop())), Err(stop()));
+        // The edit's own stop comes first, and with no stop the edit's error does.
+        assert_eq!(first_error::<()>(Err(HostError::Abort("edit".into())), Err(stop()), Ok(())), Err(HostError::Abort("edit".into())));
+        assert_eq!(first_error::<()>(Err(error("edit")), Err(error("selection")), Err(error("back"))), Err(error("edit")));
+        assert_eq!(first_error::<()>(Ok(()), Err(error("selection")), Err(error("back"))), Err(error("selection")));
+        assert_eq!(first_error(Ok(1), Ok(()), Ok(())), Ok(1));
     }
 
     #[test]

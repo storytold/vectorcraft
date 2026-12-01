@@ -2468,8 +2468,17 @@ fn the_selection_follows_page_items_and_costs_the_same_in_a_large_document() {
     assert_eq!(out[0][0].as_array().map(Vec::len), Some(3));
     // Each pass edits the document, so nothing kept from the last read can be reused.
     let edits = "var d = app.activeDocument; for (var i = 0; i < 50; i++) d.selection[0].opacity = 50 + i % 2;";
+    // The script's fuel, and the host's calls and the bytes they count, which hold the work the
+    // host does for them: 64 KiB is less than one list of the large document's objects.
+    let cost = |s: &mut Session| {
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+        let r = run(s, edits);
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        let r = r.unwrap_or_else(|e| panic!("the reads went over: {e}"));
+        (r["fuelUsed"].as_u64().unwrap(), r["hostCalls"].as_u64().unwrap())
+    };
     s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
-    let small = run(&mut s, edits).unwrap()["fuelUsed"].as_u64().unwrap();
+    let small = cost(&mut s);
     // 3 objects doubled 11 times: 6,144.
     s.execute("select.all", &json!({})).unwrap();
     for _ in 0..11 {
@@ -2477,11 +2486,39 @@ fn the_selection_follows_page_items_and_costs_the_same_in_a_large_document() {
         s.execute("select.all", &json!({})).unwrap();
     }
     s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
-    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
-    let large = run(&mut s, edits);
+    assert_eq!(small, cost(&mut s));
+}
+
+/// Building a collection's list again after an edit counts the objects it lists against the
+/// run's allowance, so a loop that edits and reads `pageItems`, `pathItems` or `textFrames` in a
+/// large document ends with the limit instead of walking the document each time for nothing.
+#[test]
+fn rebuilding_a_collection_after_an_edit_counts_against_the_run() {
+    let (mut s, a, _) = doc();
+    let source = |list: &str| {
+        format!("var d = app.activeDocument, it = d.pageItems[0]; for (var i = 0; i < 40; i++) {{ it.opacity = 50 + i % 2; d.{list}.length; }}")
+    };
+    let lists = ["pageItems", "pathItems", "textFrames"];
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 20)));
+    let small: Vec<bool> = lists.iter().map(|l| run(&mut s, &source(l)).is_ok()).collect();
     crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
-    let large = large.unwrap_or_else(|e| panic!("the reads in a large document went over: {e}"))["fuelUsed"].as_u64().unwrap();
-    assert_eq!(small, large);
+    assert_eq!(small, vec![true; 3], "a small document stays under 1 MiB");
+    // 2 objects doubled 11 times: 4,096, a list of 64 KiB each time it is built again.
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    for _ in 0..11 {
+        s.execute("edit.duplicate", &json!({})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+    }
+    // Nothing selected, so putting the selection back after each edit passes no list of ids.
+    s.execute("select.none", &json!({})).unwrap();
+    for list in lists {
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 20)));
+        let r = run(&mut s, &source(list));
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        let e = r.map(|r| panic!("{list}: 40 lists of 4,096 objects stayed under 1 MiB: {r}")).unwrap_err().to_string();
+        assert!(e.contains("passed more data to and from commands"), "{list}: {e}");
+    }
 }
 
 /// A collection read with a name gives what `getByName` gives, and throws as it does for no match.
