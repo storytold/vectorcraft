@@ -254,8 +254,10 @@ pub(crate) type PausableFn = fn(&mut Interp, Value, &[Value]) -> JsResult<Pause>
 /// resume function gives.
 pub(crate) type ResumeFn = fn(&mut Interp, &[Value], Value) -> JsResult<Value>;
 
-/// What a [`Pause`] does with its kept values when its host call fails.
-pub(crate) type FailFn = fn(&mut Interp, &[Value]);
+/// What a [`Pause`] does with its kept values when its host call fails. An error it gives that is
+/// not thrown (a stop, such as a host's Abort) ends the run in place of a thrown failure; a thrown
+/// one gives way to the failure.
+pub(crate) type FailFn = fn(&mut Interp, &[Value]) -> JsResult<()>;
 
 /// The host call a [`PausableFn`] makes: the host function `host` with `args`. Its answer goes to
 /// `resume` with `keep`, at once when the host answers at once. When the host waits
@@ -280,14 +282,16 @@ pub(crate) struct Resumption {
 
 impl Resumption {
     /// The built-in does not get the host's answer: its failure function runs with its kept
-    /// values, which `thrown` is kept from collection with.
-    pub(crate) fn fail(self, interp: &mut Interp, thrown: &Value) {
-        let Some(failed) = self.failed else { return };
+    /// values, which `thrown` is kept from collection with. → the stop the failure function
+    /// gave, which ends the run in place of `thrown`.
+    pub(crate) fn fail(self, interp: &mut Interp, thrown: &Value) -> JsResult<()> {
+        let Some(failed) = self.failed else { return Ok(()) };
         let mark = interp.temp_roots.len();
         interp.temp_roots.extend(self.keep.iter().cloned());
         interp.temp_roots.push(thrown.clone());
-        failed(interp, &self.keep);
+        let r = failed(interp, &self.keep);
         interp.temp_roots.truncate(mark);
+        r
     }
 }
 
@@ -3585,6 +3589,7 @@ impl Interp {
                 Some(Func::Data { f, name, read }) => self.call_data(&f, &name, &Value::Undefined, &args, &read),
                 _ => self.call(&host, &Value::Undefined, &args),
             };
+            let mut stop = Ok(());
             if let Err(e) = &answer
                 && let Some(failed) = failed
             {
@@ -3592,9 +3597,13 @@ impl Interp {
                 if let Abrupt::Throw(v) = e {
                     self.temp_roots.push(v.clone());
                 }
-                failed(self, &keep);
+                stop = failed(self, &keep);
             }
             self.temp_roots.truncate(mark);
+            // A stop from `failed` is not masked by a thrown error the script could catch.
+            if matches!(answer, Err(Abrupt::Throw(_))) {
+                stop?;
+            }
             let answer = answer?;
             let r = Resumption { resume, keep, failed };
             if self.waiting && !was_waiting {

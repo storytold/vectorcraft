@@ -591,14 +591,19 @@ impl Realm {
         let r = match written {
             // An answer that cannot be read as a value (too deep, too many entries, a stale host
             // reference) is thrown at the call, where the script can catch it, and a built-in
-            // that waited with the call does not get it: it fails as when its host call throws.
+            // that waited with the call does not get it: it fails as when its host call throws. A
+            // stop its failure gives (an Abort from the host) ends the run before the error is
+            // thrown.
             Err(Abrupt::Throw(thrown)) => {
                 interp.stack.pop();
-                if let Some(r) = interp.resuming.take() {
-                    r.fail(interp, &thrown);
-                }
-                interp.answer_throws = true;
-                interp.push(thrown)
+                let stop = match interp.resuming.take() {
+                    Some(r) => r.fail(interp, &thrown),
+                    None => Ok(()),
+                };
+                stop.and_then(|()| {
+                    interp.answer_throws = true;
+                    interp.push(thrown)
+                })
             }
             written => written.and_then(|v| {
                 interp.stack.pop();
