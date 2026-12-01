@@ -461,6 +461,30 @@ fn flood_fill_current_fill_without_a_fill_keeps_the_dialog_open() {
 }
 
 #[test]
+fn flood_fill_menu_dialog_is_refused_without_a_document() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    assert!(app.run("ui.menuDialog", json!({"command": super::FLOOD_FILL})).is_err(), "the command is off without a document");
+    assert!(!app.any_dialog_open());
+}
+
+/// With New Art Has Basic Appearance off and no fill, reopening the dialog while a Color preview is
+/// showing opens it on the fill from before the preview, not on the previewed rectangles' fill.
+#[test]
+fn flood_fill_reopened_during_a_color_preview_reads_the_fill_before_it() {
+    let mut app = boards();
+    app.run("appearance.setNewArtBasic", json!({"on": false})).unwrap();
+    app.run("paint.setFill", json!({"none": true})).unwrap();
+    app.run("ui.menuDialog", json!({"command": super::FLOOD_FILL})).unwrap();
+    let id = host::dialog_id(&app);
+    host::set(&app, id, "color", json!([0.0, 0.0, 1.0]));
+    host::frame(&mut app);
+    assert_eq!(layer_names(&app)[0], "Flood Fill", "previewed");
+    app.run("ui.menuDialog", json!({"command": super::FLOOD_FILL})).unwrap();
+    let id = host::dialog_id(&app);
+    assert_eq!(host::read(&app, id, |f| f.text("fill").map(str::to_owned)), Some("color".to_owned()));
+}
+
+#[test]
 fn flood_fill_opens_on_color_without_a_fill_and_needs_a_layer_name() {
     let mut app = boards();
     app.run("paint.setFill", json!({"none": true})).unwrap();

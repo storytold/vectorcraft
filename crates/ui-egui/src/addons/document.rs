@@ -107,6 +107,10 @@ fn flood_params(fields: &DialogFields) -> Value {
 /// Opens Flood Fill Artboards' dialog on the active artboard and the current fill, or, when there is no fill, on
 /// Color with gray.
 pub(crate) fn open_flood_fill(app: &mut VectorcraftApp) -> Result<Value, String> {
+    let command = vectorcraft_engine::find_command(FLOOD_FILL).ok_or_else(|| format!("unknown command {FLOOD_FILL}"))?;
+    (command.enabled)(&app.session)?;
+    // A reopened dialog reads the fill after the open dialog's preview is rolled back, not the previewed fill.
+    super::dialogs::close_open(app);
     let board = app.view().map_or(0, |v| v.artboard);
     let fill = &app.session.paint.fill;
     let no_current_fill = fill.is_none();

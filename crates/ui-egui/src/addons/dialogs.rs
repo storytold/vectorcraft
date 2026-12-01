@@ -64,7 +64,7 @@ fn active_document(app: &VectorcraftApp) -> Option<(u64, u64)> {
 }
 
 /// Closes the open add-on dialog without an answer and rolls its preview back.
-fn close_open(app: &mut VectorcraftApp) {
+pub(crate) fn close_open(app: &mut VectorcraftApp) {
     let Some(open) = app.addon_dialogs.open.take() else { return };
     app.addon_dialogs.preview_error = None;
     let id = open.id;
