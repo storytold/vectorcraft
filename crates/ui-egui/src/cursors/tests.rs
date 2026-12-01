@@ -62,7 +62,6 @@ fn the_painted_pen_nibs_keep_their_breather_holes() {
     use craft::ui::primitives::{painted_image, register_app_icons};
     use craft::ui::runtime::env::Env;
 
-
     register_app_icons(&crate::icons::APP_ICONS);
     register_app_icons(&CURSOR_ICONS);
     crate::testing::ui_context()
