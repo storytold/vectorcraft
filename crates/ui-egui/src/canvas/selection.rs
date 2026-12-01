@@ -770,7 +770,7 @@ impl SelectionMarks {
             o.paths.iter_mut().chain(o.key.as_mut()).for_each(|path| path.apply_affine(shift));
             o.revision = outline_revision(&o.paths, o.key.as_ref(), o.color.to_array());
         }
-        for knot in self.anchors.paths.iter_mut().flat_map(|p| &mut p.subpaths).flat_map(|sp| &mut sp.knots) {
+        for knot in self.anchors.paths.iter_mut().chain(&mut self.anchors.plain).flat_map(|p| &mut p.subpaths).flat_map(|sp| &mut sp.knots) {
             knot.anchor += by;
             knot.in_ctrl += by;
             knot.out_ctrl += by;
