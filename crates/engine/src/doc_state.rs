@@ -130,8 +130,8 @@ pub struct DocState {
     /// Check Spelling's Ignore All: the words (as craft-proof keys them, lower case) a spelling
     /// check of this document skips. Kept while the document is open: not saved, not undoable.
     pub spelling_ignored: std::collections::BTreeSet<String>,
-    /// View → Show Transparency Grid, per document (saved view state, not undoable).
-    pub transparency_grid: bool,
+    /// The document's explicit transparency grid choice, if set. Saved outside undo history.
+    pub(crate) transparency_grid: Option<bool>,
     /// The format Save writes ([`cmd::fileio::SAVE_FORMATS`]): the one the document was opened
     /// from or last saved as.
     pub format: &'static str,
@@ -491,11 +491,16 @@ impl SameContent {
 }
 
 impl DocState {
+    /// The document's transparency grid visibility, inheriting the preference when unset.
+    pub fn transparency_grid_enabled(&self, default: bool) -> bool {
+        self.transparency_grid.unwrap_or(default)
+    }
+
     pub fn new(mut doc: Document, path: Option<String>) -> Self {
         let active_layer = doc.default_layer();
         // Saved view state lives here while the document is open (saves write it back).
         let view = doc.last_view.take();
-        let transparency_grid = std::mem::take(&mut doc.transparency_grid);
+        let transparency_grid = doc.transparency_grid.take();
         let saved_open = doc.layers_open.take();
         let layers_open = OpenRows::new(&doc, saved_open);
         let doc = Arc::new(doc);

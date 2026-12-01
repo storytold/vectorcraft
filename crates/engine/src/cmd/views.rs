@@ -169,9 +169,11 @@ fn caps_lock(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn transparency_grid(s: &mut Session, p: &Value) -> Result<Value> {
+    let default = s.prefs.transparency_grid_by_default;
     let st = s.doc_mut()?;
-    st.transparency_grid = switch_or(p, "on", !st.transparency_grid, "view.transparencyGrid")?;
-    Ok(json!({ "on": st.transparency_grid }))
+    let on = switch_or(p, "on", !st.transparency_grid_enabled(default), "view.transparencyGrid")?;
+    st.transparency_grid = Some(on);
+    Ok(json!({ "on": on }))
 }
 
 fn list_views(s: &mut Session, _: &Value) -> Result<Value> {
