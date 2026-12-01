@@ -3,8 +3,8 @@
 //! mark for [`STALL`] while inside a stage of its frame, the thread writes what the app knows to the
 //! log (`logs/vectorcraft.log`) and to `logs/hang-report-<process id>.txt`: the stage, a clipboard
 //! call in progress, the last commands, the last frames' times, the platform, the window system, the
-//! graphics processor and the present mode the app asked for, and how long the session has run with
-//! how many documents open. The process holds a lock on the file until the interface thread answers
+//! graphics processor, its driver when known, and the present mode the app asked for, and how long
+//! the session has run with how many documents open. The process holds a lock on the file until the interface thread answers
 //! again; then the log says after how long and the file is removed. A file nobody holds at a later
 //! launch was left by a session that was closed while it did not answer, and a locked one belongs to
 //! another instance that is stalled now and is left alone. That launch writes the report to the log,
@@ -113,6 +113,8 @@ pub struct Facts {
     pub flatpak: bool,
     /// The graphics processor the window draws with.
     pub graphics: Option<String>,
+    /// The active graphics driver's identity, when the backend reports it.
+    graphics_driver: Option<String>,
     /// The present mode and frame queue the app asked the window surface for.
     pub surface: String,
 }
@@ -128,14 +130,29 @@ impl Facts {
             session_type: value("XDG_SESSION_TYPE"),
             flatpak: flatpak_info || env("FLATPAK_ID").is_some_and(|v| !v.is_empty()),
             graphics,
+            graphics_driver: None,
             surface,
         }
+    }
+
+    #[cfg(any(feature = "wgpu", test))]
+    pub fn with_graphics_driver(mut self, driver: &str, info: &str) -> Facts {
+        // D3D12 reports 0.0.0.0 when the driver version could not be read.
+        let mut fields = [driver, info].map(clean).into_iter().filter(|value| !value.is_empty() && value != "0.0.0.0");
+        self.graphics_driver = fields.next().map(|mut detail| {
+            if let Some(info) = fields.next().filter(|info| info != &detail) {
+                detail.push_str(" / ");
+                detail.push_str(&info);
+            }
+            detail
+        });
+        self
     }
 
     /// The facts as report lines.
     pub fn lines(&self) -> String {
         let or_unknown = |v: &Option<String>| v.clone().unwrap_or_else(|| "unknown".to_string());
-        format!(
+        let mut lines = format!(
             "VectorCraft {} on {} {}\nWindow system: {}; desktop: {}; session type: {}; Flatpak: {}\nGraphics: {}; {}\n",
             vectorcraft_ui_egui::os_window::version(),
             std::env::consts::OS,
@@ -146,7 +163,13 @@ impl Facts {
             if self.flatpak { "yes" } else { "no" },
             or_unknown(&self.graphics),
             self.surface,
-        )
+        );
+        if let Some(driver) = &self.graphics_driver {
+            lines.push_str("Graphics driver: ");
+            lines.push_str(driver);
+            lines.push('\n');
+        }
+        lines
     }
 }
 
