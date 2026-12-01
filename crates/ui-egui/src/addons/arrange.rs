@@ -1,8 +1,7 @@
 //! Arrange Tools in the interface: its submenu (Object › Plug-ins › Arrange Tools); the dialogs of
 //! Arrange in Grid, Offset Objects, Replace with Top Object, Set Size of Each, Match Objects, Group by Row, Randomize
-//! Opacity and Sort Objects,
-//! which preview on the canvas and run their `addon.arrange.*` command on OK; Group Overlapping
-//! Objects; and Zoom to Selection ([`ZOOM`]), which fits the active view to the selection.
+//! Opacity, Sort Objects and Mark Bounds of Each, which preview on the canvas and run their `addon.arrange.*` command
+//! on OK; Group Overlapping Objects; and Zoom to Selection ([`ZOOM`]), which fits the active view to the selection.
 
 use std::borrow::Cow;
 
@@ -30,8 +29,9 @@ const MATCH: &str = "addon.arrange.match";
 const ROWS: &str = "addon.arrange.groupRows";
 const OPACITY: &str = "addon.arrange.randomizeOpacity";
 const SORT: &str = "addon.arrange.sort";
+const MARKS: &str = "addon.arrange.markBounds";
 /// Each dialog's command and heading.
-const DIALOGS: [(&str, &str); 8] = [
+const DIALOGS: [(&str, &str); 9] = [
     (GRID, "Arrange in Grid"),
     (OFFSET, "Offset Objects"),
     (REPLACE, "Replace with Top Object"),
@@ -40,7 +40,11 @@ const DIALOGS: [(&str, &str); 8] = [
     (ROWS, "Group by Row"),
     (OPACITY, "Randomize Opacity"),
     (SORT, "Sort Objects"),
+    (MARKS, "Mark Bounds of Each"),
 ];
+/// The mark lengths (pt) Mark Bounds of Each takes, and its stroke weights.
+const MARK_LENGTHS: std::ops::RangeInclusive<f64> = 0.001..=1e6;
+const WEIGHTS: std::ops::RangeInclusive<f64> = 0.01..=1000.0;
 /// The widths and heights Set Size of Each takes (pt), and the gaps Arrange in Grid and Offset Objects take.
 const SIZES: std::ops::RangeInclusive<f64> = 0.001..=1e6;
 const GAPS: std::ops::RangeInclusive<f64> = -1e6..=1e6;
@@ -73,6 +77,7 @@ pub fn menu() -> Vec<Node> {
         c("Group by Row…", ROWS),
         c("Randomize Opacity…", OPACITY),
         c("Sort Objects…", SORT),
+        c("Mark Bounds of Each…", MARKS),
         Sep,
         cp("Zoom to Selection", ZOOM, json!({})),
     ]
@@ -86,6 +91,7 @@ static MATCH_SPEC: Spec = Spec { command: MATCH, params: match_params, found: No
 static ROWS_SPEC: Spec = Spec { command: ROWS, params: group_rows_params, found: None };
 static OPACITY_SPEC: Spec = Spec { command: OPACITY, params: opacity_params, found: None };
 static SORT_SPEC: Spec = Spec { command: SORT, params: sort_params, found: None };
+static MARKS_SPEC: Spec = Spec { command: MARKS, params: marks_params, found: None };
 
 /// The dialog over `rows`, titled by the heading of `command`.
 fn dialog<'a>(command: &str, rows: Vec<Param>) -> ParamDialog<'a> {
@@ -195,6 +201,22 @@ fn sort_rows() -> Vec<Param> {
     ]
 }
 
+fn marks_rows(lengths: LengthUnits) -> Vec<Param> {
+    let styles = [("corners", "Corner Marks"), ("rectangle", "Rectangle")];
+    let bounds = [("geometric", "Geometric Bounds"), ("visual", "Visual Bounds")];
+    vec![
+        choice("style", "Draw:", &styles, "corners"),
+        choice("bounds", "Bounds:", &bounds, "geometric"),
+        length("length", "Length:", 10.0, MARK_LENGTHS, lengths).enabled_when("style", "corners"),
+        Param::number("weight", tl!("Weight:"), 1.0, 0.25, 2).bounds(Some(*WEIGHTS.start()), Some(*WEIGHTS.end())).unit(UnitKind::Points),
+        Param::new("color", tl!("Color:"), ParamKind::color(Some([1.0, 0.0, 0.0]))),
+    ]
+}
+
+fn marks_params(fields: &DialogFields) -> Value {
+    Value::Object(form::json_of(&marks_rows(POINTS), fields))
+}
+
 fn grid_params(fields: &DialogFields) -> Value {
     Value::Object(form::json_of(&grid_rows(POINTS), fields))
 }
@@ -273,6 +295,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, S
                 "by": "area", "apply": "stacking", "order": "ascending", "distribute": false, "seed": st.revision % SEEDS, "scaleStrokes": strokes,
             }),
         ),
+        MARKS => (marks_rows(lengths), json!({ "style": "corners", "bounds": "geometric", "length": 10, "weight": 1, "color": "#ff0000" })),
         // The first selected object's size, as the command measures it (a side it lacks: the least).
         _ => {
             let (w, h) = st.selection.objects.first().and_then(|id| app.session.transform_box(&[*id])).map_or((100.0, 100.0), |b| {
@@ -305,6 +328,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, S
             dialog(OPACITY, opacity_rows()).ok_enabled(min <= max).values(Bind::bound(fields))
         }),
         SORT => super::dialogs::open(app, &SORT_SPEC, fields, |fields| dialog(SORT, sort_rows()).values(Bind::bound(fields))),
+        MARKS => super::dialogs::open(app, &MARKS_SPEC, fields, move |fields| dialog(MARKS, marks_rows(lengths)).values(Bind::bound(fields))),
         _ => super::dialogs::open(app, &SIZE_SPEC, fields, move |fields| {
             let either = fields.bool("widthOn").unwrap_or(true) || fields.bool("heightOn").unwrap_or(true);
             dialog(SIZE, size_rows(lengths)).ok_enabled(either).ok_reason(tl!("Tick Width or Height.").into()).values(Bind::bound(fields))

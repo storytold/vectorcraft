@@ -380,3 +380,65 @@ fn zoom_to_selection_fits_the_selection_in_the_view() {
     assert!(!menus::enabled(&app, ZOOM));
     assert!(app.run(ZOOM, json!({})).is_err());
 }
+
+/// The objects of the first layer, from the back.
+fn layer(app: &VectorcraftApp) -> Vec<NodeId> {
+    app.session.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect()
+}
+
+/// The points of the first corner mark in the marks group `id`.
+fn first_mark(app: &VectorcraftApp, id: NodeId) -> Vec<(f64, f64)> {
+    let doc = &app.session.doc().unwrap().doc;
+    let mark = &doc.node(id).unwrap().children().unwrap()[0];
+    mark.path_data().unwrap().subpaths[0].anchors.iter().map(|a| (a.p.x, a.p.y)).collect()
+}
+
+#[test]
+fn real_mark_bounds_edits_reach_the_preview_ok_keeps_them_and_cancel_drops_them() {
+    let (app, a, b) = app();
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    let before = steps(&panel.app());
+    click(&mut panel.app(), "Mark Bounds of Each…");
+    type_number(&mut panel, "Length", "4");
+    let id = host::dialog_id(&panel.app());
+    assert_eq!(host::read(&panel.app(), id, |f| f.number("length")), Some(4.0));
+    // The preview: corner marks directly above each rectangle, their legs 4 pt long.
+    let preview = layer(&panel.app());
+    assert_eq!((preview.len(), preview[0], preview[2]), (4, a, b), "{preview:?}");
+    assert_eq!(first_mark(&panel.app(), preview[1]), vec![(4.0, 0.0), (0.0, 0.0), (0.0, 4.0)]);
+    panel.click("OK");
+    panel.frame();
+    {
+        let app = panel.app();
+        assert!(!app.any_dialog_open());
+        assert_eq!(layer(&app), preview);
+        assert_eq!(steps(&app), before + 1, "one undo step");
+    }
+    panel.app().run("select.set", json!({"ids": [a.0]})).unwrap();
+    click(&mut panel.app(), "Mark Bounds of Each…");
+    type_number(&mut panel, "Length", "2");
+    assert_eq!(layer(&panel.app()).len(), 5, "the preview adds marks above a");
+    panel.click("Cancel");
+    panel.frame();
+    let app = panel.app();
+    assert_eq!(layer(&app), preview, "Cancel takes the preview away");
+    assert_eq!(steps(&app), before + 1);
+}
+
+#[test]
+fn mark_bounds_sends_the_dialog_values_to_its_command() {
+    let (mut app, a, _) = app();
+    click(&mut app, "Mark Bounds of Each…");
+    let id = host::dialog_id(&app);
+    let opened = host::read(&app, id, |f| (f.text("style").map(str::to_owned), f.text("bounds").map(str::to_owned), f.number("weight")));
+    assert_eq!(opened, (Some("corners".to_owned()), Some("geometric".to_owned()), Some(1.0)));
+    host::set(&app, id, "style", json!("rectangle"));
+    host::set(&app, id, "weight", json!(3));
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    let marks = layer(&app);
+    let doc = &app.session.doc().unwrap().doc;
+    let rect = doc.node(marks[1]).unwrap();
+    assert_eq!((marks[0], rect.name.as_deref(), rect.appearance.stroke_width()), (a, Some("Bounds"), 3.0));
+    assert_eq!(rect.geometric_bounds().unwrap(), vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 10.0));
+}
