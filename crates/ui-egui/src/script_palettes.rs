@@ -46,19 +46,39 @@ pub(crate) struct PaletteWindow {
     /// and a list's change with the items the person saw, so a run that changes the palette before
     /// the app takes them leaves each with its own control.
     given: Vec<(ScopeHandle, ScopeHandle, Vec<Queued>)>,
+    /// The text each edit field gave the script, by the field's id, while its change waits: the
+    /// field shows it until the palette's field holds it or no event waits.
+    pending: BTreeMap<u64, String>,
     open: bool,
 }
 
 impl PaletteWindow {
     fn new(palette: ScriptPalette) -> Self {
-        PaletteWindow { palette, drafts: BTreeMap::new(), draft_scopes: BTreeMap::new(), given: Vec::new(), open: true }
+        PaletteWindow { palette, drafts: BTreeMap::new(), draft_scopes: BTreeMap::new(), given: Vec::new(), pending: BTreeMap::new(), open: true }
     }
 
     /// The palette as the session has it now. A typed text whose field the palette no longer has is
-    /// dropped.
-    fn sync(&mut self, palette: ScriptPalette) {
+    /// dropped, and so is a given text once the field holds it, or once its change no longer waits
+    /// in the session (`waiting`: [`vectorcraft_engine::Session::script_palette_changes_waiting`]).
+    fn sync(&mut self, palette: ScriptPalette, waiting: &[(u64, u64)]) {
         self.palette = palette;
         script_window::keep_fields(&self.palette.dialog, &mut self.drafts);
+        let (nodes, palette, given) = (&self.palette.dialog.nodes, self.palette.id, !self.given.is_empty());
+        self.pending.retain(|id, text| (given || waiting.contains(&(palette, *id))) && nodes.iter().any(|n| n.id == *id && n.text != *text));
+    }
+
+    /// Draws the palette's controls in `ui` and takes what the person did, as its body does.
+    #[cfg(test)]
+    pub(crate) fn paint(&mut self, ui: &mut Ui) {
+        let pass = script_window::controls(ui, &shown_dialog(&self.palette.dialog, &self.pending), &self.drafts, true);
+        self.take_pass(pass.drafts.into_iter().collect(), pass.events);
+    }
+
+    /// The text edit field `i` shows.
+    #[cfg(test)]
+    pub(crate) fn shown_text(&self, i: usize) -> Option<String> {
+        let id = self.palette.dialog.nodes.get(i)?.id;
+        self.drafts.get(&id).cloned().or_else(|| shown_dialog(&self.palette.dialog, &self.pending).nodes.get(i).map(|n| n.text.clone()))
     }
 
     /// The text typed in edit field `i` that the script has not had yet.
@@ -123,6 +143,13 @@ impl PaletteWindow {
                 }
             }
         }
+        for e in &events {
+            if let UiEvent::Change(i, UiValue::Text(text)) = e
+                && let Some(n) = self.palette.dialog.nodes.get(*i)
+            {
+                self.pending.insert(n.id, text.clone());
+            }
+        }
         self.record(&events, &committed);
     }
 
@@ -184,15 +211,16 @@ impl StackDialog for PaletteWindow {
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<()>> {
         let heading = script_window::heading(&self.palette.dialog);
-        let PaletteWindow { palette, drafts, open, .. } = self;
-        let (palette, drafts_now) = (&*palette, &*drafts);
+        let PaletteWindow { palette, drafts, pending, open, .. } = self;
+        let dialog = shown_dialog(&palette.dialog, pending);
+        let drafts_now = &*drafts;
         // The body can run twice in a pass (measure, then paint), so the last run's report is
         // applied after the container.
         let shown = Dialog::new(heading)
             .modeless()
             .initial_focus(Initial::Keep)
             .opened(Bind::bound(open))
-            .show(ui, |ui, _| script_window::controls(ui, &palette.dialog, drafts_now, true));
+            .show(ui, |ui, _| script_window::controls(ui, &dialog, drafts_now, true));
         let pass = shown.inner.unwrap_or_default();
         let mut events = pass.events;
         // The close box gives the script the close; the palette stays open until the script closes
@@ -206,6 +234,21 @@ impl StackDialog for PaletteWindow {
     }
 }
 
+/// The controls of `dialog` as the fields show them: a given text whose change waits (`pending`)
+/// stands in for its field's text.
+fn shown_dialog<'a>(dialog: &'a ScriptUiDialog, pending: &BTreeMap<u64, String>) -> std::borrow::Cow<'a, ScriptUiDialog> {
+    if pending.is_empty() {
+        return std::borrow::Cow::Borrowed(dialog);
+    }
+    let mut dialog = dialog.clone();
+    for n in &mut dialog.nodes {
+        if let Some(text) = pending.get(&n.id) {
+            n.text.clone_from(text);
+        }
+    }
+    std::borrow::Cow::Owned(dialog)
+}
+
 /// Follows the session's shown palettes into the dialog host: opens a palette that shows, updates
 /// one that changed and closes one that was hidden or closed. Then puts the events the person gave
 /// each palette in line.
@@ -215,6 +258,7 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // which stays the top dialog and takes its answers.
     let s = &app.session;
     let modal = s.script_window().is_some() || s.script_dialog().is_some() || s.script_picker().is_some() || s.script_waiting();
+    let waiting = s.script_palette_changes_waiting();
     let taken = with_host(app, |host, ctx| {
         let ids: Vec<DialogId> = shown.iter().map(|p| palette_id(p.id)).collect();
         for d in host.open_dialogs() {
@@ -227,7 +271,7 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         for p in &shown {
             match host.get_mut_by_id::<PaletteWindow>(palette_id(p.id)) {
                 Some(w) => {
-                    w.sync(p.clone());
+                    w.sync(p.clone(), &waiting);
                     taken.push((p.id, std::mem::take(&mut w.drafts), std::mem::take(&mut w.draft_scopes), std::mem::take(&mut w.given)));
                 }
                 None if !modal => {
@@ -257,6 +301,9 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         draft_scopes.retain(|field, _| drafts.contains_key(field));
         with_host(app, |host, _| {
             if let Some(w) = host.get_mut_by_id::<PaletteWindow>(palette_id(id)) {
+                // A refused text goes back in its field as typed, so the field does not show it as
+                // given.
+                w.pending.retain(|field, _| !drafts.contains_key(field));
                 w.drafts = drafts;
                 w.draft_scopes = draft_scopes;
             }

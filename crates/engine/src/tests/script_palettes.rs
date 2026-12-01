@@ -659,6 +659,22 @@ fn with_nobody_to_ask_an_event_whose_open_edit_cannot_be_settled_ends_with_that_
 }
 
 #[test]
+fn a_handler_plays_the_actions_of_the_run_that_showed_its_palette() {
+    let mut s = one_doc();
+    let actions =
+        json!([{"set": "Set", "name": "Box", "steps": [{"command": "shape.rectangle", "params": {"x": 40, "y": 0, "width": 5, "height": 5}}]}]);
+    let source = "#targetengine acts\nvar p = new Window('palette'); var b = p.add('button', undefined, 'Go'); \
+                  b.onClick = function () { app.doScript('Box', 'Set'); vc.log('played'); }; p.show();";
+    s.execute("script.run", &json!({"source": source, "name": "p.js", "actions": actions})).unwrap();
+    let id = only_palette(&s);
+    let objects = |s: &Session| s.documents()[0].doc.layers.iter().map(|l| l.children().map_or(0, Vec::len)).sum::<usize>();
+    let before = objects(&s);
+    let clicked = s.execute("script.palette.event", &json!({"palette": id, "event": "click", "control": 1})).unwrap();
+    assert_eq!(clicked["log"], json!(["played"]));
+    assert_eq!(objects(&s), before + 1, "the action drew its rectangle");
+}
+
+#[test]
 fn a_change_does_not_take_the_place_of_a_change_that_waits_before_a_click() {
     let mut s = one_doc();
     run(&mut s, TOOLS).unwrap();

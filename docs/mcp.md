@@ -3884,7 +3884,9 @@ the same controls, handlers and limits:
   On a palette that `hide()` hid, or that is not shown, it throws an `Error`; setting the palette's `visible`
   does not change this.
   A handler's run reads and writes the files the person allowed the script that first showed the palette with
-  Always. A file allowed once stays with the run whose dialog allowed it, as for any later run.
+  Always. A file allowed once stays with the run whose dialog allowed it, as for any later run. Its
+  `app.doScript` plays the actions the run that first showed the palette had (`script.run`'s `actions`, or in
+  the app the Actions panel's actions when the palette was first shown).
 - Each click, change or close the person gives a palette runs its handler as a run of its own in the palette's
   engine, with its own report and, when it changes a document, its own Run Script undo step. While another run
   goes on, the event waits and runs after it; events run one at a time, oldest first. A run of the same engine

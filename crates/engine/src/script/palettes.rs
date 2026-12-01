@@ -24,6 +24,7 @@ use std::collections::VecDeque;
 
 use serde_json::{Map, Value, json};
 
+use super::actions::Playable;
 use super::scriptui::{self, ScriptUiDialog, UiEvent, UiKind, UiValue};
 use crate::{EngineError, Result, Session};
 
@@ -88,6 +89,9 @@ pub(crate) struct Queued {
 #[derive(Debug, Default)]
 pub(crate) struct Palettes {
     list: Vec<ScriptPalette>,
+    /// The actions `app.doScript` plays in each palette's handlers, by palette id: those of the
+    /// run that first showed the palette.
+    actions: Vec<(u64, Vec<Playable>)>,
     waiting: VecDeque<Queued>,
     last_id: u64,
     /// The number the last event given took ([`Queued::ticket`]).
@@ -124,12 +128,13 @@ impl Palettes {
         self.list.iter_mut().find(|p| p.id == id && p.engine == engine)
     }
 
-    /// `show()`: shows the palette `id` of `engine` with `dialog`, or a new one without `id`. → its id.
+    /// `show()`: shows the palette `id` of `engine` with `dialog`, or a new one without `id`, whose
+    /// handlers take the showing run's `actions`. → its id.
     pub(crate) fn show(
         &mut self,
         id: Option<u64>,
         engine: &str,
-        (file, grants): (Option<String>, String),
+        (file, grants, actions): (Option<String>, String, &[Playable]),
         dialog: ScriptUiDialog,
     ) -> std::result::Result<u64, String> {
         if let Some(p) = id.and_then(|id| self.find(id, engine)) {
@@ -142,6 +147,9 @@ impl Palettes {
         }
         self.last_id += 1;
         self.list.push(ScriptPalette { id: self.last_id, engine: engine.to_string(), file, dialog, visible: true, grants });
+        if !actions.is_empty() {
+            self.actions.push((self.last_id, actions.to_vec()));
+        }
         Ok(self.last_id)
     }
 
@@ -165,7 +173,11 @@ impl Palettes {
         let before = self.list.len();
         self.list.retain(|p| !(p.id == id && p.engine == engine));
         self.waiting.retain(|q| q.palette != id);
-        self.list.len() != before
+        let closed = self.list.len() != before;
+        if closed {
+            self.actions.retain(|(p, _)| *p != id);
+        }
+        closed
     }
 
     /// Closes the palettes of the engines `keep` does not keep, with their waiting events.
@@ -173,6 +185,7 @@ impl Palettes {
         self.list.retain(|p| keep(&p.engine));
         let open: Vec<u64> = self.list.iter().map(|p| p.id).collect();
         self.waiting.retain(|q| open.contains(&q.palette));
+        self.actions.retain(|(p, _)| open.contains(p));
     }
 
     /// Puts `event` for the shown palette `id` in line, once it is checked against the palette.
@@ -397,6 +410,16 @@ impl Session {
         self.script_palettes.waiting.len()
     }
 
+    /// The changes that wait for a run, as (palette id, the id of the control they change).
+    pub fn script_palette_changes_waiting(&self) -> Vec<(u64, u64)> {
+        self.script_palettes
+            .waiting
+            .iter()
+            .filter(|q| matches!(q.event, UiEvent::Change(..)))
+            .filter_map(|q| q.element.map(|e| (q.palette, e)))
+            .collect()
+    }
+
     /// Whether [`Session::script_palette_start`] can start a waiting event's run now: an event
     /// waits, no run is going, and no undo group is open, which a run cannot start in, nor a drag
     /// in a document other than the active one. A drag in the active document is not counted,
@@ -439,6 +462,7 @@ impl Session {
         let title = palette.dialog.title();
         let name = if title.is_empty() { "palette".to_string() } else { super::dialogs::cut_to(title, super::dialogs::MAX_TITLE_BYTES).to_string() };
         let locale = super::dollar::ui_locale(self.ui_language.as_deref().unwrap_or(&self.prefs.interface_language));
+        let actions = self.script_palettes.actions.iter().find(|(id, _)| *id == palette.id).map(|(_, a)| a.clone()).unwrap_or_default();
         let request = super::Request {
             name,
             name_given: true,
@@ -450,7 +474,7 @@ impl Session {
             locale,
             answers: Vec::new(),
             module: false,
-            actions: Vec::new(),
+            actions,
         };
         // The run takes the scope of the request that gave the event, within the scope in force now.
         let scope = queued.scope.clone().within_current();

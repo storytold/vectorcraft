@@ -624,6 +624,75 @@ fn a_click_waiting_for_an_open_undo_group_asks_for_no_frames_and_runs_after_it()
 }
 
 #[test]
+fn a_given_text_stays_in_its_field_while_its_change_waits_for_a_run() {
+    let mut app = app();
+    let source = "#targetengine fields\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'old'); \
+                  t.onChange = function () { vc.log(t.text); }; p.show();";
+    let id = shown(&mut app, source);
+    start(&mut app, "while (true) {}");
+    script_runs::poll(&mut app);
+    assert!(app.session.script_running());
+    with_palette(&app, id, |w| w.commit_text(1, "new")).unwrap();
+    follow(&mut app);
+    assert_eq!(app.session.script_palette_events_waiting(), 1, "the change waits for the run");
+    follow(&mut app);
+    let shown = |app: &VectorcraftApp| with_palette(app, id, |w| w.shown_text(1)).flatten();
+    assert_eq!(shown(&app).as_deref(), Some("new"), "the field keeps the given text while its change waits");
+    assert!(app.session.script_abandon());
+    assert!(script_palettes::start_next(&mut app));
+    run_to_end(&mut app);
+    assert_eq!(app.session.script_report().unwrap()["log"], json!(["new"]));
+    follow(&mut app);
+    follow(&mut app);
+    assert_eq!(shown(&app).as_deref(), Some("new"), "the field holds the text the script took");
+}
+
+#[test]
+fn a_given_text_leaves_its_field_once_a_running_update_took_its_change() {
+    let mut app = app();
+    let source = "#targetengine fields\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'old'); \
+                  var b = p.add('button', undefined, 'Go'); t.onChange = function () { t.text = t.text.toUpperCase(); }; \
+                  b.onClick = function () {}; p.show();";
+    let id = shown(&mut app, source);
+    start(&mut app, "#targetengine fields\nwhile (true) { p.update(); }");
+    script_runs::poll(&mut app);
+    with_palette(&app, id, |w| w.commit_text(1, "new")).unwrap();
+    follow(&mut app);
+    // The palette's controls go to the app before the click after the change is taken.
+    give(&app, id, UiEvent::Click(2));
+    follow(&mut app);
+    for _ in 0..10_000 {
+        if app.session.script_palette_events_waiting() == 0 {
+            break;
+        }
+        script_runs::poll(&mut app);
+    }
+    assert_eq!(app.session.script_palette_events_waiting(), 0, "update() took both events");
+    assert!(app.session.script_running());
+    follow(&mut app);
+    let shown = with_palette(&app, id, |w| w.shown_text(1)).flatten();
+    assert_eq!(shown.as_deref(), Some("NEW"), "the field shows the text the handler set");
+    assert!(app.session.script_abandon());
+}
+
+#[test]
+fn a_given_text_the_script_refuses_stays_in_its_field_after_the_next_pass() {
+    let mut app = app();
+    let source = "#targetengine fields\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'old'); p.show();";
+    let id = shown(&mut app, source);
+    let long = "x".repeat(crate::dialogs::script_window::DRAFT_CHARS / 2 + 1);
+    with_palette(&app, id, |w| w.commit_text(1, &long)).unwrap();
+    follow(&mut app);
+    assert_eq!(app.session.script_palette_events_waiting(), 0, "the text is too long for the script");
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::testing::part_frame(&mut app, &ctx, egui::RawInput::default(), |app, ui| {
+        with_palette(app, id, |w| w.paint(ui));
+    });
+    follow(&mut app);
+    assert_eq!(with_palette(&app, id, |w| w.typed(1).map(str::to_string)).flatten().as_deref(), Some(long.as_str()));
+}
+
+#[test]
 fn a_click_whose_run_cannot_begin_after_a_stopped_run_shows_its_own_error() {
     let mut app = app();
     let id = shown(&mut app, TOOLS);

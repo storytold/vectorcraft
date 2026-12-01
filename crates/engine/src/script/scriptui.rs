@@ -767,7 +767,7 @@ fn palette_show(host: &Host, args: &[Data]) -> Result<Data, HostError> {
     let dialog = described(host, args)?;
     let id = palette_id(args.get(1));
     let grants = host.disk.borrow().own().to_string();
-    let shown = host.session.borrow_mut().script_palettes.show(id, &engine, (host.file.clone(), grants), dialog);
+    let shown = host.session.borrow_mut().script_palettes.show(id, &engine, (host.file.clone(), grants, &host.actions), dialog);
     shown.map(|id| Data::Number(id as f64)).map_err(HostError::Range)
 }
 
