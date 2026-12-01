@@ -13,6 +13,16 @@ use vectorcraft_doc::{Node, Scaling};
 const CMD: &str = "object.stepAndRepeat";
 const MAX_CELLS: usize = 10_000;
 const EPS: f64 = 1e-9;
+/// How far past a whole point a place may be and still count as on it, in points.
+const GRID_EPS: f64 = 1e-6;
+
+/// Whether `n` or an object in it, the art of linked opacity masks included, is pixel-aligned: the
+/// objects that the snap after a transform moves.
+fn holds_pixel_aligned(n: &Node) -> bool {
+    n.extras().pixel_aligned
+        || n.children().is_some_and(|cs| cs.iter().any(|c| holds_pixel_aligned(c)))
+        || n.extras().mask.as_ref().is_some_and(|m| m.linked && holds_pixel_aligned(&m.art))
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -20,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Step and Repeat…",
         ["Object", "Transform"],
         None,
-        "{rows?: n (default 1), columns?: n (default 1), fill?: bool (rows and columns are as many as fit the sheet, ignoring `rows` and `columns`; the first copy goes to the sheet's top-left corner plus `margin`), sheet?: {x, y, width, height} (pt; default the artboard that holds the selection's center, else the first), margin?: pt (fill only, default 0, not negative), gap?: pt (between neighbors, both axes), gapX?: pt, gapY?: pt (default `gap`, default 0; measured between the bounds of `cutId`, else of the selection, not between centers; a negative gap overlaps neighbors and must be smaller than the width or height it is between), cutId?: id (a selected object whose geometric bounds measure the spacing and the 180° turn; default the selection), rotate?: \"none\"|\"columns\"|\"rows\" (turn every other column or row by 180° about its cell's center, the same clockwise or counter-clockwise; default none), patterns?: bool} copy the selection into a grid of cells, left to right and top to bottom, the first cell being the selection itself (moved to the sheet's corner with fill); copies of pixel-aligned objects stay on the pixel grid, so a fractional gap between them is rounded to it, and gaps of other objects are exact; a selection of several objects is grouped first, so that a cut contour stays with its artwork in every copy; one undo step; the copies are selected → {ids: [id…], rows, columns, count}",
+        "{rows?: n (default 1), columns?: n (default 1), fill?: bool (rows and columns are as many as fit the sheet, ignoring `rows` and `columns`; the first copy goes to the sheet's top-left corner plus `margin`), sheet?: {x, y, width, height} (pt; default the artboard that holds the selection's center, else the first), margin?: pt (fill only, default 0, not negative), gap?: pt (between neighbors, both axes), gapX?: pt, gapY?: pt (default `gap`, default 0; measured between the bounds of `cutId`, else of the selection, not between centers; a negative gap overlaps neighbors and must be smaller than the width or height it is between), cutId?: id (a selected object whose geometric bounds measure the spacing and the 180° turn; default the selection), rotate?: \"none\"|\"columns\"|\"rows\" (turn every other column or row by 180° about its cell's center, the same clockwise or counter-clockwise; default none), patterns?: bool} copy the selection into a grid of cells, left to right and top to bottom, the first cell being the selection itself (moved to the sheet's corner with fill); when the selection holds a pixel-aligned object, every cell moves by whole points (the pitch is rounded up, with fill the first cell's place is rounded toward the sheet's inside and only cells that still fit are counted, and a turned cell turns about a center up to half a point right of and below its own, with extra pitch only between alternating columns or rows and fill reserving the turn offset on both axes only where turned cells fit), so the copies stay on the pixel grid and the objects in each copy keep their places against each other; otherwise gaps are exact; a selection of several objects is grouped first, so that a cut contour stays with its artwork in every copy; one undo step; the copies are selected → {ids: [id…], rows, columns, count}",
         has_selection,
         step_and_repeat
     )]
@@ -164,8 +174,46 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         None
     };
+    // With a pixel-aligned object in the selection, every cell moves by whole points, so the snap
+    // leaves each copy as it moved it and the objects in a copy keep their places against each other.
+    // The pitch and the first cell's place are rounded up, so neighbors never come closer than asked
+    // and the first cell stays inside the sheet.
+    let aligned = roots.iter().filter_map(|r| d.node(*r)).any(holds_pixel_aligned);
+    let whole = |v: f64| if aligned { (v - GRID_EPS).ceil() } else { v };
+    // A half turn about the center maps x to 2 × center − x. On the pixel grid, twice the center is
+    // rounded up to whole points, so a turned copy also moves its objects by whole points; it then
+    // sits up to a point right of and below its cell, and the pitch and the fill make room for that.
+    let c2 = b.center().to_vec2() * 2.0;
+    let turn = if aligned && alt != Alternate::None { Vec2::new(whole(c2.x) - c2.x, whole(c2.y) - c2.y) } else { Vec2::ZERO };
+    let center = (c2 + turn) / 2.0;
+    let clearance = match alt {
+        Alternate::Columns => Vec2::new(turn.x, 0.0),
+        Alternate::Rows => Vec2::new(0.0, turn.y),
+        Alternate::None => Vec2::ZERO,
+    };
+    let (gx, gy) = if aligned { (whole(w + gx + clearance.x).max(1.0) - w, whole(h + gy + clearance.y).max(1.0) - h) } else { (gx, gy) };
+    let origin = anchor.map_or(Vec2::ZERO, |(sh, m)| Vec2::new(whole(sh.x0 + m - b.x0), whole(sh.y0 + m - b.y0)));
     let (rows, cols) = match anchor {
-        Some((sh, m)) => fill_counts(sh.width(), sh.height(), m, w, h, gx, gy),
+        Some((sh, m)) => {
+            let lead = origin - Vec2::new(sh.x0 + m - b.x0, sh.y0 + m - b.y0);
+            let (sw, sh) = (sh.width() - lead.x - 2.0 * m, sh.height() - lead.y - 2.0 * m);
+            let (rows, cols) = fill_counts(sw, sh, 0.0, w, h, gx, gy);
+            // Turned cells have odd indices; an unturned cell may follow the last one that fits.
+            let alternating_count = |room, size, gap, shift, count: usize| count.min((fit_count(room - shift, size, gap) / 2 * 2).saturating_add(1));
+            match alt {
+                Alternate::Columns => {
+                    let cols = alternating_count(sw, w, gx, turn.x, cols);
+                    let turned_rows = fit_count(sh - turn.y, h, gy);
+                    if cols > 1 && turned_rows > 0 { (rows.min(turned_rows), cols) } else { (rows, cols.min(1)) }
+                }
+                Alternate::Rows => {
+                    let rows = alternating_count(sh, h, gy, turn.y, rows);
+                    let turned_cols = fit_count(sw - turn.x, w, gx);
+                    if rows > 1 && turned_cols > 0 { (rows, cols.min(turned_cols)) } else { (rows.min(1), cols) }
+                }
+                Alternate::None => (rows, cols),
+            }
+        }
         None => (rows, cols),
     };
     if rows == 0 || cols == 0 {
@@ -174,9 +222,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     if rows.saturating_mul(cols) > MAX_CELLS {
         return Err(bad(CMD, format!("more than {MAX_CELLS} copies")));
     }
-    let origin = anchor.map_or(Vec2::ZERO, |(sh, m)| Vec2::new(sh.x0 + m - b.x0, sh.y0 + m - b.y0));
     let cells = layout(w, h, gx, gy, rows, cols, alt);
-    let center = b.center().to_vec2();
     let place = |c: &Cell| -> Affine {
         let t = Affine::translate(origin + Vec2::new(c.dx, c.dy));
         if c.turned { t * Affine::translate(center) * rotate_deg(180.0) * Affine::translate(-center) } else { t }

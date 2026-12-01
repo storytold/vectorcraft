@@ -197,6 +197,161 @@ fn fractional_gaps_are_exact_except_for_pixel_aligned_objects_which_stay_on_the_
 }
 
 #[test]
+fn a_pixel_aligned_cut_keeps_its_place_against_its_artwork_in_every_copy() {
+    let (mut s, cut) = setup();
+    s.execute("object.setPixelAligned", &json!({"ids": [cut], "on": true})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 48, "height": 28})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
+    let r = s.execute(CMD, &json!({"rows": 2, "columns": 3, "gapX": 0.6, "gapY": 1.3, "cutId": cut})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let inset = |id: &Value| {
+        let mut rects = vec![];
+        d.node(NodeId(id.as_u64().unwrap())).unwrap().walk(&mut |c| {
+            if matches!(c.kind, vectorcraft_doc::NodeKind::Path { .. }) {
+                rects.push(c.geometric_bounds().unwrap());
+            }
+        });
+        (rects[1].x0 - rects[0].x0, rects[1].y0 - rects[0].y0)
+    };
+    let ids = r["ids"].as_array().unwrap();
+    let first = inset(&ids[0]);
+    for id in &ids[1..] {
+        let (x, y) = inset(id);
+        assert!((x - first.0).abs() < 1e-9 && (y - first.1).abs() < 1e-9, "the artwork moved against the cut: {:?} against {first:?}", (x, y));
+    }
+}
+
+#[test]
+fn pixel_aligned_art_stays_registered_in_turned_cells_and_gaps_never_shrink() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 210, "height": 297})).unwrap();
+    let cut = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50.25, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [art], "on": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
+    let r = s.execute(CMD, &json!({"columns": 3, "gapX": 0.1, "rotate": "columns", "cutId": cut})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let rects = |id: &Value| {
+        let mut rects = vec![];
+        d.node(NodeId(id.as_u64().unwrap())).unwrap().walk(&mut |c| {
+            if matches!(c.kind, vectorcraft_doc::NodeKind::Path { .. }) {
+                rects.push(c.geometric_bounds().unwrap());
+            }
+        });
+        (rects[0], rects[1])
+    };
+    let ids = r["ids"].as_array().unwrap();
+    let (c0, a0) = rects(&ids[0]);
+    let (c1, a1) = rects(&ids[1]);
+    let (c2, a2) = rects(&ids[2]);
+    // The turned cell mirrors the art inside its cut; the next unturned cell repeats it.
+    assert!(((c1.x1 - a1.x1) - (a0.x0 - c0.x0)).abs() < 1e-9, "turned art moved against its cut: {c1:?} {a1:?}");
+    assert!(((a2.x0 - c2.x0) - (a0.x0 - c0.x0)).abs() < 1e-9);
+    assert!(c2.x0 - c0.x0 > 2.0 * (50.25 + 0.1) - 1e-9, "the pitch was rounded down: {c2:?}");
+    assert!(c1.x0 - c0.x1 >= 0.1 - 1e-9 && c2.x0 - c1.x1 >= 0.1 - 1e-9, "a gap next to the turned cell shrank: {c0:?} {c1:?} {c2:?}");
+}
+
+#[test]
+fn turned_pixel_aligned_cells_stay_on_the_sheet() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 210, "height": 297})).unwrap();
+    let cut = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 30.75})).unwrap()["id"].as_u64().unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [art], "on": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
+    let sheet = json!({"x": 0, "y": 0, "width": 101, "height": 30.75});
+    let r = s.execute(CMD, &json!({"fill": true, "rotate": "columns", "cutId": cut, "sheet": sheet})).unwrap();
+    assert_eq!(r["columns"], json!(1));
+    assert_eq!(r["count"], json!(1));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
+    let sheet = json!({"x": 0, "y": 0, "width": 102, "height": 31.75});
+    let r = s.execute(CMD, &json!({"fill": true, "rotate": "columns", "cutId": cut, "sheet": sheet})).unwrap();
+    assert_eq!(r["columns"], json!(2));
+    let d = &s.doc().unwrap().doc;
+    for id in r["ids"].as_array().unwrap() {
+        let b = d.node(NodeId(id.as_u64().unwrap())).unwrap().geometric_bounds().unwrap();
+        assert!(b.x0 >= -1e-9 && b.y0 >= -1e-9 && b.x1 <= 102.0 + 1e-9 && b.y1 <= 31.75 + 1e-9, "a cell runs past the sheet: {b:?}");
+    }
+}
+
+#[test]
+fn fill_reserves_turn_clearance_only_for_turned_cells() {
+    for (rotate, width, height, rows, columns) in [
+        ("columns", 101.25, 31.0, 1, 1),
+        ("columns", 102.0, 31.0, 1, 2),
+        ("columns", 152.25, 31.0, 1, 3),
+        ("columns", 152.25, 30.75, 1, 1),
+        ("rows", 51.0, 61.75, 1, 1),
+        ("rows", 51.0, 62.0, 2, 1),
+        ("rows", 51.0, 92.75, 3, 1),
+        ("rows", 50.25, 92.75, 1, 1),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 210, "height": 297})).unwrap();
+        let cut = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50.25, "height": 30.75})).unwrap()["id"].as_u64().unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.setPixelAligned", &json!({"ids": [art], "on": true})).unwrap();
+        s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
+        let sheet = json!({"x": 0, "y": 0, "width": width, "height": height});
+        let r = s.execute(CMD, &json!({"fill": true, "rotate": rotate, "cutId": cut, "sheet": sheet})).unwrap();
+        assert_eq!((r["rows"].clone(), r["columns"].clone()), (json!(rows), json!(columns)), "{rotate} on {width} by {height}");
+        let d = &s.doc().unwrap().doc;
+        for id in r["ids"].as_array().unwrap() {
+            let b = d.node(NodeId(id.as_u64().unwrap())).unwrap().geometric_bounds().unwrap();
+            assert!(b.x0 >= -1e-9 && b.y0 >= -1e-9 && b.x1 <= width + 1e-9 && b.y1 <= height + 1e-9, "a cell runs past the sheet: {b:?}");
+        }
+    }
+}
+
+#[test]
+fn turned_columns_keep_the_vertical_pitch_without_turn_clearance() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 210, "height": 297})).unwrap();
+    let cut = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 30.75})).unwrap()["id"].as_u64().unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [art], "on": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
+    let r = s.execute(CMD, &json!({"rows": 2, "columns": 2, "gapY": 0.2, "rotate": "columns", "cutId": cut})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let cut_bounds = |id: &Value| {
+        let mut rects = vec![];
+        d.node(NodeId(id.as_u64().unwrap())).unwrap().walk(&mut |c| {
+            if matches!(c.kind, vectorcraft_doc::NodeKind::Path { .. }) {
+                rects.push(c.geometric_bounds().unwrap());
+            }
+        });
+        rects[0]
+    };
+    let ids = r["ids"].as_array().unwrap();
+    for col in 0..2 {
+        let first = cut_bounds(&ids[col]);
+        let second = cut_bounds(&ids[col + 2]);
+        assert!((second.y0 - first.y0 - 31.0).abs() < 1e-9, "the vertical pitch includes turn clearance: {first:?} {second:?}");
+        assert!(second.y0 - first.y1 >= 0.2 - 1e-9, "the vertical gap shrank: {first:?} {second:?}");
+    }
+}
+
+#[test]
+fn fill_counts_only_the_pixel_aligned_copies_that_stay_on_the_sheet() {
+    let (mut s, id) = setup();
+    // The 1 pt stroke puts the snapped rectangle at (0.5, 0.5), 50 by 30.
+    s.execute("object.setPixelAligned", &json!({"ids": [id], "on": true})).unwrap();
+    assert_eq!(bounds(&s, id), (0.5, 0.5, 50.5, 30.5));
+    let r = s.execute(CMD, &json!({"fill": true, "gapX": 0.6, "sheet": {"x": 0.5, "y": 0.5, "width": 100.6, "height": 30}})).unwrap();
+    assert_eq!(r["columns"], json!(1));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let r = s.execute(CMD, &json!({"fill": true, "gapX": 0.6, "sheet": {"x": 0.5, "y": 0.5, "width": 101, "height": 30}})).unwrap();
+    assert_eq!(r["columns"], json!(2));
+    let d = &s.doc().unwrap().doc;
+    for id in r["ids"].as_array().unwrap() {
+        let b = d.node(NodeId(id.as_u64().unwrap())).unwrap().geometric_bounds().unwrap();
+        assert!(b.x1 <= 101.5 + 1e-9, "a copy runs past the sheet: {b:?}");
+    }
+}
+
+#[test]
 fn fill_picks_the_artboard_of_the_selection_not_of_the_cut_contour() {
     let first_x = |sheet: Option<Value>| {
         let mut s = Session::new();
