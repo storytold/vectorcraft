@@ -3,8 +3,8 @@
 //! clipped to them.
 //!
 //! Fields: `preserve` (transforms|bounds|fileDimensions|fit|fill), `align` (0-8, row by row from
-//! the top left) and `clip`. OK runs `links.placementOptions` with them and `ids` (null: the
-//! selected images): one undo step.
+//! the top left) and `clip`. OK runs `links.placementOptions` with them and the `ids` the dialog
+//! opened on (by default the images selected then): one undo step.
 
 // PLAN: assumed craft_ui paths for ParamDialog, ParamKind, Param, DialogFields, FieldValue, HostedParamDialog and Label.
 use craft::ui::contract::Bind;
@@ -48,6 +48,8 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let source = (active.uid, active.reverts);
     let ids = p.get("ids").cloned().unwrap_or(Value::Null);
     let r = app.session.execute(CMD, &json!({ "ids": ids })).map_err(|e| e.to_string())?;
+    // The images read: OK applies to these, whatever is selected by then.
+    let ids = r["ids"].clone();
     let placement = &r["placement"];
     let align = ALIGN.iter().position(|a| Some(*a) == placement["align"].as_str()).unwrap_or(CENTRE);
     let mut fields = DialogFields::from_pairs([
