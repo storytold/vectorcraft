@@ -18,7 +18,8 @@
 
 use craft::ui::contract::{Props as _, ShowContainer as _};
 use craft::ui::runtime::windows::WindowHost;
-use craft::ui::shell::DocumentWindow;
+use craft::ui::shell::{DocumentWindow, Frame, TitleBar};
+use craft::ui::style::SurfaceKind;
 use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
@@ -446,6 +447,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         let is_current = views::current(app) == Some(win);
         let live = is_current && !crate::menus::home_showing(app);
         let mut pressed = false;
+        let mut tab_close = false;
         let mut found = (None, None, false);
         let window = DocumentWindow::new(title).id_salt((w.uid, w.number, w.generation)).first_placed(w.place.translate(origin));
         let window = if raise == Some((w.uid, w.view)) { window.raise() } else { window };
@@ -456,7 +458,16 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             }
             // A press anywhere on the window, its title bar and tab included, makes its document current.
             pressed = pressed_on_layer(ui);
-            crate::chrome::window_tab(app, ui, win);
+            // Where the app draws the OS window's frame, the tab sits in a title bar: its free area moves the
+            // window and its captions act on it. The fallback layer has a title row of its own.
+            let app_frame = !matches!(WindowHost::of(ui.ctx()).frame(), Frame::Native);
+            if ui.ctx().viewport_id() != egui::ViewportId::ROOT && app_frame {
+                let tab = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| tab_close |= crate::chrome::window_tab(app, ui, win);
+                let bar = TitleBar::new().surface(SurfaceKind::Background).show_fitted(ui, tab, |_, _| {});
+                tab_close |= bar.close_requested;
+            } else {
+                tab_close = crate::chrome::window_tab(app, ui, win);
+            }
             let areas = [(win, ui.available_rect_before_wrap())];
             let unfitted = crate::canvas::panes::refit_resized(app, &areas);
             // The display that shows the window, the size of its body and whether its view fits it in this frame.
@@ -479,7 +490,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 x.place = placed.translate(-origin);
             }
         }
-        if out.close_requested.is_some() {
+        if out.close_requested.is_some() || tab_close {
             close = Some(win);
         } else if (out.focus_gained || pressed) && !is_current && !app.any_dialog_open() {
             activate = Some(win);
