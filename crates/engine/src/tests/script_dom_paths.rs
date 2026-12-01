@@ -1518,18 +1518,16 @@ fn path_changes_refuse_paths_on_a_locked_artboard() {
     let (mut s, a, _) = doc();
     s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
     let (before, steps) = (art(&s), undo_steps(&s));
-    // Points (waiting and written at once), paint, stroke and a transform.
-    for change in [
-        "p.closed = false;",
-        "p.pathPoints[0].anchor = [1, 2];",
-        "p.setEntirePath([[0, 0], [10, 10]]);",
-        "p.filled = false;",
-        "p.strokeWidth = 7;",
-        "p.translate(5, 5);",
-    ] {
+    // Points (waiting and written at once), paint and stroke.
+    for change in
+        ["p.closed = false;", "p.pathPoints[0].anchor = [1, 2];", "p.setEntirePath([[0, 0], [10, 10]]);", "p.filled = false;", "p.strokeWidth = 7;"]
+    {
         let e = failure(&mut s, &format!("var p = app.activeDocument.pathItems[0]; {change}"));
         assert!(e.contains(&format!("Cannot edit PathItem {}: it is on a locked artboard", a.0)), "{change}: {e}");
     }
+    // A transform is PageItem's, which refuses any object on a locked artboard.
+    let e = failure(&mut s, "app.activeDocument.pathItems[0].translate(5, 5);");
+    assert!(e.contains(&format!("cannot transform objects on a locked artboard: {}", a.0)), "{e}");
     let e = failure(&mut s, "app.activeDocument.pathItems.removeAll();");
     assert!(e.contains("cannot delete objects on a locked artboard"), "{e}");
     assert_eq!((art(&s), undo_steps(&s)), (before.clone(), steps));
