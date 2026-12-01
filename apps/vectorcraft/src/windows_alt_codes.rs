@@ -8,8 +8,8 @@
 //! that character as a key press of its own with the character as its text (storytold/winit W36),
 //! so egui types it like any other character. Each keypad digit typed with Alt held also arrives
 //! as Alt and a digit, which would run a shortcut bound to Alt and that digit: winit's message
-//! hook ([`msg_hook`]) sees each message before winit handles it, [`AltCodes`] notes the keypad
-//! digits typed with Alt held, and [`raw_input_hook`] takes them out of the frame.
+//! hook sees each message before winit handles it. [`AltCodes`] records the keypad digits for
+//! the receiving window so its input hook can take them out of that window's frame.
 //!
 //! With NumLock off the keypad keys arrive as Insert, End, Down, Page Down, Left, Clear, Right,
 //! Home, Up and Page Up, and Windows still composes the code from them. They are told from the
@@ -21,18 +21,10 @@
 //! egui reports a keypad digit as the same key as the digit above the letters, so the other
 //! platforms, whose systems have no such convention, can't tell them apart either.
 
-#![cfg_attr(not(windows), allow(dead_code))]
-
-use std::cell::RefCell;
-
 use egui::{Event, Key};
 
-#[cfg(windows)]
-const WM_KEYDOWN: u32 = 0x0100;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
-#[cfg(windows)]
-const WM_SYSCHAR: u32 = 0x0106;
 /// `VK_NUMPAD0` to `VK_NUMPAD9` (`winuser.h`): keypad digits with NumLock on.
 const VK_NUMPAD0: usize = 0x60;
 const VK_NUMPAD9: usize = 0x69;
@@ -48,14 +40,9 @@ const DIGIT_KEYS: [Key; 10] = [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::
 /// keypad (the keypad's own keys clear it).
 const EXTENDED_KEY: isize = 1 << 24;
 
-thread_local! {
-    /// The UI thread's sequence: [`msg_hook`] and [`raw_input_hook`] both run on it.
-    static CODES: RefCell<AltCodes> = RefCell::new(AltCodes::default());
-}
-
-/// The keypad digits typed with Alt held, from the keyboard messages of the thread's queue.
+/// The keypad digits typed with Alt held, from one window's keyboard messages.
 #[derive(Default)]
-struct AltCodes {
+pub(super) struct AltCodes {
     /// The digits of the keypad presses and releases with Alt held since the last frame, which
     /// egui reports as Alt and a digit (or, with NumLock off, Alt and a navigation key): taken
     /// out of the frame.
@@ -78,7 +65,7 @@ impl AltCodes {
     /// Note a keyboard message `message` with `wparam` (the virtual-key code, or a UTF-16 unit)
     /// and `lparam` (its flags). Windows sends a key pressed or released with Alt held as a system
     /// key.
-    fn message(&mut self, message: u32, wparam: usize, lparam: isize) {
+    pub(super) fn message(&mut self, message: u32, wparam: usize, lparam: isize) {
         if matches!(message, WM_SYSKEYDOWN | WM_SYSKEYUP)
             && let Some(d) = keypad_digit(wparam, lparam)
         {
@@ -88,7 +75,7 @@ impl AltCodes {
 
     /// Take out of the frame `events` the keypad digits typed with Alt held since the last frame.
     /// The character a code types comes from winit, as typed text.
-    fn drain(&mut self, events: &mut Vec<Event>) {
+    pub(super) fn drain(&mut self, events: &mut Vec<Event>) {
         let mut keypad = std::mem::take(&mut self.keypad_events);
         if keypad.is_empty() {
             return;
@@ -111,37 +98,6 @@ impl AltCodes {
             }
         });
     }
-}
-
-/// winit's message hook for the keyboard: notes the keypad digits typed with Alt held, and hands
-/// each message to `windows_symbol_chars`. It never consumes the message.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-pub fn msg_hook(msg: *const std::ffi::c_void) {
-    use windows::Win32::UI::WindowsAndMessaging::MSG;
-    // SAFETY: winit passes the `MSG` that `PeekMessageW` has just filled, which lives for this
-    // call; `as_ref` gives `None` for a null pointer.
-    let Some(msg) = (unsafe { msg.cast::<MSG>().as_ref() }) else {
-        return;
-    };
-    // Symbol-font characters (NHM Writer legacy Tamil), which egui-winit drops.
-    crate::windows_symbol_chars::message(msg.message, msg.wParam.0);
-    if (WM_KEYDOWN..=WM_SYSCHAR).contains(&msg.message) {
-        CODES.with(|c| {
-            if let Ok(mut c) = c.try_borrow_mut() {
-                c.message(msg.message, msg.wParam.0, msg.lParam.0);
-            }
-        });
-    }
-}
-
-/// Before egui reads the main window's frame: the keypad digits typed with Alt held are taken out.
-pub fn raw_input_hook(raw: &mut egui::RawInput) {
-    CODES.with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() {
-            c.drain(&mut raw.events);
-        }
-    });
 }
 
 #[cfg(test)]
