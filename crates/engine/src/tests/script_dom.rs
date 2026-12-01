@@ -826,7 +826,7 @@ fn nothing_goes_below_a_clipping_path() {
         "var p = app.activeDocument.pageItems; p.getByName('loose').duplicate(p.getByName('mask'), ElementPlacement.PLACEAFTER);",
     ] {
         let e = failure(&mut s, source);
-        assert!(e.contains("cannot go below a clipping group's clipping path"), "{source}: {e}");
+        assert!(e.contains("an object cannot go below a clipping mask"), "{source}: {e}");
     }
     assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before, "a refused move changes nothing");
     assert_eq!(undo_steps(&s), steps);

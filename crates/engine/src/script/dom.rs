@@ -2708,10 +2708,6 @@ fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> s
             }
             Placement::Above | Placement::Below => {
                 let parent = d.parent_of(target).ok_or_else(|| HostError::Error("an object cannot go beside a top-level layer".into()))?;
-                let mask = d.node(parent).is_some_and(crate::doc::Node::clips) && d.position(target).is_some_and(|(_, i, _)| i == 0);
-                if how == Placement::Below && mask {
-                    return Err(HostError::Error("an object cannot go below a clipping group's clipping path".into()));
-                }
                 (parent, Some(target))
             }
         };
