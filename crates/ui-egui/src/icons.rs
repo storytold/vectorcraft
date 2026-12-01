@@ -34,16 +34,16 @@ pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(1
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ToolIcons {
     /// The tool icons of this version.
-    #[default]
     Current,
     /// The tool icons of version 0.24.
+    #[default]
     Classic,
 }
 
 impl ToolIcons {
-    /// The set `prefs` choose: Classic for `classic`, else Current.
+    /// The set `prefs` choose: Current for `current`, else Classic.
     pub fn of(prefs: &vectorcraft_engine::Prefs) -> Self {
-        if prefs.ui_tool_icons == "classic" { ToolIcons::Classic } else { ToolIcons::Current }
+        if prefs.ui_tool_icons == "current" { ToolIcons::Current } else { ToolIcons::Classic }
     }
 
     /// The icon this set shows for the tool-catalogue icon name `name`.
@@ -448,13 +448,14 @@ mod tests {
     }
 
     /// Classic shows the tool icons of 0.24: the app's own drawings where the catalog now has an icon of the same
-    /// name, and the tools that shared an icon then share it again. Current is the default and keeps this version's
-    /// icons; the tools added since 0.24 show the same icon in both sets.
+    /// name, and the tools that shared an icon then share it again. Classic is the default; Current keeps this
+    /// version's icons; the tools added since 0.24 show the same icon in both sets.
     #[test]
-    fn classic_shows_the_tool_icons_of_0_24_and_current_is_the_default() {
-        assert_eq!(ToolIcons::of(&vectorcraft_engine::Prefs::default()), ToolIcons::Current);
-        let classic = vectorcraft_engine::Prefs { ui_tool_icons: "classic".into(), ..Default::default() };
-        assert_eq!(ToolIcons::of(&classic), ToolIcons::Classic);
+    fn classic_shows_the_tool_icons_of_0_24_and_is_the_default() {
+        assert_eq!(ToolIcons::default(), ToolIcons::Classic);
+        assert_eq!(ToolIcons::of(&vectorcraft_engine::Prefs::default()), ToolIcons::Classic);
+        let current = vectorcraft_engine::Prefs { ui_tool_icons: "current".into(), ..Default::default() };
+        assert_eq!(ToolIcons::of(&current), ToolIcons::Current);
         let icon = |set: ToolIcons, id: &str| set.tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);
         let then = [
             ("spiral", "tornado"),
