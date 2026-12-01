@@ -1753,8 +1753,8 @@ mod tests {
     /// the menu bar, and commands that need a value no menu item gives, with a menu path of their own
     /// or without one. A pick of each one it leaves
     /// out (with no document, one object selected or several) changes neither the document, its
-    /// selection, history and layer state, nor the interface. Every [`PICK_RUNS`] query is still
-    /// listed.
+    /// selection, history and layer state, the tool's state, nor the interface. Every [`PICK_RUNS`]
+    /// query is still listed.
     #[test]
     fn the_palette_leaves_out_the_commands_a_pick_cannot_run() {
         let ui_ids: std::collections::HashSet<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).collect();
@@ -1785,15 +1785,32 @@ mod tests {
                 (st.doc.clone(), format!("{:?}", st.selection), st.history.undo.len(), st.revision, st.active_layer, st.layer_rows.clone())
             });
             // A modeless dialog (Find and Replace) blocks nothing, so `any_dialog_open` leaves it out: the host lists it.
-            (doc, app.session.script_console().lines().len(), (app.any_dialog_open(), crate::tests::picks::open_dialogs(app).len()), ui)
+            // The tool's own state: the tool, a gesture or an input method's text in progress, and an interaction the
+            // session holds open.
+            let tool = (app.session.tool_id().to_owned(), app.session.tool_composing(), app.session.pointer_held(), app.session.in_interaction());
+            (doc, app.session.script_console().lines().len(), (app.any_dialog_open(), crate::tests::picks::open_dialogs(app).len()), ui, tool)
         };
-        let acts = |id: &str| {
-            [Session::new(), Fixture::Single.session(), Fixture::Multi.session()].into_iter().any(|session| {
-                let mut app = app_on(session);
-                let before = look(&app);
-                pick(&mut app, id);
-                look(&app) != before
+        // One app for each of the three cases, picked in one after another while a pick changes nothing that `look`
+        // sees; a pick that changes something is recorded, and its case starts again from a new app.
+        let fresh = |case: usize| {
+            app_on(match case {
+                0 => Session::new(),
+                1 => Fixture::Single.session(),
+                _ => Fixture::Multi.session(),
             })
+        };
+        let mut apps: Vec<VectorcraftApp> = (0..3).map(fresh).collect();
+        let mut acts = |id: &str| {
+            let mut changed = false;
+            for (case, app) in apps.iter_mut().enumerate() {
+                let before = look(app);
+                pick(app, id);
+                if look(app) != before {
+                    changed = true;
+                    *app = fresh(case);
+                }
+            }
+            changed
         };
         let changed: Vec<&str> = ids.iter().copied().filter(|id| acts(id)).collect();
         assert!(changed.is_empty(), "a pick of these does something: {changed:?}");

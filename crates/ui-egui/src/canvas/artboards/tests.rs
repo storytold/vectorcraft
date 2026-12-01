@@ -47,13 +47,13 @@ fn shift_clicking_a_name_toggles_selection_and_a_plain_click_activates() {
 }
 
 #[test]
-fn outline_has_a_white_canvas_line_edges_and_no_paper() {
+fn outline_has_white_artboards_on_a_white_canvas_with_line_edges() {
     let _view = crate::testing::DefaultProofView::new();
     let app = app_with(2);
     let st = app.session.active().unwrap();
     assert_eq!(pasteboard_color(&app, st, true), PasteboardColor::Custom(DataColor::new(Color32::WHITE)));
     assert_eq!(border(true), PageBorder::Line);
-    assert!(frames_of(&app, true).iter().all(|f| f.fill.is_none()));
+    assert!(frames_of(&app, true).iter().all(|f| f.fill == Some(PageFill::Color(DataColor::new(Color32::WHITE)))));
     assert_eq!(pasteboard_color(&app, st, false), PasteboardColor::Default);
     assert_eq!(border(false), PageBorder::DropShadow);
     assert!(frames_of(&app, false).iter().all(|f| f.fill.is_some()));

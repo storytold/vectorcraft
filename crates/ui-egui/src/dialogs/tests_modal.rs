@@ -326,3 +326,149 @@ fn path_sliders_close_when_file_revert_restores_the_artwork() {
         assert!(app.session.in_interaction());
     }
 }
+
+/// The two sliders: the dialog key `ui.inspect` lists, the menu command that opens it and its undo step's name.
+const PATH_SLIDERS: [(&str, &str, &str); 2] =
+    [("simplifySlider", "object.path.simplify", "Simplify"), ("smoothSlider", "object.path.smooth", "Smooth")];
+
+/// One control channel request, answered at once.
+fn control(app: &mut VectorcraftApp, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let ctx = app.ui_ctx.clone().unwrap();
+    let (req, _) = craft::automation::ControlRequest::new(method, params);
+    let craft::automation::Reply::Done(r) = crate::control::handle(app, &ctx, &req) else { panic!("{method} answered later") };
+    r
+}
+
+/// The open dialog `key` in `ui.inspect`'s `dialogs`.
+fn inspected_dialog(app: &mut VectorcraftApp, key: &str) -> Option<serde_json::Value> {
+    let r = control(app, "ui.inspect", json!({}));
+    r["result"]["dialogs"].as_array()?.iter().find(|d| d["key"] == key).cloned()
+}
+
+/// Both sliders show in `ui.inspect` as the dialog their params text names, with field `level`. `ui.dialog.set`
+/// moves the slider and previews the level, and `ui.dialog.confirm` keeps the result as one undo step.
+#[test]
+fn path_sliders_show_in_ui_inspect_and_ui_dialog_confirm_keeps_the_level() {
+    for (key, command, label) in PATH_SLIDERS {
+        let mut app = app_with_dense_path();
+        let undo_len = app.session.doc().unwrap().history.undo.len();
+        crate::menus::invoke(&mut app, command, json!({}));
+        settle(&mut app);
+        let open = inspected_dialog(&mut app, key).unwrap_or_else(|| panic!("{key} in ui.inspect"));
+        assert!(open["fields"]["level"].is_number(), "{open}");
+
+        let r = control(&mut app, "ui.dialog.set", json!({"dialog": key, "field": "level", "value": 20}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["result"]["fields"]["level"], 20.0, "{r}");
+        let preview = app.session.doc().unwrap().interaction.as_ref().and_then(|it| it.preview.clone()).map(|p| p.1);
+        assert_eq!(preview, Some(json!({"level": 20.0})), "{key}");
+        settle(&mut app);
+        assert_eq!(inspected_dialog(&mut app, key).map(|d| d["fields"]["level"].clone()), Some(json!(20.0)), "{key}");
+
+        let r = control(&mut app, "ui.dialog.confirm", json!({"dialog": key}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(inspected_dialog(&mut app, key).is_none(), "{key}");
+        assert!(!app.session.in_interaction(), "{key}");
+        let history = &app.session.doc().unwrap().history;
+        assert_eq!(history.undo.len(), undo_len + 1, "{key}");
+        assert_eq!(history.undo.last().map(|step| step.label.as_str()), Some(label), "{key}");
+    }
+}
+
+/// A repeated level succeeds, but another active edit blocks a set and leaves the slider's level unchanged.
+#[test]
+fn path_sliders_refuse_a_set_when_another_edit_owns_the_interaction() {
+    for (key, command, _) in PATH_SLIDERS {
+        let mut app = app_with_dense_path();
+        crate::menus::invoke(&mut app, command, json!({}));
+        settle(&mut app);
+        for _ in 0..2 {
+            let r = control(&mut app, "ui.dialog.set", json!({"dialog": key, "field": "level", "value": 30}));
+            assert_eq!(r["ok"], true, "{key}: {r}");
+        }
+        let level = inspected_dialog(&mut app, key).unwrap_or_else(|| panic!("{key} in ui.inspect"))["fields"]["level"].clone();
+        app.session.cancel_interaction().unwrap();
+        app.begin_interaction("Other").unwrap();
+
+        let r = control(&mut app, "ui.dialog.set", json!({"dialog": key, "field": "level", "value": 20}));
+        assert_eq!(r["ok"], false, "{key}: {r}");
+        assert_eq!(inspected_dialog(&mut app, key).map(|d| d["fields"]["level"].clone()), Some(level.clone()), "{key}");
+        settle(&mut app);
+        assert_eq!(inspected_dialog(&mut app, key).map(|d| d["fields"]["level"].clone()), Some(level), "{key}");
+    }
+}
+
+/// `ui.dialog.set` with `action` sets the level and answers in one request, replying `{dialog, result}` with the
+/// slider as the set left it: `confirm` keeps the level as one undo step, and `cancel` puts the paths back.
+#[test]
+fn path_sliders_answer_a_set_with_an_action_in_one_request() {
+    for (key, command, label) in PATH_SLIDERS {
+        for action in ["confirm", "cancel"] {
+            let mut app = app_with_dense_path();
+            let before = app.session.active().unwrap().doc.clone();
+            let undo_len = app.session.doc().unwrap().history.undo.len();
+            crate::menus::invoke(&mut app, command, json!({}));
+            settle(&mut app);
+            let r = control(&mut app, "ui.dialog.set", json!({"dialog": key, "fields": [{"field": "level", "value": 30}], "action": action}));
+            assert_eq!(r["ok"], true, "{key} {action}: {r}");
+            assert_eq!(r["result"]["dialog"]["key"], key, "{r}");
+            assert_eq!(r["result"]["dialog"]["fields"]["level"], 30.0, "{r}");
+            assert!(r["result"].get("result").is_some(), "{r}");
+            assert!(inspected_dialog(&mut app, key).is_none(), "{key} {action}");
+            assert!(!app.session.in_interaction(), "{key} {action}");
+            let history = &app.session.doc().unwrap().history;
+            if action == "confirm" {
+                assert_eq!(history.undo.len(), undo_len + 1, "{key}");
+                assert_eq!(history.undo.last().map(|step| step.label.as_str()), Some(label), "{key}");
+            } else {
+                assert_eq!(history.undo.len(), undo_len, "{key}");
+                assert_eq!(app.session.active().unwrap().doc, before, "{key}");
+            }
+        }
+    }
+}
+
+/// With a hosted dialog open over a slider, `ui.inspect` lists the slider first, and `"top"` names the hosted dialog.
+#[test]
+fn path_sliders_list_below_a_hosted_dialog_that_top_names() {
+    let mut app = app_with_dense_path();
+    crate::menus::invoke(&mut app, "object.path.simplify", json!({}));
+    settle(&mut app);
+    app.run("ui.javascriptFilesDialog", json!({})).unwrap();
+    let r = control(&mut app, "ui.inspect", json!({}));
+    let open = r["result"]["dialogs"].as_array().cloned().unwrap_or_default();
+    assert!(open.len() >= 2 && open[0]["key"] == "simplifySlider", "{open:?}");
+    let r = control(&mut app, "ui.dialog.cancel", json!({"dialog": "top"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(inspected_dialog(&mut app, "simplifySlider").is_some(), "the hosted dialog closed, the slider stays");
+    let r = control(&mut app, "ui.inspect", json!({}));
+    assert_eq!(r["result"]["dialogs"].as_array().map(Vec::len), Some(open.len() - 1), "{r}");
+}
+
+/// `ui.dialog.cancel` on the top dialog puts the paths back, as Escape does. A level outside 0..100, a value that
+/// isn't a number and another field are refused, and the slider keeps its level.
+#[test]
+fn path_sliders_answer_ui_dialog_cancel_and_refuse_bad_fields() {
+    for (key, command, _) in PATH_SLIDERS {
+        let mut app = app_with_dense_path();
+        let before = app.session.active().unwrap().doc.clone();
+        let undo_len = app.session.doc().unwrap().history.undo.len();
+        crate::menus::invoke(&mut app, command, json!({}));
+        settle(&mut app);
+        let level = inspected_dialog(&mut app, key).unwrap_or_else(|| panic!("{key} in ui.inspect"))["fields"]["level"].clone();
+        for bad in [json!({"field": "level", "value": 101}), json!({"field": "level", "value": "20"}), json!({"field": "tolerance", "value": 2})] {
+            let mut params = bad.clone();
+            params["dialog"] = json!(key);
+            let r = control(&mut app, "ui.dialog.set", params);
+            assert_eq!(r["ok"], false, "{key} {bad}: {r}");
+            assert_eq!(inspected_dialog(&mut app, key).map(|d| d["fields"]["level"].clone()), Some(level.clone()), "{key} {bad}");
+        }
+
+        let r = control(&mut app, "ui.dialog.cancel", json!({}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(inspected_dialog(&mut app, key).is_none(), "{key}");
+        assert!(!app.session.in_interaction(), "{key}");
+        assert_eq!(app.session.active().unwrap().doc, before, "{key}");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len, "{key}");
+    }
+}

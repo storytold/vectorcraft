@@ -545,16 +545,20 @@ fn a_file_that_takes_a_while_to_open_shows_a_progress_window() {
     // The app's clock stands still: a read is only old enough for its window after `age`.
     app.now_override = Some(0.0);
     let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
     assert_eq!(progress(&mut app, &ctx), "", "nothing opening");
     start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
     assert_eq!(progress(&mut app, &ctx), "", "not at once");
     age(&mut app);
     progress(&mut app, &ctx); // a new window measures itself unseen first
-    let texts = progress(&mut app, &ctx);
-    for want in ["Opening Big.vectorcraft…", "Reading the file…", "Cancel", "Continue in Background"] {
-        assert!(texts.contains(want), "{want} in {texts}");
+    for _ in 0..6 {
+        let texts = progress(&mut app, &ctx);
+        for want in ["Opening Big.vectorcraft…", "Reading the file…", "Cancel", "Continue in Background"] {
+            assert!(texts.contains(want), "{want} in {texts}");
+        }
+        assert!(!texts.contains("waiting"), "{texts}");
+        assert!(app.any_dialog_open(), "progress remains modal for input");
     }
-    assert!(!texts.contains("waiting"), "{texts}");
     start(&mut app, "/art/Next.vectorcraft", bytes("Next"));
     let texts = progress(&mut app, &ctx);
     assert!(texts.contains("Opening Big.vectorcraft…") && texts.contains("waiting"), "{texts}");
@@ -567,6 +571,24 @@ fn a_file_that_takes_a_while_to_open_shows_a_progress_window() {
     assert!(long_operation_busy(&app), "the status bar still shows them");
     open_ready(&mut app);
     assert_eq!(app.session.documents().len(), before + 2);
+}
+
+#[test]
+fn a_file_ready_while_progress_is_visible_opens_without_hiding_progress() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.now_override = Some(0.0);
+    let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
+    start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
+    age(&mut app);
+    progress(&mut app, &ctx);
+    assert!(progress(&mut app, &ctx).contains("Opening Big.vectorcraft"));
+    assert!(app.any_dialog_open());
+
+    open_ready(&mut app);
+    assert!(app.opening.pending.is_empty());
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/Big.vectorcraft"));
+    assert_eq!(progress(&mut app, &ctx), "", "completion closes progress");
 }
 
 /// #5930: the progress window's Cancel (`file.cancelOpen`): the file doesn't open, even once it

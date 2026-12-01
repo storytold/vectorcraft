@@ -927,8 +927,10 @@ fn insert_menu_item_refuses_what_no_menu_item_runs_and_changes_nothing() {
 fn every_listed_menu_item_runs_from_the_menu_what_its_step_holds() {
     // The View menu's proof items change the whole process's proof view.
     let _view = crate::testing::DefaultProofView::new();
+    // A new app for each item, all in one window.
+    let window = crate::testing::window_context();
     for item in crate::menus::insertable_items(false, &crate::menus::Listed::default()) {
-        let (mut app, _) = app_with_three_moves();
+        let (mut app, _) = three_moves_in(new_app_in(&window));
         app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": item.command, "params": item.params})).unwrap();
         let held = steps(&app, 0, 0)[3].1.clone();
         let start = app.session.journal.len();

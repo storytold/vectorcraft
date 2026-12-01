@@ -631,7 +631,7 @@ pub(super) mod tests {
                 tool: "shapeBuilder",
                 opens_on: vec![
                     ("openFilledAsClosed", json!(true)),
-                    ("pickColorFrom", json!("artwork")),
+                    ("pickColorFrom", json!("swatches")),
                     ("cursorSwatchPreview", json!(false)),
                     ("selection", json!("freeform")),
                     ("highlightFill", json!(true)),
