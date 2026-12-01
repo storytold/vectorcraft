@@ -379,6 +379,19 @@ fn match_gives_the_others_the_key_objects_size() {
 }
 
 #[test]
+fn match_keeps_the_proportion_of_a_very_thin_target() {
+    let b = Rect::new(0.0, 0.0, 1e-10, 1.0);
+    let [w, h] = super::match_goal("width", (1.0, 5.0), b);
+    assert_eq!(w, 1.0);
+    assert!((h - 1e10).abs() <= 1.0, "{h}");
+    let [w, h] = super::match_goal("height", (5.0, 1.0), Rect::new(0.0, 0.0, 1.0, 1e-10));
+    assert!((w - 1e10).abs() <= 1.0, "{w}");
+    assert_eq!(h, 1.0);
+    // A target with no width keeps its height.
+    assert_eq!(super::match_goal("width", (1.0, 5.0), Rect::new(0.0, 0.0, 0.0, 3.0)), [1.0, 3.0]);
+}
+
+#[test]
 fn match_takes_the_top_or_the_bottom_object_without_a_key() {
     let mut s = session();
     let (a, b, c) = three(&mut s);

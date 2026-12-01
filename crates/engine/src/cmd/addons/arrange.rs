@@ -557,7 +557,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
 /// `w` (height `h`), the other side following in proportion to the target's box `b`; for "both", the
 /// source's width and height.
 fn match_goal(size: &str, (w, h): (f64, f64), b: Rect) -> [f64; 2] {
-    let follow = |side: f64, from: f64, to: f64| if from > 1e-9 { side * to / from } else { side };
+    let follow = |side: f64, from: f64, to: f64| if from > 0.0 { side * to / from } else { side };
     match size {
         "width" => [w, follow(b.height(), b.width(), w)],
         "height" => [follow(b.width(), b.height(), h), h],
