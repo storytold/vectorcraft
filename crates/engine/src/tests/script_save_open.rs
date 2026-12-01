@@ -111,13 +111,22 @@ fn svg_save_and_export_refuse_resolved_destination_collisions() {
     assert_eq!(images.len(), 1);
     std::fs::remove_file(&images[0]).unwrap();
     std::os::unix::fs::symlink(&svg, &images[0]).unwrap();
-    for call in [export, format!("app.activeDocument.saveAs(new File({}));", quoted(&svg))] {
+    for call in [export.clone(), format!("app.activeDocument.saveAs(new File({}));", quoted(&svg))] {
         std::fs::write(&svg, "original").unwrap();
         let error = failure(&mut s, &base, &format!("Folder.userData; {call}"));
         assert!(error.contains("resolve to the same file"), "{error}");
         assert_eq!(std::fs::read(&svg).unwrap(), b"original");
         assert!(std::fs::symlink_metadata(&images[0]).unwrap().file_type().is_symlink());
     }
+    // With no primary file yet, the image's link leads nowhere but still names the primary.
+    std::fs::remove_file(&svg).unwrap();
+    let error = s.execute("file.saveAs", &json!({"path": svg.to_string_lossy(), "format": "svg", "images": "link"})).unwrap_err().to_string();
+    assert!(error.contains("resolve to the same file"), "{error}");
+    assert!(!svg.exists());
+    // A script may not write through a link that leads nowhere at all.
+    let error = failure(&mut s, &base, &format!("Folder.userData; {export}"));
+    assert!(error.contains("resolve to the same file") || error.contains("access denied"), "{error}");
+    assert!(!svg.exists());
     let _ = std::fs::remove_dir_all(base);
 }
 
