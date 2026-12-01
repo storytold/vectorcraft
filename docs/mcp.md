@@ -3480,7 +3480,9 @@ through `$`:
   `$.writeln(...values)` does the same and ends the line. Each call counts as a host call.
 - `$.evalFile(path, timeout?)` runs the file `path` names, relative to the file being run, in the same global
   environment, so its functions and variables stay defined, and returns its last value (`undefined` for an empty
-  file). Its preprocessor lines are read as the script's are. `timeout` is a number of milliseconds from 0; the file
+  file). Its preprocessor lines are read as the script's are. An absolute path in a `File`'s URI notation, as
+  `File.parent` gives it, is read too: when the path as written names no file it may read, `%20` and the other
+  escapes are decoded, and on Windows `/c/…` names the drive `C:`. `timeout` is a number of milliseconds from 0; the file
   is read at once and `timeout` is not waited on. The run's fuel and limits apply to the file. An empty path, a
   missing file and a refused path throw errors the script can catch.
 - `$.fileName` is the file of the code that reads it: the script, a file it included with `#include`, or a file
