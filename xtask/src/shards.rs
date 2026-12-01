@@ -324,6 +324,12 @@ pub fn names(crates: &[Member]) -> String {
     crates.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")
 }
 
+/// The shards of this workspace after [`assign`], without running `cargo tree` feature checks.
+pub fn assigned() -> Result<Vec<Shard>, String> {
+    let members = members(&crate::metadata()?)?;
+    assign(GROUPS, &members)
+}
+
 /// The shards of this workspace, after the checks in [`assign`] and [`feature_differences`].
 pub fn check() -> Result<Vec<Shard>, String> {
     let members = members(&crate::metadata()?)?;

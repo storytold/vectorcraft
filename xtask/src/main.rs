@@ -414,8 +414,8 @@ fn cmd_ci_shard() -> Result<(), String> {
     if !(1..=count).contains(&shard) {
         return Err(format!("ci shard: GATE_SHARD is {shard}, not 1 to {count}"));
     }
-    let checked = shards::run()?;
     let archive = nextest_archive_file();
+    let checked = shard_plan(archive.is_some(), shards::assigned, shards::run)?;
     let mut steps: Vec<Step> = Vec::new();
     match &checked[shard - 1] {
         shards::Shard::Tests(crates, part) => {
@@ -444,6 +444,15 @@ fn cmd_ci_shard() -> Result<(), String> {
         }
     }
     run_steps(&steps)
+}
+
+/// Loads shard assignments without `cargo tree` feature validation when `archive_backed` is true.
+fn shard_plan<F1, F2>(archive_backed: bool, load_assigned: F1, run_checked: F2) -> Result<Vec<shards::Shard>, String>
+where
+    F1: FnOnce() -> Result<Vec<shards::Shard>, String>,
+    F2: FnOnce() -> Result<Vec<shards::Shard>, String>,
+{
+    if archive_backed { load_assigned() } else { run_checked() }
 }
 
 /// `cargo xtask ci checks`: the non-test `ci` steps and shard-split validation, for `gate.yml`'s
@@ -748,5 +757,25 @@ mod tests {
             ["nextest", "run", "--archive-file", "/tmp/a.tar.zst", "--workspace-remap", "."]
         );
         assert_eq!(nextest_args("list", None, &select), ["nextest", "list", "-p", "a", "--lib", "--bins", "--tests"]);
+    }
+
+    #[test]
+    fn archive_backed_ci_shard_skips_full_shard_tree_validation() {
+        let m = shards::Member { name: "a".into(), id: "path+file:///w/a#0.1.0".into(), version: "0.1.0".into(), doctests: true };
+        let assigned = shard_plan(
+            true,
+            || Ok(vec![shards::Shard::Tests(vec![m.clone()], None)]),
+            || panic!("shards::run must not be called when NEXTEST_ARCHIVE_FILE is set"),
+        )
+        .unwrap();
+        assert_eq!(assigned, [shards::Shard::Tests(vec![m.clone()], None)]);
+
+        let checked = shard_plan(
+            false,
+            || panic!("shards::assigned must not be called without NEXTEST_ARCHIVE_FILE"),
+            || Ok(vec![shards::Shard::Tests(vec![m.clone()], None)]),
+        )
+        .unwrap();
+        assert_eq!(checked, [shards::Shard::Tests(vec![m], None)]);
     }
 }
