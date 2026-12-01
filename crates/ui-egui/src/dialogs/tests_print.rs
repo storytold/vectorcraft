@@ -728,8 +728,15 @@ fn a_choice_the_new_printer_lacks_is_taken_back_and_one_it_does_not_offer_is_kep
     pump(&mut app);
     pump(&mut app);
     assert_eq!(fields(&app)["printerOptions"], json!({"InputSlot": "Tray2"}));
+    // A preset chosen for the same printer is checked the same way: Proofer has no Glossy paper.
+    app.run("print.presets.save", json!({"name": "Shiny", "settings": {"printerOptions": {"MediaType": "Glossy"}}})).unwrap();
+    pump(&mut app);
+    set(&mut app, "preset", json!("Shiny"));
+    pump(&mut app);
+    pump(&mut app);
+    assert!(fields(&app)["printerOptions"].get("MediaType").is_none(), "{}", fields(&app)["printerOptions"]);
     confirm(&mut app);
-    assert_eq!(jobs.borrow()[0].1, [], "Proofer gets no tray it doesn't have");
+    assert_eq!(jobs.borrow()[0].1, [], "Proofer gets no paper it doesn't have");
 }
 
 #[test]

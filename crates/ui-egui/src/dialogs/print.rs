@@ -603,6 +603,8 @@ fn apply_preset_event(app: &mut VectorcraftApp, dialogs: &WindowDialogs, open: &
                         *settings = s;
                     }
                     open.preset = key;
+                    // Its printer options are checked against the printer's again, as a changed printer's are.
+                    open.listed = None;
                 }
                 Err(e) => app.status(e),
             }
