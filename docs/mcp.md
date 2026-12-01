@@ -632,6 +632,11 @@ of `appearance.setItem`, `anchor` of `path.removeAnchor` and `addon.pen.removePo
 value such as `"3"`, `2.5`, `-1` or `true` with `` `index` must be a whole number ``, naming the key, and reports a key
 left out or null as missing (such as `` missing integer `index` ``). An optional one, such as `subpath`, keeps its default when
 left out or null; `appearance.setActiveItem` reads a null `index` as clearing the active item.
+`file.new` refuses a number given for `artboards`, `artboardLayout.columns` or `artboardLayout.rows` that is not a
+whole number from 1 to 1000, such as `2.4`, `0` or `1001`, and opens no document. A null `artboards` keeps the
+default or the preset's count; a null `columns` or `rows` is an error. A `file.new` step replayed from a journal or
+played from the Actions panel keeps the earlier rules: `artboards` is rounded and kept within 1 to 1000, a `columns` of
+1 or more is rounded and kept to at most 1000, and a `rows` is rounded and must then be from 1 to 1000.
 A command that leaves out an object selected inside a
 selected group also leaves it out when `ids` list it together with a group that holds it. Every command that takes
 `ids` (or `slices`, for the slice commands) refuses a list with an entry that is not a non-negative integer, or a value
@@ -2751,9 +2756,10 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   assign or declare `Folder`; a variable whose name a member assignment writes counts as one that may hold a File
   object; the same objects left out are not counted for the File-only functions `open`, `read`, `readch`,
   `readln`, `write`, `writeln`, `copy`, `createAlias`, `openDlg` and `saveDlg`, which a Folder object does not
-  have; a document's `saveAs`, `exportFile` or `exportVariables` counts too, and so does `SaveOptions.SAVECHANGES`
-  wherever the script reads it, since `close` given it saves the document to its file), `filesOpened` (files opened
-  in other apps), `network`,
+  have; a document's `saveAs`, `exportFile` or `exportVariables` counts too, and so do `print` called on
+  `app.activeDocument`, `app.documents[i]`, `documents.add()`, `documents.getByName()` or `app.open()`, or on a
+  variable that holds one of them, and `SaveOptions.SAVECHANGES` wherever the script reads it, since `close` given
+  it saves the document to its file), `filesOpened` (files opened in other apps), `network`,
   `nativeCode`, `otherApps` (messages to other apps), `environment` (environment variables), `unseenCode` (`eval`,
   `new Function` and `$.evalFile`) and `preferences` (the reference app's preferences changed).
 - `problems` lists what would stop the script loading as written (strings, comments, regular expressions,
@@ -3287,6 +3293,78 @@ through `$`:
   show the prompt. A bad value throws an error before anything is written. The warnings of the save or export that
   `saveAs`, `exportFile`, `app.open` and `close` run go to the console, each after the method's name
   (`saveAs: …`).
+- `Document.print(options?)` runs `file.print` on the document, with the options a script assigned over the
+  document's print settings, or over the preset's when `printPreset` is assigned. The document's print settings
+  stay as they are, and `print` adds no undo step
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Document/, https://ai-scripting.docsforadobe.dev/jsobjref/PrintOptions/).
+  `options` is a `new PrintOptions()`, whose `jobOptions`, `colorManagementOptions`, `colorSeparationOptions`,
+  `coordinateOptions`, `flattenerOptions`, `fontOptions`, `pageMarksOptions`, `paperOptions` and `postScriptOptions`
+  are `new PrintJobOptions()`, `new PrintColorManagementOptions()`, `new PrintColorSeparationOptions()`,
+  `new PrintCoordinateOptions()`, `new PrintFlattenerOptions()`, `new PrintFontOptions()`,
+  `new PrintPageMarksOptions()`, `new PrintPaperOptions()` and `new PrintPostScriptOptions()`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/PrintJobOptions/ and the pages beside it). Each property reads as
+  its help page's default until it is assigned, and a `PrintOptions` holds its option objects by reference, so a change
+  made after the assignment is printed. `print` maps `printPreset` (a print preset's name) and `flattenerPreset`;
+  `copies` (1 to 999), `collate`, `reversePages`, `designation`, `printAllArtboards`, `artboardRange`,
+  `printAsBitmap` and `file` of the job; `colorProfileMode` (`SOURCEPROFILE` and `CUSTOMPROFILE`), `intent` and
+  `name` (an RGB or CMYK profile) of color management; `colorSeparationMode` (`COMPOSITE` and
+  `HOSTBASEDSEPARATION`), `convertSpotColors` and `overPrintBlack`; `emulsion`, `fitToPage`, `horizontalScale` and
+  `verticalScale` (1 to 1000), `orientation`, `position` and `tiling`; `overprint` of the flattener; `colorBars`,
+  `pageInfoMarks`, `registrationMarks`, `trimMarks`, `pageMarksType` and `trimMarksWeight`; `name`, `width`,
+  `height` and `transverse` of the paper; and `negativePrinting` and `postScriptLevel` (`PSLEVEL2` and `PSLEVEL3`).
+  `app.printPresetsList` gives the print presets' names, `[Default]` first, and `app.PPDFileList` is empty.
+  The enumerations `PrintColorProfile`, `PrintColorIntent`, `PrintColorSeparationMode`, `PrintOrientation`,
+  `PrintPosition`, `PrintTiling`, `PrintArtworkDesignation`, `PrintingBounds`, `PrintFontDownloadMode`,
+  `FontSubstitutionPolicy`, `PageMarksTypes`, `PostScriptImageCompressionType` and `PrinterPostScriptLevelEnum` hold
+  strings such as `"PrintTiling.TILEFULLPAGES"`. VectorCraft's own rules: `print` writes the file `jobOptions.file`
+  names, checked as `saveAs` checks its file: PostScript when the name ends with `.ps` or `postScriptLevel` is
+  assigned, a print-ready PDF otherwise, also when that name is a link to a file with another extension, and
+  `printerName` does not apply. Without a file, `print` prints to the
+  printer `printerName` names, or to the system's default printer when it is `""` or not assigned
+  (https://ai-scripting.docsforadobe.dev/jsobjref/PrintOptions/). The name must be exactly the name of a printer the
+  app listed for the run, or `print` throws `PrintOptions.printerName names no installed printer`; with no default
+  printer it throws `There is no default printer`. `print` composes the job as a print-ready PDF when it is called
+  and sends nothing while the run goes on. When the run ends and its changes are kept, the app asks before it sends
+  the jobs (dialog kind `scriptPrint`, listing each job's document, printer and pages). The dialog does not open
+  while a text field or text being typed on the canvas has the keyboard; it opens once neither does. The jobs are
+  sent only after the person at the keyboard clicks its Print button, or presses Space once Tab has moved the focus to
+  it: the button takes no click for the first second after the dialog appears (VectorCraft's own value), and Enter
+  does not print. `ui.dialog.set` refuses `answer: "print"`, `ui.dialog.confirm` is refused unless `answer` is
+  `"cancel"`, and a Print that synthetic input gives is refused and the dialog opens again. Cancel, Escape,
+  `ui.dialog.cancel` and `answer: "cancel"` drop the jobs and keep the run's changes. A run that fails or is stopped sends
+  nothing. Before it sends them, the app checks that each printer is still installed under that name, and sends none
+  when one is not. A run prepares at most 4 jobs, together at most 100 pages, every copy counted, and 32 MiB, and
+  none while an earlier run's jobs wait for an answer. The pages are counted from the art as it prints, artboard
+  backgrounds and placed files included, before the job is composed. A job for a printer is a PDF, so `postScriptLevel` with no
+  file throws. Where the app lists no printers for scripts (the web build, and MCP or the command line without the app),
+  `print` with no file throws `Printing to a printer is not available here`. `app.printerList` gives a `Printer` for
+  each printer the app listed for the run, at most 256, leaving out names longer than 512 bytes or with a control
+  character; when the system's default printer comes after the first 256, it takes the last place
+  (https://ai-scripting.docsforadobe.dev/jsobjref/Application/,
+  https://ai-scripting.docsforadobe.dev/jsobjref/Printer/). Its `name` is read-only and its `printerInfo` throws an
+  error that says it is not available yet. With no document open, `app.printerList` throws `Application.printerList
+  needs an open document`, as the Printer help page describes, and where the app lists no printers for scripts it
+  throws `Application.printerList is not available here`. A printer name is only compared with the listed names: it
+  is never read as a path, a URL or a command. `fitToPage` set to true wins over the scale factors and the tiling
+  mode. With `printAllArtboards` false, `artboardRange` picks the artboards, and without a range every artboard
+  prints. With `printAllArtboards` not assigned, an assigned `artboardRange` replaces the range of the settings
+  `print` starts from, which prints when those settings print a range. `print` starts from the preset's settings
+  when `printPreset` is assigned, otherwise from the document's saved settings. When those settings ignore the
+  artboards, an assigned `printArea` prints the artboards an assigned `artboardRange` names, or each artboard without
+  a range. With one of `horizontalScale` and `verticalScale` assigned, the other keeps its value in the settings
+  `print` starts from. `print` throws before anything is written when an assigned `artboardRange` names an
+  artboard the document does not have, also with `printAllArtboards` true, when `printPreset` or `flattenerPreset`
+  is not a preset's name (any case), when `colorManagementOptions.name` is not an RGB or CMYK profile's name (any
+  case), when `paperOptions.name` is not a paper `file.print` knows, or when it names a paper other than `custom`
+  and `width` or `height` is assigned above 0. An assigned name that is empty or only spaces, or holds `/`, `\` or
+  a control character (also at either end), throws too, and each checked name is sent without the spaces around it.
+  `PPDName` takes only `""`. A listed option that is not mapped, or a value that is not mapped such as
+  `PrintingBounds.ARTWORKBOUNDS`, `INRIPSEPARATION`, `PSLEVEL1` or a scale above 1000 with `fitToPage` not true,
+  throws an error that says it is not available yet. Each value is checked when it is assigned: a wrong type, a number that is not finite or is
+  out of range, a string longer than 4,096 bytes, an option object of the wrong class or from an earlier run, and a
+  path given as a string all throw. A run makes at most 256 option objects. Each warning `file.print` gives goes to
+  the Script Console as a line that starts with `Document.print: `. `vc.run` still cannot run `file.print` or
+  `print.*`.
 - `Document.pathItems` (https://ai-scripting.docsforadobe.dev/jsobjref/PathItems/) lists the document's paths in the
   order of `pageItems`, paths inside groups and compound paths included, with `length`, `[i]`, `index(key)`,
   `getByName(name)`, `removeAll()`, `add()` (a path with no points, from `path.create`, painted as new art; when new
@@ -3843,7 +3921,8 @@ In the app, a script past the growth limit stops at a question to continue or to
 with an error at that limit. The headless reply is `{ok: true, name, changed, written, log, fuelUsed, hostCalls,
 runTimeMs, timingAvailable, hostCallCounts, slowestCommands, console, dialogs, dialogCount, dialogsTruncated}`, with
 `unhandledRejections` and `unhandledRejectionCount` as well when a `.js` script left rejected promises unhandled. In
-the app the reply is `{running: true, name}`, and the report appears later as `scriptReport` in `ui.inspect`. The
+the app the reply is `{running: true, name}`, and the report appears later as `scriptReport` in `ui.inspect`, with
+`prints`, the number of jobs the run prepared for a printer, when it prepared any. The
 report of a failed run has the same fields after `kind`, `message`, `messageOrigin`, `line`, `column`, `file` (when
 the error is in another file than the script) and `fuelLeft`. `messageOrigin` is `script` when `message` is text the
 script supplied (a value it threw, or an error it made or whose name or message it changed) and `built-in` for the
@@ -4891,7 +4970,7 @@ shows no notice.
 
 ## Navigator panel options
 
-The Navigator panel menu's Panel Options… opens the `navigatorPanelOptions` dialog (fields `color`, `solidDashes`),
+The Navigator panel menu's Panel Options… opens the `ui.navigatorPanelOptions` dialog (fields `color`, `solidDashes`),
 and `ui.navigatorPanelOptions {color?, solidDashes?, viewArtboardContentsOnly?}` sets the options without it →
 `{color, solidDashes, viewArtboardContentsOnly}`; with none of the keys it opens the dialog. `color` is the color the
 panel's view box is drawn in: `#rrggbb` or a preset name.
@@ -5284,8 +5363,9 @@ already walks Image Trace. Short agent entry points:
   of it in one undo step; with `keepArt: true` the art stays ordinary art in its place, with its ids, and stays selected
   unless it is hidden or locked, and the result's `id` is null; a `keepArt` other than true or false is an error; art that holds an instance of the symbol (opacity masks included), directly or through the art
   of the symbols it holds instances of, is refused and nothing changes; the Symbols panel menu's Redefine Symbol sends `keepArt: true` when it
-  is chosen with Shift held, and the panel sends it with the dragged art's `ids` when art dragged
-  off the canvas is released on a symbol's tile or row with Alt (Option on macOS) held),
+  is chosen with Shift held, and the panel sends `symbol.update` with the dragged art's `ids` when art dragged
+  off the canvas is released on a symbol's tile or row with Alt (Option on macOS) held, with `keepArt: true` when Shift
+  is held too),
   `symbol.edit {id?, ids?, name?, x?, y?, artboard?, viewCenter?}` (symbol editing mode: the symbol's art on a temporary
   isolated layer, where the instance `id` shows it or centered on (x, y), by default on the center of artboard
   `artboard`, the active one the app passes, or in a document without artboards on `viewCenter`, the view's center the
@@ -6066,7 +6146,7 @@ already walks Image Trace. Short agent entry points:
   next free number when its name is in use (`Default Actions 2`), and keeps the current set and the selection.
   Omitted params count as `{}`. Params of another type, another key, another `mode`, or a reset while an action
   records or plays (also while it waits at a stop) is an error and changes nothing. Reset records no undo step. The panel menu's Reset
-  Actions is disabled while an action records or plays; it opens a `resetActions` question (fields `message`,
+  Actions is disabled while an action records or plays; it opens an `actionsQuestion` question (fields `message`,
   `detail`, `append`): OK runs this with `replace`, Append with `append`, and `ui.dialog.cancel` changes nothing.
   `ui.actionSet.clear {ids?: [id]}` is Clear Actions, and returns `{cleared}`, the number of sets deleted. It deletes
   every set in the panel with its actions, the built-in Default Actions set included, so no set is current or
@@ -7948,14 +8028,14 @@ and `layerRows`, the rows highlighted in the panel.
   `object.setProps` return an error when they would give either name to another path directly in the group, and a
   path pasted directly into the group under either name loses its name.
 - **Dialogs and panel state** (control channel and the app's MCP): `ui.layerOptions {ids?}` and `ui.newLayer
-  {sublayer?}` open Layer Options (dialog `layerOptions`: name, color, template, locked, visible, printable, preview,
+  {sublayer?}` open Layer Options (dialog `ui.layerOptions`: name, color, template, locked, visible, printable, preview,
   dimImages, dimPercent; for existing rows, unchanged approval adds no undo step; an edit is one undo step.
   Existing rows keep their stored names unless Name is edited or explicitly set through `ui.dialog.set`, so generated labels remain automatic.
   `ui.dialog.set` of `template` also sets `locked` and `dimImages`, as the
   checkbox does, except a Dim Images set before it; for several `ids` the dialog shows the first row's settings, and OK sends only the fields set with a
   control or `ui.dialog.set`; Cmd/Ctrl+Alt+L runs `ui.newLayer` for a new layer; in isolation mode `ui.newLayer` for a
   layer that would be outside the isolated art is an error, OK in the dialog checks again and returns the same error,
-  and the Layers panel's New Layer and New Sublayer are off then), `ui.layersPanelOptions` opens Panel Options (`layersPanelOptions`:
+  and the Layers panel's New Layer and New Sublayer are off then), `ui.layersPanelOptions` opens Panel Options (`ui.layersPanelOptions`:
   layersOnly, locateSelected, rowSize small|medium|large|other, otherSize, thumbLayers, thumbGroups, thumbObjects), and
   `ui.layersExpand {ids?, open?}` opens or closes rows as their triangles do (Alt-click: everything inside).
   With `locateSelected` on (Locate Selected Objects, off by default), when the last selected object changes on the canvas
@@ -10714,7 +10794,7 @@ and goes back to Document Setup, whose OK runs `document.setup`; its Cancel goes
 
 `file.new` takes everything New Document sets: `preset` (a name from `file.newPresets`), `name`, `width`/`height`
 (points, or lengths such as `"210 mm"`), `units`, `orientation`, `artboards` with `artboardLayout {layout, columns,
-rows, spacing, rightToLeft}` (`rows`, 1 to 1000 and rounded to a whole number, gives a `gridByColumn` layout that many rows, at most one for each artboard, in place of `columns`, and is
+rows, spacing, rightToLeft}` (`artboards`, `columns` and `rows` are whole numbers from 1 to 1000, and any other number is an error; `rows` gives a `gridByColumn` layout that many rows, at most one for each artboard, in place of `columns`, and is
 an error with another layout; a preset keeps the rows, and `file.newPresets` lists them as set even when there are
 fewer artboards, until `columns` without `rows`, or another layout, is given; New Document's Columns shows the columns
 the rows give the current number of artboards, and New Document drops the rows when Columns or the layout changes),
@@ -13128,7 +13208,9 @@ bleed, composite or separations output, graphics and colour management options o
 `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
 and, with copies per sheet, each copy's artboard on the page (`copies`), plus `tiles`, the
 `inks` of a separation and `warnings`. `file.print {settings?, path?}` writes the job as a print-ready PDF (one page per
-sheet, tile, ink and copy); headless it answers `dataBase64`. In the app, `file.print` with no params opens the Print
+sheet, tile, ink and copy); headless it answers `dataBase64`. With `maxPages`, the job is composed only when it
+prints at most that many pages, copies counted; with more, `file.print` composes and writes nothing and answers
+`{pages, format}`. In the app, `file.print` with no params opens the Print
 dialog, and with params it prints through the system (`printer`: a name from `print.printers`, default the system's
 default printer) or, with `toFile`, a `path` or no printing available, saves the PDF.
 
