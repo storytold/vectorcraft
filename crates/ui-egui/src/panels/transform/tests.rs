@@ -20,7 +20,7 @@ fn pt(v: f64) -> String {
 
 /// A shown angle, in degrees.
 fn degrees(p: &Panel, name: &str) -> Option<f64> {
-    p.value(name)?.trim_end_matches('°').trim_end().parse().ok()
+    vectorcraft_doc::parse_number(&vectorcraft_doc::decimal_point(p.value(name)?.trim_end_matches('°').trim_end()))
 }
 
 /// The state of panel-menu row `id`, as the panel menus' states give it.
