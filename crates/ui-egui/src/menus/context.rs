@@ -118,7 +118,7 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
         if any(|k| matches!(k, NodeKind::Compound { .. })) {
             v.push(c("Release Compound Path", "object.compoundPath.release"));
         }
-        if any(|k| matches!(k, NodeKind::Text(_))) {
+        if vectorcraft_engine::can_create_outlines(&app.session) {
             v.push(c("Create Outlines", "type.createOutlines"));
         }
         // The paragraphs of the selected type, or those the Type tool's selection touches.

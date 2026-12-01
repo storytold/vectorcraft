@@ -727,6 +727,26 @@ fn create_outlines_from_the_canvas_menu_converts_selected_text_in_one_undo_step(
     }
 }
 
+#[test]
+fn create_outlines_is_offered_for_a_selected_group_with_nested_text() {
+    let mut app = app();
+    let a = rect(&mut app, 20.0, 20.0);
+    let b = rect(&mut app, 150.0, 20.0);
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    let paths = app.session.active().unwrap().selection.objects[0];
+    assert!(!has(&app, "Create Outlines"), "a group of paths has no text to outline");
+
+    let text = app.run("text.create", json!({"x": 180, "y": 175, "text": "Nested"})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [paths.0, text]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    let inner = app.session.active().unwrap().selection.objects[0];
+    let c = rect(&mut app, 280.0, 20.0);
+    app.run("select.set", json!({"ids": [inner.0, c.0]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    assert!(has(&app, "Create Outlines"), "the selected outer group contains text");
+}
+
 /// #5267: a right-click on a stroked object offers Outline Stroke, which runs
 /// `object.path.outlineStroke` (the Object › Path item) and leaves filled art; an object with no
 /// stroke to outline has no such item.
