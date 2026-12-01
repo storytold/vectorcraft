@@ -1245,3 +1245,92 @@ proptest::proptest! {
         proptest::prop_assert!(matches!(out.as_str(), "ok" | "RangeError" | "TypeError"), "{}", out);
     }
 }
+
+/// A realm whose global `it` is a `Child` that inherits the File property `file` from `Base`. The
+/// setter records each path it is given and refuses one containing `bad`; `clear()` sets the
+/// property to null and `touch()` does nothing.
+fn file_property_realm() -> (Realm, Rc<RefCell<Vec<String>>>) {
+    let mut r = realm(10_000_000);
+    let parse: HostFunction = Rc::new(|a| {
+        let fs = match a.first() {
+            Some(Data::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let name = fs.trim_start_matches('/').to_string();
+        let fields = [("fs", fs.clone()), ("uri", fs), ("name", name.clone()), ("display", name), ("path", "/".into()), ("parent", "/".into())];
+        Ok(Data::Object(fields.into_iter().map(|(k, v)| (k.to_string(), Data::String(v))).collect()))
+    });
+    let messages = ["notOpen", "badMode"].map(|k| (k.to_string(), HostItem::Value(Data::String(k.into()))));
+    r.define_file_classes(vec![
+        ("text".into(), HostItem::Object(messages.to_vec())),
+        ("current".into(), HostItem::Function(Rc::new(|_| Ok(Data::String("/".into()))))),
+        ("parse".into(), HostItem::Function(parse)),
+    ])
+    .unwrap();
+    let stored = Rc::new(RefCell::new(Data::Null));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let (get_stored, set_stored, clear_stored) = (stored.clone(), stored.clone(), stored);
+    let log = seen.clone();
+    let get: HostFunction = Rc::new(move |_| Ok(get_stored.borrow().clone()));
+    let set: HostFunction = Rc::new(move |args| {
+        let path = args.last().and_then(file_ref_path).unwrap_or("?").to_string();
+        if path.contains("bad") {
+            return Err(HostError::Error(format!("{path} is refused")));
+        }
+        log.borrow_mut().push(path.clone());
+        *set_stored.borrow_mut() = file_ref(&path);
+        Ok(Data::Undefined)
+    });
+    let clear: HostFunction = Rc::new(move |_| {
+        *clear_stored.borrow_mut() = Data::Null;
+        Ok(Data::Undefined)
+    });
+    let info = MemberInfo { data_type: "File".into(), ..MemberInfo::default() };
+    let base = HostClass {
+        name: "Base".into(),
+        parent: None,
+        members: vec![
+            ("file".into(), HostMember::Property { get, set }),
+            ("clear".into(), HostMember::Method(clear)),
+            ("touch".into(), HostMember::Method(Rc::new(|_| Ok(Data::Undefined)))),
+        ],
+        info: vec![("file".into(), info)],
+        index: None,
+        construct: None,
+    };
+    let child = HostClass { name: "Child".into(), parent: Some("Base".into()), members: vec![], info: Vec::new(), index: None, construct: None };
+    r.define_host_classes(vec![base, child], vec![("it".into(), host_ref("Child", &[1.0]))]).unwrap();
+    (r, seen)
+}
+
+#[test]
+fn an_inherited_file_property_follows_its_files_new_path() {
+    let (mut r, seen) = file_property_realm();
+    r.run("var f = new File('/a'); it.file = f; f.changePath('/b'); it.touch();").unwrap();
+    assert_eq!(*seen.borrow(), ["/a", "/b"]);
+}
+
+#[test]
+fn the_getter_gives_its_own_value_once_the_host_changes_a_file_property() {
+    let (mut r, _) = file_property_realm();
+    let source = "var f = new File('/a'); it.file = f; var same = it.file === f; it.clear(); [same, it.file === null].join('|')";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("true|true".into()));
+}
+
+#[test]
+fn a_path_change_does_not_restore_a_property_the_host_cleared() {
+    let (mut r, seen) = file_property_realm();
+    let source = "var f = new File('/a'); it.file = f; it.clear(); f.changePath('/b'); it.touch(); it.file === null";
+    assert_eq!(r.run(source).unwrap(), JsValue::Bool(true));
+    assert_eq!(*seen.borrow(), ["/a"]);
+}
+
+#[test]
+fn a_refused_path_change_is_thrown_once() {
+    let (mut r, seen) = file_property_realm();
+    let source = "var f = new File('/a'); it.file = f; f.changePath('/bad'); var first = 'none'; try { it.touch(); } catch (e) { first = e.message; }\n\
+                  it.touch(); it.file = new File('/good'); first";
+    let JsValue::String(first) = r.run(source).unwrap() else { panic!("not a string") };
+    assert!(first.contains("refused"), "{first}");
+    assert_eq!(*seen.borrow(), ["/a", "/good"]);
+}
