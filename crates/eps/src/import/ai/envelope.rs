@@ -724,7 +724,7 @@ pub(crate) enum TypeKept {
     /// Its type is set in a font that isn't available: the fallback font doesn't draw as the file.
     Font,
     /// A text slot of it has no type of its own (none made, or type a look draws, threaded type,
-    /// type bound to a variable or a wrap object).
+    /// type bound to a visibility variable or a wrap object).
     Type,
     /// Its parts don't make a live envelope, or its drawn art is gone.
     Read,
@@ -748,7 +748,14 @@ pub(crate) struct TypedSettled {
     /// id, with what takes its place again when the layers with it don't draw as the page: its
     /// hidden type, then its drawn art.
     pub(crate) put_back: Vec<(usize, NodeId, Vec<Node>)>,
+    /// Each hidden text object whose type a live envelope's contents took, with the id of that type
+    /// there: a variable bound to the hidden text object binds the type in the envelope instead.
+    pub(crate) moved: Vec<(NodeId, NodeId)>,
 }
+
+/// A live envelope of type's id, what takes its place again (its hidden type, then its drawn art),
+/// and each hidden text object with the id of its type in the envelope.
+type LiveTyped = (NodeId, Vec<Node>, Vec<(NodeId, NodeId)>);
 
 /// The text objects read with a Warp and the envelopes of type, and what the import has left of the
 /// budget for checks ([`drawn_alike`]). Type is laid out after the layers are read, so these wait
@@ -829,9 +836,10 @@ impl WarpedType {
         for (place, envelope) in envelopes.into_iter().enumerate() {
             waiting -= 1;
             match self.typed_live(doc, envelope, &type_of, &shown, waiting) {
-                Ok((id, put_back)) => {
+                Ok((id, put_back, moved)) => {
                     settled.live += 1;
                     settled.put_back.push((place, id, put_back));
+                    settled.moved.extend(moved);
                 }
                 Err(why) => settled.kept.push(why),
             }
@@ -852,8 +860,9 @@ impl WarpedType {
     }
 
     /// [`Self::settle_envelopes`] for `envelope`, the shown objects of `doc` being `shown` and
-    /// `waiting` envelopes of type still to come: the live envelope's id and what takes its place
-    /// again, or why its drawn art stays.
+    /// `waiting` envelopes of type still to come: the live envelope's id, what takes its place
+    /// again and each hidden text object with the id of its type in the envelope, or why its drawn
+    /// art stays.
     fn typed_live(
         &mut self,
         doc: &mut Document,
@@ -861,7 +870,7 @@ impl WarpedType {
         type_of: &impl Fn(&Document, NodeId) -> Option<(NodeId, Node)>,
         shown: &BTreeSet<NodeId>,
         waiting: usize,
-    ) -> Result<(NodeId, Vec<Node>), TypeKept> {
+    ) -> Result<LiveTyped, TypeKept> {
         let TypedEnvelope { obj, mut before, mut inner, drawn, scale } = envelope;
         let art = doc.node(drawn).cloned().ok_or(TypeKept::Read)?;
         // The text slots in the contents, in the order the reader put their hidden copies in.
@@ -879,8 +888,8 @@ impl WarpedType {
                 return Err(TypeKept::Font);
             }
             text.id = doc.alloc_id();
+            hidden.push((id, text.id));
             texts.insert(slot, text);
-            hidden.push(id);
         }
         let typed = |slot: NodeId| texts.get(&slot).map(|t| t.id);
         for n in before.iter_mut().chain(inner.iter_mut()) {
@@ -952,12 +961,12 @@ impl WarpedType {
             return Err(TypeKept::Read);
         }
         // The type is the envelope's now: its hidden copy goes, kept for when the drawn art comes back.
-        let mut put_back: Vec<Node> = hidden.into_iter().filter_map(|id| doc.remove(id).ok()).map(Arc::unwrap_or_clone).collect();
+        let mut put_back: Vec<Node> = hidden.iter().filter_map(|(id, _)| doc.remove(*id).ok()).map(Arc::unwrap_or_clone).collect();
         let id = envelope.id;
         let Some(slot) = doc.node_mut(drawn) else { return Err(TypeKept::Read) };
         *slot = envelope;
         put_back.push(art);
-        Ok((id, put_back))
+        Ok((id, put_back, hidden))
     }
 
     /// Replace each warped text object of `doc` that doesn't draw as its saved look (or that the
