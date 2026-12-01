@@ -757,6 +757,25 @@ fn a_damaged_or_unreadable_start_file_is_ignored() {
 }
 
 #[test]
+fn saved_or_named_adapter_prefers_an_eligible_exact_key_to_a_wildcard_driver() {
+    let mut saved = pci_gpu("Radeon RX 6800", Backend::Vulkan, DeviceType::DiscreteGpu, (0x1002, 0x73bf));
+    saved.driver = "RADV".into();
+    let wildcard = Candidate { driver: String::new(), features: saved.features + 1, ..saved.clone() };
+    let key = AdapterKey::of(&saved);
+    let preference = Preference::Adapter(key.clone());
+    let all = [saved.clone(), wildcard.clone()];
+    assert!(key.matches(&wildcard), "the pinned SDK accepts the empty driver as a wildcard");
+    assert_eq!(selected(&all, &preference, &[], None, None, &[]), Some(0), "the more capable wildcard does not replace an exact saved match");
+    assert_eq!(selected(&all, &Preference::Auto, &[], None, Some("Radeon RX"), &[]), Some(0), "the name override uses that exact entry");
+    assert_eq!(selected(&all, &preference, &[], None, None, &[adapter_fingerprint(&key)]), Some(1), "a restart exclusion still wins");
+
+    let legacy = Preference::Adapter(AdapterKey { driver: String::new(), ..AdapterKey::of(&saved) });
+    assert_eq!(selected(std::slice::from_ref(&saved), &legacy, &[], None, None, &[]), Some(0), "older keys still use the shared fallback");
+    let unavailable = [Candidate { usable: false, ..saved }, wildcard];
+    assert_eq!(selected(&unavailable, &preference, &[], None, None, &[]), Some(1), "an exact key cannot bypass eligibility");
+}
+
+#[test]
 fn crashes_are_forgotten_in_another_version_or_under_another_preference() {
     let actual = AdapterKey::of(&ryzen_desktop()[0]);
     let preference = Preference::Adapter(actual.clone());

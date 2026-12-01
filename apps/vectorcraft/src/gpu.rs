@@ -416,6 +416,15 @@ fn selection_inputs(
         let indices: Vec<usize> = (0..candidates.len()).filter(|&i| eligible[i].usable && !excluded(candidates, i, left_out)).collect();
         let filtered: Vec<Candidate> = indices.iter().map(|&i| candidates[i].clone()).collect();
         let preference = effective_preference(&filtered, saved, debug.0, displays, compositor, debug.1);
+        if let Preference::Adapter(key) = &preference {
+            // The SDK tolerates unknown fields when comparing keys. Keep an exact eligible
+            // match ahead of that fallback so a different driver cannot displace it.
+            let (exact_indices, exact): (Vec<_>, Vec<_>) =
+                indices.iter().copied().zip(&filtered).filter(|(_, c)| AdapterKey::of(c) == *key).map(|(i, c)| (i, c.clone())).unzip();
+            if craft_gpu_device::select(&exact, &preference).is_some() {
+                return (exact_indices, exact, preference);
+            }
+        }
         (indices, filtered, preference)
     };
     let left_out: Vec<String> = skip.iter().chain(crashed).cloned().collect();
