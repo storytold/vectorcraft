@@ -19,6 +19,8 @@ pub struct Interaction {
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
     /// interaction runs its commands inside it.
     pub(crate) tool: bool,
+    /// A tool began or joined this interaction through `Action::Begin`.
+    pub(crate) tool_joined: bool,
     /// A replaced or canceled preview restores these new-art paints from before the interaction.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// A preview of the interaction gave `defaultsOnly: true`: every later preview and a cancel put
