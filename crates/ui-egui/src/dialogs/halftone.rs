@@ -70,8 +70,7 @@ pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
         ("elliptical", "Elliptical"),
     ];
     let styles = STYLES;
-    // A named style sets the shape and the angle, so their rows show only for Custom.
-    let custom = fields.text("style").is_none_or(|s| s.eq_ignore_ascii_case("custom"));
+    let custom = !named_style(fields);
     let mut rows = vec![Param::new("style", tl!("Style"), ParamKind::choice(options(&styles), Some("custom".into())))];
     if custom {
         rows.push(Param::new("shape", tl!("Shape"), ParamKind::choice(options(&shapes), Some("circle".into()))));
@@ -142,11 +141,17 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// Angle are left out so that the style's own shape and angle apply.
 pub(crate) fn command_params(fields: &DialogFields) -> serde_json::Map<String, Value> {
     let mut params = json_of(&screen_params(false, fields), fields);
-    if params.get("style").and_then(Value::as_str).is_some_and(|s| !s.eq_ignore_ascii_case("custom")) {
+    if named_style(fields) {
         params.remove("shape");
         params.remove("angle");
     }
     params
+}
+
+/// Whether the stored style is a named one, which sets the shape and the angle; Custom, no style
+/// and a style this build does not know keep the stored Shape and Angle, so their rows show.
+fn named_style(fields: &DialogFields) -> bool {
+    matches!(fields.text("style").and_then(vectorcraft_effects::addons::halftone::style), Some(Some(_)))
 }
 
 /// Runs or ends the open dialog's preview for this frame.
@@ -352,6 +357,31 @@ mod tests {
         assert!(shown("shape") && shown("angle"), "Shape and Angle rows are hidden");
         let sent = command_params(&f);
         assert!(sent.contains_key("shape") && sent.contains_key("angle"), "{sent:?}");
+    }
+
+    #[test]
+    fn only_recognized_presets_hide_shape_and_angle() {
+        for style in [None, Some("custom"), Some("CUSTOM"), Some(""), Some("unknown"), Some("GRIDDOTS")] {
+            let mut values = fields().as_object().unwrap().clone();
+            values.remove("style");
+            if let Some(style) = style {
+                values.insert("style".into(), json!(style));
+            }
+            values.insert("shape".into(), json!("diamond"));
+            values.insert("angle".into(), json!(23));
+            let f = fields_of(&screen_params(false, &DialogFields::new()), &values);
+            let shown = style != Some("GRIDDOTS");
+            for live in [false, true] {
+                let rows = screen_params(live, &f);
+                for key in ["shape", "angle"] {
+                    assert_eq!(rows.iter().any(|p| p.key == key), shown, "{style:?}, live={live}, {key}");
+                }
+            }
+            let sent = command_params(&f);
+            for key in ["shape", "angle"] {
+                assert_eq!(sent.get(key), if shown { values.get(key) } else { None }, "{style:?}, {key}");
+            }
+        }
     }
 
     /// With Preview off, OK after File > Revert is refused and leaves the restored drawing as it is.

@@ -92,6 +92,21 @@ fn halftone_styles_set_the_shape_and_angle_unless_given() {
     assert_eq!(s.doc().unwrap().doc, before);
 }
 
+#[test]
+fn halftone_refuses_null_and_non_string_styles() {
+    for style in [json!(null), json!(42), json!(true), json!([]), json!({})] {
+        let mut s = session();
+        red_rect(&mut s);
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let result = s.execute("object.vectorHalftone", &json!({"style": style}));
+        assert!(matches!(result, Err(EngineError::BadParams { .. })), "{style}: {result:?}");
+        assert_eq!(s.doc().unwrap().doc, before, "{style}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{style}");
+    }
+    assert_eq!(dots_of(json!({"style": "custom"})), dots_of(json!({})));
+}
+
 /// The live effect refuses an unknown style when applied or edited, and leaves the document as it
 /// was; a known style in another letter case is taken.
 #[test]
