@@ -89,6 +89,11 @@ fn a_patch_is_cut_no_finer_than_its_colour_changes() {
     fills.sort_unstable();
     fills.dedup();
     assert_eq!(fills, ["#656565", "#666666"], "{svg}");
+    // The left column's pieces take 101 and the right column's 102, in both rows.
+    let img = resvg_render(&svg);
+    for (x, y, want) in [(60, 60, 101), (60, 140, 101), (140, 60, 102), (140, 140, 102)] {
+        assert_eq!(&img.pixel(x, y)[..3], &[want; 3], "({x}, {y}) {svg}");
+    }
     assert_looks_alike(&d, &svg, in_square, 2, 0.0);
 }
 
