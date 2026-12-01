@@ -184,7 +184,18 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     // rounded up to whole points, so a turned copy also moves its objects by whole points; it then
     // sits up to a point right of and below its cell, and the pitch and the fill make room for that.
     let c2 = b.center().to_vec2() * 2.0;
-    let turn = if aligned && alt != Alternate::None { Vec2::new(whole(c2.x) - c2.x, whole(c2.y) - c2.y) } else { Vec2::ZERO };
+    let turn = if aligned && alt != Alternate::None {
+        let mut rounded = Vec2::new(whole(c2.x), whole(c2.y));
+        if rounded.x < c2.x {
+            rounded.x += 1.0;
+        }
+        if rounded.y < c2.y {
+            rounded.y += 1.0;
+        }
+        rounded - c2
+    } else {
+        Vec2::ZERO
+    };
     let center = (c2 + turn) / 2.0;
     let clearance = match alt {
         Alternate::Columns => Vec2::new(turn.x, 0.0),

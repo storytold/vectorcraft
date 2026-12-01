@@ -432,6 +432,25 @@ fn turned_pixel_aligned_cells_stay_on_the_sheet() {
 }
 
 #[test]
+fn fill_keeps_rounded_turn_offsets_inside_the_sheet_near_whole_points() {
+    for (height, columns) in [(30.0000005, 1), (31.0000005, 2)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 210, "height": 297})).unwrap();
+        let cut = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 30.0000005})).unwrap()["id"].as_u64().unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.setPixelAligned", &json!({"ids": [art], "on": true})).unwrap();
+        s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
+        let sheet = json!({"x": 0, "y": 0, "width": 100, "height": height});
+        let r = s.execute(CMD, &json!({"fill": true, "rotate": "columns", "cutId": cut, "sheet": sheet})).unwrap();
+        assert_eq!((r["rows"].clone(), r["columns"].clone(), r["count"].clone()), (json!(1), json!(columns), json!(columns)));
+        for id in r["ids"].as_array().unwrap() {
+            let (x0, y0, x1, y1) = bounds(&s, id.as_u64().unwrap());
+            assert!(x0 >= -1e-9 && y0 >= -1e-9 && x1 <= 100.0 + 1e-9 && y1 <= height + 1e-9, "a cell runs past the sheet");
+        }
+    }
+}
+
+#[test]
 fn fill_reserves_turn_clearance_only_for_turned_cells() {
     for (rotate, width, height, rows, columns) in [
         ("columns", 101.25, 31.0, 1, 1),
