@@ -1574,6 +1574,16 @@ fn assert_holds_shapes_doc(golden: &str, version: DxfVersion) {
         let pts = points(aci);
         assert_eq!(pts.len() % 4, 0, "{version:?} ACI {aci}: rectangle corners {pts:?}");
         assert_eq!(bbox(&pts), (10.0, 40.0, 110.0, 90.0), "{version:?} ACI {aci}");
+        // Each run of four points is one outline of the rectangle: all four corners, each joined to
+        // the next (and the last to the first) by a horizontal or vertical edge.
+        let corners = [(10.0, 40.0), (110.0, 40.0), (110.0, 90.0), (10.0, 90.0)];
+        for quad in pts.chunks(4) {
+            assert!(corners.iter().all(|c| quad.contains(c)), "{version:?} ACI {aci}: corners {quad:?}");
+            for (i, a) in quad.iter().enumerate() {
+                let b = quad[(i + 1) % 4];
+                assert!((a.0 == b.0) != (a.1 == b.1), "{version:?} ACI {aci}: edge {a:?} to {b:?} in {quad:?}");
+            }
+        }
     }
     let circle = colored("5");
     assert!(!circle.is_empty(), "{version:?}: the blue circle");
@@ -1587,6 +1597,38 @@ fn assert_holds_shapes_doc(golden: &str, version: DxfVersion) {
         }
         let turn: f64 = circle.iter().flat_map(|e| all(e, 42)).map(|b| 4.0 * b.atan()).sum();
         assert!((turn.abs() - std::f64::consts::TAU).abs() < 1e-4, "{version:?}: bulges sweep {turn} rad");
+        // Each segment, the closing one included, is an arc of the circle: the point halfway along it,
+        // which lies bulge × chord / 2 to the right of the chord's middle, is on the circle too.
+        let mut verts: Vec<((f64, f64), f64)> = Vec::new();
+        for e in &circle {
+            let mut x = None;
+            for (c, v) in e.iter() {
+                let n = || v.trim().parse::<f64>().expect("a number");
+                match c {
+                    10 => x = Some(n()),
+                    20 => {
+                        let p = (x.take().unwrap_or(f64::NAN), n());
+                        if p != (0.0, 0.0) {
+                            verts.push((p, 0.0));
+                        }
+                    }
+                    42 => {
+                        if let Some(last) = verts.last_mut() {
+                            last.1 = n();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (i, &((px, py), b)) in verts.iter().enumerate() {
+            let (qx, qy) = verts[(i + 1) % verts.len()].0;
+            let (mx, my) = (px + (qx - px) / 2.0 + b * (qy - py) / 2.0, py + (qy - py) / 2.0 - b * (qx - px) / 2.0);
+            assert!(
+                ((mx - 150.0).hypot(my - 50.0) - 30.0).abs() < 1e-4,
+                "{version:?}: segment ({px}, {py}) to ({qx}, {qy}) with bulge {b} leaves the circle at ({mx}, {my})"
+            );
+        }
     }
     if version >= DxfVersion::R2000 {
         let code = |aci: &str, c: i32| -> Vec<String> { colored(aci).iter().filter_map(|e| get(e, c)).map(str::to_string).collect() };
