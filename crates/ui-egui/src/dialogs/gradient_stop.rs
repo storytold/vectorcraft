@@ -786,8 +786,17 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         && !owner.key.point
         && let Some(index) = app.session.selected_stop()
     {
-        // The stop can cross its neighbor when its location changes.
+        // The stop can cross its neighbor when its location changes. A swatch picked for it moves with it.
+        let moved = owner.key.clone();
         owner.key.index = index;
+        dialogs.with(|host| {
+            if let Some(popover) = host.get_mut_by_id::<GradientStopPopover>(id)
+                && let Some(picked) = &mut popover.picked_swatch
+                && picked.target == moved
+            {
+                picked.target.index = index;
+            }
+        });
     }
     if let Some((name, color)) = filed.swatch
         && let Some(target) = selected(app)
@@ -1061,6 +1070,26 @@ mod tests {
         let first = panel.app().session.active().unwrap().doc.swatches_iter().position(|s| s.name == "Other teal").unwrap();
         panel.app().run("swatch.move", json!({"name": "Second teal", "to": first})).unwrap();
         assert_eq!(shown_swatch(&mut panel).as_deref(), Some("Second teal"), "the picked swatch moved before the other stays the one shown");
+    }
+
+    #[test]
+    fn the_swatches_view_keeps_the_picked_swatch_when_the_popover_moves_its_stop_past_a_neighbor() {
+        let mut app = app();
+        let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#008080"}, {"offset": 0.7, "color": "#000000"}]);
+        app.run("paint.setFill", json!({"gradient": {"stops": stops, "start": [100, 150], "end": [200, 150]}})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        for name in ["First teal", "Second teal"] {
+            app.run("swatch.new", json!({"name": name, "color": "#008080"})).unwrap();
+        }
+        let mut panel = swatches_view(app);
+        panel.click("Second teal");
+        assert_eq!(shown_swatch(&mut panel).as_deref(), Some("Second teal"));
+        panel.app().dialogs().unwrap().with(|host| {
+            host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).expect("the popover").filed.fields.location = Some(90.0);
+        });
+        panel.frame();
+        assert_eq!(panel.app().session.selected_stop(), Some(2), "the stop crossed its neighbor");
+        assert_eq!(shown_swatch(&mut panel).as_deref(), Some("Second teal"), "the pick moved with its stop");
     }
 
     #[test]
