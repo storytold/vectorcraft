@@ -1010,7 +1010,11 @@ fn clearing_anchors_with_keep_empty_keeps_the_compound_path() {
         s.execute("edit.clear", &json!({"keepEmpty": keep})).unwrap();
         let d = &s.active().unwrap().doc;
         assert!(d.node(a).is_none() && d.node(b).is_none(), "keepEmpty {keep}: both paths are deleted");
-        assert_eq!(d.node(compound).is_some_and(|n| n.children().is_some_and(|c| c.is_empty())), keep, "keepEmpty {keep}");
+        if keep {
+            assert!(d.node(compound).is_some_and(|n| n.children().is_some_and(|c| c.is_empty())), "keepEmpty true keeps it, empty");
+        } else {
+            assert!(d.node(compound).is_none(), "keepEmpty false deletes the compound path");
+        }
     }
 }
 
@@ -1042,20 +1046,23 @@ fn a_grid_by_column_takes_the_number_of_rows() {
         let distinct = |mut v: Vec<i64>| {
             v.sort_unstable();
             v.dedup();
-            v.len()
+            v
         };
         let tops = distinct(boards.iter().map(|b| b.rect.y0.round() as i64).collect());
         let lefts = distinct(boards.iter().map(|b| b.rect.x0.round() as i64).collect());
-        assert_eq!((tops, lefts), (rows, cols), "{layout} {count}");
-        if layout.ends_with("GridByCol") {
-            // A column fills from the top before the next one starts, to the right of it (to the
-            // left from right to left).
-            let (first, second, next) = (boards[0].rect, boards[1].rect, boards[rows].rect);
-            assert!((second.x0 - first.x0).abs() < 1e-9 && second.y0 > first.y0, "{layout} {count}: {first:?} {second:?}");
-            let rightward = next.x0 > first.x0;
-            assert_eq!(rightward, layout == "GridByCol", "{layout} {count}: {first:?} {next:?}");
-            assert!(rightward || next.x0 < first.x0, "{layout} {count}: the next column moved: {first:?} {next:?}");
-        }
+        assert_eq!((tops.len(), lefts.len()), (rows, cols), "{layout} {count}");
+        // Each artboard's row and column, counted from the top and from the left: a grid by column
+        // fills each column top to bottom, and the right-to-left grid starts at the rightmost column.
+        let index = |v: &[i64], x: f64| v.iter().position(|&t| t == x.round() as i64);
+        let placed: Vec<_> = boards.iter().map(|b| (index(&tops, b.rect.y0), index(&lefts, b.rect.x0))).collect();
+        let expected: Vec<_> = (0..count)
+            .map(|i| match layout {
+                "GridByRow" => (Some(i / cols), Some(i % cols)),
+                "GridByCol" => (Some(i % rows), Some(i / rows)),
+                _ => (Some(i % rows), Some(cols - 1 - i / rows)),
+            })
+            .collect();
+        assert_eq!(placed, expected, "{layout} {count}");
     }
 }
 
@@ -1432,6 +1439,18 @@ fn a_document_preset_is_an_instance_of_its_class() {
     assert_eq!(out, vec![json!(true), json!("DocumentPreset"), json!(612)]);
 }
 
+/// A preset kept from an earlier run throws from `typename` and `toString()` as it does from its
+/// settings.
+#[test]
+fn a_document_preset_from_an_earlier_run_throws_from_typename_and_to_string() {
+    let mut s = Session::new();
+    run(&mut s, "#targetengine keep\nvar p = new DocumentPreset();").unwrap();
+    for member in ["p.width", "p.typename", "p.toString()", "String(p)"] {
+        let e = failure(&mut s, &format!("#targetengine keep\n{member};"));
+        assert!(e.contains("TypeError") && e.contains("not a DocumentPreset"), "{member}: {e}");
+    }
+}
+
 /// The values the presets hold count against the run's heap, a value assigned again in place of
 /// the one before it.
 #[test]
@@ -1609,6 +1628,23 @@ fn headless_add_document_dialog_fails_without_creating() {
     assert_eq!(s.documents().len(), 1);
 }
 
+/// `addDocumentNoUI(startupPreset)` makes the document `addDocument(startupPreset)` makes, and
+/// ignores the arguments after the preset's name.
+#[test]
+fn add_document_no_ui_makes_the_startup_presets_document() {
+    let mut s = Session::new();
+    let out = log(
+        &mut s,
+        "var a = app.documents.addDocument('Web'); var p = new DocumentPreset(); p.width = 333;\
+         var b = app.documents.addDocumentNoUI('Web', p, true);\
+         vc.log([b.typename, b.width === a.width, b.height === a.height, b.width === 333, app.documents.length]);",
+    );
+    assert_eq!(out, vec![json!(["Document", true, true, false, 2])]);
+    let e = failure(&mut s, "app.documents.addDocumentNoUI('No Such Preset');");
+    assert!(e.contains("no startup preset called No Such Preset"), "{e}");
+    assert_eq!(s.documents().len(), 2);
+}
+
 #[test]
 fn setting_selected_keeps_how_the_other_objects_are_selected() {
     let (mut s, a, b) = doc();
@@ -1648,16 +1684,19 @@ fn add_document_takes_only_a_document_preset() {
 
 #[test]
 fn add_document_applies_the_profile_file_and_throws_when_it_cannot_be_read() {
-    let dir = std::env::temp_dir().join(format!("vc-script-add-document-profile-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let root = vectorcraft_testkit::TempDir::new("script-add-document-profile");
+    let dir = root.join("profiles");
     let mut s = Session::new();
     s.attach_new_doc_profiles(dir.clone());
     // A profile with no file gives the defaults.
     let out = log(&mut s, "vc.log(app.documents.addDocument('Web').typename);");
     assert_eq!(out, vec![json!("Document")]);
     assert_eq!(s.doc().unwrap().links_from, None);
-    // A script reads the profile's file in the app's own folder.
+    // A script reads the profile's file in the app's own folder, with no document open from it.
     s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    while !s.documents().is_empty() {
+        s.execute("file.close", &json!({})).unwrap();
+    }
     let file = dir.join("Print.vectorcraft").to_string_lossy().to_string();
     log(&mut s, "app.documents.addDocument('Print');");
     assert_eq!(s.doc().unwrap().links_from.as_deref(), Some(file.as_str()));
@@ -1684,13 +1723,12 @@ fn add_document_applies_the_profile_file_and_throws_when_it_cannot_be_read() {
     // A startup preset with no profile reads no file.
     let out = log(&mut s, "vc.log(app.documents.addDocument('Basic RGB').documentColorSpace);");
     assert_eq!(out, vec![json!("DocumentColorSpace.RGB")]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn add_document_names_a_color_profile_of_the_profile_file_that_cannot_be_used() {
-    let dir = std::env::temp_dir().join(format!("vc-script-add-document-warning-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let root = vectorcraft_testkit::TempDir::new("script-add-document-warning");
+    let dir = root.join("profiles");
     let mut s = Session::new();
     s.attach_new_doc_profiles(dir.clone());
     s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
@@ -1708,7 +1746,6 @@ fn add_document_names_a_color_profile_of_the_profile_file_that_cannot_be_used() 
     let named = lines.iter().filter_map(Value::as_str).any(|l| l.starts_with("addDocument: ") && l.contains(&broken));
     assert!(named, "{lines:?}");
     assert_eq!(s.documents().len(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1811,8 +1848,7 @@ fn setters_on_a_stale_item_report_it_before_a_bad_value() {
 fn objects_read_before_a_revert_are_stale_and_ones_read_after_are_the_loaded_ones() {
     // `pageItems[0]` is the topmost object, the one made last.
     let (mut s, _, b) = doc();
-    let dir = std::env::temp_dir().join(format!("vc-dom-revert-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("dom-revert");
     let path = dir.join("saved.vectorcraft");
     s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
     for read in ["i.name", "i.name = 'after'", "app.activeDocument.selection = i", "l.name"] {
@@ -1828,7 +1864,6 @@ fn objects_read_before_a_revert_are_stale_and_ones_read_after_are_the_loaded_one
     );
     assert_eq!(out, vec![json!(2)]);
     assert_eq!(s.active().unwrap().doc.node(b).unwrap().name.as_deref(), Some("loaded"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2094,6 +2129,21 @@ fn get_is_file_open_cannot_probe_outside_script_scope() {
         assert!(failure(&mut s, &format!("app.getIsFileOpen('{bad}');")).contains("cannot check"), "{bad}");
     }
     assert!(failure(&mut s, "app.getIsFileOpen(new Array(5000).join('a'));").contains("too long"));
+}
+
+/// Outside Windows a `\` is part of a file name: `<dir>/a\b.svg` is not the open `<dir>/a/b.svg`.
+#[test]
+fn get_is_file_open_keeps_a_backslash_in_a_unix_file_name() {
+    let (mut s, _, _) = doc();
+    let fixture = vectorcraft_testkit::TempDir::new("script-file-open-backslash");
+    let dir = fixture.join("a");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("b.svg");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let same = serde_json::to_string(&path.to_string_lossy()).unwrap();
+    let backslash = serde_json::to_string(&format!("{}\\b.svg", dir.to_string_lossy())).unwrap();
+    let out = log(&mut s, &format!("vc.log(app.getIsFileOpen({same})); vc.log(app.getIsFileOpen({backslash}));"));
+    assert_eq!(out, vec![json!(true), json!(cfg!(windows))]);
 }
 
 #[test]

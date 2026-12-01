@@ -1086,6 +1086,49 @@ fn assigning_a_name_a_prototype_has_does_not_call_the_indexer() {
     assert_eq!(calls.get(), 1);
 }
 
+/// A realm with `it`, a host collection of `len` numbers whose element `i` is `i`, and the count
+/// of the indexer's calls.
+fn numbers(len: usize) -> (Realm, Rc<Cell<u32>>) {
+    let mut r = realm(10_000_000);
+    let calls: Rc<Cell<u32>> = Rc::default();
+    let seen = calls.clone();
+    let index: HostFunction = Rc::new(move |a| {
+        seen.set(seen.get() + 1);
+        match a.get(1) {
+            Some(Data::Number(n)) if *n < len as f64 => Ok(Data::Number(*n)),
+            _ => Ok(Data::Undefined),
+        }
+    });
+    let length: HostFunction = Rc::new(move |_| Ok(Data::Number(len as f64)));
+    let class = HostClass {
+        name: "Numbers".into(),
+        parent: None,
+        members: vec![("length".into(), HostMember::Get(length))],
+        info: Vec::new(),
+        index: Some(index),
+        construct: None,
+    };
+    r.define_host_classes(vec![class], vec![("it".into(), host_ref("Numbers", &[1.0]))]).unwrap();
+    (r, calls)
+}
+
+#[test]
+fn array_methods_visit_every_element_of_a_long_host_collection() {
+    let (mut r, _) = numbers(5000);
+    let source = "var n = 0; Array.prototype.forEach.call(it, function () { n++; }); \
+                  var m = Array.prototype.map.call(it, function (x) { return x; }); \
+                  [n, m.length, m[4999], Array.prototype.lastIndexOf.call(it, 0), Array.prototype.indexOf.call(it, 4999)].join()";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("5000,5000,4999,0,4999".into()));
+}
+
+#[test]
+fn array_methods_call_the_indexer_once_for_each_element() {
+    let (mut r, calls) = numbers(3);
+    let source = "var s = 0; Array.prototype.forEach.call(it, function (x) { s += x; }); s";
+    assert_eq!(r.run(source).unwrap(), JsValue::Number(3.0));
+    assert_eq!(calls.get(), 3);
+}
+
 #[test]
 fn a_converted_function_reads_each_argument_as_its_list_says() {
     let mut r = realm(1_000_000);
