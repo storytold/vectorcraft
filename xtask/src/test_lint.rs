@@ -1543,6 +1543,43 @@ fn feeds_entry(b: &[u8], pattern: &str, from: usize, to: usize) -> bool {
         if LOOKUPS.contains(&name.as_ref()) || b[start].is_ascii_digit() {
             return false;
         }
+        // A call after `||` in its statement may not run (`menu(c).is_some() || app.run(c)`); the
+        // right side of `&&` has to run for an assertion to pass.
+        let stmt = (from..start).rev().find(|&i| matches!(b[i], b';' | b'{' | b'}')).map_or(from, |i| i + 1);
+        // Only an `||` at the call's own nesting level or an enclosing one counts, not one inside
+        // an earlier group (`(a || b) && app.run(c)`). A logical OR follows an operand;
+        // otherwise the pipes open a zero-argument closure, optionally preceded by `move` or `async`.
+        // Sibling elements and assignments also end the expression that can skip the call.
+        let mut depth = 0usize;
+        let mut after_or = false;
+        for i in (stmt + 1..start).rev() {
+            match b[i] {
+                b')' | b']' => depth += 1,
+                b'(' | b'[' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth == 0
+                && (b[i] == b',' || (b[i] == b'=' && !matches!(b.get(i + 1), Some(b'=' | b'>')) && !matches!(b[i - 1], b'=' | b'!' | b'<' | b'>')))
+            {
+                break;
+            }
+            if depth == 0 && b[i] == b'|' && b[i - 1] == b'|' {
+                let end = (stmt..i - 1).rev().find(|&j| !b[j].is_ascii_whitespace()).map_or(stmt, |j| j + 1);
+                let prefix = &b[stmt..end];
+                let moved = prefix.ends_with(b"move") && (prefix.len() == 4 || !is_ident(prefix[prefix.len() - 5]));
+                let asynchronous = prefix.ends_with(b"async") && (prefix.len() == 5 || !is_ident(prefix[prefix.len() - 6]));
+                if !moved
+                    && !asynchronous
+                    && prefix.last().is_some_and(|&c| is_ident(c) || c.is_ascii_digit() || matches!(c, b')' | b']' | b'"' | b'\'' | b'?' | b'}'))
+                {
+                    after_or = true;
+                    break;
+                }
+            }
+        }
+        if after_or {
+            return false;
+        }
         let Some(close) = matching(b, open).filter(|&c| c < to) else { return false };
         let args = split_args(b, open + 1, close);
         let mut inputs = args.clone();
@@ -3921,6 +3958,20 @@ mod tests {
         assert_eq!(census(registry), [(2, "census")], "a lookup on a table receiver is still a round trip");
         let parsed = "#[test]\nfn t(text: &str) {\n    for u in Unit::ALL {\n        assert!(u.parse(text).is_some());\n    }\n}\n";
         assert_eq!(census(parsed), [], "parsing other input with each entry computes a result");
+        let skipped = "#[test]\nfn t() {\n    let mut app = app();\n    for c in COMMANDS {\n        assert!(menu(c).is_some() || app.run(c).is_ok());\n    }\n}\n";
+        assert_eq!(census(skipped), [(2, "census")], "a call after || may never run");
+        let joined = "#[test]\nfn t() {\n    let mut app = app();\n    for c in COMMANDS {\n        assert!(menu(c).is_some() && app.run(c).is_ok());\n    }\n}\n";
+        assert_eq!(census(joined), [], "a call after && runs whenever the assertion passes");
+        let grouped = "#[test]\nfn t() {\n    let mut app = app();\n    for c in COMMANDS {\n        assert!((menu(c).is_some() || other(c).is_some()) && app.run(c).is_ok());\n    }\n}\n";
+        assert_eq!(census(grouped), [], "an || inside an earlier group does not skip the call");
+        let deferred = "#[test]\nfn t() {\n    let mut app = app();\n    for c in COMMANDS {\n        let mut run = || app.run(c);\n        assert!(run().is_ok());\n    }\n}\n";
+        assert_eq!(census(deferred), [], "a zero-argument closure feeds the entry into a computation");
+        let moved = "#[test]\nfn t() {\n    let mut app = app();\n    for c in COMMANDS {\n        let mut run = move || app.run(c);\n        assert!(run().is_ok());\n    }\n}\n";
+        assert_eq!(census(moved), [], "a move closure feeds the entry into a computation");
+        let deferred_async = "#[test]\nfn t() {\n    let mut app = app();\n    for c in COMMANDS {\n        let run = async || app.run(c);\n        assert!(block_on(run()).is_ok());\n    }\n}\n";
+        assert_eq!(census(deferred_async), [], "an async closure feeds the entry into a computation");
+        let sibling = "#[test]\nfn t() {\n    let mut app = app();\n    for c in COMMANDS {\n        let result = (flag || other, app.run(c));\n        assert!(result.1.is_ok());\n    }\n}\n";
+        assert_eq!(census(sibling), [], "an || in a sibling tuple element does not skip the call");
     }
 
     #[test]
