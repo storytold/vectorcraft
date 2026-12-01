@@ -18252,8 +18252,9 @@ the fonts can be compared on the artboard or printed.
   after its font. With `labels` on, an entry starts with a line naming its font in the document's normal type font, at
   the sample's size up to 9 pt, and the sample follows on the next line. With `allStyles` each style of a family gets
   its own entry, labeled with the family and style; otherwise the family's Regular is used, else its closest style.
-- **Layout:** the entries flow down the columns of the active artboard, inside `margin`, with `gap` between entries
-  and between columns. A sample wider than its column runs on past it. When the artboard is full, the sheet continues
+- **Layout:** the entries flow down the columns of the active artboard (or the one `artboard` names), inside `margin`, with `gap` between entries
+  and between columns. Every line is aligned left, right-to-left samples too, so each starts at its column's left
+  edge. A sample wider than its column runs on past it. When the artboard is full, the sheet continues
   on new artboards of the same size to the right of the rightmost artboard, 20 pt apart; with `newArtboards` off the
   later pages are laid out in the same places without artboards. A document without artboards lays the sheet out on a
   612 × 792 pt page at the origin and adds no artboards.
@@ -18280,6 +18281,8 @@ the fonts can be compared on the artboard or printed.
 | `gap` | pt 0…1000, between entries and between columns (12) |
 | `margin` | pt 0…1000, inside each page (36) |
 | `newArtboards` | true; false: the pages after the first get no artboards |
+| `artboard` | 0-based index of the artboard the first page is laid out on (the active artboard) |
+| `activeArtboard` | the journal records the active artboard here when `artboard` is left out, so a replay uses the same artboard; `artboard` goes ahead of it, and an action leaves it out |
 
 In `addon.type.fontSheet`, a parameter given as `null` is the same as one left out and takes its default; any other
 value of the wrong type or out of range is an error. While the Create Font Sheet… dialog is open, Delete Artboard, Cut
@@ -18288,7 +18291,7 @@ would delete the artboard the dialog opened on, and so does a running script's `
 that does not catch the error ends with it); close the dialog first.
 
 → `{id, count, skipped: [family, or family and style…], artboards: [index…] (the artboards added), warning?}`. Create Font Sheet… opens a dialog
-(`ui.menuDialog {command}`) whose fields are the command's parameters except `families`, with Preview, which starts
+(`ui.menuDialog {command}`) whose fields are the command's parameters except `families`, `artboard` and `activeArtboard` (it lays the sheet out on the artboard that was active when it opened), with Preview, which starts
 off: switched on, it sets the whole sheet again after each change. OK is off while the sample text is empty. Plug-ins can't call the command, since the sheet lists the installed fonts as
 `text.fontList` does.
 

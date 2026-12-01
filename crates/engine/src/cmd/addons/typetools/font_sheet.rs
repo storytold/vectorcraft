@@ -11,6 +11,7 @@ use vectorcraft_geom::{Affine, Point, Rect, Shape};
 use vectorcraft_text::{FontDb, FontMatch};
 
 use super::super::super::create::{new_type_para, new_type_style};
+use super::super::super::panelcmds::artboard_at;
 use super::super::super::typecmd::refresh_bounds;
 use super::super::super::{CommandSpec, bad, cmd, has_doc, switch_or};
 use crate::{Result, Session};
@@ -36,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Create Font Sheet",
         ["Object", "Plug-ins", "Type Tools"],
         None,
-        "{text?: one line of sample text of at most 1000 characters without line or paragraph breaks or other control characters (\"The quick brown fox jumps over the lazy dog\"), size?: pt 1..1296 (12), filter?: text (only the families whose name contains it, in any case; empty: every family), families?: [family name…] (instead of filter: these families, in this order; each must be available and named once; an error with any filter, an empty one included), allStyles?: false (true: one entry for each style of each family; false: the family's Regular, else its closest style), labels?: true (each entry starts with a line naming its font, at the sample's size up to 9 pt, in the document's normal type font), columns?: 1..50 (2), gap?: pt 0..1000 (12, between entries and between columns), margin?: pt 0..1000 (36, inside each page), newArtboards?: true (false: the pages after the first are laid out in the same places without artboards)} set the sample text once in every family the font menus list (the bundled, added and installed fonts), as point type labeled with the font's name, flowed down the columns of the active artboard (inset by `margin`) and on to new artboards of the same size to the right of the rightmost artboard when it fills, as one group named Font Sheet in the current layer (else the topmost layer shown and unlocked), in one undo step; the group is selected. Each row is as tall as the tallest laid-out entry. A sample wider than its column runs on past it. A family whose font can't be loaded, or with allStyles a style that can't, or a composite font with a part setting the sample whose font or style can't, is left out, listed in `skipped` and named in `warning`. An error, with nothing changed, when no font matches, when there are more than 5000 entries, when no font loads, or when the margin, gap and columns leave no room for an entry → {id, count, skipped: [family, or family and style…], artboards: [index…] (the artboards added), warning?}",
+        "{text?: one line of sample text of at most 1000 characters without line or paragraph breaks or other control characters (\"The quick brown fox jumps over the lazy dog\"), size?: pt 1..1296 (12), filter?: text (only the families whose name contains it, in any case; empty: every family), families?: [family name…] (instead of filter: these families, in this order; each must be available and named once; an error with any filter, an empty one included), allStyles?: false (true: one entry for each style of each family; false: the family's Regular, else its closest style), labels?: true (each entry starts with a line naming its font, at the sample's size up to 9 pt, in the document's normal type font), columns?: 1..50 (2), gap?: pt 0..1000 (12, between entries and between columns), margin?: pt 0..1000 (36, inside each page), newArtboards?: true (false: the pages after the first are laid out in the same places without artboards), artboard?: n (0-based; the artboard the first page is; default: the active one), activeArtboard?: n (the journal records that default here, for a replay; `artboard` goes ahead of it)} set the sample text once in every family the font menus list (the bundled, added and installed fonts), as point type labeled with the font's name, every line aligned left (right-to-left samples too), flowed down the columns of the active artboard, or artboard `artboard` (inset by `margin`) and on to new artboards of the same size to the right of the rightmost artboard when it fills, as one group named Font Sheet in the current layer (else the topmost layer shown and unlocked), in one undo step; the group is selected. Each row is as tall as the tallest laid-out entry. A sample wider than its column runs on past it. A family whose font can't be loaded, or with allStyles a style that can't, or a composite font with a part setting the sample whose font or style can't, is left out, listed in `skipped` and named in `warning`. An error, with nothing changed, when no font matches, when there are more than 5000 entries, when no font loads, or when the margin, gap and columns leave no room for an entry → {id, count, skipped: [family, or family and style…], artboards: [index…] (the artboards added), warning?}",
         has_doc,
         font_sheet
     )]
@@ -160,9 +161,22 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     }
 
     let label = size.min(LABEL_SIZE);
+    // The artboard named, else `activeArtboard` (a replay of the journal), else the view's active
+    // one, which the journal entry then records as `activeArtboard` so a replay uses the same artboard.
+    let named = artboard_at(&s.doc()?.doc, p, "artboard", C)?;
+    let active = match named.or(artboard_at(&s.doc()?.doc, p, "activeArtboard", C)?) {
+        Some(i) => i,
+        None => {
+            let st = s.doc()?;
+            let i = active_artboard(st);
+            if i < st.doc.artboards.len() {
+                s.note_journal("activeArtboard", json!(i));
+            }
+            i
+        }
+    };
     let st = s.doc()?;
     let d = &st.doc;
-    let active = active_artboard(st);
     let template = d.artboards.get(active).cloned();
     let page = template.as_ref().map_or(LETTER, |a| a.rect);
     let right = d.artboards.iter().map(|a| a.rect.x1).fold(page.x1, f64::max);
@@ -286,7 +300,8 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
 fn laid_out(first: TextRun, more: Option<TextRun>, system_layout: bool) -> TextObject {
     let mut t = TextObject::point(Point::ZERO, "", first.style.clone());
     t.runs = std::iter::once(first).chain(more).collect();
-    t.para = new_type_para();
+    // Every paragraph is aligned left, right-to-left ones too, so each starts at the column's edge.
+    t.para = vectorcraft_doc::ParaStyle { justify: vectorcraft_doc::Justify::Left, ..new_type_para() };
     t.system_layout = system_layout;
     t.normalize_paras();
     let layout = vectorcraft_text::layout(FontDb::global(), &t);

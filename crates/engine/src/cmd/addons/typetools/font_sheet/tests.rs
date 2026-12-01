@@ -139,6 +139,58 @@ fn columns_share_the_room_inside_the_margin() {
     assert_eq!(r["artboards"], json!([]));
 }
 
+/// The journal records the active artboard, so a replay in a new session lays the sheet out on the
+/// same one; an action leaves it out, and a named artboard goes ahead of it.
+#[test]
+fn the_journal_records_the_artboard_the_sheet_was_laid_out_on() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 700, "y": 0, "width": 300, "height": 300})).unwrap();
+    let second = s.doc().unwrap().doc.artboards[1].clone();
+    s.doc_mut().unwrap().active_artboard = Some(second.id);
+    let start = s.journal.len();
+    let params = json!({"families": ["Inter"], "margin": 10});
+    let r = s.execute(COMMAND, &params).unwrap();
+    let e = entries(&group(&s, &r));
+    assert!((origin(&e[0].1).0 - second.rect.x0 - 10.0).abs() < 1e-9, "on the active artboard");
+    let (id, recorded) = s.journal.last().unwrap().clone();
+    assert_eq!((id.as_str(), &recorded["activeArtboard"]), (COMMAND, &json!(1)));
+    assert_eq!(s.journal_for_action(start)[0].1.get("activeArtboard"), None, "an action uses the artboard active when it plays");
+
+    // A replay in a session whose view has no active artboard uses the recorded one.
+    let mut fresh = session();
+    fresh.execute("artboard.new", &json!({"x": 700, "y": 0, "width": 300, "height": 300})).unwrap();
+    let r = fresh.replay(COMMAND, &recorded).unwrap();
+    let e = entries(&group(&fresh, &r));
+    assert!((origin(&e[0].1).0 - second.rect.x0 - 10.0).abs() < 1e-9, "the replay lays it out on the recorded artboard");
+    // A named artboard goes ahead of the recorded one.
+    let r = fresh.execute(COMMAND, &json!({"families": ["Inter"], "margin": 10, "artboard": 0, "activeArtboard": 1})).unwrap();
+    let e = entries(&group(&fresh, &r));
+    let first = fresh.doc().unwrap().doc.artboards[0].rect;
+    assert!((origin(&e[0].1).0 - first.x0 - 10.0).abs() < 1e-9);
+    assert!(fresh.execute(COMMAND, &json!({"families": ["Inter"], "artboard": 5})).is_err(), "no such artboard");
+}
+
+/// A right-to-left sample starts at its column's left edge like any other, so it stays inside its column.
+#[test]
+fn a_right_to_left_sample_stays_inside_its_column() {
+    let mut s = session();
+    let rtl = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}";
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    // Alone, and under a left-to-right label: each line starts at the column's left edge.
+    for labels in [false, true] {
+        let r = s.execute(COMMAND, &json!({"families": BUNDLED, "columns": 3, "margin": 50, "gap": 12, "labels": labels, "text": rtl})).unwrap();
+        for (name, t) in &entries(&group(&s, &r)) {
+            let x = origin(t).0;
+            assert!((x - board.x0 - 50.0).abs() < 1e-9, "{name}: {x}");
+            let layout = vectorcraft_text::layout(FontDb::global(), t);
+            for line in &layout.lines {
+                let left = x + line.x0;
+                assert!(left > board.x0 + 50.0 - 1e-6, "{name}, labels {labels}: a line starts at {left}, left of the column's edge");
+            }
+        }
+    }
+}
+
 #[test]
 fn bad_params_are_refused_without_a_change() {
     let mut s = session();
