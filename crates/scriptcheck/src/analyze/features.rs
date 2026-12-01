@@ -605,6 +605,10 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 None
             };
             if let Some(name) = rebound {
+                // In a function body: the function may run after a later literal gives the name methods.
+                if !self.scopes.is_empty() {
+                    self.reassigned_later(&name);
+                }
                 self.forget_writer(&name);
             } else if global_index_closed {
                 // `$.global[key] = …`: the key may name any of them.
