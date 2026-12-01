@@ -193,8 +193,17 @@ fn the_same_file_and_passwords_get_fresh_keys_each_time() {
 
 #[test]
 fn the_file_key_is_seeded_from_the_os_random_source() {
-    // `RandomState` is no CSPRNG and its keys are fixed on the web: the seed must come from the OS.
-    let src = include_str!("../encrypt.rs");
-    assert!(!src.contains("RandomState"), "encrypt.rs seeds its keys from RandomState");
-    assert!(src.contains("getrandom::fill"), "encrypt.rs doesn't seed its keys from the OS random source");
+    // The OS bytes, the time and the file are the whole seed: equal inputs give equal streams, so
+    // no other source (such as `RandomState`, whose keys are fixed on the web) is mixed in, and
+    // other OS bytes alone give another stream.
+    use crate::encrypt::Entropy;
+    let file: &[&[u8]] = &[b"%PDF-2.0 same file"];
+    let stream = |os: [u8; 32]| match Entropy::seeded(Ok(os), 1_700_000_000, file) {
+        Ok(mut e) => e.bytes::<48>(),
+        Err(e) => panic!("{e:?}"),
+    };
+    assert_eq!(stream([7; 32]), stream([7; 32]));
+    assert_ne!(stream([7; 32]), stream([8; 32]));
+    // A failed OS read is an error, not a weaker seed.
+    assert!(Entropy::seeded(Err(getrandom::Error::UNSUPPORTED), 1_700_000_000, file).is_err());
 }
