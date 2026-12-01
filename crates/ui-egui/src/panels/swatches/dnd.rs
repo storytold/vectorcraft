@@ -1,3 +1,4 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
 use super::{Document, Paint, PanelDrag, REGISTRATION, Swatch, Value, VectorcraftApp, json, name_of, swatch_params};
@@ -124,6 +125,15 @@ impl DragStart {
     pub(super) fn of(st: &DocState) -> Self {
         let back = st.history.undo.last().map(|e| Arc::clone(&e.doc));
         DragStart { uid: st.uid, reverts: st.reverts, doc: Arc::clone(&st.doc), steps: steps(st), back }
+    }
+
+    /// A version of this start in the document's `revision` ([`DocState::revision`]): it changes with
+    /// the document, its count of File › Revert and its newest undo and redo steps, which are what the
+    /// panel's row menu, drop rules and drag payload read.
+    pub(super) fn version(&self, revision: u64) -> u64 {
+        let mut h = DefaultHasher::new();
+        (self.uid, self.reverts, revision, self.steps).hash(&mut h);
+        h.finish()
     }
 
     /// Rows `names` as this document holds them.

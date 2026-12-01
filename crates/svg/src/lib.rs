@@ -363,6 +363,10 @@ pub enum SvgError {
     /// nested-image expansion bombs, #3564).
     #[error("the SVG expands to more than {0} objects")]
     TooLarge(usize),
+    /// The SVG expands to more objects (the first number) than this machine's memory, or the
+    /// process's memory limit (the second number, in MB), has room to read (#10165).
+    #[error("the SVG expands to more than {0} objects, more than the {1} MB of memory available has room for")]
+    TooLargeForMemory(usize, u64),
     /// The SVG expands to more nested SVG images than the reader takes (a guard against
     /// nested-image expansion bombs, #3564).
     #[error("the SVG expands to more than {0} nested SVG images")]
@@ -536,7 +540,7 @@ pub fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Resu
 pub use glyph::glyph_art;
 pub use import::{
     MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT,
-    MAX_NODES,
+    MAX_NODES, max_elements,
 };
 
 /// Import an SVG document reading the files it links to as `opts` says, also returning warnings.

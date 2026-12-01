@@ -125,6 +125,12 @@ impl LivePreview {
         Ok(Value::Null)
     }
 
+    /// OK for a selection command: rolls its preview back and runs the command without an interaction.
+    pub(crate) fn commit_selection(self, app: &mut VectorcraftApp, cmd: &str, params: Value) -> Result<Value, String> {
+        self.cancel(app);
+        Self::default().commit(app, cmd, params)
+    }
+
     /// Cancel: rolls a shown preview back, and leaves any other edit in progress as it is.
     pub(crate) fn cancel(self, app: &mut VectorcraftApp) {
         if self.previewed.is_some() && self.owns(app) {

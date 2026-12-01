@@ -1543,16 +1543,21 @@ fn show(i: &mut Interp, this: Value, _: &[Value]) -> JsResult<Pause> {
     })
 }
 
-/// A host call of `show()` failed, or a handler threw: the dialog is no longer showing.
-fn failed(i: &mut Interp, keep: &[Value]) {
-    let Some(win) = arg(keep, 0).as_object() else { return };
+/// A host call of `show()` failed, or a handler threw: the dialog is no longer showing. → a stop
+/// (an Abort) the host's `end` gave; an error `end` throws gives way to the failure.
+fn failed(i: &mut Interp, keep: &[Value]) -> JsResult<()> {
+    let Some(win) = arg(keep, 0).as_object() else { return Ok(()) };
     if classes(i).ok().and_then(|c| c.showing) != Some(win) {
-        return;
+        return Ok(());
     }
     set_showing(i, None);
     if let Ok(end) = host_fn(i, "end") {
-        let _ = i.call(&end, &Value::Undefined, &[Value::Number(0.0), Value::Bool(false)]);
+        match i.call(&end, &Value::Undefined, &[Value::Number(0.0), Value::Bool(false)]) {
+            Ok(_) | Err(Abrupt::Throw(_)) => {}
+            Err(stop) => return Err(stop),
+        }
     }
+    Ok(())
 }
 
 /// `show()` ends with `result`.
@@ -1611,10 +1616,15 @@ fn guarded(i: &mut Interp, keep: &[Value], r: impl FnOnce(&mut Interp) -> JsResu
             Abrupt::Throw(t) => vec![t.clone()],
             _ => Vec::new(),
         };
+        let thrown_error = !thrown.is_empty();
         let mark = i.temp_roots.len();
         i.temp_roots.extend(thrown);
-        failed(i, keep);
+        let stop = failed(i, keep);
         i.temp_roots.truncate(mark);
+        // A stop from `end` is not masked by a thrown error the script could catch.
+        if thrown_error {
+            stop?;
+        }
     }
     v
 }
