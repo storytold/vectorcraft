@@ -561,6 +561,16 @@ pub fn regions_with(shapes: &[Shape], precision: f64) -> Vec<Region> {
     arrangement(shapes, precision).map(|a| regions_of(&a)).unwrap_or_default()
 }
 
+/// [`regions_with`], or `None` when the sweep cuts the shapes into more than `max_edges` pieces
+/// (the faces are then not built).
+pub(crate) fn regions_capped(shapes: &[Shape], precision: f64, max_edges: usize) -> Option<Vec<Region>> {
+    let Some(a) = arrangement(shapes, precision) else { return Some(Vec::new()) };
+    if a.top.segment_indices().nth(max_edges).is_some() {
+        return None;
+    }
+    Some(regions_of(&a))
+}
+
 /// [`regions`] when there are at most `limit` of them; `None` when there are more, found as soon
 /// as the face past `limit` is built (the faces after it are not built).
 pub fn regions_within(shapes: &[Shape], limit: usize) -> Option<Vec<Region>> {

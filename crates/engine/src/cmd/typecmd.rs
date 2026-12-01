@@ -589,6 +589,18 @@ fn overflow_note(ids: &[NodeId], left_out: &str) -> Option<String> {
     }
 }
 
+/// Whether Create Outlines has a text object to convert in the selected roots.
+pub fn can_create_outlines(s: &Session) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+
+    let Ok(roots) = selected_roots(s) else { return false };
+    let Some(st) = s.active() else { return false };
+    roots
+        .iter()
+        .filter_map(|id| st.doc.node(*id))
+        .any(|node| node.try_walk(&mut |child| if matches!(child.kind, NodeKind::Text(_)) { Break(()) } else { Continue(()) }).is_break())
+}
+
 /// Text objects among `ids` and their descendants.
 fn text_ids(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     text_ids_where(d, ids, |_| true)

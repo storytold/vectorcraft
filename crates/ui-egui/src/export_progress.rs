@@ -67,7 +67,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         ui.ctx().request_repaint_after(Duration::from_secs_f64(DELAY - age));
         return;
     }
-    if app.any_dialog_open() {
+    // Progress is modal for input, but the window must not block itself on its next pass.
+    if app.asking_dialog_open() {
         return;
     }
     let Shown { title, step, fraction, counts, queued, cancel, hide, .. } = shown;
@@ -208,17 +209,21 @@ mod tests {
             assert_eq!(r["background"], true, "{r}");
         }
         let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
         assert!(!frame(&mut app, &ctx).contains("Saving a.vectorcraft"), "not before the delay");
         age(&mut app);
         frame(&mut app, &ctx);
-        let shown = frame(&mut app, &ctx);
-        assert!(shown.contains("Saving a.vectorcraft…") && shown.contains("waiting"), "{shown}");
-        assert!(shown.contains("Cancel") && shown.contains("Continue in Background") && !shown.contains("export"), "{shown}");
+        let visible: Vec<_> = (0..6).map(|_| (frame(&mut app, &ctx), app.any_dialog_open())).collect();
         assert_eq!(app.run("file.saveInBackground", json!({})).unwrap()["hidden"], 2);
         assert!(!frame(&mut app, &ctx).contains("Saving"), "hidden saves aren't shown");
         assert!(crate::menus::enabled(&app, "file.cancelSave"), "they can still be canceled");
         go.store(true, std::sync::atomic::Ordering::SeqCst);
         background::wait_all(&mut app);
+        for (shown, modal) in visible {
+            assert!(shown.contains("Saving a.vectorcraft…") && shown.contains("waiting"), "{shown}");
+            assert!(shown.contains("Cancel") && shown.contains("Continue in Background") && !shown.contains("export"), "{shown}");
+            assert!(modal, "progress remains modal for input");
+        }
         assert!(app.background.jobs.is_empty());
         assert_eq!(app.session.active().unwrap().path.as_deref(), Some("/docs/b.vectorcraft"));
         app.session.execute("prefs.set", &json!({"values": {"backgroundSave": false}})).unwrap();

@@ -912,6 +912,87 @@ fn a_path_inside_a_compound_path_is_not_reordered() {
     assert_eq!(out, vec![json!([1, 2])]);
 }
 
+/// [`doc`] with `a`, `b` and a rectangle `c` on top made into a clip group `g`, clipped by `c`. The
+/// page items are `g`, `b`, `a` and `c`, topmost first.
+fn clip_group() -> (Session, NodeId, NodeId, NodeId, NodeId) {
+    let (mut s, a, b) = doc();
+    let c = rect(&mut s, 0.0, 0.0, 200.0, 200.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0, c.0]})).unwrap();
+    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(children_of(&s, g), [c, a, b], "the clipping path is at the bottom");
+    (s, g, a, b, c)
+}
+
+/// The ids of the children of `id`, bottom first.
+fn children_of(s: &Session, id: NodeId) -> Vec<NodeId> {
+    s.active().unwrap().doc.node(id).unwrap().children().unwrap().iter().map(|n| n.id).collect()
+}
+
+#[test]
+fn nothing_is_placed_below_a_clipping_path() {
+    let (mut s, g, a, b, c) = clip_group();
+    let d = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
+    s.execute("select.none", &json!({})).unwrap();
+    let (before, steps) = (format!("{:?}", s.active().unwrap().doc.layers), undo_steps(&s));
+    // From outside the group, from above the clipping path inside it, a copy, and a copy of the
+    // clipping path below itself.
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pageItems, mask = p[4], out = [];\
+         var tries = [function () { p[0].move(mask, ElementPlacement.PLACEAFTER); },\
+           function () { p[3].move(mask, ElementPlacement.PLACEAFTER); },\
+           function () { p[0].duplicate(mask, ElementPlacement.PLACEAFTER); },\
+           function () { mask.duplicate(mask, ElementPlacement.PLACEAFTER); }];\
+         for (var i = 0; i < tries.length; i++) { try { tries[i](); out.push('ran'); } catch (e) { out.push(e.message); } }\
+         vc.log(out);",
+    );
+    let messages = out[0].as_array().cloned().unwrap_or_default();
+    assert_eq!(messages.len(), 4, "{out:?}");
+    for m in &messages {
+        assert!(m.as_str().is_some_and(|m| m.contains("an object cannot go below a clipping mask")), "{out:?}");
+    }
+    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
+    assert_eq!(undo_steps(&s), steps);
+    // Directly above the clipping path is allowed, and so is moving the clipping path beside itself.
+    log(&mut s, "var p = app.activeDocument.pageItems; p[0].move(p[4], ElementPlacement.PLACEBEFORE);");
+    assert_eq!(children_of(&s, g), [c, d, a, b]);
+    let steps = undo_steps(&s);
+    log(&mut s, "var p = app.activeDocument.pageItems; p[4].move(p[4], ElementPlacement.PLACEAFTER);");
+    assert_eq!((children_of(&s, g), undo_steps(&s)), (vec![c, d, a, b], steps));
+}
+
+#[test]
+fn zorder_that_leaves_an_object_in_place_runs_no_command() {
+    // The topmost art of a layer with a ruler guide above it.
+    let (mut s, a, b) = doc();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    s.execute("guide.add", &json!({"vertical": true, "pos": 50, "layer": layer.0})).unwrap();
+    let kids = s.active().unwrap().doc.layers[0].children().unwrap().clone();
+    assert!(kids.len() == 3 && kids[2].is_ruler_guide(), "the guide is above the art");
+    let steps = undo_steps(&s);
+    let r =
+        run(&mut s, "var p = app.activeDocument.pageItems; p[0].zOrder(ZOrderMethod.BRINGTOFRONT); p[0].zOrder(ZOrderMethod.BRINGFORWARD);").unwrap();
+    assert_eq!((&r["slowestCommands"], undo_steps(&s)), (&json!([]), steps));
+    assert_eq!(layer_order(&s)[..2], [a, b]);
+    // The lowest object above a clipping path, and the clipping path itself.
+    let (mut s, g, a, b, c) = clip_group();
+    let steps = undo_steps(&s);
+    let r = run(
+        &mut s,
+        "var p = app.activeDocument.pageItems, ways = [ZOrderMethod.BRINGTOFRONT, ZOrderMethod.BRINGFORWARD,\
+           ZOrderMethod.SENDBACKWARD, ZOrderMethod.SENDTOBACK];\
+         p[2].zOrder(ZOrderMethod.SENDBACKWARD); p[2].zOrder(ZOrderMethod.SENDTOBACK);\
+         for (var k = 0; k < ways.length; k++) p[3].zOrder(ways[k]);",
+    )
+    .unwrap();
+    assert_eq!((&r["slowestCommands"], undo_steps(&s)), (&json!([]), steps));
+    assert_eq!(children_of(&s, g), [c, a, b]);
+    // A change still runs the command.
+    log(&mut s, "app.activeDocument.pageItems[1].zOrder(ZOrderMethod.SENDTOBACK);");
+    assert_eq!((children_of(&s, g), undo_steps(&s)), (vec![c, b, a], steps + 1));
+}
+
 #[test]
 fn moving_the_last_path_out_of_a_compound_path_keeps_the_compound_path() {
     let (mut s, a, b) = doc();
