@@ -23,6 +23,8 @@
 //! - `hpgl`: the HP-GL reader, the pen's moves to paths, and the writer, paths to pen moves.
 
 mod aci;
+#[cfg(test)]
+mod expansion_test;
 pub mod hpgl;
 pub mod import;
 mod scene;

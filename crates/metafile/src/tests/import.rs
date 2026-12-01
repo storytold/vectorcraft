@@ -314,7 +314,7 @@ fn hand_wmf(w: i16, h: i16, records: &[(u16, Vec<u8>)]) -> Vec<u8> {
     }
     o.u16(1440);
     o.u32(0);
-    let sum = crate::wmf::checksum(&o.0);
+    let sum = o.0.as_chunks::<2>().0.iter().fold(0, |acc, pair| acc ^ u16::from_le_bytes(*pair));
     o.u16(sum);
     o.bytes(&[1, 0, 9, 0, 0, 3]);
     o.bytes(&[0; 12]);
@@ -731,7 +731,8 @@ fn hatched_brushes_fill_with_their_average_color() {
     let p = paths(&back.document);
     assert_eq!(p.len(), 1);
     let [r, g, b] = fill_rgb(&p[0]).unwrap();
-    assert!(b == 255 && r == g && r > 0 && r < 255, "{:?}", [r, g, b]);
+    // The horizontal hatch covers one row in eight of its 8 × 8 tile: 8 blue and 56 white pixels.
+    assert_eq!([r, g, b], [223, 223, 255]);
     // With a transparent background (SETBKMODE 1) the hatch is blue with gaps: a translucent fill.
     let mut records = records;
     records.insert(0, (18, le(&[1])));
@@ -739,7 +740,8 @@ fn hatched_brushes_fill_with_their_average_color() {
     let p = paths(&back.document);
     assert_eq!(fill_rgb(&p[0]), Some([0, 0, 255]));
     let AppearanceItem::Fill(f) = &p[0].appearance.items[0] else { panic!("a fill") };
-    assert!(f.opacity > 0.0 && f.opacity < 1.0, "{}", f.opacity);
+    // One eighth of 255, truncated to 31.
+    assert!((f.opacity - 31.0 / 255.0).abs() < 1e-6, "{}", f.opacity);
 }
 
 #[test]

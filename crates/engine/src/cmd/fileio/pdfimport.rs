@@ -22,6 +22,8 @@ pub struct LoadOptions {
     pub pages: Option<String>,
     /// The box each page's artboard (or placed frame) gets.
     pub crop: CropTo,
+    /// Whether the options explicitly request the crop box.
+    pub explicit_crop_box: bool,
     /// The password of an encrypted PDF.
     pub password: Option<String>,
     /// The colour mode the document opens in, its colours converted as Document Color Mode does
@@ -47,6 +49,10 @@ pub struct LoadOptions {
     /// A `.ai` opens from its editing copy even where that draws differently from its PDF part
     /// (which can be older than it), with a warning, instead of from the PDF part.
     pub trust_editing_data: bool,
+    /// A PDF's type in a font it embeds and this machine lacks is drawn in the file's own glyphs
+    /// (default; the `embeddedFonts` param, and Preferences › File Handling › Use fonts embedded in
+    /// imported PDFs for opens and places that give none).
+    pub embedded_fonts: bool,
     /// The encoding names in a `.ai` or EPS's editing data are read in when they aren't UTF-8
     /// (`legacyNameEncoding`).
     pub legacy_names: vectorcraft_eps::NameEncoding,
@@ -63,6 +69,7 @@ impl Default for LoadOptions {
         Self {
             pages: None,
             crop: CropTo::default(),
+            explicit_crop_box: false,
             password: None,
             color_mode: None,
             grays: Grays::default(),
@@ -74,6 +81,7 @@ impl Default for LoadOptions {
             editing_data: true,
             trust_editing_data: false,
             legacy_names: vectorcraft_eps::NameEncoding::default(),
+            embedded_fonts: true,
             native: true,
             link_pages: false,
         }
@@ -84,7 +92,7 @@ impl LoadOptions {
     /// From command params: `pages` (`"2-3, 5"`, a page number or `"all"`), `page` (one page, when
     /// `pages` isn't given), `cropTo` (or `crop`), `password`, `colorMode` (`rgb` | `cmyk`) with `grays`,
     /// `textAs` (`text` | `outlines`), `layers` (true | false), `hiddenLayers` (true | false),
-    /// `importSlices` (true | false), `editingData` (true | false | `always`),
+    /// `importSlices` (true | false), `editingData` (true | false | `always`), `embeddedFonts` (true | false),
     /// `legacyNameEncoding` (one of [`vectorcraft_eps::NameEncoding::LABELS`]), `linkPages` (true |
     /// false) and `dxf` (the DXF import options).
     pub fn from_params(cmd: &str, p: &Value) -> Result<Self> {
@@ -135,9 +143,14 @@ impl LoadOptions {
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "linkPages must be true or false"))?,
         };
         let dxf = super::dxfimport::options(cmd, p.get("dxf"))?;
+        let embedded_fonts = match p.get("embeddedFonts").filter(|v| !v.is_null()) {
+            None => true,
+            Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "embeddedFonts must be true or false"))?,
+        };
         Ok(Self {
             pages,
             crop,
+            explicit_crop_box: crop == CropTo::Crop && crop_to.or(crop_alias).is_some(),
             password,
             color_mode,
             grays,
@@ -148,8 +161,10 @@ impl LoadOptions {
             dxf,
             editing_data,
             trust_editing_data,
+            embedded_fonts,
             legacy_names,
-            native: true,
+            // The command's opt-out also skips the embedded VectorCraft document.
+            native: editing_data,
             link_pages,
         })
     }
@@ -162,14 +177,14 @@ impl LoadOptions {
     }
 
     /// The PDF import options: `pages` resolved against the file's page count. A PDF-compatible
-    /// `.ai`, or a PDF saved with its editing data, asked for its crop box opens on its trim boxes,
-    /// its editor's artboards, with the bleed round them (its crop box takes the bleed in).
+    /// `.ai`, or a PDF saved with its editing data, opens on its trim boxes by default,
+    /// with the bleed around them. An explicit crop-box request uses its crop box.
     fn import_options(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> Result<ImportOptions> {
         let pages = match &self.pages {
             None => None,
             Some(range) => Some(parse_range(range, opened.page_count()).map_err(|e| err(format!("pages: {e}")))?),
         };
-        let is_ai = self.crop == CropTo::Crop && opened.has_illustrator_data();
+        let is_ai = !self.explicit_crop_box && self.crop == CropTo::Crop && opened.has_illustrator_data();
         Ok(ImportOptions {
             pages,
             crop: if is_ai { CropTo::Trim } else { self.crop },
@@ -177,6 +192,7 @@ impl LoadOptions {
             text_as: self.text_as,
             layers: self.layers,
             uncalibrated_rgb: editor_document,
+            embedded_fonts: self.embedded_fonts,
             ..Default::default()
         })
     }
@@ -219,7 +235,15 @@ pub(crate) fn opened_page_document(bytes: &[u8], opened: &vectorcraft_pdf::Opene
 
 /// The import options of [`page_document`].
 fn page_options(page: usize, o: &LoadOptions) -> ImportOptions {
-    ImportOptions { pages: Some(vec![page]), crop: o.crop, password: o.password.clone(), text_as: o.text_as, layers: false, ..Default::default() }
+    ImportOptions {
+        pages: Some(vec![page]),
+        crop: o.crop,
+        password: o.password.clone(),
+        text_as: o.text_as,
+        layers: false,
+        embedded_fonts: o.embedded_fonts,
+        ..Default::default()
+    }
 }
 
 /// Whether `document.open`'s `linkPages` takes the file `name` holding `bytes`: a PDF or a

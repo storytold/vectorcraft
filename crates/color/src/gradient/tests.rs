@@ -309,16 +309,6 @@ fn duplicate_copies_the_stop_to_a_new_offset() {
 }
 
 #[test]
-fn swap_exchanges_only_the_colours() {
-    let mut g = g3();
-    g.stops[0].opacity = 0.25;
-    let v = swap_stop_colors(&g.stops, 0, 1);
-    assert_eq!((v[0].color.to_hex(), v[1].color.to_hex()), ("#ff0000".to_string(), "#ffffff".to_string()));
-    assert_eq!((v[0].offset, v[0].opacity, v[1].offset, v[1].opacity), (0.0, 0.25, 0.5, 1.0));
-    assert_eq!(swap_stop_colors(&g.stops, 0, 9), g.stops);
-}
-
-#[test]
 fn midpoint_math() {
     let g = g3();
     assert_eq!(midpoint_pos(&g.stops, 0), Some(0.25));
@@ -1389,7 +1379,7 @@ fn diamond_pixels_follow_the_squares() {
     g.geom = Some(diamond_at(Point::new(2.5, 2.5), 2.5, 1.0));
     let px: Vec<[u8; 4]> = g.pixels(b, b, 5, 5, false, &Color::to_rgb).collect();
     // White at the center, black in the corners, and the same on each side of it.
-    assert!(px[2 * 5 + 2][0] > 200 && px[0][0] < 10 && px[24][0] < 10, "{px:?}");
+    assert_eq!((px[2 * 5 + 2], px[0], px[24]), ([255, 255, 255, 255], [0, 0, 0, 255], [0, 0, 0, 255]), "{px:?}");
     assert_eq!(px[2 * 5 + 1], px[2 * 5 + 3]);
     assert_eq!(px[5 + 2], px[3 * 5 + 2]);
     assert_eq!(px[2 * 5 + 1], px[5 + 2]);

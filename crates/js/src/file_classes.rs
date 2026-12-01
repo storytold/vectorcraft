@@ -7,8 +7,10 @@
 //! `File` and `new Folder(path)` always a `Folder`, while `File(path)` gives a `Folder` when the
 //! host's `stat` says the path is a folder, and `Folder(path)` a `File` when it is a file. Two
 //! objects for one path are different objects. An object keeps its path in the host's platform
-//! form, its `error` text, the id of the file it has open (or -1), the encoding set before `open`
-//! and its line feed, in properties that are not enumerable; every name the getters give comes from
+//! form in an internal slot that only the classes' own methods set ([`Class::FsEntry`]), so an
+//! object a script makes with `Object.create(File.prototype)` is not a `File`. It keeps its `error`
+//! text, the id of the file it has open (or -1), the encoding set before `open` and its line feed
+//! in properties that are not enumerable; every name the getters give comes from
 //! the host's `parse` of that path. `Folder.current` is kept in the realm and starts at the host's
 //! `current`.
 //!
@@ -24,7 +26,7 @@
 //! true value for; every entry takes fuel.
 
 use crate::HostItem;
-use crate::builtins::{arg, constructor, data, method, native, pausable_method, put_at};
+use crate::builtins::{accessor_native, arg, constructor, data, method, native, pausable_method, put_at};
 use crate::heap::{CONFIGURABLE, Class, HIDDEN, NativeFn, NativeKind, OBJECT_BYTES, ObjId, Object, PROP_BYTES, Prop, key, string_bytes};
 use crate::interp::{Abrupt, ErrorType, Interp, JsResult, Pause};
 use crate::value::{Value, index_key};
@@ -47,7 +49,59 @@ impl Classes {
     }
 }
 
-const PATH: &str = "__vcPath";
+/// The one key of the [`crate::Data`] object a host gives for a `Folder`, with the folder's path in
+/// the host's platform form as its value. A plain object a script made that carries the key is
+/// refused.
+pub const FOLDER_REF_KEY: &str = "\u{0}folderRef";
+
+/// What a host gives for a `File` at `path`, in the host's platform form ([`crate::FILE_REF_KEY`]):
+/// the script receives a `File` object for it.
+pub fn file_ref(path: &str) -> crate::Data {
+    crate::Data::Object(vec![(crate::FILE_REF_KEY.to_string(), crate::Data::String(path.to_string()))])
+}
+
+/// What a host gives for a `Folder` at `path`, in the host's platform form: the script receives a
+/// `Folder` object for it.
+pub fn folder_ref(path: &str) -> crate::Data {
+    crate::Data::Object(vec![(FOLDER_REF_KEY.to_string(), crate::Data::String(path.to_string()))])
+}
+
+impl Interp {
+    /// A new `File` (or, with `folder`, a `Folder`) for `path`, a path in the host's platform form
+    /// that a host gave ([`file_ref`], [`folder_ref`]). The host's `parse` reads it from
+    /// `Folder.current`, as it reads the path of `new File()`, so a relative path names a file there.
+    pub(crate) fn write_fs_ref(&mut self, path: &str, folder: bool) -> JsResult<Value> {
+        let c = classes(self)?;
+        let proto = if folder { c.folder_proto } else { c.file_proto };
+        let text = Value::str(path);
+        let fs = self.rooted(std::slice::from_ref(&text), |i| {
+            let p = parse_text(i, text.clone(), true)?;
+            i.rooted(std::slice::from_ref(&p), |i| field(i, &p, "fs"))
+        })?;
+        instance(self, proto, fs)
+    }
+}
+
+/// The path of `o` when the `File` or `Folder` class made it.
+fn own_path(i: &Interp, o: ObjId) -> JsResult<Option<Value>> {
+    Ok(match &i.object(o)?.class {
+        Class::FsEntry(s) => Some(Value::String(s.clone())),
+        _ => None,
+    })
+}
+
+/// Sets the path of the `File` or `Folder` `o` to `fs`, a path the host gave.
+fn set_path(i: &mut Interp, o: ObjId, fs: Value) -> JsResult<()> {
+    let Value::String(s) = fs else { return Err(i.type_error("File: the host gave no path")) };
+    i.rooted(&[Value::Object(o), Value::String(s.clone())], |i| i.reserve_heap(string_bytes(s.len())))?;
+    if let Some(ob) = i.heap.object_mut(o)
+        && let Class::FsEntry(path) = &mut ob.class
+    {
+        *path = s;
+    }
+    Ok(())
+}
+
 const ERROR: &str = "__vcError";
 const HANDLE: &str = "__vcHandle";
 const RUN: &str = "__vcRun";
@@ -92,6 +146,20 @@ fn slot(i: &Interp, o: ObjId, name: &str) -> JsResult<Value> {
     })
 }
 
+/// The path of `id` when it is a `File` the `File` class made: its prototype is `File.prototype`
+/// and it holds its path in its [`Class::FsEntry`]. `None` for anything else, a `Folder` and an
+/// object made with `Object.create(File.prototype)` included.
+pub(crate) fn file_path(i: &Interp, id: ObjId) -> JsResult<Option<String>> {
+    let Some(c) = &i.files else { return Ok(None) };
+    if i.object(id)?.proto != Some(c.file_proto) {
+        return Ok(None);
+    }
+    Ok(match own_path(i, id)? {
+        Some(Value::String(s)) => Some(s.to_rust_string()),
+        _ => None,
+    })
+}
+
 fn set_slot(i: &mut Interp, o: ObjId, name: &str, value: Value) -> JsResult<()> {
     if let Value::String(s) = &value {
         i.rooted(std::slice::from_ref(&value), |i| i.reserve_heap(PROP_BYTES + string_bytes(s.len())))?;
@@ -103,7 +171,7 @@ fn set_slot(i: &mut Interp, o: ObjId, name: &str, value: Value) -> JsResult<()> 
 /// `Folder`.
 fn this_path(i: &mut Interp, this: &Value, what: &str) -> JsResult<(ObjId, Value)> {
     if let Some(o) = this.as_object()
-        && let path @ Value::String(_) = slot(i, o, PATH)?
+        && let Some(path) = own_path(i, o)?
     {
         return Ok((o, path));
     }
@@ -114,7 +182,7 @@ fn this_path(i: &mut Interp, this: &Value, what: &str) -> JsResult<(ObjId, Value
 /// `Folder`, or `String(x)`, which may hold URI escapes.
 fn path_text(i: &mut Interp, x: &Value) -> JsResult<(Value, bool)> {
     if let Some(o) = x.as_object()
-        && let path @ Value::String(_) = slot(i, o, PATH)?
+        && let Some(path) = own_path(i, o)?
     {
         return Ok((path, true));
     }
@@ -135,6 +203,29 @@ fn parse_text(i: &mut Interp, text: Value, platform: bool) -> JsResult<Value> {
     host(i, "parse", &[text, current, Value::Bool(platform)])
 }
 
+/// The platform path `x` names, as `File(x).fsName` gives it: for `XMPFile`
+/// ([`crate::xmp_classes`]).
+pub(crate) fn platform_path(i: &mut Interp, x: &Value) -> JsResult<Value> {
+    let p = parse(i, x)?;
+    i.rooted(std::slice::from_ref(&p), |i| field(i, &p, "fs"))
+}
+
+/// Calls the host function `name` with `args`, as `File` and `Folder` call theirs: for `XMPFile`.
+pub(crate) fn call_host(i: &mut Interp, name: &str, args: &[Value]) -> JsResult<Value> {
+    host(i, name, args)
+}
+
+/// The field `name` of a record a host function gave ([`field`]): for `XMPFile`.
+pub(crate) fn record_field(i: &mut Interp, v: &Value, name: &str) -> JsResult<Value> {
+    field(i, v, name)
+}
+
+/// The count of runs the realm has begun since `File` and `Folder` were added, or `None` without
+/// them: an `XMPFile` is open only in the run that opened it.
+pub(crate) fn run_count(i: &Interp) -> Option<f64> {
+    i.files.as_ref().map(|c| c.run)
+}
+
 fn parsed(i: &mut Interp, this: &Value, what: &str, name: &str) -> JsResult<Value> {
     let (_, path) = this_path(i, this, what)?;
     let p = parse_text(i, path, true)?;
@@ -143,12 +234,12 @@ fn parsed(i: &mut Interp, this: &Value, what: &str, name: &str) -> JsResult<Valu
 
 /// A new object with prototype `proto` for the path `fs`, already in the platform's form.
 fn instance(i: &mut Interp, proto: ObjId, fs: Value) -> JsResult<Value> {
+    let Value::String(path) = fs.clone() else { return Err(i.type_error("File: the host gave no path")) };
     let line_feed = host_value(i, "lineFeed")?;
-    i.rooted(&[fs.clone(), line_feed.clone()], |i| {
-        i.reserve_heap(OBJECT_BYTES + 6 * PROP_BYTES)?;
-        let o = i.heap.alloc_object(Object::new(Class::Ordinary, Some(proto)));
+    i.rooted(&[fs, line_feed.clone()], |i| {
+        i.reserve_heap(OBJECT_BYTES + 5 * PROP_BYTES + string_bytes(path.len()))?;
+        let o = i.heap.alloc_object(Object::new(Class::FsEntry(path.clone()), Some(proto)));
         i.rooted(&[Value::Object(o)], |i| {
-            set_slot(i, o, PATH, fs.clone())?;
             set_slot(i, o, ERROR, Value::str(""))?;
             set_slot(i, o, HANDLE, Value::Number(-1.0))?;
             set_slot(i, o, RUN, Value::Number(-1.0))?;
@@ -314,6 +405,12 @@ fn display_name(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<V
     parsed(i, &this, "displayName", "display")
 }
 
+/// `localizedName`: the same decoded name as `displayName`; VectorCraft does not look up a name the
+/// system shows in another language.
+fn localized_name(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
+    parsed(i, &this, "localizedName", "display")
+}
+
 fn path(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
     parsed(i, &this, "path", "path")
 }
@@ -393,7 +490,7 @@ fn change_path(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult
     }
     let p = parse(i, &arg(args, 0))?;
     let fs = i.rooted(std::slice::from_ref(&p), |i| field(i, &p, "fs"))?;
-    set_slot(i, o, PATH, fs)?;
+    set_path(i, o, fs)?;
     Ok(Value::Bool(true))
 }
 
@@ -443,19 +540,32 @@ fn path_call(i: &mut Interp, this: &Value, what: &str, name: &str, args: &[Value
     Ok(Value::Bool(outcome(i, o, &r)?))
 }
 
-/// `createAlias`: not available, so it sets `error` and returns `false`.
-fn create_alias(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
-    let (o, _) = this_path(i, &this, "createAlias")?;
-    let m = message(i, "noAlias")?;
-    set_slot(i, o, ERROR, m)?;
-    Ok(Value::Bool(false))
+/// `createAlias(target)`: an alias at the object's path that leads to `target`, a path or a `File`.
+/// Without a target the host gets an empty path, which names no file.
+fn create_alias(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
+    this_path(i, &this, "createAlias")?;
+    let fs = match arg(args, 0) {
+        Value::Undefined | Value::Null => Value::str(""),
+        target => {
+            let p = parse(i, &target)?;
+            i.rooted(std::slice::from_ref(&p), |i| field(i, &p, "fs"))?
+        }
+    };
+    i.rooted(std::slice::from_ref(&fs), |i| path_call(i, &this, "createAlias", "createAlias", std::slice::from_ref(&fs)))
 }
 
-/// Setting `hidden`: not available, so it sets `error` and changes nothing.
-fn set_hidden(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
-    let (o, _) = this_path(i, &this, "hidden")?;
-    let m = message(i, "noHidden")?;
-    set_slot(i, o, ERROR, m)?;
+/// Setting `hidden`: the host may give the file a new path, which the object then takes. A file
+/// the object has open stays open, at the new path.
+fn set_hidden(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
+    let (o, path) = this_path(i, &this, "hidden")?;
+    let on = Value::Bool(arg(args, 0).truthy());
+    let r = i.rooted(std::slice::from_ref(&path), |i| host(i, "setHidden", &[path.clone(), on]))?;
+    if outcome(i, o, &r)? {
+        let fs = i.rooted(std::slice::from_ref(&r), |i| field(i, &r, "fs"))?;
+        if matches!(fs, Value::String(_)) {
+            set_path(i, o, fs)?;
+        }
+    }
     Ok(Value::Undefined)
 }
 
@@ -482,7 +592,7 @@ fn rename(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Valu
         return Ok(Value::Bool(false));
     }
     let fs = i.rooted(std::slice::from_ref(&r), |i| field(i, &r, "fs"))?;
-    set_slot(i, o, PATH, fs)?;
+    set_path(i, o, fs)?;
     Ok(Value::Bool(true))
 }
 
@@ -604,6 +714,7 @@ fn ask_pick(i: &mut Interp, kind: &'static str, me: Option<&Value>, prompt: &Val
         args: vec![Value::str(kind), prompt, Value::Bool(multi), start, types],
         keep: vec![Value::Bool(kind == "folder"), me.cloned().unwrap_or(Value::Null), filter.clone()],
         resume: picked,
+        failed: None,
     })
 }
 
@@ -659,7 +770,7 @@ fn wrap(i: &mut Interp, folder: bool, me: &Value, answer: Value) -> JsResult<Val
     let error = i.rooted(std::slice::from_ref(&answer), |i| field(i, &answer, "error"))?;
     if matches!(error, Value::String(_)) {
         if let Some(o) = me.as_object()
-            && matches!(slot(i, o, PATH)?, Value::String(_))
+            && own_path(i, o)?.is_some()
         {
             set_slot(i, o, ERROR, error)?;
         }
@@ -998,10 +1109,10 @@ places!(
 
 /// Defines the accessor `name` on `on`, not enumerable, as the help pages' objects have them.
 fn accessor(i: &mut Interp, on: ObjId, name: &'static str, get: NativeFn, set: Option<NativeFn>) -> JsResult<()> {
-    let g = native(i, name, get, 0, NativeKind::Plain, false)?;
+    let g = accessor_native(i, "get ", name, get, 0)?;
     i.rooted(&[Value::Object(g)], |i| {
         let s = match set {
-            Some(f) => Some(native(i, name, f, 1, NativeKind::Plain, false)?),
+            Some(f) => Some(accessor_native(i, "set ", name, f, 1)?),
             None => None,
         };
         i.define(on, key(name), Prop::Accessor { get: Some(g), set: s, flags: CONFIGURABLE })
@@ -1016,6 +1127,7 @@ fn common(i: &mut Interp, ctor: ObjId, proto: ObjId) -> JsResult<()> {
     accessor(i, proto, "relativeURI", relative_uri, None)?;
     accessor(i, proto, "name", name, None)?;
     accessor(i, proto, "displayName", display_name, None)?;
+    accessor(i, proto, "localizedName", localized_name, None)?;
     accessor(i, proto, "path", path, None)?;
     accessor(i, proto, "parent", parent, None)?;
     accessor(i, proto, "exists", exists, None)?;
@@ -1074,11 +1186,37 @@ fn folder_members(i: &mut Interp, ctor: ObjId, proto: ObjId) -> JsResult<()> {
 pub(crate) fn reset_current(i: &mut Interp) -> JsResult<()> {
     let Some(c) = i.files.as_mut() else { return Ok(()) };
     c.run += 1.0;
+    i.heap.reset_xmp_files();
     let start = host(i, "current", &[])?;
     if let Some(c) = i.files.as_mut() {
         c.current = start;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod xmp_run_tests {
+    use super::*;
+    use crate::heap::PropMap;
+
+    #[test]
+    fn a_failed_folder_reset_releases_native_xmp_buffers() {
+        let mut interp = Interp::new(crate::Options::default(), crate::Limits::default());
+        let host = interp.heap.alloc_object(Object::new(Class::Ordinary, None));
+        interp.files = Some(Classes { file_proto: host, folder_proto: host, host, current: Value::str("start"), run: 0.0 });
+        let mut fields = PropMap::default();
+        fields.insert(key("__vcXmpPacket"), Value::str("packet"));
+        fields.insert(key("__vcXmpPending"), Value::str("pending"));
+        fields.insert(key("__vcXmpPath"), Value::str("kept.xmp"));
+        let file = interp.heap.alloc_object(Object::new(Class::XmpFile(Box::new(fields)), None));
+        let result = interp.rooted(&[Value::Object(file)], reset_current);
+        assert!(result.is_err(), "the host has no current function");
+        assert_eq!(run_count(&interp), Some(1.0));
+        let Class::XmpFile(fields) = &interp.heap.object(file).unwrap().class else { panic!("native file") };
+        assert!(matches!(fields.get(&key("__vcXmpPacket")), Some(Value::Null)));
+        assert!(matches!(fields.get(&key("__vcXmpPending")), Some(Value::Undefined)));
+        assert!(matches!(fields.get(&key("__vcXmpPath")), Some(Value::String(path)) if path.to_rust_string() == "kept.xmp"));
+    }
 }
 
 /// Adds `File` and `Folder` to the global object, their work done by the host functions in
@@ -1173,7 +1311,7 @@ mod tests {
                 ("parent", Data::String("/".into())),
             ])
         };
-        let messages = ["notOpen", "badMode", "noAlias", "noHidden"].map(|k| (k.to_string(), HostItem::Value(Data::String(k.into()))));
+        let messages = ["notOpen", "badMode"].map(|k| (k.to_string(), HostItem::Value(Data::String(k.into()))));
         let stat = move |a: Vec<Data>| -> Result<Data, crate::HostError> {
             let dir = text(&a, 0) == "/d";
             Ok(obj(vec![("exists", Data::Bool(dir)), ("dir", Data::Bool(dir))]))
@@ -1290,5 +1428,22 @@ mod tests {
         assert_eq!(v.unwrap(), JsValue::String("true,true,true,number,0".into()));
         let e = r.run("File.prototype.read.call({})").unwrap_err();
         assert!(e.message.contains("is not a File or a Folder"), "{e:?}");
+    }
+
+    #[test]
+    fn only_the_classes_set_an_objects_path() {
+        let mut r = realm();
+        for forged in [
+            "var x = Object.create(File.prototype); x.__vcPath = '/x';",
+            "function F() { this.__vcPath = '/x'; } F.prototype = File.prototype; var x = new F();",
+        ] {
+            let e = r.run(&format!("{forged} x.fsName")).unwrap_err();
+            assert!(e.message.contains("is not a File or a Folder"), "{forged}: {e:?}");
+        }
+        let v = r.run(
+            "var f = new File('a'); f.__vcPath = '/b'; Object.defineProperty(f, '__vcPath', {value: '/c'}); \
+             var g = new File(f); [f.fsName, f.name, g.fsName, f.changePath('d'), f.fsName].join()",
+        );
+        assert_eq!(v.unwrap(), JsValue::String("/a,a,/a,true,/d".into()));
     }
 }

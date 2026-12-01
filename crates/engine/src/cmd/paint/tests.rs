@@ -242,6 +242,58 @@ fn the_question_marks_read_only_the_selected_objects() {
     assert!(vectorcraft_doc::tree_walks() - walks <= 1, "one walk for a large selection");
 }
 
+/// How many times this thread read the groups around selected objects for their Live Paint faces
+/// and edges ([`DocState::live_paint_covered_kept`]).
+fn cover_reads() -> usize {
+    crate::doc_state::LIVE_PAINT_COVER_READS.with(Cell::get)
+}
+
+/// After an edit the selection keeps no record of what it holds, and the proxies, the Stroke panel
+/// and the "?" ask on every frame whether its objects lie in a Live Paint group. They read the
+/// objects' groups once for each version of the document and selection, not once for each question.
+/// A Live Paint group selected with one of its faces still counts the face with its group.
+#[test]
+fn live_paint_faces_are_looked_for_once_per_document_version() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let ids: Vec<NodeId> = (0..20).map(|i| rect(&mut s, 10.0 + 30.0 * f64::from(i), "#ff0000", "#000000")).collect();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    assert!(s.active().unwrap().selection_paints().is_none(), "the edit leaves the selection without a record");
+    let ask = |s: &Session| {
+        for _ in 0..3 {
+            s.proxy_paints();
+            s.shown_stroke();
+            s.proxy_mixed();
+            s.active().unwrap().stroke_mixed();
+        }
+    };
+    let before = cover_reads();
+    ask(&s);
+    assert_eq!(cover_reads() - before, 1, "one read for this version of the document");
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let before = cover_reads();
+    ask(&s);
+    assert_eq!(cover_reads() - before, 1, "an edit reads them again, once");
+    s.execute("select.set", &json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let before = cover_reads();
+    ask(&s);
+    assert_eq!(cover_reads() - before, 1, "another selection reads them again, once");
+
+    // A Live Paint group with one of its edges selected too: the edge counts with its group on every ask.
+    s.execute("livePaint.make", &json!({"ids": [ids[2].0, ids[3].0]})).unwrap();
+    let group = s.active().unwrap().selection.objects[0];
+    let edge = vectorcraft_tools::builder::edges(s.active().unwrap().doc.node(group).unwrap())[0].id;
+    s.execute("select.set", &json!({"ids": [group.0, edge.0]})).unwrap();
+    let st = s.active().unwrap();
+    let covered = live_paint_covered(&st.doc, &st.selection.objects);
+    assert!(covered.contains(&edge));
+    for _ in 0..2 {
+        assert_eq!(st.selection_live_paint_covered(&st.selection.objects), covered);
+    }
+}
+
 /// Random selections of a document with nested groups answer as a walk does.
 #[test]
 fn random_selections_match_a_walk_of_the_document() {
@@ -264,6 +316,36 @@ fn random_selections_match_a_walk_of_the_document() {
         st.selection.objects = sel.clone();
         agree(s.active().unwrap(), &[], &format!("round {round}: {sel:?}"));
     }
+}
+
+/// With an Appearance row active and many objects selected, the opacity proxy (read on every repaint of the Color
+/// Wheel panel) and `first_edited` match only the targets they read against the first object's stack, not every
+/// target, and still answer with the first object's row.
+#[test]
+fn an_active_row_matches_only_the_targets_read() {
+    use super::super::appearance::{ItemTarget, first_edited, stacks_matched};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 612, "height": 792})).unwrap();
+    let ids: Vec<NodeId> = (0..30).map(|i| rect(&mut s, f64::from(i) * 25.0, "#ff0000", "#0000ff")).collect();
+    s.execute("paint.setFill", &json!({"ids": [ids[0].0], "opacity": 40})).unwrap();
+    s.execute("select.set", &json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    let fill = s.active().unwrap().doc.node(ids[0]).unwrap().appearance.items.iter().position(|it| it.is_fill()).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": fill})).unwrap();
+    assert_eq!(s.appearance_item(), Some(fill));
+
+    let before = stacks_matched();
+    assert!((s.proxy_opacity(false).unwrap() - 0.4).abs() < 1e-6, "the first object's fill opacity");
+    assert!(stacks_matched() - before <= 1, "proxy_opacity matched {} stacks for {} targets", stacks_matched() - before, ids.len());
+
+    let row = ItemTarget::Item { index: fill, explicit: false, aligned: true };
+    let before = stacks_matched();
+    assert_eq!(first_edited(&s, row, None, &ids), Some((ids[0], row)));
+    assert!(stacks_matched() - before <= 1, "first_edited matched {} stacks for {} targets", stacks_matched() - before, ids.len());
+
+    // Reading every target still matches each one but the first.
+    let before = stacks_matched();
+    assert_eq!(row.per_target(&s, &ids).len(), ids.len());
+    assert_eq!(stacks_matched() - before, ids.len() as u64 - 1);
 }
 
 /// The CPU time this thread has used, from Linux's scheduler statistics; `None` elsewhere.

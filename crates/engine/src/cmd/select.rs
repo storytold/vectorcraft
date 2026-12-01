@@ -9,6 +9,7 @@ use vectorcraft_tools::builder::is_live_paint;
 
 use super::object::can_align;
 use super::panelcmds::artboard_at;
+use super::pathops::{hairline_slivers, sliver_width, unmeasured_warning};
 use super::wand::{fill_of, stroke_of};
 use super::{
     CommandSpec, Result, Session, bad, bool_or, checked_id, checked_ids_param, cmd, color_value, has_doc, has_selection, index_opt, ok, str_param,
@@ -76,6 +77,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id} or {ids: [id…]}: each selected one leaves the selection, the others join it; all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
             has_doc,
             toggle
+        ),
+        cmd!(
+            "select.remove",
+            "Remove from Selection",
+            [],
+            None,
+            "{id} or {ids: [id…]}: each one leaves the selection; one inside a selected group or compound path (Direct Selection's Shift-click on it) leaves it too, and the rest of that group stays selected: the outermost selected object around it gives way to the objects inside it on the way down, leaving out hidden and locked objects; an id that is neither selected nor inside a selected object is left alone; all ids must be non-negative integers naming existing objects → {count, ids} (resulting selection)",
+            has_doc,
+            remove
         ),
         cmd!(
             "select.key",
@@ -196,6 +206,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("select.object.strayPoints", "Stray Points", ["Select", "Object"], None, "{}", has_doc, |s, _| by_kind(s, |n| n
             .path_data()
             .is_some_and(|p| p.anchor_count() == 1))),
+        cmd!(
+            "select.object.hairlineSlivers",
+            "Hairline Slivers…",
+            ["Select", "Object"],
+            None,
+            "{width?: pt 0.001..3 (0.03 mm, VectorCraft's own default)} select, in the document or inside the isolated group, the closed paths and compound paths that object.path.cleanUp's hairlineSlivers removes with this sliverWidth: a visible fill, no visible stroke, no effect, and no circle `width` across fits inside the fill; a compound path counts as one object, and hidden and locked objects, objects at 0% opacity and their members, template layers, clipping paths, guides and the members of live and generated art are left out → {count, warning?: how many shapes could not be measured (too complex, or past the run's limit of work) and were left out}",
+            has_doc,
+            select_hairline_slivers
+        ),
         cmd!("select.object.openPaths", "Open Paths", ["Select", "Object"], None, "{}", has_doc, |s, _| by_kind(s, |n| n
             .path_data()
             .is_some_and(|p| !p.is_closed()))),
@@ -553,6 +572,25 @@ fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
         vec![checked_id(s, value, "select.toggle")?]
     };
     s.select(|_, sel| sel.toggle_all(ids))?;
+    selection_result(s)
+}
+
+fn remove(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "select.remove";
+    let ids = if p.get("ids").is_some() {
+        checked_ids_param(s, p, "ids", C)?
+    } else {
+        let value = p.get("id").ok_or_else(|| bad(C, "missing id or ids"))?;
+        vec![checked_id(s, value, C)?]
+    };
+    s.select(|d, sel| {
+        for id in ids {
+            sel.expand_to(d, id);
+            if sel.contains(id) {
+                sel.remove(id);
+            }
+        }
+    })?;
     selection_result(s)
 }
 
@@ -930,7 +968,15 @@ fn anchors(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A path selected as a whole has every anchor selected: toggle and add start from them all,
         // but only when no partial anchor selection is active and only on a single isolated object.
-        let whole = sel.contains(id) && sel.partial(id).is_none() && sel.anchors.is_empty() && sel.objects.len() <= 1;
+        // A toggle on a path inside a selected group selects the path itself in the group's place,
+        // beside the group's other objects, and starts from all its anchors. A toggle on a group
+        // member that is itself selected whole (as an earlier toggle in the group leaves the other
+        // members) starts from all its anchors whatever else is selected.
+        let toggle = mode == "toggle";
+        let inside = toggle && sel.expand_to(d, id);
+        let own = sel.contains(id) && sel.partial(id).is_none();
+        let in_group = || d.ancestry(id).is_some_and(|c| c.len() >= 2 && d.node(c[c.len() - 2]).is_some_and(|n| !n.is_layer()));
+        let whole = inside || (own && ((sel.anchors.is_empty() && sel.objects.len() <= 1) || (toggle && in_group())));
         sel.add(id);
         // A segment pick's endpoints aren't selected anchors: start from none of them.
         if sel.segments.remove(&id).is_some() {
@@ -1421,6 +1467,24 @@ fn by_kind(s: &mut Session, f: fn(&Node) -> bool) -> Result<Value> {
     s.select(|_, sel| sel.set(ids))?;
     // The objects selected, after Lock Guides has left out guide paths.
     Ok(json!({ "count": s.doc()?.selection.objects.len() }))
+}
+
+/// Select › Object › Hairline Slivers: the objects Clean Up's Hairline Slivers removes
+/// ([`hairline_slivers`]), inside the isolated group while one is isolated.
+fn select_hairline_slivers(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "select.object.hairlineSlivers";
+    let width = sliver_width(p, "width", C)?;
+    let st = s.doc()?;
+    let (d, iso) = (&st.doc, st.isolation);
+    let locks = d.locked_artboards();
+    let found = hairline_slivers(d, width, &|id| is_selectable(d, iso, &locks, id));
+    let warning = unmeasured_warning(found.unmeasured.len());
+    s.select(|_, sel| sel.set(found.ids))?;
+    let count = s.doc()?.selection.objects.len();
+    Ok(match warning {
+        Some(w) => json!({ "count": count, "warning": w }),
+        None => json!({ "count": count }),
+    })
 }
 
 /// Select › Object › Not Aligned to Pixel Grid: the objects that can take the pixel-aligned

@@ -19,6 +19,7 @@
 //! - `metafile`: EMF and WMF export, open and place; PICT open and place.
 //! - `cdr`: `.cdr` drawings of versions 1 to 27 and `.cdt` templates, and `.cmx` files with
 //!   32-bit coordinates, open and place.
+//! - `cmx`: `.cmx` export (a page for each chosen artboard, a layer for each layer with art on it).
 //! - `hpgl`: HP-GL export options and plots.
 //! - `importer`: files that importer plug-ins open (`document.open {importer}`, and extensions no
 //!   built-in format reads).
@@ -31,24 +32,27 @@ mod action_batch;
 mod affinity;
 mod batch;
 mod cdr;
+mod cmx;
 pub mod dxf;
 pub mod dxfimport;
 mod encode;
 pub mod eps;
 mod export;
 pub(crate) mod imagemap;
-mod importer;
+pub(crate) mod importer;
 pub mod jxlread;
 mod legacy_ai;
 mod load;
 mod mesh3d;
-pub(crate) use load::{MAX_RASTER_ALLOC, file_clipped, image_clip, size_note};
+pub(crate) use load::{MAX_RASTER_ALLOC, file_clipped, image_clip, preview_with_clip, size_note};
 mod heifread;
 pub mod hpgl;
 mod jp2read;
 mod metafile;
 mod naming;
 mod native;
+mod pcraftread;
+pub(crate) use pcraftread::is_pcraft;
 mod pcxread;
 pub mod pdf;
 mod pdfimport;
@@ -79,10 +83,10 @@ pub(crate) use encode::{anti_alias, background, with_single_artboard};
 pub(crate) use export::with_artboard_fills;
 pub(crate) use export::{EXPORT_PARAMS, export_crop, isolated};
 pub use export::{export_doc, export_source, selection_doc, unused_option_notes};
+pub(crate) use load::decode_native_file;
 use load::err;
 pub(crate) use load::import_svg;
 pub(crate) use load::is_placeholder;
-pub(crate) use load::native_file;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::source;
 pub use load::{
@@ -121,6 +125,13 @@ pub use screens::{
     builtin_presets as screen_export_builtin_presets, first_file as screen_first_file, preset_list as screen_export_preset_list,
     preset_rows as screen_preset_rows,
 };
+pub(crate) use svg::{lost_artboards_warning as svg_lost_artboards_warning, preserves_editing as svg_preserves_editing};
+
+/// Does a save in `format` (a format id) with options `p` write a legacy version 7 `.ai` file,
+/// which holds the artboards its own options pick? An unknown version counts as one.
+pub(crate) fn saves_legacy_ai(format: &str, p: &serde_json::Value) -> bool {
+    format == "ai" && formats::format(format).is_none_or(|f| legacy_ai::wanted("file.saveAs", f, p).unwrap_or(true))
+}
 pub use svg::options_map as svg_options;
 /// Atomic file writes (a temporary file renamed over the target: a failed write never damages the
 /// file it replaces), for the apps' own writers too.
@@ -137,6 +148,8 @@ mod formats;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::list_dir;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
 pub(crate) use access::{check_images_in, check_scripts_of, with_readable_settings_folder};
 pub use access::{check_linked_images, check_linked_scripts, write_file_with, write_save_file, write_save_file_with};
 
@@ -167,8 +180,8 @@ use formats::{ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, import_name, writable};
 pub use formats::{
     DOC_EXTS, DOCX_EXTS, FORMATS, Format, FormatOption, OPEN_EXTS, PLACE_EXTS, RTF_EXTS, TEXT_EXTS, UNASSOCIATED_EXTS, builtin_open_filters,
     export_extensions, extension, file_stem, format, format_for_name, has_own_title, importer_formats, library_open_filters, open_extensions,
-    open_filters, opens_as_other, opens_with_importer, place_filters, plugin_formats, read_extensions, readable_format, readable_format_for_name,
-    titled_for_export, writable_format,
+    open_filters, opens_as_other, opens_with_importer, place_dialog_filters, place_filters, places_with_importer, plugin_formats, read_extensions,
+    readable_format, readable_format_for_name, titled_for_export, writable_format,
 };
 
 #[cfg(test)]
@@ -261,6 +274,8 @@ mod tests_psdslices;
 mod tests_heifread;
 #[cfg(test)]
 mod tests_jp2read;
+#[cfg(test)]
+mod tests_pcraftread;
 #[cfg(test)]
 mod tests_pcxread;
 #[cfg(test)]
