@@ -152,6 +152,32 @@ fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>
     out.textures_delta.clear();
 }
 
+/// Key-up belongs to the original canvas, even when Home or another document replaces it.
+#[test]
+fn releasing_space_away_from_its_canvas_restores_the_selected_tool() {
+    use egui::{Event, Key, Modifiers};
+    let space = |pressed| Event::Key { key: Key::Space, physical_key: Some(Key::Space), pressed, repeat: false, modifiers: Modifiers::NONE };
+    for next in ["app.home", "file.new"] {
+        let ctx = crate::testing::ui_context();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        let at = app.canvas_view().unwrap().rect.center();
+        frame(&mut app, &ctx, vec![Event::PointerMoved(at)]);
+        frame(&mut app, &ctx, vec![space(true)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(tool_adapter::view_tool_held(&app), "{next}: Space lends the Hand");
+        app.run(next, json!({})).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![space(false)]);
+        app.ui.home = None;
+        app.run("tool.select", json!({"tool": "directSelection"})).unwrap();
+        frame(&mut app, &ctx, vec![Event::PointerMoved(at)]);
+        assert!(!tool_adapter::view_tool_held(&app), "{next}: a departed canvas must not lend its Hand to the new pass");
+        assert_eq!(app.session.tool_id(), "directSelection");
+    }
+}
+
 /// A press between a Live Paint Bucket triple-click's clicks that the view tools take (a
 /// middle-button pan, a pan with Space held) counts as a press that paints nothing: the
 /// triple-click matches the fill the face had before the first click.

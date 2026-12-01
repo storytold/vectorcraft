@@ -80,7 +80,7 @@ pub struct CanvasCache {
     pub text_nodes: canvas::marks::TextNodes,
     /// The Hand, Zoom and Rotate View tools the Space key and its chords lend the canvas, between
     /// passes; the tool adapter takes it out for its call and puts it back.
-    pub momentary: Option<craft::ui::canvas::Momentary>,
+    pub momentary: Option<(egui::Id, craft::ui::canvas::Momentary)>,
     pub hand: Option<craft::ui::canvas::HandTool>,
     /// The selected Zoom tool keeps its press and drag rectangle between canvas passes.
     pub zoom_tool: Option<craft::ui::canvas::ZoomTool>,
