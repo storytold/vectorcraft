@@ -1029,5 +1029,52 @@ fn a_handler_that_keeps_failing_is_turned_off() {
     assert!(notices[1].contains("after 3 failed handlers in a row"), "{}", notices[1]);
     let info = run(&mut s, "plugin.info", json!({"id": id}));
     assert_eq!(info["eventsOff"], json!(true));
+    // Installing the same module again turns its events back on.
+    install(&mut s, id, r#"["selection.changed"]"#, &[], "", "unreachable", &[]);
+    let info = run(&mut s, "plugin.info", json!({"id": id}));
+    assert_eq!(info["eventsOff"], json!(false), "a new installation starts with no failures");
     run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// A commit or cancel with no interaction open ends nothing: it records no baseline, so a change
+/// made and undone before the next delivery gives no event.
+#[test]
+fn a_commit_or_cancel_without_an_interaction_records_no_baseline() {
+    let id = "test.events.no_interaction";
+    for commit in [true, false] {
+        let mut s = local_session();
+        s.plugin_event_frames = true;
+        let a = rect(&mut s, 10.0);
+        run(&mut s, "select.none", json!({}));
+        subscribe(&mut s, id, r#"["selection.changed"]"#, tpl::LOG_EVENT);
+        s.deliver_plugin_events();
+        let _ = given(&mut s, id);
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        if commit {
+            s.commit_interaction().unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        run(&mut s, "select.none", json!({}));
+        s.deliver_plugin_events();
+        assert!(given(&mut s, id).is_empty(), "commit: {commit}");
+    }
+}
+
+/// A document added before any check of a plug-in that reacts to events is compared with how it
+/// was when it was added, so its first selection change gives an event.
+#[test]
+fn a_document_added_before_the_first_check_gives_its_first_change() {
+    let id = "test.events.first_document";
+    let mut s = Session::new();
+    s.plugin_event_frames = true;
+    let manifest =
+        format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["progress","events"],"events":["selection.changed"]}}"#);
+    let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
+    let plugin = vectorcraft_plugins::Plugin::load(&wasm, vectorcraft_plugins::Limits::default()).unwrap();
+    s.plugin_events.test_subscribers = Some(vec![std::sync::Arc::new(plugin)]);
+    run(&mut s, "file.new", json!({"width": 400, "height": 200}));
+    rect(&mut s, 10.0);
+    s.deliver_plugin_events();
+    assert_eq!(types(&given(&mut s, id)), ["selection.changed"]);
 }

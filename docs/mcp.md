@@ -15258,7 +15258,8 @@ An open drag, including one temporarily set aside by a command, holds events unt
 opened in a batch are compared with their state when added, and background plug-in loads record the event baseline
 when they install, or after the drag ends if one is open. Each UI frame calls at most four event handlers across
 background delivery and all UI passes; runnable recipients still queued request another frame, even without notices.
-The handler only reads, and `plugin.info` gives `eventsOff` and `lastEventError` (see `docs/plugins.md`). A live-effect plug-in is an effect with
+The handler only reads, and `plugin.info` gives `eventsOff` and `lastEventError` (see `docs/plugins.md`).
+Both reset when a module is installed under the plug-in's id again, including the same module. A live-effect plug-in is an effect with
 id `plugin.<id>`: `effect.apply`, `effect.setParams` and `effect.expandAppearance` work as for built-in effects, and
 `effect.list` lists it. One whose manifest declares `paintOutput` (at plug-in API level 2; `plugin.list` gives `api`
 and `paintOutput: true`) draws the pieces it returns with paints of their own, and `effect.expandAppearance` writes them

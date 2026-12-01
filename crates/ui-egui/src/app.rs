@@ -61,6 +61,12 @@ fn now_secs() -> f64 {
     monotonic_ms() / 1000.0
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// The notices [`VectorcraftApp::deliver_plugin_events`] took on this thread.
+    static TAKEN_EVENT_NOTICES: std::cell::RefCell<Vec<vectorcraft_engine::plugin_events::Notice>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl VectorcraftApp {
     /// The app around `session`, reaching the platform through `services` (the clipboard, files
     /// and the like). It registers the app's icon sets, starts cataloguing the installed fonts at
@@ -376,7 +382,19 @@ impl VectorcraftApp {
         trace_runs::poll(self);
         placing::poll(self);
         retype_runs::poll(self);
-        self.deliver_plugin_events()
+        // The handlers' time counts toward the frame-time sample, as the delivery after the UI
+        // pass does.
+        let t0 = monotonic_ms();
+        let pending = self.deliver_plugin_events();
+        self.perf.early_events_ms += monotonic_ms() - t0;
+        pending
+    }
+
+    /// The plug-in event notices this thread's apps took, for tests that check a handler ran in a
+    /// pass ([`Self::deliver_plugin_events`] takes them from the session).
+    #[cfg(test)]
+    pub(crate) fn take_event_notices_taken() -> Vec<vectorcraft_engine::plugin_events::Notice> {
+        TAKEN_EVENT_NOTICES.with(|taken| std::mem::take(&mut *taken.borrow_mut()))
     }
 
     /// Hands the plug-ins that react to events the changes of this frame
@@ -385,15 +403,24 @@ impl VectorcraftApp {
     /// Returns whether the status bar changed or runnable handlers remain queued.
     fn deliver_plugin_events(&mut self) -> bool {
         let pending = self.session.deliver_plugin_events();
-        let shown = self
-            .session
-            .take_plugin_event_notices()
-            .into_iter()
-            .rev()
-            .find(|n| matches!(n.level, vectorcraft_plugins::LogLevel::Error | vectorcraft_plugins::LogLevel::Warn));
-        let Some(n) = shown else { return pending };
+        let notices = self.session.take_plugin_event_notices();
+        #[cfg(test)]
+        TAKEN_EVENT_NOTICES.with(|taken| taken.borrow_mut().extend(notices.iter().cloned()));
+        let shown = notices.into_iter().rev().find(|n| matches!(n.level, vectorcraft_plugins::LogLevel::Error | vectorcraft_plugins::LogLevel::Warn));
+        let Some(mut n) = shown else { return pending };
         let name = vectorcraft_plugins::permissions::display_text(&n.name, vectorcraft_plugins::permissions::MAX_SHOWN_NAME);
-        self.status(format!("{name}: {}", n.text));
+        // The status is kept in English and translated when the status bar shows it, with the
+        // plug-in's name kept as it is; a line the handler wrote is kept whole.
+        let status = format!("{name}: {}", n.text);
+        self.status(status.clone());
+        if n.failure.is_some() {
+            n.name = name;
+            self.ui.status_plugin_event = Some((status, n));
+            self.ui.status_kept = None;
+        } else {
+            self.ui.status_plugin_event = None;
+            self.ui.status_kept = Some((String::new(), status, String::new()));
+        }
         true
     }
 
@@ -490,6 +517,7 @@ impl VectorcraftApp {
     fn tick_frame(&mut self, ctx: &egui::Context) {
         self.ticked_pass = Some(ctx.cumulative_pass_nr());
         if ctx.current_pass_index() == 0 {
+            self.perf.early_events_ms = 0.0;
             self.session.begin_plugin_event_frame();
         }
         let lang = self.ui_language();
@@ -681,6 +709,9 @@ impl VectorcraftApp {
     /// input to the automation roots and turns a panic into an error message.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if ctx.current_pass_index() == 0 && self.ticked_pass != Some(ctx.cumulative_pass_nr()) {
+            self.perf.early_events_ms = 0.0;
+        }
         self.adopt_context(&ctx);
         let confined = self.automation_scope(&ctx);
         if let Err(msg) = file_access::confine(confined.as_ref(), || {
@@ -698,6 +729,8 @@ impl VectorcraftApp {
                 }
                 if !ctx.will_discard() {
                     self.perf.frame_ms += monotonic_ms() - t0;
+                } else {
+                    self.perf.early_events_ms += monotonic_ms() - t0;
                 }
             })
         }) {
@@ -793,7 +826,7 @@ impl VectorcraftApp {
         // A pass egui will discard and rerun is not a presented frame: it must not become the
         // frame-time sample, and it must not issue a capture of what it drew.
         if !ctx.will_discard() {
-            self.perf.frame_ms = monotonic_ms() - t0;
+            self.perf.frame_ms = monotonic_ms() - t0 + std::mem::take(&mut self.perf.early_events_ms);
             self.issue_captures(&ctx);
             // A hidden window's pass shows nothing, so the step waits for a pass the user sees.
             if step_held && !self.viewport_hidden(&ctx) {

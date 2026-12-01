@@ -22,7 +22,7 @@
 //!   the event, and what a call changes is put back ([`super::cmd::plugin_call::event_call`]).
 //! - A handler that fails is reported once a streak; after
 //!   [`vectorcraft_plugins::events::MAX_EVENT_FAILURES`] failures in a row the plug-in's events stop
-//!   until the session ends, or until another module is installed under its id.
+//!   until the session ends, or until a module is installed under its id again.
 //! - When no installed plug-in reacts to events, a check returns before comparing anything.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -39,6 +39,10 @@ use crate::Session;
 
 /// Most events that wait for delivery.
 pub const MAX_PENDING: usize = 32;
+
+/// Most events kept after the queue dropped them for room, until the next delivery, for a
+/// rollback to put back.
+const MAX_EVICTED: usize = 1024;
 
 /// Most handlers called across all deliveries in one frontend frame.
 pub const MAX_FRAME_HANDLERS: usize = 4;
@@ -82,6 +86,8 @@ struct Pending {
     to: Vec<(Recipient, Vec<&'static str>)>,
     /// When it was queued ([`PluginEvents::queued`] then).
     seq: u64,
+    /// The event this enqueue pushed out of the waiting queue.
+    displaced: Option<u64>,
     /// Queued by a command of the running script, whose run has not ended yet
     /// ([`Session::plugin_events_script_ended`]).
     by_script: bool,
@@ -101,10 +107,11 @@ impl Pending {
     }
 }
 
-/// One plug-in's failed handlers in a row, for the module with `hash`.
+/// One plug-in's failed handlers in a row, for the installation `serial` of the module with `hash`.
 #[derive(Clone, Debug, Default)]
 struct Failures {
     hash: String,
+    serial: u64,
     count: u32,
     disabled: bool,
     last_error: Option<String>,
@@ -121,6 +128,28 @@ pub struct Notice {
     pub level: LogLevel,
     /// The text, in English for a failure.
     pub text: String,
+    /// For a failure, what failed, for the frontend to word in the interface language; `None` for
+    /// a line the handler wrote.
+    pub failure: Option<Failure>,
+}
+
+/// A failure a [`Notice`] reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// A handler failed with `error`, the first time in a row.
+    Handler { error: String },
+    /// The plug-in's events stopped after `count` failed handlers in a row.
+    EventsOff { count: u32 },
+}
+
+impl Failure {
+    /// The English message with `{event}`, `{error}` and `{n}` placeholders, `one` or `other` by
+    /// the count.
+    pub const HANDLER: &'static str = "its {event} handler failed: {error}";
+    pub const EVENTS_OFF_ONE: &'static str =
+        "its events are off until it is installed again or VectorCraft starts again, after {n} failed handler in a row";
+    pub const EVENTS_OFF_OTHER: &'static str =
+        "its events are off until it is installed again or VectorCraft starts again, after {n} failed handlers in a row";
 }
 
 /// The session's plug-in event state.
@@ -130,6 +159,9 @@ pub struct PluginEvents {
     /// The plug-ins that reacted to events when `seen` was taken.
     seen_by: Vec<Recipient>,
     pending: VecDeque<Pending>,
+    /// The events dropped from `pending` since the last delivery, oldest first, which
+    /// [`Session::forget_plugin_opens_since`] puts back when a rollback frees room.
+    evicted: VecDeque<Pending>,
     /// How many events have been queued as their own entry.
     queued: u64,
     dispatching: bool,
@@ -191,13 +223,22 @@ impl PluginEvents {
             }
             return;
         }
+        let mut displaced = None;
         if self.pending.len() >= MAX_PENDING
             && let Some(dropped) = self.pending.pop_front()
         {
+            displaced = Some(dropped.seq);
             log::warn!("plug-in events: dropped a waiting {} event, past {MAX_PENDING} waiting", dropped.event.name());
+            // Kept until the next delivery, in case a rollback frees room for it again.
+            // When that store is full, an open goes first, since only opens are rolled back.
+            if self.evicted.len() >= MAX_EVICTED {
+                let at = self.evicted.iter().position(|p| p.event == Event::DocumentOpened).unwrap_or(0);
+                self.evicted.remove(at);
+            }
+            self.evicted.push_back(dropped);
         }
         let to = to.into_iter().map(|r| (r, reasons.clone())).collect();
-        self.pending.push_back(Pending { event, document: uid, to, seq: self.queued, by_script: false });
+        self.pending.push_back(Pending { event, document: uid, to, seq: self.queued, displaced, by_script: false });
         self.queued += 1;
     }
 
@@ -208,13 +249,21 @@ impl PluginEvents {
         self.notices.push_back(n);
     }
 
-    /// The failures of plug-in `p`, started again when another module was installed under its id.
+    /// The failures of plug-in `p`, started again when a module was installed under its id since
+    /// they were recorded, the same module again included.
     fn failures_of(&mut self, p: &Plugin) -> &mut Failures {
         let f = self.failures.entry(p.id().to_string()).or_default();
-        if f.hash != p.hash() {
-            *f = Failures { hash: p.hash().to_string(), ..Failures::default() };
+        if !f.is_of(p) {
+            *f = Failures { hash: p.hash().to_string(), serial: p.serial(), ..Failures::default() };
         }
         f
+    }
+}
+
+impl Failures {
+    /// Whether these are the failures of `p` as it is installed now.
+    fn is_of(&self, p: &Plugin) -> bool {
+        self.hash == p.hash() && self.serial == p.serial()
     }
 }
 
@@ -323,10 +372,12 @@ impl Session {
     /// files they wrote stay written, and so do the events of documents a frontend opened while the
     /// run was paused. The next delivery gives what is left in the order it was queued.
     pub(crate) fn plugin_events_script_ended(&mut self, kept: bool) {
+        let events = &mut self.plugin_events;
         if !kept {
-            self.plugin_events.pending.retain(|p| !(p.by_script && p.event == Event::DocumentOpened));
+            events.pending.retain(|p| !(p.by_script && p.event == Event::DocumentOpened));
+            events.evicted.retain(|p| !(p.by_script && p.event == Event::DocumentOpened));
         }
-        for p in &mut self.plugin_events.pending {
+        for p in events.pending.iter_mut().chain(events.evicted.iter_mut()) {
             p.by_script = false;
         }
     }
@@ -339,8 +390,20 @@ impl Session {
     /// Drops the waiting `document.opened` events queued since `mark`, for opens that a rollback
     /// undid (a failed `command.batch`, or a failed command of a script or a plug-in call). The
     /// saves stay, since the files they wrote stay written.
+    /// Events displaced by those opens return in their original order, ahead of the events still
+    /// waiting, while there is room.
     pub(crate) fn forget_plugin_opens_since(&mut self, mark: u64) {
-        self.plugin_events.pending.retain(|p| p.event != Event::DocumentOpened || p.seq < mark);
+        let events = &mut self.plugin_events;
+        let undone = |p: &Pending| p.event == Event::DocumentOpened && p.seq >= mark;
+        let displaced: Vec<_> = events.pending.iter().chain(&events.evicted).filter(|p| undone(p)).filter_map(|p| p.displaced).collect();
+        events.pending.retain(|p| !undone(p));
+        events.evicted.retain(|p| !undone(p));
+        while events.pending.len() < MAX_PENDING
+            && let Some(at) = events.evicted.iter().rposition(|p| displaced.contains(&p.seq))
+            && let Some(p) = events.evicted.remove(at)
+        {
+            events.pending.push_front(p);
+        }
     }
 
     /// Compares each open document with how the last check saw it and queues the events its changes
@@ -359,6 +422,7 @@ impl Session {
             self.plugin_events.seen.clear();
             self.plugin_events.seen_by.clear();
             self.plugin_events.pending.clear();
+            self.plugin_events.evicted.clear();
             return;
         }
         let installed: Vec<Recipient> = subs.iter().map(|p| recipient(p)).collect();
@@ -425,6 +489,10 @@ impl Session {
         }
         let subs: HashMap<Recipient, Arc<Plugin>> = self.plugin_events.subscribers().into_iter().map(|p| (recipient(&p), p)).collect();
         self.plugin_events.dispatching = true;
+        self.plugin_events.evicted.clear();
+        // A handler's calls are checked as calls from outside, also when the command that ended
+        // played saved steps ([`Session::replay`] puts its flag back only after this delivery).
+        let replaying = self.set_replaying(false);
         // The commands a handler calls run nested, never journaled; a panic in one leaves the depth
         // as it was found.
         let depth = self.depth;
@@ -477,6 +545,7 @@ impl Session {
             self.plugin_events.pending.push_front(p);
         }
         self.depth = depth;
+        self.set_replaying(replaying);
         self.plugin_events.dispatching = false;
         self.plugin_events.pending.iter().any(|p| {
             !p.by_script
@@ -527,7 +596,7 @@ impl Session {
         };
         let (id, name) = (plugin.id().to_string(), m.name.clone());
         for line in report.lines {
-            self.plugin_events.notice(Notice { plugin: id.clone(), name: name.clone(), event, level: line.level, text: line.text });
+            self.plugin_events.notice(Notice { plugin: id.clone(), name: name.clone(), event, level: line.level, text: line.text, failure: None });
         }
         let failures = self.plugin_events.failures_of(plugin);
         let e = match r {
@@ -542,23 +611,31 @@ impl Session {
         let (count, first) = (failures.count, failures.count == 1);
         log::warn!("plug-in {id}: its {event} handler failed: {e}");
         if first {
-            let text = format!("its {event} handler failed: {e}");
-            self.plugin_events.notice(Notice { plugin: id.clone(), name: name.clone(), event, level: LogLevel::Error, text });
+            let text = Failure::HANDLER.replace("{event}", event).replace("{error}", &e);
+            let failure = Some(Failure::Handler { error: e });
+            self.plugin_events.notice(Notice { plugin: id.clone(), name: name.clone(), event, level: LogLevel::Error, text, failure });
         }
         if count >= MAX_EVENT_FAILURES {
             self.plugin_events.failures_of(plugin).disabled = true;
-            let text = format!("its events are off until VectorCraft starts again, after {count} failed handlers in a row");
-            self.plugin_events.notice(Notice { plugin: id, name, event, level: LogLevel::Error, text });
+            let text = if count == 1 { Failure::EVENTS_OFF_ONE } else { Failure::EVENTS_OFF_OTHER }.replace("{n}", &count.to_string());
+            let failure = Some(Failure::EventsOff { count });
+            self.plugin_events.notice(Notice { plugin: id, name, event, level: LogLevel::Error, text, failure });
         }
     }
 
     /// Takes each open document the last check didn't see, one opened or created since, as it is
     /// now, so the next check compares it with this state: a change made to it before the next
     /// delivery gives its event. Called when a document is added and after each top-level command.
-    /// Nothing is kept when no plug-in reacted to events at the last check, nor for a
-    /// document in an interaction.
+    /// When no check has seen a plug-in that reacts to events, the first check runs now for the
+    /// plug-ins installed. Nothing is kept when none is installed, nor for a document in an
+    /// interaction.
     pub(crate) fn plugin_events_see_new_documents(&mut self) {
         if self.plugin_events.seen_by.is_empty() {
+            // No check has run since plug-ins that react to events were installed: one now takes
+            // every open document as it is, for the plug-ins installed now.
+            if !self.plugin_events.subscribers().is_empty() {
+                self.check_plugin_events(false);
+            }
             return;
         }
         for st in &self.docs {
@@ -636,7 +713,7 @@ impl Session {
     /// Whether this session stopped delivering events to plug-in `p` after its handlers failed, and
     /// the last failure's error.
     pub fn plugin_event_status(&self, p: &Plugin) -> (bool, Option<String>) {
-        match self.plugin_events.failures.get(p.id()).filter(|f| f.hash == p.hash()) {
+        match self.plugin_events.failures.get(p.id()).filter(|f| f.is_of(p)) {
             Some(f) => (f.disabled, f.last_error.clone()),
             None => (false, None),
         }
@@ -749,5 +826,47 @@ mod tests {
         }
         assert_eq!(e.pending.len(), MAX_PENDING);
         assert_eq!(e.pending.front().map(|p| p.document), Some(5), "the oldest are dropped");
+    }
+
+    #[test]
+    fn a_rollback_of_opens_brings_back_the_events_they_pushed_out() {
+        let mut s = Session::new();
+        let r: Recipient = ("a".into(), "h".into(), 1);
+        for uid in 1..=3 {
+            s.plugin_events.queue(Event::DocumentSaved, uid, vec![], vec![r.clone()]);
+        }
+        let mark = s.plugin_events_mark();
+        for uid in 0..(2 * MAX_PENDING) as u64 {
+            s.plugin_events.queue(Event::DocumentOpened, 100 + uid, vec![], vec![r.clone()]);
+        }
+        assert!(s.plugin_events.pending.iter().all(|p| p.event == Event::DocumentOpened), "the save was pushed out");
+        s.plugin_events.queue(Event::DocumentSaved, 999, vec![], vec![r]);
+        s.forget_plugin_opens_since(mark);
+        let left: Vec<_> = s.plugin_events.pending.iter().map(|p| (p.event.name(), p.document)).collect();
+        assert_eq!(
+            left,
+            [
+                (Event::DocumentSaved.name(), 1),
+                (Event::DocumentSaved.name(), 2),
+                (Event::DocumentSaved.name(), 3),
+                (Event::DocumentSaved.name(), 999)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rollback_of_an_open_that_displaced_nothing_does_not_restore_an_earlier_save() {
+        let mut s = Session::new();
+        for uid in 0..=MAX_PENDING as u64 {
+            s.plugin_events.queue(Event::DocumentSaved, uid, vec![], vec![]);
+        }
+        assert_eq!(s.plugin_events.evicted.front().unwrap().document, 0);
+        s.plugin_events.pending.pop_front();
+        let waiting = s.plugin_events.pending.clone();
+        let mark = s.plugin_events_mark();
+        s.plugin_events.queue(Event::DocumentOpened, 100, vec![], vec![]);
+        s.forget_plugin_opens_since(mark);
+        assert_eq!(s.plugin_events.pending, waiting);
+        assert_eq!(s.plugin_events.evicted.front().unwrap().document, 0);
     }
 }

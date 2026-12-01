@@ -508,7 +508,8 @@ fn read_only<R>(s: &mut Session, f: impl FnOnce(&mut Session) -> R) -> (R, bool)
     let pending_paint = s.pending_paint.clone();
     let start = s.docs.clone();
     let active = s.active;
-    let r = f(s);
+    // A panic in `f` still puts everything back before it carries on.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(s)));
     let now = std::mem::replace(&mut s.docs, start);
     let mut changed = s.active != active || now.len() != s.docs.len();
     for st in &mut s.docs {
@@ -532,7 +533,10 @@ fn read_only<R>(s: &mut Session, f: impl FnOnce(&mut Session) -> R) -> (R, bool)
     if changed {
         s.sync_front_profiles();
     }
-    (r, changed)
+    match r {
+        Ok(r) => (r, changed),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 /// Runs command `id` with `args` in `s` with no file or folder readable or writable: every path the

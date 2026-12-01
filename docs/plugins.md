@@ -899,7 +899,7 @@ or the document's contents.
   These limits are VectorCraft's own values. A handler that returns anything but `0`, traps or runs out of budget
   leaves the change it was told of as it is. Every failure goes to the log, and the first failure in a row also shows
   in the status bar; after 3 failures in a row, the plug-in gets no more events until VectorCraft
-  starts again or another module is installed with its id. A warning or error line a handler writes with `vc_log`
+  starts again or a module is installed with its id again, the same module included. A warning or error line a handler writes with `vc_log`
   shows in the status bar after the plug-in's name. `plugin.info` gives `eventsOff` and `lastEventError`.
 - In Safe Mode no handler runs. When no installed plug-in names an event, VectorCraft does not compare anything.
 

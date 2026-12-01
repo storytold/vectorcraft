@@ -1083,7 +1083,10 @@ fn a_change_made_in_a_ui_pass_is_delivered_in_that_pass() {
     // The window lays itself out in the first two passes.
     pass(&mut app, false);
     pass(&mut app, false);
+    let _ = VectorcraftApp::take_event_notices_taken();
     pass(&mut app, true);
+    let ran = VectorcraftApp::take_event_notices_taken().into_iter().filter(|n| n.plugin == id && n.event == "selection.changed").count();
+    assert_eq!(ran, 1, "the handler ran in the pass that made the change");
     app.session.deliver_plugin_events();
     let left: Vec<String> = app.session.take_plugin_event_notices().into_iter().filter(|n| n.plugin == id).map(|n| n.text).collect();
     assert!(left.is_empty(), "delivered in the pass that made the change, not later: {left:?}");
@@ -1114,10 +1117,13 @@ fn a_selection_a_window_key_changes_is_delivered_in_that_pass() {
     super::synthetic::key_frame(&mut app, &ctx, vec![]);
     app.session.deliver_plugin_events();
     let _ = app.session.take_plugin_event_notices();
+    let _ = VectorcraftApp::take_event_notices_taken();
     let before = app.session.doc().unwrap().selection.objects.clone();
     let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
     super::synthetic::key_frame(&mut app, &ctx, vec![esc]);
     assert_ne!(app.session.doc().unwrap().selection.objects, before, "Escape left isolation and restored the selection");
+    let ran = VectorcraftApp::take_event_notices_taken().into_iter().filter(|n| n.plugin == id && n.event == "selection.changed").count();
+    assert_eq!(ran, 1, "the handler ran in the pass of the key");
     app.session.deliver_plugin_events();
     let left: Vec<String> = app.session.take_plugin_event_notices().into_iter().filter(|n| n.plugin == id).map(|n| n.text).collect();
     assert!(left.is_empty(), "delivered in the pass of the key, not later: {left:?}");

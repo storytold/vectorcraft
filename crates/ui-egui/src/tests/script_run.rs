@@ -343,11 +343,13 @@ fn a_finished_run_delivers_its_plugin_events_in_the_frame_it_ends() {
     let _remove = Remove(id);
     let grant = json!(["progress", "events"]);
     let manifest = format!(r#"{{"id":"{id}","name":"Run Events","kind":"filter","api":2,"permissions":{grant},"events":["selection.changed"]}}"#);
-    // The handler writes the event it is given as a warning, which the status bar shows.
-    let warn = "(drop (call $vc_log (i32.const 1) (local.get $ep) (local.get $el))) (i32.const 0)";
-    let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, warn)).unwrap();
+    // The handler writes the event as an information line, which the status bar does not show, so
+    // the plug-in leaves the status bar of other tests' sessions alone; this thread's app keeps
+    // what it took ([`VectorcraftApp::take_event_notices_taken`]).
+    let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true})).unwrap();
     app.poll_finished_work();
+    let _ = crate::VectorcraftApp::take_event_notices_taken();
     let source = format!("{DRAW} vc.run('select.all', {{}});");
     menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": source })).unwrap().unwrap();
     let ctx = egui::Context::default();
@@ -359,8 +361,9 @@ fn a_finished_run_delivers_its_plugin_events_in_the_frame_it_ends() {
         out.textures_delta.clear();
     }
     assert!(!app.session.script_running(), "the script did not end");
-    assert!(app.ui.status.starts_with("Run Events: "), "{}", app.ui.status);
-    assert!(app.ui.status.contains("selection.changed"), "{}", app.ui.status);
+    let ran: Vec<String> = crate::VectorcraftApp::take_event_notices_taken().into_iter().filter(|n| n.plugin == id).map(|n| n.text).collect();
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert!(ran[0].contains("selection.changed"), "{ran:?}");
 }
 
 #[test]
