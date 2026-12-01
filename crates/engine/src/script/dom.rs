@@ -2623,8 +2623,9 @@ struct Destination {
 
 /// The object a relative object of `move` or `duplicate` names: a page item or a layer of the
 /// same document as `item`. An object may go directly above or below itself: a copy goes there, as
-/// `layer.move` puts copies, and a move there leaves the object where it is.
-fn destination(h: &Host, item: Item, target: &Data, how: &Data) -> std::result::Result<Destination, HostError> {
+/// `layer.move` puts copies, and a move there leaves the object where it is. A copy (`copy`) of a
+/// clipping path cannot go below it.
+fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> std::result::Result<Destination, HostError> {
     let how = placement_of(how)?;
     let beside = matches!(how, Placement::Above | Placement::Below);
     let handle = handle_of(target, "PageItem").or_else(|| handle_of(target, "Layer"));
@@ -2657,9 +2658,10 @@ fn destination(h: &Host, item: Item, target: &Data, how: &Data) -> std::result::
                 (parent, Some(target))
             }
         };
-        // The clipping path stays at the bottom of its clip group or clipping layer.
+        // The clipping path stays at the bottom of its clip group or clipping layer. Moving the
+        // clipping path below itself leaves it where it is.
         if how == Placement::Below
-            && target != item.id
+            && (target != item.id || copy)
             && d.node(parent).is_some_and(crate::doc::Node::clips)
             && d.position(target).is_some_and(|(_, i, _)| i == 0)
         {
@@ -2719,7 +2721,7 @@ fn item_move(h: &Host, a: &[Data]) -> Answer {
     if matches!(arg(a, 1), Data::Undefined) {
         return Err(HostError::Type("move needs a relative object".into()));
     }
-    let to = destination(h, item, arg(a, 1), arg(a, 2))?;
+    let to = destination(h, item, arg(a, 1), arg(a, 2), false)?;
     if to.beside != Some(item.id) {
         place(h, item.doc, item.id, &to)?;
     }
@@ -2760,7 +2762,7 @@ fn item_duplicate(h: &Host, a: &[Data]) -> Answer {
             }
             None
         }
-        target => Some(destination(h, item, target, arg(a, 2))?),
+        target => Some(destination(h, item, target, arg(a, 2), true)?),
     };
     let id = atomically(h, |h| {
         let (_, made) = on_doc(h, item.doc.uid, true, |h| command_value(h, "edit.duplicate", &json!({"ids": [item.id.0]})))?;

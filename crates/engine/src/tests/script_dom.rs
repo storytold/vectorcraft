@@ -918,18 +918,20 @@ fn nothing_is_placed_below_a_clipping_path() {
     let d = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
     s.execute("select.none", &json!({})).unwrap();
     let (before, steps) = (format!("{:?}", s.active().unwrap().doc.layers), undo_steps(&s));
-    // From outside the group, from above the clipping path inside it, and a copy.
+    // From outside the group, from above the clipping path inside it, a copy, and a copy of the
+    // clipping path below itself.
     let out = log(
         &mut s,
         "var p = app.activeDocument.pageItems, mask = p[4], out = [];\
          var tries = [function () { p[0].move(mask, ElementPlacement.PLACEAFTER); },\
            function () { p[3].move(mask, ElementPlacement.PLACEAFTER); },\
-           function () { p[0].duplicate(mask, ElementPlacement.PLACEAFTER); }];\
+           function () { p[0].duplicate(mask, ElementPlacement.PLACEAFTER); },\
+           function () { mask.duplicate(mask, ElementPlacement.PLACEAFTER); }];\
          for (var i = 0; i < tries.length; i++) { try { tries[i](); out.push('ran'); } catch (e) { out.push(e.message); } }\
          vc.log(out);",
     );
     let messages = out[0].as_array().cloned().unwrap_or_default();
-    assert_eq!(messages.len(), 3, "{out:?}");
+    assert_eq!(messages.len(), 4, "{out:?}");
     for m in &messages {
         assert!(m.as_str().is_some_and(|m| m.contains("an object cannot go below a clipping mask")), "{out:?}");
     }
