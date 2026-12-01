@@ -130,6 +130,8 @@ pub const NO_ACTIVE_DOCUMENT: &str = "No active document";
 pub const STALE_ITEM: &str = "Stale page item";
 /// The error for a new name given to a `PluginItem`.
 const TRACING_NAME: &str = "The name of a tracing cannot be changed";
+/// The error for the tracing's name given to a group that holds an image first.
+const NOT_A_TRACING: &str = "Only Image Trace can make a tracing";
 /// The error for a document that was closed, or that came from an earlier run.
 pub const STALE_DOCUMENT: &str = "Stale document";
 /// The error of `index` and `getByName` when nothing matches.
@@ -2283,12 +2285,27 @@ fn item_set_name(h: &Host, a: &[Data]) -> Answer {
     if name.len() > MAX_TEXT_BYTES {
         return Err(HostError::Range("the name is too long".into()));
     }
-    // An Image Trace object is known by its name, so renaming one would end the tracing.
+    // An Image Trace object is known by its name, so renaming one would end the tracing, and giving
+    // an ordinary group that holds an image first the tracing's name would make it one.
     let item = this_item(h, a)?;
-    let tracing =
-        with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(|n| crate::cmd::is_trace_group(n) && n.name.as_deref() != Some(&**name)));
-    if tracing {
-        return Err(HostError::Error(TRACING_NAME.into()));
+    let refused = with_doc(h, item.doc, |_, st| {
+        st.doc.node(item.id).and_then(|n| {
+            let tracing = crate::cmd::is_trace_group(n);
+            let would_trace = !tracing
+                && name == crate::cmd::TRACE_NAME
+                && matches!(n.kind, crate::doc::NodeKind::Group { clip: false, .. })
+                && n.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, crate::doc::NodeKind::Image(_))));
+            if tracing && n.name.as_deref() != Some(&**name) {
+                Some(TRACING_NAME)
+            } else if would_trace {
+                Some(NOT_A_TRACING)
+            } else {
+                None
+            }
+        })
+    });
+    if let Some(msg) = refused {
+        return Err(HostError::Error(msg.into()));
     }
     set_props(h, a, |n| n.name.as_deref().unwrap_or("") == name, json!({"name": name}))
 }

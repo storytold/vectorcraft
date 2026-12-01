@@ -3266,7 +3266,8 @@ through `$`:
   `imageTrace.presets.save`. A tracing that was expanded, released, deleted, traced again by a command, or whose
   source image was deleted throws `Stale page item`. A script gets the source image from `sourceArt`, and `pageItems`,
   `placedItems` and `rasterItems` do not list it. Assigning a different `name` to a `PluginItem` throws
-  `The name of a tracing cannot be changed`. `areaCount`, `cornerAngle`, `livePaintOutput`,
+  `The name of a tracing cannot be changed`, and assigning `Image Trace` as the `name` of a group whose first object
+  is an image throws `Only Image Trace can make a tracing`. `areaCount`, `cornerAngle`, `livePaintOutput`,
   `maxStrokeWeight`, `minStrokeLength`, `outputToSwatches`, `pathFitting`, `preprocessBlur`, `resample` and
   `resampleResolution` throw an error that says they are not implemented. With a script running, `imageTrace.make`
   stops at the run's stop request and changes nothing.

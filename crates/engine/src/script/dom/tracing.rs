@@ -174,8 +174,16 @@ fn replaced(h: &Host, uid: u64, old: NodeId, new: NodeId) {
 }
 
 pub(super) fn remember_source(h: &Host, uid: u64, group: &Node) {
+    let mut first = true;
     if let Some(source) = group.children().and_then(|c| c.first()) {
-        h.dom.tracing.sources.borrow_mut().entry((uid, group.id.0)).or_insert(source.id);
+        let mut sources = h.dom.tracing.sources.borrow_mut();
+        first = !sources.contains_key(&(uid, group.id.0));
+        sources.entry((uid, group.id.0)).or_insert(source.id);
+    }
+    // Only a tracing saved without the record of the objects its trace made needs the snapshot,
+    // taken the first time this run sees it.
+    if !first || group.trace_made().is_some() {
+        return;
     }
     h.dom.tracing.descendants.borrow_mut().entry((uid, group.id.0)).or_insert_with(|| {
         let mut ids = HashSet::new();
@@ -309,14 +317,22 @@ fn retrace(h: &Host, item: Item, mut params: Map<String, Value>) -> Result<(), H
     }
     read_group(h, item, |_, group| {
         remember_source(h, item.doc.uid, group);
-        let descendants = h.dom.tracing.descendants.borrow();
-        let ids = descendants.get(&(item.doc.uid, item.id.0)).ok_or_else(stale)?;
         // The objects the trace made, as the tracing records them; a tracing saved without that
         // record is checked against the objects it held when this run first saw it.
         let made = group.trace_made();
+        let descendants = h.dom.tracing.descendants.borrow();
+        let ids = match made {
+            Some(_) => None,
+            None => Some(descendants.get(&(item.doc.uid, item.id.0)).ok_or_else(stale)?),
+        };
         let mut added = false;
         group.walk(&mut |n| {
-            added |= n.id != group.id && made.as_ref().map_or(!ids.contains(&n.id), |m| !m.contains(n.id));
+            added |= n.id != group.id
+                && match (&made, ids) {
+                    (Some(m), _) => !m.contains(n.id),
+                    (None, Some(ids)) => !ids.contains(&n.id),
+                    (None, None) => false,
+                };
         });
         if added {
             return Err(HostError::Error(ADDED_ARTWORK.into()));

@@ -966,7 +966,7 @@ pub(crate) use buildcmds::TracePresetChanges;
 
 /// Whether an object is an Image Trace object, the source image of one, or the seam fills group in
 /// one.
-pub(crate) use buildcmds::{is_seam_fills, is_trace_group, is_trace_source};
+pub(crate) use buildcmds::{TRACE_NAME, is_seam_fills, is_trace_group, is_trace_source};
 
 /// The shapes a group selected alone gives the Pathfinder panel.
 pub use pathops::shape_count;

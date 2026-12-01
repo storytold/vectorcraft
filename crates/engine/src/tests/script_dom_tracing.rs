@@ -1109,6 +1109,21 @@ fn trace_plugin_keeps_its_name() {
 }
 
 #[test]
+fn a_group_holding_an_image_cannot_take_the_tracing_name() {
+    let base = folder("rename-to-trace");
+    let (mut s, _) = session(&base, false);
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, m = ''; d.selection = [d.rasterItems[0]]; vc.run('object.group'); var g = d.pageItems[0];\
+         try { g.name = 'Image Trace'; } catch (e) { m = e.message; } vc.log(m); vc.log(g.typename); g.name = 'Logo'; vc.log(g.name);",
+    );
+    assert_eq!(out, [json!("Only Image Trace can make a tracing"), json!("GroupItem"), json!("Logo")]);
+    assert!(traces(&s).is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn retrace_keeps_the_tracing_opacity_and_blend_mode() {
     let base = folder("retrace-appearance");
     let (mut s, _) = session(&base, false);
