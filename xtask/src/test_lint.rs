@@ -283,7 +283,13 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let files: Vec<String> = repo.into_iter().filter(|p| is_scanned(p)).collect();
     if opts.all {
         let sources = read_all(root, &files)?;
-        let module_cfgs = module_cfgs(&files, &|p| read_small(root, p));
+        // Every `#[path]` declaration is another way in, so its `cfg` gates the file it loads.
+        let loaders: Vec<PathLoad> = sources.iter().flat_map(|(p, s)| path_loads(s, p)).collect();
+        let module_cfgs = module_gates_from(&files, &|p| read_small(root, p), &loaders)
+            .into_iter()
+            .filter(|(_, g)| !g.preds.is_empty())
+            .map(|(p, g)| (p, g.preds))
+            .collect();
         let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs };
         let hits: Vec<Hit> = sources.iter().flat_map(|(p, s)| lint_file(p, s, &ctx)).collect();
         print!("{}", report(&hits, sources.len()));
@@ -328,7 +334,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let loaders = base_path_loads(&present.iter().chain(&deleted).cloned().collect::<Vec<_>>(), &read_base);
     let below = unchanged_children(&files, &changed, &module_dirs, &loaders);
     let gated: Vec<String> = present.iter().chain(&below).cloned().collect();
-    let gates = module_gates(&gated, &|p| read_small(root, p));
+    // The head's `#[path]` declarations reachable from the changed files gate their targets too.
+    let head_loaders = base_path_loads(&present.iter().cloned().collect::<Vec<_>>(), &|p| read_small(root, p));
+    let gates = module_gates_from(&gated, &|p| read_small(root, p), &head_loaders);
     let base_gates = module_gates_from(&gated, &read_base, &loaders);
     // A changed or deleted file that loaded a child at the base may have stopped loading it, which
     // the head's gates do not show; the base comparison below still drops a test that was already
@@ -428,16 +436,21 @@ fn base_path_loads(paths: &[String], read: &dyn Fn(&str) -> Option<String>) -> V
 }
 
 /// The unchanged files whose tests a changed or deleted file can turn off: those under one of
-/// `module_dirs`, and those a `#[path]` declaration in `loaders` loaded at the base.
+/// `module_dirs`, those a `#[path]` declaration in `loaders` loaded at the base, and those in the
+/// directory of such a file, where its own `mod` declarations load their children.
 fn unchanged_children(
     files: &[String],
     changed: &BTreeMap<String, Option<BTreeSet<usize>>>,
     module_dirs: &[String],
     loaders: &[PathLoad],
 ) -> Vec<String> {
+    let load_dirs: Vec<String> = loaders.iter().filter_map(|l| l.path.rsplit_once('/').map(|(dir, _)| format!("{dir}/"))).collect();
     files
         .iter()
-        .filter(|p| !changed.contains_key(*p) && (module_dirs.iter().any(|d| p.starts_with(d.as_str())) || loaders.iter().any(|l| l.path == **p)))
+        .filter(|p| {
+            !changed.contains_key(*p)
+                && (module_dirs.iter().chain(&load_dirs).any(|d| p.starts_with(d.as_str())) || loaders.iter().any(|l| l.path == **p))
+        })
         .cloned()
         .collect()
 }
@@ -1618,6 +1631,10 @@ fn always_calls(s: &str, helpers: &[String], depth: usize) -> bool {
     } else if s.starts_with('(') && matching(s.as_bytes(), 0) == Some(s.len() - 1) {
         always_calls(&s[1..s.len() - 1], helpers, depth + 1)
     } else if let Some(at) = top_level_at(s, "||").first().copied().or_else(|| top_level_at(s, "&&").first().copied()) {
+        always_calls(&s[..at], helpers, depth + 1)
+    } else if let Some(&at) = top_level_at(s, "{").first() {
+        // An `if` or `match` always runs only its condition or scrutinee, the text before its
+        // first block; a call inside one arm may be skipped.
         always_calls(&s[..at], helpers, depth + 1)
     } else {
         calls_any(s, helpers)
@@ -3135,8 +3152,8 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
             let literal = raw.unwrap_or(&arg);
             let rs = match word {
                 // A suffix check alone may test a generated name; it counts when it selects files
-                // from a listing or the file's test code also reads a file.
-                b"ends_with" => literal == "\".rs\"" && (selects(m, at) || reads_files(file)),
+                // from a listing or the checked path is passed to a file read.
+                b"ends_with" => literal == "\".rs\"" && (selects(m, at) || reads_checked(file, at)),
                 // The last path literal in the argument names the file read: `root.join("src/lib.rs")`,
                 // `concat!(…, "/x.rs")`, but not `root.join("fixtures.rs").join("data.json")`.
                 b"read_to_string" => last_literal(&arg).is_some_and(|l| l.ends_with(".rs\"")),
@@ -3154,32 +3171,92 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
 }
 
 /// Whether the call at `at` sits in the closure of a `filter`, `filter_map`, `find`, `any`,
-/// `all`, `position` or `retain` call, which picks entries out of a listing.
+/// `all`, `position` or `retain` call on an iterator whose chain names a listing (`read_dir`, `files`,
+/// `listing`, `walk` and the like), which picks entries out of the listing.
 fn selects(m: &[u8], at: usize) -> bool {
     const PICKS: &[&[u8]] = &[b"filter", b"filter_map", b"find", b"find_map", b"any", b"all", b"position", b"retain"];
+    const LISTINGS: &[&str] = &["read_dir", "files", "listing", "walk", "walkdir", "glob", "entries", "paths", "sources"];
     m[..at].iter().enumerate().rev().filter(|&(_, &c)| c == b'(').find(|&(open, _)| matching(m, open).is_none_or(|close| close > at)).is_some_and(
         |(open, _)| {
             let head = m[..open].trim_ascii_end();
             let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
-            PICKS.contains(&&head[head.len() - name..])
+            if !PICKS.contains(&&head[head.len() - name..]) {
+                return false;
+            }
+            // The receiver chain: back from the pick to the start of its statement.
+            let start = head[..head.len() - name].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}' | b'=')).map_or(0, |p| p + 1);
+            let chain = String::from_utf8_lossy(&head[start..head.len() - name]);
+            chain.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| LISTINGS.iter().any(|l| w == *l || w.ends_with(&format!("_{l}"))))
         },
     )
 }
 
-/// Whether the test code of the file (the tests, and the test modules and helpers around them)
-/// reads a file or lists a directory: a helper elsewhere in it may read what a test selects.
-fn reads_files(file: &File) -> bool {
-    file.regions.iter().any(|&(from, to)| {
-        [&b"read_to_string"[..], b"read_to_end", b"read_dir", b"include_str", b"read", b"open"].iter().any(|w| {
-            words(&file.m, w, from, to).into_iter().any(|p| {
-                if *w == b"open" && !norm(&file.m[..p]).ends_with("File::") {
-                    return false;
+/// The reading calls whose argument names the file read.
+const READS: &[&[u8]] = &[b"read_to_string", b"read_to_end", b"read_dir", b"include_str", b"read", b"open"];
+
+/// The argument spans `(open, close)` of the reading calls in the test code of the file (the tests,
+/// and the test modules and helpers around them).
+fn read_calls(file: &File) -> Vec<(usize, usize)> {
+    let m = &file.m;
+    let mut out = vec![];
+    for &(from, to) in &file.regions {
+        for w in READS {
+            for p in words(m, w, from, to) {
+                if *w == b"open" && !norm(&m[..p]).ends_with("File::") {
+                    continue;
                 }
-                let next = skip_ws(&file.m, p + w.len());
-                let next = if file.m.get(next) == Some(&b'!') { skip_ws(&file.m, next + 1) } else { next };
-                file.m.get(next) == Some(&b'(')
+                let next = skip_ws(m, p + w.len());
+                let next = if m.get(next) == Some(&b'!') { skip_ws(m, next + 1) } else { next };
+                if m.get(next) == Some(&b'(')
+                    && let Some(close) = matching(m, next)
+                {
+                    out.push((next, close));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the path checked by the `.ends_with` at `at` is read: its receiver, a plain name, is an
+/// argument of a reading call, or of a call to a function in the file whose body reads a file.
+fn reads_checked(file: &File, at: usize) -> bool {
+    let m = &file.m;
+    let before = m[..at].trim_ascii_end();
+    let Some(dot) = before.strip_suffix(b".") else { return false };
+    let dot = dot.trim_ascii_end();
+    let len = dot.iter().rev().take_while(|&&c| is_ident(c)).count();
+    let recv = &dot[dot.len() - len..];
+    // A call, an index or a field chain is not a plain name: its value cannot be followed.
+    if len == 0 || recv[0].is_ascii_digit() || dot[..dot.len() - len].trim_ascii_end().ends_with(b".") {
+        return false;
+    }
+    let reads = read_calls(file);
+    let passes = |open: usize, close: usize| !words(m, recv, open + 1, close).is_empty();
+    // A stream method such as `reader.read_to_end(…)` takes a buffer, not the path: it counts when
+    // it reads in the same test as the check.
+    let region = file.regions.iter().find(|&&(from, to)| from <= at && at < to);
+    let streams =
+        |open: usize| m[..open].trim_ascii_end().iter().rev().skip_while(|&&c| is_ident(c)).find(|c| !c.is_ascii_whitespace()) == Some(&b'.');
+    if reads.iter().any(|&(open, close)| passes(open, close) || streams(open) && region.is_some_and(|&(from, to)| from <= open && open < to)) {
+        return true;
+    }
+    // Functions whose body holds a reading call, called with the checked name.
+    words(m, b"fn", 0, m.len()).into_iter().any(|f| {
+        let name_at = skip_ws(m, f + 2);
+        let name_len = m[name_at..].iter().take_while(|&&c| is_ident(c)).count();
+        let Some(body) = m[name_at..].iter().position(|&c| c == b'{' || c == b';').map(|p| name_at + p).filter(|&b| m[b] == b'{') else {
+            return false;
+        };
+        let Some(end) = matching(m, body) else { return false };
+        name_len > 0
+            && reads.iter().any(|&(open, _)| open > body && open < end)
+            && file.regions.iter().any(|&(from, to)| {
+                words(m, &m[name_at..name_at + name_len], from, to).into_iter().any(|c| {
+                    let open = skip_ws(m, c + name_len);
+                    c != name_at && m.get(open) == Some(&b'(') && matching(m, open).is_some_and(|close| passes(open, close))
+                })
             })
-        })
     })
 }
 
@@ -3674,7 +3751,7 @@ fn path_loads(src: &str, parent: &str) -> Vec<PathLoad> {
             }
             let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
             let rel = path_attr(&m, src.as_bytes(), item, at)?;
-            let chain = inline_mods(&m, at);
+            let chain = inline_mods(&m, src.as_bytes(), at);
             Some(PathLoad { path: module_path(parent, &chain, &rel), parent: parent.to_owned(), chain })
         })
         .collect()
@@ -3707,7 +3784,7 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded) -> Option<(Vec<String>,
     for at in words(&m, b"mod", 0, m.len()) {
         let start = skip_ws(&m, at + 3);
         let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
-        if end == start || m.get(skip_ws(&m, end)) != Some(&b';') || inline_mods(&m, at) != want.chain {
+        if end == start || m.get(skip_ws(&m, end)) != Some(&b';') || inline_mods(&m, src.as_bytes(), at) != want.chain {
             continue;
         }
         let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
@@ -3771,8 +3848,10 @@ fn join_path(base: &str, rel: &str) -> String {
 }
 
 /// The names of the inline `mod <name> { … }` blocks around `at` in the masked text `m`, outermost
-/// first. A `mod x;` inside them loads a file under their directory instead of a sibling file.
-fn inline_mods(m: &[u8], at: usize) -> Vec<String> {
+/// first. A `mod x;` inside them loads a file under their directory instead of a sibling file. An
+/// inline module with a `#[path = "dir"]` attribute gives `dir`, the directory it sets, in place of
+/// its name.
+fn inline_mods(m: &[u8], src: &[u8], at: usize) -> Vec<String> {
     m[..at]
         .iter()
         .enumerate()
@@ -3781,8 +3860,12 @@ fn inline_mods(m: &[u8], at: usize) -> Vec<String> {
             let head = m[..open].trim_ascii_end();
             let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
             let before = head[..head.len() - name].trim_ascii_end();
-            (name > 0 && before.ends_with(b"mod") && !before[..before.len() - 3].last().copied().is_some_and(is_ident))
-                .then(|| String::from_utf8_lossy(&head[head.len() - name..]).into_owned())
+            if name == 0 || !before.ends_with(b"mod") || before[..before.len() - 3].last().copied().is_some_and(is_ident) {
+                return None;
+            }
+            let kw = before.len() - 3;
+            let item = m[..kw].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+            Some(path_attr(m, src, item, kw).unwrap_or_else(|| String::from_utf8_lossy(&head[head.len() - name..]).into_owned()))
         })
         .collect()
 }
@@ -4155,6 +4238,8 @@ mod tests {
         assert_eq!(census_in(outer, &ctx()), [], "a helper on the left of an outer || always runs");
         let guarded = "#[test]\nfn t() {\n    assert!((ready && verify_entry()) || COLORS.iter().all(|c| c.is_some()));\n}\n";
         assert_eq!(census_in(guarded, &ctx()), [(2, "census")], "a helper behind an && on the left is skipped when ready is false");
+        let arm = "#[test]\nfn t() {\n    assert!((if ready { verify_entry() } else { false }) || COLORS.iter().all(|c| c.is_some()));\n}\n";
+        assert_eq!(census_in(arm, &ctx()), [(2, "census")], "a helper in one arm of an if on the left is skipped when ready is false");
         let in_message = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(c.is_some(), \"{:?}\", verify_entry(c));\n    }\n}\n";
         assert_eq!(census_in(in_message, &ctx()), [(2, "census")], "a helper in a failure message runs only after a failure");
         let first = "#[test]\nfn t() {\n    assert!(COLORS.iter().all(|c| verify_entry(c) || c.is_some()));\n}\n";
@@ -5237,6 +5322,10 @@ mod tests {
         assert_eq!(hits(data), []);
         let name = "#[test]\nfn t() {\n    assert!(generated_name().ends_with(\".rs\"));\n}\n";
         assert_eq!(only("reads-source", name), [], "a suffix check on a generated name");
+        let other_read = "#[test]\nfn t() {\n    assert!(generated_name().ends_with(\".rs\"));\n}\n#[test]\nfn u() {\n    assert!(fs::read_to_string(\"data.json\").unwrap().contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", other_read), [], "another test reads a file the suffix check did not name");
+        let names = "#[test]\nfn t() {\n    assert!(generated_names().iter().all(|name| name.ends_with(\".rs\")));\n}\n";
+        assert_eq!(only("reads-source", names), [], "a suffix predicate over generated names");
         let read = "#[test]\nfn t() {\n    let p = newest();\n    assert!(p.ends_with(\".rs\"));\n    assert!(fs::read_to_string(p).unwrap().contains(\"x\"));\n}\n";
         assert_eq!(only("reads-source", read), [(4, "reads-source")], "the test reads the file");
         let helper = "#[cfg(test)]\nmod tests {\n    fn load(p: &Path) -> String {\n        if p.ends_with(\".rs\") {\n            return fs::read_to_string(p).unwrap();\n        }\n        String::new()\n    }\n    #[test]\n    fn t() {\n        assert_eq!(load(newest()), \"x\");\n    }\n}\n";
@@ -5955,6 +6044,40 @@ mod tests {
         let changed = [(parent.to_owned(), None)].into_iter().collect();
         assert_eq!(unchanged_children(&files, &changed, &[], &loaders), files);
         assert_eq!(*reads.borrow(), [parent, child, grandchild], "a cycle does not read a target again");
+    }
+
+    /// A file that a `#[path]` target loads with a plain `mod` is selected with the target.
+    #[test]
+    fn base_path_loaders_select_plain_children_of_targets() {
+        let parent = "crates/x/src/platform.rs";
+        let loaders = path_loads("#[path = \"backend/mod.rs\"]\nmod backend;\n", parent);
+        let files = vec!["crates/x/src/backend/mod.rs".to_owned(), "crates/x/src/backend/child.rs".to_owned()];
+        let changed = [(parent.to_owned(), None)].into_iter().collect();
+        assert_eq!(unchanged_children(&files, &changed, &[], &loaders), files);
+    }
+
+    /// A `#[path]` on an enclosing inline module sets the directory of the declarations inside it.
+    #[test]
+    fn inline_path_overrides_set_the_directory() {
+        let loads = path_loads("#[path = \".\"]\nmod wrapper {\n    #[path = \"child.rs\"]\n    mod inner;\n}\n", "crates/x/src/lib.rs");
+        assert_eq!(loads.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["crates/x/src/child.rs"]);
+    }
+
+    /// A `cfg` on the head's `#[path]` declaration gates the file it loads, unless another route runs.
+    #[test]
+    fn head_path_loaders_gate_their_targets() {
+        let parent = "crates/x/src/platform.rs";
+        let child = "crates/x/src/backend_tests.rs";
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        for (extra, off) in [("", true), ("#[path = \"backend_tests.rs\"]\nmod also;\n", false)] {
+            let lib = format!("mod platform;\n{extra}");
+            let files = [("crates/x/src/lib.rs", lib.as_str()), (parent, "#[cfg(windows)]\n#[path = \"backend_tests.rs\"]\nmod tests;\n")];
+            let read = |p: &str| files.iter().find(|(f, _)| *f == p).map(|(_, s)| (*s).to_owned());
+            let loaders = base_path_loads(&["crates/x/src/lib.rs".to_owned(), parent.to_owned()], &read);
+            let gates = module_gates_from(&[child.to_owned()], &read, &loaders);
+            let ctx = Ctx { module_cfgs: gates.into_iter().map(|(p, g)| (p, g.preds)).collect(), ..ctx() };
+            assert_eq!(hits_in(child, test, &ctx).iter().any(|h| h.1 == "never-run"), off, "{extra}");
+        }
     }
 
     #[test]
