@@ -200,7 +200,7 @@ pub(super) fn control(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
         .id(id)
         .show_at(ui, space.view.rect);
     let mut removed = false;
-    for event in shown.output.events.iter() {
+    for event in shown.events.iter() {
         match event {
             // Leaving this view ends its drag at the last value. Escape still rolls it back.
             EditEvent::Cancel { reason: CancelReason::Removed, .. } => removed = true,
