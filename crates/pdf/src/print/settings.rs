@@ -357,6 +357,10 @@ pub struct PrintSettings {
     pub range: String,
     /// Leave out artboards with no art that prints.
     pub skip_blank: bool,
+    /// Send the job to a printer whose driver reads PostScript as RAW PostScript, so the named
+    /// inks (a `CutContour` spot colour) reach the RIP by name. Off: the job goes through the
+    /// driver as a PDF. Only used when the printer's driver is a PostScript driver.
+    pub send_as_postscript: bool,
     pub media: Media,
     /// Custom paper size (pt), each side from [`MIN_PAPER_SIDE`] to [`MAX_PAPER_SIDE`].
     pub width: f64,
@@ -415,6 +419,7 @@ impl Default for PrintSettings {
             artboards: PrintArtboards::All,
             range: String::new(),
             skip_blank: false,
+            send_as_postscript: false,
             media: Media::Letter,
             width: 612.0,
             height: 792.0,
