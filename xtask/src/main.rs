@@ -23,6 +23,7 @@ mod ui_commands;
 mod version;
 mod web_fonts;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -49,6 +50,10 @@ commands:
   ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, pdf-deps, assets, brands, cursors (warnings only), test-lint, ui-commands --check, layers, wasm (stops at first failure)
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci (xtask/src/shards.rs): a test shard runs
                   the tests and doctests of its crates, the last shard the other steps
+  ci ui-archive   build the Linux UI Nextest archive for the two hosted UI shards
+  ci ui-shard     run one of the hosted UI shards from the shared archive
+  ci ui-after-archive
+                  run the UI doctests and localisation report on the archive builder
   ci warm         build what every shard builds, without running it (fills the gate's cache); with
                   GATE_SHARD of GATE_SHARDS set, only what that shard builds; with
                   CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for each build to that file
@@ -91,6 +96,9 @@ fn main() -> ExitCode {
         Some("test") => cmd_test().and_then(|()| cmd_doctests()),
         Some("ci") if rest.first() == Some(&"shard") => cmd_ci_shard(),
         Some("ci") if rest.first() == Some(&"warm") => cmd_ci_warm(),
+        Some("ci") if rest.first() == Some(&"ui-archive") => cmd_ci_ui_archive(),
+        Some("ci") if rest.first() == Some(&"ui-shard") => cmd_ci_ui_shard(),
+        Some("ci") if rest.first() == Some(&"ui-after-archive") => cmd_ci_ui_after_archive(),
         Some("ci") => cmd_ci(),
         Some("shards") => shards::run().map(drop),
         Some("corpus") => cmd_corpus_args(&rest),
@@ -285,34 +293,8 @@ const TARGETS: [&str; 3] = ["--lib", "--bins", "--tests"];
 /// Every run finishes before the first error is returned.
 fn test_packages(select: &[String], shown: &str, part: Option<shards::Part>) -> Result<(), String> {
     if let Some(part) = part {
-        if !has_nextest() {
-            return Err(format!("cargo nextest run {shown}: a shard that runs part of a crate's tests needs cargo-nextest"));
-        }
-        let mut c = cargo();
-        c.args(["nextest", "list", "--color", "never", "--message-format", "json"]).args(select).args(TARGETS);
-        let out = c.stderr(Stdio::inherit()).output().map_err(|e| format!("cargo nextest list {shown}: failed to spawn: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("cargo nextest list {shown}: exited with {}", out.status));
-        }
-        let missing = part.missing_pins(&String::from_utf8_lossy(&out.stdout)).map_err(|e| format!("cargo nextest list {shown}: {e}"))?;
-        if !missing.is_empty() {
-            return Err(format!(
-                "cargo nextest list {shown}: no test has the full name of pinned test(s) {} (update `pinned` in xtask/src/shards.rs)",
-                missing.join(", ")
-            ));
-        }
-        let command = |args: Vec<String>| {
-            let mut c = cargo();
-            c.args(["nextest", "run"]).args(select).args(TARGETS).args(&args);
-            let quoted = args.iter().map(|a| if a.contains(' ') { format!("'{a}'") } else { a.clone() }).collect::<Vec<_>>().join(" ");
-            (c, format!("cargo nextest run {shown} --lib --bins --tests {quoted}"))
-        };
-        let mut result = Ok(());
-        for args in part.runs() {
-            let (c, what) = command(args);
-            result = result.and(run(c, &what));
-        }
-        return result;
+        let source = select.iter().map(OsString::from).chain(TARGETS.map(Into::into)).collect::<Vec<_>>();
+        return test_part(&source, &format!("{shown} --lib --bins --tests"), part);
     }
     let mut c = cargo();
     if has_nextest() {
@@ -323,6 +305,38 @@ fn test_packages(select: &[String], shown: &str, part: Option<shards::Part>) -> 
         c.arg("test").args(select).args(TARGETS);
         run(c, &format!("cargo test {shown} --lib --bins --tests"))
     }
+}
+
+/// Run the same counted and pinned batches from either a Cargo build or extracted binaries.
+fn test_part(source: &[OsString], shown: &str, part: shards::Part) -> Result<(), String> {
+    if !has_nextest() {
+        return Err(format!("cargo nextest run {shown}: a shard that runs part of a crate's tests needs cargo-nextest"));
+    }
+    let mut c = cargo();
+    c.args(["nextest", "list", "--color", "never", "--message-format", "json"]).args(source);
+    let out = c.stderr(Stdio::inherit()).output().map_err(|e| format!("cargo nextest list {shown}: failed to spawn: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cargo nextest list {shown}: exited with {}", out.status));
+    }
+    let missing = part.missing_pins(&String::from_utf8_lossy(&out.stdout)).map_err(|e| format!("cargo nextest list {shown}: {e}"))?;
+    if !missing.is_empty() {
+        return Err(format!(
+            "cargo nextest list {shown}: no test has the full name of pinned test(s) {} (update `pinned` in xtask/src/shards.rs)",
+            missing.join(", ")
+        ));
+    }
+    let command = |args: Vec<String>| {
+        let mut c = cargo();
+        c.args(["nextest", "run"]).args(source).args(&args);
+        let quoted = args.iter().map(|a| if a.contains(' ') { format!("'{a}'") } else { a.clone() }).collect::<Vec<_>>().join(" ");
+        (c, format!("cargo nextest run {shown} {quoted}"))
+    };
+    let mut result = Ok(());
+    for args in part.runs() {
+        let (c, what) = command(args);
+        result = result.and(run(c, &what));
+    }
+    result
 }
 
 /// The doctests, which nextest doesn't run.
@@ -360,11 +374,7 @@ fn cmd_ci() -> Result<(), String> {
 /// share of the tests, and only part 1 the doctests and the report. The checks shard runs every
 /// other `ci` step and the shard checks.
 fn cmd_ci_shard() -> Result<(), String> {
-    let number = |key: &str| -> Result<usize, String> {
-        let value = std::env::var(key).map_err(|_| format!("ci shard: {key} is not set (the gate workflow sets it)"))?;
-        value.trim().parse().map_err(|_| format!("ci shard: {key} is `{value}`, not a number"))
-    };
-    let (shard, count) = (number("GATE_SHARD")?, number("GATE_SHARDS")?);
+    let (shard, count) = shard_numbers()?;
     if count != shards::GROUPS.len() {
         return Err(format!(
             "ci shard: GATE_SHARDS is {count}, and xtask/src/shards.rs has {} shards (test-shards in .github/workflows/ci.yml)",
@@ -402,6 +412,73 @@ fn cmd_ci_shard() -> Result<(), String> {
         }
     }
     run_steps(&steps)
+}
+
+fn shard_numbers() -> Result<(usize, usize), String> {
+    let number = |key: &str| -> Result<usize, String> {
+        let value = std::env::var(key).map_err(|_| format!("ci shard: {key} is not set (the gate workflow sets it)"))?;
+        value.trim().parse().map_err(|_| format!("ci shard: {key} is `{value}`, not a number"))
+    };
+    Ok((number("GATE_SHARD")?, number("GATE_SHARDS")?))
+}
+
+fn archive_file() -> Result<OsString, String> {
+    std::env::var_os("NEXTEST_ARCHIVE_FILE").filter(|path| !path.is_empty()).ok_or_else(|| "NEXTEST_ARCHIVE_FILE is not set by the gate".into())
+}
+
+/// The UI split's crates, resolved the same way as the other CI shards.
+fn ui_shard_crates() -> Result<Vec<shards::Member>, String> {
+    let members = shards::members(&metadata()?)?;
+    match shards::assign(shards::GROUPS, &members)?.into_iter().next() {
+        Some(shards::Shard::Tests(crates, Some(part))) if part.split == &shards::UI_EGUI && part.is_first() => Ok(crates),
+        _ => Err("the first CI shard must be the first part of the UI split".into()),
+    }
+}
+
+/// Build the shared archive once, with the same package, feature and target selection as the UI shards.
+fn cmd_ci_ui_archive() -> Result<(), String> {
+    let archive = archive_file()?;
+    let crates = ui_shard_crates()?;
+    let mut c = cargo();
+    c.args(["nextest", "archive", "--locked", "--archive-file"]).arg(&archive).args(shards::select(&crates)).args(TARGETS);
+    run(c, &format!("cargo nextest archive --locked ({})", shards::names(&crates)))
+}
+
+/// Run the separate doctests and visible localisation report once on the archive producer.
+fn cmd_ci_ui_after_archive() -> Result<(), String> {
+    let crates = ui_shard_crates()?;
+    doctest_packages(&crates)?;
+    i18n_report_packages(&shards::select(&crates), &shards::names(&crates))
+}
+
+/// Run the usual UI partition against the archive without compiling any of its test executables.
+fn cmd_ci_ui_shard() -> Result<(), String> {
+    let split = &shards::UI_EGUI;
+    let (index, count) = shard_numbers()?;
+    if count != split.parts() || !(1..=count).contains(&index) {
+        return Err(format!("ci ui-shard: expected one of {} UI partitions, got {index}/{count}", split.parts()));
+    }
+    let archive = archive_file()?;
+    let extract = std::env::var_os("RUNNER_TEMP").map(PathBuf::from).ok_or("RUNNER_TEMP is not set by the gate")?.join("vectorcraft-ui-nextest");
+    std::fs::create_dir_all(&extract).map_err(|e| format!("create {}: {e}", extract.display()))?;
+
+    // Extract once, then use that same unpacked build for pin validation and both test runs.
+    let mut c = cargo();
+    c.args(["nextest", "run", "--archive-file"]).arg(&archive).arg("--workspace-remap").arg(root()).arg("--extract-to").arg(&extract);
+    c.args(["--extract-overwrite", "-E", "none()", "--no-tests=pass"]);
+    run(c, "extract the shared UI Nextest archive")?;
+
+    let target = extract.join("target");
+    let mut args = Vec::new();
+    for (flag, path) in [
+        ("--cargo-metadata", target.join("nextest/cargo-metadata.json")),
+        ("--binaries-metadata", target.join("nextest/binaries-metadata.json")),
+        ("--target-dir-remap", target),
+        ("--workspace-remap", root()),
+    ] {
+        args.extend([flag.into(), path.into_os_string()]);
+    }
+    test_part(&args, "from the shared UI archive", shards::Part { split, index })
 }
 
 /// `cargo xtask ci warm`: for each test shard, builds its crates' library, binary and integration

@@ -22,15 +22,16 @@ concurrency:
 
 jobs:
   gate:
+    if: github.event_name != 'pull_request'
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       # Same craft-fonts commit as release.yml.
-      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      craft-fonts-ref: &gate-fonts b076417b5880bd4154bd22f00695b1d28c6bea83
       # A cold `cache warm` leg (the nightly run, or any run after a toolchain or lockfile change)
       # took 90 minutes to reach its last three steps on 2026-11-27 and was canceled there; with
       # those steps and the save it needs about two hours.
-      timeout-minutes: 150
+      timeout-minutes: &gate-timeout 150
       # The gate's test binaries carry no debug info and no symbols (CARGO_PROFILE_TEST_DEBUG=0,
       # CARGO_PROFILE_TEST_STRIP=symbols), as photocraft's do: linking ~100 test binaries with line
       # tables ran the hosted runner out of resources, and it stopped mid-link with "received a
@@ -39,7 +40,7 @@ jobs:
       dev-strip: true
       # The workspace crates also build without line tables. A panic still names its file and line.
       dev-debug: "0"
-      # Six legs instead of one: shards 1 and 2 each build vectorcraft-ui-egui's tests and run
+      # On main and manual/nightly runs, shards 1 and 2 each build vectorcraft-ui-egui's tests and run
       # half of them, shards 3 to 5 each build and run the tests of their own crates, and shard 6
       # runs the other `cargo xtask ci` steps (xtask/src/shards.rs). `gate (<os>)` passes only
       # when all six did. On pushes to main, a `cache warm` leg builds what every shard builds and
@@ -57,10 +58,116 @@ jobs:
       # nothing and builds everything from source.
       cache-workspace-crates: true
       cold-build: ${{ github.event_name == 'schedule' }}
-      packages: >-
+      packages: &gate-packages >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev
+
+  # The shared gate owns the UI archive, uploads it once and gives the same build
+  # to both existing partitions. The archive jobs and other tests share the PR merge revision.
+  ui-tests:
+    if: github.event_name == 'pull_request'
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      craft-fonts-ref: *gate-fonts
+      timeout-minutes: *gate-timeout
+      dev-strip: true
+      dev-debug: "0"
+      packages: *gate-packages
+      cache-workspace-crates: true
+      targets: &gate-targets wasm32-unknown-unknown
+      tools: &gate-tools cargo-nextest@0.9.150
+      test-shards: 2
+      archive-command: cargo xtask ci ui-archive
+      after-archive-command: cargo xtask ci ui-after-archive
+      shard-command: cargo xtask ci ui-shard
+
+  # These are the other four existing xtask shards. Keep their normal shared setup and
+  # cache restore and let them start while the shared workflow builds the UI archive.
+  other-tests:
+    if: github.event_name == 'pull_request'
+    name: gate / test ${{ matrix.shard }}/6 (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: *gate-timeout
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [3, 4, 5, 6]
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+      GATE_SHARD: ${{ matrix.shard }}
+      GATE_SHARDS: 6
+    steps: &pr-shard-steps
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          craft-fonts-ref: *gate-fonts
+          packages: *gate-packages
+          dev-strip: true
+          dev-debug: "0"
+          targets: *gate-targets
+          tools: *gate-tools
+          cache-job: gate
+          cache-workspace-crates: true
+          cache-save: false
+          writes: false
+      - name: Gate
+        uses: storytold/craft-common-actions/actions/gate-run@main
+        with:
+          command: cargo xtask ci shard
+      - name: Lockfile unchanged
+        run: git diff --exit-code -- Cargo.lock
+
+  # Opt-in comparison. Both legacy UI partitions run on the same PR merge commit as
+  # the archive path, with the same toolchain, cache restore, selectors and report.
+  # These timings do not contribute to the gate result.
+  ui-legacy-benchmark:
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.body, '<!-- benchmark-ui-archive -->')
+    name: Legacy UI benchmark ${{ matrix.shard }}/2 (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: *gate-timeout
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CARGO_NET_RETRY: 10
+      RUST_BACKTRACE: 1
+      GATE_SHARD: ${{ matrix.shard }}
+      GATE_SHARDS: 6
+    steps: *pr-shard-steps
+
+  # The existing gate context still depends on every test shard, the UI build and the checks
+  # that run beside the UI build. Non-PR runs already get the context from the shared gate.
+  pr-result:
+    needs: [ui-tests, other-tests]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    name: ${{ github.event_name == 'pull_request' && 'gate / gate (ubuntu-24.04)' || 'Pull request result' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - name: All test shards and the UI build passed
+        env:
+          UI_RESULT: ${{ needs.ui-tests.result }}
+          OTHER_RESULT: ${{ needs.other-tests.result }}
+        run: |
+          test "$UI_RESULT" = success && test "$OTHER_RESULT" = success
 
   # The nightly cold run never restores the rolling crates entry, so the old entry is only overlap
   # while the cold run saves its own: two entries of about 4.6 GB, which with the others go over the
