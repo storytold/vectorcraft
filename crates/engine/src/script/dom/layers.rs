@@ -41,9 +41,9 @@ use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, host_ref, host_ref_
 
 use super::{
     Answer, Described, Doc, Item, MAX_LISTED, MAX_TEXT_BYTES, NOT_FOUND, ON_LOCKED_ARTBOARD, Placement, STALE_DOCUMENT, STALE_ITEM, active_artboard,
-    arg, boolean, class_text, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, id_parts, item_of,
-    item_ref, later, method, named, named_text, node_of, num, number, on_doc, on_doc_layer, page_items, placement_of, probing, property,
-    reported_opacity, returns, text, typed, typename, whole, with_doc,
+    arg, boolean, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, id_parts, item_of, item_ref,
+    later, method, named, named_text, node_of, num, number, on_doc, on_doc_layer, page_items, placement_of, probing, property, reported_opacity,
+    returns, text, typed, typename, whole, with_doc,
 };
 use crate::script::{Host, Link};
 use crate::{DocState, Document, NodeId, NodeKind};
@@ -308,6 +308,24 @@ fn layer_has_selected(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Bool(with_doc(h, doc, |_, st| st.selection.objects.iter().any(|o| st.doc.ancestry(*o).is_some_and(|a| a.contains(&id))))))
 }
 
+/// Collects visible, unlocked art through non-template sublayers, bottom first, and counts every
+/// child visited, including skipped children.
+fn collect_editable_art(n: &crate::doc::Node, out: &mut Vec<NodeId>) -> u64 {
+    let mut count = 0;
+    for child in n.children().into_iter().flatten() {
+        count += 1;
+        if child.is_ruler_guide() || !child.visible || child.locked || child.is_template() {
+            continue;
+        }
+        if child.is_layer() {
+            count += collect_editable_art(child, out);
+        } else {
+            out.push(child.id);
+        }
+    }
+    count
+}
+
 /// `hasSelectedArtwork = false` deselects the layer's art with `select.toggle`; `true` adds its
 /// visible, unlocked art with `select.add`. The rest of the selection, ruler guides included, stays,
 /// and no command runs when there is nothing to deselect or add.
@@ -317,11 +335,16 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
     let (ids, over) = with_doc(h, doc, |_, st| {
         let inside = |o: &NodeId| st.doc.ancestry(*o).is_some_and(|a| a.contains(&id));
         let selected = &st.selection.objects;
+        h.charge_call(selected.len() as u64)?;
         if !on {
-            return (selected.iter().copied().filter(inside).collect::<Vec<_>>(), false);
+            return Ok::<_, HostError>((selected.iter().copied().filter(inside).collect::<Vec<_>>(), false));
         }
         let locks = st.doc.locked_artboards();
-        let art = st.doc.node(id).map(|n| n.layer_art(true)).unwrap_or_default();
+        let mut art = Vec::new();
+        let count = st.doc.node(id).map_or(0, |n| collect_editable_art(n, &mut art));
+        // The walk is charged by every node it looks at, hidden and locked ones included, whether
+        // or not anything is added.
+        h.charge_call(count)?;
         let mut have: std::collections::HashSet<NodeId> = selected.iter().copied().collect();
         let mut ids = Vec::new();
         for o in art {
@@ -330,13 +353,13 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
             }
             // Only art that would be added counts toward the limit.
             if selected.len() + ids.len() >= MAX_LISTED {
-                return (ids, true);
+                return Ok((ids, true));
             }
             have.insert(o);
             ids.push(o);
         }
-        (ids, false)
-    });
+        Ok((ids, false))
+    })?;
     if over {
         return Err(HostError::Range(format!("a selection takes at most {MAX_LISTED} objects")));
     }
@@ -672,6 +695,8 @@ fn art_list(h: &Host, st: &DocState, kind: Kind, container: Option<NodeId>) -> R
             return Ok(ids);
         }
     }
+    #[cfg(test)]
+    super::ART_SCANS.with(|c| c.set(c.get() + 1));
     let ids: Vec<NodeId> = match container {
         None => {
             let all = page_items(h, st)?;
@@ -1286,6 +1311,24 @@ fn boards_typename(h: &Host, a: &[Data]) -> Answer {
     Ok(text("Artboards"))
 }
 
+/// `toString()` of a collection: `[Class]`, after the same checks of the collection as `typename`.
+fn layers_to_string(h: &Host, a: &[Data]) -> Answer {
+    layers_scope(h, arg(a, 0))?;
+    Ok(text("[Layers]"))
+}
+fn groups_to_string(h: &Host, a: &[Data]) -> Answer {
+    art_scope(h, arg(a, 0), Kind::Group.class())?;
+    Ok(text("[GroupItems]"))
+}
+fn compounds_to_string(h: &Host, a: &[Data]) -> Answer {
+    art_scope(h, arg(a, 0), Kind::Compound.class())?;
+    Ok(text("[CompoundPathItems]"))
+}
+fn boards_to_string(h: &Host, a: &[Data]) -> Answer {
+    boards_doc(h, a)?;
+    Ok(text("[Artboards]"))
+}
+
 /// An artboard index argument: a whole number below `len` (`len + 1` with `insert`).
 fn board_index_arg(d: &Data, len: usize, what: &str) -> Result<usize> {
     let n = number(d, what)?;
@@ -1366,12 +1409,13 @@ fn boards_add(h: &Host, a: &[Data]) -> Answer {
     add_board(h, a, None)
 }
 
-/// `artboards.insert(artboardRect, index)`: a new artboard at `index`.
+/// `artboards.insert(artboardRect, index)`: a new artboard at `index`. → nothing.
 fn boards_insert(h: &Host, a: &[Data]) -> Answer {
     if matches!(arg(a, 2), Data::Undefined) {
         return Err(HostError::Type("insert needs an index".into()));
     }
-    add_board(h, a, Some(arg(a, 2)))
+    add_board(h, a, Some(arg(a, 2)))?;
+    Ok(Data::Undefined)
 }
 
 fn boards_remove(h: &Host, a: &[Data]) -> Answer {
@@ -1407,6 +1451,14 @@ fn boards_set_active(h: &Host, a: &[Data]) -> Answer {
             *generation = reverts;
         } else {
             chosen.push((doc.uid, reverts));
+        }
+    }
+    // A document made during the run has no index from the start of the run, so the first choice
+    // records one; an artboard inserted before it later still puts it in the report.
+    if !h.dom.boards_at_start.iter().any(|(uid, _)| *uid == doc.uid) {
+        let mut made = h.dom.boards_chosen_in_new.borrow_mut();
+        if !made.iter().any(|(uid, _)| *uid == doc.uid) {
+            made.push((doc.uid, i));
         }
     }
     if i != now {
@@ -1480,11 +1532,11 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("typename", get(l, layers_typename), typed("string")),
                 ("length", get(l, layers_length), typed("number")),
                 ("parent", get(l, layers_parent), typed("*")),
-                ("index", method(l, layers_index), returns("number", &[("itemKey", "Layer")])),
+                ("index", method(l, layers_index), returns("Layer", &[("itemKey", "*")])),
                 ("getByName", method(l, layers_by_name), returns("Layer", &[("name", "string")])),
                 ("add", method(l, layers_add), returns("Layer", &[])),
                 ("removeAll", method(l, layers_remove_all), returns("undefined", &[])),
-                ("toString", class_text("Layers"), returns("string", &[])),
+                ("toString", method(l, layers_to_string), returns("string", &[])),
             ]),
             Some(super::function(l, layers_at)),
         ),
@@ -1496,11 +1548,11 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                     ("typename", get(l, groups_typename), typed("string")),
                     ("length", get(l, groups_length), typed("number")),
                     ("parent", get(l, groups_parent), typed("*")),
-                    ("index", method(l, groups_index), returns("number", &[("itemKey", "GroupItem")])),
+                    ("index", method(l, groups_index), returns("GroupItem", &[("itemKey", "*")])),
                     ("getByName", method(l, groups_by_name), returns("GroupItem", &[("name", "string")])),
                     ("add", method(l, groups_add), returns("GroupItem", &[])),
                     ("removeAll", method(l, groups_remove_all), returns("undefined", &[])),
-                    ("toString", class_text("GroupItems"), returns("string", &[])),
+                    ("toString", method(l, groups_to_string), returns("string", &[])),
                 ]);
                 m.push(later(l, "GroupItems", "createFromFile"));
                 m
@@ -1514,11 +1566,11 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("typename", get(l, compounds_typename), typed("string")),
                 ("length", get(l, compounds_length), typed("number")),
                 ("parent", get(l, compounds_parent), typed("*")),
-                ("index", method(l, compounds_index), returns("number", &[("itemKey", "CompoundPathItem")])),
+                ("index", method(l, compounds_index), returns("CompoundPathItem", &[("itemKey", "*")])),
                 ("getByName", method(l, compounds_by_name), returns("CompoundPathItem", &[("name", "string")])),
                 ("add", method(l, compounds_add), returns("CompoundPathItem", &[])),
                 ("removeAll", method(l, compounds_remove_all), returns("undefined", &[])),
-                ("toString", class_text("CompoundPathItems"), returns("string", &[])),
+                ("toString", method(l, compounds_to_string), returns("string", &[])),
             ]),
             Some(super::function(l, compounds_at)),
         ),
@@ -1547,14 +1599,14 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("typename", get(l, boards_typename), typed("string")),
                 ("length", get(l, boards_length), typed("number")),
                 ("parent", get(l, boards_parent), typed("Document")),
-                ("index", method(l, boards_index), returns("number", &[("itemKey", "Artboard")])),
+                ("index", method(l, boards_index), returns("Artboard", &[("itemKey", "*")])),
                 ("getByName", method(l, boards_by_name), returns("Artboard", &[("name", "string")])),
                 ("add", method(l, boards_add), returns("Artboard", &[("artboardRect", "Array")])),
                 ("insert", method(l, boards_insert), returns("undefined", &[("artboardRect", "Array"), ("index", "number")])),
                 ("remove", method(l, boards_remove), returns("undefined", &[("index", "number")])),
                 ("getActiveArtboardIndex", method(l, boards_active), returns("number", &[])),
                 ("setActiveArtboardIndex", method(l, boards_set_active), returns("undefined", &[("index", "number")])),
-                ("toString", class_text("Artboards"), returns("string", &[])),
+                ("toString", method(l, boards_to_string), returns("string", &[])),
             ]),
             Some(super::function(l, boards_at)),
         ),

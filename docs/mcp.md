@@ -3148,8 +3148,9 @@ through `$`:
   (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItems/) and `compoundPathItems` have `length`, `[i]`,
   `index(key)`, `getByName(name)`, `add()` and `removeAll()`. `groupItems.add()` runs `object.newGroup`.
   `clipped` runs `layer.clippingMask.toggle`. `artboards` (https://ai-scripting.docsforadobe.dev/jsobjref/Artboards/)
-  has `length`, `[i]`, `index(key)`, `getByName(name)`, `add(artboardRect)` (runs `artboard.new`),
-  `insert(artboardRect, index)` (runs `artboard.new` and `artboard.reorder`), `remove(index)` (runs
+  has `length`, `[i]`, `index(key)`, `getByName(name)`, `add(artboardRect)` (runs `artboard.new` and returns
+  the new artboard), `insert(artboardRect, index)` (runs `artboard.new` and `artboard.reorder`, returns nothing;
+  read `artboards[index]` afterward), `remove(index)` (runs
   `artboard.delete`), `getActiveArtboardIndex()` and `setActiveArtboardIndex(index)`. An `Artboard`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Artboard/) has `typename`, `parent`, `artboardRect`, `name`,
   `rulerOrigin`, `rulerPAR` (0.1 to 10), `showCenter`, `showCrossHairs`, `showSafeAreas` and `remove()`; its
@@ -3161,7 +3162,9 @@ through `$`:
   depth, in the order of the document's `pageItems`. A layer's `pageItems` leave out its sublayers, and a compound
   path's `pathItems` are `PathItems` objects with `length`, `[i]`, `index`, `getByName`, `removeAll` and string conversion.
   Their path creation methods throw an error; a script can move existing paths into the compound path.
-  Scoped collections support `toString()` and `String()`. A layer's or artboard's `name` takes a number or a boolean as
+  Scoped collections support `toString()` and `String()`. For `Layers`, `GroupItems`, `CompoundPathItems` and
+  `Artboards`, the conversion throws the same error as `typename` once the container is deleted or the document is
+  closed. A layer's or artboard's `name` takes a number or a boolean as
   `String()` writes it. `locked` true means the layer is locked. `color` is an `RGBColor` object with `typename` and `{red, green, blue}` of whole
   numbers from 0 to 255. A layer's name is from 1 to 512 characters. A layer's `zOrderPosition` counts the layers
   beside it from 1 at the bottom, leaving out art; each scan counts toward the script's operation budget.
@@ -3169,7 +3172,8 @@ through `$`:
   the next layer beside it and any art between them.
   `hasSelectedArtwork = true` adds the layer's shown, unlocked art to the selection (`select.add`), and `false`
   deselects only the layer's art (`select.toggle`); the rest of the selection, ruler guides included, stays. A layer
-  with nothing to add or deselect runs no command.
+  with nothing to add or deselect runs no command. Each assignment counts the current selection toward the script's
+  operation budget, and `true` also counts every node of the layer it looks at, hidden and locked ones included.
   `clipped = true` makes the group's topmost object, which must be a path, a compound path or type, its clipping
   path; `false` releases the mask; the group keeps its id. Changes are refused when the group or its layer is
   hidden or locked, or its artboard is locked. A scoped `removeAll()` that leaves a clipping group or layer

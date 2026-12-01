@@ -176,6 +176,8 @@ const ARTBOARD_COORDS: &str = "CoordinateSystem.ARTBOARDCOORDINATESYSTEM";
 thread_local! {
     /// How many nodes the layer lists of `Layers` objects have looked at on this thread.
     pub(crate) static LAYER_SCANS: Cell<u64> = const { Cell::new(0) };
+    /// How many lists of art the art collections have built on this thread.
+    pub(crate) static ART_SCANS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// What the object model keeps for one run: its coordinate system, the lists of page items and the
@@ -227,6 +229,9 @@ pub(super) struct State {
     pub(super) chosen_artboards: RefCell<Vec<(u64, u64)>>,
     /// Each open document's uid and the index of its active artboard when the run started.
     pub(super) boards_at_start: Vec<(u64, usize)>,
+    /// Each document made during the run whose active artboard `setActiveArtboardIndex` chose,
+    /// with the index it chose the first time.
+    pub(super) boards_chosen_in_new: RefCell<Vec<(u64, usize)>>,
     /// `app.userInteractionLevel` ([`save_open`]).
     save_options: save_open::State,
     text: text::TextState,
@@ -3183,7 +3188,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         named(vec![
             ("typename", get(l, items_typename), typed("string")),
             ("length", get(l, items_length), typed("number")),
-            ("parent", get(l, items_parent), typed("Document")),
+            ("parent", get(l, items_parent), typed("*")),
             ("index", method(l, items_index), returns("PageItem", &[("itemKey", "*")])),
             ("getByName", method(l, items_by_name), returns("PageItem", &[("name", "string")])),
             ("removeAll", method(l, items_remove_all), returns("undefined", &[])),

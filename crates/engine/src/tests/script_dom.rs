@@ -3152,7 +3152,12 @@ fn a_loop_over_groups_and_their_items_lists_each_collection_once() {
                     for (var i = 0; i < gs.length; i++) { all.push(gs[i]); }\
                     for (var k = 0; k < all.length; k++) { var p = all[k].pageItems; for (var j = 0; j < p.length; j++) { p[j]; n++; } }\
                     vc.log(n);";
-    let (a, b) = (run(&mut s, nested).unwrap(), run(&mut s, in_order).unwrap());
+    crate::script::dom::ART_SCANS.with(|c| c.set(0));
+    let a = run(&mut s, nested).unwrap();
+    // The groups' list and each group's list are built once: 1 + 5 lists.
+    let scans = crate::script::dom::ART_SCANS.with(std::cell::Cell::get);
+    assert!(scans <= 6, "{scans} lists built for 5 groups");
+    let b = run(&mut s, in_order).unwrap();
     assert_eq!((a["log"].clone(), b["log"].clone()), (json!([10]), json!([10])));
     assert_eq!(a["hostCalls"], b["hostCalls"], "{a}\n{b}");
 }
@@ -3251,11 +3256,11 @@ fn new_group_command_checks_its_parent() {
     assert!(s.execute("object.newGroup", &json!({"parent": 999_999})).unwrap_err().to_string().contains("no layer or group"));
     assert!(s.execute("object.newGroup", &json!({"parent": "x"})).unwrap_err().to_string().contains("parent must be"));
     assert!(s.execute("object.newGroup", &json!({"index": -1})).unwrap_err().to_string().contains("index must be"));
-    let groups = s.active().unwrap().doc.layers.len();
+    let before = format!("{:?}", s.active().unwrap().doc.layers);
     assert!(s.execute("object.newGroup", &json!({"parent": null})).unwrap_err().to_string().contains("parent must be"));
     assert!(s.execute("object.newGroup", &json!({"index": null})).unwrap_err().to_string().contains("index must be"));
     assert!(s.execute("object.newGroup", &json!({"compound": null})).unwrap_err().to_string().contains("compound must be"));
-    assert_eq!(s.active().unwrap().doc.layers.len(), groups);
+    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
     s.execute("layer.setProps", &json!({"id": layer.0, "locked": true})).unwrap();
     assert!(s.execute("object.newGroup", &json!({"parent": layer.0})).unwrap_err().to_string().contains("hidden or locked"));
 }
@@ -3287,7 +3292,7 @@ fn new_artboards_get_a_name_no_other_artboard_has() {
     let out = log(
         &mut s,
         "var A = app.activeDocument.artboards; A[0].name = 'Artboard 2';\
-         vc.log(A.add([500, 300, 700, 100]).name); vc.log(A.insert([0, -100, 100, -200], 0).name);\
+         vc.log(A.add([500, 300, 700, 100]).name); A.insert([0, -100, 100, -200], 0); vc.log(A[0].name);\
          vc.log(A.add([800, 300, 900, 100]).name);",
     );
     assert_eq!(out, [json!("Artboard 3"), json!("Artboard 4"), json!("Artboard 5")]);
@@ -3398,6 +3403,101 @@ fn choosing_the_default_active_artboard_keeps_it_when_one_is_inserted_before() {
     assert_eq!(r["log"], json!([1]));
     assert_eq!(r["activeArtboards"], json!([{"document": 0, "artboard": 1}]));
     assert_eq!(s.active().unwrap().active_artboard, Some(first));
+}
+
+/// In a document the run makes, choosing artboard 0 and then inserting one before it still puts
+/// the document in the report.
+#[test]
+fn a_new_documents_chosen_artboard_is_reported_after_an_insert_before_it() {
+    let (mut s, _, _) = doc();
+    let r = run(
+        &mut s,
+        "var d = app.documents.add(); var A = d.artboards; A.setActiveArtboardIndex(0); A.insert([800, 300, 900, 100], 0);\
+         vc.log(A.getActiveArtboardIndex());",
+    )
+    .unwrap();
+    assert_eq!(r["log"], json!([1]));
+    let list = r["activeArtboards"].as_array().cloned().unwrap_or_default();
+    assert!(list.iter().any(|e| e["artboard"] == json!(1)), "{r}");
+}
+
+/// `artboards.insert` gives nothing back; `artboards.add` gives the new artboard.
+#[test]
+fn artboards_insert_returns_nothing() {
+    let (mut s, _, _) = doc();
+    let out = log(
+        &mut s,
+        "var A = app.activeDocument.artboards; vc.log(typeof A.insert([0, -100, 100, -200], 0)); vc.log(A.add([500, 300, 700, 100]).typename);",
+    );
+    assert_eq!(out, [json!("undefined"), json!("Artboard")]);
+}
+
+/// The collections' `index` is described as giving an element, and `toString` of a collection
+/// whose container is gone fails as `typename` does.
+#[test]
+fn collection_index_reflection_and_stale_to_string() {
+    let (mut s, a, _) = doc();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument; vc.log([d.layers.reflect.find('index').dataType, d.groupItems.reflect.find('index').dataType,\
+         d.compoundPathItems.reflect.find('index').dataType, d.artboards.reflect.find('index').dataType]);",
+    );
+    assert_eq!(out, [json!(["Layer", "GroupItem", "CompoundPathItem", "Artboard"])]);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let live = log(&mut s, "vc.log(app.activeDocument.groupItems[0].groupItems.toString()); vc.log(app.activeDocument.layers[0].layers.toString());");
+    assert_eq!(live, [json!("[GroupItems]"), json!("[Layers]")]);
+    let source = "var g = app.activeDocument.groupItems[0]; var c = g.groupItems; g.remove(); c.toString();";
+    let error = failure(&mut s, source);
+    assert!(error.contains("Stale page item"), "{error}");
+    let source = "var l = app.activeDocument.layers.add(); var c = l.layers; l.remove(); c.toString();";
+    let error = failure(&mut s, source);
+    assert!(error.contains("Stale layer"), "{error}");
+}
+
+/// Setting `hasSelectedArtwork = true` on a layer whose art is all selected runs no command but
+/// is still charged for the art it looks at.
+#[test]
+fn has_selected_artwork_charges_the_walk_when_nothing_is_added() {
+    // `locked`: the art is locked, so nothing is selectable; otherwise it is all selected.
+    let repeated = |n: usize, locked: bool| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let ids: Vec<u64> = (0..n).map(|i| rect(&mut s, i as f64, 0.0, 1.0, 1.0).0).collect();
+        if locked {
+            s.execute("object.setProps", &json!({"ids": ids, "locked": true})).unwrap();
+            s.execute("select.none", &json!({})).unwrap();
+        } else {
+            s.execute("select.set", &json!({"ids": ids})).unwrap();
+        }
+        let steps = undo_steps(&s);
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 13)));
+        let r = run(&mut s, "var l = app.activeDocument.layers[0]; for (var i = 0; i < 50; i++) l.hasSelectedArtwork = true;");
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        assert_eq!(undo_steps(&s), steps);
+        r
+    };
+    for locked in [false, true] {
+        repeated(1, locked).unwrap();
+        let error = repeated(200, locked).unwrap_err().to_string();
+        assert!(error.contains("passed more data"), "{locked}: {error}");
+    }
+    // `false` on an empty layer is charged for the selection held in another layer, which stays.
+    let deselect = |n: usize| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let ids: Vec<u64> = (0..n).map(|i| rect(&mut s, i as f64, 0.0, 1.0, 1.0).0).collect();
+        s.execute("layer.new", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 13)));
+        let r = run(&mut s, "var l = app.activeDocument.layers[0]; for (var i = 0; i < 50; i++) l.hasSelectedArtwork = false;");
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        assert_eq!(s.active().unwrap().selection.objects.len(), n);
+        r
+    };
+    deselect(1).unwrap();
+    let error = deselect(200).unwrap_err().to_string();
+    assert!(error.contains("passed more data"), "{error}");
 }
 
 #[test]

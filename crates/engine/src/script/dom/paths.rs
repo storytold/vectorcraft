@@ -1926,7 +1926,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("typename", get(l, items_typename), typed("string")),
                 ("toString", super::class_text("PathItems"), returns("string", &[])),
                 ("length", get(l, items_length), typed("number")),
-                ("parent", get(l, items_parent), typed("Document")),
+                ("parent", get(l, items_parent), typed("*")),
                 ("index", method(l, items_index), returns("PathItem", &[("itemKey", "*")])),
                 ("getByName", method(l, items_by_name), returns("PathItem", &[("name", "string")])),
                 ("removeAll", method(l, items_remove_all), returns("undefined", &[])),
