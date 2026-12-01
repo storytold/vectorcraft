@@ -12,7 +12,8 @@
 //!   kept, taken off the UI thread.
 //! - **A half-written file** isn't read: the watcher reads a version once it has stopped changing,
 //!   and an SVG must then end its root element (comments and processing instructions may follow),
-//!   a PDF, `.ai` or EPS hold `%%EOF` near its end. The writer's next version is looked at again.
+//!   a PDF (or a `.ai` that holds one) have `%%EOF` near its end, and an EPS have ended any editing
+//!   data it began. The writer's next version is looked at again.
 //! - **Not while busy:** nothing is applied while a dialog is open, during a drag, while a script
 //!   runs, or while a save of any document is being written; the next frame after looks again.
 //! - Documents restored by Data Recovery aren't watched: their file isn't what they hold. The web
@@ -70,8 +71,32 @@ pub(crate) fn is_whole(path: &str, bytes: &[u8]) -> bool {
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
     match ext.as_str() {
         "svg" => svg_is_whole(bytes),
-        "pdf" | "ai" | "eps" => bytes.get(bytes.len().saturating_sub(1024)..).unwrap_or(bytes).windows(5).any(|w| w == b"%%EOF"),
+        "pdf" | "ai" | "eps" => pdf_or_postscript_is_whole(bytes),
         _ => true,
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).rposition(|w| w == needle)
+}
+
+/// A PDF (a `.pdf`, or a `.ai` that holds one) is whole once `%%EOF` is in its last KiB, where the
+/// format puts it. PostScript has no such end: an EPS may keep editing data or a preview after
+/// `%%EOF`, or have none, so it is whole once it stopped changing, unless it began editing data
+/// (`%AI9_PrivateDataBegin`) that it hasn't ended.
+fn pdf_or_postscript_is_whole(bytes: &[u8]) -> bool {
+    let head = bytes.get(..bytes.len().min(1024)).unwrap_or(bytes);
+    if find(head, b"%PDF-").is_some() {
+        let tail = bytes.get(bytes.len().saturating_sub(1024)..).unwrap_or(bytes);
+        return find(tail, b"%%EOF").is_some();
+    }
+    match find(bytes, b"%AI9_PrivateDataBegin") {
+        Some(begin) => find(bytes.get(begin..).unwrap_or_default(), b"%AI9_PrivateDataEnd").is_some(),
+        None => true,
     }
 }
 
@@ -80,18 +105,21 @@ pub(crate) fn is_whole(path: &str, bytes: &[u8]) -> bool {
 /// `<svg/>` that a writer paused after looks the same; its reload then fails and is reported, and
 /// the writer's next version reloads.
 fn svg_is_whole(bytes: &[u8]) -> bool {
-    let rfind = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).rposition(|w| w == needle);
     let mut end = bytes.trim_ascii_end();
     loop {
-        let open: &[u8] = if end.ends_with(b"-->") {
-            b"<!--"
+        let start = if end.ends_with(b"-->") {
+            rfind(end, b"<!--")
         } else if end.ends_with(b"?>") {
-            b"<?"
+            // An instruction's content may hold `<?` but no `?>`: it starts at the first `<?`
+            // after the `?>` before it.
+            let body = end.get(..end.len() - 2).unwrap_or_default();
+            let after = rfind(body, b"?>").map_or(0, |i| i + 2);
+            find(body.get(after..).unwrap_or_default(), b"<?").map(|i| after + i)
         } else {
             break;
         };
-        let Some(i) = rfind(end, open) else { return false };
-        end = end.get(..i).unwrap_or_default().trim_ascii_end();
+        let Some(start) = start else { return false };
+        end = end.get(..start).unwrap_or_default().trim_ascii_end();
     }
     let Some(start) = end.iter().rposition(|b| *b == b'<') else { return false };
     let tag = end.get(start + 1..).unwrap_or_default();

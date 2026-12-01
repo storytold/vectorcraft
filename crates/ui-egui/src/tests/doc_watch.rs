@@ -152,4 +152,46 @@ fn an_svg_is_whole_once_its_root_ends() {
     assert!(!whole(&doc[..doc.len() - 6]), "cut inside the closing tag");
     assert!(!whole(&doc[..doc.find("<rect").unwrap() + 40]), "cut after a child");
     assert!(!whole(&format!("{doc}<!-- unfinished")), "an unfinished comment after it");
+    assert!(whole(&format!("{doc}<?app text <?nested?>")), "an instruction whose content holds `<?`");
+}
+
+// A PDF is whole once `%%EOF` is near its end. An EPS isn't held to that: its editing data or
+// preview may follow `%%EOF`, and only editing data that began without ending is unfinished.
+#[test]
+fn an_eps_with_data_after_its_eof_is_whole_and_a_cut_pdf_is_not() {
+    let whole = |name: &str, bytes: &[u8]| crate::doc_watch::is_whole(name, bytes);
+    let pdf = b"%PDF-1.7
+1 0 obj
+<<>>
+endobj
+trailer
+<<>>
+startxref
+9
+%%EOF
+";
+    assert!(whole("a.pdf", pdf) && whole("a.ai", pdf));
+    assert!(!whole("a.pdf", &pdf[..pdf.len() - 12]), "cut before its end");
+
+    let private = "%".repeat(4000);
+    let eps = format!(
+        "%!PS-Adobe-3.0 EPSF-3.0
+0 0 10 10 rectfill
+%%EOF
+%AI9_PrivateDataBegin
+{private}
+%AI9_PrivateDataEnd
+"
+    );
+    assert!(whole("a.eps", eps.as_bytes()), "editing data longer than a KiB follows %%EOF");
+    assert!(!whole("a.eps", &eps.as_bytes()[..eps.len() - 30]), "the editing data hasn't ended");
+    assert!(
+        whole(
+            "a.eps",
+            b"%!PS-Adobe-3.0 EPSF-3.0
+0 0 10 10 rectfill
+"
+        ),
+        "no %%EOF at all"
+    );
 }
