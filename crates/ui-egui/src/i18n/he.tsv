@@ -1309,7 +1309,7 @@ font-technology	Variable	משתנה
 	Live curve fitting	התאמת עקומות בזמן אמת
 	Keep selected	השארה במצב נבחר
 	Merge only with selection	מיזוג עם הבחירה בלבד
-	Consider Open Filled Paths as Closed	התייחס לנתיבים פתוחים עם מילוי כאל סגורים
+	Consider Open Filled Paths as Closed	התייחסות לנתיבים פתוחים עם מילוי כאל סגורים
 	In Merge Mode, Clicking Stroke Splits the Path	במצב מיזוג, לחיצה על קו מתאר מפצלת את הנתיב
 	Pick Color From:	דגימת צבע מתוך:
 	Artwork	גרפיקה
@@ -1359,7 +1359,7 @@ font-technology	Variable	משתנה
 @msg	Retype: select outlined text (paths or compound paths)	Retype: יש לבחור טקסט שהומר לקווי מתאר (נתיבים או נתיבים מורכבים)
 	Find Next	חיפוש הבא
 	Find Objects	חיפוש אובייקטים
-	Compare with Image	השווה לתמונה
+	Compare with Image	השוואה לתמונה
 	First Page	עמוד ראשון
 	First-line Left Indent	כניסת שורה ראשונה משמאל
 	Fisheye…	עין הדג…
@@ -2962,7 +2962,7 @@ digits	Malayalam	מליאלאם
 	The system matches the window to the display's colors.	המערכת מתאימה את החלון לצבעי הצג.
 	No usable display profile was found: the canvas is drawn in sRGB.	לא נמצא פרופיל תצוגה שמיש: משטח העבודה מוצג ב-sRGB.
 	Rearrange All Artboards	סידור מחדש של כל משטחי היצירה
-	Rearrange	סדר מחדש
+	Rearrange	סידור מחדש
 	Select All Artboards	בחירת כל משטחי היצירה
 	Switch Orientation	החלפת כיוון
 	Rearrange All	סידור מחדש של הכול
@@ -3033,7 +3033,7 @@ digits	Malayalam	מליאלאם
 	End Undo Group	סיום קבוצת ביטול
 	Redo {name}	ביצוע מחדש: {name}
 	Redo {}	ביצוע מחדש: {}
-	Reduce Colors	הפחת צבעים
+	Reduce Colors	הפחתת צבעים
 	Reduce to Basic Appearance	צמצום למראה בסיסי
 	Reduction:	הפחתה:
 	Reference Point	נקודת ייחוס
@@ -3803,7 +3803,7 @@ digits	Malayalam	מליאלאם
 	Show Vivid/Muted	הצגת עזים/עמומים
 	Show Warm/Cool	הצגת חמים/קרים
 	Show {kind} Brushes	הצגת מברשות {kind}
-	Show/hide plate (Alt-click: only this plate; Alt-click again: all plates)	הצג/הסתר לוח הדפסה (Alt+לחיצה: לוח זה בלבד; Alt+לחיצה שוב: כל הלוחות)
+	Show/hide plate (Alt-click: only this plate; Alt-click again: all plates)	הצגה/הסתרה של לוח הדפסה (Alt+לחיצה: לוח זה בלבד; Alt+לחיצה שוב: כל הלוחות)
 	Show:	הצגה:
 	Shown with the optimised preview.	מוצג עם התצוגה המקדימה הממוטבת.
 	Side 1:	צד 1:
@@ -4199,7 +4199,7 @@ effect	Points	נקודות
 	3-Up Layout	פריסת 3 תצוגות
 	4-Up Layout	פריסת 4 תצוגות
 	6-Up Layout	פריסת 6 תצוגות
-	Arrange Documents	סדר מסמכים
+	Arrange Documents	סידור מסמכים
 	Tile Edge Color	צבע קצה אריח
 	Tile Edge Color…	צבע קצה אריח…
 	Tile Full Pages	חלוקה לעמודים מלאים
@@ -4519,8 +4519,8 @@ imageTrace	Outline	קו מתאר
 @plural	{n} item|{n} items	{n} פריט|{n} פריטים|{n} פריטים
 @plural	Color Table ({n} color)|Color Table ({n} colors)	טבלת צבעים ({n} צבע)|טבלת צבעים ({n} צבעים)|טבלת צבעים ({n} צבעים)
 @plural	Delete this {n} graphic style?|Delete these {n} graphic styles?	למחוק {n} סגנון גרפי זה?|למחוק {n} סגנונות גרפיים אלה?|למחוק {n} סגנונות גרפיים אלה?
-@plural	Delete this {n} brush?|Delete these {n} brushes?	למחוק מברשת זו ({n})?|למחוק {n} מברשות אלה?|למחוק {n} מברשות אלה?
-@plural	Delete this {n} swatch or group?|Delete these {n} swatches and groups?	למחוק דוגמית צבע או קבוצה זו ({n})?|למחוק {n} דוגמיות צבע וקבוצות אלה?|למחוק {n} דוגמיות צבע וקבוצות אלה?
+@plural	Delete this {n} brush?|Delete these {n} brushes?	למחוק {n} מברשת זו?|למחוק {n} מברשות אלה?|למחוק {n} מברשות אלה?
+@plural	Delete this {n} swatch or group?|Delete these {n} swatches and groups?	למחוק {n} דוגמית צבע או קבוצה זו?|למחוק {n} דוגמיות צבע וקבוצות אלה?|למחוק {n} דוגמיות צבע וקבוצות אלה?
 @plural	{n} Layer|{n} Layers	{n} שכבה|{n} שכבות|{n} שכבות
 @plural	{n} Object|{n} Objects	{n} אובייקט|שני אובייקטים ({n})|{n} אובייקטים
 @plural	{n} area highlighted|{n} areas highlighted	{n} אזור מודגש|שני אזורים ({n}) מודגשים|{n} אזורים מודגשים
@@ -5869,7 +5869,7 @@ variable-list-end	{0}, {1}	{0} ו{1}
 	Drag an item here, or right-click one, to put it in this group.	יש לגרור פריט לכאן, או ללחוץ עליו לחיצה ימנית, כדי להכניס אותו לקבוצה זו.
 @msg	Imported library {name}	יובאה ספרייה {name}
 	Update Changed Links	עדכון קישורים שהשתנו
-@plural	{n} linked image changed on disk. Show the new version?|{n} linked images changed on disk. Show the new versions?	תמונה מקושרת {n} השתנתה בדיסק. להציג את הגרסה החדשה?|{n} תמונות מקושרות השתנו בדיסק. להציג את הגרסאות החדשות?|{n} תמונות מקושרות השתנו בדיסק. להציג את הגרסאות החדשות?
+@plural	{n} linked image changed on disk. Show the new version?|{n} linked images changed on disk. Show the new versions?	{n} תמונה מקושרת השתנתה בדיסק. להציג את הגרסה החדשה?|{n} תמונות מקושרות השתנו בדיסק. להציג את הגרסאות החדשות?|{n} תמונות מקושרות השתנו בדיסק. להציג את הגרסאות החדשות?
 	System Title Bar	שורת כותרת של המערכת
 	VectorCraft Title Bar on Every Desktop	שורת כותרת של VectorCraft בכל שולחן עבודה
 	The VECTORCRAFT_TITLEBAR environment variable chooses the title bar while it is set.	משתנה הסביבה VECTORCRAFT_TITLEBAR קובע את שורת הכותרת כל עוד הוא מוגדר.
@@ -6632,7 +6632,7 @@ effect	Soft	רך
 	Cancel Export	ביטול ייצוא
 @msg	Export cancelled	הייצוא בוטל
 	Cancel Save	ביטול שמירה
-@plural	{n} more save waiting|{n} more saves waiting	עוד שמירה {n} ממתינה|עוד {n} שמירות ממתינות|עוד {n} שמירות ממתינות
+@plural	{n} more save waiting|{n} more saves waiting	עוד {n} שמירה ממתינה|עוד {n} שמירות ממתינות|עוד {n} שמירות ממתינות
 @msg	Save canceled	השמירה בוטלה
 	Desired	רצוי
 	Word Spacing:	מרווח בין מילים:
@@ -7514,7 +7514,7 @@ anchor	Points:	נקודות:
 	Color Effects Panel	חלונית אפקטי צבע
 	Exposure	חשיפה
 	Exposure…	חשיפה…
-	Desaturate	הפחת רוויה
+	Desaturate	הפחתת רוויה
 	Adjustment	התאמה
 	Add as Effect	הוספת כאפקט
 	Apply as Filter	החלת כמסנן
@@ -7533,13 +7533,13 @@ anchor	Points:	נקודות:
 	Add Points at Crossings	הוספת נקודות בהצטלבויות
 	Split at Crossings	פיצול בהצטלבויות
 	Trim at Crossings Tool	כלי החיתוך בהצטלבויות
-	Trim at Crossings	חתוך בהצטלבויות
-	Extend Path	הארך נתיב
+	Trim at Crossings	חיתוך בהצטלבויות
+	Extend Path	הארכת נתיב
 	Measure & Inspect	מדידה ובדיקה
 	Set Anchor	הגדרת נקודת עוגן
 	Make Smooth	הפיכה לחלק
 	Make Corner	הפיכה לפינה
-	Equalize Handles	השווה ידיות
+	Equalize Handles	השוואת ידיות
 	Remove Points, Keep Shape	הסרת נקודות תוך שמירה על הצורה
 	Add Points to Segments…	הוספת נקודות למקטעים…
 	Add Points to Segments	הוספת נקודות למקטעים
@@ -10257,7 +10257,7 @@ file-filter	Composite fonts	גופנים משולבים
 	Show Document Colors	הצגת צבעי המסמך
 	Document Colors	צבעי המסמך
 	Selection Colors	צבעי הבחירה
-@plural	Used {n} time|Used {n} times	בשימוש פעם {n}|בשימוש {n} פעמים|בשימוש {n} פעמים
+@plural	Used {n} time|Used {n} times	בשימוש {n} פעם|בשימוש {n} פעמים|בשימוש {n} פעמים
 	Bar Actions	פעולות סרגל
 	Reset Bar Actions	איפוס פעולות סרגל
 	Delete Removes Anchor Points and Keeps Paths Joined	מקש Delete מסיר נקודות עוגן ומשאיר נתיבים מחוברים
