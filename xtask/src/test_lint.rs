@@ -45,7 +45,9 @@
 //!   `entries`, `variants`, `commands`, `builtins` or `palette`, or ending or starting with one of
 //!   those after `_`) where every assertion in the loop only checks presence (`is_some`, `is_ok`,
 //!   `is_empty`, `contains`, `starts_with`, `is_finite`, `len() > 0`) or compares with a lookup or
-//!   parse of the entry, or asserts `.all(…)` of such a predicate over a whole table;
+//!   parse of the entry, or asserts `.all(…)` of such a predicate over a whole table. A loop that
+//!   passes the entry to a call together with other state (a command run, a file written, a
+//!   render) is a table of behavior cases and is not reported;
 //! * `mirror`: `assert_eq!(f(a), f(b) <op> …)`, where the expected side derives its value from a
 //!   second call of the same function (same path) with arithmetic, so a fault in `f` moves both
 //!   sides; builders and conversions (`new`, `from`, `to_string` …) are left out;
@@ -1447,7 +1449,10 @@ fn census(v: &View, helpers: &HashSet<String>) -> Vec<Hit> {
         let Some(close) = matching(m, open) else { continue };
         let pattern = String::from_utf8_lossy(&m[at + 3..kw]);
         let var = pattern.split_whitespace().last().unwrap_or("").trim_start_matches('&');
-        if whole_table(&norm(&m[kw + 2..open])) && weak_in(open, close, var) {
+        if whole_table(&norm(&m[kw + 2..open]))
+            && weak_in(open, close, var)
+            && !feeds_entry(&unmessaged, &pattern, open + 1 - v.t.open, close - v.t.open)
+        {
             return vec![v.whole(Rule::Census, "loops over every entry of a table and checks only presence or a round trip".into())];
         }
     }
@@ -1458,6 +1463,113 @@ fn census(v: &View, helpers: &HashSet<String>) -> Vec<Hit> {
         }
     }
     vec![]
+}
+
+/// Calls that read or look up a value rather than compute one, so passing the entry to one of them
+/// together with other state does not make the loop a behavior table.
+const LOOKUPS: &[&str] = &[
+    "contains",
+    "contains_key",
+    "starts_with",
+    "ends_with",
+    "get",
+    "get_mut",
+    "iter",
+    "into_iter",
+    "any",
+    "find",
+    "position",
+    "binary_search",
+    "eq",
+    "ne",
+    "find_map",
+];
+
+/// The lowercase names a `for` or `let` pattern binds.
+fn pattern_names(pattern: &str) -> impl Iterator<Item = String> + '_ {
+    pattern
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !matches!(*w, "" | "_" | "mut" | "ref") && w.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'))
+        .map(str::to_owned)
+}
+
+/// Whether the body `b[from..to]` of a loop whose pattern is `pattern` feeds the entry into a
+/// computation with other inputs: a call (not one of [`LOOKUPS`], nor a macro) whose receiver and
+/// arguments include a value read from the entry and another value that is not a literal, such as
+/// `app.run("…", json!({"id": id}))`, `export(&doc, &Options { level, .. })` or `check(SCHEMA, &params)`
+/// with `params` bound from the entry inside the loop. Such a loop runs, renders or writes something
+/// for each entry, so it is a table of behavior cases. A call that takes the entry alone (`menu(c)`,
+/// `Kind::from_id(k.id())`) is still a lookup.
+fn feeds_entry(b: &[u8], pattern: &str, from: usize, to: usize) -> bool {
+    let mut derived: Vec<String> = pattern_names(pattern).collect();
+    let reads = |s: &[u8], names: &[String]| {
+        let s = String::from_utf8_lossy(s);
+        names.iter().any(|n| reads_ident(&s, n))
+    };
+    // Names bound inside the loop from the entry count as the entry.
+    for at in words(b, b"let", from, to) {
+        let Some(eq) =
+            (at + 3..to).find(|&i| b[i] == b'=' && !matches!(b.get(i + 1), Some(b'=' | b'>')) && !matches!(b[i - 1], b'=' | b'!' | b'<' | b'>'))
+        else {
+            continue;
+        };
+        let end = (eq..to).find(|&i| b[i] == b';').unwrap_or(to);
+        if reads(&b[eq + 1..end], &derived) {
+            let names: Vec<String> = pattern_names(&String::from_utf8_lossy(&b[at + 3..eq])).collect();
+            derived.extend(names);
+        }
+    }
+    let literal = |s: &[u8]| {
+        let s = norm(s);
+        let s = s.trim_start_matches(['&', '*']);
+        // String, byte and raw literals keep their prefix after masking (`r"…"`, `b'…'`, `br#"…"#`).
+        let s = match s.find(['"', '\'']) {
+            Some(q) if q <= 3 && s[..q].bytes().all(|c| matches!(c, b'b' | b'c' | b'r' | b'#')) => &s[q..],
+            _ => s,
+        };
+        // A closure only shapes the call on the entry (`.map(|x| …)`); it is not another input.
+        s.is_empty()
+            || s.starts_with(['"', '\'', '-', '|'])
+            || s.starts_with("move|")
+            || s.starts_with(|c: char| c.is_ascii_digit())
+            || matches!(s, "true" | "false" | "None")
+    };
+    (from..to).filter(|&i| b[i] == b'(' && i > from && is_ident(b[i - 1])).any(|open| {
+        let mut start = open;
+        while start > from && is_ident(b[start - 1]) {
+            start -= 1;
+        }
+        let name = String::from_utf8_lossy(&b[start..open]);
+        if LOOKUPS.contains(&name.as_ref()) || b[start].is_ascii_digit() {
+            return false;
+        }
+        let Some(close) = matching(b, open).filter(|&c| c < to) else { return false };
+        let args = split_args(b, open + 1, close);
+        let mut inputs = args.clone();
+        if start > from && b[start - 1] == b'.' {
+            // The receiver: the chain of names, calls and indexing before the dot.
+            let mut r = start - 1;
+            while r > from {
+                match b[r - 1] {
+                    c if is_ident(c) || c == b'.' => r -= 1,
+                    // A chain rustfmt splits over lines continues with a `.` after the line break.
+                    c if c.is_ascii_whitespace() && b[r..start].iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'.') => r -= 1,
+                    b')' | b']' => match (from..r - 1).rev().find(|&o| matching(b, o) == Some(r - 1)) {
+                        Some(o) => r = o,
+                        None => break,
+                    },
+                    _ => break,
+                }
+            }
+            inputs.push((r, start - 1));
+        }
+        let fed = inputs.iter().any(|&(f, t)| reads(&b[f..t], &derived));
+        // A lookup or parse on a table (`registry.lookup(k)`) takes the table as its receiver; only
+        // another argument (`u.parse(&text)`) makes it a computation.
+        let others = if ROUND_TRIP.contains(&name.as_ref()) { &args } else { &inputs };
+        let other = others.iter().any(|&(f, t)| !literal(&b[f..t]) && !reads(&b[f..t], &derived));
+        fed && other
+    })
 }
 
 /// For a (whitespace-free) assertion condition: whether it holds on presence checks alone, and
@@ -3781,6 +3893,34 @@ mod tests {
         assert_eq!(census(derived), [(2, "census")]);
         let successor = "#[test]\nfn t() {\n    for k in KEYS {\n        assert_eq!(1 + lookup(k), k);\n    }\n}\n";
         assert_eq!(census(successor), [], "arithmetic before the lookup checks a successor, not a round trip");
+    }
+
+    #[test]
+    fn census_leaves_out_loops_that_feed_the_entry_into_a_computation() {
+        let census = |src: &str| hits(src).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        let run = "#[test]\nfn t() {\n    let mut app = app();\n    for k in Kind::ALL {\n        assert!(app.session.execute(CMD, &json!({\"way\": k})).is_ok());\n    }\n}\n";
+        assert_eq!(census(run), [], "a command run for each entry");
+        let split = "#[test]\nfn t() {\n    let mut app = app();\n    for k in Kind::ALL {\n        assert!(app\n            .run(k)\n            .is_ok());\n    }\n}\n";
+        assert_eq!(census(split), [], "a chain split over lines keeps its receiver");
+        let rendered = "#[test]\nfn t() {\n    let d = doc();\n    for level in Level::ALL {\n        let ps = export(&d, &Options { level, ..opts() });\n        assert!(ps.contains(\"op\"));\n    }\n}\n";
+        assert_eq!(census(rendered), [], "a file written for each entry");
+        let bound = "#[test]\nfn t() {\n    for (_, kind) in KINDS {\n        let params = json!({\"k\": kind});\n        assert!(check_params(SCHEMA, &params).is_ok());\n    }\n}\n";
+        assert_eq!(census(bound), [], "a value bound from the entry, checked against a schema");
+        let lookup = "#[test]\nfn t() {\n    let names = names();\n    for c in COMMANDS {\n        assert!(names.contains(c));\n    }\n}\n";
+        assert_eq!(census(lookup), [(2, "census")], "a lookup in other state is still a census");
+        let alone = "#[test]\nfn t() {\n    for c in COMMANDS {\n        let m = menu(c);\n        assert!(m.is_some());\n    }\n}\n";
+        assert_eq!(census(alone), [(2, "census")], "a call on the entry alone is a lookup");
+        let constant =
+            "#[test]\nfn t() {\n    for c in COMMANDS {\n        assert!(menu(c, 2, \"x\", r\"y\", b'z', br#\"w\"#).is_some());\n    }\n}\n";
+        assert_eq!(census(constant), [(2, "census")], "literal arguments are not other inputs");
+        let message = "#[test]\nfn t() {\n    for c in COMMANDS {\n        assert!(menu(c).is_some(), \"{}\", app.describe(c));\n    }\n}\n";
+        assert_eq!(census(message), [(2, "census")], "a call in a failure message runs only after a failure");
+        let closure = "#[test]\nfn t() {\n    let tree = tree();\n    for p in PLACES {\n        let m = tree.iter().find(|t| t == p).map(|(_, items)| items.len());\n        assert!(m.is_some());\n    }\n}\n";
+        assert_eq!(census(closure), [(2, "census")], "a closure passed along a lookup is not another input");
+        let registry = "#[test]\nfn t() {\n    let registry = registry();\n    for k in Kind::ALL {\n        assert_eq!(registry.lookup(k.id()), Some(k));\n    }\n}\n";
+        assert_eq!(census(registry), [(2, "census")], "a lookup on a table receiver is still a round trip");
+        let parsed = "#[test]\nfn t(text: &str) {\n    for u in Unit::ALL {\n        assert!(u.parse(text).is_some());\n    }\n}\n";
+        assert_eq!(census(parsed), [], "parsing other input with each entry computes a result");
     }
 
     #[test]
