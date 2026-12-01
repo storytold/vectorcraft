@@ -545,16 +545,20 @@ fn a_file_that_takes_a_while_to_open_shows_a_progress_window() {
     // The app's clock stands still: a read is only old enough for its window after `age`.
     app.now_override = Some(0.0);
     let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
     assert_eq!(progress(&mut app, &ctx), "", "nothing opening");
     start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
     assert_eq!(progress(&mut app, &ctx), "", "not at once");
     age(&mut app);
     progress(&mut app, &ctx); // a new window measures itself unseen first
-    let texts = progress(&mut app, &ctx);
-    for want in ["Opening Big.vectorcraft…", "Reading the file…", "Cancel", "Continue in Background"] {
-        assert!(texts.contains(want), "{want} in {texts}");
+    for _ in 0..6 {
+        let texts = progress(&mut app, &ctx);
+        for want in ["Opening Big.vectorcraft…", "Reading the file…", "Cancel", "Continue in Background"] {
+            assert!(texts.contains(want), "{want} in {texts}");
+        }
+        assert!(!texts.contains("waiting"), "{texts}");
+        assert!(app.any_dialog_open(), "progress remains modal for input");
     }
-    assert!(!texts.contains("waiting"), "{texts}");
     start(&mut app, "/art/Next.vectorcraft", bytes("Next"));
     let texts = progress(&mut app, &ctx);
     assert!(texts.contains("Opening Big.vectorcraft…") && texts.contains("waiting"), "{texts}");
