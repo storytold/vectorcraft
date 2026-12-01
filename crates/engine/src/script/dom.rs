@@ -2693,8 +2693,9 @@ struct Destination {
 
 /// The object a relative object of `move` or `duplicate` names: a page item or a layer of the
 /// same document as `item`. An object may go directly above or below itself: a copy goes there, as
-/// `layer.move` puts copies, and a move there leaves the object where it is.
-fn destination(h: &Host, item: Item, target: &Data, how: &Data) -> std::result::Result<Destination, HostError> {
+/// `layer.move` puts copies, and a move there leaves the object where it is. A copy (`copy`) of a
+/// clipping path cannot go below it.
+fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> std::result::Result<Destination, HostError> {
     let how = placement_of(how)?;
     let beside = matches!(how, Placement::Above | Placement::Below);
     let handle = handle_of(target, "PageItem").or_else(|| handle_of(target, "Layer"));
@@ -2727,6 +2728,15 @@ fn destination(h: &Host, item: Item, target: &Data, how: &Data) -> std::result::
                 (parent, Some(target))
             }
         };
+        // The clipping path stays at the bottom of its clip group or clipping layer. Moving the
+        // clipping path below itself leaves it where it is.
+        if how == Placement::Below
+            && (target != item.id || copy)
+            && d.node(parent).is_some_and(crate::doc::Node::clips)
+            && d.position(target).is_some_and(|(_, i, _)| i == 0)
+        {
+            return Err(HostError::Error("an object cannot go below a clipping mask".into()));
+        }
         if !editable(d, parent) {
             return Err(HostError::Error("the layer or group is hidden or locked".into()));
         }
@@ -2789,7 +2799,7 @@ fn item_move(h: &Host, a: &[Data]) -> Answer {
     if matches!(arg(a, 1), Data::Undefined) {
         return Err(HostError::Type("move needs a relative object".into()));
     }
-    let to = destination(h, item, arg(a, 1), arg(a, 2))?;
+    let to = destination(h, item, arg(a, 1), arg(a, 2), false)?;
     if to.beside != Some(item.id) {
         place(h, item.doc, item.id, &to)?;
     }
@@ -2830,7 +2840,7 @@ fn item_duplicate(h: &Host, a: &[Data]) -> Answer {
             }
             None
         }
-        target => Some(destination(h, item, target, arg(a, 2))?),
+        target => Some(destination(h, item, target, arg(a, 2), true)?),
     };
     let id = atomically(h, |h| {
         let (_, made) = on_doc(h, item.doc.uid, true, |h| command_value(h, "edit.duplicate", &json!({"ids": [item.id.0]})))?;
@@ -2862,18 +2872,22 @@ fn item_z_order(h: &Host, a: &[Data]) -> Answer {
     }
     refuse_protected_edit(h, item)?;
     selection_ids(h, item.doc, arg(a, 0))?;
-    // The ruler guides at the top of a layer stay above its art, as Arrange keeps them.
-    let (before, after) = with_doc(h, item.doc, |_, st| {
-        let at = st.doc.position(item.id);
-        let count = at.and_then(|(p, ..)| st.doc.children(p).map(|c| vectorcraft_doc::Node::guide_run_start(c))).unwrap_or(0);
-        (at.map(|(_, i, _)| i), count)
+    // The Arrange commands keep a clipping path at the bottom of its parent and the art below the
+    // parent's ruler guides, so the item's place is counted among the art above the clipping path.
+    let (before, floor, art) = with_doc(h, item.doc, |_, st| {
+        let d = &st.doc;
+        let at = d.position(item.id);
+        let parent = at.and_then(|(p, ..)| p);
+        let floor = usize::from(parent.and_then(|p| d.node(p)).is_some_and(crate::doc::Node::clips));
+        let art = at.and_then(|(p, ..)| d.children(p)).map_or(0, |c| crate::doc::Node::guide_run_start(c));
+        (at.map(|(_, i, _)| i), floor, art)
     });
     let Some(i) = before else { return Err(HostError::Error(STALE_ITEM.into())) };
-    let top = i + 1 >= after;
-    let unchanged = match id {
-        "object.arrange.bringToFront" | "object.arrange.bringForward" => top,
-        _ => i == 0,
-    };
+    let unchanged = i < floor
+        || match id {
+            "object.arrange.bringToFront" | "object.arrange.bringForward" => i + 1 >= art,
+            _ => i <= floor,
+        };
     if !unchanged {
         edit_item(h, item, id, &json!({"ids": [item.id.0]}))?;
     }

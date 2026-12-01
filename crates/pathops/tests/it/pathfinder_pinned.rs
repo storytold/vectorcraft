@@ -1,7 +1,10 @@
 //! The exact output of every Pathfinder operation, pinned so that work on the windings and the
 //! coverage tests can't change it: overlapping ellipses, rectangles and stars (even-odd and
-//! non-zero, repeated keys for Merge) at a few counts.
+//! non-zero, repeated keys for Merge) at a few counts. The filled regions of Unite, Minus Front,
+//! Minus Back, Intersect and Exclude on the same inputs are also checked point by point against the
+//! inputs' own coverage, so the pins do not rest on the sweep that computed them alone.
 
+use kurbo::{BezPath, Shape as _};
 use vectorcraft_geom::{FillRule, PathData, Point, Rect, SubPath, shapes};
 use vectorcraft_pathops::{PathfinderOp, Shape, pathfinder};
 
@@ -76,6 +79,62 @@ fn every_pathfinder_operation_is_pinned() {
     }
     assert_eq!(got.len(), PINNED.len());
     assert_eq!(got, PINNED);
+}
+
+/// Whether an operation's output covers a point, from which inputs cover it.
+type CoverRule = fn(&[bool]) -> bool;
+
+/// Shapes as kurbo paths with their fill rules.
+type Filled = Vec<(BezPath, FillRule)>;
+
+fn inside(path: &BezPath, rule: FillRule, p: kurbo::Point) -> bool {
+    let w = path.winding(p);
+    match rule {
+        FillRule::NonZero => w != 0,
+        FillRule::EvenOdd => w % 2 != 0,
+    }
+}
+
+#[test]
+fn the_pinned_inputs_fill_what_their_coverage_says() {
+    use PathfinderOp::*;
+    // Which inputs cover a point decides whether each operation's output covers it.
+    let rules: [(PathfinderOp, CoverRule); 5] = [
+        (Unite, |m| m.iter().any(|&c| c)),
+        (MinusFront, |m| m[0] && !m[1..].iter().any(|&c| c)),
+        (MinusBack, |m| m[m.len() - 1] && !m[..m.len() - 1].iter().any(|&c| c)),
+        (Intersect, |m| m.iter().all(|&c| c)),
+        (Exclude, |m| m.iter().filter(|&&c| c).count() % 2 == 1),
+    ];
+    for (n, seed) in [(2, 3), (5, 7), (12, 11), (30, 13)] {
+        let input = shapes_of(n, seed);
+        let paths: Filled = input.iter().map(|s| (s.path.to_bezpath(), s.rule)).collect();
+        let cover = |p: kurbo::Point| paths.iter().map(|(b, r)| inside(b, *r, p)).collect::<Vec<bool>>();
+        let outputs: Vec<(PathfinderOp, CoverRule, Filled)> =
+            rules.iter().map(|&(op, rule)| (op, rule, pathfinder(op, &input).iter().map(|s| (s.path.to_bezpath(), s.rule)).collect())).collect();
+        let (mut checked, mut filled) = (0, 0);
+        // A grid whose pitch shares no factor with the inputs' coordinates; points within 0.25 pt
+        // of an input edge are skipped, since the output's edge may sit there within the precision.
+        for i in 0..200 {
+            for j in 0..160 {
+                let p = kurbo::Point::new(-60.0 + f64::from(i) * 1.37, -60.0 + f64::from(j) * 1.37);
+                let m = cover(p);
+                let near_edge = [(0.25, 0.25), (-0.25, 0.25), (0.25, -0.25), (-0.25, -0.25)]
+                    .iter()
+                    .any(|&(dx, dy)| cover(kurbo::Point::new(p.x + dx, p.y + dy)) != m);
+                if near_edge {
+                    continue;
+                }
+                checked += 1;
+                for (op, rule, out) in &outputs {
+                    let got = out.iter().any(|(b, r)| inside(b, *r, p));
+                    assert_eq!(got, rule(&m), "{op:?} n={n} at {p:?}, covered by {m:?}");
+                    filled += usize::from(got);
+                }
+            }
+        }
+        assert!(checked > 10_000 && filled > 1_000, "n={n}: {checked} points, {filled} filled");
+    }
 }
 
 /// Computed with the sweep of craft-libs 610c86792a, which places output curves closer to their

@@ -463,7 +463,14 @@ impl CanvasTool for SessionTool<'_> {
         if claim(&mut app, EngineKey::Left) {
             claims = claims.nudges();
         }
-        if claim(&mut app, EngineKey::AltTap) {
+        // A lone Alt while the canvas has the keys is the tools' modifier let go without a click: the canvas takes it,
+        // so it does not give the menu bar the keys and the next tool letter still chooses its tool. F10 and Alt with
+        // a letter still reach the bar, and a lone Alt in a field or the bar keeps the framework's rule.
+        let canvas_has_keys = app
+            .ui_ctx
+            .as_ref()
+            .is_some_and(|ctx| !ctx.egui_wants_keyboard_input() && !craft::ui::menu::bar::is_focused(ctx) && !craft::ui::menu::bar::is_open(ctx));
+        if canvas_has_keys || claim(&mut app, EngineKey::AltTap) {
             claims = claims.alt_tap();
         }
         claims
