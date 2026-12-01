@@ -1,6 +1,7 @@
-use super::transform::transform_patterns;
+use super::super::edit::selection_roots;
+use super::transform::{selection_length, transform_patterns};
 use super::{
-    Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, Vec2, bad, check_numbers, check_switches,
+    Affine, Arc, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, Vec2, bad, check_numbers, check_switches,
     effects, has_multi, ok, selected_roots, str_param,
 };
 use vectorcraft_doc::{NodeKind, TextKind};
@@ -24,6 +25,39 @@ impl Session {
     pub fn bounds_measure(&self) -> effects::preview::Measure {
         effects::preview::Measure { preview: self.prefs.use_preview_bounds, glyphs: self.prefs.type_glyph_bounds }
     }
+    /// The summed length of every path in `ids`' subtrees, or `None` with no document open.
+    /// Used in tests with explicit ids; the Path Length panel calls [`Self::path_length_reading`].
+    pub fn selection_length(&self, ids: &[NodeId]) -> Option<f64> {
+        Some(selection_length(&self.doc().ok()?.doc, ids))
+    }
+    /// The Path Length panel's cached reading: the summed length of every path in the selected
+    /// roots' subtrees ([`selection_length`]). Uses [`selection_roots`] so it measures the same
+    /// objects [`set_length`](super::transform::set_length) transforms, and caches the result
+    /// per document version and selection.
+    pub fn path_length_reading(&self) -> Option<f64> {
+        let st = self.doc().ok()?;
+        let at = Arc::as_ptr(&st.doc);
+        CACHED_PATH_LENGTH.with_borrow_mut(|kept| {
+            if let Some((doc, objects, len)) = kept.as_ref()
+                && doc.as_ptr() == at
+                && *objects == st.selection.objects
+            {
+                return Some(*len);
+            }
+            let roots = selection_roots(st);
+            let len = selection_length(&st.doc, &roots);
+            *kept = Some((Arc::downgrade(&st.doc), st.selection.objects.clone(), len));
+            Some(len)
+        })
+    }
+}
+
+/// The last path-length reading and the document version + selection it belongs to, like
+/// [`selection_roots`](super::super::edit::selection_roots) keeps its roots.
+type KeptPathLength = Option<(std::sync::Weak<Document>, Vec<NodeId>, f64)>;
+
+thread_local! {
+    static CACHED_PATH_LENGTH: std::cell::RefCell<KeptPathLength> = const { std::cell::RefCell::new(None) };
 }
 
 /// How Align and Distribute measure each object: by visual bounds as drawn (`preview`, see
