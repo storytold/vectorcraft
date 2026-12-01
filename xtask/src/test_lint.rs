@@ -327,7 +327,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let base_overrides = discover_path_overrides(root, Some(&base), &read_base);
     // Files a changed file loads, directly or through other modules: a `cfg` added to their `mod`
     // declaration can turn their tests off without a change to them.
-    let below: Vec<String> = descendants(&present, &files, &overrides, &base_overrides).into_iter().filter(|p| !changed.contains_key(p)).collect();
+    // Deleted files seed the walk too: a module they loaded at the base may have lost its only CI route.
+    let seeds: Vec<String> = changed.keys().cloned().collect();
+    let below: Vec<String> = descendants(&seeds, &files, &overrides, &base_overrides).into_iter().filter(|p| !changed.contains_key(p)).collect();
     let gated: Vec<String> = present.iter().chain(&below).cloned().collect();
     let gates = module_gates(&gated, &read_work, &overrides);
     let module_cfgs = gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
@@ -337,7 +339,15 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let base_gates = module_gates(&gated, &read_base, &base_overrides);
     let base_cfgs = base_gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
     let base_ctx = Ctx { helpers: ctx.helpers.clone(), ci_env: ctx.ci_env.clone(), module_cfgs: base_cfgs };
-    let newly_off = |path: &str, src: &str, hit: &Hit| !already_off(&lint_file(path, src, &base_ctx), hit);
+    // The base's `never-run` hits, computed once per file on its first parent-attributed hit.
+    let base_off: RefCell<HashMap<String, HashSet<(String, usize)>>> = RefCell::new(HashMap::new());
+    let newly_off = |path: &str, src: &str, hit: &Hit| {
+        let mut cache = base_off.borrow_mut();
+        let off = cache.entry(path.to_owned()).or_insert_with(|| {
+            lint_file(path, src, &base_ctx).into_iter().filter(|h| h.rule == Rule::NeverRun).map(|h| (h.test, h.line)).collect()
+        });
+        !off.contains(&(hit.test.clone(), hit.line))
+    };
     let (mut counted, mut older) = (vec![], 0usize);
     for (path, src) in read_all(root, &present)? {
         let parent_changed = route_gate_changed(&path, gates.get(&path), base_gates.get(&path), &base_overrides, &changed);
@@ -360,6 +370,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
 
 /// Whether `base`, the hits of the same source under the base's gates, has a `never-run` hit for the
 /// test of `hit`. Tests of one name in different inline modules are told apart by their line.
+#[cfg(test)]
 fn already_off(base: &[Hit], hit: &Hit) -> bool {
     base.iter().any(|h| h.rule == Rule::NeverRun && h.test == hit.test && h.line == hit.line)
 }
@@ -570,15 +581,21 @@ fn parse_diff(diff: &str) -> BTreeMap<String, Option<BTreeSet<usize>>> {
     let mut current: Option<String> = None;
     // Inside a file's header (from `diff --git` to its first hunk), where `+++ ` names the file.
     let (mut header, mut new_file) = (false, false);
+    let mut old: Option<String> = None;
     for line in diff.lines() {
         if line.starts_with("diff --git ") {
-            (header, new_file) = (true, false);
+            (header, new_file, old) = (true, false, None);
         } else if header && line.starts_with("new file mode") {
             new_file = true;
+        } else if let Some(path) = line.strip_prefix("--- ").filter(|_| header) {
+            old = patch_path(path).and_then(|p| p.strip_prefix("a/").map(str::to_owned));
         } else if let Some(path) = line.strip_prefix("+++ ").filter(|_| header) {
             current = patch_path(path).and_then(|p| p.strip_prefix("b/").map(str::to_owned));
             if let Some(p) = &current {
                 out.insert(p.clone(), if new_file { None } else { Some(BTreeSet::new()) });
+            } else if let Some(p) = old.take().filter(|_| path == "/dev/null") {
+                // A deleted file is kept, wholly changed: it may have been a route that loaded a module.
+                out.insert(p, None);
             }
         } else if let (Some(hunk), Some(path)) = (line.strip_prefix("@@ "), &current) {
             header = false;
@@ -3082,10 +3099,30 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
     out
 }
 
-/// The last string literal in a (whitespace-free) expression, quotes included.
+/// The last string literal in a (whitespace-free) expression, quotes included. Inside a
+/// `format!`-family call, an argument is not the file name, so the format string is returned
+/// instead: `format!("fixtures/{}.txt", "lib.rs")` names a `.txt` file.
 fn last_literal(arg: &str) -> Option<&str> {
     let close = arg.rfind('"')?;
     let open = arg[..close].rfind('"')?;
+    let b = arg.as_bytes();
+    let mut depth = 0usize;
+    for i in (0..open).rev() {
+        match b[i] {
+            b')' => depth += 1,
+            b'(' if depth > 0 => depth -= 1,
+            b'(' => {
+                let head = arg[..i].strip_suffix('!').unwrap_or("");
+                let name = head.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+                if matches!(name, "format" | "format_args") {
+                    let first = arg[i + 1..].strip_prefix('"')?;
+                    let end = first.find('"')?;
+                    return Some(&arg[i + 1..i + 2 + end + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
     Some(&arg[open..=close])
 }
 
@@ -3149,11 +3186,12 @@ fn first_arithmetic(op: &str) -> Option<usize> {
 }
 
 /// The whitespace-free source text of the arguments of the call an operand starts with, read from
-/// the unmasked source so string literals keep their text.
-fn head_args(f: &File, (from, to): (usize, usize)) -> Option<Vec<String>> {
+/// `code` (the source with comments blanked and string literals kept), so a comment beside a key
+/// is not part of it.
+fn head_args(f: &File, code: &[u8], (from, to): (usize, usize)) -> Option<Vec<String>> {
     let open = from + f.m.get(from..to)?.iter().position(|&c| c == b'(')?;
     let close = matching(&f.m, open)?;
-    Some(split_args(&f.m, open + 1, close).into_iter().map(|(a, b)| norm(&f.src[a..b])).collect())
+    Some(split_args(&f.m, open + 1, close).into_iter().map(|(a, b)| norm(code.get(a..b).unwrap_or(&f.src[a..b]))).collect())
 }
 
 /// An argument that names an entry rather than a quantity: a string or integer literal, or a local,
@@ -3174,6 +3212,7 @@ fn key_like(arg: &str) -> bool {
 /// checks that two inputs agree, as a periodicity check does), and two reads at different entries
 /// (`at("B") == at("A") + 1`, `bounds(&s, copy) == bounds(&s, id) + dv`), which relate two entries.
 fn mirrors(v: &View) -> Vec<Hit> {
+    let code = std::cell::OnceCell::new();
     v.asserts
         .iter()
         .filter(|a| a.name.ends_with("_eq"))
@@ -3183,16 +3222,18 @@ fn mirrors(v: &View) -> Vec<Hit> {
             let (l, r) = (l.trim_start_matches('&'), r.trim_start_matches('&'));
             let name = head_call(l)?;
             // Two calls compared as they are check that two inputs agree, which is a real check.
+            // Arithmetic on exactly one side, in either order, derives that side from the other call.
             let derived = match (first_arithmetic(l), first_arithmetic(r)) {
-                (_, None) => false,
+                (None, None) => false,
                 (Some(i), Some(j)) => l[i..] != r[j..],
-                (None, Some(_)) => true,
+                _ => true,
             };
             let last = name.rsplit("::").next().unwrap_or(name);
             if l == r || !derived || head_call(r) != Some(name) || MIRROR_NEUTRAL.contains(&last) {
                 return None;
             }
-            let (la, ra) = (head_args(v.file, lr)?, head_args(v.file, rr)?);
+            let code: &Vec<u8> = code.get_or_init(|| mask_parts(&String::from_utf8_lossy(v.file.src), true, false));
+            let (la, ra) = (head_args(v.file, code, lr)?, head_args(v.file, code, rr)?);
             let mut differing = la.iter().zip(&ra).filter(|(x, y)| x != y).peekable();
             let entries = la.len() == ra.len() && differing.peek().is_some() && differing.all(|(x, y)| key_like(x) && key_like(y));
             (!entries).then(|| v.hit(a.at, Rule::Mirror, format!("{}! calls `{name}` on both sides", a.name)))
@@ -3417,6 +3458,46 @@ fn windows_runs(path: &str) -> bool {
     path.starts_with("apps/vectorcraft/") || path == "crates/ui-egui/src/tests/printps.rs"
 }
 
+/// The value of the contents of an ordinary Rust string literal: `\x`, `\u{…}` and the single-character
+/// escapes decoded. An escape it cannot read is kept as written.
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('0') => out.push('\0'),
+            Some(c @ ('\\' | '"' | '\'')) => out.push(c),
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                match u8::from_str_radix(&hex, 16) {
+                    Ok(v) if v < 0x80 => out.push(char::from(v)),
+                    _ => out.push_str(&format!("\\x{hex}")),
+                }
+            }
+            Some('u') if chars.peek() == Some(&'{') => {
+                let body: String = chars.by_ref().take_while(|&c| c != '}').collect();
+                match u32::from_str_radix(&body[1..].replace('_', ""), 16).ok().and_then(char::from_u32) {
+                    Some(v) => out.push(v),
+                    None => out.push_str(&format!("\\u{body}}}")),
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 /// Whether a (whitespace-free) `cfg` predicate holds on `t`: `None` when it depends on something
 /// else (a feature, `debug_assertions`, an unknown key).
 fn cfg_value(p: &str, t: &Target) -> Option<bool> {
@@ -3445,7 +3526,13 @@ fn cfg_value(p: &str, t: &Target) -> Option<bool> {
         return cfg_value(arg, t).map(|v| !v);
     }
     // An ordinary or raw string value: `"linux"`, `r"linux"`, `r#"linux"#`.
-    let (key, value) = p.split_once('=').map_or((p, ""), |(k, v)| (k, v.strip_prefix('r').unwrap_or(v).trim_matches('#').trim_matches('"')));
+    // An ordinary string is compared by its decoded value (`"\x6cinux"` is `linux`); a raw string's
+    // contents are kept as written.
+    let (key, value) = p.split_once('=').map_or((p, String::new()), |(k, v)| match v.strip_prefix('r') {
+        Some(raw) => (k, raw.trim_matches('#').trim_matches('"').to_owned()),
+        None => (k, unescape(v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v))),
+    });
+    let value = value.as_str();
     match key {
         "test" => Some(true),
         "unix" => Some(t.family == "unix"),
@@ -3598,7 +3685,7 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded) -> Option<(Vec<String>,
     for at in words(&m, b"mod", 0, m.len()) {
         let start = skip_ws(&m, at + 3);
         let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
-        if end == start || m.get(skip_ws(&m, end)) != Some(&b';') || inline_mods(&m, at) != want.chain {
+        if end == start || m.get(skip_ws(&m, end)) != Some(&b';') || inline_mods(&m, src.as_bytes(), at) != want.chain {
             continue;
         }
         let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
@@ -3661,7 +3748,7 @@ fn path_children(src: &str, parent: &str) -> Vec<(String, Vec<String>)> {
         }
         let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
         if let Some(rel) = path_attr(&m, src.as_bytes(), item, at) {
-            let chain = inline_mods(&m, at);
+            let chain = inline_mods(&m, src.as_bytes(), at);
             out.push((override_path(dir, file, mod_rs, &chain, &rel), chain));
         }
     }
@@ -3675,18 +3762,20 @@ type Overrides = HashMap<String, Vec<(String, Vec<String>)>>;
 /// Find the files carrying `#[path]` in the work tree or at `base`, then read that tree's sources.
 fn discover_path_overrides(root: &Path, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Overrides {
     let with_path = match base {
-        Some(base) => git(root, &["grep", "-l", "-w", "path", base, "--", "*.rs"]),
-        None => git(root, &["grep", "--untracked", "-l", "-w", "path", "--", "*.rs"]),
+        // `-z` lists each path verbatim, NUL-terminated: without it Git quotes a non-ASCII path.
+        Some(base) => git(root, &["grep", "-z", "-l", "-w", "path", base, "--", "*.rs"]),
+        None => git(root, &["grep", "-z", "--untracked", "-l", "-w", "path", "--", "*.rs"]),
     }
     .unwrap_or_default();
     listed_path_overrides(&with_path, base, read)
 }
 
-/// Read paths from `git grep -l`, removing the revision prefix for a base-tree listing.
+/// Read paths from `git grep -z -l` (NUL-separated), removing the revision prefix for a base-tree listing.
 fn listed_path_overrides(list: &str, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Overrides {
     let prefix = base.map(|b| format!("{b}:"));
     let sources: Vec<(String, String)> = list
-        .lines()
+        .split('\0')
+        .filter(|p| !p.is_empty())
         .filter_map(|p| match &prefix {
             Some(prefix) => p.strip_prefix(prefix),
             None => Some(p),
@@ -3745,21 +3834,25 @@ fn join_path(base: &str, rel: &str) -> String {
     parts.join("/")
 }
 
-/// The names of the inline `mod <name> { … }` blocks around `at` in the masked text `m`, outermost
-/// first. A `mod x;` inside them loads a file under their directory instead of a sibling file.
-fn inline_mods(m: &[u8], at: usize) -> Vec<String> {
-    m[..at]
-        .iter()
-        .enumerate()
-        .filter(|&(open, &c)| c == b'{' && matching(m, open).is_some_and(|close| close > at))
-        .filter_map(|(open, _)| {
-            let head = m[..open].trim_ascii_end();
-            let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
-            let before = head[..head.len() - name].trim_ascii_end();
-            (name > 0 && before.ends_with(b"mod") && !before[..before.len() - 3].last().copied().is_some_and(is_ident))
-                .then(|| String::from_utf8_lossy(&head[head.len() - name..]).into_owned())
-        })
-        .collect()
+/// The directory segments of the inline `mod <name> { … }` blocks around `at` in the masked text
+/// `m` (`src` unmasked), outermost first. A `mod x;` inside them loads a file under their directory
+/// instead of a sibling file. A block's directory is its name, or the value of a `#[path]` on it
+/// (`#[path = "platform_impl"] mod platform { mod child; }` loads `platform_impl/child.rs`).
+fn inline_mods(m: &[u8], src: &[u8], at: usize) -> Vec<String> {
+    let mut dir = String::new();
+    for open in (0..at).filter(|&open| m[open] == b'{' && matching(m, open).is_some_and(|close| close > at)) {
+        let head = m[..open].trim_ascii_end();
+        let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
+        let before = head[..head.len() - name].trim_ascii_end();
+        if name == 0 || !before.ends_with(b"mod") || before[..before.len() - 3].last().copied().is_some_and(is_ident) {
+            continue;
+        }
+        let kw = before.len() - 3;
+        let item = m[..kw].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+        let seg = path_attr(m, src, item, kw).unwrap_or_else(|| String::from_utf8_lossy(&head[head.len() - name..]).into_owned());
+        dir = join_path(&dir, &seg);
+    }
+    dir.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect()
 }
 
 /// For each of `paths`, the `cfg` predicates on the `mod` declarations of its module and the
@@ -3774,6 +3867,8 @@ fn module_cfgs(paths: &[String], read: &dyn Fn(&str) -> Option<String>, override
 struct Gates {
     preds: Vec<String>,
     sources: Vec<(String, Vec<usize>)>,
+    /// Whether a crate target loads the file through at least one route.
+    reached: bool,
 }
 
 /// [`Gates`] for each of `paths` that inherits a predicate. A file is looked up in the files that
@@ -3799,7 +3894,10 @@ fn module_gate(at: &str, read: &dyn Fn(&str) -> Option<String>, overrides: &Over
     }
     let by_path = overrides.get(at).map_or(&[][..], Vec::as_slice);
     // A crate root runs independently of any module declarations that also load it.
-    let Some((name, mut candidates)) = module_parent(at) else { return gates };
+    let Some((name, mut candidates)) = module_parent(at) else {
+        gates.reached = true;
+        return gates;
+    };
     let name = name.to_owned();
     let file = at.rsplit_once('/').map_or(at, |(_, f)| f);
     let Some(mut module_dir) = (if file == "mod.rs" {
@@ -3807,15 +3905,23 @@ fn module_gate(at: &str, read: &dyn Fn(&str) -> Option<String>, overrides: &Over
     } else {
         at.rsplit_once('/').map(|(d, _)| d.to_owned())
     }) else {
+        gates.reached = true;
         return gates;
     };
     let mut chain: Vec<String> = vec![];
     let mut found = vec![];
+    // Whether a file that could declare the module exists: when none does, the module's parent is
+    // unknown and the file counts as reached.
+    let mut parent_read = false;
     for _ in 0..4 {
         let want = Loaded { path: at, name: &name, chain: &chain };
         // Every file that loads the module is another way in (a library and a binary root
         // can both load it): its tests are off only when every one of them leaves them out.
-        found.extend(candidates.iter().filter_map(|c| read(c).and_then(|s| declared_cfgs(&s, c, &want)).map(|f| (c.clone(), f))));
+        found.extend(
+            candidates
+                .iter()
+                .filter_map(|c| read(c).inspect(|_| parent_read = true).and_then(|s| declared_cfgs(&s, c, &want)).map(|f| (c.clone(), f))),
+        );
         if chain.is_empty() {
             for (c, inline) in by_path {
                 // A candidate was read with no inline modules; another route through the
@@ -3834,8 +3940,15 @@ fn module_gate(at: &str, read: &dyn Fn(&str) -> Option<String>, overrides: &Over
         module_dir = up;
     }
     let mut each = vec![];
+    gates.reached = found.is_empty() && !parent_read;
     for (parent, (mut preds, lines)) in found {
         let ancestors = module_gate(&parent, read, overrides, depth + 1);
+        // A parent that no crate target loads (a file left on disk after its `mod` line was
+        // removed) is not a route, so it cannot stand in for an ungated one.
+        if !ancestors.reached {
+            continue;
+        }
+        gates.reached = true;
         preds.extend(ancestors.preds);
         gates.sources.push((parent, lines));
         gates.sources.extend(ancestors.sources);
@@ -5537,12 +5650,16 @@ mod tests {
         assert_eq!(only("mirror", allowed), [], "the allow removes the hit `bad` reports");
         let derived_arg = "#[test]\nfn t() {\n    assert_eq!(area(grow(s, 2.0)), area(s) * 4.0);\n}\n";
         assert_eq!(only("mirror", derived_arg), [(3, "mirror")], "a computed input is a quantity, not an entry");
+        let swapped = "#[test]\nfn t() {\n    assert_eq!(scale(p, 1.0) * 2.0, scale(p, 2.0));\n}\n";
+        assert_eq!(only("mirror", swapped), [(3, "mirror")], "the arithmetic on the left side");
     }
 
     #[test]
     fn mirrors_leave_out_reads_at_two_entries_and_shared_arithmetic() {
         let order = "#[test]\nfn t() {\n    assert_eq!(at(\"Graphic styles\"), at(\"Swatches\") + 1);\n    assert_eq!(at(front[0]), at(a) + 1);\n}\n";
         assert_eq!(only("mirror", order), [], "positions of two entries in one list");
+        let commented = "#[test]\nfn t() {\n    assert_eq!(at(\"B\" /* later entry */), at(\"A\") + 1);\n}\n";
+        assert_eq!(only("mirror", commented), [], "a comment beside a key");
         let offset =
             "#[test]\nfn t() {\n    assert_eq!(bounds(&s, copies[0]), bounds(&s, id) + dv);\n    assert_eq!(board(&s, 3), board(&s, 2) + step);\n}\n";
         assert_eq!(only("mirror", offset), [], "two objects of one document, one moved from the other");
@@ -5961,8 +6078,8 @@ mod tests {
         let work_files = [("crates/x/src/lib.rs", lib), (a, ""), (b, declaration)];
         let read_base = |p: &str| base_files.iter().find(|(path, _)| *path == p).map(|(_, s)| (*s).to_owned());
         let read_work = |p: &str| work_files.iter().find(|(path, _)| *path == p).map(|(_, s)| (*s).to_owned());
-        let base_overrides = listed_path_overrides(&format!("before:{a}\n"), Some("before"), &read_base);
-        let work_overrides = listed_path_overrides(&format!("{b}\n"), None, &read_work);
+        let base_overrides = listed_path_overrides(&format!("before:{a}\0"), Some("before"), &read_base);
+        let work_overrides = listed_path_overrides(&format!("{b}\0"), None, &read_work);
         let paths = [child.to_owned()];
         let base_ctx = Ctx { module_cfgs: module_cfgs(&paths, &read_base, &base_overrides), ..ctx() };
         let work_ctx = Ctx { module_cfgs: module_cfgs(&paths, &read_work, &work_overrides), ..ctx() };
@@ -5981,6 +6098,65 @@ mod tests {
         let ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&shared), &read, &overrides), ..ctx() };
         let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
         assert_eq!(hits_in(&shared, test, &ctx), [], "the ungated route through `n` runs it");
+    }
+
+    #[test]
+    fn a_detached_module_is_not_an_ungated_route() {
+        let decl = "#[path = \"shared.rs\"]\nmod s;\n";
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        let shared = "crates/x/src/shared.rs".to_owned();
+        for (lib, off) in [("#[cfg(target_os = \"macos\")]\nmod b;\n", true), ("mod a;\n#[cfg(target_os = \"macos\")]\nmod b;\n", false)] {
+            let files: HashMap<&str, &str> =
+                [("crates/x/src/lib.rs", lib), ("crates/x/src/a.rs", decl), ("crates/x/src/b.rs", decl)].into_iter().collect();
+            let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+            let overrides = path_overrides(files.iter().map(|(p, s)| (*p, *s)));
+            let ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&shared), &read, &overrides), ..ctx() };
+            let want: &[(usize, &str)] = if off { &[(2, "never-run")] } else { &[] };
+            assert_eq!(hits_in(&shared, test, &ctx), want, "{lib}");
+        }
+    }
+
+    #[test]
+    fn a_path_on_an_inline_module_sets_its_directory() {
+        let lib = "#[cfg(target_os = \"macos\")]\n#[path = \"platform_impl\"]\nmod platform {\n    mod child;\n}\n";
+        let files: HashMap<&str, &str> = [("crates/x/src/lib.rs", lib)].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let child = "crates/x/src/platform_impl/child.rs".to_owned();
+        let ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&child), &read, &Overrides::new()), ..ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits_in(&child, test, &ctx), [(2, "never-run")]);
+    }
+
+    #[test]
+    fn cfg_values_compare_decoded_strings() {
+        let linux = &CI_TARGETS[0];
+        assert_eq!(cfg_value("target_os=\"\\x6cinux\"", linux), Some(true));
+        assert_eq!(cfg_value("target_os=\"\\u{6c}inux\"", linux), Some(true));
+        assert_eq!(cfg_value("target_os=r\"linux\"", linux), Some(true));
+        assert_eq!(cfg_value("target_os=r\"\\x6cinux\"", linux), Some(false), "a raw string is not decoded");
+    }
+
+    #[test]
+    fn path_override_listings_are_nul_separated() {
+        let files: HashMap<&str, &str> =
+            [("crates/x/src/a.rs", "#[path = \"s.rs\"]\nmod s;\n"), ("crates/x/src/caf\u{e9}.rs", "#[path = \"t.rs\"]\nmod t;\n")]
+                .into_iter()
+                .collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let got = listed_path_overrides("base:crates/x/src/a.rs\0base:crates/x/src/caf\u{e9}.rs\0", Some("base"), &read);
+        assert!(got.contains_key("crates/x/src/s.rs"), "{got:?}");
+        assert!(got.contains_key("crates/x/src/t.rs"), "{got:?}");
+    }
+
+    #[test]
+    fn deleted_files_are_kept_as_changed() {
+        let diff = "diff --git a/crates/x/src/bin/tool.rs b/crates/x/src/bin/tool.rs\ndeleted file mode 100644\n--- a/crates/x/src/bin/tool.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-#[path = \"../shared.rs\"]\n-mod shared;\n";
+        let got = parse_diff(diff);
+        assert_eq!(got.get("crates/x/src/bin/tool.rs"), Some(&None), "{got:?}");
+        let base: Overrides = [("crates/x/src/shared.rs".to_owned(), vec![("crates/x/src/bin/tool.rs".to_owned(), vec![])])].into_iter().collect();
+        let seeds: Vec<String> = got.keys().cloned().collect();
+        let files = ["crates/x/src/shared.rs".to_owned()];
+        assert_eq!(descendants(&seeds, &files, &Overrides::new(), &base), ["crates/x/src/shared.rs"]);
     }
 
     #[test]
@@ -6053,6 +6229,11 @@ mod tests {
         assert_eq!(only("reads-source", comment), [], "a Rust path only in a comment");
         let dir = "#[test]\nfn t() {\n    let s = fs::read_to_string(root.join(\"fixtures.rs\").join(\"data.json\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
         assert_eq!(only("reads-source", dir), [], "a directory named like a Rust file");
+        let formatted = "#[test]\nfn t() {\n    let s = fs::read_to_string(format!(\"fixtures/{}.txt\", \"lib.rs\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", formatted), [], "a format argument is not the file read");
+        let format_rs =
+            "#[test]\nfn t() {\n    let s = fs::read_to_string(format!(\"{}/lib.rs\", dir)).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", format_rs), [(3, "reads-source")], "a format string that names a .rs file");
         let split = "#[test]\nfn t() {\n    let s = fs::read_to_string(\n        \"src/lib.rs\",\n    )\n    .unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
         let found = lint_file("crates/x/src/tests.rs", split, &ctx());
         let hit = found.iter().find(|h| h.rule == Rule::ReadsSource).unwrap();
