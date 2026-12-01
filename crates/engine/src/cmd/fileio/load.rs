@@ -1337,6 +1337,18 @@ pub(super) fn as_png(img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>, 
     stored(png, "image/png", size, ppi)
 }
 
+/// Decoded pixels `img` stored as a PNG, without a resolution or an ICC profile. An image whose
+/// pixels as RGBA need more than [`MAX_RASTER_ALLOC`] is refused as too large to draw.
+pub(crate) fn pixels_png(img: &image::DynamicImage) -> Result<RasterImage> {
+    let (w, h) = (img.width(), img.height());
+    if u64::from(w) * u64::from(h) * 4 > MAX_RASTER_ALLOC {
+        return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
+    }
+    let mut png = Vec::new();
+    img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).map_err(err)?;
+    stored(png, "image/png", (w, h), None)
+}
+
 /// Effect › Distort › Glass › Load Texture…: encoded image `bytes`, in any format [`raster_image`]
 /// reads, as the `textureImage` Glass stores ([`LoadedTexture::to_stored`]). The pixels are decoded
 /// within [`MAX_RASTER_ALLOC`], counted as RGBA, as the renderer decodes them (#1717); a CMYK image

@@ -971,6 +971,28 @@ fn an_image_copied_in_a_browser_pastes_as_the_picture_not_its_address() {
     assert_eq!(t.plain_text(), "https://example.com/images/cat.png");
 }
 
+/// A paste whose bitmap is read off the UI thread takes the pixels the clipboard gives as they are:
+/// it encodes them once for the document and decodes nothing, before or after the paste.
+#[test]
+fn a_bitmap_read_off_the_ui_thread_is_not_decoded_again() {
+    let (mut app, board) = app();
+    let img = image::RgbaImage::from_fn(3, 2, |x, y| image::Rgba([(x * 80) as u8, (y * 120) as u8, 200, 255 - x as u8]));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    copy_elsewhere(&board, vec![(TEXT, b"https://example.com/images/cat.png".to_vec()), (PNG, png)]);
+    let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
+    let before = vectorcraft_doc::decode::decodes();
+    let (mime, read) = crate::sysclip::read_bitmap(make().expect("a picture"));
+    app.adopt_image_read(mime, Some([250.0, 180.0]), read).unwrap();
+    // The paste the read was for, of the internal clipboard the read loaded.
+    app.session.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(vectorcraft_doc::decode::decodes() - before, 0, "the pixels were decoded again");
+    let NodeKind::Image(im) = &pasted(&app)[0].kind else { panic!("not an image: {:?}", pasted(&app)[0].kind) };
+    assert_eq!((im.width, im.height), (3, 2));
+    let blob = &app.session.active().unwrap().doc.images[&im.key];
+    assert_eq!(image::load_from_memory(&blob.bytes).unwrap().to_rgba8(), img, "the document keeps the copied pixels");
+}
+
 #[test]
 fn a_pdf_from_another_app_pastes_as_vectors_ahead_of_its_bitmap() {
     let (mut app, board) = app();

@@ -15,7 +15,7 @@ use std::sync::mpsc::channel;
 use craft::platform::clipboard::{Clipboard, Flavor, RGBA8, Written};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::clipboard::{
-    AI, BITMAP, EMF, EPS, Flavour, ImageRead, PASTE_ORDER, PDF, PNG, SVG, TEXT, looks_like_svg, names_a_picture,
+    AI, BITMAP, EMF, EPS, Flavour, ImageRead, PASTE_ORDER, PDF, PNG, SVG, TEXT, looks_like_svg, names_a_picture, read_image, read_pixels,
 };
 
 use crate::VectorcraftApp;
@@ -53,12 +53,40 @@ pub(crate) fn engine_flavour(f: Flavor) -> Option<Flavour> {
     Some(Flavour { mime, data: f.data })
 }
 
-/// A raw bitmap (width and height as little-endian `u32`s, then straight RGBA8 pixels) as a PNG flavour.
-fn rgba8_png(data: &[u8]) -> Option<Flavour> {
-    let (header, pixels) = data.split_first_chunk::<8>()?;
+/// [`engine_flavour`] for a paste whose bitmap is read off the UI thread: a raw bitmap ([`RGBA8`])
+/// stays raw, and [`read_bitmap`] reads its pixels as they are instead of encoding and decoding them.
+fn deferred_flavour(f: Flavor) -> Option<Flavour> {
+    if f.mime == RGBA8 {
+        return Some(Flavour { mime: RGBA8, data: f.data });
+    }
+    engine_flavour(f)
+}
+
+/// The bitmap of `f`, a flavour that imports as an image ([`imports_as_image`]), read as
+/// `clipboard.importImage` reads it, and the type `clipboard.importImage` is given for it. A raw
+/// bitmap ([`RGBA8`]) is read from its pixels ([`read_pixels`]); other types are decoded from their
+/// bytes ([`read_image`]).
+pub(crate) fn read_bitmap(f: Flavour) -> (&'static str, Result<ImageRead, String>) {
+    if f.mime != RGBA8 {
+        return (f.mime, read_image(&f.data).map_err(|e| e.to_string()));
+    }
+    let read = rgba8_image(f.data).ok_or_else(|| "the copied bitmap is cut short".to_string());
+    (PNG, read.and_then(|img| read_pixels(img).map_err(|e| e.to_string())))
+}
+
+/// A raw bitmap (width and height as little-endian `u32`s, then straight RGBA8 pixels) as an
+/// image; `None` when the pixels don't fill the size.
+fn rgba8_image(mut data: Vec<u8>) -> Option<image::RgbaImage> {
+    let (header, _) = data.split_first_chunk::<8>()?;
     let [w0, w1, w2, w3, h0, h1, h2, h3] = *header;
     let (width, height) = (u32::from_le_bytes([w0, w1, w2, w3]), u32::from_le_bytes([h0, h1, h2, h3]));
-    let img = image::RgbaImage::from_raw(width, height, pixels.to_vec())?;
+    data.drain(..8);
+    image::RgbaImage::from_raw(width, height, data)
+}
+
+/// A raw bitmap (width and height as little-endian `u32`s, then straight RGBA8 pixels) as a PNG flavour.
+fn rgba8_png(data: &[u8]) -> Option<Flavour> {
+    let img = rgba8_image(data.to_vec())?;
     let mut png = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
     Some(Flavour { mime: PNG, data: png })
@@ -568,9 +596,9 @@ impl VectorcraftApp {
             .filter(|t| stands_in_for_a_picture(t))
             .and_then(|_| self.clipboard.read_later(&[BITMAP]).ok().flatten());
         Some(Box::new(move || {
-            let f = engine_flavour(first()?)?;
+            let f = deferred_flavour(first()?)?;
             match picture {
-                Some(picture) if is_picture_stand_in(&f) => picture().and_then(engine_flavour).or(Some(f)),
+                Some(picture) if is_picture_stand_in(&f) => picture().and_then(deferred_flavour).or(Some(f)),
                 _ => Some(f),
             }
         }))

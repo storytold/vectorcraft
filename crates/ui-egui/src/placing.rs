@@ -16,7 +16,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use craft::ui::dialog::{DialogId, dialog_id};
 use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken};
-use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead, read_image};
+use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead};
 use vectorcraft_engine::cmd::place::{PlaceRead, QueueRead};
 use vectorcraft_engine::file_access::ScopeHandle;
 
@@ -312,7 +312,7 @@ pub fn start_queue(app: &mut VectorcraftApp, p: &Value, asks: bool) -> Result<Va
 /// decoded on the thread that reads placed files, after the files started before it →
 /// `{background: true, status}`: a bitmap the host converts to PNG is converted there
 /// ([`crate::SystemClipboard::read_deferred`]), and the bitmap is read as `clipboard.importImage`
-/// reads it ([`read_image`]). The paste runs once it is decoded, in the document it was given in,
+/// reads it ([`crate::sysclip::read_bitmap`]: a raw bitmap's pixels are taken as they are). The paste runs once it is decoded, in the document it was given in,
 /// as it would at once ([`poll`]). A Paste the user gives while such a paste waits waits behind it,
 /// also when it has no bitmap to read.
 pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<Option<Value>, String> {
@@ -353,7 +353,8 @@ pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<
     let started = spawn_labeled(app, "clipboard".into(), "Pasting".into(), false, Some(chain), move || {
         let pasted = make.and_then(|m| m()).map(|f| {
             if crate::sysclip::imports_as_image(f.mime) {
-                Pasted::Image(f.mime, read_image(&f.data).map_err(|e| e.to_string()))
+                let (mime, read) = crate::sysclip::read_bitmap(f);
+                Pasted::Image(mime, read)
             } else {
                 Pasted::Flavour(f)
             }

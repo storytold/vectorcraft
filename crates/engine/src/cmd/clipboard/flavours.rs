@@ -450,6 +450,17 @@ pub fn read_image(bytes: &[u8]) -> Result<ImageRead> {
     Ok(ImageRead(img))
 }
 
+/// [`read_image`] for a bitmap another app put on the clipboard as decoded pixels, on any thread:
+/// the pixels are encoded once as the PNG the document keeps, and kept as the decoded image the
+/// renderers share, so neither this read nor the first frame that draws the image decodes them.
+/// An error when the image is empty or too large to draw.
+pub fn read_pixels(img: image::RgbaImage) -> Result<ImageRead> {
+    let img = image::DynamicImage::ImageRgba8(img);
+    let read = fileio::pixels_png(&img).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
+    vectorcraft_render::keep_decoded_image(&read.blob, img);
+    Ok(ImageRead(read))
+}
+
 impl Session {
     /// `clipboard.importImage` with `p` (its `mime` and `center`) for an image [`read_image`] read
     /// (off the UI thread in the desktop app), which it loads instead of reading `dataBase64`.
