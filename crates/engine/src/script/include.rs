@@ -526,7 +526,13 @@ impl Files {
         let current = self.frames.last().map(|f| f.shown.clone()).unwrap_or_else(|| Arc::from(""));
         let fail = |kind, message: String| Failure { kind, message, index: 0, file: current.clone(), line: 0, column: 0 };
         let dir = module_dir.or_else(|| self.frames.last().and_then(|f| f.dir.clone()));
-        let (real, bytes) = self.open(path, dir.as_deref(), false).map_err(|(kind, message)| fail(kind, message))?;
+        let native = if cfg!(windows) {
+            crate::script::files::windows_drive_uri(path)
+                .map_err(|()| fail(FailKind::Error, format!("script file read refused: {path}")))?
+        } else {
+            None
+        };
+        let (real, bytes) = self.open(native.as_deref().unwrap_or(path), dir.as_deref(), false).map_err(|(kind, message)| fail(kind, message))?;
         let text = self.admit(&real, bytes, path).map_err(|(kind, message)| fail(kind, message))?;
         let shown = display(&real);
         self.chain.push(real.clone());
