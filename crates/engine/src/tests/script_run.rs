@@ -299,6 +299,29 @@ fn files_are_checked_before_they_are_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(windows)]
+#[test]
+fn eval_file_accepts_file_uri_with_spaces_but_refuses_a_file_outside_the_script_folder() {
+    let dir = fresh_folder("eval uri with spaces");
+    let outside = fresh_folder("eval uri outside");
+    std::fs::write(dir.join("more file.jsx"), "'inside';").unwrap();
+    let other = outside.join("outside.jsx");
+    std::fs::write(&other, "'outside';").unwrap();
+    let main = dir.join("main.js");
+    let source = format!(
+        "vc.log($.evalFile(File($.fileName).parent + '/more%20file.jsx'));\n\
+         try {{ $.evalFile(File({:?}).absoluteURI); }} catch (e) {{ vc.log(String(e)); }}",
+        other.to_string_lossy()
+    );
+    std::fs::write(&main, source).unwrap();
+    let mut session = two_docs();
+    let result = session.execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap();
+    assert_eq!(result["log"][0], "inside");
+    assert!(result["log"][1].as_str().unwrap().contains("script file read refused"));
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(outside);
+}
+
 #[test]
 fn a_js_script_reads_ecmascript_2015_and_a_jsx_script_does_not() {
     let dir = fresh_folder("es2015");
