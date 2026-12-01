@@ -43,7 +43,7 @@ fn browsed(app: &VectorcraftApp) -> (String, String) {
 }
 
 /// The panel's cell source, as the panel builds it.
-fn source(app: &mut VectorcraftApp) -> VcGlyphs<'static> {
+fn source(app: &mut VectorcraftApp) -> VcGlyphs {
     VcGlyphs::of(app)
 }
 
@@ -1153,7 +1153,7 @@ fn insert_glyph_is_disabled_without_a_text_target() {
 /// In Alternates for Selection a right-click offers Apply Alternate in one undo step.
 #[test]
 fn right_clicking_an_alternate_cell_offers_apply_alternate() {
-    use vectorcraft_text::test_fonts::{JOINING_ALTERNATES_FAMILY, joining_alternates_font, source_sans_gid};
+    use vectorcraft_text::test_fonts::{JOINING_ALTERNATES_FAMILY, joining_alternates_font, source_sans_gid, thai_font};
     FontDb::global().add_font(joining_alternates_font().expect("the test font builds"));
     let g = |c| u32::from(source_sans_gid(c).expect("a glyph"));
     let (mut app, id) = editing("\u{628}\u{62A}\u{646}");
@@ -1170,6 +1170,12 @@ fn right_clicking_an_alternate_cell_offers_apply_alternate() {
     panel.secondary_click(&name);
     assert!(panel.menu_item_enabled("Apply Alternate"));
     assert!(!panel.shows("Insert Glyph"), "an alternate cell offers Apply Alternate");
+    // Registering a different family between the menu's opening and the click
+    // must leave its glyph-ID target valid.
+    let unrelated = thai_font("VectorCraft Glyph Menu Unrelated Fixture", true).expect("the unrelated test font builds");
+    assert!(FontDb::global().add_font(unrelated) > 0);
+    panel.frame();
+    assert!(panel.menu_item_enabled("Apply Alternate"));
     panel.click_menu_item("Apply Alternate");
     let app = panel.app();
     assert_eq!(undo_len(&app), undo + 1, "one undo step");
