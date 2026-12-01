@@ -898,19 +898,27 @@ fn aligned_effect_move_uses_the_shared_fill_or_stroke_in_each_target() {
         }
     }
     run(&mut s, "select.set", json!({"ids": [b.0, a.0]}));
-    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
     let appearances = |s: &Session| [a, b].map(|id| node(s, id).appearance.clone());
     let before = appearances(&s);
-    let moved = run(&mut s, "effect.move", json!({"from": 1, "to": 0, "aligned": true}));
-    assert_eq!(moved["item"], json!(2), "reply uses the first selected object's row");
-    assert_eq!(moved["index"], json!(0));
-    for (appearance, item) in appearances(&s).iter().zip([1, 2]) {
-        let ids: Vec<_> = appearance.effects_at(Some(item)).unwrap().iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["distort.roughen", "distort.twist"]);
-        assert!(appearance.effects_at(Some(0)).unwrap().is_empty());
+    for (params, reply_item) in [(json!({"from": 1, "to": 0, "aligned": true}), 2), (json!({"from": 1, "to": 0, "toItem": 1, "aligned": true}), 1)] {
+        run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+        let moved = run(&mut s, "effect.move", params);
+        assert_eq!(moved["item"], json!(reply_item), "the reply addresses the destination's anchor");
+        assert_eq!(moved["index"], json!(0));
+        for (appearance, item) in appearances(&s).iter().zip([1, 2]) {
+            let ids: Vec<_> = appearance.effects_at(Some(item)).unwrap().iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, ["distort.roughen", "distort.twist"]);
+            assert!(appearance.effects_at(Some(0)).unwrap().is_empty());
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(appearances(&s), before);
     }
-    run(&mut s, "edit.undo", json!({}));
-    assert_eq!(appearances(&s), before);
+
+    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+    for destination in [0, 2] {
+        assert!(s.execute("effect.move", &json!({"from": 1, "to": 0, "toItem":destination, "aligned":true})).is_err());
+        assert_eq!(appearances(&s), before, "a different or invalid destination must not change either list");
+    }
 
     run(&mut s, "effect.apply", json!({"ids": [a.0], "item": 1, "effect": "stylize.feather"}));
     let before = appearances(&s);

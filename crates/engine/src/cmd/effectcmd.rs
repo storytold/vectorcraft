@@ -726,7 +726,13 @@ fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let reference = design_reference(s, p, C)?;
     let d = &s.doc()?.doc;
     let slots = if aligned(p, C)? && super::appearance::appearances_differ(d, &with_reference(reference, &roots)) {
-        let shared = (!copy && src == dst && reference.is_none()).then(|| shared_reorder_slots(d, &roots, src, src.anchor(s, &roots))).flatten();
+        // An omitted item and a numbered item can use different anchors and still name the same row.
+        let shared = (!copy && reference.is_none())
+            .then(|| {
+                shared_reorder_slots(d, &roots, src, src.anchor(s, &roots))
+                    .filter(|source| src == dst || shared_reorder_slots(d, &roots, dst, dst.anchor(s, &roots)).as_ref() == Some(source))
+            })
+            .flatten();
         Some(shared.ok_or_else(|| bad(C, "effects of objects whose appearances differ can't be moved together"))?)
     } else {
         None
