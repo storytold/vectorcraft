@@ -21,6 +21,40 @@ pub(crate) const CMD: &str = "object.stepAndRepeat";
 pub(crate) struct Open {
     pub id: DialogId,
     pub preview: LivePreview,
+    /// The opening document's uid and revert count.
+    document: (u64, u64),
+}
+
+impl Open {
+    fn in_source(&self, app: &VectorcraftApp) -> bool {
+        app.session.active().is_some_and(|doc| (doc.uid, doc.reverts) == self.document)
+    }
+
+    /// Why OK is refused while the opening document is not the active one, after a revert too.
+    fn away(&self, app: &mut VectorcraftApp) -> Option<String> {
+        if self.in_source(app) {
+            return None;
+        }
+        let (uid, _) = self.document;
+        if app.session.active().is_some_and(|doc| doc.uid == uid) {
+            let reason = tl!("The document was reverted. Reopen this dialog to continue.");
+            app.status(reason);
+            Some(reason.into())
+        } else if app.session.documents().iter().any(|doc| doc.uid == uid) {
+            Some("switch back to the document where Step and Repeat was opened".into())
+        } else {
+            Some("the document where Step and Repeat was opened has closed".into())
+        }
+    }
+}
+
+/// Rolls back the preview of an open dialog and drops its record.
+fn cancel_open(app: &mut VectorcraftApp) {
+    if let Some(open) = app.object_dialogs.step.take()
+        && open.in_source(app)
+    {
+        open.preview.cancel(app);
+    }
 }
 
 fn cut_ids(doc: &vectorcraft_doc::Document, selected: &[vectorcraft_doc::NodeId]) -> Vec<(u64, String)> {
@@ -104,6 +138,9 @@ pub(crate) fn open(app: &mut VectorcraftApp) {
 
 fn try_open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
+    // Rolls back the preview of a dialog this one replaces, before the cut paths are listed.
+    cancel_open(app);
+    let document = app.session.active().map(|doc| (doc.uid, doc.reverts)).ok_or("no document")?;
     let lengths = LengthUnits::new(UnitKind::Points, super::rearrange_artboards::length_kind(app.session.general_unit()), 72.0);
     let lengths = crate::fields::bare_points(lengths, app.session.prefs.numbers_without_units_are_points);
     let cuts = cut_options(app);
@@ -112,23 +149,28 @@ fn try_open(app: &mut VectorcraftApp) -> Result<Value, String> {
     });
     let ok = |app: &mut VectorcraftApp, result: &ParamResult| {
         let mut open = app.object_dialogs.step.take().ok_or("the dialog is closed")?;
+        if let Some(reason) = open.away(app) {
+            app.object_dialogs.step = Some(open);
+            return Err(reason);
+        }
         let done = std::mem::take(&mut open.preview).commit(app, CMD, params(&result.fields));
         if done.is_err() {
             app.object_dialogs.step = Some(open);
         }
         done.map(|_| ())
     };
-    let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(|app| {
-        if let Some(open) = app.object_dialogs.step.take() {
-            open.preview.cancel(app);
-        }
-    });
+    let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(cancel_open);
     let id = open_held_with(app, dialog, ok, HeldOptions { cancel: Some(cancel), ..Default::default() }).ok_or("no window")?;
-    app.object_dialogs.step = Some(Open { id, preview: LivePreview::default() });
+    app.object_dialogs.step = Some(Open { id, preview: LivePreview::default(), document });
     Ok(Value::Null)
 }
 
+/// Each frame: previews the dialog's values on the opening document while Preview is on. Another
+/// document, or the opening one after a revert, gets no preview.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
+    if !app.object_dialogs.step.as_ref().is_some_and(|open| open.in_source(app)) {
+        return;
+    }
     let Some(mut open) = app.object_dialogs.step.take() else { return };
     let shown =
         app.dialogs().and_then(|host| host.with(|h| h.get_by_id::<HostedParamDialog>(open.id).map(|d| (d.is_previewing(), params(d.fields())))));
@@ -164,5 +206,101 @@ mod tests {
         let doc = &s.doc().unwrap().doc;
         let ids: Vec<u64> = cut_ids(doc, &[vectorcraft_doc::NodeId(outer)]).into_iter().map(|(i, _)| i).collect();
         assert!([outer, inner, a, b, c].iter().all(|i| ids.contains(i)));
+    }
+
+    type Harness = egui_kittest::Harness<'static, VectorcraftApp>;
+
+    /// An app with two documents, each with one selected square, the first one active.
+    fn two_documents() -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        for x in [20, 70] {
+            app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+            app.run("shape.rectangle", json!({"x": x, "y": 20, "width": 50, "height": 50})).unwrap();
+            app.run("select.all", json!({})).unwrap();
+        }
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        app
+    }
+
+    /// A harness that shows the dialog host and runs this module's pump each frame.
+    fn start(app: VectorcraftApp) -> Harness {
+        let mut ready = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(900.0, 700.0)).build_ui_state(
+            move |ui, app: &mut VectorcraftApp| {
+                if !std::mem::replace(&mut ready, true) {
+                    crate::testing::install(ui.ctx());
+                    app.adopt_context(ui.ctx());
+                    return;
+                }
+                if let Some(dialogs) = app.dialogs() {
+                    dialogs.with(|host| host.run(ui));
+                }
+                pump(app, ui.ctx());
+                crate::dialogs::host::pump(app, ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(2);
+        h
+    }
+
+    fn id(h: &Harness) -> DialogId {
+        h.state().object_dialogs.step.as_ref().expect("Step and Repeat is open").id
+    }
+
+    fn set(h: &mut Harness, key: &str, value: Value) {
+        let (ctx, id) = (h.ctx.clone(), id(h));
+        h.state().dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, value)).unwrap();
+        h.run_steps(2);
+    }
+
+    fn confirm(h: &mut Harness) {
+        let (ctx, id) = (h.ctx.clone(), id(h));
+        assert!(h.state().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id)) || h.state().object_dialogs.step.is_some());
+        h.run_steps(3);
+    }
+
+    fn objects(h: &Harness) -> usize {
+        h.state().session.doc().unwrap().doc.layers[0].children().unwrap().len()
+    }
+
+    #[test]
+    fn preview_and_ok_stay_on_the_opening_document() {
+        let mut h = start(two_documents());
+        open(h.state_mut());
+        h.run_steps(2);
+        set(&mut h, "columns", json!(3));
+        assert_eq!(objects(&h), 6, "the opening document previews 2 × 3");
+
+        h.state_mut().run("document.activate", json!({"index": 1})).unwrap();
+        let other = h.state().session.doc().unwrap().doc.clone();
+        set(&mut h, "columns", json!(4));
+        assert_eq!(h.state().session.doc().unwrap().doc, other, "Preview must leave the other document unchanged");
+        confirm(&mut h);
+        assert_eq!(h.state().session.doc().unwrap().doc, other, "OK must leave the other document unchanged");
+        assert!(h.state().object_dialogs.step.is_some(), "the dialog stays open");
+
+        h.state_mut().run("document.activate", json!({"index": 0})).unwrap();
+        confirm(&mut h);
+        assert!(h.state().object_dialogs.step.is_none(), "OK applies on the opening document");
+        assert_eq!(objects(&h), 8);
+    }
+
+    #[test]
+    fn reopening_rolls_back_the_earlier_preview() {
+        let mut h = start(two_documents());
+        open(h.state_mut());
+        h.run_steps(2);
+        set(&mut h, "columns", json!(3));
+        assert_eq!(objects(&h), 6);
+        open(h.state_mut());
+        h.run_steps(2);
+        set(&mut h, "preview", json!(false));
+        assert_eq!(objects(&h), 1, "the first dialog's preview is rolled back");
+        assert!(!h.state().session.in_interaction());
+        set(&mut h, "columns", json!(3));
+        confirm(&mut h);
+        assert!(h.state().object_dialogs.step.is_none(), "OK of the reopened dialog applies");
+        assert_eq!(objects(&h), 6);
     }
 }
