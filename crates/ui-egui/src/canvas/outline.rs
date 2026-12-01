@@ -127,29 +127,44 @@ fn corners(bp: &mut BezPath, q: [Point; 4]) {
     bp.close_path();
 }
 
-/// The most points ([`overlay_points`]) the selection's outlines and anchors, and the hover
-/// highlight, are drawn for: an Image Trace of a photo selects hundreds of thousands of paths at
-/// once, and selecting all of an opened PDF can select as many type objects, images and gradient
-/// mesh pieces. Their outlines would make a mesh larger than the GPU takes in one buffer (#525,
-/// #2460).
-pub(super) const OVERLAY_MAX_ANCHORS: usize = 100_000;
+/// The most points ([`overlay_points`]) the selection's outlines and the hover highlight are drawn
+/// for: an Image Trace of a photo selects hundreds of thousands of paths at once, and selecting all
+/// of an opened PDF can select as many type objects, images and gradient mesh pieces. Flattened
+/// cubic curves generate ~4 feathered vertices (80 bytes) per flattened point, so capping outlines
+/// here keeps the overlay vertex buffer well below the 256 MiB GPU buffer limit even when zoomed
+/// in (#525, #2460).
+pub(super) const OVERLAY_MAX_ANCHORS: usize = 50_000;
+
+/// The most points ([`overlay_points`]) the selection's per-anchor squares and direction handles
+/// (`BezierOverlay`) are drawn for. Each anchor adds a square and, under tools that edit anchors,
+/// two direction handles (~100–200 vertices per anchor), plus `BezierOverlay` re-strokes every
+/// subpath; above this threshold, [`OVERLAY_MAX_ANCHORS`] still outlines the paths cleanly while
+/// omitting per-anchor marks (#2460).
+pub(super) const OVERLAY_MAX_ANCHOR_MARKS: usize = 10_000;
 
 /// Whether `nodes` have more than [`OVERLAY_MAX_ANCHORS`] points to outline ([`overlay_points`],
 /// without the members `hides` leaves out; counting stops there).
 pub(super) fn too_many_anchors<'a>(nodes: impl IntoIterator<Item = &'a Node>, hides: ViewHides) -> bool {
-    over_limit(nodes, false, hides)
+    over_limit(nodes, false, hides, OVERLAY_MAX_ANCHORS)
+}
+
+/// Whether `nodes` have more than [`OVERLAY_MAX_ANCHOR_MARKS`] points to show per-anchor squares
+/// and direction handles for ([`overlay_points`], without the members `hides` leaves out; counting
+/// stops there).
+pub(super) fn too_many_anchor_marks<'a>(nodes: impl IntoIterator<Item = &'a Node>, hides: ViewHides) -> bool {
+    over_limit(nodes, false, hides, OVERLAY_MAX_ANCHOR_MARKS)
 }
 
 /// Whether `nodes` have more than [`OVERLAY_MAX_ANCHORS`] points to outline and to cross where they
 /// are linked images or placed documents ([`linked_crosses`]), as the selection marks draw them
 /// without the members `hides` leaves out.
 pub(super) fn too_many_marks<'a>(nodes: impl IntoIterator<Item = &'a Node>, hides: ViewHides) -> bool {
-    over_limit(nodes, true, hides)
+    over_limit(nodes, true, hides, OVERLAY_MAX_ANCHORS)
 }
 
-/// Whether `nodes` have more than [`OVERLAY_MAX_ANCHORS`] points ([`overlay_points`], with the
-/// ends of the crossing lines when `crosses`) in what [`walk_drawn`] visits; counting stops there.
-fn over_limit<'a>(nodes: impl IntoIterator<Item = &'a Node>, crosses: bool, hides: ViewHides) -> bool {
+/// Whether `nodes` have more than `limit` points ([`overlay_points`], with the ends of the
+/// crossing lines when `crosses`) in what [`walk_drawn`] visits; counting stops there.
+fn over_limit<'a>(nodes: impl IntoIterator<Item = &'a Node>, crosses: bool, hides: ViewHides, limit: usize) -> bool {
     fn over(n: &Node, left: &mut usize, crosses: bool, hides: ViewHides) -> bool {
         let ends = if crosses && is_linked(n) { 4 } else { 0 };
         match left.checked_sub(overlay_points(n) + ends) {
@@ -162,7 +177,7 @@ fn over_limit<'a>(nodes: impl IntoIterator<Item = &'a Node>, crosses: bool, hide
         }
         !matches!(n.kind, NodeKind::Envelope { .. }) && hides.children(n).any(|c| over(c, left, crosses, hides))
     }
-    let mut left = OVERLAY_MAX_ANCHORS;
+    let mut left = limit;
     nodes.into_iter().any(|n| over(n, &mut left, crosses, hides))
 }
 
