@@ -2210,6 +2210,21 @@ fn each_paths(p: &Value, cmd: &str) -> Result<Vec<(Vec<NodeId>, String)>> {
     Ok(out)
 }
 
+/// A page override needs one placed document and a chosen replacement file.
+fn relink_page(p: &Value, scope: Scope, doc: &Document, ids: &[NodeId], cmd: &str) -> Result<Option<u32>> {
+    let Some(value) = p.get("page").filter(|v| !v.is_null()) else { return Ok(None) };
+    let page = value
+        .as_u64()
+        .and_then(|number| u32::try_from(number).ok())
+        .filter(|page| *page > 0)
+        .ok_or_else(|| bad(cmd, "page must be a positive whole number"))?;
+    let one_document = matches!(ids, [id] if matches!(stored(doc, *id).map(|n| &n.kind), Some(NodeKind::PlacedDocument(_))));
+    if scope != Scope::Selected || str_param(p, "folder").is_some() || str_param(p, "path").is_none() || !one_document {
+        return Err(bad(cmd, "page needs path and exactly one placed document in scope selected"));
+    }
+    Ok(Some(page))
+}
+
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.relink";
     // How the new file takes the image's place this time (default: its Placement Options).
@@ -2224,17 +2239,6 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let folder_param = str_param(p, "folder");
     let path_param = str_param(p, "path");
-    let page = p
-        .get("page")
-        .filter(|v| !v.is_null())
-        .map(|v| {
-            v.as_u64().and_then(|v| u32::try_from(v).ok()).filter(|page| *page > 0).ok_or_else(|| bad(C, "page must be a positive whole number"))
-        })
-        .transpose()?;
-    let page_scope = || bad(C, "page needs path and exactly one placed document in scope selected");
-    if page.is_some() && (scope != Scope::Selected || folder_param.is_some() || path_param.is_none()) {
-        return Err(page_scope());
-    }
     match scope {
         Scope::Each if p.get("path").is_some() || folder_param.is_some() || p.get("ids").is_some() => return Err(each_mismatch(C)),
         Scope::Selected | Scope::All | Scope::MissingInFolder if p.get("paths").is_some() => return Err(each_mismatch(C)),
@@ -2283,9 +2287,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "select the images to relink, or pass ids"));
     }
-    if page.is_some() && !matches!(ids.as_slice(), [id] if matches!(stored(&doc, *id).map(|n| &n.kind), Some(NodeKind::PlacedDocument(_)))) {
-        return Err(page_scope());
-    }
+    let page = relink_page(p, scope, &doc, &ids, C)?;
     // All Instances: the other stored objects linked to the same files, each once.
     if scope == Scope::All {
         let paths: BTreeSet<&str> = ids.iter().filter_map(|id| image(id).flatten()).map(|l| l.path.as_str()).collect();
