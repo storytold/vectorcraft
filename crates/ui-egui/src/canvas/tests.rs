@@ -6903,3 +6903,40 @@ fn a_wheel_pan_under_a_resting_pointer_keeps_the_tool_cursor() {
     }
     assert!(asks() > before, "once the view is still, the tool gives the cursor again");
 }
+
+/// A physical wheel over the pasteboard uses the point under the cursor. Ctrl instead
+/// scrolls sideways when the application's Ctrl-wheel preference is on.
+#[test]
+fn the_pasteboard_wheel_follows_the_pointer_and_the_horizontal_scroll_preference() {
+    let (mut app, ctx, _) = rectangle_tool();
+    app.session.prefs.zoom_with_mouse_wheel = true;
+    app.session.prefs.ctrl_wheel_scrolls_sideways = true;
+    let view = app.view_mut().unwrap();
+    view.center = Point::new(-800.0, -600.0);
+    view.zoom = 1.0;
+    view.fitted = true;
+    app_step(&mut app, &ctx, vec![]);
+    let before = app.canvas_view().unwrap();
+    let at = before.rect.center() + vec2(70.0, 60.0);
+    let anchor = before.to_doc(at);
+    assert!(anchor.x < 0.0 && anchor.y < 0.0);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    let wheel = |modifiers| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    app_step(&mut app, &ctx, vec![wheel(egui::Modifiers::NONE)]);
+    let zoomed = app.canvas_view().unwrap();
+    assert!(zoomed.zoom > before.zoom);
+    assert!(zoomed.to_doc(at).distance(anchor) < 0.01);
+    let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+    app_step(&mut app, &ctx, vec![wheel(ctrl)]);
+    let panned = app.canvas_view().unwrap();
+    assert_ne!(panned.center.x, zoomed.center.x);
+    assert_eq!((panned.center.y, panned.zoom), (zoomed.center.y, zoomed.zoom));
+    app.session.prefs.ctrl_wheel_scrolls_sideways = false;
+    assert!(!crate::app::view::navigation(&app.session.prefs).ctrl_wheel_sideways);
+}
