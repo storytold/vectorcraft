@@ -122,6 +122,11 @@ mod tests {
         assert_eq!(id_for(LaunchIdentity::NightlyV1), NIGHTLY_APP_ID);
         assert!(NIGHTLY_PACKAGE_ID.ends_with(".nightly"), "{NIGHTLY_PACKAGE_ID}");
         assert_eq!(NIGHTLY_APP_ID.strip_suffix("-v1"), Some(NIGHTLY_PACKAGE_ID), "the window id is the package id plus -v1");
+        // The packaging publishes the same package id.
+        let plist = include_str!("../../../packaging/macos/nightly_plist.py");
+        assert!(plist.contains(&format!("IDENTIFIER = \"{NIGHTLY_PACKAGE_ID}\"")), "nightly_plist.py");
+        let lib = include_str!("../../../packaging/macos/nightly-lib.sh");
+        assert!(lib.contains(&format!("MAC_NIGHTLY_ID='{NIGHTLY_PACKAGE_ID}'")), "nightly-lib.sh");
     }
 
     #[test]
