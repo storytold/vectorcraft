@@ -183,6 +183,42 @@ fn modifier_clicks_select_and_add_to_swatches_adds_the_selection() {
 }
 
 #[test]
+fn library_item_menu_adds_the_target_or_its_selection_without_applying_paint() {
+    for view in ["smallList", "smallThumb"] {
+        for target in ["Clay 1", "Clay 3"] {
+            let mut app = app();
+            let ctx = context();
+            app.run("window.swatchLibrary", json!({"library": "earth-tones"})).unwrap();
+            let panel = shown(&app);
+            app.run("ui.libraryPanel", json!({"panel": panel, "view": view})).unwrap();
+            click(&mut app, &ctx, "Clay 1", Modifiers::COMMAND, 0.0);
+            click(&mut app, &ctx, "Clay 2", Modifiers::COMMAND, 1.0);
+            let paint = app.session.paint.fill.clone();
+            let undo = undo_len(&app);
+            let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &panel);
+            let (_, at) = control(&mut app, &ctx, &draw, target);
+            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            draw_frame(&mut app, &ctx, &draw, vec![Event::PointerMoved(at)]);
+            draw_frame(&mut app, &ctx, &draw, vec![button(true)]);
+            draw_frame(&mut app, &ctx, &draw, vec![button(false)]);
+            draw_frame(&mut app, &ctx, &draw, vec![]);
+            let out = draw_frame(&mut app, &ctx, &draw, vec![]);
+            let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            let (_, row) = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label() == Some("Add to Swatches")).unwrap();
+            let bounds = row.bounds().unwrap();
+            assert_eq!(undo_len(&app), undo, "opening the item menu must not edit the drawing");
+            let expected = if target == "Clay 1" { vec!["Clay 1", "Clay 2"] } else { vec!["Clay 3"] };
+            assert_eq!(selected_names(&app, &panel), expected);
+            click_at(&mut app, &ctx, &draw, Pos2::new((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5));
+            for name in ["Clay 1", "Clay 2", "Clay 3"] {
+                assert_eq!(app.session.doc().unwrap().doc.swatch(name).is_some(), expected.contains(&name), "{view}: {target}: {name}");
+            }
+            assert_eq!(app.session.paint.fill, paint);
+        }
+    }
+}
+
+#[test]
 fn adding_selected_library_items_requires_an_open_drawing() {
     let mut app = app();
     let ctx = context();
