@@ -18243,10 +18243,15 @@ placeholder in it. It is based on Sergey Osokin's MIT-licensed
 script.
 
 - With `end` omitted the numbers run to the last object. With `end`, they stop past it and the objects after the last
-  number keep their text, or are deleted with `removeUnused`. The sign of `step` is set to run toward `end`.
-- With `replace` `numbers` or `placeholder`, objects that hold no number or placeholder are skipped and get no number.
-  A number is a run of digits with any `.` or `,` between digits. Replaced text takes the style of the text it
-  replaces.
+  number keep their text, or are deleted with `removeUnused`. A type object that is the mask of a clipping group or layer
+  is not deleted. The sign of `step` is set to run toward `end`.
+- Locked or hidden type, also inside a selected group, is not numbered or deleted.
+- With `replace` `numbers` or `placeholder`, objects that hold no number or placeholder are skipped and get no number,
+  and `order` leaves them out. The remaining objects are ordered before `end` limits the sequence, so objects past
+  `end` still count for rows and columns. A number is a run of digits with any `.` or `,` between digits,
+  and a `-` before it that does not follow a letter or digit. Replaced text takes the style of the text it replaces;
+  a number or placeholder that already reads the new number keeps its text and style. With `numbers` or
+  `placeholder`, one run replaces at most 10,000 numbers or placeholders; more is an error, and nothing changes.
 - Values are rounded to the most decimal places among `start`, `step` and `end` (at most 6), so 0.1 by 0.1 gives
   0.1, 0.2, 0.3.
 - Objects that already read so are left as they are; when nothing changes no undo step is made.
@@ -18258,7 +18263,7 @@ script.
 | `end` | number −1e12…1e12 (omitted: to the last object) |
 | `order` | `stacking` (from the back), `rows` (top to bottom, each row left to right), `columns` (left to right, each column top to bottom) (`stacking`). Objects whose centers are within half the median height (width for columns) of a row's first object share its row |
 | `replace` | `all`, `numbers`, `placeholder` (`all`) |
-| `shuffle`, `seed` | false; true: the numbers go to the objects in random order, the same `seed` (0) giving the same order, and `order` is not used |
+| `shuffle`, `seed` | false; true: the numbers go to the objects in random order, the same `seed` (a whole number, 0) giving the same order, and `order` is not used. A `seed` that is not a whole number is an error even with `shuffle` off |
 | `leadingZeros` | true: non-negative numbers are padded with zeros to the whole digits of the wider of `start` and `end` (or the last number) |
 | `digits` | 1…30: with `leadingZeros`, at least this many whole digits |
 | `trailingZeros` | false; true: every number gets as many decimal places as the one with the most |

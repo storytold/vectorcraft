@@ -13,6 +13,7 @@ use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_geom::Rect;
 use vectorcraft_render::effects;
 use vectorcraft_text::edit;
+use vectorcraft_text::retype::is_combining_mark;
 
 use super::super::super::menucmds::whole_or;
 use super::super::super::object::choice;
@@ -39,6 +40,8 @@ const MAX_DECIMALS: usize = 6;
 pub const MAX_DIGITS: u64 = 30;
 /// The most type objects one run numbers.
 const MAX_TEXTS: usize = 100_000;
+/// The most numbers or placeholders one run replaces.
+pub(crate) const MAX_MATCHES: usize = 10_000;
 
 /// What one run does, read from its params.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,7 +79,8 @@ impl Options {
         };
         let order = pick(choice(p, C, "order", &ORDERS)?.unwrap_or("stacking"), &ORDERS);
         let replace = pick(choice(p, C, "replace", &REPLACES)?.unwrap_or("all"), &REPLACES);
-        let shuffle = if switch_or(p, "shuffle", false, C)? { Some(whole_or(p, "seed", 0, C)?) } else { None };
+        let seed = whole_or(p, "seed", 0, C)?;
+        let shuffle = if switch_or(p, "shuffle", false, C)? { Some(seed) } else { None };
         let digits = match p.get("digits") {
             None | Some(Value::Null) => None,
             Some(_) => {
@@ -197,7 +201,7 @@ pub(crate) fn sequence(o: &Options, count: usize) -> Vec<String> {
 }
 
 /// The byte ranges of `text` a number replaces: each run of ASCII digits, with any `.` or `,`
-/// followed by more digits inside it.
+/// followed by more digits inside it, and a `-` before it that does not follow a letter or digit.
 pub(crate) fn number_spans(text: &str) -> Vec<(usize, usize)> {
     let b = text.as_bytes();
     let mut out = vec![];
@@ -207,7 +211,8 @@ pub(crate) fn number_spans(text: &str) -> Vec<(usize, usize)> {
             i += 1;
             continue;
         }
-        let start = i;
+        let signed = i > 0 && b[i - 1] == b'-' && !text[..i - 1].chars().rev().find(|c| !is_combining_mark(*c)).is_some_and(char::is_alphanumeric);
+        let start = if signed { i - 1 } else { i };
         while i < b.len() && b[i].is_ascii_digit() {
             i += 1;
         }
@@ -236,7 +241,13 @@ fn by_position(ids: Vec<(NodeId, Rect)>, rows: bool) -> Vec<NodeId> {
     let across = |r: &Rect| if rows { r.center().x } else { r.center().y };
     let mut sizes: Vec<f64> = ids.iter().map(|(_, r)| if rows { r.height() } else { r.width() }).collect();
     sizes.sort_by(f64::total_cmp);
-    let tolerance = if ids.len() < 2 { 0.0 } else { sizes[sizes.len() / 2] / 2.0 };
+    let n = sizes.len();
+    let median = match n {
+        0 | 1 => 0.0,
+        _ if n.is_multiple_of(2) => (sizes[n / 2 - 1] + sizes[n / 2]) / 2.0,
+        _ => sizes[n / 2],
+    };
+    let tolerance = median / 2.0;
     let mut ids = ids;
     ids.sort_by(|a, b| along(&a.1).total_cmp(&along(&b.1)));
     let mut out = Vec::with_capacity(ids.len());
@@ -256,9 +267,10 @@ fn by_position(ids: Vec<(NodeId, Rect)>, rows: bool) -> Vec<NodeId> {
 /// One replacement in a text: its start and end bytes and the number that goes there.
 type Edit = (usize, usize, String);
 
-/// Each span of `spans` replaced by `number`, as edits from the last to the first.
-fn edits(spans: Vec<(usize, usize)>, number: &str) -> Vec<Edit> {
-    spans.into_iter().rev().map(|(a, b)| (a, b, number.to_string())).collect()
+/// Each span of `spans` in `text` replaced by `number`, as edits from the last to the first. A
+/// span that already reads `number` is left out, so its formatting stays.
+pub(crate) fn edits(text: &str, spans: Vec<(usize, usize)>, number: &str) -> Vec<Edit> {
+    spans.into_iter().rev().filter(|(a, b)| text.get(*a..*b) != Some(number)).map(|(a, b)| (a, b, number.to_string())).collect()
 }
 
 pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
@@ -269,8 +281,12 @@ pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(id) = named.iter().find(|id| d.node(**id).is_none()) {
         return Err(EngineError::NoNode(*id));
     }
-    // Type objects, groups' included, in stacking order from the back.
+    // Type objects, groups' included, in stacking order from the back; locked or hidden ones stay.
     let mut texts = text_ids(d, &named);
+    {
+        let editable = d.editable();
+        texts.retain(|id| editable(*id));
+    }
     let paths = d.index_paths(texts.iter().copied());
     texts.sort_by(|a, b| paths.get(a).cmp(&paths.get(b)));
     if texts.len() > MAX_TEXTS {
@@ -284,14 +300,7 @@ pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
         Some(NodeKind::Text(t)) => t.plain_text(),
         _ => String::new(),
     };
-    if o.order != "stacking" && o.shuffle.is_none() {
-        let placed: Vec<(NodeId, Rect)> = texts
-            .iter()
-            .map(|id| (*id, effects::preview::bounds_of(d, &[*id], false).unwrap_or(Rect::new(f64::MAX, f64::MAX, f64::MAX, f64::MAX))))
-            .collect();
-        texts = by_position(placed, o.order == "rows");
-    }
-    // Only objects that hold a number or the placeholder count.
+    // Only objects that hold a number or the placeholder count, for the order too.
     let mut texts: Vec<(NodeId, String)> = texts
         .into_iter()
         .map(|id| (id, plain(id)))
@@ -301,6 +310,14 @@ pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
             _ => true,
         })
         .collect();
+    if o.order != "stacking" && o.shuffle.is_none() {
+        let placed: Vec<(NodeId, Rect)> = texts
+            .iter()
+            .map(|(id, _)| (*id, effects::preview::bounds_of(d, &[*id], false).unwrap_or(Rect::new(f64::MAX, f64::MAX, f64::MAX, f64::MAX))))
+            .collect();
+        let mut by_id: std::collections::HashMap<NodeId, String> = texts.into_iter().collect();
+        texts = by_position(placed, o.order == "rows").into_iter().filter_map(|id| by_id.remove(&id).map(|t| (id, t))).collect();
+    }
     // The objects are shuffled, not the numbers, so an end limit can number any of them.
     if let Some(seed) = o.shuffle {
         let mut rng = Rng::new(seed);
@@ -311,10 +328,20 @@ pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let numbers = sequence(&o, texts.len());
     let mut plans: Vec<(NodeId, Vec<Edit>)> = vec![];
+    let mut matches = 0;
     for ((id, text), number) in texts.iter().zip(&numbers) {
+        let spans = match o.replace {
+            "numbers" => number_spans(text),
+            "placeholder" => placeholder_spans(text),
+            _ => vec![],
+        };
+        // Checked before any replacement text is made.
+        matches += spans.iter().filter(|(a, b)| text.get(*a..*b) != Some(number.as_str())).count();
+        if matches > MAX_MATCHES {
+            return Err(bad(C, format!("too many numbers or placeholders to replace: at most {MAX_MATCHES}")));
+        }
         let changes = match o.replace {
-            "numbers" => edits(number_spans(text), number),
-            "placeholder" => edits(placeholder_spans(text), number),
+            "numbers" | "placeholder" => edits(text, spans, number),
             _ => vec![(0, text.len(), number.clone())],
         };
         // The text it would have, to leave out objects that already read so.
@@ -327,12 +354,16 @@ pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let numbered: Vec<u64> = texts.iter().take(numbers.len()).map(|(id, _)| id.0).collect();
-    let removed: Vec<NodeId> = if o.remove_unused { texts.iter().skip(numbers.len()).map(|(id, _)| *id).collect() } else { vec![] };
+    // A clipping group's or layer's mask is its first child; removing it would make the next child the mask.
+    let mask = |id: NodeId| {
+        d.parent_of(id).and_then(|g| d.node(g)).is_some_and(|g| g.clips() && g.children().and_then(|c| c.first()).is_some_and(|c| c.id == id))
+    };
+    let removed: Vec<NodeId> =
+        if o.remove_unused { texts.iter().skip(numbers.len()).map(|(id, _)| *id).filter(|id| !mask(*id)).collect() } else { vec![] };
     if plans.is_empty() && removed.is_empty() {
         return Ok(json!({ "count": 0, "ids": numbered, "removed": [] }));
     }
     let count = plans.len();
-    let kept: Vec<NodeId> = numbered.iter().map(|n| NodeId(*n)).collect();
     s.edit("Make Numbers Sequence", |d, sel| {
         for (id, changes) in &plans {
             let t = text_mut(d, *id).ok_or(EngineError::NoNode(*id))?;
@@ -345,7 +376,7 @@ pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
         }
         d.remove_many(&removed)?;
         if !removed.is_empty() {
-            sel.set(kept.iter().copied());
+            sel.remove_all(removed.iter().copied());
         }
         Ok(())
     })?;

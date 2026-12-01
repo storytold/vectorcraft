@@ -201,6 +201,103 @@ fn shuffle_with_an_end_can_number_any_object() {
     assert_eq!(numbered, [true; 6], "every object is numbered for some seed");
 }
 
+fn group_of(s: &mut Session, ids: &[NodeId]) -> NodeId {
+    s.execute("select.set", &json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.doc().unwrap().doc.parent_of(ids[0]).unwrap()
+}
+
+#[test]
+fn a_negative_number_in_the_text_is_replaced_with_its_sign() {
+    assert_eq!(number_spans("Seat -4, A-4"), [(5, 7), (11, 12)], "a hyphen after a letter is not a sign");
+    assert_eq!(number_spans("É-4"), [(3, 4)], "nor after a letter outside ASCII");
+    assert_eq!(number_spans("E\u{301}-4"), [(4, 5)], "nor after a letter with a combining mark");
+    assert_eq!(number_spans("क्-4"), [(7, 8)], "nor after a letter with a virama");
+    let mut s = session();
+    let a = text_at(&mut s, 40.0, 100.0, "Seat -4");
+    let b = text_at(&mut s, 40.0, 140.0, "Seat 9");
+    s.execute(C, &json!({"ids": [a.0, b.0], "replace": "numbers", "start": 2, "step": -3})).unwrap();
+    assert_eq!([plain(&s, a), plain(&s, b)], ["Seat 2", "Seat -1"]);
+}
+
+#[test]
+fn a_match_that_already_reads_the_number_is_not_edited() {
+    let text = "5 and 4";
+    assert_eq!(super::edits(text, number_spans(text), "5"), [(6, 7, "5".to_string())]);
+}
+
+#[test]
+fn too_many_matches_in_one_run_are_refused() {
+    let mut unchanged = session();
+    let text = vec!["1"; super::MAX_MATCHES + 1].join(" ");
+    let id = text_at(&mut unchanged, 40.0, 100.0, &text);
+    let before = steps(&unchanged);
+    let out = unchanged.execute(C, &json!({"ids": [id.0], "start": 1, "replace": "numbers"})).unwrap();
+    assert_eq!(out["count"], 0);
+    assert_eq!(plain(&unchanged, id), text);
+    assert_eq!(steps(&unchanged), before);
+
+    let mut s = session();
+    let a = text_at(&mut s, 40.0, 100.0, &"{%n}".repeat(super::MAX_MATCHES + 1));
+    let n = steps(&s);
+    assert!(s.execute(C, &json!({"ids": [a.0], "replace": "placeholder"})).is_err());
+    assert_eq!(steps(&s), n);
+    // Whole texts are not matches: the object limit covers them.
+    s.execute("edit.undo", &json!({})).unwrap();
+    text_at(&mut s, 40.0, 140.0, "x");
+    // Each duplicate of the whole selection doubles it: 2^14 objects in 14 steps.
+    for _ in 0..14 {
+        s.execute("edit.duplicate", &json!({})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+    }
+    let count = s.doc().unwrap().selection.objects.len();
+    assert!(count > super::MAX_MATCHES, "{count} objects");
+    let out = s.execute(C, &json!({"step": 0}));
+    assert!(out.is_ok());
+    let out = out.unwrap();
+    assert!(out["count"].as_u64().unwrap() > super::MAX_MATCHES as u64);
+}
+
+#[test]
+fn locked_and_hidden_type_in_a_group_is_left_alone() {
+    let mut s = session();
+    let ids: Vec<NodeId> = (0..3).map(|i| text_at(&mut s, 40.0, 100.0 + 40.0 * f64::from(i), "x")).collect();
+    let group = group_of(&mut s, &ids);
+    s.execute("object.setProps", &json!({"ids": [ids[1].0], "locked": true})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [ids[2].0], "visible": false})).unwrap();
+    let out = s.execute(C, &json!({"ids": [group.0], "end": 1, "removeUnused": true})).unwrap();
+    assert_eq!(out["removed"], json!([]));
+    assert_eq!(ids.iter().map(|id| plain(&s, *id)).collect::<Vec<_>>(), ["1", "x", "x"]);
+}
+
+#[test]
+fn removing_unused_type_keeps_a_clipping_mask_and_the_selection() {
+    let mut s = session();
+    let a = text_at(&mut s, 40.0, 100.0, "x");
+    let b = text_at(&mut s, 40.0, 140.0, "x");
+    // The top object becomes the mask; it sits lowest on the page, so rows number it last.
+    let mask = text_at(&mut s, 40.0, 300.0, "x");
+    s.execute("select.set", &json!({"ids": [a.0, b.0, mask.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let group = s.doc().unwrap().doc.parent_of(mask).unwrap();
+    s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+    let out = s.execute(C, &json!({"order": "rows", "end": 1, "removeUnused": true})).unwrap();
+    assert_eq!(out["removed"], json!([b.0]), "the mask stays");
+    assert!(s.doc().unwrap().doc.node(mask).is_some());
+    assert_eq!(s.doc().unwrap().selection.objects, [group], "the group stays selected");
+}
+
+#[test]
+fn rows_are_found_among_the_type_that_gets_numbers() {
+    let mut s = session();
+    let upper = text_at(&mut s, 300.0, 100.0, "1");
+    let lower = text_at(&mut s, 40.0, 135.0, "1");
+    let h1 = NodeId(s.execute("text.create", &json!({"x": 40, "y": 400, "text": "Title", "size": 200})).unwrap()["id"].as_u64().unwrap());
+    let h2 = NodeId(s.execute("text.create", &json!({"x": 40, "y": 700, "text": "Title", "size": 200})).unwrap()["id"].as_u64().unwrap());
+    s.execute(C, &json!({"ids": [upper.0, lower.0, h1.0, h2.0], "replace": "numbers", "order": "rows", "start": 1, "leadingZeros": false})).unwrap();
+    assert_eq!([plain(&s, upper), plain(&s, lower)], ["1", "2"], "headings without numbers do not merge the rows");
+}
+
 #[test]
 fn a_run_that_changes_nothing_makes_no_step_and_bad_params_fail() {
     let mut s = session();
@@ -215,6 +312,7 @@ fn a_run_that_changes_nothing_makes_no_step_and_bad_params_fail() {
         json!({"ids": [a.0], "digits": 0}),
         json!({"ids": [a.0], "removeUnused": true}),
         json!({"ids": [a.0], "shuffle": "yes"}),
+        json!({"ids": [a.0], "seed": "x"}),
     ] {
         assert!(s.execute(C, &p).is_err(), "{p} fails");
     }
