@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Node;
+use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
 use crate::*;
 
@@ -310,6 +311,64 @@ fn export_and_expand_write_one_image_of_a_rendered_3d_object() {
     let c = im.xf.as_coeffs();
     let (x0, x1) = (c[4], c[4] + f64::from(im.width) * c[0]);
     assert!(x0 <= 100.0 + 1e-6 && x1 >= 200.0 - 1e-6, "the image spans {x0} to {x1}");
+}
+
+/// PNG export draws a rendered 3D object as the canvas draws it at export quality. The rendered image takes as many
+/// pixels as the shaded faces' bounds times the resolution over 72, rounded up to whole pixels as a
+/// raster effect's image is (`effect_region` in `crates/engine/src/cmd/rasterfx.rs`), at the
+/// effect's own resolution and at the document's raster effects resolution.
+#[test]
+fn png_export_matches_the_canvas_and_the_image_takes_the_raster_effect_size() {
+    for (doc_ppi, resolution) in [(72.0, Some(150.0)), (150.0, None), (300.0, Some(37.0))] {
+        let what = format!("document {doc_ppi} ppi, effect {resolution:?}");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 300, "rasterEffectsPpi": doc_ppi})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "paint.setFill", json!({"color": "#338ad6"}));
+        let render = json!({"mode": "rendered", "quality": "low", "resolution": resolution});
+        run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"render": render}}));
+        let png = s.execute("document.export", &json!({"format": "png", "background": "transparent"})).unwrap();
+        let png = image::load_from_memory(&vectorcraft_format::base64_decode(png["dataBase64"].as_str().unwrap()).unwrap()).unwrap().to_rgba8();
+        let doc = &s.doc().unwrap().doc;
+        // The canvas drawn at export quality (precise, supersampled and with templates left out) and
+        // at the resolution PNG export takes by default, the document's raster resolution.
+        let quality = RasterExportOptions::default().render_options(RasterFormat::Png);
+        let canvas = vectorcraft_render::Renderer::new().render_region_with(doc, doc.artboards[0].rect, doc_ppi / 72.0, &quality);
+        assert_eq!((png.width(), png.height()), (canvas.width, canvas.height), "{what}");
+        let changed = png.as_raw().chunks(4).zip(canvas.to_straight().chunks(4)).filter(|(a, b)| a != b).count();
+        assert_eq!(changed, 0, "{what}: pixels of the PNG export that differ from the canvas");
+        let drawn = |s: &Session| {
+            let doc = &s.doc().unwrap().doc;
+            let mut object = None;
+            for layer in &doc.layers {
+                layer.walk(&mut |n| {
+                    if n.appearance.effects.iter().any(|e| e.id == "threeD.extrude") {
+                        object = Some(n.clone());
+                    }
+                });
+            }
+            vectorcraft_render::effects::solid_art_drawn_in(Some(doc), &object.unwrap()).unwrap()
+        };
+        let mut images = vec![];
+        drawn(&s).walk(&mut |n| {
+            if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
+                images.push((**im).clone());
+            }
+        });
+        assert_eq!(images.len(), 1, "{what}");
+        run(&mut s, "effect.setParams", json!({"index": 0, "item": null, "params": {"render": {"mode": "shaded"}}}));
+        let mut faces: Option<vectorcraft_geom::Rect> = None;
+        drawn(&s).walk(&mut |n| {
+            if let Some(b) = n.path_data().and_then(vectorcraft_geom::PathData::bounds) {
+                faces = Some(faces.map_or(b, |f| f.union(b)));
+            }
+        });
+        let faces = faces.unwrap();
+        let scale = resolution.unwrap_or(doc_ppi) / 72.0;
+        let expected = ((faces.width() * scale).ceil().max(1.0) as u32, (faces.height() * scale).ceil().max(1.0) as u32);
+        assert_eq!((images[0].width, images[0].height), expected, "{what}: the image's pixels for faces {faces:?}");
+    }
 }
 
 /// The page bounds, in whole points, of the pixels the canvas covers in session `s`.

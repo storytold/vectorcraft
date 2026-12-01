@@ -6524,7 +6524,9 @@ The document stores their numeric settings; manual edits remain possible through
 
 Revolve, Extrude & Bevel, Inflate and Rotate take `shadow` (boolean, default false), `shadowPosition` (`"behind"`
 or `"below"`, default `"behind"`), `shadowDistance` (0..100%, default 0) and `shadowBounds` (10..400%, default 100),
-set with `effect.apply` or `effect.setParams` in one undo step. With `shadow` on, the first light casts a
+set with `effect.apply` or `effect.setParams` in one undo step. With `shadow` and `shade` on and `render.mode`
+`"rendered"`, every light with an intensity above 0 casts shadows in the image instead ([3D render mode](#3d-render-mode)); the rest of this
+section covers the shaded faces. With `shadow` on, the first light casts a
 shadow of the solid, drawn behind the solid as one path filled black at 50% opacity times the opacity
 of the art that casts it, in that art's blending mode. At the first light's `softness` (or `lightSoftness`) 0 the
 path is hard-edged; above 0 it carries a Gaussian Blur of radius softness × the object's largest size × (5% + 20% ×

@@ -529,12 +529,13 @@ Inflate and Rotate has a **Shadows** switch with those three settings below it.
 
 | Option | |
 |---|---|
-| Shadows | Off by default. On, the first light casts a shadow of the solid, drawn behind it: hard-edged at the light's Softness 0 %, blurred above it. |
+| Shadows | Off by default. On, the shaded faces show a shadow of the solid cast by the first light, drawn behind it: hard-edged at the light's Softness 0 %, blurred above it. In Render Settings › Rendered, every light with an Intensity above 0 casts shadows ([3D and Materials panel](#3d-and-materials-panel)). |
 | Position | **Behind Object** (the default): on a plane square to the view, behind the object. **Below Object**: on the floor under the object, square to its own vertical axis and turned with it. |
 | Distance from Object | 0–100 %, default 0 %: how far the plane is from the object, as a share of the object's largest size. |
 | Shadow Bounds | 10–400 %, default 100 %: how far the plane reaches. At 100 % it is a square four times the object's largest size across, about the foot of the object's center; the shadow is cut at its edges. |
 
-Our reading:
+Our reading, for the shadow the shaded faces show (Render Settings › Rendered draws the shadows in its image, as
+[3D and Materials panel](#3d-and-materials-panel) describes):
 
 - The shadow is one path, filled black at 50 % opacity with the nonzero rule: every face of every solid of the
   object (its fill and its strokes, or the members of a group) projected along the first light onto the plane.
@@ -550,8 +551,8 @@ Our reading:
   it the blur radius is Softness × the object's largest size × (5 % + 20 % × Distance from Object), at most
   1,000 pt. At 100 % Softness a 100 pt object casts a shadow blurred by 5 pt on a plane that touches it and by
   25 pt at 100 % Distance. This mapping is our own. The blur scales with the object, and it draws, takes room and
-  exports as a Gaussian Blur effect does. Only the first light casts a
-  shadow.
+  exports as a Gaussian Blur effect does. In the shaded faces only the first light casts a
+  shadow; in Render Settings › Rendered every light with an Intensity above 0 does.
 - A shadow is cast from at most 327,680 faces, the solids of one object together (our own limit). Past it, a
   command is refused with "The 3D shadow is too complex; turn Shadows off or simplify the art", and a loaded
   file draws the source path. A command checks the shadow from the same builds that check the solids, as
@@ -787,10 +788,12 @@ and [Create 3D objects](https://helpx.adobe.com/illustrator/desktop/special-effe
 pages, and the archived Extrude & Bevel option list (depth 0–2,000, cap on/off, bevel height, bevel extent in or
 out, perspective). No Adobe software, assets, presets or bevel shapes were used.
 
-- **Adobe Substance materials**, adding and deleting materials, shadows of lights after the first, and
-  **ray-traced rendering** are not built: shading uses directional lights, in the paint of the fill or stroke the
-  solid is built for ([Fills and strokes](#fills-and-strokes)), with the base material's Roughness and Metallic
-  ([Material properties](#material-properties)), and only the first light casts a shadow ([Shadows](#shadows)).
+- **Adobe Substance materials**, adding and deleting materials, shadows of lights after the first in the shaded
+  faces, and **ray-traced rendering** are not built: shading uses directional lights, in the paint of the fill or
+  stroke the solid is built for ([Fills and strokes](#fills-and-strokes)), with the base material's Roughness and
+  Metallic ([Material properties](#material-properties)), and in the shaded faces only the first light casts a
+  shadow ([Shadows](#shadows)); Render Settings › Rendered takes the shadows of every light with an Intensity
+  above 0 ([3D and Materials panel](#3d-and-materials-panel)).
   Graphics map onto planar faces, Extrude & Bevel's side as one surface unrolled flat, and Revolve's side and
   Inflate's puffed front and back only ([Graphics](#graphics)).
 - The bevel shapes and their names are our own. Custom bevels come from VectorCraft's own bevels file
