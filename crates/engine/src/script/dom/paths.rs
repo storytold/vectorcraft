@@ -16,7 +16,8 @@
 //!   groups and compound paths included.
 //! - A change to the geometry or paint of a path that is hidden or locked, or that is in a hidden
 //!   or locked layer or group, or that is on a locked artboard, throws `Cannot edit` with nothing
-//!   changed. A point assigned whose x or y is more than `MAX_COORD` from the origin throws a
+//!   changed, and `pathItems.removeAll()` deletes nothing when one of the paths is on a locked
+//!   artboard. A point assigned whose x or y is more than `MAX_COORD` from the origin throws a
 //!   range error when it is assigned.
 //! - A path in a compound path or compound shape reads that owner's paint, which the paint
 //!   commands change in its place, and a gradient that `filled = true` gives it is placed on that
@@ -263,7 +264,7 @@ fn read_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&[SubPath]) -> T) 
 /// Changes the subpaths of the path of `item` with `f`. The change waits in [`super::State`] with
 /// the path's other point changes until [`flush`] writes them. The first change of a path writes
 /// the waiting changes of another path first, and throws `Cannot edit` when the path is hidden or
-/// locked or is on a locked artboard, unless it changes nothing. A path that is aligned to the pixel grid, or is in an object
+/// locked or is on a locked artboard ([`protected`]), unless it changes nothing. A path that is aligned to the pixel grid, or is in an object
 /// that is, is written at once, so that its points read as the grid snaps them.
 fn edit_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&mut Vec<SubPath>) -> T) -> std::result::Result<T, HostError> {
     forget_waiting_starts(h);
@@ -382,7 +383,7 @@ fn drawing_normally(h: &super::Host, parent: Option<NodeId>, id: &str, params: &
 }
 
 /// Runs `id` with `params` and `ids: [item]` (unless `params` names its `ids`) on the item, which
-/// must be one the user could edit.
+/// must be one the user could edit ([`protected`]).
 /// The paint for new art, the active Fill or Stroke proxy, the last color and gradient and the
 /// recent colors, which `paint.setFill`, `paint.setStroke` and `stroke.set` also set, are put
 /// back afterwards, so the edit changes only the path.
@@ -508,7 +509,7 @@ fn items_index(h: &super::Host, a: &[Data]) -> Answer {
 
 /// `pathItems.removeAll()`: deletes every path of the document in one command. A hidden or locked
 /// path, one in a hidden or locked layer or group, or one on a locked artboard stops it before
-/// anything is deleted, as `pageItems.removeAll()` is stopped.
+/// anything is deleted, as `PageItems.removeAll()` does.
 fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     let doc = items_doc(h, a)?;
     let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
