@@ -254,6 +254,27 @@ fn thin_strokes_along_long_handles_cover_the_curve_outline() {
     }
 }
 
+/// A corner of one subpath does not change the join where the lines of another subpath's curve
+/// meet at the same point: the first subpath's outline is the same with or without the second.
+#[test]
+fn thin_strokes_take_corners_from_their_own_subpath() {
+    let w = 0.5;
+    let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), w);
+    st.join = LineJoin::Miter;
+    st.miter_limit = 10.0;
+    let mut alone = BezPath::new();
+    alone.move_to((-1.0, 0.0));
+    alone.line_to((0.0, 0.0));
+    alone.curve_to((0.000001, 0.0), (-1.0, 0.5), (-2.0, 1.0));
+    let mut both = alone.clone();
+    both.move_to((-10.0, -10.0));
+    both.line_to((0.0, 0.0));
+    both.line_to((-10.0, 10.0));
+    let one = raster_stroke_outline(&alone, &st, w, 0.25);
+    let two = raster_stroke_outline(&both, &st, w, 0.25);
+    assert_eq!(two.elements().get(..one.elements().len()), Some(one.elements()), "the second subpath changed the first one's outline");
+}
+
 /// Independently integrate coverage in radial/angle bins of an original notched ring. Checking
 /// only the outline geometry misses raster flattening that cancels its two nearby contours.
 #[test]
