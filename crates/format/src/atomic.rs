@@ -422,21 +422,48 @@ mod tests {
     }
 
     /// A replaced file that had no access ACL gets none from the folder's default ACL, whose named
-    /// users the old file's group bits would let in. (Skipped where `setfacl` or ACLs are missing.)
+    /// users the old file's group bits would let in. The default ACL is set through its extended
+    /// attribute, so the test runs where the `acl` tools are not installed. (Skipped on a file system
+    /// without ACLs.)
     #[cfg(target_os = "linux")]
     #[test]
     fn a_replacement_takes_no_inherited_acl_the_old_file_lacked() {
         let d = dir("acl");
         let f = d.join("doc.vectorcraft");
         std::fs::write(&f, b"old").unwrap();
-        let set = std::process::Command::new("setfacl").args(["-d", "-m", "u:nobody:rw"]).arg(&d).status();
-        if !set.is_ok_and(|s| s.success()) {
+        if !set_default_acl_for_nobody(&d) {
+            let _ = std::fs::remove_dir_all(&d);
             return;
         }
         write_atomic(&f, b"new").unwrap();
         let mut buf = vec![0u8; 4096];
         assert_eq!(rustix::fs::getxattr(&f, "system.posix_acl_access", &mut buf[..]), Err(rustix::io::Errno::NODATA));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Give folder `d` the default ACL `u::rw-,u:nobody:rw-,g::r--,m::rw-,o::r--`, written as the
+    /// kernel's `system.posix_acl_default` attribute (version 2, then tag, permissions and id per entry).
+    #[cfg(target_os = "linux")]
+    /// `false` when the folder's file system keeps no ACLs.
+    fn set_default_acl_for_nobody(d: &Path) -> bool {
+        const NO_ID: u32 = u32::MAX;
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [(0x01u16, 6u16, NO_ID), (0x02, 6, 65534), (0x04, 4, NO_ID), (0x10, 6, NO_ID), (0x20, 4, NO_ID)] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perm.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        match rustix::fs::setxattr(d, "system.posix_acl_default", &acl, rustix::fs::XattrFlags::empty()) {
+            Ok(()) => {}
+            Err(e) if e == rustix::io::Errno::NOTSUP => return false,
+            Err(e) => panic!("setting the default ACL: {e}"),
+        }
+        let mut buf = vec![0u8; 4096];
+        let probe = d.join("probe");
+        std::fs::write(&probe, b"").unwrap();
+        assert!(rustix::fs::getxattr(&probe, "system.posix_acl_access", &mut buf[..]).is_ok(), "a new file takes the default ACL");
+        std::fs::remove_file(&probe).unwrap();
+        true
     }
 
     /// The other files in `d` besides `keep`.
