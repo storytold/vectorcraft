@@ -183,12 +183,7 @@ fn type_arrows_keep_devanagari_clusters_across_wrapped_lines() {
     let split_width: f64 = hindi_glyphs.iter().filter(|g| g.byte == split).map(|g| g.advance).sum();
     assert!(prefix_width.is_finite() && prefix_width > 0.0, "setup: prefix has positive finite advance");
     assert!(split_width.is_finite(), "setup: the internal raw-group advance is finite");
-    if split_width <= 0.0 {
-        eprintln!(
-            "SKIPPED: type_arrows_keep_devanagari_clusters_across_wrapped_lines; layout capability: the selected face has no positive-advance raw group at internal byte {split}"
-        );
-        return;
-    }
+    assert!(split_width > 0.0, "setup: {} lays out a positive-advance raw group at internal byte {split}", face.family);
     let width = prefix_width + split_width * 0.5;
     assert!(width.is_finite() && width > prefix_width && width < prefix_width + split_width, "setup: one measured width separates the raw groups");
 
@@ -205,12 +200,6 @@ fn type_arrows_keep_devanagari_clusters_across_wrapped_lines() {
     assert_eq!(edit::prev_cluster(text, hindi.len()), second, "setup: logical cluster start is 6");
     assert_eq!(edit::prev_cluster(text, split), second, "setup: raw line endpoint 12 is inside the grapheme");
     assert_eq!(edit::next_cluster(text, split), hindi.len(), "setup: raw line endpoint 12 is not its end");
-    if lay.lines.len() < 2 || (lay.lines[0].start, lay.lines[0].end, lay.lines[1].start) != (0, split, split) {
-        eprintln!(
-            "SKIPPED: type_arrows_keep_devanagari_clusters_across_wrapped_lines; layout capability: the measured frame does not expose adjacent wrapped endpoints at internal byte {split}"
-        );
-        return;
-    }
     assert!(lay.lines.len() >= 2, "setup: actual wrapping occurred");
     assert_eq!(
         (lay.lines[0].start, lay.lines[0].end, lay.lines[1].start),
