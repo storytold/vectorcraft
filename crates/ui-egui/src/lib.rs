@@ -378,8 +378,13 @@ impl VectorcraftApp {
         self.dialog_open(OpenFilter::Modal)
     }
 
+    /// Whether a question or popup is open. Applying a job's result can close its progress window.
+    pub(crate) fn asking_dialog_open(&self) -> bool {
+        self.dialog_open(OpenFilter::Asks)
+    }
+
     /// Whether a layer matching the filter, a popup or a pending app modal is open.
-    pub(crate) fn dialog_open(&self, filter: OpenFilter) -> bool {
+    fn dialog_open(&self, filter: OpenFilter) -> bool {
         // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
         let popup = |ctx: &egui::Context| overlay::top(ctx).and_then(|id| overlay::entry(ctx, id)).is_some_and(|e| e.rank == overlay::Rank::Popup);
         self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, filter) || popup(ctx))
