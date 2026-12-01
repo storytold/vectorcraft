@@ -338,6 +338,101 @@ fn images_declaring_more_than_the_allowance_are_not_decoded() {
     assert!(r.image.is_none(), "kept as it is");
 }
 
+/// The export of `d` with `settings` (content streams left readable) while
+/// [`crate::images::MAX_EMBED_PIXELS`] is lowered to `max` on this thread, so that a small image is
+/// past it.
+fn export_within(max: u64, d: &Document, settings: Value) -> ExportReport {
+    let mut settings: PdfSettings = serde_json::from_value(settings).unwrap();
+    settings.compression.compress_text = false;
+    let old = crate::images::TEST_MAX_EMBED_PIXELS.replace(max);
+    let r = export_with_report(d, &PdfOptions { settings, ..Default::default() });
+    crate::images::TEST_MAX_EMBED_PIXELS.set(old);
+    r.unwrap()
+}
+
+/// The width and height of the first image in `pdf`.
+fn image_size(pdf: &[u8]) -> (u32, u32) {
+    let text = String::from_utf8_lossy(pdf);
+    let after = |key: &str| text.split_once(key).map(|(_, rest)| rest.chars().take_while(char::is_ascii_digit).collect::<String>());
+    let side = |key: &str| after(key).and_then(|digits| digits.parse().ok()).unwrap_or_else(|| panic!("no {key}"));
+    (side("/Width "), side("/Height "))
+}
+
+/// An image of more pixels than are written is not left out: it is written with the most pixels
+/// that fit, in its proportions and still compressed as its kind is (a JPEG stays a JPEG), and the
+/// warning names its size and the size written. One of exactly that many is written as it is.
+#[test]
+fn an_image_of_more_pixels_than_are_written_is_scaled_down_to_fit() {
+    for (format, mime, filter) in [(ImageFormat::Png, "image/png", "FlateDecode"), (ImageFormat::Jpeg, "image/jpeg", "DCTDecode")] {
+        let d = doc(encoded(colour(), format), mime);
+        let r = export_within(600 * 600, &d, json!({}));
+        assert_eq!(image_size(&r.bytes), (600, 600), "{mime}, at the limit");
+        assert!(r.warnings.is_empty(), "{mime}, at the limit: {:?}", r.warnings);
+        let max = 600 * 600 - 1;
+        let r = export_within(max, &d, json!({}));
+        let (w, h) = image_size(&r.bytes);
+        assert!(w == h && u64::from(w * h) <= max && u64::from((w + 1) * (h + 1)) > max, "{mime}: {w} × {h}");
+        let images = image_spaces(&r.bytes);
+        assert!(images.len() == 1 && images[0].filter == filter, "{mime}: {images:?}");
+        let named = r.warnings.len() == 1 && r.warnings[0].contains("600 × 600") && r.warnings[0].contains(&format!("{w} × {h}"));
+        assert!(named, "{mime}: {:?}", r.warnings);
+    }
+}
+
+/// Each pixel of an image scaled down to fit is the mean of the pixels it covers: at a quarter of
+/// its pixels, of each block of four.
+#[test]
+fn an_image_scaled_down_to_fit_averages_the_pixels_it_covers() {
+    let source = colour().to_rgb8();
+    let r = export_within(300 * 300, &doc(encoded(colour(), ImageFormat::Png), "image/png"), json!({}));
+    let samples = image_samples(&r.bytes).into_iter().next().unwrap();
+    let got = image::RgbImage::from_raw(300, 300, samples).expect("300 × 300 RGB samples");
+    for (x, y, p) in got.enumerate_pixels() {
+        for c in 0..3 {
+            let sum: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|(dx, dy)| u32::from(source.get_pixel(2 * x + dx, 2 * y + dy)[c])).sum();
+            assert!((u32::from(p[c]) * 4).abs_diff(sum) <= 4, "pixel {x}, {y}, channel {c}: {} for a sum of {sum}", p[c]);
+        }
+    }
+}
+
+/// An image scaled down to fit is still what the settings make of it: a black-and-white one stays
+/// black and white under the Monochrome settings, a colour one goes to the Output destination, and
+/// the Compression settings resample the scaled pixels further.
+#[test]
+fn an_image_scaled_down_to_fit_follows_the_compression_and_output_settings() {
+    let bw = image::GrayImage::from_fn(600, 600, |x, y| image::Luma([if (x / 7 + y / 5) % 2 == 0 { 0 } else { 255 }]));
+    let bw = doc(encoded(bw.into(), ImageFormat::Png), "image/png");
+    let r = export_within(300 * 300, &bw, json!({"compression": {"mono": {"compression": "ccittG4"}}}));
+    assert!(r.warnings.iter().any(|w| w.contains("CCITT")), "the Monochrome settings apply: {:?}", r.warnings);
+    let back = import(&r.bytes).unwrap();
+    let got = image::load_from_memory(&back.images.values().next().unwrap().bytes).unwrap().to_luma8();
+    assert!(got.dimensions() == (300, 300) && got.pixels().all(|p| p[0] == 0 || p[0] == 255), "black and white at 300 × 300");
+
+    let colour = doc(encoded(colour(), ImageFormat::Png), "image/png");
+    let r = export_within(300 * 300, &colour, json!({"output": {"conversion": "destination", "destination": vectorcraft_color::cms::GENERIC_CMYK}}));
+    let images = image_spaces(&r.bytes);
+    assert!(images.len() == 1 && images[0].space == "DeviceCMYK", "converted to the destination: {images:?}");
+    assert_eq!(image_size(&r.bytes), (300, 300));
+    assert!(!r.warnings.iter().any(|w| w.contains("missing from the picture")), "{:?}", r.warnings);
+
+    let r = export_within(300 * 300, &colour, json!({"compression": {"color": {"downsample": "average", "ppi": 100, "abovePpi": 150}}}));
+    assert_eq!(image_size(&r.bytes), (100, 100), "resampled to 100 ppi");
+}
+
+/// An image of more pixels than are written that can't be scaled down is left out, and the
+/// warning gives its size as the cause: one whose pixels are beyond the allowance Open and Place
+/// decode within, and one within it whose file is too short to hold the pixels its header
+/// declares, which is refused before they are allocated.
+#[test]
+fn an_image_too_large_to_scale_down_is_left_out_with_its_size() {
+    for side in [60_000, 12_000] {
+        let (text, warnings) = pdf(&doc(declared_png(side, side), "image/png"), json!({}));
+        assert!(!text.contains("/Width "), "{side}");
+        let named = warnings.len() == 1 && warnings[0].contains(&format!("{side} × {side}")) && warnings[0].contains("missing from the picture");
+        assert!(named, "{side}: {warnings:?}");
+    }
+}
+
 /// When the Output settings convert colors, a color image beyond the decode allowance can't be
 /// kept as it is: it is unconverted, and so is one whose header can't be read. A color image
 /// whose pixel data can't be read (tagged with an ICC profile it is converted from or not) can't

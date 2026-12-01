@@ -1,11 +1,9 @@
-use super::exporter::{UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, q, writable, xf};
+use super::exporter::{UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, q, scaled_down, too_large, writable, xf};
 use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect, Size, Surface, cmyk, krilla};
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
 
 use crate::images::SourceProfiles;
-
-const TOO_LARGE_FOR_PDF: &str = "an image exceeds the PDF pixel limit and is missing from the picture";
 
 /// The byte count of a repeated color channel, within [`vectorcraft_doc::MAX_RASTER_ALLOC`].
 fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
@@ -149,10 +147,12 @@ impl Exporter<'_> {
     /// Image `im` placed `size` points wide and high, resampled and compressed as the Compression
     /// settings say ([`crate::images::recode`], [`crate::images::recode_cmyk`] for CMYK images);
     /// cached by key (and size when images are resampled). With `interpolate` (and the export's
-    /// own setting), viewers may smooth it. Missing, unreadable and deliberately left-out images
-    /// report [`UNDECODED`]. An omitted image above the pixel limit reports [`TOO_LARGE_FOR_PDF`]. `None`, with
+    /// own setting), viewers may smooth it. `None`, with [`UNDECODED`] among the warnings, for an
+    /// image that is missing, can't be decoded or is in [`Self::left_out`]; `None`, with
     /// [`UNCONVERTED`], for one whose colors the Output settings convert but that can only be
-    /// written in its own ([`crate::images::Recoded::unconverted`]).
+    /// written in its own ([`crate::images::Recoded::unconverted`]). An image of more pixels than
+    /// are written ([`crate::images::MAX_EMBED_PIXELS`]) is written scaled down, with
+    /// [`scaled_down`] among the warnings, and is `None`, with [`too_large`], when it can't be.
     fn load_image(&mut self, im: &vectorcraft_doc::ImageObject, size: (f64, f64), interpolate: bool) -> Option<Image> {
         let key = im.key.as_str();
         let c = self.compression;
@@ -171,8 +171,9 @@ impl Exporter<'_> {
         let grey = out.converts_grey_images();
         let to_srgb = out.image_srgb_intent().map(|intent| crate::images::ToSrgb { intent, sixteen_bit: self.sixteen_bit, then, grey });
         let mut unconverted = false;
-        let blob = doc.image_blob(im).filter(|_| !self.left_out.contains(key));
-        let img = blob.and_then(|blob| {
+        let mut oversize = None;
+        let img = doc.image_blob(im).filter(|_| !self.left_out.contains(key)).and_then(|blob| {
+            oversize = crate::images::oversize(&blob.bytes);
             let cmyk_image = blob.is_cmyk();
             // RGB images of a CMYK document go to CMYK only with a CMYK destination; grey ones stay
             // grey ([`crate::images::recode`]).
@@ -207,9 +208,11 @@ impl Exporter<'_> {
         });
         if unconverted {
             self.warn(UNCONVERTED);
+        } else if let Some(source) = oversize {
+            // Its size is the cause, whether it is written smaller or left out.
+            self.warn(img.as_ref().map_or_else(|| too_large(source), |i| scaled_down(source, i.size())));
         } else if img.is_none() {
-            let too_large = blob.is_some_and(|blob| exceeds_embed_limit(blob.bytes.as_slice()) == Some(true));
-            self.warn(if too_large { TOO_LARGE_FOR_PDF } else { UNDECODED });
+            self.warn(UNDECODED);
         }
         self.images.insert(cache, img.clone());
         img
@@ -421,12 +424,6 @@ pub(super) fn png_8_bit(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(png)
 }
 
-/// Check the declared dimensions without decoding pixels.
-fn exceeds_embed_limit(bytes: &[u8]) -> Option<bool> {
-    let size = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions();
-    Some(size.is_ok_and(|(w, h)| u64::from(w) * u64::from(h) > crate::images::MAX_EMBED_PIXELS))
-}
-
 /// Image `blob` as it is: PNG, JPEG, GIF and WebP through the PDF writer (JPEG data unchanged),
 /// other formats (a TIFF) decoded with their 16-bit samples and, when `profiles` keeps it (not in
 /// PDF/X-1a), the ICC profile they carry ([`crate::images::decoded_image`]). When `profiles`
@@ -438,8 +435,9 @@ fn exceeds_embed_limit(bytes: &[u8]) -> Option<bool> {
 /// image of 16 bits a sample is written at 8 bits ([`png_8_bit`]).
 pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixteen_bit: bool, profiles: SourceProfiles) -> Option<Image> {
     // The header's size first: the writer's decoders allocate what it declares, and the encoded
-    // bytes of an image that is far larger than any the app reads may be a few kilobytes.
-    if exceeds_embed_limit(blob.bytes.as_slice())? {
+    // bytes of an image that declares far more pixels than it holds may be a few kilobytes. One of
+    // more pixels than are written is not written as it is ([`crate::images::recode`] scales it down).
+    if crate::images::oversize(&blob.bytes).is_some() {
         return None;
     }
     let bytes = blob.bytes.as_ref().clone();
@@ -489,7 +487,19 @@ mod tests {
         let crc =
             !png[12..29].iter().fold(!0u32, |c, b| (0..8).fold(c ^ u32::from(*b), |c, _| if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }));
         png[29..33].copy_from_slice(&crc.to_be_bytes());
-        assert_eq!(super::exceeds_embed_limit(&png), Some(true));
+        assert!(super::embed(&ImageBlob::png(png), false, true, super::SourceProfiles::Keep).is_none());
+    }
+
+    #[test]
+    fn an_image_whose_header_declares_far_more_pixels_than_the_app_reads_is_left_out() {
+        // A real 8 × 8 PNG whose IHDR (width, height at 16..24) claims 65535 × 65535, with its CRC fixed.
+        let mut png = vec![];
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(8, 8)).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        png[16..24].copy_from_slice(&[0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF]);
+        let crc =
+            !png[12..29].iter().fold(!0u32, |c, b| (0..8).fold(c ^ u32::from(*b), |c, _| if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }));
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert_eq!(crate::images::oversize(&png), Some((65535, 65535)));
         assert!(super::embed(&ImageBlob::png(png.clone()), false, true, super::SourceProfiles::Keep).is_none());
         let mut doc = Document::new(10.0, 10.0);
         doc.images.insert("large".into(), ImageBlob::png(png.clone()));
@@ -507,7 +517,7 @@ mod tests {
             pixels: None,
         };
         assert!(exporter.load_image(&image, (10.0, 10.0), false).is_none());
-        assert!(exporter.warnings.iter().any(|w| w == super::TOO_LARGE_FOR_PDF));
+        assert!(exporter.warnings.iter().any(|w| w.contains("65535 × 65535") && w.contains("missing from the picture")));
         exporter.warnings.clear();
         exporter.left_out.insert("left-out".into());
         for key in ["left-out", "bad", "missing"] {
