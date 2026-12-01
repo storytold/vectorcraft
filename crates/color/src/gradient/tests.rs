@@ -1379,7 +1379,7 @@ fn diamond_pixels_follow_the_squares() {
     g.geom = Some(diamond_at(Point::new(2.5, 2.5), 2.5, 1.0));
     let px: Vec<[u8; 4]> = g.pixels(b, b, 5, 5, false, &Color::to_rgb).collect();
     // White at the center, black in the corners, and the same on each side of it.
-    assert!(px[2 * 5 + 2][0] > 200 && px[0][0] < 10 && px[24][0] < 10, "{px:?}");
+    assert_eq!((px[2 * 5 + 2], px[0], px[24]), ([255, 255, 255, 255], [0, 0, 0, 255], [0, 0, 0, 255]), "{px:?}");
     assert_eq!(px[2 * 5 + 1], px[2 * 5 + 3]);
     assert_eq!(px[5 + 2], px[3 * 5 + 2]);
     assert_eq!(px[2 * 5 + 1], px[5 + 2]);

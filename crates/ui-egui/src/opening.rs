@@ -148,7 +148,7 @@ fn track(app: &mut VectorcraftApp, path: &str, done: Receiver<Result<ReadFile, S
 
 /// May the active document change now ([`poll`])?
 pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
-    if app.any_dialog_open() || crate::dialogs::missing_fonts::waiting(app) {
+    if app.asking_dialog_open() || crate::dialogs::missing_fonts::waiting(app) {
         return false;
     }
     let s = &app.session;
