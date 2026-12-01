@@ -57,7 +57,7 @@ impl AsRef<Path> for Folder {
 /// A fresh folder for test `name`, with a `main` folder inside it for the script, by its real path.
 fn folder(name: &str) -> Folder {
     let guard = vectorcraft_testkit::TempDir::new(&format!("script-xmp-{name}"));
-    let base = std::fs::canonicalize(&*guard).unwrap();
+    let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&*guard).unwrap());
     std::fs::create_dir_all(base.join("main")).unwrap();
     Folder { _guard: guard, path: base }
 }
