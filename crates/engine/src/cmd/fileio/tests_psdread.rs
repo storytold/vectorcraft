@@ -73,7 +73,7 @@ fn pixels(f: &[u8]) -> Vec<[u8; 4]> {
 fn layered_tiff(layer: &[u8], composite: &[u8]) -> Vec<u8> {
     use craft_psd::{LayerSpec, PixelData, PsdBuilder};
 
-    assert_eq!(layer.len() % 4, 0);
+    assert!(layer.len().is_multiple_of(4));
     let layer_width = (layer.len() / 4) as u32;
     let width = layer_width + 1;
     assert_eq!(composite.len(), width as usize * 4);
@@ -90,7 +90,8 @@ fn layered_tiff(layer: &[u8], composite: &[u8]) -> Vec<u8> {
         let mut encoder = tiff::encoder::TiffEncoder::new(&mut cursor).unwrap();
         let mut image = encoder.new_image::<tiff::encoder::colortype::RGB8>(width, 1).unwrap();
         image.encoder().write_tag(tiff::tags::Tag::Unknown(37724), source.as_slice()).unwrap();
-        image.write_data(&composite.chunks_exact(4).flat_map(|pixel| pixel[..3].iter().copied()).collect::<Vec<_>>()).unwrap();
+        let rgb: Vec<_> = composite.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+        image.write_data(&rgb).unwrap();
     }
     cursor.into_inner()
 }
@@ -113,7 +114,7 @@ fn assert_tiff_layer_alpha(bytes: &[u8], linked_path: Option<&str>, expected: &[
     let NodeKind::Image(image) = &doc.node(id).unwrap().kind else { panic!("an image") };
     let blob = doc.images.get(&image.key).unwrap();
     let decoded = craft_image_codecs::decode(&blob.bytes).unwrap().to_rgba8();
-    assert_eq!(decoded.chunks_exact(4).map(|pixel| pixel[3]).collect::<Vec<_>>(), expected);
+    assert_eq!(decoded.pixels().map(|pixel| pixel[3]).collect::<Vec<_>>(), expected);
 }
 
 #[test]
