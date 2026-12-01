@@ -62,6 +62,15 @@ fn deferred_flavour(f: Flavor) -> Option<Flavour> {
     engine_flavour(f)
 }
 
+/// Do the pixels of a raw bitmap ([`RGBA8`]) fill the size its header gives, as [`rgba8_image`]
+/// requires? The pixels are not copied.
+fn rgba8_fits(data: &[u8]) -> bool {
+    let Some(([w0, w1, w2, w3, h0, h1, h2, h3], pixels)) = data.split_first_chunk::<8>() else { return false };
+    let (width, height) = (u32::from_le_bytes([*w0, *w1, *w2, *w3]), u32::from_le_bytes([*h0, *h1, *h2, *h3]));
+    let needed = u64::from(width).checked_mul(u64::from(height)).and_then(|n| n.checked_mul(4));
+    needed.is_some_and(|n| u64::try_from(pixels.len()).is_ok_and(|len| n <= len))
+}
+
 /// The bitmap of `f`, a flavour that imports as an image ([`imports_as_image`]), read as
 /// `clipboard.importImage` reads it, and the type `clipboard.importImage` is given for it. A raw
 /// bitmap ([`RGBA8`]) is read from its pixels ([`read_pixels`]); other types are decoded from their
@@ -598,7 +607,10 @@ impl VectorcraftApp {
         Some(Box::new(move || {
             let f = deferred_flavour(first()?)?;
             match picture {
-                Some(picture) if is_picture_stand_in(&f) => picture().and_then(deferred_flavour).or(Some(f)),
+                // A raw bitmap cut short gives way to the text, as a picture that can't be read does.
+                Some(picture) if is_picture_stand_in(&f) => {
+                    picture().and_then(deferred_flavour).filter(|p| p.mime != RGBA8 || rgba8_fits(&p.data)).or(Some(f))
+                }
                 _ => Some(f),
             }
         }))

@@ -991,6 +991,34 @@ fn a_bitmap_read_off_the_ui_thread_is_not_decoded_again() {
     assert_eq!((im.width, im.height), (3, 2));
     let blob = &app.session.active().unwrap().doc.images[&im.key];
     assert_eq!(image::load_from_memory(&blob.bytes).unwrap().to_rgba8(), img, "the document keeps the copied pixels");
+    // The first draw paints the image from the pixels the read kept.
+    let center = im.xf * Point::new(1.5, 1.0);
+    let decodes = vectorcraft_render::image_decodes();
+    let doc = &app.session.active().unwrap().doc;
+    let opts = vectorcraft_render::RenderOptions::default();
+    let r = vectorcraft_render::Renderer::new().render(doc, 800, 800, vectorcraft_geom::Affine::IDENTITY, &opts);
+    assert_eq!(vectorcraft_render::image_decodes(), decodes, "the first draw decoded the pasted image");
+    assert!(r.pixel(center.x as u32, center.y as u32)[3] > 0, "the pasted image is drawn at {center:?}");
+}
+
+/// A raw bitmap read off the UI thread whose pixels don't fill its size is not taken: the text
+/// beside it is pasted instead.
+#[test]
+fn a_cut_short_bitmap_read_off_the_ui_thread_gives_way_to_its_text() {
+    let (mut app, board) = app();
+    assert!(RGBA8.starts_with("image/"), "the fake clipboard finds a raw bitmap as any bitmap");
+    // 3 by 2 pixels need 24 bytes after the header; 20 are there.
+    let mut raw = [3u32.to_le_bytes(), 2u32.to_le_bytes()].concat();
+    raw.extend_from_slice(&[255; 20]);
+    copy_elsewhere(&board, vec![(TEXT, b"https://example.com/images/cat.png".to_vec()), (RGBA8, raw.clone())]);
+    let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
+    let f = make().expect("the text");
+    assert_eq!((f.mime, f.data.as_slice()), (TEXT, &b"https://example.com/images/cat.png"[..]));
+    // With no text beside it, the bitmap is read and its error reported, not dropped.
+    copy_elsewhere(&board, vec![(RGBA8, raw)]);
+    let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
+    let (_, read) = crate::sysclip::read_bitmap(make().expect("the bitmap"));
+    assert_eq!(read.err().as_deref(), Some("the copied bitmap is cut short"));
 }
 
 #[test]

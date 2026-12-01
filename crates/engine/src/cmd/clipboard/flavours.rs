@@ -453,11 +453,14 @@ pub fn read_image(bytes: &[u8]) -> Result<ImageRead> {
 /// [`read_image`] for a bitmap another app put on the clipboard as decoded pixels, on any thread:
 /// the pixels are encoded once as the PNG the document keeps, and kept as the decoded image the
 /// renderers share, so neither this read nor the first frame that draws the image decodes them.
-/// An error when the image is empty or too large to draw.
+/// When the renderers' store refuses the pixels (over its budget, or no room beside the images
+/// being drawn), they are dropped, and the renderers decode the PNG as they decode any other image,
+/// under the same memory limits. An error when the image is empty or too large to draw.
 pub fn read_pixels(img: image::RgbaImage) -> Result<ImageRead> {
     let img = image::DynamicImage::ImageRgba8(img);
     let read = fileio::pixels_png(&img).map_err(|e| bad("clipboard.importImage", e.to_string()))?;
-    vectorcraft_render::keep_decoded_image(&read.blob, img);
+    // Refused pixels are not held anywhere else, so the store's budget stays the only one.
+    let _kept = vectorcraft_render::keep_decoded_image(&read.blob, img);
     Ok(ImageRead(read))
 }
 
