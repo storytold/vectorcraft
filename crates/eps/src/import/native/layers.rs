@@ -303,17 +303,9 @@ fn unique_name_pairs<T: std::ops::Deref<Target = Node>>(vis_nodes: &[T], priv_no
 
 /// Apply lock states from private data layers to visible PDF layers.
 pub(crate) fn apply_private_layer_locks(visible_layers: &mut [Arc<Node>], private_layers: &[LockTree]) {
-    if private_layers.is_empty() || visible_layers.is_empty() {
-        return;
-    }
-
-    // A document with a single visible layer and a single private layer pairs them directly.
-    if visible_layers.len() == 1 && private_layers.len() == 1 {
-        apply_node_locks(Arc::make_mut(&mut visible_layers[0]), &private_layers[0]);
-        return;
-    }
-
-    // Otherwise, match only layers with identifiable correspondence (matching unique names).
+    // Only layers that are evidently the same one (a name unique on both sides) take its locks: one
+    // layer each is no evidence, since a PDF part without layers comes in on a layer named for its
+    // page, and the editing data it was set aside for may not be the art on it.
     for (v_idx, p_idx) in unique_name_pairs(visible_layers, private_layers) {
         apply_node_locks(Arc::make_mut(&mut visible_layers[v_idx]), &private_layers[p_idx]);
     }

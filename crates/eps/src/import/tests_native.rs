@@ -8841,21 +8841,48 @@ fn ai_reordered_three_children_roads_triangle_circle_preserve_locks() {
     assert!(!vis_rd.locked, "Roads matched to unlocked private Roads by unique name");
 }
 
+/// The PDF part's one layer, named for its page because the PDF part has no layers, isn't the
+/// editing data's one layer: nothing says the art on it is that layer's, so the layer's lock and
+/// those of what it holds stay out of it.
 #[test]
-fn ai_fallback_with_generated_page_name_preserves_private_layer_lock() {
+fn ai_fallback_with_generated_page_name_does_not_take_private_layer_lock() {
     use std::sync::Arc;
     let mut doc = Document::new(100.0, 100.0);
     let mut priv_layer = Node::layer(doc.alloc_id(), "Map", LayerColor::Preset(0));
     priv_layer.locked = true;
+    let mut priv_roads = Node::group(doc.alloc_id(), vec![]);
+    priv_roads.name = Some("Roads".to_string());
+    priv_roads.locked = true;
+    if let NodeKind::Layer { children, .. } = &mut priv_layer.kind {
+        children.push(Arc::new(priv_roads));
+    }
     let mut vis_layer = Node::layer(doc.alloc_id(), "Page 1", LayerColor::Preset(0));
-    vis_layer.locked = false;
+    let mut vis_roads = Node::group(doc.alloc_id(), vec![]);
+    vis_roads.name = Some("Roads".to_string());
+    if let NodeKind::Layer { children, .. } = &mut vis_layer.kind {
+        children.push(Arc::new(vis_roads));
+    }
 
     let mut visible_layers = vec![Arc::new(vis_layer)];
     let private_layers = vec![super::native::layers::LockTree::from_node(&priv_layer)];
     super::native::layers::apply_private_layer_locks(&mut visible_layers, &private_layers);
 
-    assert_eq!(visible_layers[0].name.as_deref(), Some("Page 1"));
-    assert!(visible_layers[0].locked, "single-layer document pairs visible and private layers");
+    assert!(!visible_layers[0].locked, "the page's layer doesn't take the editing data's layer lock");
+    assert!(!visible_layers[0].children().unwrap()[0].locked, "nor does what it holds");
+}
+
+/// An editing copy that doesn't fit the PDF part (a stale copy of another page size) is set aside,
+/// and the PDF part without layers comes in on one layer named for its page: the editing copy's
+/// locked layer doesn't lock that art, which nothing ties to it.
+#[test]
+fn a_stale_editing_copy_does_not_lock_the_pdf_parts_page_layer() {
+    let art = native(&locked_layer("Map", &square(10, 10)));
+    let mut page = Document::new(300.0, 300.0);
+    std::sync::Arc::make_mut(&mut page.layers[0]).name = Some("Page 1".into());
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    assert!(!read, "the editing copy of another page size is set aside: {w:?}");
+    assert_eq!(names(&d), ["Page 1"], "{w:?}");
+    assert!(!d.layers[0].locked, "the page's layer isn't locked: {w:?}");
 }
 
 #[test]
