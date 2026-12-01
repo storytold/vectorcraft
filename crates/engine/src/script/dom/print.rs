@@ -49,7 +49,7 @@
 //!   `width` or `height` is assigned above 0. An assigned name that is empty or only spaces,
 //!   or that holds `/`, `\` or a control character (also at either end), throws too. Each checked
 //!   name goes to `file.print` without the spaces around it. `printerName` and `PPDName` take only the empty
-//!   string.
+//!   string. Paper `width` and `height` take 0 (not assigned) or 72 to 14,400 pt.
 //! - A run makes at most [`MAX_OPTION_OBJECTS`] option objects.
 //! - `app.printerList` is not available yet, and `app.PPDFileList` is empty: VectorCraft prints
 //!   without PPD files.
@@ -139,6 +139,8 @@ enum Kind {
     Number(f64, f64),
     /// A whole number from the first to the second.
     Whole(u64, u64),
+    /// A paper side in points: 0 (not assigned) or a custom size from 72 to 14,400.
+    PaperSize,
     Text,
     /// A value of the enumeration (its name and members); only the members in the last list are
     /// available.
@@ -155,6 +157,12 @@ impl Kind {
             Kind::Bool => typed("boolean"),
             Kind::Number(min, max) => MemberInfo { min: Some(min), max: Some(max), ..typed("number") },
             Kind::Whole(min, max) => MemberInfo { min: Some(min as f64), max: Some(max as f64), ..typed("number") },
+            Kind::PaperSize => MemberInfo {
+                min: Some(0.0),
+                max: Some(MAX_PAPER),
+                description: Some(format!("0 (not assigned) or a custom size from {MIN_PAPER} to {MAX_PAPER} pt")),
+                ..typed("number")
+            },
             Kind::Text => typed("string"),
             Kind::Choice(name, ..) | Kind::Child(name) => typed(name),
             Kind::File => typed("File"),
@@ -186,7 +194,7 @@ impl Start {
 
     fn matches(self, kind: Kind, d: &Data) -> bool {
         match (self, d) {
-            (Start::Num(a), Data::Number(b)) => (a - b).abs() < 1e-9,
+            (Start::Num(a), Data::Number(b)) => a == *b,
             (Start::None, _) => false,
             _ => self.value(kind) == *d,
         }
@@ -332,13 +340,17 @@ const MARKS: Class = Class {
 const PAPER: Class = Class {
     name: "PrintPaperOptions",
     fields: &[
-        f("height", Kind::Number(0.0, 14_400.0), Start::Num(0.0)),
+        f("height", Kind::PaperSize, Start::Num(0.0)),
         f("name", Kind::Text, Start::None),
         kept("offset", Kind::Number(0.0, 14_400.0), Start::Num(0.0)),
         f("transverse", Kind::Bool, Start::Bool(false)),
-        f("width", Kind::Number(0.0, 14_400.0), Start::Num(0.0)),
+        f("width", Kind::PaperSize, Start::Num(0.0)),
     ],
 };
+
+/// The custom paper sizes `file.print` takes, in points.
+const MIN_PAPER: f64 = 72.0;
+const MAX_PAPER: f64 = 14_400.0;
 
 const POSTSCRIPT: Class = Class {
     name: "PrintPostScriptOptions",
@@ -413,6 +425,14 @@ fn checked(h: &Host, class: &Class, field: &Field, d: &Data) -> std::result::Res
             Data::Number(n) if n.is_finite() => {
                 if !(lo..=hi).contains(n) {
                     return Err(HostError::Range(format!("{what} must be from {lo} to {hi}")));
+                }
+            }
+            _ => return Err(HostError::Type(format!("{what} must be a finite number"))),
+        },
+        Kind::PaperSize => match d {
+            Data::Number(n) if n.is_finite() => {
+                if *n != 0.0 && !(MIN_PAPER..=MAX_PAPER).contains(n) {
+                    return Err(HostError::Range(format!("{what} must be 0 or from {MIN_PAPER} to {MAX_PAPER}")));
                 }
             }
             _ => return Err(HostError::Type(format!("{what} must be a finite number"))),
@@ -524,6 +544,8 @@ struct Job {
     custom: bool,
     /// `printArea` is assigned: the artboards print even when the base settings ignore them.
     print_area: bool,
+    /// `position` is assigned: an untiled job does not use the saved Print Tiling origin.
+    position: bool,
     /// The groups of `settings`: the top level and each nested object by its key.
     top: Map<String, Value>,
     groups: Vec<(&'static str, Map<String, Value>)>,
@@ -784,6 +806,7 @@ fn map_coordinate(h: &Host, slot: usize, job: &mut Job) -> std::result::Result<(
                     _ => "center",
                 };
                 job.group("placement").insert("origin".into(), json!(origin));
+                job.position = true;
             }
             _ => {}
         }
@@ -907,11 +930,12 @@ fn doc_print(h: &Host, a: &[Data]) -> Answer {
 /// name (any case) and a paper by its id or label. An empty name, or one with a path separator or
 /// a control character, throws.
 fn check_names(h: &Host, doc: Doc, job: &mut Job) -> std::result::Result<(), HostError> {
-    let (count, saved_ignore, saved_fit, mut base_profile) = with_doc(h, doc, |_, st| {
+    let (count, saved_ignore, saved_fit, saved_tiled, mut base_profile) = with_doc(h, doc, |_, st| {
         let mode = st.doc.print_setup.as_ref().and_then(|v| v.get("artboards")).and_then(Value::as_str);
-        let fit = st.doc.print_setup.as_ref().and_then(|v| v.get("scaling")).and_then(Value::as_str) == Some("fit");
+        let scaling = st.doc.print_setup.as_ref().and_then(|v| v.get("scaling")).and_then(Value::as_str);
         let profile = st.doc.print_setup.as_ref().and_then(|v| v.get("color")).and_then(|v| v.get("profile")).and_then(Value::as_str);
-        (st.doc.artboards.len(), mode == Some("ignore"), fit, profile.unwrap_or("").to_string())
+        let tiled = matches!(scaling, Some("tileFull" | "tileImageable"));
+        (st.doc.artboards.len(), mode == Some("ignore"), scaling == Some("fit"), tiled, profile.unwrap_or("").to_string())
     });
     if let Some(range) = &job.range {
         vectorcraft_doc::range::parse_range(range, count).map_err(|e| HostError::Range(format!("PrintJobOptions.artboardRange: {e}")))?;
@@ -919,16 +943,24 @@ fn check_names(h: &Host, doc: Doc, job: &mut Job) -> std::result::Result<(), Hos
     let s = h.session.borrow();
     let mut base_ignore = saved_ignore;
     let mut base_fit = saved_fit;
+    let mut base_tiled = saved_tiled;
     if let Some(name) = job.preset.take() {
         let n = plain_name("PrintOptions.printPreset", "print preset", &name)?;
         let preset = s.print_preset_settings(n).ok_or_else(|| no_such("PrintOptions.printPreset", "print preset", &name))?;
         base_ignore = matches!(preset.artboards, vectorcraft_pdf::PrintArtboards::Ignore);
         base_fit = matches!(preset.scaling, vectorcraft_pdf::PrintScaling::Fit);
+        base_tiled = preset.scaling.tiles();
         base_profile.clone_from(&preset.color.profile);
         job.preset = Some(n.to_string());
     }
     if job.clear_fit && base_fit {
         job.top.insert("scaling".into(), json!("none"));
+    }
+    // A placed Print Tiling origin replaces the placement, so an assigned `position` clears it
+    // for this job when the job does not tile; the saved settings keep it.
+    let tiled = job.top.get("scaling").and_then(Value::as_str).map_or(base_tiled, |s| matches!(s, "tileFull" | "tileImageable"));
+    if job.position && !tiled {
+        job.group("tileOrigin").insert("placed".into(), json!(false));
     }
     // An assigned `printArea` prints by artboard when the base settings ignore the artboards: the
     // assigned `artboardRange` when there is one, otherwise every artboard.

@@ -398,6 +398,9 @@ fn print_options_refuse_bad_values() {
         ("c.horizontalScale = 1000.01;", "RangeError", "horizontalScale must be from 1 to 1000"),
         ("c.verticalScale = 1000.01;", "RangeError", "verticalScale must be from 1 to 1000"),
         ("m.trimMarksWeight = -1;", "RangeError", "trimMarksWeight must be from 0"),
+        ("o.paperOptions.width = 36;", "RangeError", "width must be 0 or from 72 to 14400"),
+        ("o.paperOptions.height = 71.9;", "RangeError", "height must be 0 or from 72 to 14400"),
+        ("o.paperOptions.width = 72; o.paperOptions.width = 0; o.paperOptions.width = 1;", "RangeError", "width must be 0 or from 72"),
         ("c.orientation = 'PrintOrientation.SIDEWAYS';", "TypeError", "orientation must be a PrintOrientation value"),
         ("c.orientation = 'PrintTiling.TILEFULLPAGES';", "TypeError", "orientation must be a PrintOrientation value"),
         ("j.file = 'C:/out.pdf';", "TypeError", "file must be a File"),
@@ -438,6 +441,7 @@ fn options_that_are_not_available_throw() {
         ("o.flattenerOptions.rasterizationResolution = NaN;", "PrintFlattenerOptions.rasterizationResolution"),
         ("o.pageMarksOptions.bleedOffsetRect = [0, 0, 0, 0];", "PrintPageMarksOptions.bleedOffsetRect is not available yet"),
         ("o.paperOptions.offset = 10;", "PrintPaperOptions.offset is not available yet"),
+        ("j.bitmapResolution = 0.0000000005;", "PrintJobOptions.bitmapResolution is not available yet"),
         ("o.postScriptOptions.postScriptLevel = PrinterPostScriptLevelEnum.PSLEVEL1;", "PSLEVEL1 is not available yet"),
         ("o.postScriptOptions.binaryPrinting = true;", "PrintPostScriptOptions.binaryPrinting is not available yet"),
         (&format!("{file} o.coordinateOptions.horizontalScale = 2000; app.activeDocument.print(o);"), "horizontalScale must be from 1 to 1000"),
@@ -546,11 +550,43 @@ fn assigned_job_and_scale_options_apply_over_the_saved_settings() {
     assert_eq!(print(&mut s, "ignore.pdf", ""), 1, "all the art as one page");
     assert_eq!(print(&mut s, "area.pdf", "o.jobOptions.printArea = PrintingBounds.ARTBOARDBOUNDS;"), 2, "each artboard prints");
     assert_eq!(print(&mut s, "range-ignored.pdf", "o.jobOptions.artboardRange = '2';"), 1, "a range alone keeps ignoring the artboards");
+    s.execute("artboard.setProps", &json!({"index": 1, "width": 150})).unwrap();
     let area_range = "o.jobOptions.printArea = PrintingBounds.ARTBOARDBOUNDS; o.jobOptions.artboardRange = '2';";
     assert_eq!(print(&mut s, "area-range.pdf", area_range), 1, "printArea with a range prints the range");
+    let info = vectorcraft_pdf::info(&std::fs::read(dir.join("area-range.pdf")).unwrap(), None).unwrap();
+    let trim = info.pages[0].boxes.iter().find(|(k, _)| *k == vectorcraft_pdf::CropTo::Trim).map(|(_, r)| *r).unwrap();
+    assert_eq!((trim.width().round(), trim.height().round()), (150.0, 200.0), "the page is artboard 2");
     let scaled = "o.coordinateOptions.horizontalScale = 100; o.coordinateOptions.verticalScale = 100.0000000005;";
     assert!(print(&mut s, "scale.pdf", scaled) >= 1, "factors that differ by a tiny amount print unlinked");
     assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["artboards"], json!("ignore"), "the saved settings stay");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An assigned `position` places an untiled print even when the saved Print Tiling origin is
+/// placed; the saved origin stays.
+#[test]
+fn an_assigned_position_replaces_a_placed_tile_origin() {
+    let base = folder("position");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let trim = |s: &mut Session, name: &str, body: &str| {
+        let file = quoted(&dir.join(name));
+        logged(
+            s,
+            &base,
+            &format!("Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({file}); {body} app.activeDocument.print(o);"),
+        );
+        let info = vectorcraft_pdf::info(&std::fs::read(dir.join(name)).unwrap(), None).unwrap();
+        let b = info.pages[0].boxes.iter().find(|(k, _)| *k == vectorcraft_pdf::CropTo::Trim).map(|(_, r)| *r).unwrap();
+        [b.x0, b.y0, b.x1, b.y1].map(f64::round)
+    };
+    let top_left = "o.coordinateOptions.position = PrintPosition.TRANSLATETOPLEFT;";
+    s.execute("print.setup", &json!({"settings": {"artboards": "range", "range": "1"}})).unwrap();
+    let plain = trim(&mut s, "plain.pdf", top_left);
+    s.execute("print.setup", &json!({"settings": {"tileOrigin": {"placed": true, "x": 100, "y": 0}}})).unwrap();
+    assert_ne!(trim(&mut s, "placed.pdf", ""), plain, "the placed origin moves the art");
+    assert_eq!(trim(&mut s, "assigned.pdf", top_left), plain, "the assigned position wins");
+    assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["tileOrigin"]["placed"], json!(true), "the saved origin stays");
     let _ = std::fs::remove_dir_all(base);
 }
 

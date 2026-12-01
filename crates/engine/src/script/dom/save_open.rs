@@ -1182,7 +1182,11 @@ mod save_format_tests {
         for name in ["drawing", "drawing. . ", "drawing.svg\t", "drawing.svg\u{a0}", "folder.svg/drawing", "folder.svg\\drawing"] {
             assert!(save_format_for_name(name, true).is_none(), "{name}");
         }
+        // Production passes `cfg!(windows)`; a Windows host still splits this name at the backslash.
+        #[cfg(unix)]
         assert_eq!(save_format_for_name("proof\\.svg", false).map(|f| f.id), Some("svg"));
+        #[cfg(windows)]
+        assert!(save_format_for_name("proof\\.svg", false).is_none());
         for windows in [false, true] {
             assert_eq!(save_format_for_name(".pdf", windows).map(|f| f.id), Some("pdf"));
             assert!(save_format_for_name(".svg", windows).is_none());
