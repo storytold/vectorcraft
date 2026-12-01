@@ -32,6 +32,7 @@ pub enum Group {
     /// The tests of every workspace member no other group names.
     Rest,
     /// The `cargo xtask ci` steps that are not tests.
+    #[cfg_attr(not(test), allow(dead_code))]
     Checks,
 }
 
@@ -77,7 +78,6 @@ pub const GROUPS: &[Group] = &[
     Group::Crates(&["vectorcraft-engine"]),
     Group::Crates(&["vectorcraft", "vectorcraft-web", "vectorcraft-cli", "vectorcraft-mcp", "xtask"]),
     Group::Rest,
-    Group::Checks,
 ];
 
 /// A workspace member, as `cargo metadata` gives it.
@@ -324,6 +324,12 @@ pub fn names(crates: &[Member]) -> String {
     crates.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")
 }
 
+/// The shards of this workspace after [`assign`], without running `cargo tree` feature checks.
+pub fn assigned() -> Result<Vec<Shard>, String> {
+    let members = members(&crate::metadata()?)?;
+    assign(GROUPS, &members)
+}
+
 /// The shards of this workspace, after the checks in [`assign`] and [`feature_differences`].
 pub fn check() -> Result<Vec<Shard>, String> {
     let members = members(&crate::metadata()?)?;
@@ -550,7 +556,7 @@ mod tests {
         let mut all: Vec<&str> = ws.iter().map(|m| m.name.as_str()).collect();
         all.sort_unstable();
         assert_eq!(tested, all);
-        assert_eq!(shards.iter().filter(|s| **s == Shard::Checks).count(), 1);
+        assert_eq!(shards.iter().filter(|s| **s == Shard::Checks).count(), 0);
     }
 
     #[test]

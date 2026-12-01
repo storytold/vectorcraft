@@ -47,7 +47,11 @@ commands:
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
   ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, pdf-deps, assets, brands, cursors (warnings only), test-lint, ui-commands --check, layers, wasm (stops at first failure)
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci (xtask/src/shards.rs): a test shard runs
-                  the tests and doctests of its crates, the last shard the other steps
+                  the tests of its crates (from $NEXTEST_ARCHIVE_FILE when set, else builds them,
+                  plus doctests when no archive is used)
+  ci archive      build every test shard's nextest archive into $NEXTEST_ARCHIVE_DIR/<k>/$NEXTEST_ARCHIVE_NAME
+  ci doctests     run the workspace doctests (for gate.yml's after-archive-command)
+  ci checks       run the non-test ci steps (for gate.yml's lint-command)
   ci warm         build what every shard builds, without running it (fills the gate's cache); with
                   CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for each build to that file
   shards          list the crates each shard tests; fails when a member is in no shard or in two,
@@ -88,6 +92,9 @@ fn main() -> ExitCode {
         Some("wasm") => cmd_wasm(),
         Some("test") => cmd_test().and_then(|()| cmd_doctests()),
         Some("ci") if rest.first() == Some(&"shard") => cmd_ci_shard(),
+        Some("ci") if rest.first() == Some(&"archive") => cmd_ci_archive(),
+        Some("ci") if rest.first() == Some(&"doctests") => cmd_doctests(),
+        Some("ci") if rest.first() == Some(&"checks") => cmd_ci_checks(),
         Some("ci") if rest.first() == Some(&"warm") => cmd_ci_warm(),
         Some("ci") => cmd_ci(),
         Some("shards") => shards::run().map(drop),
@@ -277,33 +284,63 @@ fn cmd_test() -> Result<(), String> {
 /// The test targets that [`test_packages`] runs and `ci warm` builds.
 const TARGETS: [&str; 3] = ["--lib", "--bins", "--tests"];
 
+/// The archive path when `gate.yml` passes a prebuilt nextest archive to a shard leg.
+fn nextest_archive_file() -> Option<PathBuf> {
+    std::env::var_os("NEXTEST_ARCHIVE_FILE").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Builds the `cargo nextest` subcommand arguments for `sub` (`list` or `run`): from `archive`
+/// when prebuilt (`--archive-file <archive> --workspace-remap .`), else selecting `select` and
+/// [`TARGETS`].
+fn nextest_args(sub: &str, archive: Option<&Path>, select: &[String]) -> Vec<String> {
+    let mut args = vec!["nextest".to_owned(), sub.to_owned()];
+    if let Some(archive) = archive {
+        args.push("--archive-file".to_owned());
+        args.push(archive.to_string_lossy().into_owned());
+        args.push("--workspace-remap".to_owned());
+        args.push(".".to_owned());
+    } else {
+        args.extend(select.iter().cloned());
+        args.extend(TARGETS.iter().map(|s| (*s).to_owned()));
+    }
+    args
+}
+
 /// [`cmd_test`] for the packages `select` picks (`--workspace` or `-p` ids), shown as `shown`;
 /// with `part`, only that part's share of their tests (xtask/src/shards.rs), which needs nextest.
+/// When `NEXTEST_ARCHIVE_FILE` is set, tests run from that prebuilt archive without compiling.
 /// A part runs its counted share, then its pinned tests, each with nextest's default thread count.
 /// Every run finishes before the first error is returned.
 fn test_packages(select: &[String], shown: &str, part: Option<shards::Part>) -> Result<(), String> {
+    let archive = nextest_archive_file();
+    let source = if archive.is_some() { "--archive-file" } else { shown };
     if let Some(part) = part {
         if !has_nextest() {
-            return Err(format!("cargo nextest run {shown}: a shard that runs part of a crate's tests needs cargo-nextest"));
+            return Err(format!("cargo nextest run {source}: a shard that runs part of a crate's tests needs cargo-nextest"));
         }
         let mut c = cargo();
-        c.args(["nextest", "list", "--color", "never", "--message-format", "json"]).args(select).args(TARGETS);
-        let out = c.stderr(Stdio::inherit()).output().map_err(|e| format!("cargo nextest list {shown}: failed to spawn: {e}"))?;
+        c.args(nextest_args("list", archive.as_deref(), select)).args(["--color", "never", "--message-format", "json"]);
+        let out = c.stderr(Stdio::inherit()).output().map_err(|e| format!("cargo nextest list {source}: failed to spawn: {e}"))?;
         if !out.status.success() {
-            return Err(format!("cargo nextest list {shown}: exited with {}", out.status));
+            return Err(format!("cargo nextest list {source}: exited with {}", out.status));
         }
-        let missing = part.missing_pins(&String::from_utf8_lossy(&out.stdout)).map_err(|e| format!("cargo nextest list {shown}: {e}"))?;
+        let missing = part.missing_pins(&String::from_utf8_lossy(&out.stdout)).map_err(|e| format!("cargo nextest list {source}: {e}"))?;
         if !missing.is_empty() {
             return Err(format!(
-                "cargo nextest list {shown}: no test has the full name of pinned test(s) {} (update `pinned` in xtask/src/shards.rs)",
+                "cargo nextest list {source}: no test has the full name of pinned test(s) {} (update `pinned` in xtask/src/shards.rs)",
                 missing.join(", ")
             ));
         }
         let command = |args: Vec<String>| {
             let mut c = cargo();
-            c.args(["nextest", "run"]).args(select).args(TARGETS).args(&args);
+            c.args(nextest_args("run", archive.as_deref(), select)).args(&args);
             let quoted = args.iter().map(|a| if a.contains(' ') { format!("'{a}'") } else { a.clone() }).collect::<Vec<_>>().join(" ");
-            (c, format!("cargo nextest run {shown} --lib --bins --tests {quoted}"))
+            let label = if archive.is_some() {
+                format!("cargo nextest run --archive-file {quoted}")
+            } else {
+                format!("cargo nextest run {shown} --lib --bins --tests {quoted}")
+            };
+            (c, label)
         };
         let mut result = Ok(());
         for args in part.runs() {
@@ -313,9 +350,14 @@ fn test_packages(select: &[String], shown: &str, part: Option<shards::Part>) -> 
         return result;
     }
     let mut c = cargo();
-    if has_nextest() {
-        c.args(["nextest", "run"]).args(select).args(TARGETS);
-        run(c, &format!("cargo nextest run {shown} --lib --bins --tests"))
+    if archive.is_some() || has_nextest() {
+        if archive.is_some() && !has_nextest() {
+            return Err("cargo nextest run --archive-file: cargo-nextest is required when NEXTEST_ARCHIVE_FILE is set".into());
+        }
+        c.args(nextest_args("run", archive.as_deref(), select));
+        let label =
+            if archive.is_some() { "cargo nextest run --archive-file".to_owned() } else { format!("cargo nextest run {shown} --lib --bins --tests") };
+        run(c, &label)
     } else {
         eprintln!("note: cargo-nextest is not installed; running cargo test (cargo install cargo-nextest for faster runs)");
         c.arg("test").args(select).args(TARGETS);
@@ -372,7 +414,8 @@ fn cmd_ci_shard() -> Result<(), String> {
     if !(1..=count).contains(&shard) {
         return Err(format!("ci shard: GATE_SHARD is {shard}, not 1 to {count}"));
     }
-    let checked = shards::run()?;
+    let archive = nextest_archive_file();
+    let checked = shard_plan(archive.is_some(), shards::assigned, shards::run)?;
     let mut steps: Vec<Step> = Vec::new();
     match &checked[shard - 1] {
         shards::Shard::Tests(crates, part) => {
@@ -384,9 +427,10 @@ fn cmd_ci_shard() -> Result<(), String> {
             let part = *part;
             let (s, w) = (select.clone(), shown.clone());
             steps.push(("test", Box::new(move || test_packages(&s, &w, part))));
-            // The doctests and the i18n report run once, on a split's first part.
+            // The doctests and the i18n report run once, on a split's first part. When running from
+            // a prebuilt archive, doctests run in the build job (`ci doctests`), where `target/` is warm.
             let first = part.is_none_or(|p| p.is_first());
-            if first {
+            if first && archive.is_none() {
                 let c = crates.clone();
                 steps.push(("doctests", Box::new(move || doctest_packages(&c))));
             }
@@ -400,6 +444,83 @@ fn cmd_ci_shard() -> Result<(), String> {
         }
     }
     run_steps(&steps)
+}
+
+/// Loads shard assignments without `cargo tree` feature validation when `archive_backed` is true.
+fn shard_plan<F1, F2>(archive_backed: bool, load_assigned: F1, run_checked: F2) -> Result<Vec<shards::Shard>, String>
+where
+    F1: FnOnce() -> Result<Vec<shards::Shard>, String>,
+    F2: FnOnce() -> Result<Vec<shards::Shard>, String>,
+{
+    if archive_backed { load_assigned() } else { run_checked() }
+}
+
+/// `cargo xtask ci checks`: the non-test `ci` steps and shard-split validation, for `gate.yml`'s
+/// `lint-command`.
+fn cmd_ci_checks() -> Result<(), String> {
+    shards::run()?;
+    let steps: Vec<Step> = ci_steps().into_iter().filter(|(name, _)| !TEST_STEPS.contains(name)).collect();
+    run_steps(&steps)
+}
+
+/// `cargo xtask ci archive`: builds every test shard once and writes one nextest archive per shard
+/// to `$NEXTEST_ARCHIVE_DIR/<k>/$NEXTEST_ARCHIVE_NAME` (`gate.yml` with `shard-archives: true`).
+fn cmd_ci_archive() -> Result<(), String> {
+    let dir = std::env::var("NEXTEST_ARCHIVE_DIR")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .ok_or("ci archive: NEXTEST_ARCHIVE_DIR is not set (the gate workflow sets it)")?;
+    let name = std::env::var("NEXTEST_ARCHIVE_NAME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .ok_or("ci archive: NEXTEST_ARCHIVE_NAME is not set (the gate workflow sets it)")?;
+    let count: usize = std::env::var("GATE_SHARDS")
+        .map_err(|_| "ci archive: GATE_SHARDS is not set (the gate workflow sets it)".to_owned())?
+        .trim()
+        .parse()
+        .map_err(|_| "ci archive: GATE_SHARDS is not a number".to_owned())?;
+    if count != shards::GROUPS.len() {
+        return Err(format!(
+            "ci archive: GATE_SHARDS is {count}, and xtask/src/shards.rs has {} shards (test-shards in .github/workflows/ci.yml)",
+            shards::GROUPS.len()
+        ));
+    }
+    if !has_nextest() {
+        return Err("ci archive: cargo-nextest is required".into());
+    }
+    cache_units::record_xtask()?;
+    let checked = shards::run()?;
+    let dir = PathBuf::from(dir);
+    for (idx, shard) in checked.iter().enumerate() {
+        let k = idx + 1;
+        let dest = dir.join(k.to_string()).join(&name);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("ci archive: create {}: {e}", parent.display()))?;
+        }
+        match shard {
+            shards::Shard::Tests(crates, part) => {
+                if let Some(p) = part.filter(|p| !p.is_first()) {
+                    // Later parts of a split run the exact same binaries as part 1.
+                    let first_k = k - (p.index - 1);
+                    let src = dir.join(first_k.to_string()).join(&name);
+                    if std::fs::hard_link(&src, &dest).is_err() {
+                        std::fs::copy(&src, &dest).map_err(|e| format!("ci archive: copy {} -> {}: {e}", src.display(), dest.display()))?;
+                    }
+                    eprintln!("ci archive shard {k}/{count}: linked from shard {first_k} ({})", dest.display());
+                    continue;
+                }
+                let (c, what) = warm_tests(crates);
+                cache_units::run(c, &what)?;
+                let select = shards::select(crates);
+                let shown = shards::names(crates);
+                let mut archive_cmd = cargo();
+                archive_cmd.args(["nextest", "archive"]).args(&select).args(TARGETS).arg("--archive-file").arg(&dest);
+                run(archive_cmd, &format!("cargo nextest archive --lib --bins --tests ({shown}) -> {}", dest.display()))?;
+            }
+            shards::Shard::Checks => return Err(format!("ci archive: shard {k} is Checks, expected only test shards")),
+        }
+    }
+    Ok(())
 }
 
 /// `cargo xtask ci warm`: for each test shard, builds its crates' library, binary and integration
@@ -602,6 +723,11 @@ fn cmd_ci_i18n_report() -> Result<(), String> {
 
 /// [`cmd_ci_i18n_report`] for the packages `select` picks (a `ci shard`'s), shown as `shown`.
 fn i18n_report_packages(select: &[String], shown: &str) -> Result<(), String> {
+    if let Some(archive) = nextest_archive_file() {
+        let mut c = cargo();
+        c.args(nextest_args("run", Some(&archive), select)).args(["--no-capture", "-E", "test(=i18n::tests::untranslated_report)"]);
+        return run(c, "cargo nextest run --archive-file --no-capture -E 'test(=i18n::tests::untranslated_report)'");
+    }
     let mut c = cargo();
     c.arg("test").args(select).args(["--lib", "--bins", "--tests", "--", "i18n::tests::untranslated_report", "--exact", "--nocapture"]);
     run(c, &format!("cargo test {shown} --lib --bins --tests -- i18n::tests::untranslated_report --exact --nocapture"))
@@ -621,5 +747,35 @@ mod tests {
             assert!(args.iter().any(|a| a == target), "ci warm does not build {target}");
         }
         assert_eq!(what, "cargo test --lib --bins --tests --no-run (a)");
+    }
+
+    #[test]
+    fn nextest_args_uses_archive_when_present() {
+        let select = vec!["-p".to_owned(), "a".to_owned()];
+        assert_eq!(
+            nextest_args("run", Some(Path::new("/tmp/a.tar.zst")), &select),
+            ["nextest", "run", "--archive-file", "/tmp/a.tar.zst", "--workspace-remap", "."]
+        );
+        assert_eq!(nextest_args("list", None, &select), ["nextest", "list", "-p", "a", "--lib", "--bins", "--tests"]);
+    }
+
+    #[test]
+    fn archive_backed_ci_shard_skips_full_shard_tree_validation() {
+        let m = shards::Member { name: "a".into(), id: "path+file:///w/a#0.1.0".into(), version: "0.1.0".into(), doctests: true };
+        let assigned = shard_plan(
+            true,
+            || Ok(vec![shards::Shard::Tests(vec![m.clone()], None)]),
+            || panic!("shards::run must not be called when NEXTEST_ARCHIVE_FILE is set"),
+        )
+        .unwrap();
+        assert_eq!(assigned, [shards::Shard::Tests(vec![m.clone()], None)]);
+
+        let checked = shard_plan(
+            false,
+            || panic!("shards::assigned must not be called without NEXTEST_ARCHIVE_FILE"),
+            || Ok(vec![shards::Shard::Tests(vec![m.clone()], None)]),
+        )
+        .unwrap();
+        assert_eq!(checked, [shards::Shard::Tests(vec![m], None)]);
     }
 }

@@ -39,14 +39,20 @@ jobs:
       dev-strip: true
       # The workspace crates also build without line tables. A panic still names its file and line.
       dev-debug: "0"
-      # Six legs instead of one: shards 1 and 2 each build vectorcraft-ui-egui's tests and run
-      # half of them, shards 3 to 5 each build and run the tests of their own crates, and shard 6
-      # runs the other `cargo xtask ci` steps (xtask/src/shards.rs). `gate (<os>)` passes only
-      # when all six did. On pushes to main, a `cache warm` leg builds what every shard builds and
-      # saves the dependency cache.
-      test-shards: 6
+      # Five test shards built once in `build (<os>)` (`archive-command` + `shard-archives`):
+      # shards 1 and 2 each run half of vectorcraft-ui-egui's tests from its archive, and shards 3
+      # to 5 each run the tests of their own crates' archive (xtask/src/shards.rs). The shard legs
+      # restore no 4.47 GiB dependency cache and compile nothing. `build (<os>)` also runs the
+      # workspace doctests after uploading the archives (`after-archive-command`) and saves the
+      # rolling dependency cache on main. `lint (<os>)` runs the non-test `ci` steps in parallel
+      # with its own lint cache. `gate (<os>)` passes only when `build (<os>)` and all five test
+      # shards pass.
+      test-shards: 5
       shard-command: cargo xtask ci shard
-      warm-command: cargo xtask ci warm
+      archive-command: cargo xtask ci archive
+      shard-archives: true
+      after-archive-command: cargo xtask ci doctests
+      lint-command: cargo xtask ci checks
       # The dependency cache also keeps the compiled workspace crates and test executables, so a
       # pull request's shards rebuild only the crates its changes reach. Each main run's `cache
       # warm` leg saves a rolling entry of its own, every leg restores the newest one, and
