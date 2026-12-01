@@ -338,12 +338,13 @@ pub(crate) fn multi_color(app: &mut VectorcraftApp) -> bool {
 }
 
 /// The panel's heading: what the sections are for (the artboards with the Artboard tool, the
-/// selected ruler guides, the document with nothing selected), else the selection's kind.
+/// selected ruler guides), No Selection with nothing selected (the Document section follows it), else the
+/// selection's kind.
 fn heading(first: Option<&vectorcraft_doc::Node>, n_sel: usize, editing_artboards: bool, guides: bool) -> String {
     match (first, n_sel) {
         _ if editing_artboards => tl!("Artboard").to_string(),
         (None, _) if guides => tl!("Guides").to_string(),
-        (None, _) => tl!("Document").to_string(),
+        (None, _) => tl!("No Selection").to_string(),
         (_, n) if n > 1 => crate::i18n::tn(n as u64, "{n} Object", "{n} Objects"),
         (Some(n), _) if crate::panels::image_trace::is_trace(n) => tl!("Image Tracing").to_string(),
         (Some(n), _) => tl!(n.kind_label()).to_string(),
