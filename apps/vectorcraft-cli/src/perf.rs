@@ -267,7 +267,7 @@ fn pointing(n: usize, rows: &mut Vec<(String, f64)>) -> Result<(), String> {
     let view_rect = Rect::new(0.0, 0.0, 1600.0, 1200.0);
     rows.push((
         format!("smart guide targets in view ({n} paths)"),
-        median_ms(5, || drop(vectorcraft_engine::tools::guides::Targets::collect(&doc, &[], Some(view_rect)))),
+        median_ms(5, || drop(vectorcraft_engine::tools::guides::Targets::collect(&*doc, &[], Some(view_rect)))),
     ));
     // Adding one more object to a selection of half the document: the command a shift-click ends
     // in, without the pointer handling and hit test before it.
