@@ -634,7 +634,7 @@ fn item_ref(h: &Host, st: &DocState, id: NodeId) -> Data {
             Some("PlacedItem") => images::bound_ref(h, st, id).unwrap_or_else(|| host_ref("PlacedItem", &node_handle(h, st, id))),
             Some("PluginItem") => {
                 tracing::remember_source(h, st.uid, n);
-                host_ref("PluginItem", &node_handle(h, st, id))
+                host_ref("PluginItem", &node_handle(h, st, tracing::origin(h, st.uid, id)))
             }
             Some(t) => host_ref(t, &node_handle(h, st, id)),
             None => host_ref("Layer", &node_handle(h, st, id)),

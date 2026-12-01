@@ -1107,3 +1107,35 @@ fn trace_plugin_keeps_its_name() {
     assert_eq!(undo_steps(&s), 2, "the place and the run");
     let _ = std::fs::remove_dir_all(base);
 }
+
+#[test]
+fn retrace_keeps_the_tracing_opacity_and_blend_mode() {
+    let base = folder("retrace-appearance");
+    let (mut s, _) = session(&base, false);
+    let out = log(
+        &mut s,
+        &base,
+        "var p = app.activeDocument.rasterItems[0].trace(); p.opacity = 50; p.blendingMode = BlendModes.MULTIPLY;\
+         p.tracing.tracingOptions.threshold = 90; vc.log(p.opacity); vc.log(p.blendingMode === BlendModes.MULTIPLY);\
+         p.tracing.tracingOptions.threshold = 100; vc.log(p.opacity); vc.log(p.blendingMode === BlendModes.MULTIPLY);",
+    );
+    assert_eq!(out, [json!(50), json!(true), json!(50), json!(true)]);
+    let id = traces(&s)[0];
+    assert_eq!(s.active().unwrap().doc.node(id).unwrap().opacity, 0.5);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn retraced_plugin_is_the_same_object_as_its_collection_handle() {
+    let base = folder("retrace-identity");
+    let (mut s, _) = session(&base, false);
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, p = d.rasterItems[0].trace(); vc.log(d.pageItems[0] === p);\
+         p.tracing.tracingOptions.threshold = 90; vc.log(d.pageItems[0] === p); vc.log(app.selection[0] === p);\
+         p.tracing.tracingOptions.threshold = 100; vc.log(d.pageItems[0] === p); vc.log(p.tracing.parent === d.pageItems[0]);",
+    );
+    assert_eq!(out, vec![json!(true); 5]);
+    let _ = std::fs::remove_dir_all(base);
+}

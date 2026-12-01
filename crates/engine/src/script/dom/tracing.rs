@@ -149,6 +149,25 @@ pub(super) fn follow(h: &Host, uid: u64, id: NodeId) -> NodeId {
     id
 }
 
+/// The first object of the run's chain of replacements that leads to `id` in the document `uid`,
+/// so every handle to a tracing traced again names the same object; `id` when no earlier object
+/// in the chain resolves to it.
+pub(super) fn origin(h: &Host, uid: u64, id: NodeId) -> NodeId {
+    let first = {
+        let next = h.dom.tracing.next.borrow();
+        let mut first = id;
+        // Each object replaces one made before it, so the steps end; the bound holds them anyway.
+        for _ in 0..next.len() {
+            match next.iter().find(|((u, _), n)| *u == uid && **n == first.0) {
+                Some(((_, old), _)) => first = NodeId(*old),
+                None => break,
+            }
+        }
+        first
+    };
+    if first != id && follow(h, uid, first) == id { first } else { id }
+}
+
 /// Records that `new` replaced `old` in the document `uid`.
 fn replaced(h: &Host, uid: u64, old: NodeId, new: NodeId) {
     h.dom.tracing.next.borrow_mut().insert((uid, old.0), new.0);
