@@ -207,6 +207,23 @@ fn render_settings_wireframe_turns_the_mode_on_and_off_for_the_selection() {
     assert!(!painted_text(&mut app, show).contains("Render Settings"));
 }
 
+/// Render Settings is shown while any selected object's 3D effect takes it, whichever object was
+/// selected first: a 3D (Classic) effect or a plain path beside one that takes it does not hide
+/// the menu.
+#[test]
+fn render_settings_shows_for_a_mixed_selection_in_either_order() {
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    set_type(&mut app, "extrude").unwrap();
+    let c = app.run("shape.rectangle", json!({"x": 100, "y": 250, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null})).unwrap();
+    let p = app.run("shape.rectangle", json!({"x": 250, "y": 250, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    for ids in [[a, c], [c, a], [a, p], [p, a]] {
+        app.run("select.set", json!({ "ids": ids })).unwrap();
+        assert!(painted_text(&mut app, show).contains("Render Settings"), "{ids:?}");
+    }
+}
+
 /// Render Settings › Rendered and its qualities: each sets `render` on the selection in one undo
 /// step, and turning Wireframe on keeps the chosen quality.
 #[test]

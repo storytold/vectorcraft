@@ -51,14 +51,15 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<(), String> {
         Some(r) => fields.set("resolution", FieldValue::Number(r)),
         None => fields.set_mixed("resolution"),
     }
-    match shared_render(&renders, "background").as_ref().and_then(Value::as_str) {
-        Some(b) => fields.set("background", FieldValue::Text(b.into())),
+    let background = shared_render(&renders, "background").as_ref().and_then(Value::as_str).map(str::to_owned);
+    match &background {
+        Some(b) => fields.set("background", FieldValue::Text(b.clone())),
         None => fields.set_mixed("background"),
     }
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, |fields| dialog().values(Bind::bound(fields)));
-    let opened = Opened { document, resolution: opening };
-    open_held(app, dialog, move |app, answer| ok(app, answer, opened)).ok_or("no window")?;
+    let opened = Opened { document, resolution: opening, background };
+    open_held(app, dialog, move |app, answer| ok(app, answer, &opened)).ok_or("no window")?;
     Ok(())
 }
 
@@ -74,24 +75,28 @@ fn dialog<'a>() -> ParamDialog<'a> {
 }
 
 /// The values the dialog opened on; `None` for a field that opened blank.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Opened {
     document: Option<bool>,
     resolution: Option<f64>,
+    background: Option<String>,
 }
 
 /// The render settings the answer `f` sets, given the values the dialog opened on: a field left
-/// blank sets nothing, and a resolution sets only when it was changed or the document's resolution
-/// was switched off.
-fn edited(f: &DialogFields, opened: Opened) -> Result<Map<String, Value>, String> {
+/// blank or unchanged sets nothing, and a resolution sets only when it was changed or the
+/// document's resolution was switched off.
+fn edited(f: &DialogFields, opened: &Opened) -> Result<Map<String, Value>, String> {
     let mut render = Map::new();
     let resolution = f.number("resolution");
     match f.bool("document") {
+        // Every object already uses the document's resolution.
+        Some(true) if opened.document == Some(true) => {}
         Some(true) => {
             render.insert("resolution".into(), Value::Null);
         }
         // Every object already has its own resolution: a blank one leaves each as it is.
-        Some(false) if opened.document == Some(false) && resolution.is_none() => {}
+        // ... and an unchanged shared one is left as it is too.
+        Some(false) if opened.document == Some(false) && (resolution.is_none() || resolution == opened.resolution) => {}
         Some(false) => {
             render.insert("resolution".into(), json!(resolution.ok_or(NO_RESOLUTION)?));
         }
@@ -101,14 +106,14 @@ fn edited(f: &DialogFields, opened: Opened) -> Result<Map<String, Value>, String
             }
         }
     }
-    if let Some(background) = f.text("background") {
+    if let Some(background) = f.text("background").filter(|b| opened.background.as_deref() != Some(*b)) {
         render.insert("background".into(), json!(background));
     }
     Ok(render)
 }
 
 /// OK: sets the edited render settings on every selected object's 3D effect, one undo step.
-fn ok(app: &mut VectorcraftApp, answer: &ParamResult, opened: Opened) -> Result<(), String> {
+fn ok(app: &mut VectorcraftApp, answer: &ParamResult, opened: &Opened) -> Result<(), String> {
     let render = edited(&answer.fields, opened)?;
     if render.is_empty() {
         return Ok(());
@@ -139,14 +144,41 @@ mod tests {
     /// resolution sets nothing and a changed one sets it.
     #[test]
     fn ok_needs_a_resolution_and_keeps_blank_fields() {
-        let on = Opened { document: Some(true), resolution: Some(72.0) };
-        assert_eq!(edited(&fields(&[("document", FieldValue::Bool(false))]), on), Err(NO_RESOLUTION.to_string()));
-        let own = Opened { document: Some(false), resolution: None };
-        let kept = edited(&fields(&[("document", FieldValue::Bool(false)), ("background", FieldValue::Text("white".into()))]), own).unwrap();
+        let on = Opened { document: Some(true), resolution: Some(72.0), background: Some("transparent".into()) };
+        assert_eq!(edited(&fields(&[("document", FieldValue::Bool(false))]), &on), Err(NO_RESOLUTION.to_string()));
+        let own = Opened { document: Some(false), resolution: None, background: Some("transparent".into()) };
+        let kept = edited(&fields(&[("document", FieldValue::Bool(false)), ("background", FieldValue::Text("white".into()))]), &own).unwrap();
         assert_eq!(kept, Map::from_iter([("background".to_string(), json!("white"))]));
-        let mixed = Opened { document: None, resolution: Some(150.0) };
-        assert_eq!(edited(&fields(&[("resolution", FieldValue::Number(150.0))]), mixed), Ok(Map::new()));
-        let changed = edited(&fields(&[("resolution", FieldValue::Number(200.0))]), mixed).unwrap();
+        let mixed = Opened { document: None, resolution: Some(150.0), background: None };
+        assert_eq!(edited(&fields(&[("resolution", FieldValue::Number(150.0))]), &mixed), Ok(Map::new()));
+        let changed = edited(&fields(&[("resolution", FieldValue::Number(200.0))]), &mixed).unwrap();
         assert_eq!(changed.get("resolution").and_then(Value::as_f64), Some(200.0));
+    }
+
+    /// OK on the values the dialog opened on sets nothing: the document's resolution that every
+    /// object already uses and the background they already share are left out. A switch to the
+    /// document's resolution or a new background still sets them, and a background picked over a
+    /// mixed one sets it.
+    #[test]
+    fn ok_on_unchanged_values_sets_nothing() {
+        let on = Opened { document: Some(true), resolution: Some(72.0), background: Some("transparent".into()) };
+        let unchanged = fields(&[
+            ("document", FieldValue::Bool(true)),
+            ("resolution", FieldValue::Number(72.0)),
+            ("background", FieldValue::Text("transparent".into())),
+        ]);
+        assert_eq!(edited(&unchanged, &on), Ok(Map::new()));
+        let own = Opened { document: Some(false), resolution: Some(150.0), background: Some("transparent".into()) };
+        let kept = fields(&[("document", FieldValue::Bool(false)), ("resolution", FieldValue::Number(150.0))]);
+        assert_eq!(edited(&kept, &own), Ok(Map::new()));
+        let raised = edited(&fields(&[("document", FieldValue::Bool(false)), ("resolution", FieldValue::Number(200.0))]), &own).unwrap();
+        assert_eq!(raised, Map::from_iter([("resolution".to_string(), json!(200.0))]));
+        let switched = edited(&fields(&[("document", FieldValue::Bool(true))]), &own).unwrap();
+        assert_eq!(switched, Map::from_iter([("resolution".to_string(), Value::Null)]));
+        let white = edited(&fields(&[("background", FieldValue::Text("white".into()))]), &on).unwrap();
+        assert_eq!(white, Map::from_iter([("background".to_string(), json!("white"))]));
+        let mixed = Opened { document: Some(true), resolution: Some(72.0), background: None };
+        let picked = edited(&fields(&[("background", FieldValue::Text("transparent".into()))]), &mixed).unwrap();
+        assert_eq!(picked, Map::from_iter([("background".to_string(), json!("transparent"))]));
     }
 }

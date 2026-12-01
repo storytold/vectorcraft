@@ -345,6 +345,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             app.ui.status = e;
         }
     }
+    // Shown while any selected object's 3D effect takes render settings, whichever is first.
+    let renders = selected_renders(app);
+    if !renders.is_empty() {
+        render_settings(app, ui, &renders);
+    }
     let Some(t) = target else {
         // The selection changed during a gesture: it ends with what it previewed.
         finish(app);
@@ -359,9 +364,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         export_button(app, ui);
         return;
     };
-    if takes_render(&t.effect) {
-        render_settings(app, ui);
-    }
     let (params, fields) = rows(app, &t);
     let out = ParamRows::new(tl!("3D and Materials"), &params, Bind::given(fields.clone())).show(ui);
     apply(app, &params, &fields, &out.events);
@@ -531,9 +533,8 @@ fn shared_render(renders: &[Map<String, Value>], key: &str) -> Option<Value> {
 /// differently shows no check. Choosing Wireframe or Rendered turns that mode on, or off when it
 /// is checked, and choosing a quality renders at it ([`set_render`]), for every selected object's
 /// 3D effect.
-fn render_settings(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let renders = selected_renders(app);
-    let (mode, quality) = (shared_render(&renders, "mode"), shared_render(&renders, "quality"));
+fn render_settings(app: &mut VectorcraftApp, ui: &mut Ui, renders: &[Map<String, Value>]) {
+    let (mode, quality) = (shared_render(renders, "mode"), shared_render(renders, "quality"));
     let is = |v: &Option<Value>, s: &str| v.as_ref().and_then(Value::as_str) == Some(s);
     let (wireframe, rendered) = (is(&mode, "wireframe"), is(&mode, "rendered"));
     let opener = Button::new(tl!("Render Settings")).show(ui);
