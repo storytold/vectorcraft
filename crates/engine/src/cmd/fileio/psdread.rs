@@ -251,7 +251,7 @@ pub(super) fn tiff_layer_transparency(
     let (layer_width, layer_height) = record.rect.size().ok()?;
     // Layer::rgba8 keeps decoded color and alpha planes alongside its RGBA output.
     let layer_bytes = layer_width.checked_mul(layer_height)?.checked_mul(9)? as u64;
-    let blend = &record.blending_ranges.data;
+    let (blend, remainder) = record.blending_ranges.data.as_chunks::<8>();
     if used.saturating_add(layer_bytes) > allowance
         || !record.is_visible()
         || record.blend_mode != BlendMode::Normal
@@ -259,8 +259,8 @@ pub(super) fn tiff_layer_transparency(
         || record.clipping != 0
         || record.flags.pixel_data_irrelevant()
         || !matches!(&record.mask, MaskData::None)
-        || !blend.len().is_multiple_of(8)
-        || blend.chunks_exact(8).any(|range| range != [0, 0, 255, 255, 0, 0, 255, 255])
+        || !remainder.is_empty()
+        || blend.iter().any(|range| *range != [0, 0, 255, 255, 0, 0, 255, 255])
         || record.channels.len() != 4
         || [-1, 0, 1, 2].iter().any(|&id| record.channel(id).is_none())
         || record.extra_trailing.iter().any(|&byte| byte != 0)
