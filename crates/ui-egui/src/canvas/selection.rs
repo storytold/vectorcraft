@@ -641,6 +641,8 @@ pub(crate) struct SampledColor {
     outline: bool,
     guides: bool,
     sample_size: u32,
+    /// Selection Tolerance, in pixels. The hit test uses it, so a change with the pointer still must sample again.
+    tolerance: f64,
     color: Option<vectorcraft_color::Color>,
 }
 
@@ -681,6 +683,7 @@ fn sampled_color(app: &mut VectorcraftApp, at: Point) -> Option<vectorcraft_colo
     let isolation = st.isolation;
     let view = app.view_info();
     let sample_size = app.session.prefs.eyedropper.sample_size;
+    let tolerance = app.session.prefs.selection_tolerance;
     if let Some(kept) = app.canvas.sample_color
         && kept.doc == doc
         && kept.isolation == isolation
@@ -689,12 +692,13 @@ fn sampled_color(app: &mut VectorcraftApp, at: Point) -> Option<vectorcraft_colo
         && kept.outline == view.outline
         && kept.guides == view.guides
         && kept.sample_size == sample_size
+        && kept.tolerance == tolerance
     {
         return kept.color;
     }
     let (zoom, outline, guides) = (view.zoom, view.outline, view.guides);
     let color = app.session.eyedropper_sample_color(at, view);
-    app.canvas.sample_color = Some(SampledColor { doc, isolation, at, zoom, outline, guides, sample_size, color });
+    app.canvas.sample_color = Some(SampledColor { doc, isolation, at, zoom, outline, guides, sample_size, tolerance, color });
     color
 }
 
@@ -819,7 +823,8 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         return;
     }
     let held = super::held_mods(ui.ctx());
-    let show_ring = kind == BodyKind::Live && !sampling_ring_hidden(app, &held);
+    // A drag in progress, including a pan that continues after Space is released, is not a sample.
+    let show_ring = kind == BodyKind::Live && !sampling_ring_hidden(app, &held) && !super::in_gesture(app, ui.ctx());
     if !app.ui.view.edges && !show_ring {
         return;
     }
