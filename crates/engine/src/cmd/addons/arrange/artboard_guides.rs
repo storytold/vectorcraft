@@ -7,7 +7,7 @@ mod tests;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Rect, shapes};
+use vectorcraft_geom::{Anchor, PathData, Point, Rect, shapes};
 
 use super::super::super::panelcmds::{artboard_at, listed_artboards};
 use super::super::super::{CommandSpec, bad, cmd, has_doc, switch_or};
@@ -51,16 +51,37 @@ fn guide_layer(d: &Document) -> Option<NodeId> {
     d.layers.iter().rev().find(|l| matches!(l.kind, NodeKind::Layer { .. }) && l.name.as_deref() == Some(LAYER)).map(|l| l.id)
 }
 
-/// Does `layer` already hold a guide path drawn as `rect` is?
+/// Does `layer` already hold a guide path with `rect`'s four corners, starting at any corner and
+/// running either way round?
 fn holds_guide(d: &Document, layer: Option<NodeId>, rect: Rect) -> bool {
-    let path = shapes::rectangle(rect);
+    let r = rect.abs();
+    let corners = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
     layer.and_then(|id| d.node(id)).is_some_and(|n| {
         let mut found = false;
         n.walk(&mut |c| {
-            found |= matches!(&c.kind, NodeKind::Path { path: p, guide: true, .. } if *p == path);
+            found |= matches!(&c.kind, NodeKind::Path { path: p, guide: true, .. } if traces(p, &corners));
         });
         found
     })
+}
+
+/// Is `path` one closed run of straight segments through `corners`, from any corner, either way round?
+fn traces(path: &PathData, corners: &[Point; 4]) -> bool {
+    let [sp] = &path.subpaths[..] else { return false };
+    if !sp.closed || sp.anchors.len() != 4 {
+        return false;
+    }
+    let anchors: Vec<&Anchor> = sp.anchors.iter().collect();
+    let [first, second, ..] = anchors[..] else { return false };
+    if anchors.iter().any(|a| a.h_in != a.p || a.h_out != a.p) {
+        return false;
+    }
+    let (Some(start), Some(next)) = (corners.iter().position(|&c| c == first.p), corners.iter().position(|&c| c == second.p)) else {
+        return false;
+    };
+    // 1 runs the way `corners` does, 3 the other way.
+    let step = (next + 4 - start) % 4;
+    (step == 1 || step == 3) && anchors.iter().enumerate().all(|(k, a)| a.p == corners[(start + k * step) % 4])
 }
 
 fn artboard_guides(s: &mut Session, p: &Value) -> Result<Value> {

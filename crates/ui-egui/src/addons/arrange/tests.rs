@@ -233,6 +233,15 @@ fn add_artboard_guides_puts_one_around_every_artboard_and_refuses_too_large_an_i
 }
 
 #[test]
+fn add_artboard_guides_does_not_open_without_artboards() {
+    let (mut app, _, _) = app();
+    std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).artboards.clear();
+    let opened = crate::addons::dialogs::open_from_menu(&mut app, "addon.arrange.artboardGuides");
+    assert!(matches!(opened, Some(Err(_))), "{opened:?}");
+    assert!(!app.any_dialog_open());
+}
+
+#[test]
 fn add_artboard_guides_uses_the_artboard_the_view_shows() {
     let (mut app, _, _) = app();
     app.run("artboard.new", json!({"x": 600, "y": 0, "width": 200, "height": 100})).unwrap();

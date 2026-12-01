@@ -249,6 +249,9 @@ fn guides_params(fields: &DialogFields) -> Value {
 pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, String>> {
     let &(command, _) = DIALOGS.iter().find(|(command, _)| *command == id)?;
     let st = app.session.active()?;
+    if command == GUIDES && st.doc.artboards.is_empty() {
+        return Some(Err("the document has no artboards".into()));
+    }
     let strokes = app.session.prefs.scale_strokes;
     let key = st.selection.key.is_some();
     let lengths = general_lengths(app);

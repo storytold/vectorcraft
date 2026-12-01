@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::Rect;
+use vectorcraft_geom::{PathData, Point, Rect, SubPath};
 
 use super::{COMMAND, LAYER};
 use crate::Session;
@@ -143,6 +143,27 @@ fn a_guide_grouped_inside_the_layer_is_not_added_again() {
     assert_eq!(again, json!({"ids": [], "layer": layer.0, "skipped": 1}));
     assert_eq!(steps(&s), n, "a run that adds nothing makes no step");
     assert!(*s.doc().unwrap().doc == *before, "the document is unchanged");
+}
+
+#[test]
+fn a_guide_drawn_the_other_way_round_or_from_another_corner_is_not_added_again() {
+    let mut s = session();
+    let r = s.execute(COMMAND, &json!({"offset": 5})).unwrap();
+    let layer = NodeId(r["layer"].as_u64().unwrap());
+    let [id] = ids(&r)[..] else { panic!("one guide: {r}") };
+    let b = board(&s, 0).inflate(5.0, 5.0);
+    let corners = [Point::new(b.x0, b.y1), Point::new(b.x1, b.y1), Point::new(b.x1, b.y0), Point::new(b.x0, b.y0)];
+    // Reversed from the top-left corner, reversed from the bottom-left one, and the same way round from the bottom-right one.
+    for points in [vec![corners[3], corners[0], corners[1], corners[2]], corners.to_vec(), vec![corners[1], corners[0], corners[3], corners[2]]] {
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        if let Some(NodeKind::Path { path, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
+            *path = PathData::single(SubPath::polyline(&points, true));
+        }
+        let n = steps(&s);
+        let again = s.execute(COMMAND, &json!({"offset": 5})).unwrap();
+        assert_eq!(again, json!({"ids": [], "layer": layer.0, "skipped": 1}), "{points:?}");
+        assert_eq!(steps(&s), n);
+    }
 }
 
 #[test]
