@@ -493,7 +493,7 @@ fn form(fields: &mut DialogFields, shared: Shared, lengths: LengthUnits) -> Para
     ParamDialog::new(KEY, tl!("Transform Each"), dialog_params(lengths))
         .values(Bind::bound(fields))
         .previews(true)
-        .extra_buttons(vec![(COPY.to_string(), FooterButton::new(tl!("Copy"), DialogRole::Other))])
+        .extra_buttons(vec![(COPY.to_string(), FooterButton::new(tl!("Copy"), DialogRole::Other).stays_open(true))])
 }
 
 /// Opens Transform Each on the values it was last confirmed with.

@@ -117,8 +117,8 @@ fn rgb_device(device: &str) -> bool {
 /// The dialog over the host's values, made again every pass.
 fn build(fields: &mut DialogFields) -> ParamDialog<'_> {
     let footer = vec![
-        (SAVE.to_string(), FooterButton::new(tl!("Save…").to_string(), DialogRole::Other)),
-        (LOAD_BUTTON.to_string(), FooterButton::new(tl!("Load…").to_string(), DialogRole::Other)),
+        (SAVE.to_string(), FooterButton::new(tl!("Save…").to_string(), DialogRole::Other).stays_open(true)),
+        (LOAD_BUTTON.to_string(), FooterButton::new(tl!("Load…").to_string(), DialogRole::Other).stays_open(true)),
     ];
     ParamDialog::new(KIND, tl!("Proof Setup").to_string(), rows(fields)).values(Bind::bound(fields)).previews(true).extra_buttons(footer)
 }

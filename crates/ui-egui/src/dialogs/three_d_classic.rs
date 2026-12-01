@@ -392,7 +392,7 @@ pub(crate) const MAP_DONE: &str = "mapDone";
 
 /// Map Art's Done, in the footer so it stays in view however long the page; none on the other pages.
 pub(crate) fn map_done_button(fields: &DialogFields) -> Option<(String, FooterButton)> {
-    (fields.text(PAGE) == Some(MAP_PAGE)).then(|| (MAP_DONE.to_owned(), FooterButton::new(tl!("Done"), DialogRole::Other)))
+    (fields.text(PAGE) == Some(MAP_PAGE)).then(|| (MAP_DONE.to_owned(), FooterButton::new(tl!("Done"), DialogRole::Other).stays_open(true)))
 }
 
 /// Done's press: back to the effect's first page.
