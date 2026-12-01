@@ -36,7 +36,10 @@
 //!   file's code sets `NAME`; workflow mapping keys and `NAME=` assignments count, but comments,
 //!   string literals, `echo` or `printf` output that is not written to `$GITHUB_ENV`, and variable
 //!   reads do not;
-//! * `sleep`: `thread::sleep` in test code, or a bare `sleep(…)` in a file that imports it;
+//! * `sleep`: `thread::sleep` in test code, or a bare `sleep(…)` in a file that imports it. Left
+//!   out: the pause of a `while` or `loop` that checks a condition (its condition or body calls a
+//!   function or method besides reading the clock), also under an `if` or `match` inside that
+//!   loop, and the delay inside a closure passed to `spawn` whose thread handle the test drops;
 //! * `reads-source`: test code that reads Rust source (`include_str!` of a `.rs` file, or a walk
 //!   that keeps files ending in `.rs`), outside the source audits in [`SOURCE_AUDITS`];
 //! * `census`: a test that loops over a whole table (a `SCREAMING_CASE` constant, `Type::ALL`,
@@ -2875,13 +2878,137 @@ fn sleep_hits(file: &File) -> Vec<Hit> {
             }
             let before = m[..at].trim_ascii_end();
             let path = before.strip_suffix(b"::").map(<[u8]>::trim_ascii_end);
-            match path {
+            let thread_sleep = match path {
                 Some(p) => p.ends_with(b"thread") && !p.ends_with(b"_thread"),
                 None => imported && !before.ends_with(b".") && !before.ends_with(b"fn"),
-            }
+            };
+            thread_sleep && !polls_or_releases(m, at)
         })
         .map(|at| file.hit(at, Rule::Sleep, file.test_at(at), "sleeps in test code".into()))
         .collect()
+}
+
+/// Calls that only read or build a time, which a wait on the clock alone makes.
+const TIME_CALLS: &[&str] = &[
+    "sleep",
+    "now",
+    "elapsed",
+    "duration_since",
+    "saturating_duration_since",
+    "checked_sub",
+    "checked_add",
+    "from_millis",
+    "from_secs",
+    "from_micros",
+    "from_nanos",
+    "from_secs_f32",
+    "from_secs_f64",
+    "as_secs",
+    "as_millis",
+    "as_micros",
+    "as_nanos",
+    "as_secs_f32",
+    "as_secs_f64",
+    "subsec_millis",
+    "subsec_micros",
+    "subsec_nanos",
+    "mul_f32",
+    "mul_f64",
+];
+
+/// The enclosing block's opening brace and the start of the statement that opens it.
+fn enclosing_block(m: &[u8], at: usize) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    let open = (0..at).rev().find(|&j| match m[j] {
+        b'}' => {
+            depth += 1;
+            false
+        }
+        b'{' if depth == 0 => true,
+        b'{' => {
+            depth -= 1;
+            false
+        }
+        _ => false,
+    })?;
+    // The statement that opens the block starts after the last `;`, `{` or `}` outside brackets, so
+    // a condition such as `json!({}) != 1` stays whole.
+    let mut nest = 0usize;
+    let start = (0..open)
+        .rev()
+        .find(|&j| match m[j] {
+            b')' | b']' => {
+                nest += 1;
+                false
+            }
+            b'}' if nest > 0 => {
+                nest += 1;
+                false
+            }
+            b'(' | b'[' => {
+                nest = nest.saturating_sub(1);
+                false
+            }
+            b'{' if nest > 0 => {
+                nest -= 1;
+                false
+            }
+            b';' | b'{' | b'}' => true,
+            _ => false,
+        })
+        .map_or(0, |j| j + 1);
+    Some((open, start))
+}
+
+/// Whether the sleep at `at` is the pause of a loop that checks a condition, or the delay of a
+/// spawned thread's fallback release. A `while` or `loop` around it polls when its condition or
+/// body calls a function or method other than [`TIME_CALLS`] (a flag's `load`, a `poll`, a
+/// progress read); a macro such as `println!` does not count. A
+/// closure passed to a `spawn` call whose handle is dropped runs beside the test, which does not
+/// wait for it.
+fn polls_or_releases(m: &[u8], at: usize) -> bool {
+    let mut at = at;
+    let (open, start) = loop {
+        let Some((open, start)) = enclosing_block(m, at) else { return false };
+        let head = m[start..open].trim_ascii();
+        let keyword = |w: &[u8]| head.starts_with(w) && !head.get(w.len()).copied().is_some_and(is_ident);
+        if keyword(b"while") || keyword(b"loop") || head.ends_with(b"||") {
+            break (open, start);
+        }
+        if !head.is_empty() && !keyword(b"if") && !keyword(b"else") && !keyword(b"match") && !head.ends_with(b"=>") {
+            return false;
+        }
+        at = open;
+    };
+    let head = m[start..open].trim_ascii();
+    if head.ends_with(b"||") {
+        // The thread's handle is dropped only when the `spawn` call is the whole statement: a
+        // path before it and a `;` after it. A `let`, an assignment, an argument or a chained
+        // `.join()` keeps the handle, and a test that joins it waits for the sleep.
+        let head_at = start + (m[start..open].len() - m[start..open].trim_ascii_start().len());
+        let dropped = |s: usize| {
+            let path = &head[..s];
+            let mut i = 0;
+            while i < path.len() {
+                if !is_ident(path[i]) || path[i].is_ascii_digit() {
+                    return false;
+                }
+                while i < path.len() && is_ident(path[i]) {
+                    i += 1;
+                }
+                i = skip_ws(path, i);
+                if path.get(i..i + 2) != Some(&b"::"[..]) {
+                    return false;
+                }
+                i = skip_ws(path, i + 2);
+            }
+            let paren = skip_ws(m, head_at + s + "spawn".len());
+            matching(m, paren).is_some_and(|close| m.get(skip_ws(m, close + 1)) == Some(&b';'))
+        };
+        return words(head, b"spawn", 0, head.len()).into_iter().any(|s| head.get(skip_ws(head, s + "spawn".len())) == Some(&b'(') && dropped(s));
+    }
+    let close = matching(m, open).unwrap_or(m.len());
+    calls(m, start, close).iter().any(|(name, _)| !name.ends_with('!') && !TIME_CALLS.contains(&name.as_str()))
 }
 
 fn reads_source_hits(file: &File) -> Vec<Hit> {
@@ -4356,6 +4483,38 @@ mod tests {
         let found = lint_file("crates/x/src/tests.rs", multiline, &ctx());
         assert_eq!(found.iter().map(|h| (h.rule, h.line, h.first, h.last)).collect::<Vec<_>>(), [(Rule::EnvGateUnset, 3, 3, 4)]);
         assert!(touches(&found[0], Some(&[4].into_iter().collect())), "a change to the name alone");
+    }
+
+    #[test]
+    fn sleep_in_a_condition_poll_or_a_spawned_release_is_not_reported() {
+        let polls = [
+            "fn wait(r: &R, back_off: bool) {\n    while !r.load(SeqCst) {\n        if back_off {\n            thread::sleep(D);\n        }\n    }\n}\n",
+            "fn wait(r: &R) {\n    loop {\n        match r.state() {\n            S::Done => break,\n            _ => {\n                thread::sleep(D);\n            }\n        }\n    }\n}\n",
+            "fn wait(s: &S) -> P {\n    loop {\n        let p = s.progress();\n        if p.done || Instant::now() > until {\n            return p;\n        }\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait(g: &G) {\n    while !g.0.load(SeqCst) {\n        std::thread::sleep(Duration::from_millis(1));\n    }\n}\n",
+            "fn wait(t: &mut T) {\n    while t.waiting() {\n        thread::sleep(D);\n        t.poll();\n    }\n}\n",
+            "fn wait(s: &S) {\n    while s.execute(\"a\", &json!({})).unwrap()[\"n\"] != 1 && Instant::now() < until {\n        thread::sleep(D);\n    }\n}\n",
+            "#[test]\nfn t() {\n    std::thread::spawn(move || {\n        std::thread::sleep(Duration::from_secs(10));\n        gate.open();\n    });\n    assert_eq!(f(), 1);\n}\n",
+        ];
+        for src in polls {
+            assert_eq!(hits(src), [], "{src}");
+        }
+        let timed = [
+            "fn wait() {\n    for _ in 0..3 {\n        if ready() {\n            thread::sleep(D);\n        }\n    }\n}\n",
+            "fn start() -> JoinHandle<()> {\n    return std::thread::spawn(move || {\n        std::thread::sleep(D);\n    });\n}\n",
+            "fn wait() {\n    let t0 = Instant::now();\n    while t0.elapsed() < Duration::from_millis(50) {\n        thread::sleep(Duration::from_millis(5));\n    }\n}\n",
+            "fn wait() {\n    let t0 = Instant::now();\n    while t0.elapsed().as_millis() < 50 {\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait() {\n    let mut n = 0;\n    loop {\n        thread::sleep(D);\n        n += 1;\n        if n == 3 {\n            break;\n        }\n    }\n}\n",
+            "fn wait(g: &G) {\n    if g.ready() {\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait() {\n    let t0 = Instant::now();\n    loop {\n        thread::sleep(D);\n        println!(\"{:?}\", t0.elapsed());\n        if t0.elapsed() > D {\n            break;\n        }\n    }\n}\n",
+            "#[test]\nfn t() {\n    let h = run(move || {\n        thread::sleep(D);\n    });\n    assert_eq!(h, 1);\n}\n",
+            "#[test]\nfn t() {\n    std::thread::spawn(move || {\n        std::thread::sleep(D);\n    })\n    .join()\n    .unwrap();\n    assert_eq!(f(), 1);\n}\n",
+            "#[test]\nfn t() {\n    handles.push(std::thread::spawn(move || {\n        std::thread::sleep(D);\n    }));\n    assert_eq!(f(), 1);\n}\n",
+            "#[test]\nfn t() {\n    let release = std::thread::spawn(move || {\n        std::thread::sleep(D);\n        gate.open();\n    });\n    assert_eq!(f(), 1);\n    release.join().unwrap();\n}\n",
+        ];
+        for src in timed {
+            assert_eq!(hits(src).iter().filter(|h| h.1 == "sleep").count(), 1, "{src}");
+        }
     }
 
     #[test]
