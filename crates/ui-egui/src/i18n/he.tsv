@@ -284,7 +284,7 @@ font-technology	Variable	משתנה
 	Begin Recording	התחלת הקלטה
 	Exclude from playback	החרג מהפעלה
 	Include in playback	הכלל בהפעלה
-	Include Action Steps	כלול שלבי פעולה
+	Include Action Steps	הכללת שלבי פעולה
 	Bend:	כיפוף:
 	Bevel Join	חיבור קטום
 	Bitmap	מפת סיביות (Bitmap)
@@ -720,7 +720,7 @@ font-technology	Variable	משתנה
 	Result:	תוצאה:
 	Resize Using Percentages	שינוי גודל באחוזים
 	Delete Raster	מחיקת רסטר
-	Use Ratio	השתמש ביחס
+	Use Ratio	שימוש ביחס
 	Create Outlines	יצירת קווי מתאר
 	Create Path	יצירת נתיב
 	Create PDF layers from layers and sublayers	יצירת שכבות PDF משכבות ותת-שכבות
@@ -1282,7 +1282,7 @@ font-technology	Variable	משתנה
 	Fidelity:	נאמנות:
 	Figure Space	רווח ברוחב ספרה
 	Figure:	דמות:
-	Drop Artwork	הטל גרפיקה
+	Drop Artwork	שחרור גרפיקה
 @msg	{key} must be [x, y] with finite coordinates	{key} חייב להיות [x, y] עם קואורדינטות סופיות
 @msg	ids must contain 1–10000 object ids	ids חייב להכיל 1–10000 מזהי אובייקטים
 	File	קובץ
@@ -1906,7 +1906,7 @@ file-filter	Templates	תבניות
 	Include Hidden Layers	הכללת שכבות מוסתרות
 	Include Linked Files	הכללת קבצים מקושרים
 	Include Metadata	הכללת מטא-נתונים
-	Include Variable Data	כלול נתוני משתנים
+	Include Variable Data	הכללת נתוני משתנים
 	Include non-printing layers	הכללת שכבות שאינן מודפסות
 	Write pages longer than 200 in at full size in points	כתיבת עמודים שאורכם עולה על 200 אינץ' בגודל מלא בנקודות
 	Include SVG Code	הכללת קוד SVG
@@ -2190,7 +2190,7 @@ file-filter	Templates	תבניות
 	Manually	ידנית
 	Mark as trapped	סימון כבעל לכידת צבע (Trapped)
 	Mark Older Files as [Converted] When Opened	סימון קבצים ישנים כ-[מומר] בעת הפתיחה
-	Use System Defaults for Edit Original	השתמש בברירות המחדל של המערכת לעריכת המקור
+	Use System Defaults for Edit Original	שימוש בברירות המחדל של המערכת לעריכת המקור
 	Marker…	סמן…
 	Marks	סימנים
 	Marks and Bleed	סימנים וגלישת דפוס
@@ -2835,7 +2835,7 @@ diagnostics	ui	ממשק משתמש
 	Optimize to File Size	מטב לגודל קובץ
 	Desired File Size:	גודל קובץ רצוי:
 	Start With:	התחלה עם:
-	Use:	השתמש ב:
+	Use:	שימוש ב:
 	Current Settings	הגדרות נוכחיות
 	Auto Select GIF/JPEG	בחירה אוטומטית של GIF/JPEG
 	Total of All Slices	סך כל הגזירים
@@ -2942,8 +2942,8 @@ digits	Malayalam	מליאלאם
 	Range:	טווח:
 	Raster Effects	אפקטי רסטר
 	Raster File Format:	תבנית קובץ רסטר:
-	Include Placed Images	כלול תמונות ממוקמות
-	Include Fill Hatches	כלול קווקווי מילוי
+	Include Placed Images	הכללת תמונות ממוקמות
+	Include Fill Hatches	הכללת קווקווי מילוי
 	Raster Sample Size:	גודל דגימת רסטר:
 	Raster/Vector Balance:	איזון רסטר/וקטור:
 	Rasterize	רסטור
@@ -2953,7 +2953,7 @@ digits	Malayalam	מליאלאם
 	Rating:	דירוג:
 	Real World:	עולם אמיתי:
 	Real-time Drawing and Editing	ציור ועריכה בזמן אמת
-	Use Monitor Profile for Canvas	השתמש בפרופיל צג עבור משטח העבודה
+	Use Monitor Profile for Canvas	שימוש בפרופיל צג עבור משטח העבודה
 	Refresh Monitor Profile	רענון פרופיל צג
 @msg	turn on Use Monitor Profile for Canvas first	יש להפעיל תחילה את 'שימוש בפרופיל צג עבור משטח העבודה'
 @msg	this build doesn't read display profiles	גרסת בנייה זו אינה קוראת פרופילי צג
@@ -3204,7 +3204,7 @@ digits	Malayalam	מליאלאם
 	The angle of the axes that arrow keys move along and that Shift holds drawing and moving to.	זווית הצירים שלפיהם מקשי החצים מזיזים ואליהם מקש Shift מגביל ציור והזזה.
 	The corner radius the Rounded Rectangle tool draws with; changing the radius while drawing changes this value too.	רדיוס הפינה שאיתו מצייר כלי המלבן המעוגל; שינוי הרדיוס בזמן הציור משנה גם ערך זה.
 	How far right and down Paste moves the copy when it is given no position, as from a script; Paste in the app centers it in the view.	עד כמה 'הדבקה' מזיזה את העותק ימינה ולמטה כאשר לא ניתן לו מיקום, כמו מתוך סקריפט; 'הדבקה' באפליקציה ממקמת אותו במרכז התצוגה.
-	Stops the Pen tool from deleting the anchor you click on a selected path, or adding one where you click its segment.	מונע מכלי העט למחוק את נקודת העוגן שעליה אתה לוחץ בנתיב נבחר, או להוסיף נקודה במקום שבו אתה לוחץ על המקטע שלו.
+	Stops the Pen tool from deleting the anchor you click on a selected path, or adding one where you click its segment.	מונע מכלי העט למחוק נקודת עוגן בלחיצה עליה בנתיב נבחר, או להוסיף נקודה בלחיצה על המקטע שלו.
 	Drawing tools show a crosshair pointer instead of their icon; Caps Lock does the same while it is on.	כלי ציור מציגים סמן כוונת צלב במקום הסמל שלהם; מקש Caps Lock עושה זאת כל עוד הוא פועל.
 	Shows a tip when the pointer rests on a button or field that has one.	מציג טיפ כאשר הסמן נח על לחצן או שדה שיש להם טיפ.
 	Shows a warning before a script you choose runs.	מציג אזהרה לפני הפעלת סקריפט שבחרת.
@@ -4831,8 +4831,8 @@ theme	Appearance	מראה
 @msg	{name}: a dialog cannot open inside a callback of a built-in function, a getter, a conversion or a file $.evalFile runs; call it from the script's own code	{name}: תיבת דו-שיח אינה יכולה להיפתח בתוך callback של פונקציה מובנית, getter, המרה או קובץ שמופעל על ידי $.evalFile; יש לקרוא לה מתוך הקוד של הסקריפט עצמו
 @msg	{name}: the next answer in `answers` is for {_1}, not {name}	{name}: התשובה הבאה ב-`answers` היא עבור {_1}, לא עבור {name}
 @msg	{name}: `answers` has no answer left for this dialog	{name}: ב-`answers` לא נותרה תשובה עבור תיבת דו-שיח זו
-@msgplural	`answers` has {n} answer the script did not use|`answers` has {n} answers the script did not use	ב-`answers` יש תשובה {n} שהסקריפט לא השתמש בה|ב-`answers` יש {n} תשובות שהסקריפט לא השתמש בהן|ב-`answers` יש {n} תשובות שהסקריפט לא השתמש בהן
-@msgplural	{_1} left {n} object under the brush as it was ({_2}): it reshapes paths only|{_1} left {n} objects under the brush as they were ({_2}): it reshapes paths only	{_1} השאיר אובייקט {n} מתחת למברשת כפי שהיה ({_2}): הוא מעצב מחדש נתיבים בלבד|{_1} השאיר {n} אובייקטים מתחת למברשת כפי שהיו ({_2}): הוא מעצב מחדש נתיבים בלבד|{_1} השאיר {n} אובייקטים מתחת למברשת כפי שהיו ({_2}): הוא מעצב מחדש נתיבים בלבד
+@msgplural	`answers` has {n} answer the script did not use|`answers` has {n} answers the script did not use	ב-`answers` יש {n} תשובה שהסקריפט לא השתמש בה|ב-`answers` יש {n} תשובות שהסקריפט לא השתמש בהן|ב-`answers` יש {n} תשובות שהסקריפט לא השתמש בהן
+@msgplural	{_1} left {n} object under the brush as it was ({_2}): it reshapes paths only|{_1} left {n} objects under the brush as they were ({_2}): it reshapes paths only	{_1} השאיר {n} אובייקט מתחת למברשת כפי שהיה ({_2}): הוא מעצב מחדש נתיבים בלבד|{_1} השאיר {n} אובייקטים מתחת למברשת כפי שהיו ({_2}): הוא מעצב מחדש נתיבים בלבד|{_1} השאיר {n} אובייקטים מתחת למברשת כפי שהיו ({_2}): הוא מעצב מחדש נתיבים בלבד
 liquify-tool	Warp	עיוות
 liquify-tool	Twirl	סחרור
 liquify-tool	Pucker	כיווץ
@@ -4943,7 +4943,7 @@ liquify-list-end	{0}, {1}	{0} ו{1}
 @msg	PDF settings are not an object	הגדרות PDF אינן אובייקט
 @msg	PDF security settings are not an object	הגדרות האבטחה של PDF אינן אובייקט
 @msg	PDF writer error: {0}	שגיאת כותב PDF: {0}
-@msgplural	Packaged {n} file ({note}) in {folder}|Packaged {n} files ({note}) in {folder}	נארז קובץ {n} ({note}) ב-{folder}|נארזו {n} קבצים ({note}) ב-{folder}|נארזו {n} קבצים ({note}) ב-{folder}
+@msgplural	Packaged {n} file ({note}) in {folder}|Packaged {n} files ({note}) in {folder}	נארז {n} קובץ ({note}) ב-{folder}|נארזו {n} קבצים ({note}) ב-{folder}|נארזו {n} קבצים ({note}) ב-{folder}
 @msg	Preview in Browser needs the desktop app (the web downloads files instead)	תצוגה מקדימה בדפדפן דורשת את יישום שולחן העבודה (גרסת האינטרנט מורידה קבצים במקום זאת)
 @msg	give `desiredK`, the desired file size in K (1024 bytes): a number above 0 and at most 1048576	יש לציין את `desiredK`, גודל הקובץ הרצוי ב-K (1024 בתים): מספר גדול מ-0 ולכל היותר 1048576
 @msg	`startWith` is `current` or `auto`	`startWith` הוא `current` או `auto`
@@ -5290,8 +5290,8 @@ liquify-list-end	{0}, {1}	{0} ו{1}
 @msg	the action sets changed; nothing was deleted	ערכות הפעולות השתנו; דבר לא נמחק
 @msg	no action set to save	אין ערכת פעולות לשמירה
 @msg	the action set file can't be read in full	לא ניתן לקרוא את קובץ ערכת הפעולות במלואו
-@msgplural	Loaded “{name}”: {n} step was left out|Loaded “{name}”: {n} steps were left out	“{name}” נטען: צעד אחד ({n}) הושמט|“{name}” נטען: {n} צעדים הושמטו|“{name}” נטען: {n} צעדים הושמטו
-@msgplural	Loaded “{name}”: {n} step has an unknown command and was kept: “{action}”, step {step}, `{command}`|Loaded “{name}”: {n} steps have unknown commands and were kept; the first: “{action}”, step {step}, `{command}`	“{name}” נטען: לצעד אחד ({n}) יש פקודה לא מוכרת והוא נשמר: “{action}”, צעד {step}, `{command}`|“{name}” נטען: ל-{n} צעדים יש פקודות לא מוכרות והם נשמרו; הראשון: “{action}”, צעד {step}, `{command}`|“{name}” נטען: ל-{n} צעדים יש פקודות לא מוכרות והם נשמרו; הראשון: “{action}”, צעד {step}, `{command}`
+@msgplural	Loaded “{name}”: {n} step was left out|Loaded “{name}”: {n} steps were left out	“{name}” נטען: {n} צעד הושמט|“{name}” נטען: {n} צעדים הושמטו|“{name}” נטען: {n} צעדים הושמטו
+@msgplural	Loaded “{name}”: {n} step has an unknown command and was kept: “{action}”, step {step}, `{command}`|Loaded “{name}”: {n} steps have unknown commands and were kept; the first: “{action}”, step {step}, `{command}`	“{name}” נטען: ל-{n} צעד יש פקודה לא מוכרת והוא נשמר: “{action}”, צעד {step}, `{command}`|“{name}” נטען: ל-{n} צעדים יש פקודות לא מוכרות והם נשמרו; הראשון: “{action}”, צעד {step}, `{command}`|“{name}” נטען: ל-{n} צעדים יש פקודות לא מוכרות והם נשמרו; הראשון: “{action}”, צעד {step}, `{command}`
 @msg	not an action set file	אינו קובץ ערכת פעולות
 @msg	the action set file is larger than 8 MiB	קובץ ערכת הפעולות גדול מ-8 MiB
 @msg	`{ID}`: the reference would be larger than {MAX_BYTES} bytes	`{ID}`: ההפניה תהיה גדולה מ-{MAX_BYTES} בייטים
@@ -5641,40 +5641,40 @@ variable-list-end	{0}, {1}	{0} ו{1}
 @msg	Placing {_1}	ממקם את {_1}
 @msg	Pasting	מדביק
 @msg	Saving recovery data for {_1}	שמירת נתוני שחזור עבור {_1}
-@msgplural	Discarded {n} recovered document|Discarded {n} recovered documents	בוטל מסמך משוחזר {n}|בוטלו {n} מסמכים משוחזרים|בוטלו {n} מסמכים משוחזרים
+@msgplural	Discarded {n} recovered document|Discarded {n} recovered documents	בוטל {n} מסמך משוחזר|בוטלו {n} מסמכים משוחזרים|בוטלו {n} מסמכים משוחזרים
 @msgplural	Restored {n} recovered document: save it to keep it|Restored {n} recovered documents: save them to keep them	שוחזר {n} מסמך: יש לשמור אותו כדי להשאירו|שוחזרו {n} מסמכים: יש לשמור אותם כדי להשאירם|שוחזרו {n} מסמכים: יש לשמור אותם כדי להשאירם
-@msgplural	Opened with {n} note: {first}|Opened with {n} notes: {first}	נפתח עם הערה {n}: {first}|נפתח עם {n} הערות: {first}|נפתח עם {n} הערות: {first}
-@msgplural	Copied with {n} note: {first}|Copied with {n} notes: {first}	הועתק עם הערה {n}: {first}|הועתק עם {n} הערות: {first}|הועתק עם {n} הערות: {first}
-@msgplural	Cut with {n} note: {first}|Cut with {n} notes: {first}	נגזר עם הערה {n}: {first}|נגזר עם {n} הערות: {first}|נגזר עם {n} הערות: {first}
-@msgplural	Traced with {n} note: {first}|Traced with {n} notes: {first}	נעקב עם הערה {n}: {first}|נעקב עם {n} הערות: {first}|נעקב עם {n} הערות: {first}
-@msgplural	{notice}. Opened with {n} note: {first}|{notice}. Opened with {n} notes: {first}	{notice}. נפתח עם הערה {n}: {first}|{notice}. נפתח עם {n} הערות: {first}|{notice}. נפתח עם {n} הערות: {first}
-@msgplural	Saved {path} with {n} note: {first}|Saved {path} with {n} notes: {first}	{path} נשמר עם הערה {n}: {first}|{path} נשמר עם {n} הערות: {first}|{path} נשמר עם {n} הערות: {first}
-@msgplural	Embedded {n} image; {missing} missing: relink them first|Embedded {n} images; {missing} missing: relink them first	הוטמעה תמונה {n}; {missing} חסרות: קשר אותן מחדש תחילה|הוטמעו {n} תמונות; {missing} חסרות: קשר אותן מחדש תחילה|הוטמעו {n} תמונות; {missing} חסרות: קשר אותן מחדש תחילה
-@msgplural	Embedded {n} image|Embedded {n} images	הוטמעה תמונה {n}|הוטמעו {n} תמונות|הוטמעו {n} תמונות
-@msgplural	Relinked {n} image|Relinked {n} images	קושרה מחדש תמונה {n}|קושרו מחדש {n} תמונות|קושרו מחדש {n} תמונות
-@msgplural	Relinked {n} image; not in that folder: {names}|Relinked {n} images; not in that folder: {names}	קושרה מחדש תמונה {n}; לא בתיקייה זו: {names}|קושרו מחדש {n} תמונות; לא בתיקייה זו: {names}|קושרו מחדש {n} תמונות; לא בתיקייה זו: {names}
-@msgplural	Relinked {n} image; {name} couldn't be relinked: {reason}|Relinked {n} images; {name} couldn't be relinked: {reason}	קושרה מחדש תמונה {n}; לא ניתן היה לקשר מחדש את {name}: {reason}|קושרו מחדש {n} תמונות; לא ניתן היה לקשר מחדש את {name}: {reason}|קושרו מחדש {n} תמונות; לא ניתן היה לקשר מחדש את {name}: {reason}
-@msgplural	Updated {n} image|Updated {n} images	עודכנה תמונה {n}|עודכנו {n} תמונות|עודכנו {n} תמונות
-@msgplural	Replaced {n} image|Replaced {n} images	הוחלפה תמונה {n}|הוחלפו {n} תמונות|הוחלפו {n} תמונות
-@msgplural	Broke {n} link|Broke {n} links	נותק קישור {n}|נותקו {n} קישורים|נותקו {n} קישורים
-@msgplural	Broke {n} link; {missing} can't be read: relink or update them first|Broke {n} links; {missing} can't be read: relink or update them first	נותק קישור {n}; לא ניתן לקרוא את {missing}: קשר או עדכן אותם תחילה|נותקו {n} קישורים; לא ניתן לקרוא את {missing}: קשר או עדכן אותם תחילה|נותקו {n} קישורים; לא ניתן לקרוא את {missing}: קשר או עדכן אותם תחילה
-@msgplural	{n} linked file can't be read here: its preview shows|{n} linked files can't be read here: their previews show	לא ניתן לקרוא כאן קובץ מקושר {n}: התצוגה המקדימה שלו מוצגת|לא ניתן לקרוא כאן {n} קבצים מקושרים: התצוגות המקדימות שלהם מוצגות|לא ניתן לקרוא כאן {n} קבצים מקושרים: התצוגות המקדימות שלהם מוצגות
-@msgplural	{n} image couldn't be decoded and shows as a crossed box|{n} images couldn't be decoded and show as crossed boxes	לא ניתן היה לפענח תמונה {n} והיא מוצגת כתיבה מסומנת ב-X|לא ניתן היה לפענח {n} תמונות והן מוצגות כתיבות מסומנות ב-X|לא ניתן היה לפענח {n} תמונות והן מוצגות כתיבות מסומנות ב-X
-@msgplural	{n} linked image changed on disk: Update Links shows the new version|{n} linked images changed on disk: Update Links shows the new versions	תמונה מקושרת {n} השתנתה בדיסק: 'עדכן קישורים' מציג את הגרסה החדשה|{n} תמונות מקושרות השתנו בדיסק: 'עדכן קישורים' מציג את הגרסאות החדשות|{n} תמונות מקושרות השתנו בדיסק: 'עדכן קישורים' מציג את הגרסאות החדשות
-@msgplural	Updated {n} linked file changed on disk|Updated {n} linked files changed on disk	עודכן קובץ מקושר {n} שהשתנה בדיסק|עודכנו {n} קבצים מקושרים שהשתנו בדיסק|עודכנו {n} קבצים מקושרים שהשתנו בדיסק
+@msgplural	Opened with {n} note: {first}|Opened with {n} notes: {first}	נפתח עם {n} הערה: {first}|נפתח עם {n} הערות: {first}|נפתח עם {n} הערות: {first}
+@msgplural	Copied with {n} note: {first}|Copied with {n} notes: {first}	הועתק עם {n} הערה: {first}|הועתק עם {n} הערות: {first}|הועתק עם {n} הערות: {first}
+@msgplural	Cut with {n} note: {first}|Cut with {n} notes: {first}	נגזר עם {n} הערה: {first}|נגזר עם {n} הערות: {first}|נגזר עם {n} הערות: {first}
+@msgplural	Traced with {n} note: {first}|Traced with {n} notes: {first}	נעקב עם {n} הערה: {first}|נעקב עם {n} הערות: {first}|נעקב עם {n} הערות: {first}
+@msgplural	{notice}. Opened with {n} note: {first}|{notice}. Opened with {n} notes: {first}	{notice}. נפתח עם {n} הערה: {first}|{notice}. נפתח עם {n} הערות: {first}|{notice}. נפתח עם {n} הערות: {first}
+@msgplural	Saved {path} with {n} note: {first}|Saved {path} with {n} notes: {first}	{path} נשמר עם {n} הערה: {first}|{path} נשמר עם {n} הערות: {first}|{path} נשמר עם {n} הערות: {first}
+@msgplural	Embedded {n} image; {missing} missing: relink them first|Embedded {n} images; {missing} missing: relink them first	הוטמעה {n} תמונה; {missing} חסרות: יש לקשר אותן מחדש תחילה|הוטמעו {n} תמונות; {missing} חסרות: יש לקשר אותן מחדש תחילה|הוטמעו {n} תמונות; {missing} חסרות: יש לקשר אותן מחדש תחילה
+@msgplural	Embedded {n} image|Embedded {n} images	הוטמעה {n} תמונה|הוטמעו {n} תמונות|הוטמעו {n} תמונות
+@msgplural	Relinked {n} image|Relinked {n} images	קושרה מחדש {n} תמונה|קושרו מחדש {n} תמונות|קושרו מחדש {n} תמונות
+@msgplural	Relinked {n} image; not in that folder: {names}|Relinked {n} images; not in that folder: {names}	קושרה מחדש {n} תמונה; לא בתיקייה זו: {names}|קושרו מחדש {n} תמונות; לא בתיקייה זו: {names}|קושרו מחדש {n} תמונות; לא בתיקייה זו: {names}
+@msgplural	Relinked {n} image; {name} couldn't be relinked: {reason}|Relinked {n} images; {name} couldn't be relinked: {reason}	קושרה מחדש {n} תמונה; לא ניתן היה לקשר מחדש את {name}: {reason}|קושרו מחדש {n} תמונות; לא ניתן היה לקשר מחדש את {name}: {reason}|קושרו מחדש {n} תמונות; לא ניתן היה לקשר מחדש את {name}: {reason}
+@msgplural	Updated {n} image|Updated {n} images	עודכנה {n} תמונה|עודכנו {n} תמונות|עודכנו {n} תמונות
+@msgplural	Replaced {n} image|Replaced {n} images	הוחלפה {n} תמונה|הוחלפו {n} תמונות|הוחלפו {n} תמונות
+@msgplural	Broke {n} link|Broke {n} links	נותק {n} קישור|נותקו {n} קישורים|נותקו {n} קישורים
+@msgplural	Broke {n} link; {missing} can't be read: relink or update them first|Broke {n} links; {missing} can't be read: relink or update them first	נותק {n} קישור; לא ניתן לקרוא את {missing}: יש לקשר או לעדכן אותם תחילה|נותקו {n} קישורים; לא ניתן לקרוא את {missing}: יש לקשר או לעדכן אותם תחילה|נותקו {n} קישורים; לא ניתן לקרוא את {missing}: יש לקשר או לעדכן אותם תחילה
+@msgplural	{n} linked file can't be read here: its preview shows|{n} linked files can't be read here: their previews show	לא ניתן לקרוא כאן {n} קובץ מקושר: התצוגה המקדימה שלו מוצגת|לא ניתן לקרוא כאן {n} קבצים מקושרים: התצוגות המקדימות שלהם מוצגות|לא ניתן לקרוא כאן {n} קבצים מקושרים: התצוגות המקדימות שלהם מוצגות
+@msgplural	{n} image couldn't be decoded and shows as a crossed box|{n} images couldn't be decoded and show as crossed boxes	לא ניתן היה לפענח {n} תמונה והיא מוצגת כתיבה מסומנת ב-X|לא ניתן היה לפענח {n} תמונות והן מוצגות כתיבות מסומנות ב-X|לא ניתן היה לפענח {n} תמונות והן מוצגות כתיבות מסומנות ב-X
+@msgplural	{n} linked image changed on disk: Update Links shows the new version|{n} linked images changed on disk: Update Links shows the new versions	{n} תמונה מקושרת השתנתה בדיסק: 'עדכון קישורים' מציג את הגרסה החדשה|{n} תמונות מקושרות השתנו בדיסק: 'עדכון קישורים' מציג את הגרסאות החדשות|{n} תמונות מקושרות השתנו בדיסק: 'עדכון קישורים' מציג את הגרסאות החדשות
+@msgplural	Updated {n} linked file changed on disk|Updated {n} linked files changed on disk	עודכן {n} קובץ מקושר שהשתנה בדיסק|עודכנו {n} קבצים מקושרים שהשתנו בדיסק|עודכנו {n} קבצים מקושרים שהשתנו בדיסק
 @msg	the document sets a bleed that this PDF/X file leaves out: turn on Use document bleed settings	המסמך מגדיר גלישת דפוס שקובץ PDF/X זה משמיט: יש להפעיל את 'שימוש בהגדרות הגלישה של המסמך'
-@msgplural	{n} object reaches the trim edge but stops short of the bleed|{n} objects reach the trim edge but stop short of the bleed	אובייקט {n} מגיע לקצה החיתוך אך נעצר לפני גלישת הדפוס|{n} אובייקטים מגיעים לקצה החיתוך אך נעצרים לפני גלישת הדפוס|{n} אובייקטים מגיעים לקצה החיתוך אך נעצרים לפני גלישת הדפוס
-@msgplural	Exported {what} with {n} note: {first}|Exported {what} with {n} notes: {first}	יוצא {what} עם הערה {n}: {first}|יוצא {what} עם {n} הערות: {first}|יוצא {what} עם {n} הערות: {first}
-@msgplural	{n} font file is now in {folder}|{n} font files are now in {folder}	קובץ גופן {n} נמצא כעת ב-{folder}|{n} קובצי גופן נמצאים כעת ב-{folder}|{n} קובצי גופן נמצאים כעת ב-{folder}
-@msgplural	{n} font file is now in {folder}; {failed} couldn't be added: {reason}|{n} font files are now in {folder}; {failed} couldn't be added: {reason}	קובץ גופן {n} נמצא כעת ב-{folder}; לא ניתן היה להוסיף את {failed}: {reason}|{n} קובצי גופן נמצאים כעת ב-{folder}; לא ניתן היה להוסיף את {failed}: {reason}|{n} קובצי גופן נמצאים כעת ב-{folder}; לא ניתן היה להוסיף את {failed}: {reason}
-@msgplural	{n} font isn't available here: its text shows in another font|{n} fonts aren't available here: their text shows in another font	גופן {n} אינו זמין כאן: הטקסט שלו מוצג בגופן אחר|{n} גופנים אינם זמינים כאן: הטקסט שלהם מוצג בגופן אחר|{n} גופנים אינם זמינים כאן: הטקסט שלהם מוצג בגופן אחר
-@msgplural	Copied the CSS of {n} object|Copied the CSS of {n} objects	הועתק ה-CSS של אובייקט {n}|הועתק ה-CSS של {n} אובייקטים|הועתק ה-CSS של {n} אובייקטים
+@msgplural	{n} object reaches the trim edge but stops short of the bleed|{n} objects reach the trim edge but stop short of the bleed	{n} אובייקט מגיע לקצה החיתוך אך נעצר לפני גלישת הדפוס|{n} אובייקטים מגיעים לקצה החיתוך אך נעצרים לפני גלישת הדפוס|{n} אובייקטים מגיעים לקצה החיתוך אך נעצרים לפני גלישת הדפוס
+@msgplural	Exported {what} with {n} note: {first}|Exported {what} with {n} notes: {first}	יוצא {what} עם {n} הערה: {first}|יוצא {what} עם {n} הערות: {first}|יוצא {what} עם {n} הערות: {first}
+@msgplural	{n} font file is now in {folder}|{n} font files are now in {folder}	{n} קובץ גופן נמצא כעת ב-{folder}|{n} קובצי גופן נמצאים כעת ב-{folder}|{n} קובצי גופן נמצאים כעת ב-{folder}
+@msgplural	{n} font file is now in {folder}; {failed} couldn't be added: {reason}|{n} font files are now in {folder}; {failed} couldn't be added: {reason}	{n} קובץ גופן נמצא כעת ב-{folder}; לא ניתן היה להוסיף את {failed}: {reason}|{n} קובצי גופן נמצאים כעת ב-{folder}; לא ניתן היה להוסיף את {failed}: {reason}|{n} קובצי גופן נמצאים כעת ב-{folder}; לא ניתן היה להוסיף את {failed}: {reason}
+@msgplural	{n} font isn't available here: its text shows in another font|{n} fonts aren't available here: their text shows in another font	{n} גופן אינו זמין כאן: הטקסט שלו מוצג בגופן אחר|{n} גופנים אינם זמינים כאן: הטקסט שלהם מוצג בגופן אחר|{n} גופנים אינם זמינים כאן: הטקסט שלהם מוצג בגופן אחר
+@msgplural	Copied the CSS of {n} object|Copied the CSS of {n} objects	הועתק ה-CSS של {n} אובייקט|הועתק ה-CSS של {n} אובייקטים|הועתק ה-CSS של {n} אובייקטים
 @msgplural	Downloaded {n} file|Downloaded {n} files	הורד {n} קובץ|הורדו {n} קבצים|הורדו {n} קבצים
-@msgplural	Exported {n} file to {folder}|Exported {n} files to {folder}	יוצא קובץ {n} אל {folder}|יוצאו {n} קבצים אל {folder}|יוצאו {n} קבצים אל {folder}
+@msgplural	Exported {n} file to {folder}|Exported {n} files to {folder}	יוצא {n} קובץ אל {folder}|יוצאו {n} קבצים אל {folder}|יוצאו {n} קבצים אל {folder}
 @msg	All colors are within the CMYK gamut	כל הצבעים נמצאים בטווח הצבעים של CMYK
-@msgplural	{n} color is out of the CMYK gamut|{n} colors are out of the CMYK gamut	צבע {n} נמצא מחוץ לטווח הצבעים של CMYK|{n} צבעים נמצאים מחוץ לטווח הצבעים של CMYK|{n} צבעים נמצאים מחוץ לטווח הצבעים של CMYK
+@msgplural	{n} color is out of the CMYK gamut|{n} colors are out of the CMYK gamut	{n} צבע נמצא מחוץ לטווח הצבעים של CMYK|{n} צבעים נמצאים מחוץ לטווח הצבעים של CMYK|{n} צבעים נמצאים מחוץ לטווח הצבעים של CMYK
 @msg	Unembedded to {_1}	בוטלה ההטבעה אל {_1}
-@msgplural	Unembedded {n} image to {folder}|Unembedded {n} images to {folder}	בוטלה הטמעת תמונה {n} אל {folder}|בוטלה הטמעת {n} תמונות אל {folder}|בוטלה הטמעת {n} תמונות אל {folder}
+@msgplural	Unembedded {n} image to {folder}|Unembedded {n} images to {folder}	בוטלה הטמעת {n} תמונה אל {folder}|בוטלה הטמעת {n} תמונות אל {folder}|בוטלה הטמעת {n} תמונות אל {folder}
 @msg	every numbered name for {name} is taken in that folder	כל שם ממוספר עבור {name} תפוס בתיקייה זו
 @msg	Reset {_1}	יש לאפס את {_1}
 @msg	Sent to {_1}	נשלח אל {_1}
@@ -5934,7 +5934,7 @@ variable-list-end	{0}, {1}	{0} ו{1}
 	Paste Profile Mismatch	אי-התאמת פרופיל בהדבקה
 	“{name}” is not tagged with a {model} profile.	“{name}” אינו מסומן בפרופיל {model}.
 	“{name}” is tagged with the {model} profile “{profile}”, which is not the {model} working space “{working}”.	“{name}” מסומן בפרופיל {model} “{profile}”, שאינו מרחב העבודה {model} “{working}”.
-	Use the embedded profile	השתמש בפרופיל המוטבע
+	Use the embedded profile	שימוש בפרופיל המוטבע
 	Convert the colors to the working space	המרת הצבעים למרחב העבודה
 	Discard the embedded profile	ביטול הפרופיל המוטבע
 	Leave as is	השארה כפי שהוא
@@ -6711,9 +6711,9 @@ effect	Soft	רך
 	Slope:	שיפוע:
 axis	X Axis	ציר X
 axis	Y Axis	ציר Y
-@msgplural	Packaged {n} file in {folder}|Packaged {n} files in {folder}	נארז קובץ {n} ב-{folder}|נארזו {n} קבצים ב-{folder}|נארזו {n} קבצים ב-{folder}
-@msgplural	Packaged {n} file {note}|Packaged {n} files {note}	נארז קובץ {n} {note}|נארזו {n} קבצים {note}|נארזו {n} קבצים {note}
-@msgplural	Packaged {n} file|Packaged {n} files	נארז קובץ {n}|נארזו {n} קבצים|נארזו {n} קבצים
+@msgplural	Packaged {n} file in {folder}|Packaged {n} files in {folder}	נארז {n} קובץ ב-{folder}|נארזו {n} קבצים ב-{folder}|נארזו {n} קבצים ב-{folder}
+@msgplural	Packaged {n} file {note}|Packaged {n} files {note}	נארז {n} קובץ {note}|נארזו {n} קבצים {note}|נארזו {n} קבצים {note}
+@msgplural	Packaged {n} file|Packaged {n} files	נארז {n} קובץ|נארזו {n} קבצים|נארזו {n} קבצים
 @plural	Packaged {n} file|Packaged {n} files	נארז {n} קובץ|נארזו {n} קבצים|נארזו {n} קבצים
 @plural	Packaged {n} file in {folder}|Packaged {n} files in {folder}	נארז {n} קובץ ב-{folder}|נארזו {n} קבצים ב-{folder}|נארזו {n} קבצים ב-{folder}
 @plural	Packaged {n} file {note}|Packaged {n} files {note}	נארז {n} קובץ {note}|נארזו {n} קבצים {note}|נארזו {n} קבצים {note}
@@ -7029,7 +7029,7 @@ axis	Y Axis	ציר Y
 	Match	התאמה
 	On Artboards	על משטחי יצירה
 	All Artboards	כל משטחי היצירה
-	Include Objects On Canvas	כלול אובייקטים על משטח העבודה
+	Include Objects On Canvas	הכללת אובייקטים על משטח העבודה
 @plural	Result: {n}|Results: {n}	תוצאה: {n}|תוצאות: {n}|תוצאות: {n}
 @msg	select one object	יש לבחור אובייקט אחד
 @msg	Global Edit works on paths, compound paths, symbol instances and groups of them	עריכה גלובלית פועלת על נתיבים, נתיבים מורכבים, מופעי סמלים וקבוצות שלהם
@@ -7499,7 +7499,7 @@ anchor	Points:	נקודות:
 	Empty Artboards	משטחי יצירה ריקים
 	Protect Corners	הגנה על פינות
 	Gap	רווח
-	Include Clip Groups	כלול קבוצות חיתוך
+	Include Clip Groups	הכללת קבוצות חיתוך
 @msg	`tolerance` must be from 1 to 100	`tolerance` חייב להיות מ-1 עד 100
 @msg	`gap` must be from 0 to 6 pt	`gap` חייב להיות מ-0 עד 6 נק'
 @msg	Simplify Anchors: the paths have too many anchors to simplify at once	פישוט נקודות עוגן: בנתיבים יש יותר מדי נקודות עוגן לפישוט בבת אחת
@@ -7770,7 +7770,7 @@ breakText	Glyphs	גליפים
 	Simplify Anchors…	פישוט נקודות עיגון…
 	Split at Anchors	פיצול בנקודות עוגן
 	Split at Anchors…	פיצול בנקודות עוגן…
-	Extend Path…	הארך נתיב…
+	Extend Path…	הארכת נתיב…
 	Close Path…	סגירת נתיב…
 	Retract Handles…	כנס ידיות…
 	Dash 1	קווקוו 1
@@ -9858,7 +9858,7 @@ breakText	Glyphs	גליפים
 @msg	unknown {k} key `{key}` (size, position)	מפתח {k} לא מוכר `{key}` (size, position)
 @msg	unreadable object	אובייקט שאינו ניתן לקריאה
 @msg	unsafe destination file name	שם קובץ יעד לא בטוח
-@msg	use paths or compound paths	השתמש בנתיבים או בנתיבים מורכבים
+@msg	use paths or compound paths	יש להשתמש בנתיבים או בנתיבים מורכבים
 @msg	useArtboards must be true or false, not {v}	useArtboards חייב להיות true או false, לא {v}
 @msg	value for `{var}` must match its variable kind	הערך עבור `{var}` חייב להתאים לסוג המשתנה שלו
 @msg	variable `{_1}` is already defined	המשתנה `{_1}` כבר מוגדר
