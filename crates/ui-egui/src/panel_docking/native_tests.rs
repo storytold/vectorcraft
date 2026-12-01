@@ -25,6 +25,9 @@ struct Window {
     hovered: Vec<egui::HoveredFile>,
     dropped: Vec<egui::DroppedFileHandle>,
     close_requested: bool,
+    /// Whether the window shows on the desktop: the builder's visibility when it opened, then each
+    /// `Visible` command.
+    visible: bool,
     frames: usize,
     /// The texts its last frame drew, with their rects in the window.
     texts: Vec<(String, Rect)>,
@@ -72,6 +75,7 @@ impl Host {
                     ViewportCommand::OuterPosition(pos) => window.rect = Rect::from_min_size(*pos, window.rect.size()),
                     ViewportCommand::InnerSize(size) => window.rect = Rect::from_min_size(window.rect.min, *size),
                     ViewportCommand::CancelClose => window.close_requested = false,
+                    ViewportCommand::Visible(visible) => window.visible = *visible,
                     _ => {}
                 }
             }
@@ -91,6 +95,7 @@ impl Host {
                 hovered: Vec::new(),
                 dropped: Vec::new(),
                 close_requested: false,
+                visible: builder.visible != Some(false),
                 frames: 0,
                 texts: Vec::new(),
                 nodes: Vec::new(),
@@ -570,5 +575,24 @@ fn copy_and_cut_in_a_native_window_act_on_the_art_while_another_windows_label_ha
         let cut = clipboard_chord_in(&mut h, viewport, Event::Cut);
         assert_eq!(h.objects(), before - 1, "{what}: Cut in the floating window cut the selected object");
         assert!(![copied, cut].concat().iter().any(|t| t == LABEL), "{what}: the floating window copied no label text");
+    }
+}
+
+/// A panel or the Tools rail floated out of the dock opens an OS window that shows, in every built-in workspace,
+/// including those whose Contextual Task Bar shows over the canvas.
+#[test]
+fn a_panel_floated_in_any_built_in_workspace_opens_a_shown_window() {
+    for workspace in crate::workspaces::builtins() {
+        for panel in ["tools", "properties"] {
+            let mut h = Harness::new();
+            h.app.run("window.workspace", json!({"name": workspace.name})).unwrap();
+            h.frames(3);
+            h.app.run("window.panel.float", json!({"panel": panel, "x": 200, "y": 200})).unwrap();
+            h.frames(6);
+            let viewport = h.viewport(panel);
+            let host = h.host.borrow();
+            let window = host.windows.get(&viewport).expect("the panel opened an OS window");
+            assert!(window.visible, "{}: the {panel} window shows", workspace.name);
+        }
     }
 }
