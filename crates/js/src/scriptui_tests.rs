@@ -229,6 +229,82 @@ fn a_dialog_can_be_shown_again_after_it_closed() {
     assert_eq!(r.run(&format!("{FORM} [w.show(), w.show()].join()")).unwrap(), JsValue::String("1,2".into()));
 }
 
+/// An event the host gives a waiting `show()` that cannot be read is thrown at `show()`, and the
+/// dialog is no longer showing, so it can be shown again.
+#[test]
+fn an_event_that_cannot_be_read_ends_show_and_the_dialog_can_show_again() {
+    let (mut r, seen, _) = realm(Vec::new());
+    r.set_data_limits(DataLimits { depth: 8, bytes: 16 << 20, entries: 1_000 });
+    let mut nested = Data::Null;
+    for _ in 0..20 {
+        nested = Data::Array(vec![nested]);
+    }
+    r.start("var w = new Window('dialog'), m = 'none'; try { w.show(); } catch (e) { m = e.name; } m + '|' + w.show()").unwrap();
+    assert_eq!(r.advance(100_000).unwrap(), Progress::Paused);
+    assert!(r.waits());
+    r.answer(nested).unwrap();
+    assert_eq!(seen.borrow().ends, vec![(0.0, false)], "show ended without its result");
+    assert_eq!(r.advance(100_000).unwrap(), Progress::Paused);
+    assert!(r.waits(), "the second show waits for its event");
+    r.answer(close()).unwrap();
+    let mut out = r.advance(100_000).unwrap();
+    while out == Progress::Paused {
+        out = r.advance(100_000).unwrap();
+    }
+    assert_eq!(out, Progress::Done(JsValue::String("RangeError|0".into())));
+    assert_eq!(seen.borrow().ends, vec![(0.0, false), (0.0, true)]);
+}
+
+/// A realm whose `end` stops the run (an Abort) when `show()` ends without its result, whose
+/// `open` throws when `open_fails`, and whose `wait` gives `events` in order, then waits.
+fn stopping_realm(open_fails: bool, events: Vec<Data>) -> Realm {
+    let mut r = Realm::new();
+    r.set_limits(Limits { fuel: 10_000_000, ..Limits::default() });
+    let queue = RefCell::new(VecDeque::from(events));
+    let open: HostFunction = Rc::new(move |_| if open_fails { Err(HostError::Error("no window".into())) } else { Ok(Data::Undefined) });
+    let wait: HostFunction = Rc::new(move |_| queue.borrow_mut().pop_front().ok_or(HostError::Wait));
+    let end: HostFunction = Rc::new(|args| match args.get(1) {
+        Some(Data::Bool(true)) => Ok(Data::Undefined),
+        _ => Err(HostError::Abort("stopped by the host".into())),
+    });
+    let items = vec![("open".into(), HostItem::Function(open)), ("wait".into(), HostItem::Function(wait)), ("end".into(), HostItem::Function(end))];
+    r.define_script_ui(items).unwrap();
+    r
+}
+
+fn is_host_stop(e: &RunError) -> bool {
+    e.kind == RunErrorKind::Limit(LimitKind::Host) && e.message == "stopped by the host"
+}
+
+/// A stop the host's `end` gives when `show()` fails ends the run: the script cannot catch the
+/// failure and go on, whether the event could not be read, the host call threw or a handler threw.
+#[test]
+fn a_stop_from_end_when_show_fails_ends_the_run() {
+    let caught = "var w = new Window('dialog'); var b = w.add('button', undefined, 'Go'); \
+                  b.onClick = function () { throw new Error('handler'); }; \
+                  try { w.show(); } catch (e) {} 'went on'";
+
+    let mut r = stopping_realm(false, Vec::new());
+    r.set_data_limits(DataLimits { depth: 8, bytes: 16 << 20, entries: 1_000 });
+    let mut nested = Data::Null;
+    for _ in 0..20 {
+        nested = Data::Array(vec![nested]);
+    }
+    r.start(caught).unwrap();
+    assert_eq!(r.advance(100_000).unwrap(), Progress::Paused);
+    assert!(r.waits());
+    let answered = r.answer(nested);
+    assert!(answered.as_ref().is_err_and(is_host_stop), "unreadable event: {answered:?}");
+
+    let mut r = stopping_realm(true, Vec::new());
+    let ran = r.run(caught);
+    assert!(ran.as_ref().is_err_and(is_host_stop), "open threw: {ran:?}");
+
+    let mut r = stopping_realm(false, vec![click(1)]);
+    let ran = r.run(caught);
+    assert!(ran.as_ref().is_err_and(is_host_stop), "handler threw: {ran:?}");
+}
+
 #[test]
 fn types_that_are_not_available_yet_throw_errors_that_say_so() {
     for (source, want) in [
