@@ -44,7 +44,7 @@ impl eframe::App for App {
         if let Some(window_frame) = self.window_frame.as_mut() {
             window_frame();
         }
-        // The characters Alt + keypad codes typed (#5108).
+        // The keypad digits of Alt + keypad codes leave the frame (#5108).
         #[cfg(windows)]
         super::windows_alt_codes::raw_input_hook(raw);
         // Symbol-font characters a keyboard tool typed (NHM Writer legacy Tamil).

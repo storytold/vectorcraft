@@ -396,15 +396,36 @@ fn read_command_line(
 /// Whether the window opens through XWayland, for Linux Display Server `pref` (`main`).
 #[cfg(target_os = "linux")]
 fn opens_through_xwayland(pref: Option<&str>) -> bool {
-    if !xwayland::wanted(pref, |name| std::env::var_os(name), xwayland::pen_attached) {
+    use xwayland::Choice;
+    let choice = xwayland::choose(pref, |name| std::env::var_os(name), xwayland::pen_attached);
+    // On native Wayland winit 0.30 receives no pen input, so the log says why the window stays there.
+    match &choice {
+        Choice::NotWayland | Choice::Chosen | Choice::Pen(_) => {}
+        Choice::NoXDisplay { x11: true } => {
+            log::warn!("Linux Display Server is X11, but there is no X display (DISPLAY is unset): opening the window on Wayland")
+        }
+        Choice::NoXDisplay { x11: false } => log::info!(
+            "opening the window on Wayland, where a pen does not reach it: there is no X display (DISPLAY is unset) to open it through XWayland"
+        ),
+        Choice::NativeWayland => log::info!("VECTORCRAFT_NATIVE_WAYLAND is set: opening the window on Wayland, where a pen does not reach it"),
+        Choice::NoPen => log::info!("no pen in /proc/bus/input/devices: opening the window on Wayland"),
+        Choice::NoDeviceList(e) => log::warn!("can't look for a pen ({e}): opening the window on Wayland, where a pen does not reach it"),
+    }
+    if !choice.xwayland() {
         return false;
     }
     if !xwayland::x11_libraries_found() {
-        log::warn!("Linux Display Server is X11, but the X11 libraries aren't all installed: opening the window on Wayland");
+        if let Choice::Pen(name) = &choice {
+            log::warn!(
+                "pen found ({name}), but the X11 libraries aren't all installed: opening the window on Wayland, where the pen does not reach it"
+            );
+        } else {
+            log::warn!("Linux Display Server is X11, but the X11 libraries aren't all installed: opening the window on Wayland");
+        }
         return false;
     }
-    if pref != Some("x11") {
-        log::info!("pen found: opening the window through XWayland, where the pen works (VECTORCRAFT_NATIVE_WAYLAND=1 keeps Wayland)");
+    if let Choice::Pen(name) = &choice {
+        log::info!("pen found ({name}): opening the window through XWayland, where the pen works (VECTORCRAFT_NATIVE_WAYLAND=1 keeps Wayland)");
     } else {
         log::info!("opening the window through XWayland (Preferences › Performance › Linux Display Server)");
     }
@@ -722,14 +743,14 @@ fn main() -> std::process::ExitCode {
     // With Windows Ink, winit reports a pen as a touch and drops its barrel button and which end
     // is down; the message hook notes each pointer contact and whether it starts with the barrel
     // button held, and writes the pen's end into the pen feed (`windows_stylus`). It also notes the
-    // characters Alt + keypad codes type (`windows_alt_codes`).
+    // keypad digits of Alt + keypad codes (`windows_alt_codes`).
     #[cfg(windows)]
     let options = {
         use winit::platform::windows::EventLoopBuilderExtWindows as _;
         let mut options = options;
         options.event_loop_builder = Some(Box::new(|builder| {
             builder.with_msg_hook(|msg| {
-                // Alt + keypad codes (#5108), which winit drops; neither hook consumes a message.
+                // Alt + keypad codes (#5108); neither hook consumes a message.
                 windows_alt_codes::msg_hook(msg);
                 windows_stylus::msg_hook(msg)
             });
@@ -920,7 +941,13 @@ fn main() -> std::process::ExitCode {
                     let summary = adapter_summary(&rs.adapter.get_info());
                     log::info!("rendering with {summary} (power preference {power:?})");
                     created.created(&cc.egui_ctx);
-                    if !gpu::skipped().is_empty() {
+                    if gpu::software_start() {
+                        // No graphics processor could show the window, so Mesa draws it on the CPU (#2654).
+                        app.status(format!(
+                            "No graphics processor could show the window, so VectorCraft started again on {summary}, which draws on the CPU and is slower. Showing it on the graphics processor needs a driver with {}",
+                            gpu::NEEDS
+                        ));
+                    } else if !gpu::skipped().is_empty() {
                         // A processor chosen in Settings can be the one that can't show the window.
                         if chosen_gpu {
                             app.status(format!(

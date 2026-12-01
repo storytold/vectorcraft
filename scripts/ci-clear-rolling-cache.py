@@ -18,9 +18,10 @@ were deleted leaves no rolling entry, so the next run starts cold, and this exit
 in a later post step does not count once the save step has succeeded. This also exits 1 when the
 leg has not started START_SECONDS after this script started, and when the leg has not reached its
 save, or its save has not finished, GIVE_UP_SECONDS after the leg started. An absent warm leg is treated as finished only
-when the most recent earlier attempt that lists it reports success and the current attempt lists
-no `cache prune` job, which runs from the start of "Re-run all jobs". Otherwise this keeps polling
-because reusable-workflow dependencies may still be scheduling it.
+when the most recent earlier attempt that lists it reports success and the current attempt still
+lists no `gate / select legs` job RERUN_GRACE_SECONDS after this script started: "Re-run all
+jobs" lists that job from its start, and "Re-run failed jobs" after a successful leg does not.
+Otherwise this keeps polling because reusable-workflow dependencies may still be scheduling it.
 """
 
 from datetime import datetime, timezone
@@ -36,7 +37,12 @@ WARM_JOB = re.compile(r'^gate / build \((?!\$\{\{)')
 # The jobs the gate's legs need (craft-common-actions .github/workflows/gate.yml): when one of
 # them fails or is canceled, the legs are skipped and no build leg is listed.
 NEEDED_JOBS = re.compile(r'^gate / (select legs$|build \()')
-PRUNE_JOB = 'cache prune'
+# The gate's first job. "Re-run all jobs" lists it; "Re-run failed jobs" lists it only when it
+# failed, and then no warm leg succeeded before.
+SELECT_JOB = 'gate / select legs'
+# How long an attempt that does not list SELECT_JOB is watched before the warm leg counts as
+# finished in an earlier attempt.
+RERUN_GRACE_SECONDS = 5 * 60
 ROLLING = '-gate-crates-'
 # The gate-setup action's post step, which saves the dependency cache (craft-common-actions
 # actions/gate-setup, under the gate's `Setup` step).
@@ -135,9 +141,10 @@ def legs_stopped(jobs):
     return any(NEEDED_JOBS.match(j['name']) and j['status'] == 'completed' and j.get('conclusion') in STOPPED for j in jobs)
 
 
-def not_in_attempt(jobs, earlier_jobs):
-    """True when no prune job is listed and the most recent earlier warm leg succeeded."""
-    if any(j['name'] == PRUNE_JOB for j in jobs):
+def not_in_attempt(jobs, earlier_jobs, waited):
+    """True when SELECT_JOB is not listed `waited` seconds after this script started, at least
+    RERUN_GRACE_SECONDS, and the most recent earlier warm leg succeeded."""
+    if waited < RERUN_GRACE_SECONDS or any(j['name'] == SELECT_JOB for j in jobs):
         return False
     for attempt in sorted(earlier_jobs, reverse=True):
         job = warm_job(earlier_jobs[attempt])
@@ -185,7 +192,7 @@ def main():
                     earlier_jobs[earlier] = previous.get('jobs', [])
                 if warm_job(earlier_jobs[earlier]) is not None:
                     break
-            if not_in_attempt(jobs.get('jobs', []), earlier_jobs):
+            if not_in_attempt(jobs.get('jobs', []), earlier_jobs, (datetime.now(timezone.utc) - began).total_seconds()):
                 print('the cache warm leg is not part of this attempt (it succeeded in an earlier one); nothing deleted')
                 return
             if legs_stopped(jobs.get('jobs', [])):

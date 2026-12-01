@@ -88,10 +88,10 @@ fn a_run_is_one_undo_step_in_each_document_it_changed() {
 
 #[test]
 fn a_run_that_changes_nothing_leaves_no_step_no_mark_and_no_journal_entry() {
+    let dir = fresh_folder("noop");
     for source in ["", "var a = 1 + 2;", "vc.log(vc.document); vc.commands.length;"] {
         let mut s = two_docs();
-        s.execute("document.save", &json!({"path": std::env::temp_dir().join(format!("vc-noop-{}.svg", std::process::id())).to_string_lossy()}))
-            .unwrap();
+        s.execute("document.save", &json!({"path": dir.join("noop.svg").to_string_lossy()})).unwrap();
         let before = state(&s);
         let revisions = |s: &Session| s.documents().iter().map(|d| d.revision).collect::<Vec<_>>();
         let revisions_before = revisions(&s);
@@ -183,6 +183,11 @@ fn failed_script_report_keeps_message_and_adds_origin() {
         ("throw new RangeError('invalid array length');", "thrown", "RangeError: invalid array length", "script"),
         ("throw 'invalid array length';", "thrown", "invalid array length", "script"),
         ("throw 'ReferenceError: BridgeTalk is not defined';", "thrown", "ReferenceError: BridgeTalk is not defined", "script"),
+        ("throw new ReferenceError('BridgeTalk is not defined');", "thrown", "ReferenceError: BridgeTalk is not defined", "script"),
+        ("throw 'ReferenceError: Window is not defined';", "thrown", "ReferenceError: Window is not defined", "script"),
+        ("throw new ReferenceError('Window is not defined');", "thrown", "ReferenceError: Window is not defined", "script"),
+        ("throw 'ReferenceError: activeDocument is not defined';", "thrown", "ReferenceError: activeDocument is not defined", "script"),
+        ("throw new ReferenceError('activeDocument is not defined');", "thrown", "ReferenceError: activeDocument is not defined", "script"),
         ("try { new Array(-1); } catch (e) { throw new Error(e.message); }", "thrown", "Error: invalid array length", "script"),
         ("new Array(-1);", "thrown", "RangeError: invalid array length", "built-in"),
         ("try { new Array(-1); } catch (e) { throw e; }", "thrown", "RangeError: invalid array length", "built-in"),
@@ -266,9 +271,7 @@ fn bad_parameters_are_refused_before_anything_runs() {
 
 #[test]
 fn files_are_checked_before_they_are_read() {
-    let dir = std::env::temp_dir().join(format!("vc-script-run-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = fresh_folder("checked");
     let write = |name: &str, bytes: &[u8]| {
         let p = dir.join(name);
         std::fs::write(&p, bytes).unwrap();
@@ -296,7 +299,6 @@ fn files_are_checked_before_they_are_read() {
     assert_eq!(s.execute("script.run", &path(&upper)).unwrap()["log"], json!([3]));
     std::fs::create_dir_all(dir.join("folder.js")).unwrap();
     assert!(s.execute("script.run", &path(&dir.join("folder.js").to_string_lossy())).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -341,7 +343,6 @@ fn a_js_script_reads_ecmascript_2015_and_a_jsx_script_does_not() {
     assert_eq!(kept["log"], json!(["1xy"]), "{kept}");
     let e = s.execute("script.run", &path(&write("pattern.jsx", "var [a] = [1];"))).unwrap_err().to_string();
     assert!(e.contains("SyntaxError"), "{e}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -367,7 +368,6 @@ fn a_js_script_reads_object_literal_extensions_and_function_names_and_a_jsx_scri
     assert_eq!(legacy["log"], json!([false]), "{legacy}");
     // Script text given without a file keeps the ExtendScript language.
     assert!(run(&mut s, "var a = 1; var o = { a };").unwrap_err().to_string().contains("SyntaxError"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -390,7 +390,6 @@ fn a_js_script_reads_optional_chains_and_coalescing_and_a_jsx_script_does_not() 
     }
     // Script text given without a file keeps the ExtendScript language.
     assert!(run(&mut s, "vc.log(null ?? 1);").unwrap_err().to_string().contains("SyntaxError"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -417,7 +416,6 @@ fn a_js_script_runs_generators_and_a_jsx_script_does_not_read_them() {
     s.execute("script.run", &path(&write("keep.jsx", "#targetengine genkept\nvar a = 1;"))).unwrap();
     let e = s.execute("script.run", &path(&write("keep.js", "#targetengine genkept\nfunction* g() {}\ng();"))).unwrap_err().to_string();
     assert!(e.contains("TypeError"), "{e}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -451,7 +449,6 @@ fn every_script_reads_e4x_and_has_the_xml_objects() {
     s.execute("script.run", &path(&write("first.js", "#targetengine xmlkept\nlet k = 1;"))).unwrap();
     let later = s.execute("script.run", &path(&write("second.jsx", "#targetengine xmlkept\nvc.log(XML('<k>2</k>').toString());"))).unwrap();
     assert_eq!(later["log"], json!(["2"]), "{later}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -474,15 +471,11 @@ fn a_js_script_defines_classes_and_a_jsx_script_cannot() {
         assert!(e.contains("SyntaxError"), "{name}: {e}");
     }
     assert!(run(&mut s, "var C = class {};").unwrap_err().to_string().contains("SyntaxError"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A new empty folder for test `name`.
-fn fresh_folder(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("vc-script-run-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A new empty folder for test `name`, removed when dropped, also when the test fails.
+fn fresh_folder(name: &str) -> vectorcraft_testkit::TempDir {
+    vectorcraft_testkit::TempDir::new(&format!("script-run-{name}"))
 }
 
 /// Starts `source` in the app after a folder dialog it opens first, and allows the script the folder
@@ -530,7 +523,6 @@ fn a_failed_batch_puts_back_the_session_and_names_a_file_it_wrote() {
     assert!(!s.guides_locked(), "the failed batch's Lock Guides does not stay");
     assert!(path.exists());
     assert_eq!(r["written"], json!([p]), "{r}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -544,7 +536,6 @@ fn an_export_that_fails_names_no_file() {
     assert_eq!(r["log"], json!(["Error"]), "{r}");
     assert!(!path.exists());
     assert_eq!(r["written"], json!([]), "{r}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The commands a script runs read and write only where its `File` and `Folder` objects may (its
@@ -594,7 +585,6 @@ fn a_scripts_commands_reach_only_its_own_places_and_the_open_documents() {
     let r = run(&mut s, &call("document.save", &own)).unwrap();
     assert_eq!(r["log"], json!(["ok"]), "a document's own file that was removed is made again: {r}");
     assert!(own.exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The color at the middle of the PNG at `path`.
@@ -656,7 +646,6 @@ fn a_scripts_export_reads_the_files_the_documents_open_before_it_link_to() {
     assert!(near(middle_color(&first), BLUE), "the linked file, not its preview: {:?}", middle_color(&first));
     assert!(near(middle_color(&second), RED), "a document the script opened gets no linked file: {:?}", middle_color(&second));
     assert_eq!(std::fs::read(&pic).unwrap(), png(600, 300, BLUE), "the linked file is not written");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A script line that runs command `id` with `params` and logs `ok`, or `denied` when the gate
@@ -674,7 +663,8 @@ fn tried(id: &str, params: &str) -> String {
 #[test]
 fn a_document_a_script_opened_from_a_linked_file_stays_read_only_in_later_runs() {
     use crate::tests_links::{RED, open, place, png, save, session, write};
-    let art = fresh_folder("gate-linked-runs").join("art");
+    let root = fresh_folder("gate-linked-runs");
+    let art = root.join("art");
     std::fs::create_dir_all(&art).unwrap();
     let p = |f: std::path::PathBuf| f.to_string_lossy().into_owned();
     let (pic, inner, poster) = (p(art.join("photo.png")), p(art.join("inner.vectorcraft")), p(art.join("poster.vectorcraft")));
@@ -704,7 +694,6 @@ fn a_document_a_script_opened_from_a_linked_file_stays_read_only_in_later_runs()
     log.push(later["log"][0].clone());
     assert_eq!(log, [json!("denied"), json!("denied")], "a save in the next run, then a read once nothing the person left links to it");
     assert_eq!(std::fs::read(&inner).unwrap(), bytes, "the linked file is as it was");
-    let _ = std::fs::remove_dir_all(art.parent().unwrap());
 }
 
 /// A data set value a script gives a document, and a document a script opens, let no later run
@@ -741,7 +730,6 @@ fn what_a_script_adds_to_the_documents_lets_no_later_run_read_more() {
     s.execute("document.save", &json!({"path": mine})).unwrap();
     let saved = run(&mut s, &read_secret).unwrap();
     assert_eq!(saved["log"], json!(["ok"]), "saved by the person: {saved}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A save the person started before a script's command changed the document, and that finishes
@@ -766,7 +754,6 @@ fn a_save_started_before_a_scripts_change_lets_no_later_run_read_more() {
     job.complete(&mut s, uid);
     let r = run(&mut s, &tried("file.place", &format!("{{path: {secret:?}, at: [200, 150]}}"))).unwrap();
     assert_eq!(r["log"], json!(["denied"]), "{r}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A command a script runs does not save into the app's own libraries; the same command run
@@ -784,7 +771,6 @@ fn a_scripts_commands_do_not_save_into_the_apps_libraries() {
     assert!(std::fs::read_dir(&user).map_or(true, |mut d| d.next().is_none()), "nothing is written in the user library folder");
     s.execute("swatch.library.save", &json!({"user": true, "name": "Mine"})).unwrap();
     assert_eq!(std::fs::read_dir(&user).unwrap().count(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -867,7 +853,6 @@ fn an_abandoned_run_reports_the_files_it_wrote() {
     let report = s.script_report().unwrap();
     assert_eq!((report["kind"].as_str(), report["written"].clone()), (Some("stopped"), json!([p])), "{report}");
     assert!(s.script_failure_text().unwrap().contains(&p));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1457,15 +1442,13 @@ fn a_file_saved_before_a_failure_stays_written_and_is_named() {
     assert!(e.contains(&p), "{e}");
     assert_eq!(s.script_report().unwrap()["written"], json!([p]));
     assert_eq!(state(&s), before, "the document does not keep the new path");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A run in the app's frames keeps the file-access scope its `script.run` came in, whatever scope
 /// the frames that advance it run in.
 #[test]
 fn a_framed_run_keeps_the_file_access_scope_it_started_in() {
-    let dir = std::env::temp_dir().join(format!("vc-script-scope-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = fresh_folder("scope");
     let (allowed, outside) = (dir.join("allowed"), dir.join("outside"));
     std::fs::create_dir_all(&allowed).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
@@ -1492,13 +1475,12 @@ fn a_framed_run_keeps_the_file_access_scope_it_started_in() {
     let r = crate::file_access::confine(Some(&roots), || finish(&mut s)).unwrap();
     assert_eq!(r["log"], json!(["ok"]), "a run the person started is not confined by a later caller: {r}");
     assert!(user_target.exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_committed_run_exports_what_it_drew() {
-    let path = std::env::temp_dir().join(format!("vc-script-export-{}.svg", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = fresh_folder("export");
+    let path = dir.join("export.svg");
     let p = path.to_string_lossy().into_owned();
     let mut s = Session::new();
     s.execute("file.new", &json!({})).unwrap();
@@ -1509,7 +1491,6 @@ fn a_committed_run_exports_what_it_drew() {
     assert_eq!(svg.matches("<rect").count() + svg.matches("<path").count(), 7, "{svg}");
     let inspected = s.execute("document.inspect", &json!({})).unwrap();
     assert_eq!(inspected["layers"][0]["children"].as_array().map(Vec::len), Some(7));
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

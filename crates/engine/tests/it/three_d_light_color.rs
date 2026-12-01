@@ -533,7 +533,8 @@ fn seams_against_supersampled(d: &Document, image: &vectorcraft_render::Rendered
 /// opacity once over the surface. Inflate seen straight on, one layer of facets, has no alpha off, and
 /// in opaque fills no RGB channel more than 3 levels off. Inflate turned so facets narrow to slivers
 /// at the edges, and Revolve with a cap over its body, draw facets over other facets, and have no
-/// alpha off.
+/// alpha off. In the turned Inflate's opaque solid fill, each facet and its seam cover an edge pixel
+/// once together, so at most one RGB channel is more than 3 levels off, by no more than 4.
 #[test]
 fn colored_light_surfaces_match_supersampling_at_internal_facet_edges() {
     let lights = json!([
@@ -556,20 +557,21 @@ fn colored_light_surfaces_match_supersampling_at_internal_facet_edges() {
         let (mut s, _) = setup("threeD.inflate");
         let change = json!({"index":0,"item":null,"params":{"ambient":10,"lights":lights,"rotationX":rotation.0,"rotationY":rotation.1}});
         s.execute("effect.setParams", &change).unwrap();
-        cases.push((format!("inflate {rotation:?}"), s, fills([100, 150], [200, 150]), rotation == (0, 0)));
+        cases.push((format!("inflate {rotation:?}"), s, fills([100, 150], [200, 150]), rotation == (0, 0), rotation == (50, 35)));
     }
     let (mut s, _) = capped_profile();
     s.execute("effect.setParams", &json!({"index":0,"item":null,"params":{"ambient":10,"lights":lights}})).unwrap();
-    cases.push(("revolve".into(), s, fills([80, 200], [240, 200]), false));
+    cases.push(("revolve".into(), s, fills([80, 200], [240, 200]), false, false));
     let mut failures = vec![];
-    for (name, mut s, fills, one_layer) in cases {
+    for (name, mut s, fills, one_layer, turned) in cases {
         for fill in fills {
             s.execute("paint.setFill", &fill).unwrap();
             let image = render(doc(&s));
             let (measured, color, max, holes, worst) = seams_against_supersampled(doc(&s), &image);
             assert!(measured > 2_000, "{name} {fill}: {measured} pixels inside");
             let opaque = !fill.to_string().contains("opacity");
-            if holes > 0 || (one_layer && opaque && color > 0) {
+            let edges_once = turned && fill.get("color").is_some();
+            if holes > 0 || (one_layer && opaque && color > 0) || (edges_once && (color > 1 || max > 4)) {
                 failures.push(format!(
                     "{name} {fill}: of {measured} pixels, {color} channels off by more than 3 (at most {max}), {holes} alphas off: {worst:?}"
                 ));
@@ -577,29 +579,6 @@ fn colored_light_surfaces_match_supersampling_at_internal_facet_edges() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
-}
-
-/// Inflate turned so its facets narrow to slivers at the edges, in an opaque solid fill under two
-/// colored lights, against 3x averaged down ([`seams_against_supersampled`]): each facet and its
-/// seam cover an edge pixel once together, so at most one RGB channel is more than 3 levels off, by
-/// no more than 4, and no alpha is off.
-#[test]
-fn turned_colored_inflate_facets_and_seams_cover_their_edges_once() {
-    let lights = json!([
-        {"color":"#ff0000","rotation":135,"height":35,"intensity":70},
-        {"color":"#0000ff","rotation":-35,"height":25,"intensity":65}
-    ]);
-    let (mut s, _) = setup("threeD.inflate");
-    let change = json!({"index":0,"item":null,"params":{"ambient":10,"lights":lights,"rotationX":50,"rotationY":35}});
-    s.execute("effect.setParams", &change).unwrap();
-    s.execute("paint.setFill", &json!({"color":"#ffcc66"})).unwrap();
-    let image = render(doc(&s));
-    let (measured, color, max, holes, worst) = seams_against_supersampled(doc(&s), &image);
-    assert!(measured > 2_000, "{measured} pixels inside");
-    assert!(
-        holes == 0 && color <= 1 && max <= 4,
-        "of {measured} pixels, {color} channels off by more than 3 (at most {max}), {holes} alphas off: {worst:?}"
-    );
 }
 
 /// The closed facet edges of colored-light surfaces survive SVG and PDF, read back and drawn at
