@@ -1027,6 +1027,84 @@ fn used_colors(d: &Document, ids: &[NodeId], only: Option<&BTreeSet<NodeId>>) ->
     used.into_iter().map(|(_, u)| u).collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many objects [`several_colors`] read on this thread.
+    static SEVERAL_COLORS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether [`used_colors`] lists more than one color for the objects `ids`. The objects are read
+/// until a second color turns up.
+fn several_colors(d: &Document, ids: &[NodeId], only: Option<&BTreeSet<NodeId>>) -> bool {
+    struct Seen<'a> {
+        first: Option<ColorKey>,
+        several: bool,
+        patterns: Vec<&'a str>,
+    }
+    impl<'a> Seen<'a> {
+        fn read(&mut self, m: &'a Node) {
+            #[cfg(test)]
+            SEVERAL_COLORS_READS.with(|c| c.set(c.get() + 1));
+            let (first, several) = (&mut self.first, &mut self.several);
+            paints(
+                m,
+                &mut |c, _, _, _| {
+                    let k = ColorKey::of(c);
+                    match first {
+                        None => *first = Some(k),
+                        Some(f) => *several |= *f != k,
+                    }
+                },
+                &mut self.patterns,
+            );
+        }
+        fn read_tree(&mut self, n: &'a Node, only: Option<&BTreeSet<NodeId>>) {
+            if self.several || only.is_some_and(|o| !o.contains(&n.id)) {
+                return;
+            }
+            self.read(n);
+            for c in n.children().into_iter().flatten() {
+                self.read_tree(c, only);
+                if self.several {
+                    return;
+                }
+            }
+        }
+    }
+    let mut seen = Seen { first: None, several: false, patterns: vec![] };
+    for n in ids.iter().filter_map(|id| d.node(*id)) {
+        seen.read_tree(n, only);
+        if seen.several {
+            return true;
+        }
+    }
+    let mut next = 0;
+    while !seen.several
+        && let Some(&name) = seen.patterns.get(next)
+    {
+        next += 1;
+        for a in d.pattern(name).map(|def| def.art.as_slice()).unwrap_or_default() {
+            let _ = a.try_walk(&mut |m| {
+                seen.read(m);
+                if seen.several { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+            });
+            if seen.several {
+                break;
+            }
+        }
+    }
+    seen.several
+}
+
+impl Session {
+    /// Whether the objects `recolor.colors` reads without `ids` use more than one color: the
+    /// selection, or with nothing selected the objects Select All takes. False without a document.
+    pub fn several_colors_used(&self) -> bool {
+        let Ok((ids, only)) = scope_ids(self, &Value::Null, "recolor.colors") else { return false };
+        self.doc().is_ok_and(|st| several_colors(&st.doc, &ids, only.as_ref()))
+    }
+}
+
 /// Count the colors `m` holds itself with `count` (the color, its swatch, the tint the paint
 /// stores, and whether it is a gradient stop that mixes the swatch's ink with process inks), and
 /// add the patterns it is painted with to `patterns`.
@@ -2048,6 +2126,69 @@ mod tests {
         // 100 patterns away.
         t.read(&p100, None, 0);
         assert!(has(&t, RED), "P100 read again at the top");
+    }
+
+    /// How many objects [`several_colors`] read on this thread.
+    fn several_reads() -> usize {
+        SEVERAL_COLORS_READS.with(std::cell::Cell::get)
+    }
+
+    /// Whether more than one color is used ([`Session::several_colors_used`]), checked against the
+    /// length of `recolor.colors`'s list, with how many objects the answer read.
+    fn several(s: &mut Session, what: &str) -> (bool, usize) {
+        let before = several_reads();
+        let several = s.several_colors_used();
+        let reads = several_reads() - before;
+        let listed = s.execute("recolor.colors", &json!({})).unwrap()["colors"].as_array().map_or(0, Vec::len);
+        assert_eq!(several, listed > 1, "{what}: {listed} colors listed");
+        (several, reads)
+    }
+
+    /// The Recolor quick action asks on every change whether the selection uses more than one
+    /// color. The answer matches `recolor.colors`, pattern tiles and Select All's objects included,
+    /// and the objects are read only until a second color turns up.
+    #[test]
+    fn several_colors_stop_at_the_second_color() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        let ids: Vec<u64> = (0..30)
+            .map(|i| {
+                let id =
+                    s.execute("shape.rectangle", &json!({"x": 10 + 20 * i, "y": 10, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+                s.execute("paint.setFill", &json!({"ids": [id], "color": "#ff0000"})).unwrap();
+                s.execute("paint.setStroke", &json!({"ids": [id], "none": true})).unwrap();
+                id
+            })
+            .collect();
+        s.execute("select.all", &json!({})).unwrap();
+        assert_eq!(several(&mut s, "one red"), (false, 30), "one color: every object is read");
+        // A blue object in the middle: the objects are read up to it, from either end.
+        s.execute("paint.setFill", &json!({"ids": [ids[15]], "color": "#0000ff"})).unwrap();
+        let (found, reads) = several(&mut s, "a blue in the middle");
+        assert!(found && matches!(reads, 15 | 16), "{reads} objects read");
+        s.execute("paint.setFill", &json!({"ids": [ids[0], ids[29]], "color": "#00ff00"})).unwrap();
+        assert_eq!(several(&mut s, "green at both ends"), (true, 2), "the second object holds the second color");
+        s.execute("select.set", &json!({"ids": &ids[1..15]})).unwrap();
+        assert!(!several(&mut s, "the red ones").0);
+        s.execute("select.none", &json!({})).unwrap();
+        assert!(several(&mut s, "Select All's objects").0);
+
+        // A red object filled with a pattern too: its tile's color counts.
+        for (tile, expect) in [(BLUE, true), (RED, false)] {
+            let filled = NodeId(ids[1]);
+            s.edit("t", |d, _| {
+                let art = square(d, 0.0, Paint::solid(tile));
+                d.patterns.retain(|p| p.name != "Tile");
+                d.patterns.push(PatternDef::new("Tile", vec![art]));
+                if let Some(n) = d.node_mut(filled) {
+                    n.appearance.set_fill(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+                }
+                Ok(())
+            })
+            .unwrap();
+            s.execute("select.set", &json!({"ids": [ids[1], ids[2]]})).unwrap();
+            assert_eq!(several(&mut s, "a pattern tile").0, expect, "a tile of {tile:?}");
+        }
     }
 
     /// A pattern tile's symbol instances charge the same limit as the art around it.

@@ -27,7 +27,6 @@ pub(crate) fn run(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let gate =
         Gate::default().modal(app.file_dialog_open()).recording_shortcut(recording_shortcut(app)).text_editing(ctx.egui_wants_keyboard_input());
     let Some(menu) = app.services.native_menu.as_mut() else { return };
-    menu.poll(ctx);
     menu.set_gate(gate);
     let clicks = menu.take_clicks(ctx);
     // A menu opening reads the Scripts folder again.
