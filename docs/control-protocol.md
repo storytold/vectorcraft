@@ -1088,8 +1088,11 @@ settings. `ui.inspect` lists it last in `dialogs`, with key null. Its fields are
 `color`, `margin`…; a section is an object, as `{field: "marks", value: {"trim": true}}`) plus `printer` (a name from
 `print.printers`, or `PDF File`, with which Print saves the job as a PDF), and the UI-only `section` (General, Marks and Bleed, Output, Graphics, Color Management, Advanced,
 Summary) and `sheet` (the page the preview shows, 0-based). `ui.dialog.confirm` (Print) keeps the settings with the
-document (`print.setup`, one undo step) and prints them: to the printer through the system's print queue (the web:
-the browser's print dialog), else, with `PDF File` or no printing available, a save panel for the PDF. After
+document (`print.setup`, one undo step) and prints them: through the system's print queue — on Windows as PostScript
+when the queue's driver is a PostScript driver (a print-and-cut queue), so named inks such as `CutContour` reach its
+RIP, and as the PDF otherwise (macOS and Linux always send the PDF; a driver that could not be read stops the job
+with an error rather than guessing) — through the browser's print dialog on the web, else, with `PDF File` or no
+printing available, a save panel for the PDF. After
 `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it only keeps the settings. Settings that can't print (a missing artboard, a
 range of no tiles) answer with an error and keep the dialog open. `file.print {settings?, printer?, toFile?, path?}`
 prints without the dialog; `print.printers` lists the printers and `print.printerSetup {printer?}` opens their system
