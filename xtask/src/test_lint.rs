@@ -79,7 +79,7 @@
 //! changed. Hits on unchanged lines are counted but do not fail it. `--all` lists every hit in the
 //! workspace by crate and rule, and does not fail.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
@@ -295,31 +295,55 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain([TESTKIT.to_owned()]).collect();
     let helper_files: Vec<String> = files.iter().filter(|p| crates.contains(&crate_of(p))).cloned().collect();
     let present: Vec<String> = changed.keys().filter(|p| root.join(p).is_file()).cloned().collect();
-    // Files under the module of a changed file: a `cfg` added to their `mod` declaration can turn
-    // their tests off without a change to them.
+    // Deleted files do not appear in `changed`, but a deleted root or parent may have been the
+    // last file that loaded a child. `--no-renames` lists the old path of a moved file as deleted.
+    let deleted: BTreeSet<String> =
+        git(root, &["-c", "core.quotepath=off", "diff", "--no-renames", "--name-only", "-z", "--diff-filter=D", &base, "--", "*.rs"])?
+            .split('\0')
+            .filter(|p| !p.is_empty() && is_scanned(p))
+            .map(str::to_owned)
+            .collect();
+    // Files under the module of a changed or deleted file: a `cfg` added to their `mod`
+    // declaration can turn their tests off without a change to them.
     let module_dirs: Vec<String> = present
         .iter()
+        .chain(&deleted)
         .map(|p| {
             let (dir, file) = p.rsplit_once('/').unwrap_or(("", p));
             if ["mod.rs", "lib.rs", "main.rs"].contains(&file) { format!("{dir}/") } else { format!("{}/", p.trim_end_matches(".rs")) }
         })
         .collect();
-    let below: Vec<String> =
-        files.iter().filter(|p| !changed.contains_key(*p) && module_dirs.iter().any(|d| p.starts_with(d.as_str()))).cloned().collect();
+    // The gates the parent declarations gave at the base: a parent edit counts against a child's
+    // test only when the test ran in CI before it. Each parent is read from the base once, hit or
+    // miss.
+    let base_reads: RefCell<HashMap<String, Option<String>>> = RefCell::default();
+    let read_base = |p: &str| {
+        if let Some(s) = base_reads.borrow().get(p) {
+            return s.clone();
+        }
+        let s = git(root, &["show", &format!("{base}:{p}")]).ok().filter(|s| s.len() as u64 <= MAX_FILE);
+        base_reads.borrow_mut().insert(p.to_owned(), s.clone());
+        s
+    };
+    let loaders = base_path_loads(&present.iter().chain(&deleted).cloned().collect::<Vec<_>>(), &read_base);
+    let below = unchanged_children(&files, &changed, &module_dirs, &loaders);
     let gated: Vec<String> = present.iter().chain(&below).cloned().collect();
     let gates = module_gates(&gated, &|p| read_small(root, p));
-    let module_cfgs = gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
+    let base_gates = module_gates_from(&gated, &read_base, &loaders);
+    // A changed or deleted file that loaded a child at the base may have stopped loading it, which
+    // the head's gates do not show; the base comparison below still drops a test that was already
+    // off.
+    let base_parent_changed =
+        |p: &str| base_gates.get(p).is_some_and(|g| g.sources.iter().any(|(parent, _)| changed.contains_key(parent) || deleted.contains(parent)));
+    let path_index = OnceCell::new();
+    let module_cfgs = head_cfgs(&gated, &gates, &base_gates, &|p| path_names(&path_index, &files, &|f| read_small(root, f), p));
     let ctx = Ctx { helpers: asserting_helpers(&read_all(root, &helper_files)?), ci_env, module_cfgs };
-    // The gates the parent declarations gave at the base: a parent edit counts against a child's
-    // test only when the test ran in CI before it.
-    let read_base = |p: &str| git(root, &["show", &format!("{base}:{p}")]).ok().filter(|s| s.len() as u64 <= MAX_FILE);
-    let base_cfgs = module_gates(&gated, &read_base).into_iter().map(|(p, g)| (p, g.preds)).collect();
+    let base_cfgs = base_gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
     let base_ctx = Ctx { helpers: ctx.helpers.clone(), ci_env: ctx.ci_env.clone(), module_cfgs: base_cfgs };
-    let newly_off =
-        |path: &str, src: &str, hit: &Hit| !lint_file(path, src, &base_ctx).iter().any(|h| h.rule == Rule::NeverRun && h.test == hit.test);
+    let newly_off = |path: &str, src: &str, hit: &Hit| off_since(&lint_file(path, src, &base_ctx), hit);
     let (mut counted, mut older) = (vec![], 0usize);
     for (path, src) in read_all(root, &present)? {
-        let parent_changed = gate_changed(gates.get(&path), &changed);
+        let parent_changed = gate_changed(gates.get(&path), &changed) || base_parent_changed(&path);
         for hit in lint_file(&path, &src, &ctx) {
             if touches(&hit, changed.get(&path).and_then(Option::as_ref))
                 || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit))
@@ -330,11 +354,99 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             }
         }
     }
-    for path in below.iter().filter(|p| gate_changed(gates.get(*p), &changed)) {
+    for path in below.iter().filter(|p| gate_changed(gates.get(*p), &changed) || base_parent_changed(p)) {
         let Some(src) = read_small(root, path) else { continue };
         counted.extend(lint_file(path, &src, &ctx).into_iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)));
     }
     finish(&counted, older, present.len(), &base)
+}
+
+/// The head's `cfg` predicates for each of `paths`. A module file that reached a crate root at the
+/// base and reaches none now ([`Gates::dead`]) is compiled into no target, so it gets the
+/// predicate `any()`, which never holds, unless `elsewhere` says a `#[path]` attribute in some
+/// other file may still load it.
+fn head_cfgs(
+    paths: &[String],
+    head: &HashMap<String, Gates>,
+    base: &HashMap<String, Gates>,
+    elsewhere: &dyn Fn(&str) -> bool,
+) -> HashMap<String, Vec<String>> {
+    paths
+        .iter()
+        .filter_map(|p| {
+            let was_live = base.get(p).is_some_and(|b| !b.dead && !b.sources.is_empty());
+            let now_dead = head.get(p).is_none_or(|g| g.dead) && module_parent(p).is_some();
+            if was_live && now_dead && !elsewhere(p) {
+                Some((p.clone(), vec!["any()".to_owned()]))
+            } else {
+                head.get(p).map(|g| (p.clone(), g.preds.clone()))
+            }
+        })
+        .collect()
+}
+
+/// Whether any of `files`, read through `read`, has a `#[path]` declaration that resolves to `p`.
+fn path_names(index: &OnceCell<HashMap<String, HashSet<String>>>, files: &[String], read: &dyn Fn(&str) -> Option<String>, p: &str) -> bool {
+    index
+        .get_or_init(|| {
+            let mut names: HashMap<String, HashSet<String>> = HashMap::new();
+            for f in files {
+                if let Some(s) = read(f) {
+                    for load in path_loads(&s, f) {
+                        names.entry(load.path).or_default().insert(f.clone());
+                    }
+                }
+            }
+            names
+        })
+        .get(p)
+        .is_some_and(|parents| parents.iter().any(|f| f != p))
+}
+
+/// The `#[path]` declarations reachable from `paths` at the base, through at most 16 levels.
+/// Each file is read at most once through `read`.
+fn base_path_loads(paths: &[String], read: &dyn Fn(&str) -> Option<String>) -> Vec<PathLoad> {
+    let mut pending = paths.to_vec();
+    let mut seen = HashSet::new();
+    let mut loaders = vec![];
+    for _ in 0..16 {
+        if pending.is_empty() {
+            break;
+        }
+        for p in std::mem::take(&mut pending) {
+            if !seen.insert(p.clone()) {
+                continue;
+            }
+            if let Some(s) = read(&p) {
+                let loads = path_loads(&s, &p);
+                pending.extend(loads.iter().map(|l| l.path.clone()));
+                loaders.extend(loads);
+            }
+        }
+    }
+    loaders
+}
+
+/// The unchanged files whose tests a changed or deleted file can turn off: those under one of
+/// `module_dirs`, and those a `#[path]` declaration in `loaders` loaded at the base.
+fn unchanged_children(
+    files: &[String],
+    changed: &BTreeMap<String, Option<BTreeSet<usize>>>,
+    module_dirs: &[String],
+    loaders: &[PathLoad],
+) -> Vec<String> {
+    files
+        .iter()
+        .filter(|p| !changed.contains_key(*p) && (module_dirs.iter().any(|d| p.starts_with(d.as_str())) || loaders.iter().any(|l| l.path == **p)))
+        .cloned()
+        .collect()
+}
+
+/// Whether `hit` is a `never-run` test that `base`, the hits of the same source under the base's
+/// gates, does not report. Both lints read the same source, so the test's line tells same-named
+/// tests in different inline modules apart.
+fn off_since(base: &[Hit], hit: &Hit) -> bool {
+    !base.iter().any(|h| h.rule == Rule::NeverRun && h.test == hit.test && h.line == hit.line)
 }
 
 /// The command line: `--all`, `--base <rev>`.
@@ -1465,7 +1577,7 @@ fn census(v: &View, helpers: &HashSet<String>) -> Vec<Hit> {
 /// one weak side of an `||` is enough, since the assertion passes on that side alone. Conditions
 /// nested deeper than 64 operators are not judged. An operand that calls one of `helpers` (asserting
 /// helpers called in the condition) is not a presence check, and a weak right side of an `||` does
-/// not count when the left side calls one, since the left side always runs.
+/// not count when the left side always calls one ([`always_calls`]).
 fn census_condition(cond: &str, depth: usize, helpers: &[String]) -> (bool, bool) {
     let or = top_level_at(cond, "||").first().copied();
     if depth > 64 || !cond.contains(".all(") {
@@ -1477,7 +1589,7 @@ fn census_condition(cond: &str, depth: usize, helpers: &[String]) -> (bool, bool
             if s.contains(".all(") { census_condition(s, depth + 1, helpers) } else { (weak_predicate(s) && !calls_any(s, helpers), false) }
         };
         let (l, r) = (side(&cond[..at]), side(&cond[at + 2..]));
-        let r = if or.is_some() && calls_any(&cond[..at], helpers) { (false, false) } else { r };
+        let r = if or.is_some() && always_calls(&cond[..at], helpers, depth) { (false, false) } else { r };
         if or.is_none() {
             (l.0 && r.0, l.1 || r.1)
         } else if l == (true, true) || r == (true, true) {
@@ -1488,6 +1600,21 @@ fn census_condition(cond: &str, depth: usize, helpers: &[String]) -> (bool, bool
     } else {
         let table = weak_table_all(cond, helpers);
         (table || weak_predicate(cond) && !calls_any(cond, helpers), table)
+    }
+}
+
+/// Whether evaluating the (whitespace-free) condition `s` always calls one of `helpers`: a call
+/// behind a top-level `&&` or `||` runs only on one outcome of the operand before it, so only the
+/// first operand of either counts.
+fn always_calls(s: &str, helpers: &[String], depth: usize) -> bool {
+    if depth > 64 {
+        false
+    } else if s.starts_with('(') && matching(s.as_bytes(), 0) == Some(s.len() - 1) {
+        always_calls(&s[1..s.len() - 1], helpers, depth + 1)
+    } else if let Some(at) = top_level_at(s, "||").first().copied().or_else(|| top_level_at(s, "&&").first().copied()) {
+        always_calls(&s[..at], helpers, depth + 1)
+    } else {
+        calls_any(s, helpers)
     }
 }
 
@@ -2988,7 +3115,9 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
             let raw = arg.strip_prefix('r').map(|a| a.trim_matches('#')).filter(|a| a.starts_with('"'));
             let literal = raw.unwrap_or(&arg);
             let rs = match word {
-                b"ends_with" => literal == "\".rs\"",
+                // A suffix check alone may test a generated name; it counts when it selects files
+                // from a listing or the file's test code also reads a file.
+                b"ends_with" => literal == "\".rs\"" && (selects(m, at) || reads_files(file)),
                 // The last path literal in the argument names the file read: `root.join("src/lib.rs")`,
                 // `concat!(…, "/x.rs")`, but not `root.join("fixtures.rs").join("data.json")`.
                 b"read_to_string" => last_literal(&arg).is_some_and(|l| l.ends_with(".rs\"")),
@@ -3003,6 +3132,36 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
         }
     }
     out
+}
+
+/// Whether the call at `at` sits in the closure of a `filter`, `filter_map`, `find`, `any`,
+/// `all`, `position` or `retain` call, which picks entries out of a listing.
+fn selects(m: &[u8], at: usize) -> bool {
+    const PICKS: &[&[u8]] = &[b"filter", b"filter_map", b"find", b"find_map", b"any", b"all", b"position", b"retain"];
+    m[..at].iter().enumerate().rev().filter(|&(_, &c)| c == b'(').find(|&(open, _)| matching(m, open).is_none_or(|close| close > at)).is_some_and(
+        |(open, _)| {
+            let head = m[..open].trim_ascii_end();
+            let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
+            PICKS.contains(&&head[head.len() - name..])
+        },
+    )
+}
+
+/// Whether the test code of the file (the tests, and the test modules and helpers around them)
+/// reads a file or lists a directory: a helper elsewhere in it may read what a test selects.
+fn reads_files(file: &File) -> bool {
+    file.regions.iter().any(|&(from, to)| {
+        [&b"read_to_string"[..], b"read_to_end", b"read_dir", b"include_str", b"read", b"open"].iter().any(|w| {
+            words(&file.m, w, from, to).into_iter().any(|p| {
+                if *w == b"open" && !norm(&file.m[..p]).ends_with("File::") {
+                    return false;
+                }
+                let next = skip_ws(&file.m, p + w.len());
+                let next = if file.m.get(next) == Some(&b'!') { skip_ws(&file.m, next + 1) } else { next };
+                file.m.get(next) == Some(&b'(')
+            })
+        })
+    })
 }
 
 /// The last string literal in a (whitespace-free) expression, quotes included.
@@ -3425,7 +3584,20 @@ fn cfgs_over(m: &[u8], src: &[u8], pos: usize) -> Vec<(String, usize)> {
             let enclosing = m[..at].iter().rposition(|&c| c == b'{');
             enclosing.and_then(|o| matching(m, o).map(|c| (o, c))).unwrap_or((0, m.len()))
         } else {
-            let after = end + 1;
+            // Sibling attributes such as `#[test_case(1; "one")]` come before the item and may hold
+            // a `;`, so the scan for the body starts after them.
+            let mut after = end + 1;
+            loop {
+                let hash = skip_ws(m, after);
+                let open = skip_ws(m, hash + 1);
+                match (m.get(hash), m.get(open)) {
+                    (Some(b'#'), Some(b'[')) => match matching(m, open) {
+                        Some(close) => after = close + 1,
+                        None => break,
+                    },
+                    _ => break,
+                }
+            }
             let Some(open) = m[after..].iter().position(|&c| c == b'{' || c == b';').map(|p| p + after) else { continue };
             match (m[open], matching(m, open)) {
                 (b'{', Some(close)) => (at, close),
@@ -3462,6 +3634,48 @@ struct Loaded<'a> {
     chain: &'a [String],
 }
 
+/// A `#[path]` declaration: the file `path` it loads, the file `parent` that declares it, and the
+/// inline modules `chain` (outermost first) around the declaration.
+struct PathLoad {
+    path: String,
+    parent: String,
+    chain: Vec<String>,
+}
+
+/// The `#[path]` declarations in `src`, the file `parent`.
+fn path_loads(src: &str, parent: &str) -> Vec<PathLoad> {
+    let m = mask(src);
+    words(&m, b"mod", 0, m.len())
+        .into_iter()
+        .filter_map(|at| {
+            let start = skip_ws(&m, at + 3);
+            let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
+            if end == start || m.get(skip_ws(&m, end)) != Some(&b';') {
+                return None;
+            }
+            let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+            let rel = path_attr(&m, src.as_bytes(), item, at)?;
+            let chain = inline_mods(&m, at);
+            Some(PathLoad { path: module_path(parent, &chain, &rel), parent: parent.to_owned(), chain })
+        })
+        .collect()
+}
+
+/// The file a `#[path = "rel"]` declaration in `parent` loads: relative to the file's directory
+/// outside inline modules, and inside them to the inline modules' directory under the file's
+/// module.
+fn module_path(parent: &str, chain: &[String], rel: &str) -> String {
+    let (dir, file) = parent.rsplit_once('/').unwrap_or(("", parent));
+    let mut base = dir.to_owned();
+    if !chain.is_empty() && !["mod.rs", "lib.rs", "main.rs"].contains(&file) {
+        base = join_path(&base, file.strip_suffix(".rs").unwrap_or(file));
+    }
+    for seg in chain {
+        base = join_path(&base, seg);
+    }
+    join_path(&base, rel)
+}
+
 /// The `cfg` predicates under which `src`, the file `parent`, loads `want`: those on the
 /// `mod <name>;` declarations that load it (by name, or through a `#[path]` override) and on the
 /// items, inline modules and file around them, with the 1-based lines of those declarations and
@@ -3470,8 +3684,6 @@ struct Loaded<'a> {
 fn declared_cfgs(src: &str, parent: &str, want: &Loaded) -> Option<(Vec<String>, Vec<usize>)> {
     let m = mask(src);
     let lines = Lines::new(src);
-    let (dir, file) = parent.rsplit_once('/').unwrap_or(("", parent));
-    let mod_rs = ["mod.rs", "lib.rs", "main.rs"].contains(&file);
     let (mut each, mut at_lines) = (vec![], vec![]);
     for at in words(&m, b"mod", 0, m.len()) {
         let start = skip_ws(&m, at + 3);
@@ -3484,14 +3696,7 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded) -> Option<(Vec<String>,
             Some(rel) => {
                 // A `#[path]` outside inline modules is relative to the file's directory; inside them,
                 // to the inline modules' directory under the file's module.
-                let mut base = dir.to_owned();
-                if !want.chain.is_empty() && !mod_rs {
-                    base = join_path(&base, file.strip_suffix(".rs").unwrap_or(file));
-                }
-                for seg in want.chain {
-                    base = join_path(&base, seg);
-                }
-                join_path(&base, &rel) == want.path
+                module_path(parent, want.chain, &rel) == want.path
             }
             None => &m[start..end] == want.name.as_bytes(),
         };
@@ -3566,7 +3771,7 @@ fn inline_mods(m: &[u8], at: usize) -> Vec<String> {
 /// For each of `paths`, the `cfg` predicates on the `mod` declarations of its module and the
 /// modules above it, read through `read`.
 fn module_cfgs(paths: &[String], read: &dyn Fn(&str) -> Option<String>) -> HashMap<String, Vec<String>> {
-    module_gates(paths, read).into_iter().map(|(p, g)| (p, g.preds)).collect()
+    module_gates(paths, read).into_iter().filter(|(_, g)| !g.preds.is_empty()).map(|(p, g)| (p, g.preds)).collect()
 }
 
 /// The `cfg` predicates a module file inherits ([`module_cfgs`]) and, for each file that declares
@@ -3575,57 +3780,92 @@ fn module_cfgs(paths: &[String], read: &dyn Fn(&str) -> Option<String>) -> HashM
 struct Gates {
     preds: Vec<String>,
     sources: Vec<(String, Vec<usize>)>,
+    /// No path from the file reaches a crate root: the file, or a file on every path above it,
+    /// is a module file that nothing found loads.
+    dead: bool,
 }
 
 /// [`Gates`] for each of `paths` that inherits a predicate. A file is looked up in the files that
-/// may declare its module and, when none does, in the files above them through inline modules
+/// may declare its module and in the files above them through inline modules
 /// (`mod platform { mod child; }` loads `platform/child.rs`).
 fn module_gates(paths: &[String], read: &dyn Fn(&str) -> Option<String>) -> HashMap<String, Gates> {
+    module_gates_from(paths, read, &[])
+}
+
+/// [`module_gates`], with the `#[path]` declarations in `loaders` as further ways in.
+fn module_gates_from(paths: &[String], read: &dyn Fn(&str) -> Option<String>, loaders: &[PathLoad]) -> HashMap<String, Gates> {
     let mut out = HashMap::new();
     for path in paths {
-        let (mut gates, mut at) = (Gates::default(), path.clone());
-        'up: for _ in 0..16 {
-            let Some((name, mut candidates)) = module_parent(&at) else { break };
-            let name = name.to_owned();
-            let file = at.rsplit_once('/').map_or(at.as_str(), |(_, f)| f);
-            let Some(mut module_dir) = (if file == "mod.rs" {
-                at.rsplit_once('/').and_then(|(d, _)| d.rsplit_once('/')).map(|(p, _)| p.to_owned())
-            } else {
-                at.rsplit_once('/').map(|(d, _)| d.to_owned())
-            }) else {
-                break;
-            };
-            let mut chain: Vec<String> = vec![];
-            for _ in 0..4 {
-                let want = Loaded { path: &at, name: &name, chain: &chain };
-                // Every file that loads the module is another way in (a library and a binary root
-                // can both load it): its tests are off only when every one of them leaves them out.
-                let found: Vec<_> =
-                    candidates.iter().filter_map(|c| read(c).and_then(|s| declared_cfgs(&s, c, &want)).map(|f| (c.clone(), f))).collect();
-                if let Some(parent) = found.first().map(|(p, _)| p.clone()) {
-                    if let [(_, (preds, _))] = found.as_slice() {
-                        gates.preds.extend(preds.iter().cloned());
-                    } else {
-                        let each: Vec<String> = found.iter().map(|(_, (p, _))| format!("all({})", p.join(","))).collect();
-                        gates.preds.push(format!("any({})", each.join(",")));
-                    }
-                    gates.sources.extend(found.into_iter().map(|(p, (_, lines))| (p, lines)));
-                    at = parent;
-                    continue 'up;
-                }
-                let Some((up, seg)) = module_dir.rsplit_once('/').map(|(u, s)| (u.to_owned(), s.to_owned())) else { break 'up };
-                let Some((_, next)) = module_parent(&format!("{module_dir}.rs")) else { break 'up };
-                chain.insert(0, seg);
-                candidates = next;
-                module_dir = up;
-            }
-            break;
-        }
-        if !gates.preds.is_empty() {
+        let gates = gates_of(path, read, loaders, 0);
+        // A file with sources and no predicate is still listed: a change to a file that loads it
+        // can take that route away.
+        if !gates.preds.is_empty() || !gates.sources.is_empty() || gates.dead {
             out.insert(path.clone(), gates);
         }
     }
     out
+}
+
+/// [`Gates`] for the file `at`. Every file that loads the module is another way in (a library and
+/// a binary root can both load it), and each is followed up to its crate root: the gates along one
+/// path all apply, and the tests are off only when every path leaves them out.
+fn gates_of(at: &str, read: &dyn Fn(&str) -> Option<String>, loaders: &[PathLoad], depth: usize) -> Gates {
+    let none = Gates::default();
+    if depth >= 16 {
+        return none;
+    }
+    let Some((name, mut candidates)) = module_parent(at) else { return none };
+    let file = at.rsplit_once('/').map_or(at, |(_, f)| f);
+    let Some(mut module_dir) = (if file == "mod.rs" {
+        at.rsplit_once('/').and_then(|(d, _)| d.rsplit_once('/')).map(|(p, _)| p.to_owned())
+    } else {
+        at.rsplit_once('/').map(|(d, _)| d.to_owned())
+    }) else {
+        return none;
+    };
+    let mut chain: Vec<String> = vec![];
+    let mut found = vec![];
+    for loader in loaders.iter().filter(|l| l.path == at) {
+        let want = Loaded { path: at, name, chain: &loader.chain };
+        if let Some(f) = read(&loader.parent).and_then(|s| declared_cfgs(&s, &loader.parent, &want)) {
+            found.push((loader.parent.clone(), f));
+        }
+    }
+    for _ in 0..4 {
+        let want = Loaded { path: at, name, chain: &chain };
+        found.extend(candidates.iter().filter_map(|c| read(c).and_then(|s| declared_cfgs(&s, c, &want)).map(|f| (c.clone(), f))));
+        let Some((up, seg)) = module_dir.rsplit_once('/').map(|(u, s)| (u.to_owned(), s.to_owned())) else { break };
+        let Some((_, next)) = module_parent(&format!("{module_dir}.rs")) else { break };
+        chain.insert(0, seg);
+        candidates = next;
+        module_dir = up;
+    }
+    found.sort();
+    found.dedup();
+    let mut gates = Gates { dead: true, ..Gates::default() };
+    let mut each: Vec<Vec<String>> = vec![];
+    let mut dead_each = vec![];
+    for (parent, (mut preds, lines)) in found {
+        let up = gates_of(&parent, read, loaders, depth + 1);
+        gates.dead &= up.dead;
+        preds.extend(up.preds);
+        if up.dead {
+            dead_each.push(preds);
+        } else {
+            each.push(preds);
+        }
+        gates.sources.push((parent, lines));
+        gates.sources.extend(up.sources);
+    }
+    if gates.dead {
+        each = dead_each;
+    }
+    gates.preds = match each.len() {
+        0 => vec![],
+        1 => each.pop().unwrap_or_default(),
+        _ => vec![format!("any({})", each.iter().map(|p| format!("all({})", p.join(","))).collect::<Vec<_>>().join(","))],
+    };
+    gates
 }
 
 /// A test that a `cfg` compiles out on every target CI runs tests on.
@@ -3870,6 +4110,8 @@ mod tests {
         assert_eq!(census_in(inner, &ctx()), [(2, "census")], "a helper inside the predicate behind an || can be skipped");
         let outer = "#[test]\nfn t() {\n    assert!(verify_entry() || COLORS.iter().all(|c| c.is_some()));\n}\n";
         assert_eq!(census_in(outer, &ctx()), [], "a helper on the left of an outer || always runs");
+        let guarded = "#[test]\nfn t() {\n    assert!((ready && verify_entry()) || COLORS.iter().all(|c| c.is_some()));\n}\n";
+        assert_eq!(census_in(guarded, &ctx()), [(2, "census")], "a helper behind an && on the left is skipped when ready is false");
         let in_message = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(c.is_some(), \"{:?}\", verify_entry(c));\n    }\n}\n";
         assert_eq!(census_in(in_message, &ctx()), [(2, "census")], "a helper in a failure message runs only after a failure");
         let first = "#[test]\nfn t() {\n    assert!(COLORS.iter().all(|c| verify_entry(c) || c.is_some()));\n}\n";
@@ -4940,6 +5182,32 @@ mod tests {
         assert_eq!(hits_in(SOURCE_AUDITS[0], bad, &ctx()), []);
         let data = "#[test]\nfn t() {\n    let s = include_str!(\"fixtures/a.svg\");\n    assert_eq!(s.len(), 4);\n}\n";
         assert_eq!(hits(data), []);
+        let name = "#[test]\nfn t() {\n    assert!(generated_name().ends_with(\".rs\"));\n}\n";
+        assert_eq!(only("reads-source", name), [], "a suffix check on a generated name");
+        let read = "#[test]\nfn t() {\n    let p = newest();\n    assert!(p.ends_with(\".rs\"));\n    assert!(fs::read_to_string(p).unwrap().contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", read), [(4, "reads-source")], "the test reads the file");
+        let helper = "#[cfg(test)]\nmod tests {\n    fn load(p: &Path) -> String {\n        if p.ends_with(\".rs\") {\n            return fs::read_to_string(p).unwrap();\n        }\n        String::new()\n    }\n    #[test]\n    fn t() {\n        assert_eq!(load(newest()), \"x\");\n    }\n}\n";
+        assert_eq!(only("reads-source", helper), [(4, "reads-source")], "a helper in the test module reads the file");
+        let split = "#[test]\nfn t() {\n    for p in listing() {\n        if !p.ends_with(\".rs\") {\n            continue;\n        }\n        assert_eq!(load(&p), \"x\");\n    }\n}\n#[cfg(test)]\nfn load(p: &Path) -> String {\n    fs::read_to_string(p).unwrap()\n}\n";
+        assert_eq!(only("reads-source", split), [(4, "reads-source")], "a separate test helper reads the file");
+    }
+
+    #[test]
+    fn sibling_attributes_do_not_end_the_cfg_scan() {
+        let case = "#[cfg(target_os = \"macos\")]\n#[test_case(1; \"one\")]\nfn t(n: u8) {\n    assert_eq!(f(n), 1);\n}\n";
+        assert_eq!(only("never-run", case), [(3, "never-run")]);
+        let bodyless = "#[cfg(target_os = \"macos\")]\nuse x::y;\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", bodyless), [], "a cfg on a bodyless item");
+    }
+
+    #[test]
+    fn same_named_tests_in_other_modules_are_compared_by_line() {
+        let src = "#[cfg(target_os = \"macos\")]\nmod mac {\n    #[test]\n    fn smoke() {\n        assert_eq!(f(), 1);\n    }\n}\nmod common {\n    #[test]\n    fn smoke() {\n        assert_eq!(f(), 1);\n    }\n}\n";
+        let base = lint_file("crates/x/src/child.rs", src, &ctx());
+        let gated = Ctx { module_cfgs: [("crates/x/src/child.rs".to_owned(), vec!["windows".to_owned()])].into_iter().collect(), ..ctx() };
+        let head = lint_file("crates/x/src/child.rs", src, &gated);
+        let off: Vec<usize> = head.iter().filter(|h| h.rule == Rule::NeverRun && off_since(&base, h)).map(|h| h.line).collect();
+        assert_eq!(off, [10], "common::smoke is newly off; mac::smoke was off before");
     }
 
     #[test]
@@ -5507,5 +5775,192 @@ mod tests {
         let ctx = Ctx { module_cfgs: module_cfgs(&["crates/x/src/shared.rs".to_owned()], &read), ..ctx() };
         let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
         assert_eq!(hits_in("crates/x/src/shared.rs", test, &ctx), []);
+    }
+
+    #[test]
+    fn each_loading_path_is_followed_to_its_root() {
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        let run = |files: &[(&str, &str)]| {
+            let files: HashMap<String, String> = files.iter().map(|(p, s)| ((*p).to_owned(), (*s).to_owned())).collect();
+            let read = |p: &str| files.get(p).cloned();
+            let ctx = Ctx { module_cfgs: module_cfgs(&["crates/x/src/a/child.rs".to_owned()], &read), ..ctx() };
+            hits_in("crates/x/src/a/child.rs", test, &ctx).into_iter().filter(|h| h.1 == "never-run").count()
+        };
+        // `a.rs` loads the child, and `lib.rs` and `main.rs` both load `a.rs`.
+        let open = [
+            ("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\nmod a;\n"),
+            ("crates/x/src/main.rs", "mod a;\n"),
+            ("crates/x/src/a.rs", "mod child;\n"),
+        ];
+        assert_eq!(run(&open), 0, "the ungated path through main.rs runs it");
+        let shut = [
+            ("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\nmod a;\n"),
+            ("crates/x/src/main.rs", "#[cfg(windows)]\nmod a;\n"),
+            ("crates/x/src/a.rs", "mod child;\n"),
+        ];
+        assert_eq!(run(&shut), 1, "both paths are off");
+        // `a/mod.rs` and the binary root `a/main.rs` both load the child; only `a/mod.rs` sits
+        // under a gate.
+        let second = [
+            ("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\nmod a;\n"),
+            ("crates/x/src/a/mod.rs", "mod child;\n"),
+            ("crates/x/src/a/main.rs", "mod child;\n"),
+        ];
+        assert_eq!(run(&second), 0, "the first parent's ancestors do not gate the second path");
+    }
+
+    #[test]
+    fn a_base_parent_that_stopped_loading_a_child_is_listed() {
+        let files: HashMap<&str, &str> = [("crates/x/src/main.rs", "mod child;\n"), ("crates/x/src/child.rs", "")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let gates = module_gates(&["crates/x/src/child.rs".to_owned()], &read);
+        assert_eq!(
+            gates.get("crates/x/src/child.rs").map(|g| (g.preds.clone(), g.sources.len())),
+            Some((vec![], 1)),
+            "an ungated loader is still a source"
+        );
+        let paths = ["crates/x/src/child.rs".to_owned()];
+        let head = module_gates(&paths, &|_| Some(String::new()));
+        let cfgs = head_cfgs(&paths, &head, &gates, &|_| false);
+        assert_eq!(cfgs.get("crates/x/src/child.rs").map(Vec::as_slice), Some(&["any()".to_owned()][..]), "no file loads it any more");
+        let ctx = Ctx { module_cfgs: cfgs, ..ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits_in("crates/x/src/child.rs", test, &ctx), [(2, "never-run")]);
+        assert_eq!(head_cfgs(&paths, &gates, &gates, &|_| false).get("crates/x/src/child.rs").map(Vec::len), Some(0), "still loaded");
+        let kept = head_cfgs(&paths, &head, &gates, &|_| true);
+        assert!(kept.get("crates/x/src/child.rs").is_none_or(Vec::is_empty), "a `#[path]` elsewhere may load it");
+        let tree = [("tests/it/main.rs".to_owned(), "#[path = \"../../crates/x/src/child.rs\"]\nmod child;\n".to_owned())];
+        let read_tree = |p: &str| tree.iter().find(|(f, _)| f == p).map(|(_, s)| s.clone());
+        let listed: Vec<String> = tree.iter().map(|(f, _)| f.clone()).collect();
+        let index = OnceCell::new();
+        assert!(path_names(&index, &listed, &read_tree, "crates/x/src/child.rs"));
+        assert!(!path_names(&index, &listed, &read_tree, "crates/y/src/child.rs"), "a different file with the same basename");
+        assert!(!path_names(&index, &listed, &read_tree, "crates/x/src/other.rs"));
+    }
+
+    #[test]
+    fn a_child_whose_ancestor_is_no_longer_loaded_is_dead() {
+        let child = ["crates/x/src/a/child.rs".to_owned()];
+        let base: HashMap<&str, &str> = [("crates/x/src/lib.rs", "mod a;\n"), ("crates/x/src/a.rs", "mod child;\n")].into_iter().collect();
+        let head: HashMap<&str, &str> = [("crates/x/src/lib.rs", ""), ("crates/x/src/a.rs", "mod child;\n")].into_iter().collect();
+        let base = module_gates(&child, &|p| base.get(p).map(|s| (*s).to_owned()));
+        let head = module_gates(&child, &|p| head.get(p).map(|s| (*s).to_owned()));
+        assert!(!base["crates/x/src/a/child.rs"].dead);
+        assert!(head["crates/x/src/a/child.rs"].dead, "a.rs still loads it, but nothing loads a.rs");
+        assert_eq!(head_cfgs(&child, &head, &base, &|_| false).get("crates/x/src/a/child.rs").map(Vec::as_slice), Some(&["any()".to_owned()][..]));
+    }
+
+    #[test]
+    fn removed_path_loaders_select_unchanged_siblings() {
+        let parent = "crates/x/src/retype.rs";
+        let child = "crates/x/src/retype_tests.rs";
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        let files = vec![child.to_owned()];
+        let dirs = vec!["crates/x/src/retype/".to_owned()];
+        for deleted in [false, true] {
+            let changed = if deleted { BTreeMap::new() } else { [(parent.to_owned(), None)].into_iter().collect() };
+            for gate in ["", "#[cfg(target_os = \"macos\")]\n"] {
+                let source = format!("{gate}#[path = \"./retype_tests.rs\"]\nmod tests;\n");
+                let base = [("crates/x/src/lib.rs", "mod retype;\n"), (parent, source.as_str())];
+                let read_base = |p: &str| base.iter().find(|(f, _)| *f == p).map(|(_, s)| (*s).to_owned());
+                let loaders = path_loads(&source, parent);
+                let below = unchanged_children(&files, &changed, &dirs, &loaders);
+                assert_eq!(below, files, "deleted={deleted}, gate={gate}");
+                let base_gates = module_gates_from(&below, &read_base, &loaders);
+                assert!(base_gates[child].sources.iter().any(|(p, _)| p == parent));
+                let head = module_gates(&below, &|_| None);
+                let head_ctx = Ctx { module_cfgs: head_cfgs(&below, &head, &base_gates, &|_| false), ..ctx() };
+                let base_ctx = Ctx { module_cfgs: base_gates.into_iter().map(|(p, g)| (p, g.preds)).collect(), ..ctx() };
+                let before = lint_file(child, test, &base_ctx);
+                let after = lint_file(child, test, &head_ctx);
+                let newly_off = after.iter().filter(|h| h.rule == Rule::NeverRun && off_since(&before, h)).count();
+                assert_eq!(newly_off, usize::from(gate.is_empty()), "deleted={deleted}, gate={gate}");
+            }
+        }
+        let inline = path_loads("mod inner { #[path = \"../inline_tests.rs\"] mod tests; }", parent);
+        assert_eq!(inline.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["crates/x/src/retype/inline_tests.rs"]);
+    }
+
+    /// Both unchanged targets of a chain of `#[path]` declarations are selected at the base.
+    #[test]
+    fn base_path_loaders_select_transitive_targets() {
+        let parent = "crates/x/src/retype.rs";
+        let child = "crates/x/src/retype_installed.rs";
+        let grandchild = "crates/x/src/retype_installed_tests.rs";
+        let base = [
+            (parent, "#[path = \"retype_installed.rs\"] mod installed;\n"),
+            (child, "#[path = \"retype_installed_tests.rs\"] mod tests;\n"),
+            (grandchild, "#[path = \"retype.rs\"] mod parent;\n"),
+        ];
+        let reads = RefCell::new(Vec::new());
+        let read_base = |p: &str| {
+            reads.borrow_mut().push(p.to_owned());
+            base.iter().find(|(f, _)| *f == p).map(|(_, s)| (*s).to_owned())
+        };
+        let loaders = base_path_loads(&[parent.to_owned()], &read_base);
+        let files = vec![child.to_owned(), grandchild.to_owned()];
+        let changed = [(parent.to_owned(), None)].into_iter().collect();
+        assert_eq!(unchanged_children(&files, &changed, &[], &loaders), files);
+        assert_eq!(*reads.borrow(), [parent, child, grandchild], "a cycle does not read a target again");
+    }
+
+    #[test]
+    fn dead_routes_do_not_enable_a_gated_live_route() {
+        let files = [
+            ("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\n#[path = \"a.rs\"]\nmod a;\n"),
+            ("crates/x/src/a.rs", "mod child;\n"),
+            ("crates/x/src/a/mod.rs", "mod child;\n"),
+        ];
+        let read = |p: &str| files.iter().find(|(f, _)| *f == p).map(|(_, s)| (*s).to_owned());
+        let path = "crates/x/src/a/child.rs";
+        let ctx = Ctx { module_cfgs: module_cfgs(&[path.to_owned()], &read), ..ctx() };
+        assert_eq!(hits_in(path, "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n", &ctx), [(2, "never-run")]);
+    }
+
+    #[test]
+    fn inline_routes_are_checked_alongside_file_parents() {
+        let path = "crates/x/src/a/child.rs";
+        for gate in ["", "#[cfg(target_os = \"macos\")]\n"] {
+            let root = format!("{gate}mod a {{ mod child; }}\n");
+            let files = [("crates/x/src/lib.rs", root.as_str()), ("crates/x/src/a.rs", "mod child;\n")];
+            let read = |p: &str| files.iter().find(|(f, _)| *f == p).map(|(_, s)| (*s).to_owned());
+            let gates = module_gates(&[path.to_owned()], &read);
+            assert!(!gates[path].dead, "{gate}");
+            let ctx = Ctx { module_cfgs: gates.into_iter().map(|(p, g)| (p, g.preds)).collect(), ..ctx() };
+            let hits = hits_in(path, "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n", &ctx);
+            assert_eq!(hits.iter().filter(|h| h.1 == "never-run").count(), usize::from(!gate.is_empty()), "{gate}");
+        }
+    }
+
+    #[test]
+    fn suffix_selected_source_reads_include_streams() {
+        for read in ["File::open(p)", "File :: open(p)", "reader.read_to_end(&mut bytes)", "reader.read_to_string(&mut text)", "fs::read(p)"] {
+            let src = format!(
+                "#[test]\nfn t() {{\n    let p = newest();\n    if p.ends_with(\".rs\") {{\n        let got = {read};\n        assert_eq!(check(got), 1);\n    }}\n}}\n"
+            );
+            assert_eq!(only("reads-source", &src), [(4, "reads-source")], "{read}");
+            assert_eq!(only("reads-source", &src.replace(".rs", ".svg")), [], "{read}");
+        }
+        let name = "#[test]\nfn t() {\n    let p = newest();\n    assert_eq!(p.ends_with(\".rs\"), wanted());\n}\n";
+        assert_eq!(only("reads-source", name), []);
+    }
+
+    #[test]
+    fn path_names_reuses_a_lazy_workspace_index() {
+        let files = vec!["src/lib.rs".to_owned(), "src/other.rs".to_owned()];
+        let reads = RefCell::new(Vec::new());
+        let read = |p: &str| {
+            reads.borrow_mut().push(p.to_owned());
+            Some("#[path = \"nested/child.rs\"] mod child;\n".to_owned())
+        };
+        let index = OnceCell::new();
+        assert!(reads.borrow().is_empty());
+        assert!(path_names(&index, &files, &read, "src/nested/child.rs"));
+        assert!(!path_names(&index, &files, &read, "src/child.rs"), "a different file with the same basename");
+        assert!(!path_names(&index, &files, &read, "src/missing.rs"));
+        assert!(!path_names(&index, &files, &read, "src/other.rs"));
+        assert_eq!(*reads.borrow(), files);
+        let own = OnceCell::new();
+        assert!(!path_names(&own, &["src/child.rs".to_owned()], &read, "src/child.rs"));
     }
 }
