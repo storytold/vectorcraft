@@ -2931,7 +2931,7 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
             let rs = match word {
                 b"ends_with" => literal == "\".rs\"",
                 // A path literal anywhere in the argument: `root.join("src/lib.rs")`, `concat!(…, "/x.rs")`.
-                b"read_to_string" => false,
+                b"read_to_string" => arg.contains(".rs\""),
                 _ => arg.trim_end_matches('#').ends_with(".rs\""),
             };
             if rs {
@@ -2946,8 +2946,35 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
 
 /// Names a `mirror` comparison may call on both sides: builders, conversions and accessors.
 const MIRROR_NEUTRAL: &[&str] = &[
-    "new", "from", "into", "default", "clone", "to_string", "to_owned", "to_vec", "iter", "into_iter", "collect", "unwrap", "expect", "len",
-    "get", "as_str", "as_ref", "as_slice", "format", "vec", "Some", "Ok", "Err", "Box", "String", "Vec", "map", "cloned", "copied",
+    "new",
+    "from",
+    "into",
+    "default",
+    "clone",
+    "to_string",
+    "to_owned",
+    "to_vec",
+    "iter",
+    "into_iter",
+    "collect",
+    "unwrap",
+    "expect",
+    "len",
+    "get",
+    "as_str",
+    "as_ref",
+    "as_slice",
+    "format",
+    "vec",
+    "Some",
+    "Ok",
+    "Err",
+    "Box",
+    "String",
+    "Vec",
+    "map",
+    "cloned",
+    "copied",
 ];
 
 /// The function a whitespace-free operand starts by calling, with its path: `f` in `f(x).g()`,
@@ -2994,8 +3021,8 @@ const FIXTURE_READS: &[&str] = &["len", "is_empty", "clone", "to_string", "to_ow
 
 /// Lowercase names that are types or keywords, not locals.
 const PLAIN_NAMES: &[&str] = &[
-    "true", "false", "as", "f32", "f64", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
-    "bool", "char", "str",
+    "true", "false", "as", "f32", "f64", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool", "char",
+    "str",
 ];
 
 fn screaming_or_camel(name: &str) -> bool {
@@ -3149,8 +3176,7 @@ struct Target {
 }
 
 /// The shared gate (Linux) and the FreeBSD workflow run every test.
-const CI_TARGETS: &[Target] =
-    &[Target { os: "linux", family: "unix", arch: "x86_64" }, Target { os: "freebsd", family: "unix", arch: "x86_64" }];
+const CI_TARGETS: &[Target] = &[Target { os: "linux", family: "unix", arch: "x86_64" }, Target { os: "freebsd", family: "unix", arch: "x86_64" }];
 
 /// The printing workflow also runs the app's tests and the UI crate's print tests on Windows.
 const WINDOWS_TARGET: Target = Target { os: "windows", family: "windows", arch: "x86_64" };
@@ -3310,7 +3336,17 @@ fn never_run(v: &View, ctx: &Ctx) -> Option<Hit> {
 
 /// What may follow a screen rect in an exact-pixel comparison: a corner, an edge or a size.
 const RECT_PARTS: &[&str] = &[
-    ".min", ".max", ".left_top()", ".right_bottom()", ".center()", ".size()", ".width()", ".height()", ".left()", ".right()", ".top()",
+    ".min",
+    ".max",
+    ".left_top()",
+    ".right_bottom()",
+    ".center()",
+    ".size()",
+    ".width()",
+    ".height()",
+    ".left()",
+    ".right()",
+    ".top()",
     ".bottom()",
 ];
 
@@ -4909,7 +4945,8 @@ mod tests {
         assert_eq!(only("mirror", oracle), [], "two functions of the same name in different paths");
         let ne = "#[test]\nfn t() {\n    assert_ne!(hash(a), hash(b));\n}\n";
         assert_eq!(only("mirror", ne), [], "two inputs that must differ");
-        let allowed = "#[test]\nfn t() {\n    // test-lint: allow mirror both spellings parse to one value\n    assert_eq!(parse(\"a\"), parse(\"A\"));\n}\n";
+        let allowed =
+            "#[test]\nfn t() {\n    // test-lint: allow mirror both spellings parse to one value\n    assert_eq!(parse(\"a\"), parse(\"A\"));\n}\n";
         assert_eq!(only("mirror", allowed), []);
     }
 
