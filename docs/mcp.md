@@ -12,11 +12,11 @@ It has two backends:
 
 | Mode | How | What works |
 |---|---|---|
-| **Remote** | `vectorcraft-cli mcp --connect 127.0.0.1:7979` (the app must run with `vectorcraft --control 7979`) | Everything. Tool calls are forwarded over the [control protocol](control-protocol.md), so you watch the app change live. |
+| **Remote** | `vectorcraft-cli mcp --connect 127.0.0.1:7979` with the [live-session setup](#connect-to-the-desktop-app) | Everything. Tool calls are forwarded over the [control protocol](control-protocol.md), so you watch the app change live. |
 | **Headless** | `vectorcraft-cli mcp --headless` | An in-process engine session with a CPU renderer. Everything except the UI-only tools (`inspect_ui` or `ui_inspect`, `type_text`, `answer_dialog`, `open_panel`, `screenshot {window:true}` or `ui_screenshot`). |
 
-With no flag, the server tries `127.0.0.1:7979` and falls back to headless. Logs go to stderr; stdout carries
-only protocol messages.
+With no flag, the server tries `127.0.0.1:7979` when it has a control token and falls back to headless if
+it cannot connect. Logs go to stderr; stdout carries only protocol messages.
 
 ### Command catalogue (headless vs remote)
 
@@ -40,9 +40,8 @@ cargo install --path apps/vectorcraft-cli --locked
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 vectorcraft-cli --help
 claude mcp add vectorcraft -- vectorcraft-cli mcp
-# or pin a mode:
+# or explicitly use headless mode:
 claude mcp add vectorcraft-headless -- vectorcraft-cli mcp --headless
-claude mcp add vectorcraft-app -- vectorcraft-cli mcp --connect 127.0.0.1:7979
 ```
 
 Cargo installs a binary, not a symlink into `target/`, so it survives `cargo clean`.
@@ -66,8 +65,6 @@ installed binary path, not a literal `~` or `$HOME` expression. Avoid symlinks i
 `target/release`: cleaning the build directory breaks them. A source build alone does
 not put the CLI on `PATH`.
 
-For a live session, start the app first: `cargo run --release -p vectorcraft -- --control 7979`.
-
 ### From an installed release
 
 The release packages ship `vectorcraft-cli` alongside the desktop app, so no build is needed:
@@ -85,24 +82,54 @@ claude mcp add vectorcraft -- "$env:LOCALAPPDATA\Programs\ArtCraft\VectorCraft\v
 claude mcp add vectorcraft -- vectorcraft-cli mcp
 ```
 
-For a live session, start the installed app with the control port before the MCP client starts the server:
+### Connect to the desktop app
+
+The app and the MCP server need the same control token. Choose an absolute path to a token file in an
+existing private directory. Start the app with that path before starting the MCP server. VectorCraft
+creates the token file if it is missing and reuses a valid token already in the file.
 
 ```sh
-# macOS: quit VectorCraft first, since `open -a` passes no arguments to an app that is already running
-open -a VectorCraft --args --control 7979
-# Windows (PowerShell), default install folder
-& "$env:LOCALAPPDATA\Programs\ArtCraft\VectorCraft\vectorcraft.exe" --control 7979
-# Linux (deb, rpm)
-vectorcraft --control 7979
+# Linux (deb, rpm). Use your private token-file path.
+vectorcraft --control 7979 --control-token-file "/absolute/path/to/control-7979.token"
+# macOS. Quit VectorCraft first so open -a starts it with these arguments.
+open -a VectorCraft --args --control 7979 --control-token-file "/absolute/path/to/control-7979.token"
+# From a source checkout
+cargo run --release -p vectorcraft -- --control 7979 --control-token-file "/absolute/path/to/control-7979.token"
 ```
 
+```powershell
+# Windows, default install folder. Use your private token-file path.
+& "$env:LOCALAPPDATA\Programs\ArtCraft\VectorCraft\vectorcraft.exe" --control 7979 --control-token-file "C:\path\to\control-7979.token"
+```
+
+In the MCP client, run `vectorcraft-cli mcp --connect 127.0.0.1:7979` and set
+`VECTORCRAFT_CONTROL_TOKEN_FILE` in the server process's environment to the same absolute path. For
+clients that use an `mcpServers` JSON configuration, the entry looks like this:
+
+```json
+{
+  "mcpServers": {
+    "vectorcraft": {
+      "command": "vectorcraft-cli",
+      "args": ["mcp", "--connect", "127.0.0.1:7979"],
+      "env": {"VECTORCRAFT_CONTROL_TOKEN_FILE": "/absolute/path/to/control-7979.token"}
+    }
+  }
+}
+```
+
+Use the installed CLI’s absolute path for `command` if it is absent from the client’s `PATH`. Keep
+the token file private. As an alternative to the file, set `VECTORCRAFT_CONTROL_TOKEN` to the app’s
+token in the server process. When using the token file, leave `VECTORCRAFT_CONTROL_TOKEN` unset in
+that process because the CLI reads it first.
+
 The Dock, Start menu and desktop launchers start the app without `--control`, so the app opens no control
-port unless `VECTORCRAFT_CONTROL_PORT` is set. `vectorcraft-cli mcp` with no flag tries `127.0.0.1:7979`
-once, when it starts: a server that started before the app stays headless until the MCP client restarts
-it. `open -a` and PowerShell's `&` return before the app opens the port, so wait until the VectorCraft
-window is open before you start the MCP client. With `--connect`, a server that finds no app stops and
-prints `vectorcraft-cli: cannot connect to 127.0.0.1:7979: ` followed by the system's connection error, for
-example `connection timed out`.
+port unless `VECTORCRAFT_CONTROL_PORT` is set. With a token and no mode flag, `vectorcraft-cli mcp` tries
+`127.0.0.1:7979` once at startup. A server that started before the app stays headless until the MCP client
+restarts it. `open -a` and PowerShell's `&` return before the app opens the port, so wait until the VectorCraft
+window is open before you start the MCP client. With `--connect`, `no control token` means the server
+process has no token configured or read an empty token file. If the CLI reports that it cannot read the file,
+check the path and its permissions. Restart the MCP server after changing the client’s configuration.
 
 ## Confining file access
 
