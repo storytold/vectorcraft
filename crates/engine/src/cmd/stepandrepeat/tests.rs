@@ -61,6 +61,158 @@ fn creates_the_grid_in_one_undo_step_and_undoes_cleanly() {
 }
 
 #[test]
+fn a_single_unchanged_cell_keeps_undo_and_redo() {
+    for fill in [false, true] {
+        let (mut s, id) = setup();
+        let copies = s.execute(CMD, &json!({"columns": 2})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let steps = undo_steps(&s);
+        let redo = s.doc().unwrap().history.redo.len();
+        assert!(redo > 0);
+        let r = s.execute(CMD, &json!({"fill": fill, "sheet": {"x": 0, "y": 0, "width": 50, "height": 30}})).unwrap();
+        assert_eq!(r, json!({"ids": [id], "rows": 1, "columns": 1, "count": 1}));
+        assert_eq!(bounds(&s, id), (0.0, 0.0, 50.0, 30.0));
+        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(s.doc().unwrap().history.redo.len(), redo);
+        s.execute("edit.redo", &json!({})).unwrap();
+        let copy = copies["ids"][1].as_u64().unwrap();
+        assert_eq!(bounds(&s, copy), (50.0, 0.0, 100.0, 30.0));
+    }
+}
+
+#[test]
+fn a_single_unchanged_cell_clears_the_layer_target_in_one_undo_step() {
+    for fill in [false, true] {
+        let (mut s, id) = setup();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        s.execute("layer.target", &json!({"id": layer.0})).unwrap();
+        let before = s.doc().unwrap().selection.clone();
+        assert_eq!(before.objects, [NodeId(id)]);
+        assert_eq!(before.target, Some(layer));
+        let steps = undo_steps(&s);
+        let sheet = json!({"x": 0, "y": 0, "width": 50, "height": 30});
+        let r = s.execute(CMD, &json!({"fill": fill, "sheet": sheet})).unwrap();
+        assert_eq!(r, json!({"ids": [id], "rows": 1, "columns": 1, "count": 1}));
+        let mut expected = before.clone();
+        expected.set([NodeId(id)]);
+        assert_eq!(s.doc().unwrap().selection, expected);
+        assert_eq!(bounds(&s, id), (0.0, 0.0, 50.0, 30.0));
+        assert_eq!(undo_steps(&s), steps + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection, before);
+        assert_eq!(undo_steps(&s), steps);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection, expected);
+        assert_eq!(undo_steps(&s), steps + 1);
+    }
+}
+
+#[test]
+fn a_single_unchanged_cell_records_the_resolved_patterns_setting() {
+    for fill in [false, true] {
+        for patterns in [false, true] {
+            let (mut s, id) = setup();
+            s.execute("object.pattern.make", &json!({"name": "Dots", "width": 50, "height": 30})).unwrap();
+            s.execute("object.pattern.done", &json!({})).unwrap();
+            s.execute("paint.setFill", &json!({"ids": [id], "swatch": "Dots"})).unwrap();
+            s.execute("select.set", &json!({"ids": [id]})).unwrap();
+            s.prefs.transform_pattern_tiles = patterns;
+            let sheet = json!({"x": 0, "y": 0, "width": 50, "height": 30});
+            for explicit in [false, true] {
+                let mut params = json!({"fill": fill, "sheet": sheet});
+                let expected = if explicit { !patterns } else { patterns };
+                if explicit {
+                    params["patterns"] = json!(expected);
+                }
+                let start = s.journal.len();
+                let steps = undo_steps(&s);
+                let r = s.execute(CMD, &params).unwrap();
+                assert_eq!(r, json!({"ids": [id], "rows": 1, "columns": 1, "count": 1}));
+                params["patterns"] = json!(expected);
+                assert_eq!(s.journal_for_action(start), [(CMD.to_string(), params)]);
+                assert_eq!(undo_steps(&s), steps);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_single_unchanged_cell_selects_the_compound_in_one_undo_step() {
+    for fill in [false, true] {
+        let (mut s, member) = setup();
+        let inner_params = json!({"x": 10, "y": 5, "width": 20, "height": 10});
+        let inner = s.execute("shape.rectangle", &inner_params).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [member, inner]})).unwrap();
+        let compound = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let before = bounds(&s, compound);
+        s.execute(CMD, &json!({"columns": 2})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.select(|_, sel| sel.set([NodeId(member)])).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(member)]);
+        let steps = undo_steps(&s);
+        let redo = s.doc().unwrap().history.redo.len();
+        assert!(redo > 0);
+        let sheet = json!({"x": 0, "y": 0, "width": 50, "height": 30});
+        let r = s.execute(CMD, &json!({"fill": fill, "sheet": sheet})).unwrap();
+        assert_eq!(r, json!({"ids": [compound], "rows": 1, "columns": 1, "count": 1}));
+        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(compound)]);
+        assert_eq!(bounds(&s, compound), before);
+        assert_eq!(undo_steps(&s), steps + 1);
+        assert!(s.doc().unwrap().history.redo.is_empty());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(member)]);
+        assert_eq!(bounds(&s, compound), before);
+        assert_eq!(undo_steps(&s), steps);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(compound)]);
+        assert_eq!(bounds(&s, compound), before);
+        assert_eq!(undo_steps(&s), steps + 1);
+    }
+}
+
+#[test]
+fn a_single_unchanged_cell_selects_the_whole_path_in_one_undo_step() {
+    for fill in [false, true] {
+        let (mut s, id) = setup();
+        let id = NodeId(id);
+        s.select(|_, sel| {
+            sel.set([id]);
+            sel.anchors.insert(id, [(0, 0), (0, 1)].into_iter().collect());
+        })
+        .unwrap();
+        let before = s.doc().unwrap().selection.clone();
+        let steps = undo_steps(&s);
+        let sheet = json!({"x": 0, "y": 0, "width": 50, "height": 30});
+        let r = s.execute(CMD, &json!({"fill": fill, "sheet": sheet})).unwrap();
+        assert_eq!(r, json!({"ids": [id.0], "rows": 1, "columns": 1, "count": 1}));
+        assert_eq!(s.doc().unwrap().selection.objects, [id]);
+        assert!(s.doc().unwrap().selection.anchors.is_empty());
+        assert!(s.doc().unwrap().selection.segments.is_empty());
+        assert_eq!(bounds(&s, id.0), (0.0, 0.0, 50.0, 30.0));
+        assert_eq!(undo_steps(&s), steps + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection, before);
+        assert_eq!(undo_steps(&s), steps);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects, [id]);
+        assert!(s.doc().unwrap().selection.anchors.is_empty());
+        assert_eq!(undo_steps(&s), steps + 1);
+    }
+}
+
+#[test]
+fn a_single_moved_cell_records_an_undo_step() {
+    let (mut s, id) = setup();
+    let steps = undo_steps(&s);
+    let r = s.execute(CMD, &json!({"fill": true, "sheet": {"x": 5, "y": 5, "width": 50, "height": 30}})).unwrap();
+    assert_eq!(r, json!({"ids": [id], "rows": 1, "columns": 1, "count": 1}));
+    assert_eq!(bounds(&s, id), (5.0, 5.0, 55.0, 35.0));
+    assert_eq!(undo_steps(&s), steps + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(bounds(&s, id), (0.0, 0.0, 50.0, 30.0));
+}
+
+#[test]
 fn fill_sheet_with_margin_moves_the_first_copy_to_the_corner() {
     let (mut s, _) = setup();
     let r = s.execute(CMD, &json!({"fill": true, "gap": 3, "margin": 0})).unwrap();
@@ -260,9 +412,13 @@ fn turned_pixel_aligned_cells_stay_on_the_sheet() {
     s.execute("object.setPixelAligned", &json!({"ids": [art], "on": true})).unwrap();
     s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
     let sheet = json!({"x": 0, "y": 0, "width": 101, "height": 30.75});
+    let steps = undo_steps(&s);
     let r = s.execute(CMD, &json!({"fill": true, "rotate": "columns", "cutId": cut, "sheet": sheet})).unwrap();
     assert_eq!(r["columns"], json!(1));
     assert_eq!(r["count"], json!(1));
+    assert_eq!(undo_steps(&s), steps + 1);
+    let group = NodeId(r["ids"][0].as_u64().unwrap());
+    assert!(matches!(s.doc().unwrap().doc.node(group).unwrap().kind, vectorcraft_doc::NodeKind::Group { .. }));
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
     let sheet = json!({"x": 0, "y": 0, "width": 102, "height": 31.75});
@@ -338,16 +494,57 @@ fn fill_counts_only_the_pixel_aligned_copies_that_stay_on_the_sheet() {
     // The 1 pt stroke puts the snapped rectangle at (0.5, 0.5), 50 by 30.
     s.execute("object.setPixelAligned", &json!({"ids": [id], "on": true})).unwrap();
     assert_eq!(bounds(&s, id), (0.5, 0.5, 50.5, 30.5));
+    let steps = undo_steps(&s);
     let r = s.execute(CMD, &json!({"fill": true, "gapX": 0.6, "sheet": {"x": 0.5, "y": 0.5, "width": 100.6, "height": 30}})).unwrap();
     assert_eq!(r["columns"], json!(1));
-    s.execute("edit.undo", &json!({})).unwrap();
-    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    assert_eq!(undo_steps(&s), steps);
+    let (mut s, id) = setup();
+    s.execute("object.setPixelAligned", &json!({"ids": [id], "on": true})).unwrap();
     let r = s.execute(CMD, &json!({"fill": true, "gapX": 0.6, "sheet": {"x": 0.5, "y": 0.5, "width": 101, "height": 30}})).unwrap();
     assert_eq!(r["columns"], json!(2));
     let d = &s.doc().unwrap().doc;
     for id in r["ids"].as_array().unwrap() {
         let b = d.node(NodeId(id.as_u64().unwrap())).unwrap().geometric_bounds().unwrap();
         assert!(b.x1 <= 101.5 + 1e-9, "a copy runs past the sheet: {b:?}");
+    }
+}
+
+#[test]
+fn fill_rounds_pixel_aligned_origins_inside_the_sheet_near_whole_points() {
+    for (dx, dy) in [(0.0000005, 0.0), (0.0, 0.0000005), (-0.9999995, -0.9999995)] {
+        let (mut s, id) = setup();
+        s.execute("object.setPixelAligned", &json!({"ids": [id], "on": true})).unwrap();
+        let (x, y, _, _) = bounds(&s, id);
+        let (sx, sy) = (x + dx, y + dy);
+        let steps = undo_steps(&s);
+        let tight = json!({"x": sx, "y": sy, "width": 50, "height": 30});
+        assert!(s.execute(CMD, &json!({"fill": true, "sheet": tight})).is_err());
+        assert_eq!(undo_steps(&s), steps);
+        let sheet = json!({"x": sx, "y": sy, "width": 51, "height": 31});
+        let r = s.execute(CMD, &json!({"fill": true, "sheet": sheet})).unwrap();
+        assert_eq!(r, json!({"ids": [id], "rows": 1, "columns": 1, "count": 1}));
+        let (x0, y0, x1, y1) = bounds(&s, id);
+        assert!(x0 >= sx && y0 >= sy && x1 <= sx + 51.0 && y1 <= sy + 31.0);
+    }
+}
+
+#[test]
+fn fill_accepts_exact_fit_when_the_origin_subtraction_has_roundoff() {
+    for (x, y, sx, sy) in [(1.2, 0.0, 2.2, 0.0), (0.0, 1.2, 0.0, 2.2), (1.2, 1.2, 2.2, 2.2)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 210, "height": 297})).unwrap();
+        let cut_params = json!({"x": x, "y": y, "width": 50, "height": 30});
+        let cut = s.execute("shape.rectangle", &cut_params).unwrap()["id"].as_u64().unwrap();
+        let art_params = json!({"x": 10, "y": 5, "width": 20, "height": 20});
+        let art = s.execute("shape.rectangle", &art_params).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.setPixelAligned", &json!({"ids": [art], "on": true})).unwrap();
+        s.execute("select.set", &json!({"ids": [cut, art]})).unwrap();
+        let sheet = json!({"x": sx, "y": sy, "width": 50, "height": 30});
+        let r = s.execute(CMD, &json!({"fill": true, "cutId": cut, "sheet": sheet})).unwrap();
+        assert_eq!((r["rows"].clone(), r["columns"].clone(), r["count"].clone()), (json!(1), json!(1), json!(1)));
+        let (x0, y0, x1, y1) = bounds(&s, cut);
+        assert!((x0 - sx).abs() < EPS && (y0 - sy).abs() < EPS);
+        assert!((x1 - (sx + 50.0)).abs() < EPS && (y1 - (sy + 30.0)).abs() < EPS);
     }
 }
 

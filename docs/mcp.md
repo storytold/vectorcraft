@@ -9345,6 +9345,7 @@ Turn clearance increases only the horizontal pitch for `rotate: "columns"` or th
 With `fill`, turned cells must fit on both axes including their turn offset. If no turned column or row fits, the grid
 has one unturned column or row. The copies then stay on the pixel grid and the objects in each copy keep
 their places against each other. The grid is one undo step, at most 10,000 cells, and the copies are selected.
+A single cell that neither moves nor groups the artwork and leaves the selection unchanged adds no undo step.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.stepAndRepeat","params":{"fill":true,"gap":3,"margin":9,"rotate":"columns"}}}
