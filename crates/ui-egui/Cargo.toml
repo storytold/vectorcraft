@@ -107,6 +107,9 @@ vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 wat = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+toml = "1"
+
 [build-dependencies]
 serde_json = { workspace = true }
 toml = "1"
