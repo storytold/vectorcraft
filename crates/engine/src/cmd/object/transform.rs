@@ -66,10 +66,15 @@ pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
 /// param, else General › Transform Pattern Tiles)? Noted in the journal when they or the art of
 /// their linked opacity masks use a pattern, so a replay moves their tiles alike whatever the preference is then.
 pub(crate) fn transform_patterns(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<bool> {
+    let paths = s.doc()?.doc.index_paths(ids.iter().copied());
+    transform_patterns_at(s, p, ids, &paths)
+}
+
+/// [`transform_patterns`] with `paths`, the places of `ids` in the document's tree, found already.
+fn transform_patterns_at(s: &mut Session, p: &Value, ids: &[NodeId], paths: &std::collections::HashMap<NodeId, Vec<usize>>) -> Result<bool> {
     let on = bool_or(p, "patterns", s.prefs.transform_pattern_tiles);
     let d = &s.doc()?.doc;
     let mut uses = false;
-    let paths = d.index_paths(ids.iter().copied());
     for n in ids.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)) {
         uses |= uses_pattern_with_masks(n);
     }
@@ -152,7 +157,9 @@ fn apply_transform_moving_guides(
     let areas = bool_or(p, "typeAreas", false);
     let objects = transforms_objects(p);
     let mut sc = if Scaling::factor(xf).is_some() { scaling(s, p) } else { Scaling::default() };
-    sc.patterns = transform_patterns(s, p, &ids)?;
+    // The places of `ids`, found in one walk for Transform Patterns and for the edit below.
+    let paths = s.doc()?.doc.index_paths(ids.iter().copied());
+    sc.patterns = transform_patterns_at(s, p, &ids, &paths)?;
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let delta = guides.unwrap_or(Vec2::new(c[4], c[5]));
@@ -174,8 +181,6 @@ fn apply_transform_moving_guides(
     // An edit normally preserves the tree positions already found here. Settling an active
     // typing session can change the document before the edit closure runs, so look up again then.
     let reindex = copy || (!s.previewing && crate::cmd::typing_in_progress(s));
-    let d = &s.doc()?.doc;
-    let paths = d.index_paths(ids.iter().copied());
     let none = paths.is_empty() && !has_guides;
     // A move of direct-selected anchors may re-map the handles beside them (`interpolate`).
     let mut interpolate = None;
@@ -195,7 +200,7 @@ fn apply_transform_moving_guides(
         // A move of whole objects, not of copies (which `reindex` covers): the document before it,
         // and the moved objects as the transform left them, for [`moved_by`] to check after the edit.
         let from = (objects && !areas && !reindex && c[..4] == [1.0, 0.0, 0.0, 1.0]).then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
-        let mut held: Vec<(NodeId, Arc<Node>)> = vec![];
+        let mut held: Vec<(Vec<usize>, Arc<Node>)> = vec![];
         let targets = s.edit(label, |d, sel| {
             let mut targets = match &kept {
                 // The document becomes the snapshot with the kept copies, untransformed, and the
@@ -235,11 +240,12 @@ fn apply_transform_moving_guides(
             }
             // Holding them makes any later change to them copy them first, which `moved_by` sees.
             if from.is_some() {
-                held = targets.iter().filter_map(|id| Some((*id, node_arc(d, paths.get(id)?)?))).collect();
+                held = targets.iter().filter_map(|id| paths.get(id)).filter_map(|p| Some((p.clone(), node_arc(d, p)?))).collect();
             }
             if objects {
-                for id in &targets {
-                    super::pixelgrid::keep_compound_aligned(d, *id, sc);
+                // The transforms above leave every object at its place, so `paths` still holds them.
+                for p in targets.iter().filter_map(|id| paths.get(id)) {
+                    super::pixelgrid::keep_compound_aligned_at(d, p, sc);
                 }
                 // Moving all of the tile art moves the tile as far.
                 if let Some(before) = tile_art {
@@ -288,20 +294,22 @@ fn node_arc(d: &Document, path: &[usize]) -> Option<Arc<Node>> {
 }
 
 /// The [`crate::Moved`] of a move by `by` that took `from` to the document of `st`, given the moved
-/// objects as the transform left them (`held`). `None` unless every moved object is still that
-/// node, none is a member of a blend (whose spine follows its members), and every object the
-/// selection shows, the key object and the key anchor's object included, is a moved object or
-/// inside one. A pass after the transform that changes a moved object, such as the one that snaps
-/// moved pixel-aligned objects to the pixel grid again ([`super::pixelgrid::refresh`]), copies it
-/// first, so it is no longer that node.
-fn moved_by(from: &Arc<Document>, st: &crate::DocState, held: &[(NodeId, Arc<Node>)], by: Vec2) -> Option<crate::Moved> {
+/// objects as the transform left them (`held`, each with its index path). `None` unless every moved
+/// object is still that node at its path, none is a member of a blend (whose spine follows its
+/// members), and every object the selection shows, the key object and the key anchor's object
+/// included, is a moved object or inside one. A pass after the transform that changes a moved
+/// object, such as the one that snaps moved pixel-aligned objects to the pixel grid again
+/// ([`super::pixelgrid::refresh`]), copies it first, so it is no longer that node. The checks read
+/// the nodes at their paths and look nothing up by id.
+fn moved_by(from: &Arc<Document>, st: &crate::DocState, held: &[(Vec<usize>, Arc<Node>)], by: Vec2) -> Option<crate::Moved> {
     let d = &st.doc;
-    let unchanged = |(id, n): &(NodeId, Arc<Node>)| d.node(*id).is_some_and(|now| std::ptr::eq(now, Arc::as_ptr(n)));
+    let unchanged = |(p, n): &(Vec<usize>, Arc<Node>)| d.node_at(p).is_some_and(|now| std::ptr::eq(now, Arc::as_ptr(n)));
     if held.is_empty() || !held.iter().all(unchanged) {
         return None;
     }
-    let in_blend = |id: NodeId| d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Blend { .. }));
-    if held.iter().any(|(id, _)| in_blend(*id)) {
+    // The node at each path is the moved object, so its parent is the node one level up.
+    let in_blend = |p: &[usize]| p.split_last().and_then(|(_, up)| d.node_at(up)).is_some_and(|parent| matches!(parent.kind, NodeKind::Blend { .. }));
+    if held.iter().any(|(p, _)| in_blend(p)) {
         return None;
     }
     let mut moved = std::collections::HashSet::new();
@@ -430,11 +438,16 @@ pub(crate) fn along_constrain_angle(dx: f64, dy: f64, deg: f64) -> (f64, f64) {
     (v.x, v.y)
 }
 
+pub(crate) use vectorcraft_tools::nudge_step;
+
+/// `object.nudge`, the arrow keys: the selected anchors, else the selected objects (and the guides
+/// that move with them), else the selected ruler guides move by [`nudge_step`] in the arrow's
+/// direction, in one undo step.
 pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["dx", "dy"], "object.nudge")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.nudge")?;
-    check_switches(p, &["big", "interpolate"], "object.nudge")?;
-    let k = s.prefs.keyboard_increment * if bool_or(p, "big", false) { 10.0 } else { 1.0 };
+    check_switches(p, &["big", "fine", "interpolate"], "object.nudge")?;
+    let k = nudge_step(s.prefs.keyboard_increment, bool_or(p, "big", false), bool_or(p, "fine", false));
     let (dx, dy) = (f64_or(p, "dx", 0.0) * k, f64_or(p, "dy", 0.0) * k);
     // Guides keep to the page's axes; art and anchors move along the constrain angle's.
     let (gx, gy) = (dx, dy);
