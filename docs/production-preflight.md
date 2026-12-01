@@ -13,10 +13,11 @@ The panel checks:
 - **Image Resolution:** effective resolution along both pixel axes at the image's placed size.
   Print includes the job's page transform, so enlarging the print can lower effective resolution.
 
-Click a finding to select and zoom to the affected artwork. A font finding can select several
-objects. A finding inside a symbol, pattern, brush or opacity mask locates its first visible
-canvas owner. If some artwork cannot be selected, the status bar reports it; any selectable
-objects are still located without unlocking artwork or artboards. **Find Font…**, **Relink…** and
+Click a finding to select and zoom to the affected artwork. Right-click a finding or press
+Shift+F10 on its focused row for **Select and Zoom** and any available repair action.
+A font finding can select several objects. A finding inside a symbol, pattern, brush or opacity
+mask locates its first visible canvas owner. If some artwork cannot be selected, the status bar
+reports it and the panel still locates any selectable objects. **Find Font…**, **Relink…** and
 **Update Link** open the existing repair workflows;
 they do not apply an automatic font substitution or change artwork just by checking it.
 
