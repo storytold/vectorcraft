@@ -130,6 +130,66 @@ fn one_clip_group_has_edit_clipping_path_and_edit_contents_at_the_top() {
     assert_eq!(selected(&panel), std::slice::from_ref(&mask), "Edit Clipping Path selects the clipping path");
 }
 
+/// Selecting a second object, and going back to one, draws the panel in one pass: the sections are measured for the
+/// new selection before they are placed, so the frame is not discarded and drawn again. The frame after each change
+/// and a frame with no change take one pass too.
+#[test]
+fn a_selection_change_draws_the_panel_in_one_pass() {
+    let mut app = new_app();
+    let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 120.0, 20.0, 60.0, 30.0));
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let passes = |panel: &mut Panel| {
+        let before = panel.ctx().cumulative_pass_nr();
+        panel.frame();
+        panel.ctx().cumulative_pass_nr() - before
+    };
+    panel.frame();
+    assert_eq!(passes(&mut panel), 1, "a settled frame");
+    for round in 0..2 {
+        for (what, ids) in [("select two", json!([a, b])), ("select one", json!([b])), ("select the other", json!([a]))] {
+            panel.app().run("select.set", json!({ "ids": ids })).unwrap();
+            assert_eq!(passes(&mut panel), 1, "{what}, round {round}");
+            assert_eq!(passes(&mut panel), 1, "the frame after {what}, round {round}");
+        }
+    }
+}
+
+/// The same selection changes in the whole window, with the Properties panel docked: each frame takes one pass, so
+/// the canvas and the other panels are drawn once.
+#[test]
+fn a_selection_change_draws_the_window_in_one_pass() {
+    let mut app = new_app();
+    let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 120.0, 20.0, 60.0, 30.0));
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("window.panel", json!({"panel": "properties"})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let mut time = 0.0;
+    let mut passes = |app: &mut VectorcraftApp| {
+        time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+            focused: true,
+            ..Default::default()
+        };
+        let before = ctx.cumulative_pass_nr();
+        let _ = crate::testing::app_frame(app, &ctx, raw);
+        ctx.cumulative_pass_nr() - before
+    };
+    for _ in 0..4 {
+        passes(&mut app);
+    }
+    assert_eq!(passes(&mut app), 1, "a settled frame");
+    for round in 0..2 {
+        for (what, ids) in [("select two", json!([a, b])), ("select one", json!([b])), ("select the other", json!([a]))] {
+            app.run("select.set", json!({ "ids": ids })).unwrap();
+            assert_eq!(passes(&mut app), 1, "{what}, round {round}");
+            assert_eq!(passes(&mut app), 1, "the frame after {what}, round {round}");
+        }
+    }
+}
+
 /// Start Global Edit in Quick Actions starts it on the one selected path, the button then reads
 /// Stop Global Edit, and Escape stops it. Selected type has no Start Global Edit button.
 #[test]
@@ -1084,10 +1144,17 @@ fn quick_actions_follow_the_selection() {
     }
 }
 
-/// The panel lists the Quick Actions once per change of what they depend on, not in every frame.
+/// The panel lists the Quick Actions once per change of what they depend on, not in every frame. It runs in a process
+/// of its own ([`crate::testing::in_own_process`]): what they depend on holds the menus' key, with the installed
+/// plug-ins' revision and the fonts' generation, which are the whole process's.
 #[test]
 fn quick_actions_are_listed_again_only_after_a_change() {
+    if !crate::testing::in_own_process("panels::properties::tests::quick_actions_are_listed_again_only_after_a_change") {
+        return;
+    }
     let mut app = new_app();
+    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends: wait for it.
+    vectorcraft_text::FontDb::global().family_list();
     rect(&mut app, 10.0, 10.0, 40.0, 40.0);
     rect(&mut app, 80.0, 10.0, 40.0, 40.0);
     let ctx = crate::testing::ui_context();
@@ -1536,6 +1603,19 @@ fn a_symbol_instance_turns_about_its_registration_point() {
     let bx = app.selection_box().unwrap();
     assert!((bx.angle - 45.0).abs() < 1e-6, "turned to {}", bx.angle);
     assert!(near(bx.reference_point(8), vectorcraft_geom::Point::new(200.0, 160.0)), "the registration point moved to {:?}", bx.reference_point(8));
+}
+
+/// With nothing selected the panel's heading is No Selection and "Document" appears once, as the
+/// Document section's title, not also as the heading above it.
+#[test]
+fn nothing_selected_shows_document_once() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    assert!(panel.shows("No Selection"));
+    let documents = panel.texts().iter().filter(|(text, _)| text == "Document").count();
+    assert_eq!(documents, 1, "\"Document\" is shown once");
 }
 
 /// Ruler guides selected on their own (a click on one) show a Guides heading and a Transform

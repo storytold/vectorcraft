@@ -173,6 +173,79 @@ fn ppi_overprint_preview_and_bad_params() {
     }
 }
 
+/// Artboard counts, columns and rows are whole numbers in range: a fraction or a count outside
+/// 1 to 1000 is an error, not rounded or clamped to one.
+#[test]
+fn counts_that_are_not_whole_or_out_of_range_are_errors() {
+    for p in [
+        json!({"artboards": 2.4}),
+        json!({"artboards": 0}),
+        json!({"artboards": -0.5}),
+        json!({"artboards": 1001}),
+        json!({"artboardLayout": {"columns": 2.4}}),
+        json!({"artboardLayout": {"columns": 1001}}),
+        json!({"artboardLayout": {"layout": "gridByColumn", "rows": 2.4}}),
+        json!({"artboardLayout": {"layout": "gridByColumn", "rows": 0.6}}),
+        json!({"artboardLayout": {"layout": "gridByColumn", "rows": 1000.4}}),
+    ] {
+        let mut s = Session::new();
+        assert!(s.execute("file.new", &p).is_err(), "{p}");
+        assert!(s.active().is_none(), "{p}: no document on an error");
+    }
+    let s = new_doc(json!({"artboards": 6.0, "artboardLayout": {"layout": "gridByColumn", "rows": 2.0}}));
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 6, "a whole number written 6.0 is a count");
+}
+
+#[test]
+fn replaying_a_journal_rounds_an_older_artboard_count() {
+    let mut recorded = new_doc(json!({"artboards": 2}));
+    recorded.journal.last_mut().unwrap().1["artboards"] = json!(2.4);
+    let mut s = Session::new();
+    for (id, p) in &recorded.journal {
+        s.replay(id, p).unwrap();
+    }
+    assert_eq!(boards(&s), boards(&recorded));
+    assert_eq!(boards(&s).len(), 2);
+    assert!(s.execute("file.new", &json!({"artboards": 2.4})).is_err());
+}
+
+#[test]
+fn replayed_counts_keep_their_rounding_and_range_rules() {
+    for (key, value, expected) in [
+        ("artboards", 0.0, 1),
+        ("artboards", 1001.0, 1000),
+        ("columns", 2.4, 2),
+        ("columns", 1001.0, 1000),
+        ("rows", 2.4, 2),
+        ("rows", 0.6, 1),
+        ("rows", 1000.4, 1000),
+    ] {
+        let mut p = json!({"width": 10, "height": 10, "artboards": 4,
+            "artboardLayout": {"layout": "gridByColumn", "spacing": 0}});
+        if key == "artboards" {
+            p[key] = json!(value);
+        } else {
+            p["artboardLayout"][key] = json!(value);
+        }
+        let mut s = Session::new();
+        s.replay("file.new", &p).unwrap();
+        assert!(s.execute("file.new", &p).is_err(), "{p}");
+        if key == "artboards" {
+            p[key] = json!(expected);
+        } else {
+            p["artboardLayout"][key] = json!(expected);
+        }
+        assert_eq!(boards(&s), boards(&new_doc(p)));
+    }
+    for layout in [json!({"columns": 0.6}), json!({"rows": 0.4}), json!({"rows": 1000.6})] {
+        let mut p = json!({"artboardLayout": layout});
+        p["artboardLayout"]["layout"] = json!("gridByColumn");
+        let mut s = Session::new();
+        assert!(s.replay("file.new", &p).is_err(), "{p}");
+        assert!(s.active().is_none(), "{p}");
+    }
+}
+
 #[test]
 fn categories_list_generated_presets_with_neutral_names() {
     let mut s = Session::new();
@@ -631,13 +704,14 @@ fn rearrange_refuses_bad_indices_and_at() {
     assert_eq!((r["indices"].clone(), boards(&s)[2]), (json!([2]), Rect::new(0.0, 500.0, 100.0, 550.0)));
 }
 
-/// A session whose New Document profiles are in a fresh folder for test `name` (not made yet).
-fn with_profiles(name: &str) -> (Session, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("vc-newdoc-profiles-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+/// A session whose New Document profiles are in a fresh folder for test `name` (not made yet),
+/// inside the returned temporary folder, which is removed when dropped, also when the test fails.
+fn with_profiles(name: &str) -> (Session, std::path::PathBuf, vectorcraft_testkit::TempDir) {
+    let root = vectorcraft_testkit::TempDir::new(&format!("newdoc-profiles-{name}"));
+    let dir = root.join(format!("vc-newdoc-profiles-{name}"));
     let mut s = Session::new();
     s.attach_new_doc_profiles(dir.clone());
-    (s, dir)
+    (s, dir, root)
 }
 
 fn swatch_names(s: &Session) -> Vec<String> {
@@ -705,7 +779,7 @@ fn edit_print_profile(s: &mut Session, dir: &std::path::Path) {
 
 #[test]
 fn an_edited_profile_starts_the_documents_of_its_category() {
-    let (mut s, dir) = with_profiles("edited");
+    let (mut s, dir, _root) = with_profiles("edited");
     let listed = s.execute("file.newProfiles", &json!({})).unwrap();
     let names: Vec<&str> = listed["profiles"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["Mobile", "Web", "Print", "Film & Video", "Art & Illustration", "Branding", "Social"]);
@@ -733,7 +807,6 @@ fn an_edited_profile_starts_the_documents_of_its_category() {
     s.execute("file.new", &json!({"preset": "A4", "colorMode": "rgb"})).unwrap();
     let red = s.doc().unwrap().doc.swatches.iter().find(|w| w.name == "Brand Red").cloned().expect("converted, not dropped");
     assert!(matches!(red.paint, vectorcraft_color::Paint::Solid { color: vectorcraft_color::Color::Rgb { .. }, .. }), "{:?}", red.paint);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The fill, stroke and weight of `id` in the active document.
@@ -745,7 +818,7 @@ fn look(s: &Session, id: u64) -> (vectorcraft_color::Paint, vectorcraft_color::P
 #[test]
 fn a_redefined_default_graphic_style_in_a_profile_is_the_default_fill_and_stroke() {
     use vectorcraft_color::Paint;
-    let (mut s, dir) = with_profiles("default-style");
+    let (mut s, _, _root) = with_profiles("default-style");
     // The Print profile's Default Graphic Style becomes no fill and a 0.25 pt red stroke.
     s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
@@ -796,12 +869,11 @@ fn a_redefined_default_graphic_style_in_a_profile_is_the_default_fill_and_stroke
     assert_eq!(s.paint.fill, green);
     s.execute("paint.default", &json!({})).unwrap();
     assert_eq!(s.paint, vectorcraft_tools::PaintDefaults::default());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn the_profile_follows_the_preset_access_and_reset() {
-    let (mut s, dir) = with_profiles("choice");
+    let (mut s, dir, _root) = with_profiles("choice");
     edit_print_profile(&mut s, &dir);
     // A request that may not read the folder gets the defaults, and the reason; edit is refused
     // before anything is written.
@@ -841,7 +913,6 @@ fn the_profile_follows_the_preset_access_and_reset() {
     assert_eq!(s.execute("file.newProfiles.reset", &json!({"name": "Print"})).unwrap(), json!({"name": "Print", "reset": false}));
     let r = s.execute("file.new", &json!({"preset": "A4"})).unwrap();
     assert!(r.get("profile").is_none() && !swatch_names(&s).contains(&"Brand Red".to_string()), "{r}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The first run's style of text object `id`.
@@ -853,7 +924,7 @@ fn first_run(s: &Session, id: &Value) -> vectorcraft_doc::CharStyle {
 
 #[test]
 fn a_profiles_normal_character_style_is_the_default_font() {
-    let (mut s, dir) = with_profiles("default-font");
+    let (mut s, _, _root) = with_profiles("default-font");
     // The Print profile's [Normal Character Style] becomes Source Serif 4 Regular at 9 pt.
     s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
     let attrs = json!({"font_family": "Source Serif 4", "font_style": "Regular", "size": 9, "charAlign": "emBoxBottom"});
@@ -891,13 +962,12 @@ fn a_profiles_normal_character_style_is_the_default_font() {
     let st = first_run(&s, &made["id"]);
     let default = vectorcraft_doc::CharStyle::default();
     assert_eq!((st.font_family, st.size), (default.font_family, default.size));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn an_open_document_takes_another_profiles_default_fill_stroke_and_font() {
     use vectorcraft_color::Paint;
-    let (mut s, dir) = with_profiles("apply-defaults");
+    let (mut s, _, _root) = with_profiles("apply-defaults");
     const GLOW: &str = r#"<filter id="Glow7653"><feOffset dx="3" dy="3"/></filter>"#;
     // The CMYK Print profile: no fill and a 0.25 pt stroke of the global swatch Laser Red, with
     // the SVG filter Glow7653, and red type in Source Serif 4 at 9 pt.
@@ -987,7 +1057,6 @@ fn an_open_document_takes_another_profiles_default_fill_stroke_and_font() {
     assert!(s.execute("file.newProfiles.applyDefaults", &json!({"name": "Posters"})).is_err());
     assert!(s.execute("file.newProfiles.applyDefaults", &json!({})).is_err());
     assert_eq!(s.doc().unwrap().history.step(), step);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// With New Art Has Basic Appearance off, the selected object's look does not replace the profile's
@@ -995,7 +1064,7 @@ fn an_open_document_takes_another_profiles_default_fill_stroke_and_font() {
 #[test]
 fn profile_defaults_stay_with_an_unrelated_object_selected() {
     use vectorcraft_color::Paint;
-    let (mut s, dir) = with_profiles("apply-defaults-selected");
+    let (mut s, _, _root) = with_profiles("apply-defaults-selected");
     s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
     s.execute("paint.setFill", &json!({"none": true})).unwrap();
@@ -1013,7 +1082,6 @@ fn profile_defaults_stay_with_an_unrelated_object_selected() {
     assert_eq!((s.paint.fill.clone(), s.paint.stroke_width), (Paint::None, 0.25));
     let id = s.execute("shape.rectangle", &json!({"x": 60, "y": 80, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
     assert_eq!((look(&s, id).0, look(&s, id).2), (Paint::None, Some(0.25)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A profile whose [Normal Character Style] is set in one of its composite fonts gives the open
@@ -1026,7 +1094,7 @@ fn profile_defaults_bring_the_composite_font_of_the_default_font() {
             "roman": {"font": "JetBrains Mono", "size": roman},
         }})
     };
-    let (mut s, dir) = with_profiles("apply-defaults-composite");
+    let (mut s, _, _root) = with_profiles("apply-defaults-composite");
     s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
     s.execute("type.compositeFonts.set", &json!({"fonts": [font(50.0)]})).unwrap();
     let t = s.execute("text.create", &json!({"x": 10, "y": 80, "text": "Ab", "font": "CF Profile 7653", "size": 12})).unwrap();
@@ -1052,12 +1120,11 @@ fn profile_defaults_bring_the_composite_font_of_the_default_font() {
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(profile(&s), Some(100.0));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn profile_errors_name_the_file_by_its_name_outside_the_read_roots() {
-    let (mut s, dir) = with_profiles("errors");
+    let (mut s, dir, _root) = with_profiles("errors");
     let elsewhere = dir.with_extension("elsewhere");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::create_dir_all(&elsewhere).unwrap();
@@ -1084,22 +1151,19 @@ fn profile_errors_name_the_file_by_its_name_outside_the_read_roots() {
     let inside = crate::file_access::AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
     let e = run(&mut s, &inside, "file.newProfiles.reset");
     assert!(e.starts_with(&format!("{whole}: ")), "{e}");
-    let _ = std::fs::remove_dir_all(&elsewhere);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The new document's links find their files from the profile's file, as a document opened from
 /// that file does; a document without a profile has no such file.
 #[test]
 fn the_new_document_links_from_the_profile_file() {
-    let (mut s, dir) = with_profiles("links");
+    let (mut s, dir, _root) = with_profiles("links");
     edit_print_profile(&mut s, &dir);
     assert_eq!(s.execute("file.new", &json!({"preset": "A4"})).unwrap()["profile"], "Print");
     let file = dir.join("Print.vectorcraft").to_string_lossy().to_string();
     assert_eq!(s.doc().unwrap().links_from.as_deref(), Some(file.as_str()));
     s.execute("file.new", &json!({"preset": "Web 1920×1080"})).unwrap();
     assert_eq!(s.doc().unwrap().links_from, None);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A color profile the profile's file carries is installed when this machine lacks it, as opening
@@ -1111,7 +1175,7 @@ fn a_profile_brings_the_color_profile_its_file_carries() {
         return;
     }
     use vectorcraft_color::cms;
-    let (mut s, dir) = with_profiles("icc");
+    let (mut s, dir, _root) = with_profiles("icc");
     let builtin = cms::profiles().into_iter().find(|p| p.kind == cms::ProfileKind::Rgb && p.builtin && p.name != cms::SRGB).unwrap();
     let icc = cms::icc_bytes(&builtin.name).unwrap().to_vec();
     let name = format!("Profile RGB {}", std::process::id());
@@ -1140,12 +1204,11 @@ fn a_profile_brings_the_color_profile_its_file_carries() {
     std::fs::write(dir.join("Web.vectorcraft"), serde_json::to_vec(&v).unwrap()).unwrap();
     let r = s.execute("file.new", &json!({"preset": "Web 1920×1080"})).unwrap();
     assert!(r["profile"] == "Web" && r["warnings"][0].as_str().unwrap_or_default().contains(&broken), "{r}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_damaged_or_oversized_profile_leaves_the_defaults_and_is_reported() {
-    let (mut s, dir) = with_profiles("damaged");
+    let (mut s, dir, _root) = with_profiles("damaged");
     s.execute("file.new", &json!({"preset": "Letter", "profile": null})).unwrap();
     let defaults = swatch_names(&s);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1162,23 +1225,84 @@ fn a_damaged_or_oversized_profile_leaves_the_defaults_and_is_reported() {
     let r = s.execute("file.new", &json!({"preset": "Web 1920×1080"})).unwrap();
     assert!(r["profileError"]["reason"].as_str().unwrap_or("").contains("larger than"), "{r}");
     assert_eq!(s.doc().unwrap().doc.artboards[0].rect.width(), 1920.0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
 #[test]
 fn a_profile_that_is_a_link_is_not_followed() {
-    let (mut s, dir) = with_profiles("link");
+    let (mut s, dir, root) = with_profiles("link");
     s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
     // A profile the folder held, moved out and linked back in.
-    let outside = std::env::temp_dir().join(format!("vc-newdoc-profile-outside-{}.vectorcraft", std::process::id()));
+    let outside = root.join("outside.vectorcraft");
     std::fs::rename(dir.join("Print.vectorcraft"), &outside).unwrap();
     std::os::unix::fs::symlink(&outside, dir.join("Print.vectorcraft")).unwrap();
     let r = s.execute("file.new", &json!({"preset": "Letter"})).unwrap();
     assert_eq!(r["profileError"]["reason"], "not a plain file", "{r}");
     assert!(r.get("profile").is_none(), "{r}");
-    let _ = std::fs::remove_file(&outside);
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The listing entry of profile `name`.
+fn listed_profile(s: &mut Session, name: &str) -> Value {
+    let listed = s.execute("file.newProfiles", &json!({})).unwrap();
+    listed["profiles"].as_array().unwrap().iter().find(|p| p["name"] == name).cloned().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_profile_is_listed_as_unusable_and_reset_removes_the_link() {
+    use crate::cmd::newdoc::ProfileFile;
+    let (mut s, dir, root) = with_profiles("linked-listing");
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    assert_eq!(s.new_doc_profile_file("Print"), ProfileFile::Plain);
+    assert!(listed_profile(&mut s, "Print").get("unusable").is_none());
+    let outside = root.join("outside.vectorcraft");
+    std::fs::rename(dir.join("Print.vectorcraft"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("Print.vectorcraft")).unwrap();
+
+    // file.new does not read it, so the listing says so, and Edit does not open it.
+    assert_eq!(s.new_doc_profile_file("Print"), ProfileFile::NotPlain);
+    assert!(ProfileFile::NotPlain.resettable());
+    let p = listed_profile(&mut s, "Print");
+    assert_eq!((&p["customized"], &p["unusable"]), (&json!(true), &json!("not a plain file")), "{p}");
+    let e = s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap_err().to_string();
+    assert!(e.contains("not a plain file"), "{e}");
+    // Reset removes the link and leaves the file it led to.
+    assert_eq!(s.execute("file.newProfiles.reset", &json!({"name": "Print"})).unwrap()["reset"], true);
+    assert!(std::fs::symlink_metadata(dir.join("Print.vectorcraft")).is_err() && outside.is_file());
+    assert_eq!(s.new_doc_profile_file("Print"), ProfileFile::None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_profile_link_to_nothing_is_listed_and_edit_does_not_write_through_it() {
+    let (mut s, dir, root) = with_profiles("dangling");
+    std::fs::create_dir_all(&dir).unwrap();
+    let outside = root.join("outside.vectorcraft");
+    std::os::unix::fs::symlink(&outside, dir.join("Web.vectorcraft")).unwrap();
+    let p = listed_profile(&mut s, "Web");
+    assert_eq!((&p["customized"], &p["unusable"]), (&json!(true), &json!("not a plain file")), "{p}");
+    assert!(s.execute("file.newProfiles.edit", &json!({"name": "Web"})).is_err());
+    assert!(!outside.exists(), "Edit wrote the shipped profile where the link leads");
+    assert_eq!(s.execute("file.newProfiles.reset", &json!({"name": "Web"})).unwrap()["reset"], true);
+}
+
+#[test]
+fn a_folder_in_a_profiles_place_is_listed_as_unusable() {
+    let (mut s, dir, _root) = with_profiles("folder");
+    std::fs::create_dir_all(dir.join("Mobile.vectorcraft")).unwrap();
+    let p = listed_profile(&mut s, "Mobile");
+    assert_eq!((&p["customized"], &p["unusable"]), (&json!(true), &json!("not a plain file")), "{p}");
+    let e = s.execute("file.newProfiles.edit", &json!({"name": "Mobile"})).unwrap_err().to_string();
+    assert!(e.contains("not a plain file"), "{e}");
+    let r = s.execute("file.new", &json!({"profile": "Mobile"})).unwrap();
+    assert_eq!(r["profileError"]["reason"], "not a plain file", "{r}");
+    // Reset does not delete a folder, and Manage Profiles turns it off.
+    let file = s.new_doc_profile_file("Mobile");
+    assert_eq!(file, crate::cmd::newdoc::ProfileFile::Folder);
+    assert!(file.customized() && !file.resettable());
+    let e = s.execute("file.newProfiles.reset", &json!({"name": "Mobile"})).unwrap_err().to_string();
+    assert!(e.contains("a folder"), "{e}");
+    assert!(dir.join("Mobile.vectorcraft").is_dir());
 }
 
 #[test]
