@@ -83,7 +83,7 @@ with connection, connection.makefile("rwb") as stream:
         if p.wait(timeout=10) != 0:
             raise RuntimeError("virtual pointer failed")
     evidence = {"shell": matches[0]["shell"], "window": window, "client": client, "view_size": [width, height], "panels": {},
-                "scope": "physical pointer move; redock by command, not pointer"}
+                "scope": "physical pointer move; Layers pointer redock; Tools redock untested"}
     failures = []
     for panel in ("layers", "tools"):
         try:
@@ -151,15 +151,33 @@ with connection, connection.makefile("rwb") as stream:
                 # The panel command does not permit Tools redocking. The test stops
                 # with it floating; this is not a pointer-redock assertion.
                 continue
-            # No stable drop target geometry is exposed by this candidate. This verifies the
-            # command redock state; it is not evidence that a pointer drop redocks.
-            call("engine.execute", command="window.panel.dock", params={"panel": panel})
+            # The dock registers tab-strip drop spots. Properties remains in the
+            # original right-hand group after Layers floats; locate its visible tab
+            # rather than assuming dock coordinates or using a redock command.
+            targets = []
+            for index in range(8):
+                try:
+                    targets.append(call("ui.find", name="Properties", index=index))
+                except RuntimeError:
+                    break
+            tabs = [n["rect"] for n in targets if n.get("role") == "Tab" and n.get("rect")]
+            (out / "layers-redock-targets.json").write_text(json.dumps(targets, indent=2))
+            if len(tabs) != 1:
+                raise RuntimeError(f"expected one Properties tab drop target: {tabs}")
+            tx, ty, tw, th = tabs[0]
+            target = (tx + tw / 2, ty + th / 2)
+            source = (after[0] + min(20, after[2] / 2), after[1] + 15)
+            evidence["panels"][panel]["redock_source"] = source
+            evidence["panels"][panel]["redock_target"] = target
+            (out / "docking.json").write_text(json.dumps(evidence, indent=2))
+            drag("layers-redock", *source, target[0] - source[0], target[1] - source[1])
             time.sleep(0.5)
             state = call("ui.docking")
+            (out / "layers-redock-state.json").write_text(json.dumps(state, indent=2))
             layout = state["layout"]
             if any(has_panel(w, panel) for w in layout["floating"]) or not has_panel(layout["root"], panel):
-                raise RuntimeError(f"{panel}: command did not redock into root: {layout}")
-            evidence["panels"][panel]["command_redocked"] = True
+                raise RuntimeError(f"{panel}: pointer drop did not redock into root: {layout}")
+            evidence["panels"][panel]["pointer_redocked"] = True
             subprocess.run(["grim", str(out / f"{panel}-redocked.png")], check=True)
             (out / "docking.json").write_text(json.dumps(evidence, indent=2))
         except Exception as error:
