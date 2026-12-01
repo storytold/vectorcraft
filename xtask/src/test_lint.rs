@@ -240,6 +240,10 @@ pub struct Hit {
     /// only near `line`.
     pub first: usize,
     pub last: usize,
+    /// The first line an allow comment may sit on to exempt the hit, when it differs from `first`:
+    /// a `never-run` hit spans an enclosing module's `cfg`, but only an allow at the test's own
+    /// attributes exempts it.
+    pub allow_from: Option<usize>,
 }
 
 impl Hit {
@@ -1183,7 +1187,7 @@ struct File<'a> {
 impl File<'_> {
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
         let line = self.lines.of(at);
-        Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line }
+        Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line, allow_from: None }
     }
 
     fn test_at(&self, pos: usize) -> &str {
@@ -1223,7 +1227,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(reads_source_hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
-        let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
+        let first = if h.rule == Rule::AllUnguarded { h.line } else { h.allow_from.unwrap_or(h.first) };
         !allows.iter().any(|&(line, rule)| rule == h.rule && line + 1 >= first && line <= h.line)
     });
     hits.sort();
@@ -1612,7 +1616,7 @@ fn weak_census_check(name: &str, args: &[String], var: &str) -> bool {
         1 => args.first().is_some_and(|a| weak_predicate(a)),
         2 if name.ends_with("_ne") => false,
         2 => match args {
-            [a, b, ..] => (round_trip_call(a) && is_entry(b, var)) || (round_trip_call(b) && is_entry(a, var)),
+            [a, b, ..] => (round_trip_call(a, var) && is_entry(b, var)) || (round_trip_call(b, var) && is_entry(a, var)),
             _ => false,
         },
         _ => false,
@@ -1621,8 +1625,10 @@ fn weak_census_check(name: &str, args: &[String], var: &str) -> bool {
 
 /// Whether a (whitespace-free) operand is the result of one of [`ROUND_TRIP`], called by its whole
 /// name and followed only by unwrapping (`.unwrap()`, `.ok()`, `.expect(…)`, `?` and the like), so
-/// the operand is the parsed or looked-up entry itself and not a value derived from it.
-fn round_trip_call(op: &str) -> bool {
+/// the operand is the parsed or looked-up entry itself and not a value derived from it. The call's
+/// arguments must read the loop entry `var` (`Kind::from_id(k.id())`); a lookup of a fixed key is
+/// not a round trip of the entry.
+fn round_trip_call(op: &str, var: &str) -> bool {
     let mut op = op.trim_start_matches(['&', '*']);
     loop {
         let wraps = |w: &&str| op.starts_with(*w) && matching(op.as_bytes(), w.len() - 1) == Some(op.len() - 1);
@@ -1636,9 +1642,19 @@ fn round_trip_call(op: &str) -> bool {
         op.match_indices(&format!("{r}(")).any(|(at, _)| {
             let open = at + r.len();
             !op.as_bytes()[..at].last().copied().is_some_and(is_ident)
-                && matching(op.as_bytes(), open).is_some_and(|close| only_unwraps(&op[close + 1..]))
+                && matching(op.as_bytes(), open).is_some_and(|close| only_unwraps(&op[close + 1..]) && reads_ident(&op[open + 1..close], var))
         })
     })
+}
+
+/// Whether `s` contains the identifier `var` as a whole word.
+fn reads_ident(s: &str, var: &str) -> bool {
+    let b = s.as_bytes();
+    !var.is_empty()
+        && s.match_indices(var).any(|(at, _)| {
+            let end = at + var.len();
+            !(at > 0 && is_ident(b[at - 1])) && !b.get(end).copied().is_some_and(is_ident)
+        })
 }
 
 /// Whether a (whitespace-free) call suffix only unwraps or copies the call's result.
@@ -3283,7 +3299,7 @@ fn declared_cfgs(src: &str, name: &str) -> Option<Vec<String>> {
     let decl = words(&m, b"mod", 0, m.len()).into_iter().find(|&at| {
         let start = skip_ws(&m, at + 3);
         let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
-        &m[start..end] == name.as_bytes() && m.get(skip_ws(&m, end)) == Some(&b';')
+        &m[start..end] == name.as_bytes() && m.get(skip_ws(&m, end)) == Some(&b';') && !in_inline_mod(&m, at)
     })?;
     let item = m[..decl].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
     let mut out = vec![];
@@ -3296,6 +3312,20 @@ fn declared_cfgs(src: &str, name: &str) -> Option<Vec<String>> {
     }
     out.extend(cfgs_over(&m, src.as_bytes(), decl).into_iter().map(|(p, _)| p));
     Some(out)
+}
+
+/// Whether `at` in the masked text `m` is inside an inline `mod <name> { … }`, where a `mod x;`
+/// loads a file under that module's directory instead of a sibling file.
+fn in_inline_mod(m: &[u8], at: usize) -> bool {
+    m[..at].iter().enumerate().filter(|&(_, &c)| c == b'{').any(|(open, _)| {
+        if !matching(m, open).is_some_and(|close| close > at) {
+            return false;
+        }
+        let head = m[..open].trim_ascii_end();
+        let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
+        let before = head[..head.len() - name].trim_ascii_end();
+        name > 0 && before.ends_with(b"mod") && !before[..before.len() - 3].last().copied().is_some_and(is_ident)
+    })
 }
 
 /// For each of `paths`, the `cfg` predicates on the `mod` declarations of its module and the
@@ -3335,6 +3365,7 @@ fn never_run(v: &View, ctx: &Ctx) -> Option<Hit> {
         let shown: Vec<String> = preds.iter().filter(|p| p.as_str() != "test").map(|p| format!("cfg({p})")).collect();
         let mut hit = v.whole(Rule::NeverRun, format!("{} leaves it out of every target CI tests on", shown.join(", ")));
         if let Some(at) = first_attr {
+            hit.allow_from = Some(hit.first);
             hit.first = hit.first.min(v.file.lines.of(at));
         }
         return Some(hit);
@@ -3363,7 +3394,11 @@ const RECT_PARTS: &[&str] = &[
 /// [`RECT_PARTS`]. Document geometry (artboards, `x0`/`y0` corners, a document's nodes) and a rect
 /// passed on as an argument do not count.
 fn names_rect(op: &str) -> bool {
-    if ["artboard", "doc", ".x0", ".y0", ".x1", ".y1", "obox"].iter().any(|w| op.contains(w)) {
+    if ["artboard", ".x0", ".y0", ".x1", ".y1", "obox"].iter().any(|w| op.contains(w)) {
+        return false;
+    }
+    let document = |w: &str| w == "doc" || w == "document" || w.starts_with("doc_") || w.ends_with("_doc");
+    if op.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(document) {
         return false;
     }
     let b = op.as_bytes();
@@ -3457,6 +3492,15 @@ mod tests {
         assert_eq!(hits(indexed), [(3, "all-unguarded")]);
         let mixed = "#[test]\nfn t() {\n    assert!(f().iter().all(|x| x.0 != 1 && x.1 > 2));\n}\n";
         assert_eq!(hits(mixed), [(3, "all-unguarded")]);
+    }
+
+    #[test]
+    fn census_round_trips_look_up_the_entry() {
+        let census = |src: &str| hits(src).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        let fixed = "#[test]\nfn t() {\n    for expected in CASES {\n        assert_eq!(lookup(\"baseline\"), expected);\n    }\n}\n";
+        assert_eq!(census(fixed), [], "a lookup of a fixed key is not a round trip of the entry");
+        let derived = "#[test]\nfn t() {\n    for k in Kind::ALL {\n        assert_eq!(Kind::from_id(k.id()), Some(k));\n    }\n}\n";
+        assert_eq!(census(derived), [(2, "census")]);
     }
 
     #[test]
@@ -5041,7 +5085,11 @@ mod tests {
         let inner = "#![cfg(target_os = \"macos\")]\nmod child;\n";
         assert_eq!(declared_cfgs(inner, "child"), Some(vec!["target_os=\"macos\"".to_owned()]));
         let block = "#[cfg(windows)]\nmod platform {\n    mod child;\n}\n";
-        assert_eq!(declared_cfgs(block, "child"), Some(vec!["windows".to_owned()]));
+        assert_eq!(declared_cfgs(block, "child"), None, "that `mod child;` loads platform/child.rs");
+        let both = "#[cfg(windows)]\nmod platform {\n    mod child;\n}\nmod child;\n";
+        assert_eq!(declared_cfgs(both, "child"), Some(vec![]), "the root declaration, not the one in platform");
+        let gated = "#[cfg(windows)]\nconst _: () = {\n    mod child;\n};\n";
+        assert_eq!(declared_cfgs(gated, "child"), Some(vec!["windows".to_owned()]), "a gated block that is not a module");
         assert_eq!(declared_cfgs("mod child;\n", "child"), Some(vec![]));
     }
 
@@ -5052,6 +5100,9 @@ mod tests {
         let hit = found.iter().find(|h| h.rule == Rule::NeverRun).map(|h| (h.first, h.line));
         assert_eq!(hit, Some((1, 4)));
         assert!(touches(found.iter().find(|h| h.rule == Rule::NeverRun).unwrap(), Some(&[1].into_iter().collect())), "a change to the cfg alone");
+        let two = "#[cfg(target_os = \"macos\")]\nmod mac {\n    // test-lint: allow never-run checks the macOS menu bar\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n    #[test]\n    fn u() {\n        assert_eq!(f(), 1);\n    }\n}\n";
+        let left: Vec<usize> = lint_file("crates/x/src/tests.rs", two, &ctx()).iter().filter(|h| h.rule == Rule::NeverRun).map(|h| h.line).collect();
+        assert_eq!(left, [9], "an allow above one test leaves the next one reported");
     }
 
     #[test]
@@ -5067,6 +5118,7 @@ mod tests {
         assert_eq!(px("assert_eq!(correct, 3);"), [], "a word that only contains rect");
         assert_eq!(px("assert_eq!(tabs_rect(&app).min.y, 0.0);"), [(4, "exact-pixel")], "a call that returns a rect");
         assert_eq!(px("assert_eq!(doc.artboards[1].rect.width(), 100.0);"), [], "document geometry in a UI test");
+        assert_eq!(px("assert_eq!(dock_rect.width(), 120.0);"), [(4, "exact-pixel")], "a name that only starts with doc");
         assert_eq!(px("assert_eq!((rect.x0, rect.y0), (200.0, 200.0));"), [], "document corners");
         assert_eq!(px("assert_eq!(rgb8(&fill_color(&app, rect)), [255, 255, 255]);"), [], "a rect passed on");
         let engine = "#[test]\nfn t() {\n    assert_eq!(art_rect.width(), 10.0);\n}\n";
