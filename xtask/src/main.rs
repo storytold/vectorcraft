@@ -35,8 +35,9 @@ commands:
   cursors         warn about Cursor values with no entry in crates/tools/src/cursors.toml (never fails)
   test-lint [--base <rev>] [--all]
                   weak tests in the lines changed since the base: fail on self-compares, reasonless
-                  #[ignore] and sleeps; list only is_ok/is_some checks, unguarded .all(), no assertion,
-                  early returns, unset env gates... (xtask/src/test_lint.rs); --all lists every hit
+                  #[ignore], sleeps, reads of Rust source and tests no CI target runs; list only
+                  is_ok/is_some checks, unguarded .all(), no assertion, early returns, unset env
+                  gates, constant echoes, exact pixels... (xtask/src/test_lint.rs); --all lists every hit
                   by crate and never fails
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
