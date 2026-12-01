@@ -186,6 +186,22 @@ fn shuffle_gives_every_number_once() {
 }
 
 #[test]
+fn shuffle_with_an_end_can_number_any_object() {
+    let mut numbered = [false; 6];
+    for seed in 0..40 {
+        let mut s = session();
+        let ids: Vec<NodeId> = (0..6).map(|i| text_at(&mut s, 40.0, 60.0 + 40.0 * f64::from(i), "x")).collect();
+        let all = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
+        let out = s.execute(C, &json!({"ids": all, "shuffle": true, "seed": seed, "end": 2, "removeUnused": true})).unwrap();
+        assert_eq!(out["removed"].as_array().unwrap().len(), 4);
+        for (i, id) in ids.iter().enumerate() {
+            numbered[i] |= s.doc().unwrap().doc.node(*id).is_some();
+        }
+    }
+    assert_eq!(numbered, [true; 6], "every object is numbered for some seed");
+}
+
+#[test]
 fn a_run_that_changes_nothing_makes_no_step_and_bad_params_fail() {
     let mut s = session();
     let a = text_at(&mut s, 40.0, 100.0, "1");

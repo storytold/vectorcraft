@@ -292,7 +292,7 @@ pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
         texts = by_position(placed, o.order == "rows");
     }
     // Only objects that hold a number or the placeholder count.
-    let texts: Vec<(NodeId, String)> = texts
+    let mut texts: Vec<(NodeId, String)> = texts
         .into_iter()
         .map(|id| (id, plain(id)))
         .filter(|(_, t)| match o.replace {
@@ -301,14 +301,15 @@ pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
             _ => true,
         })
         .collect();
-    let mut numbers = sequence(&o, texts.len());
+    // The objects are shuffled, not the numbers, so an end limit can number any of them.
     if let Some(seed) = o.shuffle {
         let mut rng = Rng::new(seed);
-        for i in (1..numbers.len()).rev() {
+        for i in (1..texts.len()).rev() {
             let j = usize::try_from(rng.next_u64() % (i as u64 + 1)).unwrap_or(0);
-            numbers.swap(i, j);
+            texts.swap(i, j);
         }
     }
+    let numbers = sequence(&o, texts.len());
     let mut plans: Vec<(NodeId, Vec<Edit>)> = vec![];
     for ((id, text), number) in texts.iter().zip(&numbers) {
         let changes = match o.replace {
