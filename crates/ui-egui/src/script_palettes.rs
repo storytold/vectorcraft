@@ -288,10 +288,13 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         // Each event goes to its control as the palette is now; one whose control is gone, or whose
         // list's items changed since the person chose, is dropped.
         let mut change_refused = false;
+        // Texts whose change went in line, typed ones a click or close gave included: the field
+        // shows each until its change no longer waits.
+        let mut accepted = BTreeMap::new();
         for (pass_scope, scope, given) in given {
             let mut events: Vec<UiEvent> = given.into_iter().filter_map(|q| script_window::resolved(&p.dialog, q)).collect();
             for (event_scope, event) in drafted(app, &p.dialog, &mut drafts, &mut events, &scope, &pass_scope, &draft_scopes) {
-                event_scope.run(|| give(app, ctx, p, &mut drafts, vec![event], &mut change_refused));
+                event_scope.run(|| give(app, ctx, p, &mut drafts, vec![event], &mut change_refused, &mut accepted));
             }
             // A text that went back in its field without a scope of its own takes this one.
             for field in drafts.keys() {
@@ -303,6 +306,7 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             if let Some(w) = host.get_mut_by_id::<PaletteWindow>(palette_id(id)) {
                 // A refused text goes back in its field as typed, so the field does not show it as
                 // given.
+                w.pending.extend(accepted);
                 w.pending.retain(|field, _| !drafts.contains_key(field));
                 w.drafts = drafts;
                 w.draft_scopes = draft_scopes;
@@ -372,6 +376,7 @@ fn give(
     drafts: &mut BTreeMap<u64, String>,
     events: Vec<UiEvent>,
     change_refused: &mut bool,
+    accepted: &mut BTreeMap<u64, String>,
 ) {
     for e in events {
         if *change_refused && matches!(e, UiEvent::Click(_) | UiEvent::Close) {
@@ -389,6 +394,11 @@ fn give(
                     && drafts.get(&n.id) == Some(text)
                 {
                     drafts.remove(&n.id);
+                }
+                if let Some((i, Some(text))) = change
+                    && let Some(n) = p.dialog.nodes.get(i)
+                {
+                    accepted.insert(n.id, text);
                 }
                 ctx.request_repaint();
             }

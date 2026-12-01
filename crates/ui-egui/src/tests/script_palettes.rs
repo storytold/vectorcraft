@@ -648,6 +648,25 @@ fn a_given_text_stays_in_its_field_while_its_change_waits_for_a_run() {
 }
 
 #[test]
+fn a_typed_text_a_click_gives_stays_in_its_field_while_its_change_waits_for_a_run() {
+    let mut app = app();
+    let source = "#targetengine fields\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'old'); \
+                  var b = p.add('button', undefined, 'Go'); b.onClick = function () { vc.log(t.text); }; p.show();";
+    let id = shown(&mut app, source);
+    start(&mut app, "while (true) {}");
+    script_runs::poll(&mut app);
+    assert!(app.session.script_running());
+    with_palette(&app, id, |w| w.type_text(1, "new")).unwrap();
+    give(&app, id, UiEvent::Click(2));
+    follow(&mut app);
+    assert_eq!(app.session.script_palette_events_waiting(), 2, "the typed change and the click wait for the run");
+    follow(&mut app);
+    let shown = with_palette(&app, id, |w| w.shown_text(1)).flatten();
+    assert_eq!(shown.as_deref(), Some("new"), "the field keeps the typed text the click gave");
+    assert!(app.session.script_abandon());
+}
+
+#[test]
 fn a_given_text_leaves_its_field_once_a_running_update_took_its_change() {
     let mut app = app();
     let source = "#targetengine fields\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'old'); \
