@@ -84,9 +84,10 @@ claude mcp add vectorcraft -- vectorcraft-cli mcp
 
 ### Connect to the desktop app
 
-The app and the MCP server need the same control token. Choose an absolute path to a token file in an
-existing private directory. Start the app with that path before starting the MCP server. VectorCraft
-creates the token file if it is missing and reuses a valid token already in the file.
+The app and the MCP server need the same control token. Choose an absolute path for a private token
+file and start the app with that path before starting the MCP server. Let VectorCraft create the file
+for a new setup. If the file already exists, the app requires a valid token and rejects files that
+grant access to other users.
 
 ```sh
 # Linux (deb, rpm). Use your private token-file path.
