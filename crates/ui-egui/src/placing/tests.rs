@@ -1980,6 +1980,7 @@ fn a_file_that_takes_a_while_to_place_shows_a_progress_window() {
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
 
     let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
     assert_eq!(progress(&mut app, &ctx), "", "nothing placing");
 
     let slow_path = saved("progress", "slow.png", &picture(Png, 100, 100));
@@ -2002,10 +2003,12 @@ fn a_file_that_takes_a_while_to_place_shows_a_progress_window() {
     start(&mut app, &json!({"path": next_path, "at": [200, 150]}), false).unwrap();
     let texts = progress(&mut app, &ctx);
     assert!(texts.contains("Placing slow.png…") && texts.contains("waiting"), "{texts}");
+    assert!(app.any_dialog_open());
 
-    // Release and finish
+    // Releasing the read applies both files without dismissing the progress window first.
     drop(go);
     placed(&mut app);
+    assert_eq!(progress(&mut app, &ctx), "", "completion closes progress");
 }
 
 /// #5930: cancelling a place aborts the operation, drops the parsed asset, leaves the document

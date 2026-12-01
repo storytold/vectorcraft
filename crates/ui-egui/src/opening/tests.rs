@@ -573,6 +573,24 @@ fn a_file_that_takes_a_while_to_open_shows_a_progress_window() {
     assert_eq!(app.session.documents().len(), before + 2);
 }
 
+#[test]
+fn a_file_ready_while_progress_is_visible_opens_without_hiding_progress() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.now_override = Some(0.0);
+    let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
+    start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
+    age(&mut app);
+    progress(&mut app, &ctx);
+    assert!(progress(&mut app, &ctx).contains("Opening Big.vectorcraft"));
+    assert!(app.any_dialog_open());
+
+    open_ready(&mut app);
+    assert!(app.opening.pending.is_empty());
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/Big.vectorcraft"));
+    assert_eq!(progress(&mut app, &ctx), "", "completion closes progress");
+}
+
 /// #5930: the progress window's Cancel (`file.cancelOpen`): the file doesn't open, even once it
 /// has been read, and the status bar no longer says it is opening.
 #[test]

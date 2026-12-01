@@ -13,7 +13,6 @@
 use std::time::Duration;
 
 use craft::ui::dialog::{JobAnswer, JobProgress};
-use craft::ui::runtime::overlay::OpenFilter;
 use serde_json::json;
 
 use crate::VectorcraftApp;
@@ -69,7 +68,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         return;
     }
     // Progress is modal for input, but the window must not block itself on its next pass.
-    if app.dialog_open(OpenFilter::Asks) {
+    if app.asking_dialog_open() {
         return;
     }
     let Shown { title, step, fraction, counts, queued, cancel, hide, .. } = shown;
