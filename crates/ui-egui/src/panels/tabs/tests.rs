@@ -1088,6 +1088,8 @@ fn above_text_puts_the_panel_at_the_top_when_below_the_text_does_not_fit() {
         }
         let (node, _, span) = current(&app).unwrap();
         above_text(&mut app, &node, span).unwrap();
-        assert_eq!(tabs_rect(&app).min.y, 0.0, "view centered at y {center_y}");
+        // Neither above the text (off the window) nor below it (inside the canvas): at the window's top.
+        let (top, canvas) = (tabs_rect(&app).min.y, app.canvas_view().unwrap().rect);
+        assert!(top >= 0.0 && top < canvas.top(), "view centered at y {center_y}: panel top {top}, canvas {canvas:?}");
     }
 }

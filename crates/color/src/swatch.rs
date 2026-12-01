@@ -187,12 +187,20 @@ mod tests {
     #[test]
     fn default_swatches_parse() {
         // `solid`/`grad` fall back to black or white on a bad literal instead of panicking; make sure
-        // none falls back.
-        let src = include_str!("swatch.rs");
-        let hexes: Vec<&str> = src.split('"').filter(|t| t.starts_with('#') && t.len() == 7).collect();
-        assert!(hexes.len() > 30);
-        for h in hexes {
-            assert!(Color::from_hex(h).is_some(), "{h}");
+        // none falls back: only the swatches named for black or white carry those colors.
+        let (s, g) = default_swatches(Model::Rgb);
+        let all: Vec<&Swatch> = s.iter().chain(g.iter().flat_map(|g| &g.swatches)).collect();
+        assert!(all.len() > 30);
+        for w in all {
+            let colors: Vec<Color> = match &w.paint {
+                Paint::Solid { color, .. } => vec![*color],
+                Paint::Gradient(gp) => gp.gradient.stops.iter().map(|st| st.color).collect(),
+                _ => vec![],
+            };
+            for c in colors {
+                let fallback = c == Color::BLACK || c == Color::WHITE;
+                assert!(!fallback || w.name.contains("White") || w.name.contains("Black"), "{} fell back to {c:?}", w.name);
+            }
         }
     }
 }

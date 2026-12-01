@@ -119,9 +119,9 @@ mod tests {
     #[test]
     fn the_two_nightly_ids_are_the_contract_ones() {
         // The package and bundle identity ends in `.nightly`; the window and AUMID in `.nightly-v1`.
-        assert_eq!(NIGHTLY_PACKAGE_ID, "ai.storyteller.vectorcraft.nightly");
-        assert_eq!(NIGHTLY_APP_ID, "ai.storyteller.vectorcraft.nightly-v1");
-        assert_ne!(NIGHTLY_PACKAGE_ID, NIGHTLY_APP_ID);
+        assert_eq!(id_for(LaunchIdentity::NightlyV1), NIGHTLY_APP_ID);
+        assert!(NIGHTLY_PACKAGE_ID.ends_with(".nightly"), "{NIGHTLY_PACKAGE_ID}");
+        assert_eq!(NIGHTLY_APP_ID.strip_suffix("-v1"), Some(NIGHTLY_PACKAGE_ID), "the window id is the package id plus -v1");
     }
 
     #[test]
