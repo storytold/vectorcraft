@@ -9,6 +9,16 @@ use super::*;
 /// can take on art far past what a drawing holds.
 pub const SHAPE_BUILDER_MAX_SEGMENTS: usize = 65_536;
 
+/// Most pieces the sweep may cut the Shape Builder's paths into, where they cross each other and
+/// where an open path is traced there and back: twice [`SHAPE_BUILDER_MAX_SEGMENTS`], what open
+/// paths that cross nothing make at that cap. Paths that cross many times make far more pieces
+/// than they have segments (400 circles stacked nearly on top of each other, 1,600 segments, make
+/// about 320,000), and the regions and edges built from them took minutes and gigabytes of memory.
+/// Past this the Shape Builder skips the full map and keeps only the regions of the filled areas,
+/// which are capped on their own: when the open paths alone cross too often, a filled shape apart
+/// from them still has its region.
+pub const SHAPE_BUILDER_MAX_MAP_EDGES: usize = 2 * SHAPE_BUILDER_MAX_SEGMENTS;
+
 /// The Shape Builder's arrangement: see [`shape_builder`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BuilderArrangement {
@@ -40,7 +50,10 @@ pub fn has_open_path(shapes: &[Shape]) -> bool {
 /// nothing fills, and each path with no closed subpath comes back cut wherever another path meets
 /// it, as pieces keyed by its index in `shapes`. Outlines are cut the same way. With more than
 /// [`SHAPE_BUILDER_MAX_SEGMENTS`] segments or a map that can't be built, only the filled areas
-/// count and there are no pieces.
+/// count and there are no pieces. The same happens when the sweep cuts the paths into more than
+/// [`SHAPE_BUILDER_MAX_MAP_EDGES`] pieces; the filled areas are then capped on their own. They
+/// then have no regions when they alone are cut into more pieces than that, and a filled area
+/// thinner than the precision is dropped as a sliver, as in [`regions`](crate::regions).
 pub fn shape_builder(shapes: &[Shape], edges: bool) -> BuilderArrangement {
     shape_builder_with_gap(shapes, edges, 0.0)
 }
@@ -97,7 +110,7 @@ pub(crate) fn builder(shapes: &[Shape], edges: bool, gap: f64, precision: f64) -
         faces
     } else {
         // The filled areas from their arrangement, whose faces merge exactly, then the gaps.
-        let mut regions = crate::pathfinder::regions_with(shapes, precision);
+        let mut regions = crate::pathfinder::regions_capped(shapes, precision, SHAPE_BUILDER_MAX_MAP_EDGES).unwrap_or_default();
         regions.extend(faces.into_iter().filter(|f| f.sources.is_empty()));
         regions
     };
@@ -112,14 +125,16 @@ pub(crate) fn builder(shapes: &[Shape], edges: bool, gap: f64, precision: f64) -
 /// The regions of the shapes' filled areas. A shape that fills nothing (open paths that enclose no
 /// area, such as cutting lines) is left out, so a flood of them cannot push the arrangement past its
 /// size budget and take the filled shapes down with it; the regions keep the original indices.
+/// There are none when the sweep cuts the filled shapes into more than [`SHAPE_BUILDER_MAX_MAP_EDGES`] pieces.
 fn filled_regions(shapes: &[Shape], precision: f64) -> Vec<crate::Region> {
     let fills = |s: &Shape| s.path.subpaths.iter().any(|sp| sp.closed || encloses_area(sp));
     let keep: Vec<usize> = (0..shapes.len()).filter(|&i| shapes.get(i).is_some_and(fills)).collect();
     if keep.len() == shapes.len() {
-        return crate::pathfinder::regions_with(shapes, precision);
+        return crate::pathfinder::regions_capped(shapes, precision, SHAPE_BUILDER_MAX_MAP_EDGES).unwrap_or_default();
     }
     let kept: Vec<Shape> = keep.iter().filter_map(|&i| shapes.get(i).cloned()).collect();
-    crate::pathfinder::regions_with(&kept, precision)
+    crate::pathfinder::regions_capped(&kept, precision, SHAPE_BUILDER_MAX_MAP_EDGES)
+        .unwrap_or_default()
         .into_iter()
         .map(|mut r| {
             r.sources = r.sources.iter().filter_map(|&s| keep.get(s).copied()).collect();
