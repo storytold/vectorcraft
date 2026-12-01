@@ -10781,13 +10781,17 @@ preferences (VectorCraft's own place and form). A category without a file has th
 defaults. Runs without preferences (`VECTORCRAFT_NO_PREFS`) and the web build have no folder, so every document starts
 with the defaults.
 
-- `file.newProfiles` lists `{profiles: [{name, customized?, path?}], folder?}`. `customized` is true when the category
-  has a file. A request whose read roots leave out the folder gets neither `customized` nor `path`.
+- `file.newProfiles` lists `{profiles: [{name, customized?, unusable?, path?}], folder?}`. `customized` is true when the
+  category has a file. `unusable` is `"not a plain file"` when that file is a link or a folder: `file.new` does not
+  read it, so new documents of the category get the defaults. Manage Profiles dims its name and turns Edit off; Reset
+  stays on for a link and is off for a folder. A request whose read roots leave out the folder gets none of
+  `customized`, `unusable` and `path`.
 - `file.newProfiles.edit {name}` opens the profile as a document and returns `document.open`'s result. A category
   without a file gets the shipped profile written first. File › Save keeps the changes, and the next `file.new` reads
-  them.
+  them. A profile whose file is a link or a folder gives an error instead.
 - `file.newProfiles.reset {name}` deletes the category's file, so the shipped profile applies again, and returns
-  `{name, reset}`. `reset` is false when there was no file. A copy of the profile that is open stays open.
+  `{name, reset}`. `reset` is false when there was no file. A link is removed and the file it leads to is kept; a
+  folder is not deleted, and the command gives an error. A copy of the profile that is open stays open.
 - `file.newProfiles.applyDefaults {name}` (Use Profile Defaults, VectorCraft's own command) gives the active document
   the default fill and stroke and the default font of another profile. The document's Default Graphic Style takes the
   fills, strokes, effects and transparency of the profile's, and its [Normal Character Style] takes the profile's
