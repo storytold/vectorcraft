@@ -397,7 +397,12 @@ pub(crate) fn copy_artboard(d: &mut vectorcraft_doc::Document, i: usize, dv: Vec
     if let Some(id) = d.artboards.get(index).map(|a| a.id) {
         d.copy_artboard_guides(src.id, id, dv);
     }
+    let to = d.artboards.get(index).map(|a| a.id);
     let copies = super::edit::copy_above(d, art, |_, _, c| {
+        // A copy of the artboard's screen print marks belongs to the copy.
+        if let Some(to) = to {
+            let _ = super::addons::retag_screen_marks(c, src.id, to);
+        }
         c.transform(Affine::translate(dv), sc);
         super::object::keep_pixel_aligned(c, sc);
     })?;

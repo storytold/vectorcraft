@@ -17789,15 +17789,19 @@ screen printing inside an artboard as document art, so they print, separate and 
   leaves the date out.
 - `textSize` is the lines' type size, 4…72 pt (9). `textPlace` is `"top"` or `"bottom"` (the default) and
   `textAlign` is `"left"` (the default) or `"right"`: the lines sit `inset` in from that edge and side, the spot ink
-  line above the file line, and start past a target ticked in that corner.
+  line above the file line, and start past a target ticked in that corner. When a line would cross the `top` or
+  `bottom` target on its side, the lines move in past that target. They stay where they are when moving would cross
+  another target or leave the artboard.
 
 The marks of each artboard are one group, on the top-level layer "Screen Print Marks". When the document has no such
 layer, the command makes it at the bottom of the stack, locked. A layer moved, unlocked or hidden stays as it is.
 `artboard` is an artboard's index (default: the active artboard) and `allArtboards: true` marks every artboard;
 giving both is an error. Running the command again replaces that artboard's group and leaves the other artboards'
-groups alone. It is one undo step, and none when the marks come out the same (`changed: false`). The selection is
+groups alone. A group copied with an artboard duplicated, Alt-dragged or pasted in the same document belongs to the copy. Marks
+outside the artboard (a negative `inset`) appear in an export or a print clipped to the artboard only as far as its
+bleed reaches. It is one undo step, and none when the marks come out the same (`changed: false`). The selection is
 kept. An unknown position or one named twice, a number out of range, an `ink` that is not [Registration] or a spot
-swatch, a value of the wrong type, nothing to draw (no position, no file line, and no spot ink line or no spot ink to
+swatch, a value of the wrong type (`null` included, except for `time`), nothing to draw (no position, no file line, and no spot ink line or no spot ink to
 name), and marks that would reach more than 4,000,000 pt from the origin are errors that leave the document unchanged. The dialog previews on the canvas, and its OK is off while nothing is ticked.
 → `{changed, layer, ids: [group id…], inks: [spot ink name…]}`
 

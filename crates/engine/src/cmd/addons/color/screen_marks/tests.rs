@@ -157,6 +157,21 @@ fn a_second_run_replaces_the_marks_and_an_unchanged_run_adds_no_undo_step() {
 }
 
 #[test]
+fn widening_an_artboard_without_changing_the_marks_adds_no_undo_step() {
+    let mut s = session();
+    let p = json!({"positions": ["topLeft"]});
+    let first = run(&mut s, p.clone());
+    let before = node(&s, first["ids"][0].as_u64().unwrap());
+    s.execute("artboard.setProps", &json!({"index": 0, "width": 800})).unwrap();
+    let undo = undo_len(&s);
+    let again = run(&mut s, p);
+    assert_eq!(again["changed"], json!(false));
+    assert_eq!(again["ids"], first["ids"], "the same group stays");
+    assert!(node(&s, again["ids"][0].as_u64().unwrap()) == before, "the existing group stays unchanged");
+    assert_eq!(undo_len(&s), undo, "unchanged marks add no undo step after a resize");
+}
+
+#[test]
 fn replacing_the_marks_keeps_a_selected_slice_selected() {
     let mut s = session();
     run(&mut s, json!({}));
@@ -267,6 +282,126 @@ fn lines_at_the_top_right_start_past_a_corner_target() {
 }
 
 #[test]
+fn lines_move_up_past_a_bottom_center_target_they_would_cross() {
+    let mut s = session();
+    let p = json!({"positions": ["bottom"], "info": true, "time": 1772600760, "textSize": 72});
+    let r = run(&mut s, p);
+    let g = node(&s, r["ids"][0].as_u64().unwrap());
+    let doc = &s.doc().unwrap().doc;
+    let text = g.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| doc.bounds_of(&[n.id], false).unwrap()).unwrap();
+    let target = targets(&g)[0].iter().map(bounds).reduce(|a, b| a.union(b)).unwrap();
+    assert!(text.x0 < target.x1 && text.x1 > target.x0, "the line is long enough to reach the target: {text:?} {target:?}");
+    assert!(text.y1 <= target.y0, "the line sits above the bottom target: {text:?} {target:?}");
+}
+
+#[test]
+fn lines_do_not_move_above_a_short_artboard_to_clear_a_bottom_target() {
+    let mut s = session();
+    s.execute("artboard.setProps", &json!({"index": 0, "width": 100, "height": 56})).unwrap();
+    let p = json!({"positions": [], "info": true, "time": 1772600760});
+    let original = run(&mut s, p.clone());
+    let original_bounds = bounds(&node(&s, original["ids"][0].as_u64().unwrap()));
+    let mut with_target = p;
+    with_target["positions"] = json!(["bottom"]);
+    let r = run(&mut s, with_target);
+    let g = node(&s, r["ids"][0].as_u64().unwrap());
+    let text = g.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| bounds(n)).unwrap();
+    let target = targets(&g)[0].iter().map(bounds).reduce(|a, b| a.union(b)).unwrap();
+    assert!(text.x0 < target.x1 && text.x1 > target.x0, "the file line reaches the bottom target: {text:?} {target:?}");
+    assert!(text.y0 >= 0.0 && text.y1 <= 56.0, "the line stays vertically inside the artboard: {text:?}");
+    assert_eq!(text, original_bounds, "the line keeps its original placement when shifting would leave the artboard");
+}
+
+#[test]
+fn lines_do_not_move_onto_the_opposite_target_on_a_short_artboard() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 700, "y": 0, "width": 600, "height": 110})).unwrap();
+    let p = json!({"artboard": 1, "positions": ["top", "bottom"], "info": true, "time": 1772600760, "textSize": 24});
+    let r = run(&mut s, p);
+    let g = node(&s, r["ids"][0].as_u64().unwrap());
+    let doc = &s.doc().unwrap().doc;
+    let text = g.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| doc.bounds_of(&[n.id], false).unwrap()).unwrap();
+    let top = targets(&g)[0].iter().map(bounds).reduce(|a, b| a.union(b)).unwrap();
+    assert!(text.x1 <= top.x0 || text.y0 >= top.y1, "the line stays off the top target: {text:?} {top:?}");
+}
+
+#[test]
+fn marks_copied_with_a_duplicated_artboard_belong_to_the_copy() {
+    let mut s = session();
+    run(&mut s, json!({}));
+    s.execute("artboard.duplicate", &json!({"index": 0, "art": true, "lockedAndHidden": true})).unwrap();
+    let kids = |s: &Session| s.doc().unwrap().doc.layers[0].children().unwrap().len();
+    assert_eq!(kids(&s), 2, "the duplicate carries a copy of the marks");
+    let copy = run(&mut s, json!({"artboard": 1, "size": 30}));
+    assert_eq!(kids(&s), 2, "marking the duplicate replaces the copy");
+    let source = run(&mut s, json!({}));
+    assert_eq!(source["changed"], json!(false), "the source artboard's marks are unchanged");
+    assert_eq!(kids(&s), 2);
+    assert!(s.doc().unwrap().doc.node(NodeId(copy["ids"][0].as_u64().unwrap())).is_some(), "the duplicate's marks stay");
+}
+
+#[test]
+fn marks_copied_with_a_pasted_artboard_belong_to_the_pasted_one() {
+    let mut s = session();
+    let r = run(&mut s, json!({}));
+    s.execute("layer.setProps", &json!({"id": r["layer"], "locked": false})).unwrap();
+    s.execute("artboard.copy", &json!({"index": 0, "art": true, "lockedAndHidden": true})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 2);
+    let kids = |s: &Session| s.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, |k| k.len())).sum::<usize>();
+    let before = kids(&s);
+    run(&mut s, json!({"artboard": 1, "size": 30}));
+    assert_eq!(kids(&s), before, "marking the pasted artboard replaces the pasted copy");
+    let source = run(&mut s, json!({}));
+    assert_eq!(source["changed"], json!(false), "the source artboard's marks are unchanged");
+}
+
+#[test]
+fn marks_copied_with_a_duplicated_artboard_stay_with_the_copy_after_a_resize() {
+    let mut s = session();
+    run(&mut s, json!({}));
+    s.execute("artboard.duplicate", &json!({"index": 0, "art": true, "lockedAndHidden": true})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 1, "width": 500})).unwrap();
+    let kids = |s: &Session| s.doc().unwrap().doc.layers[0].children().unwrap().len();
+    let source = run(&mut s, json!({}));
+    assert_eq!(source["changed"], json!(false), "the copy's marks are not the source's");
+    assert_eq!(kids(&s), 2);
+    run(&mut s, json!({"artboard": 1}));
+    assert_eq!(kids(&s), 2, "marking the resized duplicate replaces the copy");
+}
+
+#[test]
+fn shrinking_an_artboard_keeps_its_marks_when_a_new_artboard_covers_more_of_the_stored_rectangle() {
+    let mut s = session();
+    let original = run(&mut s, json!({}));
+    let id = original["ids"][0].as_u64().unwrap();
+    let before = node(&s, id);
+    s.execute("artboard.setProps", &json!({"index": 0, "width": 100})).unwrap();
+    s.execute("artboard.new", &json!({"x": 120, "y": 0, "width": 480, "height": 400})).unwrap();
+    run(&mut s, json!({"artboard": 1}));
+    assert!(s.doc().unwrap().doc.node(NodeId(id)).is_some(), "marking the new artboard keeps the original group");
+    assert!(node(&s, id) == before, "the original group's art and metadata stay unchanged");
+    assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 2);
+    run(&mut s, json!({"artboard": 0}));
+    assert!(s.doc().unwrap().doc.node(NodeId(id)).is_none(), "marking the resized source replaces its old group");
+    assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 2);
+}
+
+#[test]
+fn marks_that_reach_onto_the_next_artboard_stay_with_their_own() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 620, "y": 0, "width": 600, "height": 400})).unwrap();
+    let r = run(&mut s, json!({"allArtboards": true, "positions": ["right"], "inset": -60}));
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    for id in ids {
+        assert!(s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).is_some(), "group {id} is kept");
+    }
+    let again = run(&mut s, json!({"allArtboards": true, "positions": ["right"], "inset": -60}));
+    assert_eq!(again["changed"], json!(false));
+}
+
+#[test]
 fn bad_params_are_refused_and_leave_the_document_unchanged() {
     let mut s = session();
     s.execute("swatch.new", &json!({"name": "Process", "color": "#22cc11"})).unwrap();
@@ -293,6 +428,9 @@ fn bad_params_are_refused_and_leave_the_document_unchanged() {
         json!({"artboard": 5}),
         json!({"artboard": -1}),
         json!({"artboard": 0, "allArtboards": true}),
+        json!({"positions": null}),
+        json!({"artboard": null}),
+        json!({"size": null}),
         json!({"positions": [], "inks": false, "info": false}),
         json!({"positions": [], "inks": true}),
     ] {

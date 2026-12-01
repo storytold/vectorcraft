@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Create Screen Print Marks",
         ["Object", "Plug-ins", "Color Effects"],
         None,
-        "{positions?: [topLeft|top|topRight|left|right|bottomLeft|bottom|bottomRight…] (each at most once; default: [top, bottom, left, right]; [] draws no targets), size?: target width in pt 4..1000 (36), weight?: stroke weight in pt 0.1..20 (1), inset?: pt from the artboard's edge to the target's outer edge -1000..1000 (18; below 0 the targets sit outside the artboard), ink?: \"[Registration]\" (default) or a spot swatch's name (the targets and the file line), inks?: false (a line naming the document's spot inks, each name in its own ink; tints and [Registration] left out), info?: false (a line with the file name, or the title of a document never saved, and the date and time in UTC), time?: Unix seconds (default: now; null, or no clock as on the web: no date), textSize?: pt 4..72 (9), textPlace?: \"top\"|\"bottom\" (default), textAlign?: \"left\" (default)|\"right\" (the lines start past a target ticked in that corner), artboard?: index (default: the active artboard), allArtboards?: false} draw registration targets (a circle half the target's width with a cross through it, stroked) inside each artboard, and the lines asked for, as one group per artboard on the layer \"Screen Print Marks\", which is made locked at the bottom of the stack when there is none; running it again replaces that artboard's group. One undo step, none when the marks come out the same; the selection is kept → {changed, layer, ids: [group id…], inks: [spot ink name…]}",
+        "{positions?: [topLeft|top|topRight|left|right|bottomLeft|bottom|bottomRight…] (each at most once; default: [top, bottom, left, right]; [] draws no targets), size?: target width in pt 4..1000 (36), weight?: stroke weight in pt 0.1..20 (1), inset?: pt from the artboard's edge to the target's outer edge -1000..1000 (18; below 0 the targets sit outside the artboard), ink?: \"[Registration]\" (default) or a spot swatch's name (the targets and the file line), inks?: false (a line naming the document's spot inks, each name in its own ink; tints and [Registration] left out), info?: false (a line with the file name, or the title of a document never saved, and the date and time in UTC), time?: Unix seconds (default: now; null, or no clock as on the web: no date), textSize?: pt 4..72 (9), textPlace?: \"top\"|\"bottom\" (default), textAlign?: \"left\" (default)|\"right\" (the lines start past a target ticked in that corner, and move in past the top or bottom target they would cross; they stay where they are when moving would cross another target or leave the artboard), artboard?: index (default: the active artboard), allArtboards?: false; null is refused except for time} draw registration targets (a circle half the target's width with a cross through it, stroked) inside each artboard, and the lines asked for, as one group per artboard on the layer \"Screen Print Marks\", which is made locked at the bottom of the stack when there is none; running it again replaces that artboard's group. One undo step, none when the marks come out the same; the selection is kept → {changed, layer, ids: [group id…], inks: [spot ink name…]}",
         has_doc,
         screen_marks
     )]
@@ -45,7 +45,7 @@ const MAX_INKS: usize = 256;
 
 fn number(p: &Value, key: &str, default: f64, range: std::ops::RangeInclusive<f64>) -> Result<f64> {
     match p.get(key) {
-        None | Some(Value::Null) => Ok(default),
+        None => Ok(default),
         Some(v) => v
             .as_f64()
             .filter(|n| n.is_finite() && range.contains(n))
@@ -64,7 +64,7 @@ fn choice(p: &Value, key: &str, options: [&'static str; 2], default: &'static st
 /// The target positions `p` asks for, in [`POSITIONS`] order.
 fn positions(p: &Value) -> Result<Vec<&'static str>> {
     let asked: Vec<&str> = match p.get("positions") {
-        None | Some(Value::Null) => return Ok(POSITIONS.into_iter().filter(|w| DEFAULT_POSITIONS.contains(w)).collect()),
+        None => return Ok(POSITIONS.into_iter().filter(|w| DEFAULT_POSITIONS.contains(w)).collect()),
         Some(Value::Array(a)) => {
             a.iter().map(|v| v.as_str().ok_or_else(|| bad(COMMAND, "`positions` must be a list of position names"))).collect::<Result<_>>()?
         }
@@ -162,8 +162,8 @@ impl Marks {
     }
 
     /// A point type line of `runs` placed with its box's top-left (or top-right) corner at `at`, or
-    /// its bottom corner there when `from_bottom`.
-    fn line(&self, runs: &[(String, Paint)], at: Point, from_bottom: bool) -> (TextObject, f64) {
+    /// its bottom corner there when `from_bottom`, with its box.
+    fn line(&self, runs: &[(String, Paint)], at: Point, from_bottom: bool) -> (TextObject, Rect) {
         let runs: Vec<TextRun> = runs
             .iter()
             .map(|(text, fill)| {
@@ -182,7 +182,28 @@ impl Marks {
         let dx = if self.left { at.x - b.x0 } else { at.x - b.x1 };
         let dy = if from_bottom { at.y - b.y1 } else { at.y - b.y0 };
         t.xf = Affine::translate((dx, dy));
-        (t, b.height())
+        (t, Rect::new(b.x0 + dx, b.y0 + dy, b.x1 + dx, b.y1 + dy))
+    }
+
+    /// The lines placed in a column from `y`, at `x`: down from `y` at the top, up
+    /// from it at the bottom. Each with its box.
+    fn column(&self, x: f64, mut y: f64) -> Vec<(TextObject, Rect)> {
+        let gap = self.style.size * 0.25;
+        let mut placed = Vec::with_capacity(self.lines.len());
+        if self.top {
+            for runs in &self.lines {
+                let (t, b) = self.line(runs, Point::new(x, y), false);
+                y += b.height() + gap;
+                placed.push((t, b));
+            }
+        } else {
+            for runs in self.lines.iter().rev() {
+                let (t, b) = self.line(runs, Point::new(x, y), true);
+                y -= b.height() + gap;
+                placed.insert(0, (t, b));
+            }
+        }
+        placed
     }
 
     /// The marks of artboard `r` (id `board`) as one group, with ids from `alloc` (the group's last).
@@ -198,24 +219,29 @@ impl Marks {
             };
             let skip = if self.positions.contains(&corner) { self.size + self.style.size } else { 0.0 };
             let x = if self.left { r.x0 + self.inset + skip } else { r.x1 - self.inset - skip };
-            let gap = self.style.size * 0.25;
-            let mut placed = Vec::with_capacity(self.lines.len());
-            if self.top {
-                let mut y = r.y0 + self.inset;
-                for runs in &self.lines {
-                    let (t, h) = self.line(runs, Point::new(x, y), false);
-                    y += h + gap;
-                    placed.push(t);
-                }
-            } else {
-                let mut y = r.y1 - self.inset;
-                for runs in self.lines.iter().rev() {
-                    let (t, h) = self.line(runs, Point::new(x, y), true);
-                    y -= h + gap;
-                    placed.insert(0, t);
+            let (edge, sign) = if self.top { (r.y0, 1.0) } else { (r.y1, -1.0) };
+            let mut placed = self.column(x, edge + sign * self.inset);
+            // Lines that would cross the center target on their side move in past it, unless they
+            // would then cross another target or leave the artboard.
+            let side = if self.top { "top" } else { "bottom" };
+            // A target's paint: its two bars and the box of its ring, each with half the stroke weight.
+            let (half, ring, w2) = (self.size / 2.0, self.size / 4.0 + self.weight / 2.0, self.weight / 2.0);
+            let crosses = |placed: &[(TextObject, Rect)], w: &str| {
+                let c = self.center(r, w);
+                let paint = [
+                    Rect::new(c.x - half - w2, c.y - w2, c.x + half + w2, c.y + w2),
+                    Rect::new(c.x - w2, c.y - half - w2, c.x + w2, c.y + half + w2),
+                    Rect::new(c.x - ring, c.y - ring, c.x + ring, c.y + ring),
+                ];
+                placed.iter().any(|(_, b)| paint.iter().any(|p| b.x0 < p.x1 && b.x1 > p.x0 && b.y0 < p.y1 && b.y1 > p.y0))
+            };
+            if self.positions.contains(&side) && crosses(&placed, side) {
+                let moved = self.column(x, edge + sign * (self.inset + self.size + self.weight / 2.0 + self.style.size * 0.25));
+                if moved.iter().all(|(_, b)| b.y0 >= r.y0 && b.y1 <= r.y1) && !self.positions.iter().any(|w| crosses(&moved, w)) {
+                    placed = moved;
                 }
             }
-            children.extend(placed.into_iter().map(|t| Arc::new(Node::new(alloc(), NodeKind::Text(Box::new(t))))));
+            children.extend(placed.into_iter().map(|(t, _)| Arc::new(Node::new(alloc(), NodeKind::Text(Box::new(t))))));
         }
         let mut g = Node::group(alloc(), children);
         g.name = Some(LAYER_NAME.into());
@@ -232,6 +258,29 @@ fn marks_layer(doc: &Document) -> Option<&Arc<Node>> {
 /// What `n`'s data holds under [`KEY`].
 fn tag(n: &Node) -> Option<&str> {
     n.extras().attrs.as_deref()?.data.iter().find(|(k, _)| k == KEY).map(|(_, v)| v.as_str())
+}
+
+/// The id of the artboard marks group `n` belongs to, from its data.
+fn owner(n: &Node) -> Option<u32> {
+    tag(n)?.parse().ok()
+}
+
+/// Make copy `n` of an artboard's marks group belong to the artboard copied with it: its data
+/// names artboard `from`, and from now on names `to`. Duplicate Artboards, Alt-drag and paste call
+/// it on each copy they make. → whether `n` was such a group.
+pub(crate) fn retag(n: &mut Node, from: u32, to: u32) -> bool {
+    if owner(n) != Some(from) {
+        return false;
+    }
+    let (from, to) = (from.to_string(), to.to_string());
+    n.edit_attrs(|a| {
+        for (k, v) in a.data.iter_mut() {
+            if k == KEY && *v == from {
+                v.clone_from(&to);
+            }
+        }
+    });
+    true
 }
 
 /// `n` with every object's id 0: marks drawn again compare equal to marks drawn the same way.
@@ -260,6 +309,10 @@ fn screen_marks(s: &mut Session, p: &Value) -> Result<Value> {
     let all = switch_or(p, "allArtboards", false, C)?;
     let given_time = date_param(p, "time", C)?;
     let ink_name = text_param(p, "ink", C)?.unwrap_or(REGISTRATION).to_string();
+    // Defaults are for values left out; only `time` takes null (no date).
+    if let Some((key, _)) = p.as_object().and_then(|o| o.iter().find(|(k, v)| v.is_null() && *k != "time")) {
+        return Err(bad(C, format!("`{key}` must not be null: leave it out for the default")));
+    }
     let artboard = index_opt(p, "artboard", C)?;
     if all && artboard.is_some() {
         return Err(bad(C, "give `artboard` or `allArtboards`, not both"));
@@ -333,14 +386,24 @@ fn screen_marks(s: &mut Session, p: &Value) -> Result<Value> {
     if drawn.iter().any(|g| g.children().is_some_and(|kids| kids.iter().any(|k| beyond(k)))) {
         return Err(bad(C, format!("the marks would reach past the edge of the canvas (±{MAX_COORD} pt)")));
     }
-    if let Some((layer, kids)) = &layer {
-        let old = |board: u32| kids.iter().filter(|k| tag(k) == Some(board.to_string().as_str())).collect::<Vec<_>>();
-        let same = boards.iter().zip(&drawn).all(|((_, board), new)| matches!(old(*board).as_slice(), [one] if without_ids(one) == *new));
+    // Each existing group under the artboard it belongs to, worked out once.
+    let mut owned: std::collections::HashMap<u32, Vec<&Arc<Node>>> = std::collections::HashMap::new();
+    for k in layer.iter().flat_map(|(_, kids)| kids) {
+        if let Some(board) = owner(k) {
+            owned.entry(board).or_default().push(k);
+        }
+    }
+    if let Some((layer, _)) = &layer {
+        let same = boards
+            .iter()
+            .zip(&drawn)
+            .all(|((_, board), new)| matches!(owned.get(board).map(Vec::as_slice), Some([one]) if without_ids(one) == without_ids(new)));
         if same {
-            let ids: Vec<u64> = boards.iter().filter_map(|(_, board)| old(*board).first().map(|g| g.id.0)).collect();
+            let ids: Vec<u64> = boards.iter().filter_map(|(_, board)| owned.get(board).and_then(|g| g.first()).map(|g| g.id.0)).collect();
             return Ok(json!({ "changed": false, "layer": layer.0, "ids": ids, "inks": names }));
         }
     }
+    let owned: std::collections::HashMap<u32, Vec<NodeId>> = owned.into_iter().map(|(b, g)| (b, g.into_iter().map(|k| k.id).collect())).collect();
     let (layer, ids) = s.edit("Create Screen Print Marks", |d, sel| {
         let layer = match marks_layer(d).map(|l| l.id) {
             Some(id) => id,
@@ -356,9 +419,8 @@ fn screen_marks(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let mut ids = Vec::with_capacity(boards.len());
         for (r, board) in &boards {
-            let board_tag = board.to_string();
             let kids = d.children(Some(layer)).cloned().unwrap_or_default();
-            let old: Vec<NodeId> = kids.iter().filter(|k| tag(k) == Some(board_tag.as_str())).map(|k| k.id).collect();
+            let old: Vec<NodeId> = owned.get(board).cloned().unwrap_or_default();
             let at = kids.iter().position(|k| old.first() == Some(&k.id)).unwrap_or(usize::MAX);
             // Only what the selection holds of the marks leaves it; the rest of the selection stays as it is.
             let mut held = vec![];

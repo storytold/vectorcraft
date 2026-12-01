@@ -1664,10 +1664,17 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         let mut imported = clip.import_into(d, choices, same_doc)?;
         // Draw Inside: the clip group of the object drawn into, made on the first paste.
         let into = inside.map(|t| super::create::draw_inside_group(d, t)).transpose()?;
-        let artboards: Vec<usize> = boards
+        let made_boards: Vec<(u32, usize)> = boards
             .into_iter()
             .flat_map(|(all, dv)| all.iter().map(move |a| (a, dv)))
-            .map(|(a, dv)| super::panelcmds::push_artboard_copy(d, a, a.rect + dv))
+            .map(|(a, dv)| (a.id, super::panelcmds::push_artboard_copy(d, a, a.rect + dv)))
+            .collect();
+        let artboards: Vec<usize> = made_boards.iter().map(|(_, i)| *i).collect();
+        // Screen print marks copied with an artboard pasted once belong to the pasted artboard.
+        let board_ids: Vec<(u32, u32)> = made_boards
+            .iter()
+            .filter(|(src, _)| made_boards.iter().filter(|(s, _)| s == src).count() == 1)
+            .filter_map(|(src, i)| d.artboards.get(*i).map(|a| (*src, a.id)))
             .collect();
         // The layers made for remembered layers the document lacks, by parent and name.
         let mut made = HashMap::new();
@@ -1685,6 +1692,11 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 // A pasted symbol set packs from the density recorded for it at Copy.
                 d.carry_set_densities(n, &c, &clip.set_densities);
                 imported.apply(&mut c, d);
+                for (from, to) in &board_ids {
+                    if super::addons::retag_screen_marks(&mut c, *from, *to) {
+                        break;
+                    }
+                }
                 let sc = vectorcraft_doc::Scaling { patterns: mode == PasteMode::Drag, ..Default::default() };
                 if xf != Affine::IDENTITY {
                     // A cross-document drag carries the graphic's appearance with it,
