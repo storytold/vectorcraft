@@ -1356,7 +1356,12 @@ fn census(v: &View, helpers: &HashSet<String>) -> Vec<Hit> {
         let pattern = String::from_utf8_lossy(&m[at + 3..kw]);
         let var = pattern.split_whitespace().last().unwrap_or("").trim_start_matches('&');
         // A `break` in the body can end the loop before it reaches every entry.
-        if whole_table(&norm(&m[kw + 2..open])) && words(m, b"break", open, close).is_empty() && weak_in(open, close, var) {
+        // An asserting helper in the loop source runs for every entry, like one in the body.
+        if whole_table(&norm(&m[kw + 2..open]))
+            && helpers_in(kw + 2, open).is_empty()
+            && words(m, b"break", open, close).is_empty()
+            && weak_in(open, close, var)
+        {
             return vec![v.whole(Rule::Census, "loops over every entry of a table and checks only presence or a round trip".into())];
         }
     }
@@ -1444,7 +1449,7 @@ fn weak_table_all(op: &str, helpers: &[String]) -> bool {
     let end = arg_end(rest);
     // A rejection call checks something only on the branches that run it, like an asserting helper.
     let checks: Vec<String> = helpers.iter().cloned().chain(["unwrap_err".into(), "expect_err".into()]).collect();
-    rest[end..] == *")" && whole_table(receiver) && presence_only(&rest[..end], &checks, 0)
+    rest[end..] == *")" && whole_table(receiver) && !calls_any(&op[..i], helpers) && presence_only(&rest[..end], &checks, 0)
 }
 
 /// Whether `body` calls `.unwrap_err()` or `.expect_err(`, with any whitespace inside the call.
@@ -1558,7 +1563,12 @@ fn weak_predicate(pred: &str) -> bool {
     if let Some(at) = boolean_split(pred) {
         return weak_predicate(&pred[..at]) && weak_predicate(&pred[at + 2..]);
     }
+    let negated = (pred.len() - pred.trim_start_matches('!').len()) % 2 == 1;
     let pred = pred.trim_start_matches('!');
+    // A negated check is a presence check only for `!….is_empty()`; `!….is_ok()` checks a rejection.
+    if negated && !pred.ends_with(".is_empty()") {
+        return false;
+    }
     if let Some(list) = pred.strip_suffix(".len()>0") {
         return !list.contains(['=', '<', '>']);
     }
@@ -3051,6 +3061,16 @@ mod tests {
         assert_eq!(census_in(&generic, &with_helpers), [], "a helper called with a turbofish");
         let enforced = "#[test]\nfn t() {\n    for case in CASES {\n        assert!(!case.is_empty());\n        let Ok(_) = parse(case) else { panic!(\"parse failed\") };\n    }\n}\n";
         assert_eq!(census_in(enforced, &ctx()), [(2, "census")], "a panic that only enforces success");
+        let mapped = "#[test]\nfn t() {\n    assert!(COLORS.iter().map(|c| { verify_entry(c); c }).all(|c| c.is_some()));\n}\n";
+        assert_eq!(census_in(mapped, &ctx()), [], "a helper in the .all(…) receiver runs for every entry");
+        assert_eq!(census_in(&mapped.replace("verify_entry(c); ", ""), &ctx()), [(2, "census")]);
+        let sourced = "#[test]\nfn t() {\n    for c in COLORS.iter().map(|c| { verify_entry(c); c }) {\n        assert!(c.is_some());\n    }\n}\n";
+        assert_eq!(census_in(sourced, &ctx()), [], "a helper in the loop source runs for every entry");
+        assert_eq!(census_in(&sourced.replace("verify_entry(c); ", ""), &ctx()), [(2, "census")]);
+        let refused = "#[test]\nfn t() {\n    for case in CASES {\n        assert!(!parse(case.invalid).is_ok());\n    }\n    for case in CASES {\n        assert!(!lookup(case.missing).is_some());\n    }\n}\n";
+        assert_eq!(census_in(refused, &ctx()), [], "a negated is_ok or is_some checks a rejection");
+        let filled = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(!c.name.is_empty());\n    }\n}\n";
+        assert_eq!(census_in(filled, &ctx()), [(2, "census")]);
     }
 
     #[test]
