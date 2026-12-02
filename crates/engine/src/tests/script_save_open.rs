@@ -302,6 +302,28 @@ fn omitted_options_are_a_new_options_objects_defaults() {
     }
 }
 
+/// A new `IllustratorSaveOptions` reads `compatibility` as its default, ILLUSTRATOR19, and saves
+/// with it untouched.
+#[test]
+fn illustrator_save_options_start_at_illustrator19_compatibility() {
+    let base = folder("aicompat");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var o = new IllustratorSaveOptions(); vc.log(o.compatibility);\
+             app.activeDocument.saveAs(new File({}), o);",
+            quoted(&dir.join("a.ai"))
+        ),
+    );
+    assert_eq!(out[0], json!("Compatibility.ILLUSTRATOR19"));
+    assert!(dir.join("a.ai").is_file());
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A path that resolves to a name that is not valid UTF-8 is refused before anything is written or
 /// opened, so no file with a lossy copy of the name is touched.
 #[cfg(unix)]
@@ -1325,9 +1347,9 @@ fn closing_with_save_changes_checks_the_artboards_the_file_keeps() {
     drop(base);
 }
 
-/// A `.ai` file saved without separate artboard files, and an SVG file that carries the native
-/// document, keep every artboard whatever `range` names, so `close(SaveOptions.SAVECHANGES)` saves
-/// them; a `range` the save refuses still refuses.
+/// A native file and a `.ai` file saved without separate artboard files, and an SVG file that
+/// carries the native document, keep every artboard whatever `range` names, so
+/// `close(SaveOptions.SAVECHANGES)` saves them; a `range` the save refuses still refuses.
 #[test]
 fn closing_with_save_changes_saves_files_that_keep_every_artboard() {
     let base = folder("closekeepall");
@@ -1335,7 +1357,11 @@ fn closing_with_save_changes_saves_files_that_keep_every_artboard() {
         let mut s = session(&base);
         data_folder(&mut s, &base)
     };
-    for (name, options) in [("whole.ai", json!({"range": "2"})), ("native.svg", json!({"preserveEditing": true, "range": "1"}))] {
+    for (name, options) in [
+        ("whole.vectorcraft", json!({"range": "2"})),
+        ("whole.ai", json!({"range": "2"})),
+        ("native.svg", json!({"preserveEditing": true, "range": "1"})),
+    ] {
         let mut s = session(&base);
         data_folder(&mut s, &base);
         let file = dir.join(name);
