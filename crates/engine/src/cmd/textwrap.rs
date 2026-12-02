@@ -115,7 +115,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut out = json!({ "ids": objects.iter().map(|i| i.0).collect::<Vec<_>>() });
     let mut wraps = false;
-    vectorcraft_doc::text::wrap_sources(&s.doc()?.doc, |_, sources, _| wraps |= sources.iter().any(|n| objects.contains(&n.id)));
+    vectorcraft_doc::text::wrap_source_objects(&s.doc()?.doc, |_, sources| wraps |= sources.iter().any(|n| objects.contains(&n.id)));
     if !wraps {
         out["warning"] = json!(NO_AREA_TYPE_BELOW);
     }

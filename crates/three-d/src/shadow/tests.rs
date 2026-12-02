@@ -49,9 +49,10 @@ fn a_light_straight_in_front_casts_the_silhouette_behind_the_object() {
     for (got, want) in [(b.x0, 100.0), (b.y0, 100.0), (b.x1, 200.0), (b.y1, 200.0)] {
         assert!((got - want).abs() < 1e-6, "{b:?}");
     }
-    // Every face of the box projects into the square, and the nonzero union fills it whole.
+    // Every face of the box projects into the square, and the nonzero union fills it whole. Each
+    // sample stands for 1 pt² and none lies on the square's edge, so the count is exact.
     let area = covered(&path, Rect::new(90.0, 90.0, 210.0, 210.0), 120);
-    assert!((area - 10_000.0).abs() < 300.0, "{area}");
+    assert_eq!(area, 10_000.0);
 }
 
 #[test]
@@ -208,7 +209,7 @@ fn every_effect_casts_a_shadow() {
     assert!(plane.path(Shadow::default()).is_some());
     let mut inflate = ShadowCaster::new();
     let results = inflate.inflate(&[(&path, FillRule::NonZero)], &[true], bounds, Inflate::default(), View::default());
-    assert!(results.iter().all(Result::is_ok));
+    assert!(results.len() == 1 && results[0].is_ok(), "one result for the one path");
     assert!(inflate.path(Shadow::default()).is_some());
     let mut revolve = ShadowCaster::new();
     revolve.revolve(&path, FillRule::NonZero, bounds, Revolve::default()).unwrap();

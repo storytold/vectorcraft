@@ -132,6 +132,21 @@ fn rejects_bad_params_and_a_selection_that_does_not_fit() {
 }
 
 #[test]
+fn rejects_a_grid_whose_copies_would_hold_too_many_objects() {
+    let (mut s, _) = setup();
+    for i in 1..25 {
+        s.execute("shape.rectangle", &json!({"x": i, "y": 0, "width": 10, "height": 10})).unwrap();
+    }
+    s.execute("select.all", &json!({})).unwrap();
+    let (count, steps) = (s.doc().unwrap().doc.node_count(), undo_steps(&s));
+    // 25 objects and the group they go into, in each of 9,999 copies, are more than the limit,
+    // though the cells are not.
+    let e = s.execute(CMD, &json!({"rows": 100, "columns": 100})).unwrap_err();
+    assert!(e.to_string().contains("objects"), "{e}");
+    assert_eq!((s.doc().unwrap().doc.node_count(), undo_steps(&s)), (count, steps));
+}
+
+#[test]
 fn rejects_a_negative_margin_and_gaps_that_fold_the_grid_back() {
     let (mut s, _) = setup();
     let steps = undo_steps(&s);
