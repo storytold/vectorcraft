@@ -209,7 +209,7 @@ fn every_effect_casts_a_shadow() {
     assert!(plane.path(Shadow::default()).is_some());
     let mut inflate = ShadowCaster::new();
     let results = inflate.inflate(&[(&path, FillRule::NonZero)], &[true], bounds, Inflate::default(), View::default());
-    assert!(results.iter().all(Result::is_ok));
+    assert!(results.len() == 1 && results[0].is_ok(), "one result for the one path");
     assert!(inflate.path(Shadow::default()).is_some());
     let mut revolve = ShadowCaster::new();
     revolve.revolve(&path, FillRule::NonZero, bounds, Revolve::default()).unwrap();
