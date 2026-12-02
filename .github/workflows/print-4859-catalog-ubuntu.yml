@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      SHARED_REV: cdcb144eb0bae6527fbf379eca2c04c37de88127
+      SHARED_REV: fa63a22393bb03f40e33accbffa67c51465ee327
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
@@ -27,7 +27,7 @@ jobs:
           packages: >-
             pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev
             libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers libgl1-mesa-dev libasound2-dev
-            libudev-dev cups-daemon cups-client cups-filters poppler-utils strace
+            libudev-dev cups-daemon cups-client cups-filters poppler-utils
       - name: Verify the output of the combined candidate with a private CUPS queue
         working-directory: shared-candidate
         run: |
