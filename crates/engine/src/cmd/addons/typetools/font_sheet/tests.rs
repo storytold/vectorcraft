@@ -235,6 +235,45 @@ fn coverage_uses_the_samples_numeral_system() {
     }
 }
 
+/// All Caps in the normal character style draws the sample in capitals, so a font with a lowercase
+/// letter but not its capital is named in `fallback`, plain and composite fonts alike.
+#[test]
+fn coverage_checks_the_capitals_all_caps_draws() {
+    let mut s = session();
+    let face = FontDb::global().face("Inter", "Regular").unwrap();
+    let lower = (0x80..0x3000u32)
+        .filter_map(char::from_u32)
+        .find(|&c| {
+            let mut up = c.to_uppercase();
+            face.covers(c) && up.len() == 1 && up.next().is_some_and(|u| u != c && !face.covers(u))
+        })
+        .unwrap_or_else(|| panic!("Inter has no lowercase letter without its capital"));
+    let font = json!({"name": "CF Sheet Caps", "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Inter"}}});
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font]})).unwrap();
+    let text = lower.to_string();
+    let r = s.execute(COMMAND, &json!({"families": ["Inter", "CF Sheet Caps"], "labels": false, "text": text})).unwrap();
+    assert_eq!(r["fallback"], json!([]), "{lower:?}: {r}");
+    s.execute("charStyle.edit", &json!({"name": "[Normal Character Style]", "to": "[Normal Character Style]", "attrs": {"all_caps": true}})).unwrap();
+    let r = s.execute(COMMAND, &json!({"families": ["Inter", "CF Sheet Caps"], "labels": false, "text": text})).unwrap();
+    assert_eq!((&r["count"], &r["skipped"]), (&json!(2), &json!([])), "{r}");
+    assert_eq!(r["fallback"], json!(["Inter", "CF Sheet Caps"]), "{lower:?}: {r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("lack glyphs")), "{r}");
+    let e = entries(&group(&s, &r));
+    assert!(e[0].1.runs[0].style.all_caps);
+    assert_eq!(e[0].1.plain_text(), text, "the sample keeps its own case");
+    // Layout picks the font for the character as typed, so one the font lacks still falls back
+    // when the font has its capitals.
+    let uncased = (0x80..0x3000u32)
+        .filter_map(char::from_u32)
+        .find(|&c| {
+            let up: String = c.to_uppercase().collect();
+            !face.covers(c) && up != c.to_string() && up.chars().all(|u| face.covers(u))
+        })
+        .unwrap_or_else(|| panic!("Inter has every character whose capitals it has"));
+    let r = s.execute(COMMAND, &json!({"families": ["Inter"], "labels": false, "text": uncased.to_string()})).unwrap();
+    assert_eq!(r["fallback"], json!(["Inter"]), "{uncased:?}: {r}");
+}
+
 #[test]
 fn bad_params_are_refused_without_a_change() {
     let mut s = session();

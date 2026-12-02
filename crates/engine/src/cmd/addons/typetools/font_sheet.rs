@@ -212,15 +212,19 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
         // family's closest style: either is left out. A composite font is left out when a part
         // that sets the sample names a font or style that doesn't load.
         let composite = db.composite_font(&family).is_some();
+        // Layout picks a font for each character as typed, then draws All Caps type in capitals in
+        // that font, so coverage is checked on both.
         let (loads, covers) = if composite {
             // Glyph coverage is checked on the characters layout draws, in the sample's numeral system.
-            let covers = db.composite_drawn_coverage(&family, &[text.as_str()], sample.digits).is_none_or(|c| c.lacking.is_empty());
+            let covers = db.composite_cased_coverage(&family, &[text.as_str()], sample.digits, sample.all_caps).is_none_or(|c| c.lacking.is_empty());
             (db.composite_coverage(&family, &[text.as_str()]).is_some_and(|c| c.status == FontMatch::Exact), covers)
         } else {
             let wanted = db.canonical(&family, "").0;
             match db.face(&sample.font_family, &sample.font_style) {
                 Some(face) if face.family.eq_ignore_ascii_case(&wanted) && style.as_ref().is_none_or(|st| face.style.eq_ignore_ascii_case(st)) => {
-                    (true, vectorcraft_text::drawn_chars(&text, sample.digits).all(|c| face.covers(c)))
+                    let drawn = |t: &str| vectorcraft_text::drawn_chars(t, sample.digits).all(|c| face.covers(c));
+                    let capitals = || text.chars().flat_map(char::to_uppercase).collect::<String>();
+                    (true, drawn(&text) && (!sample.all_caps || drawn(&capitals())))
                 }
                 _ => (false, true),
             }

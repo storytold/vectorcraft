@@ -249,10 +249,17 @@ impl FontDb {
     /// each grapheme cluster's part is chosen by its own first character, and the part's face is
     /// checked for the cluster's drawn characters ([`crate::drawn_chars`]).
     pub fn composite_drawn_coverage(&self, name: &str, texts: &[&str], digits: Digits) -> Option<CompositeCoverage> {
-        self.coverage_of(name, texts, Some(digits))
+        self.coverage_of(name, texts, Some((digits, false)))
     }
 
-    fn coverage_of(&self, name: &str, texts: &[&str], digits: Option<Digits>) -> Option<CompositeCoverage> {
+    /// [`FontDb::composite_drawn_coverage`] of type set in All Caps when `all_caps` is on: each
+    /// cluster's part is still chosen by its own first character, and the part's face is also
+    /// checked for the capitals layout draws.
+    pub fn composite_cased_coverage(&self, name: &str, texts: &[&str], digits: Digits, all_caps: bool) -> Option<CompositeCoverage> {
+        self.coverage_of(name, texts, Some((digits, all_caps)))
+    }
+
+    fn coverage_of(&self, name: &str, texts: &[&str], digits: Option<(Digits, bool)>) -> Option<CompositeCoverage> {
         let f = self.composite_font(name)?;
         let rank = |m: FontMatch| match m {
             FontMatch::Exact => 0,
@@ -284,7 +291,14 @@ impl FontDb {
                 worst = Some((m, found.as_ref().map(|(face, _)| face.clone())));
             }
             match digits {
-                Some(d) => lacking.extend(crate::drawn_chars(g, d).filter(|c| !found.as_ref().is_some_and(|(face, _)| face.covers(*c)))),
+                Some((d, caps)) => {
+                    let missing = |c: &char| !found.as_ref().is_some_and(|(face, _)| face.covers(*c));
+                    lacking.extend(crate::drawn_chars(g, d).filter(missing));
+                    if caps {
+                        let upper: String = g.chars().flat_map(char::to_uppercase).collect();
+                        lacking.extend(crate::drawn_chars(&upper, d).filter(missing));
+                    }
+                }
                 None => lacking
                     .extend(g.chars().filter(|c| !c.is_whitespace() && !c.is_control() && !found.as_ref().is_some_and(|(face, _)| face.covers(*c)))),
             }
