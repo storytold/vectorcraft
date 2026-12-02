@@ -192,6 +192,7 @@ impl Session {
             script_high_water: Default::default(),
             script_style_trail: Default::default(),
             script_in_run: false,
+            overprint_after_run: false,
             script_unfenced: None,
             script_printers: None,
             script_prints: Vec::new(),

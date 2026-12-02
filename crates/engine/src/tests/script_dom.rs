@@ -1755,6 +1755,69 @@ fn headless_add_document_dialog_fails_without_creating() {
     assert_eq!(s.documents().len(), 1);
 }
 
+/// A run's `addDocument` with Overprint Preview turns the view on when the run ends; a run that
+/// fails leaves it off.
+#[test]
+fn add_document_with_overprint_preview_turns_it_on_when_the_run_ends() {
+    if !super::in_own_process("tests::script_dom::add_document_with_overprint_preview_turns_it_on_when_the_run_ends") {
+        return;
+    }
+    let mut s = Session::new();
+    let overprint = |s: &mut Session| s.execute("view.proofSetup", &json!({})).unwrap()["overprintPreview"].clone();
+    s.execute("view.overprintPreview", &json!({"on": false})).unwrap();
+    let add = "var p = new DocumentPreset(); p.previewMode = DocumentPreviewMode.OverprintPreview; app.documents.addDocument('Print', p);";
+    let e = failure(&mut s, &format!("{add} throw new Error('stopped here');"));
+    assert!(e.contains("stopped here"), "{e}");
+    assert_eq!(overprint(&mut s), false);
+    assert!(s.documents().is_empty());
+    assert_eq!(log(&mut s, &format!("{add} vc.log(app.documents.length);")), vec![json!(1)]);
+    assert_eq!(overprint(&mut s), true);
+    assert_eq!(s.documents().len(), 1);
+    s.execute("view.overprintPreview", &json!({"on": false})).unwrap();
+}
+
+/// A run's `addDocument` reads the images the profile links to beside its file, as the person's
+/// File › New does.
+#[test]
+fn add_document_reads_the_images_the_profile_links_to() {
+    let dir = std::env::temp_dir().join(format!("vc-script-newdoc-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new();
+    s.attach_new_doc_profiles(dir.clone());
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    let img = craft_image_codecs::Image::from_raw(
+        600,
+        300,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        [200u8, 30, 30, 255].repeat(600 * 300),
+    )
+    .unwrap();
+    let mut bytes = vec![];
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+        .map(|b| bytes.extend_from_slice(&b))
+        .unwrap();
+    let pic = dir.join("logo.png");
+    std::fs::write(&pic, &bytes).unwrap();
+    s.execute("file.place", &json!({"path": pic.to_string_lossy(), "link": true})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Logo"})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    let read = |s: &Session| {
+        let images = &s.doc().unwrap().doc.images;
+        !images.is_empty() && images.values().all(|b| !b.is_proxy())
+    };
+    s.execute("file.new", &json!({"preset": "Letter"})).unwrap();
+    assert!(read(&s), "the person's File › New reads the linked image");
+    // No document open when the run begins links to the image, so the run's gate alone does not
+    // let it be read.
+    while !s.documents().is_empty() {
+        s.execute("file.close", &json!({})).unwrap();
+    }
+    log(&mut s, "app.documents.addDocument('Print');");
+    assert!(read(&s), "a script's addDocument reads it too");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `addDocumentNoUI(startupPreset)` makes the document `addDocument(startupPreset)` makes, and
 /// ignores the arguments after the preset's name.
 #[test]

@@ -384,6 +384,9 @@ pub struct Session {
     pub(crate) script_style_trail: script::StyleTrail,
     /// While a slice of a script runs in this session.
     pub(crate) script_in_run: bool,
+    /// A script's `file.new` asked for Overprint Preview, which is turned on when the run ends and
+    /// is not turned on when the run fails.
+    pub(crate) overprint_after_run: bool,
     /// The one command a member of the script object model runs past
     /// [`script::refused_to_scripts`] while it is set: `file.print` for `Document.print`, after the
     /// member checked its options and its file.
