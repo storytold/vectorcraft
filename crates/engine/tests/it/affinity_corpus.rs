@@ -1,18 +1,16 @@
 //! Public Affinity documents (`cargo xtask corpus --affinity`, pinned and sha256-verified) open
 //! natively, and their art renders like Affinity's own picture of them: every document embeds a
 //! thumbnail Affinity rendered when saving it. Each file's mean difference from that thumbnail
-//! (0–255 per channel, both flattened on white, at the thumbnail's size) must stay under its
+//! (0ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Å“255 per channel, both flattened on white, at the thumbnail's size) must stay under its
 //! ceiling, which sits just above the difference measured when the importer landed.
 //!
 //! Each artboard is checked. Local runs may skip an absent corpus; CI requires the complete
 //! pinned corpus with `AFFINITY_CORPUS_REQUIRED=1`. Tests recheck hashes before using inputs.
-// Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+// Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md ÃƒÂ¢Ã¢â€šÂ¬Ã‚Âº Robustness).
 
 use std::path::PathBuf;
 
-#[path = "../../affinity/tests/support/corpus.rs"]
-mod corpus_gate;
+use crate::corpus as corpus_gate;
 
 /// (file, ceiling). Measured differences when the importer landed are in the comments.
 const FILES: &[(&str, f64)] = &[
@@ -131,7 +129,7 @@ fn public_affinity_documents_render_like_their_affinity_thumbnails() {
 #[test]
 fn affinity3_all_artboards_survive_native_save_and_export() {
     let Some(dir) = corpus() else { return };
-    let names: Vec<_> = include_str!("../../../xtask/affinity-corpus.sha256")
+    let names: Vec<_> = include_str!("../../../../xtask/affinity-corpus.sha256")
         .lines()
         .filter_map(|l| l.split_once("  "))
         .map(|(_, name)| name)

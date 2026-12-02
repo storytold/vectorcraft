@@ -1,6 +1,5 @@
 //! Synthetic version-12 regression documents exercise placement and clipping, independently of
 //! the pinned real-file corpus. These are reader fixtures, never claimed as Affinity-authored.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use kurbo::Rect;
 use vectorcraft_affinity::synth::{self, F, Method, tag};
