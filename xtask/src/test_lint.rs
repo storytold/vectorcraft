@@ -1739,10 +1739,14 @@ fn feeds_entry(b: &[u8], pattern: &str, from: usize, to: usize) -> bool {
     let mut derived: Vec<(String, usize, usize)> = pattern_names(pattern).map(|n| (n, from, to)).collect();
     // Where a binding does not read the entry, the name holds another value until its scope ends.
     let mut shadows: Vec<(String, usize, usize)> = vec![];
+    let mut empty_bodies = vec![];
     for at in words(b, b"for", from, to) {
         let Some(&kw) = words(b, b"in", at + 3, to).first() else { continue };
         let Some(open) = loop_open(b, kw + 2, to) else { continue };
         let Some(close) = matching(b, open).filter(|&c| c < to) else { continue };
+        if literal_source_yields(&b[at..open]) == Some(false) {
+            empty_bodies.push((open, close));
+        }
         shadows.extend(pattern_names(&String::from_utf8_lossy(&b[at + 3..kw])).map(|n| (n, open + 1, close)));
     }
     // Simple closure parameters shadow captures in both block and expression bodies.
@@ -1776,6 +1780,9 @@ fn feeds_entry(b: &[u8], pattern: &str, from: usize, to: usize) -> bool {
         let names: Vec<String> = params.split(',').flat_map(|p| pattern_names(p.split(':').next().unwrap_or_default()).collect::<Vec<_>>()).collect();
         shadows.extend(names.into_iter().map(|n| (n, at + 1, until)));
     }
+    // The scopes of nested loop patterns and closure parameters, where an assignment to the name
+    // changes that binding and not the entry.
+    let nested_bindings = shadows.clone();
     // A field access (`options.c`), a path segment (`defaults::c`) or a field label (`Row { c: x }`)
     // names a field or an item, not the binding.
     let is_field = |at: usize, len: usize| {
@@ -1791,32 +1798,91 @@ fn feeds_entry(b: &[u8], pattern: &str, from: usize, to: usize) -> bool {
                 .any(|at| !is_field(at, n.len()) && !shadows.iter().any(|(s, a, z)| s == n && *a <= at && at < *z))
         })
     };
-    // Names bound inside the loop from the entry count as the entry.
-    for at in words(b, b"let", from, to) {
-        let Some(eq) =
-            (at + 3..to).find(|&i| b[i] == b'=' && !matches!(b.get(i + 1), Some(b'=' | b'>')) && !matches!(b[i - 1], b'=' | b'!' | b'<' | b'>'))
-        else {
+    let let_eq = |at: usize| {
+        (at + 3..to).find(|&i| b[i] == b'=' && !matches!(b.get(i + 1), Some(b'=' | b'>')) && !matches!(b[i - 1], b'=' | b'!' | b'<' | b'>'))
+    };
+    // An assignment that starts a statement (`input = fallback();`) changes what the name holds
+    // until the end of the block that declares it.
+    let assignments: Vec<(usize, usize)> = (from + 1..to)
+        .filter(|&i| {
+            b[i] == b'='
+                && !matches!(b.get(i + 1), Some(b'=' | b'>'))
+                && !matches!(b[i - 1], b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^')
+        })
+        .filter_map(|eq| {
+            let name_end = from + b[from..eq].trim_ascii_end().len();
+            let mut at = name_end;
+            while at > from && is_ident(b[at - 1]) {
+                at -= 1;
+            }
+            let before = b[from..at].trim_ascii_end();
+            (at < name_end && !b[at].is_ascii_digit() && (before.is_empty() || matches!(before.last(), Some(b';' | b'{' | b'}')))).then_some((at, eq))
+        })
+        .collect();
+    // Where the value of the initializer or assigned value after the `=` at `eq` starts. A block
+    // gives the value of its tail (`{ prepare(); c }`).
+    let value_start = |eq: usize, end: usize| {
+        let init = skip_ws(b, eq + 1);
+        let Some(close) = matching(b, init).filter(|&close| b[init] == b'{' && b[close + 1..end].trim_ascii().is_empty()) else { return eq + 1 };
+        let mut i = init + 1;
+        let mut value = i;
+        while i < close {
+            match b[i] {
+                b'(' | b'[' | b'{' => i = matching(b, i).unwrap_or(close),
+                b';' => value = i + 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        value
+    };
+    let mut steps: Vec<(usize, Option<usize>)> = words(b, b"let", from, to).into_iter().map(|at| (at, None)).collect();
+    steps.extend(assignments.into_iter().map(|(at, eq)| (at, Some(eq))));
+    steps.sort_unstable();
+    // Names bound or assigned inside the loop from the entry count as the entry.
+    for (at, assigned) in steps {
+        if let Some(eq) = assigned {
+            let name = String::from_utf8_lossy(b[at..eq].trim_ascii_end()).into_owned();
+            let end = statement_end(&b[..to], eq);
+            let until = words(b, b"let", from, at)
+                .into_iter()
+                .filter(|&l| block_close(b, l) > at)
+                .filter(|&l| let_eq(l).is_some_and(|e| pattern_names(&String::from_utf8_lossy(&b[l + 3..e])).any(|n| n == name)))
+                .map(|l| (l, block_close(b, l).min(to)))
+                .chain(
+                    nested_bindings
+                        .iter()
+                        .filter(|(n, since, until)| *n == name && *since <= at && at < *until)
+                        .map(|(_, since, until)| (*since, *until)),
+                )
+                .max_by_key(|&(since, _)| since)
+                .map_or(to, |(_, until)| until);
+            // Assignments in move closures leave outer bindings unchanged. Assignments in async
+            // blocks or uncalled closures do not run; conditional assignments do not make aliases.
+            if in_move_closure(b, from, to, at) || in_async_block(b, from, at) || in_uncalled_closure(b, from, to, at, &[]) {
+                continue;
+            }
+            if live(value_start(eq, end), end, &derived, &shadows) {
+                if !runs_with_assertion(b, from, to, at) {
+                    continue;
+                }
+                // Assigning the entry again ends what earlier assignments in the same scope stored.
+                for s in shadows.iter_mut().filter(|s| s.0 == name && s.1 <= at && at < s.2 && s.2 == until) {
+                    s.2 = end;
+                }
+                derived.push((name, end, until));
+            } else if derived.iter().any(|(d, _, _)| *d == name) && !empty_bodies.iter().any(|&(open, close)| open < at && at < close) {
+                shadows.push((name, end, until));
+            }
+            continue;
+        }
+        let Some(eq) = let_eq(at) else {
             continue;
         };
         // `if let` and `while let` end their initializer at the conditional's block.
         let conditional = [b"if".as_slice(), b"while"].iter().any(|kw| b[from..at].trim_ascii_end().ends_with(kw));
         let end = if conditional { (eq..to).find(|&i| b[i] == b'{').unwrap_or(to) } else { statement_end(&b[..to], eq) };
-        // A block initializer binds the value of its tail (`{ prepare(); c }`).
-        let mut value = eq + 1;
-        let init = skip_ws(b, value);
-        if !conditional && b.get(init) == Some(&b'{') && matching(b, init).is_some_and(|close| b[close + 1..end].trim_ascii().is_empty()) {
-            let close = matching(b, init).unwrap_or(end);
-            let mut i = init + 1;
-            value = i;
-            while i < close {
-                match b[i] {
-                    b'(' | b'[' | b'{' => i = matching(b, i).unwrap_or(close),
-                    b';' => value = i + 1,
-                    _ => {}
-                }
-                i += 1;
-            }
-        }
+        let value = if conditional { eq + 1 } else { value_start(eq, end) };
         let names: Vec<String> = pattern_names(&String::from_utf8_lossy(&b[at + 3..eq])).collect();
         if live(value, end, &derived, &shadows) {
             // Rebinding from the entry suspends earlier shadows until this block ends.
@@ -1966,6 +2032,42 @@ fn numeric_literal(s: &str) -> bool {
     matches!(&s[i..], "" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64")
 }
 
+/// The value of a decimal integer literal such as `3`, `-4`, `1_000` or `2u8`.
+fn integer_literal(s: &str) -> Option<i128> {
+    let (sign, digits) = s.strip_prefix('-').map_or((1, s), |rest| (-1, rest));
+    let body = ["u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"]
+        .iter()
+        .find_map(|suffix| digits.strip_suffix(suffix))
+        .unwrap_or(digits);
+    if !numeric_literal(digits) || !body.bytes().all(|c| c.is_ascii_digit() || c == b'_') {
+        return None;
+    }
+    body.replace('_', "").parse::<i128>().ok().map(|n| sign * n)
+}
+
+/// Whether the source of the `for … in <source>` head `head` yields at least one item, for an
+/// integer range with literal bounds (`0..3` and `0..=0` do, `0..0` and `5..=4` do not) or an array
+/// literal (`[a, b]` and `[x; 2]` do, `[]` and `[x; 0]` do not). `None` for any other source.
+fn literal_source_yields(head: &[u8]) -> Option<bool> {
+    let &kw = words(head, b"in", 3, head.len()).first()?;
+    let mut source: String = String::from_utf8_lossy(&head[kw + 2..]).chars().filter(|c| !c.is_whitespace()).collect();
+    while source.starts_with('(') && matching(source.as_bytes(), 0) == Some(source.len() - 1) {
+        source = source[1..source.len() - 1].to_owned();
+    }
+    if source.starts_with('[') && matching(source.as_bytes(), 0) == Some(source.len() - 1) {
+        let items = &source[1..source.len() - 1];
+        return match top_level_at(items, ";").first() {
+            Some(&semi) => integer_literal(&items[semi + 1..]).map(|n| n > 0),
+            None => Some(!items.is_empty()),
+        };
+    }
+    if let Some((low, high)) = source.split_once("..=") {
+        return integer_literal(low).zip(integer_literal(high)).map(|(low, high)| low <= high);
+    }
+    let (low, high) = source.split_once("..")?;
+    integer_literal(low).zip(integer_literal(high)).map(|(low, high)| low < high)
+}
+
 /// Where the name of a call whose `(` is at `open` ends: right before the `(`, or before the
 /// `::<…>` of a turbofish (`app.run::<Mode>(c)`). `None` when no name precedes the `(`.
 fn call_name_end(b: &[u8], from: usize, open: usize) -> Option<usize> {
@@ -2008,7 +2110,8 @@ fn call_name_end(b: &[u8], from: usize, open: usize) -> Option<usize> {
 /// assertions pass. A call after `||` in its statement may not run (`menu(c).is_some() || app.run(c)`,
 /// also with a block as the right operand); the right side of `&&` has to run only in an asserted
 /// condition. A call inside a closure bound with `let` runs only when the loop calls
-/// that closure.
+/// that closure ([`closure_calls`]), and a call in a closure that is not bound does not count. A call
+/// in a nested `for` body counts only when the loop's source yields an item ([`literal_source_yields`]).
 fn runs_with_assertion(b: &[u8], from: usize, to: usize, start: usize) -> bool {
     runs_with_assertion_within(b, from, to, start, &[])
 }
@@ -2043,12 +2146,16 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
             }
         }
         let prefix = b[head..open].trim_ascii();
+        let nested_for = prefix.starts_with(b"for") && prefix.get(3).is_some_and(u8::is_ascii_whitespace);
         if prefix.ends_with(b"||") || prefix.ends_with(b"&&") {
             if !runs_with_assertion_within(b, from, to, open, &active) {
                 return false;
             }
+        } else if nested_for && literal_source_yields(prefix) != Some(true) {
+            // A nested `for` body runs only when its source yields an item.
+            return false;
         } else if !prefix.ends_with(b"|")
-            && !(prefix.starts_with(b"for") && prefix.get(3).is_some_and(u8::is_ascii_whitespace))
+            && !nested_for
             && (prefix.ends_with(b"=>")
                 || [b"async".as_slice(), b"async move"]
                     .iter()
@@ -2057,8 +2164,8 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
                 || (!words(prefix, b"loop", 0, prefix.len()).is_empty()
                     && matching(b, open).is_some_and(|close| !words(b, b"break", open + 1, close).is_empty())))
         {
-            // A nested `for` body is taken to run, like the loop body itself; [`feeds_entry`] keeps
-            // its own bindings apart.
+            // A nested `for` body whose source yields an item runs, like the loop body itself;
+            // [`feeds_entry`] keeps its own bindings apart.
             return false;
         }
     }
@@ -2066,8 +2173,13 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
     // the operand of `||` or `&&`.
     let mut stmt = from;
     let mut braces = 0usize;
+    // The parenthesis or bracket that most closely encloses the call: a block after it is an
+    // earlier argument or element (`accept({ 0 }, app.run(c))`), not an earlier statement.
+    let group = (from..start).rev().find(|&i| matches!(b[i], b'(' | b'[' | b'{') && matching(b, i).is_none_or(|close| start < close));
+    let group = group.filter(|&i| b[i] != b'{');
     for i in (from..start).rev() {
         match b[i] {
+            b'}' if braces == 0 && group.is_some_and(|g| g < i) => braces += 1,
             // A block that ends before the call closes an earlier statement (`if a || b {} app.run(c)`)
             // unless an operator joins the call's expression to it.
             b'}' if braces == 0 && {
@@ -2103,8 +2215,8 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
         if b[pipe] != b'|' {
             return None;
         }
-        let head = b[stmt..pipe].trim_ascii();
-        let head = head.strip_suffix(b"move").or_else(|| head.strip_suffix(b"async")).unwrap_or(head).trim_ascii_end();
+        let head = String::from_utf8_lossy(b[stmt..pipe].trim_ascii());
+        let head = strip_closure_keywords(&head).0.as_bytes();
         if !head.ends_with(b"=") || !head.starts_with(b"let") || !head.get(3).is_some_and(u8::is_ascii_whitespace) {
             return None;
         }
@@ -2155,42 +2267,162 @@ fn runs_with_assertion_within(b: &[u8], from: usize, to: usize, start: usize, ac
             closure = Some(stmt + prefix.len());
         }
     }
-    // `let run = || app.run(c);`: the closure's body runs only where the loop calls `run`.
+    // `let run = || app.run(c);`: the closure's body runs only where the loop calls `run`. A closure
+    // that is not bound with `let` (`Some(|| app.run(c))`) shows no call of it.
     let Some(end) = closure else { return true };
     let head = String::from_utf8_lossy(&b[stmt..end]);
-    let head = head.trim();
-    let head = head.strip_suffix("move").or_else(|| head.strip_suffix("async")).unwrap_or(head).trim_end();
-    let Some(binding) = head.strip_suffix('=').map(str::trim).and_then(|h| h.strip_prefix("let")) else { return true };
-    let Some(name) = pattern_names(binding).last() else { return true };
-    words(b, name.as_bytes(), end, to).into_iter().any(|at| {
-        // `other.run()` calls a method, not the closure.
-        b[..at].trim_ascii_end().last() != Some(&b'.')
-            && b.get(skip_ws(b, at + name.len())) == Some(&b'(')
-            && runs_with_assertion_within(b, from, to, at, &active)
-    })
+    let (bare, asynchronous) = strip_closure_keywords(head.trim_end());
+    // Unwrap parentheses whose outer closing parenthesis ends the initializer.
+    let unwrapped = (|| {
+        let mut head = bare;
+        let mut inner_close = None;
+        while let Some(prefix) = head.strip_suffix('(') {
+            let close = matching(b, stmt + prefix.len())?;
+            if close < start || inner_close.is_some_and(|inner| !b[inner + 1..close].trim_ascii().is_empty()) {
+                return None;
+            }
+            inner_close = Some(close);
+            head = prefix.trim_end();
+        }
+        inner_close.filter(|&close| b.get(skip_ws(b, close + 1)) == Some(&b';')).map(|_| head)
+    })();
+    let binding_head = unwrapped.unwrap_or(bare);
+    let Some(binding) =
+        binding_head.trim_start().strip_suffix('=').and_then(|h| h.strip_prefix("let")).filter(|h| h.starts_with(char::is_whitespace))
+    else {
+        // `(|| app.run(c))()` calls the closure where it is written.
+        let open = stmt + bare.len();
+        let Some(close) = open.checked_sub(1).filter(|&o| b[o] == b'(').and_then(|o| matching(b, o)) else { return false };
+        let call = skip_ws(b, close + 1);
+        if b.get(call) != Some(&b'(') {
+            return false;
+        }
+        if !asynchronous {
+            return true;
+        }
+        let next = matching(b, call).map_or(b.len(), |c| skip_ws(b, c + 1));
+        return b[next..].starts_with(b".await") && !b.get(next + 6).copied().is_some_and(is_ident);
+    };
+    let Some(name) = pattern_names(binding).last() else { return false };
+    closure_calls(b, &name, skip_ws(b, stmt), end, to, asynchronous).into_iter().any(|at| runs_with_assertion_within(b, from, to, at, &active))
+}
+
+/// The head before a closure's parameters with a trailing `move` and `async` removed, and whether
+/// the closure is async.
+fn strip_closure_keywords(head: &str) -> (&str, bool) {
+    fn keyword<'a>(h: &'a str, kw: &str) -> Option<&'a str> {
+        h.strip_suffix(kw).filter(|rest| !rest.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')).map(str::trim_end)
+    }
+    let head = head.trim_end();
+    let head = keyword(head, "move").unwrap_or(head);
+    match keyword(head, "async") {
+        Some(head) => (head, true),
+        None => (head, false),
+    }
+}
+
+/// Where `b[after..to]` calls the closure that the `let` at `bound` binds to `name`: `name(…)`, not
+/// a method (`other.run()`), and not after a later `let` of the same name that is still in scope.
+/// Calling an async closure only makes a future, so its call counts only when the future is
+/// awaited (`run().await`) or passed to `block_on`.
+fn closure_calls(b: &[u8], name: &str, bound: usize, after: usize, to: usize, asynchronous: bool) -> Vec<usize> {
+    let rebinds = |l: usize, at: usize| {
+        let eq = (l + 3..at).find(|&i| b[i] == b'=' && !matches!(b.get(i + 1), Some(b'=' | b'>')) && !matches!(b[i - 1], b'=' | b'!' | b'<' | b'>'));
+        // The new name is in scope from the end of its statement (`let run = run();` still calls the
+        // earlier closure) to the end of its block.
+        block_close(b, l) > at
+            && eq.is_some_and(|eq| statement_end(&b[..to], eq) < at && pattern_names(&String::from_utf8_lossy(&b[l + 3..eq])).any(|n| n == name))
+    };
+    words(b, name.as_bytes(), after, to)
+        .into_iter()
+        .filter(|&at| {
+            let open = skip_ws(b, at + name.len());
+            if b[..at].trim_ascii_end().last() == Some(&b'.') || b.get(open) != Some(&b'(') {
+                return false;
+            }
+            if words(b, b"let", bound + 3, at).into_iter().any(|l| rebinds(l, at)) {
+                return false;
+            }
+            if !asynchronous {
+                return true;
+            }
+            let Some(close) = matching(b, open) else { return false };
+            let next = skip_ws(b, close + 1);
+            let awaited = b[next..].starts_with(b".await") && !b.get(next + 6).copied().is_some_and(is_ident);
+            awaited || b[..at].trim_ascii_end().ends_with(b"block_on(")
+        })
+        .collect()
 }
 
 /// Whether an `&&` is at the top level of an assertion's first argument.
 fn asserted_conjunction(b: &[u8], from: usize, to: usize, at: usize) -> bool {
     macro_calls(b, from, to).iter().filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str())).any(|a| {
-        let Some(&(mut f, mut t)) = a.args.first() else { return false };
-        loop {
-            f += b[f..t].len() - b[f..t].trim_ascii_start().len();
-            t = f + b[f..t].trim_ascii_end().len();
-            if b.get(f) != Some(&b'(') || matching(b, f) != t.checked_sub(1) {
-                break;
-            }
-            f += 1;
-            t -= 1;
-        }
-        // A top-level `||` lets the assertion pass without the conjunction.
-        let cond = String::from_utf8_lossy(&b[f..t]);
-        f <= at && at < t && top_level_at(&cond, "||").is_empty() && top_level_at(&cond, "&&").contains(&(at - f))
+        let Some(&(f, t)) = a.args.first() else { return false };
+        required_conjunction(b, f, t, at, 0)
     })
 }
 
-/// Whether `start` lies in the block body of a closure bound with `let` in
-/// `b[from..to]` (`let run = || { … };`, also `move` or `async`) that the loop never calls.
+/// Whether the `&&` at `at` has to hold for the condition `b[f..t]` to hold: it joins the
+/// condition's top-level operands, or those of a parenthesized operand of a top-level `&&`
+/// (`(a && b) && c`). An `||` at the same level lets the condition hold without it.
+fn required_conjunction(b: &[u8], mut f: usize, mut t: usize, at: usize, depth: usize) -> bool {
+    loop {
+        f += b[f..t].len() - b[f..t].trim_ascii_start().len();
+        t = f + b[f..t].trim_ascii_end().len();
+        if b.get(f) != Some(&b'(') || matching(b, f) != t.checked_sub(1) {
+            break;
+        }
+        f += 1;
+        t -= 1;
+    }
+    let cond = String::from_utf8_lossy(&b[f..t]);
+    if depth > 64 || at < f || t <= at || !top_level_at(&cond, "||").is_empty() {
+        return false;
+    }
+    let ands = top_level_at(&cond, "&&");
+    if ands.contains(&(at - f)) {
+        return true;
+    }
+    // The operand that holds `at`, when it is a parenthesized group.
+    let start = ands.iter().rev().map(|&a| f + a + 2).find(|&s| s <= at).unwrap_or(f);
+    let end = ands.iter().map(|&a| f + a).find(|&e| e > at).unwrap_or(t);
+    let open = skip_ws(b, start);
+    let close = start + b[start..end].trim_ascii_end().len();
+    b.get(open) == Some(&b'(') && matching(b, open) == close.checked_sub(1) && required_conjunction(b, open, close, at, depth + 1)
+}
+
+/// Whether `start` lies in the body of an `async` or `async move` block.
+fn in_async_block(b: &[u8], from: usize, start: usize) -> bool {
+    (from..start).filter(|&i| b[i] == b'{' && matching(b, i).is_some_and(|close| start < close)).any(|open| {
+        let head = b[from..open].trim_ascii_end();
+        let head = head.strip_suffix(b"move").filter(|h| h.last().is_some_and(u8::is_ascii_whitespace)).unwrap_or(head).trim_ascii_end();
+        head.strip_suffix(b"async").is_some_and(|h| !h.last().copied().is_some_and(is_ident))
+    })
+}
+
+/// Whether `start` lies in the block or expression body of a move closure.
+fn in_move_closure(b: &[u8], from: usize, to: usize, start: usize) -> bool {
+    words(b, b"move", from, start).into_iter().any(|at| {
+        let pipe = skip_ws(b, at + 4);
+        if b.get(pipe) != Some(&b'|') {
+            return false;
+        }
+        let Some(end) = (pipe + 1..to).find(|&i| b[i] == b'|') else { return false };
+        let body = skip_ws(b, end + 1);
+        let mut until = body;
+        if b.get(body) == Some(&b'{') {
+            until = matching(b, body).unwrap_or(to).min(to);
+        } else {
+            while until < to && !matches!(b[until], b',' | b';' | b')' | b']' | b'}') {
+                until = if matches!(b[until], b'(' | b'[' | b'{') { matching(b, until).unwrap_or(to) + 1 } else { until + 1 };
+            }
+        }
+        body <= start && start < until
+    })
+}
+
+/// Whether `start` lies in the block body of a closure bound with `let` in `b[from..to]`
+/// (`let run = || { … };`, also `move` or `async`) with no call that [`closure_calls`] finds.
 fn in_uncalled_closure(b: &[u8], from: usize, to: usize, start: usize, active: &[usize]) -> bool {
     let mut depth = 0usize;
     for i in (from..start).rev() {
@@ -2201,18 +2433,14 @@ fn in_uncalled_closure(b: &[u8], from: usize, to: usize, start: usize, active: &
             b'{' => {
                 let Some(params) = b[from..i].trim_ascii_end().strip_suffix(b"|") else { continue };
                 let Some(pipe) = params.iter().rposition(|&c| c == b'|') else { continue };
-                let head = params[..pipe].trim_ascii_end();
-                let head = String::from_utf8_lossy(head);
-                let head = head.trim_end();
-                let head = head.strip_suffix("move").or_else(|| head.strip_suffix("async")).unwrap_or(head).trim_end();
+                let text = String::from_utf8_lossy(params[..pipe].trim_ascii_end());
+                let (head, asynchronous) = strip_closure_keywords(&text);
                 let Some(binding) = head.strip_suffix('=').and_then(|h| h.rsplit_once("let")).map(|(_, b)| b) else { continue };
                 let Some(name) = pattern_names(binding).last() else { continue };
+                let bound = words(b, b"let", from, from + pipe).last().copied().unwrap_or(from);
                 let close = matching(b, i).unwrap_or(to);
-                if !words(b, name.as_bytes(), close, to).into_iter().any(|at| {
-                    b[..at].trim_ascii_end().last() != Some(&b'.')
-                        && b.get(skip_ws(b, at + name.len())) == Some(&b'(')
-                        && runs_with_assertion_within(b, from, to, at, active)
-                }) {
+                if !closure_calls(b, &name, bound, close, to, asynchronous).into_iter().any(|at| runs_with_assertion_within(b, from, to, at, active))
+                {
                     return true;
                 }
             }
@@ -8934,6 +9162,211 @@ mod tests {
             census("if let Some(input) = fallback() { prepare(); } menu(c); assert!(render(input, offset).is_ok()); assert!(menu(c).is_some());"),
             [(2, "census")],
             "an if let initializer ends at its block"
+        );
+    }
+
+    #[test]
+    fn census_follows_assignments_to_entry_aliases() {
+        let loop_of = |body: &str| format!("#[test]\nfn t() {{\n    let mut app = app();\n    for c in COMMANDS {{\n        {body}\n    }}\n}}\n");
+        let census = |body: &str| hits(&loop_of(body)).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        assert_eq!(
+            census("let mut input = c; input = fallback(); app.run(input); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "an alias assigned another value no longer holds the entry"
+        );
+        assert_eq!(
+            census("let mut input = c; { input = fallback(); } app.run(input); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "an assignment in a block outlasts the block"
+        );
+        assert_eq!(
+            census("for mut c in [fallback()] { c = fallback(); } app.run(c); assert!(menu(c).is_some());"),
+            [],
+            "an assignment to a nested loop binding ends with its scope"
+        );
+        assert_eq!(
+            census("let run = |mut c: Command| { c = fallback(); app.run(c) }; run(default()); app.run(c); assert!(menu(c).is_some());"),
+            [],
+            "an assignment to a closure parameter ends with its scope"
+        );
+        assert_eq!(
+            census("let mut input = c; for _ in 0..0 { input = fallback(); } app.run(input); assert!(menu(c).is_some());"),
+            [],
+            "an assignment in an empty range does not end an alias"
+        );
+        assert_eq!(
+            census("let mut input = c; for _ in 5..=4 { input = fallback(); } app.run(input); assert!(menu(c).is_some());"),
+            [],
+            "an assignment in an empty inclusive range does not end an alias"
+        );
+        assert_eq!(
+            census("let mut input = c; for _ in [x; 0] { input = fallback(); } app.run(input); assert!(menu(c).is_some());"),
+            [],
+            "an assignment in an array repeated zero times does not end an alias"
+        );
+        assert_eq!(
+            census("let mut input = c; for x in xs { input = fallback(); } app.run(input); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "an assignment in a loop over an unknown source may end an alias"
+        );
+        assert_eq!(
+            census("let mut input = c; input = fallback(); input = c; app.run(input); assert!(menu(c).is_some());"),
+            [],
+            "an alias assigned the entry again holds it"
+        );
+        assert_eq!(
+            census("let mut input = fallback(); input = c; app.run(input); assert!(menu(c).is_some());"),
+            [],
+            "an assignment from the entry makes an alias"
+        );
+        assert_eq!(
+            census("let mut input = fallback(); input = { menu(c); fallback() }; app.run(input); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "an assigned block gives the value of its tail"
+        );
+        assert_eq!(
+            census("let mut input = fallback(); let _saved = || { input = c; }; app.run(input); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "an assignment in an uncalled closure does not make an alias"
+        );
+        assert_eq!(
+            census("let mut input = c; let _saved = || { input = fallback(); }; app.run(input); assert!(menu(c).is_some());"),
+            [],
+            "an assignment in an uncalled closure does not end an alias"
+        );
+        assert_eq!(
+            census("let mut input = c; { let _future = async { input = fallback(); }; } app.run(input); assert!(menu(c).is_some());"),
+            [],
+            "an assignment in an unpolled async block does not end an alias"
+        );
+        assert_eq!(
+            census("let mut input = c; let _future = async move { input = fallback(); }; app.run(input); assert!(menu(c).is_some());"),
+            [],
+            "an assignment in an unpolled async move block does not end an alias"
+        );
+        assert_eq!(
+            census("let mut input = fallback(); if ready { input = c; } app.run(input); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "an assignment that may be skipped does not make an alias"
+        );
+        assert_eq!(
+            census("let mut input = c; let mut run = move || { input = fallback(); }; run(); app.run(input); assert!(menu(c).is_some());"),
+            [],
+            "an assignment to a move capture leaves the outer alias unchanged"
+        );
+    }
+
+    #[test]
+    fn census_needs_evidence_that_the_call_runs_on_the_entry() {
+        let loop_of = |body: &str| format!("#[test]\nfn t() {{\n    let mut app = app();\n    for c in COMMANDS {{\n        {body}\n    }}\n}}\n");
+        let census = |body: &str| hits(&loop_of(body)).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        assert_eq!(census("for _ in 0..0 { app.run(c); } assert!(menu(c).is_some());"), [(2, "census")], "an empty range never runs its body");
+        assert_eq!(census("for x in xs { app.run(c, x); } assert!(menu(c).is_some());"), [(2, "census")], "a source that may be empty");
+        assert_eq!(census("for x in 0..=0 { app.run(c, x); } assert!(menu(c).is_some());"), [], "an inclusive range with one value runs");
+        assert_eq!(census("for x in [1, 2] { app.run(c, x); } assert!(menu(c).is_some());"), [], "a nonempty array literal runs");
+        assert_eq!(
+            census("let _ = ready || accept({ 0 }, app.run(c)); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a block in an earlier argument keeps the enclosing ||"
+        );
+        assert_eq!(
+            census("let _ = accept({ 0 }, app.run(c)); assert!(menu(c).is_some());"),
+            [],
+            "a block in an earlier argument does not skip the call"
+        );
+    }
+
+    #[test]
+    fn census_needs_evidence_that_a_closure_or_conjunction_runs_the_call() {
+        let loop_of = |body: &str| format!("#[test]\nfn t() {{\n    let mut app = app();\n    for c in COMMANDS {{\n        {body}\n    }}\n}}\n");
+        let census = |body: &str| hits(&loop_of(body)).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        assert_eq!(
+            census("let run = async || app.run(c); let _future = run(); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "calling an async closure only makes a future"
+        );
+        assert_eq!(
+            census("let run = async move || app.run(c); let _future = run(); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "calling an async move closure only makes a future"
+        );
+        assert_eq!(
+            census("let run = async || { app.run(c) }; let _future = run(); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "calling a block-bodied async closure only makes a future"
+        );
+        assert_eq!(census("let run = async || app.run(c); assert!(run().await.is_ok());"), [], "an awaited async closure runs");
+        assert_eq!(census("let run = async || { app.run(c) }; assert!(run().await.is_ok());"), [], "an awaited block-bodied async closure runs");
+        assert_eq!(census("let _saved = Some(|| app.run(c)); assert!(menu(c).is_some());"), [(2, "census")], "a stored closure is not called");
+        assert_eq!(census("let run = (|| app.run(c)); run(); assert!(menu(c).is_some());"), [], "a called parenthesized closure runs");
+        assert_eq!(
+            census("let _run = (|| app.run(c)); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "an uncalled parenthesized closure does not run"
+        );
+        assert_eq!(census("let _ = (|| app.run(c))(); assert!(menu(c).is_some());"), [], "a closure called where it is written runs");
+        assert_eq!(
+            census("let _ = (|| { prepare(); app.run(c) })(); assert!(menu(c).is_some());"),
+            [],
+            "a block closure called where it is written runs"
+        );
+        assert_eq!(
+            census("let _future = (async || app.run(c))(); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "an async closure called where it is written only makes a future"
+        );
+        assert_eq!(census("assert!((async || app.run(c))().await.is_ok());"), [], "an awaited async closure called where it is written runs");
+        assert_eq!(
+            census("let _saved = Some(|| { app.run(c) }); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a stored block closure is not called"
+        );
+        assert_eq!(
+            census("let _saved = Some(|| { prepare(); app.run(c) }); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a later statement of a stored block closure is not run"
+        );
+        assert_eq!(census("let _ = || { prepare(); app.run(c) }; assert!(menu(c).is_some());"), [(2, "census")], "a dropped closure is not called");
+        assert_eq!(
+            census("let _ = ready || { prepare(); app.run(c) }; assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "an || before a block can skip it"
+        );
+        assert_eq!(
+            census("let _ = ready && { prepare(); app.run(c) }; assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "an && before a block can skip it"
+        );
+        assert_eq!(
+            census("let run = || app.run(c); let run = || (); run(); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a shadowing closure takes the call"
+        );
+        assert_eq!(
+            census("let run = || { app.run(c) }; let run = || (); run(); assert!(menu(c).is_some());"),
+            [(2, "census")],
+            "a shadowing closure takes the call of a block closure"
+        );
+        assert_eq!(census("let run = || app.run(c); run(); assert!(menu(c).is_some());"), [], "a closure called without shadowing runs");
+        assert_eq!(
+            census("let run = || app.run(c); let run = run(); assert!(menu(c).is_some());"),
+            [],
+            "a shadowing initializer still calls the earlier closure"
+        );
+        assert_eq!(
+            census("let run = || app.run(c); { let run = || (); } run(); assert!(menu(c).is_some());"),
+            [],
+            "a shadowing closure ends with its block"
+        );
+        assert_eq!(
+            census("assert!((menu(c).is_some() && app.run(c).is_ok()) && other(c).is_some());"),
+            [],
+            "a conjunction inside a required conjunction runs"
+        );
+        assert_eq!(
+            census("assert!((menu(c).is_some() && app.run(c).is_ok()) || other(c).is_some());"),
+            [(2, "census")],
+            "a conjunction on one side of || can be bypassed"
         );
     }
 
