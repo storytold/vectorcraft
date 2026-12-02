@@ -1,6 +1,8 @@
 //! Desktop printer transport. VectorCraft composes every page and copy before submission;
 //! craft-print owns discovery and spooling.
 use std::process::Command;
+#[cfg(windows)]
+use vectorcraft_ui_egui::print::DriverJob;
 use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer};
 
 mod direct_pdf;
@@ -9,6 +11,27 @@ mod direct_pdf;
 pub struct SystemPrint {
     /// The paper-size lookup in flight, dropped when its worker answers or disconnects.
     papers: PaperLookup,
+    #[cfg(windows)]
+    parent: Option<isize>,
+}
+
+impl SystemPrint {
+    pub fn new(window: &super::host_services::Parent) -> Self {
+        #[cfg(windows)]
+        {
+            use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+            let parent = window.as_ref().and_then(|window| match window.window_handle().ok()?.as_raw() {
+                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+                _ => None,
+            });
+            Self { parent, ..Self::default() }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = window;
+            Self::default()
+        }
+    }
 }
 
 impl PrintService for SystemPrint {
@@ -35,6 +58,15 @@ impl PrintService for SystemPrint {
     }
     fn setup(&mut self, printer: Option<&str>) -> Result<(), String> {
         system::setup(printer)
+    }
+    fn has_driver_properties(&self) -> bool {
+        craft::print::HAS_DRIVER_SETTINGS_DIALOG
+    }
+    #[cfg(windows)]
+    fn driver_properties(&mut self, job: &mut DriverJob) -> Result<bool, String> {
+        use vectorcraft_ui_egui::hang_beacon::{Activity, BEACON};
+        let _waiting = BEACON.activity(Activity::Dialog);
+        craft::print::driver_settings_dialog(job, self.parent).map_err(|error| error.to_string())
     }
     fn scripts_may_print(&self) -> bool {
         true
@@ -223,13 +255,27 @@ mod system {
         }
     }
     pub fn print(job: &PrintJob) -> Result<String, String> {
+        let settings = settings(job)?;
         if job.direct_pdf {
             return super::direct_pdf::print(job);
         }
-        // Copies, layout, marks and colour management are already in the PDF. Preserve its
-        // physical sheet size and the queue's duplex default without printing copies twice.
-        let settings = craft::print::Job { printer: job.printer.map(str::to_string), title: job.title.into(), ..Default::default() };
         craft::print::submit(job.pdf, &settings).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn settings(job: &PrintJob) -> Result<craft::print::Job, String> {
+        // Copies, layout, and marks are already in the PDF. The driver receives one copy at its
+        // composed size, plus choices that were made for this exact queue.
+        let mut settings = craft::print::Job { printer: job.printer.map(str::to_string), title: job.title.into(), ..Default::default() };
+        if let Some(properties) = job.driver_settings {
+            if job.direct_pdf || job.printer != Some(properties.printer()) {
+                return Err("The job's printer properties do not match its print destination".into());
+            }
+            let choices = properties.choices();
+            settings.grayscale = choices.grayscale.unwrap_or(false);
+            settings.duplex = choices.duplex;
+            settings.driver_settings = Some(properties.clone());
+        }
+        Ok(settings)
     }
     #[cfg(windows)]
     pub(crate) fn setup_command(printer: Option<&str>, default_printer: Option<&str>) -> Command {
@@ -305,6 +351,34 @@ mod tests {
         assert_eq!(cmd.get_program(), "explorer");
         let args: Vec<&OsStr> = cmd.get_args().collect();
         assert_eq!(args, ["ms-settings:printers"]);
+    }
+    #[test]
+    fn exact_queue_uses_opaque_properties_without_repeating_composed_copies() {
+        let mut bytes = vec![0x4b; 228];
+        bytes[68..70].copy_from_slice(&220u16.to_le_bytes());
+        bytes[70..72].copy_from_slice(&8u16.to_le_bytes());
+        bytes[72..76].copy_from_slice(&(0x800u32 | 0x1000).to_le_bytes());
+        bytes[92..94].copy_from_slice(&1i16.to_le_bytes());
+        bytes[94..96].copy_from_slice(&3i16.to_le_bytes());
+        let properties = craft::print::DriverSettings::new("Proofer", craft::print::rgb::DevMode::from_bytes(bytes).unwrap());
+        let mut job = vectorcraft_ui_egui::print::PrintJob {
+            printer: Some("Proofer"),
+            title: "Proof",
+            pdf: b"%PDF",
+            direct_pdf: false,
+            driver_settings: Some(&properties),
+        };
+        let request = super::system::settings(&job).unwrap();
+        assert_eq!(request.printer.as_deref(), Some("Proofer"));
+        assert_eq!(request.copies, 1);
+        assert!(request.grayscale);
+        assert_eq!(request.duplex, Some(craft::print::Duplex::ShortEdge));
+        assert!(request.driver_settings == Some(properties.clone()));
+        job.printer = Some("Office");
+        assert!(super::system::settings(&job).is_err());
+        job.printer = Some("Proofer");
+        job.direct_pdf = true;
+        assert!(super::system::settings(&job).is_err());
     }
 }
 
