@@ -135,7 +135,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Placement Options",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected ones), preserve?: transforms|bounds (default)|fileDimensions|fit|fill, align?: topLeft|top|topRight|left|center (default)|right|bottomLeft|bottom|bottomRight (where the new art sits; not for bounds), clip?: false (clip it to the old bounds where it is larger)} how a file read again (links.relink, links.update) takes each image's place: transforms keeps its scale (relative to each file's 100% size), rotation and position; bounds stretches it into the old bounds; fileDimensions puts it at 100%, unrotated; fit and fill scale it proportionally to fit inside or cover the old bounds. Without options → {placement} of the first image; else one undo step → {ids, placement}",
+            "{ids?: [image or placed document ids] (default: the selected ones), preserve?: transforms|bounds (default)|fileDimensions|fit|fill, align?: topLeft|top|topRight|left|center (default)|right|bottomLeft|bottom|bottomRight (where the new art sits; not for bounds), clip?: false (clip it to the old bounds where it is larger)} how a file read again (links.relink, links.update) takes each image's place: transforms keeps its scale (relative to each file's 100% size), rotation and position; bounds stretches it into the old bounds; fileDimensions puts it at 100%, unrotated; fit and fill scale it proportionally to fit inside or cover the old bounds. Without options → {ids, placement} (the images read, and the placement of the first); else one undo step → {ids, placement}",
             has_doc,
             placement_options
         ),
@@ -3230,7 +3230,7 @@ fn placement_options(s: &mut Session, p: &Value) -> Result<Value> {
     let first = ids.first().and_then(|id| placement_of(&doc, *id)).unwrap_or_default();
     drop(doc);
     if preserve.is_none() && align.is_none() && clip.is_none() {
-        return Ok(json!({ "placement": placement_json(first) }));
+        return Ok(json!({ "ids": ids_json(&ids), "placement": placement_json(first) }));
     }
     let set = |o: &mut PlacementOptions| {
         o.preserve = preserve.unwrap_or(o.preserve);
