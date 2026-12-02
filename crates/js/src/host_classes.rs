@@ -326,12 +326,15 @@ impl Interp {
             }
         }
         if let Some(id) = found {
+            // Its indexer and the indices its prototypes hold can change with its class, so a list
+            // of the indices it has is made again ([`crate::heap::Heap::index_epoch`]).
             let o = self.object_mut(id)?;
             if let Class::Host(h) = &mut o.class
                 && h.class != class
             {
                 h.class = class;
                 o.proto = Some(proto);
+                self.heap.index_epoch = self.heap.index_epoch.wrapping_add(1);
             }
             return Ok(Value::Object(id));
         }

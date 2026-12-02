@@ -52,8 +52,8 @@
 //! - `app.selectTool(name)` takes a tool's id, its label, or a name of the list cited at
 //!   [`TOOL_NAME_PREFIX`], and the tool becomes the current tool when the run ends without an
 //!   error. A run that fails leaves the tool as it was.
-//! - `controlBounds` is the visible bounds, widened to take in the direction points of every path
-//!   in the object.
+//! - `controlBounds` is the visible bounds, widened to take in the anchors and direction points of
+//!   the paths in the object; a clipping group counts its clipping path only.
 //! - `Document.views` holds the document's drawn windows ([`crate::Session::window_views`]),
 //!   in view-number order, and none without one. View objects keep their window's identity when
 //!   windows are renumbered. The screen mode is the app's:
@@ -97,12 +97,16 @@ use vectorcraft_js::{
 use super::{HISTORY_LOST, Host, Link, Savepoint, command, command_kept, command_value, current, data_size};
 use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 
+mod clipboard;
 mod images;
+mod matrix;
+pub mod preferences;
 mod print;
 mod save_open;
 mod tags;
 mod text;
 mod tracing;
+mod transform;
 mod variables;
 
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
@@ -912,7 +916,8 @@ fn restore_layer(h: &Host, uid: u64, layer: Option<NodeId>, rows: &[NodeId]) -> 
 /// commands changed it (commands given ids select them first), direct-selected anchors, segments,
 /// ruler guides, slices, the key, a Layers panel target and an object chosen inside a dynamic
 /// symbol instance or an Objects on Path group included, less the objects that are now deleted,
-/// hidden or locked. `f`'s commands and the steps that put things back succeed or fail together
+/// hidden or locked; the current layer, which selecting art changes, is put back too while it is
+/// still a layer that can be edited. `f`'s commands and the steps that put things back succeed or fail together
 /// ([`atomically`]): when putting back the selection, the layer or the active document fails, `f`'s
 /// changes are undone as well.
 fn on_doc<T>(
@@ -2927,6 +2932,14 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
             (_, None) => count,
         };
         let at = if clips { at.max(1) } else { at };
+        // The index `node.move` puts the object at: art stays below the ruler guides.
+        // This is `Node::insert_index` on the parent's children without the object, read in place
+        // so that no list of them is copied.
+        let node = d.node(id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+        let rest = || d.children(Some(to.parent)).into_iter().flatten().filter(|n| n.id != id);
+        let start = rest().enumerate().filter(|(_, n)| !n.is_ruler_guide()).last().map_or(0, |(i, _)| i + 1);
+        let i = at.min(rest().count());
+        let at = if node.is_ruler_guide() { i.max(start) } else { i.min(start) };
         // An image left or put first in an ordinary group named as a tracing would make that group
         // one, in the group it leaves as in the group it goes into.
         let left = from.and_then(|(p, ..)| p).filter(|p| *p != to.parent);
@@ -3151,6 +3164,7 @@ const ENUMS: &[(&str, &[&str])] = &[
     ("RulerUnits", &["Centimeters", "Qs", "Inches", "Pixels", "Millimeters", "Unknown", "Picas", "Points"]),
     ("DocumentColorSpace", &["CMYK", "RGB"]),
     ("CoordinateSystem", &["ARTBOARDCOORDINATESYSTEM", "DOCUMENTCOORDINATESYSTEM"]),
+    ("Transformation", &["BOTTOM", "BOTTOMLEFT", "BOTTOMRIGHT", "CENTER", "DOCUMENTORIGIN", "LEFT", "RIGHT", "TOP", "TOPLEFT", "TOPRIGHT"]),
     ("ScreenMode", &["DESKTOP", "FULLSCREEN", "MULTIWINDOW"]),
     ("DocumentArtboardLayout", &["Column", "GridByCol", "GridByRow", "RLGridByCol", "RLGridByRow", "RLRow", "Row"]),
     ("DocumentPresetType", &["BasicCMYK", "BasicRGB", "Mobile", "Print", "Video", "Web"]),
@@ -3216,6 +3230,9 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     application.push(("textFonts".into(), text::app_text_fonts(l), MemberInfo { collection: true, ..typed("TextFonts") }));
     application.push(later(l, "Application", "beep"));
+    application.extend(preferences::app_members());
+    application.extend(matrix::app_members(l));
+    application.extend(clipboard::app_members(l));
     application.extend(save_open::application_members(l));
     application.extend(print::application_members(l));
     application.extend(super::actions::app_members(l));
@@ -3235,6 +3252,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     };
     let mut classes = vec![
         class("Application", None, application, None),
+        preferences::class(l),
         preset,
         class(
             "Documents",
@@ -3375,6 +3393,69 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("remove", method(l, item_remove), returns("undefined", &[])),
         ("zOrder", method(l, item_z_order), returns("undefined", &[("zOrderCmd", "ZOrderMethod")])),
         ("toString", method(l, item_to_string), returns("string", &[])),
+        (
+            "translate",
+            method(l, transform::translate),
+            returns(
+                "undefined",
+                &[
+                    ("deltaX", "number"),
+                    ("deltaY", "number"),
+                    ("transformObjects", "boolean"),
+                    ("transformFillPatterns", "boolean"),
+                    ("transformFillGradients", "boolean"),
+                    ("transformStrokePatterns", "boolean"),
+                ],
+            ),
+        ),
+        (
+            "rotate",
+            method(l, transform::rotate),
+            returns(
+                "undefined",
+                &[
+                    ("angle", "number"),
+                    ("changePositions", "boolean"),
+                    ("changeFillPatterns", "boolean"),
+                    ("changeFillGradients", "boolean"),
+                    ("changeStrokePattern", "boolean"),
+                    ("rotateAbout", "Transformation"),
+                ],
+            ),
+        ),
+        (
+            "resize",
+            method(l, transform::resize),
+            returns(
+                "undefined",
+                &[
+                    ("scaleX", "number"),
+                    ("scaleY", "number"),
+                    ("changePositions", "boolean"),
+                    ("changeFillPatterns", "boolean"),
+                    ("changeFillGradients", "boolean"),
+                    ("changeStrokePattern", "boolean"),
+                    ("changeLineWidths", "number"),
+                    ("scaleAbout", "Transformation"),
+                ],
+            ),
+        ),
+        (
+            "transform",
+            method(l, transform::transform),
+            returns(
+                "undefined",
+                &[
+                    ("transformationMatrix", "Matrix"),
+                    ("changePositions", "boolean"),
+                    ("changeFillPatterns", "boolean"),
+                    ("changeFillGradients", "boolean"),
+                    ("changeStrokePattern", "boolean"),
+                    ("changeLineWidths", "number"),
+                    ("transformAbout", "Transformation"),
+                ],
+            ),
+        ),
     ]);
     page_item.extend(
         [
@@ -3389,10 +3470,6 @@ fn classes(link: &Link) -> Vec<HostClass> {
             "wrapOffset",
             "wrapped",
             "bringInPerspective",
-            "resize",
-            "rotate",
-            "transform",
-            "translate",
         ]
         .into_iter()
         .map(|m| later(l, "PageItem", m)),
