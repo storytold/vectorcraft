@@ -7177,8 +7177,11 @@ fn graph_column_params_are_checked_and_designs_too_big_are_drawn_plain() {
     assert_eq!(marks.iter().filter(|n| sized(n, 8.0)).count(), 1, "a default square as the legend swatch");
     let columns: Vec<_> = marks.iter().filter(|n| !sized(n, 8.0)).collect();
     assert_eq!(columns.len(), 1, "one plain column for the one value");
-    let height = columns[0].geometric_bounds().map(|b| b.height());
+    let bounds = columns[0].geometric_bounds();
+    let height = bounds.map(|b| b.height());
     assert!(height.is_some_and(|h| (h - 140.0).abs() < 1e-6), "the column has the value's height: {height:?}");
+    let rectangle = bounds.map(vectorcraft_geom::shapes::rectangle);
+    assert!(matches!(&columns[0].kind, NodeKind::Path { path, .. } if Some(path) == rectangle.as_ref()), "the plain column is a rectangle");
     // Columns of 0 on a value axis from 10,000 to 10,001 run 2,000,000 points from the clamped zero line: a copy each
     // 0.1 is past the budget too.
     let far = one_series(&mut s, "column", &[0.0, 0.0]);
