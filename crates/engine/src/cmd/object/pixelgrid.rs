@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign};
+use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign, changed_nodes};
 
 use super::{
     Affine, Arc, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Scaling, Session, Value, Vec2, bad, json,
@@ -142,6 +142,18 @@ pub(crate) fn keep_compound_aligned(d: &mut Document, id: NodeId, sc: Scaling) {
     }
 }
 
+/// [`keep_compound_aligned`] for the object at `path` in `d`'s tree, found already: the compound
+/// path is read at the parent's place, without looking either object up by id.
+pub(crate) fn keep_compound_aligned_at(d: &mut Document, path: &[usize], sc: Scaling) {
+    let Some((_, up)) = path.split_last() else { return };
+    if up.is_empty() || !d.node_at(up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().pixel_aligned) {
+        return;
+    }
+    if let Some(n) = d.node_mut_at(up) {
+        snap_object(n, sc);
+    }
+}
+
 /// After any edit ([`Session::edit`]): snap each pixel-aligned object that the edit changed or added
 /// (its node in `doc` is not the one in `before`), with the pixel-aligned art of its linked opacity
 /// mask, to the pixel grid. Objects the edit did not touch are not visited.
@@ -226,15 +238,7 @@ fn refresh_symbols(before: &Document, doc: &mut Document) {
 /// groups too: the instances of the symbols in `natural` (`ids`), and the objects whose opacity
 /// mask art holds such instances (`masked`).
 fn changed_instances(before: &[Arc<Node>], after: &[Arc<Node>], natural: &HashMap<String, Affine>, ids: &mut Vec<NodeId>, masked: &mut Vec<NodeId>) {
-    let mut by_id: Option<HashMap<NodeId, &Arc<Node>>> = None;
-    for (i, a) in after.iter().enumerate() {
-        let b = match before.get(i) {
-            Some(b) if b.id == a.id => Some(b),
-            _ => by_id.get_or_insert_with(|| before.iter().map(|b| (b.id, b)).collect()).get(&a.id).copied(),
-        };
-        if b.is_some_and(|b| Arc::ptr_eq(b, a)) {
-            continue;
-        }
+    for (_, a, b) in changed_nodes(before, after) {
         if a.extras().mask.as_ref().is_some_and(|m| holds_instance(&m.art, natural)) {
             masked.push(a.id);
         }
@@ -423,15 +427,7 @@ pub(crate) fn keep_aligned_in(doc: &mut Document, ids: &[NodeId]) {
 /// pixel-aligned or hold pixel-aligned art in a linked opacity mask. Inside such an object the
 /// walk stops: [`keep_pixel_aligned`] visits what it holds.
 fn changed_aligned(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<NodeId>) {
-    let mut by_id: Option<std::collections::HashMap<NodeId, &Arc<Node>>> = None;
-    for (i, a) in after.iter().enumerate() {
-        let b = match before.get(i) {
-            Some(b) if b.id == a.id => Some(b),
-            _ => by_id.get_or_insert_with(|| before.iter().map(|b| (b.id, b)).collect()).get(&a.id).copied(),
-        };
-        if b.is_some_and(|b| Arc::ptr_eq(b, a)) {
-            continue;
-        }
+    for (_, a, b) in changed_nodes(before, after) {
         if a.extras().pixel_aligned || a.extras().mask.as_ref().is_some_and(|m| m.linked && holds_aligned(&m.art)) {
             out.push(a.id);
         } else if let Some(children) = a.children() {
@@ -443,10 +439,18 @@ fn changed_aligned(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<Node
 /// After an edit that replaces object `id`'s geometry: snap it, or the pixel-aligned compound path
 /// that holds it, to the pixel grid again when it is pixel-aligned.
 pub(crate) fn resnap(d: &mut Document, id: NodeId) {
-    if let Some(n) = d.node_mut(id) {
-        snap_if_aligned(n);
+    resnap_with(d, id, Scaling::default());
+}
+
+/// [`resnap`] with `sc`: the patterns of an object that the snap moves move with it when `sc`
+/// transforms patterns.
+pub(crate) fn resnap_with(d: &mut Document, id: NodeId, sc: Scaling) {
+    if let Some(n) = d.node_mut(id)
+        && n.extras().pixel_aligned
+    {
+        snap_object(n, sc);
     }
-    keep_compound_aligned(d, id, Scaling::default());
+    keep_compound_aligned(d, id, sc);
 }
 
 /// After an edit of `n`'s strokes: when `n` is pixel-aligned, round its stroke weights and snap it to

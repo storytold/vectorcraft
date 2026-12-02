@@ -3,6 +3,44 @@ use super::history::{History, HistoryEntry};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
 use super::{Arc, Document, NodeId, NodeKind, Selection, Value, cmd, file_access};
 
+/// A document's window as the desktop app shows it ([`crate::Session::window_views`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowView {
+    /// The document point at the centre of the canvas.
+    pub center: vectorcraft_geom::Point,
+    /// The zoom is 1 at the window's displayed 100%.
+    pub zoom: f64,
+    /// The camera uses this scale at the window's displayed 100%.
+    pub zoom_baseline: f64,
+    /// The view's rotation in degrees, clockwise on screen.
+    pub rotation: f64,
+    /// The canvas's width and height in document points at a zoom of 1.
+    pub size: [f64; 2],
+    /// View › Screen Mode: 0 Normal, 1 Full Screen Mode with Menu Bar, 2 Full Screen Mode, 3
+    /// Presentation Mode (`view.screenMode`).
+    pub screen_mode: u8,
+}
+
+impl WindowView {
+    /// The physical camera scale stays within these limits.
+    pub const ZOOM_RANGE: (f64, f64) = (0.0313, 640.0);
+
+    /// `zoom_range` returns this window's allowed displayed zoom ratios.
+    pub fn zoom_range(&self) -> (f64, f64) {
+        let (min, max) = Self::ZOOM_RANGE;
+        (min / self.zoom_baseline, max / self.zoom_baseline)
+    }
+
+    /// The part of the document the canvas shows: the box around its four corners, which a
+    /// rotated view turns.
+    pub fn visible(&self) -> vectorcraft_geom::Rect {
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        let (w, h) = (self.size[0] / self.zoom / 2.0, self.size[1] / self.zoom / 2.0);
+        let (x, y) = (w * cos.abs() + h * sin.abs(), w * sin.abs() + h * cos.abs());
+        vectorcraft_geom::Rect::new(self.center.x - x, self.center.y - y, self.center.x + x, self.center.y + y)
+    }
+}
+
 /// Per-document editing state.
 #[derive(Clone, Debug)]
 pub struct DocState {
@@ -48,6 +86,9 @@ pub struct DocState {
     /// Whether Start Global Edit supports the one selected object
     /// ([`cmd::globaledit::SupportCache`]), as of a revision. Not saved, not undoable.
     pub(crate) global_edit_support: cmd::globaledit::SupportCache,
+    /// The forms Start Global Edit compared the selected object with
+    /// ([`cmd::globaledit::FormCache`]). Not saved, not undoable.
+    pub(crate) global_edit_forms: cmd::globaledit::FormCache,
     /// What leaving symbol editing mode goes back to ([`cmd::symboledit`]).
     pub(crate) symbol_edit_return: cmd::symboledit::Return,
     pub interaction: Option<Interaction>,
@@ -162,6 +203,36 @@ pub struct DocState {
     /// The selected objects as [`crate::Session::select`] last checked them or the proxies last
     /// read them, with the document they were checked in ([`SelectionRecord`]). Not saved.
     pub(crate) selection_record: Option<SelectionRecord>,
+    /// The objects that [`DocState::live_paint_covered_kept`] last found no face or edge of a Live
+    /// Paint group among, with the document it read. Not saved.
+    outside_live_paint: std::cell::RefCell<Option<OutsideLivePaint>>,
+    /// The last move of the selected objects that changed nothing else they show ([`Moved`]).
+    /// Not saved.
+    pub moved: Option<Moved>,
+}
+
+/// Objects that hold no face or edge of a Live Paint group that counts with its group
+/// ([`cmd::live_paint_covered`] is empty for them), with the document they were read in, held as
+/// [`EmptyArtboards::doc`] holds it.
+#[derive(Clone, Debug)]
+struct OutsideLivePaint {
+    doc: std::sync::Weak<Document>,
+    ids: Vec<NodeId>,
+}
+
+/// A move of whole objects that took document `from` to document `to`: each object the selection
+/// shows, the key object and the key anchor included, is the one in `from` moved by `by`, and
+/// nothing else they are drawn from changed (no member snapped to the pixel grid, no blend spine
+/// they follow, no pass after the edit). A view that drew the selection of `from` can
+/// move what it drew by `by` instead of building it again. It holds the documents as
+/// [`SelectionRecord::doc`] holds one, so a document changed in place no longer matches.
+#[derive(Clone, Debug)]
+pub struct Moved {
+    pub from: std::sync::Weak<Document>,
+    pub to: std::sync::Weak<Document>,
+    pub by: vectorcraft_geom::Vec2,
+    /// The selection the move was made with, which is also the selection after it.
+    pub selection: Selection,
 }
 
 /// A selection of objects alone ([`objects_only`]) with the document it was checked or read in:
@@ -261,6 +332,8 @@ thread_local! {
     pub(crate) static EMPTY_ARTBOARD_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: how many times [`DocState::any_art_to_fit`] measured a document on this thread.
     pub(crate) static ART_TO_FIT_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many times [`DocState::live_paint_covered_kept`] read the objects' groups on this thread.
+    pub(crate) static LIVE_PAINT_COVER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 static NEXT_DOC_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -443,6 +516,7 @@ impl DocState {
             global_edit: None,
             similar_outlines: Default::default(),
             global_edit_support: Default::default(),
+            global_edit_forms: Default::default(),
             symbol_edit_return: Default::default(),
             interaction: None,
             undo_group: None,
@@ -480,6 +554,8 @@ impl DocState {
             measured_in_own: None,
             inline_resolved: None,
             selection_record: None,
+            outside_live_paint: Default::default(),
+            moved: None,
         }
     }
     /// The [`SelectionRecord`] of the selection now: `None` when the document or the selected
@@ -497,11 +573,32 @@ impl DocState {
     pub(crate) fn selection_paints(&self) -> Option<&cmd::SelectionPaints> {
         self.selection_record().and_then(|r| r.paints.as_ref())
     }
+    /// The faces and edges of Live Paint groups among `ids` that count with their group
+    /// ([`cmd::live_paint_covered`]). An empty answer is kept for this version of the document and
+    /// these objects, so the proxies and the Stroke panel, which ask on every frame, read the
+    /// objects' groups once after an edit.
+    pub(crate) fn live_paint_covered_kept(&self, ids: &[NodeId]) -> std::collections::HashSet<NodeId> {
+        let kept = |k: &OutsideLivePaint| std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(&self.doc)) && k.ids == ids;
+        if self.outside_live_paint.try_borrow().is_ok_and(|k| k.as_ref().is_some_and(kept)) {
+            return std::collections::HashSet::new();
+        }
+        #[cfg(test)]
+        LIVE_PAINT_COVER_READS.with(|c| c.set(c.get() + 1));
+        let covered = cmd::live_paint_covered(&self.doc, ids);
+        if covered.is_empty()
+            && let Ok(mut k) = self.outside_live_paint.try_borrow_mut()
+        {
+            *k = Some(OutsideLivePaint { doc: Arc::downgrade(&self.doc), ids: ids.to_vec() });
+        }
+        covered
+    }
     /// Keep the [`SelectionRecord`] of the selection that [`crate::Session::select`] left, with
     /// Lock Guides `guides_locked`. `record` is the record of the selection before, in the same
     /// document: the objects that leave the selection are taken out of its paints and the objects
     /// that join it are read into them, unless that reads more objects than reading the selection
-    /// again would, or the paints left can't be told apart without reading them again.
+    /// again would, counting the contents of groups and containers on both sides
+    /// ([`cmd::SelectionPaints::reads_no_more_than`]), or the paints left can't be told apart
+    /// without reading them again.
     pub(crate) fn record_selection(&mut self, record: Option<SelectionRecord>, guides_locked: bool) {
         if !objects_only(&self.selection) {
             self.selection_record = None;
@@ -514,7 +611,8 @@ impl DocState {
                     let (kept, removed) = kept_from(&r.objects, objects);
                     let gone = left_out(&removed, objects);
                     let joined = left_out(&objects[kept..], &r.objects);
-                    if gone.len() + joined.len() > objects.len() || !p.remove(&self.doc, &gone) {
+                    let changed = [gone.as_slice(), joined.as_slice()].concat();
+                    if !cmd::SelectionPaints::reads_no_more_than(&self.doc, &changed, objects) || !p.remove(&self.doc, &gone) {
                         r.paints = None;
                     } else {
                         p.add(&self.doc, &joined);

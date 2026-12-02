@@ -145,17 +145,17 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     set(Row::Panel(C::InsertStop), recording || has);
     set(Row::Panel(C::InsertMenuItem), recording || has);
     set(Row::Panel(C::InsertPath), (recording || has) && f.path);
-    set(Row::SelectObject, recording || has);
-    set(Row::Options, has);
     set(Row::Panel(C::PlaybackOptions), true);
     set(Row::Panel(C::Save), f.current.is_some());
     set(Row::Panel(C::Load), can_load(app));
     set(Row::Panel(C::Replace), can_load(app) && f.idle);
     set(Row::Panel(C::ClearAll), f.idle && f.sets > 0);
     set(Row::Panel(C::Reset), f.idle);
-    // The framework's labels differ from the panel's own words on these rows.
-    let titled = |row: Row, title: &str, enabled: bool| (row.command(), CommandState::new().enabled(enabled).title(title.to_string()));
+    // The framework's labels differ from the panel's own words on these rows, and the panel's own rows have none.
+    let titled = |row: Row, title: &str, enabled: bool| (row.command(), CommandState::new().enabled(enabled).title(crate::i18n::t(title)));
     for (command, state) in [
+        titled(Row::SelectObject, "Select Object…", recording || has),
+        titled(Row::Options, "Action Options…", has),
         titled(Row::Panel(C::Play), "Play Current Selection", has || f.waiting),
         titled(Row::Panel(C::InsertPath), "Insert Select Path", (recording || has) && f.path),
         titled(Row::Panel(C::ClearAll), "Clear Actions", f.idle && f.sets > 0),

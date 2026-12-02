@@ -2240,6 +2240,38 @@ fn ai_variable_bindings_bind_the_objects_they_name() {
     assert!(!r.warnings.iter().any(|w| w.contains("variable library")), "{:?}", r.warnings);
 }
 
+/// Hidden, locked type whose style comes in as a group of its drawn look and the type (the look has
+/// its own transparency) is hidden and locked on that group. A visibility variable bound to the
+/// type binds the group, so showing it shows the type; a text variable still binds the type.
+#[test]
+fn a_visibility_variable_on_hidden_styled_type_binds_the_group_that_hides_it() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let declare = |name: &str, t: &str| {
+        let uid = "/XMLUIDREF : (type_x5F_1) ;";
+        let attributes = [("trait", XmlValue::Str(t)), ("varName", XmlValue::Unicode(name)), ("docRef", XmlValue::Raw(uid))];
+        xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])
+    };
+    let declared = vec![declare("v_shown", "visibility"), declare("v_text", "textcontent")];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let drawing = "0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf";
+    // The look at half opacity; the type hidden (`1 Xw`) and locked (`1 A`), with its XML id.
+    let look = format!("0 Ae\nu\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n{drawing}\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n");
+    let own: String = text_object(0).lines().map(|l| format!("%_{l}\n")).collect();
+    let styled = format!("{look}1 Xw\n1 A\n{own}{}1 (Unlisted) XW\n0 Xw\n0 A\n", named("type_x5F_1"));
+    let art = native_with_text(&(library + &layer("Art", true, &styled)), &doc);
+    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    let a = d.layers[0].children().unwrap();
+    let [group] = a.as_slice() else { panic!("one group of the look and the type: {a:#?} {notes:?}") };
+    assert!(matches!(group.kind, NodeKind::Group { .. }) && !group.visible && group.locked, "{group:#?}");
+    let type_id = group.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id);
+    assert!(type_id.is_some(), "{group:#?}");
+    let vars = &d.variables;
+    assert_eq!(vars.objects_of("v_shown"), [group.id], "the hidden group, not the type in it: {notes:?}");
+    assert_eq!(vars.objects_of("v_text").first().copied(), type_id, "{notes:?}");
+}
+
 /// An EPS whose editing data can't be used, a palette with no layers among others, comes in as its
 /// page with the swatches and color groups of that palette in place of the defaults.
 #[test]
@@ -3450,6 +3482,105 @@ fn type_from_the_text_document_takes_the_version_its_font_record_keeps() {
     assert_eq!(version("/0 (Vertest-Ink-Regular)"), "1.0");
     // Files saved for versions older than the key write it by name among the numbered ones.
     assert_eq!(version("/0 (VertestInk-Regular) /VersionString (1.1)"), "1.1");
+}
+
+/// The widths a `.ai`'s PDF part gives the characters of `text` in its font `name` (a subset of
+/// it, a TrueType font in `WinAnsiEncoding`): those `width` gives each, in thousandths of an em.
+fn page_widths(name: &str, text: &str, width: impl Fn(char) -> f64) -> vectorcraft_pdf::PageWidths {
+    let widths: Vec<String> = (32u8..=126).map(char::from).map(|c| if text.contains(c) { width(c).to_string() } else { "0".into() }).collect();
+    let font = format!(
+        "/Font << /F1 << /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+{name} /FirstChar 32 /Widths [{}] /Encoding /WinAnsiEncoding >> >>",
+        widths.join(" ")
+    );
+    let page = vectorcraft_testkit::pdf::PdfPage { resources: font, ..vectorcraft_testkit::pdf::PdfPage::new(100.0, 100.0, "") };
+    vectorcraft_pdf::open_pdf(&vectorcraft_testkit::pdf::pdf_with(&[page], &[], None), None).unwrap().page_widths()
+}
+
+/// [`page_widths`] of a composite font (`Identity-H`, a TrueType CIDFont) whose `ToUnicode` map gives
+/// CID 1 the first character of `text`, CID 2 the next and so on, `W` their widths.
+fn page_widths_cid(name: &str, text: &str, width: impl Fn(char) -> f64) -> vectorcraft_pdf::PageWidths {
+    let chars: Vec<char> = text.chars().collect();
+    let pairs: Vec<String> = chars.iter().enumerate().map(|(i, c)| format!("<{:04X}> <{:04X}>", i + 1, u32::from(*c))).collect();
+    let cmap = format!(
+        "begincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n{} beginbfchar\n{}\nendbfchar\nendcmap\n",
+        pairs.len(),
+        pairs.join("\n")
+    );
+    let w: Vec<String> = chars.iter().map(|c| width(*c).to_string()).collect();
+    let extra = vectorcraft_testkit::pdf::first_extra(1);
+    let font = format!(
+        "/Font << /F1 << /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+{name}-Identity-H /Encoding /Identity-H /ToUnicode {extra} 0 R \
+         /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+{name} /W [1 [{}]] >>] >> >>",
+        w.join(" ")
+    );
+    let page = vectorcraft_testkit::pdf::PdfPage { resources: font, ..vectorcraft_testkit::pdf::PdfPage::new(100.0, 100.0, "") };
+    let file = vectorcraft_testkit::pdf::pdf_with(&[page], &[&format!("<< /Length {} >>\nstream\n{cmap}endstream", cmap.len())], None);
+    vectorcraft_pdf::open_pdf(&file, None).unwrap().page_widths()
+}
+
+/// The advance of `c` in installed `face`, in thousandths of an em.
+fn advance(face: &vectorcraft_text::FontFace, c: char) -> f64 {
+    face.advance(face.glyph_for(c)) * 1000.0 / face.units_per_em()
+}
+
+/// The version of the face that type from the text document of a `.ai` whose font record is
+/// `record` (in place of `/0 (Helvetica)`) is set in, its layers read alone with `widths`, the
+/// widths its PDF part gives the characters of its fonts.
+fn version_on_page(record: &str, widths: vectorcraft_pdf::PageWidths) -> String {
+    let doc = text_document(&[("Hamburg\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]).replacen("/0 (Helvetica)", record, 1);
+    let file = private(&native_with_text(&layer("Art", true, &text_object(0)), &doc));
+    let names = crate::NameEncoding::default();
+    let Ok((d, notes)) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, widths) else { panic!("{record}: opened with the page") };
+    let texts = text_of(&d.layers[0]);
+    assert_eq!(texts.len(), 1, "{record}: {notes:?}");
+    vectorcraft_text::FontDb::global().style_face(&texts[0].runs[0].style).unwrap().version.clone()
+}
+
+/// Two installed copies of one font can share its PostScript name, family and style, and differ
+/// in their glyphs' widths alone. Type from the text document of a `.ai` whose font record keeps no
+/// version is set in the copy that sets the characters its PDF part draws at the widths the PDF
+/// part gives them, also when the record spells the name with other punctuation. Without those
+/// widths, or when no copy sets the characters at them, it takes the copy it took before (the first
+/// loaded); a version the record keeps decides first. The widths of a simple font in
+/// `WinAnsiEncoding` and of a composite font with a `ToUnicode` map both tell the copies apart.
+#[test]
+fn type_from_the_text_document_takes_the_copy_that_sets_the_pages_widths() {
+    install(&[(true, ("Widtest Ink", "Regular", "1.0", "WidtestInk-Regular")), (false, ("Widtest Ink", "Regular", "1.1", "WidtestInk-Regular"))]);
+    let copies = vectorcraft_text::FontDb::global().postscript_faces("WidtestInk-Regular");
+    let copy = |version: &str| copies.iter().find(|f| f.version == version).unwrap().clone();
+    let (old, new) = (copy("1.0"), copy("1.1"));
+    assert!((advance(&old, 'H') - advance(&new, 'H')).abs() > 10.0, "the copies set the type at other widths");
+    let on = |name: &str, face: &vectorcraft_text::FontFace| page_widths(name, "Hamburg", |c| advance(face, c));
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", Default::default()), "1.0");
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", on("WidtestInk-Regular", &new)), "1.1");
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", on("WidtestInk-Regular", &old)), "1.0");
+    // Widths a file rounds are within 1/1000 em of the advances; farther off, they aren't the copy's.
+    let off = |by: f64| page_widths("WidtestInk-Regular", "Hamburg", |c| advance(&new, c) + by);
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", off(0.9)), "1.1");
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", off(-0.9)), "1.1");
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", off(2.0)), "1.0");
+    // A record whose name differs from the copies' in punctuation alone, as its PDF part's font.
+    assert_eq!(version_on_page("/0 (Widtest-Ink-Regular)", on("Widtest-Ink-Regular", &new)), "1.1");
+    // Widths of another font, or no copy setting the characters at the PDF part's widths.
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", on("OtherInk-Regular", &new)), "1.0");
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", page_widths("WidtestInk-Regular", "Hamburg", |_| 1000.0)), "1.0");
+    // A version the record keeps picks the copy, and one that isn't installed gives the copy it gave.
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular) /5 (1.0)", on("WidtestInk-Regular", &new)), "1.0");
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular) /5 (9.9)", on("WidtestInk-Regular", &new)), "1.0");
+    // The widths of a composite font.
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", page_widths_cid("WidtestInk-Regular", "Hamburg", |c| advance(&new, c))), "1.1");
+    assert_eq!(version_on_page("/0 (WidtestInk-Regular)", page_widths_cid("WidtestInk-Regular", "Hamburg", |c| advance(&old, c))), "1.0");
+    // A font installed once is set in that copy whatever the widths.
+    install(&[(true, ("Onewtest Ink", "Regular", "1.0", "OnewtestInk-Regular"))]);
+    assert_eq!(version_on_page("/0 (OnewtestInk-Regular)", on("OnewtestInk-Regular", &new)), "1.0");
+    // Of several copies that set the characters at the widths, the first in the order the faces
+    // are found (the first loaded).
+    install(&[
+        (true, ("Firstwtest Ink", "Regular", "1.0", "FirstwtestInk-Regular")),
+        (false, ("Firstwtest Ink", "Regular", "1.1", "FirstwtestInk-Regular")),
+        (false, ("Firstwtest Ink", "Regular", "1.2", "FirstwtestInk-Regular")),
+    ]);
+    assert_eq!(version_on_page("/0 (FirstwtestInk-Regular)", on("FirstwtestInk-Regular", &new)), "1.1");
 }
 
 /// A story with no runs, and a run or paragraph that names no style, is set in `[Normal Character
@@ -6490,7 +6621,7 @@ fn an_envelope_of_type_waits_on_the_page_of_layers_that_would_open_alone() {
     let art = format!("u\n{}U\n{}", text_object(1), type_envelope(&arc_keys(0.3), &drawn));
     let file = private(&native_with_text(&layer("Art", true, &art), &doc));
     let names = crate::NameEncoding::default();
-    let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+    let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
     // A PDF part the layers don't draw as.
     let (d, notes, read) = crate::layered_ai_from(layers, pdf_part(80.0, 80.0), vec![], false, false, 1.0, names);
     assert!(read, "{notes:?}");
@@ -6499,7 +6630,7 @@ fn an_envelope_of_type_waits_on_the_page_of_layers_that_would_open_alone() {
     assert_eq!(loose, [("Note".to_string(), true), ("FLUX".to_string(), false)], "{notes:?}");
     assert!(notes.iter().any(|n| n == crate::import::ai::ENVELOPE_TYPE_DRAWN), "{notes:?}");
     // A PDF part that draws as those layers, with the drawn art: the envelope opens live.
-    let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+    let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
     let (d, notes, read) = crate::layered_ai_from(layers, d, vec![], false, false, 1.0, names);
     assert!(read, "{notes:?}");
     let (envelopes, loose) = envelopes_and_type(&d);
@@ -6527,7 +6658,7 @@ fn layers_that_open_alone_read_their_text_once() {
     let doc = unsplit_text_document(&[("Hi there\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Mid\r", 2, (8191.5, 8191.5), (0.0, 0.0), -10.0)]);
     let art = layer("Art", true, &format!("{}\n{}{}", square(10, 10), text_object(0), text_object(1)));
     let file = private(&native_with_text(&art, &doc));
-    let open = || crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, crate::NameEncoding::default()).ok();
+    let open = || crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, crate::NameEncoding::default(), Default::default()).ok();
     let (opened, texts, frames) = text_reads(false, open);
     let Some((d, notes)) = opened else { panic!("didn't open without the page") };
     assert_eq!((texts, frames), (1, 1), "{notes:?}");
@@ -6546,7 +6677,7 @@ fn layers_whose_text_document_cannot_be_read_read_it_once_with_the_page() {
     let file = private(&native_with_text(&art, "not a text document"));
     let names = crate::NameEncoding::default();
     let open = || {
-        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
         crate::layered_ai_from(layers, pdf_part(10.0, 86.0), vec![], false, false, 1.0, names)
     };
     let (opened, texts, frames) = text_reads(false, open);
@@ -6573,7 +6704,7 @@ fn an_envelope_of_type_waiting_on_the_page_reads_the_text_once() {
     let file = private(&native_with_text(&layer("Art", true, &art), &doc));
     let names = crate::NameEncoding::default();
     let open = |page: Document| {
-        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
         crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
     };
     // A PDF part the layers don't draw as: they open alone, after a build with the page and one without.
@@ -6657,7 +6788,7 @@ fn trusted_layers_that_draw_apart_from_the_page_leave_an_envelope_of_type_its_dr
     let art = format!("u\n{}U\n{}", text_object(1), type_envelope(&arc_keys(0.3), &drawn));
     let file = private(&native_with_text(&layer("Art", true, &art), &doc));
     let names = crate::NameEncoding::default();
-    let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+    let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
     let (d, notes, read) = crate::layered_ai_from(layers, pdf_part(80.0, 80.0), vec![], false, true, 1.0, names);
     assert!(read, "{notes:?}");
     let (envelopes, loose) = envelopes_and_type(&d);
@@ -6751,7 +6882,7 @@ fn layers_that_would_open_alone_keep_an_envelope_of_type_live_where_other_art_di
     let file = private(&native_with_text(&layer("Art", true, &art), &doc));
     let names = crate::NameEncoding::default();
     let open = |page: Document| {
-        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
         crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
     };
     // The layers alone, with the envelope's drawn art: what the page draws.
@@ -6794,7 +6925,7 @@ fn trusted_layers_that_would_open_alone_open_alone_with_an_envelope_of_type_the_
     let file = private(&native_with_text(&layer("Art", true, &art), &doc));
     let names = crate::NameEncoding::default();
     let open = |page: Document, trust: bool| {
-        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
         crate::layered_ai_from(layers, page, vec![], false, trust, 1.0, names)
     };
     let (mut page, _, _) = open(pdf_part(80.0, 80.0), false);
@@ -6833,7 +6964,7 @@ fn layers_that_would_open_alone_keep_live_only_the_envelopes_of_type_the_page_do
     let file = private(&native_with_text(&layer("Art", true, &art), &doc));
     let names = crate::NameEncoding::default();
     let open = |page: Document| {
-        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names) else { panic!("opened without the page") };
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
         crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
     };
     // The layers alone, with the drawn art of both envelopes, but the first's: the page draws
@@ -8139,6 +8270,7 @@ fn type_with_a_distort_effect_comes_in_as_type_with_it_live() {
     // An angle that isn't a number: the drawing as paths, and no effect on the type.
     let (texts, paths) = open("Adobe Twirl", "NaN /Real (angle) ,\n");
     assert_eq!(paths, 1, "{texts:?}");
+    assert_eq!(texts.len(), 1, "{texts:?}");
     assert!(texts.iter().all(|(_, effects)| effects.is_empty()), "{texts:?}");
 }
 
@@ -8358,6 +8490,119 @@ fn a_placed_pdf_page_bound_to_an_image_variable_stays_a_linked_image() {
     assert_eq!(d.variables.objects_of("v_file"), [n.id], "{notes:?}");
 }
 
+/// An included EPS keeps its linked preview and binding when an image variable binds it.
+#[test]
+fn a_placed_eps_with_a_preview_preserves_its_image_variable_binding() {
+    use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_node};
+    let declared = vec![xml_node(
+        1,
+        "variable",
+        XmlValue::Str(""),
+        &[("trait", XmlValue::Str("fileref")), ("varName", XmlValue::Unicode("v_file")), ("docRef", XmlValue::Raw("/XMLUIDREF : (eps) ;"))],
+        &[],
+    )];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
+    let place = format!(
+        "%AI5_BeginPlace\n%%FileType: 0\n[1 0 0 -1 30 70] 0 0 40 40 4 4 0\n(/files/shape.eps)`\n\
+         %%BeginDocument: /files/shape.eps\n{eps}\n%%EndDocument\n\
+         %AI26_BeginPlacedObjectPreview\n2 2 8 32 17 {}\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n\
+         %_/ArtDictionary :\n%_/XMLUID : (eps) ; (AI10_ArtUID) ,\n%_;\n%_\n",
+        "\x7f\0\0\0".repeat(4)
+    );
+    let art = layer("Jig", true, &place);
+    let (bound, notes) = crate::ai_alone(&private(&native(&(library + &art)))).unwrap();
+    let n = &bound.layers[0].children().unwrap()[0];
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?} {notes:?}", n.kind) };
+    assert_eq!(im.link.as_ref().unwrap().path, "/files/shape.eps");
+    assert_eq!((im.width, im.height), (2, 2));
+    assert_eq!(bound.images[&im.key].mime, "image/png");
+    assert!(bound.images.values().all(|b| b.mime != "application/postscript"));
+    assert_eq!(bound.variables.objects_of("v_file"), [n.id], "{notes:?}");
+    assert!(!notes.iter().any(|n| n.contains("variable bindings")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "the preview it shows is noted: {notes:?}");
+    let (unbound, notes) = crate::ai_alone(&private(&native(&art))).unwrap();
+    assert!(!notes.iter().any(|n| n.contains("low-resolution preview")), "it draws its bytes: {notes:?}");
+    let converted = &unbound.layers[0].children().unwrap()[0];
+    assert_eq!(converted.id, n.id);
+    let NodeKind::PlacedDocument(p) = &converted.kind else { panic!("{:?} {notes:?}", converted.kind) };
+    assert_eq!(&*unbound.images[&p.key].bytes, eps.as_bytes());
+    assert!(unbound.images[&p.key].proxy.is_none());
+}
+
+/// What reading an included EPS file warns of, such as art left out, is in the open result.
+#[test]
+fn a_placed_eps_read_in_part_warns_of_what_it_leaves_out() {
+    let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 60 60\n%%EndComments\n0 0 30 30 rectfill\n0 0 60 60 nosuchoperator\n%%EOF\n";
+    let own = crate::import_names(eps.as_bytes(), true, false, crate::NameEncoding::default()).unwrap().warnings;
+    assert!(!own.is_empty(), "the file read alone warns");
+    for place in [placed_eps_with_preview(eps), placed_eps_with_preview(eps).replace(&placed_eps_preview(), "")] {
+        let (d, notes) = crate::ai_alone(&private(&native(&layer("Jig", true, &place)))).unwrap();
+        let n = &d.layers[0].children().unwrap()[0];
+        assert!(matches!(n.kind, NodeKind::PlacedDocument(_)), "{:?} {notes:?}", n.kind);
+        for w in &own {
+            assert!(notes.contains(&format!("a placed EPS file: {w}")), "{w}: {notes:?}");
+        }
+    }
+}
+
+/// An unreadable included EPS keeps the preview that the linked image can show.
+#[test]
+fn a_placed_eps_with_an_unreadable_program_keeps_its_preview() {
+    let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 60 60\n%%EndComments\n0 0 60 60 nosuchoperator\n%%EOF\n";
+    assert!(crate::import_names(eps.as_bytes(), true, false, crate::NameEncoding::default()).is_err());
+    let place = placed_eps_with_preview(eps);
+    let (d, notes) = crate::ai_alone(&private(&native(&layer("Jig", true, &place)))).unwrap();
+    let n = &d.layers[0].children().unwrap()[0];
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?} {notes:?}", n.kind) };
+    assert_eq!(im.link.as_ref().unwrap().path, "/files/shape.eps");
+    assert_eq!((im.width, im.height), (2, 2));
+    let preview = &d.images[&im.key];
+    assert_eq!(preview.mime, "image/png");
+    assert_eq!(preview.proxy.as_deref(), Some(&*preview.bytes));
+    assert!(d.images.values().all(|b| b.mime != "application/postscript"));
+    assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "{notes:?}");
+}
+
+/// A pattern's included EPS keeps its bytes without waiting for image variable binding.
+#[test]
+fn a_placed_eps_with_a_preview_in_a_pattern_keeps_its_bytes() {
+    let eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
+    let place = placed_eps_with_preview(eps);
+    let pattern = format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 0 40 40\n{place}E\n%AI3_EndPattern\n");
+    let (d, notes) = crate::ai_alone(&private(&native(&(pattern + &layer("Jig", true, &square(10, 10)))))).unwrap();
+    let art = &d.pattern("Pic").unwrap().art;
+    assert_eq!(art.len(), 1, "{art:?} {notes:?}");
+    let NodeKind::PlacedDocument(p) = &art[0].kind else { panic!("{art:?} {notes:?}") };
+    assert_eq!(&*d.images[&p.key].bytes, eps.as_bytes());
+    assert_eq!(d.images[&p.key].mime, "application/postscript");
+    assert!(d.images[&p.key].proxy.is_none());
+    assert!(!notes.iter().any(|n| n.contains("low-resolution preview")), "{notes:?}");
+
+    // One whose bytes can't be read keeps its preview there too.
+    let broken = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 nosuchoperator\n%%EOF\n";
+    let pattern = format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 0 40 40\n{}E\n%AI3_EndPattern\n", placed_eps_with_preview(broken));
+    let (d, notes) = crate::ai_alone(&private(&native(&(pattern + &layer("Jig", true, &square(10, 10)))))).unwrap();
+    let art = &d.pattern("Pic").unwrap().art;
+    assert!(matches!(&art[..], [n] if matches!(&n.kind, NodeKind::Image(im) if im.link.is_some())), "{art:?} {notes:?}");
+    assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "{notes:?}");
+}
+
+/// A placed EPS file at `/files/shape.eps` whose bytes `eps` the data includes, with a 2 × 2 preview.
+fn placed_eps_with_preview(eps: &str) -> String {
+    format!(
+        "%AI5_BeginPlace\n%%FileType: 0\n[1 0 0 -1 30 70] 0 0 40 40 4 4 0\n(/files/shape.eps)`\n\
+         %%BeginDocument: /files/shape.eps\n{eps}\n%%EndDocument\n{}~\n%AI5_EndPlace\n",
+        placed_eps_preview()
+    )
+}
+
+/// The 2 × 2 preview of [`placed_eps_with_preview`].
+fn placed_eps_preview() -> String {
+    format!("%AI26_BeginPlacedObjectPreview\n2 2 8 32 17 {}\n%AI26_EndPlacedObjectPreview\n", "\x7f\0\0\0".repeat(4))
+}
+
 #[test]
 fn a_small_placed_file_goes_where_it_draws_closer_to_the_page() {
     // A 2 × 2 placed file (a small logo on a large page) whose box corner the matrix takes to
@@ -8450,4 +8695,391 @@ fn trusted_editing_data_keeps_an_artboard_taller_than_its_pdf_page() {
     assert!(!read, "default import still rejects the size mismatch: {w:?}");
     let (_, w, read) = crate::layered_ai(&private(&art), Document::new(12000.0, 14400.0), vec![], false, true, 1.0);
     assert!(!read, "the uncapped dimension must still match: {w:?}");
+}
+
+/// A locked layer as the format writes it.
+fn locked_layer(name: &str, body: &str) -> String {
+    format!("%AI5_BeginLayer\n1 1 0 1 0 0 1 0 79 128 255 0 50 0 Lb\n({name}) Ln\n{body}\nLB\n%AI5_EndLayer--\n")
+}
+
+#[test]
+fn ai_locked_layers_and_groups_preserve_locks() {
+    let art_locked_group = format!("1 A\nu\n{}\nU\n0 A", square(10, 10));
+    let plain_layer = layer("Unlocked Layer", true, &square(0, 0));
+    let locked_l = locked_layer("Locked Layer", &art_locked_group);
+    let n = native(&format!("{plain_layer}{locked_l}"));
+    let file = private(&n);
+    let (doc, notes, read) = crate::layered_ai(&file, pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    assert!(read, "{notes:?}");
+    let unlocked = doc.layers.iter().find(|l| l.name.as_deref() == Some("Unlocked Layer")).unwrap();
+    let locked = doc.layers.iter().find(|l| l.name.as_deref() == Some("Locked Layer")).unwrap();
+    assert!(!unlocked.locked, "Unlocked Layer is not locked");
+    assert!(locked.locked, "Locked Layer retains locked == true");
+    let group = locked.children().and_then(|c| c.iter().find(|n| matches!(n.kind, NodeKind::Group { .. })));
+    assert!(group.is_some_and(|g| g.locked), "group with 1 A retains locked == true");
+}
+
+#[test]
+fn ai_fallback_to_pdf_part_preserves_private_stream_layer_and_group_locks() {
+    use std::sync::Arc;
+    let art_locked_group = format!("1 A\nu\n{}\nU\n%_/ArtDictionary :\n%_(Locked Subgroup) /String (AIArtName) ,\n%_;\n0 A", square(10, 10));
+    let locked_l = locked_layer("Map Layer", &art_locked_group);
+    let n = native(&locked_l);
+    let file = private(&n);
+    let mut pdf = Document::new(100.0, 100.0);
+    pdf.layers.clear();
+    let mut vis_layer = Node::layer(pdf.alloc_id(), "Map Layer", LayerColor::Preset(0));
+    vis_layer.locked = false;
+    let mut vis_group = Node::group(pdf.alloc_id(), vec![]);
+    vis_group.name = Some("Locked Subgroup".to_string());
+    vis_group.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut vis_layer.kind {
+        children.push(Arc::new(vis_group));
+    }
+    pdf.layers.push(Arc::new(vis_layer));
+
+    let layers = crate::AiLayers::decode(&file);
+    let (doc, _notes, read) = crate::layered_ai_from(layers, pdf, vec![], false, false, 1.0, crate::NameEncoding::default());
+    assert!(!read, "falls back to PDF part");
+    let map_layer = doc.layers.iter().find(|l| l.name.as_deref() == Some("Map Layer")).unwrap();
+    assert!(map_layer.locked, "Map Layer preserved locked == true from private stream metadata");
+    let subgroup = map_layer.children().and_then(|c| c.iter().find(|n| n.name.as_deref() == Some("Locked Subgroup"))).unwrap();
+    assert!(subgroup.locked, "Locked Subgroup preserved locked == true from private stream metadata");
+}
+
+#[test]
+fn ai_duplicate_group_names_under_different_layers_preserve_individual_lock_states() {
+    use std::sync::Arc;
+    let art_locked_group = format!("1 A\nu\n{}\nU\n%_/ArtDictionary :\n%_(SharedGroup) /String (AIArtName) ,\n%_;\n0 A", square(10, 10));
+    let art_unlocked_group = format!("0 A\nu\n{}\nU\n%_/ArtDictionary :\n%_(SharedGroup) /String (AIArtName) ,\n%_;\n0 A", square(10, 10));
+    let layer_a = layer("Layer A", true, &art_locked_group);
+    let layer_b = layer("Layer B", true, &art_unlocked_group);
+    let n = native(&format!("{layer_a}{layer_b}"));
+    let file = private(&n);
+
+    let mut pdf = Document::new(100.0, 100.0);
+    pdf.layers.clear();
+    let mut vis_a = Node::layer(pdf.alloc_id(), "Layer A", LayerColor::Preset(0));
+    let mut vis_grp_a = Node::group(pdf.alloc_id(), vec![]);
+    vis_grp_a.name = Some("SharedGroup".to_string());
+    vis_grp_a.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut vis_a.kind {
+        children.push(Arc::new(vis_grp_a));
+    }
+
+    let mut vis_b = Node::layer(pdf.alloc_id(), "Layer B", LayerColor::Preset(1));
+    let mut vis_grp_b = Node::group(pdf.alloc_id(), vec![]);
+    vis_grp_b.name = Some("SharedGroup".to_string());
+    vis_grp_b.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut vis_b.kind {
+        children.push(Arc::new(vis_grp_b));
+    }
+    pdf.layers.push(Arc::new(vis_a));
+    pdf.layers.push(Arc::new(vis_b));
+
+    let layers = crate::AiLayers::decode(&file);
+    let (doc, _notes, read) = crate::layered_ai_from(layers, pdf, vec![], false, false, 1.0, crate::NameEncoding::default());
+    assert!(!read, "falls back to PDF part");
+
+    let l_a = doc.layers.iter().find(|l| l.name.as_deref() == Some("Layer A")).unwrap();
+    let l_b = doc.layers.iter().find(|l| l.name.as_deref() == Some("Layer B")).unwrap();
+    let grp_a = l_a.children().and_then(|c| c.iter().find(|n| n.name.as_deref() == Some("SharedGroup"))).unwrap();
+    let grp_b = l_b.children().and_then(|c| c.iter().find(|n| n.name.as_deref() == Some("SharedGroup"))).unwrap();
+
+    assert!(grp_a.locked, "Layer A's SharedGroup is locked");
+    assert!(!grp_b.locked, "Layer B's SharedGroup remains unlocked");
+}
+
+#[test]
+fn ai_reordered_mixed_named_and_unnamed_children_preserve_locks() {
+    use std::sync::Arc;
+    let mut doc = Document::new(100.0, 100.0);
+    let mut priv_layer = Node::layer(doc.alloc_id(), "Map", LayerColor::Preset(0));
+    let mut priv_unnamed = Node::group(doc.alloc_id(), vec![]);
+    priv_unnamed.locked = false;
+    let mut priv_roads = Node::group(doc.alloc_id(), vec![]);
+    priv_roads.name = Some("Roads".to_string());
+    priv_roads.locked = true;
+    if let NodeKind::Layer { children, .. } = &mut priv_layer.kind {
+        children.push(Arc::new(priv_unnamed));
+        children.push(Arc::new(priv_roads));
+    }
+
+    let mut vis_layer = Node::layer(doc.alloc_id(), "Map", LayerColor::Preset(0));
+    let mut vis_roads = Node::group(doc.alloc_id(), vec![]);
+    vis_roads.name = Some("Roads".to_string());
+    vis_roads.locked = false;
+    let mut vis_unnamed = Node::group(doc.alloc_id(), vec![]);
+    vis_unnamed.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut vis_layer.kind {
+        children.push(Arc::new(vis_roads));
+        children.push(Arc::new(vis_unnamed));
+    }
+
+    let mut visible_layers = vec![Arc::new(vis_layer)];
+    let private_layers = vec![super::native::layers::LockTree::from_node(&priv_layer)];
+    super::native::layers::apply_private_layer_locks(&mut visible_layers, &private_layers);
+
+    let roads = visible_layers[0].children().unwrap()[0].clone();
+    let unnamed = visible_layers[0].children().unwrap()[1].clone();
+    assert_eq!(roads.name.as_deref(), Some("Roads"));
+    assert!(roads.locked, "Roads matched by unique name and preserved locked == true");
+    assert!(!unnamed.locked, "unnamed child matched to unlocked private child");
+}
+
+#[test]
+fn ai_reordered_three_children_roads_triangle_circle_preserve_locks() {
+    use std::sync::Arc;
+    let mut doc = Document::new(100.0, 100.0);
+    // Private children: [Roads (unlocked), locked triangle (unnamed), unlocked circle (unnamed)]
+    let mut priv_layer = Node::layer(doc.alloc_id(), "Layer", LayerColor::Preset(0));
+    let mut priv_roads = Node::group(doc.alloc_id(), vec![]);
+    priv_roads.name = Some("Roads".to_string());
+    priv_roads.locked = false;
+    let mut priv_triangle = Node::group(doc.alloc_id(), vec![]);
+    priv_triangle.locked = true;
+    let mut priv_circle = Node::group(doc.alloc_id(), vec![]);
+    priv_circle.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut priv_layer.kind {
+        children.push(Arc::new(priv_roads));
+        children.push(Arc::new(priv_triangle));
+        children.push(Arc::new(priv_circle));
+    }
+
+    // Visible children: [triangle (unnamed), circle (unnamed), Roads]
+    let mut vis_layer = Node::layer(doc.alloc_id(), "Layer", LayerColor::Preset(0));
+    let mut vis_triangle = Node::group(doc.alloc_id(), vec![]);
+    vis_triangle.locked = false;
+    let mut vis_circle = Node::group(doc.alloc_id(), vec![]);
+    vis_circle.locked = false;
+    let mut vis_roads = Node::group(doc.alloc_id(), vec![]);
+    vis_roads.name = Some("Roads".to_string());
+    vis_roads.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut vis_layer.kind {
+        children.push(Arc::new(vis_triangle));
+        children.push(Arc::new(vis_circle));
+        children.push(Arc::new(vis_roads));
+    }
+
+    let mut visible_layers = vec![Arc::new(vis_layer)];
+    let private_layers = vec![super::native::layers::LockTree::from_node(&priv_layer)];
+    super::native::layers::apply_private_layer_locks(&mut visible_layers, &private_layers);
+
+    let vis_tri = visible_layers[0].children().unwrap()[0].clone();
+    let vis_circ = visible_layers[0].children().unwrap()[1].clone();
+    let vis_rd = visible_layers[0].children().unwrap()[2].clone();
+
+    assert!(!vis_tri.locked, "unnamed triangle does not pair blindly with private triangle");
+    assert!(!vis_circ.locked, "unnamed circle remains unlocked");
+    assert!(!vis_rd.locked, "Roads matched to unlocked private Roads by unique name");
+}
+
+/// The PDF part's one layer, named for its page because the PDF part has no layers, isn't the
+/// editing data's one layer: nothing says the art on it is that layer's, so the layer's lock and
+/// those of what it holds stay out of it.
+#[test]
+fn ai_fallback_with_generated_page_name_does_not_take_private_layer_lock() {
+    use std::sync::Arc;
+    let mut doc = Document::new(100.0, 100.0);
+    let mut priv_layer = Node::layer(doc.alloc_id(), "Map", LayerColor::Preset(0));
+    priv_layer.locked = true;
+    let mut priv_roads = Node::group(doc.alloc_id(), vec![]);
+    priv_roads.name = Some("Roads".to_string());
+    priv_roads.locked = true;
+    if let NodeKind::Layer { children, .. } = &mut priv_layer.kind {
+        children.push(Arc::new(priv_roads));
+    }
+    let mut vis_layer = Node::layer(doc.alloc_id(), "Page 1", LayerColor::Preset(0));
+    let mut vis_roads = Node::group(doc.alloc_id(), vec![]);
+    vis_roads.name = Some("Roads".to_string());
+    if let NodeKind::Layer { children, .. } = &mut vis_layer.kind {
+        children.push(Arc::new(vis_roads));
+    }
+
+    let mut visible_layers = vec![Arc::new(vis_layer)];
+    let private_layers = vec![super::native::layers::LockTree::from_node(&priv_layer)];
+    super::native::layers::apply_private_layer_locks(&mut visible_layers, &private_layers);
+
+    assert!(!visible_layers[0].locked, "the page's layer doesn't take the editing data's layer lock");
+    assert!(!visible_layers[0].children().unwrap()[0].locked, "nor does what it holds");
+}
+
+/// An editing copy that doesn't fit the PDF part (a stale copy of another page size) is set aside,
+/// and the PDF part without layers comes in on one layer named for its page: the editing copy's
+/// locked layer doesn't lock that art, which nothing ties to it.
+#[test]
+fn a_stale_editing_copy_does_not_lock_the_pdf_parts_page_layer() {
+    let art = native(&locked_layer("Map", &square(10, 10)));
+    let mut page = Document::new(300.0, 300.0);
+    std::sync::Arc::make_mut(&mut page.layers[0]).name = Some("Page 1".into());
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    assert!(!read, "the editing copy of another page size is set aside: {w:?}");
+    assert_eq!(names(&d), ["Page 1"], "{w:?}");
+    assert!(!d.layers[0].locked, "the page's layer isn't locked: {w:?}");
+}
+
+#[test]
+fn ai_unnamed_visible_child_does_not_pair_with_private_node() {
+    use std::sync::Arc;
+    let mut doc = Document::new(100.0, 100.0);
+    let mut priv_layer = Node::layer(doc.alloc_id(), "Layer", LayerColor::Preset(0));
+    let mut priv_unnamed = Node::group(doc.alloc_id(), vec![]);
+    priv_unnamed.locked = false;
+    let mut priv_roads = Node::group(doc.alloc_id(), vec![]);
+    priv_roads.name = Some("Roads".to_string());
+    priv_roads.locked = true;
+    if let NodeKind::Layer { children, .. } = &mut priv_layer.kind {
+        children.push(Arc::new(priv_unnamed));
+        children.push(Arc::new(priv_roads));
+    }
+
+    let mut vis_layer = Node::layer(doc.alloc_id(), "Layer", LayerColor::Preset(0));
+    let mut vis_first = Node::group(doc.alloc_id(), vec![]);
+    vis_first.locked = false;
+    let mut vis_second = Node::group(doc.alloc_id(), vec![]);
+    vis_second.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut vis_layer.kind {
+        children.push(Arc::new(vis_first));
+        children.push(Arc::new(vis_second));
+    }
+
+    let mut visible_layers = vec![Arc::new(vis_layer)];
+    let private_layers = vec![super::native::layers::LockTree::from_node(&priv_layer)];
+    super::native::layers::apply_private_layer_locks(&mut visible_layers, &private_layers);
+
+    let first = visible_layers[0].children().unwrap()[0].clone();
+    let second = visible_layers[0].children().unwrap()[1].clone();
+    assert!(!first.locked, "first unnamed visible group is unlocked");
+    assert!(!second.locked, "second unnamed visible group does not pair positionally with locked Roads group");
+}
+
+#[test]
+fn ai_multi_page_unlayered_pdf_does_not_blindly_pair_with_private_layers() {
+    use std::sync::Arc;
+    let mut doc = Document::new(100.0, 100.0);
+    let mut priv_1 = Node::layer(doc.alloc_id(), "Layer 1", LayerColor::Preset(0));
+    priv_1.locked = true;
+    let mut priv_2 = Node::layer(doc.alloc_id(), "Layer 2", LayerColor::Preset(0));
+    priv_2.locked = false;
+
+    let vis_1 = Node::layer(doc.alloc_id(), "Page 1", LayerColor::Preset(0));
+    let vis_2 = Node::layer(doc.alloc_id(), "Page 2", LayerColor::Preset(0));
+
+    let mut visible_layers = vec![Arc::new(vis_1), Arc::new(vis_2)];
+    let private_layers = vec![super::native::layers::LockTree::from_node(&priv_1), super::native::layers::LockTree::from_node(&priv_2)];
+    super::native::layers::apply_private_layer_locks(&mut visible_layers, &private_layers);
+
+    assert!(!visible_layers[0].locked, "Page 1 does not pair with private Layer 1");
+    assert!(!visible_layers[1].locked, "Page 2 does not pair with private Layer 2");
+}
+
+#[test]
+fn ai_duplicate_visible_name_does_not_lock_multiple_from_single_private_node() {
+    use std::sync::Arc;
+    let mut doc = Document::new(100.0, 100.0);
+    let mut priv_layer = Node::layer(doc.alloc_id(), "Layer", LayerColor::Preset(0));
+    let mut priv_roads = Node::group(doc.alloc_id(), vec![]);
+    priv_roads.name = Some("Roads".to_string());
+    priv_roads.locked = true;
+    let mut priv_buildings = Node::group(doc.alloc_id(), vec![]);
+    priv_buildings.name = Some("Buildings".to_string());
+    priv_buildings.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut priv_layer.kind {
+        children.push(Arc::new(priv_roads));
+        children.push(Arc::new(priv_buildings));
+    }
+
+    let mut vis_layer = Node::layer(doc.alloc_id(), "Layer", LayerColor::Preset(0));
+    let mut vis_roads1 = Node::group(doc.alloc_id(), vec![]);
+    vis_roads1.name = Some("Roads".to_string());
+    vis_roads1.locked = false;
+    let mut vis_roads2 = Node::group(doc.alloc_id(), vec![]);
+    vis_roads2.name = Some("Roads".to_string());
+    vis_roads2.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut vis_layer.kind {
+        children.push(Arc::new(vis_roads1));
+        children.push(Arc::new(vis_roads2));
+    }
+
+    let mut visible_layers = vec![Arc::new(vis_layer)];
+    let private_layers = vec![super::native::layers::LockTree::from_node(&priv_layer)];
+    super::native::layers::apply_private_layer_locks(&mut visible_layers, &private_layers);
+
+    let r1 = visible_layers[0].children().unwrap()[0].clone();
+    let r2 = visible_layers[0].children().unwrap()[1].clone();
+    assert!(!r1.locked, "ambiguous duplicate visible name does not receive private lock");
+    assert!(!r2.locked, "second duplicate visible name remains unlocked");
+}
+
+/// #9176: a file with more text objects than the page's type can be matched with each, all but one
+/// of them made from its text document, opens with its layers, and what is locked in it stays
+/// locked. Only the one text object whose type isn't made is matched with the page's type; the made
+/// ones are weighed by where they lie. (Our own minimized copy of the reported file's structure:
+/// about two thousand text objects whose type the text document makes, a few it can't, and as many
+/// pieces of type on the page, with locked groups.)
+#[test]
+fn a_file_with_many_made_text_objects_and_one_unread_keeps_its_layers_and_locks() {
+    // Every text object against every piece of the page's type is past `MAX_PAIRS` (four million).
+    let many = 2050;
+    let doc =
+        last_frame_unread(&text_document(&[("Hi there\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Odd\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)]));
+    let locked_group = format!("1 A\nu\n{}\nU\n0 A\n", square(10, 10));
+    let art = native_with_text(&layer("Map", true, &(locked_group + &text_object(0).repeat(many) + &text_object(1))), &doc);
+    // The PDF part: the square, the made type where the text document puts it, once per text object,
+    // and as many small pieces of type apart from one another, which the one text object whose type
+    // isn't made takes.
+    let mut page = pdf_part(10.0, 86.0);
+    let layer_id = page.layers[0].id;
+    let put = |page: &mut Document, at: (f64, f64), text: &str, size: f64| {
+        let style = vectorcraft_doc::CharStyle { size, ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(at.0, at.1), text, style);
+        let id = page.alloc_id();
+        let end = page.layers[0].children().map_or(0, |c| c.len());
+        page.insert(Some(layer_id), end, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    };
+    for _ in 0..many {
+        put(&mut page, (58.5, 38.5), "Hi there", 14.0);
+    }
+    for k in 0..many {
+        // Down each column, so that no two pieces painted one after the other are on one line.
+        put(&mut page, (1.0 + (k / 46) as f64 * 2.1, 1.0 + (k % 46) as f64 * 2.1), "o", 1.0);
+    }
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    assert!(read, "{w:?}");
+    assert_eq!(names(&d), ["Map"], "{w:?}");
+    let group = d.layers[0].children().and_then(|c| c.iter().find(|n| matches!(n.kind, NodeKind::Group { .. })));
+    assert!(group.is_some_and(|g| g.locked), "the group locked in the file stays locked: {w:?}");
+    assert!(all_texts(&d).iter().filter(|t| *t == "Hi there").count() >= many, "{w:?}");
+}
+
+/// The page's "2014" drawn as one piece 20 points across the art, and two text objects "20" and
+/// "14" anchored at `twenty` and `fourteen`, set in the bundled Source Sans 3 at 14 points (a digit
+/// 6.958 points wide) so that where they draw doesn't hang on the fonts installed.
+fn word_of_two_text_objects(fourteen: f64, twenty: f64) -> crate::import::Imported {
+    let stories = [("20\r", 0, (twenty, 8180.0), (0.0, 0.0), 0.0), ("14\r", 0, (fourteen, 8180.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let art = native_with_text(&layer("Art", true, &(text_object(0) + &text_object(1))), &doc);
+    let page = "0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 20 61.5 moveto (2014) show";
+    import(&eps(page, &art)).unwrap()
+}
+
+/// The page can draw two text objects as one word: "20" and "14" set one after the other come out
+/// of the page as one piece, "2014", that neither spells. The word is the last word of the one
+/// joined to the first word of the one after it, so the page's type is theirs and nothing is noted
+/// as left out.
+#[test]
+fn a_word_the_page_draws_from_two_text_objects_in_a_row_is_their_type() {
+    let r = word_of_two_text_objects(8161.5 + 13.916, 8161.5);
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    let texts: Vec<String> = text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(texts, ["20", "14"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+}
+
+/// The two text objects the other way round ("14" before "20") don't make the page's "2014": its
+/// word keeps the loss note.
+#[test]
+fn two_text_objects_the_other_way_round_arent_the_word_the_page_draws() {
+    let r = word_of_two_text_objects(8161.5, 8161.5 + 13.916);
+    assert!(r.warnings.iter().any(|w| w.contains("some of the page's type has no text object in the layers")), "{:?}", r.warnings);
 }

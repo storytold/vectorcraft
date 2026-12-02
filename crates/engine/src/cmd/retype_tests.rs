@@ -102,10 +102,12 @@ fn a_mark_in_one_font_starts_its_line_as_another_fonts_character() {
     use vectorcraft_text::test_fonts::{SPACING_COMMA_FAMILY, spacing_comma_font};
     // The comma below of Source Sans 3 is only marks there, and a modifier letter in this face.
     vectorcraft_text::FontDb::global().add_font(spacing_comma_font().unwrap());
+    // Named, so it is among the fonts compared first, however many faces are loaded before it.
+    let fonts = json!([SPACING_COMMA_FAMILY]);
     let mut s = session();
     let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "\u{326}", "size": 40, "font": "Source Sans 3", "style": "Regular"}));
     s.execute("select.set", &json!({"ids": [g]})).unwrap();
-    let r = s.execute("type.retype", &json!({})).unwrap();
+    let r = s.execute("type.retype", &json!({"fonts": fonts})).unwrap();
     assert_eq!(r["texts"], json!(["\u{2bb}"]), "{r}");
     assert_eq!(r["fonts"][0]["family"], json!(SPACING_COMMA_FAMILY), "{r}");
     // After a base, it joins the line as the mark; moved off its base, the split leaves it first,
@@ -115,7 +117,7 @@ fn a_mark_in_one_font_starts_its_line_as_another_fonts_character() {
     s.execute("select.set", &json!({"ids": [mark]})).unwrap();
     s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
     s.execute("select.set", &json!({"ids": [g]})).unwrap();
-    let r = s.execute("type.retype", &json!({})).unwrap();
+    let r = s.execute("type.retype", &json!({"fonts": fonts})).unwrap();
     assert_eq!((&r["texts"], &r["unmatched"]), (&json!(["x", "\u{2bb}", "yz"]), &json!([])), "{r}");
     assert_eq!(r["fonts"][1]["family"], json!(SPACING_COMMA_FAMILY), "{r}");
 }
@@ -692,21 +694,28 @@ fn timing_with_hundreds_of_cjk_outlines() {
 #[test]
 fn a_long_tracked_line_is_checked_in_time() {
     // Even tracking is kept on the line; the layout check of a long line must not lay out the rest
-    // of the line again after each window.
-    let text = "abe".repeat(150);
-    let mut s = session();
-    let id = s.execute("text.create", &json!({"x": 10, "y": 100, "text": text, "size": 4})).unwrap()["id"].as_u64().unwrap();
-    s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": text.len(), "tracking": 50})).unwrap();
-    s.execute("select.set", &json!({"ids": [id]})).unwrap();
-    let g = s.execute("type.createOutlines", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [g]})).unwrap();
-    let t0 = std::time::Instant::now();
-    let r = s.execute("type.retype", &json!({})).unwrap();
-    let texts: Vec<String> = r["texts"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_owned()).collect();
-    assert_eq!(texts, vec![text], "the whole line is one object: {r}");
-    assert_eq!(r["fonts"][0]["tracking"], json!(50.0), "{r}");
-    assert_eq!(r["unmatched"], json!([]));
-    eprintln!("450 tracked glyphs: {:?}, {} objects", t0.elapsed(), texts.len());
+    // of the line again after each window: a line ten times as long lays out no more than twice as
+    // many glyphs per glyph.
+    let laid_out = |text: &str| {
+        let mut s = session();
+        let id = s.execute("text.create", &json!({"x": 10, "y": 100, "text": text, "size": 4})).unwrap()["id"].as_u64().unwrap();
+        s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": text.len(), "tracking": 50})).unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let g = s.execute("type.createOutlines", &json!({})).unwrap()["ids"][0].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [g]})).unwrap();
+        super::GLYPHS_LAID_OUT.set(0);
+        let r = s.execute("type.retype", &json!({})).unwrap();
+        let laid = super::GLYPHS_LAID_OUT.get();
+        let texts: Vec<String> = r["texts"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_owned()).collect();
+        assert_eq!(texts, vec![text], "the whole line is one object: {r}");
+        assert_eq!(r["fonts"][0]["tracking"], json!(50.0), "{r}");
+        assert_eq!(r["unmatched"], json!([]));
+        laid
+    };
+    let short = laid_out(&"abe".repeat(15));
+    let long = laid_out(&"abe".repeat(150));
+    assert!(short > 0, "the line is laid out to be checked");
+    assert!(long <= 20 * short, "450 glyphs: {long} laid out; 45 glyphs: {short}");
 }
 
 /// Every path in the document flattened into lines `tol` from its curves, each contour started at
@@ -1092,7 +1101,9 @@ fn lines_that_do_not_stack_as_a_paragraph_stay_apart() {
     s.execute("select.set", &json!({"ids": [a]})).unwrap();
     let r = s.execute("type.retype", &json!({})).unwrap();
     assert_eq!(r["texts"], json!(["Top", "Far", "Askew"]), "{r}");
-    assert!(r["fonts"].as_array().unwrap().iter().all(|f| f["area"] == json!(false)), "{r}");
+    let fonts = r["fonts"].as_array().unwrap();
+    assert!(!fonts.is_empty(), "{r}");
+    assert!(fonts.iter().all(|f| f["area"] == json!(false)), "{r}");
 }
 
 #[test]
@@ -1911,16 +1922,24 @@ fn lines_in(s: &Session, g: u64) -> Vec<super::Line> {
     lines_in_family(s, g, None)
 }
 
-/// [`lines_in`] with the face of the first glyph's match in `family` when given.
+/// [`lines_in`] with the face of the first glyph's match in `family` when given. The family is
+/// compared first, as `type.retype`'s `fonts` puts it, so the faces loaded before it cannot leave it
+/// out of the fonts Retype compares.
 fn lines_in_family(s: &Session, g: u64, family: Option<&str>) -> Vec<super::Line> {
     let d = &s.doc().unwrap().doc;
     let (mut barrier, mut truncated, mut pieces) = (true, false, vec![]);
     super::collect(d.node(NodeId(g)).unwrap(), d.parent_of(NodeId(g)), 0, &mut barrier, &mut truncated, &mut pieces);
     let db = vectorcraft_text::FontDb::global();
     let wanted = pieces.iter().filter_map(|pc| vectorcraft_text::retype::shape_key(&pc.path)).collect();
-    let index = super::RetypeIndex::build(db, super::candidate_faces(db, d, &[]), &wanted);
+    let fonts: Vec<String> = family.into_iter().map(str::to_string).collect();
+    let index = super::RetypeIndex::build(db, super::candidate_faces(db, d, &fonts), &wanted);
     let first = index.matches(&pieces[0].path);
-    let face = first.iter().find(|m| family.is_none_or(|f| m.face.family == f)).unwrap_or(&first[0]).face.id();
+    let face = match family {
+        Some(f) => first.iter().find(|m| m.face.family == f).unwrap_or_else(|| panic!("the first glyph matches no glyph of {f}")),
+        None => &first[0],
+    }
+    .face
+    .id();
     let mut lines: Vec<super::Line> = vec![];
     for pc in &pieces {
         let cands: Vec<_> = index.matches(&pc.path).into_iter().filter(|m| m.face.id() == face).collect();

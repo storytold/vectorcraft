@@ -43,7 +43,7 @@ use std::sync::OnceLock;
 use serde_json::Value;
 use vectorcraft_apischema::shown_key;
 
-use super::{bad, command_specs, find_command};
+use super::{bad, color_is_finite, command_specs, find_command};
 use crate::Result;
 
 /// What a params description says about the keys of the params object.
@@ -260,6 +260,8 @@ thread_local! {
     pub(crate) static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether [`known`] is skipped on this thread ([`uncached`]).
     static UNCACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The cells [`distance`] worked out on this thread: one for each pair of characters it compared.
+    pub(crate) static DISTANCE_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether [`read_descriptions`] keeps what `doc` says.
@@ -330,6 +332,8 @@ fn no_required_id_beside_ids(doc: &str) -> bool {
 /// The edits (insert, delete, replace, swap of neighbours) that turn `a` into `b`, ignoring case.
 fn distance(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().map(|c| c.to_ascii_lowercase()).collect(), b.chars().map(|c| c.to_ascii_lowercase()).collect());
+    #[cfg(test)]
+    DISTANCE_CELLS.with(|n| n.set(n.get().saturating_add(a.len().saturating_mul(b.len()))));
     let (mut before, mut prev): (Vec<usize>, Vec<usize>) = (Vec::new(), (0..=b.len()).collect());
     for (i, ca) in a.iter().enumerate() {
         let mut row = vec![i + 1];
@@ -384,6 +388,7 @@ const EXCLUSIVE_KEYS: &[(&str, &str, &str)] = &[
     ("addon.pathtools.cornerSet", "items", "ids"),
     ("addon.pathtools.cornerRemove", "items", "ids"),
     ("addon.pathtools.bridge", "radius", "gap"),
+    ("addon.pathtools.commonTangents", "radius", "gap"),
     ("links.unembed", "id", "ids"),
     ("links.unembed", "path", "folder"),
 ];
@@ -604,16 +609,16 @@ pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
 
 /// Can an effect read `v` as its `color`: a string [`Color::from_hex`] reads (`#rrggbb`, `#rgb`,
 /// `#rrggbbaa`, black, white, red, green, blue), `[r, g, b]` whose first three entries are numbers
-/// (read on a 0..1 scale) or a color object (`{"model": "rgb", "r": …}`)? The effect draws its
-/// default color for any other value, except that an array of three or more entries draws an
-/// entry that isn't a number as 0.
+/// (read on a 0..1 scale) or a color object (`{"model": "rgb", "r": …}`), with no component too
+/// large to store ([`color_is_finite`])? The effect draws its default color for any other value,
+/// except that an array of three or more entries draws an entry that isn't a number as 0.
 ///
 /// [`Color::from_hex`]: vectorcraft_color::Color::from_hex
 fn is_effect_color(v: &Value) -> bool {
     match v {
         Value::String(s) => vectorcraft_color::Color::from_hex(s).is_some(),
-        Value::Array(a) => a.len() >= 3 && a.iter().take(3).all(Value::is_number),
-        Value::Object(_) => serde_json::from_value::<vectorcraft_color::Color>(v.clone()).is_ok(),
+        Value::Array(a) => a.len() >= 3 && a.iter().take(3).all(|n| n.as_f64().is_some_and(|n| (n as f32).is_finite())),
+        Value::Object(_) => serde_json::from_value::<vectorcraft_color::Color>(v.clone()).is_ok_and(|c| color_is_finite(&c)),
         _ => false,
     }
 }
@@ -952,11 +957,10 @@ fn option_trees() -> Value {
     let mut trees = pdf_option_tree();
     if let Some(tree) = trees.as_object_mut() {
         tree.insert("flattener".into(), serde_json::to_value(super::flatten::FlattenOptions::default()).unwrap_or_default());
-        let mut svg = serde_json::to_value(vectorcraft_svg::ExportOptions::default()).unwrap_or_default();
-        if let Some(svg) = svg.as_object_mut() {
-            svg.extend(super::fileio::ARTBOARD_PARAMS.iter().chain(&["useArtboards"]).map(|k| (k.to_string(), Value::Null)));
-        }
-        tree.insert("svg".into(), svg);
+        // Serialized defaults omit optional overrides such as units; the registry lists every key.
+        let svg = super::fileio::FORMATS.iter().find(|f| f.id == "svg").into_iter().flat_map(|f| f.options);
+        let svg = svg.filter(|o| o.name != "svg").map(|o| (o.name.to_string(), Value::Null)).collect();
+        tree.insert("svg".into(), Value::Object(svg));
     }
     trees
 }

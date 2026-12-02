@@ -302,10 +302,11 @@ fn option_rows(f: &Format, o: &FormatOption, menus: &Arc<Menus>, legacy: bool) -
         });
         return vec![row(ParamKind::choice(entries.collect(), None))];
     }
-    // Only the colour preview can keep transparency.
+    // Only the colour preview can keep transparency. The options stand with no caption over them; the option's label
+    // names the group for assistive technology.
     if f.id == "eps" && o.name == "transparentPreview" {
         let kind = ParamKind::radio(vec![("true".into(), tl!("Transparent").into()), ("false".into(), tl!("Opaque").into())], None);
-        return vec![Param::new(o.name, "", kind).enabled_when("previewFormat", "tiffColor")];
+        return vec![Param::new(o.name, label.clone(), kind).stacked_options().enabled_when("previewFormat", "tiffColor")];
     }
     // Type is written as glyph outlines, which need no fonts: the row is on, and never enabled.
     if f.id == "eps" && o.name == "embedFonts" {
@@ -320,7 +321,8 @@ fn option_rows(f: &Format, o: &FormatOption, menus: &Arc<Menus>, legacy: bool) -
             let mut rows = vec![check];
             if matches!(o.name, "separateArtboards" | "useArtboards") {
                 let all = ParamKind::radio(vec![("true".into(), tl!("All").into()), ("false".into(), tl!("Range:").into())], None);
-                rows.push(Param::new("all", "", all).enabled_when(o.name, true));
+                // Right under the check box, with no caption over the options.
+                rows.push(Param::new("all", "", all).stacked_options().enabled_when(o.name, true));
                 rows.push(Param::new("range", "", ParamKind::text("")).hint("1-3, 5").enabled_when("all", "false"));
             }
             rows

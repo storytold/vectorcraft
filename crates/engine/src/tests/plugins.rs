@@ -622,6 +622,60 @@ fn a_painted_live_effect_draws_its_pieces_with_their_own_paints() {
     assert_eq!(node(&s, id).appearance.effects[0].id, "plugin.test.engine.paints");
 }
 
+/// A piece that an effect declaring `appearanceOutput` returns with 50% opacity, Multiply and
+/// Offset Path keeps that look in SVG and PDF export, which leave the document alone, and Expand
+/// Appearance writes it as an ordinary path that draws the same, with the opacity and blending
+/// mode applied once, in one undo step.
+#[test]
+fn a_painted_piece_s_look_is_exported_and_expanded() {
+    let mut s = session();
+    let id = rect(&mut s, 10.0, "#ff0000");
+    let piece = json!({"path": square_at(40.0), "fills": [solid("#00ff00")], "opacity": 0.5, "blend": "Multiply",
+        "effects": [{"id": "path.offsetPath", "params": {"offset": 5}}]});
+    let manifest =
+        r#"{"id":"test.engine.looks","name":"Looks","version":"1","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":true,"params":{}}"#;
+    install_wat(&mut s, &tpl::returning(manifest, &json!({ "objects": [piece] }).to_string()));
+    run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "plugin.test.engine.looks"}));
+    assert_eq!(run(&mut s, "plugin.info", json!({"id": "test.engine.looks"}))["lastError"], Value::Null);
+    let near = |got: [u8; 4], want: [u8; 3]| got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 8);
+    let img = drawn(&s);
+    let (inside, grown, outside) = (img.pixel(50, 50), img.pixel(37, 50), img.pixel(32, 50));
+    assert!(near(inside, [128, 255, 128]) && near(grown, [128, 255, 128]), "half green, grown by the offset: {inside:?} {grown:?}");
+    assert_eq!((outside, img.pixel(15, 15)), (WHITE, WHITE));
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let svg = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+    let svg = String::from_utf8(vectorcraft_format::base64_decode(svg["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+    assert!(svg.contains("#00ff00") && svg.contains("multiply") && svg.contains("0.5"), "{svg}");
+    let pdf = s.execute("document.export", &json!({"format": "pdf"})).unwrap();
+    let pdf = vectorcraft_format::base64_decode(pdf["dataBase64"].as_str().unwrap()).unwrap();
+    assert!(pdf.windows(9).any(|w| w == b"/Multiply"), "the PDF sets the blending mode");
+    let back = vectorcraft_pdf::import(&pdf).unwrap();
+    let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let read = vectorcraft_render::Renderer::new().render(&back, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts);
+    let (got_inside, got_grown) = (read.pixel(50, 50), read.pixel(37, 50));
+    assert!(
+        near(got_inside, [128, 255, 128]) && near(got_grown, [128, 255, 128]),
+        "the PDF's piece is half green and grown: {got_inside:?} {got_grown:?}"
+    );
+    assert_eq!(read.pixel(32, 50), WHITE);
+    assert_eq!(s.doc().unwrap().doc, before, "export doesn't change the document");
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "effect.expandAppearance", json!({}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let (mut opacity, mut multiplies) = (1.0_f32, 0);
+    s.doc().unwrap().doc.walk(|n| {
+        assert!(n.appearance.effects.iter().all(|e| !e.id.starts_with("plugin.")), "no plug-in effect left");
+        opacity *= n.opacity;
+        multiplies += usize::from(n.blend == vectorcraft_color::BlendMode::Multiply);
+    });
+    assert_eq!((opacity, multiplies), (0.5, 1), "the look applies once");
+    let img = drawn(&s);
+    assert_eq!((img.pixel(50, 50), img.pixel(37, 50), img.pixel(32, 50)), (inside, grown, outside), "expanded, it draws the same");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(node(&s, id).appearance.effects[0].id, "plugin.test.engine.looks");
+}
+
 /// On a fill, a painted effect returns only fills: they replace that fill on each piece. A result
 /// that breaks a rule (strokes from an effect on a fill, a swatch the document doesn't have) is
 /// refused whole: the object is drawn as if the effect weren't there, and `plugin.info` names the
@@ -1491,10 +1545,10 @@ fn kept_art_follows_the_swatches_once_a_replaced_plugin_paints() {
     assert_eq!(draw(&s), (WHITE, RED), "without the swatch, the object as it is");
 }
 
-/// Whether `px` is within 40 levels of `want` on every channel. A blur leaves the middle of a
-/// shape close to its color.
+/// Whether `px` is within 2 levels of `want` on every channel. The samples sit well inside their
+/// shapes, so a blur changes them only by rounding.
 fn near(px: [u8; 4], want: [u8; 4]) -> bool {
-    px.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 40)
+    px.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2)
 }
 
 /// A kept raster of a blur over a painted effect is made again when a swatch its piece names
@@ -1862,19 +1916,6 @@ fn refresh_takes_objects_in_definition_art() {
     assert_eq!(listed(&mut s), [kept.0]);
 }
 
-/// `CRAFT_PLUGIN_PAINTS_WASM=<folder>` saves a test live effect to try in the app
-/// (`stroke-width-test-effect.wasm`): it draws a triangle over the area 100,80–300,230 while its
-/// object's stroke is 5 pt wide, and hands the geometry back otherwise.
-#[test]
-fn stroke_width_test_effect() {
-    let Some(dir) = std::env::var_os("CRAFT_PLUGIN_PAINTS_WASM") else { return };
-    let triangle = PathData::single(SubPath::polyline(&[Point::new(100.0, 230.0), Point::new(300.0, 230.0), Point::new(200.0, 80.0)], true));
-    let manifest = r#"{"id":"org.example.strokewidth","name":"Stroke Width (test plug-in)","version":"1","kind":"effect",
-        "description":"Draws a triangle while the object's stroke is 5 pt wide.","params":{}}"#;
-    let src = tpl::when_given(manifest, tpl::Given::Input, r#""width":5.0"#, &json!({"objects": [{"path": triangle}]}).to_string());
-    std::fs::write(std::path::Path::new(&dir).join("stroke-width-test-effect.wasm"), wat::parse_str(src).unwrap()).unwrap();
-}
-
 /// A filter is given its objects' effect records and their strokes' join, cap and miter limit, and
 /// may return them. The records are admitted as effect.apply would admit them; one that isn't
 /// refuses the whole output, and nothing changes.
@@ -1922,26 +1963,6 @@ fn filters_set_effects_and_stroke_styles() {
         assert!(e.contains("objects[0].effects") && e.contains(why), "{name}: {e}");
         assert_eq!(s.doc().unwrap().doc, before, "{name}");
     }
-}
-
-/// `CRAFT_PLUGIN_FRAME_WASM=<folder>` saves a test filter to try in the app
-/// (`rough-frame-test-filter.wasm`): it adds a frame around 60,40–340,260 with a 6 pt stroke with
-/// round joins and caps, roughened by the Roughen effect.
-#[test]
-fn rough_frame_test_filter() {
-    let Some(dir) = std::env::var_os("CRAFT_PLUGIN_FRAME_WASM") else { return };
-    let frame = PathData::single(SubPath::polyline(
-        &[Point::new(60.0, 40.0), Point::new(340.0, 40.0), Point::new(340.0, 260.0), Point::new(60.0, 260.0)],
-        true,
-    ));
-    let ink = json!({"type": "solid", "color": {"model": "rgb", "r": 0.15, "g": 0.2, "b": 0.45}});
-    let out = json!({"objects": [{"name": "Frame", "path": frame, "fills": [],
-        "strokes": [{"paint": ink, "width": 6, "join": "round", "cap": "round"}],
-        "effects": [{"id": "distort.roughen", "params": {"size": 2, "detail": 8, "points": "smooth"}}]}]});
-    let manifest = r#"{"id":"org.example.frame","name":"Rough Frame (test plug-in)","version":"1","kind":"filter",
-        "description":"Adds a frame whose stroke is roughened by the Roughen effect.","params":{}}"#;
-    let src = tpl::returning(manifest, &out.to_string());
-    std::fs::write(std::path::Path::new(&dir).join("rough-frame-test-filter.wasm"), wat::parse_str(src).unwrap()).unwrap();
 }
 
 /// A filter keeps data with the document: it writes it with `documentData` in the same undo step as
@@ -2123,11 +2144,13 @@ fn plugins_folder_set_again_after_clearing_installs_its_plugins() {
     let mut s = session();
     let folder = json!({"key": "pluginsFolder", "value": dir.0.display().to_string()});
     run(&mut s, "prefs.set", folder.clone());
-    assert!(vectorcraft_plugins::registry::get(id).is_some(), "installed from the folder");
+    assert_eq!(run(&mut s, "plugin.list", json!({}))["folder"]["loaded"], json!([id]), "installed from the folder");
     run(&mut s, "plugin.remove", json!({"id": id}));
+    assert!(vectorcraft_plugins::registry::get(id).is_none());
     run(&mut s, "prefs.set", json!({"key": "pluginsFolder", "value": ""}));
+    assert_eq!(run(&mut s, "plugin.list", json!({}))["folder"]["loaded"], json!(null), "a cleared folder loads nothing");
     run(&mut s, "prefs.set", folder);
-    assert!(vectorcraft_plugins::registry::get(id).is_some(), "installed again when the folder is set again");
+    assert_eq!(run(&mut s, "plugin.list", json!({}))["folder"]["loaded"], json!([id]), "installed again when the folder is set again");
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
@@ -2202,6 +2225,7 @@ fn a_script_loads_no_plugin_from_outside_its_folder_through_a_name_that_is_not_t
         read: ScriptScope::of_folder(&inside),
         write: ScriptScope::default(),
         documents: vec![],
+        held: vec![],
         linked: Default::default(),
         also: None,
     };
@@ -2293,29 +2317,35 @@ static STORED_HOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct HeldLoad {
     _lock: std::sync::MutexGuard<'static, ()>,
     entered: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    go: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    go: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     gave_up: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HeldLoad {
-    /// Holds the load of the file at `path`. A load the test never lets go gives up after a
-    /// million yields (so a test of code that waits for it ends) and says so in `gave_up`.
+    /// Holds the load of the file at `path` until [`HeldLoad::release`] or the drop. A load that
+    /// runs on the thread that made this one is not held, since nothing could let it go: it goes
+    /// ahead at once and says so in `gave_up`.
     fn new(path: std::path::PathBuf) -> HeldLoad {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
         let lock = STORED_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-        let (entered, go, gave_up) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (entered, gave_up) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let go = Arc::new((Mutex::new(false), Condvar::new()));
         let (e, g, q) = (entered.clone(), go.clone(), gave_up.clone());
+        let test_thread = std::thread::current().id();
         *crate::store::BEFORE_STORED_LOAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |p: &std::path::Path| {
             if p != path {
                 return;
             }
             e.store(true, Ordering::SeqCst);
-            if !(0..1_000_000).any(|_| {
-                std::thread::yield_now();
-                g.load(Ordering::SeqCst)
-            }) {
+            if std::thread::current().id() == test_thread {
                 q.store(true, Ordering::SeqCst);
+                return;
+            }
+            let (open, opened) = &*g;
+            let mut open = open.lock().unwrap_or_else(|e| e.into_inner());
+            while !*open {
+                open = opened.wait(open).unwrap_or_else(|e| e.into_inner());
             }
         }));
         HeldLoad { _lock: lock, entered, go, gave_up }
@@ -2326,7 +2356,9 @@ impl HeldLoad {
     }
 
     fn release(&self) {
-        self.go.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (open, opened) = &*self.go;
+        *open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        opened.notify_all();
     }
 
     fn gave_up(&self) -> bool {
@@ -2850,6 +2882,7 @@ fn a_folder_queued_behind_the_stored_plugins_replaces_one_with_its_id() {
 #[test]
 fn a_query_runs_while_the_plugins_load() {
     let id = "test.engine.background.query";
+    assert!(crate::waits_for_plugin_loads("plugin.list") && !crate::waits_for_plugin_loads("document.info"));
     let (folder, path) = store_with("plugin-background-query", id);
     let held = HeldLoad::new(path);
     let mut s = session();
@@ -2863,7 +2896,6 @@ fn a_query_runs_while_the_plugins_load() {
     let waited = held.gave_up() || !s.plugins_loading();
     held.release();
     assert!(!waited, "document.info waited for the plug-ins to load");
-    assert!(crate::waits_for_plugin_loads("plugin.list") && !crate::waits_for_plugin_loads("document.info"));
     s.finish_plugin_loads();
     assert!(vectorcraft_plugins::registry::remove(id));
 }
@@ -2881,18 +2913,14 @@ fn stored_plugins_load_without_holding_the_plugin_changes_lock() {
     while !held.entered() && !held.gave_up() {
         std::thread::yield_now();
     }
-    // Other tests take the lock for a moment; the load holding it would hold it throughout (a
-    // tenth of the yields the held load waits before it gives up).
-    let free = (0..100_000).any(|_| {
+    // A load run on this thread isn't held, so a free lock then shows nothing.
+    assert!(!held.gave_up(), "the module loaded on the test's thread");
+    // Other tests take the lock for a moment; the held load holding it would hold it until it is let go.
+    while !crate::cmd::plugin::plugin_changes_free() {
         std::thread::yield_now();
-        crate::cmd::plugin::plugin_changes_free()
-    });
-    // A load that gave up waiting no longer holds anything, so a free lock then shows nothing.
-    let gave_up = held.gave_up();
+    }
     held.release();
     s.finish_plugin_loads();
-    assert!(!gave_up, "the held load gave up before the lock was looked at");
-    assert!(free, "the lock was held while the module loaded");
     assert!(vectorcraft_plugins::registry::remove(id));
 }
 
@@ -2920,6 +2948,10 @@ fn canceled_loads_forget_the_grants_of_what_they_installed() {
         std::thread::yield_now();
     }
     assert!(vectorcraft_plugins::registry::get(first).is_some(), "the first module installed while the second loads");
+    assert!(s.plugins_loading(), "the second module is still loading");
+    // Canceling waits for a running load until its deadline; the second module, let go, loads
+    // while the cancel runs or before it, and doesn't install either way.
+    held.release();
     s.cancel_plugin_loads();
     // The file goes once it holds no grant.
     let listed: Vec<Value> = std::fs::read(&grants).map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default();
@@ -3139,6 +3171,19 @@ fn a_heavy_filter_installs_once_the_user_agrees() {
     assert!(listed["plugins"].as_array().unwrap().iter().any(|p| p["id"] == id && p["budget"] == "heavy"));
     // A light plug-in's entry says nothing of budgets.
     assert!(install(&mut s, DESATURATE).get("budget").is_none());
+}
+
+/// The refusal of a heavy filter names it as prompts show text: a right-to-left override in its
+/// name is escaped, so it can't reorder the message around it.
+#[test]
+fn a_heavy_filter_refusal_escapes_its_name() {
+    let mut s = session();
+    // The override as a JSON escape in the manifest.
+    let rlo = format!("\\u{:04X}", 0x202E);
+    let manifest = format!(r#"{{"id":"test.engine.heavy.name","name":"Route{rlo}txt.exe","version":"1","kind":"filter","budget":"heavy"}}"#);
+    let module = wat::parse_str(tpl::spinning(&manifest, 1, r#"{"objects":[]}"#)).unwrap();
+    let e = s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&module)})).unwrap_err().to_string();
+    assert!(e.contains("“Route\\u{202E}txt.exe” asks for a heavy budget"), "{e}");
 }
 
 /// A module that carries its manifest in a `vc_manifest` custom section is inspected and installed
@@ -4034,6 +4079,7 @@ fn a_removal_deletes_only_folders_it_marked() {
 /// Windows keeps a file another program holds open without delete sharing, so the last grant can't
 /// be removed by deleting `grants.json`.
 #[cfg(windows)]
+// test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
 #[test]
 fn a_grants_file_that_cannot_be_deleted_keeps_the_stored_module() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -7215,6 +7261,27 @@ fn placed_plugin_commands_are_listed_in_their_menu() {
     assert!(listed(&s, &low(bee)).is_none());
 }
 
+/// `plugin.info`'s `manifest` gives each command's context menus in its `menu`, for a command
+/// placed in another menu and for one listed only in context menus.
+#[test]
+fn plugin_info_gives_a_command_s_context_menus() {
+    let mut s = session();
+    let id = "test.engine.place.context";
+    let commands = json!([
+        {"id": "low", "label": "Low", "menu": {"path": ["Select"], "context": [{"menu": "canvas", "when": "selection"}]}},
+        {"id": "tidy", "label": "Tidy", "menu": {"context": [{"menu": "layers", "when": "layerRow"}]}},
+        {"id": "keep", "label": "Keep"}
+    ]);
+    let manifest = format!(r#"{{"id":"{id}","name":"Ctx","api":2,"version":"1","kind":"filter","commands":{commands}}}"#);
+    install_wat(&mut s, &tpl::returning(&manifest, r#"{"objects":[]}"#));
+    let info = run(&mut s, "plugin.info", json!({"id": id}));
+    let shown = &info["manifest"]["commands"];
+    assert_eq!(shown[0]["menu"], json!({"path": ["Select"], "context": [{"menu": "canvas", "when": "selection"}]}), "{info}");
+    assert_eq!(shown[1]["menu"], json!({"context": [{"menu": "layers", "when": "layerRow"}]}), "{info}");
+    assert!(shown[2].get("menu").is_none(), "{info}");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
 /// A command run is journaled like any other, so an action records it with its parameters and
 /// plays it back.
 #[test]
@@ -7976,5 +8043,282 @@ fn a_plugin_command_that_calls_commands_is_given_a_deferred_move() {
     let r = deferred_move(&mut s);
     run(&mut s, &format!("plugin.{id}.same"), json!({}));
     assert_moved_once(&s, r);
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// Installs a filter `id` that calls `select.all` and then returns no objects, so it removes the
+/// objects it was given.
+fn install_select_all_then_remove(s: &mut Session, id: &str) {
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["select.all"]}}"#);
+    let imports = r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
+  (data (i32.const 0x2000) "select.all")
+  (data (i32.const 0x2100) "{}")"#;
+    let first = "(drop (call $vc_call (i32.const 0x2000) (i32.const 10) (i32.const 0x2100) (i32.const 2)))";
+    let wasm = wat::parse_str(tpl::with_imports(&manifest, imports, first, r#"{"objects":[]}"#)).unwrap();
+    run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
+}
+
+/// Runs the job of a run that [`FilterRun::begin_calls`] started as the web build's plug-in worker
+/// does, making each command call in `s` → its output.
+fn run_job_away(s: &mut Session, job: &cmd::plugin::FilterJob) -> Vec<u8> {
+    let (mut held, mut step) = job.plugin.begin_run(&job.input, &job.params, &job.limits, true);
+    loop {
+        match step {
+            vectorcraft_plugins::Step::Done(out, _) => return out.unwrap(),
+            vectorcraft_plugins::Step::Call { command, args } => {
+                let answer = s.plugin_call(&command, &args);
+                step = job.plugin.resume_run(&mut held, answer);
+            }
+        }
+    }
+}
+
+/// A run of a filter that calls commands, made away from the session, holds the documents while
+/// it waits: edits are refused, its calls run on the document, and `plugin.run` with its output
+/// applies the calls and the output as one undo step, as a run on the page does.
+#[test]
+fn a_calling_run_made_away_from_the_session_is_one_undo_step() {
+    use cmd::plugin::FilterRun;
+    let id = "test.engine.callsaway";
+    let mut s = session();
+    install_select_all_then_remove(&mut s, id);
+    let (a, b) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#00ff00"));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let before = s.doc().unwrap().history.undo.len();
+    let job = FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
+    assert!(s.plugin_calls_open());
+    assert!(matches!(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})), Err(EngineError::PluginBusy)));
+    assert!(matches!(s.edit("x", |_, _| Ok(())), Err(EngineError::PluginBusy)));
+    assert!(matches!(FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})), Err(EngineError::PluginBusy)));
+    assert!(s.execute("document.inspect", &json!({})).is_ok(), "queries still run");
+    let output = run_job_away(&mut s, &job);
+    assert!(s.doc().unwrap().selection.objects.contains(&b), "the call selected everything");
+    s.hand_in_plugin_calls(output);
+    run(&mut s, "plugin.run", json!({"id": id}));
+    assert!(!s.plugin_calls_open());
+    assert!(s.doc().unwrap().doc.node(a).is_none() && s.doc().unwrap().doc.node(b).is_some(), "only the given object went");
+    assert_eq!(s.doc().unwrap().history.undo.len(), before + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc.node(a).is_some());
+    assert_eq!(s.doc().unwrap().selection.objects, vec![a], "undo brings back the selection the run started from");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// A run made away from the session that ends without an output changes nothing: what its calls
+/// did is undone and the documents are free again. `plugin.run` without its output is refused
+/// while it holds them.
+#[test]
+fn a_calling_run_made_away_from_the_session_that_ends_changes_nothing() {
+    use cmd::plugin::FilterRun;
+    let id = "test.engine.callsawayend";
+    let mut s = session();
+    install_select_all_then_remove(&mut s, id);
+    let (a, _) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#00ff00"));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let job = FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
+    run_job_away(&mut s, &job);
+    assert!(matches!(s.execute("plugin.run", &json!({"id": id})), Err(EngineError::PluginBusy)), "no output was handed in");
+    s.end_plugin_calls();
+    assert!(!s.plugin_calls_open());
+    assert_eq!((s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len()), before);
+    assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
+    assert!(s.plugin_call("select.all", &json!({})).is_err(), "no run waits for a call");
+    run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5}));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// An output handed in for a run that holds the documents is dropped when that run ends: a later
+/// run with the same input and params is not given it, and `plugin.run` without its own output is
+/// refused.
+#[test]
+fn an_ended_calling_run_drops_the_output_handed_in_for_it() {
+    use cmd::plugin::FilterRun;
+    let id = "test.engine.callsawaystale";
+    let mut s = session();
+    install_select_all_then_remove(&mut s, id);
+    let (a, b) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#00ff00"));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let job = FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
+    let output = run_job_away(&mut s, &job);
+    s.hand_in_plugin_calls(output);
+    s.end_plugin_calls();
+    FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
+    assert!(matches!(s.execute("plugin.run", &json!({"id": id})), Err(EngineError::PluginBusy)), "the ended run's output was not kept");
+    assert!(s.doc().unwrap().doc.node(a).is_some() && s.doc().unwrap().doc.node(b).is_some(), "nothing applied");
+    s.end_plugin_calls();
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// A plug-in command's run made away from the session applies through the command itself: an
+/// output handed in for it, and the calls of one that holds the documents, are one undo step named
+/// after the command.
+#[test]
+fn a_plugin_command_run_made_away_from_the_session_applies_through_the_command() {
+    use cmd::plugin::FilterRun;
+    let id = "test.engine.awaycommand";
+    let mut s = session();
+    let a = rect(&mut s, 10.0, "#ff0000");
+    // It renames the object, so its run changes the document: a run that changes nothing records no step.
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["select.all"],"commands":[{{"id":"same","label":"Same"}}]}}"#
+    );
+    let renamed = json!({"objects": [{"id": a.0, "name": "Renamed"}]});
+    let wasm = wat::parse_str(tpl::returning(&manifest, &renamed.to_string())).unwrap();
+    run(&mut s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
+    let cmd = format!("plugin.{id}.same");
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let undo = s.doc().unwrap().history.undo.len();
+    let job = FilterRun::begin_calls(&mut s, &cmd, &json!({})).unwrap();
+    assert!(matches!(s.execute("plugin.run", &json!({"id": id})), Err(EngineError::PluginBusy)), "only the command applies it");
+    let output = run_job_away(&mut s, &job);
+    s.hand_in_plugin_calls(output);
+    run(&mut s, &cmd, json!({}));
+    assert!(!s.plugin_calls_open());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    assert_eq!(s.doc().unwrap().history.undo.last().unwrap().label, "Same");
+    assert_eq!(node(&s, a).name.as_deref(), Some("Renamed"));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// The output of a plug-in command's held run does not apply once another session has installed
+/// another module with the plug-in's id: the command is refused, and the run still holds the
+/// documents until it ends, changing nothing.
+#[test]
+fn a_held_plugin_command_run_does_not_apply_after_its_plugin_is_replaced() {
+    use cmd::plugin::FilterRun;
+    let id = "test.engine.heldreplaced";
+    let mut s = session();
+    install_echo_calling(&mut s, id, r#"[{"id":"same","label":"Same"}]"#);
+    let cmd = format!("plugin.{id}.same");
+    let a = rect(&mut s, 10.0, "#ff0000");
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let before = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let job = FilterRun::begin_calls(&mut s, &cmd, &json!({})).unwrap();
+    let output = run_job_away(&mut s, &job);
+    install_echo_calling(&mut session(), id, r#"[{"id":"same","label":"Same"}]"#);
+    s.hand_in_plugin_calls(output);
+    assert!(s.execute(&cmd, &json!({})).is_err(), "the plug-in was replaced");
+    assert!(s.plugin_calls_open());
+    s.end_plugin_calls();
+    assert_eq!((s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len()), before);
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// A module that a load in another place checked installs from its bytes and the manifest that
+/// load read, without running any of its code: a start function that would spend its whole budget
+/// doesn't run.
+#[test]
+fn a_checked_module_installs_without_running_its_code() {
+    let id = "test.engine.checked";
+    let mut s = session();
+    let manifest = tpl::manifest(id, "filter", "{}");
+    let spins = "(start $spin) (func $spin (loop $l (br $l)))";
+    let wasm = wat::parse_str(tpl::module(&manifest, tpl::ECHO, spins, 1)).unwrap();
+    let data = vectorcraft_format::base64_encode(&wasm);
+    assert!(s.execute("plugin.inspect", &json!({"dataBase64": data})).is_err(), "loading here runs the start function");
+    s.hand_in_checked_plugin(&vectorcraft_plugins::permissions::sha256_hex(&wasm), manifest.clone().into_bytes());
+    assert_eq!(run(&mut s, "plugin.inspect", json!({"dataBase64": data}))["id"], json!(id));
+    assert_eq!(run(&mut s, "plugin.install", json!({"dataBase64": data, "replace": true}))["id"], json!(id));
+    // Other bytes are loaded here, as before.
+    let other = wat::parse_str(tpl::module(&manifest, tpl::ECHO, "(start $spin) (func $spin (loop $l (br $l))) (func $x)", 1)).unwrap();
+    assert!(s.execute("plugin.inspect", &json!({"dataBase64": vectorcraft_format::base64_encode(&other)})).is_err());
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// A run that holds the documents and ends before it changed anything leaves the document's
+/// revision as it was, so another run made away from the session on that document still applies;
+/// one whose calls changed the selection moves it on, so the restored document redraws.
+#[test]
+fn a_calling_run_that_ends_unchanged_keeps_the_revision() {
+    use cmd::plugin::FilterRun;
+    let (plain, caller) = ("test.engine.keeprev.plain", "test.engine.keeprev.caller");
+    let mut s = session();
+    install_wat(&mut s, &tpl::returning(&tpl::manifest(plain, "filter", "{}"), r#"{"objects":[]}"#));
+    install_select_all_then_remove(&mut s, caller);
+    let (a, _) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#00ff00"));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let first = FilterRun::prepare(&s, &json!({"id": plain})).unwrap();
+    // It fails before its first call.
+    FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": caller})).unwrap();
+    s.end_plugin_calls();
+    assert!(first.current(&s), "nothing changed: the other run still applies");
+    let job = FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": caller})).unwrap();
+    run_job_away(&mut s, &job);
+    s.end_plugin_calls();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
+    assert!(!first.current(&s), "its call changed the selection, which was put back");
+    run(&mut s, "plugin.remove", json!({"id": plain}));
+    run(&mut s, "plugin.remove", json!({"id": caller}));
+}
+
+/// The output of a run that holds the documents applies only through the command and the params
+/// it was started with: `plugin.run` for other objects is refused and leaves the run holding them.
+#[test]
+fn a_held_run_applies_only_with_the_params_it_was_started_with() {
+    use cmd::plugin::FilterRun;
+    let id = "test.engine.heldparams";
+    let mut s = session();
+    install_select_all_then_remove(&mut s, id);
+    let (a, b) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#00ff00"));
+    let job = FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id, "ids": [a.0]})).unwrap();
+    let output = run_job_away(&mut s, &job);
+    s.hand_in_plugin_calls(output.clone());
+    assert!(matches!(s.execute("plugin.run", &json!({"id": id, "ids": [b.0]})), Err(EngineError::PluginBusy)));
+    assert!(s.plugin_calls_open());
+    assert!(s.doc().unwrap().doc.node(a).is_some() && s.doc().unwrap().doc.node(b).is_some(), "nothing applied");
+    s.hand_in_plugin_calls(output);
+    run(&mut s, "plugin.run", json!({"id": id, "ids": [a.0]}));
+    assert!(!s.plugin_calls_open());
+    assert!(s.doc().unwrap().doc.node(a).is_none() && s.doc().unwrap().doc.node(b).is_some());
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// A clipboard import is refused while a run holds the documents: the run's end would put back the
+/// clipboard it started with.
+#[test]
+fn a_clipboard_import_is_refused_while_a_run_holds_the_documents() {
+    use cmd::plugin::FilterRun;
+    let id = "test.engine.heldclipboard";
+    let mut s = session();
+    install_select_all_then_remove(&mut s, id);
+    rect(&mut s, 10.0, "#ff0000");
+    FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
+    assert!(matches!(s.execute("clipboard.importText", &json!({"text": "Hello"})), Err(EngineError::PluginBusy)));
+    s.end_plugin_calls();
+    run(&mut s, "clipboard.importText", json!({"text": "Hello"}));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn mutating_queries_are_refused_while_a_run_holds_the_documents() {
+    use cmd::plugin::FilterRun;
+    let id = "test.engine.heldqueries";
+    let mut s = session();
+    install_select_all_then_remove(&mut s, id);
+    let a = rect(&mut s, 10.0, "#ff0000");
+    rect(&mut s, 40.0, "#00ff00");
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let before = s.doc().unwrap().doc.clone();
+    let prefs = s.prefs.to_json();
+    FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
+    for (command, params) in [
+        ("document.find", json!({"intersects": [0, 0, 400, 400], "select": true})),
+        ("prefs.set", json!({"key": "marqueeSelection", "value": "enclosed"})),
+    ] {
+        assert!(matches!(s.execute(command, &params), Err(EngineError::PluginBusy)), "{command}");
+        assert_eq!(s.doc().unwrap().selection.objects, [a]);
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.prefs.to_json(), prefs);
+    }
+    assert!(s.execute("prefs.get", &json!({})).is_ok());
+    assert!(s.execute("document.find", &json!({"intersects": [0, 0, 400, 400]})).is_ok());
+    s.end_plugin_calls();
+    run(&mut s, "document.find", json!({"intersects": [0, 0, 400, 400], "select": true}));
+    assert_eq!(s.doc().unwrap().selection.objects.len(), 2);
+    run(&mut s, "prefs.set", json!({"key": "marqueeSelection", "value": "enclosed"}));
+    assert_eq!(s.prefs.marquee_selection, "enclosed");
     run(&mut s, "plugin.remove", json!({"id": id}));
 }

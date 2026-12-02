@@ -612,6 +612,44 @@ fn custom_character_sets_draw_their_characters_and_the_buttons() {
     }
 }
 
+/// The parts table's Style: a style highlighted with the arrow keys leaves the font's parts as they were, Escape closes
+/// the list with nothing changed, and Enter sets the style.
+#[test]
+fn a_highlighted_part_style_applies_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut p = Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    new_font(&mut p.app());
+    dialog(&mut p.app(), |d| {
+        for class in CharClass::ALL {
+            d.edit_part(row(class), PartEdit::Font("Source Sans 3".into(), Some("Regular".into())));
+        }
+    });
+    p.frame();
+    p.frame();
+    let parts = |p: &Panel| dialog(&mut p.app(), |d| d.font().map(|f| f.parts.clone()));
+    let before = parts(&p);
+    p.click_role("Style", Role::COMBO_BOX);
+    p.key(Key::ArrowDown, Modifiers::NONE);
+    p.frame();
+    assert_eq!(parts(&p), before, "a highlighted style changes no part");
+    p.key(Key::Escape, Modifiers::NONE);
+    p.frame();
+    assert!(is_open(&p.app()), "Escape closes the list, not the dialog");
+    assert_eq!(parts(&p), before, "Escape leaves the parts as they were");
+    p.click_role("Style", Role::COMBO_BOX);
+    p.key(Key::ArrowDown, Modifiers::NONE);
+    p.key(Key::Enter, Modifiers::NONE);
+    p.frame();
+    assert!(is_open(&p.app()), "Enter in the list keeps the dialog open");
+    assert_ne!(parts(&p), before, "Enter sets the style");
+}
+
 #[test]
 fn composite_fonts_approval_does_not_replace_definitions_restored_by_revert() {
     let mut app = app();

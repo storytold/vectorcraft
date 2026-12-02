@@ -1753,7 +1753,8 @@ fn shape_builder_swatches_keep_the_current_fill_and_the_first_covered_objects_lo
 }
 
 /// The Shape Builder tool sends the point where the drag started first and the point where it
-/// ended last, so a drag from the hole into the square takes the square's look.
+/// ended last, so with Pick Color From Artwork a drag from the hole into the square takes the
+/// square's look.
 #[test]
 fn shape_builder_tool_drag_from_the_hole_takes_the_look_where_it_ends() {
     let mut s = session();
@@ -1762,6 +1763,7 @@ fn shape_builder_tool_drag_from_the_hole_takes_the_look_where_it_ends() {
     select_ids(&mut s, &bars.iter().copied().chain([red]).collect::<Vec<_>>());
     let v = ViewInfo::default();
     s.select_tool("shapeBuilder", v).unwrap();
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"pickColorFrom": "artwork"}})).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Down, 50.0, 50.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 85.0, 50.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Drag, 120.0, 50.0), v).unwrap();
@@ -1853,6 +1855,7 @@ fn shape_builder_arrow_keys_step_the_current_fill_through_the_swatches() {
     let v = ViewInfo::default();
     s.select_tool("shapeBuilder", v).unwrap();
     let chips = |s: &mut Session| s.overlays(v).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Swatch { .. })).count();
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"pickColorFrom": "artwork"}})).unwrap();
     assert!(!s.tool_claims_key(ToolKey::Right, v), "Artwork leaves the arrows to nudging");
     let values = json!({"pickColorFrom": "swatches", "cursorSwatchPreview": true});
     s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": values})).unwrap();
@@ -2069,6 +2072,31 @@ fn shape_builder_fill_preview_is_put_back_by_a_cancel() {
     s.select_tool("selection", ViewInfo::default()).unwrap();
     s.cancel_interaction().unwrap();
     assert_eq!(s.paint.fill, before, "the cancel puts the fill back");
+}
+
+/// With the Shape Builder's default options, a fill picked while it is active (a swatch or a
+/// color) fills the next merge: the tool sends `pickColorFrom: "swatches"`, and the merged shape
+/// is not the red or blue of the art.
+#[test]
+fn shape_builder_default_merge_fills_with_the_picked_fill() {
+    let v = ViewInfo::default();
+    for pick in [json!({"swatch": "Leaf"}), json!({"color": "#ff8800"})] {
+        let mut s = session();
+        two(&mut s);
+        s.execute("swatch.new", &json!({"name": "Leaf", "color": "#00ff00"})).unwrap();
+        s.select_tool("shapeBuilder", v).unwrap();
+        s.execute("paint.setFill", &pick).unwrap();
+        let picked = s.paint.fill.clone();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 25.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 75.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 125.0, 50.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 125.0, 50.0), v).unwrap();
+        let (cmd, params) = s.journal.last().unwrap().clone();
+        assert_eq!((cmd.as_str(), &params["pickColorFrom"]), ("shapeBuilder.merge", &json!("swatches")), "{pick}");
+        let d = &s.doc().unwrap().doc;
+        let fills: Vec<Paint> = d.children(d.default_layer()).into_iter().flatten().map(|n| n.appearance.fill_paint()).collect();
+        assert_eq!(fills, vec![picked], "{pick}: the two squares merged into one shape with the picked fill");
+    }
 }
 
 /// With Pick Color From Color Swatches, a merge fills with the fill chosen while the Shape Builder
@@ -2505,6 +2533,9 @@ fn shape_builder_erase_click_or_drag_from_inside_a_narrow_overlap_deletes_it() {
         assert_eq!(r["edges"].as_u64(), Some(0), "{points}: {r}");
         let d = &s.doc().unwrap().doc;
         let left: Vec<f64> = d.children(d.default_layer()).unwrap().iter().filter_map(|c| c.geometric_bounds()).map(|b| b.width()).collect();
+        let erased = r["regions"].as_u64().unwrap();
+        assert!((1..=3).contains(&erased), "{points}: {r}");
+        assert_eq!(left.len() as u64, 3 - erased, "{points}: the regions not erased stay: {left:?}");
         assert!(left.iter().all(|w| *w > 2.0), "{points}: no strip is left: {left:?}");
     }
 }
@@ -4046,6 +4077,26 @@ fn live_paint_bucket_refuses_a_bad_target_or_aligned() {
     }
 }
 
+/// With nothing selected, Invert and Complement refuse a bad `target` or `aligned` and leave the
+/// default fill and stroke as they are.
+#[test]
+fn invert_and_complement_refuse_a_bad_target_or_aligned_with_nothing_selected() {
+    let mut s = session();
+    s.execute("paint.setFill", &json!({"color": "#336699", "defaultsOnly": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let before = (s.paint.fill.clone(), s.paint.stroke.clone());
+    for cmd in ["paint.invert", "paint.complement"] {
+        for p in
+            [json!({"stroke": false, "target": "content"}), json!({"stroke": false, "aligned": "yes"}), json!({"stroke": true, "target": "bogus"})]
+        {
+            assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
+            assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone()), before, "{cmd} {p}");
+        }
+    }
+    s.execute("paint.invert", &json!({"stroke": false})).unwrap();
+    assert_ne!(s.paint.fill, before.0, "a good call still inverts the default");
+}
+
 /// While the Live Paint Bucket is active, each preview of a paint command in one interaction starts
 /// from the colors the interaction began with, so previewing a swap twice and committing swaps once.
 #[test]
@@ -4535,6 +4586,7 @@ fn live_paint_group_default_clears_the_faces_and_gives_the_edges_a_thin_black_st
     s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
     s.execute("paint.default", &json!({})).unwrap();
     let (faces, edges) = part_looks(&s, g);
+    assert_eq!((faces.len(), edges.len() >= 4), (3, true), "{}", edges.len());
     assert!(faces.iter().all(|f| f.fill_paint().is_none() && f.stroke_paint().is_none()));
     assert!(edges.iter().all(|e| e.stroke_paint() == Paint::solid(Color::BLACK) && e.stroke_width() == 0.5 && e.fill_paint().is_none()));
     assert_eq!(sources_looks(&s, g), sources0);
@@ -4579,6 +4631,7 @@ fn live_paint_group_invert_recolors_the_faces_fill() {
     let (_, edges0) = part_looks(&s, g);
     s.execute("paint.invert", &json!({"stroke": false})).unwrap();
     let (faces, edges) = part_looks(&s, g);
+    assert_eq!((faces.len(), edges.len() >= 4), (3, true), "{}", edges.len());
     assert!(faces.iter().all(|f| f.fill_paint() == Paint::solid(Color::rgb(0.0, 1.0, 1.0))));
     assert_eq!(edges, edges0);
     assert_eq!(sources_looks(&s, g), sources0);
@@ -4586,12 +4639,14 @@ fn live_paint_group_invert_recolors_the_faces_fill() {
     s.execute("paint.invert", &json!({"stroke": true, "target": "contents"})).unwrap();
     let (faces1, edges1) = part_looks(&s, g);
     assert_eq!(faces1, faces);
+    assert_eq!(edges1.len(), edges.len());
     assert!(edges1.iter().all(|e| e.stroke_paint() == Paint::solid(Color::WHITE)));
     assert_eq!(sources_looks(&s, g), sources0);
     // A gradient edit of the fill goes to the faces only.
     s.execute("paint.setFill", &json!({"gradient": {}})).unwrap();
     s.execute("paint.editGradient", &json!({"stroke": false, "angle": 45})).unwrap();
     let (faces2, edges2) = part_looks(&s, g);
+    assert_eq!(faces2.len(), 3);
     assert!(faces2.iter().all(|f| matches!(f.fill_paint(), Paint::Gradient(_))));
     assert_eq!(edges2, edges1, "edges take no fill gradient");
     assert_eq!(sources_looks(&s, g), sources0);
@@ -4626,7 +4681,9 @@ fn live_paint_group_gradient_vector_and_freeform_edits_change_its_faces() {
     assert_eq!(sources_looks(&s, g), sources0);
     s.execute("paint.setFill", &json!({"gradient": {"kind": "freeform"}})).unwrap();
     s.execute("paint.freeform.addPoint", &json!({"stroke": false, "at": [25, 50], "color": "#00ff00"})).unwrap();
-    assert!(part_looks(&s, g).0.iter().all(|f| matches!(f.fill_paint(), Paint::Gradient(gr) if gr.freeform.is_some())));
+    let faces_now = part_looks(&s, g).0;
+    assert_eq!(faces_now.len(), face_ids.len());
+    assert!(faces_now.iter().all(|f| matches!(f.fill_paint(), Paint::Gradient(gr) if gr.freeform.is_some())));
     assert_eq!(part_looks(&s, g).1, edges0);
     assert_eq!(sources_looks(&s, g), sources0);
 }
@@ -4896,16 +4953,19 @@ fn live_paint_group_contents_edits_follow_the_group_rule() {
     let sources0 = sources_looks(&s, g);
     s.execute("appearance.addFill", &json!({"target": "contents"})).unwrap();
     let (faces1, edges1) = part_looks(&s, g);
+    assert_eq!((faces0.len(), faces1.len(), edges0.len() >= 4), (3, 3, true), "{}", edges0.len());
     assert!(faces1.iter().zip(&faces0).all(|(f, f0)| f.items.len() == f0.items.len() + 1), "every face takes a new fill");
     assert_eq!(edges1, edges0, "edges take no new fill");
     s.execute("appearance.addStroke", &json!({"target": "contents"})).unwrap();
     let (faces2, edges2) = part_looks(&s, g);
     assert_eq!(faces2, faces1, "faces take no new stroke");
+    assert_eq!(edges2.len(), edges1.len());
     assert!(edges2.iter().zip(&edges1).all(|(e, e0)| e.items.len() == e0.items.len() + 1), "every edge takes a new stroke");
     // A stroke row edit of the contents reaches the edges, not the faces.
     s.execute("stroke.set", &json!({"target": "contents", "item": 0, "weight": 7})).unwrap();
     let (faces3, edges3) = part_looks(&s, g);
     assert_eq!(faces3, faces2, "faces keep their rows");
+    assert_eq!(edges3.len(), edges2.len());
     assert!(edges3.iter().all(|e| e.stroke_at(Some(0)).map(|st| st.width) == Some(7.0)), "every edge's stroke row takes the weight");
     s.execute("appearance.clear", &json!({"target": "contents"})).unwrap();
     assert_eq!(sources_looks(&s, g), sources0, "the hidden source paths keep their appearance");
@@ -5155,6 +5215,7 @@ fn live_paint_group_contents_take_a_graphic_style_by_kind() {
         s.execute("graphicStyle.apply", &json!({"name": "Both", "target": "contents", "add": add})).unwrap();
         assert!(parts_hold_their_kind(&s, g), "add {add}: faces hold fills and edges strokes");
         let (faces, edges) = part_looks(&s, g);
+        assert_eq!((faces.len(), edges.len() >= 4), (3, true), "add {add}: {}", edges.len());
         assert!(faces.iter().all(|a| a.items.iter().any(|it| *it.paint() == red)), "add {add}: each face takes the style's fill");
         assert!(edges.iter().all(|a| a.items.iter().any(|it| *it.paint() == blue)), "add {add}: each edge takes the style's stroke");
         let n = node(&s, g);
@@ -6151,6 +6212,7 @@ fn live_paint_bucket_edge_double_click_after_filling_a_face_paints_the_joined_ed
     let black = Paint::solid(Color::rgb(0.0, 0.0, 0.0));
     let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
     let all = edges_in(&s, g, Rect::new(-1.0, -1.0, 101.0, 51.0));
+    assert!(all.len() >= 3, "the outline and the shared edge: {all:?}");
     paint_parts(&mut s, &all, &black, &[(a, black.clone()), (b, black.clone())]);
     let v = ViewInfo::default();
     s.select_tool("livePaintBucket", v).unwrap();
@@ -9169,16 +9231,23 @@ fn image_trace_refuses_an_unknown_setting() {
     }
 }
 
-/// Every preset's settings, as imageTrace.presets lists them, trace when passed back whole.
+/// A preset's settings, as imageTrace.presets lists them, trace when passed back whole, and the
+/// trace keeps them: a preset with an enhanced version, both ways, and a preset without one.
 #[test]
-fn image_trace_takes_every_preset_back_as_params() {
+fn image_trace_takes_a_preset_back_as_params() {
     let list = session().execute("imageTrace.presets", &json!({})).unwrap();
-    for preset in list["presets"].as_array().unwrap() {
-        for params in [&preset["params"], &preset["enhanced"]].into_iter().filter(|p| !p.is_null()) {
-            let mut s = session();
-            image_doc(&mut s);
-            let r = s.execute("imageTrace.make", &json!({"preset": preset["name"], "params": params}));
-            assert!(r.is_ok(), "{}: {r:?}", preset["name"]);
+    let preset = |name: &str| list["presets"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap().clone();
+    let (six, flat) = (preset("6 Colors"), preset("Flat Logo"));
+    for (name, params) in [("6 Colors", &six["params"]), ("6 Colors", &six["enhanced"]), ("Flat Logo", &flat["params"])] {
+        let mut s = session();
+        image_doc(&mut s);
+        let r = s.execute("imageTrace.make", &json!({"preset": name, "params": params})).unwrap();
+        let stored = node(&s, NodeId(r["id"].as_u64().unwrap())).extras().trace.clone().unwrap();
+        assert_eq!(stored["preset"], name);
+        let given = params.as_object().unwrap();
+        assert!(given.len() > 1, "{name}: {params}");
+        for (key, value) in given {
+            assert_eq!(&stored["params"][key], value, "{name}: `{key}` is kept");
         }
     }
 }

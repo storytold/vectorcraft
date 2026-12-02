@@ -1584,6 +1584,52 @@ fn the_smooth_tool_shows_fidelity_and_tool_options_for_a_path() {
     });
 }
 
+/// The Smooth tool's Fidelity field sets the tool's Fidelity only once a typed value is committed: while it is typed
+/// and after Escape the tool keeps its Fidelity, and Enter sets it without an undo step.
+#[test]
+fn the_smooth_tools_fidelity_is_set_only_when_the_typed_value_is_committed() {
+    let mut app = app();
+    let path = id(app.run("shape.ellipse", json!({"x": 60, "y": 60, "width": 120, "height": 80})).unwrap());
+    select(&mut app, &[path]);
+    app.run("tool.select", json!({"tool": "smooth"})).unwrap();
+    app.run("tool.setOption", json!({"tool": "smooth", "values": {"fidelity": 2.5}})).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+    on_canvas(&mut app, |rig| {
+        let field = rig.field_after("Fidelity:");
+        rig.fx.click_at(field);
+        rig.fx.key(Key::A, Modifiers::COMMAND);
+        rig.fx.type_text("7");
+        rig.settle();
+        assert_eq!(rig.app().session.tool_options()["fidelity"].as_f64(), Some(2.5), "a value being typed leaves the tool");
+        rig.fx.key(Key::Escape, Modifiers::NONE);
+        rig.settle();
+        assert_eq!(rig.app().session.tool_options()["fidelity"].as_f64(), Some(2.5), "Escape leaves the tool's Fidelity");
+        rig.enter_value(field, "7");
+    });
+    assert_eq!(app.session.tool_options()["fidelity"].as_f64(), Some(7.0), "Enter sets it");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+}
+
+/// The Smooth tool's "Fidelity:" label is a framework text in the bar: a label node in the access tree, drawn on one
+/// line with its baseline on the Fidelity field's.
+#[test]
+fn the_smooth_tools_fidelity_label_is_one_line_beside_its_field() {
+    let mut app = app();
+    let path = id(app.run("shape.ellipse", json!({"x": 60, "y": 60, "width": 120, "height": 80})).unwrap());
+    select(&mut app, &[path]);
+    app.run("tool.select", json!({"tool": "smooth"})).unwrap();
+    on_canvas(&mut app, |rig| {
+        let fx = rig.settle();
+        let tree = fx.tree();
+        let labels = tree.with_role(craft::ui::contract::Role::LABEL);
+        assert!(labels.iter().any(|key| tree.name_of(*key) == Some("Fidelity:")), "the label is in the access tree");
+        let run = |text: &str| fx.texts().iter().find(|t| t.text == text).cloned().unwrap_or_else(|| panic!("no `{text}` painted"));
+        let (label, value) = (run("Fidelity:"), run("2.50 px"));
+        assert!(label.rect.height() < 2.0 * value.rect.height(), "the label is one line: {:?}", label.rect);
+        assert!((label.baseline - value.baseline).abs() <= 1.0, "the label sits on the field's baseline: {label:?} {value:?}");
+    });
+}
+
 /// After a switch to another document and back, the task bar shows the actions for the active
 /// document's selection: an open path's Join in the first, a rectangle's Shape Properties in the second.
 #[test]

@@ -18,7 +18,8 @@
 //! - `ui.find`: the controls of the window's access tree that match a name or role
 //! - `ui.set {brightness?, panel?, dockTab?, rulers?, outline?, …}`
 //! - `ui.dialog.set` / `ui.dialog.confirm` / `ui.dialog.cancel`: answered by
-//!   `craft::automation::dialogs::dialog_method` for the dialog asked for (`dialog`, default `"top"`)
+//!   `craft::automation::dialogs::dialog_method` for the dialog asked for (`dialog`, default `"top"`), and by
+//!   `dialogs::simplify_slider::dialog_method` for the Simplify and Smooth sliders
 //! - `ui.resize {width, height}`, `ui.focus`, `ui.screenshot {path?, focus?}` (without a path the
 //!   PNG comes back in the reply)
 //! - `ui.render {path?, scale?, artboard?, data?, traceViews?}`: render an artboard headlessly
@@ -152,6 +153,10 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
     }
     let mut dialogs = app.dialogs().map_or_else(|| json!([]), |dialogs| dialogs.with(|host| craft::automation::dialogs::inspect(host)));
     crate::dialogs::javascript_files::show_selected(app, &mut dialogs);
+    // The Simplify or Smooth slider over the canvas, listed first: `"top"` names a hosted dialog open with it.
+    if let (Some(open), Some(strip)) = (dialogs.as_array_mut(), crate::dialogs::simplify_slider::inspected(app)) {
+        open.insert(0, strip);
+    }
     json!({
         "scriptRunning": app.session.script_running(),
         "scriptReport": app.session.shown_script_report(),
@@ -1437,6 +1442,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if crate::prefs_dialog::is_open(app) && (p["dialog"] == "preferences" || (top && dialogs.with(|host| host.stack().is_empty()))) {
                 return wrap(preferences_method(app, method, p));
             }
+            // The Simplify and Smooth sliders are the app's own strip over the canvas, not hosted dialogs: they take a
+            // request that names them, or the top dialog while no hosted dialog is open.
+            let hosted_open = dialogs.with(|host| !host.stack().is_empty());
+            if let Some(r) = crate::dialogs::simplify_slider::dialog_method(app, method, p, hosted_open) {
+                return wrap(r);
+            }
             // The dialog asked for is `dialog`, the top one when it is missing.
             let mut params = if p.is_object() { p.clone() } else { json!({}) };
             if params.get("dialog").is_none_or(Value::is_null) {
@@ -1446,6 +1457,10 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if method == "ui.dialog.set"
                 && let Some(r) = crate::dialogs::save_pdf::dialog_set(app, &params)
             {
+                return wrap(r);
+            }
+            // A script's ScriptUI dialog gives the script an event and stays open.
+            if let Some(r) = crate::dialogs::script_window::dialog_method(app, method, &params) {
                 return wrap(r);
             }
             // `ui.dialog.set {action}` answers the dialog after setting its fields: the app's own key, which the

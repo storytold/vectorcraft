@@ -17,7 +17,7 @@ fn a_press_on_a_selected_shaper_source_moves_it_while_a_mask_is_edited() {
     let c = ToolContext { isolation: Some(layer), ..cx(&d, &s, &p) };
     for x in [75.0, 125.0] {
         let mut t = SelectionTool::default();
-        assert_eq!(t.cursor(&c, Point::new(x, 350.0), Mods::default()), Cursor::Move, "at {x}");
+        assert_eq!(t.cursor(&c, Point::new(x, 350.0), Mods::default()), Cursor::SelectionMove, "at {x}");
         let down = t.pointer(&c, &ev(PointerKind::Down, x, 350.0));
         assert!(!down.iter().any(|a| matches!(a, Action::Exec(c, _) if c == "select.set")), "at {x}: {down:?}");
         let drag = t.pointer(&c, &ev(PointerKind::Drag, x + 20.0, 350.0));
@@ -45,7 +45,7 @@ fn a_selected_shaper_source_moves_after_other_objects_and_behind_front_art() {
     s.set([rect, ids[1]]);
     let c = ToolContext { isolation: Some(layer), ..cx(&d, &s, &p) };
     let mut t = SelectionTool::default();
-    assert_eq!(t.cursor(&c, Point::new(125.0, 350.0), Mods::default()), Cursor::Move);
+    assert_eq!(t.cursor(&c, Point::new(125.0, 350.0), Mods::default()), Cursor::SelectionMove);
     let down = t.pointer(&c, &ev(PointerKind::Down, 125.0, 350.0));
     assert!(!down.iter().any(|a| matches!(a, Action::Exec(c, _) if c == "select.set")), "{down:?}");
     let drag = t.pointer(&c, &ev(PointerKind::Drag, 145.0, 350.0));
@@ -55,7 +55,7 @@ fn a_selected_shaper_source_moves_after_other_objects_and_behind_front_art() {
     d.insert(Some(layer), 2, Node::path(front, square, Appearance::default_art())).unwrap();
     s.set([ids[1]]);
     let c = ToolContext { isolation: Some(layer), ..cx(&d, &s, &p) };
-    assert_ne!(SelectionTool::default().cursor(&c, Point::new(125.0, 350.0), Mods::default()), Cursor::Move);
+    assert_ne!(SelectionTool::default().cursor(&c, Point::new(125.0, 350.0), Mods::default()), Cursor::SelectionMove);
     let down = SelectionTool::default().pointer(&c, &ev(PointerKind::Down, 125.0, 350.0));
     assert!(down.iter().any(|a| matches!(a, Action::Exec(c, v) if c == "select.set" && v["ids"] == json!([front.0]))), "{down:?}");
 }
@@ -1042,7 +1042,7 @@ fn hidden_box_handles_take_no_press_while_anchors_are_selected() {
     s.anchors.entry(id).or_default().insert((0, 1));
     let c = cx(&d, &s, &p);
     let mut t = SelectionTool::default();
-    assert_eq!(t.cursor(&c, top_middle, Mods::default()), Cursor::Move);
+    assert_eq!(t.cursor(&c, top_middle, Mods::default()), Cursor::SelectionMove);
     let down = t.pointer(&c, &ev(PointerKind::Down, 150.0, 100.0));
     assert!(!down.contains(&Action::Begin("Scale".into())), "{down:?}");
     assert!(!crate::select::bbox_handle_at(&c, top_middle));
@@ -1253,6 +1253,84 @@ fn an_alt_copy_snaps_to_the_original_left_behind() {
     assert_eq!(dx(&t.pointer(&c, &ev(PointerKind::Drag, 253.0, 150.0).with_mods(alt))), 100.0);
     // Without Alt nothing stays behind there.
     assert_eq!(dx(&t.pointer(&c, &ev(PointerKind::Drag, 253.0, 150.0))), 103.0);
+}
+
+/// With Use Preview Bounds on, Smart Guides line up the moved selection's geometric bounds with
+/// the other art's, as they do with it off: an edge lands exactly on the other path's edge, and the
+/// edge of a stroke does not pull it there (#6436).
+#[test]
+fn a_move_lines_up_geometric_edges_with_use_preview_bounds_on() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+    // An artboard whose edges and center are out of reach, and two rectangles stroked 20 pt.
+    let mut d = Document::new(1000.0, 1000.0);
+    let l = d.layers[0].id;
+    let mut add = |r: Rect| {
+        let id = d.alloc_id();
+        let wide = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
+        d.insert(Some(l), 0, Node::path(id, vectorcraft_geom::shapes::rectangle(r), wide)).unwrap();
+        id
+    };
+    let a = add(Rect::new(100.0, 100.0, 200.0, 200.0));
+    add(Rect::new(300.0, 100.0, 400.0, 200.0));
+    let s = Selection { objects: vec![a], ..Default::default() };
+    let p = paint();
+    for preview in [false, true] {
+        let c = ToolContext { preview_bounds: preview, ..cx(&d, &s, &p) };
+        let dragged = |to: f64| {
+            let mut t = SelectionTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+            let a = t.pointer(&c, &ev(PointerKind::Drag, to, 150.0));
+            let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+            (v["matrix"][4].as_f64().unwrap(), v["matrix"][5].as_f64().unwrap())
+        };
+        // The right edge, 1 pt short of the other rectangle's left edge (x = 300), lands on it.
+        assert_eq!(dragged(249.0), (100.0, 0.0), "preview {preview}");
+        // 9 pt short, it stays where it is dragged, though the edge of its stroke is 1 pt past there.
+        assert_eq!(dragged(241.0), (91.0, 0.0), "preview {preview}");
+    }
+}
+
+/// With Use Preview Bounds on, a scale handle drags the visual box, and Smart Guides line up the
+/// selection's geometric edge with the other art's geometric edge, as a move does.
+#[test]
+fn a_scale_lines_up_geometric_edges_with_use_preview_bounds_on() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+    // An artboard whose edges and center are out of reach, and two rectangles stroked 20 pt.
+    let mut d = Document::new(1000.0, 1000.0);
+    let l = d.layers[0].id;
+    let mut add = |r: Rect| {
+        let id = d.alloc_id();
+        let wide = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
+        d.insert(Some(l), 0, Node::path(id, vectorcraft_geom::shapes::rectangle(r), wide)).unwrap();
+        id
+    };
+    let a = add(Rect::new(100.0, 100.0, 200.0, 200.0));
+    add(Rect::new(300.0, 100.0, 400.0, 200.0));
+    let s = Selection { objects: vec![a], ..Default::default() };
+    let p = paint();
+    // The right edge of the box the right-middle handle leaves: the geometric edge with the option
+    // off, the visual edge 10 pt outside it with the option on.
+    let right = |preview: bool, from: f64, to: f64| {
+        let c = ToolContext { preview_bounds: preview, ..cx(&d, &s, &p) };
+        let mut t = SelectionTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, from, 150.0));
+        let a = t.pointer(&c, &ev(PointerKind::Drag, to, 150.0));
+        match a.last() {
+            Some(Action::Preview(cmd, v)) if cmd == "object.setBounds" => 90.0 + v["width"].as_f64().unwrap(),
+            Some(Action::Preview(_, v)) => v["matrix"][0].as_f64().unwrap() * 200.0 + v["matrix"][4].as_f64().unwrap(),
+            _ => panic!("{a:?}"),
+        }
+    };
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-9;
+    // Option off: the edge 1 pt short of the other rectangle's left edge (x = 300) lands on it.
+    assert!(near(right(false, 200.0, 299.0), 300.0), "{}", right(false, 200.0, 299.0));
+    assert!(near(right(false, 200.0, 291.0), 291.0), "{}", right(false, 200.0, 291.0));
+    // Option on: the geometric edge 1 pt short lands on it, which leaves the visual edge at 310.
+    assert!(near(right(true, 210.0, 309.0), 310.0), "{}", right(true, 210.0, 309.0));
+    // The visual edge 1 pt past it does not pull the box there: the geometric edge is 9 pt short.
+    assert!(near(right(true, 210.0, 301.0), 301.0), "{}", right(true, 210.0, 301.0));
 }
 
 /// Smart Guides › Snap to Last Location: a move that comes within Snapping Tolerance of where it
@@ -2917,19 +2995,20 @@ fn a_double_click_on_a_symbol_instance_edits_its_symbol() {
 
 /// #4891 for the Selection tool: a press on a selected object's centre point (Attributes › Show
 /// Center) moves the selection, also where no art is painted (an unfilled shape), which the press
-/// would otherwise take for a marquee; anywhere else a press still starts one.
+/// would otherwise take for a marquee; anywhere else a press still starts one. With Object
+/// Selection by Path Only, so that the inside of the unfilled shape takes no press of its own.
 #[test]
 fn a_press_on_the_centre_point_moves_an_unfilled_shape() {
     let (d, id) = doc_with_live_rect();
     let mut s = Selection::default();
     s.add(id);
     let p = paint();
-    let c = cx(&d, &s, &p);
+    let c = ToolContext { path_only: true, ..cx(&d, &s, &p) };
     let centre = Point::new(150.0, 150.0);
     let mut t = SelectionTool::default();
-    assert_eq!(t.cursor(&c, centre, Mods::default()), Cursor::Move);
+    assert_eq!(t.cursor(&c, centre, Mods::default()), Cursor::SelectionMove);
     // Cmd/Ctrl selects the object behind, not the centre point, so the pointer says neither.
-    assert_ne!(t.cursor(&c, centre, Mods { cmd: true, ..Mods::default() }), Cursor::Move);
+    assert_ne!(t.cursor(&c, centre, Mods { cmd: true, ..Mods::default() }), Cursor::SelectionMove);
     assert!(t.pointer(&c, &ev(PointerKind::Down, centre.x, centre.y)).is_empty());
     let a = t.pointer(&c, &ev(PointerKind::Drag, 170.0, 160.0));
     assert_eq!(a.first(), Some(&Action::Begin("Move".into())), "{a:?}");
@@ -3023,7 +3102,7 @@ fn a_ruler_guide_under_the_centre_point_keeps_the_pointer() {
     assert!(hit_center(&c, centre, c.point_tol()).is_some());
     let mut t = SelectionTool::default();
     let cursor = t.cursor(&c, centre, Mods::default());
-    assert_ne!(cursor, Cursor::Move, "the guide's cursor, not the move arrow");
+    assert_ne!(cursor, Cursor::SelectionMove, "the guide's cursor, not the move arrow");
     let down = t.pointer(&c, &ev(PointerKind::Down, centre.x, centre.y));
     let drag = t.pointer(&c, &ev(PointerKind::Drag, 170.0, 150.0));
     assert!(drag.iter().any(|a| matches!(a, Action::Preview(cmd, _) if cmd == "guide.move")), "the guide drags: {down:?} {drag:?}");
@@ -3098,7 +3177,7 @@ fn a_press_on_a_selected_member_of_a_group_moves_the_selected_members() {
         s.set(picked.iter().copied());
         let c = cx(&d, &s, &p);
         let mut t = SelectionTool::default();
-        assert_eq!(t.cursor(&c, Point::new(125.0, 125.0), Mods::default()), Cursor::Move, "{picked:?}");
+        assert_eq!(t.cursor(&c, Point::new(125.0, 125.0), Mods::default()), Cursor::SelectionMove, "{picked:?}");
         let down = t.pointer(&c, &ev(PointerKind::Down, 125.0, 125.0));
         assert!(!is_select(&down), "{picked:?}: {down:?}");
         let drag = t.pointer(&c, &ev(PointerKind::Drag, 145.0, 125.0));
@@ -3139,7 +3218,7 @@ fn a_press_on_a_selected_member_of_a_group_moves_the_selected_members() {
     s.anchors.insert(a, [(0, 0), (0, 1), (0, 2), (0, 3)].into_iter().collect());
     let c = cx(&d, &s, &p);
     let mut t = SelectionTool::default();
-    assert_eq!(t.cursor(&c, Point::new(125.0, 125.0), Mods::default()), Cursor::Move, "every anchor");
+    assert_eq!(t.cursor(&c, Point::new(125.0, 125.0), Mods::default()), Cursor::SelectionMove, "every anchor");
     let down = t.pointer(&c, &ev(PointerKind::Down, 125.0, 125.0));
     assert!(!is_select(&down), "every anchor: {down:?}");
 }

@@ -58,6 +58,60 @@ fn promise_prototype_cannot_be_replaced() {
 }
 
 #[test]
+fn promise_statics_accept_registered_host_constructors_and_bound_targets() {
+    let mut r = realm();
+    let make: HostFunction = std::rc::Rc::new(|_| Ok(Data::Object(Vec::new())));
+    r.define_host_classes(
+        vec![HostClass { name: "Thing".into(), parent: None, members: Vec::new(), info: Vec::new(), index: None, construct: Some(make) }],
+        Vec::new(),
+    )
+    .unwrap();
+    r.define_host_function("ordinary", Vec::new(), std::rc::Rc::new(|_| Ok(Data::Undefined))).unwrap();
+    let result = r
+        .run(
+            "var constructors = [Thing, Thing.bind(null), Thing.bind(null).bind(null)]; \
+         var methods = ['resolve', 'reject', 'all', 'allSettled', 'race']; var log = []; \
+         for (var i = 0; i < constructors.length; i++) { \
+           var C = constructors[i]; C.resolve = Promise.resolve; \
+           log.push(new C() instanceof Thing); \
+           for (var j = 0; j < methods.length; j++) { \
+             var p = Promise[methods[j]].call(C, []); \
+             log.push(p instanceof Promise); p.catch(function () {}); \
+           } \
+         } \
+         for (var j = 0; j < methods.length; j++) { \
+           try { Promise[methods[j]].call(ordinary, []); log.push(false); } \
+           catch (e) { log.push(e instanceof TypeError); } \
+         } log.join()",
+        )
+        .unwrap();
+    assert_eq!(result, JsValue::String(vec!["true"; 23].join(",")));
+}
+
+#[test]
+fn promise_statics_reject_host_classes_registered_without_construct() {
+    let mut r = realm();
+    r.define_host_classes(
+        vec![HostClass { name: "Fixed".into(), parent: None, members: Vec::new(), info: Vec::new(), index: None, construct: None }],
+        Vec::new(),
+    )
+    .unwrap();
+    let result = r
+        .run(
+            "var log = []; \
+         try { new Fixed(); log.push('constructed'); } \
+         catch (e) { log.push(e instanceof TypeError && e.message === 'Fixed cannot be constructed by a script'); } \
+         var methods = ['resolve', 'reject', 'all', 'allSettled', 'race']; \
+         for (var j = 0; j < methods.length; j++) { \
+           try { Promise[methods[j]].call(Fixed, []); log.push('accepted'); } \
+           catch (e) { log.push(e instanceof TypeError && e.message.indexOf('not a constructor') >= 0); } \
+         } log.join()",
+        )
+        .unwrap();
+    assert_eq!(result, JsValue::String(["true"; 6].join(",")));
+}
+
+#[test]
 fn promise_prototype_has_a_configurable_string_tag() {
     assert_eq!(
         string(
@@ -315,7 +369,7 @@ fn combinator_rejection_relays_keep_the_input_location() {
         let reported = r.unhandled_rejections();
         assert_eq!(reported.len(), 1, "{method}: {reported:?}");
         assert_eq!(reported[0].line, 2, "{method}: {:?}", reported[0]);
-        assert!(reported[0].column > 0);
+        assert_eq!(reported[0].column, 3, "{method}: {:?}", reported[0]);
         assert_eq!(reported[0].tag, r.script_tag());
     }
     let mut r = realm();
@@ -323,7 +377,7 @@ fn combinator_rejection_relays_keep_the_input_location() {
         .unwrap();
     assert_eq!(r.unhandled_rejections().len(), 1);
     assert_eq!(r.unhandled_rejections()[0].line, 3);
-    assert!(r.unhandled_rejections()[0].column > 0);
+    assert_eq!(r.unhandled_rejections()[0].column, 3);
     let mut r = realm();
     r.run("eval(\"Promise.reject('eval')\"); Function(\"Promise.reject('function')\")();").unwrap();
     let reported = r.unhandled_rejections();

@@ -6,6 +6,7 @@ use super::*;
 
 mod clipfx;
 mod imageoutline;
+mod loneanchor;
 mod painted;
 mod rasterfollow;
 mod scale;
@@ -246,15 +247,14 @@ fn a_warp_draws_with_the_map_its_version_names() {
 fn a_warp_bends_a_flat_box_as_the_middle_of_its_patch() {
     let anchors = |p: &PathData| p.subpaths.iter().flat_map(|s| s.anchors.clone()).collect::<Vec<_>>();
     let vertical = shapes::line(Point::new(100.0, 0.0), Point::new(100.0, 100.0));
-    let out = run("warp.arc", json!({"bend": 50, "version": 1}), &vertical);
-    assert!(anchors(&out).iter().all(|a| close(a.p.x, 100.0, 1e-9) && close(a.h_in.x, 100.0, 1e-9) && close(a.h_out.x, 100.0, 1e-9)), "{out:?}");
+    let out = anchors(&run("warp.arc", json!({"bend": 50, "version": 1}), &vertical));
+    assert!(out.len() >= 2, "{out:?}");
+    assert!(out.iter().all(|a| close(a.p.x, 100.0, 1e-9) && close(a.h_in.x, 100.0, 1e-9) && close(a.h_out.x, 100.0, 1e-9)), "{out:?}");
     let horizontal = shapes::line(Point::new(0.0, 50.0), Point::new(200.0, 50.0));
     for style in ["bulge", "fisheye", "inflate", "squeeze"] {
-        let out = run(&format!("warp.{style}"), json!({"bend": 50, "version": 1}), &horizontal);
-        assert!(
-            anchors(&out).iter().all(|a| close(a.p.y, 50.0, 1e-9) && close(a.h_in.y, 50.0, 1e-9) && close(a.h_out.y, 50.0, 1e-9)),
-            "{style}: {out:?}"
-        );
+        let out = anchors(&run(&format!("warp.{style}"), json!({"bend": 50, "version": 1}), &horizontal));
+        assert!(out.len() >= 2, "{style}: {out:?}");
+        assert!(out.iter().all(|a| close(a.p.y, 50.0, 1e-9) && close(a.h_in.y, 50.0, 1e-9) && close(a.h_out.y, 50.0, 1e-9)), "{style}: {out:?}");
     }
 }
 
@@ -1342,10 +1342,11 @@ fn transform_copies_of_images_stop_at_the_reach_limit() {
 fn pucker_bloat_moves_anchors_in_opposite_directions() {
     let bloat = run("distort.puckerBloat", json!({"amount": 50}), &square());
     let a = bloat.subpaths[0].anchors[0].p;
-    assert!(a.x > 0.0 && a.y > 0.0, "bloat pulls corners in: {a:?}");
+    // Half the amount of the way to the centre (50, 50): 25% of 50 pt.
+    assert!((a.x - 12.5).abs() < 1e-9 && (a.y - 12.5).abs() < 1e-9, "bloat pulls corners in: {a:?}");
     let pucker = run("distort.puckerBloat", json!({"amount": -50}), &square());
     let a = pucker.subpaths[0].anchors[0].p;
-    assert!(a.x < 0.0 && a.y < 0.0, "pucker pushes corners out: {a:?}");
+    assert!((a.x + 12.5).abs() < 1e-9 && (a.y + 12.5).abs() < 1e-9, "pucker pushes corners out: {a:?}");
     assert_eq!(run("distort.puckerBloat", json!({"amount": 0}), &square()), square());
 }
 
@@ -2080,18 +2081,6 @@ fn bad_params_fall_back_to_defaults() {
     assert_eq!(out, run("distort.roughen", json!({}), &square()));
     let out = run("path.offsetPath", json!({"offset": "12 pt"}), &square());
     assert!(close(out.bounds().unwrap().width(), 124.0, 0.1));
-}
-
-#[test]
-#[ignore]
-fn bench_catalog_lookup() {
-    let t = std::time::Instant::now();
-    let mut n = 0;
-    for _ in 0..10_000 {
-        n += crate::is_geometry("distort.roughen") as usize;
-        n += crate::merged_params("stylize.dropShadow", &serde_json::Value::Null).as_object().unwrap().len();
-    }
-    eprintln!("10k lookups: {:?} ({n})", t.elapsed());
 }
 
 #[test]

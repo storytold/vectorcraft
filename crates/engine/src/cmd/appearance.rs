@@ -139,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Appearance Item",
             [],
             None,
-            "{index: paint-order item index in the first selected object's stack | null} make that fill/stroke row the target of the paint.setFill/setStroke, stroke.set/setAdvanced, paint.editGradient/setGradientGeom, transparency.set and effect.* calls that omit `item` (a fill row brings the Fill proxy forward, a stroke row the Stroke proxy); null or any selection change clears it → {index}",
+            "{index: paint-order item index in the first selected object's stack | null} make that fill/stroke row the target of the paint.setFill/setStroke, stroke.set/setAdvanced, paint.editGradient/setGradientGeom, transparency.set and effect.* calls that omit `item` (a fill row brings the Fill proxy forward, a stroke row the Stroke proxy); null or any selection change clears it. A row set or cleared outside a drag's preview stays set or cleared when the preview is replaced or canceled → {index}",
             has_selection,
             set_active_item
         ),
@@ -174,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// The Appearance panel's active row, remembered for the selection it was chosen in.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ActiveItem {
     doc: u64,
     objects: Vec<NodeId>,
@@ -253,6 +253,8 @@ pub(crate) fn item_target(s: &Session, p: &Value, cmd: &str) -> Result<ItemTarge
 /// [`item_target`] read from param `key` (e.g. `fromItem`).
 pub(crate) fn item_target_at(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<ItemTarget> {
     let aligned = aligned(p, cmd)?;
+    // Read `target` whatever names the objects, so that a bad one is refused with `ids` or `id` too.
+    let contents = targets_contents(p)?;
     match p.get(key) {
         Some(Value::Null) => Ok(ItemTarget::Top),
         Some(v) => v
@@ -260,7 +262,7 @@ pub(crate) fn item_target_at(s: &Session, p: &Value, key: &str, cmd: &str) -> Re
             .map(|i| ItemTarget::Item { index: index(i), explicit: true, aligned })
             .ok_or_else(|| bad(cmd, format!("`{key}` must be an appearance item index (paint order) or null"))),
         // The active item is a row of the first selected object's own stack.
-        None if p.get("ids").is_some() || p.get("id").is_some() || targets_contents(p)? => Ok(ItemTarget::Top),
+        None if p.get("ids").is_some() || p.get("id").is_some() || contents => Ok(ItemTarget::Top),
         // A row of a graph design's art in a series stands for nothing: the commands leave that art out.
         None if s.active().and_then(|st| st.selection.subjects().first().map(|id| super::graph::is_design_art(&st.doc, *id))) == Some(true) => {
             Ok(ItemTarget::Top)
@@ -954,6 +956,7 @@ fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
     let index = match p.get("index") {
         Some(Value::Null) => {
             s.active_appearance_item = None;
+            clear_preview_item(s);
             return Ok(json!({ "index": Value::Null }));
         }
         Some(_) => index_param(p, "index", C)?,
@@ -966,7 +969,19 @@ fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = st.uid;
     s.fill_active = fill;
     s.active_appearance_item = Some(ActiveItem { doc, objects, index });
+    clear_preview_item(s);
     Ok(json!({ "index": index }))
+}
+
+fn clear_preview_item(s: &mut Session) {
+    if !s.previewing {
+        if let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.active_appearance_item = None;
+        }
+        if let Some(held) = &mut s.held_interaction {
+            held.interaction.active_appearance_item = None;
+        }
+    }
 }
 
 fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {

@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use craft::host::{PickKind, PickRequest};
 use craft::theme::Rgba;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::form::{SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::patterns::preferences::{GroupSpec, PageSpec, PathSetting, PrefValue, PreferencesDraft, PreferencesModel, RowKind, RowSpec};
@@ -25,6 +25,21 @@ use craft::ui::dialog::{DialogResult, PromptChoice, StandardPrompt};
 
 /// The pixel size every point-stored length field of this port uses.
 const PIXELS_PER_INCH: f64 = 72.0;
+
+/// The preferences that a dialog's Don't Show Again box turns off, one per dialog; General › Reset All Warning
+/// Dialogs turns each of them back on. The button follows the last one's row.
+pub(super) const WARNING_DIALOGS: &[&str] = &["showExternalScriptWarning"];
+
+/// The row key of the Reset All Warning Dialogs button.
+const RESET_WARNINGS_KEY: &str = "resetWarningDialogs";
+
+/// Turns the warning preferences `keys` back on in the draft, as Reset All Warning Dialogs does; OK or Apply writes
+/// them.
+pub(super) fn reset_warning_dialogs(w: &mut PrefsWindow, keys: &[&str]) {
+    for key in keys {
+        w.set_row(key, &json!(true));
+    }
+}
 
 /// The model of the open window: the app, and the window taken out of it for the pass.
 pub(super) struct Live<'a> {
@@ -264,6 +279,10 @@ impl Live<'_> {
                 let english = "Script File Access revoke read write file folder";
                 groups.add(sp.section, self.row(script_access::KEY, tl!("Script File Access"), english, RowKind::CustomRows));
             }
+            if WARNING_DIALOGS.last() == Some(&sp.key) {
+                let english = "Reset All Warning Dialogs don't show again";
+                groups.add(sp.section, self.row(RESET_WARNINGS_KEY, "", english, RowKind::Custom));
+            }
         }
         if cat == PREF_CATEGORIES[0] {
             let tools = self.row("prefsFile", "", "export import reset preferences", RowKind::Custom);
@@ -289,7 +308,7 @@ impl Live<'_> {
     fn reset_ui_rows(&mut self, reset: impl Fn(&str) -> bool) {
         for (key, value) in super::default_ui_fields(&self.app.ui) {
             if UI_FIELDS.iter().any(|&(k, c, _)| k == key && reset(c)) {
-                self.w.draft.set(key, &value);
+                self.w.set_row(key, &json!(value));
             }
         }
     }
@@ -370,6 +389,14 @@ impl PreferencesModel for Live<'_> {
                 script_access::show(self.app, &mut self.w.script_access, ui);
                 false
             }
+            RESET_WARNINGS_KEY => {
+                let turned_off: Vec<&str> = WARNING_DIALOGS.iter().copied().filter(|k| !self.bool_of(k)).collect();
+                if Button::new(tl!("Reset All Warning Dialogs")).enabled(!turned_off.is_empty()).show(ui).clicked() {
+                    reset_warning_dialogs(self.w, &turned_off);
+                    return true;
+                }
+                false
+            }
             "prefsFile" => {
                 let (mut export, mut import, mut reset) = (false, false, false);
                 let web = crate::io::is_web(self.app);
@@ -427,49 +454,81 @@ impl PreferencesModel for Live<'_> {
 }
 
 impl PreferencesDraft for Live<'_> {
+    /// A row set in the window counts even when it shows the value it opened with: a reset of a row a command changed
+    /// while the window is open is still applied.
     fn differs(&self) -> bool {
-        self.w.draft != self.w.opened
+        self.w.draft != self.w.opened || !self.w.touched.is_empty()
     }
 
     fn apply(&mut self) -> Result<(), String> {
         // A `prefs.reset` run since the last frame shows in the draft before OK reads it.
         super::apply_prefs_resets_to(self.app, Some(&mut *self.w));
-        let values: Map<String, Value> =
-            self.w.draft.to::<Map<String, Value>>().unwrap_or_default().into_iter().filter(|(k, _)| !k.starts_with("__")).collect();
+        // Only the rows changed in the window: a setting changed outside it while it is open keeps its new value.
+        let current = self.app.session.prefs.to_json();
+        let edited: Map<String, Value> = self
+            .w
+            .draft
+            .to::<Map<String, Value>>()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(k, _)| {
+                self.w.edited(k)
+                    && (k != "keyHoldDelay"
+                        || self.w.explicitly_edited(k)
+                        || current.get(k).and_then(Value::as_f64) == self.w.source.get::<Value>(k).as_ref().and_then(Value::as_f64))
+            })
+            .collect();
+        let values: Map<String, Value> = edited.iter().filter(|(k, _)| !k.starts_with("__")).map(|(k, v)| (k.clone(), v.clone())).collect();
         let touch_ws = values.get("touchWorkspace").and_then(Value::as_bool);
         let document_units = self.w.reset_units.as_deref().is_none_or(|u| values.get("unitsGeneral").and_then(Value::as_str) != Some(u));
         // A refused folder, typed or picked, comes back here as the engine's message.
-        self.app.run("prefs.set", json!({ "values": values, "documentUnits": document_units }))?;
+        if !values.is_empty() {
+            self.app.run("prefs.set", json!({ "values": values, "documentUnits": document_units }))?;
+        }
+        let row = |key: &str| edited.get(key).and_then(Value::as_bool);
         // When OK enters the Touch workspace, the task bar is set before the switch, so it goes to the workspace being
         // left; otherwise after it, so a return from Touch gives it to the workspace returned to.
         let before_switch = touch_ws.is_some() && crate::workspaces::enters_touch(self.app, self.app.touch_screen);
-        if before_switch && let Some(on) = self.w.draft.get::<bool>("__taskBar") {
+        if before_switch && let Some(on) = row("__taskBar") {
             self.app.ui.task_bar = on;
         }
-        let was_touch = crate::workspaces::is_current(&self.app.ui, crate::workspaces::TOUCH);
         if touch_ws.is_some() {
             crate::workspaces::sync_touch_workspace(self.app, self.app.touch_screen);
         }
-        // When OK leaves Touch, the workspace returned to takes the row only when it changed since the window opened or
-        // last applied; otherwise it keeps its own.
-        let left_touch = was_touch && !crate::workspaces::is_current(&self.app.ui, crate::workspaces::TOUCH);
-        let task_bar_row = self.w.draft.get::<bool>("__taskBar").filter(|on| !left_touch || self.w.opened.get::<bool>("__taskBar") != Some(*on));
-        let flag = |key: &str, now: bool| self.w.draft.get::<bool>(key).unwrap_or(now);
-        let (smart_guides, snap_to_grid, task_bar) = (
-            flag("__smartGuides", self.app.ui.view.smart_guides),
-            flag("__snapToGrid", self.app.ui.view.snap_to_grid),
-            if before_switch { self.app.ui.task_bar } else { task_bar_row.unwrap_or(self.app.ui.task_bar) },
-        );
-        self.app.ui.view.smart_guides = smart_guides;
-        self.app.ui.view.snap_to_grid = snap_to_grid;
-        self.app.ui.task_bar = task_bar;
-        crate::original_editor::commit(self.app);
-        super::snapshot(self.app);
-        self.app.prefs_changed = true;
+        if let Some(on) = row("__smartGuides") {
+            self.app.ui.view.smart_guides = on;
+        }
+        if let Some(on) = row("__snapToGrid") {
+            self.app.ui.view.snap_to_grid = on;
+        }
+        if !before_switch && let Some(on) = row("__taskBar") {
+            self.app.ui.task_bar = on;
+        }
+        let editor = crate::original_editor::commit(self.app);
+        // The host saves the settings only when one changed.
+        if !edited.is_empty() || editor {
+            super::snapshot(self.app);
+            self.app.prefs_changed = true;
+        }
         // The row shows the task bar in use: after OK enters Touch, that is Touch's, not the value the workspace left
         // took, so a later Apply does not give the workspace left's value to Touch.
+        let current = self.app.session.prefs.to_json();
+        for (key, value) in current.as_object().into_iter().flatten() {
+            if self.w.draft.get::<Value>(key).is_some() {
+                self.w.draft.set(key, value);
+            }
+        }
+        if let Some(state) = self.app.session.active() {
+            self.w.draft.set("unitsGeneral", &state.doc.units.key());
+        }
+        self.w.draft.set("__smartGuides", &self.app.ui.view.smart_guides);
+        self.w.draft.set("__snapToGrid", &self.app.ui.view.snap_to_grid);
         self.w.draft.set("__taskBar", &self.app.ui.task_bar);
         self.w.opened = self.w.draft.clone();
+        self.w.source = self.w.draft.clone();
+        self.w.touched.clear();
+        self.w.reset_units = None;
+        self.w.sync_strings();
         Ok(())
     }
 

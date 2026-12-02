@@ -75,6 +75,15 @@ fn substitute_warnings_follow_current_font_inventory() {
 impl VectorcraftApp {
     /// Run a UI or engine command by id. The single entry point for every frontend path.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        // A plug-in run that holds the documents (the web's worker runs of a filter that calls
+        // commands) lets only its Cancel through, and the `plugin.run` that applies its output.
+        if crate::plugin_runs::holds_documents(self) && id != "plugin.cancelRuns" && !self.session.plugin_calls_end_with(id) {
+            return Err(vectorcraft_engine::EngineError::PluginBusy.to_string());
+        }
+        // On the web a plug-in command runs in a worker ([`crate::plugin_runs`]).
+        if crate::plugin_runs::routes(self, id) {
+            return crate::plugin_runs::start_command(self, id, params);
+        }
         self.beacon.command(id);
         let touch_workspace = self.session.prefs.touch_workspace;
         // A `prefs.reset` that ran straight on the session applies before this command can switch workspaces.
@@ -120,11 +129,12 @@ impl VectorcraftApp {
     /// document without artboards they get neither.
     fn add_active_artboard(&self, id: &str, params: &mut Value) {
         let paste = matches!(id, "edit.pasteInPlace" | "edit.pasteInFront" | "edit.pasteInBack");
+        let clipboard_command = paste || matches!(id, "edit.copy" | "edit.cut");
         if (vectorcraft_engine::ON_ACTIVE_ARTBOARD.contains(&id) || id == "command.batch")
             && params.get("artboard").is_none()
             && !(paste && params.get("artboards").is_some())
             && self.view().is_some()
-            && let Some(n) = self.session.active().map(|d| d.doc.artboards.len()).filter(|n| *n > 0 || !paste)
+            && let Some(n) = self.session.active().map(|d| d.doc.artboards.len()).filter(|n| *n > 0 || !clipboard_command)
             && let Some(p) = params.as_object_mut()
         {
             let picked = panels::artboards::picked(self, n);
@@ -157,6 +167,8 @@ impl VectorcraftApp {
         }
         let mut params = params;
         self.add_active_artboard(id, &mut params);
+        // A script's `app.doScript` plays the Actions panel's actions.
+        panels::actions::add_script_actions(self, id, &mut params);
         // Edit Symbol from the Symbols panel in a document without artboards centers the symbol's
         // art in the view, whose center the app passes as `viewCenter`, to a batch's symbol.edit
         // steps too.
@@ -241,7 +253,7 @@ impl VectorcraftApp {
         }
         let spot_base = panels::color_guide::before_command(self);
         let plugins_before = dialogs::plugin::before_command();
-        let r = self.session.execute(id, &params).map_err(|e| e.to_string());
+        let r = crate::print::execute_listing_printers(self, id, &params);
         let r = panels::actions::after_recorded_command(self, r);
         if r.is_ok()
             && let Some(op) = completed_pathfinder_operation(id, &params)
@@ -263,8 +275,10 @@ impl VectorcraftApp {
                 }
                 // A renamed spot color swatch stays the Color Guide's base; a deleted one ends the link.
                 panels::color_guide::after_command(self, id, &params, v, spot_base);
-                // A renamed color group stays selected in the Swatches panel.
+                // A renamed color group stays selected in the Swatches panel, and the rows dragged
+                // from its list are checked against what the command left.
                 panels::swatches::after_command(self, id, &params, v);
+                panels::swatches::follow_drag(self);
                 if id == "file.new" {
                     self.status("");
                     // New Document's Pixel preview mode (Overprint Preview is the engine's).

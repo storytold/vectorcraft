@@ -118,6 +118,12 @@ impl Cache {
     pub(super) fn nested_node(&self, id: u64) -> Option<&Arc<vectorcraft_doc::Node>> {
         self.nested.binary_search_by_key(&id, |(n, _)| *n).ok().and_then(|i| self.nested.get(i)).map(|(_, n)| n)
     }
+
+    /// The object of row `id` of `doc`, for its thumbnail: by the layer tree's index, or, for an
+    /// object outside the layer tree, as [`cached`] collected it.
+    pub(super) fn row_node(&self, doc: &vectorcraft_doc::Document, id: NodeId) -> Option<Arc<vectorcraft_doc::Node>> {
+        super::layers::node_arc(doc, id).or_else(|| self.nested_node(id.0).cloned())
+    }
 }
 
 /// What a footer button, a row menu item or a panel menu row does to the selected rows.
@@ -762,9 +768,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let rows: &[Value] = cache.list["links"].as_array().map_or(&[], Vec::as_slice);
     let by_id: HashMap<u64, &Value> = rows.iter().filter_map(|r| Some((r["id"].as_u64()?, r))).collect();
     let row_ids: Vec<u64> = rows.iter().filter_map(|r| r["id"].as_u64()).collect();
-    // `lookup` gives the objects outside the layer tree.
     let thumbs = super::layers::link_thumbnails(ui.ctx());
-    let nodes = super::layers::NodeThumbs::new(&doc, |id| cache.nested_node(id.0).cloned());
+    let nodes = super::layers::NodeThumbs::new(&doc, |id| cache.row_node(&doc, id));
     let (thumbs, nodes) = (&thumbs, &nodes);
     let ppp = ui.ctx().pixels_per_point();
 
@@ -786,8 +791,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             });
         })
         .show(ui, |ui, _| {
-            let empty = if o.show == "all" { tl!("No images") } else { tl!("Nothing matches the Show filter.") };
-            let mut list = List::<u64>::new(tl!("Links")).selection(Bind::bound(&mut selection)).empty(empty).row_menu();
+            // With no rows the body says how to bring an image in, as the other panels' empty states do;
+            // under a Show filter the document can still hold images that the filter hides.
+            if row_ids.is_empty() {
+                let (title, detail) = if o.show == "all" {
+                    (tl!("No images"), tl!("File › Place… brings in an image, linked or embedded."))
+                } else {
+                    (tl!("No matching images"), tl!("Nothing matches the Show filter."))
+                };
+                super::empty_state(ui, "link", title, detail);
+                return;
+            }
+            let mut list = List::<u64>::new(tl!("Links")).selection(Bind::bound(&mut selection)).row_menu();
             if let Some(id) = reveal {
                 list = list.reveal(id);
             }
@@ -1039,14 +1054,14 @@ fn link_info(ui: &mut Ui, app: &VectorcraftApp, info: Option<(u64, &Value)>, uni
     reveal
 }
 
-/// A command row with the state its panel-menu row shows.
-fn entry(app: &VectorcraftApp, f: &Facts, id: &str, params: Value, a: Act) -> (CommandRef, CommandState) {
-    (CommandRef::with_params(id, params), CommandState::new().enabled(can(app, a, f, None)))
+/// A command row named `label` with the state its panel-menu row shows.
+fn entry(app: &VectorcraftApp, f: &Facts, id: &str, params: Value, a: Act, label: &str) -> (CommandRef, CommandState) {
+    (CommandRef::with_params(id, params), CommandState::new().enabled(can(app, a, f, None)).title(tl!(label)))
 }
 
-/// A command row that is always enabled and checked or not.
-fn option_entry(id: &str, params: Value, checked: bool) -> (CommandRef, CommandState) {
-    (CommandRef::with_params(id, params), CommandState::new().enabled(true).checked(checked))
+/// A command row named `label` that is always enabled and checked or not.
+fn option_entry(id: &str, params: Value, checked: bool, label: &str) -> (CommandRef, CommandState) {
+    (CommandRef::with_params(id, params), CommandState::new().enabled(true).checked(checked).title(tl!(label)))
 }
 
 /// The panel menu's command rows with their states, in the groups the menu separates: the link
@@ -1057,29 +1072,32 @@ fn groups(app: &VectorcraftApp) -> [Vec<(CommandRef, CommandState)>; 6] {
     let selected = selected_links(app);
     let f = Facts::of(&cache.list, &selected);
     let o = &app.ui.links.options;
-    let e = |id: &str, params: Value, a: Act| entry(app, &f, id, params, a);
+    let e = |id: &str, params: Value, a: Act, label: &str| entry(app, &f, id, params, a, label);
     [
         vec![
-            e("ui.relinkDialog", json!({ "ids": f.all() }), Act::Relink),
-            e("ui.links.relinkToFolder", Value::Null, Act::RelinkToFolder),
-            e("ui.findLinksInFolder", json!({ "ids": f.linked() }), Act::FindInFolder),
-            e("ui.links.goTo", Value::Null, Act::GoTo),
-            e("ui.links.update", Value::Null, Act::Update),
-            e("links.editOriginal", f.file_row(), Act::Edit),
+            e("ui.relinkDialog", json!({ "ids": f.all() }), Act::Relink, "Relink…"),
+            e("ui.links.relinkToFolder", Value::Null, Act::RelinkToFolder, "Relink to Folder…"),
+            e("ui.findLinksInFolder", json!({ "ids": f.linked() }), Act::FindInFolder, "Find in Folder…"),
+            e("ui.links.goTo", Value::Null, Act::GoTo, "Go To Link"),
+            e("ui.links.update", Value::Null, Act::Update, "Update Link"),
+            e("links.editOriginal", f.file_row(), Act::Edit, "Edit Original"),
         ],
         vec![
-            e("ui.links.embed", Value::Null, Act::Embed),
-            e("ui.links.unembed", Value::Null, Act::Unembed),
-            e("ui.placementOptionsDialog", json!({ "ids": f.all() }), Act::Placement),
-            e("links.reveal", f.file_row(), Act::Reveal),
+            e("ui.links.embed", Value::Null, Act::Embed, "Embed Image(s)"),
+            e("ui.links.unembed", Value::Null, Act::Unembed, "Unembed…"),
+            e("ui.placementOptionsDialog", json!({ "ids": f.all() }), Act::Placement, "Placement Options…"),
+            e("links.reveal", f.file_row(), Act::Reveal, "Show in Folder"),
         ],
-        SHOW.iter().map(|(k, _)| option_entry("ui.links.show", json!({ "show": k }), o.show == *k)).collect(),
-        SORT.iter().map(|(k, _)| option_entry("ui.links.sort", json!({ "sort": k }), o.sort == Some(*k))).collect(),
-        vec![e("links.copyInfo", json!({ "ids": f.all() }), Act::CopyInfo)],
+        SHOW.iter().map(|(k, label)| option_entry("ui.links.show", json!({ "show": k }), o.show == *k, label)).collect(),
+        SORT.iter().map(|(k, label)| option_entry("ui.links.sort", json!({ "sort": k }), o.sort == Some(*k), label)).collect(),
+        vec![e("links.copyInfo", json!({ "ids": f.all() }), Act::CopyInfo, "Copy Info")],
         THUMBS
             .iter()
-            .map(|(k, size, _)| option_entry("ui.links.thumbnails", json!({ "size": k }), o.thumb == *size))
-            .chain([option_entry("ui.links.linkInfo", Value::Null, o.info), option_entry("ui.links.dcs", Value::Null, o.dcs)])
+            .map(|(k, size, label)| option_entry("ui.links.thumbnails", json!({ "size": k }), o.thumb == *size, label))
+            .chain([
+                option_entry("ui.links.linkInfo", Value::Null, o.info, "Show Link Info"),
+                option_entry("ui.links.dcs", Value::Null, o.dcs, "Show DCS Transparency Interactions"),
+            ])
             .collect(),
     ]
 }

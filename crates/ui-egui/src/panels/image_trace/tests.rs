@@ -707,6 +707,25 @@ fn advanced_is_a_section_that_stays_as_it_was_left() {
 }
 
 #[test]
+fn the_sliders_and_selects_start_in_one_column() {
+    use craft::ui::contract::Role;
+    let mut panel = panel_over(traced_app());
+    panel.room(egui::vec2(320.0, 1400.0));
+    panel.frame();
+    panel.frame();
+    assert!(panel.app().ui.image_trace_advanced);
+    // Threshold sits with the main rows and the others in Advanced; the Stroke slider shows dimmed.
+    let sliders: Vec<(&str, egui::Rect)> =
+        ["Threshold", "Paths", "Corners", "Noise", "Stroke"].into_iter().map(|n| (n, panel.rect_role(n, Role::SLIDER))).collect();
+    let (_, first) = sliders[0];
+    for (name, rect) in &sliders {
+        assert_eq!(rect.left(), first.left(), "the {name} slider starts where Threshold's does");
+        assert_eq!(rect.width(), first.width(), "the {name} slider is as long as Threshold's");
+    }
+    assert_eq!(panel.rect_role("Mode:", Role::COMBO_BOX).left(), first.left(), "the Mode select starts in the sliders' column");
+}
+
+#[test]
 fn the_palette_shows_in_color_mode_and_traces_again() {
     let mut panel = panel_over(traced_app());
     assert!(!panel.shows("Palette:"), "Black and White has no palette");
@@ -841,7 +860,8 @@ fn create_strokes_traces_again_and_keeps_one_kind_on() {
     for s in ["Create:", "Fills", "Strokes", "Stroke"] {
         assert!(panel.shows(s), "{s}");
     }
-    assert_eq!(panel.value("Stroke").as_deref().and_then(number), Some(10.0));
+    // The dimmed row holds a slider and a number box under one name: read the slider.
+    assert_eq!(panel.value_role("Stroke", craft::ui::contract::Role::SLIDER).as_deref().and_then(number), Some(10.0));
     // Fills alone can't be turned off.
     panel.click("Fills");
     assert_eq!(create(&panel), (Some(json!(true)), Some(json!(false))));
@@ -1260,11 +1280,7 @@ fn a_trace_off_the_ui_thread_is_adopted_when_it_lands() {
     assert_eq!(undo(&panel.app()), steps, "not traced yet");
     {
         let mut app = panel.app();
-        let t0 = std::time::Instant::now();
-        while !app.trace_runs.running.is_empty() && t0.elapsed() < std::time::Duration::from_secs(30) {
-            crate::trace_runs::poll(&mut app);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        crate::trace_runs::finish_all(&mut app);
         assert_eq!(undo(&app), steps + 1, "one undo step");
         assert_eq!(param(&app, "strokes"), Some(json!(true)));
         let st = &app.ui.image_trace_panel.shown;

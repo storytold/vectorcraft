@@ -44,8 +44,12 @@ struct Open {
     preview: LivePreview,
     /// Set Role Swatch: the role the Swatch row was last filled for.
     filled_for: Option<String>,
-    /// The uid of the document whose objects the dialog opened on (`__doc`), for Set Fold Angle.
-    doc: Option<u64>,
+    /// The uid of the document whose objects the dialog edits, when its caller supplies `__doc`, and its revert count
+    /// when the dialog opened.
+    doc: Option<(u64, u64)>,
+    /// The document checked for File > Revert, with its revert count when the dialog opened: `doc`, or the active
+    /// document for a dialog that previews.
+    reverts_of: Option<(u64, u64)>,
     /// Names this dialog's own open among reopenings of the same command, for its OK and Cancel.
     token: Arc<()>,
 }
@@ -55,6 +59,9 @@ struct Open {
 struct Setting {
     cmyk: bool,
     units: LengthUnits,
+    /// Hairline Slivers' widths: the stroke unit (Preferences › Units › Stroke), or points when
+    /// that unit's field rounds the narrowest width to 0.
+    sliver_units: LengthUnits,
 }
 
 impl Setting {
@@ -63,16 +70,38 @@ impl Setting {
             cmyk: app.session.active().is_some_and(|s| s.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk),
             // PLAN: assumed `canvas::rulers::general_lengths(&VectorcraftApp) -> LengthUnits` (cv.B5)
             units: crate::canvas::rulers::general_lengths(app),
+            sliver_units: crate::canvas::rulers::lengths(app, sliver_unit(app.session.stroke_unit())),
         }
     }
+
+    /// The length units of `command`'s distance rows.
+    fn units_for(self, command: &str) -> LengthUnits {
+        match command {
+            "object.path.cleanUp" | "select.object.hairlineSlivers" => self.sliver_units,
+            _ => self.units,
+        }
+    }
+}
+
+/// The unit Hairline Slivers' widths show in for the stroke unit `stroke`: `stroke`, or points
+/// when `stroke` rounds the narrowest width to 0.
+fn sliver_unit(stroke: vectorcraft_doc::Unit) -> vectorcraft_doc::Unit {
+    if stroke.number(*vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE.start()) == "0" { vectorcraft_doc::Unit::Points } else { stroke }
 }
 
 /// Opens the parameter dialog of `command`, headed `label`, on `params` (a menu item's own values, `__params` for the
 /// fixed ones, `__rowGutterLinked` for Area Type Options' linked Row Gutter and `__doc` for the uid of the document
 /// whose objects the dialog edits).
 pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut params: Map<String, Value>) -> Result<Value, String> {
+    let doc = match params.remove("__doc") {
+        None => None,
+        Some(value) => Some(value.as_u64().ok_or("`__doc` must be a document id")?),
+    };
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
-    if let Some(old) = app.command_dialog.open.take() {
+    if let Some(old) = app.command_dialog.open.take()
+        && on_document(app, &old)
+        && !reverted(app, &old)
+    {
         old.preview.cancel(app);
     }
     let fixed = match params.remove("__params") {
@@ -80,9 +109,13 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
         _ => Map::new(),
     };
     let linked = params.remove("__rowGutterLinked").and_then(|v| v.as_f64());
-    let doc = params.remove("__doc").and_then(|v| v.as_u64());
+    let doc = doc.map(|uid| {
+        let reverts = app.session.documents().iter().find(|st| st.uid == uid).map_or(0, |st| st.reverts);
+        (uid, reverts)
+    });
     params.retain(|k, _| !k.starts_with("__"));
     let previews = previews(command, &params);
+    let reverts_of = doc.or_else(|| app.session.active().filter(|_| previews).map(|st| (st.uid, st.reverts)));
     let setting = Setting::of(app);
     let fields = form::fields_of(&command_params(command, &params, setting), &params);
     let token = Arc::new(());
@@ -111,6 +144,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
         preview: LivePreview::default(),
         filled_for: None,
         doc,
+        reverts_of,
         token,
     });
     Ok(Value::Null)
@@ -128,6 +162,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 }
 
 fn step(app: &mut VectorcraftApp, open: &mut Open) {
+    if !on_document(app, open) {
+        return;
+    }
     let Some(dialogs) = app.dialogs() else { return };
     let id = open.id;
     let seen = dialogs.with(|h| h.get_by_id::<HostedParamDialog>(id).map(|d| (d.fields().clone(), d.is_previewing())));
@@ -161,7 +198,7 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
             }
         });
     }
-    if open.previews {
+    if open.previews && !reverted(app, open) {
         let value = call(&open.command, &open.fixed, open.linked, json);
         // The preview reports a refusal in the status bar itself.
         let _ = open.preview.run(app, previewing, &open.label, &open.command, &value);
@@ -170,11 +207,15 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
 
 /// OK: runs the command on the dialog's values (keeping a preview as the one undo step) and closes the dialog; an
 /// error keeps it open with the reason under its rows. A dialog opened on one document's objects (`__doc`, its uid)
-/// closes as Cancel does and runs nothing once another document is the active one.
+/// closes as Cancel does and runs nothing once another document is the active one. That dialog, and a dialog that
+/// previews, stays open and runs nothing once File > Revert replaced the content of the document it opened on.
 fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> Result<Value, String> {
     let open = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)).ok_or("the dialog is gone")?;
-    if open.doc.is_some() && open.doc != app.session.active().map(|st| st.uid) {
-        open.preview.cancel(app);
+    if reverted(app, &open) {
+        app.command_dialog.open = Some(open);
+        return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+    }
+    if !on_document(app, &open) {
         return Ok(Value::Null);
     }
     let params = command_params(&open.command, &open.opening, Setting::of(app));
@@ -197,9 +238,23 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
 
 /// Cancel: rolls back the preview of the dialog `token` names.
 fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
-    if let Some(open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)) {
+    if let Some(open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token))
+        && on_document(app, &open)
+        && !reverted(app, &open)
+    {
         open.preview.cancel(app);
     }
+}
+
+fn on_document(app: &VectorcraftApp, open: &Open) -> bool {
+    open.doc.is_none_or(|(uid, _)| app.session.active().is_some_and(|st| st.uid == uid))
+}
+
+/// Whether the active document is the one the dialog opened on (`__doc`, or the active one for a dialog that
+/// previews), with its content replaced by File > Revert since: a preview shown before belonged to the content
+/// thrown away.
+fn reverted(app: &VectorcraftApp, open: &Open) -> bool {
+    open.reverts_of.is_some_and(|(uid, reverts)| app.session.active().is_some_and(|st| st.uid == uid && st.reverts != reverts))
 }
 
 /// The rows of `command`'s dialog: one per value it opens with that the command takes, in `order(command)` first and
@@ -246,7 +301,7 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
                 param = param.bounds(Some(*range.start()), Some(*range.end()));
             }
             if lengths(command).contains(&key) {
-                param = param.length(setting.units);
+                param = param.length(setting.units_for(command));
                 if let Some(range) = length_range(command, key) {
                     param = param.bounds(Some(*range.start()), Some(*range.end()));
                 }
@@ -294,8 +349,7 @@ fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
 /// too (#5360), as public tutorials of the dialog show, and Type Tools › Release Type on a Path
 /// works the same way (#5532), and so do Image Tools › Remove Background and Color Mask and
 /// Cutting Tools › Weed Box and Lines, Banner Hems and Grommets and Nest Shapes, and Path
-/// Precision Tools › Common Tangents and the bounding shapes (Add Bounding Rectangle… and Add
-/// Bounding Circle…). (Cancel rolls a preview back whichever dialog started it.)
+/// Precision Tools' bounding shapes (Add Bounding Rectangle… and Add Bounding Circle…). (Cancel rolls a preview back whichever dialog started it.)
 fn previews(command: &str, opening: &Map<String, Value>) -> bool {
     match command {
         "object.repeat.options" => opening.contains_key("gridType"),
@@ -306,7 +360,6 @@ fn previews(command: &str, opening: &Map<String, Value>) -> bool {
         | crate::addons::cutting::WEED
         | crate::addons::cutting::BANNER
         | crate::addons::cutting::NEST
-        | crate::addons::pathtools::COMMON_TANGENTS
         | crate::addons::pathtools::BOUNDING_RECTANGLE
         | crate::addons::pathtools::BOUNDING_CIRCLE => true,
         _ => false,
@@ -362,6 +415,8 @@ fn lengths(command: &str) -> &'static [&'static str] {
         crate::addons::cutting::BRIDGES => &["width"],
         "object.textWrap.options" => &["offset"],
         crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset"],
+        "object.path.cleanUp" => &["sliverWidth"],
+        "select.object.hairlineSlivers" => &["width"],
         _ => &[],
     }
 }
@@ -376,6 +431,7 @@ pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeIn
         (crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE, "offset") => {
             Some(0.0..=vectorcraft_engine::MAX_COORD)
         }
+        ("object.path.cleanUp", "sliverWidth") | ("select.object.hairlineSlivers", "width") => Some(vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE),
         _ => None,
     }
 }
@@ -407,8 +463,8 @@ fn order(command: &str) -> &'static [&'static str] {
         }
         crate::addons::cutting::BRIDGES => &["width", "count", "direction", "keepOriginal"],
         crate::addons::packaging::SET_ROLE_SWATCH => &["role", "swatch"],
-        crate::addons::pathtools::COMMON_TANGENTS => &["tangents", "centerline"],
         crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset", "each"],
+        "object.path.cleanUp" => &["strayPoints", "unpaintedObjects", "emptyTextPaths", "hairlineSlivers", "sliverWidth"],
         _ => &[],
     }
 }
@@ -425,7 +481,6 @@ fn choices(command: &str, key: &str) -> Option<form::Choices> {
         ("text.areaOptions", "firstBaseline") => Some(FIRST_BASELINE),
         ("text.areaOptions", "verticalAlign") => Some(VERTICAL_ALIGN),
         (crate::addons::cutting::WEED, "direction") => Some(crate::addons::cutting::WEED_DIRECTIONS),
-        (crate::addons::pathtools::COMMON_TANGENTS, "tangents") => Some(crate::addons::pathtools::TANGENT_KINDS),
         (crate::addons::image::REMOVE_BACKGROUND | crate::addons::image::COLOR_MASK, "background") => Some(crate::addons::image::BACKGROUNDS),
         (crate::addons::image::REMOVE_BACKGROUND | crate::addons::image::COLOR_MASK, "match") => Some(crate::addons::image::MATCHES),
         ("object.rasterize", "antiAlias") => Some(RASTERIZE_ANTI_ALIAS),
@@ -800,6 +855,46 @@ mod tests {
         assert_eq!(cols(&app), 2, "one Undo takes the whole change back");
     }
 
+    /// Once File > Revert replaced the document's content, Grid Repeat Options neither previews its values on the
+    /// restored repeat nor applies them on OK, which stays open with the reason; a dialog opened after the revert
+    /// applies its values.
+    #[test]
+    fn grid_repeat_options_refuse_values_from_before_file_revert() {
+        let (mut app, id) = prepared("object.repeat.options");
+        let dir = vectorcraft_testkit::TempDir::new("grid-repeat-revert");
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        set(&mut app, "preview", json!(true));
+        set(&mut app, "cols", json!(3));
+        assert_eq!(cols(&app), 3);
+
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        assert_eq!(cols(&app), 2, "the restored repeat");
+        set(&mut app, "cols", json!(4));
+        assert_eq!(cols(&app), 2, "no preview on the restored repeat");
+        assert!(!app.session.in_interaction());
+        let undo = app.session.active().unwrap().history.undo.len();
+        let dialog = id_of(&app);
+        answer_ok(&mut app);
+        assert_eq!(cols(&app), 2, "OK leaves the restored repeat as it was");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("document was reverted")
+        ));
+
+        answer_cancel(&mut app);
+        assert_eq!(cols(&app), 2, "Cancel rolls nothing back on the restored repeat");
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        set(&mut app, "preview", json!(true));
+        set(&mut app, "cols", json!(5));
+        answer_ok(&mut app);
+        assert_eq!(cols(&app), 5, "a dialog opened after the revert applies its values");
+    }
+
     /// Radial and Mirror Repeat Options have no Preview (their public pages list none): their fields apply on OK
     /// only.
     #[test]
@@ -842,6 +937,41 @@ mod tests {
 
     /// The choices this dialog lists for Rasterize, Create Gradient Mesh and Repeat Options are the
     /// values their commands take (#8020, #7991): each one runs, and every language with complete
+    #[test]
+    fn document_scoped_dialog_confirms_only_in_its_opening_document() {
+        for (scoped, switch) in [(true, false), (true, true), (false, true)] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            let mut params = json!({"x": 10, "y": 10, "width": 20, "height": 20}).as_object().unwrap().clone();
+            if scoped {
+                params.insert("__doc".into(), json!(app.session.active().unwrap().uid));
+            }
+            open(&mut app, "shape.rectangle", "Rectangle", params).unwrap();
+            pump(&mut app);
+            if switch {
+                app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            }
+            answer_ok(&mut app);
+            assert!(app.command_dialog.open.is_none());
+            assert_eq!(app.session.active().unwrap().selection.is_empty(), scoped && switch);
+            if switch {
+                assert!(app.session.set_active(0));
+                assert!(app.session.active().unwrap().selection.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn document_scoped_dialog_rejects_an_invalid_document_id() {
+        for doc in [json!(null), json!("1"), json!(-1), json!(1.5)] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            let params = json!({"width": 20, "height": 20, "__doc": doc}).as_object().unwrap().clone();
+            assert!(open(&mut app, "shape.rectangle", "Rectangle", params).is_err(), "{doc}");
+            assert!(app.command_dialog.open.is_none());
+        }
+    }
+
     /// menus has a row for each label.
     #[test]
     fn choice_fields_list_the_values_their_commands_take() {
@@ -990,6 +1120,40 @@ mod tests {
         assert_eq!(fold_angle(&mut app, a), Some(90.0), "the first document's line is left as it was");
     }
 
+    /// Set Fold Angle…'s OK changes nothing once File > Revert replaced the document's content, and the dialog stays
+    /// open with the reason: the line it opened on is gone, even when the restored file has a line with its id.
+    #[test]
+    fn set_fold_angle_s_ok_refuses_the_lines_file_revert_restored() {
+        let (mut app, a, _) = fold_lines();
+        let dir = vectorcraft_testkit::TempDir::new("fold-angle-revert");
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        crate::menus::invoke(&mut app, SET_FOLD_ANGLE, json!({}));
+        pump(&mut app);
+        set(&mut app, "angle", json!(30.0));
+
+        app.run("shape.rectangle", json!({"x": 200, "y": 120, "width": 20, "height": 20})).unwrap();
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        let id = id_of(&app);
+        answer_ok(&mut app);
+        assert_eq!(fold_angle(&mut app, a), Some(90.0), "the restored line keeps its role's angle");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(id)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("document was reverted")
+        ));
+
+        answer_cancel(&mut app);
+        crate::menus::invoke(&mut app, SET_FOLD_ANGLE, json!({}));
+        pump(&mut app);
+        set(&mut app, "angle", json!(30.0));
+        answer_ok(&mut app);
+        assert_eq!(fold_angle(&mut app, a), Some(30.0), "a dialog opened after the revert sets the angle");
+    }
+
     /// Set Fold Angle…'s Angle row takes -180° to 180°, the range the command takes, and shows every place the angle
     /// it opens on has.
     #[test]
@@ -1010,5 +1174,18 @@ mod tests {
         set(&mut app, "angle", json!(-180));
         answer_ok(&mut app);
         assert_eq!(fold_angle(&mut app, a), Some(-180.0));
+    }
+
+    /// Hairline Slivers' widths show in the stroke unit, or in points when that unit rounds the
+    /// narrowest width (0.001 pt) to 0.
+    #[test]
+    fn sliver_widths_show_in_the_stroke_unit_unless_it_rounds_them_to_zero() {
+        use vectorcraft_doc::Unit;
+        assert_eq!(sliver_unit(Unit::Points), Unit::Points);
+        assert_eq!(sliver_unit(Unit::Millimeters), Unit::Millimeters);
+        assert_eq!(sliver_unit(Unit::Inches), Unit::Points);
+        assert!(lengths("object.path.cleanUp").contains(&"sliverWidth"));
+        assert!(lengths("select.object.hairlineSlivers").contains(&"width"));
+        assert_eq!(length_range("object.path.cleanUp", "sliverWidth"), Some(vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE));
     }
 }

@@ -16,11 +16,14 @@ save step started saves nothing: its old entries stay, and this exits 1, so "Re-
 runs it again beside the re-run leg. A save step that is canceled or fails after the old entries
 were deleted leaves no rolling entry, so the next run starts cold, and this exits 1 too. A failure
 in a later post step does not count once the save step has succeeded. This also exits 1 when the
-leg has not reached its save, or its save has not finished, GIVE_UP_SECONDS after the leg started.
-An absent warm leg is treated as finished only
-when the most recent earlier attempt that lists it reports success and the current attempt lists
-no `cache prune` job, which runs from the start of "Re-run all jobs". Otherwise this keeps polling
-because reusable-workflow dependencies may still be scheduling it.
+leg has not started START_SECONDS after the last split warm leg completed (or after this script
+started when there are no split legs). The start deadline does not expire while a split leg is
+queued or running. This exits 1 when the leg has not reached its save, or its save has not finished,
+GIVE_UP_SECONDS after the leg started. An absent warm leg is treated as finished only
+when the most recent earlier attempt that lists it reports success and the current attempt still
+lists no `gate / select legs` job RERUN_GRACE_SECONDS after this script started: "Re-run all
+jobs" lists that job from its start, and "Re-run failed jobs" after a successful leg does not.
+Otherwise this keeps polling because reusable-workflow dependencies may still be scheduling it.
 """
 
 from datetime import datetime, timezone
@@ -33,10 +36,17 @@ import time
 
 REF = 'refs/heads/main'
 WARM_JOB = re.compile(r'^gate / cache warm \(')
+SPLIT_WARM_JOB = re.compile(r'^gate / cache warm \d+/\d+ \(')
 # The jobs the gate's legs need (craft-common-actions .github/workflows/gate.yml): when one of
-# them fails or is canceled, the legs are skipped and no warm leg is listed.
-NEEDED_JOBS = re.compile(r'^gate / (select legs$|build \()')
-PRUNE_JOB = 'cache prune'
+# them fails or is canceled, the legs are skipped and no warm leg is listed. With `warm-split` the
+# saving leg also needs every `cache warm <k>/<N>` leg.
+NEEDED_JOBS = re.compile(r'^gate / (select legs$|build \(|cache warm \d+/\d+ \()')
+# The gate's first job. "Re-run all jobs" lists it; "Re-run failed jobs" lists it only when it
+# failed, and then no warm leg succeeded before.
+SELECT_JOB = 'gate / select legs'
+# How long an attempt that does not list SELECT_JOB is watched before the warm leg counts as
+# finished in an earlier attempt.
+RERUN_GRACE_SECONDS = 5 * 60
 ROLLING = '-gate-crates-'
 # The gate-setup action's post step, which saves the dependency cache (craft-common-actions
 # actions/gate-setup, under the gate's `Setup` step).
@@ -46,6 +56,11 @@ PAGE_SIZE = 100
 # Longer than the gate's `timeout-minutes` in ci.yml and timed from the leg's own start, so a cold
 # leg that starts late and runs to its limit still reaches its save before this gives up.
 GIVE_UP_SECONDS = 160 * 60
+# How long the saving leg may take to start after the last split warm leg completed, or after
+# this script started when there are no split legs. Queued or running split legs suspend this
+# deadline. The `cold-cache-clear` job's 360-minute timeout in ci.yml can end the wait before
+# this deadline or GIVE_UP_SECONDS expires when split builds or runner waits take too long.
+START_SECONDS = 180 * 60
 STOPPED = ('failure', 'cancelled', 'timed_out')
 # Steps with continue-on-error in craft-common-actions .github/workflows/gate.yml.
 TOLERATED_FAILURES = ('Trim the cache entry to this build',)
@@ -85,11 +100,37 @@ def save_finished(job):
     return job.get('status') == 'completed' or (step is not None and step['status'] == 'completed')
 
 
-def gave_up(job, now, began):
-    """True once GIVE_UP_SECONDS have passed since the warm leg started, or since `began` (this
-    script's start) while the leg has not started."""
+def started_at(job):
+    """The warm leg's start time, or None while the leg has not started."""
     started = job.get('started_at') if job and job.get('status') in ('in_progress', 'completed') else None
-    return (now - (parse_time(started) if started else began)).total_seconds() > GIVE_UP_SECONDS
+    return parse_time(started) if started else None
+
+
+def start_wait_began(jobs, began):
+    """The last split warm completion, the script's start without splits, or None while waiting."""
+    splits = [j for j in jobs if SPLIT_WARM_JOB.match(j['name'])]
+    if not splits:
+        return began
+    if any(j['status'] != 'completed' or not j.get('completed_at') for j in splits):
+        return None
+    return max(parse_time(j['completed_at']) for j in splits)
+
+
+def start_overdue(job, now, began):
+    """True once START_SECONDS have passed since the start wait began and the leg has not started."""
+    return began is not None and started_at(job) is None and (now - began).total_seconds() > START_SECONDS
+
+
+def started_late(job, began):
+    """True when the warm leg started more than START_SECONDS after the start wait began."""
+    started = started_at(job)
+    return began is not None and started is not None and (started - began).total_seconds() > START_SECONDS
+
+
+def gave_up(job, now):
+    """True once GIVE_UP_SECONDS have passed since the warm leg started."""
+    started = started_at(job)
+    return started is not None and (now - started).total_seconds() > GIVE_UP_SECONDS
 
 
 def all_caches(fetch):
@@ -112,9 +153,10 @@ def legs_stopped(jobs):
     return any(NEEDED_JOBS.match(j['name']) and j['status'] == 'completed' and j.get('conclusion') in STOPPED for j in jobs)
 
 
-def not_in_attempt(jobs, earlier_jobs):
-    """True when no prune job is listed and the most recent earlier warm leg succeeded."""
-    if any(j['name'] == PRUNE_JOB for j in jobs):
+def not_in_attempt(jobs, earlier_jobs, waited):
+    """True when SELECT_JOB is not listed `waited` seconds after this script started, at least
+    RERUN_GRACE_SECONDS, and the most recent earlier warm leg succeeded."""
+    if waited < RERUN_GRACE_SECONDS or any(j['name'] == SELECT_JOB for j in jobs):
         return False
     for attempt in sorted(earlier_jobs, reverse=True):
         job = warm_job(earlier_jobs[attempt])
@@ -150,6 +192,10 @@ def main():
     while True:
         jobs = gh(jobs_url) or {}
         job = warm_job(jobs.get('jobs', []))
+        ready = start_wait_began(jobs.get('jobs', []), began)
+        if started_late(job, ready):
+            print(f'::error::the cache warm leg did not start within {START_SECONDS // 60} minutes; nothing deleted')
+            return 1
         if job and saving(job):
             break
         if job is None:
@@ -159,19 +205,24 @@ def main():
                     earlier_jobs[earlier] = previous.get('jobs', [])
                 if warm_job(earlier_jobs[earlier]) is not None:
                     break
-            if not_in_attempt(jobs.get('jobs', []), earlier_jobs):
+            if not_in_attempt(jobs.get('jobs', []), earlier_jobs, (datetime.now(timezone.utc) - began).total_seconds()):
                 print('the cache warm leg is not part of this attempt (it succeeded in an earlier one); nothing deleted')
                 return
             if legs_stopped(jobs.get('jobs', [])):
                 print('::error::the gate stopped before its cache warm leg started; nothing deleted')
                 return 1
         if job and job['status'] == 'completed':
-            if job.get('conclusion') in STOPPED:
+            # A saving leg skipped because a leg it needs failed (a `cache warm <k>/<N>` leg).
+            if job.get('conclusion') in STOPPED or job.get('conclusion') == 'skipped' and legs_stopped(jobs.get('jobs', [])):
                 print(f'::error::{NO_SAVE}')
                 return 1
             print('the cache warm leg finished without a save step; nothing deleted')
             return
-        if gave_up(job, datetime.now(timezone.utc), began):
+        now = datetime.now(timezone.utc)
+        if start_overdue(job, now, ready):
+            print(f'::error::the cache warm leg did not start within {START_SECONDS // 60} minutes; nothing deleted')
+            return 1
+        if gave_up(job, now):
             print('::error::the cache warm leg never reached its save; nothing deleted')
             return 1
         time.sleep(POLL_SECONDS)
@@ -190,7 +241,7 @@ def main():
                 print(result.stderr, end='', file=sys.stderr)
                 return result.returncode
     while not save_finished(job):
-        if gave_up(job, datetime.now(timezone.utc), began):
+        if gave_up(job, datetime.now(timezone.utc)):
             print(f'::error::{SAVE_LOST}')
             return 1
         time.sleep(POLL_SECONDS)

@@ -110,12 +110,18 @@ impl Shown {
         self.find(label).unwrap_or_else(|| panic!("no {label:?} in {:?}", self.names()))
     }
 
-    /// The first node of the latest frame whose name starts with `prefix`, a control before a label.
-    fn starting(&self, prefix: &str) -> Option<Target> {
+    /// The named control in the window's title bar. The Tools panel can have a control with the same name.
+    fn app_bar_control(&self, prefix: &str) -> Option<Target> {
         let tree = self.fixture.tree();
-        let named: Vec<_> = tree.keys().into_iter().filter(|key| tree.name_of(*key).is_some_and(|name| name.starts_with(prefix))).collect();
-        let first = named.iter().find(|key| tree.role_of(**key) != Some(Role::LABEL)).or(named.first());
-        first.and_then(|key| self.fixture.target(*key))
+        let ctx = self.fixture.ctx();
+        let window = ctx.content_rect();
+        let title_height = craft::ui::runtime::env::Env::of_root(ctx).tokens.size.bar.title;
+        let title_bar = egui::Rect::from_min_size(window.min, egui::vec2(window.width(), title_height));
+        tree.keys()
+            .into_iter()
+            .filter(|key| tree.role_of(*key) != Some(Role::LABEL) && tree.name_of(*key).is_some_and(|name| name.starts_with(prefix)))
+            .filter_map(|key| self.fixture.target(key))
+            .find(|target| title_bar.contains(target.rect.center()))
     }
 
     /// The names the latest frame gives screen readers.
@@ -452,7 +458,7 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
     for width in (30..=160).rev().map(|w| w as f32 * 10.0) {
         bar.room(egui::vec2(width, 600.0));
         bar.frame(Vec::new()).frame(Vec::new());
-        let shown: Vec<Option<Target>> = controls.iter().map(|c| bar.starting(c)).collect();
+        let shown: Vec<Option<Target>> = controls.iter().map(|c| bar.app_bar_control(c)).collect();
         for (control, target) in controls.iter().zip(&shown) {
             if let Some(t) = target {
                 assert!(t.rect.left() >= 0.0 && t.rect.right() <= width, "{width}: {control} at {:?} lies inside the window", t.rect);
@@ -471,6 +477,109 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
     }
     let (widest, narrowest) = (search_widths.first().copied(), search_widths.last().copied());
     assert!(widest.zip(narrowest).is_some_and(|(w, n)| n >= w - 0.5), "the search keeps its width until it goes: {search_widths:?}");
+}
+
+/// A click on the title bar's Close caption button asks the window to close, and the close reaches the app's close guard
+/// as an OS close does: with a modified document the window stays and the Unsaved Changes question shows.
+#[test]
+fn the_title_bars_close_button_closes_the_window() {
+    use craft::window::policy::{Backend, Desktop, Frame, Os, Runtime, TitleBarPref, WindowKind, decide};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    // The window the desktop host opens on Windows: decorations off, and the title bar draws the caption buttons.
+    let desktop = Desktop::detect(Backend::X11);
+    let decision = decide(Os::Windows, Runtime::Native, Backend::X11, &desktop, WindowKind::Main, TitleBarPref::Integrated, None);
+    assert!(matches!(decision.frame, Frame::Integrated(_)), "{:?}", decision.frame);
+    let ctx = egui::Context::default();
+    craft::ui::shell::embed::install(&ctx, craft::ui::testing::install_spec().frame(decision), &crate::ui_fonts()).expect("the runtime installs");
+    craft::ui::testing::windows::set_os(&ctx, Os::Windows);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.session.add_document(vectorcraft_doc::Document::new(612.0, 792.0), None);
+    app.sync_views();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 50})).unwrap();
+    let room = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 600.0));
+    let frame = |app: &mut crate::VectorcraftApp, events: Vec<egui::Event>| {
+        let out = crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(room), events, ..Default::default() });
+        out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|root| root.commands.contains(&egui::ViewportCommand::Close))
+    };
+    // The Close button sits at the bar's right end, flush with the window's top right corner.
+    let at = egui::pos2(room.right() - 4.0, 4.0);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let mut closed = false;
+    for events in [vec![], vec![], vec![egui::Event::PointerMoved(at)]] {
+        closed |= frame(&mut app, events);
+    }
+    assert!(!closed, "no close before the click");
+    for events in [vec![button(true)], vec![button(false)], vec![]] {
+        closed |= frame(&mut app, events);
+    }
+    assert!(closed, "the Close caption button asks the main window to close");
+    // The host answers the close with the window's close event, which `embed::logic` takes to the app's close guard.
+    let mut raw = egui::RawInput { screen_rect: Some(room), ..Default::default() };
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    let mut decision = None;
+    ctx.run_ui(raw, |ui| {
+        app.ui(ui);
+        craft::ui::shell::embed::logic(ui.ctx(), || {
+            let answer = app.close_decision();
+            decision = Some(answer);
+            answer
+        });
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(decision, Some(craft::ui::shell::embed::CloseDecision::Hold), "the modified document keeps the window open");
+    let asks = app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.get::<craft::ui::dialog::UnsavedChangesDialog>().is_some()));
+    assert!(asks, "the close asks about the modified document");
+}
+
+/// The app bar's right-hand controls stand at least `space.gap.item` apart, the gap between neighboring controls in a
+/// bar, so a hovered control's highlight does not touch the one beside it.
+#[test]
+fn the_app_bar_keeps_its_right_hand_controls_an_item_gap_apart() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let gap = Rc::new(std::cell::Cell::new(0.0_f32));
+    let read = Rc::clone(&gap);
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 600.0), move |app, ui| {
+        read.set(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item);
+        app.ui(ui);
+    });
+    bar.frame(Vec::new()).frame(Vec::new());
+    assert!(gap.get() > 0.0, "the item gap is read from the theme");
+    let controls = ["Discord", "Search commands", "Choose a workspace"];
+    let rects: Vec<egui::Rect> = controls.iter().map(|c| bar.app_bar_control(c).unwrap_or_else(|| panic!("{c} shows")).rect).collect();
+    for pair in rects.windows(2) {
+        let between = pair[1].left() - pair[0].right();
+        assert!(between >= gap.get() - 0.5, "neighboring controls {pair:?} are {between} apart, under the item gap {}", gap.get());
+    }
+}
+
+/// The app bar's Home is a small control (`size.control.sm` high), and each menu title keeps `space.pad.control`
+/// between its text and the edges of its highlight.
+#[test]
+fn the_app_bar_home_is_small_and_menu_titles_pad_their_text() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let read = Rc::new(std::cell::Cell::new((0.0_f32, 0.0_f32)));
+    let set = Rc::clone(&read);
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 600.0), move |app, ui| {
+        let tokens = &craft::ui::runtime::env::Env::of(ui).tokens;
+        set.set((tokens.size.control.sm, tokens.space.pad.control));
+        app.ui(ui);
+    });
+    bar.frame(Vec::new()).frame(Vec::new());
+    let (small, pad) = read.get();
+    assert!(small > 0.0 && pad > 0.0, "the sizes are read from the theme");
+    let home = bar.app_bar_control("Home").unwrap_or_else(|| panic!("Home shows in {:?}", bar.names())).rect;
+    assert!(home.height() <= small + 0.5, "Home is {} high, over the small control height {small}", home.height());
+    let texts = bar.texts();
+    for title in ["File", "Edit", "Object"] {
+        let rect = bar.find(title).unwrap_or_else(|| panic!("{title} shows in {:?}", bar.names())).rect;
+        let text =
+            texts.iter().find(|t| t.text == title && rect.contains(t.bounds.center())).unwrap_or_else(|| panic!("{title}'s text in {texts:?}"));
+        let (left, right) = (text.bounds.left() - rect.left(), rect.right() - text.bounds.right());
+        assert!(left >= pad - 0.5 && right >= pad - 0.5, "{title}'s text is {left} and {right} from its edges, under {pad}");
+    }
 }
 
 /// A text the status bar painted, with where it lies.
@@ -772,6 +881,10 @@ fn current_tool_names_the_selection_tool_cmd_lends() {
 /// color profile.
 #[test]
 fn the_status_bar_info_field_shows_the_chosen_readout() {
+    // Assigning a profile to the front document changes the process's active color settings.
+    if !crate::testing::in_own_process("chrome::tests::the_status_bar_info_field_shows_the_chosen_readout") {
+        return;
+    }
     let mut bar = status_readout_app();
     let texts = status_readout_frame(&mut bar);
     assert!(texts.iter().any(|t| t.text == "Selection"), "Current Tool by default: {texts:?}");
@@ -3213,13 +3326,6 @@ struct StyleFace {
 /// The Style field of the settled bar. `textures` holds the textures the frames uploaded since the fixture began
 /// recording; the uploads of these frames are applied to it.
 fn style_face(bar: &mut Shown, textures: &mut std::collections::HashMap<egui::TextureId, egui::ColorImage>) -> StyleFace {
-    fn flat(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
-        if let egui::Shape::Vec(shapes) = shape {
-            shapes.into_iter().for_each(|s| flat(s, out));
-        } else {
-            out.push(shape);
-        }
-    }
     let field = bar.settle().named("Graphic Styles").rect;
     let mut paint = bar.fixture.take_paint().expect("the fixture records what it paints");
     for (id, delta) in paint.textures_delta.set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |delta| (id, delta))) {
@@ -3241,10 +3347,7 @@ fn style_face(bar: &mut Shown, textures: &mut std::collections::HashMap<egui::Te
     }
     // The uploads are applied to `textures`, not to a renderer.
     paint.textures_delta.clear();
-    let mut shapes = Vec::new();
-    for clipped in std::mem::take(&mut paint.shapes) {
-        flat(clipped.shape, &mut shapes);
-    }
+    let shapes = crate::tests_labels::flat_painted_shapes(&paint.shapes);
     let mut face = StyleFace { field, pictures: Vec::new(), fills: Vec::new() };
     for shape in shapes {
         match shape {

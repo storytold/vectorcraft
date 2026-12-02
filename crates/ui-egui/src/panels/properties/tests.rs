@@ -130,6 +130,154 @@ fn one_clip_group_has_edit_clipping_path_and_edit_contents_at_the_top() {
     assert_eq!(selected(&panel), std::slice::from_ref(&mask), "Edit Clipping Path selects the clipping path");
 }
 
+/// Selecting a second object, and going back to one, draws the panel in one pass: the sections are measured for the
+/// new selection before they are placed, so the frame is not discarded and drawn again. The frame after each change
+/// and a frame with no change take one pass too.
+#[test]
+fn a_selection_change_draws_the_panel_in_one_pass() {
+    let mut app = new_app();
+    let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 120.0, 20.0, 60.0, 30.0));
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let passes = |panel: &mut Panel| {
+        let before = panel.ctx().cumulative_pass_nr();
+        panel.frame();
+        panel.ctx().cumulative_pass_nr() - before
+    };
+    panel.frame();
+    assert_eq!(passes(&mut panel), 1, "a settled frame");
+    for round in 0..2 {
+        for (what, ids) in [("select two", json!([a, b])), ("select one", json!([b])), ("select the other", json!([a]))] {
+            panel.app().run("select.set", json!({ "ids": ids })).unwrap();
+            assert_eq!(passes(&mut panel), 1, "{what}, round {round}");
+            assert_eq!(passes(&mut panel), 1, "the frame after {what}, round {round}");
+        }
+    }
+}
+
+/// The same selection changes in the whole window, with the Properties panel docked: each frame takes one pass, so
+/// the canvas and the other panels are drawn once.
+#[test]
+fn a_selection_change_draws_the_window_in_one_pass() {
+    let mut app = new_app();
+    let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 120.0, 20.0, 60.0, 30.0));
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("window.panel", json!({"panel": "properties"})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let mut time = 0.0;
+    let mut passes = |app: &mut VectorcraftApp| {
+        time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+            focused: true,
+            ..Default::default()
+        };
+        let before = ctx.cumulative_pass_nr();
+        let _ = crate::testing::app_frame(app, &ctx, raw);
+        ctx.cumulative_pass_nr() - before
+    };
+    for _ in 0..4 {
+        passes(&mut app);
+    }
+    assert_eq!(passes(&mut app), 1, "a settled frame");
+    for round in 0..2 {
+        for (what, ids) in [("select two", json!([a, b])), ("select one", json!([b])), ("select the other", json!([a]))] {
+            app.run("select.set", json!({ "ids": ids })).unwrap();
+            assert_eq!(passes(&mut app), 1, "{what}, round {round}");
+            assert_eq!(passes(&mut app), 1, "the frame after {what}, round {round}");
+        }
+    }
+}
+
+/// Dragging the selected object with the Selection tool, with the Properties panel docked, does not measure the
+/// panel's sections on each pointer move, and each frame of the drag takes one pass. The release measures them once
+/// for the moved object, and so does an edit made without a drag.
+#[test]
+fn a_drag_does_not_measure_the_sections_on_each_move() {
+    let measures = || SECTION_MEASURES.with(std::cell::Cell::get);
+    let mut app = new_app();
+    let a = rect(&mut app, 100.0, 100.0, 80.0, 80.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("window.panel", json!({"panel": "properties"})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    let mut time = 0.0;
+    // One frame with `events` → (the passes it took, the section measures it made).
+    let mut frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
+        time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let (pass, measured) = (ctx.cumulative_pass_nr(), measures());
+        let _ = crate::testing::app_frame(app, &ctx, raw);
+        (ctx.cumulative_pass_nr() - pass, measures() - measured)
+    };
+    for _ in 0..4 {
+        frame(&mut app, vec![]);
+    }
+    let x = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        st.selection.objects.first().and_then(|id| st.doc.node(*id)).and_then(|n| n.geometric_bounds()).unwrap().x0
+    };
+    let start_x = x(&app);
+    let start = app.canvas_view().unwrap().to_screen(craft::behavior::kurbo::Point::new(140.0, 140.0));
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    frame(&mut app, vec![Event::PointerMoved(start)]);
+    assert_eq!(frame(&mut app, vec![button(start, true)]), (1, 0), "the press");
+    let mut at = start;
+    for step in 1..=6 {
+        at = start + egui::vec2(8.0 * step as f32, 5.0 * step as f32);
+        assert_eq!(frame(&mut app, vec![Event::PointerMoved(at)]), (1, 0), "move {step} of the drag");
+    }
+    assert_eq!(frame(&mut app, vec![button(at, false)]), (1, 1), "the release measures the moved object's sections once");
+    assert!(x(&app) > start_x, "the drag moved the object");
+    assert_eq!(frame(&mut app, vec![]).1, 0, "a settled frame");
+    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+    assert_eq!(frame(&mut app, vec![]).1, 1, "an edit without a drag measures the sections");
+}
+
+/// An edit made while an undo group is open, as a scrubbed field's drag makes, is measured once the group ends, also
+/// when ending it does not move the document's revision.
+#[test]
+fn an_edit_during_a_drag_is_measured_when_the_drag_ends_without_a_new_revision() {
+    let measures = || SECTION_MEASURES.with(std::cell::Cell::get);
+    let mut app = new_app();
+    let a = rect(&mut app, 100.0, 100.0, 80.0, 80.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("window.panel", json!({"panel": "properties"})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let mut time = 0.0;
+    let mut frame = |app: &mut VectorcraftApp| {
+        time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+            focused: true,
+            ..Default::default()
+        };
+        let measured = measures();
+        let _ = crate::testing::app_frame(app, &ctx, raw);
+        measures() - measured
+    };
+    for _ in 0..4 {
+        frame(&mut app);
+    }
+    app.run("edit.undoGroup.begin", json!({})).unwrap();
+    assert_eq!(frame(&mut app), 0, "opening the group");
+    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+    assert_eq!(frame(&mut app), 0, "an edit inside the group");
+    let revision = app.session.active().unwrap().revision;
+    app.run("edit.undoGroup.end", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().revision, revision, "ending the group keeps the revision");
+    assert_eq!(frame(&mut app), 1, "the end of the group measures the edit");
+    assert_eq!(frame(&mut app), 0, "a settled frame");
+}
+
 /// Start Global Edit in Quick Actions starts it on the one selected path, the button then reads
 /// Stop Global Edit, and Escape stops it. Selected type has no Start Global Edit button.
 #[test]
@@ -179,6 +327,34 @@ fn global_edit_starting_closes_the_quick_action_options() {
     panel.frame();
     panel.frame();
     assert!(!panel.app().ui.properties_panel.global_edit_open && !panel.shows(&results), "the options stay closed once Global Edit stops");
+}
+
+/// The Global Edit Options are two groups, Match and On Artboards, and the Results line: the On Artboards caption is a
+/// stack gap below the Size option, and the Results line a stack gap below Include Objects On Canvas.
+#[test]
+fn global_edit_options_groups_are_a_stack_gap_apart() {
+    use craft::ui::contract::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let stack = std::rc::Rc::new(std::cell::Cell::new(0.0));
+    let seen = std::rc::Rc::clone(&stack);
+    craft::ui::testing::Fixture::new(move |ui| seen.set(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.stack)).frame(vec![]);
+    let stack = stack.get();
+    assert!(stack > 0.0, "the interface resolved its stack gap");
+    let mut app = new_app();
+    let a = rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+    rect(&mut app, 200.0, 20.0, 40.0, 40.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, super::appearance_section::global_edit_row);
+    panel.click("Global Edit Options");
+    let results = global_edit_results(2);
+    assert!(panel.shows(&results), "the options open");
+    let size = panel.rect_role("Size", Role::CHECK_BOX);
+    let caption = panel.rect_role("On Artboards", Role::LABEL);
+    let canvas = panel.rect_role("Include Objects On Canvas", Role::CHECK_BOX);
+    let line = panel.rect(&results);
+    let (above, below) = (caption.top() - size.bottom(), line.top() - canvas.bottom());
+    assert!(above >= stack - 0.5, "On Artboards is {above} below Size, under the stack gap {stack}");
+    assert!(below >= stack - 0.5, "Results is {below} below the last option, under the stack gap {stack}");
 }
 
 /// The options' Results count is found once per document revision, options and selected
@@ -1056,6 +1232,44 @@ fn quick_actions_follow_the_selection() {
     }
 }
 
+/// The panel lists the Quick Actions once per change of what they depend on, not in every frame. It runs in a process
+/// of its own ([`crate::testing::in_own_process`]): what they depend on holds the menus' key, with the installed
+/// plug-ins' revision and the fonts' generation, which are the whole process's.
+#[test]
+fn quick_actions_are_listed_again_only_after_a_change() {
+    if !crate::testing::in_own_process("panels::properties::tests::quick_actions_are_listed_again_only_after_a_change") {
+        return;
+    }
+    let mut app = new_app();
+    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends: wait for it.
+    vectorcraft_text::FontDb::global().family_list();
+    rect(&mut app, 10.0, 10.0, 40.0, 40.0);
+    rect(&mut app, 80.0, 10.0, 40.0, 40.0);
+    let ctx = crate::testing::ui_context();
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0)));
+    let mut time = 0.0;
+    let mut frame = |app: &mut VectorcraftApp| {
+        time += 0.05;
+        crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), screen_rect, ..Default::default() });
+    };
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    let lists = || QUICK_ACTION_LISTS.with(|n| n.get());
+    let shown = |app: &VectorcraftApp| app.ui.properties_panel.quick_actions.as_ref().map(|(_, a)| a.iter().map(|a| a.command).collect::<Vec<_>>());
+    assert!(shown(&app).is_some_and(|a| !a.contains(&"object.group")), "one object selected: no Group");
+    let before = lists();
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(lists() - before, 0, "frames with nothing changed list no Quick Actions");
+    app.run("select.all", json!({})).unwrap();
+    let before = lists();
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(lists() - before, 1, "a new selection lists them once");
+    assert!(shown(&app).is_some_and(|a| a.contains(&"object.group")), "two objects selected: Group");
+}
+
 /// A brushed stroke with a variable width: the Width Profile list lists only Uniform, which removes
 /// the profile.
 #[test]
@@ -1477,6 +1691,19 @@ fn a_symbol_instance_turns_about_its_registration_point() {
     let bx = app.selection_box().unwrap();
     assert!((bx.angle - 45.0).abs() < 1e-6, "turned to {}", bx.angle);
     assert!(near(bx.reference_point(8), vectorcraft_geom::Point::new(200.0, 160.0)), "the registration point moved to {:?}", bx.reference_point(8));
+}
+
+/// With nothing selected the panel's heading is No Selection and "Document" appears once, as the
+/// Document section's title, not also as the heading above it.
+#[test]
+fn nothing_selected_shows_document_once() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    assert!(panel.shows("No Selection"));
+    let documents = panel.texts().iter().filter(|(text, _)| text == "Document").count();
+    assert_eq!(documents, 1, "\"Document\" is shown once");
 }
 
 /// Ruler guides selected on their own (a click on one) show a Guides heading and a Transform

@@ -253,6 +253,24 @@ fn transform_each_with_copy_of_50000_objects_takes_few_tree_walks() {
     undo_gives_back(&mut s, &before);
 }
 
+/// A move of 10,000 selected objects walks the tree once for the paint order and the top-level
+/// objects, once for Transform Patterns and the edit, and once for the selection's check after the
+/// edit. It reads each object's compound path at the object's place, so the only lookups by id are
+/// the range check's, one per object.
+#[test]
+fn moving_10000_selected_objects_walks_the_tree_three_times() {
+    let n = 10_000;
+    let mut s = session(n, square);
+    let ids = layer(&s, 0);
+    let (walks, lookups) = (vectorcraft_doc::tree_walks(), vectorcraft_doc::path_lookups());
+    s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+    let (walks, lookups) = (vectorcraft_doc::tree_walks() - walks, vectorcraft_doc::path_lookups() - lookups);
+    assert_eq!(walks, 3, "walked the tree {walks} times");
+    assert!(lookups <= n as u64, "{lookups} lookups by id for {n} objects");
+    assert_eq!(bounds(&s, ids[n - 1]), square_at(n - 1) + vectorcraft_geom::Vec2::new(3.0, 0.0));
+    assert!(selected(&s, &ids));
+}
+
 #[test]
 fn offset_path_of_50000_objects_takes_few_tree_walks() {
     let s = session(50_000, square);
@@ -417,7 +435,7 @@ fn alt_drag_of_30000_objects_takes_few_tree_walks() {
     assert_eq!(s.doc().unwrap().history.undo.last().map(|e| e.label.as_str()), Some("Copy"));
     // The squares stay; their copies move together.
     let moved = bounds(&s, copies[0]).origin() - square_at(0).origin();
-    assert!(moved.x > 0.0, "{moved:?}");
+    assert!((moved.x - 80.0).abs() < 1e-6 && moved.y.abs() < 1e-6, "the copies move by the drag: {moved:?}");
     for (k, (id, copy)) in ids.iter().zip(&copies).enumerate() {
         assert_eq!(bounds(&s, *id), square_at(k));
         assert_eq!(bounds(&s, *copy), square_at(k) + moved);
@@ -747,4 +765,69 @@ fn deselecting_objects_one_at_a_time_looks_up_only_the_removed_objects() {
     let (more_walks, more_lookups) = remove_one_at_a_time(2_000);
     assert!(walks.max(more_walks) <= MOST_TREE_WALKS, "walked the tree {walks} and {more_walks} times");
     assert!(more_lookups <= lookups * 5 / 2, "{lookups} lookups for 1,000 objects, {more_lookups} for 2,000");
+}
+
+/// Taking a group of 10,000 squares out of a selection that keeps two squares reads the two
+/// squares' paints again instead of taking the group's 10,000 out of them.
+#[test]
+fn deselecting_a_large_group_reads_the_objects_left() {
+    let mut s = session(3, |d, k| match k {
+        0 => Node::group(d.alloc_id(), (0..10_000).map(|i| Arc::new(square(d, i + 2))).collect()),
+        _ => square(d, k - 1),
+    });
+    let ids = layer(&s, 0);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("select.add", &json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    assert!(selected(&s, &ids));
+    let read = || crate::cmd::PAINTS_READ.with(std::cell::Cell::get);
+    let before = read();
+    s.execute("select.toggle", &json!({"id": ids[0].0})).unwrap();
+    assert!(selected(&s, &ids[1..]));
+    let fills = read() - before;
+    assert!(fills <= 100, "read or took out {fills} fills");
+}
+
+/// Taking a group of one square out of a selection that keeps a group of 10,000 squares takes the
+/// one square out of the paints instead of reading the 10,000 again.
+#[test]
+fn deselecting_a_small_group_beside_a_large_one_takes_out_only_its_objects() {
+    let mut s = session(2, |d, k| match k {
+        0 => Node::group(d.alloc_id(), vec![Arc::new(square(d, 0))]),
+        _ => Node::group(d.alloc_id(), (0..10_000).map(|i| Arc::new(square(d, i + 1))).collect()),
+    });
+    let ids = layer(&s, 0);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("select.add", &json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    assert!(selected(&s, &ids));
+    let read = || crate::cmd::PAINTS_READ.with(std::cell::Cell::get);
+    let before = read();
+    s.execute("select.toggle", &json!({"id": ids[0].0})).unwrap();
+    assert!(selected(&s, &ids[1..]));
+    let fills = read() - before;
+    assert!(fills <= 100, "read or took out {fills} fills");
+}
+
+/// Taking a type object of 10,000 runs out of a selection that keeps two squares reads the two
+/// squares' stroke weights again instead of taking the 10,000 run weights out of them.
+#[test]
+fn deselecting_type_of_many_runs_reads_the_objects_left() {
+    let mut s = session(3, |d, k| match k {
+        0 => {
+            let style = vectorcraft_doc::CharStyle::default();
+            let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(10.0, 40.0), "x", style.clone());
+            t.runs = (0..10_000).map(|_| vectorcraft_doc::TextRun::new("x", style.clone())).collect();
+            Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+        }
+        _ => square(d, k),
+    });
+    let ids = layer(&s, 0);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("select.add", &json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    assert!(selected(&s, &ids));
+    let read = || crate::cmd::WEIGHTS_READ.with(std::cell::Cell::get);
+    let before = read();
+    s.execute("select.toggle", &json!({"id": ids[0].0})).unwrap();
+    assert!(selected(&s, &ids[1..]));
+    let weights = read() - before;
+    assert!(weights <= 100, "read or took out {weights} stroke weights");
 }

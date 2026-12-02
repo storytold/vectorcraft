@@ -294,7 +294,7 @@ impl Line {
         let mut origins = |text: String| -> Vec<Point> {
             bare.text = text;
             let t = bare.probe(system_layout);
-            let lay = vectorcraft_text::layout(FontDb::global(), &t);
+            let lay = lay_out(&t);
             lay.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(|g| t.xf * (g.xf * Point::ORIGIN)).collect()
         };
         let joined = origins(ms.iter().map(|m| m.ch).collect());
@@ -534,7 +534,7 @@ impl Line {
         let mut origins = |text: String| -> Vec<Point> {
             bare.text = text;
             let t = bare.probe(system_layout);
-            let lay = vectorcraft_text::layout(FontDb::global(), &t);
+            let lay = lay_out(&t);
             lay.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(|g| t.xf * (g.xf * Point::ORIGIN)).collect()
         };
         // With no spaces.
@@ -723,7 +723,7 @@ fn round_tracking(t: f64) -> f64 {
 /// glyph (a substitution the font makes) or the same glyph elsewhere (tracking, manual spacing,
 /// more space than whole spaces make); `None` when the type draws every glyph in its place.
 fn first_mismatch(t: &TextObject, matches: &[GlyphMatch], size: f64, slack: f64) -> Option<usize> {
-    let lay = vectorcraft_text::layout(FontDb::global(), t);
+    let lay = lay_out(t);
     let mut drawn = lay.glyphs.iter().filter(|g| !g.outline.elements().is_empty());
     // With a tolerance, a near-matched glyph, or any glyph of a line whose first glyph is one,
     // may sit that much further (as a fraction of the size) from where the type draws it.
@@ -998,6 +998,20 @@ fn max_wrap_work() -> usize {
     WRAP_LIMIT.with(|c| c.get())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The glyphs [`lay_out`] laid out on this thread.
+    static GLYPHS_LAID_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Type `t` laid out, for a check of where it draws its glyphs.
+fn lay_out(t: &TextObject) -> vectorcraft_text::TextLayout {
+    let lay = vectorcraft_text::layout(FontDb::global(), t);
+    #[cfg(test)]
+    GLYPHS_LAID_OUT.with(|n| n.set(n.get().saturating_add(lay.glyphs.len())));
+    lay
+}
+
 /// Lines farther apart than this many times their size do not join into one object.
 const MAX_LEADING: f64 = 3.0;
 
@@ -1159,7 +1173,7 @@ impl Block {
         let matches: Vec<GlyphMatch> = self.lines.iter().flat_map(|l| l.matches.iter().cloned()).collect();
         // Aligned at its end or center, point type starts its first line elsewhere: the type moves
         // so its first glyph is where the first outline is.
-        let lay = vectorcraft_text::layout(FontDb::global(), &t);
+        let lay = lay_out(&t);
         if let (Some(g), Some(m)) = (lay.glyphs.iter().find(|g| !g.outline.elements().is_empty()), matches.first()) {
             let at = t.xf * (g.xf * Point::ORIGIN);
             t.xf = kurbo::Affine::translate(m.origin - at) * t.xf;
@@ -1739,6 +1753,29 @@ fn candidates(indexes: &[&RetypeIndex], path: &BezPath, part: bool, near: bool, 
     if exact.is_empty() && near { indexes.iter().flat_map(|ix| painted(ix, ix.near_matches(path, tolerance), tolerance)).collect() } else { exact }
 }
 
+/// Joins whole shape `pc`, whose matches `ms` are near ones in faces other than `l`'s alone, to line
+/// `l` by its near matches among the glyphs of `l`'s face in `indexes`: the 256 glyphs closest to a
+/// shape in proportion can all be glyphs of other faces drawn alike (a period, a dot). Those
+/// matches when the shape joins, `None` when it does not (`l` unchanged).
+fn join_in_line_face(l: &mut Line, pc: &Piece, ms: &[GlyphMatch], indexes: &[RetypeIndex], tolerance: f64) -> Option<Vec<GlyphMatch>> {
+    let face = l.face.id();
+    if ms.iter().any(|m| m.exact || m.face.id() == face) {
+        return None;
+    }
+    let fill = pc.filled.then_some(pc.nonzero);
+    let own: Vec<GlyphMatch> = indexes
+        .iter()
+        .flat_map(|ix| {
+            let found = ix.near_matches_in(&pc.path, tolerance, face);
+            match fill {
+                Some(nonzero) => found.iter().filter_map(|m| ix.painted_agrees(m, &pc.path, nonzero, tolerance)).collect(),
+                None => found,
+            }
+        })
+        .collect();
+    join(l, pc, &own).then_some(own)
+}
+
 /// The parts of the shape `path` ([`parts`]: the whole shape, or the glyphs of its contour
 /// `groups`), each with its [`candidates`] in `indexes`; empty when it matches nothing. `fill` is
 /// as [`candidates`] takes it, and `once` is set when the shape paints its overlaps once, as
@@ -1872,14 +1909,17 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
                 extra.push(f);
             }
         }
-        if !extra.is_empty() {
+        let indexes: Vec<RetypeIndex> = if extra.is_empty() {
+            vec![index]
+        } else {
             // Near matching spends an index's comparison budget, so with a tolerance the
             // candidates are indexed again for this pass.
             let first = if tolerance > 0.0 { build(cands) } else { index };
-            let others: Vec<RetypeIndex> = extra.chunks(vectorcraft_text::retype::MAX_FACES).map(|g| build(g.to_vec())).collect();
-            let all: Vec<&RetypeIndex> = std::iter::once(&first).chain(&others).collect();
-            found = match_pieces(&pieces, &groups, &all, tolerance);
-        }
+            let mut all = vec![first];
+            all.extend(extra.chunks(vectorcraft_text::retype::MAX_FACES).map(|g| build(g.to_vec())));
+            found = match_pieces(&pieces, &groups, &all.iter().collect::<Vec<_>>(), tolerance);
+            all
+        };
         // The face most shapes match, so a glyph several fonts share is set in the same font as
         // the glyphs around it. Among faces that as many shapes match, the one whose glyphs fit
         // them closest in all (the least leftover distance summed over those shapes), so every
@@ -1935,11 +1975,19 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
             for ms in parts {
                 // The part's candidates in the face most shapes fit (see `ranked`).
                 let face = ms.iter().enumerate().max_by(ranked).map(|(_, m)| m.face.id());
-                let cands: Vec<GlyphMatch> = ms.iter().filter(|m| Some(m.face.id()) == face).cloned().collect();
-                let joined = match lines.last_mut() {
+                let mut cands: Vec<GlyphMatch> = ms.iter().filter(|m| Some(m.face.id()) == face).cloned().collect();
+                let mut joined = match lines.last_mut() {
                     Some(l) if open => join(l, pc, &cands),
                     _ => false,
                 };
+                if !joined
+                    && open
+                    && parts.len() == 1
+                    && let Some(own) = lines.last_mut().and_then(|l| join_in_line_face(l, pc, ms, &indexes, tolerance))
+                {
+                    joined = true;
+                    cands = own;
+                }
                 // A part that joined a line, perhaps as a mark, that is also another character, in
                 // that face or else in the face most shapes fit of those it is a character in: the
                 // character, should a split leave the part first on a line ([`verified`]). Kept by

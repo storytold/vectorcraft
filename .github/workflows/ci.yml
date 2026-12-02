@@ -26,7 +26,7 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       # Same craft-fonts commit as release.yml.
-      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       # A cold `cache warm` leg (the nightly run, or any run after a toolchain or lockfile change)
       # took 90 minutes to reach its last three steps on 2026-11-27 and was canceled there; with
       # those steps and the save it needs about two hours.
@@ -39,18 +39,22 @@ jobs:
       dev-strip: true
       # The workspace crates also build without line tables. A panic still names its file and line.
       dev-debug: "0"
-      # Five legs instead of one: shards 1 to 4 each build and run the tests of their own crates,
-      # and shard 5 runs the other `cargo xtask ci` steps (xtask/src/shards.rs). `gate (<os>)`
-      # passes only when all five did. On pushes to main, a `cache warm` leg builds what every
-      # shard builds and saves the dependency cache.
-      test-shards: 5
+      # Six legs instead of one: shards 1 and 2 each build vectorcraft-ui-egui's tests and run
+      # half of them, shards 3 to 5 each build and run the tests of their own crates, and shard 6
+      # runs the other `cargo xtask ci` steps (xtask/src/shards.rs). `gate (<os>)` passes only
+      # when all six did. On pushes to main, a `cache warm` leg builds what every shard builds and
+      # saves the dependency cache.
+      test-shards: 6
       shard-command: cargo xtask ci shard
       warm-command: cargo xtask ci warm
+      # The warm build runs as one `cache warm <k>/6` leg per shard, in parallel (each builds what
+      # its shard builds), and `cache warm` puts their files into the one entry it saves.
+      warm-split: true
       # The dependency cache also keeps the compiled workspace crates and test executables, so a
       # pull request's shards rebuild only the crates its changes reach. Each main run's `cache
       # warm` leg saves a rolling entry of its own, every leg restores the newest one, and
-      # `cache-prune` below deletes the one it replaced. The nightly run restores nothing and
-      # builds everything from source.
+      # cache-prune.yml deletes the one it replaced after each attempt. The nightly run restores
+      # nothing and builds everything from source.
       cache-workspace-crates: true
       cold-build: ${{ github.event_name == 'schedule' }}
       packages: >-
@@ -58,45 +62,23 @@ jobs:
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev
 
-  # Keeps one rolling gate entry on main, so the repository stays within its 10 GB Actions cache
-  # budget. It runs beside the gate and prunes each time the `cache warm` leg finishes saving. A
-  # failed prune warns instead of failing the run, and cache-prune.yml prunes again after every
-  # attempt, re-runs of failed jobs included. `watch-minutes` is longer than the gate's
-  # `timeout-minutes`, so the watch outlasts a cold `cache warm` leg.
-  cache-prune:
-    name: cache prune
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 170
-    permissions:
-      actions: write
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
-        with:
-          egress-policy: audit
-      - name: Prune replaced cache entries
-        uses: storytold/craft-common-actions/actions/cache-prune@main
-        continue-on-error: true
-        with:
-          watch: true
-          watch-minutes: 160
-          saving-jobs: |
-            ^gate( / cache warm \(.*\))?$
-
   # The nightly cold run never restores the rolling crates entry, so the old entry is only overlap
   # while the cold run saves its own: two entries of about 4.6 GB, which with the others go over the
   # 10 GB cache limit and get the corpus, SonarCloud and Windows ARM64 entries evicted. This deletes
   # the old entries when the `cache warm` leg starts saving (scripts/ci-clear-rolling-cache.py).
   # When the leg fails or is canceled, before its save or during it, this job fails too, so "Re-run
-  # failed jobs" runs it again beside the re-run leg. The script's 160-minute wait starts when the leg
-  # starts, which is after `gate / select legs` and a free runner, so this job's timeout leaves
-  # 40 minutes for that.
+  # failed jobs" runs it again beside the re-run leg. The leg starts after `gate / select legs` and a
+  # free runner, and with `warm-split` after every `cache warm <k>/6` leg. The script suspends its
+  # start deadline while any split leg is queued or running, then allows 180 minutes from the last
+  # split completion for the saving leg to start. Without split legs, it allows 180 minutes from
+  # the script's start. A failed split leg fails this job too. The script then waits up to 160
+  # minutes from the saving leg's start. GitHub's 360-minute job limit can end this job before the
+  # script's deadlines expire when split builds or runner waits take too long.
   cold-cache-clear:
     name: cold cache clear
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 200
+    timeout-minutes: 360
     permissions:
       actions: write
     steps:

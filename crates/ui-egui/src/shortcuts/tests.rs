@@ -210,6 +210,18 @@ fn editing_hi() -> (VectorcraftApp, u64) {
     (app, id)
 }
 
+/// [`editing_hi`] in the window of `ctx`, which a test can reuse for a new app at each step, after the frames
+/// [`typing_ready`] runs.
+fn editing_hi_in(ctx: &egui::Context) -> (VectorcraftApp, u64) {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    key_frame(&mut app, ctx, vec![]);
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+    edit(&mut app, 2, 2);
+    idle(&mut app, ctx, 2);
+    (app, id)
+}
+
 /// Starts editing the selected type object with the Type tool and selects `start..end`.
 fn edit(app: &mut VectorcraftApp, start: u64, end: u64) {
     app.select_tool("type");
@@ -901,22 +913,33 @@ fn alt_chords_type_special_characters_while_editing_text() {
         return;
     }
     let mut wrong = vec![];
+    // A new app for each chord, all in one window.
+    let ctx = crate::testing::ui_context();
     for (key, shift, own, character) in ALT_CHARACTER_CHORDS {
         for typed in [None, Some(own), Some(own.to_uppercase().as_str())] {
-            let (mut app, id) = editing_hi();
-            let ctx = typing_ready(&mut app);
+            let (mut app, id) = editing_hi_in(&ctx);
             key_frame(&mut app, &ctx, alt_press(key, shift, typed));
             let case = format!("{key:?} shift={shift} text={typed:?}");
             let text = text_and_layers(&mut app, id).0;
             if text != format!("Hi{character}") {
                 wrong.push(format!("{case}: text = {text:?}"));
-                continue;
+            } else {
+                app.session.execute("edit.undo", &json!({})).unwrap();
+                let undone = text_and_layers(&mut app, id).0;
+                if undone != "Hi" {
+                    wrong.push(format!("{case}: after Undo = {undone:?}"));
+                }
             }
-            app.session.execute("edit.undo", &json!({})).unwrap();
-            let undone = text_and_layers(&mut app, id).0;
-            if undone != "Hi" {
-                wrong.push(format!("{case}: after Undo = {undone:?}"));
-            }
+            // The window keeps a key held from one app to the next: the release makes the next chord a new press.
+            let m = if shift { Modifiers::ALT | Modifiers::SHIFT } else { Modifiers::ALT };
+            key_frame(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: m },
+                    egui::Event::ModifiersChanged(Modifiers::NONE),
+                ],
+            );
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -1146,6 +1169,24 @@ fn selected_vertical_area_and_path_type_use_vertical_spacing_chords() {
     nudge(&mut app, DOWN, Modifiers::ALT);
     for id in [area, on_path] {
         assert_eq!(last_style(&mut app, id, "tracking"), json!(20.0));
+    }
+}
+
+/// #5258: Ctrl/Cmd+arrow nudges the selection by a tenth of the keyboard increment, and Shift+Ctrl/Cmd+arrow by one
+/// increment, one undo step each.
+#[test]
+fn command_arrows_nudge_by_a_tenth_of_the_keyboard_increment() {
+    let mut app = new_app();
+    let id = app.session.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let x0 = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap().x0;
+    let ctx = ready(&mut app);
+    let before = undo_len(&app);
+    for (m, x, n) in [(cmd(), 20.1, 1), (cmd() | Modifiers::SHIFT, 21.1, 2), (Modifiers::NONE, 22.1, 3)] {
+        key_frame(&mut app, &ctx, tap(Key::ArrowRight, m));
+        assert!((x0(&app) - x).abs() < 1e-9, "{m:?}: {}", x0(&app));
+        assert_eq!(undo_len(&app), before + n, "{m:?}");
     }
 }
 
@@ -1797,6 +1838,9 @@ fn a_heavy_filter_plugin_runs_from_its_shortcut_as_from_its_menu_item() {
     // the key is still running when Cancel stops it, however long the frames take.
     let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
     app.host = std::sync::Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs).build());
+    // The clock stands still: the run's progress window, which opens once the run is old enough
+    // and takes the keys, stays closed however slowly the frames run.
+    app.now_override = Some(0.0);
     app.session.allow_plugin_grants_from_requests();
     app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
     let (at_once, asks) = ("test.UI.heavy_filter-at-once", "test.UI.heavy_filter-asks");
@@ -1831,6 +1875,7 @@ fn a_filter_plugin_row_translates_its_path_and_not_its_name() {
         group: "Object › Plug-ins".into(),
         is_tool: false,
         shows_key: false,
+        english: None,
     };
     let path = format!("{} › {}", crate::i18n::tr(zh, "Object"), crate::i18n::tr(zh, "Plug-ins"));
     let (filter, command) = (crate::shortcut_editor::shown_name(&entry("plugin:a.b")), crate::shortcut_editor::shown_name(&entry("object.group")));

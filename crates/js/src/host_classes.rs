@@ -21,13 +21,21 @@
 //! has. Names the engine looks up itself, such as `toJSON` in `JSON.stringify`, do not go to the
 //! indexer. Assigning to such a name reads it with the indexer first, so the assignment throws what
 //! the read throws; otherwise the value is not kept. `k in object` calls the indexer with `true` as
-//! a third argument, and is true when it gives a value other than `undefined`.
+//! a third argument, and is true when it gives a value other than `undefined`. The `Array.prototype`
+//! methods that skip missing elements, such as `forEach` and `map`, read each index of such an
+//! object with that one call and take its answer as the element, so an indexer called with `true`
+//! gives the element itself, or `undefined` when there is none.
 //!
 //! `hasOwnProperty` and `propertyIsEnumerable` are true on an object of a host class for each
 //! member of its class and of the classes it descends from, apart from the members that are not
 //! available yet ([`HostMember::Unavailable`]). `for`-`in` lists the properties among those members,
 //! and not the methods. `Object.keys`, `Object.getOwnPropertyNames` and
 //! `Object.getOwnPropertyDescriptor` do not report the members.
+//!
+//! A script's `reflect` ([`crate::reflect`]) describes an object of a host class, and the class's
+//! constructor, from the members installed here and their [`HostClass::info`], so what a script is
+//! told always matches what the class has. A class that names a member twice, or describes a member
+//! it does not have, is refused.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -35,6 +43,7 @@ use std::rc::Rc;
 use crate::heap::{CONFIGURABLE, Class, ENUMERABLE, Func, Key, ObjId, Object, Prop, key};
 use crate::host::ArgRead;
 use crate::interp::{Abrupt, ErrorType, Interp, JsResult};
+use crate::symbol::PropKey;
 use crate::value::Value;
 use crate::{Data, HostError, HostFunction};
 
@@ -55,6 +64,39 @@ pub enum HostMember {
     Unavailable(HostFunction),
 }
 
+/// What a script's `reflect` tells of a member of a host class ([`HostClass::info`]). The member's
+/// name and whether it is read-only, read-write or a method come from the [`HostMember`] itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemberInfo {
+    /// The type of the member's value, or of a method's result: `boolean`, `number`, `string`, a
+    /// class name, `*` for any type, `null` or `undefined`. Empty reads as `unknown`.
+    pub data_type: String,
+    pub description: Option<String>,
+    pub help: Option<String>,
+    /// The value an omitted value means.
+    pub default: Option<Data>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    /// The value, or a method's result, is a collection.
+    pub collection: bool,
+    /// A method's arguments, in order.
+    pub arguments: Vec<ArgInfo>,
+    /// The member is installed but throws when used: `reflect` leaves it out.
+    pub unavailable: bool,
+}
+
+/// What a script's `reflect` tells of an argument of a host class's method ([`MemberInfo::arguments`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ArgInfo {
+    pub name: String,
+    /// As [`MemberInfo::data_type`].
+    pub data_type: String,
+    pub description: Option<String>,
+    pub default: Option<Data>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
 /// A class [`crate::Realm::define_host_classes`] adds.
 #[derive(Clone)]
 pub struct HostClass {
@@ -63,7 +105,13 @@ pub struct HostClass {
     /// class's prototype inherits from.
     pub parent: Option<String>,
     pub members: Vec<(String, HostMember)>,
-    /// What `object[i]` gives for an array index `i`.
+    /// What `reflect` tells of the members, each under the name of one of `members`. A member
+    /// without an entry has the type `unknown` and nothing else.
+    pub info: Vec<(String, MemberInfo)>,
+    /// What `object[i]` gives for an array index `i`. Called with `true` as a third argument, it
+    /// gives the same element, or `undefined` when there is none. The `Array.prototype` methods that
+    /// skip missing elements, such as `forEach` and `map`, make that call and use its answer as the
+    /// element; reads without the third argument, such as those of `join`, are ordinary reads.
     pub index: Option<HostFunction>,
     /// What `new Name(...)` and `Name(...)` give; without it both throw a `TypeError`.
     pub construct: Option<HostFunction>,
@@ -77,12 +125,21 @@ pub(crate) struct HostObj {
     pub(crate) handle: Rc<[f64]>,
 }
 
+/// The estimated bytes an object of a host class holds beyond [`crate::heap::OBJECT_BYTES`] for a
+/// handle of `len` numbers: the handle in its slot and the copy in the realm's index of the objects
+/// scripts hold.
+pub(crate) fn handle_bytes(len: usize) -> usize {
+    len.saturating_mul(2 * std::mem::size_of::<f64>())
+}
+
 /// A class the realm has.
 #[derive(Clone)]
 pub(crate) struct Entry {
     name: Rc<str>,
     proto: ObjId,
     ctor: ObjId,
+    /// Whether the class was registered with a `construct` function, so scripts can construct it.
+    constructible: bool,
     index: Option<HostFunction>,
     /// The class without a parent this class descends from (itself for such a class), as an index
     /// into the realm's classes.
@@ -93,6 +150,24 @@ pub(crate) struct Entry {
     own: Rc<HashSet<Key>>,
     /// The names of the members this class declares as unavailable.
     unavailable: Rc<HashSet<Key>>,
+    /// The class's own members as `reflect` lists them.
+    members: Rc<[Reflected]>,
+}
+
+/// How a script may use a member of a host class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    ReadOnly,
+    ReadWrite,
+    Method,
+}
+
+/// A member of a host class as `reflect` lists it.
+#[derive(Clone, Debug)]
+pub(crate) struct Reflected {
+    pub(crate) name: Rc<str>,
+    pub(crate) access: Access,
+    pub(crate) info: MemberInfo,
 }
 
 impl Entry {
@@ -131,6 +206,19 @@ pub fn host_ref(class: &str, handle: &[f64]) -> Data {
     Data::Object(vec![(HOST_REF_KEY.to_string(), Data::Array(list))])
 }
 
+/// The one key of the [`Data`] object that stands for a script's `File` in the arguments of a host
+/// class's member ([`file_ref_path`]). A plain object a script made that carries it is refused.
+pub const FILE_REF_KEY: &str = "\u{0}fileRef";
+
+/// The path of the `File` that `d`, an argument of a host class's member, stands for.
+pub fn file_ref_path(d: &Data) -> Option<&str> {
+    let Data::Object(items) = d else { return None };
+    match items.as_slice() {
+        [(k, Data::String(path))] if k == FILE_REF_KEY => Some(path),
+        _ => None,
+    }
+}
+
 /// The class and handle of the object `d` stands for, when it is one [`host_ref`] made.
 pub fn host_ref_parts(d: &Data) -> Option<(&str, Vec<f64>)> {
     let Data::Object(items) = d else { return None };
@@ -164,6 +252,22 @@ impl Interp {
         Ok(false)
     }
 
+    /// [`Self::is_host_member`] for a property key. A Symbol names no host member.
+    pub(crate) fn is_host_member_pk(&self, id: ObjId, k: &PropKey) -> JsResult<bool> {
+        match k {
+            PropKey::Str(name) => self.is_host_member(id, name),
+            PropKey::Sym(_) => Ok(false),
+        }
+    }
+
+    /// [`Self::has_property_indexed`] for a property key. A Symbol does not go to the indexer.
+    pub(crate) fn has_pk_indexed(&mut self, id: ObjId, k: &PropKey) -> JsResult<bool> {
+        match k {
+            PropKey::Str(name) => self.has_property_indexed(id, name),
+            PropKey::Sym(_) => self.has_pk(id, k),
+        }
+    }
+
     /// The [`Data`] for the object of a host class `id`, or `None` when it is not one.
     pub(crate) fn host_ref_of(&self, id: ObjId) -> JsResult<Option<Data>> {
         let Class::Host(h) = &self.object(id)?.class else { return Ok(None) };
@@ -172,6 +276,8 @@ impl Interp {
         Ok(Some(host_ref(&name, &h.handle)))
     }
 
+    /// The length of the class name and of the handle of the object of a host class `id`, or `None`
+    /// when it is not one.
     pub(crate) fn host_ref_size(&self, id: ObjId) -> JsResult<Option<(usize, usize)>> {
         let Class::Host(h) = &self.object(id)?.class else { return Ok(None) };
         let name = self.host_classes.get(h.class as usize).map(|e| e.name.len()).ok_or_else(|| Abrupt::Internal("host class out of range".into()))?;
@@ -202,10 +308,12 @@ impl Interp {
             }
             return Ok(Value::Object(id));
         }
-        self.reserve_heap(crate::heap::OBJECT_BYTES)?;
+        let extra = handle_bytes(handle.len());
+        self.reserve_heap(crate::heap::OBJECT_BYTES.saturating_add(extra))?;
         let mut o = Object::new(Class::Host(HostObj { class, handle: handle.into() }), Some(proto));
         o.extensible = false;
         let id = self.heap.alloc_object(o);
+        self.heap.bytes = self.heap.bytes.saturating_add(extra);
         self.host_objects.insert(made, id);
         Ok(Value::Object(id))
     }
@@ -213,6 +321,46 @@ impl Interp {
     /// Whether `id` is the constructor of a host class (its other functions are not constructors).
     pub(crate) fn is_host_constructor(&self, id: ObjId) -> bool {
         self.host_classes.iter().any(|e| e.ctor == id)
+    }
+
+    /// Whether `id` is the constructor of a host class registered with a `construct` function.
+    pub(crate) fn is_constructible_host_class(&self, id: ObjId) -> bool {
+        self.host_classes.iter().any(|e| e.ctor == id && e.constructible)
+    }
+
+    /// The name of the host class of `id`, when it is an object of a host class.
+    pub(crate) fn host_class_name(&self, id: ObjId) -> JsResult<Option<Rc<str>>> {
+        let Class::Host(h) = &self.object(id)?.class else { return Ok(None) };
+        Ok(self.host_classes.get(h.class as usize).map(|e| e.name.clone()))
+    }
+
+    /// The name and members of the host class of `id`, an object of the class or its constructor:
+    /// the members of its parents first, then its own, a member a class declares again in the place
+    /// of its parent's. Members marked [`MemberInfo::unavailable`] are left out. `None` when `id` is
+    /// neither.
+    pub(crate) fn host_class_members(&self, id: ObjId) -> JsResult<Option<(Rc<str>, Vec<Reflected>)>> {
+        let class = match &self.object(id)?.class {
+            Class::Host(h) => Some(h.class as usize),
+            _ => self.host_classes.iter().position(|e| e.ctor == id),
+        };
+        let Some(class) = class else { return Ok(None) };
+        let Some(entry) = self.host_classes.get(class) else { return Err(Abrupt::Internal("host class out of range".into())) };
+        let mut chain = vec![entry];
+        while let Some(p) = chain.last().and_then(|e| e.parent) {
+            let Some(parent) = self.host_classes.get(p as usize) else { return Err(Abrupt::Internal("host class out of range".into())) };
+            chain.push(parent);
+        }
+        let mut out: Vec<Reflected> = Vec::new();
+        for e in chain.iter().rev() {
+            for m in e.members.iter() {
+                match out.iter_mut().find(|r| r.name == m.name) {
+                    Some(slot) => *slot = m.clone(),
+                    None => out.push(m.clone()),
+                }
+            }
+        }
+        out.retain(|m| !m.info.unavailable);
+        Ok(Some((entry.name.clone(), out)))
     }
 
     /// The indexer of the host class of `id`, when it is an object of a host class that has one.
@@ -223,7 +371,8 @@ impl Interp {
 
     /// `object[k]` of an object of a host class, which its class's indexer `f` answers: `k` is an
     /// array index as a number, or a name as a string. With `probe`, for `k in object`, the indexer
-    /// gets `true` as a third argument.
+    /// gets `true` as a third argument and gives the element itself, or `undefined` when there is
+    /// none, not a marker.
     pub(crate) fn host_index(&mut self, f: &HostFunction, id: ObjId, k: Data, probe: bool) -> JsResult<Value> {
         self.use_fuel()?;
         if self.host_ref_size(id)?.is_none() {
@@ -313,26 +462,67 @@ fn install_class(i: &mut Interp, class: HostClass) -> JsResult<()> {
             None => return Err(i.throw(ErrorType::Type, &format!("the host class {p} is not defined"))),
         },
     };
+    let members = match reflected_members(&class) {
+        Ok(m) => m,
+        Err(message) => return Err(i.throw(ErrorType::Type, &message)),
+    };
     let proto = i.heap.alloc_object(Object::new(Class::Ordinary, Some(parent)));
     let mark = i.temp_roots.len();
     i.temp_roots.push(Value::Object(proto));
     let r = fill_class(i, proto, &class);
     i.temp_roots.truncate(mark);
     let ctor = r?;
-    let (unavailable, members): (Vec<_>, Vec<_>) = class.members.iter().partition(|(_, m)| matches!(m, HostMember::Unavailable(_)));
+    let (unavailable, own_members): (Vec<_>, Vec<_>) = class.members.iter().partition(|(_, m)| matches!(m, HostMember::Unavailable(_)));
     let names = |list: Vec<&(String, HostMember)>| list.into_iter().map(|(name, _)| key(name)).collect::<HashSet<Key>>();
     i.host_classes.push(Entry {
         name: class.name.as_str().into(),
         proto,
         ctor,
+        constructible: class.construct.is_some(),
         index: class.index,
         family,
         parent: parent_class,
-        own: Rc::new(names(members)),
+        own: Rc::new(names(own_members)),
         unavailable: Rc::new(names(unavailable)),
+        members,
     });
     let global = i.global;
     i.define(global, key(&class.name), Prop::Data { value: Value::Object(ctor), flags: crate::heap::HIDDEN })
+}
+
+/// The members of `class` as `reflect` lists them, each with its [`HostClass::info`] entry. → the
+/// error's message when a member is named twice, or an entry names no member or is given twice.
+fn reflected_members(class: &HostClass) -> Result<Rc<[Reflected]>, String> {
+    let mut out: Vec<Reflected> = Vec::with_capacity(class.members.len());
+    for (name, member) in &class.members {
+        if out.iter().any(|r| *r.name == **name) {
+            return Err(format!("the host class {} names the member {name} twice", class.name));
+        }
+        // The prototype's `constructor` is the class's own constructor.
+        if name == "constructor" {
+            return Err(format!("the host class {} names a member constructor, which is the name of its constructor", class.name));
+        }
+        let access = match member {
+            HostMember::Get(_) => Access::ReadOnly,
+            HostMember::Property { .. } | HostMember::Unavailable(_) => Access::ReadWrite,
+            HostMember::Method(_) => Access::Method,
+        };
+        let unavailable = matches!(member, HostMember::Unavailable(_));
+        out.push(Reflected { name: name.as_str().into(), access, info: MemberInfo { unavailable, ..MemberInfo::default() } });
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(class.info.len());
+    for (name, info) in &class.info {
+        if seen.contains(&name.as_str()) {
+            return Err(format!("the host class {} describes the member {name} twice", class.name));
+        }
+        seen.push(name);
+        let Some(slot) = out.iter_mut().find(|r| *r.name == **name) else {
+            return Err(format!("the host class {} describes {name}, which is not one of its members", class.name));
+        };
+        let unavailable = slot.info.unavailable || info.unavailable;
+        slot.info = MemberInfo { unavailable, ..info.clone() };
+    }
+    Ok(out.into())
 }
 
 /// Puts the members of `class` on `proto` and makes its constructor. → the constructor.

@@ -76,6 +76,44 @@ pub(crate) const REFLECT: &str = "reflect";
 // The roots of the document model: https://ai-scripting.docsforadobe.dev/jsobjref/Application/
 pub(crate) const DOM_ROOTS: [&str; 4] = ["app", "activeDocument", "documents", "selection"];
 
+// Document methods that write the file they are given: https://ai-scripting.docsforadobe.dev/jsobjref/Document/
+pub(crate) const DOM_FILE_WRITES: &[&str] = &["exportFile", "exportVariables", "saveAs"];
+// Application methods that read the file they are given: https://ai-scripting.docsforadobe.dev/jsobjref/Application/
+pub(crate) const DOM_FILE_READS: &[&str] = &["open"];
+
+// The document method that writes the file its options' `jobOptions.file` names, on the same page.
+// It counts only when a member chain that ends with one of `DOM_DOCUMENTS` calls it.
+pub(crate) const DOM_PRINT: &str = "print";
+
+// The member chains that give a document, whole and as the chains are written (`[]` for an index,
+// `()` for a call): https://ai-scripting.docsforadobe.dev/jsobjref/Application/ (`activeDocument`,
+// `documents`, `open`) and https://ai-scripting.docsforadobe.dev/jsobjref/Documents/ (`add`, `addDocument`,
+// `addDocumentNoUI`, `getByName`). `index` is not on that page; it comes from VectorCraft's own binding of
+// the collection (`crates/engine/src/script/dom.rs`), which returns the document at a position or with a name.
+pub(crate) const DOM_DOCUMENTS: &[&str] = &[
+    "activeDocument",
+    "app.activeDocument",
+    "documents[]",
+    "app.documents[]",
+    "documents.add()",
+    "app.documents.add()",
+    "documents.addDocument()",
+    "app.documents.addDocument()",
+    "documents.addDocumentNoUI()",
+    "app.documents.addDocumentNoUI()",
+    "documents.getByName()",
+    "app.documents.getByName()",
+    "documents.index()",
+    "app.documents.index()",
+    "app.open()",
+];
+
+// The save option of `Document.close` that saves the document to its own file:
+// https://ai-scripting.docsforadobe.dev/jsobjref/Document/ and
+// https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/ (SaveOptions).
+pub(crate) const SAVE_CHANGES: &str = "SAVECHANGES";
+pub(crate) const SAVE_OPTIONS: &str = "SaveOptions";
+
 // Application methods that page doesn't list, named in public forum posts:
 // https://community.adobe.com/t5/illustrator-discussions/changes-in-cs6/td-p/4173362 (executeMenuCommand,
 // doScript, loadAction, unloadAction) and
@@ -89,8 +127,9 @@ pub(crate) const APP_METHODS: &[&str] = &["executeMenuCommand", "doScript", "loa
 /// Text an action set written out at run time holds.
 pub(crate) const ACTION_TEXT: &str = "/actionCount";
 
-/// Constructors of the language (ECMA-262 3rd edition, section 15) and of E4X (ECMA-357 2nd edition,
-/// section 13), and the platform's own: `new` of these is no document-model type.
+/// Constructors of the language (ECMA-262 3rd edition, section 15, and the collections and binary
+/// data of the 6th edition, sections 22.2 to 24.2) and of E4X (ECMA-357 2nd edition, section 13), and
+/// the platform's own: `new` of these is no document-model type.
 pub(crate) const CONSTRUCTORS: &[&str] = &[
     "Object",
     "Function",
@@ -107,6 +146,21 @@ pub(crate) const CONSTRUCTORS: &[&str] = &[
     "SyntaxError",
     "TypeError",
     "URIError",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "ArrayBuffer",
+    "DataView",
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float32Array",
+    "Float64Array",
     "Namespace",
     "QName",
     "XML",
@@ -178,12 +232,12 @@ features! {
     Notify "notify" Language,
     OperatorOverloading "operatorOverloading" HostOnly,
     Preferences "preferences" Language,
-    Reflection "reflection" HostOnly,
+    Reflection "reflection" Language,
     ScriptuiDialog "scriptui.dialog" Dialogs,
     ScriptuiDrawing "scriptui.drawing" Dialogs,
     ScriptuiPalette "scriptui.palette" HostOnly,
     ScriptuiWindow "scriptui.window" Dialogs,
-    SelectTool "selectTool" HostOnly,
+    SelectTool "selectTool" Dom,
     Socket "socket" HostOnly,
     UnitValue "unitValue" Language,
     Xml "xml" Language,

@@ -253,6 +253,8 @@ pub struct ToolContext<'a> {
     pub raster_sample: u32,
     /// General → Use Preview Bounds: the bounding box measures visual bounds (strokes included).
     pub preview_bounds: bool,
+    /// General → Scale Strokes & Effects: a scale scales the strokes and effects with the art.
+    pub scale_strokes: bool,
     /// Type › Measure Type by Glyph Bounds: the bounding box measures each point type object
     /// selected as an object (not inside a selected group) by the ink of its glyphs
     /// ([`vectorcraft_effects::preview::Measure`]).
@@ -407,11 +409,12 @@ impl ToolContext<'_> {
     pub fn star_radii_label(&self, outer: f64, inner: f64) -> String {
         format!("R1: {}\nR2: {}", self.len(outer), self.len(inner))
     }
-    /// The move an arrow key nudges by: General › Keyboard Increment (ten times with Shift),
-    /// along General › Constrain Angle's axes; `None` for other keys.
+    /// The move an arrow key nudges by: General › Keyboard Increment, ten times with Shift and a
+    /// tenth with Ctrl/Cmd ([`nudge_step`]), along General › Constrain Angle's axes; `None` for
+    /// other keys.
     pub fn arrow_nudge(&self, key: crate::ToolKey, mods: crate::Mods) -> Option<Vec2> {
         use crate::ToolKey;
-        let step = self.keyboard_increment * if mods.shift { 10.0 } else { 1.0 };
+        let step = nudge_step(self.keyboard_increment, mods.shift, mods.cmd);
         let d = match key {
             ToolKey::Left => Point::new(-step, 0.0),
             ToolKey::Right => Point::new(step, 0.0),
@@ -467,16 +470,32 @@ impl ToolContext<'_> {
             clip_outlines: false,
             area_type_interior: false,
             ignore_layer_preview: false,
+            unfilled_interiors: false,
         }
     }
 
     /// [`Self::hit_options`] for the selection tools (Selection, Direct Selection, Group
-    /// Selection): a clipping path is also hit on its outline ([`HitOptions::clip_outlines`]).
+    /// Selection): a clipping path is also hit on its outline ([`HitOptions::clip_outlines`]), and
+    /// where nothing else is hit, an unfilled closed path is hit inside unless Object Selection by
+    /// Path Only is on ([`HitOptions::unfilled_interiors`]).
     /// Only for what a press or a hover selects: a double-click, loaded text or a guide's release
     /// acts on what is drawn and takes [`Self::hit_options`].
     ///
     /// [`HitOptions::clip_outlines`]: vectorcraft_doc::hit::HitOptions::clip_outlines
+    /// [`HitOptions::unfilled_interiors`]: vectorcraft_doc::hit::HitOptions::unfilled_interiors
     pub fn selection_hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
-        vectorcraft_doc::hit::HitOptions { clip_outlines: true, ..self.hit_options() }
+        vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors: true, ..self.hit_options() }
+    }
+}
+
+/// The arrow keys' step: the keyboard increment, ×10 with Shift (`big`) and ÷10 with Ctrl/Cmd
+/// (`fine`), so Shift+Ctrl+arrow moves by one increment. Divided, not multiplied by 0.1, so a tenth
+/// of a 1 pt increment is the nearest `f64` to 0.1.
+pub fn nudge_step(increment: f64, big: bool, fine: bool) -> f64 {
+    match (big, fine) {
+        (true, true) => increment,
+        (true, false) => increment * 10.0,
+        (false, true) => increment / 10.0,
+        (false, false) => increment,
     }
 }

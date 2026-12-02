@@ -94,10 +94,10 @@ fn dropped_below(app: &mut VectorcraftApp, drag: PanelDrag, mods: Mods) {
     dnd::on_dropped(app, &shown, &at, &drag, mods);
 }
 
-/// The drag the row `name` starts, carrying rows `names`.
+/// The drag the row `name` starts in the active document, carrying rows `names`.
 fn rows_drag(app: &VectorcraftApp, name: &str, names: &[&str]) -> PanelDrag {
-    let document = app.session.active().unwrap().uid;
-    dnd::drag_of(&doc(app), document, &key_of(app, name), names.iter().map(|n| n.to_string()).collect())
+    let start = dnd::DragStart::of(app.session.active().expect("a document"));
+    dnd::drag_of(&start, &key_of(app, name), names.iter().map(|n| n.to_string()).collect())
 }
 
 #[test]
@@ -157,6 +157,53 @@ fn a_swatch_row_drag_reorders_only_its_source_document() {
     assert_eq!(names_of(&panel.app(), None), before_source);
 }
 
+/// Swatch rows held across File › Revert move nothing in the restored swatches, and drop nothing on New Swatch or
+/// Delete Swatch; the same drag started after the revert still moves them.
+#[test]
+fn a_swatch_row_drag_held_across_file_revert_moves_nothing() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag;
+
+    let mut app = app();
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    let folder = vectorcraft_testkit::TempDir::new("swatch-rows-revert");
+    let path = folder.join("drawing.vectorcraft");
+    app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    app.run("shape.ellipse", json!({"x": 20, "y": 20, "width": 20, "height": 20})).unwrap();
+    let stale = rows_drag(&app, "Red", &["Red"]);
+    let before = names_of(&app, None);
+
+    let mut panel = Panel::new(app, show);
+    let drag_red = |panel: &mut Panel| {
+        let red = "Red, #ed1c24";
+        let from = panel.rect(red).center();
+        let to = panel.rect("Green, #39b54a").center();
+        panel.drag_hold_role(red, Role::LIST_ITEM, to - from);
+    };
+    drag_red(&mut panel);
+    assert!(drag::mark(panel.ctx()).is_some(), "the list takes rows of the current contents");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.frame();
+    assert!(drag::mark(panel.ctx()).is_none(), "the list refuses rows of the contents File › Revert replaced");
+    panel.release();
+    assert_eq!(names_of(&panel.app(), None), before, "the stale rows move nothing");
+
+    let restored = doc(&panel.app());
+    let undo = undo_steps(&panel.app());
+    for target in [dnd::FooterTarget::New, dnd::FooterTarget::Delete] {
+        dnd::on_footer_drop(&mut panel.app(), target, &stale);
+        assert_eq!(doc(&panel.app()), restored);
+        assert_eq!(undo_steps(&panel.app()), undo);
+        assert!(!dialog_open(&panel.app(), crate::dialogs::confirm::KIND));
+    }
+
+    drag_red(&mut panel);
+    panel.release();
+    assert_ne!(names_of(&panel.app(), None), before, "a drag started after the revert still moves the rows");
+}
+
 #[test]
 fn a_foreign_swatch_row_payload_cannot_move_or_replace_local_swatches() {
     let mut app = app();
@@ -168,6 +215,77 @@ fn a_foreign_swatch_row_payload_cannot_move_or_replace_local_swatches() {
     dropped_below(&mut app, drag.clone(), none());
     dropped(&mut app, drag, "Green", alt());
     assert_eq!(doc(&app).swatches, before.swatches);
+}
+
+#[test]
+fn the_footer_menu_buttons_report_that_they_open_a_menu() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::PopupKind;
+
+    let panel = Panel::new(app(), show);
+    for name in [SwatchLibraries::MENU, "Show Swatch Kinds"] {
+        assert_eq!(panel.popup_kind(name), Some(PopupKind::Menu), "{name}");
+    }
+    for name in ["Delete Swatch", "New Swatch", "New Color Group"] {
+        assert_eq!(panel.popup_kind(name), None, "{name}");
+    }
+}
+
+/// Every footer action is announced as a button named by its label. Swatch Libraries and Show Swatch Kinds also
+/// announce a pressed state that follows the panel: Show Swatch Kinds is pressed while a kind other than All shows, and
+/// Swatch Libraries while a swatch library panel is open. The other actions announce no pressed state.
+#[test]
+fn the_footer_buttons_are_buttons_and_only_the_stateful_ones_announce_pressed() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let mut panel = Panel::new(app(), show);
+    for name in [SwatchLibraries::MENU, "Show Swatch Kinds", "Swatch Options", "Delete Swatch", "New Swatch", "New Color Group"] {
+        assert!(panel.shows_role(name, Role::BUTTON), "{name} is a button");
+    }
+    for name in ["Swatch Options", "Delete Swatch", "New Swatch", "New Color Group"] {
+        assert_eq!(panel.toggled(name), None, "{name} announces no pressed state");
+    }
+    assert_eq!(panel.toggled("Show Swatch Kinds"), Some(Mixed::Same(false)), "every kind shows");
+    assert_eq!(panel.toggled(SwatchLibraries::MENU), Some(Mixed::Same(false)), "no library is open");
+
+    // Space on the focused footer button opens its menu; the footer sits below the harness's room.
+    let pick = |panel: &mut Panel, kind: &str| {
+        panel.focus("Show Swatch Kinds");
+        panel.key(Key::Space, Modifiers::NONE);
+        panel.frame();
+        panel.click_role(kind, Role::MENU_ITEM_RADIO);
+        panel.frame();
+    };
+    pick(&mut panel, "Show Color Swatches");
+    assert_eq!(panel.app().ui.swatches_panel.kind, Kind::Color);
+    assert_eq!(panel.toggled("Show Swatch Kinds"), Some(Mixed::Same(true)), "a kind filter is on");
+    pick(&mut panel, "Show All Swatches");
+    assert_eq!(panel.app().ui.swatches_panel.kind, Kind::All);
+    assert_eq!(panel.toggled("Show Swatch Kinds"), Some(Mixed::Same(false)), "the filter is off again");
+
+    let id = library_panel::tests::menu_library_ids::<SwatchLibraries>(&panel.app()).into_iter().next().expect("a swatch library");
+    panel.app().run("window.swatchLibrary", json!({"library": id})).unwrap();
+    panel.frame();
+    assert_eq!(panel.toggled(SwatchLibraries::MENU), Some(Mixed::Same(true)), "a library panel is open");
+}
+
+/// The footer reads the panel's selection while the browser holds the panel's model: with one swatch selected, Swatch
+/// Options and Delete Swatch are enabled.
+#[test]
+fn the_footer_acts_on_the_panels_selection() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    select_rows(&mut app, &["Red"]);
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    assert_eq!(selected(&panel.app()), vec!["Red".to_string()]);
+    for name in ["Swatch Options", "Delete Swatch"] {
+        assert!(panel.enabled(name), "{name}");
+    }
 }
 
 /// Art `ids` dragged off the canvas.
@@ -685,6 +803,184 @@ fn footer_drops_ignore_rows_from_another_document() {
         assert_eq!(undo_steps(&app), undo);
         assert!(!dialog_open(&app, crate::dialogs::confirm::KIND));
     }
+}
+
+/// The document and its undo step count.
+fn doc_and_steps(app: &VectorcraftApp) -> (Document, usize) {
+    (doc(app), undo_steps(app))
+}
+
+/// Delete Swatch acts only on rows the document has held unchanged since the drag started: a swatch
+/// deleted and made again under its name while it is dragged, a swatch the newest undo step made
+/// that an undo takes back before one of that name is made again, and a swatch deleted and brought
+/// back by an undo all ask nothing and are kept, also when the new swatch has the same color. A
+/// swatch dragged while an undo takes back a step that left it alone is still deleted after
+/// asking, and a drag started in another document deletes nothing.
+#[test]
+fn delete_swatch_skips_rows_replaced_during_the_drag() {
+    let mut app = app();
+    let key = crate::dialogs::confirm::KIND;
+    // Deleted and made again under its name, with the same color.
+    let drag = rows_drag(&app, "Orange", &["Orange"]);
+    let orange = doc(&app).swatch("Orange").cloned();
+    app.run("swatch.delete", json!({"names": ["Orange"]})).unwrap();
+    app.run("swatch.new", json!({"name": "Orange", "color": "#f7931e"})).unwrap();
+    let replaced = doc_and_steps(&app);
+    assert_eq!(replaced.0.swatch("Orange").cloned(), orange, "the new swatch is the same as the one deleted");
+    dnd::on_footer_drop(&mut app, dnd::FooterTarget::Delete, &drag);
+    assert!(!dialog_open(&app, key), "the new swatch of that name asks nothing");
+    assert_eq!(doc_and_steps(&app), replaced, "the new swatch of that name is kept");
+    // Made by the newest undo step, undone, and made again.
+    let glass = json!({"name": "Sea Glass", "color": "#00a99d"});
+    app.run("swatch.new", glass.clone()).unwrap();
+    let made = doc(&app).swatch("Sea Glass").cloned();
+    let drag = rows_drag(&app, "Sea Glass", &["Sea Glass"]);
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert!(doc(&app).swatch("Sea Glass").is_none(), "the undo takes Sea Glass away");
+    app.session.execute("swatch.new", &glass).unwrap();
+    let replaced = doc_and_steps(&app);
+    assert_eq!(replaced.0.swatch("Sea Glass").cloned(), made, "the new swatch is the same as the one undone");
+    dnd::on_footer_drop(&mut app, dnd::FooterTarget::Delete, &drag);
+    assert!(!dialog_open(&app, key), "the new swatch made after the undo asks nothing");
+    assert_eq!(doc_and_steps(&app), replaced, "the new swatch made after the undo is kept");
+    // Deleted and brought back by an undo.
+    let drag = rows_drag(&app, "Orange", &["Orange"]);
+    app.session.execute("swatch.delete", &json!({"names": ["Orange"]})).unwrap();
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(doc_and_steps(&app), replaced, "the undo brings Orange back");
+    dnd::on_footer_drop(&mut app, dnd::FooterTarget::Delete, &drag);
+    assert!(!dialog_open(&app, key), "a swatch brought back by an undo asks nothing");
+    // An undo of a step that left the swatch alone.
+    app.run("shape.rectangle", json!({"x": 60, "y": 0, "width": 20, "height": 20})).unwrap();
+    let drag = rows_drag(&app, "Orange", &["Orange"]);
+    app.run("edit.undo", json!({})).unwrap();
+    dnd::on_footer_drop(&mut app, dnd::FooterTarget::Delete, &drag);
+    assert!(dialog_open(&app, key), "a swatch an undo left alone is deleted after asking");
+    cancel(&mut app, key);
+    // Dragged from this document, dropped while another document with the same swatches is active.
+    let drag = rows_drag(&app, "Orange", &["Orange"]);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let other = doc_and_steps(&app);
+    assert!(other.0.swatch("Orange").is_some(), "the other document has Orange");
+    dnd::on_footer_drop(&mut app, dnd::FooterTarget::Delete, &drag);
+    assert!(!dialog_open(&app, key), "the other document asks nothing");
+    assert_eq!(doc_and_steps(&app), other, "the other document keeps Orange");
+}
+
+/// New Swatch duplicates only rows the document has held unchanged since the drag started: a
+/// swatch deleted and made again under its name while it is dragged, a swatch the newest undo step
+/// made that an undo takes back before one of that name is made again, and a swatch deleted and
+/// brought back by an undo between two passes of the panel are not duplicated. A swatch that stays
+/// unchanged is.
+#[test]
+fn new_swatch_skips_rows_replaced_during_the_drag() {
+    let mut app = app();
+    // Deleted and made again under its name, with the same color.
+    let drag = rows_drag(&app, "Orange", &["Orange"]);
+    app.run("swatch.delete", json!({"names": ["Orange"]})).unwrap();
+    app.run("swatch.new", json!({"name": "Orange", "color": "#f7931e"})).unwrap();
+    let replaced = doc_and_steps(&app);
+    dnd::on_footer_drop(&mut app, dnd::FooterTarget::New, &drag);
+    assert!(open_dialogs(&app).is_empty(), "the new swatch of that name opens no dialog");
+    assert_eq!(doc_and_steps(&app), replaced, "the new swatch of that name is not duplicated");
+    // Made by the newest undo step (a batch), undone, and made again.
+    let glass = json!({"name": "Sea Glass", "color": "#00a99d"});
+    let steps = json!([{"command": "swatch.new", "params": glass}, {"command": "swatch.move", "params": {"name": "Sea Glass", "to": 2}}]);
+    app.run("command.batch", json!({"label": "New Swatch", "commands": steps})).unwrap();
+    let drag = rows_drag(&app, "Sea Glass", &["Sea Glass"]);
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("swatch.new", &glass).unwrap();
+    let replaced = doc_and_steps(&app);
+    dnd::on_footer_drop(&mut app, dnd::FooterTarget::New, &drag);
+    assert_eq!(doc_and_steps(&app), replaced, "the new swatch made after the undo is not duplicated");
+    // Deleted and brought back by an undo, then an edit that clears the redo steps, each seen by a
+    // pass of the panel.
+    let drag = rows_drag(&app, "Orange", &["Orange"]);
+    let PanelDrag::Paint { rows: Some(rows), .. } = &drag else { panic!("a rows drag") };
+    for (id, params) in [
+        ("swatch.delete", json!({"names": ["Orange"]})),
+        ("edit.undo", json!({})),
+        ("shape.rectangle", json!({"x": 60, "y": 0, "width": 20, "height": 20})),
+    ] {
+        app.run(id, params).unwrap();
+        dnd::follow(&mut app, rows);
+    }
+    let restored = doc_and_steps(&app);
+    assert!(restored.0.swatch("Orange").is_some(), "the undo brings Orange back");
+    dnd::on_footer_drop(&mut app, dnd::FooterTarget::New, &drag);
+    assert_eq!(doc_and_steps(&app), restored, "a swatch brought back by an undo is not duplicated");
+    // A swatch that stays unchanged is duplicated.
+    let drag = rows_drag(&app, "Orange", &["Orange"]);
+    app.run("shape.rectangle", json!({"x": 90, "y": 0, "width": 20, "height": 20})).unwrap();
+    let undo = undo_steps(&app);
+    dnd::on_footer_drop(&mut app, dnd::FooterTarget::New, &drag);
+    assert!(doc(&app).swatch("Orange copy").is_some(), "an unchanged swatch is duplicated");
+    assert_eq!(undo_steps(&app), undo + 1);
+}
+
+/// A drag started before File › Revert replaced the document duplicates and deletes nothing, also
+/// when the reverted document holds the same swatches.
+#[test]
+fn rows_dragged_before_a_revert_are_left_alone() {
+    let mut app = app();
+    let key = crate::dialogs::confirm::KIND;
+    let drag = rows_drag(&app, "Orange", &["Orange"]);
+    let at = app.session.active_index().expect("a document");
+    let copy = doc(&app);
+    assert!(app.session.replace_document(at, copy));
+    let reverted = doc_and_steps(&app);
+    assert!(reverted.0.swatch("Orange").is_some(), "the reverted document has Orange");
+    dnd::on_footer_drop(&mut app, dnd::FooterTarget::New, &drag);
+    assert_eq!(doc_and_steps(&app), reverted, "the reverted document's Orange is not duplicated");
+    dnd::on_footer_drop(&mut app, dnd::FooterTarget::Delete, &drag);
+    assert!(!dialog_open(&app, key), "the reverted document asks nothing");
+    assert_eq!(doc_and_steps(&app), reverted, "the reverted document keeps Orange");
+}
+
+/// The rows of a drag running in the drag session are checked after every command the app runs:
+/// a swatch deleted and brought back by an undo, then an edit that clears the redo steps, all with
+/// no pass of the panel in between, is neither duplicated by New Swatch nor deleted by Delete
+/// Swatch.
+#[test]
+fn rows_dragged_in_the_session_are_checked_after_every_command() {
+    use craft::behavior::keyed;
+    use craft::ui::contract::ShowCollection as _;
+    use craft::ui::list::{List, ListRow};
+    use craft::ui::testing::Fixture;
+
+    let mut app = app();
+    let payload = rows_drag(&app, "Orange", &["Orange"]);
+    // A list row that starts the drag through the drag session, as a row of the panel does.
+    let mut fixture = Fixture::new(move |ui| {
+        let payload = payload.clone();
+        let _ = List::<u32>::new("Drag source").drag_payload(move |_: &ListDrag<u32>| Some(payload.clone())).show_items(
+            ui,
+            &keyed(&[0u32], |key: &u32| *key),
+            &mut |_, _| ListRow::new("Dragged"),
+        );
+    });
+    fixture.room(vec2(240.0, 120.0));
+    fixture.settle();
+    app.ui_ctx = Some(fixture.ctx().clone());
+    let from = fixture.by_label("Dragged").expect("the drag source").center();
+    let key = crate::dialogs::confirm::KIND;
+    fixture.drag_at_pausing(from, vec2(0.0, 60.0), |f| {
+        let drag = craft::ui::runtime::drag::active::<PanelDrag>(f.ctx()).expect("the rows drag");
+        for (id, params) in [
+            ("swatch.delete", json!({"names": ["Orange"]})),
+            ("edit.undo", json!({})),
+            ("shape.rectangle", json!({"x": 60, "y": 0, "width": 20, "height": 20})),
+        ] {
+            app.run(id, params).unwrap();
+        }
+        let restored = doc_and_steps(&app);
+        assert!(restored.0.swatch("Orange").is_some(), "the undo brings Orange back");
+        dnd::on_footer_drop(&mut app, dnd::FooterTarget::New, &drag);
+        assert_eq!(doc_and_steps(&app), restored, "a swatch brought back by an undo is not duplicated");
+        dnd::on_footer_drop(&mut app, dnd::FooterTarget::Delete, &drag);
+        assert!(!dialog_open(&app, key), "a swatch brought back by an undo asks nothing");
+        assert_eq!(doc_and_steps(&app), restored, "a swatch brought back by an undo is kept");
+    });
 }
 
 /// A selected swatch dragged onto New Swatch or Delete Swatch carries the selected swatches that
@@ -1334,4 +1630,69 @@ fn show_recent_colors_keeps_collecting_and_reads_as_on_unless_false() {
         serde_json::from_value::<crate::UiState>(prefs).unwrap().swatches_show_recent_colors
     };
     assert_eq!((saved(json!(false)), saved(json!(true)), saved(json!("no"))), (false, true, true));
+}
+
+/// The footer's Swatch Libraries menu is as wide as the same rows in a swatch library panel's menu: the menu fits its
+/// rows.
+#[test]
+fn the_swatch_libraries_menu_fits_its_rows_like_a_library_panels_menu() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    fn library(app: &mut VectorcraftApp, ui: &mut Ui) {
+        let panel = library_panel::last_open(&app.ui).expect("a library panel is open").panel();
+        library_panel::show(app, ui, &panel);
+    }
+    let with_library = || {
+        let mut app = app();
+        let id = library_panel::tests::menu_library_ids::<SwatchLibraries>(&app).into_iter().next().expect("a swatch library");
+        app.run("window.swatchLibrary", json!({"library": id})).unwrap();
+        app
+    };
+    // Space on the focused footer button opens its menu; the Swatches panel's footer sits below the harness's room.
+    let open = |panel: &mut Panel| {
+        panel.focus("Swatch Libraries Menu");
+        panel.key(Key::Space, Modifiers::NONE);
+        panel.frame();
+    };
+    let mut footer = Panel::new(with_library(), show);
+    open(&mut footer);
+    let footer_menu = footer.rect_role("Swatch Libraries", Role::MENU);
+    let mut panel = Panel::new(with_library(), library);
+    open(&mut panel);
+    let panel_menu = panel.rect_role("Swatch Libraries Menu", Role::MENU);
+    assert_eq!(footer_menu.width(), panel_menu.width(), "footer menu {footer_menu:?}, library panel menu {panel_menu:?}");
+}
+
+/// Frames that change nothing replay the swatch rows instead of running them again; deleting a swatch and undoing it
+/// each run them, the rows show the change, and the frames after replay them again.
+#[test]
+fn idle_frames_replay_the_swatch_rows() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::testing::{MemoRun, last_frame_memo_runs};
+    let runs =
+        |panel: &Panel| last_frame_memo_runs(panel.ctx()).iter().filter(|(name, _, run)| name.contains("ListProps") && *run == MemoRun::Ran).count();
+    let idle = |panel: &mut Panel, after: &str| {
+        panel.frame();
+        panel.frame();
+        for _ in 0..5 {
+            panel.frame();
+            assert_eq!(runs(panel), 0, "an idle frame {after} replays the swatch rows");
+        }
+    };
+    let red = "Red, #ed1c24";
+    let mut panel = Panel::new(app(), show);
+    idle(&mut panel, "of a new document");
+    assert!(panel.shows(red), "the rows show Red");
+    panel.app().run("swatch.delete", json!({"names": ["Red"]})).unwrap();
+    panel.frame();
+    assert!(runs(&panel) > 0, "deleting a swatch runs the rows");
+    assert!(!panel.shows(red), "and they no longer show it");
+    idle(&mut panel, "after a delete");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.frame();
+    assert!(runs(&panel) > 0, "an undo runs the rows");
+    assert!(panel.shows(red), "and they show the swatch again");
+    idle(&mut panel, "after an undo");
 }

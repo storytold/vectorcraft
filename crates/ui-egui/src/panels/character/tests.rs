@@ -7,6 +7,18 @@ use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{CharStyle, NodeId, NodeKind};
 use vectorcraft_engine::Session;
 
+/// The different values in `items`, in the order they first appear: `[v]` when every item is `v`,
+/// and empty when there are no items.
+fn distinct<T: PartialEq>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+    let mut out = Vec::new();
+    for item in items {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
 /// `value` is `want` (the panel's fields are single precision).
 fn near(value: Option<f32>, want: f64) -> bool {
     value.is_some_and(|v| (f64::from(v) - want).abs() < 1e-6)
@@ -844,14 +856,16 @@ fn underline_command_underlines_a_mixed_selection() {
     let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AB", "size": 12})).unwrap()["id"].as_u64().unwrap();
     app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 1, "underline": true})).unwrap();
     app.run("select.set", json!({"ids": [id]})).unwrap();
+    // The underlined characters, in order.
     let underlined = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => t.runs.iter().map(|r| r.style.underline).collect::<Vec<_>>(),
+        NodeKind::Text(t) => t.runs.iter().filter(|r| r.style.underline).map(|r| r.text.as_str()).collect::<String>(),
         _ => panic!("text"),
     };
+    assert_eq!(underlined(&app), "A");
     assert_eq!(super::toggle_underline(&mut app), Ok(json!(true)));
-    assert!(underlined(&app).iter().all(|u| *u), "{:?}", underlined(&app));
+    assert_eq!(underlined(&app), "AB");
     assert_eq!(super::toggle_underline(&mut app), Ok(json!(false)));
-    assert!(underlined(&app).iter().all(|u| !*u), "{:?}", underlined(&app));
+    assert_eq!(underlined(&app), "");
 }
 
 /// At a caret in text the Type tool edits, with no characters selected, the Character
@@ -902,15 +916,15 @@ fn kashidas_menu_item_handles_default_and_mixed_ranges() {
     assert!(!state(&app, &row).1);
     fire(&mut app, &row);
     assert!(state(&app, &row).1);
-    let kashidas = |app: &VectorcraftApp| story_frame(app, id).runs.iter().map(|r| r.style.kashidas).collect::<Vec<_>>();
-    assert!(kashidas(&app).iter().all(|v| *v));
+    let kashidas = |app: &VectorcraftApp| distinct(story_frame(app, id).runs.iter().map(|r| r.style.kashidas));
+    assert_eq!(kashidas(&app), [true]);
     app.select_tool("type");
     app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
     app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
     assert!(!state(&app, &row).0, "disabled at an empty caret");
     // The result is not the point: a disabled row must leave the text as it was.
     let _ = run(&mut app, &row.id, &row.params);
-    assert!(kashidas(&app).iter().all(|v| *v), "an empty caret leaves all characters unchanged");
+    assert_eq!(kashidas(&app), [true], "an empty caret leaves all characters unchanged");
 }
 
 /// Reset Panel sets every character attribute the panel shows, except the font family, style
@@ -1112,7 +1126,7 @@ fn select_all_in_threaded_text_formats_and_copies_the_whole_story() {
     crate::panels::paragraph::run_on_paragraphs(&mut app, "text.setFormat", json!({"spaceBefore": 4})).unwrap();
     for id in [a, b] {
         let t = frame(&app, id);
-        assert!(t.runs.iter().all(|r| (r.style.size - 9.0).abs() < 1e-9), "every character of frame {id} is 9 pt");
+        assert_eq!(distinct(t.runs.iter().map(|r| r.style.size)), [9.0], "every character of frame {id} is 9 pt");
         assert!((t.para_at(0).space_before - 4.0).abs() < 1e-9, "frame {id}'s paragraphs take the space");
     }
     assert!(intercept_text_command(&mut app, "edit.copy").is_some());
@@ -1174,9 +1188,9 @@ fn story_changes_follow_the_edited_frames_thread_after_the_first_saved_frame_lea
 
     assert_eq!(text_story(&app), Some(vec![NodeId(b), NodeId(c)]));
     format(&mut app, json!({"size": 9}));
-    assert!(story_sizes(&app, a).iter().all(|s| (*s - 12.0).abs() < 1e-9), "the frame that left keeps its size");
+    assert_eq!(distinct(story_sizes(&app, a)), [12.0], "the frame that left keeps its size");
     for id in [b, c] {
-        assert!(story_sizes(&app, id).iter().all(|s| (*s - 9.0).abs() < 1e-9), "frame {id} takes the size");
+        assert_eq!(distinct(story_sizes(&app, id)), [9.0], "frame {id} takes the size");
     }
 }
 
@@ -1262,26 +1276,28 @@ fn selection_tool_changes_reach_every_frame_of_the_story() {
     style(&mut app, json!({"size": 9}));
     assert_eq!(undo_steps(&app), steps + 1, "one undo step");
     for id in frames {
-        assert!(story_sizes(&app, id).iter().all(|s| (*s - 9.0).abs() < 1e-9), "frame {id} takes the size");
+        assert_eq!(distinct(story_sizes(&app, id)), [9.0], "frame {id} takes the size");
     }
-    assert!(story_sizes(&app, other).iter().all(|s| (*s - 12.0).abs() < 1e-9), "other type keeps its size");
+    assert_eq!(distinct(story_sizes(&app, other)), [12.0], "other type keeps its size");
     app.run("edit.undo", json!({})).unwrap();
     for id in frames {
-        assert!(story_sizes(&app, id).iter().all(|s| (*s - 12.0).abs() < 1e-9), "undo gives frame {id} its size back");
+        assert_eq!(distinct(story_sizes(&app, id)), [12.0], "undo gives frame {id} its size back");
     }
 
     format(&mut app, json!({"underline": true}));
+    let underline = |app: &VectorcraftApp, id: u64| distinct(story_frame(app, id).runs.iter().map(|r| r.style.underline));
     for id in frames {
-        assert!(story_frame(&app, id).runs.iter().all(|r| r.style.underline), "frame {id} is underlined");
+        assert_eq!(underline(&app, id), [true], "frame {id} is underlined");
     }
-    assert!(story_frame(&app, other).runs.iter().all(|r| !r.style.underline));
+    assert_eq!(underline(&app, other), [false]);
 
     // Tate-chu-yoko Settings and Warichu Settings set their values through `run_format`.
     run_format(&mut app, json!({"tcyUpDown": 2})).unwrap();
+    let up_down = |app: &VectorcraftApp, id: u64| distinct(story_frame(app, id).runs.iter().map(|r| r.style.tcy_up_down));
     for id in frames {
-        assert!(story_frame(&app, id).runs.iter().all(|r| (r.style.tcy_up_down - 2.0).abs() < 1e-9), "frame {id} takes Up/Down");
+        assert_eq!(up_down(&app, id), [2.0], "frame {id} takes Up/Down");
     }
-    assert!(story_frame(&app, other).runs.iter().all(|r| r.style.tcy_up_down.abs() < 1e-9));
+    assert_eq!(up_down(&app, other), [0.0]);
 }
 
 /// The fields show a value only when every frame of the selected story has it: a hidden frame that

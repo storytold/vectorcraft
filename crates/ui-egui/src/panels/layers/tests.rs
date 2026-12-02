@@ -74,21 +74,15 @@ fn answer(app: &mut VectorcraftApp, ctx: &egui::Context, ok: bool) {
     crate::dialogs::host::pump(app, ctx);
 }
 
-/// The target-mark rule: each of the four looks (neither, targeted, an appearance, both) differs,
-/// and the dot sits clear of the inner ring, drawn in the theme's thin stroke, when both show.
+/// The four target/appearance combinations remain distinct, with the appearance diamond clear of
+/// the inner target ring in the theme's thin stroke.
 #[test]
 fn target_circle_marks_follow_targeted_and_styled() {
-    use rows::{TARGET_DOT, TARGET_DOT_IN_RING, TARGET_RING, target_marks};
+    use rows::{APPEARANCE_MARK, APPEARANCE_MARK_IN_RING, TARGET_RING, target_marks};
     assert_eq!(target_marks(false, false), (None, None));
     assert_eq!(target_marks(true, false), (Some(TARGET_RING), None));
-    assert_eq!(target_marks(false, true), (None, Some(TARGET_DOT)));
-    let (ring, dot) = target_marks(true, true);
-    assert_eq!((ring, dot), (Some(TARGET_RING), Some(TARGET_DOT_IN_RING)));
-    let thin = std::rc::Rc::new(std::cell::Cell::new(f32::INFINITY));
-    let seen = std::rc::Rc::clone(&thin);
-    let mut fixture = craft::ui::testing::Fixture::new(move |ui| seen.set(craft::ui::runtime::env::Env::of(ui).tokens.stroke.thin));
-    fixture.root(crate::app::root_env(&vectorcraft_engine::Prefs::default(), 1.0, None)).frame(vec![]);
-    assert!(TARGET_DOT_IN_RING + 0.5 < TARGET_RING - thin.get() / 2.0, "the dot covers the ring");
+    assert_eq!(target_marks(false, true), (None, Some(APPEARANCE_MARK)));
+    assert_eq!(target_marks(true, true), (Some(TARGET_RING), Some(APPEARANCE_MARK_IN_RING)));
 }
 
 /// A document with two rectangles on one layer → (app, layer, [bottom, top]).
@@ -347,7 +341,7 @@ fn rows_list_by_depth_and_ruler_guide_nodes_get_no_object_row() {
 /// guide kind's ruler, and both glyphs are in the app's icon set.
 #[test]
 fn horizontal_and_vertical_guide_rows_show_their_own_drawn_glyphs() {
-    use craft::ui::primitives::{has_icon, register_app_icons};
+    use craft::ui::primitives::has_icon;
 
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -361,7 +355,7 @@ fn horizontal_and_vertical_guide_rows_show_their_own_drawn_glyphs() {
     };
     let (across, down) = (icon_of(false), icon_of(true));
     assert_ne!(across, down, "the two kinds of guide rows look alike");
-    register_app_icons(&crate::icons::APP_ICONS);
+    crate::icons::register();
     for icon in [&across, &down] {
         assert!(has_icon(icon), "{icon:?} is in no icon set, so the row draws nothing");
     }
@@ -558,6 +552,99 @@ fn layer_row_footer_drops_after_next_document_leave_the_new_document_alone() {
     }
 }
 
+/// Whether object `id` in the active document has a basic appearance.
+fn basic(app: &VectorcraftApp, id: NodeId) -> bool {
+    app.session.active().unwrap().doc.node(id).unwrap().appearance.is_basic()
+}
+
+/// A target circle dropped on Delete Selection reduces its row's appearance to a basic appearance and keeps the row;
+/// Create New Layer refuses it. Neither button takes a paint or the selected art dragged from a panel.
+#[test]
+fn delete_selection_reduces_a_dropped_appearance_to_basic() {
+    use crate::panel_drag::PanelDrag;
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag;
+
+    let (mut app, _, [a, b]) = two_rects();
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    app.run("appearance.addFill", json!({"ids": [a.0]})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    assert!(!basic(&app, a) && basic(&app, b));
+    let rows = rows_of(&app);
+    let mut panel = Panel::new(app, drag_sources_and_layers);
+
+    for (name, role) in [("Dragged paint", Role::LIST_ITEM), ("Dragged art", Role::LIST_ITEM), ("Target A", Role::BUTTON)] {
+        for button in ["Delete Selection", "Create New Layer"] {
+            if name == "Target A" && button == "Delete Selection" {
+                continue;
+            }
+            let from = panel.rect_role(name, role).center();
+            let to = panel.rect(button).center();
+            panel.drag_hold_role(name, role, to - from);
+            assert!(drag::active::<PanelDrag>(panel.ctx()).is_some(), "{name} carries its payload");
+            assert!(drag::mark(panel.ctx()).is_none(), "{button} refuses {name}");
+            let history = undo_len(&panel.app());
+            panel.release();
+            let app = panel.app();
+            assert_eq!(undo_len(&app), history, "{name} on {button} makes no edit");
+            assert!(!basic(&app, a) && rows_of(&app) == rows, "{name} on {button} leaves the rows as they were");
+        }
+    }
+
+    let from = panel.rect_role("Target A", Role::BUTTON).center();
+    let to = panel.rect("Delete Selection").center();
+    panel.drag_hold_role("Target A", Role::BUTTON, to - from);
+    assert!(drag::mark(panel.ctx()).is_some(), "Delete Selection takes a target circle's appearance");
+    let history = undo_len(&panel.app());
+    panel.release();
+    let app = panel.app();
+    assert!(basic(&app, a) && basic(&app, b), "the dropped appearance is reduced to a basic appearance");
+    assert_eq!(undo_len(&app), history + 1);
+    assert_eq!(rows_of(&app), rows, "the row is not deleted");
+    assert!(crate::dialogs::confirm::open_question(&app).is_none());
+}
+
+/// Delete Selection refuses an appearance carried over from another document: held across Next Document and
+/// released on the trash, it leaves the object with the same ID there as it was.
+#[test]
+fn delete_selection_refuses_an_appearance_from_another_document() {
+    use crate::panel_drag::PanelDrag;
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag;
+    use egui::{Key, Modifiers};
+
+    let (app, [a, _]) = two_documents_with_a_styled();
+    let first = app.session.active().unwrap().uid;
+    let mut panel = Panel::new(app, show);
+    let from = panel.rect_role("Target A", Role::BUTTON).center();
+    let to = panel.rect("Delete Selection").center();
+    panel.drag_hold_role("Target A", Role::BUTTON, to - from);
+    assert!(drag::mark(panel.ctx()).is_some(), "Delete Selection takes an appearance from its own document");
+
+    panel.key(Key::F6, Modifiers::COMMAND);
+    let history = {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        assert_ne!(st.uid, first, "Next Document switches documents during the drag");
+        st.history.undo.len()
+    };
+    let carried = drag::active::<PanelDrag>(panel.ctx());
+    assert!(matches!(carried.as_deref(), Some(PanelDrag::Appearance { document, source, .. }) if *document == first && *source == a));
+    assert!(drag::mark(panel.ctx()).is_none(), "Delete Selection refuses an appearance from another document");
+    panel.release();
+    {
+        let app = panel.app();
+        assert!(!basic(&app, a), "the object with the same ID keeps its appearance");
+        assert_eq!(undo_len(&app), history, "the foreign drop makes no edit");
+    }
+
+    panel.drag("Target A", "Delete Selection", Modifiers::NONE);
+    assert!(basic(&panel.app(), a), "a drag within the new document still reduces the appearance");
+}
+
 /// The footer's layer count is in the accessibility tree, and it follows the document's layers.
 #[test]
 fn the_footer_counts_the_layers() {
@@ -590,7 +677,8 @@ fn a_selection_square_drop_after_next_document_leaves_the_new_artwork_in_place()
         let id = app.run("shape.rectangle", json!({"x": x, "y": 20, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap();
         let dst = app.run("layer.new", json!({"name": "Destination"})).unwrap()["id"].as_u64().unwrap();
         app.run("select.set", json!({"ids": [id]})).unwrap();
-        (app.session.active().unwrap().uid, NodeId(id), source, NodeId(dst))
+        let st = app.session.active().unwrap();
+        ((st.uid, st.reverts), NodeId(id), source, NodeId(dst))
     };
     let (first_doc, first, _, _) = setup(10);
     let (second_doc, second, source, destination) = setup(60);
@@ -603,7 +691,11 @@ fn a_selection_square_drop_after_next_document_leaves_the_new_artwork_in_place()
     panel.drag_hold_role("Select art of Source", Role::BUTTON, to - from);
     assert!(drag::mark(panel.ctx()).is_some(), "the destination accepts artwork in its own document");
     panel.key(Key::F6, Modifiers::COMMAND);
-    assert_eq!(panel.app().session.active().unwrap().uid, second_doc);
+    {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        assert_eq!((st.uid, st.reverts), second_doc);
+    }
     let carried = drag::active::<cells::ArtDrag>(panel.ctx()).expect("the shortcut leaves the drag held");
     assert_eq!((carried.document, carried.ids.as_slice()), (first_doc, &[first][..]));
     assert!(drag::mark(panel.ctx()).is_none(), "the destination rejects the foreign artwork");
@@ -613,6 +705,57 @@ fn a_selection_square_drop_after_next_document_leaves_the_new_artwork_in_place()
 
     panel.drag("Select art of Source", "Destination", Modifiers::NONE);
     assert_eq!(layer(&panel.app()), Some(destination), "a same-document selection-square drag still moves the rectangle");
+}
+
+#[test]
+fn a_selection_square_drop_after_file_revert_leaves_the_restored_artwork_in_place() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag;
+    use egui::Modifiers;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let source = app.session.active().unwrap().doc.layers[0].id;
+    name_row(&mut app, source, "Source");
+    let rect = NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 40, "height": 30})).unwrap()["id"].as_u64().unwrap());
+    let destination = NodeId(app.run("layer.new", json!({"name": "Destination"})).unwrap()["id"].as_u64().unwrap());
+    let folder = vectorcraft_testkit::TempDir::new("layers-art-drag-revert");
+    let path = folder.join("drawing.vectorcraft");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|err| err.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|err| err.to_string())));
+    app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    app.run("shape.rectangle", json!({"x": 120, "y": 30, "width": 30, "height": 30})).unwrap();
+    app.run("select.set", json!({"ids": [rect.0]})).unwrap();
+
+    let mut panel = Panel::new(app, show);
+    let from = panel.rect_role("Select art of Source", Role::BUTTON).center();
+    let to = panel.rect("Destination").center();
+    panel.drag_hold_role("Select art of Source", Role::BUTTON, to - from);
+    assert!(drag::mark(panel.ctx()).is_some(), "the destination accepts the selected artwork before the revert");
+    let opening = {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        (st.uid, st.reverts)
+    };
+
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.frame();
+    {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        assert_eq!((st.uid, st.reverts), (opening.0, opening.1 + 1));
+    }
+    assert!(drag::active::<cells::ArtDrag>(panel.ctx()).is_some(), "the revert leaves the drag held");
+    assert!(drag::mark(panel.ctx()).is_none(), "the destination rejects artwork carried from before the revert");
+    panel.release();
+    let layer = |app: &VectorcraftApp| app.session.active().unwrap().doc.layer_of(rect);
+    assert_eq!(layer(&panel.app()), Some(source), "the restored rectangle with the same ID has not moved");
+
+    panel.app().run("select.set", json!({"ids": [rect.0]})).unwrap();
+    panel.frame();
+    panel.drag("Select art of Source", "Destination", Modifiers::NONE);
+    assert_eq!(layer(&panel.app()), Some(destination), "a selection-square drag started after the revert still moves the rectangle");
 }
 
 /// The target and the selected objects, sorted.
@@ -873,4 +1016,558 @@ fn full_layers_are_the_layers_with_all_their_art_selected() {
             .collect();
         assert_eq!(rows::full_layers(&doc, &sel), want, "selection {bits:b}");
     }
+}
+
+/// A row's menu ends with a Plug-ins submenu while a plug-in lists commands in the Layers panel's
+/// context menu (`menu.context`): a submenu named after the plug-in holding those commands, each
+/// enabled while its `when` holds for the rows the menu acts on. A pick runs the command on that
+/// row's object, whatever the selection, as one undo step.
+#[test]
+fn row_menus_list_plugin_commands() {
+    use craft::keymap::CommandRef;
+    use craft::layers::ui::panel::MenuTarget;
+    use craft::ui::menu::MenuRow;
+    use vectorcraft_plugins::wat::{Given, when_given};
+    let (mut app, layer, [a, b]) = two_rects();
+    let id = "test.layers.context";
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Row Tools","api":2,"version":"1","kind":"filter","commands":[
+        {{"id":"one","label":"One","menu":{{"context":[{{"menu":"layers","when":"oneObject"}}]}}}},
+        {{"id":"canvas","label":"Canvas","menu":{{"context":[{{"menu":"canvas"}}]}}}}]}}"#
+    );
+    let triangle = r#"{"objects":[{"path":{"subpaths":[{"closed":true,"anchors":[{"p":[0,0]},{"p":[5,0]},{"p":[5,5]}]}]}}]}"#;
+    let module = wat::parse_str(when_given(&manifest, Given::Input, r#""name":"Target""#, triangle)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&module)})).unwrap();
+    app.run("layer.setProps", json!({"ids": [a.0], "name": "Target"})).unwrap();
+    app.run("select.set", json!({"ids": [b.0]})).unwrap();
+    // The Plug-ins submenu of the menu on `row`: (plug-in, [(label, command, params, enabled)]).
+    type Entries = Vec<(String, String, serde_json::Value, bool)>;
+    let plugins = |app: &VectorcraftApp, row: NodeId| -> Vec<(String, Entries)> {
+        let tree = DocLayers::new(app, app.session.active().unwrap());
+        let menu = controls::row_menu(&tree, &MenuTarget::new(Some(layer_key(row))));
+        let groups = menu.iter().find_map(|r| match r {
+            MenuRow::Submenu(label, groups) if label.as_str() == tl!("Plug-ins") => Some(groups.clone()),
+            _ => None,
+        });
+        let entry = |r: &MenuRow<String>| {
+            let MenuRow::Entry(e) = r else { panic!("a plug-in's submenu holds entries only") };
+            let c = CommandRef::parse_key(e.value().expect("an entry runs a command")).expect("a command key");
+            (e.label().as_str().to_string(), c.id.to_string(), c.params.clone(), e.is_enabled())
+        };
+        let group = |r: &MenuRow<String>| {
+            let MenuRow::Submenu(name, entries) = r else { panic!("a plug-in's group is a submenu") };
+            (name.as_str().to_string(), entries.iter().map(entry).collect())
+        };
+        groups.unwrap_or_default().iter().map(group).collect()
+    };
+    let one = vectorcraft_engine::cmd::plugin::command_id(id, "one");
+    assert_eq!(plugins(&app, a), vec![("Row Tools".to_string(), vec![("One".to_string(), one.clone(), json!({"ids": [a.0]}), true)])]);
+    assert!(!plugins(&app, layer)[0].1[0].3, "a layer row is not one object");
+
+    let undo = undo_len(&app);
+    feed(&mut app, vec![LayersEvent::menu(MenuTarget::new(Some(layer_key(a))), CommandRef::with_params(&one, json!({"ids": [a.0]})).key())]);
+    let st = app.session.active().unwrap();
+    assert_eq!((undo_len(&app), st.history.undo.last().map(|s| s.label.as_str())), (undo + 1, Some("One")));
+    assert!(st.doc.node(a).is_none() && st.doc.node(b).is_some(), "the plug-in was given the row's object, not the selection");
+
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+    assert!(plugins(&app, b).is_empty(), "removed: no Plug-ins submenu");
+}
+
+/// Whether `a` and `b` are within float rounding of each other.
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-6
+}
+
+/// Object `id`'s opacity in the active document.
+fn opacity(app: &VectorcraftApp, id: NodeId) -> f32 {
+    app.session.active().unwrap().doc.node(id).unwrap().opacity
+}
+
+/// Two documents, each with rows "A" and "B" of the same local IDs in both; A has a second fill and 30% opacity.
+/// The first document is active.
+fn two_documents_with_a_styled() -> (VectorcraftApp, [NodeId; 2]) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let mut add = |x| NodeId(app.run("shape.rectangle", json!({"x": x, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+        let (a, b) = (add(0), add(60));
+        name_row(&mut app, a, "A");
+        name_row(&mut app, b, "B");
+        app.run("appearance.addFill", json!({"ids": [a.0]})).unwrap();
+        app.run("transparency.set", json!({"ids": [a.0], "opacity": 30})).unwrap();
+        app.run("select.none", json!({})).unwrap();
+        ids.push([a, b]);
+    }
+    assert_eq!(ids[0], ids[1], "the documents have different objects with the same local IDs");
+    assert!(app.session.set_active(0));
+    (app, ids[0])
+}
+
+/// The Layers panel under three list rows that drag, from the active document, a paint, the bottom object as
+/// selected art and the bottom object's appearance.
+fn drag_sources_and_layers(app: &mut VectorcraftApp, ui: &mut Ui) {
+    use crate::panel_drag::PanelDrag;
+    use craft::ui::contract::ListDrag;
+    use craft::ui::contract::ShowCollection as _;
+    use craft::ui::list::{List, ListRow};
+
+    let st = app.session.active().unwrap();
+    let (document, reverts) = (st.uid, st.reverts);
+    let source = st.doc.layers[0].children().unwrap()[0].id;
+    let drags = [
+        ("Dragged paint", PanelDrag::paint(vectorcraft_color::Paint::None)),
+        ("Dragged art", PanelDrag::Art { document, reverts, ids: vec![source] }),
+        ("Dragged appearance", PanelDrag::Appearance { document, reverts, source }),
+    ];
+    egui::Panel::top("drag-sources").exact_size(150.0).show(ui, |ui| {
+        for (name, drag) in drags {
+            ui.allocate_ui(egui::vec2(ui.available_width(), 48.0), |ui| {
+                let keys = craft::behavior::keyed(&[0_usize], |key: &usize| *key);
+                List::<usize>::new(name)
+                    .drag_payload(move |_: &ListDrag<usize>| Some(drag.clone()))
+                    .show_items(ui, &keys, &mut |_, _| ListRow::new(name));
+            });
+        }
+    });
+    show(app, ui);
+}
+
+/// A target circle takes an appearance from another row's circle of the same document: a plain drop moves it and an
+/// Alt drop copies it. Held back over its own row's circle, the appearance is refused and nothing changes.
+#[test]
+fn a_target_circle_takes_another_rows_appearance_and_refuses_its_own() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag;
+    use egui::{Event, Modifiers};
+
+    let (mut app, _, [a, b]) = two_rects();
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    app.run("transparency.set", json!({"ids": [a.0], "opacity": 30})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let mut panel = Panel::new(app, show);
+
+    let own = panel.rect_role("Target A", Role::BUTTON).center();
+    let other = panel.rect_role("Target B", Role::BUTTON).center();
+    panel.drag_hold_role("Target A", Role::BUTTON, other - own);
+    assert!(drag::mark(panel.ctx()).is_some(), "another row's circle takes the appearance");
+    panel.frame_with(vec![Event::PointerMoved(own)]);
+    assert!(drag::mark(panel.ctx()).is_none(), "the circle refuses its own row's appearance");
+    let history = undo_len(&panel.app());
+    panel.release();
+    {
+        let app = panel.app();
+        assert_eq!(undo_len(&app), history, "the drop on its own circle makes no edit");
+        assert!(near(opacity(&app, a), 0.3) && near(opacity(&app, b), 1.0));
+    }
+
+    panel.drag("Target A", "Target B", Modifiers::ALT);
+    {
+        let app = panel.app();
+        assert!(near(opacity(&app, a), 0.3) && near(opacity(&app, b), 0.3), "an Alt drop copies the appearance");
+    }
+    panel.app().run("transparency.set", json!({"ids": [a.0], "opacity": 50})).unwrap();
+    panel.drag("Target A", "Target B", Modifiers::NONE);
+    let app = panel.app();
+    assert!(near(opacity(&app, a), 1.0) && near(opacity(&app, b), 0.5), "a plain drop moves the appearance");
+}
+
+/// A target circle refuses an appearance carried over from another document: held across Next Document and
+/// released on the new document's circle, it leaves the objects with the same IDs there as they were.
+#[test]
+fn a_target_circle_refuses_an_appearance_from_another_document() {
+    use crate::panel_drag::PanelDrag;
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag;
+    use egui::{Event, Key, Modifiers};
+
+    let (app, [a, b]) = two_documents_with_a_styled();
+    let first = app.session.active().unwrap().uid;
+    let mut panel = Panel::new(app, show);
+    let from = panel.rect_role("Target A", Role::BUTTON).center();
+    let to = panel.rect_role("Target B", Role::BUTTON).center();
+    panel.drag_hold_role("Target A", Role::BUTTON, to - from);
+    assert!(drag::mark(panel.ctx()).is_some(), "the circle takes an appearance from its own document");
+
+    panel.key(Key::F6, Modifiers::COMMAND);
+    let history = {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        assert_ne!(st.uid, first, "Next Document switches documents during the drag");
+        st.history.undo.len()
+    };
+    let to = panel.rect_role("Target B", Role::BUTTON).center();
+    panel.frame_with(vec![Event::PointerMoved(to)]);
+    let carried = drag::active::<PanelDrag>(panel.ctx());
+    assert!(matches!(carried.as_deref(), Some(PanelDrag::Appearance { document, source, .. }) if *document == first && *source == a));
+    assert!(drag::mark(panel.ctx()).is_none(), "the circle refuses an appearance from another document");
+    panel.release();
+    {
+        let app = panel.app();
+        assert!(near(opacity(&app, b), 1.0), "the object with the same ID keeps its look");
+        assert_eq!(undo_len(&app), history, "the foreign drop makes no edit");
+    }
+
+    panel.drag("Target A", "Target B", Modifiers::NONE);
+    assert!(near(opacity(&panel.app(), b), 0.3), "a drag within the new document still moves the appearance");
+}
+
+/// A target circle takes only an appearance: a paint or the selected art dragged from a panel is refused and
+/// leaves the row as it was.
+#[test]
+fn a_target_circle_refuses_a_paint_and_dragged_art() {
+    use crate::panel_drag::PanelDrag;
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag;
+
+    let (mut app, _, [a, b]) = two_rects();
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    app.run("transparency.set", json!({"ids": [a.0], "opacity": 30})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let mut panel = Panel::new(app, drag_sources_and_layers);
+    let hold = |panel: &mut Panel, name: &str| {
+        let from = panel.rect_role(name, Role::LIST_ITEM).center();
+        let to = panel.rect_role("Target B", Role::BUTTON).center();
+        panel.drag_hold_role(name, Role::LIST_ITEM, to - from);
+        drag::active::<PanelDrag>(panel.ctx()).map(|carried| (*carried).clone())
+    };
+
+    for name in ["Dragged paint", "Dragged art"] {
+        let carried = hold(&mut panel, name);
+        assert!(matches!(carried, Some(PanelDrag::Paint { .. } | PanelDrag::Art { .. })), "{name} carries its payload");
+        assert!(drag::mark(panel.ctx()).is_none(), "the circle refuses {name}");
+        let history = undo_len(&panel.app());
+        panel.release();
+        let app = panel.app();
+        assert_eq!(undo_len(&app), history, "{name} makes no edit");
+        assert!(near(opacity(&app, b), 1.0), "{name} leaves the row's appearance alone");
+    }
+
+    let carried = hold(&mut panel, "Dragged appearance");
+    let (document, reverts) = {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        (st.uid, st.reverts)
+    };
+    assert_eq!(carried, Some(PanelDrag::Appearance { document, reverts, source: a }));
+    assert!(drag::mark(panel.ctx()).is_some(), "the circle takes an appearance from a panel");
+    panel.release();
+    assert!(near(opacity(&panel.app(), b), 0.3), "the dropped appearance moves to the row");
+}
+
+/// A target circle's appearance held across File › Revert and dropped on another row's circle
+/// leaves the restored objects with the same IDs as they were; a drag started after the revert
+/// still moves the appearance.
+#[test]
+fn a_target_circle_drop_after_file_revert_leaves_the_restored_appearance_in_place() {
+    use crate::panel_drag::PanelDrag;
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag;
+    use egui::Modifiers;
+
+    let (mut app, _, [a, b]) = two_rects();
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    app.run("paint.setFill", json!({"color": "#ff0000", "ids": [a.0]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#0000ff", "ids": [b.0]})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let folder = vectorcraft_testkit::TempDir::new("layers-appearance-drag-revert");
+    let path = folder.join("drawing.vectorcraft");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|err| err.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|err| err.to_string())));
+    app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    let fill = |app: &VectorcraftApp, id: NodeId| app.session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint();
+    let (red, blue) = (fill(&app, a), fill(&app, b));
+    assert_ne!(red, blue);
+    // An edit that leaves the rows where they are, so the revert has changes to discard.
+    app.run("paint.setFill", json!({"color": "#00ff00", "ids": [b.0]})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+
+    let mut panel = Panel::new(app, show);
+    let from = panel.rect_role("Target A", Role::BUTTON).center();
+    let to = panel.rect_role("Target B", Role::BUTTON).center();
+    panel.drag_hold_role("Target A", Role::BUTTON, to - from);
+    assert!(drag::mark(panel.ctx()).is_some(), "the other row's circle takes the appearance before the revert");
+    let opening = {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        (st.uid, st.reverts)
+    };
+
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.frame();
+    let history = {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        assert_eq!((st.uid, st.reverts), (opening.0, opening.1 + 1));
+        st.history.undo.len()
+    };
+    let carried = drag::active::<PanelDrag>(panel.ctx());
+    assert!(matches!(carried.as_deref(), Some(PanelDrag::Appearance { source, .. }) if *source == a), "the revert leaves the drag held");
+    assert!(drag::mark(panel.ctx()).is_none(), "the circle refuses an appearance carried from before the revert");
+    panel.release();
+    {
+        let app = panel.app();
+        assert_eq!((fill(&app, a), fill(&app, b)), (red.clone(), blue.clone()), "the restored objects with the same IDs keep their looks");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), history, "the stale drop makes no edit");
+    }
+
+    panel.drag("Target A", "Target B", Modifiers::NONE);
+    assert_eq!(fill(&panel.app(), b), red, "a target circle drag started after the revert still moves the appearance");
+}
+
+/// The cardinal four-point outline actually painted by the native cell, independently of its constants.
+fn appearance_diamond(shape: &egui::Shape) -> Option<(egui::Pos2, f32, f32)> {
+    let egui::Shape::Path(path) = shape else { return None };
+    if !path.closed || path.fill != egui::Color32::TRANSPARENT || path.points.len() != 4 {
+        return None;
+    }
+    let c = egui::pos2((path.points[0].x + path.points[2].x) / 2.0, (path.points[0].y + path.points[2].y) / 2.0);
+    let r = path.points[0].distance(c);
+    if ![2.5, 1.0].iter().any(|expected| (r - expected).abs() < 1e-4) {
+        return None;
+    }
+    let expected = [c - egui::vec2(0.0, r), c + egui::vec2(r, 0.0), c + egui::vec2(0.0, r), c - egui::vec2(r, 0.0)];
+    path.points.iter().zip(expected).all(|(a, b)| a.distance(b) < 1e-4).then_some((c, r, path.stroke.width))
+}
+
+/// The actual native cell's marks at `name`, read from the fixture's paint output: radius, diamond, width.
+fn target_marks_painted(panel: &mut crate::tests::panel_harness::Panel, name: &str) -> Vec<(f32, bool, f32)> {
+    let center = panel.rect(name).center();
+    let (shapes, _) = panel.paint_at(1.0);
+    let ink = shapes
+        .iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Circle(circle) if circle.center.distance(center) < 0.01 && (circle.radius - 5.0).abs() < 1e-4 => Some(circle.stroke.color),
+            _ => None,
+        })
+        .expect("the cell's outer target ring");
+    for shape in &shapes {
+        if appearance_diamond(shape).is_some_and(|(at, _, _)| at.distance(center) < 0.01)
+            && let egui::Shape::Path(path) = shape
+        {
+            assert_eq!(path.stroke.color, egui::epaint::ColorMode::Solid(ink), "the native marker keeps the target ring's themed ink");
+            assert_eq!(path.stroke.kind, egui::StrokeKind::Middle, "the diamond's stroke is centered on its outline");
+        }
+    }
+    let mut marks: Vec<_> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Circle(circle)
+                if circle.center.distance(center) < 0.01 && circle.radius < 5.0 && circle.fill == egui::Color32::TRANSPARENT =>
+            {
+                Some((circle.radius, false, circle.stroke.width))
+            }
+            shape => appearance_diamond(shape).filter(|(at, _, _)| at.distance(center) < 0.01).map(|(_, r, width)| (r, true, width)),
+        })
+        .collect();
+    marks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    marks
+}
+
+/// Retain #8757's historical regression name: the own-appearance diamond leaves the actual inner
+/// ring visible, and neither, targeted, styled and both paint four different looks.
+#[test]
+fn a_targeted_circle_with_an_appearance_shows_both_ring_and_dot() {
+    use crate::tests::panel_harness::Panel;
+    let (mut app, _, [a, _]) = two_rects();
+    name_row(&mut app, a, "A");
+    let mut panel = Panel::new(app, show);
+    let neither = target_marks_painted(&mut panel, "Target A");
+    panel.click("Target A");
+    let targeted = target_marks_painted(&mut panel, "Target A");
+    panel.app().session.execute("transparency.set", &json!({"ids": [a.0], "opacity": 30})).unwrap();
+    panel.frame();
+    let both = target_marks_painted(&mut panel, "Target A");
+    panel.app().session.execute("select.none", &json!({})).unwrap();
+    panel.frame();
+    let styled = target_marks_painted(&mut panel, "Target A");
+    let ring = both.iter().find(|m| (m.0 - 2.8).abs() < 1e-4 && !m.1).expect("the actual inner ring");
+    let mark = both.iter().find(|m| m.1).expect("the actual hollow diamond");
+    let outer_extent = mark.0 + mark.2 * std::f32::consts::FRAC_1_SQRT_2;
+    assert!(outer_extent < ring.0 - ring.2 / 2.0 - 0.5, "the diamond {mark:?} covers the ring {ring:?}");
+    assert!((mark.0 - 1.0).abs() < 1e-4);
+    assert_eq!(mark.2, ring.2, "the marker retains the theme's thin stroke");
+    let alone = styled.iter().find(|m| m.1).expect("the standalone diamond");
+    assert!((alone.0 - 2.5).abs() < 1e-4);
+    let looks = [&neither, &targeted, &styled, &both];
+    for (i, x) in looks.iter().enumerate() {
+        for y in &looks[i + 1..] {
+            assert_ne!(x, y, "all four actual cell looks differ");
+        }
+    }
+}
+
+/// Hover and accessibility explain the mark without replacing the contextual row name; the same
+/// native cell still targets its art, while selecting other art leaves its own appearance intact.
+#[test]
+fn appearance_marker_names_its_state_and_keeps_targeting_actions() {
+    use crate::tests::panel_harness::Panel;
+    struct RestoreLanguage(crate::i18n::Lang);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_current(self.0);
+        }
+    }
+    let _language = RestoreLanguage(crate::i18n::current());
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let (mut app, _, [a, b]) = two_rects();
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    app.session.execute("transparency.set", &json!({"ids": [a.0], "opacity": 30})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let idle = "Target appearance: not targeted, additional appearance or transparency";
+    let active = "Target appearance: targeted, additional appearance or transparency";
+    assert_eq!(panel.description("Target A").as_deref(), Some(idle));
+    assert_eq!(panel.description("Target B").as_deref(), Some("Target appearance: not targeted, basic appearance"));
+    assert_eq!(panel.toggled("Target A"), Some(craft::behavior::Mixed::Same(false)));
+    let before = {
+        let app = panel.app();
+        (app.session.active().unwrap().selection.clone(), undo_len(&app))
+    };
+    panel.hover("Target A");
+    panel.advance(2.0);
+    panel.frame();
+    let (shapes, _) = panel.paint_at(1.0);
+    assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == idle)), "the native tooltip explains the mark");
+    {
+        let app = panel.app();
+        assert_eq!((app.session.active().unwrap().selection.clone(), undo_len(&app)), before, "hover changes no selection or history");
+    }
+    panel.click("Target A");
+    assert_eq!(targeted(&panel.app()), (Some(a), vec![a]));
+    assert_eq!(panel.description("Target A").as_deref(), Some(active));
+    assert_eq!(panel.toggled("Target A"), Some(craft::behavior::Mixed::Same(true)));
+    panel.click("Target B");
+    assert_eq!(panel.description("Target A").as_deref(), Some(idle));
+    assert_eq!(panel.description("Target B").as_deref(), Some("Target appearance: targeted, basic appearance"));
+    assert_eq!(panel.toggled("Target B"), Some(craft::behavior::Mixed::Same(true)));
+    assert!(target_marks_painted(&mut panel, "Target A").iter().any(|m| m.1), "the appearance stays after targeting other art");
+}
+
+/// The marker's native cell retains appearance move and Alt-copy admission and payloads.
+#[test]
+fn dragging_a_target_circle_moves_or_copies_the_appearance() {
+    use crate::tests::panel_harness::Panel;
+    let (mut app, layer, [a, b]) = two_rects();
+    name_row(&mut app, layer, "Layer");
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    app.session.execute("transparency.set", &json!({"ids": [a.0], "opacity": 30})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let opacity = |app: &VectorcraftApp, id: NodeId| app.session.active().unwrap().doc.node(id).unwrap().opacity;
+    panel.drag("Target A", "Target B", egui::Modifiers::ALT);
+    {
+        let app = panel.app();
+        assert!((opacity(&app, a) - 0.3).abs() < 1e-6 && (opacity(&app, b) - 0.3).abs() < 1e-6);
+    }
+    panel.drag("Target B", "Target Layer", egui::Modifiers::NONE);
+    let app = panel.app();
+    assert!((opacity(&app, layer) - 0.3).abs() < 1e-6 && opacity(&app, b) == 1.0);
+}
+
+/// The rows find which nodes hold selected art once per revision: frames that change nothing walk no node for the
+/// selection squares, and a new selection walks the tree once.
+#[test]
+fn idle_frames_walk_no_node_for_the_selection_squares() {
+    use crate::tests::panel_harness::Panel;
+    let visits = || super::rows::HOLDING_VISITS.with(std::cell::Cell::get);
+    let (mut app, [layer, sub, g, b, a, c]) = nested();
+    app.session.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    assert_eq!(squares(&panel.app(), &[layer, sub, g, b, a, c]), (vec![b], vec![layer, sub, g]), "the layers and the group hold B");
+    let before = visits();
+    for _ in 0..10 {
+        panel.frame();
+    }
+    assert_eq!(visits() - before, 0, "frames that change nothing walk no node");
+    panel.app().session.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let before = visits();
+    for _ in 0..5 {
+        panel.frame();
+    }
+    assert!((1..=12).contains(&(visits() - before)), "a new selection walks the tree once: {}", visits() - before);
+}
+
+/// A selection change keeps the panel's display order: no row is asked for the rows inside it. Closing a row, Show
+/// Layers Only and an edit build the order again, and the rows follow.
+#[test]
+fn a_selection_change_keeps_the_display_order() {
+    use crate::tests::panel_harness::Panel;
+    let calls = || super::model::CHILDREN_CALLS.with(std::cell::Cell::get);
+    let (mut app, [_, sub, _, b, a, c]) = nested();
+    for (id, name) in [(sub, "Sub"), (b, "B"), (a, "A"), (c, "C")] {
+        name_row(&mut app, id, name);
+    }
+    app.session.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    let before = calls();
+    panel.app().session.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    for _ in 0..3 {
+        panel.frame();
+    }
+    assert_eq!(calls() - before, 0, "a selection change asks no row for its rows");
+    assert!(panel.shows("A") && panel.shows("B"), "the rows stay");
+
+    expand(&mut panel.app(), &json!({"ids": [sub.0], "open": false})).unwrap();
+    let before = calls();
+    panel.frame();
+    panel.frame();
+    assert!(calls() > before, "closing a row builds the order again");
+    assert!(!panel.shows("A") && panel.shows("Sub") && panel.shows("C"), "the closed sublayer's rows are gone");
+
+    panel.app().ui.layers_panel.layers_only = true;
+    panel.frame();
+    panel.frame();
+    assert!(!panel.shows("C") && panel.shows("Sub"), "Show Layers Only leaves the objects out");
+
+    panel.app().ui.layers_panel.layers_only = false;
+    panel.app().session.execute("object.isolate", &json!({"id": sub.0})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(panel.shows("Sub") && !panel.shows("C"), "isolation mode lists only the isolated sublayer");
+    panel.app().session.execute("object.exitIsolation", &json!({})).unwrap();
+    expand(&mut panel.app(), &json!({"ids": [sub.0], "open": true})).unwrap();
+    let made = panel.app().session.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 10, "height": 10})).unwrap();
+    let d = NodeId(made["id"].as_u64().unwrap());
+    name_row(&mut panel.app(), d, "D");
+    panel.frame();
+    panel.frame();
+    assert!(panel.shows("D") && panel.shows("C"), "an edit lists the new object");
+}
+
+/// The order revision stays through a selection change and moves with the document, the open rows, Show Layers Only
+/// and isolation mode.
+#[test]
+fn the_order_revision_follows_what_the_display_order_reads() {
+    let order = |app: &VectorcraftApp| LayerRows::new(app, app.session.active().unwrap()).order_revision();
+    let (mut app, [_, sub, g, b, a, _]) = nested();
+    let first = order(&app);
+    assert!(first.is_some(), "the rows report an order revision");
+    app.session.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    assert_eq!(order(&app), first, "a selection change keeps it");
+    app.session.execute("object.isolate", &json!({"id": sub.0})).unwrap();
+    let isolated = order(&app);
+    assert_ne!(isolated, first, "isolation mode moves it");
+    app.session.execute("object.exitIsolation", &json!({})).unwrap();
+    let left = order(&app);
+    assert_ne!(left, isolated, "leaving isolation mode moves it");
+    app.ui.layers_panel.layers_only = true;
+    assert_ne!(order(&app), left, "Show Layers Only moves it");
+    app.ui.layers_panel.layers_only = false;
+    assert_eq!(order(&app), left, "and turning it off gives it back");
+    expand(&mut app, &json!({"ids": [g.0], "open": false})).unwrap();
+    let closed = order(&app);
+    assert_ne!(closed, left, "closing a row moves it");
+    name_row(&mut app, a, "A");
+    assert_ne!(order(&app), closed, "an edit moves it");
 }

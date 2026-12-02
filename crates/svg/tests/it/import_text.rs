@@ -226,7 +226,10 @@ fn a_use_of_a_text_passes_its_properties_on_to_the_text() {
 #[test]
 fn a_use_inside_the_text_it_shows_opens() {
     let d = open(r##"<text id="t" y="50" font-size="20">HI<use href="#t" font-size="100"/><tspan><use href="#t"/></tspan></text>"##);
-    assert!(texts(&d).iter().all(|t| close(t.first_style().size, 20.0, 1e-9)), "{:?}", texts(&d));
+    let t = texts(&d);
+    assert_eq!(t.len(), 1, "{t:?}");
+    assert_eq!(t[0].plain_text(), "HI");
+    assert!(close(t[0].first_style().size, 20.0, 1e-9), "{t:?}");
 }
 
 /// Past 1 MiB of text built for `<use>` elements, the rest show their text with its own properties.
@@ -1232,6 +1235,7 @@ fn vertical_writing_mode_runs_down_a_path() {
     let b = path.bounds().unwrap();
     assert!(close(b.x0, b.x1, 1e-9) && close(b.y0, 20.0, 1e-9) && b.height() > 20.0, "{b:?}");
     let o = glyph_origins(t);
+    assert_eq!(o.len(), 4, "{o:?}");
     assert!(o.windows(2).all(|w| w[1].y > w[0].y), "glyphs step down: {o:?}");
     // The em box is centred on the column.
     let lay = layout(FontDb::global(), t);

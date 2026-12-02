@@ -22,11 +22,41 @@ pub(crate) fn install(ctx: &egui::Context) {
 /// `app` shown in a window of its own: its context is the one every frame of the test runs on, so its dialogs open on
 /// the window's host, focus and drags last from frame to frame, and the access tree is on for the tests that find a
 /// control by its role.
-pub(crate) fn windowed(mut app: crate::VectorcraftApp) -> crate::VectorcraftApp {
+pub(crate) fn windowed(app: crate::VectorcraftApp) -> crate::VectorcraftApp {
+    windowed_in(app, &window_context())
+}
+
+/// The context of a window [`windowed`] shows an app in, with the access tree on. A test that makes a new app for each
+/// item can show each one in the same window with [`windowed_in`].
+pub(crate) fn window_context() -> egui::Context {
     let ctx = ui_context();
     ctx.enable_accesskit();
-    app.ui_ctx = Some(ctx);
+    ctx
+}
+
+/// `app` shown in the window of `ctx`, as [`windowed`] shows it in a window of its own.
+pub(crate) fn windowed_in(mut app: crate::VectorcraftApp, ctx: &egui::Context) -> crate::VectorcraftApp {
+    app.ui_ctx = Some(ctx.clone());
     app
+}
+
+/// Waits until the process's lookup of the installed CJK faces has ended: fontconfig's scan on Linux, which
+/// [`crate::ui_fonts`]'s loader starts the first time a CJK character has no glyph. Nothing waits on macOS and Windows.
+/// While the scan runs, Japanese, Chinese and Korean text draws without glyphs; the pass after it ends registers the
+/// face it found, and the next frame lays the text out again, wider or narrower, moving the controls around it. A test
+/// that measures controls in one frame and clicks them in a later one calls this first; then each new context
+/// registers its face after its first pass, and the controls hold still from the second frame on.
+pub(crate) fn wait_for_cjk_fonts() {
+    use craft::ui::fonts::{FontCandidates as _, SystemCandidates};
+    // `pending` starts the scan when it has not started.
+    if !SystemCandidates.pending() {
+        return;
+    }
+    let (ended, wait) = std::sync::mpsc::channel();
+    SystemCandidates.wake_when_ready(craft::host::Wake::new(move || {
+        let _ = ended.send(());
+    }));
+    let _ = wait.recv();
 }
 
 /// A context with the runtime, the app's interface fonts and its root theme installed.
@@ -94,8 +124,11 @@ pub(crate) fn custom_dictionary() -> std::sync::MutexGuard<'static, ()> {
 /// Runs the test `name` (its path in the crate, such as `canvas::tests::a_test`) alone in a child test process, for a
 /// test that loads or removes a color profile. The loaded profiles are the whole process's, and the canvas's frame key
 /// holds their generation ([`vectorcraft_color::cms::profiles_generation`]), so a profile loaded in this process while
-/// another test renders changes that test's keys. In the child it returns `true`, and the test goes on. Here it waits
-/// for the child, fails when the child's test fails, and returns `false`.
+/// another test renders changes that test's keys. A test that assigns a profile to its front document, or changes
+/// Color Settings, also runs here: the active color settings ([`vectorcraft_color::cms::active`]) are the whole
+/// process's too, and another test converting a color while they are changed gets that profile's values. In the child
+/// it returns `true`, and the test goes on. Here it waits for the child, fails when the child's test fails, and returns
+/// `false`.
 pub(crate) fn in_own_process(name: &str) -> bool {
     const CHILD: &str = "VECTORCRAFT_TEST_OWN_PROCESS";
     if std::env::var_os(CHILD).is_some_and(|v| v == name) {

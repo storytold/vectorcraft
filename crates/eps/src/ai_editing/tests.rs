@@ -10388,6 +10388,8 @@ fn brush_library() -> Vec<vectorcraft_brush::Brush> {
                 rotation_relative_to_path: true,
                 colorization: Colorization::Tints,
                 hue_jitter: 0.0,
+                saturation_jitter: 0.0,
+                brightness_jitter: 0.0,
                 modes: Some([Variation::Random, Variation::Fixed, Variation::Pressure, Variation::Random]),
             }),
         },
@@ -10502,6 +10504,36 @@ fn a_scatter_brush_with_hue_jitter_is_left_out() {
     let mut lib = brush_library();
     let BrushKind::Scatter(s) = &mut lib[1].kind else { panic!("scatter") };
     s.hue_jitter = 60.0;
+    let mut doc = Document::new(300.0, 200.0);
+    vectorcraft_brush::store(&mut doc, &lib);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::BRUSHES), "{:?}", out.warnings);
+    let back = vectorcraft_brush::library(&read_back(&doc));
+    assert_eq!(back.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Nib", "Ribbon", "Plain ribbon"]);
+}
+
+/// Nor its saturation jitter: such a brush is left out and reported too.
+#[test]
+fn a_scatter_brush_with_saturation_jitter_is_left_out() {
+    use vectorcraft_brush::BrushKind;
+    let mut lib = brush_library();
+    let BrushKind::Scatter(s) = &mut lib[1].kind else { panic!("scatter") };
+    s.saturation_jitter = 30.0;
+    let mut doc = Document::new(300.0, 200.0);
+    vectorcraft_brush::store(&mut doc, &lib);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::BRUSHES), "{:?}", out.warnings);
+    let back = vectorcraft_brush::library(&read_back(&doc));
+    assert_eq!(back.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Nib", "Ribbon", "Plain ribbon"]);
+}
+
+/// Nor its brightness jitter: such a brush is left out and reported too.
+#[test]
+fn a_scatter_brush_with_brightness_jitter_is_left_out() {
+    use vectorcraft_brush::BrushKind;
+    let mut lib = brush_library();
+    let BrushKind::Scatter(s) = &mut lib[1].kind else { panic!("scatter") };
+    s.brightness_jitter = 30.0;
     let mut doc = Document::new(300.0, 200.0);
     vectorcraft_brush::store(&mut doc, &lib);
     let out = export_ai_editing(&doc, &opts()).unwrap();
@@ -10841,6 +10873,8 @@ fn more_brush_settings_are_read_back() {
         rotation_relative_to_path: false,
         colorization: Colorization::None,
         hue_jitter: 0.0,
+        saturation_jitter: 0.0,
+        brightness_jitter: 0.0,
         modes: Some([Variation::Tilt, Variation::Bearing, Variation::Fixed, Variation::Rotation]),
     };
     let lib = vec![
@@ -12626,6 +12660,36 @@ fn an_envelope_mapping_from_its_contents_strokes_is_read_back() {
     options.bounds_margin = envelope_stroke_margin(stroked, plain).unwrap();
     let margin = options.bounds_margin;
     assert!(margin.iter().all(|m| *m > 0.0), "{margin:?}");
+    doc.insert(Some(layer), usize::MAX, envelope).unwrap();
+    let (back, warnings, notes) = envelope_back(&doc);
+    assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
+    let NodeKind::Envelope { options, .. } = &back.kind else { panic!("{back:#?} {notes:?}") };
+    assert!(options.bounds_margin.iter().zip(margin).all(|(a, b)| (a - b).abs() < 1e-4), "{:?} {margin:?}", options.bounds_margin);
+}
+
+/// A stroked straight line, with no height without its stroke, saves the size of its box with its
+/// stroke, and opens mapping from that box.
+#[test]
+fn a_stroked_straight_line_mapping_from_its_stroke_is_read_back() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, envelope_content_boxes, envelope_stroke_margin};
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut envelope = envelope_node(
+        &mut doc,
+        EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] },
+        50.0,
+        false,
+        EnvelopeOptions::NEW,
+    );
+    let line = shapes::line(kurbo::Point::new(40.0, 50.0), kurbo::Point::new(160.0, 50.0));
+    let line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, solid(Color::BLACK), 10.0));
+    let NodeKind::Envelope { content, options, .. } = &mut envelope.kind else { unreachable_envelope() };
+    *content = vec![Arc::new(line)];
+    let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY).unwrap();
+    assert!(plain.height() < 1e-9 && stroked.height() > 9.0, "{plain:?} {stroked:?}");
+    options.bounds_margin = envelope_stroke_margin(stroked, plain).unwrap();
+    let margin = options.bounds_margin;
+    assert!(margin[0] > 0.0 && margin[1] > 0.0, "{margin:?}");
     doc.insert(Some(layer), usize::MAX, envelope).unwrap();
     let (back, warnings, notes) = envelope_back(&doc);
     assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");

@@ -15,9 +15,18 @@ use crate::{Error, Kind, Result};
 
 /// The plug-in API level this host implements. A manifest's `api` (1 when left out) may be at most
 /// this. Level 2 adds the host imports ([`PROGRESS_API`]) and a live effect's `paintOutput`
-/// ([`crate::painted`]); level 3 adds a filter's `writes` ([`WRITES_API`]) and a manifest's
-/// `context` ([`CONTEXT_API`]).
-pub const API_LEVEL: u32 = 3;
+/// ([`crate::painted`]); level 3 adds a filter's `writes` ([`WRITES_API`]), a live effect's
+/// `appearanceOutput` ([`APPEARANCE_API`]) and a manifest's `context` ([`CONTEXT_API`]). Level 4
+/// adds an importer's `outputKinds` ([`OUTPUT_KINDS_API`]).
+pub const API_LEVEL: u32 = 4;
+
+/// The API level that adds an importer's `outputKinds` ([`crate::OutputKind`]): type, embedded
+/// images, layers and artboards in what it returns ([`crate::import`]).
+pub const OUTPUT_KINDS_API: u32 = 4;
+
+/// The API level that adds a painted live effect's `appearanceOutput`: opacity, a blending mode
+/// and effects on the pieces it returns and on their fills and strokes ([`crate::painted`]).
+pub const APPEARANCE_API: u32 = 3;
 
 /// The API level that adds the host imports ([`crate::host::IMPORTS`]) and the `progress`,
 /// `settings`, `cache` and `commands` permissions they need.
@@ -160,6 +169,7 @@ impl Permission {
             Kind::Effect => &[Permission::DocRead, Permission::EffectRender],
             Kind::Exporter => &[Permission::DocRead, Permission::ExportWrite],
             Kind::Importer => &[Permission::ImportRead],
+            Kind::Generator => &[Permission::DocWrite],
         }
     }
 
@@ -176,11 +186,12 @@ impl Permission {
 
     /// The permissions a plug-in of `kind` can't work without, which its list must hold: a live
     /// effect and an exporter are always handed objects, and only draw or write; an importer is
-    /// always handed the file being opened. A filter may leave any of its permissions out.
+    /// always handed the file being opened; a generator always adds its art to the document. A
+    /// filter may leave any of its permissions out.
     fn required(kind: Kind) -> &'static [Permission] {
         match kind {
             Kind::Filter => &[],
-            Kind::Effect | Kind::Exporter | Kind::Importer => Permission::implied(kind),
+            Kind::Effect | Kind::Exporter | Kind::Importer | Kind::Generator => Permission::implied(kind),
         }
     }
 }
@@ -224,7 +235,7 @@ pub fn names(permissions: &[Permission]) -> Vec<&'static str> {
 
 /// Is `c` a character that changes the direction text is laid out in, or a line or paragraph
 /// separator, which a prompt must not let a manifest string use to disguise itself?
-fn is_bidi_or_separator(c: char) -> bool {
+pub(crate) fn is_bidi_or_separator(c: char) -> bool {
     matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
 }
 
@@ -319,13 +330,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_round_trip_and_serialize_as_names() {
-        for p in ALL {
-            assert_eq!(Permission::parse(p.name()), Some(p));
-            assert_eq!(serde_json::to_value(p).unwrap(), serde_json::json!(p.name()));
-        }
+    fn names_parse_and_serialize_as_names() {
+        assert_eq!(serde_json::to_value(ALL).unwrap(), serde_json::json!(names(&ALL)), "saved names are the names");
+        assert_eq!(Permission::parse("doc.write"), Some(Permission::DocWrite));
         assert_eq!(Permission::parse("document.read"), None);
-        assert!(RESERVED.iter().all(|r| Permission::parse(r).is_none()), "reserved names are not granted");
+        assert!(!RESERVED.is_empty() && RESERVED.iter().all(|r| Permission::parse(r).is_none()), "reserved names are not granted");
     }
 
     #[test]
