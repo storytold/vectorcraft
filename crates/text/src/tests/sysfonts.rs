@@ -812,6 +812,7 @@ fn a_resource_fork_gives_up_its_font_files() {
 /// Office's fonts: a file with nothing in it but a resource fork holding the fonts, named
 /// without an extension. Only macOS keeps a resource fork in a file.
 #[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
 #[test]
 fn the_scan_reads_suitcase_fonts() {
     let dir = font_dir("suitcase");
@@ -1018,6 +1019,7 @@ fn a_search_reads_at_most_its_share_of_a_font_file() {
 /// A search reads a suitcase font only when its whole resource fork fits in the 8 MB a search reads
 /// of one file.
 #[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
 #[test]
 fn a_search_reads_a_suitcase_font_only_within_its_share() {
     use crate::fontdb::file_face_names_within;
@@ -1043,6 +1045,7 @@ fn a_search_reads_a_suitcase_font_only_within_its_share() {
 /// A suitcase font read for one search (Retype) is read no further than one byte past the limit,
 /// and the bytes read are counted.
 #[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
 #[test]
 fn a_suitcase_font_read_for_a_search_counts_the_bytes_of_its_fork() {
     let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-unloaded-suitcase", std::process::id()));
@@ -1151,6 +1154,7 @@ fn thai_falls_back_to_a_font_made_for_thai() {
     let l = layout(db, &TextObject::point(kurbo::Point::ZERO, "Thai ภาษาไทย", st));
     let family = |g: &PositionedGlyph| db.face_by_id(g.font_id).map(|f| f.family.clone()).unwrap_or_default();
     let (latin, thai_glyphs) = l.glyphs.split_at(5);
+    assert_eq!(thai_glyphs.len(), "ภาษาไทย".chars().count(), "a glyph for each Thai letter");
     assert!(latin.iter().all(|g| family(g) == FALLBACK_FAMILY), "{:?}", latin.iter().map(family).collect::<Vec<_>>());
     let first = crate::fontdb::THAI_FAMILIES.iter().find(|f| thai_glyphs.iter().all(|g| family(g).eq_ignore_ascii_case(f)));
     assert!(first.is_some(), "Thai drawn in {:?}; {thai} is installed", thai_glyphs.iter().map(family).collect::<Vec<_>>());

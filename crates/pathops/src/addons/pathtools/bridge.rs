@@ -816,11 +816,14 @@ mod tests {
         // Squaring these lengths overflows f64.
         let (a, b) = (circle(0.0, 0.0, 5e153), circle(1.5e154, 0.0, 5e153));
         let sp = smooth_bridge(a, b, 5e153).unwrap();
+        // At least one anchor for each of the two circles and the two arcs.
+        assert!(sp.closed && sp.anchors.len() >= 4, "{}", sp.anchors.len());
         assert!(sp.anchors.iter().all(|q| [q.p, q.h_in, q.h_out].iter().all(|p| p.x.is_finite() && p.y.is_finite())));
         assert_smooth(&sp);
         // The two radius sums fit in f64, but not their total.
         let (a, b) = (circle(-5e307, 0.0, 1e307), circle(5e307, 0.0, 1e307));
         let sp = smooth_bridge(a, b, 1.5e308).unwrap();
+        assert!(sp.closed && sp.anchors.len() >= 4, "{}", sp.anchors.len());
         assert!(sp.anchors.iter().all(|q| [q.p, q.h_in, q.h_out].iter().all(|p| p.x.is_finite() && p.y.is_finite())));
         // The arcs' centers would lie beyond the largest f64.
         let (a, b) = (circle(0.0, 0.0, 1e308), circle(1.5e308, 0.0, 1e308));
