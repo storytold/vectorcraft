@@ -587,6 +587,10 @@ fn a_window_menu_panel_stays_shown_while_art_is_selected_and_moved() {
     {
         let mut h = Harness::new();
         h.app.select_tool("selection");
+        h.app.ui.view.smart_guides = false;
+        h.app.ui.view.snap_to_point = false;
+        h.app.ui.view.snap_to_grid = false;
+        h.app.ui.view.snap_to_pixel = false;
         let id = h.app.run("shape.rectangle", json!({"x": 280, "y": 180, "width": 60, "height": 50})).unwrap()["id"].as_u64().unwrap();
         let id = vectorcraft_doc::NodeId(id);
         h.app.run("select.none", json!({})).unwrap();
@@ -595,8 +599,11 @@ fn a_window_menu_panel_stays_shown_while_art_is_selected_and_moved() {
         let viewport = h.viewport(panel);
         let shown = |h: &Harness| h.host.borrow().windows.get(&viewport).is_some_and(|w| w.visible);
         assert!(shown(&h), "{panel}: the window shows");
-        let left = |h: &Harness| h.app.session.active().unwrap().doc.node(id).and_then(|n| n.geometric_bounds()).map(|b| b.min_x()).unwrap();
-        let before = left(&h);
+        let corner = |h: &Harness| {
+            let b = h.app.session.active().unwrap().doc.node(id).and_then(|n| n.geometric_bounds()).unwrap();
+            (b.min_x(), b.min_y())
+        };
+        let before = corner(&h);
         let undo = h.app.session.active().unwrap().history.undo.len();
         let view = h.app.canvas_view().expect("the canvas was drawn");
         let from = view.to_screen(vectorcraft_geom::Point::new(310.0, 205.0));
@@ -616,7 +623,13 @@ fn a_window_menu_panel_stays_shown_while_art_is_selected_and_moved() {
         let st = h.app.session.active().unwrap();
         assert!(st.interaction.is_none(), "{panel}: no move is left open");
         assert_eq!(st.history.undo.len(), undo + 1, "{panel}: the move is one undo step");
-        let moved = view.to_doc(to).x - view.to_doc(from).x;
-        assert!((left(&h) - before - moved).abs() < moved.abs() / 2.0, "{panel}: the art stays where it was released");
+        let (dx, dy) = (view.to_doc(to).x - view.to_doc(from).x, view.to_doc(to).y - view.to_doc(from).y);
+        let after = corner(&h);
+        assert!(
+            (after.0 - before.0 - dx).abs() < 0.01 && (after.1 - before.1 - dy).abs() < 0.01,
+            "{panel}: the art stays where it was released: moved by ({}, {}), released at ({dx}, {dy})",
+            after.0 - before.0,
+            after.1 - before.1
+        );
     }
 }
