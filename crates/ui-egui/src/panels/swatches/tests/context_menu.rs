@@ -23,7 +23,9 @@ fn item_commands_run_on_the_clicked_swatch_and_paint_nothing() {
     let mut app = app();
     select_rows(&mut app, &["Black"]);
     let (before, paint, undo) = (doc(&app), app.session.paint.fill.clone(), undo_steps(&app));
-    assert!(enabled(&app, "Red").iter().all(|(_, on)| *on), "every item is enabled on a user swatch");
+    let items = enabled(&app, "Red");
+    assert_eq!(items.len(), ITEMS.len(), "{items:?}");
+    assert!(items.iter().all(|(_, on)| *on), "every item is enabled on a user swatch: {items:?}");
     menu(&mut app, "Red", "options");
     assert_eq!(dialog_field(&app, KIND, "name"), json!("Red"));
     assert_eq!((doc(&app), undo_steps(&app)), (before.clone(), undo), "opening the dialog changes nothing");
