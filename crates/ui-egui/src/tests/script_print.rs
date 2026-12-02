@@ -24,10 +24,16 @@ struct Spool {
     sent: Sent,
     names: Rc<RefCell<Vec<String>>>,
     scripts: bool,
+    /// When set, jobs go to the desktop's worker, which fails to spool them with this message, or
+    /// sends them when it is empty.
+    spool_error: Option<&'static str>,
+    /// How many times the printers were listed.
+    lists: Rc<std::cell::Cell<usize>>,
 }
 
 impl PrintService for Spool {
     fn printers(&mut self) -> Vec<Printer> {
+        self.lists.set(self.lists.get() + 1);
         self.names.borrow().iter().enumerate().map(|(i, name)| Printer::new(name.clone()).is_default(i == 0)).collect()
     }
 
@@ -39,6 +45,11 @@ impl PrintService for Spool {
     fn scripts_may_print(&self) -> bool {
         self.scripts
     }
+
+    fn shared_print(&self) -> Option<crate::print::SharedPrintFn> {
+        let error = self.spool_error?;
+        Some(std::sync::Arc::new(move |_| if error.is_empty() { Ok("Sent".to_string()) } else { Err(error.to_string()) }))
+    }
 }
 
 /// An app in a window, with a document, a print service listing Office (the default) and Lab, and
@@ -46,7 +57,7 @@ impl PrintService for Spool {
 fn print_app(scripts: bool) -> (VectorcraftApp, Sent, Rc<RefCell<Vec<String>>>) {
     let sent = Sent::default();
     let names = Rc::new(RefCell::new(vec!["Office".to_string(), "Lab".to_string()]));
-    let spool = Spool { sent: sent.clone(), names: names.clone(), scripts };
+    let spool = Spool { sent: sent.clone(), names: names.clone(), scripts, spool_error: None, lists: Default::default() };
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services { print: Some(Box::new(spool)), ..Default::default() }));
     app.run("file.new", json!({})).unwrap();
     app.session.prefs.show_external_script_warning = false;
@@ -303,6 +314,111 @@ fn a_failed_run_or_a_printer_that_went_away_sends_nothing() {
     assert!(!asking(&app));
 }
 
+/// An app whose script print jobs go to the desktop's worker, which fails with `error` (or sends
+/// them when it is empty).
+fn worker_print_app(error: &'static str) -> VectorcraftApp {
+    let spool = Spool {
+        sent: Sent::default(),
+        names: Rc::new(RefCell::new(vec!["Office".to_string(), "Lab".to_string()])),
+        scripts: true,
+        spool_error: Some(error),
+        lists: Default::default(),
+    };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services { print: Some(Box::new(spool)), ..Default::default() }));
+    app.services.write_shared = Some(std::sync::Arc::new(|_, _| Ok(())));
+    app.run("file.new", json!({})).unwrap();
+    app.session.prefs.show_external_script_warning = false;
+    app
+}
+
+/// A job the desktop's worker fails to spool is reported even when another line, such as the next
+/// queued script's, took the status bar while the worker ran.
+#[test]
+fn a_spool_failure_shows_after_a_later_status_line() {
+    let mut app = worker_print_app("The printer Lab is offline");
+    run(&mut app, PRINT_TO_LAB);
+    assert!(asking(&app));
+    click_after_delay(&mut app, 10.0, "Print");
+    app.status("The next script ran");
+    crate::background::wait_all(&mut app);
+    assert!(app.ui.status.contains("The printer Lab is offline"), "{}", app.ui.status);
+}
+
+/// A later batch the worker sent does not replace an earlier batch's failure in the status bar.
+#[test]
+fn a_sent_batch_does_not_hide_an_earlier_spool_failure() {
+    let mut app = worker_print_app("");
+    run(&mut app, PRINT_TO_LAB);
+    assert!(asking(&app));
+    click_after_delay(&mut app, 10.0, "Print");
+    app.status("Printing from a script failed: The printer Office is offline");
+    crate::background::wait_all(&mut app);
+    assert!(app.ui.status.contains("The printer Office is offline"), "{}", app.ui.status);
+}
+
+/// A spool failure stays visible after the next batch is approved and sent.
+#[test]
+fn a_batch_submitted_after_a_spool_failure_does_not_hide_it() {
+    let mut app = worker_print_app("The printer Lab is offline");
+    run(&mut app, PRINT_TO_LAB);
+    click_after_delay(&mut app, 10.0, "Print");
+    run(&mut app, PRINT_TO_LAB);
+    assert!(asking(&app));
+    crate::background::wait_all(&mut app);
+    let failure = app.ui.status.clone();
+    assert!(failure.contains("The printer Lab is offline"), "{failure}");
+    assert!(asking(&app));
+    app.services.print = worker_print_app("").services.print;
+    click_after_delay(&mut app, 20.0, "Print");
+    assert!(!asking(&app));
+    assert!(!app.background.jobs.is_empty(), "the next batch was submitted");
+    assert_eq!(app.ui.status, "Printing from a script…");
+    crate::background::wait_all(&mut app);
+    assert_eq!(app.ui.status, failure);
+    assert_eq!(app.ui.status_notes, Some((failure.clone(), vec![failure])));
+}
+
+/// A spool failure keeps the startup scripts' errors in the status bar's hover notes.
+#[test]
+fn a_spool_failure_does_not_hide_a_later_startup_script_failure() {
+    let mut app = worker_print_app("The printer Lab is offline");
+    app.session.set_script_listing_clock(vectorcraft_engine::script::folder::Clock::Fixed(std::time::Duration::ZERO));
+    let dir = std::env::temp_dir().join(format!("vc-script-print-startup-failure-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.jsx"), PRINT_TO_LAB).unwrap();
+    std::fs::write(dir.join("b.jsx"), "throw new Error('The later startup script failed');").unwrap();
+    app.session.attach_startup_scripts_dir(dir.clone());
+    app.run("prefs.set", json!({"key": "runStartupScripts", "value": true})).unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": "vc.log(1);", "name": "chosen" })).unwrap().unwrap();
+    for _ in 0..10_000 {
+        script_runs::poll(&mut app);
+        if asking(&app) {
+            break;
+        }
+    }
+    assert!(asking(&app));
+    click_after_delay(&mut app, 10.0, "Print");
+    for _ in 0..10_000 {
+        script_runs::poll(&mut app);
+        if !app.session.script_running() {
+            break;
+        }
+    }
+    assert!(!app.session.script_running());
+    assert!(app.ui.startup_notes.is_empty(), "the startup round ended");
+    assert!(app.ui.status.contains("The later startup script failed"), "{}", app.ui.status);
+    let startup_notes = app.ui.status_notes.as_ref().unwrap().1.clone();
+    crate::background::wait_all(&mut app);
+    assert!(app.ui.status.contains("The printer Lab is offline"), "{}", app.ui.status);
+    let (status, notes) = app.ui.status_notes.as_ref().unwrap();
+    assert_eq!(status, &app.ui.status, "the hover notes match the displayed status");
+    assert!(notes.len() > 1, "the hover lists both failures");
+    assert!(notes.contains(status));
+    assert!(startup_notes.iter().all(|note| notes.contains(note)), "{notes:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Without a service that lets scripts print (the web's), or without any, printing to a printer
 /// from a script throws and nothing is asked or sent.
 #[test]
@@ -325,6 +441,107 @@ fn a_script_cannot_print_to_a_printer_without_a_service_that_allows_it() {
     // A run that does not start leaves no list behind for a later one.
     assert!(app.run("script.run", json!({"source": "1", "path": "x.js"})).is_err());
     assert!(app.session.script_printers.is_none());
+}
+
+/// With startup scripts on, the chosen script starts after them, in a later frame, and still lists
+/// the service's printers: its job asks the person as it does without startup scripts.
+#[test]
+fn a_script_chosen_after_startup_scripts_may_print() {
+    let (mut app, sent, _) = print_app(true);
+    app.session.set_script_listing_clock(vectorcraft_engine::script::folder::Clock::Fixed(std::time::Duration::ZERO));
+    let dir = std::env::temp_dir().join(format!("vc-script-print-startup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.jsx"), "vc.log(1);").unwrap();
+    app.session.attach_startup_scripts_dir(dir.clone());
+    app.run("prefs.set", json!({"key": "runStartupScripts", "value": true})).unwrap();
+    run(&mut app, PRINT_TO_LAB);
+    assert!(!app.ui.status.contains("not available here"), "{}", app.ui.status);
+    assert_eq!(objects(&app), 1, "the chosen script ran");
+    assert!(asking(&app), "its job waits for the person");
+    assert!(app.session.script_printers.is_none());
+    assert!(sent.borrow().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The startup scripts run at launch do not list the printers, so the first window does not wait
+/// on the print service.
+#[test]
+fn the_startup_scripts_at_launch_list_no_printers() {
+    let lists: Rc<std::cell::Cell<usize>> = Default::default();
+    let spool = Spool {
+        sent: Sent::default(),
+        names: Rc::new(RefCell::new(vec!["Office".to_string()])),
+        scripts: true,
+        spool_error: None,
+        lists: lists.clone(),
+    };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services { print: Some(Box::new(spool)), ..Default::default() }));
+    app.session.set_script_listing_clock(vectorcraft_engine::script::folder::Clock::Fixed(std::time::Duration::ZERO));
+    let dir = std::env::temp_dir().join(format!("vc-script-print-launch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.jsx"), "vc.log(1);").unwrap();
+    app.session.attach_startup_scripts_dir(dir.clone());
+    app.run("prefs.set", json!({"key": "runStartupScripts", "value": true})).unwrap();
+    script_runs::run_at_launch(&mut app);
+    assert!(app.session.script_running(), "the startup script started: {}", app.ui.status);
+    assert_eq!(lists.get(), 0, "the printers were not listed");
+    assert!(app.queued_script_printers.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A startup script's jobs are asked about before the chosen script starts, so that script may
+/// print too.
+#[test]
+fn a_startup_scripts_jobs_are_asked_about_before_the_chosen_script_starts() {
+    let (mut app, sent, _) = print_app(true);
+    app.session.set_script_listing_clock(vectorcraft_engine::script::folder::Clock::Fixed(std::time::Duration::ZERO));
+    let dir = std::env::temp_dir().join(format!("vc-script-print-startup-jobs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.jsx"), "var o = new PrintOptions(); o.printerName = 'Office'; app.activeDocument.print(o);").unwrap();
+    app.session.attach_startup_scripts_dir(dir.clone());
+    app.run("prefs.set", json!({"key": "runStartupScripts", "value": true})).unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": PRINT_TO_LAB, "name": "p.js" })).unwrap().unwrap();
+    script_run::with_host(&app, |host, _| host.open(script_run::RunQuestion(craft::ui::dialog::StandardPrompt::custom("Blocked")))).unwrap();
+    for _ in 0..10_000 {
+        script_runs::poll(&mut app);
+        if app.session.script_prints_waiting() {
+            break;
+        }
+    }
+    assert!(app.session.script_prints_waiting());
+    assert!(!asking(&app), "the print question waits for the other dialog");
+    script_runs::poll(&mut app);
+    assert!(script_runs::waiting_for_print(&app));
+    assert!(app.session.script_running() && app.session.script_name().is_none(), "the chosen script waits under another dialog");
+    assert_eq!(objects(&app), 0);
+    script_run::forget::<script_run::RunQuestion>(&app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = craft::ui::dialog::JobProgress::new("Placing", "Reading").show(ui);
+    });
+    out.textures_delta.clear();
+    assert!(app.any_dialog_open());
+    assert!(!app.asking_dialog_open());
+    script_runs::poll(&mut app);
+    assert!(asking(&app), "the startup script's job is asked about");
+    assert!(app.session.script_running() && app.session.script_name().is_none(), "the chosen script waits");
+    click_after_delay(&mut app, 10.0, "Print");
+    assert_eq!(sent.borrow().iter().map(|(p, ..)| p.clone()).collect::<Vec<_>>(), [Some("Office".to_string())]);
+    for _ in 0..10_000 {
+        script_runs::poll(&mut app);
+        if !app.session.script_running() {
+            break;
+        }
+    }
+    assert!(!app.session.script_running());
+    assert_eq!(objects(&app), 1, "the chosen script ran: {}", app.ui.status);
+    script_runs::poll(&mut app);
+    assert!(asking(&app), "the chosen script's job is asked about");
+    assert!(app.queued_script_printers.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Space on Print, once Tab gave it the keyboard focus after [`PRINT_ENABLE_DELAY_SECS`], prints:

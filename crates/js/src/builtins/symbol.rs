@@ -18,6 +18,8 @@ pub(super) fn install(interp: &mut Interp, object_ctor: ObjId) -> JsResult<()> {
         ("hasInstance", well_known.has_instance.clone()),
         ("toPrimitive", well_known.to_primitive.clone()),
         ("toStringTag", well_known.to_string_tag.clone()),
+        ("unscopables", well_known.unscopables.clone()),
+        ("isConcatSpreadable", well_known.is_concat_spreadable.clone()),
     ];
     let (to_string_tag, to_primitive, has_instance) =
         (well_known.to_string_tag.clone(), well_known.to_primitive.clone(), well_known.has_instance.clone());
@@ -171,7 +173,7 @@ fn get_own_property_symbols(interp: &mut Interp, _: Value, args: &[Value], _: bo
     interp.rooted(&[Value::Object(o)], |interp| {
         // A proxy's list stays counted against the heap until the array holds its Symbols.
         let (syms, _held) = if interp.is_proxy(o) {
-            let keys = interp.proxy_own_keys(o)?;
+            let keys = interp.proxy_own_keys(o, false)?;
             (keys.syms, keys.held)
         } else {
             let syms = interp.own_symbols(o)?;

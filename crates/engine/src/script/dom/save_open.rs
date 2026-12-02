@@ -1040,12 +1040,13 @@ const SAVES_SOME_ARTBOARDS: &str =
     "the save would keep only some of its artboards: save it with saveAs first, or close with SaveOptions.DONOTSAVECHANGES";
 
 /// Whether the file that saving `st` with its remembered options writes would omit artboards. A
-/// PDF with `useArtboards: false` holds one page of the art's bounds. A native file, or a `.ai`
-/// file other than a legacy version 7 one, with `separateArtboards` holds every artboard, and its
-/// `range` names only the separate files. An EPS file embeds the whole document in its main file,
-/// so its `artboardRange` never omits an artboard from what reopens.
+/// PDF with `useArtboards: false` holds one page of the art's bounds. A native file holds every
+/// artboard, and its `range` names only the separate files of `separateArtboards`. A `.ai` file
+/// other than a legacy version 7 one with `separateArtboards` holds every artboard too. An EPS
+/// file embeds the whole document in its main file, so its `artboardRange` never omits an artboard
+/// from what reopens.
 fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
-    if st.format == "eps" {
+    if matches!(st.format, "eps" | "vectorcraft" | "template") {
         return false;
     }
     let options = Value::Object(crate::cmd::fileio::remembered_save_options(st));
@@ -1057,7 +1058,7 @@ fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
         return true;
     }
     let legacy = crate::cmd::fileio::saves_legacy_ai(st.format, &options);
-    if matches!(st.format, "vectorcraft" | "template" | "ai" | "ait") && options.get("separateArtboards") == Some(&Value::Bool(true)) && !legacy {
+    if matches!(st.format, "ai" | "ait") && options.get("separateArtboards") == Some(&Value::Bool(true)) && !legacy {
         return false;
     }
     let count = st.doc.artboards.len();

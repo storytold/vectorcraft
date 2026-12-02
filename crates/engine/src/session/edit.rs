@@ -665,9 +665,14 @@ impl Session {
         // The interaction is taken below, so its starting state is read first: the commit is what
         // the previews that came before it changed.
         let before = (self.depth == 0).then(|| self.active().and_then(|st| st.interaction.as_ref().map(|it| st.layers_view_before(it)))).flatten();
+        // Plug-in events wait for an open interaction only: a commit with none open ends nothing.
+        let open = self.in_interaction() || self.holds_interaction();
         let r = self.commit_interaction_unwatched();
         if let Some(before) = before {
             self.reveal_since(&before);
+        }
+        if r.is_ok() && open {
+            self.plugin_events_interaction_ended();
         }
         r
     }
@@ -774,6 +779,7 @@ impl Session {
     }
 
     pub fn cancel_interaction(&mut self) -> Result<()> {
+        let open = self.in_interaction() || self.holds_interaction();
         self.put_back_interaction();
         self.restore_preview_appearance_item();
         self.clear_deferred_overlay_cache();
@@ -810,6 +816,9 @@ impl Session {
         // defaults (`defaultsOnly: true`) leaves the defaults it began with.
         if !used_defaults_only {
             self.inherit_new_art();
+        }
+        if open {
+            self.plugin_events_interaction_ended();
         }
         Ok(())
     }
