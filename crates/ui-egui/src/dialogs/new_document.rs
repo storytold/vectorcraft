@@ -21,6 +21,8 @@ use vectorcraft_doc::{Background, ColorMode, Unit};
 use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, ProfileFile, RASTER_PPI};
 
 use craft::behavior::{ColumnWidth, IconId};
+use craft::color_ui::ui::{Paint, PaintChip, PaintChipSize};
+use craft::theme::Srgba;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Segmented};
 use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, clicked};
@@ -342,12 +344,16 @@ impl DocumentSettings for VcNewDocument {
         let bleed = text(tl!("Bleed"));
         Field::new(bleed.clone()).layout(FieldLayout::Above).id_salt("bleed").show(ui, |ui, _| bleed_row(ui, s, &mut memory, lengths, compact));
 
+        // The list with a chip after it: white, or No Color's slash for transparent.
         Field::new(background.clone()).layout(FieldLayout::Above).id_salt("background").show(ui, |ui, _| {
-            let entries: Vec<Entry<Background>> = BACKGROUNDS.iter().map(|(b, name)| Entry::new(*b, text(tl!(name)))).collect();
-            let select = Select::new(background.clone(), Bind::given(s.background), &entries).sizing(Sizing::FillWidth);
-            if let Some(b) = select.show(ui).events.committed().copied() {
-                s.background = b;
-            }
+            Row::new().show(ui, |ui, _| {
+                let entries: Vec<Entry<Background>> = BACKGROUNDS.iter().map(|(b, name)| Entry::new(*b, text(tl!(name)))).collect();
+                let select = Select::new(background.clone(), Bind::given(s.background), &entries).sizing(Sizing::FillWidth);
+                if let Some(b) = select.show(ui).events.committed().copied() {
+                    s.background = b;
+                }
+                background_chip(ui, s.background);
+            });
         });
 
         Section::new(text(tl!("Advanced Options"))).initially_open(false).show(ui, |ui, _| advanced(ui, s));
@@ -403,6 +409,17 @@ fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Opti
     let line = s.size_label();
     let value = VcNewDocument { title: values.title.clone(), settings: s, turn: None };
     DocumentCard::new(text(preset_name(&preset.name)), line, value, CardSource::preset(None))
+}
+
+/// The chip after Background Contents: the paper white, or No Color for transparent. It shows the choice and opens
+/// nothing.
+fn background_chip(ui: &mut egui::Ui, background: Background) {
+    let paint = match background {
+        Background::White => Paint::Solid(Srgba::WHITE),
+        Background::Transparent => Paint::None,
+    };
+    let name = crate::i18n::fmt(tl!("{row} swatch"), &[("row", tl!("Background Contents"))]);
+    PaintChip::new(name, Bind::given(paint), Srgba::WHITE).popover(false).chip_size(PaintChipSize::Swatch).show(ui);
 }
 
 /// A label with the text `s`, already translated.
@@ -1604,6 +1621,39 @@ mod tests {
         assert!(sides.windows(2).all(|w| w[0].y0 == w[1].y0 && w[0].x1 <= w[1].x0), "one row, in order: {sides:?}");
         let link = node(&nodes, "Make all settings the same", Role::Button);
         assert!(sides[3].x1 <= link.x0, "the link button {link:?} ends the Bleed row {sides:?}");
+    }
+
+    /// A chip follows Background Contents in its row: No Color while the list says Transparent, white once it says
+    /// White. Before, the list stood alone.
+    #[test]
+    fn new_document_background_contents_shows_its_chip() {
+        use egui::accesskit::Role;
+        let chip_name = "Background Contents swatch";
+        let mut app = app();
+        open(&mut app);
+        let look = |app: &mut VectorcraftApp| {
+            let out = laid_out_in(app, egui::vec2(1280.0, 900.0));
+            let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            let find = |name: &str, role: Role| {
+                nodes
+                    .iter()
+                    .find(|(_, n)| n.role() == role && n.label() == Some(name))
+                    .map(|(_, n)| (n.bounds().expect("laid out"), n.value().map(str::to_owned)))
+                    .unwrap_or_else(|| panic!("no {role:?} {name}"))
+            };
+            let (list, _) = find("Background Contents", Role::ComboBox);
+            let (chip, value) = find(chip_name, Role::ColorWell);
+            let dialog = nodes.iter().find(|(_, n)| n.role() == Role::Dialog).and_then(|(_, n)| n.bounds()).expect("the dialog");
+            assert!(list.x1 <= chip.x0, "the chip {chip:?} follows the list {list:?}");
+            assert!(chip.y0 < list.y1 && list.y0 < chip.y1, "the chip {chip:?} shares the list's row {list:?}");
+            assert!(chip.x1 <= dialog.x1, "the chip {chip:?} ends inside the dialog {dialog:?}");
+            value.expect("the chip names its paint")
+        };
+        let transparent = look(&mut app);
+        set(&app, "backgroundContents", json!("white")).unwrap();
+        let white = look(&mut app);
+        assert_eq!(transparent, "No Color", "Transparent shows No Color");
+        assert_ne!(white, transparent, "White shows a color, not No Color");
     }
 
     /// Turning the Bleed link on sets every side to Top's bleed; unlinking keeps the four values.
