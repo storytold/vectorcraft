@@ -617,21 +617,24 @@ fn a_preset_size_the_printer_does_not_list_stays_a_choice() {
 }
 
 #[test]
-fn a_ppd_lists_its_paper_dimensions_by_name() {
-    let ppd = "*OpenUI *PageSize/Media Size: PickOne\r\n\
-        *PageSize Letter/US Letter: \"<</PageSize[612 792]>>setpagedevice\"\r\n\
-        *PageSize CR80/CR80 Card: \"<</PageSize[153 243]>>setpagedevice\"\r\n\
-        *CloseUI: *PageSize\r\n\
-        *PaperDimension Letter: \"612 792\"\r\n\
-        *PaperDimension CR80: \"153 243\"\r\n\
-        *PaperDimension CR80: \"100 100\"\r\n\
-        *PaperDimension Stamp/Stamp: \"20 20\"\r\n\
-        *PaperDimension Bad: \"612\"\r\n\
-        *PaperDimension Roll/Banner Roll: \"612 14400\"\r\n";
-    let papers = crate::print::ppd_papers(ppd);
-    let got: Vec<(&str, &str, f64, f64)> = papers.iter().map(|p| (p.key.as_str(), p.label.as_str(), p.width, p.height)).collect();
-    // The repeated CR80, a size below 72 pt and a line without a height are left out.
-    assert_eq!(got, [("Letter", "US Letter", 612.0, 792.0), ("CR80", "CR80 Card", 153.0, 243.0), ("Roll", "Banner Roll", 612.0, 14400.0)]);
+fn shared_cups_forms_keep_exact_keywords_and_apply_the_paper_editor_limits() {
+    // The catalog's dimensions are already in points. Keep the PPD label and the exact keys
+    // for the distinct JIS and ISO sizes and fixed custom forms.
+    let sizes = [
+        ("CR80", "CR80 Card", 153.0, 243.0),
+        ("B5", "JIS B5", 516.0, 729.0),
+        ("ISOB5", "ISO B5", 499.0, 709.0),
+        ("Custom.288x432", "Driver custom form", 288.0, 432.0),
+        ("Roll", "Banner Roll", 612.0, 14400.0),
+        ("CR80", "Duplicate", 100.0, 100.0),
+        ("Tiny", "Tiny Stamp", 20.0, 20.0),
+        ("TooLong", "Very long roll", 612.0, 14401.0),
+    ];
+    let papers = crate::print::cups_driver_papers(sizes.into_iter().map(|(key, label, width, height)| (key.into(), label.into(), width, height)));
+    assert_eq!(papers.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["CR80", "B5", "ISOB5", "Custom.288x432", "Roll"]);
+    assert_eq!(papers[0].label, "CR80 Card");
+    assert!(papers[1].width > papers[2].width && papers[1].height > papers[2].height);
+    assert_eq!((papers[3].width, papers[3].height), (288.0, 432.0));
 }
 
 #[test]
@@ -648,78 +651,6 @@ fn windows_paper_sizes_are_read_in_hundredths_of_an_inch() {
     assert_eq!((got[1].0, got[1].1), ("Card", "Card"));
     assert_eq!((got[2].0, got[2].1), ("Banner", "Banner"));
     assert_eq!((got[3].0, got[3].1), ("256", "256"), "no name: the number");
-}
-
-#[test]
-fn a_queue_without_a_ppd_lists_the_paper_sizes_lpoptions_reports() {
-    let out = "ColorModel/Color Mode: Gray *RGB\n\
-        PageSize/Media Size: *Letter A4 Legal na_index-4x6_4x6in iso_a5_148x210mm B5 ISOB4 Custom.WIDTHxHEIGHT Unknown Letter\r\n\
-        media/Media: om_cr80_54x85.6mm tiny_1x1mm\n\
-        InputSlot/Source: *Auto Tray1\n";
-    let papers = crate::print::lpoptions_papers(out);
-    let got: Vec<(&str, i64, i64)> = papers.iter().map(|p| (p.key.as_str(), p.width.round() as i64, p.height.round() as i64)).collect();
-    // The custom size, the keyword of unknown size, the repeated Letter and a size below 72 pt are left out.
-    assert_eq!(
-        got,
-        [
-            ("Letter", 612, 792),
-            ("A4", 595, 842),
-            ("Legal", 612, 1008),
-            ("na_index-4x6_4x6in", 288, 432),
-            ("iso_a5_148x210mm", 420, 595),
-            // CUPS names the JIS B sizes B4 and B5, and the ISO ones ISOB4 and ISOB5.
-            ("B5", 516, 729),
-            ("ISOB4", 709, 1001),
-            ("om_cr80_54x85.6mm", 153, 243)
-        ]
-    );
-    assert!(crate::print::lpoptions_papers("PageSize: \nbroken\nInputSlot: *A4\n").is_empty());
-}
-
-#[test]
-fn a_queue_without_any_ppd_lists_the_media_its_ipp_attributes_report() {
-    let out = "\"get-printer-attributes.test\":\n\
-        \x20       media-default (keyword) = na_letter_8.5x11in\n\
-        \x20       media-supported (1setOf keyword) = na_letter_8.5x11in,iso_a4_210x297mm,custom_min_1x1in,oe_photo-l_3.5x5in,na_letter_8.5x11in\r\n\
-        \x20       media-ready (1setOf keyword) = iso_a5_148x210mm\n";
-    let papers = crate::print::ipp_papers(out);
-    let got: Vec<(&str, i64, i64)> = papers.iter().map(|p| (p.key.as_str(), p.width.round() as i64, p.height.round() as i64)).collect();
-    // Only media-supported counts; the custom range and the repeated Letter are left out.
-    assert_eq!(got, [("na_letter_8.5x11in", 612, 792), ("iso_a4_210x297mm", 595, 842), ("oe_photo-l_3.5x5in", 252, 360)]);
-    assert!(crate::print::ipp_papers("media-supported (1setOf keyword) = \n").is_empty());
-}
-
-#[test]
-fn the_ipp_lookup_asks_the_scheduler_cups_uses_for_the_queue() {
-    use crate::print::ipp_queue_uri;
-    assert_eq!(ipp_queue_uri(None, None, "Office+Color").as_deref(), Some("ipp://localhost/printers/Office%2BColor"));
-    assert_eq!(ipp_queue_uri(Some(" "), None, "Lab").as_deref(), Some("ipp://localhost/printers/Lab"));
-    assert_eq!(ipp_queue_uri(Some("print.example.com:631/version=1.1"), None, "Lab").as_deref(), Some("ipp://print.example.com:631/printers/Lab"));
-    assert_eq!(ipp_queue_uri(Some("/run/cups/cups.sock"), None, "Lab"), None, "a domain socket has no URI");
-    assert_eq!(ipp_queue_uri(None, None, ""), None);
-}
-
-#[test]
-fn the_ipp_lookup_uses_ipp_port_for_a_server_without_a_port() {
-    use crate::print::{ipp_port, ipp_queue_uri};
-    assert_eq!(ipp_queue_uri(Some("print.example.com"), Some(8631), "Lab").as_deref(), Some("ipp://print.example.com:8631/printers/Lab"));
-    assert_eq!(
-        ipp_queue_uri(None, Some(8631), "Lab").as_deref(),
-        Some("ipp://localhost/printers/Lab"),
-        "with no server named, CUPS uses its domain socket, not IPP_PORT"
-    );
-    assert_eq!(
-        ipp_queue_uri(Some("print.example.com:631"), Some(8631), "Lab").as_deref(),
-        Some("ipp://print.example.com:631/printers/Lab"),
-        "a port in the server name wins"
-    );
-    assert_eq!(ipp_queue_uri(Some("[::1]"), Some(8631), "Lab").as_deref(), Some("ipp://[::1]:8631/printers/Lab"));
-    assert_eq!(ipp_queue_uri(Some("[::1]:632"), Some(8631), "Lab").as_deref(), Some("ipp://[::1]:632/printers/Lab"));
-    assert_eq!(ipp_port(Some("8631")), Some(8631));
-    for invalid in [None, Some(""), Some("0"), Some("70000"), Some("ipp")] {
-        assert_eq!(ipp_port(invalid), None, "{invalid:?}");
-    }
-    assert_eq!(ipp_queue_uri(Some("print.example.com"), ipp_port(Some("x")), "Lab").as_deref(), Some("ipp://print.example.com/printers/Lab"));
 }
 
 /// What the paper-keyword service was asked to print on: each job's paper.

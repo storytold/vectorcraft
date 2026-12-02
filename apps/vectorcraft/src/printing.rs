@@ -148,146 +148,22 @@ mod system {
     pub fn printers() -> Vec<Printer> {
         craft::print::printers().into_iter().map(Printer::from).collect()
     }
-    /// The paper sizes of an installed printer's driver: its CUPS PPD, or Windows' printer settings.
+    /// The paper sizes of an installed printer, discovered on the worker by craft-print.
     pub fn papers(printer: &str) -> Vec<Paper> {
         #[cfg(windows)]
         {
             let forms = craft::print::printer_papers(printer);
             vectorcraft_ui_egui::print::windows_driver_papers(forms.into_iter().map(|form| (form.name, form.width, form.height)))
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            use std::io::Read as _;
-            // CUPS queue names never hold `/`, so the name can't leave the PPD folder.
-            if printer.contains(['/', '\\']) || printer.starts_with('.') {
-                return Vec::new();
-            }
-            const PPD_CAP: u64 = 16 << 20;
-            let mut bytes = Vec::new();
-            let read = std::fs::File::open(format!("/etc/cups/ppd/{printer}.ppd")).and_then(|f| f.take(PPD_CAP).read_to_end(&mut bytes));
-            let papers = if read.is_ok() { vectorcraft_ui_egui::print::ppd_papers(&craft::print::ppd_text(&bytes)) } else { Vec::new() };
-            if !papers.is_empty() {
-                return papers;
-            }
-            // A driverless or remote queue has no PPD here: `lpoptions` asks the queue's server for its sizes.
-            let mut command = Command::new("lpoptions");
-            command.args(["-p", printer, "-l"]);
-            let papers = paper_output(&mut command)
-                .map(|out| vectorcraft_ui_egui::print::lpoptions_papers(&String::from_utf8_lossy(&out)))
-                .unwrap_or_default();
-            if !papers.is_empty() {
-                return papers;
-            }
-            // A queue whose server has no PPD either: its IPP `media-supported` attribute, from the scheduler CUPS uses.
-            let port = vectorcraft_ui_egui::print::ipp_port(std::env::var("IPP_PORT").ok().as_deref());
-            // With no server named, CUPS uses its domain socket when it exists, and `localhost` on `IPP_PORT` otherwise.
-            let server = cups_server().or_else(|| {
-                let sockets = ["/private/var/run/cupsd", "/run/cups/cups.sock", "/var/run/cups/cups.sock"];
-                (!sockets.iter().any(|s| std::path::Path::new(s).exists())).then(|| "localhost".to_string())
-            });
-            let Some(uri) = vectorcraft_ui_egui::print::ipp_queue_uri(server.as_deref(), port, printer) else { return papers };
-            use std::io::Write as _;
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let test_path =
-                std::env::temp_dir().join(format!("vectorcraft-printer-papers-{}-{}.test", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-            let Ok(mut test) = std::fs::File::options().write(true).create_new(true).open(&test_path) else { return papers };
-            let written = test.write_all(
-                b"{\n\
-                VERSION 1.1\n\
-                OPERATION Get-Printer-Attributes\n\
-                GROUP operation-attributes-tag\n\
-                ATTR charset attributes-charset utf-8\n\
-                ATTR language attributes-natural-language en\n\
-                ATTR uri printer-uri $uri\n\
-                ATTR keyword requested-attributes media-supported\n\
-                STATUS successful-ok\n\
-                }\n",
-            );
-            drop(test);
-            if written.is_err() {
-                let _ = std::fs::remove_file(&test_path);
-                return papers;
-            }
-            let mut command = Command::new("ipptool");
-            command.args(["-T", "10", "-tv", &uri]).arg(&test_path);
-            let output = paper_output(&mut command);
-            let _ = std::fs::remove_file(&test_path);
-            output.map(|out| vectorcraft_ui_egui::print::ipp_papers(&String::from_utf8_lossy(&out))).unwrap_or_default()
+            let catalog = craft::print::cups::media_catalog(printer);
+            vectorcraft_ui_egui::print::cups_driver_papers(catalog.sizes.into_iter().map(|size| (size.key, size.label, size.width, size.height)))
         }
-    }
-    /// The scheduler CUPS clients use: `CUPS_SERVER`, else the `ServerName` of `~/.cups/client.conf` or
-    /// `/etc/cups/client.conf`; `None` for the local default. macOS does not read `ServerName`
-    /// (https://openprinting.github.io/cups/doc/man-client.conf.html), so there only `CUPS_SERVER` counts.
-    #[cfg(not(windows))]
-    fn cups_server() -> Option<String> {
-        if let Some(server) = std::env::var("CUPS_SERVER").ok().filter(|s| !s.trim().is_empty()) {
-            return Some(server.trim().to_string());
-        }
-        if cfg!(target_os = "macos") {
-            return None;
-        }
-        let home = std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cups/client.conf"));
-        home.into_iter().chain([std::path::PathBuf::from("/etc/cups/client.conf")]).find_map(|path| {
-            use std::io::Read as _;
-            let mut text = String::new();
-            std::fs::File::open(path).and_then(|f| f.take(1 << 16).read_to_string(&mut text)).ok()?;
-            client_conf_server_name(&text)
-        })
-    }
-    /// The last `ServerName` in a `client.conf`. CUPS (`cupsFileGetConf`) looks only at the first `#` on a
-    /// line: unescaped, it starts a comment that runs to the end of the line; as `\#`, the backslash is
-    /// dropped and the rest of the line is kept as written.
-    #[cfg(not(windows))]
-    pub(super) fn client_conf_server_name(text: &str) -> Option<String> {
-        text.lines().rev().find_map(|line| {
-            let kept = match line.find('#') {
-                Some(at) if line[..at].ends_with('\\') => format!("{}{}", &line[..at - 1], &line[at..]),
-                Some(at) => line[..at].to_string(),
-                None => line.to_string(),
-            };
-            let (key, value) = kept.trim().split_once(char::is_whitespace)?;
-            (key.eq_ignore_ascii_case("ServerName") && !value.trim().is_empty()).then(|| value.trim().to_string())
-        })
-    }
-    /// Drain output while polling the child, and stop discovery after ten seconds.
-    #[cfg(not(windows))]
-    fn paper_output(command: &mut Command) -> Option<Vec<u8>> {
-        use std::io::Read as _;
-        use std::process::Stdio;
-        use std::time::{Duration, Instant};
-
-        const LIMIT: Duration = Duration::from_secs(10);
-        let started = Instant::now();
-        let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-        let (send, receive) = std::sync::mpsc::channel();
-        let stdout = child.stdout.take();
-        let reader = std::thread::Builder::new().name("printer-paper-output".into()).spawn(move || {
-            let mut bytes = Vec::new();
-            // Retain at most 16 MiB, but drain the rest so the child can finish.
-            let read = stdout.map(|mut out| {
-                out.by_ref().take(16 << 20).read_to_end(&mut bytes)?;
-                std::io::copy(&mut out, &mut std::io::sink())
-            });
-            let _ = send.send(read.and_then(Result::ok).map(|_| bytes));
-        });
-        if reader.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    return if status.success() { receive.recv_timeout(LIMIT.saturating_sub(started.elapsed())).ok().flatten() } else { None };
-                }
-                Ok(None) if started.elapsed() < LIMIT => std::thread::sleep(Duration::from_millis(25)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = printer;
+            Vec::new()
         }
     }
     pub fn print(job: &PrintJob) -> Result<String, String> {
@@ -546,24 +422,6 @@ mod turn_tests {
             message(de, &sent("Poster", printer, "job 12")),
             "“Poster” an HP LaserJet (Copy 1) gesendet. Antwort der Druckwarteschlange: job 12"
         );
-    }
-}
-
-#[cfg(all(test, not(windows)))]
-mod client_conf_tests {
-    use super::system::client_conf_server_name;
-
-    #[test]
-    fn server_name_drops_a_trailing_comment_and_keeps_an_escaped_hash() {
-        assert_eq!(client_conf_server_name("ServerName print.example.com\n").as_deref(), Some("print.example.com"));
-        assert_eq!(client_conf_server_name("ServerName print.example.com # office\n").as_deref(), Some("print.example.com"));
-        assert_eq!(client_conf_server_name("ServerName print.example.com#office\n").as_deref(), Some("print.example.com"));
-        assert_eq!(client_conf_server_name("ServerName /run/cups\\#1.sock\n").as_deref(), Some("/run/cups#1.sock"));
-        // After an escaped first `#`, a later `#` stays as written.
-        assert_eq!(client_conf_server_name("ServerName a\\#b#c\n").as_deref(), Some("a#b#c"));
-        // A later line that is only a comment, or a directive whose value is all comment, leaves the earlier one.
-        assert_eq!(client_conf_server_name("ServerName a.example\n# ServerName b.example\nServerName # none\n").as_deref(), Some("a.example"));
-        assert_eq!(client_conf_server_name("ServerName a.example\nServerName b.example\n").as_deref(), Some("b.example"));
     }
 }
 

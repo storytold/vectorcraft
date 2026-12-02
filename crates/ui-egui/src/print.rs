@@ -13,7 +13,6 @@
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::script::printing::{PreparedPrint, Printers};
-use vectorcraft_pdf::Media;
 
 use crate::{VectorcraftApp, io};
 
@@ -116,40 +115,17 @@ fn push_paper(papers: &mut Vec<Paper>, paper: Paper) {
     }
 }
 
-/// The paper sizes of a PPD: each `*PaperDimension` entry (`*PaperDimension CR80/CR80 Card: "153 243"`), named by
-/// its own label or else by the `*PageSize` entry with the same keyword. Sizes outside 72–14400 pt, repeated keywords
-/// and malformed lines are skipped.
-pub fn ppd_papers(ppd: &str) -> Vec<Paper> {
-    fn entry<'a>(line: &'a str, key: &str) -> Option<(&'a str, &'a str, &'a str)> {
-        let rest = line.strip_prefix('*')?.strip_prefix(key)?.strip_prefix(' ')?;
-        let (head, value) = rest.split_once(':')?;
-        let (name, label) = head.split_once('/').map_or((head.trim(), ""), |(n, l)| (n.trim(), l.trim()));
-        (!name.is_empty() && !name.contains(char::is_whitespace)).then_some((name, label, value.trim()))
-    }
-    let mut labels: Vec<(&str, &str)> = Vec::new();
-    let mut papers: Vec<Paper> = Vec::new();
-    for line in ppd.lines().map(|l| l.trim_end_matches('\r')) {
-        if let Some((name, label, _)) = entry(line, "PageSize") {
-            if !label.is_empty() && labels.len() < MAX_PAPERS {
-                labels.push((name, label));
-            }
-        } else if let Some((name, label, value)) = entry(line, "PaperDimension") {
-            let mut nums = value.trim_matches('"').split_whitespace().map(str::parse::<f64>);
-            let (Some(Ok(width)), Some(Ok(height)), None) = (nums.next(), nums.next(), nums.next()) else { continue };
-            push_paper(&mut papers, Paper { key: name.into(), label: label.into(), width, height });
-        }
-    }
-    for p in &mut papers {
-        if p.label.is_empty() {
-            let label = labels.iter().find(|(n, _)| *n == p.key).map_or(p.key.as_str(), |(_, l)| l);
-            p.label = label.chars().take(MAX_PAPER_LABEL).collect();
-        }
+/// Keep CUPS queue keywords and labels, while applying the limits of VectorCraft's paper editor.
+pub fn cups_driver_papers(forms: impl IntoIterator<Item = (String, String, f64, f64)>) -> Vec<Paper> {
+    let mut papers = Vec::new();
+    for (key, label, width, height) in forms {
+        push_paper(&mut papers, Paper { key, label, width, height });
     }
     papers
 }
 
 /// The paper sizes in tab-separated lines of number, name, width and height (hundredths of an inch), as Windows'
-/// printer settings list them (`PrinterSettings.PaperSizes`). The same limits as [`ppd_papers`] apply. A name
+/// printer settings list them (`PrinterSettings.PaperSizes`). The same limits as [`cups_driver_papers`] apply. A name
 /// listed again with another size stays in the list, keyed by its name and size, and every size of that name
 /// shows its size in inches after the name; one listed again with the same size is left out.
 pub fn windows_papers(out: &str) -> Vec<Paper> {
@@ -207,118 +183,6 @@ pub fn windows_driver_papers(forms: impl IntoIterator<Item = (String, f64, f64)>
         papers[i].label = label.chars().take(MAX_PAPER_LABEL).collect();
     }
     papers
-}
-
-/// The paper sizes of a queue that has no local PPD, from `lpoptions -p NAME -l` (`PageSize/Media Size: *Letter A4
-/// na_legal_8.5x14in`), which asks the queue's server: each choice of its `PageSize` or `media` line, sized by a PWG
-/// self-describing name (`iso_a4_210x297mm`, `na_letter_8.5x11in`) or by one of the dialog's own paper names. Custom
-/// sizes (`Custom.WxH`), keywords of unknown size and the limits of [`ppd_papers`] are left out.
-pub fn lpoptions_papers(out: &str) -> Vec<Paper> {
-    let mut papers: Vec<Paper> = Vec::new();
-    for line in out.lines() {
-        let Some((head, choices)) = line.trim_end_matches('\r').split_once(':') else { continue };
-        let key = head.split('/').next().unwrap_or_default().trim();
-        if !key.eq_ignore_ascii_case("PageSize") && !key.eq_ignore_ascii_case("media") {
-            continue;
-        }
-        for choice in choices.split_whitespace().map(|c| c.trim_start_matches('*')) {
-            if !is_paper_keyword(choice) || choice.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("custom.")) {
-                continue;
-            }
-            let size = pwg_size(choice).or_else(|| cups_b_size(choice)).or_else(|| Media::from_name(choice).and_then(Media::size));
-            if let Some((width, height)) = size {
-                push_paper(&mut papers, Paper { key: choice.into(), label: choice.into(), width, height });
-            }
-        }
-    }
-    papers
-}
-
-/// The IPP URI of the queue `printer` on the CUPS scheduler `server` (`CUPS_SERVER` or a `ServerName`: `host`,
-/// `host:port`, `host:port/version=1.1`; `None` or empty for this machine's). `None` for a domain-socket server (a path),
-/// which `ipptool` can't reach by URI. A server named without a port of its own gets `port` (from [`ipp_port`]) when
-/// there is one; a bracketed IPv6 host (`[::1]`) has a port only after its `]`. With no server named, the URI is
-/// `localhost` on the IPP default port, for a CUPS that reaches its own scheduler through its domain socket; a caller
-/// whose CUPS has no socket names `localhost` to get `port`. The queue name is percent-encoded.
-pub fn ipp_queue_uri(server: Option<&str>, port: Option<u16>, printer: &str) -> Option<String> {
-    let named = server.map(str::trim).filter(|s| !s.is_empty());
-    let port = if named.is_some() { port } else { None };
-    let server = named.unwrap_or("localhost");
-    if server.starts_with('/') || printer.is_empty() {
-        return None;
-    }
-    let host = server.split('/').next().unwrap_or_default();
-    if host.is_empty() || host.contains(['@', '?', '#', ' ']) {
-        return None;
-    }
-    let mut name = String::new();
-    for b in printer.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            name.push(char::from(b));
-        } else {
-            name.push_str(&format!("%{b:02X}"));
-        }
-    }
-    let has_port = match host.strip_prefix('[') {
-        Some(rest) => rest.split_once(']').is_some_and(|(_, after)| after.starts_with(':')),
-        None => host.contains(':'),
-    };
-    let port = match port {
-        Some(port) if !has_port => format!(":{port}"),
-        _ => String::new(),
-    };
-    Some(format!("ipp://{host}{port}/printers/{name}"))
-}
-
-/// The port CUPS clients use for a server named without one, from the value of `IPP_PORT`: `None` when it is unset,
-/// empty or not a port number from 1 to 65535.
-pub fn ipp_port(value: Option<&str>) -> Option<u16> {
-    value.and_then(|v| v.trim().parse::<u16>().ok()).filter(|p| *p != 0)
-}
-
-/// The size in points of a CUPS PPD keyword for a B size: `B4` and `B5` are the JIS sizes, `ISOB4` and `ISOB5` the ISO
-/// ones.
-fn cups_b_size(keyword: &str) -> Option<(f64, f64)> {
-    let mm = match keyword.to_ascii_uppercase().as_str() {
-        "B4" => (257.0, 364.0),
-        "B5" => (182.0, 257.0),
-        "ISOB4" => (250.0, 353.0),
-        "ISOB5" => (176.0, 250.0),
-        _ => return None,
-    };
-    Some((mm.0 * 72.0 / 25.4, mm.1 * 72.0 / 25.4))
-}
-
-/// The paper sizes of a queue that serves no PPD at all, from the `media-supported` line of `ipptool -tv URI
-/// get-printer-attributes.test` (`media-supported (1setOf keyword) = na_letter_8.5x11in,iso_a4_210x297mm`): each PWG
-/// self-describing name, sized by its name. Custom ranges (`custom_min_…`, `custom_max_…`) and the limits of
-/// [`ppd_papers`] are left out.
-pub fn ipp_papers(out: &str) -> Vec<Paper> {
-    let mut papers: Vec<Paper> = Vec::new();
-    for line in out.lines() {
-        let Some((head, values)) = line.trim_end_matches('\r').split_once('=') else { continue };
-        if head.split_whitespace().next() != Some("media-supported") {
-            continue;
-        }
-        for name in values.split(',').map(str::trim) {
-            if !is_paper_keyword(name) || name.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("custom_")) {
-                continue;
-            }
-            if let Some((width, height)) = pwg_size(name) {
-                push_paper(&mut papers, Paper { key: name.into(), label: name.into(), width, height });
-            }
-        }
-    }
-    papers
-}
-
-/// The size in points a PWG 5101.1 self-describing media name ends with (`_8.5x11in`, `_210x297mm`).
-fn pwg_size(name: &str) -> Option<(f64, f64)> {
-    let dims = name.rsplit('_').next()?;
-    let (dims, scale) = if let Some(d) = dims.strip_suffix("mm") { (d, 72.0 / 25.4) } else { (dims.strip_suffix("in")?, 72.0) };
-    let (w, h) = dims.split_once('x')?;
-    let (w, h) = (w.parse::<f64>().ok()?, h.parse::<f64>().ok()?);
-    (w.is_finite() && h.is_finite()).then_some((w * scale, h * scale))
 }
 
 /// `print.printers`: the system's printers, and what the print service offers.
