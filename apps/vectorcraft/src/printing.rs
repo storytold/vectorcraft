@@ -33,6 +33,9 @@ impl PrintService for SystemPrint {
     fn setup(&mut self, printer: Option<&str>) -> Result<(), String> {
         system::setup(printer)
     }
+    fn scripts_may_print(&self) -> bool {
+        true
+    }
     fn papers(&mut self, printer: &str) -> Papers {
         let receive = self.papers.entry(printer.to_string()).or_insert_with(|| {
             let (send, receive) = std::sync::mpsc::channel();
