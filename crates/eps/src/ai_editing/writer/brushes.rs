@@ -258,7 +258,7 @@ fn plain_within(art: &Node, masks: u32) -> bool {
                 && i.opacity() >= 1.0
                 && i.blend() == BlendMode::Normal
                 && matches!(i.paint(), Paint::Solid { .. } | Paint::None)
-                && !matches!(i, AppearanceItem::Stroke(s) if !vectorcraft_effects::stroke::is_plain(s))
+                && !matches!(i, AppearanceItem::Stroke(s) if !crate::ai_ops::plain_stroke(s))
         });
         // A group's own fills and strokes aren't written.
         let group_paint = matches!(n.kind, NodeKind::Group { .. }) && items.iter().any(|i| !i.paint().is_none());
@@ -519,7 +519,7 @@ impl Writer<'_> {
         let name = st.brush.as_deref()?;
         self.brush_set();
         let (plugin, kind) = self.live_brush(name).map(|b| (b.plugin, b.brush.kind.clone()))?;
-        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint {
+        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) {
             return None;
         }
         let ops = self.color_ops(&st.paint, true);

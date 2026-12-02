@@ -25,6 +25,9 @@ struct Window {
     hovered: Vec<egui::HoveredFile>,
     dropped: Vec<egui::DroppedFileHandle>,
     close_requested: bool,
+    /// Whether the window shows on the desktop: the builder's visibility when it opened, then each
+    /// `Visible` command.
+    visible: bool,
     frames: usize,
     /// The texts its last frame drew, with their rects in the window.
     texts: Vec<(String, Rect)>,
@@ -72,6 +75,7 @@ impl Host {
                     ViewportCommand::OuterPosition(pos) => window.rect = Rect::from_min_size(*pos, window.rect.size()),
                     ViewportCommand::InnerSize(size) => window.rect = Rect::from_min_size(window.rect.min, *size),
                     ViewportCommand::CancelClose => window.close_requested = false,
+                    ViewportCommand::Visible(visible) => window.visible = *visible,
                     _ => {}
                 }
             }
@@ -91,6 +95,7 @@ impl Host {
                 hovered: Vec::new(),
                 dropped: Vec::new(),
                 close_requested: false,
+                visible: builder.visible != Some(false),
                 frames: 0,
                 texts: Vec::new(),
                 nodes: Vec::new(),
@@ -140,16 +145,20 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let mut h = Self::with_app(app);
+        h.frames(3);
+        h
+    }
+
+    fn with_app(app: VectorcraftApp) -> Self {
         let host = Rc::new(RefCell::new(Host { windows: HashMap::new(), focus: ViewportId::ROOT, time: 0.0 }));
         let shared = host.clone();
         egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| Host::render(&shared, ctx, viewport));
         let ctx = crate::testing::ui_context();
         ctx.set_embed_viewports(false);
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-        let mut h = Self { app, ctx, host };
-        h.frames(3);
-        h
+        Self { app, ctx, host }
     }
 
     fn frame(&mut self, events: Vec<Event>) {
@@ -277,6 +286,45 @@ fn a_group_float_of_a_tab_group_resizes_its_native_window() {
     assert_eq!(floating_window(layout_of(&h.app.ui), "swatches").unwrap().id, id);
     assert_eq!(h.viewport("color"), viewport);
     assert_eq!(h.host.borrow().windows[&viewport].rect, Rect::from_min_size(before.min, vec2(400.0, before.height())));
+}
+
+#[test]
+fn home_hides_floating_tools_and_restores_their_placement() {
+    let mut h = Harness::new();
+    let tools = h.float("tools");
+    let swatches = h.float("swatches");
+    let placement = floating_window(layout_of(&h.app.ui), "tools").unwrap().rect;
+    let before = h.host.borrow().windows[&tools].rect;
+
+    h.app.run("app.home", json!({})).unwrap();
+    let home = h.main_frame(vec![]);
+    assert!(!home.viewport_output.contains_key(&tools));
+    assert!(home.viewport_output.contains_key(&swatches));
+    assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement);
+    let saved = toml::to_string(&crate::settings::from_app(&h.app)).unwrap();
+    h.host.borrow_mut().windows.remove(&tools);
+
+    h.app.run("file.new", json!({})).unwrap();
+    let editor = h.main_frame(vec![]);
+    assert!(editor.viewport_output.contains_key(&tools));
+    assert_eq!(h.host.borrow().windows[&tools].rect, before);
+
+    h.app.run("file.close", json!({})).unwrap();
+    h.app.run("file.close", json!({})).unwrap();
+    assert!(h.app.session.documents().is_empty());
+    assert!(!h.main_frame(vec![]).viewport_output.contains_key(&tools));
+    h.app.session.prefs.show_home_screen = false;
+    assert!(h.main_frame(vec![]).viewport_output.contains_key(&tools));
+
+    let settings: crate::settings::AppSettings = toml::from_str(&saved).unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.ui = settings.ui.sanitized();
+    crate::prefs_dialog::restore(&mut app);
+    let mut restarted = Harness::with_app(app);
+    restarted.frame(vec![]);
+    assert!(crate::menus::home_showing(&restarted.app));
+    assert!(window_viewport(&restarted.app, "tools").is_none());
+    assert_eq!(floating_window(layout_of(&restarted.app.ui), "tools").unwrap().rect, placement);
 }
 
 /// `window.toolbar.float` with x, y moves the OS window a toolbar made with New Toolbar already has.
@@ -570,5 +618,24 @@ fn copy_and_cut_in_a_native_window_act_on_the_art_while_another_windows_label_ha
         let cut = clipboard_chord_in(&mut h, viewport, Event::Cut);
         assert_eq!(h.objects(), before - 1, "{what}: Cut in the floating window cut the selected object");
         assert!(![copied, cut].concat().iter().any(|t| t == LABEL), "{what}: the floating window copied no label text");
+    }
+}
+
+/// A panel or the Tools rail floated out of the dock opens an OS window that shows, in every built-in workspace,
+/// including those whose Contextual Task Bar shows over the canvas.
+#[test]
+fn a_panel_floated_in_any_built_in_workspace_opens_a_shown_window() {
+    for workspace in crate::workspaces::builtins() {
+        for panel in ["tools", "properties"] {
+            let mut h = Harness::new();
+            h.app.run("window.workspace", json!({"name": workspace.name})).unwrap();
+            h.frames(3);
+            h.app.run("window.panel.float", json!({"panel": panel, "x": 200, "y": 200})).unwrap();
+            h.frames(6);
+            let viewport = h.viewport(panel);
+            let host = h.host.borrow();
+            let window = host.windows.get(&viewport).expect("the panel opened an OS window");
+            assert!(window.visible, "{}: the {panel} window shows", workspace.name);
+        }
     }
 }

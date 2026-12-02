@@ -40,6 +40,17 @@ pub struct Editing {
     pub intact: bool,
 }
 
+/// An editing file is one attachment. Keep a large one verbatim instead of writing a filter
+/// whose output would exceed the ordinary reader's expansion limit.
+pub(crate) fn compress_attachment(requested: bool, native_bytes: usize) -> Result<bool, PdfError> {
+    // The PDF writer stores the original payload size as a signed integer in /Params.
+    if native_bytes > i32::MAX as usize {
+        return Err(PdfError::Write("the PDF editing attachment is too large. Save the document in VectorCraft format to keep it editable".into()));
+    }
+    let reader_limit = crate::streams::MAX_DECODED.min(craft::pdf::syntax::DecodeLimits::default().max_decoded_stream());
+    Ok(requested && native_bytes <= reader_limit)
+}
+
 /// The embedded file for `native`, its description holding the hash placeholder [`seal`] fills.
 pub(crate) fn embedded_file(native: &[u8], compress: bool, date: Option<DateTime>) -> EmbeddedFile {
     EmbeddedFile {

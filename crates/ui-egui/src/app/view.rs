@@ -10,8 +10,11 @@ use crate::state::ViewMove;
 pub(crate) fn navigation(p: &Prefs) -> NavigationOptions {
     let mut options = NavigationOptions::default();
     options.wheel = if p.zoom_with_mouse_wheel { WheelScheme::Zoom } else { WheelScheme::Scroll };
+    options.zoom_at_pointer_off_document = true;
+    options.ctrl_wheel_sideways = p.ctrl_wheel_scrolls_sideways;
     options.animated_zoom = crate::canvas::animated_zoom(p);
-    options.scrubby_zoom = crate::canvas::animated_zoom(p);
+    options.eased_wheel_zoom = p.zoom_with_mouse_wheel && options.animated_zoom;
+    options.scrubby_zoom = options.animated_zoom;
     options.trackpad_rotate = p.trackpad_rotate_view;
     options.touch_gestures = p.touch_gestures;
     options.overscroll = true;

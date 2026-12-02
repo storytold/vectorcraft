@@ -80,6 +80,33 @@ fn idle(app: &mut VectorcraftApp, ctx: &egui::Context, n: usize) {
     }
 }
 
+/// A focused document canvas must use the app's artboard fit, whose zoom may exceed 100%.
+#[test]
+fn command_zero_fits_the_active_artboard_when_the_canvas_has_focus() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 120, "height": 80, "artboards": 2})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
+    let ctx = ready(&mut app);
+    app.view_mut().unwrap().artboard = 1;
+
+    app.run("view.fitArtboard", json!({})).unwrap();
+    idle(&mut app, &ctx, 12);
+    let fitted = app.view().unwrap();
+    let (zoom, center) = (fitted.zoom, fitted.center);
+    assert!(zoom > 1.0, "this artboard has room to grow past actual size: {zoom}");
+
+    app.run("view.setZoom", json!({"zoom": 50})).unwrap();
+    idle(&mut app, &ctx, 12);
+    focus_canvas(&mut app, &ctx);
+    assert!(app.view().unwrap().zoom < 1.0);
+    key_frame(&mut app, &ctx, tap(Key::Num0, cmd()));
+    idle(&mut app, &ctx, 12);
+
+    let fitted = app.view().unwrap();
+    assert!((fitted.zoom - zoom).abs() < 1e-6, "shortcut zoom {} should match the menu fit {zoom}", fitted.zoom);
+    assert_eq!(fitted.center, center, "fit the active artboard, not the whole document");
+}
+
 /// An app with a 200 × 200 document whose window has drawn its first frame, which builds the keymap the shortcut
 /// commands edit.
 fn new_app() -> VectorcraftApp {

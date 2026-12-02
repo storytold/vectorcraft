@@ -377,6 +377,20 @@ impl Panel {
         seen.is_some_and(|r| r.width() >= 0.0 && r.height() >= 0.0)
     }
 
+    /// The named control the latest frame lays out lowest, where its name finds that control: the control a reader
+    /// reaches last.
+    pub(crate) fn lowest(&self) -> Option<String> {
+        let mut names = self.names();
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .filter_map(|name| self.fixture.by_label(&name).map(|t| (name, t.rect.bottom())))
+            .filter(|(_, bottom)| bottom.is_finite())
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(name, _)| name)
+    }
+
     /// Whether the control named `name` takes input.
     pub(crate) fn enabled(&self, name: &str) -> bool {
         !self.fixture.tree().is_disabled_key(self.look(name).node)
@@ -415,6 +429,17 @@ impl Panel {
     /// Where the control of `role` named `name` is, where nodes of other roles share the name.
     pub(crate) fn rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Rect {
         self.look_role(name, role).rect
+    }
+
+    /// Where the control of `role` reporting `value` is, for an unnamed part such as a color well.
+    pub(crate) fn rect_role_with_value(&self, role: Role, value: &str) -> Rect {
+        let tree = self.fixture.tree();
+        self.fixture
+            .by_role(role)
+            .into_iter()
+            .find(|target| tree.value_of(target.node) == Some(value))
+            .unwrap_or_else(|| panic!("no {role:?} with value {value:?}"))
+            .rect
     }
 
     /// The value text of the control named `name`.

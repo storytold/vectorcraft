@@ -1295,6 +1295,25 @@ impl Pathname {
     }
 }
 
+/// Converts a drive URI from a File object's string form to a native path. Only whole,
+/// decoded name components are accepted: escapes may not introduce separators or traversal.
+pub(crate) fn windows_drive_uri(text: &str) -> Result<Option<String>, ()> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'/' || !bytes[1].is_ascii_alphabetic() || bytes[2] != b'/' {
+        return Ok(None);
+    }
+    let mut names = Vec::new();
+    for component in text[3..].split('/') {
+        let name = decode(component);
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', ':', '\0']) {
+            return Err(());
+        }
+        names.push(name);
+    }
+    let root = Pathname { root: Root::Drive(bytes[1].to_ascii_uppercase() as char), names };
+    Ok(Some(root.fs()))
+}
+
 /// `s` with every character but letters, digits and `/-_.!~*'()` written as `%xx` escapes of its
 /// UTF-8 bytes (RFC 2396).
 fn encode(s: &str) -> String {
@@ -2008,7 +2027,7 @@ fn xmp_write(host: &Host, a: &[Data]) -> Result<Data, HostError> {
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let temp_name = |n: u32| target.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
     let first = temp_name(0);
-    let temp_allowed = disk.target(&first.to_string_lossy(), false).is_ok_and(|t| t == first);
+    let temp_allowed = disk.target(&shown(&first), false).is_ok_and(|t| t == first);
     // A safe update writes only through a temporary file.
     if safely && !temp_allowed {
         return Ok(error(WRITE_FAILED));
@@ -2021,7 +2040,7 @@ fn xmp_write(host: &Host, a: &[Data]) -> Result<Data, HostError> {
         // The temporary file takes a name no file or link has, so only the sidecar is replaced; when
         // none of the names is free the sidecar is left as it is.
         // Each name is checked against the places the run may write before it is made.
-        let allowed = |t: &Path| disk.target(&t.to_string_lossy(), false).is_ok_and(|r| r == t);
+        let allowed = |t: &Path| disk.target(&shown(t), false).is_ok_and(|r| r == t);
         let new_file = |t: &Path| {
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
@@ -2757,6 +2776,18 @@ mod tests {
         let home = Pathname::parse(if windows { r"C:\Users\me" } else { "/home/me" }, &root, &root, windows, false);
         let base = Pathname::parse(base, &home, &home, windows, false);
         Pathname::parse(text, &base, &home, windows, true)
+    }
+
+    #[test]
+    fn windows_drive_uri_decodes_names_without_changing_components() {
+        assert_eq!(super::windows_drive_uri("/c/a%20b/file.jsx"), Ok(Some(r"C:\a b\file.jsx".to_string())));
+        assert_eq!(super::windows_drive_uri("/c/a%2520b/file.jsx"), Ok(Some(r"C:\a%20b\file.jsx".to_string())));
+        for path in ["/c/a/%2e%2e/file.jsx", "/c/a%2fb/file.jsx", "/c/a%5cb/file.jsx", "/c/a%3ab/file.jsx", "/c//file.jsx"] {
+            assert_eq!(super::windows_drive_uri(path), Err(()), "{path}");
+        }
+        assert_eq!(super::windows_drive_uri("//server/share/file.jsx"), Ok(None));
+        assert_eq!(super::windows_drive_uri(r"C:\a\file.jsx"), Ok(None));
+        assert_eq!(super::windows_drive_uri("a/file.jsx"), Ok(None));
     }
 
     #[test]

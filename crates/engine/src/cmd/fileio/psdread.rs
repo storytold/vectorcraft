@@ -224,6 +224,76 @@ const CLIPPING_PATH_NAME: u16 = 2999;
 /// The saved paths' resource ids.
 const SAVED_PATHS: std::ops::RangeInclusive<u16> = 2000..=2997;
 
+/// Recovers the straight alpha of a plain Photoshop raster layer. Use it only if the stored
+/// RGB composite exactly describes the same layer over white.
+pub(super) fn tiff_layer_transparency(
+    flat: &image::RgbImage,
+    layers: &[u8],
+    image_resources: Option<&[u8]>,
+    allowance: u64,
+) -> Option<image::RgbaImage> {
+    use craft_psd::{BlendMode, ColorMode, Compression, Header, ImageData, MaskData, tiff::ImageSourceData};
+
+    // Named clips have their own meaning. Limit the optional tag parse before allocation,
+    // including copies, parsed block records and byte-order conversion.
+    let (width, height) = flat.dimensions();
+    let canvas_bytes = (u64::from(width) * u64::from(height)).saturating_mul(7);
+    let resources_bytes = image_resources.map_or(0, |blocks| blocks.len() as u64);
+    let used = canvas_bytes.saturating_add(resources_bytes).saturating_add((layers.len() as u64).saturating_mul(32));
+    if layers.len() > 16 << 20
+        || used > allowance
+        || image_resources.is_some_and(|blocks| resources(blocks, true).any(|(id, _, _)| id == CLIPPING_PATH_NAME))
+    {
+        return None;
+    }
+    let (source, _) = ImageSourceData::from_bytes(layers).ok()?;
+    let [record] = source.layer_info.as_ref()?.layers.as_slice() else { return None };
+    let (layer_width, layer_height) = record.rect.size().ok()?;
+    // Layer::rgba8 keeps decoded color and alpha planes alongside its RGBA output.
+    let layer_bytes = layer_width.checked_mul(layer_height)?.checked_mul(9)? as u64;
+    let (blend, remainder) = record.blending_ranges.data.as_chunks::<8>();
+    if used.saturating_add(layer_bytes) > allowance
+        || !record.is_visible()
+        || record.blend_mode != BlendMode::Normal
+        || record.opacity != 255
+        || record.clipping != 0
+        || record.flags.pixel_data_irrelevant()
+        || !matches!(&record.mask, MaskData::None)
+        || !remainder.is_empty()
+        || blend.iter().any(|range| *range != [0, 0, 255, 255, 0, 0, 255, 255])
+        || record.channels.len() != 4
+        || [-1, 0, 1, 2].iter().any(|&id| record.channel(id).is_none())
+        || record.extra_trailing.iter().any(|&byte| byte != 0)
+        || record
+            .blocks
+            .iter()
+            .any(|block| !matches!(&block.key, b"luni" | b"lnsr" | b"lyid" | b"clbl" | b"infx" | b"knko" | b"lspf" | b"lclr" | b"shmd" | b"fxrp"))
+        || source.layer_info_key != *b"Layr"
+        || source.global_blocks.iter().any(|block| matches!(&block.key, b"Layr" | b"Lr16" | b"Lr32"))
+    {
+        return None;
+    }
+    let header = Header { version: source.version, reserved: [0; 6], channels: 3, height, width, depth: 8, color_mode: ColorMode::Rgb };
+    let file = source.into_psd(header, Vec::new(), ImageData::new(Compression::Raw, Vec::new()));
+    let layer = file.layer(0)?.rgba8().ok()?;
+    let pixels = image::RgbaImage::from_raw(layer.width, layer.height, layer.data)?;
+    let mut rgba = image::RgbaImage::new(width, height);
+    image::imageops::replace(&mut rgba, &pixels, i64::from(layer.left), i64::from(layer.top));
+
+    let mut transparent = false;
+    for (layer_pixel, flat_pixel) in rgba.pixels().zip(flat.pixels()) {
+        let alpha = u16::from(layer_pixel[3]);
+        transparent |= alpha < 255;
+        for channel in 0..3 {
+            let on_white = (u16::from(layer_pixel[channel]) * alpha + 255 * (255 - alpha) + 127) / 255;
+            if on_white != u16::from(flat_pixel[channel]) {
+                return None;
+            }
+        }
+    }
+    transparent.then_some(rgba)
+}
+
 /// The clipping path a PSD or PSB file names, in its pixel space (x across its width, y down
 /// its height): the saved path (resources 2000 to 2997) whose name the clipping path resource
 /// (2999) gives, both `8BIM` resources. `None` when the document names none, names a path it doesn't have, or that path

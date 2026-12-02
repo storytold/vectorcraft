@@ -400,6 +400,12 @@ fn opens_through_xwayland(pref: Option<&str>) -> bool {
     true
 }
 
+/// The docking runtime needs the backend the desktop window is opened on.
+fn desktop_shell_info(detected: Backend, forced_to_x11: bool) -> ShellInfo {
+    let backend = if forced_to_x11 { Backend::X11 } else { detected };
+    ShellInfo::current().backend(backend)
+}
+
 /// The nightly channel this build is, as a string for the log.
 fn channel_name() -> &'static str {
     match build_flavor::COMPILED {
@@ -692,10 +698,10 @@ fn main() -> std::process::ExitCode {
     // A window forced onto XWayland runs on X11, whose window manager draws the frame: the
     // framework decides the frame for that backend, from the platform, `VECTORCRAFT_TITLEBAR` and
     // Preferences › User Interface › System Title Bar.
-    let shell_info = if forced_to_x11 { ShellInfo::current().backend(Backend::X11) } else { ShellInfo::current() };
+    let shell_info = desktop_shell_info(Backend::from_env(), forced_to_x11);
     // On Wayland with no cursor theme, the system pointer stays and no tool cursor is painted
     // beside it (#2450, #5311).
-    let wayland = !forced_to_x11 && Backend::from_env() == Backend::Wayland;
+    let wayland = shell_info.backend == Backend::Wayland;
     let caps = cursor_theme::shell_caps(shell_info.caps, wayland, cursor_theme::theme_missing);
     let shell_info = shell_info.caps(caps);
     let titlebar_pref =

@@ -12,11 +12,11 @@ It has two backends:
 
 | Mode | How | What works |
 |---|---|---|
-| **Remote** | `vectorcraft-cli mcp --connect 127.0.0.1:7979` (the app must run with `vectorcraft --control 7979`) | Everything. Tool calls are forwarded over the [control protocol](control-protocol.md), so you watch the app change live. |
+| **Remote** | `vectorcraft-cli mcp --connect 127.0.0.1:7979` with the [live-session setup](#connect-to-the-desktop-app) | Everything. Tool calls are forwarded over the [control protocol](control-protocol.md), so you watch the app change live. |
 | **Headless** | `vectorcraft-cli mcp --headless` | An in-process engine session with a CPU renderer. Everything except the UI-only tools (`inspect_ui` or `ui_inspect`, `type_text`, `answer_dialog`, `open_panel`, `screenshot {window:true}` or `ui_screenshot`). |
 
-With no flag, the server tries `127.0.0.1:7979` and falls back to headless. Logs go to stderr; stdout carries
-only protocol messages.
+With no flag, the server tries `127.0.0.1:7979` when it has a control token and falls back to headless if
+it cannot connect. Logs go to stderr; stdout carries only protocol messages.
 
 ### Command catalogue (headless vs remote)
 
@@ -40,9 +40,8 @@ cargo install --path apps/vectorcraft-cli --locked
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 vectorcraft-cli --help
 claude mcp add vectorcraft -- vectorcraft-cli mcp
-# or pin a mode:
+# or explicitly use headless mode:
 claude mcp add vectorcraft-headless -- vectorcraft-cli mcp --headless
-claude mcp add vectorcraft-app -- vectorcraft-cli mcp --connect 127.0.0.1:7979
 ```
 
 Cargo installs a binary, not a symlink into `target/`, so it survives `cargo clean`.
@@ -66,8 +65,6 @@ installed binary path, not a literal `~` or `$HOME` expression. Avoid symlinks i
 `target/release`: cleaning the build directory breaks them. A source build alone does
 not put the CLI on `PATH`.
 
-For a live session, start the app first: `cargo run --release -p vectorcraft -- --control 7979`.
-
 ### From an installed release
 
 The release packages ship `vectorcraft-cli` alongside the desktop app, so no build is needed:
@@ -85,24 +82,55 @@ claude mcp add vectorcraft -- "$env:LOCALAPPDATA\Programs\ArtCraft\VectorCraft\v
 claude mcp add vectorcraft -- vectorcraft-cli mcp
 ```
 
-For a live session, start the installed app with the control port before the MCP client starts the server:
+### Connect to the desktop app
+
+The app and the MCP server need the same control token. Choose an absolute path for a private token
+file and start the app with that path before starting the MCP server. Let VectorCraft create the file
+for a new setup. If the file already exists, the app requires a valid token and rejects files that
+grant access to other users.
 
 ```sh
-# macOS: quit VectorCraft first, since `open -a` passes no arguments to an app that is already running
-open -a VectorCraft --args --control 7979
-# Windows (PowerShell), default install folder
-& "$env:LOCALAPPDATA\Programs\ArtCraft\VectorCraft\vectorcraft.exe" --control 7979
-# Linux (deb, rpm)
-vectorcraft --control 7979
+# Linux (deb, rpm). Use your private token-file path.
+vectorcraft --control 7979 --control-token-file "/absolute/path/to/control-7979.token"
+# macOS. Quit VectorCraft first so open -a starts it with these arguments.
+open -a VectorCraft --args --control 7979 --control-token-file "/absolute/path/to/control-7979.token"
+# From a source checkout
+cargo run --release -p vectorcraft -- --control 7979 --control-token-file "/absolute/path/to/control-7979.token"
 ```
 
+```powershell
+# Windows, default install folder. Use your private token-file path.
+& "$env:LOCALAPPDATA\Programs\ArtCraft\VectorCraft\vectorcraft.exe" --control 7979 --control-token-file "C:\path\to\control-7979.token"
+```
+
+In the MCP client, run `vectorcraft-cli mcp --connect 127.0.0.1:7979` and set
+`VECTORCRAFT_CONTROL_TOKEN_FILE` in the server process's environment to the same absolute path. For
+clients that use an `mcpServers` JSON configuration, the entry looks like this:
+
+```json
+{
+  "mcpServers": {
+    "vectorcraft": {
+      "command": "vectorcraft-cli",
+      "args": ["mcp", "--connect", "127.0.0.1:7979"],
+      "env": {"VECTORCRAFT_CONTROL_TOKEN_FILE": "/absolute/path/to/control-7979.token"}
+    }
+  }
+}
+```
+
+Use the installed CLI’s absolute path for `command` if it is absent from the client’s `PATH`. Keep
+the token file private. As an alternative to the file, set `VECTORCRAFT_CONTROL_TOKEN` to the app’s
+token in the server process. When using the token file, leave `VECTORCRAFT_CONTROL_TOKEN` unset in
+that process because the CLI reads it first.
+
 The Dock, Start menu and desktop launchers start the app without `--control`, so the app opens no control
-port unless `VECTORCRAFT_CONTROL_PORT` is set. `vectorcraft-cli mcp` with no flag tries `127.0.0.1:7979`
-once, when it starts: a server that started before the app stays headless until the MCP client restarts
-it. `open -a` and PowerShell's `&` return before the app opens the port, so wait until the VectorCraft
-window is open before you start the MCP client. With `--connect`, a server that finds no app stops and
-prints `vectorcraft-cli: cannot connect to 127.0.0.1:7979: ` followed by the system's connection error, for
-example `connection timed out`.
+port unless `VECTORCRAFT_CONTROL_PORT` is set. With a token and no mode flag, `vectorcraft-cli mcp` tries
+`127.0.0.1:7979` once at startup. A server that started before the app stays headless until the MCP client
+restarts it. `open -a` and PowerShell's `&` return before the app opens the port, so wait until the VectorCraft
+window is open before you start the MCP client. With `--connect`, `no control token` means the server
+process has no token configured or read an empty token file. If the CLI reports that it cannot read the file,
+check the path and its permissions. Restart the MCP server after changing the client’s configuration.
 
 ## Confining file access
 
@@ -1632,6 +1660,9 @@ Images follow the `compression` settings of their kind (`color`, `gray`, or `mon
 `abovePpi` as placed they are resampled (`downsample`: `average`, `subsample` or `bicubic`) to `ppi`, and compressed
 with `zip`, `jpeg` (at `quality`; images with transparency stay lossless) or `auto` (JPEGs stay JPEG, the others
 lossless). `none`, `jpeg2000`, CCITT and `runLength` are written as ZIP, with a warning when an image needs them.
+PDF export scales an ordinary image over 2^27 pixels (134 million) proportionally to fit that limit and a maximum
+edge of 65,535 pixels, before applying compression settings. It averages the pixels and reports both dimensions.
+An oversized image beyond the decoder's allowance or in CMYK may be left out, with a warning that gives its size.
 The pieces of an image bent by a Warp effect are resampled once, for the widest and the highest size any piece places
 the image at, and all paint that one image.
 A 16-bit PNG that is not resampled, recompressed or converted keeps its 16 bits a sample in PDF 1.5 and later files,
@@ -5960,7 +5991,9 @@ already walks Image Trace. Short agent entry points:
   When `livePaint.gapOptions` or `livePaint.merge` cuts an edge into pieces, each piece takes the edge's paint, with
   its rows fitted to its part of the edge in the same way. A face or edge given no such row has one unpainted row. Rows that do not draw stay with the stored sources, which
   `livePaint.release` returns unchanged. The source's object effects and the strokes' pen pressure are not carried.
-  Expand keeps those face fills.
+  Expand keeps those face fills. Make, Merge and Gap Options stop with an error and leave the art unchanged when the
+  paths are too many or too complex to map. This happens when the paths have more than 131,072 pieces once cut where
+  they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.  The paths include lines across the gaps when Gap Detection is on.
   `livePaint.expand` keeps each face and edge that draws, with all its fill and stroke rows: it is shown, its opacity
   is above 0, and a fill or stroke row is shown, has paint and an opacity above 0 (a stroke also a weight above 0),
   whichever row is on top. A painted lower row under an unpainted top row keeps the part; a part whose only painted
@@ -5984,7 +6017,9 @@ already walks Image Trace. Short agent entry points:
   when another merged group has it on. When Gap Detection is off in every merged group, it stays off.
   The Gap Options dialog (`ui.livePaintGapOptions`) takes `color` as `#rrggbb` or a layer color's name; its OK gives
   an error for a `color` with an alpha part (`#rrggbbaa` or `#rgba`) and changes nothing. With Preview on, a
-  `#rrggbbaa` color is not previewed: the groups keep their own color, and the previewed gaps draw in black.
+  `#rrggbbaa` color is not previewed: the groups keep their own color, and the previewed gaps draw in black. When a
+  preview fails, the status bar shows the error, the groups go back to how they were, and the dialog stops drawing its preview of the gaps. View › Show Live Paint Gaps still draws the restored
+  groups' own gaps.
   `view.livePaintGaps` (View › Show Live Paint Gaps, or Hide Live Paint Gaps while it is on) turns the drawing of
   those gaps on or off. While it is on and edges show, the canvas draws the gaps of each selected Live Paint group in
   that group's Gap Preview Color. The reply is the new state (`true` when on).
@@ -7561,8 +7596,10 @@ Pathfinder command (`object.pathfinder.unite` … `minusBack`) also takes `preci
 whatever the options are then. Unite, Minus Front, Intersect, Exclude and Minus Back close open paths, so a straight
 line encloses no area and does not change the result's shape. When a selected object is or holds such a path, the reply's
 `warning` says so and names Object › Path › Outline Stroke. When such a path leaves the result empty (Intersect, a line
-at the back in Minus Front, or a line in front in Minus Back), the error says so too.
-
+at the back in Minus Front, or a line in front in Minus Back), the error says so too. Divide with open paths among
+the objects stops with an error and leaves the art unchanged when the paths are too many or too complex to map.
+This happens when the paths Divide maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where
+they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```

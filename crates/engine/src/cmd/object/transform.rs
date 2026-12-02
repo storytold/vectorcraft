@@ -192,7 +192,11 @@ fn apply_transform_moving_guides(
         if copy { vec![] } else { ids }
     } else {
         let kept = if copy { preview_copies(s, &ids, with_guides, below)? } else { None };
-        s.edit(label, |d, sel| {
+        // A move of whole objects, not of copies (which `reindex` covers): the document before it,
+        // and the moved objects as the transform left them, for [`moved_by`] to check after the edit.
+        let from = (objects && !areas && !reindex && c[..4] == [1.0, 0.0, 0.0, 1.0]).then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
+        let mut held: Vec<(NodeId, Arc<Node>)> = vec![];
+        let targets = s.edit(label, |d, sel| {
             let mut targets = match &kept {
                 // The document becomes the snapshot with the kept copies, untransformed, and the
                 // loop below transforms only the copies.
@@ -229,6 +233,10 @@ fn apply_transform_moving_guides(
                     transform_node(n, xf, sc, objects);
                 }
             }
+            // Holding them makes any later change to them copy them first, which `moved_by` sees.
+            if from.is_some() {
+                held = targets.iter().filter_map(|id| Some((*id, node_arc(d, paths.get(id)?)?))).collect();
+            }
             if objects {
                 for id in &targets {
                     super::pixelgrid::keep_compound_aligned(d, *id, sc);
@@ -248,7 +256,10 @@ fn apply_transform_moving_guides(
                 targets.extend(d.transform_ruler_guides(sel, xf));
             }
             Ok(targets)
-        })?
+        })?;
+        let st = s.doc_mut()?;
+        st.moved = from.and_then(|from| moved_by(&from, st, &held, Vec2::new(c[4], c[5])));
+        targets
     };
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
@@ -264,6 +275,47 @@ fn apply_transform_moving_guides(
         st.last_perspective = None;
     }
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))
+}
+
+/// The node at index path `path` of `d`, shared.
+fn node_arc(d: &Document, path: &[usize]) -> Option<Arc<Node>> {
+    let (first, rest) = path.split_first()?;
+    let mut cur = d.layers.get(*first)?;
+    for &i in rest {
+        cur = cur.children()?.get(i)?;
+    }
+    Some(cur.clone())
+}
+
+/// The [`crate::Moved`] of a move by `by` that took `from` to the document of `st`, given the moved
+/// objects as the transform left them (`held`). `None` unless every moved object is still that
+/// node, none is a member of a blend (whose spine follows its members), and every object the
+/// selection shows, the key object and the key anchor's object included, is a moved object or
+/// inside one. A pass after the transform that changes a moved object, such as the one that snaps
+/// moved pixel-aligned objects to the pixel grid again ([`super::pixelgrid::refresh`]), copies it
+/// first, so it is no longer that node.
+fn moved_by(from: &Arc<Document>, st: &crate::DocState, held: &[(NodeId, Arc<Node>)], by: Vec2) -> Option<crate::Moved> {
+    let d = &st.doc;
+    let unchanged = |(id, n): &(NodeId, Arc<Node>)| d.node(*id).is_some_and(|now| std::ptr::eq(now, Arc::as_ptr(n)));
+    if held.is_empty() || !held.iter().all(unchanged) {
+        return None;
+    }
+    let in_blend = |id: NodeId| d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Blend { .. }));
+    if held.iter().any(|(id, _)| in_blend(*id)) {
+        return None;
+    }
+    let mut moved = std::collections::HashSet::new();
+    for (_, n) in held {
+        n.walk(&mut |c| {
+            moved.insert(c.id);
+        });
+    }
+    let sel = &st.selection;
+    let mut shown = sel.objects.iter().copied().chain(sel.key).chain(sel.key_anchor.map(|(id, _)| id));
+    if !shown.all(|id| moved.contains(&id)) {
+        return None;
+    }
+    Some(crate::Moved { from: Arc::downgrade(from), to: Arc::downgrade(d), by, selection: sel.clone() })
 }
 
 /// Returns the copies of `roots` for a transform or a perspective edit with `copy` in an interaction
