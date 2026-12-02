@@ -415,10 +415,16 @@ fn clip(projection: MeshProjection, rect: Rect, z: [f64; 2]) -> Option<[[f32; 4]
     let (z0, z1) = if z[1] > z[0] { (z[0], z[1]) } else { (z[0] - 0.5, z[0] + 0.5) };
     let w = |z: f64| 1.0 - z * inv_eye;
     // ndc depth (dz · z + d0) / w: the farthest at DEPTH_MARGIN, the nearest at 1 − DEPTH_MARGIN.
-    let (lo, hi) = (DEPTH_MARGIN * w(z0), (1.0 - DEPTH_MARGIN) * w(z1));
+    // With w positive over [z0, z1] the ndc depth is a linear-fractional function of z, so it rises
+    // monotonically between those two ends even when dz itself is negative (a near eye).
+    let (w0, w1) = (w(z0), w(z1));
+    if !(w0 > 0.0 && w1 > 0.0) {
+        return None;
+    }
+    let (lo, hi) = (DEPTH_MARGIN * w0, (1.0 - DEPTH_MARGIN) * w1);
     let dz = (hi - lo) / (z1 - z0);
     let d0 = lo - dz * z0;
-    if !(dz > 0.0 && dz.is_finite() && d0.is_finite()) {
+    if !(dz.is_finite() && d0.is_finite() && hi / w1 > lo / w0) {
         return None;
     }
     let m = [[2.0 / rw, 0.0, -a * inv_eye, a], [0.0, -2.0 / rh, -b * inv_eye, b], [0.0, 0.0, dz, d0], [0.0, 0.0, -inv_eye, 1.0]];

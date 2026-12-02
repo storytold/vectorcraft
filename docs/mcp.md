@@ -6657,8 +6657,8 @@ Geometry effects after the 3D effect reshape the drawn edges. Expand as Wirefram
 joins the edges, so with such an effect its paths can differ from the drawn ones. The mode is saved in the native file, SVG and PDF exports
 draw the edges, and `effect.expandAppearance` keeps them as paths. Past 1,000,000 edges the source path is drawn, as
 it is for a solid past its limits. In rendered mode the effect draws its solid as one image with a depth buffer, lit
-by every light. With `shadow` on, every light with an intensity above 0 casts shadows on the solid and on the
-effect's shadow plane, drawn in the image; with it off, none does. `render` then also takes
+by every light. With `shadow` and `shade` both on, every light with an intensity above 0 casts shadows on the solid and on the
+effect's shadow plane, drawn in the image; with either off, none does. `render` then also takes
 `quality` (`"low"`, `"medium"` or `"high"`: 1, 2 × 2 or 3 × 3 samples a pixel, default `"medium"`, VectorCraft's own
 values), `resolution` (`null` for Document Raster Effects Settings › Resolution, the default, or 1..2400 ppi) and
 `background` (`"transparent"`, the default, or `"white"`). A quality whose samples would pass 16,777,216 pixels

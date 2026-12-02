@@ -2287,10 +2287,12 @@ fn rendered_art_follows_document_raster_resolution() {
     n.appearance.effects.push(crate::effects::new_effect("threeD.extrude", &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
     let n = Arc::new(n);
     let mut renderer = Renderer::new();
+    // The width of the art's image, counted only when the image carries its pixels.
     let image_width = |art: &Node| {
         let mut width = 0;
         art.walk(&mut |n| {
             if let vectorcraft_doc::NodeKind::Image(image) = &n.kind {
+                assert!(image.pixels.is_some(), "the rendered image has no pixels");
                 width = image.width;
             }
         });

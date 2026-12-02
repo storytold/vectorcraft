@@ -404,6 +404,23 @@ fn meshes_without_one_projection_are_refused() {
     assert_eq!(render(&[], &lighting, MEDIUM, 72.0, false, &Limits::default()), Err(TOO_LARGE.to_string()));
 }
 
+/// Depths reaching close to a near eye still map in order: with the eye at 100 and depths 0 to 99.5
+/// the farthest point lands at the depth margin and the nearest at one minus it.
+#[test]
+fn depths_close_to_a_near_eye_keep_a_clip_matrix() {
+    let projection = MeshProjection { origin: Point::new(50.0, 50.0), eye: Some(100.0) };
+    let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let Some(m) = clip(projection, rect, [0.0, 99.5]) else { panic!("a perspective range in front of the eye maps") };
+    let ndc = |z: f64| {
+        let row = |r: [f32; 4]| f64::from(r[2]) * z + f64::from(r[3]);
+        row(m[2]) / row(m[3])
+    };
+    assert!((ndc(0.0) - DEPTH_MARGIN).abs() < 1e-3, "{}", ndc(0.0));
+    assert!((ndc(99.5) - (1.0 - DEPTH_MARGIN)).abs() < 1e-3, "{}", ndc(99.5));
+    assert!(ndc(50.0) > ndc(0.0) && ndc(99.5) > ndc(50.0));
+    assert!(clip(projection, rect, [0.0, 100.0]).is_none());
+}
+
 /// A solid painted with a gradient, in a blending mode other than Normal or with an opacity below
 /// 100% draws its shaded faces, which keep that paint: the image shows opaque solid colors only.
 #[test]
