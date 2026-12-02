@@ -70,7 +70,8 @@ pub static UI_EGUI: Split = Split {
     ],
 };
 
-/// The shards in order; `test-shards` in `.github/workflows/ci.yml` is its length.
+/// The shards in order; `test-shards` in `.github/workflows/ci.yml` is its length, and its
+/// `shard-members` names each shard's crates.
 pub const GROUPS: &[Group] = &[
     Group::Part(&UI_EGUI, 1),
     Group::Part(&UI_EGUI, 2),
@@ -682,5 +683,30 @@ geom v0.1.0 (/w/geom)|
             feature_differences(4, &[m("lib")], &workspace, &BTreeMap::new()),
             ["lib: features absent in shard 4, [default,synth] with the whole workspace"]
         );
+    }
+
+    /// The lines of the `shard-members: |` block in `workflow`, trimmed.
+    fn shard_members(workflow: &str) -> Vec<&str> {
+        let mut lines = workflow.lines().skip_while(|l| l.trim() != "shard-members: |");
+        let Some(key) = lines.next() else { return Vec::new() };
+        let indent = |l: &str| l.len() - l.trim_start().len();
+        lines.take_while(|l| !l.trim().is_empty() && indent(l) > indent(key)).map(str::trim).collect()
+    }
+
+    #[test]
+    fn ci_names_the_crates_of_every_shard_for_test_selection() {
+        // The shared gate runs only the shards that test a crate a pull request reaches, by these lines.
+        let expected: Vec<String> = GROUPS
+            .iter()
+            .map(|g| match g {
+                Group::Crates(crates) => crates.join(" "),
+                Group::Part(split, _) => split.crates.join(" "),
+                Group::Rest => "(rest)".to_owned(),
+                Group::Checks => "(always)".to_owned(),
+            })
+            .collect();
+        assert_eq!(shard_members(include_str!("../../.github/workflows/ci.yml")), expected, "shard-members in .github/workflows/ci.yml");
+        assert_eq!(shard_members("    shard-members: |\n      a b\n      (rest)\n    next: 1\n"), ["a b", "(rest)"]);
+        assert!(shard_members("test-shards: 6\n").is_empty());
     }
 }
