@@ -3264,7 +3264,8 @@ through `$`:
   `compressed`), and writes one file: the active artboard with `artBoardClipping`, otherwise the bounds of the
   visible art. An SVG with `embedRasterImages` false also writes the document's embedded images beside it, and
   when the script's folders refuse one of those files, or a file-type or destination-collision check fails, none of
-  them is written. Destinations that resolve to the same file are refused. A write that fails once the
+  them is written. Destinations that resolve to the same file are refused, including two names in one folder that
+  differ only in letter case. A write that fails once the
   first file is in place leaves the files written before it. A listed option that is not mapped is accepted at its help page's default, and any other value throws
   an error that says it is not available yet, as do `ExportType.FLASH` and `ExportType.AutoCAD`. A property the help
   pages do not list throws an error that names it (`PDFFileOptions` also accepts its read-only `typename` and

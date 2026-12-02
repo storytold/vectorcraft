@@ -45,9 +45,10 @@ pub(crate) fn unique_file_names_keeping_dots<'a>(names: impl IntoIterator<Item =
     }))
 }
 
-/// `names` with `-2`, `-3`… after a name already used (compared without case).
+/// `names` with `-2`, `-3`… after a name already used (compared without case, as
+/// [`super::screens::fold`] compares them).
 pub(super) fn distinct_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
-    distinct_names_by(names, str::to_lowercase)
+    distinct_names_by(names, super::screens::fold)
 }
 
 /// `names` with `-2`, `-3`… after a name already used, two names matching when `key` gives the same
@@ -112,7 +113,8 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
 
 /// An error when two of `paths` are the same file. A link that leads nowhere is compared by the file
 /// its write creates; another path whose real path cannot be found (a folder that may not be read)
-/// is compared as written, and its write then reports its own error.
+/// is compared as written, and its write then reports its own error. Two names in one folder that
+/// differ only in letter case are treated as the same file on every volume.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn distinct_write_targets<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let mut targets = std::collections::HashSet::new();
@@ -122,7 +124,11 @@ pub(super) fn distinct_write_targets<'a>(paths: impl IntoIterator<Item = &'a str
             .or_else(|| dangling_target(path))
             .or_else(|| std::path::absolute(path).ok())
             .unwrap_or_else(|| std::path::PathBuf::from(path));
-        if !targets.insert(real) {
+        let key = match (real.parent(), real.file_name().and_then(|n| n.to_str())) {
+            (Some(dir), Some(name)) => dir.join(super::screens::fold(name)),
+            _ => real,
+        };
+        if !targets.insert(key) {
             return Err(EngineError::Other("output destinations resolve to the same file".into()));
         }
     }
@@ -191,4 +197,38 @@ pub(crate) fn write_or_return(path: Option<&str>, bytes: &[u8], extra: Value) ->
         None => json!({ "dataBase64": vectorcraft_format::base64_encode(bytes), "bytes": bytes.len() }),
     };
     Ok(merge(out, extra))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    fn folder(tag: &str) -> std::io::Result<std::path::PathBuf> {
+        let d = std::env::temp_dir().join(format!("vc-export-names-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d)?;
+        Ok(d)
+    }
+
+    #[test]
+    fn names_differing_only_in_case_are_one_file() {
+        let d = folder("case").unwrap();
+        let s = |n: &str| d.join(n).to_str().unwrap().to_string();
+        assert!(distinct_write_targets([s("a.svg").as_str(), s("A.svg").as_str()]).is_err());
+        assert!(distinct_write_targets([s("ας.svg").as_str(), s("ΑΣ.svg").as_str()]).is_err(), "a final sigma");
+        assert!(distinct_write_targets([s("S.svg").as_str(), s("ſ.svg").as_str()]).is_err(), "a long s");
+        assert_eq!(distinct_names(["ας".to_string(), "ασ".to_string()]), ["ας", "ασ-2"]);
+        assert!(distinct_write_targets([s("a.svg").as_str(), s("b.svg").as_str()]).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_to_a_case_variant_of_another_destination_is_the_same_file() {
+        let d = folder("link").unwrap();
+        std::os::unix::fs::symlink("A.svg", d.join("side.svg")).unwrap();
+        let (a, side) = (d.join("a.svg"), d.join("side.svg"));
+        assert!(distinct_write_targets([a.to_str().unwrap(), side.to_str().unwrap()]).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
