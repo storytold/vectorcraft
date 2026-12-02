@@ -1126,15 +1126,7 @@ macro_rules! style_dialog {
             }
 
             fn show(&mut self, ui: &mut egui::Ui, stack: &craft::ui::dialog::DialogStack) -> Option<craft::ui::dialog::DialogResult<Self::Result>> {
-                // A measuring run can end without running the dialog's body and then sets the first tab as the
-                // shown one. The dialog keeps the tab that was shown before that run.
-                let measuring = craft::ui::runtime::measure::active(ui.ctx());
-                let tab = self.inner.tab();
-                let shown = craft::ui::dialog::StackDialog::show(&mut self.inner, ui, stack);
-                if measuring && self.inner.tab() != tab {
-                    let _ = craft::ui::dialog::StackDialog::set_json_field(&mut self.inner, ui.ctx(), "tab", serde_json::json!(tab));
-                }
-                shown
+                craft::ui::dialog::StackDialog::show(&mut self.inner, ui, stack)
             }
 
             fn key(&self) -> Option<&str> {

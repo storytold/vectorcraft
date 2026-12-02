@@ -88,6 +88,10 @@ pub struct Member {
     /// against this repo's geom and pathops by git, so the graph holds a second copy of each.
     pub id: String,
     pub version: String,
+    /// Whether `cargo test --doc` can select this package without a warning: it has no library
+    /// target, or one of `lib`, `rlib` or `proc-macro` kind. Cargo warns for a selected package
+    /// whose library is only a `cdylib`, `dylib` or `staticlib`.
+    pub doctests: bool,
 }
 
 /// What one shard runs, with its crates resolved; a shard of a [`Split`] carries its part.
@@ -159,13 +163,31 @@ pub fn members(meta: &Value) -> Result<Vec<Member>, String> {
         .filter(|p| p["id"].as_str().is_some_and(|id| ids.contains(id)))
         .map(|p| {
             let field = |key: &str| p[key].as_str().map(str::to_owned).ok_or_else(|| format!("cargo metadata: a workspace package has no `{key}`"));
-            Ok(Member { name: field("name")?, id: field("id")?, version: field("version")? })
+            Ok(Member { name: field("name")?, id: field("id")?, version: field("version")?, doctests: has_doctests(p) })
         })
         .collect::<Result<_, String>>()?;
     if members.is_empty() {
         return Err("cargo metadata lists no workspace members".into());
     }
     Ok(members)
+}
+
+/// [`Member::doctests`] for the `cargo metadata` package `p`.
+fn has_doctests(p: &Value) -> bool {
+    let kinds = |t: &Value| t["kind"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+    let libraries: Vec<Vec<String>> = p["targets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(kinds)
+        .filter(|k| k.iter().any(|k| matches!(k.as_str(), "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro")))
+        .collect();
+    libraries.is_empty() || libraries.iter().flatten().any(|k| matches!(k.as_str(), "lib" | "rlib" | "proc-macro"))
+}
+
+/// The crates of `crates` that `cargo test --doc` can select (see [`Member::doctests`]).
+pub fn with_doctests(crates: &[Member]) -> Vec<Member> {
+    crates.iter().filter(|m| m.doctests).cloned().collect()
 }
 
 /// Each group of `groups` with its crates: a named crate must be a workspace member and named
@@ -342,12 +364,126 @@ pub fn run() -> Result<Vec<Shard>, String> {
     Ok(shards)
 }
 
+/// The shard `cargo xtask ci warm` builds alone, as an index into [`GROUPS`], from the gate's
+/// `GATE_SHARD` and `GATE_SHARDS`: `None` (every shard) when neither is set. Setting only one,
+/// a value that is not a number, a count other than the number of shards, or a shard out of range
+/// is an error.
+pub fn warm_only(shard: Option<&str>, count: Option<&str>) -> Result<Option<usize>, String> {
+    let (shard, count) = match (shard, count) {
+        (None, None) => return Ok(None),
+        (Some(shard), Some(count)) => (shard, count),
+        _ => return Err("ci warm: GATE_SHARD and GATE_SHARDS are set together or not at all".into()),
+    };
+    let number =
+        |key: &str, value: &str| -> Result<usize, String> { value.trim().parse().map_err(|_| format!("ci warm: {key} is `{value}`, not a number")) };
+    let (shard, count) = (number("GATE_SHARD", shard)?, number("GATE_SHARDS", count)?);
+    if count != GROUPS.len() {
+        return Err(format!(
+            "ci warm: GATE_SHARDS is {count}, and xtask/src/shards.rs has {} shards (test-shards in .github/workflows/ci.yml)",
+            GROUPS.len()
+        ));
+    }
+    if !(1..=count).contains(&shard) {
+        return Err(format!("ci warm: GATE_SHARD is {shard}, not 1 to {count}"));
+    }
+    Ok(Some(shard - 1))
+}
+
+/// What `cargo xtask ci warm` builds of `shards`: the indices of the test shards whose tests it
+/// builds, and whether it runs the checks shard's builds. With `only` (from [`warm_only`]) it
+/// builds that shard alone, and without it every shard. A split's later parts build nothing: they
+/// build the same tests as part 1, whose leg puts them in the cache.
+pub fn warm_plan(shards: &[Shard], only: Option<usize>) -> (Vec<usize>, bool) {
+    let mut tests = Vec::new();
+    let mut checks = false;
+    for (i, shard) in shards.iter().enumerate() {
+        if only.is_some_and(|k| k != i) {
+            continue;
+        }
+        match shard {
+            Shard::Checks => checks = true,
+            Shard::Tests(_, part) if part.is_some_and(|p| !p.is_first()) => {}
+            Shard::Tests(..) => tests.push(i),
+        }
+    }
+    (tests, checks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn warm_builds_every_shard_unless_the_gate_names_one() {
+        let n = GROUPS.len().to_string();
+        assert_eq!(warm_only(None, None), Ok(None));
+        assert_eq!(warm_only(Some("1"), Some(&n)), Ok(Some(0)));
+        assert_eq!(warm_only(Some(&n), Some(&n)), Ok(Some(GROUPS.len() - 1)));
+        for (shard, count) in [(Some("1"), None), (None, Some(n.as_str())), (Some("0"), Some(n.as_str())), (Some("x"), Some(n.as_str()))] {
+            assert!(warm_only(shard, count).is_err(), "{shard:?} of {count:?}");
+        }
+        let past = (GROUPS.len() + 1).to_string();
+        assert!(warm_only(Some(&past), Some(&n)).is_err());
+        assert!(warm_only(Some("1"), Some(&past)).is_err());
+    }
+
+    #[test]
+    fn warm_builds_each_shard_of_the_plan() {
+        let ws = [m("a"), m("b")];
+        let shards = assign(&[Group::Part(&SPLIT, 1), Group::Part(&SPLIT, 2), Group::Rest, Group::Checks], &ws).unwrap();
+        assert_eq!(warm_plan(&shards, None), (vec![0, 2], true));
+        assert_eq!(warm_plan(&shards, Some(0)), (vec![0], false));
+        assert_eq!(warm_plan(&shards, Some(1)), (vec![], false));
+        assert_eq!(warm_plan(&shards, Some(2)), (vec![2], false));
+        assert_eq!(warm_plan(&shards, Some(3)), (vec![], true));
+        // The real plan: every leg the gate names builds its own shard (a split's later part
+        // builds nothing), and the legs together, like a full warm, build every crate's tests
+        // once and the checks.
+        let real = assign(GROUPS, &members(&crate::metadata().unwrap()).unwrap()).unwrap();
+        let mut owned: Vec<&str> = real.iter().flat_map(owners).collect();
+        owned.sort_unstable();
+        let (mut legs, mut leg_checks) = (Vec::new(), 0);
+        for i in 0..GROUPS.len() {
+            let n = GROUPS.len().to_string();
+            let only = warm_only(Some(&(i + 1).to_string()), Some(&n)).unwrap();
+            let (tests, checks) = warm_plan(&real, only);
+            let want = match &real[i] {
+                Shard::Checks => (vec![], true),
+                Shard::Tests(_, Some(p)) if !p.is_first() => (vec![], false),
+                Shard::Tests(..) => (vec![i], false),
+            };
+            assert_eq!((tests.clone(), checks), want, "shard {}", i + 1);
+            legs.extend(tests);
+            leg_checks += usize::from(checks);
+        }
+        let (tests, checks) = warm_plan(&real, None);
+        assert!(checks);
+        assert_eq!(leg_checks, 1);
+        assert_eq!(tests, legs);
+        let mut built: Vec<&str> = tests.iter().flat_map(|&i| crates(&real[i])).collect();
+        built.sort_unstable();
+        assert_eq!(built, owned);
+    }
+
     fn m(name: &str) -> Member {
-        Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into() }
+        Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into(), doctests: true }
+    }
+
+    #[test]
+    fn the_doc_tests_leave_out_only_packages_whose_library_cargo_cannot_doc_test() {
+        let package = |kinds: &[&str]| serde_json::json!({ "targets": [{ "kind": kinds }, { "kind": ["bin"] }] });
+        assert!(has_doctests(&package(&["lib"])));
+        assert!(has_doctests(&package(&["rlib"])));
+        assert!(has_doctests(&package(&["proc-macro"])));
+        assert!(has_doctests(&package(&["cdylib", "rlib"])));
+        assert!(has_doctests(&package(&["bin"])));
+        assert!(has_doctests(&serde_json::json!({ "targets": [] })));
+        assert!(!has_doctests(&package(&["cdylib"])));
+        assert!(!has_doctests(&package(&["dylib"])));
+        assert!(!has_doctests(&package(&["staticlib"])));
+        let mut cdylib = m("cdylib");
+        cdylib.doctests = false;
+        assert_eq!(with_doctests(&[m("a"), cdylib, m("b")]).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
     }
 
     fn crates(shard: &Shard) -> Vec<&str> {
@@ -512,6 +648,15 @@ mod tests {
         all.sort_unstable();
         assert_eq!(tested, all);
         assert_eq!(shards.iter().filter(|s| **s == Shard::Checks).count(), 1);
+    }
+
+    #[test]
+    fn the_workspace_doc_tests_skip_the_cdylib_thumbnail_handler() {
+        let ws = members(&crate::metadata().unwrap()).unwrap();
+        let doctests = |name: &str| ws.iter().find(|m| m.name == name).map(|m| m.doctests);
+        assert_eq!(doctests("vectorcraft-thumbnail-handler"), Some(false));
+        assert_eq!(doctests("vectorcraft-geom"), Some(true));
+        assert_eq!(doctests("vectorcraft-cli"), Some(true));
     }
 
     #[test]
