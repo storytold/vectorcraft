@@ -3047,7 +3047,8 @@ through `$`:
   unlocked source image (`TracingObject.sourceArt`) out of its tracing throws `a tracing's source image cannot leave
   its tracing` and changes nothing; a hidden source image (the default) throws `Cannot move`. Moving or duplicating
   an image to the bottom of an ordinary group named `Image Trace` throws `Only Image Trace can make a tracing` before
-  the document changes, as renaming such a group does. An object of
+  the document changes, as renaming such a group does. `move`, `remove()` and `zOrder` throw the same error, with
+  nothing changed, when they would leave an image at the bottom of such a group. An object of
   another document throws `Cross-document placement is not available`, and when
   `node.move` refuses the place of a copy, `duplicate` throws that error and leaves the documents, the selection and
   the undo history as they were before the call. `move` on an object that is hidden or locked, inside a hidden or
@@ -3268,7 +3269,8 @@ through `$`:
   `viewVector` does not trace again: it runs `imageTrace.setView`. The `PluginItem`, `TracingObject`
   and `TracingOptions` follow the new object, and a run traces again at most 10,000 times. Tracing again throws
   `Cannot retrace a tracing containing added artwork`, with nothing changed, when the tracing holds an object its trace
-  did not make, whether this run, an earlier run or a command added it. `imageTrace.make` records the objects it made in
+  did not make, whether this run, an earlier run or a command added it, and `releaseTracing()` throws
+  `Cannot release a tracing containing added artwork` in the same case. `imageTrace.make` records the objects it made in
   the tracing's `trace` settings as `made`, ranges of ids `[[first, last], ...]`, and a copy of the tracing records
   their copies. A tracing saved without `made` is checked only for objects added in the same run. `threshold` takes a whole
   number from 0 to 255, `maxColors` from 2 to 256 and `minArea` (the Noise setting, in pixels) from 0 to the largest

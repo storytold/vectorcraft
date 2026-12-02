@@ -1150,6 +1150,98 @@ fn an_image_cannot_move_first_into_a_group_named_as_a_tracing() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// `move`, `remove()` and `zOrder` refuse to leave an image at the bottom of an ordinary group named
+/// as a tracing, before the document changes, and allow the same moves when another object stays
+/// at the bottom.
+#[test]
+fn an_image_cannot_be_left_first_in_a_group_named_as_a_tracing() {
+    let base = folder("leave-trace-name");
+    let (mut s, _) = session(&base, false);
+    log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument; d.selection = [d.pathItems.rectangle(10, 10, 20, 20)]; vc.run('object.group');\
+         var g = d.pageItems[0]; g.name = 'Image Trace'; d.rasterItems[0].move(g, ElementPlacement.PLACEATBEGINNING);",
+    );
+    let before = vectorcraft_format::save(&s.active().unwrap().doc, false);
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, g = d.pageItems[0], r = d.rasterItems[0], p = d.pathItems[0], m = [];\
+         function t(f) { try { f(); m.push('done'); } catch (e) { m.push(e.message); } }\
+         t(function () { p.move(g, ElementPlacement.PLACEBEFORE); });\
+         t(function () { p.move(g, ElementPlacement.PLACEATBEGINNING); });\
+         t(function () { p.remove(); });\
+         t(function () { p.zOrder(ZOrderMethod.BRINGTOFRONT); });\
+         t(function () { p.zOrder(ZOrderMethod.BRINGFORWARD); });\
+         t(function () { r.zOrder(ZOrderMethod.SENDTOBACK); });\
+         t(function () { r.zOrder(ZOrderMethod.SENDBACKWARD); });\
+         vc.log(m); vc.log(g.typename);",
+    );
+    assert_eq!(out, [json!(vec!["Only Image Trace can make a tracing"; 7]), json!("GroupItem")]);
+    assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before);
+    assert_eq!(undo_steps(&s), steps);
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, g = d.pageItems[0], p = d.pathItems[0];\
+         d.pathItems.rectangle(40, 40, 5, 5).move(g, ElementPlacement.PLACEATEND);\
+         p.move(g, ElementPlacement.PLACEBEFORE); vc.log(g.typename);",
+    );
+    assert_eq!(out, [json!("GroupItem")]);
+    assert!(traces(&s).is_empty());
+    let d = &s.active().unwrap().doc;
+    let g = top(&s).into_iter().find(|i| d.node(*i).is_some_and(|n| n.name.as_deref() == Some(crate::cmd::TRACE_NAME))).unwrap();
+    assert_eq!(d.children(Some(g)).unwrap().len(), 2, "the rectangle left the group");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// `releaseTracing()` keeps only the source image, so it refuses a tracing that holds an object
+/// its trace did not make, before the document changes.
+#[test]
+fn release_refuses_added_artwork_before_changing_the_document() {
+    let base = folder("release-added-artwork");
+    let (mut s, _) = session(&base, false);
+    log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, p = d.rasterItems[0].trace(); d.pathItems.rectangle(20, 20, 10, 10).move(p, ElementPlacement.PLACEATEND);",
+    );
+    let before = vectorcraft_format::save(&s.active().unwrap().doc, false);
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        &base,
+        "var items = app.activeDocument.pageItems, p, m = '';\
+         for (var i = 0; i < items.length; i++) if (items[i].typename === 'PluginItem') p = items[i];\
+         try { p.tracing.releaseTracing(); } catch (e) { m = e.message; } vc.log(m);",
+    );
+    assert_eq!(out, [json!("Cannot release a tracing containing added artwork")]);
+    assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before);
+    assert_eq!(undo_steps(&s), steps);
+    assert_eq!(traces(&s).len(), 1);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The `TracingOptions` and `TracingObject` members that are not implemented are left out of
+/// `hasOwnProperty` and `reflect`, and still throw when read.
+#[test]
+fn unimplemented_tracing_members_are_not_reported() {
+    let base = folder("unimplemented-members");
+    let (mut s, _) = session(&base, false);
+    let out = log(
+        &mut s,
+        &base,
+        "var p = app.activeDocument.rasterItems[0].trace(), t = p.tracing, o = t.tracingOptions, m = '';\
+         vc.log([o.hasOwnProperty('pathFitting'), t.hasOwnProperty('areaCount'), t.hasOwnProperty('pathCount')]);\
+         vc.log([o.reflect.find('pathFitting') === null, t.reflect.find('areaCount') === null, t.reflect.find('pathCount') === null]);\
+         try { t.areaCount; } catch (e) { m = e.message; } vc.log(m);",
+    );
+    assert_eq!(out, [json!([false, false, true]), json!([true, true, false]), json!("TracingObject.areaCount is not implemented")]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn retrace_keeps_the_tracing_opacity_and_blend_mode() {
     let base = folder("retrace-appearance");

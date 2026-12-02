@@ -2696,6 +2696,10 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
     if on_locked {
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {}", item.id.0)));
     }
+    // An image left first in an ordinary group named as a tracing would make that group one.
+    if with_doc(h, item.doc, |_, st| st.doc.parent_of(item.id).is_some_and(|p| makes_tracing(&st.doc, p, item.id, None))) {
+        return Err(HostError::Error(NOT_A_TRACING.into()));
+    }
     // A compound path whose last path this is stays, empty, as it does after `move`.
     edit_item(h, item, "edit.clear", &json!({"ids": [item.id.0], "keepEmpty": true}))?;
     Ok(Data::Undefined)
@@ -2831,6 +2835,20 @@ fn named_as_tracing(d: &Document, id: NodeId) -> bool {
     })
 }
 
+/// Whether taking the object `id` out of `parent` and, with `at`, putting it back at that index of
+/// what is left would make `parent`, an ordinary group named as a tracing, one: an image first in it.
+fn makes_tracing(d: &Document, parent: NodeId, id: NodeId, at: Option<usize>) -> bool {
+    if !named_as_tracing(d, parent) {
+        return false;
+    }
+    let image = |n: &crate::doc::Node| matches!(n.kind, NodeKind::Image(_));
+    let rest = d.children(Some(parent)).map(|c| c.iter().filter(|n| n.id != id).collect::<Vec<_>>()).unwrap_or_default();
+    match at {
+        Some(0) => d.node(id).is_some_and(|n| image(n)),
+        _ => rest.first().is_some_and(|n| image(n)),
+    }
+}
+
 /// Moves the object `id` to `to` with `node.move`, its index worked out once it has left its place.
 fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Result<(), HostError> {
     let index = with_doc(h, doc, |_, st| {
@@ -2862,8 +2880,10 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
             (_, None) => count,
         };
         let at = if clips { at.max(1) } else { at };
-        // An image put first in an ordinary group named as a tracing would make that group one.
-        if at == 0 && d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))) && named_as_tracing(d, to.parent) {
+        // An image left or put first in an ordinary group named as a tracing would make that group
+        // one, in the group it leaves as in the group it goes into.
+        let left = from.and_then(|(p, ..)| p).filter(|p| *p != to.parent);
+        if makes_tracing(d, to.parent, id, Some(at)) || left.is_some_and(|p| makes_tracing(d, p, id, None)) {
             return Err(HostError::Error(NOT_A_TRACING.into()));
         }
         Ok::<_, HostError>(at)
@@ -2984,6 +3004,19 @@ fn item_z_order(h: &Host, a: &[Data]) -> Answer {
         };
     if unchanged {
         return Ok(Data::Undefined);
+    }
+    // Where the Arrange command puts the item among its parent's art, worked out as
+    // `object.arrange` works it out for one object. An image put first, or another object moved
+    // from above an image that becomes first, in an ordinary group named as a tracing would make
+    // that group one.
+    let to = match id {
+        "object.arrange.bringToFront" => art - 1,
+        "object.arrange.bringForward" => i + 1,
+        "object.arrange.sendBackward" => i - 1,
+        _ => floor,
+    };
+    if parent.is_some_and(|p| with_doc(h, item.doc, |_, st| makes_tracing(&st.doc, p, item.id, Some(to)))) {
+        return Err(HostError::Error(NOT_A_TRACING.into()));
     }
     match parent {
         Some(p) if in_trace && id == "object.arrange.sendToBack" => {

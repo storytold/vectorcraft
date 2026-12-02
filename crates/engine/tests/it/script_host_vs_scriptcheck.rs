@@ -161,7 +161,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("TracingObject.", "prototype"),
     (
         "TracingObject.prototype.",
-        "anchorCount areaCount constructor expandTracing imageResolution parent pathCount releaseTracing sourceArt \
+        "anchorCount areaCount areaCount= constructor expandTracing imageResolution parent pathCount releaseTracing sourceArt \
          tracingOptions typename usedColorCount",
     ),
     ("TracingOptions.", "prototype"),

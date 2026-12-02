@@ -25,7 +25,8 @@
 //!   `TracingOptions` follow it. A tracing that another command traced again, expanded or
 //!   released, or whose source image was deleted, is stale.
 //! - Tracing again throws [`ADDED_ARTWORK`], with nothing changed, when the tracing holds an object
-//!   its trace did not make, whether this run, an earlier run or a command added it. The tracing records the
+//!   its trace did not make, whether this run, an earlier run or a command added it, and
+//!   `releaseTracing()` throws [`ADDED_ARTWORK_RELEASE`] in the same case. The tracing records the
 //!   objects its trace made ([`crate::doc::TraceMade`]), and a copy of it records their copies. A
 //!   tracing saved without that record is checked only for objects added in this run.
 //! - `palette` is `""` for the automatic palette, or `"Limited"`, `"Full Tone"` or
@@ -56,6 +57,8 @@ use crate::{NodeId, NodeKind};
 pub const ALREADY_TRACED: &str = "The image is the source art of a tracing";
 /// The error of tracing again a tracing that holds an object its trace did not make.
 pub const ADDED_ARTWORK: &str = "Cannot retrace a tracing containing added artwork";
+/// The error of releasing a tracing that holds an object its trace did not make.
+pub const ADDED_ARTWORK_RELEASE: &str = "Cannot release a tracing containing added artwork";
 /// The error of options that trace with neither fills nor strokes.
 pub const NEEDS_FILLS_OR_STROKES: &str = "TracingOptions requires fills or strokes";
 /// The error of `expandTracing(true)`.
@@ -318,12 +321,8 @@ fn replace(h: &Host, item: Item, id: &str, params: &Value, key: &str) -> Result<
     })
 }
 
-/// Traces the Image Trace object of `item` again with `params` (`id` is added) and makes its
-/// script objects follow the new one.
-fn retrace(h: &Host, item: Item, mut params: Map<String, Value>) -> Result<(), HostError> {
-    if h.dom.tracing.retraces.get() >= MAX_RETRACES {
-        return Err(HostError::Range(format!("a run traces a tracing again at most {MAX_RETRACES} times")));
-    }
+/// Throws `refusal` when the Image Trace object of `item` holds an object its trace did not make.
+fn refuse_added(h: &Host, item: Item, refusal: &str) -> Result<(), HostError> {
     read_group(h, item, |_, group| {
         remember_source(h, item.doc.uid, group);
         // The objects the trace made, as the tracing records them; a tracing saved without that
@@ -344,10 +343,19 @@ fn retrace(h: &Host, item: Item, mut params: Map<String, Value>) -> Result<(), H
                 };
         });
         if added {
-            return Err(HostError::Error(ADDED_ARTWORK.into()));
+            return Err(HostError::Error(refusal.into()));
         }
         Ok(())
-    })?;
+    })
+}
+
+/// Traces the Image Trace object of `item` again with `params` (`id` is added) and makes its
+/// script objects follow the new one.
+fn retrace(h: &Host, item: Item, mut params: Map<String, Value>) -> Result<(), HostError> {
+    if h.dom.tracing.retraces.get() >= MAX_RETRACES {
+        return Err(HostError::Range(format!("a run traces a tracing again at most {MAX_RETRACES} times")));
+    }
+    refuse_added(h, item, ADDED_ARTWORK)?;
     params.insert("id".into(), json!(item.id.0));
     // One savepoint covers the trace and the selection's restore, so a failed restore undoes the trace.
     let new = super::atomically(h, |h| replace(h, item, "imageTrace.make", &Value::Object(params), "id"))?;
@@ -582,9 +590,12 @@ fn tracing_expand(h: &Host, a: &[Data]) -> Answer {
     Ok(with_doc(h, item.doc, |_, st| item_ref(h, st, id)))
 }
 
-/// `releaseTracing()`: `imageTrace.release` → the source image, back in the tracing's place.
+/// `releaseTracing()`: `imageTrace.release` → the source image, back in the tracing's place. A
+/// tracing that holds an object its trace did not make throws [`ADDED_ARTWORK_RELEASE`], since the
+/// release keeps only the source image.
 fn tracing_release(h: &Host, a: &[Data]) -> Answer {
     let (item, _) = tracing_of(h, arg(a, 0), "TracingObject")?;
+    refuse_added(h, item, ADDED_ARTWORK_RELEASE)?;
     let id = replace(h, item, "imageTrace.release", &json!({"ids": [item.id.0]}), "ids")?;
     Ok(with_doc(h, item.doc, |_, st| item_ref(h, st, id)))
 }
@@ -836,7 +847,8 @@ fn options_store(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// A member of `TracingOptions` with no VectorCraft setting: reading and assigning it both throw,
-/// after the check that the tracing `this` names is still there.
+/// after the check that the tracing `this` names is still there, and `reflect` and
+/// `hasOwnProperty` leave it out.
 fn missing(link: &Link, name: &'static str) -> Described {
     let message = not_implemented("TracingOptions", name);
     let l = link.clone();
@@ -846,7 +858,7 @@ fn missing(link: &Link, name: &'static str) -> Described {
         tracing_of(&h, arg(&a, 0), "TracingOptions")?;
         Err(HostError::Error(message.clone()))
     });
-    (name.to_string(), HostMember::Property { get: f.clone(), set: f }, MemberInfo { unavailable: true, ..MemberInfo::default() })
+    (name.to_string(), HostMember::Unavailable(f), MemberInfo { unavailable: true, ..MemberInfo::default() })
 }
 
 /// Adds `trace()` to the `PlacedItem` and `RasterItem` classes in `classes`.
@@ -868,7 +880,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     let tracing = named(vec![
         ("typename", typename_of("TracingObject"), typed("string")),
         ("anchorCount", get(l, tracing_anchors), typed("number")),
-        ("areaCount", get(l, tracing_areas), typed("number")),
+        ("areaCount", HostMember::Unavailable(super::function(l, tracing_areas)), MemberInfo { unavailable: true, ..MemberInfo::default() }),
         ("imageResolution", get(l, tracing_resolution), typed("number")),
         ("parent", get(l, tracing_parent), typed("PluginItem")),
         ("pathCount", get(l, tracing_paths), typed("number")),
