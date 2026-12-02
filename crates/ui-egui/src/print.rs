@@ -141,7 +141,9 @@ pub fn ppd_papers(ppd: &str) -> Vec<Paper> {
 }
 
 /// The paper sizes in tab-separated lines of number, name, width and height (hundredths of an inch), as Windows'
-/// printer settings list them (`PrinterSettings.PaperSizes`). The same limits as [`ppd_papers`] apply.
+/// printer settings list them (`PrinterSettings.PaperSizes`). The same limits as [`ppd_papers`] apply. A name
+/// listed again with another size stays in the list, keyed by its name and size, and every size of that name
+/// shows its size in inches after the name; one listed again with the same size is left out.
 pub fn windows_papers(out: &str) -> Vec<Paper> {
     let mut papers: Vec<Paper> = Vec::new();
     for line in out.lines() {
@@ -150,8 +152,36 @@ pub fn windows_papers(out: &str) -> Vec<Paper> {
         let (Ok(w), Ok(h)) = (w.parse::<f64>(), h.parse::<f64>()) else { continue };
         if !key.is_empty() {
             let label = if label.is_empty() { key } else { label };
-            push_paper(&mut papers, Paper { key: label.into(), label: label.into(), width: w * 0.72, height: h * 0.72 });
+            let (width, height) = (w * 0.72, h * 0.72);
+            let key = format!("{label}\t{w}x{h}");
+            push_paper(&mut papers, Paper { key, label: label.into(), width, height });
         }
+    }
+    // Sizes that share a name show their size in inches after it.
+    // A shown name that is still another paper's gets a number after it.
+    let names: Vec<String> = papers.iter().map(|p| p.key.split('\t').next().unwrap_or_default().to_string()).collect();
+    let inches = |pt: f64| (pt / 0.72).round() / 100.0;
+    for i in 0..papers.len() {
+        if names.iter().filter(|n| **n == names[i]).count() < 2 {
+            papers[i].key = names[i].clone();
+            continue;
+        }
+        let p = &papers[i];
+        let suffix = format!(" ({} x {} {})", inches(p.width), inches(p.height), tl!("in"));
+        let with_suffix = |suffix: &str| {
+            let name: String = names[i].chars().take(MAX_PAPER_LABEL.saturating_sub(suffix.chars().count())).collect();
+            format!("{name}{suffix}")
+        };
+        let shown = |label: &str| {
+            papers.iter().enumerate().any(|(j, q)| j != i && q.label.chars().take(MAX_PAPER_LABEL).eq(label.chars().take(MAX_PAPER_LABEL)))
+        };
+        let mut label = with_suffix(&suffix);
+        let mut n = 2;
+        while shown(&label) && n < MAX_PAPERS + 2 {
+            label = with_suffix(&format!("{suffix} {n}"));
+            n += 1;
+        }
+        papers[i].label = label.chars().take(MAX_PAPER_LABEL).collect();
     }
     papers
 }

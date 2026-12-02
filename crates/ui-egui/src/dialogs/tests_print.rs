@@ -650,6 +650,110 @@ fn windows_paper_sizes_are_read_in_hundredths_of_an_inch() {
     assert_eq!((got[3].0, got[3].1), ("256", "256"), "no name: the number");
 }
 
+#[test]
+fn windows_paper_sizes_that_share_a_name_are_all_listed() {
+    // A driver form whose name looks like a size suffix is a size of its own.
+    let out = "256\tCustom\t400\t600\r\n256\tCustom\t500\t1181\r\n256\tCustom\t400\t600\r\n256\tCustom 500x1181\t520\t720\r\n\
+        256\tCustom (4 x 6 in)\t300\t300\r\n";
+    let papers = crate::print::windows_papers(out);
+    let labels: Vec<&str> = papers.iter().map(|p| p.label.as_str()).collect();
+    // Both sizes named Custom are listed, with their sizes; the repeat of the first size is left out,
+    // and a shown name another form already has gets a number.
+    assert_eq!(labels, ["Custom (4 x 6 in) 2", "Custom (5 x 11.81 in)", "Custom 500x1181", "Custom (4 x 6 in)"]);
+    let mut keys: Vec<&str> = papers.iter().map(|p| p.key.as_str()).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), 4, "{keys:?}");
+    assert!((papers[1].width - 360.0).abs() < 1e-9 && (papers[1].height - 850.32).abs() < 1e-9);
+}
+
+struct WindowsForms(&'static str);
+
+impl PrintService for WindowsForms {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Forward").is_default(true), Printer::new("Reverse")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        MockPrint(Jobs::default()).print(job)
+    }
+
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
+        let out = if printer == "Reverse" { self.0.lines().rev().collect::<Vec<_>>().join("\n") } else { self.0.to_string() };
+        Papers::Ready(crate::print::windows_papers(&out))
+    }
+}
+
+#[test]
+fn distinct_windows_sizes_matching_one_built_in_size_are_selectable() {
+    let out = "11\tA5\t582\t827\n11\tA5\t583\t827\n";
+    let papers = crate::print::windows_papers(out);
+    assert_eq!(papers.len(), 2);
+    assert!(papers[0].width < papers[1].width);
+    assert_eq!(papers[0].height, papers[1].height);
+    let services = Services { print: Some(Box::new(WindowsForms(out))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    for paper in &papers {
+        let media = format!("printer:{}", paper.key);
+        set(&mut app, "media", json!(media));
+        pump(&mut app);
+        let f = fields(&app);
+        assert_eq!(f["media"], media);
+        assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(paper.width), Some(paper.height)), "{f}");
+    }
+}
+
+#[test]
+fn windows_forms_stay_selected_when_queue_enumeration_order_changes() {
+    for out in ["256\tCustom\t400\t600\n256\tCustom\t500\t700\n", "11\tA5\t582\t827\n11\tA5\t583\t827\n"] {
+        let papers = crate::print::windows_papers(out);
+        let reverse = crate::print::windows_papers(&out.lines().rev().collect::<Vec<_>>().join("\n"));
+        for paper in &papers {
+            let other = reverse.iter().find(|p| (p.width, p.height) == (paper.width, paper.height)).unwrap();
+            assert_eq!(paper.key, other.key);
+        }
+        let services = Services { print: Some(Box::new(WindowsForms(out))), ..Default::default() };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+        app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        for paper in &papers {
+            set(&mut app, "printer", json!("Forward"));
+            pump(&mut app);
+            let media = format!("printer:{}", paper.key);
+            set(&mut app, "media", json!(media));
+            pump(&mut app);
+            set(&mut app, "printer", json!("Reverse"));
+            pump(&mut app);
+            pump(&mut app);
+            let f = fields(&app);
+            assert_eq!(f["media"], media);
+            assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(paper.width), Some(paper.height)), "{f}");
+        }
+    }
+}
+
+#[test]
+fn long_windows_paper_labels_keep_dimensions_and_collision_numbers() {
+    let name = "é".repeat(128);
+    let suffix = " (4 x 6 in)";
+    let prefix: String = name.chars().take(128 - suffix.chars().count()).collect();
+    let collision = format!("{prefix}{suffix}");
+    let out = format!("256\t{name}\t400\t600\n256\t{name}\t500\t700\n256\t{collision}\t300\t300\n");
+    let papers = crate::print::windows_papers(&out);
+    assert_eq!(papers.len(), 3);
+    assert!(papers.iter().all(|p| p.label.chars().count() <= 128));
+    assert!(papers[0].label.ends_with(" (4 x 6 in) 2"), "{:?}", papers[0]);
+    assert!(papers[1].label.ends_with(" (5 x 7 in)"), "{:?}", papers[1]);
+    assert_eq!(papers[2].label, collision);
+    for (i, paper) in papers.iter().enumerate() {
+        assert!(papers[i + 1..].iter().all(|p| p.label != paper.label));
+    }
+}
+
 /// A print queue that puts each page on the paper as it is, as `lp` does.
 struct UprightQueue(Jobs);
 
