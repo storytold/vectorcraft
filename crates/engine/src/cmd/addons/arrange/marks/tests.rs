@@ -349,6 +349,33 @@ fn marks_on_a_dimension_part_go_above_the_live_object() {
 }
 
 #[test]
+fn marks_on_an_image_trace_part_go_above_the_live_object() {
+    let mut s = session();
+    let art = rect(&mut s, 20.0, 30.0, 60.0, 40.0);
+    select(&mut s, &[art]);
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    let r = s.execute("imageTrace.make", &json!({"params": {"ignoreWhite": true}})).unwrap();
+    let trace = NodeId(r["id"].as_u64().unwrap());
+    let layer = parent(&s, trace);
+    let parts = children(&s, trace);
+    let before = node(&s, trace);
+    let part = before.children().unwrap().iter().find(|n| n.path_data().is_some()).unwrap().id;
+    select(&mut s, &[part]);
+    let r = s.execute(COMMAND, &json!({})).unwrap();
+    let mark = ids_of(&r)[0];
+    assert_eq!(children(&s, trace), parts, "the trace keeps its generated parts");
+    assert_eq!(node(&s, trace), before);
+    assert_eq!(children(&s, layer), vec![trace, mark]);
+
+    let before = node(&s, mark);
+    let r = s.execute("imageTrace.make", &json!({"id": trace.0, "params": {"ignoreWhite": true, "threshold": 100}})).unwrap();
+    let retraced = NodeId(r["id"].as_u64().unwrap());
+    assert_eq!(children(&s, layer), vec![retraced, mark]);
+    assert_eq!(node(&s, mark), before, "retracing preserves the mark");
+}
+
+#[test]
 fn flat_objects_get_lines_and_guides_and_empty_groups_none() {
     let mut s = session();
     let line = NodeId(s.execute("shape.line", &json!({"x1": 0, "y1": 50, "x2": 100, "y2": 50})).unwrap()["id"].as_u64().unwrap());

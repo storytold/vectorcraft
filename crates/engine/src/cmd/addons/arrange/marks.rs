@@ -44,7 +44,8 @@ pub fn specs() -> Vec<CommandSpec> {
         (the top-level ones, at most 20000) as new art: a group of four corner marks, or one rectangle, with no fill and the stroke given, \
         stacked directly above its object (above the outermost clip group, clipping sublayer or live object that holds it: \
         a blend, compound path, compound shape, Shaper group, Objects on Path group, Live Paint group, dimension, graph, flare, envelope, \
-        mesh, repeat or intertwine, so the clip does not hide them and the live object does not take them in; in isolation mode, \
+        mesh, repeat, intertwine, Image Trace group, generated art group, graph series, graph design copy, type outlines group or \
+        clipping pieces group, so the clip does not hide them and the live object does not take them in; in isolation mode, \
         marks that would go outside the isolated art are an error). A selected member of a compound path is marked as the whole compound path. \
         A clip group is measured by its clipping path and other groups by their members together. Guides, and objects without bounds \
         such as empty groups, get no marks. The marks are selected; one undo step, and none when nothing gets marks (an error) \
@@ -89,7 +90,8 @@ fn corner_paths(r: Rect, length: f64) -> Vec<PathData> {
 
 /// Where the marks of object `id` go: directly above it, or above the outermost clip group,
 /// clipping sublayer or live object (a blend, compound path, compound shape, Shaper group, Objects on Path group,
-/// Live Paint group, dimension, graph, flare, envelope, mesh, repeat or intertwine) that holds it at any
+/// Live Paint group, dimension, graph, flare, envelope, mesh, repeat, intertwine, Image Trace group, generated art group,
+/// graph series, graph design copy, type outlines group or clipping pieces group) that holds it at any
 /// depth, which would otherwise clip them or take them in as one of its parts. A top-level layer
 /// with a clipping mask holds its marks too, since nothing lies outside it. `held` keeps each
 /// container's answer, so that siblings selected together look each container up once.
@@ -107,13 +109,21 @@ fn anchor(d: &Document, id: NodeId, held: &mut HashMap<NodeId, bool>) -> NodeId 
 
 /// Whether `n` is a layer or a group with no live role, which keeps new art as an ordinary member.
 fn plain(n: &Node) -> bool {
+    let e = n.extras();
     matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
         && !n.is_compound_shape()
-        && n.extras().shaper.is_none()
-        && n.extras().objects_on_path.is_none()
-        && n.extras().dimension.is_none()
-        && n.extras().graph.is_none()
-        && n.extras().flare.is_none()
+        && e.shaper.is_none()
+        && e.objects_on_path.is_none()
+        && e.dimension.is_none()
+        && e.graph.is_none()
+        && e.flare.is_none()
+        && e.trace.is_none()
+        && e.generated.is_none()
+        && e.series_index.is_none()
+        && !e.graph_design_art
+        && !e.type_outlines
+        && !e.clip_pieces
+        && e.live_paint_gaps.is_none()
         && !vectorcraft_tools::builder::is_live_paint(n)
 }
 
