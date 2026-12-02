@@ -407,14 +407,14 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], lines: bool)
         return Some(objects.iter().filter(|(_, words, held)| !held || !words.is_empty()).count());
     }
     // The shown made type that holds no piece (set along a line: not on a path, not vertical), with
-    // where it draws, the way its lines run and its words as it shows them (see [`shown_text`]).
-    let mut loose: Vec<(usize, Rect, f64, Vec<String>)> = content
+    // where it draws in its own space and its words as it shows them (see [`shown_text`]).
+    let mut loose: Vec<(usize, Placed, Vec<String>)> = content
         .iter()
         .enumerate()
         .filter_map(|(at, c)| match c {
-            Content::Made(node, Some(drawn), false) => match &node.kind {
+            Content::Made(node, Some(_), false) => match &node.kind {
                 NodeKind::Text(t) if !t.vertical && !matches!(t.kind, TextKind::OnPath { .. }) => {
-                    Some((at, *drawn, turn(t), word_pieces(&shown_text(t)).map(str::to_string).collect()))
+                    Some((at, (t.xf, own_box(t)?), word_pieces(&shown_text(t)).map(str::to_string).collect()))
                 }
                 _ => None,
             },
@@ -435,8 +435,8 @@ fn see_page_type(content: &mut [Content], shown: &[Vec<Arc<Node>>], lines: bool)
         let Some(rest) = budget.checked_sub(cost.saturating_mul(page.len())) else { break };
         budget = rest;
         let (mut left, mut claimed, mut takers) = (words.clone(), vec![false; page.len()], vec![]);
-        for (i, (_, drawn, turned, written)) in loose.iter().enumerate() {
-            if take_words_drawn_at(&page, &mut claimed, &mut left, written, *drawn, *turned) {
+        for (i, (_, made, written)) in loose.iter().enumerate() {
+            if take_words_drawn_at(&page, &mut claimed, &mut left, written, *made) {
                 takers.push(i);
             }
         }
@@ -458,17 +458,31 @@ fn shown_text(t: &vectorcraft_doc::TextObject) -> String {
     t.runs.iter().map(|r| if r.style.all_caps { r.text.to_uppercase() } else { r.text.clone() }).collect()
 }
 
-/// The way the lines of `t` run on the document: the angle of its baseline, in radians.
-fn turn(t: &vectorcraft_doc::TextObject) -> f64 {
-    let [a, b, ..] = t.xf.as_coeffs();
+/// A box in the space of type (its text space) with the transform that puts it on the document.
+type Placed = (Affine, Rect);
+
+/// The way the lines of type placed by `xf` run on the document: the angle of its baseline, in
+/// radians.
+fn turn(xf: Affine) -> f64 {
+    let [a, b, ..] = xf.as_coeffs();
     b.atan2(a)
 }
 
+/// Where made type `t` draws in its text space, as its box on the document measures it
+/// ([`drawn_box`]): area type its frame, point type laid out for its box.
+fn own_box(t: &vectorcraft_doc::TextObject) -> Option<Rect> {
+    match &t.kind {
+        TextKind::Area { frame } => frame.bounds(),
+        TextKind::Point => Some(t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds)),
+        TextKind::OnPath { .. } => None,
+    }
+}
+
 /// Each word of the page's text object `o` as it is written (see [`word_pieces`]) with where the
-/// page draws it and the way its line runs ([`turn`]), in the order of its pieces: the glyphs'
-/// advances along each line, a line high. Nothing for a piece on a path or set vertically, whose
-/// words don't lie along a line this way.
-fn words_drawn(o: &[Arc<Node>]) -> Vec<(String, Rect, f64)> {
+/// page draws it in its text space, in the order of its pieces: the glyphs' advances along each
+/// line, a line high. Nothing for a piece on a path or set vertically, whose words don't lie along
+/// a line this way.
+fn words_drawn(o: &[Arc<Node>]) -> Vec<(String, Placed)> {
     let mut out = vec![];
     for n in o {
         let NodeKind::Text(t) = &n.kind else { continue };
@@ -496,7 +510,7 @@ fn words_drawn(o: &[Arc<Node>]) -> Vec<(String, Rect, f64)> {
         }
         for (word, _, place) in words {
             if let Some(r) = place.filter(|r| r.is_finite()) {
-                out.push((word.to_string(), t.xf.transform_rect_bbox(r), turn(t)));
+                out.push((word.to_string(), (t.xf, r)));
             }
         }
     }
@@ -507,55 +521,45 @@ fn words_drawn(o: &[Arc<Node>]) -> Vec<(String, Rect, f64)> {
 /// words `written` (a made text object's, as it shows them) where `page` (the object's words with
 /// where the page draws each, [`words_drawn`]) has them following one another, none of them one
 /// another text object took there (`claimed`, by the index of the page's word), each still left,
-/// written the same (case and marks too), running the way the made type's lines run (`turned`,
-/// within about six degrees, level or upright), and drawn in about the place `drawn` where the made
-/// type draws: it holds half of each word's box and the words half of it, or round them as far as
-/// strokes reach. Whether they were taken (and their places marked in `claimed`); nothing is
-/// otherwise.
-fn take_words_drawn_at(
-    page: &[(String, Rect, f64)],
-    claimed: &mut [bool],
-    left: &mut Vec<String>,
-    written: &[String],
-    drawn: Rect,
-    turned: f64,
-) -> bool {
+/// written the same (case and marks too), running the way the made type's lines run (within about a
+/// degree), and drawn in about the place `made` where the made type draws: it holds half of each
+/// word's box and the words half of it, or round them across the line as far as strokes reach.
+/// The boxes are compared square to the made type's lines, so on a slanted line they don't grow
+/// along it. Whether they were taken (and their places marked in `claimed`); nothing is otherwise.
+fn take_words_drawn_at(page: &[(String, Placed)], claimed: &mut [bool], left: &mut Vec<String>, written: &[String], made: Placed) -> bool {
     if written.is_empty() || written.len() > page.len() || claimed.len() != page.len() {
         return false;
     }
-    // A word's box, a line high, can reach past the type's ink across its line, so that way it is
-    // taken round as far as strokes reach; along the line it isn't, so the word just past the end of
-    // stacked type isn't one it draws. On a slanted line the boxes, square to the page, reach along
-    // it as well, so stacked type would seem to draw the words after it: such a line takes nothing.
-    let (sin, cos) = turned.sin_cos();
-    let across = if sin.abs() < 0.1 {
-        (0.0, OUTLINE_REACH)
-    } else if cos.abs() < 0.1 {
-        (OUTLINE_REACH, 0.0)
-    } else {
-        return false;
-    };
+    // Square to the made type's lines: there its box and the words' boxes, a line high, lie along
+    // the line as the type does, however the line is turned on the page.
+    let turned = turn(made.0);
+    let square = Affine::rotate(-turned);
+    let drawn = (square * made.0).transform_rect_bbox(made.1);
+    // A word's box can reach past the type's ink across its line, so that way it is taken round as
+    // far as strokes reach; along the line it isn't, so the word just past the end of stacked type
+    // isn't one it draws.
+    let holds = |r: Rect| drawn.inflate(0.0, OUTLINE_REACH).intersect(r).area() >= 0.5 * r.area().max(1e-9);
     let half = |a: Rect, b: Rect| a.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(b).area() >= 0.5 * b.area().max(1e-9);
+    // The same way round, whichever of the two turns is the shorter.
+    let same_way = |xf: Affine| (turn(xf) - turned).sin().abs() < 0.02 && (turn(xf) - turned).cos() > 0.0;
     for (first, run) in page.windows(written.len()).enumerate() {
         let places = first..first + written.len();
         if claimed.get(places.clone()).is_none_or(|c| c.iter().any(|&c| c)) {
             continue;
         }
-        // The same way round, whichever of the two turns is the shorter.
-        let same_way = |angle: f64| (angle - turned).sin().abs() < 0.1 && (angle - turned).cos() > 0.0;
-        if !run.iter().zip(written).all(|((word, _, angle), w)| word == w && same_way(*angle)) {
+        if !run.iter().zip(written).all(|((word, (xf, _)), w)| word == w && same_way(*xf)) {
             continue;
         }
         // Where the made type draws holds half of each word (so type stacked where the page sets
         // the words along a line doesn't take them), and the words half of where it draws.
-        let holds = |r: Rect| drawn.inflate(across.0, across.1).intersect(r).area() >= 0.5 * r.area().max(1e-9);
-        let Some(place) = run.iter().map(|(_, r, _)| *r).reduce(|a, b| a.union(b)) else { continue };
-        if !run.iter().all(|(_, r, _)| holds(*r)) || !half(place, drawn) {
+        let boxes: Vec<Rect> = run.iter().map(|(_, (xf, r))| (square * *xf).transform_rect_bbox(*r)).collect();
+        let Some(place) = boxes.iter().copied().reduce(|a, b| a.union(b)) else { continue };
+        if !boxes.iter().all(|r| holds(*r)) || !half(place, drawn) {
             continue;
         }
         // Every word of the run is still left, as many times as the run has it.
         let mut rest = left.clone();
-        let spelled: Vec<String> = run.iter().map(|(word, ..)| spelling(word)).filter(|w| !w.is_empty()).collect();
+        let spelled: Vec<String> = run.iter().map(|(word, _)| spelling(word)).filter(|w| !w.is_empty()).collect();
         let all_left = spelled.iter().all(|w| rest.iter().position(|l| l == w).map(|i| rest.remove(i)).is_some());
         if all_left && !spelled.is_empty() {
             *left = rest;
@@ -778,20 +782,21 @@ fn fill_hidden(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], content: &mut
 
 #[cfg(test)]
 mod tests {
-    use super::{Rect, take_words_drawn_at};
+    use super::{Affine, Rect, take_words_drawn_at};
 
     /// A made text object takes words of a piece only where they follow one another, are written
     /// as it shows them, are still left, no other text object took them there, and are drawn about
     /// where it draws.
     #[test]
     fn made_type_takes_the_words_the_page_draws_where_it_draws() {
-        let word = |w: &str, x: f64| (w.to_string(), Rect::new(x, 0.0, x + 20.0, 14.0), 0.0);
+        let level = |r: Rect| (Affine::IDENTITY, r);
+        let word = |w: &str, x: f64| (w.to_string(), level(Rect::new(x, 0.0, x + 20.0, 14.0)));
         let page = [word("DOWN", 0.0), word("TO", 100.0), word("GO", 125.0), word("20", 300.0)];
         // The words left, and which of the page's words a text object took.
         let all = || (vec!["down".to_string(), "to".to_string(), "go".to_string(), "20".to_string()], vec![false; 4]);
         let take = |(left, claimed): &mut (Vec<String>, Vec<bool>), written: &[&str], x0: f64, x1: f64| {
             let written: Vec<String> = written.iter().map(|w| w.to_string()).collect();
-            take_words_drawn_at(&page, claimed, left, &written, Rect::new(x0, 0.0, x1, 14.0), 0.0)
+            take_words_drawn_at(&page, claimed, left, &written, level(Rect::new(x0, 0.0, x1, 14.0)))
         };
         let mut state = all();
         assert!(take(&mut state, &["TO", "GO"], 100.0, 145.0));
@@ -812,52 +817,54 @@ mod tests {
         }
         // A word in a box many times its size isn't the word.
         assert!(!take(&mut all(), &["20"], 0.0, 320.0));
-        // Nor is a word whose line runs another way: a quarter turn, or upside down.
-        for turned in [std::f64::consts::FRAC_PI_2, std::f64::consts::PI] {
+        // Nor is a word whose line runs another way, where it draws: a quarter turn, upside down, or
+        // turned a few degrees.
+        for turned in [std::f64::consts::FRAC_PI_2, std::f64::consts::PI, 5f64.to_radians()] {
             let (mut left, mut claimed) = all();
             let twenty = ["20".to_string()];
-            assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &twenty, Rect::new(300.0, 0.0, 320.0, 14.0), turned), "{turned}");
+            let made = (Affine::rotate_about(turned, super::Point::new(310.0, 7.0)), Rect::new(300.0, 0.0, 320.0, 14.0));
+            assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &twenty, made), "{turned}");
         }
         // A line "A … A … B" with two "A"s stacked on the first: the second finds the first's place
         // taken, and doesn't take the other "A" from where the page draws it.
         let page = [word("A", 0.0), word("A", 100.0), word("B", 200.0)];
         let (mut left, mut claimed) = (vec!["a".to_string(), "a".to_string(), "b".to_string()], vec![false; 3]);
         let a = ["A".to_string()];
-        assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &a, Rect::new(0.0, 0.0, 20.0, 14.0), 0.0));
-        assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &a, Rect::new(0.0, 0.0, 20.0, 14.0), 0.0));
+        assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &a, level(Rect::new(0.0, 0.0, 20.0, 14.0))));
+        assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &a, level(Rect::new(0.0, 0.0, 20.0, 14.0))));
         assert_eq!((left, claimed), (vec!["a".to_string(), "b".to_string()], vec![true, false, false]));
         // A line "20 24 28" and a made "20" over "24" stacked on its start: the made type doesn't
-        // draw the "24" where the page does, though it covers half of where the two draw.
-        let at = |w: &str, x: f64| (w.to_string(), Rect::new(x, 0.0, x + 14.0, 17.5), 0.0);
-        let page = [at("20", 20.0), at("24", 42.0), at("28", 100.0)];
-        let (mut left, mut claimed) = (vec!["20".to_string(), "24".to_string(), "28".to_string()], vec![false; 3]);
+        // draw the "24" where the page does, though it covers half of where the two draw. Set along
+        // the line, it does. On a line turned an eighth or a few degrees either way too: the boxes
+        // are compared square to the line, where they don't grow along it.
         let stacked = ["20".to_string(), "24".to_string()];
-        assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, Rect::new(20.0, 0.0, 34.0, 31.5), 0.0));
-        // Set along the line, it does.
-        assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, Rect::new(20.0, 0.0, 56.0, 17.5), 0.0));
+        for degrees in [0.0, 45.0, -5.0, 3.0] {
+            let xf = Affine::rotate(f64::to_radians(degrees));
+            let at = |w: &str, x: f64| (w.to_string(), (xf, Rect::new(x, 0.0, x + 14.0, 17.5)));
+            let page = [at("20", 20.0), at("24", 42.0), at("28", 100.0)];
+            let (mut left, mut claimed) = (vec!["20".to_string(), "24".to_string(), "28".to_string()], vec![false; 3]);
+            assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, (xf, Rect::new(20.0, 0.0, 34.0, 31.5))), "{degrees}");
+            // The same type placed by its own transform, its box at its origin, is the same place.
+            let (mut left2, mut claimed2) = (left.clone(), claimed.clone());
+            let own = (xf * Affine::translate((20.0, 0.0)), Rect::new(0.0, 0.0, 36.0, 17.5));
+            assert!(take_words_drawn_at(&page, &mut claimed2, &mut left2, &stacked, own), "{degrees}");
+            assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, (xf, Rect::new(20.0, 0.0, 56.0, 17.5))), "{degrees}");
+            // Narrow words close together, which boxes square to the page would let stacked type take.
+            let at = |w: &str, x: f64| (w.to_string(), (xf, Rect::new(x, 0.0, x + 2.0, 10.0)));
+            let page = [at("20", 0.0), at("24", 2.1), at("28", 20.0)];
+            let (mut left, mut claimed) = (vec!["20".to_string(), "24".to_string(), "28".to_string()], vec![false; 3]);
+            assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, (xf, Rect::new(0.0, 0.0, 2.0, 20.0))), "{degrees}");
+            assert_eq!(left.len(), 3);
+        }
         // Nor does it draw a "24" set a point past its end: strokes reach round it across its line,
         // not along it.
         let page = [
-            ("20".to_string(), Rect::new(20.0, 0.0, 28.0, 10.0), 0.0),
-            ("24".to_string(), Rect::new(29.0, 0.0, 37.0, 10.0), 0.0),
-            ("28".to_string(), Rect::new(100.0, 0.0, 108.0, 10.0), 0.0),
+            ("20".to_string(), level(Rect::new(20.0, 0.0, 28.0, 10.0))),
+            ("24".to_string(), level(Rect::new(29.0, 0.0, 37.0, 10.0))),
+            ("28".to_string(), level(Rect::new(100.0, 0.0, 108.0, 10.0))),
         ];
         let (mut left, mut claimed) = (vec!["20".to_string(), "24".to_string(), "28".to_string()], vec![false; 3]);
-        assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, Rect::new(20.0, 0.0, 28.0, 20.0), 0.0));
-        assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, Rect::new(20.0, 0.0, 37.0, 10.0), 0.0));
-        // The "20 24 28" line turned an eighth: the words' boxes square to the page overlap along
-        // it, so neither the stacked "20" over "24" nor the same type set along the line takes them.
-        let turned = std::f64::consts::FRAC_PI_4;
-        let eighth = super::Affine::rotate(turned);
-        let page: Vec<_> = [("20", 20.0), ("24", 42.0), ("28", 100.0)]
-            .iter()
-            .map(|(w, x)| (w.to_string(), eighth.transform_rect_bbox(Rect::new(*x, 0.0, x + 14.0, 17.5)), turned))
-            .collect();
-        for drawn in [Rect::new(20.0, 0.0, 34.0, 31.5), Rect::new(20.0, 0.0, 56.0, 17.5)] {
-            let (mut left, mut claimed) = (vec!["20".to_string(), "24".to_string(), "28".to_string()], vec![false; 3]);
-            let drawn = eighth.transform_rect_bbox(drawn);
-            assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, drawn, turned), "{drawn:?}");
-            assert_eq!(left.len(), 3);
-        }
+        assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, level(Rect::new(20.0, 0.0, 28.0, 20.0))));
+        assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, level(Rect::new(20.0, 0.0, 37.0, 10.0))));
     }
 }
