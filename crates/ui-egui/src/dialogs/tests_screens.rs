@@ -653,14 +653,10 @@ fn an_export_made_at_once_waits_for_one_in_the_background() {
     let p = json!({"folder": folder, "formats": [{"format": "svg"}]});
     assert_eq!(app.run("file.exportForScreens", p.clone()).unwrap()["background"], true);
     background_export(&mut app, false);
-    let opener = gate.clone();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        opener.open();
-    });
+    let waited = gate.open_on_wait();
     let r = app.run("file.exportForScreens", p).unwrap();
+    assert!(waited.get(), "the export made at once waited for the one in the background");
     assert!(app.background.jobs.is_empty(), "the export in the background was written first");
-    release.join().unwrap();
     let file = format!("{folder}/Artboard-1.svg");
     assert_eq!((written(&files), r["files"].clone()), (vec![file.clone()], json!([file])));
     assert_eq!(app.ui.status, format!("Exported 1 file to {folder}"));

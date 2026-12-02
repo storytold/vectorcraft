@@ -1563,6 +1563,12 @@ pub fn auto_simplify_level(s: &Session) -> Result<f64> {
 fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.path.simplify";
     let (auto, given_level, given_tolerance) = (switch_or(p, "auto", false, C)?, number_given(p, "level", C)?, length_given(p, "tolerance", C)?);
+    if given_tolerance.is_some_and(|t| t < 0.0) {
+        return Err(bad(C, "`tolerance` must be 0 or more"));
+    }
+    if given_level.is_some_and(|l| !(0.0..=100.0).contains(&l)) {
+        return Err(bad(C, "`level` must be from 0 to 100"));
+    }
     let corner_angle = number_given(p, "cornerAngle", C)?.unwrap_or(30.0).clamp(0.0, 180.0);
     let (straight_lines, whole) = (switch_or(p, "straightLines", false, C)?, switch_or(p, "wholePaths", false, C)?);
     // With auto, the slider's level is Auto-Simplify's for the selection's size; otherwise it is the level given.
