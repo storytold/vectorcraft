@@ -207,6 +207,19 @@ fn the_target_weight_does_not_pad_lines_of_type_at_the_canvas_edge() {
 }
 
 #[test]
+fn a_target_reaches_past_its_paths_by_half_its_weight_at_the_canvas_edge() {
+    let mut s = session();
+    // The artboard ends at the canvas edge.
+    s.execute("artboard.new", &json!({"x": 3999100, "y": 0, "width": 900, "height": 100})).unwrap();
+    // The cross ends 15 pt inside the edge, and its 20 pt stroke reaches 10 pt past that.
+    let r = run(&mut s, json!({"artboard": 1, "positions": ["right"], "size": 36, "weight": 20, "inset": 15}));
+    assert_eq!(targets(&node(&s, r["ids"][0].as_u64().unwrap())).len(), 1);
+    // 5 pt inside the edge, the stroke reaches 5 pt past it.
+    let err = s.execute(COMMAND, &json!({"artboard": 1, "positions": ["right"], "size": 36, "weight": 20, "inset": 5})).unwrap_err().to_string();
+    assert!(err.contains("edge of the canvas"), "{err}");
+}
+
+#[test]
 fn every_artboard_gets_its_group_and_one_artboard_rerun_keeps_the_others() {
     let mut s = session();
     s.execute("artboard.new", &json!({"x": 800, "y": 0, "width": 200, "height": 100})).unwrap();
@@ -357,6 +370,34 @@ fn marks_copied_with_a_pasted_artboard_belong_to_the_pasted_one() {
 }
 
 #[test]
+fn marks_copied_with_an_artboard_paste_back_into_their_locked_layer() {
+    let mut s = session();
+    let r = run(&mut s, json!({}));
+    let layer = NodeId(r["layer"].as_u64().unwrap());
+    s.execute("artboard.copy", &json!({"index": 0, "art": true, "lockedAndHidden": true})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    let marks = |s: &Session| s.doc().unwrap().doc.node(layer).map(|l| (l.locked, l.children().map_or(0, |k| k.len())));
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 2);
+    assert_eq!(marks(&s), Some((true, 2)), "the pasted marks go into the marks layer, which stays locked");
+    run(&mut s, json!({"artboard": 1, "size": 30}));
+    assert_eq!(marks(&s), Some((true, 2)), "marking the pasted artboard replaces the pasted copy");
+}
+
+#[test]
+fn other_art_copied_with_an_artboard_does_not_paste_into_a_locked_layer() {
+    let mut s = session();
+    run(&mut s, json!({}));
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap();
+    let other = s.doc().unwrap().doc.layers[1].id.0;
+    s.execute("artboard.copy", &json!({"index": 0, "art": true, "lockedAndHidden": true})).unwrap();
+    s.execute("layer.setProps", &json!({"id": other, "locked": true})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let err = s.execute("edit.paste", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("locked or hidden"), "{err}");
+    assert!(s.doc().unwrap().doc == before, "nothing is pasted");
+}
+
+#[test]
 fn marks_pasted_after_their_layer_was_deleted_are_found_again() {
     let mut s = session();
     let r = run(&mut s, json!({}));
@@ -413,6 +454,22 @@ fn marks_lying_on_another_copied_artboard_go_with_their_own_artboards_copy() {
     assert_eq!(kids(&s), 2, "the first artboard's copy carries its marks");
     run(&mut s, json!({"artboard": 2, "positions": ["right"], "inset": -200, "size": 30}));
     assert_eq!(kids(&s), 2, "marking the first artboard's copy replaces the copied marks");
+    assert_eq!(run(&mut s, p)["changed"], json!(false), "the first artboard's marks are unchanged");
+}
+
+#[test]
+fn marks_lying_on_another_artboard_go_with_their_own_artboards_copy_alone() {
+    let mut s = session();
+    s.execute("artboard.new", &json!({"x": 700, "y": 0, "width": 600, "height": 400})).unwrap();
+    let p = json!({"positions": ["right"], "inset": -200});
+    run(&mut s, p.clone());
+    let kids = |s: &Session| s.doc().unwrap().doc.layers[0].children().unwrap().len();
+    s.execute("artboard.duplicate", &json!({"index": 0, "art": true})).unwrap();
+    assert_eq!(kids(&s), 1, "the locked marks stay without lockedAndHidden");
+    s.execute("artboard.duplicate", &json!({"index": 0, "art": true, "lockedAndHidden": true})).unwrap();
+    assert_eq!(kids(&s), 2, "the first artboard's copy carries its marks lying on the second artboard");
+    run(&mut s, json!({"artboard": 3, "positions": ["right"], "inset": -200, "size": 30}));
+    assert_eq!(kids(&s), 2, "marking the copy replaces the copied marks");
     assert_eq!(run(&mut s, p)["changed"], json!(false), "the first artboard's marks are unchanged");
 }
 

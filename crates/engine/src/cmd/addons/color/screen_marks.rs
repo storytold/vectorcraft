@@ -270,6 +270,25 @@ pub(crate) fn managed_owners(d: &Document) -> std::collections::HashMap<NodeId, 
     marks_layer(d).and_then(|l| l.children()).into_iter().flatten().filter_map(|k| Some((k.id, owner(k)?))).collect()
 }
 
+/// The id of the marks layer of `d`, when it has one.
+pub(crate) fn layer_id(d: &Document) -> Option<NodeId> {
+    marks_layer(d).map(|l| l.id)
+}
+
+/// Is `n` the marks group of one of the artboards with ids `boards`?
+pub(crate) fn owned_by(n: &Node, boards: &[u32]) -> bool {
+    owner(n).is_some_and(|o| boards.contains(&o))
+}
+
+/// Each marks group on the marks layer of `d` that goes with an artboard copy, in paint order,
+/// with the id of the artboard it belongs to. Locked and hidden ones, and all of them while the
+/// marks layer is locked or hidden, only with `locked_and_hidden`.
+pub(crate) fn copied_owners(d: &Document, locked_and_hidden: bool) -> Vec<(NodeId, u32)> {
+    let layer = marks_layer(d).filter(|l| l.rides_with_artboard(locked_and_hidden));
+    let kids = layer.and_then(|l| l.children()).into_iter().flatten();
+    kids.filter(|k| k.rides_with_artboard(locked_and_hidden)).filter_map(|k| Some((k.id, owner(k)?))).collect()
+}
+
 /// Make copy `n` of an artboard's marks group belong to the artboard copied with it: its data
 /// names artboard `from`, and from now on names `to`. Duplicate Artboards, Alt-drag and paste call
 /// it on each copy they make. → whether `n` was such a group.
@@ -390,14 +409,14 @@ fn screen_marks(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let layer = marks_layer(&st.doc).map(|l| (l.id, l.children().cloned().unwrap_or_default()));
     let drawn: Vec<Node> = boards.iter().map(|(r, board)| marks.group(*r, *board, &mut || NodeId(0))).collect();
-    // Only the stroked targets reach past their paths by the target weight. The lines of type have
-    // no stroke; their glyphs' ink, underline and strikethrough bars included, is checked as well.
+    // Only the stroked targets reach past their paths, by half the target weight. The lines of type
+    // have no stroke; their glyphs' ink, underline and strikethrough bars included, is checked as well.
     let past = |b: Rect, reach: f64| [b.x0 - reach, b.y0 - reach, b.x1 + reach, b.y1 + reach].iter().any(|v| !v.is_finite() || v.abs() > MAX_COORD);
     let beyond = |n: &Node| match &n.kind {
         NodeKind::Text(t) => {
             n.geometric_bounds().is_some_and(|b| past(b, 0.0)) || t.ink().flatten().is_some_and(|ink| past(t.xf.transform_rect_bbox(ink), 0.0))
         }
-        _ => n.geometric_bounds().is_some_and(|b| past(b, marks.weight)),
+        _ => n.geometric_bounds().is_some_and(|b| past(b, marks.weight / 2.0)),
     };
     if drawn.iter().any(|g| g.children().is_some_and(|kids| kids.iter().any(|k| beyond(k)))) {
         return Err(bad(C, format!("the marks would reach past the edge of the canvas (±{MAX_COORD} pt)")));

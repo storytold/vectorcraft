@@ -343,7 +343,8 @@ pub(crate) fn marks_with_owners(d: &vectorcraft_doc::Document, arts: Vec<(usize,
 }
 
 /// Each of `indices` with the art that goes with it when `art` ([`artboard_art`]), an object
-/// counted once, with the first of them it is on (artboards can overlap).
+/// counted once, with the first of them it is on (artboards can overlap). A copy also takes each
+/// copied artboard's own screen print marks group, wherever the group lies.
 pub(crate) fn artboards_art(s: &Session, indices: &[usize], art: bool, all: bool, moving: bool) -> Result<Vec<(usize, Vec<NodeId>)>> {
     let mut seen = std::collections::HashSet::new();
     let mut arts = vec![];
@@ -351,7 +352,20 @@ pub(crate) fn artboards_art(s: &Session, indices: &[usize], art: bool, all: bool
         let art = artboard_art(s, i, art, all, moving)?.into_iter().filter(|id| seen.insert(*id)).collect();
         arts.push((i, art));
     }
-    Ok(if moving { arts } else { marks_with_owners(&s.doc()?.doc, arts) })
+    if moving {
+        return Ok(arts);
+    }
+    let d = &s.doc()?.doc;
+    if art {
+        for (id, o) in super::addons::screen_marks_copied(d, all) {
+            if let Some((_, own)) = arts.iter_mut().find(|(i, _)| d.artboards.get(*i).is_some_and(|a| a.id == o))
+                && seen.insert(id)
+            {
+                own.push(id);
+            }
+        }
+    }
+    Ok(marks_with_owners(d, arts))
 }
 
 /// How far a copy of `rect` moves to sit right of the last artboard (Duplicate Artboards, Paste).
