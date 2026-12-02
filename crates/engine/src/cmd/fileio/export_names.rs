@@ -87,12 +87,8 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
             for (p, _) in &files {
-                super::may_write(p)?;
-                let Ok(meta) = std::fs::metadata(p) else { continue };
-                if meta.is_dir() {
-                    return Err(EngineError::Other(format!("{p}: is a folder, not a file")));
-                }
-                if meta.is_file() && meta.permissions().readonly() {
+                super::access::may_write_file(p)?;
+                if std::fs::metadata(p).is_ok_and(|meta| meta.permissions().readonly()) {
                     return Err(super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
                 }
             }

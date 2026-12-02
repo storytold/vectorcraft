@@ -2746,8 +2746,8 @@ control character, in the first 8 KiB) or `tooLarge` (over 8 MiB). For a script,
   whose argument isn't a string literal.
 - `outside` lists what the script does outside the document: `filesWritten` (with the open modes used; setting a
   File object's `length`, `hidden` or `readonly` counts too, on any object that may be a File object; only
-  `new Folder(…)` and the `Folder` places such as `Folder.temp`, other than `Folder.current`, are left out, and
-  nothing is left out in a check whose files use `with`, name `eval`, `Function`, `evalFile` or `constructor` as a
+  `new Folder(…)` and the `Folder` places such as `Folder.temp`, other than `Folder.current`, are left out; a
+  document's `saveAs` or `exportFile` counts too, and nothing is left out in a check whose files use `with`, name `eval`, `Function`, `evalFile` or `constructor` as a
   word or as a string literal in brackets, read, call or assign a property in brackets (a `[` after a value, not an
   array literal) when the brackets hold anything but one number or string literal (`o[k]`, `this['ev' + 'al'](s)`,
   `this[('eval')](s)`, `this[0, 'eval'](s)`, `o[a[0]]`, or a preprocessor line inside the brackets) or the `[` opens
@@ -2951,10 +2951,14 @@ checks that read a target descriptor also throw `ReferenceError` for an uninitia
 The function returned as `Proxy.revocable(...).revoke` has an own empty-string `name` and a `length` of zero;
 both properties are nonwritable, nonenumerable and configurable. Its first call clears the revoker's reference
 to the proxy. Later calls return `undefined` without revoking another object. A
-`.jsx` file and a `source` string read ES5.1 only, and the ECMAScript 2015 forms are syntax errors there; there
+`.jsx` file and a `source` string run as scripts read ES5.1 only, and the ECMAScript 2015 forms are syntax errors there; there
 `yield` is a name like any other. A `.js` file
 `.jsx` file and a `source` string read ES5.1 when run as scripts. With `module: true`, they run as modules and
-accept the ECMAScript 2015 forms listed here. A `.js` file
+accept the ECMAScript 2015 forms listed here. A
+`.js` file also has `Promise` (described below), and so does a `.jsx` file or a `source` string run with
+`module: true`; a `.jsx` file and a `source` string run as scripts do not, except that a named engine
+(`#targetengine`) has `Promise` from the first `.js` run that names it and keeps it for every later run, as it keeps
+its globals. A `.js` file
 also reads two ECMAScript 2020 forms (https://262.ecma-international.org/11.0/): optional chains (`a?.b`, `a?.[key]`,
 `f?.(args)`), which give `undefined` and skip the rest of the chain when the value before `?.` is `undefined` or
 `null`, and `??`, which evaluates its right side only when its left side is `undefined` or `null`. Mixing `??` with `&&`
@@ -3118,7 +3122,8 @@ through `$`:
   100), `blendingMode` (the object's own blend mode as a `BlendModes` value such as `"BlendModes.MULTIPLY"`
   (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), set with `object.setProps`; `COLORBLEND` and `SATURATIONBLEND` are the Color and Saturation modes, and any other value
   throws `blendingMode needs a BlendModes value`), `position`, `left`, `top`, `width`, `height`, `geometricBounds`, `visibleBounds`, `controlBounds` (the
-  visible bounds, widened to take in the direction points of every path in the object; in a document in the back, type
+  visible bounds with the anchors and Bézier handles of the object's paths, and of the shown paths in its groups and
+  compound paths; a clip group's come from its clipping path; in a document in the back, type
   not measured yet is measured first, as the switch to that document would measure it; a valid
   `position`, `left`, `top`, `width` or `height` equal to the value an object that holds no type, symbol instance
   or placed document already has is not applied, and its document stays in the back), `editable` (false for an
@@ -3134,7 +3139,12 @@ through `$`:
   object directly above the clipping path, and `PLACEAFTER` with the clipping path as the relative object throws
   `an object cannot go below a clipping mask` and moves or copies nothing (VectorCraft's own rule). The one exception
   is `mask.move(mask, ElementPlacement.PLACEAFTER)` on the clipping path itself, which succeeds and leaves the
-  document unchanged; `mask.duplicate(mask, ElementPlacement.PLACEAFTER)` still throws. An object of
+  document unchanged; `mask.duplicate(mask, ElementPlacement.PLACEAFTER)` still throws. Moving a tracing's visible,
+  unlocked source image (`TracingObject.sourceArt`) out of its tracing throws `a tracing's source image cannot leave
+  its tracing` and changes nothing; a hidden source image (the default) throws `Cannot move`. Moving or duplicating
+  an image to the bottom of an ordinary group named `Image Trace` throws `Only Image Trace can make a tracing` before
+  the document changes, as renaming such a group does. `move`, `remove()` and `zOrder` throw the same error, with
+  nothing changed, when they would leave an image at the bottom of such a group. An object of
   another document throws `Cross-document placement is not available`, and when
   `node.move` refuses the place of a copy, `duplicate` throws that error and leaves the documents, the selection and
   the undo history as they were before the call. `move` on an object that is hidden or locked, inside a hidden or
@@ -3156,9 +3166,9 @@ through `$`:
   as an empty group or that compound path, reads its bounds, `position`, `width` and `height` as zeros, and
   assigning them does nothing (VectorCraft's own rule). `duplicate` on a path inside a compound path throws
   `Duplicating a path inside a compound path is not available yet`, and `zOrder` on one throws
-  `Reordering a path inside a compound path is not available yet` and leaves the document unchanged. A script that
-  holds a placed image keeps the same object when the image is embedded: the next read gives that object, now a
-  `RasterItem`. The enumerations `ElementPlacement`, `ZOrderMethod`, `BlendModes`, `RulerUnits`, `DocumentColorSpace`, `CoordinateSystem`,
+  `Reordering a path inside a compound path is not available yet` and leaves the document unchanged. When a placed image is embedded, an
+  object a script holds for it is stale, and the next read gives a new `RasterItem` object. The
+  enumerations `ElementPlacement`, `ZOrderMethod`, `BlendModes`, `RulerUnits`, `DocumentColorSpace`, `CoordinateSystem`,
   `DocumentArtboardLayout`, `DocumentPresetType`, `DocumentPreviewMode`, `DocumentRasterResolution` and
   `DocumentTransparencyGrid` hold strings such as `"ZOrderMethod.BRINGTOFRONT"`.
   `pageItems` lists the art topmost first, as the example on
@@ -3245,7 +3255,7 @@ through `$`:
   and `new ExportOptionsSVG()` (https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsPNG24/,
   https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsJPEG/, https://ai-scripting.docsforadobe.dev/jsobjref/ExportOptionsSVG/),
   with `antiAliasing`, `artBoardClipping`, `horizontalScale` and `verticalScale` (the same value, from 1 to
-  776.19; 100 writes one pixel per point whatever the raster effects resolution), `transparency` (PNG24), `qualitySetting` (0 to 100) and `optimization` (JPEG), and
+  776.19; 100 writes one pixel per point whatever the raster effects resolution) for PNG24 and JPEG, `matteColor` (PNG24 and JPEG; only white, an `RGBColor` of 255, 255, 255, is accepted, and another color is an error), `transparency` (PNG24), `qualitySetting` (0 to 100) and `optimization` (JPEG), and
   `coordinatePrecision` (1 to 7), `embedRasterImages`, `compressed`, `preserveEditability` and
   `includeVariablesAndDatasets` (SVG); `PNG8`, `GIF` and `TIFF` take no options. `app.open`'s
   `options` is a `PDFFileOptions` record (https://ai-scripting.docsforadobe.dev/jsobjref/PDFFileOptions/) with
@@ -3309,6 +3319,74 @@ through `$`:
   show the prompt. A bad value throws an error before anything is written. The warnings of the save or export that
   `saveAs`, `exportFile`, `app.open` and `close` run go to the console, each after the method's name
   (`saveAs: …`).
+- `Document.placedItems` (https://ai-scripting.docsforadobe.dev/jsobjref/PlacedItems/) lists the document's linked
+  images and `Document.rasterItems` (https://ai-scripting.docsforadobe.dev/jsobjref/RasterItems/) its embedded ones,
+  topmost first as `pageItems` lists them, each with `length`, `[i]`, `index(key)`, `getByName(name)` and `removeAll()`. `placedItems.add()`
+  gives a `PlacedItem` with no file; assigning a `File` to its `file` runs `file.place` with `link: true`, and every
+  other member of it throws `PlacedItem.file is required` until then. A `PlacedItem`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/PlacedItem/) has `file`, `relink(file)` (`links.relink`), `embed()`
+  (`links.embed`), `matrix` and `boundingBox`. A `RasterItem` (https://ai-scripting.docsforadobe.dev/jsobjref/RasterItem/)
+  has `bitsPerChannel`, `channels`, `imageColorSpace` and `transparent`, read from the header of its encoded pixels,
+  and `colorizedGrayscale`, `embedded`, `file`, `status`, `matrix` and `boundingBox`. The enumeration values are
+  strings such as `"ImageColorSpace.Grayscale"` and `"RasterLinkState.NODATA"`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/). VectorCraft's own rules: `file` is assigned
+  once, on a `placedItems.add()` result, and is read-only after (`PlacedItem.file is read-only: use relink`). A file
+  to place or relink must be a `File` the script may read, checked as `app.open` checks its file, of at most
+  256 MiB, holding an image; its size is read before its contents, and anything else throws an error with nothing
+  changed (`Script file access denied` names no path). Reading `file` of an image whose file the script may not read
+  throws `Script file access denied`. After `embed()` the object is stale and `rasterItems` has the image under the
+  same id; an image whose file is missing throws `Linked image is missing` and stays linked. `RasterItem.file` is
+  `null`, `embedded` is `true` and takes only `true`, and `status` is `RasterLinkState.NODATA`. `transparent` is true
+  for an image with an alpha channel or a transparent palette entry. `matrix` is a record of `mValueA` to `mValueTY`
+  that maps the image's pixels, row 0 at the top, to script coordinates, and a distorted image has none. Assigning
+  `matrix` runs `object.transform`; a value that is not finite, a matrix with no area and one that puts a corner of
+  the image outside the canvas throw an error with nothing changed. `boundingBox` is the pixel rectangle at one point
+  a pixel. `removeAll()` refuses images as `pageItems.removeAll()` refuses objects, and so throws `cannot delete
+  objects on a locked artboard` and deletes nothing when an image is on one. Assigning `file` or `matrix` checks the
+  item before the value, so a stale item throws `Stale page item` whatever the value. Assigning `matrix` to an `add()`
+  result without a file throws `PlacedItem.file is required` whatever the value, and assigning `file` to one checks
+  the file and places the image. A run keeps at most 1,024 `placedItems.add()` results, and one that was not given a
+  file is dropped at the end of the run. `contentVariable` works as the variables paragraph below describes, and
+  `colorants`, `colorize` and `overprint` are not available yet.
+- `PlacedItem.trace()` and `RasterItem.trace()` trace the image with `imageTrace.make` and the Default preset and
+  return the Image Trace object as a `PluginItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PluginItem/), whose
+  `isTracing` is `true` and whose `tracing` is its `TracingObject`
+  (https://ai-scripting.docsforadobe.dev/jsobjref/TracingObject/). A `TracingObject` has `sourceArt` (the traced image),
+  `pathCount`, `anchorCount`, `usedColorCount`, `imageResolution`, `tracingOptions`, `parent`, `expandTracing()`
+  (`imageTrace.expand`, which returns the expanded group) and `releaseTracing()` (`imageTrace.release`, which returns
+  the image). `TracingOptions` (https://ai-scripting.docsforadobe.dev/jsobjref/TracingOptions/) has `tracingMode`,
+  `threshold`, `maxColors`, `palette`, `fills`, `strokes`, `ignoreWhite`, `minArea`, `viewRaster`, `viewVector`,
+  `preset`, `parent`, `loadFromPreset(name)` and `storeToPreset(name)`, and the enumerations `TracingModeType`,
+  `ViewRasterType` and `ViewVectorType` hold strings such as `"TracingModeType.TRACINGMODECOLOR"`. VectorCraft's own
+  rules: `trace()` returns once the trace is made. It throws `The image is the source art of a tracing` on an image an
+  Image Trace object holds, and `Linked image is missing` on a linked image whose file is missing. `pathCount` does not
+  count the seam fills of an Abutting trace, `usedColorCount` counts the different fill and stroke paints, and
+  `imageResolution` is the image's pixels per inch as placed, an error for an image placed at different resolutions
+  across and down. Assigning an option, or `loadFromPreset(name)`, traces again with `imageTrace.make`, keeps the
+  source image and the view, and a value the tracing already has runs no command. Assigning `viewRaster` or
+  `viewVector` does not trace again: it runs `imageTrace.setView`. The `PluginItem`, `TracingObject`
+  and `TracingOptions` follow the new object, and a run traces again at most 10,000 times. Tracing again throws
+  `Cannot retrace a tracing containing added artwork`, with nothing changed, when the tracing holds an object its trace
+  did not make, whether this run, an earlier run or a command added it, and `releaseTracing()` throws
+  `Cannot release a tracing containing added artwork` in the same case. When no object was added, both throw
+  `Cannot edit page item <id>`, with nothing changed, when an object the trace made is locked. `imageTrace.make` records the objects it made in
+  the tracing's `trace` settings as `made`, ranges of ids `[[first, last], ...]`, and a copy of the tracing records
+  their copies. A tracing saved without `made` is checked only for objects added in the same run. `threshold` takes a whole
+  number from 0 to 255, `maxColors` from 2 to 256 and `minArea` (the Noise setting, in pixels) from 0 to the largest
+  image the tracer reads; `fills` and `strokes` cannot both be `false`; `palette` is `""` (automatic), `"Limited"`,
+  `"Full Tone"` or `"Document Library"`; `viewRaster` and `viewVector` take only the pairs that match an Image Trace
+  view. A value of the wrong type throws a `TypeError`, a number out of range a `RangeError`, and nothing changes.
+  `expandTracing(true)` throws `TracingObject.expandTracing(true) is not implemented` with nothing changed. A preset
+  name is a string of at most 256 bytes without `/`, `\`, `:` or control characters. `storeToPreset` returns `false`
+  for a built-in preset name and `Custom`, and throws for any other name, since a script cannot run
+  `imageTrace.presets.save`. A tracing that was expanded, released, deleted, traced again by a command, or whose
+  source image was deleted throws `Stale page item`. A script gets the source image from `sourceArt`, and `pageItems`,
+  `placedItems` and `rasterItems` do not list it. Assigning a different `name` to a `PluginItem` throws
+  `The name of a tracing cannot be changed`, and assigning `Image Trace` as the `name` of a group whose first object
+  is an image throws `Only Image Trace can make a tracing`. `areaCount`, `cornerAngle`, `livePaintOutput`,
+  `maxStrokeWeight`, `minStrokeLength`, `outputToSwatches`, `pathFitting`, `preprocessBlur`, `resample` and
+  `resampleResolution` throw an error that says they are not implemented. With a script running, `imageTrace.make`
+  stops at the run's stop request and changes nothing.
 - `Document.print(options?)` runs `file.print` on the document, with the options a script assigned over the
   document's print settings, or over the preset's when `printPreset` is assigned. The document's print settings
   stay as they are, and `print` adds no undo step
@@ -3754,6 +3832,19 @@ are not defined. A `.js` script that starts a new engine has them, through the J
 has them only when a `.js` script started it, and then a later `.jsx` run in it has them too while it reads ES5.1 only.
 In such a `.jsx` run, `Object.prototype.toString` gives the ES5.1 result, `[object Object]` or another class name,
 and does not read `Symbol.toStringTag`.
+
+A `.js` script, and a `.jsx` file or a `source` string run with `module: true`, also read async functions and `await` as ECMA-262 2017 section 25.5 defines them
+(https://262.ecma-international.org/8.0/#sec-async-function-objects): `async function` declarations and expressions,
+async arrow functions and async methods in object literals. A call returns a `Promise` that the function's `return`
+resolves and an uncaught exception rejects. `await` suspends the function until its operand settles, and the function
+goes on in a promise job with the value, or with the rejection thrown at the `await`, so `try`, `catch` and `finally`
+work around it. Async functions cannot be called with `new` and have no `prototype` property. `AsyncFunction` is
+reached through `Object.getPrototypeOf(async function () {}).constructor` and is not a global. In script code
+outside an async function `await` is an ordinary name; module code does not accept `await` as a name. In a `.jsx`
+file or a `source` string run as a script, `async` and `await` are ordinary names and an async function is a syntax
+error. These are VectorCraft's own rules: each time a function resumes
+counts as a job and takes 1 unit of fuel, and a function still waiting when no job is left stays suspended, and the
+run ends.
 
 Before any of the script runs, its preprocessor lines are read. The help page
 https://extendscript.docsforadobe.dev/extendscript-tools-features/preprocessor-directives/ describes these lines, and
@@ -13302,6 +13393,9 @@ prints at most that many pages, copies counted; with more, `file.print` composes
 its raster effects are rendered. In the app, `file.print` with no params opens the Print
 dialog, and with params it prints through the system (`printer`: a name from `print.printers`, default the system's
 default printer) or, with `toFile`, a `path` or no printing available, saves the PDF.
+In the desktop Print dialog, installed printers appear once the background lookup has returned and the dialog has
+applied the list. `ui.dialog.set` accepts a named `printer` once it appears in that list. PDF File is available at once.
+The dialog shows and announces printer discovery. Physical Print is disabled until the list is applied; PDF File and Done remain available.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}
