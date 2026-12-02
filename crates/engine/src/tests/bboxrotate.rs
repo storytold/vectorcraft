@@ -553,7 +553,7 @@ fn reset_bounding_box_squares_the_objects_inside_a_group() {
     // The group and both members, in one step.
     assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 3);
     assert_eq!(undo_len(&s), n + 1);
-    assert!(object_angles(&s).iter().all(|a| *a == 0.0), "{:?}", object_angles(&s));
+    assert_eq!(object_angles(&s), [0.0; 3], "the group and both members");
     s.execute("object.ungroup", &json!({})).unwrap();
     assert_eq!(selection_box(&s).angle, 0.0);
     assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 0);
@@ -709,9 +709,11 @@ fn reset_bounding_box_squares_every_box_rotate_bounding_box_turned() {
     let art = (anchors(&s, a), anchors(&s, c));
     // The group, the masked object, its mask's art and the other rectangle.
     assert_eq!(s.execute("object.rotateBoundingBox", &json!({"angle": 25})).unwrap()["changed"], 4);
-    assert!(object_angles(&s).iter().all(|x| near(*x, 25.0)), "{:?}", object_angles(&s));
+    let turned = object_angles(&s);
+    assert_eq!(turned.len(), 4, "{turned:?}");
+    assert!(turned.iter().all(|x| near(*x, 25.0)), "{turned:?}");
     assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 4);
-    assert!(object_angles(&s).iter().all(|x| *x == 0.0), "{:?}", object_angles(&s));
+    assert_eq!(object_angles(&s), [0.0; 4]);
     assert_eq!((anchors(&s, a), anchors(&s, c)), art);
 }
 

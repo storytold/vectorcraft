@@ -285,6 +285,30 @@ mod tests {
         Panel::new(app, show)
     }
 
+    #[test]
+    fn scrolling_a_short_docked_form_reaches_its_last_action() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("object.pattern.make", json!({"name": "Dots"})).unwrap();
+        let mut panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, "patternOptions"));
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0));
+        panel.room(viewport.size());
+        panel.frame();
+        panel.frame();
+        let before = panel.rect("Done");
+        assert!(before.center().y > viewport.bottom(), "Done starts at {before:?} in {viewport:?}");
+        for _ in 0..20 {
+            panel.scroll_at(egui::pos2(30.0, 30.0), -120.0);
+            panel.advance(0.2);
+            panel.frame();
+        }
+        let after = panel.rect("Done");
+        assert!(viewport.contains(after.center()), "Done moved from {before:?} to {after:?} in {viewport:?}");
+        panel.click("Done");
+        assert!(editing(&panel.app()).is_none());
+    }
+
     /// Shift+Enter in the Name field renames the pattern and keeps the field active; Enter then
     /// renames it again and ends the editing.
     #[test]

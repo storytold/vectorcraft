@@ -189,6 +189,7 @@ fn a_path_on_a_mapped_drive_is_on_the_share_behind_it() {
 }
 
 #[cfg(windows)]
+// test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
 #[test]
 fn links_on_a_mapped_drives_share_are_followed() {
     use crate::cmd::fileio::{document_path_with, share_of};
@@ -208,6 +209,7 @@ fn links_on_a_mapped_drives_share_are_followed() {
 }
 
 #[cfg(windows)]
+// test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
 #[test]
 fn links_on_a_drive_mapped_to_another_share_are_not_followed() {
     use crate::cmd::fileio::{document_path_on, drive_share_of, share_of};
@@ -228,6 +230,7 @@ fn links_on_a_drive_mapped_to_another_share_are_not_followed() {
 }
 
 #[cfg(windows)]
+// test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
 #[test]
 fn links_on_the_documents_share_or_this_computer_are_followed() {
     use crate::cmd::fileio::{document_path_on, drive_share_of, share_of};
