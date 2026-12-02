@@ -368,14 +368,16 @@ pub(crate) fn open_with_options(bytes: &[u8], password: Option<&str>, options: &
     })
 }
 
-/// How many times each buffer has been read as a PDF, by its address (tests).
+/// How many times each buffer has been read as a PDF, by its address and length (tests). The
+/// length keeps a freed buffer's count from passing to a new one the allocator puts at the same
+/// address, which tests running in parallel do.
 #[cfg(any(test, feature = "read-count"))]
-static READS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+static READS: std::sync::Mutex<std::collections::BTreeMap<(usize, usize), usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// How many times `bytes`, at its address, has been read as a PDF on any thread (tests).
 #[cfg(any(test, feature = "read-count"))]
 pub fn reads_of(bytes: &[u8]) -> usize {
-    READS.lock().ok().and_then(|r| r.get(&(bytes.as_ptr() as usize)).copied()).unwrap_or(0)
+    READS.lock().ok().and_then(|r| r.get(&(bytes.as_ptr() as usize, bytes.len())).copied()).unwrap_or(0)
 }
 
 /// [`open_with_options`] without looking at the file's objects ([`hostile`]): the reader builds its
@@ -384,7 +386,7 @@ pub fn reads_of(bytes: &[u8]) -> usize {
 fn open_structural_with_options(bytes: &[u8], password: Option<&str>, options: &craft::pdf::OpenOptions) -> Result<Pdf, PdfError> {
     #[cfg(any(test, feature = "read-count"))]
     if let Ok(mut reads) = READS.lock() {
-        let n = reads.entry(bytes.as_ptr() as usize).or_default();
+        let n = reads.entry((bytes.as_ptr() as usize, bytes.len())).or_default();
         *n = n.saturating_add(1);
     }
     if is_postscript(bytes) {
