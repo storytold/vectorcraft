@@ -253,6 +253,10 @@ fn paragraph_direction_is_independent_and_neutrals_do_not_force_ltr() {
 #[test]
 fn hebrew_marks_stay_with_base_clusters() {
     let s = "שָׁלוֹם";
+    if FontDb::global().face_covering('ש').is_none_or(|face| !['ל', 'ו', 'ם'].into_iter().all(|c| face.covers(c))) {
+        eprintln!("SKIPPED: hebrew_marks_stay_with_base_clusters; no installed font covers Hebrew shin, lamed, vav and final mem");
+        return;
+    }
     let l = text_layout(s);
     // Each glyph's source starts at one of the four letters, never at a point after one.
     let starts: std::collections::BTreeSet<usize> = l.glyphs.iter().map(|g| g.byte).collect();
