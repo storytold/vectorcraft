@@ -981,6 +981,10 @@ impl LibraryKind for SymbolLibraries {
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.symbol_libraries.path(id).map(str::to_string)
     }
+    /// [`get`](LibraryKind::get) wraps the library anew each time: by the library the symbols are in.
+    fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
+        a.len() == b.len() && a.first().zip(b.first()).is_none_or(|(a, b)| Arc::ptr_eq(&a.lib, &b.lib))
+    }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibSymbol>> {
         lib.iter().map(|s| Row { name: s.name(), item: Some(s) }).collect()
     }
