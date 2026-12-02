@@ -433,6 +433,12 @@ fn cell_dot(t: f64, h: f64, kind: CellKind) -> PathData {
     let i = (x.floor() as usize).min(SIZE_STEPS - 1);
     let (lo, hi) = (sizes.get(i).copied().unwrap_or(0.0), sizes.get(i + 1).copied().unwrap_or(0.0));
     let r = lo + (hi - lo) * (x - i as f64);
+    if matches!(kind, CellKind::Circle | CellKind::Ellipse) {
+        let (a, b) = if matches!(kind, CellKind::Circle) { (r, r) } else { (1.3 * r, r / 1.3) };
+        if t > 0.0 && a <= 1.0 && b <= 1.0 {
+            return shapes::ellipse(Rect::new(-a * h, -b * h, a * h, b * h));
+        }
+    }
     let q1 = mapped(&kind.quadrant(r), |p| Point::new(p.x * h, p.y * h));
     PathData::from_bezpath(&four_quadrants(&q1))
 }
@@ -807,6 +813,17 @@ mod tests {
         let h = Halftone::of(&effect(info.defaults)).unwrap();
         assert_eq!((h.shape, h.frequency, h.angle, h.mono, h.from_art, h.invert, h.clip), (DotShape::Circle, 20.0, 45.0, true, false, false, true));
         assert_eq!(h.color, Color::BLACK);
+    }
+
+    #[test]
+    fn round_dots_inside_the_cell_have_four_anchors() {
+        for (shape, tone) in [(DotShape::Circle, 0.5), (DotShape::Ellipse, 0.3)] {
+            let dot = shape.path(tone, 10.0);
+            assert_eq!(dot.subpaths.len(), 1, "{shape:?}");
+            let sp = &dot.subpaths[0];
+            assert!(sp.closed, "{shape:?}");
+            assert_eq!(sp.anchors.len(), 4, "{shape:?}: {:?}", sp.anchors);
+        }
     }
 
     /// Dots whose quadrants meet on the axes have no extra anchors at the joins: a Circle dot small

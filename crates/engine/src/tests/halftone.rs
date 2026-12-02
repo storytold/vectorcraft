@@ -66,11 +66,11 @@ fn halftone_options() {
     }
 }
 
-/// The dot path Vector Halftone makes from a black square with `params`.
+/// The dot path Vector Halftone makes from a gray square with `params`.
 fn dots_of(params: serde_json::Value) -> vectorcraft_geom::PathData {
     let mut s = session();
     red_rect(&mut s);
-    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
     let r = s.execute("object.vectorHalftone", &params).unwrap();
     let g = node(&s, NodeId(r["id"].as_u64().unwrap()));
     g.children().unwrap()[0].path_data().unwrap().clone()
@@ -83,6 +83,7 @@ fn halftone_styles_set_the_shape_and_angle_unless_given() {
     assert_ne!(dots_of(json!({"frequency": 18, "style": "grid"})), dots_of(json!({"frequency": 18})));
     // A given shape or angle wins over the style's.
     assert_eq!(dots_of(json!({"frequency": 18, "style": "grid", "shape": "circle"})), dots_of(json!({"frequency": 18, "angle": 0})));
+    assert_ne!(dots_of(json!({"frequency": 18, "style": "grid", "shape": "circle"})), dots_of(json!({"frequency": 18, "style": "grid"})));
     assert_eq!(dots_of(json!({"frequency": 18, "style": "gridDots", "angle": 45})), dots_of(json!({"frequency": 18, "style": "gridDotsAngle"})));
     // An unknown style is refused and leaves the document as it was.
     let mut s = session();
