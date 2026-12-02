@@ -403,6 +403,47 @@ fn switching_printers_keeps_an_unlisted_paper_as_a_custom_size() {
     assert!(try_set(&mut app, "media", json!("printer:CR80")).is_err());
 }
 
+/// Three card printers: Card and Twin list a CR80 card at 153 × 243 points, and Badge lists a CR80 at 200 × 300.
+struct CardPrinters;
+
+impl PrintService for CardPrinters {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Card").is_default(true), Printer::new("Twin"), Printer::new("Badge")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        MockPrint(Jobs::default()).print(job)
+    }
+
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
+        let (width, height) = if printer == "Badge" { (200.0, 300.0) } else { (153.0, 243.0) };
+        Papers::Ready(vec![crate::print::Paper { key: "CR80".into(), label: "CR80 Card".into(), width, height }])
+    }
+}
+
+#[test]
+fn a_paper_keyword_another_printer_lists_at_another_size_becomes_a_custom_size() {
+    let services = Services { print: Some(Box::new(CardPrinters)), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:CR80"));
+    pump(&mut app);
+    // Twin's CR80 is the same size, so it stays chosen.
+    set(&mut app, "printer", json!("Twin"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "printer:CR80", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(153.0), Some(243.0)), "{f}");
+    // Badge's CR80 is another size: the card keeps its size as a custom size.
+    set(&mut app, "printer", json!("Badge"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "custom", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(153.0), Some(243.0)), "{f}");
+}
+
 #[test]
 fn confirming_after_switching_printers_keeps_the_selected_paper_size() {
     let jobs = Jobs::default();

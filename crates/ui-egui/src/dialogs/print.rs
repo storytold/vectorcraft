@@ -208,6 +208,11 @@ fn printer_paper<'a>(fields: &DialogFields, papers: &'a [Paper]) -> Option<&'a P
     papers.iter().find(|p| p.key == key)
 }
 
+/// Whether two papers have the same Width and Height, to within half a point.
+fn same_size(a: &Paper, b: &Paper) -> bool {
+    (a.width - b.width).abs() <= 0.5 && (a.height - b.height).abs() <= 0.5
+}
+
 /// The print settings of `fields`, with Width and Height at the size of the printer's paper the Size row names.
 fn settings_with_paper(fields: &DialogFields, papers: &[Paper]) -> Value {
     let mut out = settings(fields);
@@ -500,12 +505,13 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     if open.papers_pending {
         ctx.request_repaint();
     }
-    // A paper the new printer doesn't list becomes a custom size of the same Width and Height.
+    // A paper the new printer doesn't list, or lists under the same keyword at another size, becomes a custom size of
+    // the same Width and Height.
     if papers_changed
         && media.starts_with(PRINTER_PAPER)
         && let Some(s) = on(dialogs, |p| {
             let fields = p.fields_mut();
-            if printer_paper(fields, &open.papers.1).is_some() {
+            if printer_paper(fields, &open.papers.1).is_some_and(|new| chosen.as_ref().is_none_or(|old| same_size(old, new))) {
                 return None;
             }
             if let Some(paper) = &chosen {
