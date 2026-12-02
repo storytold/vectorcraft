@@ -911,9 +911,14 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
         super::newart::reset(s);
     }
     // Overprint Preview is the engine's (the UI turns Pixel Preview on from `previewMode`). Both
-    // are views of the whole app, so Default leaves them as they are.
+    // are views of the whole app, so Default leaves them as they are. A script's run turns it on
+    // when the run ends, and not at all when the run fails.
     if settings.preview_mode == PreviewMode::Overprint {
-        s.execute("view.overprintPreview", &json!({ "on": true }))?;
+        if s.script_in_run {
+            s.overprint_after_run = true;
+        } else {
+            s.execute("view.overprintPreview", &json!({ "on": true }))?;
+        }
     }
     remember(s, &settings);
     let mut out = json!({ "index": i, "previewMode": settings.preview_mode.id() });
@@ -1103,8 +1108,11 @@ impl Session {
         // them, so the new document's assigned profiles draw and are saved with it.
         let (mut doc, _, mut warnings) = super::fileio::decode_native_file(&bytes).map_err(|e| e.to_string())?;
         // Linked images in its symbols, patterns and brushes are read from their files, as placing
-        // a document reads them.
-        super::links::resolve(&mut doc, super::links::LinkBase::file(Some(&file)), false, false);
+        // a document reads them. They are part of the profile, so a script's gate does not apply to
+        // them either; the automation roots in force still do.
+        crate::file_access::app_folder_read(|| {
+            super::links::resolve(&mut doc, super::links::LinkBase::file(Some(&file)), false, false);
+        });
         warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
         Ok(Some(ReadProfile { doc, file, warnings }))
     }
