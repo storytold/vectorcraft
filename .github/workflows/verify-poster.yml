@@ -1,0 +1,27 @@
+name: Verify VectorCraft poster output
+on:
+  push:
+    branches: [verify/vectorcraft-poster-4859]
+permissions:
+  contents: read
+jobs:
+  poster:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: storytold/craft-common-actions/actions/checkout-craft-fonts@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      - uses: storytold/craft-common-actions/actions/install-apt-packages@58848078cd09e3ca182891a8b76ee979f1eb6e1c
+        with:
+          packages: pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers libgl1-mesa-dev
+      - name: Run print preview and PDF output tests together
+        run: |
+          set -euo pipefail
+          cargo test --locked -p vectorcraft-pdf --lib tests::print:: 2>&1 | tee "$RUNNER_TEMP/print.log"
+          grep -E 'tiles_cover_the_artboard_with_overlap.*ok' "$RUNNER_TEMP/print.log"

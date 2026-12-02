@@ -143,22 +143,6 @@ fn scaled(sides: [f64; 4], (sx, sy): (f64, f64)) -> [f64; 4] {
     [sides[0] * sy, sides[1] * sy, sides[2] * sx, sides[3] * sx]
 }
 
-/// The tiles along one axis of a printed area `extent` long, `tile` long each and `step` apart:
-/// the first (tile `k` starts at `start + k × step`) and how many. Tiles showing no more of the area
-/// than the `overlap` are left out. Without a `start`, the first tile starts at the area's edge.
-fn span(start: Option<f64>, extent: f64, tile: f64, step: f64, overlap: f64) -> (f64, f64) {
-    // Tiles that end (or start) exactly on an edge show none of the area beyond it.
-    const EPS: f64 = 1e-6;
-    match start {
-        None => (0.0, ((extent - overlap) / step).ceil().max(1.0)),
-        Some(g) => {
-            let first = ((overlap - tile - g) / step + EPS).floor() + 1.0;
-            let last = ((extent - overlap - g) / step - EPS).ceil() - 1.0;
-            (first, (last - first + 1.0).max(1.0))
-        }
-    }
-}
-
 /// How many printed areas `extent` long fit in `room`, `gutter` apart (whole copies only).
 fn fitting(room: f64, extent: f64, gutter: f64) -> f64 {
     // Copies that fill the room exactly fit.
@@ -329,21 +313,19 @@ pub(crate) fn layout(
         // Tiles across then down over the printed area, overlapping by `overlap`.
         let tile = if set.scaling == PrintScaling::TileFull { paper } else { (imageable.width(), imageable.height()) };
         let o = set.overlap;
-        if o * 2.0 >= tile.0.min(tile.1) {
-            return Err(PdfError::BadSetting(format!("overlap: {o} pt is half a tile or more")));
-        }
-        let step = (tile.0 - o, tile.1 - o);
         // The tile origin's page starts the grid: its imageable area's corner is the origin's point
         // (a full page's imageable area is inside the margin).
         let inside = if set.scaling == PrintScaling::TileFull { m } else { 0.0 };
         let start = origin.map(|(ox, oy)| (most[2] + ox * scale.0 - inside, most[0] + oy * scale.1 - inside));
-        let (first_x, cols) = span(start.map(|s| s.0), extent.0, tile.0, step.0, o);
-        let (first_y, rows) = span(start.map(|s| s.1), extent.1, tile.1, step.1, o);
-        let grid = (start.map_or(0.0, |s| s.0) + first_x * step.0, start.map_or(0.0, |s| s.1) + first_y * step.1);
-        if cols * rows > MAX_TILES as f64 {
-            return Err(PdfError::BadSetting(format!("{what} would print on more than {MAX_TILES} tiles: scale it down")));
-        }
-        let (cols, rows) = (cols as usize, rows as usize);
+        let grid = craft_pages::poster::PosterGrid::new(extent.into(), tile.into(), o, start.map(Into::into), MAX_TILES).map_err(|error| {
+            use craft_pages::poster::PosterError;
+            PdfError::BadSetting(match error {
+                PosterError::Overlap => format!("overlap: {o} pt is half a tile or more"),
+                PosterError::SheetLimit => format!("{what} would print on more than {MAX_TILES} tiles: scale it down"),
+                PosterError::Geometry => format!("invalid tile geometry for {what}"),
+            })
+        })?;
+        let (cols, rows) = (grid.columns, grid.rows);
         let count = cols * rows;
         let pick = if set.tile_range.trim().is_empty() {
             (0..count).collect()
@@ -355,8 +337,7 @@ pub(crate) fn layout(
         let from_doc = place.inverse();
         let at = if set.scaling == PrintScaling::TileFull { (0.0, 0.0) } else { (imageable.x0, imageable.y0) };
         let window = |t: usize| {
-            let (c, rw) = ((t % cols) as f64, (t / cols) as f64);
-            let (x, y) = (grid.0 + c * step.0, grid.1 + rw * step.1);
+            let [x, y] = grid.offset(t % cols, t / cols);
             Rect::new(x, y, x + tile.0, y + tile.1)
         };
         if pages.len() + pick.len() > super::MAX_PAGES {
