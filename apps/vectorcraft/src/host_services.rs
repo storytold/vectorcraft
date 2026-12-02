@@ -188,7 +188,7 @@ pub(crate) fn services(window: Parent) -> Services {
         check_application: Some(Box::new(|p| check_app(std::path::Path::new(p)))),
         open_in_application: Some(Box::new(open_in_application)),
         // File → Print: the system's printers and print queue.
-        print: Some(Box::new(printing::SystemPrint)),
+        print: Some(Box::new(printing::SystemPrint::default())),
         // The tablet driver's Wintab context, which reads an airbrush pen's finger wheel, opens
         // only while the active tool uses the wheel.
         #[cfg(all(windows, not(target_vendor = "win7")))]
