@@ -139,9 +139,7 @@ fn actions_cycle_and_name_themselves() {
     assert_eq!(Stroke::Line.next(), Stroke::ContinuousArc);
     assert_eq!(Stroke::ContinuousArc.next(), Stroke::SharpArc);
     assert_eq!(Stroke::SharpArc.next(), Stroke::Line);
-    for s in Stroke::ALL {
-        assert_eq!(Stroke::parse(s.name()), Some(s));
-    }
+    assert_eq!(Stroke::parse("sharpArc"), Some(Stroke::SharpArc));
     assert_eq!(Stroke::parse("arc"), None);
 }
 

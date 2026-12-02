@@ -2240,6 +2240,38 @@ fn ai_variable_bindings_bind_the_objects_they_name() {
     assert!(!r.warnings.iter().any(|w| w.contains("variable library")), "{:?}", r.warnings);
 }
 
+/// Hidden, locked type whose style comes in as a group of its drawn look and the type (the look has
+/// its own transparency) is hidden and locked on that group. A visibility variable bound to the
+/// type binds the group, so showing it shows the type; a text variable still binds the type.
+#[test]
+fn a_visibility_variable_on_hidden_styled_type_binds_the_group_that_hides_it() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let declare = |name: &str, t: &str| {
+        let uid = "/XMLUIDREF : (type_x5F_1) ;";
+        let attributes = [("trait", XmlValue::Str(t)), ("varName", XmlValue::Unicode(name)), ("docRef", XmlValue::Raw(uid))];
+        xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])
+    };
+    let declared = vec![declare("v_shown", "visibility"), declare("v_text", "textcontent")];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let drawing = "0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf";
+    // The look at half opacity; the type hidden (`1 Xw`) and locked (`1 A`), with its XML id.
+    let look = format!("0 Ae\nu\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n{drawing}\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n");
+    let own: String = text_object(0).lines().map(|l| format!("%_{l}\n")).collect();
+    let styled = format!("{look}1 Xw\n1 A\n{own}{}1 (Unlisted) XW\n0 Xw\n0 A\n", named("type_x5F_1"));
+    let art = native_with_text(&(library + &layer("Art", true, &styled)), &doc);
+    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    let a = d.layers[0].children().unwrap();
+    let [group] = a.as_slice() else { panic!("one group of the look and the type: {a:#?} {notes:?}") };
+    assert!(matches!(group.kind, NodeKind::Group { .. }) && !group.visible && group.locked, "{group:#?}");
+    let type_id = group.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id);
+    assert!(type_id.is_some(), "{group:#?}");
+    let vars = &d.variables;
+    assert_eq!(vars.objects_of("v_shown"), [group.id], "the hidden group, not the type in it: {notes:?}");
+    assert_eq!(vars.objects_of("v_text").first().copied(), type_id, "{notes:?}");
+}
+
 /// An EPS whose editing data can't be used, a palette with no layers among others, comes in as its
 /// page with the swatches and color groups of that palette in place of the defaults.
 #[test]
@@ -8238,6 +8270,7 @@ fn type_with_a_distort_effect_comes_in_as_type_with_it_live() {
     // An angle that isn't a number: the drawing as paths, and no effect on the type.
     let (texts, paths) = open("Adobe Twirl", "NaN /Real (angle) ,\n");
     assert_eq!(paths, 1, "{texts:?}");
+    assert_eq!(texts.len(), 1, "{texts:?}");
     assert!(texts.iter().all(|(_, effects)| effects.is_empty()), "{texts:?}");
 }
 

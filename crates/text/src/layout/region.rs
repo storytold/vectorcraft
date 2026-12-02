@@ -1696,6 +1696,7 @@ fn invert_wrap_with_an_offset_bounds_its_work_on_a_tangled_shape() {
     assert!(GROWN_BAND_WORK.get() <= 2 * MAX_INVERT_WRAP_WORK, "{} steps", GROWN_BAND_WORK.get());
     let contour: Vec<(f64, f64)> = star.iter().map(|p| (p.x, p.y)).collect();
     let spans = invert_wrap_spans(&contour, 1.0, 10.0, 90.0);
+    assert!(!spans.is_empty(), "the line still meets the shape");
     assert!(spans.iter().all(|&(a, b)| a >= 4.0 && b <= 96.0), "{spans:?}");
     let square = [(40.0, 40.0), (60.0, 40.0), (60.0, 60.0), (40.0, 60.0)];
     assert_spans(&invert_wrap_spans(&square, f64::NAN, 45.0, 55.0), &invert_wrap_spans(&square, 0.0, 45.0, 55.0));

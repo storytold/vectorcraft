@@ -19,6 +19,20 @@ pub const SHAPE_BUILDER_MAX_SEGMENTS: usize = 65_536;
 /// from them still has its region.
 pub const SHAPE_BUILDER_MAX_MAP_EDGES: usize = 2 * SHAPE_BUILDER_MAX_SEGMENTS;
 
+/// The paths have more than [`SHAPE_BUILDER_MAX_SEGMENTS`] segments, or the sweep cut them into
+/// more than [`SHAPE_BUILDER_MAX_MAP_EDGES`] pieces, or they exceed the sweep's work budget.
+/// Their planar map was not built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooManyPieces;
+
+impl std::fmt::Display for TooManyPieces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the paths have too many segments or pieces")
+    }
+}
+
+impl std::error::Error for TooManyPieces {}
+
 /// The Shape Builder's arrangement: see [`shape_builder`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BuilderArrangement {
@@ -86,23 +100,43 @@ pub fn shape_builder_with_gap(shapes: &[Shape], edges: bool, gap: f64) -> Builde
 
 /// [`shape_builder_with_gap`] refitting its results to `precision` (Pathfinder Options › Precision).
 pub(crate) fn builder(shapes: &[Shape], edges: bool, gap: f64, precision: f64) -> BuilderArrangement {
+    builder_capped(shapes, edges, gap, precision, true).0
+}
+
+/// [`builder`], and whether its full map was skipped because the paths have more than
+/// [`SHAPE_BUILDER_MAX_SEGMENTS`] segments or the sweep cut them into more than
+/// [`SHAPE_BUILDER_MAX_MAP_EDGES`] pieces, or the inputs exceed the sweep's work budget.
+/// The regions are then the filled areas', or, without `fallback`, there are none and the filled
+/// areas are not swept.
+pub(crate) fn builder_capped(shapes: &[Shape], edges: bool, gap: f64, precision: f64, fallback: bool) -> (BuilderArrangement, bool) {
     let has_open = has_open_path(shapes);
     let segments: usize = shapes.iter().flat_map(|s| &s.path.subpaths).map(|sp| sp.segment_count()).sum();
+    let mut capped = segments > SHAPE_BUILDER_MAX_SEGMENTS;
+    let mut built = |shapes: &[Shape]| match build(shapes, precision) {
+        Ok(b) => b.unwrap_or_default(),
+        Err(TooManyPieces) => {
+            capped = true;
+            Default::default()
+        }
+    };
     let planar = (segments <= SHAPE_BUILDER_MAX_SEGMENTS)
         .then(|| {
             let keyed: Vec<Shape> = shapes.iter().enumerate().map(|(i, s)| Shape::new(s.path.clone(), s.rule, i as u64)).collect();
             if has_open && gap.is_finite() && gap > 0.0 {
-                let (faces, pieces, under) = build(&gap_inputs(&keyed, gap), precision).unwrap_or_default();
+                let (faces, pieces, under) = built(&gap_inputs(&keyed, gap));
                 // Gap targets split original outlines too, but the bridges themselves aren't art.
                 let art = |p: &Shape| p.key < shapes.len() as u64;
                 (faces, pieces.into_iter().filter(art).collect(), under.into_iter().filter(art).collect())
             } else {
-                build(&keyed, precision).unwrap_or_default()
+                built(&keyed)
             }
         })
         .filter(|(faces, pieces, _)| !faces.is_empty() || !pieces.is_empty());
     let Some((faces, pieces, under)) = planar else {
-        return BuilderArrangement { regions: filled_regions(shapes, precision), ..Default::default() };
+        if capped && !fallback {
+            return (BuilderArrangement::default(), true);
+        }
+        return (BuilderArrangement { regions: filled_regions(shapes, precision), ..Default::default() }, capped);
     };
     let is_line = |i: u64| shapes.get(i as usize).is_some_and(|s| !s.path.subpaths.iter().any(|sp| sp.closed));
     let (lines, outline): (Vec<Shape>, Vec<Shape>) = pieces.into_iter().partition(|e| is_line(e.key));
@@ -114,12 +148,13 @@ pub(crate) fn builder(shapes: &[Shape], edges: bool, gap: f64, precision: f64) -
         regions.extend(faces.into_iter().filter(|f| f.sources.is_empty()));
         regions
     };
-    BuilderArrangement {
+    let arrangement = BuilderArrangement {
         regions,
         lines: if has_open { lines } else { Vec::new() },
         edges: if edges { outline } else { Vec::new() },
         lines_under: if has_open { under } else { Vec::new() },
-    }
+    };
+    (arrangement, false)
 }
 
 /// The regions of the shapes' filled areas. A shape that fills nothing (open paths that enclose no
