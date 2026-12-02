@@ -409,6 +409,30 @@ fn a_composite_font_with_an_unavailable_part_style_is_left_out() {
     assert_eq!(steps(&s), before.1);
 }
 
+/// A composite font whose parts load but lack a glyph the sample needs stays on the sheet and is
+/// named in `fallback`, as a plain font is.
+#[test]
+fn a_composite_font_lacking_a_sample_glyph_is_named_as_a_fallback() {
+    let mut s = session();
+    let font = json!({"name": "CF Sheet Lacking", "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Inter"}}});
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font]})).unwrap();
+    let rtl = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}";
+    let coverage = FontDb::global().composite_coverage("CF Sheet Lacking", &[rtl]).unwrap();
+    assert_eq!(coverage.status, vectorcraft_text::FontMatch::Exact);
+    assert!(!coverage.lacking.is_empty());
+    let r = s.execute(COMMAND, &json!({"families": ["CF Sheet Lacking"], "text": rtl})).unwrap();
+    assert_eq!((&r["count"], &r["skipped"]), (&json!(1), &json!([])), "{r}");
+    assert_eq!(r["fallback"], json!(["CF Sheet Lacking"]), "{r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("lack glyphs") && w.contains("CF Sheet Lacking")), "{r}");
+    // A variation selector needs no glyph of its own, and digits are checked in the sample's numeral system.
+    let r = s.execute(COMMAND, &json!({"families": ["CF Sheet Lacking"], "text": "A\u{fe0f}"})).unwrap();
+    assert_eq!(r["fallback"], json!([]), "{r}");
+    s.execute("charStyle.edit", &json!({"name": "[Normal Character Style]", "to": "[Normal Character Style]", "attrs": {"digits": "hindi"}}))
+        .unwrap();
+    let r = s.execute(COMMAND, &json!({"families": ["CF Sheet Lacking"], "text": "1"})).unwrap();
+    assert_eq!(r["fallback"], json!(["CF Sheet Lacking"]), "{r}");
+}
+
 #[test]
 fn labels_without_overlap_need_no_additional_layouts() {
     use vectorcraft_text::test_fonts::{ink_work_on_this_thread, layouts_on_this_thread};

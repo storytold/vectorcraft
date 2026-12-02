@@ -213,7 +213,9 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
         // that sets the sample names a font or style that doesn't load.
         let composite = db.composite_font(&family).is_some();
         let (loads, covers) = if composite {
-            (db.composite_coverage(&family, &[text.as_str()]).is_some_and(|c| c.status == FontMatch::Exact), true)
+            // Glyph coverage is checked on the characters layout draws, in the sample's numeral system.
+            let covers = db.composite_drawn_coverage(&family, &[text.as_str()], sample.digits).is_none_or(|c| c.lacking.is_empty());
+            (db.composite_coverage(&family, &[text.as_str()]).is_some_and(|c| c.status == FontMatch::Exact), covers)
         } else {
             let wanted = db.canonical(&family, "").0;
             match db.face(&sample.font_family, &sample.font_style) {
