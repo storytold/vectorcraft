@@ -5,7 +5,7 @@
 use craft::behavior::{CanvasView, PressPhase};
 use craft::keymap::Mods;
 use craft::ui::canvas::{
-    Canvas, CanvasScrollbars, CanvasSpace, ContextSource, RotateView, ToolHostResponse, ToolPass, ViewCommands, ViewRequest, ViewTarget,
+    Canvas, CanvasScrollbars, CanvasSpace, ContextSource, RotateView, ShownBars, ToolHostResponse, ToolPass, ViewCommands, ViewRequest, ViewTarget,
     canvas_space, tool_pass, with_canvas_space,
 };
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
@@ -466,7 +466,7 @@ fn clear_of_scroll_bars(app: &VectorcraftApp, ui: &Ui, rect: egui::Rect) -> egui
     if app.ui.screen_mode >= 2 {
         return rect;
     }
-    CanvasScrollbars::clear_of(ui, rect, false, false)
+    CanvasScrollbars::clear_of(ui, rect, false, ShownBars::Both)
 }
 
 /// The scroll bars along the right and bottom edges (Normal and Full Screen with Menu Bar): the view
