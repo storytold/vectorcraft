@@ -1,0 +1,70 @@
+name: VectorCraft per-job Windows printer properties
+
+on:
+  push:
+    branches: [verify/vectorcraft-windows-properties-4859]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-vectorcraft-windows-properties-4859
+  cancel-in-progress: true
+
+jobs:
+  native-vectorcraft:
+    runs-on: windows-2022
+    timeout-minutes: 145
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test the actual app against the shared Windows candidate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup default stable
+          $previous = '77ade517ecb2a6ad86feb2f9983a098ad5738fc6'
+          $candidate = 'da3876b447adbf0918d7a49c095cd37b3df0bba0'
+          foreach ($manifest in @('Cargo.toml', 'apps/vectorcraft-web/Cargo.toml')) {
+            $path = Join-Path $PWD $manifest
+            $text = [IO.File]::ReadAllText($path)
+            [IO.File]::WriteAllText($path, $text.Replace($previous, $candidate))
+          }
+          $log = Join-Path $env:RUNNER_TEMP 'dialog-tests.log'
+          cargo test -p vectorcraft -p vectorcraft-ui-egui --lib dialogs::tests_print 2>&1 | Tee-Object -FilePath $log
+          if (-not (Select-String -Quiet -Path $log -SimpleMatch 'properties_are_kept_for_the_exact_job_and_a_refusal_sends_nothing ... ok')) {
+            throw 'The expected VectorCraft Properties dialog test did not pass'
+          }
+          $log = Join-Path $env:RUNNER_TEMP 'spooler-tests.log'
+          cargo test -p vectorcraft -p vectorcraft-ui-egui --bin vectorcraft printing:: 2>&1 | Tee-Object -FilePath $log
+          if (-not (Select-String -Quiet -Path $log -SimpleMatch 'exact_queue_uses_opaque_properties_without_repeating_composed_copies ... ok')) {
+            throw 'The VectorCraft Windows spooler adapter test did not pass'
+          }
+
+  shared-action:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: storytold/craft-libs
+          ref: da3876b447adbf0918d7a49c095cd37b3df0bba0
+          persist-credentials: false
+      - name: Test the accessible Properties action in the shared dialog
+        run: |
+          set -euo pipefail
+          cargo test -p craft-print --features screen-testing --lib sectioned_print_offers_a_single_properties_action \
+            | tee "$RUNNER_TEMP/shared-print.log"
+          grep -F 'sectioned_print_offers_a_single_properties_action ... ok' "$RUNNER_TEMP/shared-print.log"
