@@ -194,6 +194,7 @@ impl VectorcraftApp {
             titlebar_inset: 0.0,
             last_effect: None,
             last_pathfinder: None,
+            queued_script_printers: None,
             last_filters: Default::default(),
             character_focus: None,
             run_count: 0,
@@ -524,6 +525,7 @@ impl VectorcraftApp {
         crate::panels::actions::after_journaled_edit(self);
         crate::scripts_menu::poll(self, ctx);
         if self.session.script_running()
+            && !crate::script_runs::waiting_for_print(self)
             && !self.session.script_waiting()
             && self.session.script_dialog().is_none()
             && self.session.script_picker().is_none()
