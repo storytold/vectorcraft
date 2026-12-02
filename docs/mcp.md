@@ -3080,7 +3080,8 @@ through `$`:
   shows. A read with a name that nothing has, a name the collection class lacks as a member included, throws
   `Not found`; `"name" in pageItems` is false then, and assigning to such a name throws `Not found` too
   (VectorCraft's own rule). A read with the text of a number that is not an array index, such as
-  `pageItems["-1"]`, `pageItems[1.5]` or `documents["NaN"]`, looks for an object of that name and gives `undefined`
+  `pageItems["-1"]`, `pageItems[1.5]` or `documents["NaN"]`, on the document's collections, a layer's, group's or
+  compound path's collections and `artboards`, looks for an object of that name and gives `undefined`
   when nothing has it; assigning to such a name is then ignored outside strict mode and throws a `TypeError` in
   strict mode code or with `#strict on`, instead of `Not found`. This applies only to the text JavaScript writes for that number: `pageItems["1.50"]` is a
   plain name and throws `Not found` when nothing has it. `"-1" in pageItems` is true when an object has that name; `index(key)` takes a number as
@@ -3101,7 +3102,8 @@ through `$`:
   tab as it was. A command that selects the objects it changes leaves the current layer and the highlighted Layers
   panel rows as they were before the change. A bad value throws an error and changes nothing. An object that was
   deleted, that a named engine kept from an earlier run, or whose document was reverted with `file.revert`, throws
-  `Stale page item`. Layer objects also become stale after their document is reverted, and so do the `layers`,
+  `Stale page item`. Layer and artboard objects also become stale after their document is reverted (an artboard
+  throws `Stale artboard`), and so do the `layers`,
   `pageItems`, `groupItems`, `compoundPathItems` and `pathItems` of a layer, group or compound path read before the
   revert; the document's own collections stay usable. `remove()` on an object that
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`

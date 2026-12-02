@@ -208,6 +208,30 @@ fn opening_a_path_keeps_its_other_selected_anchors() {
 }
 
 #[test]
+fn opening_a_path_drops_the_anchor_that_only_ended_its_closing_segment() {
+    // `b` has segment 0 (anchors 0 and 1) and its closing segment 3 (anchors 3 and 0) selected.
+    let (mut s, _, b) = doc();
+    s.execute("select.segments", &json!({"id": b.0, "segments": [[0, 0], [0, 3]], "mode": "set"})).unwrap();
+    log(&mut s, "app.activeDocument.pathItems[1].closed = false;");
+    let sel = &s.active().unwrap().selection;
+    assert_eq!(sel.segments.get(&b).map(|g| g.iter().copied().collect::<Vec<_>>()), Some(vec![(0, 0)]), "{sel:?}");
+    assert_eq!(sel.anchors.get(&b).map(|g| g.iter().copied().collect::<Vec<_>>()), Some(vec![(0, 0), (0, 1)]), "{sel:?}");
+}
+
+#[test]
+fn a_replaced_point_reads_as_unselected_before_and_after_the_write() {
+    // Anchor 1 of `b` is selected; the replacement has as many points and waits to be written.
+    let (mut s, _, b) = doc();
+    s.execute("select.anchors", &json!({"id": b.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[1]; p.setEntirePath([[1, 2], [31, 2], [31, 42], [1, 42]]);\
+         vc.log(p.pathPoints[1].selected); vc.log(p.pathPoints.length); vc.log(p.pathPoints[1].selected);",
+    );
+    assert_eq!(out, vec![json!("PathPointSelection.NOSELECTION"), json!(4), json!("PathPointSelection.NOSELECTION")]);
+}
+
+#[test]
 fn removing_a_replaced_point_does_not_restore_the_old_selection() {
     // Anchor 1 of `b` is selected; the new points and the removal wait to be written together.
     let (mut s, _, b) = doc();

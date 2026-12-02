@@ -548,14 +548,18 @@ fn layers_typename(h: &Host, a: &[Data]) -> Answer {
     Ok(text("Layers"))
 }
 
-/// `layers[i]`, and `layers["name"]` as `getByName` reads it.
+/// `layers[i]`, and `layers["name"]` as `getByName` reads it. A number key that is not an array
+/// index, such as `-1`, is looked up as a name, as `pageItems` looks it up.
 fn layers_at(h: &Host, a: &[Data]) -> Answer {
     let (doc, parent) = layers_scope(h, arg(a, 0))?;
     if let Data::String(_) = arg(a, 1) {
         return super::by_name_or_probe(a, layers_by_name(h, a));
     }
+    if let Some(named) = super::number_named(a) {
+        return super::named_or_undefined(layers_by_name(h, &named));
+    }
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
-    let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
+    let Some(i) = super::position(*n) else { return Ok(Data::Undefined) };
     with_doc(h, doc, |_, st| Ok(layer_ids(h, st, parent)?.get(i).map_or(Data::Undefined, |id| layer_ref(h, st.uid, *id))))
 }
 
@@ -573,6 +577,8 @@ fn layers_by_name(h: &Host, a: &[Data]) -> Answer {
 fn layers_index(h: &Host, a: &[Data]) -> Answer {
     match arg(a, 1) {
         Data::String(_) => layers_by_name(h, a),
+        // A number is a position here, never a name ([`layers_at`]).
+        Data::Number(n) if super::position(*n).is_none() => Err(HostError::Error(NOT_FOUND.into())),
         Data::Number(_) => match layers_at(h, a)? {
             Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
             d => Ok(d),
@@ -704,14 +710,18 @@ fn art_parent(h: &Host, a: &[Data], kind: Kind) -> Answer {
     Ok(with_doc(h, doc, |_, st| c.map_or_else(|| doc_ref(h, st.uid), |c| item_ref(h, st, c))))
 }
 
-/// `collection[i]`, and `collection["name"]` as `getByName` reads it.
+/// `collection[i]`, and `collection["name"]` as `getByName` reads it. A number key that is not an
+/// array index, such as `-1`, is looked up as a name, as the document's `pageItems` looks it up.
 fn art_at(h: &Host, a: &[Data], kind: Kind) -> Answer {
     let (doc, c) = art_scope(h, arg(a, 0), kind.class())?;
     if let Data::String(_) = arg(a, 1) {
         return super::by_name_or_probe(a, art_by_name(h, a, kind));
     }
+    if let Some(named) = super::number_named(a) {
+        return super::named_or_undefined(art_by_name(h, &named, kind));
+    }
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
-    let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
+    let Some(i) = super::position(*n) else { return Ok(Data::Undefined) };
     with_doc(h, doc, |_, st| Ok(art_list(h, st, kind, c)?.get(i).map_or(Data::Undefined, |id| item_ref(h, st, *id))))
 }
 
@@ -730,6 +740,8 @@ fn art_by_name(h: &Host, a: &[Data], kind: Kind) -> Answer {
 fn art_index(h: &Host, a: &[Data], kind: Kind) -> Answer {
     match arg(a, 1) {
         Data::String(_) => art_by_name(h, a, kind),
+        // A number is a position here, never a name ([`art_at`]).
+        Data::Number(n) if super::position(*n).is_none() => Err(HostError::Error(NOT_FOUND.into())),
         Data::Number(_) => match art_at(h, a, kind)? {
             Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
             d => Ok(d),
@@ -786,6 +798,10 @@ pub(super) fn scoped_at(h: &Host, a: &[Data]) -> Answer {
 
 pub(super) fn scoped_by_name(h: &Host, a: &[Data]) -> Answer {
     art_by_name(h, a, Kind::Any)
+}
+
+pub(super) fn scoped_index(h: &Host, a: &[Data]) -> Answer {
+    art_index(h, a, Kind::Any)
 }
 
 pub(super) fn scoped_remove_all(h: &Host, a: &[Data]) -> Answer {
@@ -1050,17 +1066,22 @@ fn board_index(st: &DocState, id: u32) -> Option<usize> {
     st.doc.artboards.iter().position(|a| a.id == id)
 }
 
+/// The artboard `d` names. An artboard read before its document was reverted is stale, as a page
+/// item is: the loaded document's artboard with the same id is another artboard.
 fn board_of(h: &Host, d: &Data) -> Result<(Board, usize)> {
     let Some(handle) = handle_of(d, "Artboard") else { return Err(type_error("Artboard")) };
-    let [run, uid, id] = handle.as_slice() else { return Err(type_error("Artboard")) };
+    let [run, uid, id, reverts] = handle.as_slice() else { return Err(type_error("Artboard")) };
     let doc = find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_ARTBOARD.into()))?;
     let id = whole(*id).and_then(|i| u32::try_from(i).ok()).ok_or_else(|| HostError::Error(STALE_ARTBOARD.into()))?;
-    let index = with_doc(h, doc, |_, st| board_index(st, id)).ok_or_else(|| HostError::Error(STALE_ARTBOARD.into()))?;
+    let index = with_doc(h, doc, |_, st| board_index(st, id).filter(|_| whole(*reverts) == Some(st.reverts)))
+        .ok_or_else(|| HostError::Error(STALE_ARTBOARD.into()))?;
     Ok((Board { doc }, index))
 }
 
+/// An `Artboard` for the artboard `id` of the document `uid`, with the document's revert count.
 fn board_ref(h: &Host, uid: u64, id: u32) -> Data {
-    host_ref("Artboard", &[float(h.run), float(uid), f64::from(id)])
+    let reverts = h.session.borrow().documents().iter().find(|d| d.uid == uid).map_or(0, |d| d.reverts);
+    host_ref("Artboard", &[float(h.run), float(uid), f64::from(id), float(reverts)])
 }
 
 fn this_board(h: &Host, a: &[Data]) -> Result<(Board, usize)> {
@@ -1261,14 +1282,18 @@ fn board_index_arg(d: &Data, len: usize, what: &str) -> Result<usize> {
         .ok_or_else(|| HostError::Range(format!("{what} must be a whole number from 0 to {}", len.saturating_sub(1))))
 }
 
-/// `artboards[i]`, and `artboards["name"]` as `getByName` reads it.
+/// `artboards[i]`, and `artboards["name"]` as `getByName` reads it. A number key that is not an
+/// array index, such as `-1`, is looked up as a name, as `pageItems` looks it up.
 fn boards_at(h: &Host, a: &[Data]) -> Answer {
     let doc = boards_doc(h, a)?;
     if let Data::String(_) = arg(a, 1) {
         return super::by_name_or_probe(a, boards_by_name(h, a));
     }
+    if let Some(named) = super::number_named(a) {
+        return super::named_or_undefined(boards_by_name(h, &named));
+    }
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
-    let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
+    let Some(i) = super::position(*n) else { return Ok(Data::Undefined) };
     Ok(with_doc(h, doc, |_, st| st.doc.artboards.get(i).map_or(Data::Undefined, |ab| board_ref(h, st.uid, ab.id))))
 }
 
@@ -1285,6 +1310,8 @@ fn boards_by_name(h: &Host, a: &[Data]) -> Answer {
 fn boards_index(h: &Host, a: &[Data]) -> Answer {
     match arg(a, 1) {
         Data::String(_) => boards_by_name(h, a),
+        // A number is a position here, never a name ([`boards_at`]).
+        Data::Number(n) if super::position(*n).is_none() => Err(HostError::Error(NOT_FOUND.into())),
         Data::Number(_) => match boards_at(h, a)? {
             Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
             d => Ok(d),

@@ -520,14 +520,18 @@ fn items_parent(h: &super::Host, a: &[Data]) -> Answer {
     })
 }
 
-/// `pathItems[i]`, and `pathItems["name"]` as `getByName` reads it.
+/// `pathItems[i]`, and `pathItems["name"]` as `getByName` reads it. A number key that is not an
+/// array index, such as `-1`, is looked up as a name, as `pageItems` looks it up.
 fn items_at(h: &super::Host, a: &[Data]) -> Answer {
     let (doc, c) = items_scope(h, a)?;
     if let Data::String(_) = arg(a, 1) {
         return super::by_name_or_probe(a, items_by_name(h, a));
     }
+    if let Some(named) = super::number_named(a) {
+        return super::named_or_undefined(items_by_name(h, &named));
+    }
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
-    let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
+    let Some(i) = super::position(*n) else { return Ok(Data::Undefined) };
     with_doc(h, doc, |_, st| Ok(path_items(h, st, c)?.get(i).map_or(Data::Undefined, |id| super::item_ref(h, st, *id))))
 }
 
@@ -545,6 +549,8 @@ fn items_by_name(h: &super::Host, a: &[Data]) -> Answer {
 fn items_index(h: &super::Host, a: &[Data]) -> Answer {
     match arg(a, 1) {
         Data::String(_) => items_by_name(h, a),
+        // A number is a position here, never a name ([`items_at`]).
+        Data::Number(n) if super::position(*n).is_none() => Err(HostError::Error(NOT_FOUND.into())),
         Data::Number(_) => match items_at(h, a)? {
             Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
             d => Ok(d),
@@ -1787,12 +1793,15 @@ fn same_layout(a: &[SubPath], b: &[SubPath]) -> bool {
 
 /// `selected`: `PathPointSelection.ANCHORPOINT` when the point is a selected anchor point
 /// ([`anchor_selected`]), otherwise `PathPointSelection.NOSELECTION`. The point changes waiting in
-/// [`super::State`] are written first only when they add or remove points of this path, since
-/// the selection names anchors by their place in the document's path.
+/// [`super::State`] are written first only when they add, remove or replace points of this path,
+/// since the selection names anchors by their place in the document's path and a write that
+/// replaced points deselects the path's anchors ([`flush`]).
 fn pt_selected(h: &super::Host, a: &[Data]) -> Answer {
     let (item, i) = this_point(h, a)?;
     let moved = match &*h.dom.pending.borrow() {
-        Some((waiting, subs)) if same_path(*waiting, item) => !read_path(h, item, |_, _, pd| same_layout(subs, &pd.subpaths))?,
+        Some((waiting, subs)) if same_path(*waiting, item) => {
+            h.dom.pending_reshaped.get() || !read_path(h, item, |_, _, pd| same_layout(subs, &pd.subpaths))?
+        }
         _ => false,
     };
     if moved {

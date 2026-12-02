@@ -84,7 +84,7 @@
 //!   more than one type.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -960,9 +960,9 @@ fn on_doc_steps<T>(
         // with added, removed or replaced points is not selected again, so that other anchors of
         // it are not selected in their place. Anchors and segments a change removed are left out
         // when the selection is put back ([`restore_selection`]). A path that was opened or closed
-        // keeps its anchors but not its segments: when it had segments selected and none of them
-        // is left, the segments and the anchors that only ended them are dropped, and it is
-        // selected again only when other anchors of it were selected. A member of a compound path
+        // keeps its anchors but not the segments it lost: the segments that are gone and the
+        // anchors that only ended them are dropped, and when none of its selected segments is
+        // left it is selected again only when other anchors of it were selected. A member of a compound path
         // that is not selected again takes the compound path with it ([`crate::cmd::deselect_path`]).
         if let Some(doc) = &doc {
             let counts = |d: &Document, id: NodeId| {
@@ -976,18 +976,26 @@ fn on_doc_steps<T>(
                 let segment_left = |&(p, k): &(usize, usize)| {
                     doc.node(id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.get(p).is_some_and(|sp| sp.has_segment(k, true)))
                 };
-                let reopened = was != now
-                    && anchors(&was) == anchors(&now)
-                    && before.segments.get(&id).is_some_and(|g| !g.is_empty())
-                    && !before.segments.get(&id).is_some_and(|g| g.iter().any(segment_left));
-                if reopened && reshaped != Some(id) {
+                let opened = was != now && anchors(&was) == anchors(&now) && before.segments.get(&id).is_some_and(|g| !g.is_empty());
+                let reopened = opened && !before.segments.get(&id).is_some_and(|g| g.iter().any(segment_left));
+                if opened && reshaped != Some(id) {
                     // Segment k of a subpath of n anchors ends at anchors k and (k + 1) mod n.
                     let len =
                         |p: usize| old.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(p)).map_or(1, |sp| sp.anchors.len().max(1));
-                    let ends: HashSet<(usize, usize)> =
-                        before.segments.remove(&id).into_iter().flatten().flat_map(|(p, k)| [(p, k), (p, (k + 1) % len(p))]).collect();
+                    let ends = |&(p, k): &(usize, usize)| [(p, k), (p, (k + 1) % len(p))];
+                    let (left, gone): (BTreeSet<(usize, usize)>, BTreeSet<(usize, usize)>) =
+                        before.segments.remove(&id).into_iter().flatten().partition(|s| segment_left(s));
+                    // The anchors that only ended removed segments are dropped; the ends of the
+                    // segments that are left stay selected.
+                    let still: HashSet<(usize, usize)> = left.iter().flat_map(ends).collect();
+                    let dropped: HashSet<(usize, usize)> = gone.iter().flat_map(ends).filter(|r| !still.contains(r)).collect();
                     if let Some(kept) = before.anchors.get_mut(&id) {
-                        kept.retain(|r| !ends.contains(r));
+                        kept.retain(|r| !dropped.contains(r));
+                    }
+                    before.key_anchor = before.key_anchor.filter(|(k, r)| *k != id || !dropped.contains(r));
+                    if !left.is_empty() {
+                        before.segments.insert(id, left);
+                        continue;
                     }
                     if let Some(kept) = before.anchors.get(&id).filter(|a| !a.is_empty()) {
                         before.key_anchor = before.key_anchor.filter(|(k, r)| *k != id || kept.contains(r));
@@ -2288,6 +2296,28 @@ fn position(n: f64) -> Option<usize> {
     whole(n).filter(|i| *i < u64::from(u32::MAX)).and_then(|i| usize::try_from(i).ok())
 }
 
+/// The arguments of an indexer called with a number that is not an array index, such as `-1` or
+/// `1.5`, with that key given as the text of the number, the name it is looked up by: a key such
+/// as `"-1"` reaches an indexer as a number.
+fn number_named(a: &[Data]) -> Option<Vec<Data>> {
+    let Data::Number(n) = arg(a, 1) else { return None };
+    if position(*n).is_some() {
+        return None;
+    }
+    let mut named = a.to_vec();
+    named[1] = text(vectorcraft_js::number_to_string(*n));
+    Some(named)
+}
+
+/// The answer of an indexer for a number key looked up as a name ([`number_named`]), from `found`,
+/// the collection's `getByName`: `undefined` when nothing has the name.
+fn named_or_undefined(found: Answer) -> Answer {
+    match found {
+        Err(HostError::Error(e)) if e == NOT_FOUND => Ok(Data::Undefined),
+        r => r,
+    }
+}
+
 /// `pageItems[i]`, and `pageItems["name"]` as `getByName` reads it. A key that is the text of a
 /// number but not an array index, such as `-1` or `1.5`, reaches the indexer as a number and is
 /// looked up as that name, giving `undefined` when no object has it.
@@ -2300,10 +2330,7 @@ fn items_at(h: &Host, a: &[Data]) -> Answer {
         Data::String(_) => by_name_or_probe(a, items_by_name(h, a)),
         Data::Number(n) => match position(*n) {
             Some(i) => item_at(h, doc, i),
-            None => match items_named(h, doc, &vectorcraft_js::number_to_string(*n)) {
-                Err(HostError::Error(e)) if e == NOT_FOUND => Ok(Data::Undefined),
-                r => r,
-            },
+            None => named_or_undefined(items_named(h, doc, &vectorcraft_js::number_to_string(*n))),
         },
         _ => Ok(Data::Undefined),
     }
@@ -2334,6 +2361,9 @@ fn items_named(h: &Host, doc: Doc, name: &str) -> Answer {
 }
 
 fn items_index(h: &Host, a: &[Data]) -> Answer {
+    if layers::is_scoped(a) {
+        return layers::scoped_index(h, a);
+    }
     match arg(a, 1) {
         Data::String(_) => items_by_name(h, a),
         Data::Number(n) => {
@@ -3270,7 +3300,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         named(vec![
             ("typename", get(l, items_typename), typed("string")),
             ("length", get(l, items_length), typed("number")),
-            ("parent", get(l, items_parent), typed("Document")),
+            ("parent", get(l, items_parent), typed("*")),
             ("index", method(l, items_index), returns("PageItem", &[("itemKey", "*")])),
             ("getByName", method(l, items_by_name), returns("PageItem", &[("name", "string")])),
             ("removeAll", method(l, items_remove_all), returns("undefined", &[])),

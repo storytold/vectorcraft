@@ -2002,6 +2002,40 @@ fn a_layers_collections_read_before_a_revert_are_stale() {
     }
 }
 
+/// An artboard read before File › Revert is stale, even though the loaded artboard has the same
+/// id; the document's `artboards` read before it lists the loaded ones.
+#[test]
+fn an_artboard_read_before_a_revert_is_stale() {
+    let (mut s, ..) = doc();
+    let folder = vectorcraft_testkit::TempDir::new("script-dom-revert-artboard");
+    let path = folder.join("saved.vectorcraft");
+    s.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, bs = d.artboards, b = bs[0], saved = b.name; b.name = 'changed'; vc.run('file.revert');\
+         try { b.name = 'wrong'; vc.log('ran'); } catch (e) { vc.log(e.message); } vc.log(bs[0].name == saved);",
+    );
+    assert_eq!(out, vec![json!("Stale artboard"), json!(true)]);
+}
+
+/// A key that is the text of a number but not an array index reaches an indexer as a number, and
+/// a layer's collections and `artboards` look it up as a name, as the document's `pageItems` does.
+/// `index()` still takes a number as a position.
+#[test]
+fn scoped_collections_find_names_that_are_numbers() {
+    let (mut s, ..) = doc();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, l = d.layers[0], i = l.pageItems[0]; i.name = '-1'; l.layers.add().name = '1.5';\
+         d.artboards[0].name = '-1';\
+         vc.log(l.pageItems['-1'] === i); vc.log(l.pathItems['-1'] === i); vc.log(l.layers['1.5'].name);\
+         vc.log(d.artboards['-1'].name); vc.log(l.pageItems['-2'] === undefined); vc.log(l.pageItems.index(0) === i);\
+         try { l.pageItems.index(-1); vc.log('ran'); } catch (e) { vc.log(e.message); }\
+         try { d.artboards.index(-1); vc.log('ran'); } catch (e) { vc.log(e.message); }",
+    );
+    assert_eq!(out, vec![json!(true), json!(true), json!("1.5"), json!("-1"), json!(true), json!(true), json!("Not found"), json!("Not found")]);
+}
+
 #[test]
 fn remove_all_refuses_locked_art_before_deleting_anything() {
     let (mut s, a, b) = doc();
