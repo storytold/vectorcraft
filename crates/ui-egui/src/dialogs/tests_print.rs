@@ -208,6 +208,8 @@ fn refused_browser_handoff_keeps_the_selected_artboards_for_retry() {
     assert_eq!(accepted.len(), 1);
     assert_eq!(accepted[0].0, None);
     assert_eq!(pages(&accepted[0].2), 2);
+    let output = std::env::var("VECTOR_PRINT_OUTPUT").unwrap();
+    std::fs::write(output, &accepted[0].2).unwrap();
 }
 
 #[test]
