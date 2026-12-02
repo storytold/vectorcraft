@@ -736,6 +736,70 @@ fn windows_forms_stay_selected_when_queue_enumeration_order_changes() {
     }
 }
 
+/// Single lists one paper named Custom; Double lists Custom at that size and at another.
+struct SharedNameForms;
+
+impl PrintService for SharedNameForms {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Single").is_default(true), Printer::new("Double"), Printer::new("Sideways")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        MockPrint(Jobs::default()).print(job)
+    }
+
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
+        let out = if printer == "Double" {
+            "256\tCustom\t400\t600\n256\tCustom\t500\t700\n1\tLetter\t850\t1100\n1\tLetter\t1100\t850\n"
+        } else if printer == "Sideways" {
+            "1\tLetter\t1100\t850\n"
+        } else {
+            "256\tCustom\t400\t600\n1\tLetter\t850\t1100\n"
+        };
+        Papers::Ready(crate::print::windows_papers(out))
+    }
+}
+
+#[test]
+fn a_windows_paper_stays_chosen_when_another_printer_lists_its_name_at_more_sizes() {
+    let services = Services { print: Some(Box::new(SharedNameForms)), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Custom"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "printer:Custom\t400x600", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(288.0), Some(432.0)), "{f}");
+    set(&mut app, "printer", json!("Single"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "printer:Custom", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(288.0), Some(432.0)), "{f}");
+    // Double's upright Letter is Single's only Letter, which the Size list offers as the built-in Letter.
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Letter\t850x1100"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Single"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "letter", "{f}");
+    // Sideways lists the same sideways Letter under a different key. It becomes custom at 792 x 612 points.
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Letter\t1100x850"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Sideways"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "custom", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(792.0), Some(612.0)), "{f}");
+}
+
 #[test]
 fn long_windows_paper_labels_keep_dimensions_and_collision_numbers() {
     let name = "é".repeat(128);
