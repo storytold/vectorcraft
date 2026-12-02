@@ -18,7 +18,9 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     // A drag or typing still in progress is a step of its own, as before Undo: the batch's steps
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
+        let open = s.holds_interaction() || s.docs.iter().any(|d| d.interaction.is_some());
         super::super::edit::settle_interaction(s)?;
+        s.plugin_events_batch_settled(open);
     }
     let saved = (s.paint.clone(), s.fill_active, s.draw_mode, s.draw_inside, s.clipboard.clone(), s.untitled_counter, s.explicit_undo_group.clone());
     // The documents as they are now, whole: what a failed step brings back. Their art, history,
@@ -26,6 +28,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let start = s.docs.clone();
     let active = s.active;
     let style_trail = s.script_in_run.then(|| s.script_style_trail.clone());
+    let opens = s.plugin_events_mark();
     s.batch_stash = Some(vec![]);
     let mut grouped = Vec::with_capacity(cmds.len());
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
@@ -44,6 +47,8 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                 trail.resources_scanned = s.script_style_trail.resources_scanned;
                 s.script_style_trail = trail;
             }
+            // The documents the steps opened are closed again: plug-ins are not told of them.
+            s.forget_plugin_opens_since(opens);
             s.notify_text_tool("batch.rollBack");
             s.active = active;
             s.sync_front_profiles();
