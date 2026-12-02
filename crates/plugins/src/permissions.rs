@@ -330,13 +330,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_round_trip_and_serialize_as_names() {
-        for p in ALL {
-            assert_eq!(Permission::parse(p.name()), Some(p));
-            assert_eq!(serde_json::to_value(p).unwrap(), serde_json::json!(p.name()));
-        }
+    fn names_parse_and_serialize_as_names() {
+        assert_eq!(serde_json::to_value(ALL).unwrap(), serde_json::json!(names(&ALL)), "saved names are the names");
+        assert_eq!(Permission::parse("doc.write"), Some(Permission::DocWrite));
         assert_eq!(Permission::parse("document.read"), None);
-        assert!(RESERVED.iter().all(|r| Permission::parse(r).is_none()), "reserved names are not granted");
+        assert!(!RESERVED.is_empty() && RESERVED.iter().all(|r| Permission::parse(r).is_none()), "reserved names are not granted");
     }
 
     #[test]

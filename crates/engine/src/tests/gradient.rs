@@ -38,8 +38,11 @@ fn new_gradient_defaults_follow_the_cmyk_document_mode() {
         let id = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
         s.execute("paint.editGradient", &json!({"kind":kind})).unwrap();
         let g = fill_gradient(&s, id);
+        assert!(g.gradient.stops.len() >= 2, "{kind}: {:?}", g.gradient.stops);
         assert!(g.gradient.stops.iter().all(|stop| matches!(stop.color, Color::Cmyk { .. })), "{kind}: {:?}", g.gradient.stops);
+        assert_eq!(g.freeform.is_some(), kind == "freeform", "{kind}");
         if let Some(freeform) = g.freeform {
+            assert!(!freeform.points.is_empty());
             assert!(freeform.points.iter().all(|point| matches!(point.color, Color::Cmyk { .. })), "freeform points must use the same color model");
         }
     }
@@ -52,6 +55,7 @@ fn editing_an_explicit_rgb_gradient_in_cmyk_keeps_its_color_model() {
     let id = rect(&mut s, 10.0, 10.0, 100.0, 100.0);
     s.execute("paint.editGradient", &json!({"kind":"linear","keepModel":true})).unwrap();
     let before = fill_gradient(&s, id).gradient.stops;
+    assert_eq!(before.len(), 2, "{before:?}");
     assert!(before.iter().all(|stop| matches!(stop.color, Color::Rgb { .. })));
     s.execute("paint.editGradient", &json!({"angle":45})).unwrap();
     assert_eq!(fill_gradient(&s, id).gradient.stops, before);
@@ -67,6 +71,7 @@ fn drawing_a_new_gradient_vector_uses_cmyk_default_stops() {
         let appearance = &node(&s, id).appearance;
         let paint = if stroke { appearance.stroke_paint() } else { appearance.fill_paint() };
         let Paint::Gradient(g) = paint else { panic!("not a gradient") };
+        assert_eq!(g.gradient.stops.len(), 2, "stroke={stroke}: {:?}", g.gradient.stops);
         assert!(g.gradient.stops.iter().all(|stop| matches!(stop.color, Color::Cmyk { .. })), "stroke={stroke}: {:?}", g.gradient.stops);
     }
 }

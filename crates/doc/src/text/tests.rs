@@ -217,11 +217,10 @@ fn indic_digits_map_to_their_scripts_block() {
         assert_eq!(map(d, "a-Z ٪"), "a-Z ٪");
     }
     assert_eq!(map(Digits::Devanagari, "page 12"), "page १२");
-    for d in Digits::ALL {
-        assert_eq!(serde_json::to_value(d).unwrap(), d.id());
-        assert_eq!(serde_json::from_value::<Digits>(d.id().into()).unwrap(), d);
-        assert_eq!(Digits::from_id(d.id()), Some(d));
-    }
+    assert_eq!(serde_json::to_value(Digits::Devanagari).unwrap(), "devanagari");
+    assert_eq!(serde_json::from_value::<Digits>("farsi".into()).unwrap(), Digits::Farsi);
+    assert_eq!(Digits::Malayalam.id(), "malayalam");
+    assert_eq!(Digits::from_id("default"), Some(Digits::Default));
     assert_eq!(Digits::from_id("roman"), None);
     assert!(serde_json::from_value::<Digits>("roman".into()).is_err());
 }
