@@ -124,7 +124,7 @@ fn late_proxy_and_reflect_installation_respects_global_extensibility() {
             // ES2015 runs go on without the names the sealed global lacks.
             let names = format!("{} {}", if has_proxy { "number" } else { "undefined" }, if has_reflect { "number" } else { "undefined" });
             for _ in 0..2 {
-                assert_eq!(realm.run("typeof Proxy + ' ' + typeof Reflect"), Ok(JsValue::String(names.clone().into())), "{operation}: {setup}");
+                assert_eq!(realm.run("typeof Proxy + ' ' + typeof Reflect"), Ok(JsValue::String(names.clone())), "{operation}: {setup}");
             }
             realm.set_es2015(false);
             let check = format!(
