@@ -222,6 +222,18 @@ fn read_past_cap(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
 /// What [`read_capped_plain`] tells a path that is not a plain file.
 pub(crate) const NOT_PLAIN: &str = "not a plain file";
 
+/// Whether `m`, read without following a link, is a plain file: not a link, a folder or (on Windows)
+/// a junction or other reparse point.
+pub(crate) fn is_plain(m: &std::fs::Metadata) -> bool {
+    m.file_type().is_file() && !reparse_point(m)
+}
+
+/// Whether `m`, read without following a link, is a link (on Windows also a junction or other
+/// reparse point).
+pub(crate) fn is_link_entry(m: &std::fs::Metadata) -> bool {
+    m.file_type().is_symlink() || reparse_point(m)
+}
+
 /// The content of `path` when it is a plain file of at most `max` bytes. The file is opened without
 /// following a link at `path` (on Windows a junction or other reparse point is opened itself), and
 /// its kind and bytes are read from that open file, so a link put at `path` after an earlier check

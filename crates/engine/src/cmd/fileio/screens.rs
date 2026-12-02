@@ -1131,23 +1131,29 @@ fn names_scripts(item: &Item, r: &Row, single: Option<&[usize]>) -> bool {
 
 /// The document the file of `item` that row `r` writes carries when it carries one
 /// ([`names_scripts`]): Full Document's PDF of every artboard, the item's artboard alone for a
-/// native, `.ai` or EPS row ([`board_document`]), else the item's document.
-fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>) -> std::borrow::Cow<'a, Document> {
+/// native, `.ai` or EPS row ([`board_document`]), else the item's document. `grown`: Include Bleed
+/// grew the artboards by the document's bleed.
+fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>, grown: bool) -> std::borrow::Cow<'a, Document> {
     match (&item.every_artboard, r.format.id, single) {
         (Some(all), "pdf", None) => std::borrow::Cow::Borrowed(&**all),
-        _ if r.whole_document() && item.artboard.is_some() => std::borrow::Cow::Owned(board_document(item)),
+        _ if r.whole_document() && item.artboard.is_some() => std::borrow::Cow::Owned(board_document(item, grown)),
         _ => std::borrow::Cow::Borrowed(&*item.doc),
     }
 }
 
 /// The document a native, `.ai` or EPS row writes for `item`'s artboard: that artboard alone, with
-/// its background color and the art on it, as Save's separateArtboards writes it (#3868).
-fn board_document(item: &Item) -> Document {
+/// its background color and the art on it, as Save's separateArtboards writes it (#3868). When
+/// Include Bleed grew the artboard (`grown`), the artboard already holds the bleed, so the document
+/// is written with a bleed of 0: opened again, its pages are not grown by the bleed a second time.
+fn board_document(item: &Item, grown: bool) -> Document {
     let mut d = single_artboard(&item.doc, item.region, &item.name);
     if let (Some(a), Some(from)) = (d.artboards.first_mut(), item.doc.artboards.get(item.artboard.unwrap_or(0))) {
         a.color = from.color;
     }
     super::save::keep_art_on(&mut d, item.region);
+    if grown && item.every_artboard.is_none() {
+        d.setup.bleed = [0.0; 4];
+    }
     d
 }
 
@@ -1209,7 +1215,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
                 let all = item.every_artboard.is_some() && r.format.id == "pdf" && single.is_none();
                 let board = item.artboard.filter(|_| !all && r.whole_document());
                 if looked.insert((Arc::as_ptr(&item.doc) as usize, all, board))
-                    && crate::cmd::links::names_hidden_file(&carried_document(item, r, single.as_deref()), base)
+                    && crate::cmd::links::names_hidden_file(&carried_document(item, r, single.as_deref(), ungrown.is_some()), base)
                 {
                     return Err(bad(C, super::access::IMAGE_OUTSIDE));
                 }
@@ -1402,7 +1408,10 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                 write(pdf_doc.unwrap_or(all), "pdf", &options)?
             } else if r.whole_document() && item.artboard.is_some() {
                 let b = item.artboard.unwrap_or(0);
-                let d = board_docs.entry((Arc::as_ptr(&item.doc) as usize, b)).or_insert_with(|| Arc::new(board_document(item))).clone();
+                let d = board_docs
+                    .entry((Arc::as_ptr(&item.doc) as usize, b))
+                    .or_insert_with(|| Arc::new(board_document(item, pdf_doc.is_some())))
+                    .clone();
                 let mut options = r.options_for(item.region, None)?;
                 // An EPS page is the artboard, not its art's bounds: an artboard without art still writes.
                 if r.format.id == "eps" {

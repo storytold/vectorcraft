@@ -895,6 +895,87 @@ fn a_path_inside_a_compound_path_is_not_reordered() {
     assert_eq!(out, vec![json!([1, 2])]);
 }
 
+/// [`doc`] with `a`, `b` and a rectangle `c` on top made into a clip group `g`, clipped by `c`. The
+/// page items are `g`, `b`, `a` and `c`, topmost first.
+fn clip_group() -> (Session, NodeId, NodeId, NodeId, NodeId) {
+    let (mut s, a, b) = doc();
+    let c = rect(&mut s, 0.0, 0.0, 200.0, 200.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0, c.0]})).unwrap();
+    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(children_of(&s, g), [c, a, b], "the clipping path is at the bottom");
+    (s, g, a, b, c)
+}
+
+/// The ids of the children of `id`, bottom first.
+fn children_of(s: &Session, id: NodeId) -> Vec<NodeId> {
+    s.active().unwrap().doc.node(id).unwrap().children().unwrap().iter().map(|n| n.id).collect()
+}
+
+#[test]
+fn nothing_is_placed_below_a_clipping_path() {
+    let (mut s, g, a, b, c) = clip_group();
+    let d = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
+    s.execute("select.none", &json!({})).unwrap();
+    let (before, steps) = (format!("{:?}", s.active().unwrap().doc.layers), undo_steps(&s));
+    // From outside the group, from above the clipping path inside it, a copy, and a copy of the
+    // clipping path below itself.
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pageItems, mask = p[4], out = [];\
+         var tries = [function () { p[0].move(mask, ElementPlacement.PLACEAFTER); },\
+           function () { p[3].move(mask, ElementPlacement.PLACEAFTER); },\
+           function () { p[0].duplicate(mask, ElementPlacement.PLACEAFTER); },\
+           function () { mask.duplicate(mask, ElementPlacement.PLACEAFTER); }];\
+         for (var i = 0; i < tries.length; i++) { try { tries[i](); out.push('ran'); } catch (e) { out.push(e.message); } }\
+         vc.log(out);",
+    );
+    let messages = out[0].as_array().cloned().unwrap_or_default();
+    assert_eq!(messages.len(), 4, "{out:?}");
+    for m in &messages {
+        assert!(m.as_str().is_some_and(|m| m.contains("an object cannot go below a clipping mask")), "{out:?}");
+    }
+    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
+    assert_eq!(undo_steps(&s), steps);
+    // Directly above the clipping path is allowed, and so is moving the clipping path beside itself.
+    log(&mut s, "var p = app.activeDocument.pageItems; p[0].move(p[4], ElementPlacement.PLACEBEFORE);");
+    assert_eq!(children_of(&s, g), [c, d, a, b]);
+    let steps = undo_steps(&s);
+    log(&mut s, "var p = app.activeDocument.pageItems; p[4].move(p[4], ElementPlacement.PLACEAFTER);");
+    assert_eq!((children_of(&s, g), undo_steps(&s)), (vec![c, d, a, b], steps));
+}
+
+#[test]
+fn zorder_that_leaves_an_object_in_place_runs_no_command() {
+    // The topmost art of a layer with a ruler guide above it.
+    let (mut s, a, b) = doc();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    s.execute("guide.add", &json!({"vertical": true, "pos": 50, "layer": layer.0})).unwrap();
+    let kids = s.active().unwrap().doc.layers[0].children().unwrap().clone();
+    assert!(kids.len() == 3 && kids[2].is_ruler_guide(), "the guide is above the art");
+    let steps = undo_steps(&s);
+    let r =
+        run(&mut s, "var p = app.activeDocument.pageItems; p[0].zOrder(ZOrderMethod.BRINGTOFRONT); p[0].zOrder(ZOrderMethod.BRINGFORWARD);").unwrap();
+    assert_eq!((&r["slowestCommands"], undo_steps(&s)), (&json!([]), steps));
+    assert_eq!(layer_order(&s)[..2], [a, b]);
+    // The lowest object above a clipping path, and the clipping path itself.
+    let (mut s, g, a, b, c) = clip_group();
+    let steps = undo_steps(&s);
+    let r = run(
+        &mut s,
+        "var p = app.activeDocument.pageItems, ways = [ZOrderMethod.BRINGTOFRONT, ZOrderMethod.BRINGFORWARD,\
+           ZOrderMethod.SENDBACKWARD, ZOrderMethod.SENDTOBACK];\
+         p[2].zOrder(ZOrderMethod.SENDBACKWARD); p[2].zOrder(ZOrderMethod.SENDTOBACK);\
+         for (var k = 0; k < ways.length; k++) p[3].zOrder(ways[k]);",
+    )
+    .unwrap();
+    assert_eq!((&r["slowestCommands"], undo_steps(&s)), (&json!([]), steps));
+    assert_eq!(children_of(&s, g), [c, a, b]);
+    // A change still runs the command.
+    log(&mut s, "app.activeDocument.pageItems[1].zOrder(ZOrderMethod.SENDTOBACK);");
+    assert_eq!((children_of(&s, g), undo_steps(&s)), (vec![c, b, a], steps + 1));
+}
+
 #[test]
 fn moving_the_last_path_out_of_a_compound_path_keeps_the_compound_path() {
     let (mut s, a, b) = doc();
@@ -1063,7 +1144,7 @@ fn file_new_takes_the_rows_of_a_grid_by_column() {
     let (plain, spaced) = (plain.with_params(&to_row, "file.new").unwrap(), spaced.with_params(&to_row, "file.new").unwrap());
     assert_eq!(plain.grid_columns(), spaced.grid_columns());
     let e = s.execute("file.new", &json!({"artboardLayout": {"layout": "gridByColumn", "rows": 0}})).unwrap_err().to_string();
-    assert!(e.contains("rows must be from 1 to 1000"), "{e}");
+    assert!(e.contains("rows must be a whole number from 1 to 1000"), "{e}");
     for layout in ["gridByRow", "row", "column"] {
         let e = s.execute("file.new", &json!({"artboardLayout": {"layout": layout, "rows": 2}})).unwrap_err().to_string();
         assert!(e.contains("rows needs the gridByColumn layout"), "{layout}: {e}");
@@ -1396,6 +1477,10 @@ fn a_document_preset_is_an_instance_of_its_class() {
     let mut s = Session::new();
     let out = log(&mut s, "var p = new DocumentPreset(); vc.log(p instanceof DocumentPreset); vc.log(p.typename); vc.log(p.width);");
     assert_eq!(out, vec![json!(true), json!("DocumentPreset"), json!(612)]);
+    // A named engine keeps the preset, but in a later run its type name throws, as its settings do.
+    run(&mut s, "#targetengine keep\nvar held = new DocumentPreset();").unwrap();
+    let e = failure(&mut s, "#targetengine keep\nheld.typename;");
+    assert!(e.contains("this is not a DocumentPreset"), "{e}");
 }
 
 /// A preset kept from an earlier run throws from `typename` and `toString()` as it does from its
@@ -2427,8 +2512,17 @@ fn the_selection_follows_page_items_and_costs_the_same_in_a_large_document() {
     assert_eq!(out[0][0].as_array().map(Vec::len), Some(3));
     // Each pass edits the document, so nothing kept from the last read can be reused.
     let edits = "var d = app.activeDocument; for (var i = 0; i < 50; i++) d.selection[0].opacity = 50 + i % 2;";
+    // The script's fuel, and the host's calls and the bytes they count, which hold the work the
+    // host does for them: 64 KiB is less than one list of the large document's objects.
+    let cost = |s: &mut Session| {
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+        let r = run(s, edits);
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        let r = r.unwrap_or_else(|e| panic!("the reads went over: {e}"));
+        (r["fuelUsed"].as_u64().unwrap(), r["hostCalls"].as_u64().unwrap())
+    };
     s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
-    let small = run(&mut s, edits).unwrap()["fuelUsed"].as_u64().unwrap();
+    let small = cost(&mut s);
     // 3 objects doubled 11 times: 6,144.
     s.execute("select.all", &json!({})).unwrap();
     for _ in 0..11 {
@@ -2436,11 +2530,39 @@ fn the_selection_follows_page_items_and_costs_the_same_in_a_large_document() {
         s.execute("select.all", &json!({})).unwrap();
     }
     s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
-    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
-    let large = run(&mut s, edits);
+    assert_eq!(small, cost(&mut s));
+}
+
+/// Building a collection's list again after an edit counts the objects it lists against the
+/// run's allowance, so a loop that edits and reads `pageItems`, `pathItems` or `textFrames` in a
+/// large document ends with the limit instead of walking the document each time for nothing.
+#[test]
+fn rebuilding_a_collection_after_an_edit_counts_against_the_run() {
+    let (mut s, a, _) = doc();
+    let source = |list: &str| {
+        format!("var d = app.activeDocument, it = d.pageItems[0]; for (var i = 0; i < 40; i++) {{ it.opacity = 50 + i % 2; d.{list}.length; }}")
+    };
+    let lists = ["pageItems", "pathItems", "textFrames"];
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 20)));
+    let small: Vec<bool> = lists.iter().map(|l| run(&mut s, &source(l)).is_ok()).collect();
     crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
-    let large = large.unwrap_or_else(|e| panic!("the reads in a large document went over: {e}"))["fuelUsed"].as_u64().unwrap();
-    assert_eq!(small, large);
+    assert_eq!(small, vec![true; 3], "a small document stays under 1 MiB");
+    // 2 objects doubled 11 times: 4,096, a list of 64 KiB each time it is built again.
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    for _ in 0..11 {
+        s.execute("edit.duplicate", &json!({})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+    }
+    // Nothing selected, so putting the selection back after each edit passes no list of ids.
+    s.execute("select.none", &json!({})).unwrap();
+    for list in lists {
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 20)));
+        let r = run(&mut s, &source(list));
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        let e = r.map(|r| panic!("{list}: 40 lists of 4,096 objects stayed under 1 MiB: {r}")).unwrap_err().to_string();
+        assert!(e.contains("passed more data to and from commands"), "{list}: {e}");
+    }
 }
 
 /// A collection read with a name gives what `getByName` gives, and throws as it does for no match.

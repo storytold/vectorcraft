@@ -106,6 +106,9 @@ impl LibraryKind for SwatchLibraries {
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.swatch_libraries.path(id).map(str::to_string)
     }
+    fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
+        Arc::ptr_eq(a, b)
+    }
     /// Ungrouped swatches, then each colour group's folder and swatches, as in the Swatches panel; the browser's Find
     /// narrows them.
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, Swatch>> {
@@ -135,7 +138,7 @@ impl LibraryKind for SwatchLibraries {
         row
     }
     fn thumbs(app: &VectorcraftApp, lib: &Self::Lib) -> PatternSources {
-        PatternSources(lib.iter().filter_map(|w| Some((w.name.clone(), swatchlib::pattern_source(&app.session, w)?))).collect())
+        PatternSources(lib.iter().filter_map(|w| swatchlib::pattern_source(&app.session, w).map(|d| (w.name.clone(), d))).collect())
     }
     /// A pattern library's pattern, or a loaded library's, drawn from the library.
     fn thumb(sources: &PatternSources, cx: &ContentPainterCx<'_>, rect: Rect, w: &Swatch) {

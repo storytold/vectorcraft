@@ -173,6 +173,79 @@ fn ppi_overprint_preview_and_bad_params() {
     }
 }
 
+/// Artboard counts, columns and rows are whole numbers in range: a fraction or a count outside
+/// 1 to 1000 is an error, not rounded or clamped to one.
+#[test]
+fn counts_that_are_not_whole_or_out_of_range_are_errors() {
+    for p in [
+        json!({"artboards": 2.4}),
+        json!({"artboards": 0}),
+        json!({"artboards": -0.5}),
+        json!({"artboards": 1001}),
+        json!({"artboardLayout": {"columns": 2.4}}),
+        json!({"artboardLayout": {"columns": 1001}}),
+        json!({"artboardLayout": {"layout": "gridByColumn", "rows": 2.4}}),
+        json!({"artboardLayout": {"layout": "gridByColumn", "rows": 0.6}}),
+        json!({"artboardLayout": {"layout": "gridByColumn", "rows": 1000.4}}),
+    ] {
+        let mut s = Session::new();
+        assert!(s.execute("file.new", &p).is_err(), "{p}");
+        assert!(s.active().is_none(), "{p}: no document on an error");
+    }
+    let s = new_doc(json!({"artboards": 6.0, "artboardLayout": {"layout": "gridByColumn", "rows": 2.0}}));
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 6, "a whole number written 6.0 is a count");
+}
+
+#[test]
+fn replaying_a_journal_rounds_an_older_artboard_count() {
+    let mut recorded = new_doc(json!({"artboards": 2}));
+    recorded.journal.last_mut().unwrap().1["artboards"] = json!(2.4);
+    let mut s = Session::new();
+    for (id, p) in &recorded.journal {
+        s.replay(id, p).unwrap();
+    }
+    assert_eq!(boards(&s), boards(&recorded));
+    assert_eq!(boards(&s).len(), 2);
+    assert!(s.execute("file.new", &json!({"artboards": 2.4})).is_err());
+}
+
+#[test]
+fn replayed_counts_keep_their_rounding_and_range_rules() {
+    for (key, value, expected) in [
+        ("artboards", 0.0, 1),
+        ("artboards", 1001.0, 1000),
+        ("columns", 2.4, 2),
+        ("columns", 1001.0, 1000),
+        ("rows", 2.4, 2),
+        ("rows", 0.6, 1),
+        ("rows", 1000.4, 1000),
+    ] {
+        let mut p = json!({"width": 10, "height": 10, "artboards": 4,
+            "artboardLayout": {"layout": "gridByColumn", "spacing": 0}});
+        if key == "artboards" {
+            p[key] = json!(value);
+        } else {
+            p["artboardLayout"][key] = json!(value);
+        }
+        let mut s = Session::new();
+        s.replay("file.new", &p).unwrap();
+        assert!(s.execute("file.new", &p).is_err(), "{p}");
+        if key == "artboards" {
+            p[key] = json!(expected);
+        } else {
+            p["artboardLayout"][key] = json!(expected);
+        }
+        assert_eq!(boards(&s), boards(&new_doc(p)));
+    }
+    for layout in [json!({"columns": 0.6}), json!({"rows": 0.4}), json!({"rows": 1000.6})] {
+        let mut p = json!({"artboardLayout": layout});
+        p["artboardLayout"]["layout"] = json!("gridByColumn");
+        let mut s = Session::new();
+        assert!(s.replay("file.new", &p).is_err(), "{p}");
+        assert!(s.active().is_none(), "{p}");
+    }
+}
+
 #[test]
 fn categories_list_generated_presets_with_neutral_names() {
     let mut s = Session::new();
@@ -1166,6 +1239,70 @@ fn a_profile_that_is_a_link_is_not_followed() {
     let r = s.execute("file.new", &json!({"preset": "Letter"})).unwrap();
     assert_eq!(r["profileError"]["reason"], "not a plain file", "{r}");
     assert!(r.get("profile").is_none(), "{r}");
+}
+
+/// The listing entry of profile `name`.
+fn listed_profile(s: &mut Session, name: &str) -> Value {
+    let listed = s.execute("file.newProfiles", &json!({})).unwrap();
+    listed["profiles"].as_array().unwrap().iter().find(|p| p["name"] == name).cloned().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_profile_is_listed_as_unusable_and_reset_removes_the_link() {
+    use crate::cmd::newdoc::ProfileFile;
+    let (mut s, dir, root) = with_profiles("linked-listing");
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    assert_eq!(s.new_doc_profile_file("Print"), ProfileFile::Plain);
+    assert!(listed_profile(&mut s, "Print").get("unusable").is_none());
+    let outside = root.join("outside.vectorcraft");
+    std::fs::rename(dir.join("Print.vectorcraft"), &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("Print.vectorcraft")).unwrap();
+
+    // file.new does not read it, so the listing says so, and Edit does not open it.
+    assert_eq!(s.new_doc_profile_file("Print"), ProfileFile::NotPlain);
+    assert!(ProfileFile::NotPlain.resettable());
+    let p = listed_profile(&mut s, "Print");
+    assert_eq!((&p["customized"], &p["unusable"]), (&json!(true), &json!("not a plain file")), "{p}");
+    let e = s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap_err().to_string();
+    assert!(e.contains("not a plain file"), "{e}");
+    // Reset removes the link and leaves the file it led to.
+    assert_eq!(s.execute("file.newProfiles.reset", &json!({"name": "Print"})).unwrap()["reset"], true);
+    assert!(std::fs::symlink_metadata(dir.join("Print.vectorcraft")).is_err() && outside.is_file());
+    assert_eq!(s.new_doc_profile_file("Print"), ProfileFile::None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_profile_link_to_nothing_is_listed_and_edit_does_not_write_through_it() {
+    let (mut s, dir, root) = with_profiles("dangling");
+    std::fs::create_dir_all(&dir).unwrap();
+    let outside = root.join("outside.vectorcraft");
+    std::os::unix::fs::symlink(&outside, dir.join("Web.vectorcraft")).unwrap();
+    let p = listed_profile(&mut s, "Web");
+    assert_eq!((&p["customized"], &p["unusable"]), (&json!(true), &json!("not a plain file")), "{p}");
+    assert!(s.execute("file.newProfiles.edit", &json!({"name": "Web"})).is_err());
+    assert!(!outside.exists(), "Edit wrote the shipped profile where the link leads");
+    assert_eq!(s.execute("file.newProfiles.reset", &json!({"name": "Web"})).unwrap()["reset"], true);
+}
+
+#[test]
+fn a_folder_in_a_profiles_place_is_listed_as_unusable() {
+    let (mut s, dir, _root) = with_profiles("folder");
+    std::fs::create_dir_all(dir.join("Mobile.vectorcraft")).unwrap();
+    let p = listed_profile(&mut s, "Mobile");
+    assert_eq!((&p["customized"], &p["unusable"]), (&json!(true), &json!("not a plain file")), "{p}");
+    let e = s.execute("file.newProfiles.edit", &json!({"name": "Mobile"})).unwrap_err().to_string();
+    assert!(e.contains("not a plain file"), "{e}");
+    let r = s.execute("file.new", &json!({"profile": "Mobile"})).unwrap();
+    assert_eq!(r["profileError"]["reason"], "not a plain file", "{r}");
+    // Reset does not delete a folder, and Manage Profiles turns it off.
+    let file = s.new_doc_profile_file("Mobile");
+    assert_eq!(file, crate::cmd::newdoc::ProfileFile::Folder);
+    assert!(file.customized() && !file.resettable());
+    let e = s.execute("file.newProfiles.reset", &json!({"name": "Mobile"})).unwrap_err().to_string();
+    assert!(e.contains("a folder"), "{e}");
+    assert!(dir.join("Mobile.vectorcraft").is_dir());
 }
 
 #[test]
