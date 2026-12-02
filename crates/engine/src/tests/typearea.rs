@@ -123,7 +123,8 @@ fn transform_again_after_a_handle_drag_resizes_the_type_area_again() {
     assert!(near(r.origin(), Point::ZERO) && (r.width() - 640.0 / 3.0).abs() < 1e-6 && (r.height() - 250.0).abs() < 1e-6, "{r:?}");
     let t = text(&s, id);
     assert_eq!(t.xf, Affine::translate((40.0, 40.0)), "the type isn't scaled");
-    assert!(t.runs.iter().all(|r| r.style.size == 12.0));
+    assert_eq!(t.plain_text(), STORY);
+    assert!(!t.runs.is_empty() && t.runs.iter().all(|r| r.style.size == 12.0), "{:?}", t.runs);
 }
 
 #[test]

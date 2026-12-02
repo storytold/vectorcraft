@@ -553,10 +553,9 @@ fn the_saved_engine_preference_is_found() {
         let saved = prefs.to_json();
         assert_eq!(power_preference(saved.get("gpuPreference").and_then(serde_json::Value::as_str), None), power);
     }
-    // Every choice Preferences offer means something here.
-    for (value, _) in vectorcraft_engine::cmd::prefscmds::GPU_PREFERENCES {
-        assert!(["automatic", "lowPower", "highPerformance"].contains(value), "{value}");
-    }
+    // Preferences offer the three choices read above, and no other.
+    let offered: Vec<&str> = vectorcraft_engine::cmd::prefscmds::GPU_PREFERENCES.iter().map(|(value, _)| *value).collect();
+    assert_eq!(offered, ["automatic", "lowPower", "highPerformance"]);
 }
 
 #[test]

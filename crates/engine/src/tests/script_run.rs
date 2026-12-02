@@ -301,6 +301,40 @@ fn files_are_checked_before_they_are_read() {
     assert!(s.execute("script.run", &path(&dir.join("folder.js").to_string_lossy())).is_err());
 }
 
+/// `$.evalFile` also tries a path in a `File`'s URI notation, as `File.parent` gives
+/// it: on Windows `/c/…` as the drive path `C:/…`, and on every platform with its escapes decoded,
+/// after the path as written misses. Relative, share, device and `..` forms are not tried.
+#[test]
+fn include_paths_in_uri_notation_name_a_windows_drive() {
+    use crate::script::include::uri_forms;
+    assert_eq!(uri_forms("/c/Users/Test/more.jsx", true), ["C:/Users/Test/more.jsx"]);
+    assert_eq!(uri_forms("/d", true), ["D:/"]);
+    assert_eq!(uri_forms("/c/My%20Scripts/more.jsx", true), ["C:/My Scripts/more.jsx", "C:/My%20Scripts/more.jsx"]);
+    assert_eq!(uri_forms("/home/My%20Scripts/more.jsx", false), ["/home/My Scripts/more.jsx"]);
+    assert!(uri_forms("/c/Users/Test/more.jsx", false).is_empty());
+    for kept in
+        ["//host/share/more.jsx", "//?/c/more.jsx", "/c/x/../more.jsx", "/Users/more.jsx", "more.jsx", "my%20file.jsx", "C:/more.jsx", "/1/more.jsx"]
+    {
+        assert!(uri_forms(kept, true).is_empty(), "{kept}: {:?}", uri_forms(kept, true));
+    }
+    assert_eq!(uri_forms("/c/%2E%2E/more.jsx", true), ["C:/%2E%2E/more.jsx"], "an escaped `..` is not decoded into a parent name");
+    // From a folder whose name has a space, `File.parent` gives `%20`, and the sibling is read.
+    let dir = fresh_folder("uri forms");
+    std::fs::write(dir.join("more.jsx"), "'more';").unwrap();
+    let main = dir.join("main.jsx");
+    std::fs::write(&main, "vc.log(File($.fileName).parent + '');\nvc.log($.evalFile(File($.fileName).parent + '/more.jsx'));\n").unwrap();
+    let r = two_docs().execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap();
+    assert!(r["log"][0].as_str().is_some_and(|p| p.contains("uri%20forms")), "{r}");
+    assert_eq!(r["log"][1], "more", "{r}");
+    // A file whose name holds `%20` as written is read before the decoded name.
+    std::fs::write(dir.join("part%20one.jsx"), "'literal';").unwrap();
+    std::fs::write(dir.join("part one.jsx"), "'decoded';").unwrap();
+    let literal = dir.join("part%20one.jsx").to_string_lossy().replace('\\', "/");
+    std::fs::write(&main, format!("vc.log($.evalFile({literal:?}));\n")).unwrap();
+    let r = two_docs().execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap();
+    assert_eq!(r["log"], json!(["literal"]), "{r}");
+}
+
 #[test]
 fn a_js_script_reads_ecmascript_2015_and_a_jsx_script_does_not() {
     let dir = fresh_folder("es2015");
