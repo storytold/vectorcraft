@@ -1216,16 +1216,48 @@ mod tests {
         let document_write = || with_script_gate(documents.clone(), || check_write(&kept).is_ok());
         assert_eq!(check(&kept), (true, true));
         assert!(document_write(), "an open document's file is written");
+        let _cleanup = ReadOnlyFixture { file: out.clone(), folder: base.clone() };
         let mut perms = std::fs::metadata(&out).unwrap().permissions();
         perms.set_readonly(true);
-        std::fs::set_permissions(&out, perms.clone()).unwrap();
+        std::fs::set_permissions(&out, perms).unwrap();
         assert_eq!(check(&kept), (false, true), "a read-only file is read but not written");
         assert!(check(&fresh).0, "a new file next to it is written");
         assert!(!document_write(), "also when it is an open document's file");
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        std::fs::set_permissions(&out, perms).unwrap();
-        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Makes `file` writable again and removes `folder` when the test ends, a failed assertion
+    /// included: Windows does not delete a read-only file.
+    struct ReadOnlyFixture {
+        file: PathBuf,
+        folder: PathBuf,
+    }
+
+    impl Drop for ReadOnlyFixture {
+        fn drop(&mut self) {
+            if let Ok(meta) = std::fs::metadata(&self.file) {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&self.file, perms);
+            }
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    #[test]
+    fn a_read_only_fixture_is_removed_when_its_test_fails() {
+        let (base, _) = folders("read-only-fixture");
+        let file = base.join("out/locked.svg");
+        std::fs::write(&file, "<svg/>").unwrap();
+        let failed = std::panic::catch_unwind(|| {
+            let _cleanup = ReadOnlyFixture { file: file.clone(), folder: base.clone() };
+            let mut perms = std::fs::metadata(&file).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&file, perms).unwrap();
+            panic!("a failed assertion");
+        });
+        assert!(failed.is_err());
+        assert!(!base.exists(), "{} is left", base.display());
     }
 
     #[test]
