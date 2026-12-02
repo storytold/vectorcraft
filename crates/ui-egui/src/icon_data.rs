@@ -151,6 +151,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-pf-minus-front", include_bytes!("../../../assets/icons/dc-pf-minus-front.svg")),
     ("dc-pf-outline", include_bytes!("../../../assets/icons/dc-pf-outline.svg")),
     ("dc-pf-trim", include_bytes!("../../../assets/icons/dc-pf-trim.svg")),
+    ("dc-swipe-trim", include_bytes!("../../../assets/icons/dc-swipe-trim.svg")),
     ("dc-pf-unite", include_bytes!("../../../assets/icons/dc-pf-unite.svg")),
     ("dc-place-symbol", include_bytes!("../../../assets/icons/dc-place-symbol.svg")),
     ("dc-polar-grid", include_bytes!("../../../assets/icons/dc-polar-grid.svg")),

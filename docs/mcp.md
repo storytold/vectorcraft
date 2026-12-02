@@ -16983,11 +16983,12 @@ type and evening out horizontal scales are not there yet.
 Path Precision Tools is a built-in add-on for exact anchor and path work: its commands are `addon.pathtools.*`, and in
 the desktop app it lives in Object › Plug-ins › Path Precision Tools, in its Anchor Inspector panel
 (`window.panel {panel: "anchorInspector"}`), in its Parametric Shape panel (`window.panel {panel: "parametricShape"}`)
-and in nine tools: `anchorEraserBrush`, `extendPath`, `measureInspect`, `parametricShape`, `cornerTool`, `slideAnchor`,
-`sharedEdge`, `tangentCircle` and `trimAtCrossings`. The toolbars don't show the first eight until they are added from
-the All Tools drawer (or chosen with `tool.select`); `trimAtCrossings` is in the Scissors tool's group in both shipped
-toolbars, after the Knife, and `ui.tool.list` lists it there. A toolbar edited before it joined keeps its saved layout
-until Reset Toolbar. None has a shortcut; one can be set in Edit › Keyboard Shortcuts › Tools. Each edit is one undo
+and in ten tools: `anchorEraserBrush`, `extendPath`, `measureInspect`, `parametricShape`, `cornerTool`, `slideAnchor`,
+`sharedEdge`, `tangentCircle`, `trimAtCrossings` and `trimTool`. The toolbars don't show the first eight until they are
+added from the All Tools drawer (or chosen with `tool.select`); `trimAtCrossings` and `trimTool` are in the Scissors
+tool's group in both shipped toolbars, after the Knife, and `ui.tool.list` lists them there. A toolbar edited before
+they joined keeps its saved layout until Reset Toolbar. Only the Trim Tool has a shortcut (Shift+2); one can be set for
+the others in Edit › Keyboard Shortcuts › Tools. Each edit is one undo
 step, and an edit that changes nothing makes no step.
 
 Tools:
@@ -17106,6 +17107,18 @@ Tools:
   twentieth of the work a release may do, or checking the line against the paths' segments takes more than 1,000,000
   box tests, the drag draws none until the next press. A click or a release still removes what it reaches. The tool
   has no options. Its cursor is the Knife's (`Knife`): a knife whose blade's point is the hotspot.
+- **Trim Tool** (`trimTool`, Shift+2): a drag across paths removes every stretch its track crosses, with
+  `addon.pathtools.trim {points, preferSelected, join, selectResult: true, splitProfiles, weldProfiles}` on release, as
+  one undo step; a press that stays within 3 screen pixels removes nothing, and hovering shows nothing. While the
+  button is down a dashed trail in the tool's colour follows the pointer; a track of more than 65,536 points is
+  dropped. Alt held draws a straight line from where Alt went down instead, kept to 45° steps (from the constrain angle)
+  with Shift, and only that line trims. Keys during a drag: N leaves this drag's new ends apart, J joins them even with
+  `join` off, D fits each piece's width profile whole (`splitProfiles: false`), S gives each piece its part of it, each
+  named in a grey label beside the pointer; C steps the trail colour, which stays the tool's `color`; Escape drops the
+  drag. Return, with no drag, and a double-click on its button open Trim Tool Options. Its options (`tool.setOption`,
+  kept with the preferences): `color` (`blue` (default), `red`, `magenta`, `green`, `cyan`, `black`), `preferSelected`
+  (true), `join` (true), `sameLayer` (true), `sameStyle` (false), `splitProfiles` (true) and `weldProfiles` (true); a
+  drag's `join` is `{sameLayer, sameStyle}` while `join` is on. Its cursor is the Knife's.
 
 Commands:
 

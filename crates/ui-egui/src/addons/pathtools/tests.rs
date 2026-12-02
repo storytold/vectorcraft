@@ -187,6 +187,12 @@ fn double_clicking_the_brush_opens_its_options_and_ok_sets_them() {
     assert_eq!(app.session.tool_options_of("extendPath")["mode"], json!("straight"));
     ok(&mut app, &[("mode", FieldValue::Text("arc".into()))]);
     assert_eq!(app.session.tool_options_of("extendPath")["mode"], json!("arc"));
+    // The Trim Tool's options: OK keeps them for its drags.
+    app.run("tool.options", json!({"tool": "trimTool"})).unwrap();
+    assert!(held(&app, |d| d.is_some_and(|d| d.fields().bool("join") == Some(true))), "joining is on to start");
+    ok(&mut app, &[("join", FieldValue::Bool(false)), ("color", FieldValue::Text("green".into()))]);
+    let o = app.session.tool_options_of("trimTool");
+    assert_eq!((o["join"].clone(), o["color"].clone()), (json!(false), json!("green")));
     // The Tangent Circle tool's radius for Shift, Add Points to Existing Paths (off to start), Ask For
     // Circle Radius and Auto-Update Default.
     app.run("tool.options", json!({"tool": "tangentCircle"})).unwrap();
