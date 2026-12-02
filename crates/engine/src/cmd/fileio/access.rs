@@ -1,5 +1,3 @@
-#[cfg(not(target_arch = "wasm32"))]
-use super::write_atomic;
 use super::{EngineError, Result, Session, Value, bad, json};
 
 // ---------- the file system (none on the web, where commands take and return bytes) ----------
@@ -325,8 +323,25 @@ pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     // Work that stops early for a cancel can leave a truncated result: none of it is written.
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    // Never a half-written file: see [`write_atomic`].
-    write_atomic(std::path::Path::new(path), bytes).map_err(|e| write_error(path, e))
+    // Never a half-written file: see [`vectorcraft_format::write_atomic`].
+    write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| write_error(path, e))
+}
+
+/// [`vectorcraft_format::write_atomic_with`] for `path`, which [`may_write`] allowed. While writes
+/// are checked ([`crate::file_access::writes_checked`]), the folder that receives the file is
+/// checked again as it is opened, and the file goes into that open folder
+/// ([`vectorcraft_format::write_atomic_checked`]): a folder on the path that is replaced after the
+/// check does not redirect the write.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    let path = std::path::Path::new(path);
+    if !crate::file_access::writes_checked() {
+        return vectorcraft_format::write_atomic_with(path, fill);
+    }
+    vectorcraft_format::write_atomic_checked(path, fill, |opened| {
+        let opened = opened.to_str().ok_or_else(|| std::io::Error::other(format!("{}: path is not valid UTF-8", opened.display())))?;
+        crate::file_access::check_write_unrecorded(opened).map_err(std::io::Error::other)
+    })
 }
 
 /// The error writing `path` failed with: [`EngineError::Cancelled`] for work canceled before the
@@ -344,7 +359,7 @@ fn write_error(path: &str, error: std::io::Error) -> EngineError {
 pub fn write_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    vectorcraft_format::write_atomic_with(std::path::Path::new(path), |f| fill(f)).map_err(|e| write_error(path, e))
+    write_checked(path, |f| fill(f)).map_err(|e| write_error(path, e))
 }
 
 /// The save commands' writer: preserves a filesystem location refusal as a typed error. Other
@@ -358,7 +373,7 @@ pub fn write_save_file(path: &str, bytes: &[u8]) -> Result<()> {
 pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    vectorcraft_format::write_atomic_with(std::path::Path::new(path), |f| fill(f)).map_err(|e| save_write_error(path, e))
+    write_checked(path, |f| fill(f)).map_err(|e| save_write_error(path, e))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
