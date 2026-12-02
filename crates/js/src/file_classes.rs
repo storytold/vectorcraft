@@ -152,7 +152,8 @@ fn slot(i: &Interp, o: ObjId, name: &str) -> JsResult<Value> {
 /// object made with `Object.create(File.prototype)` included.
 pub(crate) fn file_path(i: &Interp, id: ObjId) -> JsResult<Option<String>> {
     let Some(c) = &i.files else { return Ok(None) };
-    if i.object(id)?.proto != Some(c.file_proto) {
+    let o = i.object(id)?;
+    if o.proto != Some(c.file_proto) {
         return Ok(None);
     }
     Ok(match own_path(i, id)? {
