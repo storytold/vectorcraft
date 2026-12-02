@@ -66,6 +66,7 @@ use craft::ui::dialog::{
 use craft::ui::display::Text;
 use craft::ui::layout_components::Stack;
 use craft::ui::runtime::keys;
+use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::TextField;
 use egui::Ui;
@@ -183,6 +184,8 @@ pub(crate) struct ScriptAnswer {
     pub(crate) answer: &'static str,
     /// The text of a prompt.
     pub(crate) value: String,
+    /// Automation gave the answer: `ui.dialog.confirm`, or a click in a pass automation drove.
+    pub(crate) automated: bool,
 }
 
 /// What a script's file dialog answers with.
@@ -319,12 +322,13 @@ impl StackDialog for ScriptNotice {
             self.value = cut_to(&self.value, MAX_PROMPT_BYTES).to_string();
         }
         let answer = *answers.get(picked?)?;
-        Some(DialogResult::Ok(ScriptAnswer { kind: self.kind.clone(), answer, value: self.value.clone() }))
+        let automated = WindowHost::of(ui.ctx()).injected_pass();
+        Some(DialogResult::Ok(ScriptAnswer { kind: self.kind.clone(), answer, value: self.value.clone(), automated }))
     }
 
     fn confirm(&mut self, _: &egui::Context) -> Option<ScriptAnswer> {
         let answer = self.answer.unwrap_or_else(|| self.default_answer());
-        Some(ScriptAnswer { kind: self.kind.clone(), answer, value: self.value.clone() })
+        Some(ScriptAnswer { kind: self.kind.clone(), answer, value: self.value.clone(), automated: true })
     }
 
     fn json_fields(&self) -> Option<Value> {
@@ -888,13 +892,14 @@ pub(crate) fn settle_notice(app: &mut VectorcraftApp, result: DialogResult<Scrip
                 "confirm" => "no",
                 _ => "stop",
             };
-            ScriptAnswer { kind, answer, value: String::new() }
+            ScriptAnswer { kind, answer, value: String::new(), automated: false }
         }
     };
-    // Only the person at the keyboard turns off the external script warning: Yes from a pass
-    // automation drives is refused, the warning stays on, and the question opens again.
+    // Only the person at the keyboard turns off the external script warning: Yes that automation
+    // gave, or taken in a pass automation drives, is refused, the warning stays on, and the
+    // question opens again.
     let warning_off = app.session.script_dialog_turns_warning_off();
-    if warning_off && answer.answer == "yes" && app.automation_is_acting() {
+    if warning_off && answer.answer == "yes" && (answer.automated || app.automation_is_acting()) {
         app.status(WARNING_BY_PERSON);
         if let Some(d) = app.session.script_dialog() {
             open_notice(app, &d);

@@ -46,13 +46,23 @@ pub fn poll(app: &mut VectorcraftApp) {
     match result {
         // The commands it ran are journaled now: a recording they no longer fit in names its limit.
         Ok(report) => {
-            if !crate::panels::actions::after_journaled_edit(app) {
+            let limited = crate::panels::actions::after_journaled_edit(app);
+            if !limited {
                 app.status(format!("Ran {name}"));
             }
             // What the script's Copy or Cut left on the clipboard is offered to other apps, as
             // Edit › Copy does.
             if report["copied"] == true {
+                let limit = limited.then(|| app.ui.status.clone());
                 app.publish_clipboard(false);
+                // The limit's message is set again, so the notes of the Copy's formats do not
+                // replace it. A write failure reported at once stays on the status bar.
+                if let Some(limit) = limit
+                    && app.ui.status == limit
+                {
+                    app.status(limit);
+                    app.ui.status_notes = None;
+                }
             }
             // The jobs it prepared for a printer wait for the person's answer.
             script_run::ask_print(app);
