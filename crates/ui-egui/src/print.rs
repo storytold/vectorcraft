@@ -18,6 +18,7 @@ use vectorcraft_pdf::Media;
 use crate::{VectorcraftApp, io};
 
 pub use craft::print::ui::Printer;
+pub use craft::print::{DriverSettings, Job as DriverJob};
 
 /// A print job: a print-ready PDF, every copy and page in it.
 pub struct PrintJob<'a> {
@@ -32,6 +33,8 @@ pub struct PrintJob<'a> {
     /// Send the PDF to the printer's own PDF interpreter over its RAW TCP port instead of
     /// spooling it through the platform driver (Windows).
     pub direct_pdf: bool,
+    /// Opaque per-job settings returned by the selected queue's Properties dialog.
+    pub driver_settings: Option<&'a DriverSettings>,
 }
 
 /// Submission callable from the desktop background worker.
@@ -74,6 +77,14 @@ pub trait PrintService {
     /// approves them. The browser's print dialog picks its own printer, so the web's does not.
     fn scripts_may_print(&self) -> bool {
         false
+    }
+    /// Whether this host can open per-job printer Properties.
+    fn has_driver_properties(&self) -> bool {
+        false
+    }
+    /// Run the native dialog for a named queue. Cancel leaves the job unchanged.
+    fn driver_properties(&mut self, _job: &mut DriverJob) -> Result<bool, String> {
+        Err("This printer has no per-job properties here".into())
     }
     /// Setup…: open the system's settings of `printer` (`None`: the printers).
     fn setup(&mut self, _printer: Option<&str>) -> Result<(), String> {
@@ -402,7 +413,14 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
 fn send_each(submit: &mut dyn FnMut(&PrintJob<'_>) -> Result<String, String>, jobs: &[PreparedPrint]) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     for (sent, job) in jobs.iter().enumerate() {
-        match submit(&PrintJob { printer: Some(&job.printer), title: &job.title, pdf: &job.pdf, paper: None, direct_pdf: false }) {
+        match submit(&PrintJob {
+            printer: Some(&job.printer),
+            title: &job.title,
+            pdf: &job.pdf,
+            paper: None,
+            direct_pdf: false,
+            driver_settings: None,
+        }) {
             Ok(note) => notes.push(note),
             Err(e) if sent == 0 => return Err(e),
             Err(e) => return Err(format!("{e} ({sent} of {} print jobs were sent)", jobs.len())),
@@ -433,6 +451,11 @@ pub fn is_paper_keyword(k: &str) -> bool {
 /// (`format: "postscript"` or a `.ps` path, at `level`, flattened with `flattenerPreset`) is saved
 /// the same way.
 pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    run_with_driver_settings(app, p, None)
+}
+
+/// Submit the settings from the open print dialog without exposing them in command arguments.
+pub(crate) fn run_with_driver_settings(app: &mut VectorcraftApp, p: &Value, driver_settings: Option<DriverSettings>) -> Result<Value, String> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let postscript = s("format").as_deref() == Some("postscript") || s("path").is_some_and(|path| fileio::extension(&path) == "ps");
     let to_file = p.get("toFile").and_then(Value::as_bool).unwrap_or(false) || s("path").is_some() || postscript;
@@ -440,6 +463,15 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let direct_pdf = p.get("directPdf").and_then(Value::as_bool).unwrap_or(false);
     if paper.is_some() && (to_file || direct_pdf || !app.services.print.as_ref().is_some_and(|s| s.applies_paper())) {
         return Err("The print service cannot apply a paper keyword for this job.".into());
+    }
+    let printer = s("printer").filter(|n| !n.is_empty());
+    if let Some(properties) = &driver_settings
+        && (to_file
+            || direct_pdf
+            || printer.as_deref() != Some(properties.printer())
+            || !app.services.print.as_ref().is_some_and(|service| service.has_driver_properties()))
+    {
+        return Err(tl!("The job's printer properties do not match its print destination").into());
     }
     let mut q = json!({});
     for k in ["preset", "settings", "format", "level", "flattenerPreset", "maxPages"] {
@@ -477,7 +509,6 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let data = v.as_object_mut().and_then(|o| o.remove("dataBase64"));
     let pdf = data.as_ref().and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or("the print job has no data")?;
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
-    let printer = s("printer").filter(|n| !n.is_empty());
     let service = app.services.print.as_mut().ok_or("no print service")?;
     if let Some(submit) = service.shared_print() {
         let pending_printer = printer.clone();
@@ -487,8 +518,15 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             format!("Printing {title}"),
             None,
             move |_| {
-                submit(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, paper: paper.as_deref(), direct_pdf })
-                    .map(|note| json!({ "note": note, "printer": printer }))
+                submit(&PrintJob {
+                    printer: printer.as_deref(),
+                    title: &title,
+                    pdf: &pdf,
+                    paper: paper.as_deref(),
+                    direct_pdf,
+                    driver_settings: driver_settings.as_ref(),
+                })
+                .map(|note| json!({ "note": note, "printer": printer }))
             },
             move |app, result| {
                 let receipt = result?;
@@ -509,7 +547,14 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         }
         return Ok(v);
     }
-    let done = service.print(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, paper: paper.as_deref(), direct_pdf })?;
+    let done = service.print(&PrintJob {
+        printer: printer.as_deref(),
+        title: &title,
+        pdf: &pdf,
+        paper: paper.as_deref(),
+        direct_pdf,
+        driver_settings: driver_settings.as_ref(),
+    })?;
     app.status(done);
     v["printer"] = json!(printer);
     v["printed"] = json!(true);
