@@ -2858,7 +2858,7 @@ fn makes_tracing(d: &Document, parent: NodeId, id: NodeId, at: Option<usize>) ->
     let image = |n: &crate::doc::Node| matches!(n.kind, NodeKind::Image(_));
     let rest = d.children(Some(parent)).map(|c| c.iter().filter(|n| n.id != id).collect::<Vec<_>>()).unwrap_or_default();
     match at {
-        Some(0) => d.node(id).is_some_and(|n| image(n)),
+        Some(0) => d.node(id).is_some_and(image),
         _ => rest.first().is_some_and(|n| image(n)),
     }
 }
