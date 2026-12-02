@@ -753,6 +753,7 @@ impl Realm {
     /// prototype holds its members, and the global objects `instances`, each made from the
     /// [`crate::host_ref`] given. Prototypes and constructors are frozen; the instances cannot be
     /// replaced. A heap too small for them ends with the error the realm's next run would give.
+    /// A call that fails adds none of its classes or instances, and can be made again.
     pub fn define_host_classes(&mut self, classes: Vec<crate::HostClass>, instances: Vec<(String, crate::Data)>) -> Result<(), RunError> {
         match crate::host_classes::install(&mut self.interp, classes, instances) {
             Ok(()) => Ok(()),
