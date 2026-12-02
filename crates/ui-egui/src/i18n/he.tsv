@@ -4711,7 +4711,7 @@ theme	Appearance	מראה
 @msg	Convert to Shape: no rectangles or ellipses selected	המרה לצורה: לא נבחרו מלבנים או אליפסות
 	Run	הפעלה
 	Run Script	הפעלת סקריפט
-	Stop Script	עצור סקריפט
+	Stop Script	עצירת סקריפט
 	Show External Script Warning	הצגת אזהרת סקריפט חיצוני
 	A Script Is Running	סקריפט פועל
 	Script Alert	התראת סקריפט
@@ -4866,7 +4866,7 @@ liquify-list-end	{0}, {1}	{0} ו{1}
 @msg	`name` must be the name of a script engine	`name` חייב להיות שם של מנוע סקריפטים
 @msg	the main script engine is new for each run and is never kept, so it cannot be dropped	מנוע הסקריפטים הראשי חדש לכל הרצה ואינו נשמר לעולם, לכן לא ניתן להשמיט אותו
 @msg	there is no script engine named {name}	אין מנוע סקריפטים בשם {name}
-@msg	Running a script	מריץ סקריפט
+@msg	Running a script	הרצת סקריפט
 @msg	Copied the script report	דוח הסקריפט הועתק
 @msg	Script file access denied: {path}	הגישה של הסקריפט לקובץ נדחתה: {path}
 @msg	Script file access to the app's own folders is not allowed	לסקריפטים אסור לגשת לתיקיות של היישום עצמו
@@ -5669,7 +5669,7 @@ variable-list-end	{0}, {1}	{0} ו{1}
 @msgplural	{n} font file is now in {folder}; {failed} couldn't be added: {reason}|{n} font files are now in {folder}; {failed} couldn't be added: {reason}	{n} קובץ גופן נמצא כעת ב-{folder}; לא ניתן היה להוסיף את {failed}: {reason}|{n} קובצי גופן נמצאים כעת ב-{folder}; לא ניתן היה להוסיף את {failed}: {reason}|{n} קובצי גופן נמצאים כעת ב-{folder}; לא ניתן היה להוסיף את {failed}: {reason}
 @msgplural	{n} font isn't available here: its text shows in another font|{n} fonts aren't available here: their text shows in another font	{n} גופן אינו זמין כאן: הטקסט שלו מוצג בגופן אחר|{n} גופנים אינם זמינים כאן: הטקסט שלהם מוצג בגופן אחר|{n} גופנים אינם זמינים כאן: הטקסט שלהם מוצג בגופן אחר
 @msgplural	Copied the CSS of {n} object|Copied the CSS of {n} objects	הועתק ה-CSS של {n} אובייקט|הועתק ה-CSS של {n} אובייקטים|הועתק ה-CSS של {n} אובייקטים
-@msgplural	Downloaded {n} file|Downloaded {n} files	הורד {n} קובץ|הורדו {n} קבצים|הורדו {n} קבצים
+@msgplural	Downloaded {n} file|Downloaded {n} files	הושלמה הורדת {n} קובץ|הושלמה הורדת {n} קבצים|הושלמה הורדת {n} קבצים
 @msgplural	Exported {n} file to {folder}|Exported {n} files to {folder}	יוצא {n} קובץ אל {folder}|יוצאו {n} קבצים אל {folder}|יוצאו {n} קבצים אל {folder}
 @msg	All colors are within the CMYK gamut	כל הצבעים נמצאים בטווח הצבעים של CMYK
 @msgplural	{n} color is out of the CMYK gamut|{n} colors are out of the CMYK gamut	{n} צבע נמצא מחוץ לטווח הצבעים של CMYK|{n} צבעים נמצאים מחוץ לטווח הצבעים של CMYK|{n} צבעים נמצאים מחוץ לטווח הצבעים של CMYK
@@ -5850,7 +5850,7 @@ variable-list-end	{0}, {1}	{0} ו{1}
 	Mosaic Tiles…	אריחי פסיפס…
 	Patchwork…	טלאים…
 	Stained Glass…	ויטראז'…
-	Texturizer…	יוצר טקסטורה…
+	Texturizer…	מחולל טקסטורה…
 	Video	וידאו
 	De-Interlace…	ביטול שזירה…
 	NTSC Colors	צבעי NTSC
@@ -6738,7 +6738,7 @@ axis	Y Axis	ציר Y
 	Inspect Plug-in	בדיקת תוסף
 	Cancel Plug-in Run	ביטול הפעלת תוסף
 @msg	{_1} finished, but the document or the plug-in changed meanwhile: run it again	{_1} סיים, אך המסמך או התוסף השתנו בינתיים: יש להפעיל אותו שוב
-@msg	Running “{name}”…	מריץ את “{name}”…
+@msg	Running “{name}”…	הרצת “{name}”…
 @msg	a live effect runs while the document is drawn, so it can't be `heavy`	אפקט חי פועל בזמן שהמסמך מצויר, ולכן אינו יכול להיות `heavy`
 @msg	an exporter always gets an export's budget: leave `budget` out	מייצא מקבל תמיד תקציב של ייצוא: יש להשמיט את `budget`
 @msg	“{_1}” asks for a heavy budget (each run up to {minutes} minutes and {times} times the usual instructions): a person has to approve it in the desktop app, or pass `allowHeavy: true` in a session started with --allow-plugin-grants	“{_1}” מבקש תקציב חישוב כבד (כל הרצה עד {minutes} דקות ופי {times} מהפקודות הרגילות): אדם צריך לאשר זאת ביישום שולחן העבודה, או העבר `allowHeavy: true` בהפעלה שהותנעה עם --allow-plugin-grants
@@ -7021,7 +7021,7 @@ axis	Y Axis	ציר Y
 	Function Key:	מקש פונקציה:
 	Record	הקלטה
 	Create New Set	יצירת ערכה חדשה
-	Stop Global Edit	עצור עריכה גלובלית
+	Stop Global Edit	עצירת עריכה גלובלית
 	Global Edit Options	אפשרויות עריכה גלובלית
 	Select Similar Objects	בחירת אובייקטים דומים
 	Select Similar Options	אפשרויות בחירת דומים

@@ -745,11 +745,10 @@ impl PathData {
         }
         bbox
     }
-    /// Bounds including control handles (used for quick culling).
+    /// Bounds including control handles (used for quick culling). Each subpath keeps its own box
+    /// ([`Anchors::control_bounds`]) until its anchors change.
     pub fn control_bounds(&self) -> Option<Rect> {
-        let mut it = self.subpaths.iter().flat_map(|s| s.anchors.iter()).flat_map(|a| [a.p, a.h_in, a.h_out]);
-        let first = it.next()?;
-        Some(it.fold(Rect::from_points(first, first), |r, p| r.union_pt(p)))
+        self.subpaths.iter().filter_map(|s| s.anchors.control_bounds()).reduce(|a, b| a.union(b))
     }
     pub fn transform(&mut self, a: Affine) {
         for sp in &mut self.subpaths {

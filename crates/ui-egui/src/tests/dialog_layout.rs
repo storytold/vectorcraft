@@ -48,21 +48,15 @@ fn step(h: &mut Window) {
 
 /// The texts the window paints with `command` run, each with where it was drawn, a field label's colon left off.
 fn texts(command: &str, params: Value) -> Vec<(String, Rect)> {
-    fn collect(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-        match s {
-            egui::Shape::Text(t) => out.push((t.galley.text().trim().trim_end_matches(':').to_owned(), t.visual_bounding_rect())),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
-            _ => {}
-        }
-    }
     let mut h = window();
     crate::menus::invoke(h.state_mut(), command, params);
     for _ in 0..6 {
         step(&mut h);
     }
-    let mut out = vec![];
-    h.output().shapes.iter().for_each(|c| collect(&c.shape, &mut out));
-    out
+    crate::tests_labels::text_shapes(h.output())
+        .into_iter()
+        .map(|(t, transform)| (t.galley.text().trim().trim_end_matches(':').to_owned(), transform * t.visual_bounding_rect()))
+        .collect()
 }
 
 /// Where each painted `label` was drawn, top to bottom.

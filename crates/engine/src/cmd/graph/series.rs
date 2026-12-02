@@ -204,7 +204,7 @@ pub(crate) fn series_group_marks_where(doc: &Document, ids: &[NodeId], stands: i
 
 /// Whether `n` is a graph series group: a child of a graph with one of the graph's series indexes ([`series_members`]).
 /// It is looked up through its parent, with no pass over the document: the panels call this while they draw.
-fn is_series_group(doc: &Document, n: &Node) -> bool {
+pub(crate) fn is_series_group(doc: &Document, n: &Node) -> bool {
     let Some(index) = n.extras().series_index.and_then(|i| usize::try_from(i).ok()) else { return false };
     let graph = doc.parent_of(n.id).and_then(|parent| doc.node(parent)).and_then(|parent| parent.extras().graph.as_deref());
     graph.is_some_and(|spec| index < series_count(spec))

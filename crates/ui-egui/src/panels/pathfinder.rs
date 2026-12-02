@@ -136,9 +136,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Row::new().gap(Gap::Item).show(ui, |ui, _| {
             for ((icon, label, op), mode) in SHAPE_MODES.into_iter().zip(ShapeMode::ALL) {
                 let glyph = ShapeModeGlyph { icon: IconId::new(icon), mixed };
+                // The glyph paints the icon in its own inks, so it is used only for the question mark (mixed modes
+                // keep the buttons on). Otherwise the button paints the set icon, dimmed while it is off.
+                let spec = if mixed { IconSpec::glyph(&glyph) } else { IconSpec::svg(IconId::new(icon)) };
                 let value = if mixed { Mixed::Mixed } else { Mixed::Same(shared == Some(mode)) };
                 let out = ToggleButton::new(tl!(label).to_string(), Bind::given(value))
-                    .icon(IconSpec::glyph(&glyph))
+                    .icon(spec)
                     .icon_only()
                     .enabled(count >= 2)
                     .tooltip(tip(label))
@@ -187,7 +190,7 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 
 /// The states of the panel's own menu commands; the others read the commands' own rules.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
-    states.set(CommandRef::new("ui.pathfinder.trap"), CommandState::new().enabled(operands(app) >= 2));
+    states.set(CommandRef::new("ui.pathfinder.trap"), CommandState::new().enabled(operands(app) >= 2).title(tl!("Trap…")));
 }
 
 /// Runs the panel's own menu commands; `None` for any other id.

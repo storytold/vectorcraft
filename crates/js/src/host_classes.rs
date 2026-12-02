@@ -21,7 +21,10 @@
 //! has. Names the engine looks up itself, such as `toJSON` in `JSON.stringify`, do not go to the
 //! indexer. Assigning to such a name reads it with the indexer first, so the assignment throws what
 //! the read throws; otherwise the value is not kept. `k in object` calls the indexer with `true` as
-//! a third argument, and is true when it gives a value other than `undefined`.
+//! a third argument, and is true when it gives a value other than `undefined`. The `Array.prototype`
+//! methods that skip missing elements, such as `forEach` and `map`, read each index of such an
+//! object with that one call and take its answer as the element, so an indexer called with `true`
+//! gives the element itself, or `undefined` when there is none.
 //!
 //! `hasOwnProperty` and `propertyIsEnumerable` are true on an object of a host class for each
 //! member of its class and of the classes it descends from, apart from the members that are not
@@ -105,7 +108,10 @@ pub struct HostClass {
     /// What `reflect` tells of the members, each under the name of one of `members`. A member
     /// without an entry has the type `unknown` and nothing else.
     pub info: Vec<(String, MemberInfo)>,
-    /// What `object[i]` gives for an array index `i`.
+    /// What `object[i]` gives for an array index `i`. Called with `true` as a third argument, it
+    /// gives the same element, or `undefined` when there is none. The `Array.prototype` methods that
+    /// skip missing elements, such as `forEach` and `map`, make that call and use its answer as the
+    /// element; reads without the third argument, such as those of `join`, are ordinary reads.
     pub index: Option<HostFunction>,
     /// What `new Name(...)` and `Name(...)` give; without it both throw a `TypeError`.
     pub construct: Option<HostFunction>,
@@ -365,7 +371,8 @@ impl Interp {
 
     /// `object[k]` of an object of a host class, which its class's indexer `f` answers: `k` is an
     /// array index as a number, or a name as a string. With `probe`, for `k in object`, the indexer
-    /// gets `true` as a third argument.
+    /// gets `true` as a third argument and gives the element itself, or `undefined` when there is
+    /// none, not a marker.
     pub(crate) fn host_index(&mut self, f: &HostFunction, id: ObjId, k: Data, probe: bool) -> JsResult<Value> {
         self.use_fuel()?;
         if self.host_ref_size(id)?.is_none() {

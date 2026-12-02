@@ -446,7 +446,7 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 
 /// Show All Plates is available while the separations preview is on.
 pub(crate) fn menu_states(_app: &VectorcraftApp, states: &mut CommandStates) {
-    states.set(SHOW_ALL_PLATES, CommandState::new().enabled(proof::view().separations.is_some()));
+    states.set(SHOW_ALL_PLATES, CommandState::new().enabled(proof::view().separations.is_some()).title(tl!("Show All Plates")));
 }
 
 /// Runs the panel's own menu command `id`; `None` for any other id. Show All Plates turns the

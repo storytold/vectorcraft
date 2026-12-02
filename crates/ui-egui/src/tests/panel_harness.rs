@@ -126,6 +126,12 @@ impl Panel {
         self.aim(name, target)
     }
 
+    /// Moves the pointer over `name` without pressing a button.
+    pub(crate) fn hover(&mut self, name: &str) {
+        let at = self.find_aimed(name).center();
+        self.frame_with(vec![Event::PointerMoved(at)]);
+    }
+
     /// Clicks the control named `name`.
     pub(crate) fn click(&mut self, name: &str) {
         let target = self.find_aimed(name);
@@ -377,6 +383,20 @@ impl Panel {
         seen.is_some_and(|r| r.width() >= 0.0 && r.height() >= 0.0)
     }
 
+    /// The named control the latest frame lays out lowest, where its name finds that control: the control a reader
+    /// reaches last.
+    pub(crate) fn lowest(&self) -> Option<String> {
+        let mut names = self.names();
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .filter_map(|name| self.fixture.by_label(&name).map(|t| (name, t.rect.bottom())))
+            .filter(|(_, bottom)| bottom.is_finite())
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(name, _)| name)
+    }
+
     /// Whether the control named `name` takes input.
     pub(crate) fn enabled(&self, name: &str) -> bool {
         !self.fixture.tree().is_disabled_key(self.look(name).node)
@@ -397,14 +417,8 @@ impl Panel {
         let images = paint.textures_delta.set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |delta| (*id, delta.image.clone()))).collect();
         // The test reads the images; no renderer applies them.
         paint.textures_delta.clear();
-        let mut shapes = Vec::new();
-        let mut open: Vec<egui::Shape> = paint.shapes.into_iter().map(|clipped| clipped.shape).collect();
-        while let Some(shape) = open.pop() {
-            match shape {
-                egui::Shape::Vec(nested) => open.extend(nested),
-                shape => shapes.push(shape),
-            }
-        }
+        // Last painted first.
+        let shapes = crate::tests_labels::flat_painted_shapes(&paint.shapes).into_iter().rev().collect();
         (shapes, images)
     }
 
