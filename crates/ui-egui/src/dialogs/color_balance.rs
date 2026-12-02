@@ -437,8 +437,8 @@ mod tests {
         confirm(&mut app, &ctx);
         assert!(!app.session.in_interaction());
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
-        let lighter = vectorcraft_color::Color::from_hex(&fill_hex(&app, id)).unwrap().to_rgb()[0];
-        assert!(lighter > 0.6, "{lighter}");
+        // #808080 holds less than 50% black, so taking 50% away leaves none.
+        assert_eq!(fill_hex(&app, id), "#ffffff");
     }
 
     #[test]
