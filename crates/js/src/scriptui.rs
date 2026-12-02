@@ -2007,7 +2007,7 @@ fn live_now(i: &Interp, desc: &Value, held: &[Value], at: usize) -> JsResult<boo
 /// The state `name` of `o`, its own or the one its prototypes give, read without running a getter;
 /// `false` when a getter gives it or nothing does.
 fn plain_state(i: &Interp, o: ObjId, name: &str) -> JsResult<bool> {
-    Ok(match i.find_property(o, &key(name))? {
+    Ok(match i.find_ordinary_property(o, &key(name))? {
         Some(Prop::Data { value, .. }) => value.truthy(),
         _ => false,
     })
