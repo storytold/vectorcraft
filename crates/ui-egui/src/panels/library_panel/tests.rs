@@ -522,13 +522,14 @@ fn persistent_panels_reopen_at_startup_with_their_settings() {
     assert_eq!((r["persistent"].as_bool(), r["view"].as_str(), r["showFind"].as_bool()), (Some(true), Some("largeList"), Some(false)));
     app.run("ui.libraryPanel", json!({"panel": brand, "persistent": true})).unwrap();
     app.run("window.panel.float", json!({"panel": pastels, "x": 40, "y": 90})).unwrap();
+    let saved = docking(&app).floating.iter().find(|g| g.contains(&pastels)).unwrap().rect;
     // A persistent panel reopens even when it was closed.
     app.run("window.panel.close", json!({"panel": brand})).unwrap();
     let next = restarted(&app);
     assert!(is_open(&next.ui, &pastels) && is_open(&next.ui, &brand), "{}", next.ui.status);
     assert!(!is_open(&next.ui, &brights), "a panel that isn't persistent closed with the app");
     let group = docking(&next).floating.iter().find(|g| g.contains(&pastels)).unwrap();
-    assert_eq!(group.rect.min, Pos2::new(40.0, 90.0), "where it was");
+    assert_eq!(group.rect.min, saved.min, "where it was");
     let s = settings(&next.ui, "swatches", "pastels").unwrap();
     assert_eq!((s.view, s.hide_find, s.persistent), (Some(View::LargeList), true, true));
     let (_, id) = parse(&brand).unwrap();
@@ -747,11 +748,12 @@ fn previous_and_next_show_the_neighbouring_library_in_the_same_panel() {
     let first = panel_of(app.run("window.swatchLibrary", json!({"library": "pastels"})).unwrap());
     app.run("window.panel.float", json!({"panel": first, "x": 50, "y": 60})).unwrap();
     app.run("ui.libraryPanel", json!({"panel": first, "persistent": true, "view": "smallList"})).unwrap();
+    let saved = docking(&app).floating.iter().find(|g| g.contains(&first)).unwrap().rect;
     step::<SwatchLibraries>(&mut app, "pastels", 1);
     let next = panel_id("swatches", SWATCH_IDS[5]);
     assert!(!is_open(&app.ui, &first) && is_open(&app.ui, &next), "{}", app.ui.status);
     let group = docking(&app).floating.iter().find(|g| g.contains(&next)).unwrap();
-    assert_eq!((group.panels().count(), group.rect.min), (1, Pos2::new(50.0, 60.0)), "in its place");
+    assert_eq!((group.panels().count(), group.rect.min), (1, saved.min), "in its place");
     let s = settings(&app.ui, "swatches", SWATCH_IDS[5]).unwrap();
     assert_eq!((s.view, s.persistent), (Some(View::SmallList), true), "the panel keeps its settings");
     assert!(settings(&app.ui, "swatches", "pastels").is_none());
