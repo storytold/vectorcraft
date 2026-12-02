@@ -627,6 +627,43 @@ fn reflect_methods_answer_with_booleans_and_receivers() {
 }
 
 #[test]
+fn reflect_keeps_symbol_keys_as_symbols() {
+    truth(
+        "var s = Symbol('x'), o = { a: 1 }; o[s] = 7;
+         var read = Reflect.get(o, s) === 7 && Reflect.has(o, s) && !Reflect.has(o, Symbol('x'))
+             && Reflect.getOwnPropertyDescriptor(o, s).value === 7;
+         var written = Reflect.set(o, s, 8) && o[s] === 8;
+         var r = {}, base = {}; Object.defineProperty(base, s, { value: 1, writable: true });
+         var received = Reflect.set(base, s, 2, r) && r[s] === 2 && base[s] === 1;
+         var fixed = {}; Object.defineProperty(fixed, s, { value: 1 });
+         var refused = !Reflect.set(fixed, s, 2) && !Reflect.deleteProperty(fixed, s);
+         var t = Symbol('t'), defined = Reflect.defineProperty(o, t, { value: 3, configurable: true }) && o[t] === 3;
+         var deleted = Reflect.deleteProperty(o, t) && !(t in o) && o['Symbol(t)'] === undefined;
+         var keys = Reflect.ownKeys(o);
+         read && written && received && refused && defined && deleted && keys.length === 2 && keys[0] === 'a' && keys[1] === s",
+    );
+    // A proxy's Symbol keys are its target's.
+    truth(
+        "var s = Symbol('x'), t = { a: 1 }; t[s] = 1;
+         var keys = Reflect.ownKeys(new Proxy(t, {}));
+         keys.length === 2 && keys[0] === 'a' && keys[1] === s",
+    );
+}
+
+#[test]
+fn a_subclassable_built_in_runs_the_outer_get_trap_of_a_new_target_whose_inner_proxy_is_revoked() {
+    // The outer trap runs; its invariant check then reads the revoked target and throws
+    // (ECMA-262 2020 section 9.5.8, step 9).
+    truth(
+        "class DerivedArray extends Array {}
+         var P = {}, inner = Proxy.revocable(function () {}, {}), reads = 0;
+         var outer = new Proxy(inner.proxy, { get: function (t, k) { if (k === 'prototype') { reads++; return P; } } });
+         inner.revoke();
+         type_error(function () { Reflect.construct(DerivedArray, [], outer); }) && reads === 1",
+    );
+}
+
+#[test]
 fn reflect_construct_gives_a_built_in_object_the_prototype_of_new_target() {
     truth(
         "function F() {} F.prototype.kind = 'F';
@@ -708,6 +745,184 @@ fn a_descriptor_a_trap_makes_stays_reachable_while_it_is_read() {
 // ---- proxies elsewhere in the language ----
 
 #[test]
+fn proxy_with_bindings_honor_unscopables() {
+    truth_collecting(
+        "var x = 'outer', result, log = [], scope, blocked;
+         var p = new Proxy({ x: 'inner' }, {
+             has: function (t, k) { if (k === 'x') log.push('has'); return Reflect.has(t, k); },
+             get: function (t, k, r) {
+                 if (k === Symbol.unscopables) {
+                     scope = r;
+                     return new Proxy({ x: true }, { get: function (t, k, r) {
+                         log.push(k); blocked = r; return t[k];
+                     } });
+                 }
+                 throw 'unexpected binding read';
+             }
+         });
+         with (p) { result = x; }
+         result === 'outer' && scope === p && typeof blocked === 'object' && log.join() === 'has,x'",
+    );
+    for blocked in ["undefined", "null", "false", "1", "{}", "{ x: false }"] {
+        truth(&format!(
+            "var x = 'outer', result, t = {{ x: 'inner' }};
+             t[Symbol.unscopables] = {blocked};
+             with (new Proxy(t, {{}})) {{ result = x; }}
+             result === 'inner'"
+        ));
+    }
+    truth(
+        "var x = 'outer', kind, result, t = { x: 'inner' };
+         t[Symbol.unscopables] = { x: true };
+         with (new Proxy(t, {})) { x = 'changed'; kind = typeof x; result = delete x; }
+         x === 'changed' && t.x === 'inner' && kind === 'string' && result === false",
+    );
+    for trap in ["return new Proxy({}, { get: function () { throw marker; } });", "throw marker;"] {
+        truth(&format!(
+            "var marker = {{}}, caught = false;
+             var p = new Proxy({{ x: 1 }}, {{ get: function (t, k) {{
+                 if (k === Symbol.unscopables) {{ {trap} }} return t[k];
+             }} }});
+             try {{ with (p) {{ x; }} }} catch (e) {{ caught = e === marker; }}
+             caught"
+        ));
+    }
+    let mut realm = Realm::with_options(Options { e4x: true, ..es_options() }, Limits::default());
+    assert_eq!(
+        realm.run(
+            "function method() { return 'outer'; }
+             var t = { method: function () { return 'inner'; } }, result;
+             t[Symbol.unscopables] = { method: true };
+             with (new Proxy(t, {})) { result = method(); }
+             result === 'outer'"
+        ),
+        Ok(JsValue::Bool(true))
+    );
+}
+
+#[test]
+fn transparent_proxies_preserve_object_key_order() {
+    truth_collecting(
+        "var o = { z: 0, 10: 10, 2: 2, a: 1 }, a = [1, 2]; a.label = 'a';
+         [o, a].every(function (target) {
+             var p = new Proxy(new Proxy(target, {}), {});
+             return Object.keys(p).join() === Object.keys(target).join() &&
+                 Object.getOwnPropertyNames(p).join() === Object.getOwnPropertyNames(target).join() &&
+                 Reflect.ownKeys(p).join() === Reflect.ownKeys(target).join();
+         })",
+    );
+    truth(
+        "var calls = 0, p = new Proxy({ a: 1, b: 2 }, { ownKeys: function () { calls++; return ['b', 'a']; } });
+         var q = new Proxy(p, {});
+         Object.keys(q).join() === 'b,a' && Object.getOwnPropertyNames(q).join() === 'b,a' &&
+             Reflect.ownKeys(q).join() === 'b,a' && calls === 3",
+    );
+}
+
+#[test]
+fn concat_honors_proxy_spreadability_overrides() {
+    truth_collecting(
+        "var reads = 0, receiver, p = new Proxy([1, 2], { get: function (t, k, r) {
+             if (k === Symbol.isConcatSpreadable) { reads++; receiver = r; return false; }
+             return Reflect.get(t, k, r);
+         } });
+         var a = [].concat(p), b = p.concat(3);
+         a.length === 1 && a[0] === p && b.length === 2 && b[0] === p && b[1] === 3 && reads === 2 && receiver === p",
+    );
+    truth_collecting(
+        "var reads = [], receiver;
+         var p = new Proxy({ 0: 'a', 2: 'c', length: 3 }, { get: function (t, k, r) {
+             if (k === Symbol.isConcatSpreadable) { reads.push('spread'); receiver = r; return true; }
+             reads.push(k); return Reflect.get(t, k, r);
+         } });
+         var a = [].concat(p);
+         a.length === 3 && a[0] === 'a' && !(1 in a) && a[2] === 'c' && receiver === p && reads.join() === 'spread,length,0,2'",
+    );
+    truth(
+        "var p = new Proxy([1, 2], {}), t = [3, 4]; t[Symbol.isConcatSpreadable] = null;
+         var q = new Proxy(t, {}), a = [].concat(p, q);
+         a.length === 3 && a[0] === 1 && a[1] === 2 && a[2] === q",
+    );
+    truth(
+        "var marker = {}, caught = false;
+         var p = new Proxy([], { get: function (t, k) { if (k === Symbol.isConcatSpreadable) throw marker; return t[k]; } });
+         try { [].concat(p); } catch (e) { caught = e === marker; }
+         caught",
+    );
+    type_errors(&["var p = Proxy.revocable([], {}); p.revoke(); [].concat(p.proxy)"]);
+}
+
+#[test]
+fn spreadability_and_unscopables_kept_from_an_earlier_run_apply_only_with_the_option() {
+    let mut realm = es();
+    let setup = "var a = [1, 2]; a[Symbol.isConcatSpreadable] = false;
+                 var o = { x: 'own' }; o[Symbol.unscopables] = { x: true }; var x = 'outer'; true";
+    assert_eq!(realm.run(setup), Ok(JsValue::Bool(true)));
+    realm.set_es2015(false);
+    assert_eq!(realm.run("var c = [].concat(a), w; with (o) { w = x; } c.length === 2 && c[0] === 1 && w === 'own'"), Ok(JsValue::Bool(true)));
+    realm.set_es2015(true);
+    assert_eq!(realm.run("var c = [].concat(a), w; with (o) { w = x; } c.length === 1 && c[0] === a && w === 'outer'"), Ok(JsValue::Bool(true)));
+}
+
+#[test]
+fn define_properties_defines_array_index_keys_in_ascending_order() {
+    truth(
+        "var log = [], bag = {}; bag.b = { value: 0 }; bag[2] = { value: 2 }; bag[1] = { value: 1 };
+         var p = new Proxy({}, { defineProperty: function (t, k, d) { log.push(k); return Reflect.defineProperty(t, k, d); } });
+         Object.defineProperties(p, bag);
+         var wrapped = [], q = new Proxy({}, { defineProperty: function (t, k, d) { wrapped.push(k); return Reflect.defineProperty(t, k, d); } });
+         Object.defineProperties(q, new Proxy(bag, {}));
+         log.join() === '1,2,b' && wrapped.join() === '1,2,b'",
+    );
+    // Without the option, descriptors are read in the order for-in visits the names.
+    let mut realm = Realm::new();
+    let src = "var order = [], bag = {}; bag.b = 0; bag[2] = 0; bag[1] = 0;
+               var seen = [], descs = {};
+               for (var k in bag) { order.push(k); (function (k) { Object.defineProperty(descs, k, { enumerable: true, get: function () { seen.push(k); return { value: 0 }; } }); })(k); }
+               Object.defineProperties({}, descs);
+               seen.join() === order.join()";
+    assert_eq!(realm.run(src), Ok(JsValue::Bool(true)));
+}
+
+#[test]
+fn typed_array_statics_construct_through_proxy_receivers() {
+    truth_collecting(
+        "var p = new Proxy(Uint8Array, {}), a = p.of(257, 2), b = p.from([3, 260]);
+         a instanceof Uint8Array && a.length === 2 && a[0] === 1 && a[1] === 2 &&
+             b instanceof Uint8Array && b.length === 2 && b[0] === 3 && b[1] === 4",
+    );
+    truth_collecting(
+        "var calls = [], receiver, context = { add: 1 };
+         var p = new Proxy(Uint8Array, { construct: function (t, args, nt) {
+             calls.push(t === Uint8Array, args.length, args[0], nt === p);
+             return new Uint16Array(args[0]);
+         } });
+         var a = p.of(257, 2), b = p.from({ 0: 300, length: 1 }, function (v, i) { receiver = this; return v + i + this.add; }, context);
+         a instanceof Uint16Array && a[0] === 257 && a[1] === 2 && b instanceof Uint16Array && b[0] === 301 &&
+             receiver === context && calls.join() === 'true,1,2,true,true,1,1,true'",
+    );
+    for method in ["of(1, 2)", "from([1, 2])"] {
+        for result in ["{}", "new Uint8Array(1)", "new Proxy(new Uint8Array(2), {})"] {
+            truth(&format!(
+                "var p = new Proxy(Uint8Array, {{ construct: function () {{ return {result}; }} }});
+                 type_error(function () {{ p.{method}; }})"
+            ));
+        }
+        truth(&format!(
+            "var marker = {{}}, caught = false;
+             var p = new Proxy(Uint8Array, {{ construct: function () {{ throw marker; }} }});
+             try {{ p.{method}; }} catch (e) {{ caught = e === marker; }}
+             caught"
+        ));
+    }
+    truth(
+        "var pair = Proxy.revocable(Uint8Array, {}), p = pair.proxy;
+         pair.revoke();
+         type_error(function () { Uint8Array.of.call(p, 1); }) && type_error(function () { Uint8Array.from.call(p, [1]); })",
+    );
+}
+
+#[test]
 fn a_proxy_works_as_a_prototype_and_a_with_scope() {
     truth(
         "var p = new Proxy({}, { get: function (t, k, r) { return k === 'hi' ? 'from proxy' : undefined; },
@@ -732,21 +947,27 @@ fn a_proxy_works_as_a_prototype_and_a_with_scope() {
 fn typeof_reads_the_binding_a_with_scope_reported_once() {
     // GetBindingValue asks `has` again, and a binding gone by then reads as undefined without `get`.
     truth(
-        "var asked = 0, got = 0;
+        "var asked = 0, got = 0, unscopables = 0;
          var p = new Proxy({}, { has: function (t, k) { return k === 'x' && asked++ === 0; },
-                                 get: function (t, k) { got++; return k === 'x' ? function () {} : undefined; } });
+                                 get: function (t, k) {
+                                     if (k === Symbol.unscopables) { unscopables++; return undefined; }
+                                     got++; return k === 'x' ? function () {} : undefined;
+                                 } });
          var r;
          with (p) { r = typeof x; }
-         r === 'undefined' && asked === 2 && got === 0",
+         r === 'undefined' && asked === 2 && got === 0 && unscopables === 1",
     );
     // A plain read of the same binding takes the same path.
     truth(
-        "var asked = 0, got = 0;
+        "var asked = 0, got = 0, unscopables = 0;
          var p = new Proxy({}, { has: function (t, k) { return k === 'x' && asked++ === 0; },
-                                 get: function (t, k) { got++; return 1; } });
+                                 get: function (t, k) {
+                                     if (k === Symbol.unscopables) { unscopables++; return undefined; }
+                                     got++; return 1;
+                                 } });
          var r;
          with (p) { r = x; }
-         r === undefined && asked === 2 && got === 0",
+         r === undefined && asked === 2 && got === 0 && unscopables === 1",
     );
 }
 
@@ -755,15 +976,19 @@ fn e4x_bare_calls_resolve_proxy_scopes_once() {
     for present in ["asked++ < 2", "asked++ === 0", "false"] {
         let mut realm = Realm::with_options(Options { e4x: true, ..es_options() }, Limits::default());
         let src = format!(
-            "var asked = 0, got = 0, outer = 0, receiver;
+            "var asked = 0, got = 0, outer = 0, unscopables = 0, receiver;
              function method() {{ outer++; return 'outer'; }}
              var p = new Proxy({{}}, {{
                  has: function (t, k) {{ return k === 'method' && ({present}); }},
-                 get: function () {{ got++; return function () {{ receiver = this; return 'proxy'; }}; }}
+                 get: function (t, k) {{
+                     if (k === Symbol.unscopables) {{ unscopables++; return undefined; }}
+                     got++; return function () {{ receiver = this; return 'proxy'; }};
+                 }}
              }});
              var result, caught = false;
              try {{ with (p) {{ result = method(); }} }} catch (e) {{ caught = e instanceof TypeError; }}
-             {expected}",
+             ({expected}) && unscopables === {unscopables}",
+            unscopables = usize::from(present != "false"),
             expected = match present {
                 "asked++ < 2" => "result === 'proxy' && receiver === p && asked === 2 && got === 1 && outer === 0 && !caught",
                 "asked++ === 0" => "caught && asked === 2 && got === 0 && outer === 0",
@@ -779,16 +1004,21 @@ fn e4x_bare_calls_resolve_proxy_scopes_once() {
 #[test]
 fn concat_proxy_array_lengths_use_to_length() {
     truth(
-        "var lengths = [-1, -Infinity, NaN, -0, 0.9], reads = 0;
+        "var lengths = [-1, -Infinity, NaN, -0, 0.9], reads = 0, spreadReads = 0;
          var empty = lengths.every(function (length) {
              var p = new Proxy([7], {
-                 get: function (t, k) { if (k === 'length') return length; reads++; return t[k]; },
+                 get: function (t, k) {
+                     if (k === Symbol.isConcatSpreadable) { spreadReads++; return undefined; }
+                     if (k === 'length') return length;
+                     reads++; return t[k];
+                 },
                  has: function () { reads++; return true; }
              });
              return [3].concat(new Proxy(p, {}), 9).join() === '3,9';
          });
          var p = new Proxy([7, 8], { get: function (t, k) { return k === 'length' ? '1.9' : t[k]; } });
-         empty && reads === 0 && [].concat(p).join() === '7' && Array.prototype.concat.call(p, 9).join() === '7,9'",
+         empty && reads === 0 && spreadReads === lengths.length &&
+             [].concat(p).join() === '7' && Array.prototype.concat.call(p, 9).join() === '7,9'",
     );
 }
 
@@ -818,7 +1048,11 @@ fn concat_and_reviver_proxy_lengths_check_limits_before_reading_elements() {
     for length in ["4294967296", "Infinity"] {
         let setup = format!(
             "var p = new Proxy([], {{
-                 get: function (t, k) {{ if (k === 'length') return {length}; throw new Error('element read'); }},
+                 get: function (t, k) {{
+                     if (k === Symbol.isConcatSpreadable) return undefined;
+                     if (k === 'length') return {length};
+                     throw new Error('element read');
+                 }},
                  has: function () {{ throw new Error('element checked'); }}
              }});"
         );
@@ -1129,6 +1363,23 @@ fn a_typed_array_receiver_converts_the_value_for_an_index_it_lacks() {
     );
 }
 
+#[test]
+fn symbol_keys_pass_through_a_proxy_to_its_target() {
+    truth(
+        "var s = Symbol('x'), t = {}, p = new Proxy(t, {});
+         Object.defineProperty(p, s, { value: 7, writable: true, configurable: true });
+         var defined = t[s] === 7 && p[s] === 7 && Object.getOwnPropertySymbols(p)[0] === s;
+         p[s] = 8;
+         var written = t[s] === 8;
+         delete p[s];
+         var self = null, u = {}; Object.defineProperty(u, s, { set: function () { self = this; } });
+         var q = new Proxy(u, {}); q[s] = 1;
+         defined && written && !(s in t) && self === q && type_error(function () {
+             var pair = Proxy.revocable({}, {}); pair.revoke(); Object.defineProperty(pair.proxy, s, { value: 1 });
+         })",
+    );
+}
+
 fn namespace_script(source: &str) -> Realm {
     let mut realm = es();
     assert!(realm.run("var out = false;").is_ok());
@@ -1308,12 +1559,23 @@ fn a_host_function_refuses_a_proxy_and_names_the_argument() {
         }
     }
     assert!(seen.borrow().is_empty(), "the host function did not run");
-    // The traps did not run either.
+    // The same argument with a trap is refused too, before the host function or the trap runs.
     let mut realm = es();
-    let f: HostFunction = Rc::new(|_| Ok(Data::Undefined));
+    let calls = Rc::new(RefCell::new(0usize));
+    let counter = calls.clone();
+    let f: HostFunction = Rc::new(move |_| {
+        *counter.borrow_mut() += 1;
+        Ok(Data::Undefined)
+    });
     realm.define_host_object("host", vec![("take".into(), HostItem::Function(f))]).unwrap();
-    let r = realm.run("var ran = false; try { host.take(new Proxy({}, { ownKeys: function () { ran = true; return []; } })); } catch (e) {} ran");
-    assert_eq!(r, Ok(JsValue::Bool(false)));
+    let r = realm.run(
+        "var ran = false, threw = false;
+         try { host.take(new Proxy({}, { ownKeys: function () { ran = true; return []; } })); }
+         catch (e) { threw = e instanceof TypeError; }
+         threw && !ran",
+    );
+    assert_eq!(r, Ok(JsValue::Bool(true)));
+    assert_eq!(*calls.borrow(), 0, "the host function did not run");
 }
 
 #[test]
@@ -1704,6 +1966,19 @@ fn legacy_reflection_rejects_proxy_receivers_without_enumerating_them() {
 }
 
 #[test]
+fn legacy_reflect_find_reads_a_proxy_receiver_without_its_traps() {
+    let mut realm = es();
+    realm.add_script_extensions().unwrap();
+    let src = format!(
+        "{PRELUDE}
+         var r = ({{ a: 1 }}).reflect, find = r.find, calls = 0;
+         var p = new Proxy(r, {{ getOwnPropertyDescriptor: function (t, k) {{ calls++; return Object.getOwnPropertyDescriptor(t, k); }} }});
+         find.call(r, 'a') !== null && type_error(function () {{ find.call(p, 'a'); }}) && calls === 0"
+    );
+    assert_eq!(realm.run(&src), Ok(JsValue::Bool(true)));
+}
+
+#[test]
 fn transparent_proxy_and_reflect_membership_use_host_indexers() {
     let index: HostFunction = Rc::new(|args| {
         assert_eq!(args.get(2), Some(&Data::Bool(true)));
@@ -1855,6 +2130,131 @@ fn for_in_asks_only_the_proxies_that_listed_a_name() {
 }
 
 #[test]
+fn for_in_visits_a_name_from_a_prototype_trap_that_returns_a_new_proxy_each_time() {
+    // Each [[GetPrototypeOf]] gives a new proxy of `t`: the one asked before each name is not the
+    // one whose ownKeys listed it.
+    truth_collecting(
+        "var t = { a: 1, b: 2 };
+         var o = new Proxy({}, { ownKeys: function () { return []; }, getPrototypeOf: function () { return new Proxy(t, {}); } });
+         var seen = [];
+         for (var name in o) seen.push(name);
+         seen.join() === 'a,b'",
+    );
+    // A non-enumerable descriptor from such a proxy still does not hide a name further on.
+    truth(
+        "var c = { x: 1 };
+         var o = new Proxy({}, {
+             ownKeys: function () { return []; },
+             getPrototypeOf: function () {
+                 return new Proxy({}, {
+                     ownKeys: function () { return []; },
+                     getOwnPropertyDescriptor: function () { return { value: 0, enumerable: false, configurable: true }; },
+                     getPrototypeOf: function () { return c; }
+                 });
+             }
+         });
+         var seen = [];
+         for (var name in o) seen.push(name);
+         seen.join() === 'x'",
+    );
+    // Two proxies of one target on the chain: the one that listed nothing does not decide for the
+    // one that listed `x`.
+    truth(
+        "var t = {};
+         var b = new Proxy(t, {
+             ownKeys: function () { return ['x']; },
+             getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; }
+         });
+         var a = new Proxy(t, {
+             ownKeys: function () { return []; },
+             getOwnPropertyDescriptor: function () { return { value: 0, enumerable: false, configurable: true }; },
+             getPrototypeOf: function () { return b; }
+         });
+         var seen = [];
+         for (var name in a) seen.push(name);
+         seen.join() === 'x'",
+    );
+}
+
+#[test]
+fn for_in_keeps_the_names_a_proxy_listed_before_it_returns_itself_as_its_prototype() {
+    // The first visit lists `x`; the proxy is its own prototype once, and the second visit lists
+    // nothing. The name from the first visit is still visited.
+    truth(
+        "var keysCalls = 0, protoCalls = 0;
+         var p = new Proxy({}, {
+             ownKeys: function () { return keysCalls++ === 0 ? ['x'] : []; },
+             getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; },
+             getPrototypeOf: function () { return protoCalls++ === 0 ? p : null; }
+         });
+         var seen = [];
+         for (var name in p) seen.push(name);
+         seen.join() === 'x'",
+    );
+}
+
+#[test]
+fn for_in_matches_nested_fresh_wrappers_to_their_prototype_lookups() {
+    truth_collecting(
+        "var t = { a: 1, b: 2 }, middle = {};
+         var handler = {
+             ownKeys: function () { return []; },
+             getPrototypeOf: function () { return new Proxy(t, {}); }
+         };
+         var o = new Proxy({}, {
+             ownKeys: function () { return []; },
+             getPrototypeOf: function () { return new Proxy(middle, handler); }
+         });
+         var seen = [];
+         for (var name in o) seen.push(name);
+         seen.join() === 'a,b'",
+    );
+}
+
+#[test]
+fn for_in_does_not_ask_an_inserted_proxy_of_a_listing_proxys_target() {
+    truth_collecting(
+        "var t = { a: 1, b: 2 }, reads = 0;
+         var listed = new Proxy(t, {});
+         var o = Object.create(listed), seen = [];
+         for (var name in o) {
+             seen.push(name);
+             if (name === 'a') {
+                 Object.setPrototypeOf(o, new Proxy(t, {
+                     getOwnPropertyDescriptor: function () {
+                         reads++;
+                         return { value: 0, enumerable: false, configurable: true };
+                     },
+                     getPrototypeOf: function () { return listed; }
+                 }));
+             }
+         }
+         seen.join() === 'a,b' && reads === 0",
+    );
+}
+
+#[test]
+fn for_in_walks_many_empty_proxies_before_inherited_names() {
+    truth(
+        "var base = {}, depth = 256, count = 32, walks = 0, reads = 0;
+         for (var i = 0; i < count; i++) base['key' + i] = i;
+         function wrap(next) {
+             return new Proxy({}, {
+                 ownKeys: function () { return []; },
+                 getOwnPropertyDescriptor: function () { reads++; return undefined; },
+                 getPrototypeOf: function () { walks++; return next; }
+             });
+         }
+         var o = base;
+         for (var j = 0; j < depth; j++) o = wrap(o);
+         var seen = [];
+         for (var name in o) seen.push(name);
+         seen.length === count && seen.every(function (name, index) { return name === 'key' + index; }) &&
+             reads === 0 && walks === depth * (count + 1)",
+    );
+}
+
+#[test]
 fn for_in_reaches_a_name_past_a_typed_array_without_that_element() {
     truth(
         "var ta = new Uint8Array(1);
@@ -1983,6 +2383,14 @@ fn json_proxy_replacer_lengths_use_to_length() {
 }
 
 #[test]
+fn json_replacer_lists_charge_only_the_names_they_keep() {
+    // A long, sparse replacer array keeps one name, so only that name counts against the heap.
+    let limits = Limits { heap_bytes: 4 << 20, ..Limits::default() };
+    let src = "var r = ['a']; r.length = 50000; JSON.stringify({ a: 1, b: 2 }, r) === '{\"a\":1}'";
+    assert_eq!(Realm::with_options(es_options(), limits).run(src), Ok(JsValue::Bool(true)));
+}
+
+#[test]
 fn json_proxy_lengths_check_limits_before_reading_elements() {
     for length in ["4294967296", "Infinity"] {
         let setup = format!(
@@ -2007,13 +2415,19 @@ fn json_proxy_lengths_check_limits_before_reading_elements() {
         ),
         LimitKind::Fuel
     );
+    // A replacer list's length alone is not charged to the heap; the names it keeps are.
     let limits = Limits { heap_bytes: 4 << 20, ..Limits::default() };
     assert_eq!(
+        Realm::with_options(es_options(), limits.clone()).run(
+            "var p = new Proxy([], { get: function (t, k) { return k === 'length' ? 200000 : undefined; } });
+             JSON.stringify({ a: 1 }, p) === '{}'"
+        ),
+        Ok(JsValue::Bool(true))
+    );
+    assert_eq!(
         limit(
-            "var p = new Proxy([], { get: function (t, k) {
-                 if (k === 'length') return 1000000;
-                 throw new Error('element read');
-             } }); JSON.stringify({}, p)",
+            "var p = new Proxy([], { get: function (t, k) { return k === 'length' ? 200000 : 'name' + k; } });
+             JSON.stringify({}, p)",
             limits,
         ),
         LimitKind::Heap
@@ -2023,14 +2437,120 @@ fn json_proxy_lengths_check_limits_before_reading_elements() {
 #[test]
 fn transparent_proxies_construct_bound_builtins_without_allowing_subclasses() {
     truth(
-        "var B = Map.bind(null, [[1, 7]]), P = new Proxy(B, {}), Q = new Proxy(P, {});
+        "var B = Map.bind(null, [[1, 7]]), proto = Object.create(Map.prototype);
+         Object.defineProperty(B, 'prototype', { value: proto });
+         var P = new Proxy(B, {}), Q = new Proxy(P, {});
          var a = new P(), b = new Q(), c = Reflect.construct(Q, []);
          var R = new Proxy(Q.bind(null), {}), d = new R();
          var U = new Proxy(Uint8Array.bind(null, [7, 8]), {}), u = new U();
-         Object.defineProperty(B, 'prototype', { value: Map.prototype });
          a.get(1) === 7 && b.get(1) === 7 && c.get(1) === 7 && d.get(1) === 7 &&
-             Object.getPrototypeOf(a) === Map.prototype && u.length === 2 && u[1] === 8 &&
+             Object.getPrototypeOf(a) === proto && Object.getPrototypeOf(b) === proto && Object.getPrototypeOf(c) === proto &&
+             Object.getPrototypeOf(d) === Map.prototype && u.length === 2 && u[1] === 8 &&
              type_error(function () { class Child extends P {} new Child(); })",
+    );
+}
+
+#[test]
+fn own_keys_traps_may_give_symbols_and_keep_the_symbol_invariants() {
+    truth(
+        "var s = Symbol('s'), hidden = Symbol('h'), t = {}; t[hidden] = 1;
+         var calls = 0;
+         var open = new Proxy(t, { ownKeys: function () { calls++; return ['a', s]; } });
+         var listed = Reflect.ownKeys(open);
+         var syms = Object.getOwnPropertySymbols(open);
+         listed.length === 2 && listed[0] === 'a' && listed[1] === s && syms.length === 1 && syms[0] === s && calls === 2",
+    );
+    truth(
+        "var s = Symbol('s');
+         var mixed = Reflect.ownKeys(new Proxy({}, { ownKeys: function () { return [s, 'a', 'b']; } }));
+         mixed.length === 3 && mixed[0] === s && mixed[1] === 'a' && mixed[2] === 'b'",
+    );
+    type_errors(&[
+        "var s = Symbol('s'); var t = {}; Object.defineProperty(t, s, { value: 1 });
+         Reflect.ownKeys(new Proxy(t, { ownKeys: function () { return []; } }))",
+        "var s = Symbol('s'); Reflect.ownKeys(new Proxy({}, { ownKeys: function () { return [s, s]; } }))",
+        "var s = Symbol('s'); Reflect.ownKeys(new Proxy(Object.preventExtensions({}), { ownKeys: function () { return [s]; } }))",
+        "Reflect.ownKeys(new Proxy({}, { ownKeys: function () { return [1]; } }))",
+    ]);
+    truth(
+        "var s = Symbol('s'); var t = {}; Object.defineProperty(t, s, { value: 1 });
+         Reflect.ownKeys(new Proxy(t, { ownKeys: function () { return [s]; } })).length === 1",
+    );
+}
+
+#[test]
+fn own_keys_checks_target_descriptors_in_combined_key_order() {
+    truth(
+        "var s = Symbol('s'), u = Symbol('u'), t = { a: 1, b: 2 };
+         t[s] = 3; t[u] = 4;
+         var reads = [], extensible = 0;
+         var target = new Proxy(t, {
+             ownKeys: function () { return [s, 'a', u, 'b']; },
+             isExtensible: function () { extensible++; return true; },
+             getOwnPropertyDescriptor: function (t, k) {
+                 reads.push(String(k));
+                 if (k === s) Object.defineProperty(t, u, { configurable: false });
+                 return Object.getOwnPropertyDescriptor(t, k);
+             }
+         });
+         // The descriptor of `s`, read first, makes `u` non-configurable before `u` is read, so the
+         // outer trap that leaves `u` out breaks the invariant.
+         var threw = type_error(function () { Reflect.ownKeys(new Proxy(target, { ownKeys: function () { return ['b', 'a', s]; } })); });
+         var ok = Reflect.ownKeys(new Proxy(target, { ownKeys: function () { return ['b', u, 'a']; } }));
+         threw && reads.slice(0, 4).join() === 'Symbol(s),a,Symbol(u),b' && extensible === 2 && ok.length === 3",
+    );
+    truth(
+        "var s = Symbol('s'), t = { a: 1 }, marker = {};
+         Object.defineProperty(t, s, { value: 2 });
+         var target = new Proxy(t, {
+             ownKeys: function () { return [s, 'a']; },
+             getOwnPropertyDescriptor: function () { throw marker; }
+         });
+         var caught;
+         try { Reflect.ownKeys(new Proxy(target, { ownKeys: function () { return []; } })); }
+         catch (e) { caught = e; }
+         caught === marker",
+    );
+}
+
+#[test]
+fn own_keys_consumers_keep_interleaved_trap_keys() {
+    truth(
+        "var s = Symbol('s'), u = Symbol('u');
+         var p = new Proxy({}, { ownKeys: function () { return ['a', s, 'b', u, 'c']; } });
+         var keys = Reflect.ownKeys(p);
+         keys.length === 5 && keys[0] === 'a' && keys[1] === s && keys[2] === 'b' && keys[3] === u && keys[4] === 'c'",
+    );
+    truth(
+        "var s = Symbol('s'), t = { a: { value: 1 }, b: { value: 3 } };
+         t[s] = { value: 2 };
+         var order = [];
+         var props = new Proxy(t, {
+             ownKeys: function () { return ['a', s, 'b']; },
+             get: function (t, k) { order.push(k); return t[k]; }
+         });
+         var o = Object.defineProperties({}, props);
+         order.length === 3 && order[0] === 'a' && order[1] === s && order[2] === 'b' && o.a === 1 && o[s] === 2 && o.b === 3",
+    );
+}
+
+#[test]
+fn symbol_reads_through_a_proxy_call_its_get_trap() {
+    truth(
+        "var s = Symbol('s'); var seen;
+         var p = new Proxy({}, { get: function (t, k, r) { seen = [k, r]; return 5; } });
+         var child = Object.create(p);
+         p[s] === 5 && seen[0] === s && seen[1] === p && child[s] === 5 && seen[1] === child",
+    );
+    truth(
+        "var s = Symbol('s'); var t = {}; t[s] = 3;
+         new Proxy(t, {})[s] === 3 && Object.create(new Proxy(t, {}))[s] === 3",
+    );
+    type_errors(&["var s = Symbol('s'); var t = {}; Object.defineProperty(t, s, { value: 1 });
+         new Proxy(t, { get: function () { return 2; } })[s]"]);
+    truth(
+        "var p = new Proxy({}, { get: function (t, k) { if (k === Symbol.toPrimitive) return function () { return 9; }; } });
+         +p === 9",
     );
 }
 
