@@ -1200,6 +1200,7 @@ mod tests {
     fn a_script_gate_does_not_write_over_a_read_only_file() {
         let (base, _) = folders("gate-read-only");
         let out = base.join("out/kept.svg");
+        let _cleanup = ReadOnlyFixture { file: out.clone(), folder: base.clone() };
         std::fs::write(&out, "<svg/>").unwrap();
         let gate = ScriptGate {
             read: ScriptScope::default(),
@@ -1216,7 +1217,6 @@ mod tests {
         let document_write = || with_script_gate(documents.clone(), || check_write(&kept).is_ok());
         assert_eq!(check(&kept), (true, true));
         assert!(document_write(), "an open document's file is written");
-        let _cleanup = ReadOnlyFixture { file: out.clone(), folder: base.clone() };
         let mut perms = std::fs::metadata(&out).unwrap().permissions();
         perms.set_readonly(true);
         std::fs::set_permissions(&out, perms).unwrap();
