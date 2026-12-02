@@ -143,8 +143,8 @@ fn the_fonts_folder_next_to_a_document_is_an_absolute_path() {
     let (_dir, root) = folder("relative");
     std::fs::create_dir_all(root.join("pkg/Fonts")).unwrap();
     let cwd = std::env::current_dir().unwrap();
-    let up = "../".repeat(cwd.components().count().saturating_sub(1));
-    let relative = format!("{up}{}", root.join("pkg/doc.vectorcraft").strip_prefix("/").unwrap().display());
+    let up: std::path::PathBuf = std::iter::repeat_n(std::path::Component::ParentDir, cwd.components().count().saturating_sub(1)).collect();
+    let relative = up.join(root.join("pkg/doc.vectorcraft").strip_prefix("/").unwrap()).display().to_string();
     assert!(Path::new(&relative).is_relative());
     let mut s = session_for(&root);
     let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
