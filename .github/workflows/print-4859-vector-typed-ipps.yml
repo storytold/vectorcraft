@@ -1,0 +1,45 @@
+name: Typed IPPS print acceptance
+
+on:
+  push:
+    branches: [verify/vectorcraft-typed-ipps-fixture]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-vectorcraft-typed-ipps-fixture
+  cancel-in-progress: true
+
+jobs:
+  exact-endpoints:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: storytold/craft-libs
+          ref: 551cbcbf7ae1270a451b3ccfbbee9de5ebe48a22
+          path: shared-candidate
+          persist-credentials: false
+      - name: Build the typed printer registry acceptance probe
+        run: |
+          set -euo pipefail
+          probe="$RUNNER_TEMP/typed-probe"
+          mkdir -p "$probe/src"
+          cat >"$probe/Cargo.toml" <<EOF
+          [package]
+          name = "typed-probe"
+          version = "0.1.0"
+          edition = "2024"
+          [dependencies]
+          craft-print = { path = "$GITHUB_WORKSPACE/shared-candidate/crates/print", default-features = false, features = ["ipp"] }
+          EOF
+          cp shared-candidate/.github/qa/typed-ipps.rs "$probe/src/main.rs"
+          cargo build --manifest-path "$probe/Cargo.toml"
+      - name: Accept consented jobs only at the two exact fixture destinations
+        run: |
+          python3 shared-candidate/.github/qa/typed-ipps.py "$RUNNER_TEMP/typed-probe/target/debug/typed-probe"
+      - name: Exercise the unchanged WS-Print policy and its explicit TLS admission
+        working-directory: shared-candidate
+        run: cargo test --locked -p craft-wsd --lib policy::tests
