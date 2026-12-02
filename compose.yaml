@@ -7,3 +7,12 @@ services:
     restart: unless-stopped
     ports:
       - "${PORT:-8080}:8080"
+    # The image writes only to /tmp (logs go to stdout/stderr), so the root
+    # filesystem can stay read-only and the container needs no capabilities.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

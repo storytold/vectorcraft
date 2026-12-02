@@ -14,9 +14,10 @@ There is no server-side code. Upload the folder's contents anywhere that serves 
 
 ## Docker
 
-> The Docker recipe (`Dockerfile`, `.dockerignore`, `packaging/web/nginx.conf`) is
+> The Docker image recipe (`Dockerfile`, `.dockerignore`, `compose.yaml`) is
 > **community-maintained**: it is not built in CI or used for releases, so it can lag behind the
-> official web build above. Fixes are welcome.
+> official web build above. Fixes are welcome. `nginx.conf` is not Docker-only: this image uses it
+> and the release zip ships it as the Nginx sample config, so changes to it reach both.
 
 Docker with Buildx is required: the `Dockerfile` starts with `# syntax=docker/dockerfile:1` and
 uses `RUN --mount=type=cache`, which the classic builder cannot run, and `--load` is a Buildx
@@ -58,6 +59,11 @@ Stop and remove the container with:
 docker compose down
 ```
 
+`compose.yaml` also runs the container hardened: a read-only root filesystem, `/tmp` as a tmpfs,
+all capabilities dropped and `no-new-privileges`. The image needs nothing else writable. With
+plain `docker run`, pass `--read-only --tmpfs /tmp --cap-drop ALL --security-opt
+no-new-privileges` to get the same.
+
 The included `compose.yaml` uses the local image name `vectorcraft-web:local` and maps host
 port `8080` to container port `8080`. If port 8080 is already in use, set `PORT=8081`
 (e.g. `PORT=8081 docker compose up -d`) or change the host side of the mapping in
@@ -98,6 +104,10 @@ docker build --load \
 Cache mounts belong to the builder, so `docker builder prune` (or switching builders) makes the
 next build start from scratch. The image layer itself is still rebuilt from the cached
 dependencies.
+
+The default build strips the wasm name section for size, so a panic reports wasm addresses instead
+of function names. Build with `--build-arg CARGO_PROFILE_RELEASE_STRIP=none` when you need a
+readable stack trace to report a bug.
 
 The runtime runs as the `nginx` user on port **8080**, with a `/healthz` endpoint and Docker
 health check. It serves precompressed gzip assets when available and dynamically compresses
