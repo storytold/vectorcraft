@@ -2662,6 +2662,7 @@ fn a_reduced_cmyk_image_paints_its_own_inks() {
     let d = cmyk_doc_with("inks", blob, 8, 8);
     let on = RenderOptions { image_mips: true, ..Default::default() };
     let inks = Renderer::new().render_region_inks(&d, Rect::new(0.0, 0.0, 8.0, 8.0), 0.25, &on);
+    assert_eq!(inks.len(), 2 * 2 * 4, "2 × 2 pixels of four inks");
     for px in inks.as_chunks::<4>().0 {
         assert!(px.iter().zip(ink).all(|(a, b)| a.abs_diff(b) <= 1), "{px:?} vs {ink:?}");
     }
@@ -2805,6 +2806,7 @@ fn a_tiled_image_draws_what_the_whole_image_draws() {
     let plane = |ink| ink::ink_image(&key, &full, ink, d.images.get("seams"), false).1;
     let bytes = |pm: &Pixmap| pm.data().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect::<Vec<u8>>();
     let whole = ink::amounts(&bytes(&plane(Ink::Cmy)), &bytes(&plane(Ink::K)));
+    assert_eq!(drawn.len(), 300 * 40 * 4, "300 × 40 pixels of four inks");
     for (i, got) in drawn.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = (x0 as usize + i % 300, i / 300);
         let want = &whole[(y * w as usize + x) * 4..][..4];
