@@ -29,7 +29,7 @@ pub const PATHS_ONLY: &str = "A later effect reshapes the 3D object's paths; sho
 pub(crate) fn reshapes_paths_only(effects: &[vectorcraft_doc::Effect]) -> bool {
     effects.iter().any(|e| {
         e.visible
-            && crate::is_geometry(&e.id)
+            && (crate::is_geometry(&e.id) || crate::is_pathfinder(&e.id))
             && e.id != "distort.transform"
             && e.id.strip_prefix("warp.").and_then(crate::warp::WarpStyle::from_id).is_none()
     })

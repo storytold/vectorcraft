@@ -66,6 +66,40 @@ const MEDIUM: RenderSettings = RenderSettings { quality: 1, resolution: None, wh
 
 const FOUR: [&str; 4] = [super::super::EXTRUDE, crate::REVOLVE, super::super::INFLATE, super::super::ROTATE];
 
+#[test]
+fn rendered_eligibility_ignores_fills_below_the_top_fill() {
+    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in [super::super::EXTRUDE, super::super::INFLATE, super::super::ROTATE] {
+        let mut n = solid_square(id, Color::BLACK, json!({"render": {"mode": "rendered", "quality": "low"}}));
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let lower = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(
+            Gradient::new(GradientKind::Linear, stops),
+        )))));
+        n.appearance.items.insert(0, lower);
+        assert_eq!(crate::rendered_warning(&doc, &n), None, "{id}");
+        assert_eq!(images(&drawn(&n)).len(), 1, "{id}");
+        n.appearance.items.swap(0, 1);
+        assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(OPAQUE_ONLY), "{id}");
+        assert!(images(&drawn(&n)).is_empty(), "{id}");
+    }
+}
+
+#[test]
+fn later_pathfinder_uses_shaded_faces_and_reports_the_fallback() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    for id in [super::super::EXTRUDE, crate::REVOLVE] {
+        let mut n = solid_square(id, Color::BLACK, json!({"render": {"mode": "rendered", "quality": "low"}}));
+        n.appearance.effects.push(crate::new_effect("pathfinder.add", &json!({})).unwrap());
+        assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some(PATHS_ONLY), "{id}");
+        assert!(images(&drawn(&n)).is_empty(), "{id}");
+        assert!(faces_bounds(&drawn(&n)).is_some(), "{id}");
+        n.appearance.effects[1].visible = false;
+        assert_eq!(crate::rendered_warning(&doc, &n), None, "{id}");
+        assert_eq!(images(&drawn(&n)).len(), 1, "{id}");
+    }
+}
+
 /// The projection each mesh carries takes its points onto the page where the vector faces of the
 /// same solid lie: every corner of every facet is a projected mesh point, with and without
 /// perspective.

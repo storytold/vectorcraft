@@ -205,6 +205,35 @@ fn curved_seamed_fill(path: &vectorcraft_geom::PathData, seam: f64) -> Option<ve
     if elements.len() > SEAMED_FILL_EDGES + 2 || !elements.iter().any(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))) {
         return None;
     }
+    let segments: Vec<PathSeg> = bez.segments().collect();
+    for (i, a) in segments.iter().enumerate() {
+        let b = &segments[(i + 1) % segments.len()];
+        if matches!((a, b), (PathSeg::Line(_), PathSeg::Line(_))) {
+            continue;
+        }
+        let controls = |s: &PathSeg| match s {
+            PathSeg::Line(s) => vec![s.p0, s.p1],
+            PathSeg::Quad(s) => vec![s.p0, s.p1, s.p2],
+            PathSeg::Cubic(s) => vec![s.p0, s.p1, s.p2, s.p3],
+        };
+        let seam = a.end();
+        let directions: Vec<_> = controls(a)
+            .into_iter()
+            .map(|p| p - seam)
+            .chain(controls(b).into_iter().map(|p| seam - p))
+            .filter(|v| v.hypot() > 0.0)
+            .map(|v| v / v.hypot())
+            .collect();
+        let separated = directions.iter().any(|a| {
+            directions.iter().any(|b| {
+                let axis = *a + *b;
+                directions.iter().all(|v| axis.dot(*v) > 1e-12)
+            })
+        });
+        if !separated {
+            return None;
+        }
+    }
     let mut flat = vectorcraft_geom::BezPath::new();
     let mut overflow = false;
     let mut last = kurbo::Point::ZERO;
@@ -865,6 +894,26 @@ mod tests {
             assert!(seamed_fill(&vectorcraft_geom::PathData::from_bezpath(&flat), 1.0).is_some(), "flattening hides the reversal");
             let path = vectorcraft_geom::PathData::from_bezpath(&bez);
             let Some(over) = highlight_over(vectorcraft_doc::NodeId(1), &path, 1.0, Some(highlight)) else { panic!("a highlight") };
+            assert_eq!(over.path_data(), Some(&path));
+        }
+    }
+
+    #[test]
+    fn a_curved_edge_crossing_its_neighbor_keeps_the_highlight_outline() {
+        let mut folded = vectorcraft_geom::BezPath::new();
+        folded.move_to((0.0, 0.0));
+        folded.line_to((1000.0, 1000.0));
+        folded.quad_to((500.0, 499.999), (0.0, 0.2));
+        folded.line_to((-1000.0, 1000.0));
+        folded.line_to((-1000.0, -1000.0));
+        folded.close_path();
+        let highlight = vectorcraft_three_d::Highlight { flat: [0.5; 3], ramp: None };
+        for bez in [folded.clone(), folded.reverse_subpaths()] {
+            let mut flat = vectorcraft_geom::BezPath::new();
+            vectorcraft_geom::flatten(bez.iter(), HIGHLIGHT_FLATNESS, |el| flat.push(el));
+            assert!(seamed_fill_with_clearance(&vectorcraft_geom::PathData::from_bezpath(&flat), 1.0, 2.0 * HIGHLIGHT_FLATNESS).is_some());
+            let path = vectorcraft_geom::PathData::from_bezpath(&bez);
+            let over = highlight_over(vectorcraft_doc::NodeId(1), &path, 1.0, Some(highlight)).unwrap();
             assert_eq!(over.path_data(), Some(&path));
         }
     }

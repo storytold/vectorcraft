@@ -958,8 +958,17 @@ pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params:
         if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.keep_on_switch = true;
         }
-        if let Err(e) = app.session.preview(cmd, &params) {
-            app.ui.status = e.to_string();
+        match app.session.preview(cmd, &params) {
+            Ok(answer) => {
+                let warning = answer
+                    .get("warning")
+                    .and_then(Value::as_str)
+                    .or_else(|| answer.get("results")?.as_array()?.iter().find_map(|step| step.get("warning").and_then(Value::as_str)));
+                if let Some(warning) = warning {
+                    app.status(warning.to_string());
+                }
+            }
+            Err(e) => app.ui.status = e.to_string(),
         }
         if phase == Live::Released
             && let Err(e) = app.session.commit_interaction()

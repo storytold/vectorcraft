@@ -1008,6 +1008,11 @@ fn region(path: &PathData, rule: FillRule, item: &AppearanceItem) -> (PathData, 
 /// fill rule, its shape's scopes and the index of its shape.
 type Part<'a> = (&'a AppearanceItem, f32, PathData, FillRule, &'a [Scope], usize);
 
+fn solid_items(shape: &Profile) -> impl Iterator<Item = &AppearanceItem> {
+    let top_fill = shape.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));
+    shape.items.iter().enumerate().filter(move |(k, i)| Some(*k) == top_fill || matches!(i, AppearanceItem::Stroke(_))).map(|(_, i)| i)
+}
+
 /// The parts Extrude & Bevel and Inflate build solids from: each shape's top fill and its strokes,
 /// a group's members from the back up, each with its shape's opacity, the region it paints and its
 /// shape's scopes. The solids share the bounds of all their parts (`fallback` when none has any):
@@ -1017,8 +1022,7 @@ fn solid_parts(shapes: &[Profile], fallback: Rect) -> (Vec<Part<'_>>, Rect) {
         .iter()
         .enumerate()
         .flat_map(|(member, s)| {
-            let top_fill = s.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));
-            s.items.iter().enumerate().filter(move |(k, i)| Some(*k) == top_fill || matches!(i, AppearanceItem::Stroke(_))).map(move |(_, i)| {
+            solid_items(s).map(move |i| {
                 let (area, rule) = region(&s.path, s.rule, i);
                 (i, s.opacity, area, rule, s.scopes.as_slice(), member)
             })
@@ -2082,7 +2086,7 @@ fn art_for(
     {
         let image = if rendered::reshapes_paths_only(later) {
             Err(rendered::PATHS_ONLY.into())
-        } else if mapped_graphics(&p).is_empty() && rendered::takes(shapes.iter().flat_map(|s| &s.items), has_masks(shapes)) {
+        } else if mapped_graphics(&p).is_empty() && rendered::takes(shapes.iter().flat_map(solid_items), has_masks(shapes)) {
             meshes_for(fx, shapes, &mut 0, MAX_MESH_TRIANGLES).and_then(|meshes| {
                 let lighting = rendered::lighting(&fx.id, &p);
                 let lighting = match cast_shadow_with(&fx.id, &p, shapes, rendered::plane_settings(&p, &lighting))? {

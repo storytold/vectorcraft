@@ -1642,6 +1642,34 @@ fn rendered_warning_reaches_the_status_bar() {
     assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
 }
 
+#[test]
+fn live_rendered_edits_report_fallback_for_single_and_batched_targets() {
+    for count in [1, 2] {
+        let mut app = app();
+        let a = app.session.active().unwrap().selection.objects[0].0;
+        let mut ids = vec![a];
+        if count == 2 {
+            let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+            ids.push(b);
+        }
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        app.run(
+            "paint.setFill",
+            json!({"gradient": {"kind": "linear", "stops": [
+                {"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}
+            ]}}),
+        )
+        .unwrap();
+        set_type(&mut app, "extrude").unwrap();
+        super::set_render(&mut app, "rendered", Some("low"));
+        for phase in [Live::Dragging, Live::Released] {
+            app.ui.status.clear();
+            send(&mut app, Map::from_iter([("depth".into(), json!(40))]), phase);
+            assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY, "{count} targets");
+        }
+    }
+}
+
 /// Raster Settings OK shows why a rendered image falls back to shaded faces at a higher resolution.
 #[test]
 fn raster_settings_rendered_warning_reaches_the_status_bar() {
@@ -1765,8 +1793,8 @@ fn raster_settings_sets_resolution_and_background() {
     for name in ["Use Document Raster Effects Resolution", "Transparent", "White"] {
         assert!(panel.shows(name), "the dialog shows {name}");
     }
-    // One object takes the document's resolution and the other 150 ppi: the switch is blank, the
-    // resolution field shows the one resolution given, and neither background is picked.
+    // One object takes the document's resolution and the other 150 ppi. The switch and resolution
+    // field are mixed, and neither background is picked.
     use craft::behavior::Mixed;
     let switch = panel.toggled("Use Document Raster Effects Resolution");
     assert!(!matches!(switch, Some(Mixed::Same(_))), "the switch shows {switch:?} for a mixed selection");
@@ -1774,7 +1802,7 @@ fn raster_settings_sets_resolution_and_background() {
         assert_ne!(panel.toggled(name), Some(Mixed::Same(true)), "{name} is shown picked for a mixed selection");
     }
     let role = craft::ui::contract::Role::SPIN_BUTTON;
-    assert_eq!(panel.value_role("Resolution (ppi)", role).as_deref(), Some("150"));
+    assert_eq!(panel.value_role("Resolution (ppi)", role).as_deref(), Some(""), "a mixed resolution field is blank");
     let history = undo_len(&panel.app());
     let renders = |panel: &Panel| {
         let app = panel.app();

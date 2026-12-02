@@ -41,12 +41,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<(), String> {
         Some(d) => fields.set("document", FieldValue::Bool(d)),
         None => fields.set_mixed("document"),
     }
-    let mut given = resolutions.iter().flatten();
-    let opening = match given.next() {
-        None => Some(ppi),
-        Some(first) if given.all(|r| r == first) => Some(*first),
-        Some(_) => None,
-    };
+    let opening = opening_resolution(&resolutions, ppi);
     match opening {
         Some(r) => fields.set("resolution", FieldValue::Number(r)),
         None => fields.set_mixed("resolution"),
@@ -61,6 +56,14 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<(), String> {
     let opened = Opened { document, resolution: opening, background };
     open_held(app, dialog, move |app, answer| ok(app, answer, &opened)).ok_or("no window")?;
     Ok(())
+}
+
+fn opening_resolution(resolutions: &[Option<f64>], ppi: f64) -> Option<f64> {
+    let mut effective = resolutions.iter().map(|r| r.unwrap_or(ppi));
+    let Some(first) = effective.next() else {
+        return Some(ppi);
+    };
+    effective.all(|r| r == first).then_some(first)
 }
 
 /// The dialog over its rows.
@@ -129,6 +132,16 @@ fn ok(app: &mut VectorcraftApp, answer: &ParamResult, opened: &Opened) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_resolution_compares_document_and_explicit_ppi() {
+        assert_eq!(opening_resolution(&[None, Some(150.0)], 72.0), None);
+        assert_eq!(opening_resolution(&[Some(150.0), None], 72.0), None);
+        assert_eq!(opening_resolution(&[None, Some(150.0)], 150.0), Some(150.0));
+        assert_eq!(opening_resolution(&[None, None], 72.0), Some(72.0));
+        assert_eq!(opening_resolution(&[], 72.0), Some(72.0));
+        assert_eq!(opening_resolution(&[Some(72.0), Some(150.0)], 72.0), None);
+    }
 
     fn fields(set: &[(&str, FieldValue)]) -> DialogFields {
         let mut f = DialogFields::new();
