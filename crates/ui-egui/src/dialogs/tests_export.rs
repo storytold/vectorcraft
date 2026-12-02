@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
 use crate::tests_picks::Picker;
-use crate::{Services, VectorcraftApp};
+use crate::{AppSettings, Services, VectorcraftApp, from_app};
 
 pub(super) type Written = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
 
@@ -194,6 +194,47 @@ fn export_as_remembers_its_last_format_and_use_artboards() {
     app.run("file.exportAs", json!({"format": "svg", "useArtboards": false})).unwrap();
     let d = fields(&app);
     assert_eq!((&d["format"], &d["useArtboards"]), (&json!("svg"), &json!(false)));
+}
+
+/// #7916 across a restart: the format and Use Artboards are saved with the preferences, so a fresh
+/// app (loaded from the store as the host loads it) opens Export As there. The state is confirmed
+/// through the dialog and saved the way the host saves it (`from_app` into the settings store); an
+/// explicit format still wins after the reload, and the plug-in whole-document rule is unchanged
+/// (`tests_plugin_export::export_as_lists_exporters_and_writes_their_file_whole`).
+#[test]
+fn export_as_remembers_its_last_format_and_use_artboards_across_a_restart() {
+    use craft::settings::SettingsStore;
+    let dir = std::env::temp_dir().join(format!("vc-ui-export-as-prefs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut first, _) = app(2);
+    first.run("file.exportAs", json!({})).unwrap();
+    frame(&mut first);
+    set(&mut first, "format", json!("jpg"));
+    set(&mut first, "useArtboards", json!(true));
+    frame(&mut first);
+    confirm(&mut first);
+    assert_eq!(kind(&first).as_deref(), Some("jpgOptions"), "JPEG Options follow");
+    cancel(&mut first);
+    // The host's save path: `from_app` into the settings store, written to its file.
+    let (mut store, _) = SettingsStore::<AppSettings>::open_at(&dir);
+    store.set(from_app(&first));
+    store.flush().unwrap();
+    let (back, report) = SettingsStore::<AppSettings>::open_at(&dir);
+    assert!(report.section_errors.is_empty(), "{:?}", report.section_errors);
+    // A fresh app loads the saved state as `prefs::load_prefs` does, and opens Export As with no options.
+    let (mut fresh, _) = app(2);
+    fresh.ui = back.get().ui.clone().sanitized();
+    crate::prefs_dialog::restore(&mut fresh);
+    fresh.run("file.exportAs", json!({})).unwrap();
+    let d = fields(&fresh);
+    assert_eq!((&d["format"], &d["useArtboards"]), (&json!("jpg"), &json!(true)));
+    cancel(&mut fresh);
+    // An explicit format or option still wins over the remembered one after the reload.
+    fresh.run("file.exportAs", json!({"format": "svg", "useArtboards": false})).unwrap();
+    let d = fields(&fresh);
+    assert_eq!((&d["format"], &d["useArtboards"]), (&json!("svg"), &json!(false)));
+    cancel(&mut fresh);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The picture a raster file holds.
