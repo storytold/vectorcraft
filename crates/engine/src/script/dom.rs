@@ -224,6 +224,9 @@ pub(super) struct State {
     layers: RefCell<Vec<layers::LayerList>>,
     /// The uids of the documents whose active artboard `setActiveArtboardIndex` changed.
     pub(super) active_artboards: RefCell<Vec<u64>>,
+    /// The uids of the documents where `artboards.add` or `artboards.insert` gave the active
+    /// artboard another index.
+    pub(super) boards_shifted: RefCell<Vec<u64>>,
     /// Each open document's uid and the index of its active artboard when the run started, and for
     /// a document the run opened, the index before the run first added an artboard to it.
     pub(super) boards_at_start: RefCell<Vec<(u64, usize)>>,

@@ -3158,7 +3158,9 @@ through `$`:
   `compoundPathItems` and a layer's or group's `pageItems` list art topmost first, as the document's `pageItems` does. The document's
   `groupItems` and `compoundPathItems` hold every group or compound path at any depth, and a layer's or group's hold
   only the ones directly in it. A layer's `pageItems` leave out its sublayers, and a compound path's `pathItems`
-  list its paths, with the typename `PathItems`. `locked` true means the layer is locked. `color` is an object `{red, green, blue}` of whole
+  are a `PathItems` object that lists its paths: `length`, `[i]`, `index(key)`, `getByName(name)`, `parent` (the
+  compound path), `toString()` and `removeAll()`, which keeps the compound path, empty. Its methods that make a path
+  throw an error. `locked` true means the layer is locked. `color` is an object `{red, green, blue}` of whole
   numbers from 0 to 255. A layer's name is from 1 to 512 characters. A layer's `zOrderPosition` counts the layers
   beside it from 1 at the bottom, leaving out art, and `zOrder` with `BRINGFORWARD` or `SENDBACKWARD` moves it past
   the next layer beside it and any art between them.
@@ -3166,7 +3168,8 @@ through `$`:
   deselects only the layer's art (`select.toggle`); the rest of the selection, ruler guides included, stays. A layer
   with nothing to add or deselect runs no command.
   `clipped = true` makes the group's topmost object, which must be a path, a compound path or type, its clipping
-  path; `false` releases the mask; the group keeps its id. `groupItems.add()` makes an empty group on top of the
+  path; `false` releases the mask; the group keeps its id. A hidden or locked object that would become the clipping
+  path, or a hidden or locked clipping path that `false` would release, throws. `groupItems.add()` makes an empty group on top of the
   layer's or group's contents, or of the current layer's for the document's collection.
   `compoundPathItems.add()` throws, since a compound path holds at least one path. `artboards.add` and `insert` stop
   at 100 artboards in a document, the limit `Documents.add` uses. An artboard's rectangle is
@@ -3626,8 +3629,10 @@ through `$`:
   Distribute Spacing to the artboard, Select › All on Active Artboard, Edit Symbol, Fit to Artwork Bounds and Fit to
   Selected Art) and does not name one acts on the active document's active artboard, by the index it had as the run
   started, which the view keeps: after the script deletes artboards, the artboard now at that index, or the last one
-  past the end. While the Artboard tool has several artboards selected as the run starts, a paste step and a Fit to
-  Artwork Bounds step act on those instead, as in the panel's playback. A step of a recorded `command.batch` step that
+  past the end. After `artboards.add` or `insert` gives the active artboard another index, such a step acts on that
+  artboard at its new index. While the Artboard tool has several artboards selected as the run starts, a paste step
+  and a Fit to Artwork Bounds step act on those artboards, at the indices they have when the step runs, as in the
+  panel's playback. A step of a recorded `command.batch` step that
   names its `artboard` acts on that artboard, or the last one past the end, as `command.batch` gives it. VectorCraft's
   own rules: the action and its set are matched by their exact names, and a name that matches no action or more than
   one throws an error before any step runs, as does an action with no included step. A stop, and a step whose command a script may not run or the engine does not have

@@ -1936,11 +1936,12 @@ fn wrappers_go_stale_after_revert() {
         assert_eq!(log(&mut s, &source), vec![json!(stale), json!(2)], "{operation}");
     }
     // An artboard read before the revert is stale too, although the loaded document has a board with its id.
-    let source = "var b = app.activeDocument.artboards[0]; b.name = 'changed'; vc.run('file.revert');\
-                  try { b.name = 'wrong'; vc.log('ran'); } catch (e) { vc.log(e.message); } vc.log(app.activeDocument.artboards[0].name);";
+    let source = "var b = app.activeDocument.artboards[0], saved = b.name; b.name = 'changed'; vc.run('file.revert');\
+                  try { b.name = 'wrong'; vc.log('ran'); } catch (e) { vc.log(e.message); } vc.log(app.activeDocument.artboards[0].name); vc.log(saved);";
     let out = log(&mut s, source);
     assert_eq!(out[0], json!("Stale artboard"), "{out:?}");
-    assert_ne!(out[1], json!("wrong"), "{out:?}");
+    assert_ne!(out[2], json!("changed"), "{out:?}");
+    assert_eq!(out[1], out[2], "the revert gives the artboard the saved name: {out:?}");
 }
 
 #[test]
@@ -2011,10 +2012,52 @@ fn clipped_refuses_a_group_on_a_locked_artboard() {
     .unwrap();
     let steps = undo_steps(&s);
     run(&mut s, "app.activeDocument.groupItems[0].clipped = false;").unwrap();
-    let e = failure(&mut s, "app.activeDocument.groupItems[0].clipped = true;");
-    assert!(e.contains("locked artboard"), "{e}");
+    // The script reads `clipped` after the error, before the run's rollback could put a change back.
+    let out = log(
+        &mut s,
+        "var g = app.activeDocument.groupItems[0]; try { g.clipped = true; vc.log('ran'); } catch (e) { vc.log(e.message); } vc.log(g.clipped);",
+    );
+    assert!(out[0].as_str().unwrap().contains("locked artboard"), "{out:?}");
+    assert_eq!(out[1], json!(false), "{out:?}");
     assert!(!s.active().unwrap().doc.node(gid).unwrap().clips());
     assert_eq!(undo_steps(&s), steps);
+}
+
+/// `clipped` on a shown, unlocked group throws and changes nothing when the path that would become
+/// the clipping path, or the clipping path it would release, is locked.
+#[test]
+fn clipped_refuses_a_locked_clipping_path() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 0.0, 0.0, 5.0, 5.0));
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let gid = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let top = s.active().unwrap().doc.node(gid).unwrap().children().unwrap().last().unwrap().id;
+    let set = |s: &mut Session, on: bool| {
+        let source = format!(
+            "var g = app.activeDocument.groupItems[0]; try {{ g.clipped = {on}; vc.log('ran'); }} catch (e) {{ vc.log(e.message); }} vc.log(g.clipped);"
+        );
+        log(s, &source)
+    };
+    s.execute("object.setProps", &json!({"ids": [top.0], "locked": true})).unwrap();
+    let paint = format!("{:?}", s.active().unwrap().doc.node(top).unwrap());
+    let steps = undo_steps(&s);
+    let out = set(&mut s, true);
+    assert!(out[0].as_str().unwrap().contains("hidden or locked"), "{out:?}");
+    assert_eq!(out[1], json!(false), "{out:?}");
+    let now = s.active().unwrap().doc.node(gid).unwrap();
+    assert!(!now.clips());
+    assert_eq!(now.children().unwrap().last().unwrap().id, top, "the locked path stays on top");
+    assert_eq!(format!("{:?}", s.active().unwrap().doc.node(top).unwrap()), paint, "the locked path keeps its paint");
+    assert_eq!(undo_steps(&s), steps);
+    // Releasing a clipping mask whose clipping path is locked is refused too.
+    s.execute("object.setProps", &json!({"ids": [top.0], "locked": false})).unwrap();
+    assert_eq!(set(&mut s, true), [json!("ran"), json!(true)]);
+    let mask = s.active().unwrap().doc.node(gid).unwrap().children().unwrap()[0].id;
+    s.execute("object.setProps", &json!({"ids": [mask.0], "locked": true})).unwrap();
+    let out = set(&mut s, false);
+    assert!(out[0].as_str().unwrap().contains("hidden or locked"), "{out:?}");
+    assert_eq!(out[1], json!(true), "{out:?}");
 }
 
 /// A loop over `layers.length` and `layers[i]` lists the layers once while the document is
@@ -2032,6 +2075,41 @@ fn a_loop_over_layers_lists_them_once() {
     assert_eq!(out, vec![json!(n)]);
     let scans = crate::script::dom::LAYER_SCANS.with(std::cell::Cell::get);
     assert!(scans <= 2 * n, "{scans} nodes looked at for {n} layers");
+}
+
+/// A loop that reads each layer's `zOrderPosition` lists the layers and their places once while the
+/// document is unchanged.
+#[test]
+fn a_loop_over_layers_z_order_positions_lists_them_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for _ in 0..39 {
+        s.execute("layer.new", &json!({})).unwrap();
+    }
+    let n = s.active().unwrap().doc.layers.len() as u64;
+    crate::script::dom::LAYER_SCANS.with(|c| c.set(0));
+    let out = log(
+        &mut s,
+        "var L = app.activeDocument.layers, z = []; for (var i = 0; i < L.length; i++) z.push(L[i].zOrderPosition); vc.log(z[0]); vc.log(z[z.length - 1]);",
+    );
+    assert_eq!(out, vec![json!(n), json!(1)]);
+    let scans = crate::script::dom::LAYER_SCANS.with(std::cell::Cell::get);
+    assert!(scans <= 3 * n, "{scans} nodes looked at for {n} layers");
+}
+
+/// Assigning a layer an opacity its getter would read back as another number runs the command,
+/// though it is within 0.0001 of the opacity the layer has; the number the getter reports is a no-op.
+#[test]
+fn a_layers_opacity_is_set_unless_the_getter_already_reports_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    log(&mut s, "app.activeDocument.layers[0].opacity = 0;");
+    let steps = undo_steps(&s);
+    let out = log(&mut s, "var l = app.activeDocument.layers[0]; l.opacity = l.opacity; vc.log(l.opacity);");
+    assert_eq!(out, [json!(0)]);
+    assert_eq!(undo_steps(&s), steps, "the opacity the getter reports runs no command");
+    let out = log(&mut s, "var l = app.activeDocument.layers[0]; l.opacity = 0.00009; vc.log(l.opacity);");
+    assert_eq!(out, [json!(0.0001)]);
 }
 
 /// Art on a locked artboard stays: `remove()` and `removeAll()` throw and delete nothing.
@@ -2631,6 +2709,42 @@ fn a_compound_paths_path_items_are_path_items() {
          vc.log(p[0].typename); vc.log(d.layers[0].pageItems.typename);",
     );
     assert_eq!(out, [json!("PathItems"), json!(2), json!("PathItem"), json!("PageItems")]);
+}
+
+/// A compound path's `pathItems` is a `PathItems` object that lists the compound path's own paths:
+/// it reads them, its `parent` is the compound path, and each method that would make a path throws
+/// and makes none.
+#[test]
+fn a_compound_paths_path_items_list_its_paths_and_make_none() {
+    let (mut s, a, b) = doc();
+    rect(&mut s, 200.0, 20.0, 10.0, 10.0);
+    s.execute("object.setProps", &json!({"ids": [b.0], "name": "inner"})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, c = d.compoundPathItems[0], p = c.pathItems, n = d.pathItems.length;\
+         vc.log(p.parent === c); vc.log(p.getByName('inner').name);\
+         try { p.rectangle(10, 10, 5, 5); vc.log('made'); } catch (e) { vc.log(e.message); }\
+         try { p.add(); vc.log('made'); } catch (e) { vc.log(e.message); }\
+         vc.log(p.length); vc.log(d.pathItems.length === n);",
+    );
+    let refused = json!("a compound path's pathItems cannot make paths");
+    assert_eq!(out, [json!(true), json!("inner"), refused.clone(), refused, json!(2), json!(true)]);
+}
+
+/// `compound.pathItems.removeAll()` deletes the compound path's paths and keeps the compound path,
+/// empty, as `remove()` of its last path does.
+#[test]
+fn removing_all_of_a_compound_paths_paths_keeps_the_compound_path() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let c = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let out =
+        log(&mut s, "var c = app.activeDocument.compoundPathItems[0]; c.pathItems.removeAll(); vc.log(c.pathItems.length); vc.log(c.typename);");
+    assert_eq!(out, [json!(0), json!("CompoundPathItem")]);
+    assert!(s.active().unwrap().doc.node(NodeId(c)).is_some());
+    assert!(s.active().unwrap().doc.node(a).is_none() && s.active().unwrap().doc.node(b).is_none());
 }
 
 #[test]

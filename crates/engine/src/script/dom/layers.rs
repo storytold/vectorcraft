@@ -32,6 +32,8 @@
 //!   active artboard has another index at the end of the run, because artboards were inserted,
 //!   removed or reordered before it.
 
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -65,6 +67,8 @@ enum Kind {
     Group,
     /// Compound paths (`CompoundPathItem`).
     Compound,
+    /// Paths (`PathItem`): the `pathItems` of a compound path.
+    Path,
 }
 
 impl Kind {
@@ -73,6 +77,7 @@ impl Kind {
             Kind::Any => "PageItems",
             Kind::Group => "GroupItems",
             Kind::Compound => "CompoundPathItems",
+            Kind::Path => "PathItems",
         }
     }
 
@@ -81,6 +86,7 @@ impl Kind {
             Kind::Any => typename(n).is_some(),
             Kind::Group => typename(n) == Some("GroupItem"),
             Kind::Compound => typename(n) == Some("CompoundPathItem"),
+            Kind::Path => typename(n) == Some("PathItem"),
         }
     }
 }
@@ -227,7 +233,8 @@ fn layer_set_opacity(h: &Host, a: &[Data]) -> Answer {
     if !(0.0..=100.0).contains(&v) {
         return Err(HostError::Range("opacity must be from 0 to 100".into()));
     }
-    set_layer(h, a, "object.setProps", |n| (f64::from(n.opacity) * 100.0 - v).abs() < 1e-4, json!({"opacity": v}))
+    // Only the exact number the getter reports counts as the same opacity, as for a page item.
+    set_layer(h, a, "object.setProps", |n| (f64::from(n.opacity) * 100.0 * 1e4).round() / 1e4 == v, json!({"opacity": v}))
 }
 
 fn layer_color(h: &Host, a: &[Data]) -> Answer {
@@ -273,13 +280,19 @@ fn layer_to_string(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The layer's place among the layers beside it, from 1 at the bottom. Art beside a sublayer is
-/// not counted.
+/// not counted. The list of the layers beside it and each one's place in it are kept as
+/// [`layers_listed`] keeps the list, so a loop over the layers reads them once.
 fn layer_z_position(h: &Host, a: &[Data]) -> Answer {
     let (doc, id) = this_layer(h, a)?;
     let at = with_doc(h, doc, |_, st| {
-        let list = layer_list(&st.doc, st.doc.parent_of(id));
-        list.iter().position(|l| *l == id).map(|i| list.len() - i)
-    });
+        let (list, places) = layers_kept(h, st, st.doc.parent_of(id))?;
+        let places = places.get_or_init(|| {
+            #[cfg(test)]
+            super::LAYER_SCANS.with(|c| c.set(c.get() + list.len() as u64));
+            list.iter().enumerate().map(|(i, l)| (*l, i)).collect()
+        });
+        Ok::<_, HostError>(places.get(&id).map(|i| list.len() - i))
+    })?;
     at.map(|i| num(float(i as u64))).ok_or_else(|| HostError::Error(STALE_LAYER.into()))
 }
 
@@ -479,21 +492,28 @@ fn layer_list(d: &Document, parent: Option<NodeId>) -> Vec<NodeId> {
 }
 
 /// A document's uid, the document as it was, the parent a `Layers` object lists (`None`: the top
-/// level) and the layers it listed then.
-pub(super) type LayerList = (u64, Arc<Document>, Option<NodeId>, Rc<Vec<NodeId>>);
+/// level), the layers it listed then and, once a layer's place was asked for, each layer's index in
+/// that list.
+pub(super) type LayerList = (u64, Arc<Document>, Option<NodeId>, Rc<Vec<NodeId>>, Rc<OnceCell<HashMap<NodeId, usize>>>);
 
 /// The layers of `parent` as [`layer_list`] gives them. The last [`ART_LISTS`] lists are kept while
 /// their documents are unchanged, so a loop over `layers[i]` lists the layers once. Each new list
 /// is charged by the objects it looks at.
 fn layers_listed(h: &Host, st: &DocState, parent: Option<NodeId>) -> Result<Rc<Vec<NodeId>>> {
+    layers_kept(h, st, parent).map(|(ids, _)| ids)
+}
+
+/// The list [`layers_listed`] gives, with the index of each layer in it, which is built the first
+/// time it is asked for.
+fn layers_kept(h: &Host, st: &DocState, parent: Option<NodeId>) -> Result<(Rc<Vec<NodeId>>, Rc<OnceCell<HashMap<NodeId, usize>>>)> {
     {
         let mut lists = h.dom.layers.borrow_mut();
-        let at = lists.iter().position(|(uid, doc, p, _)| *uid == st.uid && Arc::ptr_eq(doc, &st.doc) && *p == parent);
+        let at = lists.iter().position(|(uid, doc, p, ..)| *uid == st.uid && Arc::ptr_eq(doc, &st.doc) && *p == parent);
         if let Some(at) = at {
             let list = lists.remove(at);
-            let ids = list.3.clone();
+            let kept = (list.3.clone(), list.4.clone());
             lists.push(list);
-            return Ok(ids);
+            return Ok(kept);
         }
     }
     let looked_at = match parent {
@@ -507,8 +527,9 @@ fn layers_listed(h: &Host, st: &DocState, parent: Option<NodeId>) -> Result<Rc<V
     if lists.len() >= ART_LISTS {
         lists.remove(0);
     }
-    lists.push((st.uid, st.doc.clone(), parent, ids.clone()));
-    Ok(ids)
+    let places = Rc::new(OnceCell::new());
+    lists.push((st.uid, st.doc.clone(), parent, ids.clone(), places.clone()));
+    Ok((ids, places))
 }
 
 fn layers_of(h: &Host, a: &[Data]) -> Answer {
@@ -781,12 +802,17 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
+    // A compound path whose members are cleared stays, empty, as it does after `remove()` of its last
+    // path.
+    let in_compound = c.is_some_and(|c| with_doc(h, doc, |_, st| st.doc.node(c).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))));
     if !ids.is_empty() {
         on_doc(h, doc.uid, true, |h| {
             for p in &masked {
                 command(h, "layer.clippingMask.toggle", &json!({"id": p.0}))?;
             }
-            command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}))
+            let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+            let params = if in_compound { json!({"ids": ids, "keepEmpty": true}) } else { json!({"ids": ids}) };
+            command(h, "edit.clear", &params)
         })?;
     }
     Ok(Data::Undefined)
@@ -852,10 +878,42 @@ fn compounds_remove_all(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn art_typename(h: &Host, a: &[Data], kind: Kind) -> Answer {
-    let (doc, c) = art_scope(h, arg(a, 0), kind.class())?;
-    // A compound path's `pathItems` are its `PageItems`: it holds only paths.
-    let compound = c.is_some_and(|c| with_doc(h, doc, |_, st| st.doc.node(c).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))));
-    Ok(text(if compound && kind == Kind::Any { "PathItems" } else { kind.class() }))
+    art_scope(h, arg(a, 0), kind.class())?;
+    Ok(text(kind.class()))
+}
+
+/// The `PathItems` of a compound path: a `PathItems` object whose handle names the compound path.
+/// `PathItems`' members hand over to the functions below when their handle names one
+/// ([`is_scoped_paths`]).
+fn compound_path_items(h: &Host, a: &[Data]) -> Answer {
+    let item = this_item_of(h, a, "CompoundPathItem")?;
+    Ok(collection(h, Kind::Path, Some(item.id), item.doc.uid))
+}
+
+pub(super) fn is_scoped_paths(a: &[Data]) -> bool {
+    host_ref_parts(arg(a, 0)).is_some_and(|(c, handle)| c == "PathItems" && handle.len() == 5)
+}
+
+pub(super) fn paths_typename(h: &Host, a: &[Data]) -> Answer {
+    art_typename(h, a, Kind::Path)
+}
+pub(super) fn paths_length(h: &Host, a: &[Data]) -> Answer {
+    art_length(h, a, Kind::Path)
+}
+pub(super) fn paths_parent(h: &Host, a: &[Data]) -> Answer {
+    art_parent(h, a, Kind::Path)
+}
+pub(super) fn paths_at(h: &Host, a: &[Data]) -> Answer {
+    art_at(h, a, Kind::Path)
+}
+pub(super) fn paths_by_name(h: &Host, a: &[Data]) -> Answer {
+    art_by_name(h, a, Kind::Path)
+}
+pub(super) fn paths_index(h: &Host, a: &[Data]) -> Answer {
+    art_index(h, a, Kind::Path)
+}
+pub(super) fn paths_remove_all(h: &Host, a: &[Data]) -> Answer {
+    art_remove_all(h, a, Kind::Path)
 }
 
 pub(super) fn scoped_typename(h: &Host, a: &[Data]) -> Answer {
@@ -943,17 +1001,31 @@ fn group_clipped(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `clipped = true`: the group's topmost object becomes its clipping path; `false` releases the
-/// clipping mask. The group keeps its id either way.
+/// clipping mask. The group keeps its id either way. The path that becomes or stops being the
+/// clipping path (the topmost object, or the bottom one while the group clips) must be shown and
+/// unlocked, as the group must.
 fn group_set_clipped(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "clipped")?;
     let item = this_item_of(h, a, "GroupItem")?;
-    let (now, ok) = with_doc(h, item.doc, |_, st| (st.doc.node(item.id).is_some_and(crate::doc::Node::clips), editable(&st.doc, item.id)));
+    let (now, ok, mask) = with_doc(h, item.doc, |_, st| {
+        let n = st.doc.node(item.id);
+        let now = n.is_some_and(crate::doc::Node::clips);
+        let children = n.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);
+        let mask = if now { children.first() } else { children.iter().rev().find(|c| !c.is_ruler_guide()) };
+        (now, editable(&st.doc, item.id), mask.map(|m| (m.id, editable(&st.doc, m.id))))
+    });
     if now == on {
         return Ok(Data::Undefined);
     }
     super::refuse_protected_edit(h, item)?;
     if !ok {
         return Err(HostError::Error(format!("Cannot change GroupItem {}: it is hidden or locked", item.id.0)));
+    }
+    if let Some((mask, mask_ok)) = mask {
+        super::refuse_protected_edit(h, Item { doc: item.doc, id: mask })?;
+        if !mask_ok {
+            return Err(HostError::Error(format!("Cannot change GroupItem {}: its clipping path {} is hidden or locked", item.id.0, mask.0)));
+        }
     }
     on_doc(h, item.doc.uid, true, |h| command(h, "layer.clippingMask.toggle", &json!({"id": item.id.0})))?;
     Ok(Data::Undefined)
@@ -977,7 +1049,7 @@ pub(super) fn members(class: &str, l: &Link) -> Vec<Described> {
             m.extend(["pathItems", "textFrames", "symbolItems", "placedItems", "rasterItems"].map(|m| later(l, "GroupItem", m)));
             m
         }
-        "CompoundPathItem" => named(vec![("pathItems", get(l, held_page_items), collection_of("PathItems"))]),
+        "CompoundPathItem" => named(vec![("pathItems", get(l, compound_path_items), collection_of("PathItems"))]),
         _ => Vec::new(),
     }
 }
@@ -1333,6 +1405,14 @@ fn add_board(h: &Host, a: &[Data], at: Option<&Data>) -> Answer {
             st.doc.artboards.get(to.unwrap_or(index)).map(|ab| ab.id).ok_or_else(|| HostError::Error("the artboard was not made".into()))
         })
     })?;
+    // The active artboard keeps its id; an artboard inserted before it gives it the next index, which
+    // the steps `app.doScript` plays then act on.
+    if with_doc(h, doc, |_, st| active_artboard(st)) != active {
+        let mut shifted = h.dom.boards_shifted.borrow_mut();
+        if !shifted.contains(&doc.uid) {
+            shifted.push(doc.uid);
+        }
+    }
     Ok(board_ref(h, doc.uid, id))
 }
 

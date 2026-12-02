@@ -827,9 +827,10 @@ struct Host {
     /// view keeps that index while the run goes on, so the steps `app.doScript` plays act on it.
     active_artboards: Vec<(u64, usize)>,
     /// The artboards the Artboard tool had selected in the active document as the run starts (two or
-    /// more), with that document's uid. The run gives the tool fresh state, which drops them, so the
-    /// steps `app.doScript` plays read them here.
-    artboard_picks: Option<(u64, Vec<usize>)>,
+    /// more), by artboard id, with that document's uid. The run gives the tool fresh state, which
+    /// drops them, so the steps `app.doScript` plays read them here, at the indices those artboards
+    /// have when each step runs.
+    artboard_picks: Option<(u64, Vec<u32>)>,
     /// The documents open when the run began as the person last left them, each with its own file
     /// and the file it was read from ([`crate::DocState::as_person_left`],
     /// [`crate::cmd::links::LinkBase::of_files`]), until the run's first command takes the files
@@ -2235,7 +2236,10 @@ impl Session {
         }
         // The Artboard tool's selection, which the fresh tool state below drops.
         let picks = cmd::artboard_tool_picks(self);
-        let artboard_picks = self.active().filter(|_| !picks.is_empty()).map(|d| (d.uid, picks));
+        let artboard_picks = self
+            .active()
+            .filter(|_| !picks.is_empty())
+            .map(|d| (d.uid, picks.iter().filter_map(|i| d.doc.artboards.get(*i).map(|ab| ab.id)).collect()));
         self.reset_tool();
         let open: Vec<u64> = self.docs.iter().map(|d| d.uid).collect();
         self.script_high_water.retain(|uid, _| open.contains(uid));

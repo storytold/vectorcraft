@@ -254,20 +254,30 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         // Saved steps run as they run in the Actions panel: keys their commands no longer read are
         // passed over.
         // A document whose active artboard the run set with `setActiveArtboardIndex` plays on that
-        // artboard, and the Artboard tool's selection as the run started no longer holds for it.
-        let picks = h.artboard_picks.as_ref().filter(|(uid, _)| !h.dom.active_artboards.borrow().contains(uid));
-        let active: Vec<(u64, usize)> = {
+        // artboard, and the Artboard tool's selection as the run started no longer holds for it. One
+        // where `artboards.add` or `artboards.insert` moved the active artboard to another index plays
+        // on that artboard at its new index. The Artboard tool's selection is the artboards it held,
+        // at the indices they have now.
+        let (active, picks): (Vec<(u64, usize)>, Option<(u64, Vec<usize>)>) = {
             let moved = h.dom.active_artboards.borrow();
+            let shifted = h.dom.boards_shifted.borrow();
             let session = h.session.borrow();
-            h.active_artboards
+            let doc = |uid: u64| session.documents().iter().find(|d| d.uid == uid);
+            let active = h
+                .active_artboards
                 .iter()
-                .map(|&(uid, i)| match session.documents().iter().find(|d| d.uid == uid) {
-                    Some(st) if moved.contains(&uid) => (uid, super::dom::active_artboard(st)),
+                .map(|&(uid, i)| match doc(uid) {
+                    Some(st) if moved.contains(&uid) || shifted.contains(&uid) => (uid, super::dom::active_artboard(st)),
                     _ => (uid, i),
                 })
-                .collect()
+                .collect();
+            let picks = h.artboard_picks.as_ref().filter(|(uid, _)| !moved.contains(uid)).map(|(uid, ids)| {
+                let at = doc(*uid).map(|st| ids.iter().filter_map(|id| st.doc.artboards.iter().position(|ab| ab.id == *id)).collect());
+                (*uid, at.unwrap_or_default())
+            });
+            (active, picks)
         };
-        let start = Start { active: &active, picks, batch: s.artboard };
+        let start = Start { active: &active, picks: picks.as_ref(), batch: s.artboard };
         let params = on_active_artboard(&h.session.borrow(), &start, &s.id, &s.params);
         let outer = h.session.borrow_mut().set_replaying(true);
         let r = command(h, &s.id, &params);
