@@ -184,6 +184,7 @@ fn reverse_mirrors_midpoints() {
         r.reverse();
         let mids: Vec<f32> = r.stops.iter().map(|s| s.midpoint).collect();
         let want: Vec<f32> = g.stops.iter().rev().skip(1).map(|s| 1.0 - s.midpoint).chain([0.5]).collect();
+        assert_eq!(mids.len(), g.stops.len(), "reversing keeps every stop");
         assert!(mids.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{mids:?} {want:?}");
         for i in 0..=20 {
             let t = i as f32 / 20.0;
@@ -291,6 +292,7 @@ fn remove_keeps_two() {
 fn move_reorders_and_tracks_index() {
     let g = g3();
     let (v, i) = move_stop(&g.stops, 0, 0.8);
+    assert_eq!(v.len(), g.stops.len(), "moving keeps every stop");
     assert_eq!(i, 1);
     assert_eq!(v[1].color.to_hex(), "#ffffff");
     assert!(v.windows(2).all(|w| w[0].offset <= w[1].offset));
@@ -1176,7 +1178,8 @@ fn a_conic_with_no_extent_or_bad_numbers_still_sweeps() {
         assert!(t(90.0, 50.0).abs() < 1e-12, "{g:?}");
         assert!((t(50.0, 90.0) - 0.25).abs() < 1e-12, "{g:?}");
         let wedges = g.conic_wedges(Rect::new(0.0, 0.0, 100.0, 100.0), 4, false);
-        assert!(wedges.iter().flat_map(|(pts, _)| pts).all(|p| p.is_finite()), "{g:?}");
+        assert_eq!(wedges.len(), 4, "{g:?}");
+        assert!(wedges.iter().all(|(pts, _)| pts.len() >= 3 && pts.iter().all(|p| p.is_finite())), "{g:?}: {wedges:?}");
     }
     // A flat extent keeps the vector's direction and the sign of its aspect.
     let down = GradientGeom { end: Point::new(50.0, 80.0), ..conic_at(c, 30.0, 0.0) };
