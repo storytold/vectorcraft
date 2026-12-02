@@ -74,7 +74,7 @@ vectorcraft-pdf = { path = "crates/pdf" }
 vectorcraft-format = { path = "crates/format" }
 vectorcraft-tools = { path = "crates/tools" }
 # Without its default `bundled-fonts`, as vectorcraft-text: each crate that wants the fonts asks for
-# them, so an embedder can build without them (docs/development.md Ã¢â‚¬Âº Leaving out the bundled fonts).
+# them, so an embedder can build without them (docs/development.md › Leaving out the bundled fonts).
 vectorcraft-engine = { path = "crates/engine", default-features = false }
 vectorcraft-ui-egui = { path = "crates/ui-egui" }
 vectorcraft-mcp = { path = "crates/mcp" }
@@ -115,7 +115,7 @@ wat = "1.228"
 # vectorcraft-text gives it. The other default features stay.
 vello_cpu = { version = "0.2", default-features = false, features = ["std", "png", "u8_pipeline", "f32_pipeline"] }
 # The image crate still decodes and encodes for the readers not yet moved to craft-image-codecs
-# (File Ã¢â‚¬Âº Open's raster path, PDF and SVG images, the renderer's image paint, DIBs). Its format
+# (File › Open's raster path, PDF and SVG images, the renderer's image paint, DIBs). Its format
 # features stay until the last of those moves, so no file that opens today stops opening.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "tiff", "bmp", "tga"] }
 # Without `text` and the system fonts (fontdb, harfrust and skrifa, at other versions than ours):
@@ -136,7 +136,7 @@ ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 # craft-stream-codecs' Group 3 rows with (vectorcraft-doc's and vectorcraft-engine's dev-dependencies).
 tiff = "0.11"
 zune-jpeg = "0.5"
-# JPEG XL decoder (pure Rust, MIT OR Apache-2.0): File Ã¢â‚¬Âº Open and Place read `.jxl` images. It is
+# JPEG XL decoder (pure Rust, MIT OR Apache-2.0): File › Open and Place read `.jxl` images. It is
 # built without its default `rayon` feature and decodes on one thread.
 jxl-oxide = { version = "0.12.6", default-features = false }
 # jxl-oxide's color conversions, run on colors after their alpha is divided out.
@@ -171,7 +171,7 @@ too_many_arguments = "deny"
 wildcard_imports = "deny"
 dbg_macro = "warn"
 # VectorCraft never crashes: shipped code returns `Result`/`Option` instead of panicking (see
-# AGENTS.md Ã¢â‚¬Âº Robustness). Tests may unwrap (clippy.toml).
+# AGENTS.md › Robustness). Tests may unwrap (clippy.toml).
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
