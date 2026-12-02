@@ -389,7 +389,10 @@ fn concat(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult
             let mut n = 0u64;
             for e in std::iter::once(Value::Object(o)).chain(args.iter().cloned()) {
                 interp.use_fuel()?;
-                let override_spread = match (e.as_object(), interp.well_known(|w| &w.is_concat_spreadable)) {
+                // Code run without the ECMAScript 2015 option reads no such Symbol, even in a realm
+                // that has it from an earlier run.
+                let spreadable = if interp.options.es2015 { interp.well_known(|w| &w.is_concat_spreadable) } else { None };
+                let override_spread = match (e.as_object(), spreadable) {
                     (Some(_), Some(sym)) => interp.get_value_sym(&e, &sym)?,
                     _ => Value::Undefined,
                 };

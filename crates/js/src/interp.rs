@@ -1634,7 +1634,10 @@ impl Interp {
         if !self.scope_has(object, name)? {
             return Ok(false);
         }
-        if with_this && let Some(sym) = self.well_known(|w| &w.unscopables) {
+        if with_this
+            && self.options.es2015
+            && let Some(sym) = self.well_known(|w| &w.unscopables)
+        {
             let blocked = self.get_value_sym(&Value::Object(object), &sym)?;
             if let Value::Object(o) = blocked {
                 let value = self.rooted(&[Value::Object(o)], |i| i.get_from(o, name, &Value::Object(o)))?;

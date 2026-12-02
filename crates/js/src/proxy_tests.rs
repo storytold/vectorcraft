@@ -853,6 +853,38 @@ fn concat_honors_proxy_spreadability_overrides() {
 }
 
 #[test]
+fn spreadability_and_unscopables_kept_from_an_earlier_run_apply_only_with_the_option() {
+    let mut realm = es();
+    let setup = "var a = [1, 2]; a[Symbol.isConcatSpreadable] = false;
+                 var o = { x: 'own' }; o[Symbol.unscopables] = { x: true }; var x = 'outer'; true";
+    assert_eq!(realm.run(setup), Ok(JsValue::Bool(true)));
+    realm.set_es2015(false);
+    assert_eq!(realm.run("var c = [].concat(a), w; with (o) { w = x; } c.length === 2 && c[0] === 1 && w === 'own'"), Ok(JsValue::Bool(true)));
+    realm.set_es2015(true);
+    assert_eq!(realm.run("var c = [].concat(a), w; with (o) { w = x; } c.length === 1 && c[0] === a && w === 'outer'"), Ok(JsValue::Bool(true)));
+}
+
+#[test]
+fn define_properties_defines_array_index_keys_in_ascending_order() {
+    truth(
+        "var log = [], bag = {}; bag.b = { value: 0 }; bag[2] = { value: 2 }; bag[1] = { value: 1 };
+         var p = new Proxy({}, { defineProperty: function (t, k, d) { log.push(k); return Reflect.defineProperty(t, k, d); } });
+         Object.defineProperties(p, bag);
+         var wrapped = [], q = new Proxy({}, { defineProperty: function (t, k, d) { wrapped.push(k); return Reflect.defineProperty(t, k, d); } });
+         Object.defineProperties(q, new Proxy(bag, {}));
+         log.join() === '1,2,b' && wrapped.join() === '1,2,b'",
+    );
+    // Without the option, descriptors are read in the order for-in visits the names.
+    let mut realm = Realm::new();
+    let src = "var order = [], bag = {}; bag.b = 0; bag[2] = 0; bag[1] = 0;
+               var seen = [], descs = {};
+               for (var k in bag) { order.push(k); (function (k) { Object.defineProperty(descs, k, { enumerable: true, get: function () { seen.push(k); return { value: 0 }; } }); })(k); }
+               Object.defineProperties({}, descs);
+               seen.join() === order.join()";
+    assert_eq!(realm.run(src), Ok(JsValue::Bool(true)));
+}
+
+#[test]
 fn typed_array_statics_construct_through_proxy_receivers() {
     truth_collecting(
         "var p = new Proxy(Uint8Array, {}), a = p.of(257, 2), b = p.from([3, 260]);
@@ -1527,12 +1559,23 @@ fn a_host_function_refuses_a_proxy_and_names_the_argument() {
         }
     }
     assert!(seen.borrow().is_empty(), "the host function did not run");
-    // The traps did not run either.
+    // The same argument with a trap is refused too, before the host function or the trap runs.
     let mut realm = es();
-    let f: HostFunction = Rc::new(|_| Ok(Data::Undefined));
+    let calls = Rc::new(RefCell::new(0usize));
+    let counter = calls.clone();
+    let f: HostFunction = Rc::new(move |_| {
+        *counter.borrow_mut() += 1;
+        Ok(Data::Undefined)
+    });
     realm.define_host_object("host", vec![("take".into(), HostItem::Function(f))]).unwrap();
-    let r = realm.run("var ran = false; try { host.take(new Proxy({}, { ownKeys: function () { ran = true; return []; } })); } catch (e) {} ran");
-    assert_eq!(r, Ok(JsValue::Bool(false)));
+    let r = realm.run(
+        "var ran = false, threw = false;
+         try { host.take(new Proxy({}, { ownKeys: function () { ran = true; return []; } })); }
+         catch (e) { threw = e instanceof TypeError; }
+         threw && !ran",
+    );
+    assert_eq!(r, Ok(JsValue::Bool(true)));
+    assert_eq!(*calls.borrow(), 0, "the host function did not run");
 }
 
 #[test]
@@ -2269,13 +2312,15 @@ fn json_proxy_lengths_check_limits_before_reading_elements() {
 #[test]
 fn transparent_proxies_construct_bound_builtins_without_allowing_subclasses() {
     truth(
-        "var B = Map.bind(null, [[1, 7]]), P = new Proxy(B, {}), Q = new Proxy(P, {});
+        "var B = Map.bind(null, [[1, 7]]), proto = Object.create(Map.prototype);
+         Object.defineProperty(B, 'prototype', { value: proto });
+         var P = new Proxy(B, {}), Q = new Proxy(P, {});
          var a = new P(), b = new Q(), c = Reflect.construct(Q, []);
          var R = new Proxy(Q.bind(null), {}), d = new R();
          var U = new Proxy(Uint8Array.bind(null, [7, 8]), {}), u = new U();
-         Object.defineProperty(B, 'prototype', { value: Map.prototype });
          a.get(1) === 7 && b.get(1) === 7 && c.get(1) === 7 && d.get(1) === 7 &&
-             Object.getPrototypeOf(a) === Map.prototype && u.length === 2 && u[1] === 8 &&
+             Object.getPrototypeOf(a) === proto && Object.getPrototypeOf(b) === proto && Object.getPrototypeOf(c) === proto &&
+             Object.getPrototypeOf(d) === Map.prototype && u.length === 2 && u[1] === 8 &&
              type_error(function () { class Child extends P {} new Child(); })",
     );
 }

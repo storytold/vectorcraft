@@ -441,12 +441,15 @@ impl Interp {
     }
 
     /// The object's own names and its own Symbols together, from a single [[OwnPropertyKeys]]:
-    /// one `ownKeys` trap call for a proxy.
+    /// one `ownKeys` trap call for a proxy. With [`crate::Options::es2015`] the names come in
+    /// ECMAScript order (array indices ascending first), through proxies without an `ownKeys`
+    /// trap too; without it they come in the order `for-in` visits them.
     pub(crate) fn own_keys_and_symbols(&mut self, id: ObjId) -> JsResult<HeldKeys> {
+        let ecma_order = self.options.es2015;
         if self.is_proxy(id) {
-            return self.proxy_own_keys(id, false);
+            return self.proxy_own_keys(id, ecma_order);
         }
-        let mut keys = self.own_keys(id)?;
+        let mut keys = if ecma_order { self.ecma_own_keys(id)? } else { self.own_keys(id)? };
         keys.syms = self.own_symbols(id)?;
         keys.held.add(self, keys.syms.len().saturating_mul(KEY_ENTRY_BYTES))?;
         Ok(keys)
