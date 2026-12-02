@@ -108,6 +108,7 @@ pub(crate) fn open_from_menu(app: &mut VectorcraftApp, id: &str) -> Option<Resul
         pathtools::tangents::BRIDGE => pathtools::tangents::open_connected,
         pathtools::tangent_circle::COMMAND => pathtools::tangent_circle::open,
         typetools::COMMAND => typetools::open,
+        typetools::numbers::COMMAND => typetools::numbers::open,
         color::legend::COMMAND => color::legend::open,
         color::nearest::COMMAND => color::nearest::open,
         color::screen_marks::COMMAND => color::screen_marks::open,
