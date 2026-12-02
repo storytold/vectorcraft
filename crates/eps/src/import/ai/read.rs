@@ -709,6 +709,9 @@ struct Reader<'a> {
     xml_ids: HashMap<String, Option<NodeId>>,
     /// The bytes of the ids in `xml_ids`.
     xml_id_bytes: usize,
+    /// The story of each first-frame text slot that has a story XML id, by the slot's id: it tells
+    /// the story's other copy from another object with that id.
+    story_slots: HashMap<NodeId, u32>,
     /// The artboard's size and centre in files without artboards or crop marks.
     art_size: Option<(f64, f64)>,
     template_center: Option<(f64, f64)>,
@@ -938,6 +941,7 @@ impl<'a> Reader<'a> {
             type_clips: HashMap::new(),
             xml_ids: HashMap::new(),
             xml_id_bytes: 0,
+            story_slots: HashMap::new(),
             art_size: None,
             template_center: None,
             legacy_ai: false,

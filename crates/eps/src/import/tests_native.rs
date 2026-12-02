@@ -2287,6 +2287,49 @@ fn a_text_variable_bound_to_its_story_binds_the_type() {
     assert!(!r.warnings.iter().any(|w| w.contains("variable bindings")), "{:?}", r.warnings);
 }
 
+/// A story's XML id that another object's `AI10_ArtUID` also has, one on `%_` lines and one plain in
+/// either order, names neither: the variable bound to it is left out with the bindings note, not
+/// bound to the plain one.
+#[test]
+fn a_story_id_another_object_has_too_binds_neither() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let declare = |name: &str, id: &str| {
+        let docref = format!("/XMLUIDREF : ({id}) ;");
+        let attributes = [("trait", XmlValue::Str("textcontent")), ("varName", XmlValue::Unicode(name)), ("docRef", XmlValue::Raw(&docref))];
+        xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])
+    };
+    let declared = vec![declare("v_a", "id_x5F_a"), declare("v_b", "id_x5F_b")];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let with_story = |story: u32, uid: &str| {
+        text_object(story).replace(
+            "2 /TextAntialiasing ,",
+            &format!("/Dictionary :\n/XMLUID : ({uid}) ; (AI11_StoryUID) ,\n; /StoryDictionary ,\n2 /TextAntialiasing ,"),
+        )
+    };
+    let commented = |text: String| text.lines().map(|l| format!("%_{l}\n")).collect::<String>();
+    // `id_a`: another story's text object on `%_` lines has it, then a plain story. `id_b`: a plain
+    // text object has it, then a story only on `%_` lines.
+    let spare = format!(
+        "{}{}{}{}{}{}",
+        commented(with_story(1, "other_x5F_1")),
+        named("id_x5F_a"),
+        with_story(0, "id_x5F_a"),
+        with_story(2, "other_x5F_2"),
+        named("id_x5F_b"),
+        commented(with_story(3, "id_x5F_b"))
+    );
+    let story = |text| (text, 0, (8200.0, 8180.0), (0.0, 0.0), 0.0);
+    let doc = text_document(&[story("A\r"), story("B\r"), story("C\r"), story("D\r")]);
+    let spare = layer("Spare", true, &spare).replace("1 1 1 1 0 0 1 0 79", "1 1 1 0 0 0 1 0 79");
+    let art = native_with_text(&(library + &layer("Back", true, &square(10, 10)) + &spare), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let vars = &r.document.variables;
+    assert!(vars.objects_of("v_a").is_empty(), "{:?}", r.warnings);
+    assert!(vars.objects_of("v_b").is_empty(), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("variable bindings")), "{:?}", r.warnings);
+}
+
 /// An EPS whose editing data can't be used, a palette with no layers among others, comes in as its
 /// page with the swatches and color groups of that palette in place of the defaults.
 #[test]
