@@ -205,8 +205,9 @@ pub(super) struct State {
     /// ([`flush`]).
     pending: RefCell<Option<(Item, Vec<vectorcraft_geom::path::SubPath>)>>,
     /// The paths with no points, by document uid, revert count and id, that a script set `closed`
-    /// on: the points `setEntirePath` gives them later make a closed path.
-    pub(super) closed_empty: RefCell<HashSet<(u64, u64, NodeId)>>,
+    /// on: the points `setEntirePath` gives them later make a closed path. A command's steps share
+    /// the set without copying it ([`super::StyleTrail`]).
+    pub(super) closed_empty: RefCell<Arc<HashSet<(u64, u64, NodeId)>>>,
     /// The index of the first point of each subpath of the path whose points the run read last,
     /// and what they were counted from ([`paths`]).
     point_starts: RefCell<Option<(paths::Counted, Rc<Vec<usize>>)>>,

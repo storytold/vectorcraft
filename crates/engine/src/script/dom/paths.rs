@@ -256,7 +256,10 @@ fn edit_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&mut Vec<SubPath>)
     let gained = |gained: bool| {
         if gained {
             let key = closed_key(h, item);
-            h.dom.closed_empty.borrow_mut().remove(&key);
+            let mut held = h.dom.closed_empty.borrow_mut();
+            if held.contains(&key) {
+                Arc::make_mut(&mut held).remove(&key);
+            }
         }
     };
     let mut f = Some(f);
@@ -305,7 +308,7 @@ fn closed_key(h: &super::Host, item: Item) -> (u64, u64, NodeId) {
 /// Drops empty-path closed settings after a kept command gives a path points or removes it.
 pub(super) fn forget_closed_empty(h: &super::Host) {
     let s = h.session.borrow();
-    h.dom.closed_empty.borrow_mut().retain(|(uid, reverts, id)| {
+    let keep = |(uid, reverts, id): &(u64, u64, NodeId)| {
         !s.script_style_trail.paths_with_points.contains(&(*uid, *reverts, *id))
             && s.documents()
                 .iter()
@@ -313,7 +316,12 @@ pub(super) fn forget_closed_empty(h: &super::Host) {
                 .and_then(|st| st.doc.node(*id))
                 .and_then(|n| n.path_data())
                 .is_some_and(|pd| pd.subpaths.is_empty())
-    });
+    };
+    let mut held = h.dom.closed_empty.borrow_mut();
+    // The set is copied only when another holder shares it and a setting ends.
+    if !held.iter().all(keep) {
+        Arc::make_mut(&mut held).retain(keep);
+    }
 }
 
 /// Drops the [`starts`] that [`super::State`] keeps of waiting point changes, which a change can
@@ -786,6 +794,7 @@ fn path_set_closed(h: &super::Host, a: &[Data]) -> Answer {
         with_doc(h, item.doc, |_, st| refuse_path_edit(h, st, item.id))?;
         let key = closed_key(h, item);
         let mut held = h.dom.closed_empty.borrow_mut();
+        let held = Arc::make_mut(&mut held);
         if closed {
             held.insert(key);
         } else {

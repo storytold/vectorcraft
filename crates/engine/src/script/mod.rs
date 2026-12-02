@@ -1432,7 +1432,11 @@ fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::
     let before = dom::before_command(host, id);
     let r = {
         let mut s = session.borrow_mut();
-        step(&mut s, host, id, params)
+        let r = step(&mut s, host, id, params);
+        // The steps are done with the empty-path closed settings, so the object model can change
+        // them again without copying them.
+        s.script_style_trail.closed_empty = Arc::default();
+        r
     };
     // The resource names a failed command's steps compared are still charged, before its error is
     // given.
@@ -1511,14 +1515,15 @@ pub(crate) struct StyleTrail {
     pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceKind, String)>,
     /// The resource names the steps compared, charged to the run with the check that follows.
     pub(crate) resources_scanned: u64,
-    closed_empty: std::collections::HashSet<(u64, u64, NodeId)>,
+    /// The object model's empty-path closed settings, shared with it while the steps run.
+    closed_empty: Arc<std::collections::HashSet<(u64, u64, NodeId)>>,
     pub(in crate::script) paths_with_points: std::collections::HashSet<(u64, u64, NodeId)>,
 }
 
 impl StyleTrail {
     /// A trail that starts from the documents' style lists now, and from the documents themselves
     /// when `watch_resources`.
-    fn start(s: &Session, watch_resources: bool, closed_empty: std::collections::HashSet<(u64, u64, NodeId)>) -> Self {
+    fn start(s: &Session, watch_resources: bool, closed_empty: Arc<std::collections::HashSet<(u64, u64, NodeId)>>) -> Self {
         let lists = s.docs.iter().map(|st| (st.uid, st.reverts, st.doc.char_styles.clone(), st.doc.para_styles.clone())).collect();
         let docs = if watch_resources { s.docs.iter().map(|st| (st.uid, st.doc.clone())).collect() } else { Vec::new() };
         StyleTrail { lists, docs, watch_resources, closed_empty, ..Default::default() }
@@ -1531,7 +1536,7 @@ impl StyleTrail {
 /// document's lists, however many steps change them.
 pub(crate) fn note_style_lists(s: &mut Session) {
     let trail = &mut s.script_style_trail;
-    for &(uid, reverts, id) in &trail.closed_empty {
+    for &(uid, reverts, id) in trail.closed_empty.iter() {
         if s.docs
             .iter()
             .find(|st| st.uid == uid && st.reverts == reverts)
