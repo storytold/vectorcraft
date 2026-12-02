@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 use craft::behavior::IconId;
 use craft::color_ui::ui::{
-    ColorPanel, ColorPanelLayout, ColorPanelMode, ColorPanelOutput, ColorPanelShown, ColorPanelState, ColorPanelWords, DropperButton, SwatchPalette,
+    ColorPanel, ColorPanelLayout, ColorPanelMode, ColorPanelOutput, ColorPanelShown, ColorPanelState, ColorPanelWords, DropperButton, PickedColor,
+    SwatchPalette,
 };
 use craft::theme::Srgba;
 use craft::theme::variant::Tone;
@@ -43,6 +44,7 @@ use vectorcraft_geom::{Point, Rect};
 use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
+use crate::panels::color::model_values;
 use crate::panels::gradient::{edit_point, edits_points, set_stops, set_stops_keeping_models, shown_points};
 use crate::panels::{Live, active_paint, c32};
 
@@ -470,6 +472,9 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
                 filed.panels.push(
                     ColorPanel::new(Bind::bound(&mut *panel), [feed.current; 2])
                         .layout(ColorPanelLayout::FillStroke)
+                        // The rows show and edit the stop's own values (CMYK %, working RGB), not values
+                        // derived again from its sRGB on every frame.
+                        .edited(Some(PickedColor::in_model(feed.current, model_values(&feed.color))))
                         .shown(feed.shown.clone())
                         .show(ui),
                 );
@@ -575,13 +580,11 @@ fn place(app: &VectorcraftApp, ctx: &egui::Context, anchor: Anchor) -> Pos2 {
     }
 }
 
-/// Pushes `target`'s values, the swatches, what the Color panel shows and the place into the open popover `id`.
-fn refresh(app: &VectorcraftApp, ctx: &egui::Context, id: DialogId, target: &Target) {
-    let Some(dialogs) = app.dialogs() else { return };
-    let Some(anchor) = dialogs.with(|host| host.get_by_id::<GradientStopPopover>(id).map(|popover| popover.anchor)) else { return };
+/// `target`'s values, the document's swatches and what the Color panel shows, for the popover's body.
+fn feed(app: &VectorcraftApp, target: &Target) -> Feed {
     let shown = crate::panels::color::shown(app, &crate::panels::color::target_now(app));
     let swatches = swatch_colors(app);
-    let feed = Feed {
+    Feed {
         point: matches!(target, Target::Point(..)),
         color: target.color(),
         current: Srgba::from(c32(&target.color())),
@@ -590,7 +593,14 @@ fn refresh(app: &VectorcraftApp, ctx: &egui::Context, id: DialogId, target: &Tar
         tiles: swatches.iter().map(|(name, c)| (Label::from(name.clone()), Srgba::from(c32(c)))).collect(),
         swatches,
         shown,
-    };
+    }
+}
+
+/// Pushes `target`'s values, the swatches, what the Color panel shows and the place into the open popover `id`.
+fn refresh(app: &VectorcraftApp, ctx: &egui::Context, id: DialogId, target: &Target) {
+    let Some(dialogs) = app.dialogs() else { return };
+    let Some(anchor) = dialogs.with(|host| host.get_by_id::<GradientStopPopover>(id).map(|popover| popover.anchor)) else { return };
+    let feed = feed(app, target);
     let at = place(app, ctx, anchor);
     dialogs.with(|host| {
         if let Some(popover) = host.get_mut_by_id::<GradientStopPopover>(id) {
@@ -776,7 +786,14 @@ fn apply(app: &mut VectorcraftApp, target: &Target, f: &PopoverFields) {
 #[cfg(test)]
 mod tests {
     use craft::behavior::{EditEvent, GestureId, Mixed};
-    use craft::color_ui::ui::{PanelTarget, PickedColor};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use craft::color_ui::ui::PanelTarget;
+    use craft::ui::runtime::access::Role;
+    use craft::ui::testing::Fixture;
+    use craft::ui::testing::focus::AccessActionKind;
+    use egui::{Key, Modifiers};
     use vectorcraft_engine::Session;
 
     use super::*;
@@ -1202,5 +1219,66 @@ mod tests {
         let ctx = ctx(&app);
         host::pump(&mut app, &ctx);
         assert!(!is_open(&app));
+    }
+
+    /// The popover's body over `app`'s selected stop in `mode`, drawn headless; each frame's Color panel output is
+    /// applied to the stop as `pump` applies it.
+    fn panel_body(app: Rc<RefCell<VectorcraftApp>>, mode: ColorPanelMode) -> Fixture {
+        let mut tab = Tab::Color;
+        let mut panel = ColorPanelState::default();
+        panel.mode = mode;
+        app.borrow_mut().ui.color_panel.mode = mode;
+        let mut fx = Fixture::new(move |ui| {
+            let mut app = app.borrow_mut();
+            let Some(target) = selected(&app) else { return };
+            let feed = feed(&app, &target);
+            let mut filed = Filed::default();
+            body(ui, &feed, &mut tab, &mut panel, &mut filed);
+            for output in &filed.panels {
+                crate::panels::color::apply_output(&mut app, output);
+            }
+        });
+        fx.room(vec2(320.0, 640.0)).settle();
+        fx
+    }
+
+    fn stop_cmyk(app: &VectorcraftApp) -> [f32; 4] {
+        let Color::Cmyk { c, m, y, k } = stops(app)[1].color else { panic!("a CMYK stop: {:?}", stops(app)[1].color) };
+        [c, m, y, k]
+    }
+
+    /// A CMYK value typed or set on one row of the popover changes only that channel: the others keep their
+    /// exact values instead of being worked out again from the stop's RGB.
+    #[test]
+    fn a_cmyk_stop_keeps_its_other_channels_when_one_is_typed_or_dragged() {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        let stops_json = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": {"c": 10, "m": 20, "y": 30, "k": 5}}, {"offset": 1, "color": "#000000"}]);
+        app.run("paint.setFill", json!({"gradient": {"stops": stops_json, "start": [100, 150], "end": [200, 150]}, "keepModel": true})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let close = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+        assert!(close(stop_cmyk(&app), [0.10, 0.20, 0.30, 0.05]), "{:?}", stop_cmyk(&app));
+        let app = Rc::new(RefCell::new(app));
+        let mut fx = panel_body(app.clone(), ColorPanelMode::CmykSliders);
+        let row = |fx: &Fixture, name: &str| {
+            fx.by_role(Role::SLIDER).into_iter().find(|t| fx.tree().name_of(t.node) == Some(name)).unwrap_or_else(|| panic!("the {name} slider"))
+        };
+        // Typed: the Cyan field gets 40.
+        let field = fx.by_role(Role::SPIN_BUTTON).into_iter().find(|t| fx.tree().name_of(t.node) == Some("Cyan")).expect("the Cyan field");
+        fx.click(&field).key(Key::A, Modifiers::COMMAND).type_text("40").key(Key::Enter, Modifiers::NONE).settle();
+        let typed = stop_cmyk(&app.borrow());
+        assert!(close(typed, [0.40, 0.20, 0.30, 0.05]), "typed Cyan: {typed:?}");
+        // Set as a screen reader sets it: the Magenta slider goes to 60.
+        let magenta = row(&fx, "Magenta");
+        fx.access(AccessActionKind::SetValue(60.0), &magenta).idle(2);
+        let set = stop_cmyk(&app.borrow());
+        assert!(close(set, [0.40, 0.60, 0.30, 0.05]), "Magenta set to 60: {set:?}");
+        // Dragged with the pointer: the Yellow slider's thumb goes from a tenth to most of the way across.
+        let yellow = row(&fx, "Yellow");
+        let along = |f: f32| egui::pos2(yellow.rect.left() + f * yellow.rect.width(), yellow.rect.center().y);
+        fx.drag_at(along(0.1), along(0.8) - along(0.1)).idle(2);
+        let [c, m, y, k] = stop_cmyk(&app.borrow());
+        assert!(close([c, m, k, 0.0], [0.40, 0.60, 0.05, 0.0]), "dragged Yellow kept the other channels: {:?}", [c, m, y, k]);
+        assert!(y > 0.5, "the drag moved Yellow: {y}");
     }
 }
