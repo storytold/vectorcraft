@@ -289,6 +289,50 @@ fn marks_go_outside_a_clipping_sublayer_but_stay_in_a_clipping_top_layer() {
 }
 
 #[test]
+fn marks_on_envelope_sources_follow_the_drawn_bounds_once_per_live_object() {
+    for nested in [false, true] {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+        let b = rect(&mut s, 20.0, 0.0, 20.0, 20.0);
+        let top = rect(&mut s, 180.0, 120.0, 100.0, 60.0);
+        select(&mut s, &[a, b, top]);
+        let r = s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap();
+        let envelope = NodeId(r["id"].as_u64().unwrap());
+        let outermost = if nested {
+            let r = s.execute("object.repeat.grid", &json!({"ids": [envelope.0], "rows": 2, "cols": 2})).unwrap();
+            NodeId(r["id"].as_u64().unwrap())
+        } else {
+            envelope
+        };
+        let layer = parent(&s, outermost);
+        let before = node(&s, outermost);
+        let d = &s.doc().unwrap().doc;
+        let drawn = vectorcraft_render::drawn_bounds(d, d.node(outermost).unwrap()).unwrap();
+        assert!(drawn.x0 > marks_bounds(&s, b).x1, "the visible art is away from its sources");
+        for selected in [vec![a], vec![a, b], vec![a, envelope]] {
+            for style in ["corners", "rectangle"] {
+                for bounds in ["geometric", "visual"] {
+                    select(&mut s, &selected);
+                    let n = steps(&s);
+                    let r = s.execute(COMMAND, &json!({"style": style, "bounds": bounds})).unwrap();
+                    let marks = ids_of(&r);
+                    assert_eq!(r["count"], 1, "one set of marks for the live object");
+                    assert_eq!(marks.len(), 1);
+                    assert_eq!(children(&s, layer), vec![outermost, marks[0]]);
+                    assert_eq!(node(&s, outermost), before);
+                    assert!(near(marks_bounds(&s, marks[0]), (drawn.x0, drawn.y0, drawn.x1, drawn.y1)), "{nested}, {style}, {bounds}");
+                    assert_eq!(steps(&s), n + 1);
+                    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), marks);
+                    s.execute("edit.undo", &json!({})).unwrap();
+                    assert_eq!(children(&s, layer), vec![outermost]);
+                    assert_eq!(node(&s, outermost), before);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn marks_on_a_blend_key_or_compound_shape_operand_go_above_the_live_object() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
@@ -303,6 +347,26 @@ fn marks_on_a_blend_key_or_compound_shape_operand_go_above_the_live_object() {
     assert_eq!(children(&s, blend), vec![a, b], "the blend keeps its keys");
     assert_eq!(children(&s, layer), vec![blend, mark]);
     assert!(near(marks_bounds(&s, mark), (0.0, 0.0, 20.0, 20.0)), "the key's own bounds");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    for stored_spine in [false, true] {
+        s.execute("object.blend.options", &json!({"id": blend.0, "orientation": if stored_spine { "page" } else { "path" }})).unwrap();
+        if stored_spine {
+            s.execute("object.blend.spine.reshapeSegment", &json!({"id": blend.0, "segment": 0, "t": 0.5, "dx": 0, "dy": 60})).unwrap();
+        }
+        let before = node(&s, blend);
+        let d = &s.doc().unwrap().doc;
+        let drawn = vectorcraft_render::drawn_bounds(d, d.node(blend).unwrap()).unwrap();
+        select(&mut s, &[a, b]);
+        let r = s.execute(COMMAND, &json!({"bounds": "visual"})).unwrap();
+        let marks = ids_of(&r);
+        assert_eq!(r["count"], 1, "repositioned keys are measured as one live object");
+        assert_eq!(marks.len(), 1);
+        assert_eq!(children(&s, layer), vec![blend, marks[0]]);
+        assert_eq!(node(&s, blend), before);
+        assert!(near(marks_bounds(&s, marks[0]), (drawn.x0, drawn.y0, drawn.x1, drawn.y1)));
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
 
     let c = rect(&mut s, 100.0, 100.0, 30.0, 30.0);
     let d = rect(&mut s, 110.0, 100.0, 30.0, 30.0);
@@ -313,6 +377,7 @@ fn marks_on_a_blend_key_or_compound_shape_operand_go_above_the_live_object() {
     let r = s.execute(COMMAND, &json!({"style": "rectangle"})).unwrap();
     let mark = ids_of(&r)[0];
     assert_eq!(children(&s, shape), vec![c, d], "the compound shape keeps its operands");
+    assert!(near(marks_bounds(&s, mark), (110.0, 100.0, 140.0, 130.0)), "the operand's own bounds");
     let stack = children(&s, parent(&s, shape));
     assert_eq!(stack.iter().position(|id| *id == mark), stack.iter().position(|id| *id == shape).map(|i| i + 1), "{stack:?}");
     s.execute("edit.undo", &json!({})).unwrap();

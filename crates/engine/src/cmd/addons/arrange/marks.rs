@@ -6,7 +6,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -46,7 +46,9 @@ pub fn specs() -> Vec<CommandSpec> {
         a blend, compound path, compound shape, Shaper group, Objects on Path group, Live Paint group, dimension, graph, flare, envelope, \
         mesh, repeat, intertwine, Image Trace group, generated art group, graph series, graph design copy or \
         clipping pieces group, so the clip does not hide them and the live object does not take them in; in isolation mode, \
-        marks that would go outside the isolated art are an error). A selected member of a compound path is marked as the whole compound path. \
+        marks that would go outside the isolated art are an error). Selected parts of compound paths, envelopes, meshes, repeats, \
+        Shaper groups and blends with a stored spine or Align to Path, and hidden Image Trace sources, are measured as the outermost \
+        such live object, with one set of marks per object. Other blend keys and compound shape operands keep their own bounds. \
         A clip group is measured by its clipping path and other groups by their members together. Guides, objects without bounds \
         such as empty groups, and (for corners) objects whose sides are too short for any leg get no marks. The marks are selected; \
         one undo step, and none when nothing gets marks (an error) → {ids: [the new marks…], count}",
@@ -132,6 +134,27 @@ fn plain(n: &Node) -> bool {
         && !vectorcraft_tools::builder::is_live_paint(n)
 }
 
+/// The outermost live object that draws a selected part with different geometry or placement.
+fn measured_object(d: &Document, id: NodeId) -> NodeId {
+    let (mut at, mut measured) = (id, id);
+    while let Some(up) = d.parent_of(at) {
+        if let Some(n) = d.node(up) {
+            let redraws = match &n.kind {
+                NodeKind::Compound { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::Repeat(_) => true,
+                NodeKind::Blend { spec, .. } => {
+                    (spec.spine.is_some() && !spec.no_spine) || spec.orientation == vectorcraft_doc::BlendOrientation::AlignToPath
+                }
+                _ => n.extras().shaper.is_some() || (n.extras().trace.is_some() && !n.editing_children().iter().any(|c| c.id == at)),
+            };
+            if redraws {
+                measured = up;
+            }
+        }
+        at = up;
+    }
+    measured
+}
+
 fn mark_bounds(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = COMMAND;
     let rectangle = choice(p, C, "style", &["corners", "rectangle"])? == Some("rectangle");
@@ -148,8 +171,16 @@ fn mark_bounds(s: &mut Session, p: &Value) -> Result<Value> {
     let symbols = d.symbol_boxes();
     let mut marked: Vec<(NodeId, Rect)> = Vec::with_capacity(roots.len());
     let mut held: HashMap<NodeId, bool> = HashMap::new();
+    let mut measured = HashSet::new();
     let mut too_small = false;
     for id in roots {
+        if d.node(id).is_none_or(|n| n.is_guide()) {
+            continue;
+        }
+        let id = measured_object(d, id);
+        if !measured.insert(id) {
+            continue;
+        }
         let Some(n) = d.node(id).filter(|n| !n.is_guide()) else { continue };
         let bounds = if visual { drawn_bounds_with(&symbols, n) } else { n.geometric_bounds_with(&symbols) };
         let Some(r) = bounds.filter(|r| r.width() > FLAT || r.height() > FLAT) else { continue };
