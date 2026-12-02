@@ -134,6 +134,58 @@ fn page_item_geometry_uses_document_coordinates_with_y_up() {
     assert_eq!(out[4], json!([20, 250, 80, 210]));
 }
 
+/// `controlBounds` takes in the Bézier handles of a path, which can reach past what it draws.
+#[test]
+fn page_item_control_bounds_take_in_the_handles() {
+    let (mut s, _, _) = doc();
+    let anchors = json!([{"x": 0, "y": 100, "out": [0, 0]}, {"x": 100, "y": 100, "in": [100, 0]}]);
+    s.execute("path.create", &json!({"anchors": anchors})).unwrap();
+    let out = log(&mut s, "var i = app.activeDocument.pageItems[0]; vc.log(i.visibleBounds); vc.log(i.controlBounds);");
+    let b = |v: &Value| -> Vec<f64> { v.as_array().unwrap().iter().map(|n| n.as_f64().unwrap()).collect() };
+    let (visible, control) = (b(&out[0]), b(&out[1]));
+    assert!(visible[1] < 290.0, "the curve stays well under its handles: {visible:?}");
+    assert!((control[1] - 300.0).abs() < 1e-9, "the handles reach the top of the page: {control:?}");
+    assert!(control[0] <= visible[0] && control[2] >= visible[2] && control[3] <= visible[3], "{visible:?} {control:?}");
+}
+
+#[test]
+fn control_bounds_include_handles_inside_live_containers() {
+    for command in ["object.blend.make", "object.envelope.makeWithMesh", "object.repeat.grid", "object.intertwine.make"] {
+        let (mut s, _, _) = doc();
+        let path = s
+            .execute("path.create", &json!({"anchors": [{"x": 200, "y": 0, "out": [200, -100]}, {"x": 300, "y": 0, "in": [300, -100]}]}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let other = rect(&mut s, 210.0, 10.0, 10.0, 10.0);
+        s.execute("select.set", &json!({"ids": [path, other.0]})).unwrap();
+        let params = match command {
+            "object.blend.make" => json!({"steps": 2}),
+            "object.envelope.makeWithMesh" | "object.repeat.grid" => json!({"rows": 1, "cols": 1}),
+            _ => json!({}),
+        };
+        s.execute(command, &params).unwrap();
+        let out = log(
+            &mut s,
+            "app.coordinateSystem = CoordinateSystem.ARTBOARDCOORDINATESYSTEM; var p = app.activeDocument.selection[0];\
+             vc.log(p.controlBounds[1] < p.visibleBounds[1]);",
+        );
+        assert_eq!(out, [json!(true)], "{command}");
+    }
+}
+
+#[test]
+fn control_bounds_take_in_the_direction_points() {
+    let (mut s, _, _) = doc();
+    // An arch whose top is at y 40 and whose direction points are at y 20.
+    let id = s.execute("path.create", &json!({"d": "M100 100C100 20 200 20 200 100"})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let out = log(&mut s, "var i = app.activeDocument.selection[0]; vc.log(i.visibleBounds); vc.log(i.controlBounds);");
+    let top = |v: &Value| v[1].as_f64().unwrap_or(f64::NAN);
+    assert!(top(&out[0]) < 265.0, "{out:?}");
+    assert_eq!(top(&out[1]), 280.0, "{out:?}");
+}
+
 #[test]
 fn page_item_size_setters_on_a_rotated_object_give_the_page_aligned_size() {
     let (mut s, a, b) = doc();
@@ -722,6 +774,24 @@ fn control_bounds_take_in_direction_points_past_the_curve() {
     assert!(top(&out[1]) > -90.0, "{out:?}");
     // A rectangle's direction points lie on its edges.
     assert_eq!(out[2], out[3]);
+}
+
+#[test]
+fn a_failed_selection_assignment_leaves_the_selection_within_the_run() {
+    let (mut s, _, b) = doc();
+    s.execute("object.setProps", &json!({"ids": [b.0], "locked": true})).unwrap();
+    // The run goes on after the failed assignment, so nothing it ends with puts the selection back.
+    let c = rect(&mut s, 200.0, 20.0, 10.0, 10.0);
+    s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, p = d.pageItems, open, shut;\
+         for (var i = 0; i < p.length; i++) { if (p[i].locked) shut = p[i]; else if (!p[i].selected) open = p[i]; }\
+         try { d.selection = [open, shut]; vc.log('assigned'); } catch (e) { vc.log(String(e.message).indexOf('Cannot select') >= 0); }\
+         vc.log([d.selection.length, open.selected, d.selection[0].locked]);",
+    );
+    assert_eq!(out, vec![json!(true), json!([1, false, false])]);
+    assert_eq!(s.active().unwrap().selection.objects, vec![c]);
 }
 
 #[test]
@@ -1450,7 +1520,7 @@ fn assigning_the_selection_selects_a_symbol_or_on_path_group_as_a_whole() {
 }
 
 #[test]
-fn a_held_image_stays_the_same_object_when_it_is_embedded() {
+fn a_held_image_is_stale_when_it_is_embedded() {
     let dir = super::links::Folder::new("dom-embed");
     let photo = dir.file("photo.png");
     super::links::write(&photo, &super::links::png(20, 10, [255, 0, 0]));
@@ -1460,11 +1530,12 @@ fn a_held_image_stays_the_same_object_when_it_is_embedded() {
         &mut s,
         &format!(
             "var i = app.activeDocument.pageItems[0]; vc.log(i.typename); vc.run('links.embed', {{ids: [{}]}});\
-             var j = app.activeDocument.pageItems[0]; vc.log([i === j, i.typename, i instanceof RasterItem, i instanceof PlacedItem]);",
+             var j = app.activeDocument.pageItems[0], m = ''; try {{ i.typename; }} catch (e) {{ m = e.message; }}\
+             vc.log([i === j, m, j.typename, j instanceof RasterItem, i instanceof PlacedItem]);",
             id.0
         ),
     );
-    assert_eq!(out, vec![json!("PlacedItem"), json!([true, "RasterItem", true, false])]);
+    assert_eq!(out, vec![json!("PlacedItem"), json!([false, "Stale page item", "RasterItem", true, true])]);
 }
 
 #[test]
@@ -1504,7 +1575,7 @@ fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     for source in [
         "app.activeDocument.pageItems[0].isIsolated;",
         "app.activeDocument.pageItems[0].uuid = 'x';",
-        "app.activeDocument.pageItems[0].transform(5);",
+        "app.activeDocument.pageItems[0].bringInPerspective(0, 0);",
     ] {
         assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
     }
@@ -1758,6 +1829,46 @@ fn document_preset_applies_only_its_given_fields() {
     );
     assert!(e.contains("don't fit"), "{e}");
     assert_eq!(s.documents().len(), 2, "settings the built-in preset refuses make no document");
+}
+
+#[test]
+fn a_startup_preset_uses_its_own_size_beside_a_saved_preset_of_the_same_name() {
+    let mut s = Session::new();
+    s.execute("file.newPresets.save", &json!({"name": "Letter", "width": 300, "height": 200})).unwrap();
+    let first = crate::cmd::newdoc::category(&s, "Print").unwrap().remove(0);
+    assert_eq!(first.name, "Letter");
+    let out = log(&mut s, "var d = app.documents.addDocument('Print'); vc.log([d.width, d.height]);");
+    assert_eq!((out[0][0].as_f64(), out[0][1].as_f64()), (Some(first.width), Some(first.height)), "{out:?}");
+}
+
+#[test]
+fn document_presets_hold_a_limited_amount_of_data() {
+    let mut s = Session::new();
+    // A 4,096-byte title fits and replacing it does not add up; one byte more is refused.
+    let out = log(
+        &mut s,
+        "var t = 'x'; for (var k = 0; k < 12; k++) t += t; var p = new DocumentPreset();\
+         for (var k = 0; k < 20; k++) p.title = t; vc.log(p.title.length);",
+    );
+    assert_eq!(out, vec![json!(4096)]);
+    let e = failure(&mut s, "var t = 'x'; for (var k = 0; k < 12; k++) t += t; var p = new DocumentPreset(); p.title = t + 'x';");
+    assert!(e.contains("the title is too long"), "{e}");
+}
+
+#[test]
+fn moving_art_on_another_layer_keeps_the_current_layer() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = s.active().unwrap().current_layer().unwrap();
+    s.execute("layer.new", &json!({})).unwrap();
+    let b = s.active().unwrap().current_layer().unwrap();
+    assert_ne!(a, b);
+    rect(&mut s, 10.0, 20.0, 30.0, 40.0);
+    s.execute("select.none", &json!({})).unwrap();
+    s.active_mut().unwrap().active_layer = Some(a);
+    log(&mut s, "var i = app.activeDocument.pageItems[0]; i.left = i.left + 5; i.translate(5, 0);");
+    assert_eq!(s.active().unwrap().current_layer(), Some(a));
+    assert!(s.active().unwrap().selection.objects.is_empty());
 }
 
 #[test]
@@ -2181,6 +2292,37 @@ fn remove_and_remove_all_refuse_art_on_a_locked_artboard() {
     assert_eq!(out, vec![json!(0)]);
 }
 
+/// `move` leaves art on a locked artboard where it is, and a move that leaves an object where it
+/// is runs no command, also in a layer whose ruler guides are above its art.
+#[test]
+fn move_refuses_art_on_a_locked_artboard_and_skips_a_move_to_the_same_place() {
+    let (mut s, a, b) = doc();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 120})).unwrap();
+    let steps = undo_steps(&s);
+    // The topmost art, moved to the top of its layer, stays where it is.
+    log(
+        &mut s,
+        "var d = app.activeDocument, p = d.pageItems, top = p[0];\
+         for (var i = 1; i < p.length; i++) { if (p[i].zOrderPosition > top.zOrderPosition) top = p[i]; }\
+         top.move(top.parent);",
+    );
+    assert_eq!(undo_steps(&s), steps, "a move to the same place adds no step");
+    s.edit("Lock Artboard", |d, _| {
+        d.artboards[0].locked = true;
+        Ok(())
+    })
+    .unwrap();
+    let steps = undo_steps(&s);
+    let order = |s: &Session| format!("{:?}", (s.active().unwrap().doc.position(a), s.active().unwrap().doc.position(b)));
+    let before = order(&s);
+    let e = failure(&mut s, "var p = app.activeDocument.pageItems; p[0].move(p[0].parent, ElementPlacement.PLACEATBEGINNING);");
+    assert!(e.contains("Cannot move PathItem"), "{e}");
+    let e = failure(&mut s, "var p = app.activeDocument.pageItems; p[1].move(p[1].parent, ElementPlacement.PLACEATEND);");
+    assert!(e.contains("Cannot move PathItem"), "{e}");
+    assert_eq!(order(&s), before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
 #[test]
 fn text_frames_remove_all_refuses_type_on_a_locked_artboard() {
     let mut s = Session::new();
@@ -2576,7 +2718,7 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('transform'), d.hasOwnProperty('layers'),\
+         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('layers'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
          vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
     );

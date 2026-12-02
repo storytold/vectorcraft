@@ -1157,7 +1157,7 @@ impl Interp<'_> {
         else {
             return Ok(());
         };
-        let Ok(png) = craft_image_codecs::encode(&rgba, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()) else {
+        let Some(png) = crate::import::png(&rgba) else {
             self.out.warn("an image that couldn't be read was left out");
             return Ok(());
         };
@@ -1184,7 +1184,7 @@ impl Interp<'_> {
         let raw =
             craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, alpha.to_vec())
                 .ok()?;
-        let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()?;
+        let png = crate::import::png(&raw)?;
         let blob = ImageBlob::new("image/png", png);
         let key = blob.content_key();
         self.out.doc.images.entry(key.clone()).or_insert(blob);

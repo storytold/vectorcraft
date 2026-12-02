@@ -739,6 +739,39 @@ fn filled_true_on_a_compound_member_places_the_gradient_on_the_compound() {
 }
 
 #[test]
+fn resizing_a_compound_member_with_its_own_line_width_scales_the_compound_stroke() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0]; p.strokeWidth = 4; p.resize(50, 50, true, true, true, true, 50);\
+         vc.log(p.strokeWidth); vc.log(app.activeDocument.pathItems[1].strokeWidth);",
+    );
+    assert_eq!(out, vec![json!(2), json!(2)], "the compound's stroke halves with the member");
+}
+
+#[test]
+fn transforming_a_compound_member_with_its_own_line_width_scales_the_compound_stroke() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0]; p.strokeWidth = 4; p.transform(app.getScaleMatrix(50), true, true, true, true, 50);\
+         vc.log(p.strokeWidth); vc.log(app.activeDocument.pathItems[1].strokeWidth);",
+    );
+    assert_eq!(out, vec![json!(2), json!(2)], "transform scales the compound's stroke as resize does");
+    // 100 keeps the weight even when the scale is within the tolerance of 100%.
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0]; p.transform(app.getScaleMatrix(100.00000005), true, true, true, true, 100);\
+         vc.log(p.strokeWidth);",
+    );
+    assert_eq!(out, vec![json!(2)]);
+}
+
+#[test]
 fn set_anchors_reads_smooth_false_as_a_corner() {
     let (mut s, a, _) = doc();
     let anchor = |smooth: Value| {
@@ -1207,7 +1240,7 @@ fn locked_paths_and_wrong_objects_are_refused() {
         ("app.activeDocument.pathItems[0].setEntirePath([[0, 0], [1, 1]]);", "Cannot edit PathItem"),
         ("app.activeDocument.pathItems[0].pathPoints[0].anchor = [1, 1];", "Cannot edit PathItem"),
         ("app.activeDocument.pathItems[0].strokeWidth = 3;", "Cannot edit PathItem"),
-        ("app.activeDocument.pathItems[0].translate(5, 5);", "Cannot edit PathItem"),
+        ("app.activeDocument.pathItems[0].translate(5, 5);", "cannot transform locked objects"),
     ] {
         let e = failure(&mut s, source);
         assert!(e.contains(part), "{source}: {e}");
@@ -1240,10 +1273,10 @@ fn rotate_positive_is_counterclockwise_and_transforms_move_and_scale() {
     assert_eq!(out[3], json!(6));
     assert!(failure(&mut s, "app.activeDocument.pathItems[0].rotate(10, true, true, true, true, 'CENTER');").contains("Transformation"));
     assert!(failure(&mut s, "app.activeDocument.pathItems[0].resize(0, 100);").contains("scaleX"));
-    assert!(failure(&mut s, "app.activeDocument.pathItems[0].translate(1, 2, 'no');").contains("changePositions"));
+    assert!(failure(&mut s, "app.activeDocument.pathItems[0].translate(1, 2, 'no');").contains("transformObjects"));
     let before = art(&s);
     for (source, part) in [
-        ("app.activeDocument.pathItems[0].translate(1, 2, true, true, false);", "changeFillGradients false"),
+        ("app.activeDocument.pathItems[0].translate(1, 2, true, false, false);", "transformFillGradients different from transformObjects"),
         ("app.activeDocument.pathItems[0].rotate(10, true, true, true, false);", "must be the same"),
         ("app.activeDocument.pathItems.ellipse(10, 10, 5, 5, false, true);", "inscribed"),
         (
@@ -1547,18 +1580,16 @@ fn path_changes_refuse_paths_on_a_locked_artboard() {
     let (mut s, a, _) = doc();
     s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
     let (before, steps) = (art(&s), undo_steps(&s));
-    // Points (waiting and written at once), paint, stroke and a transform.
-    for change in [
-        "p.closed = false;",
-        "p.pathPoints[0].anchor = [1, 2];",
-        "p.setEntirePath([[0, 0], [10, 10]]);",
-        "p.filled = false;",
-        "p.strokeWidth = 7;",
-        "p.translate(5, 5);",
-    ] {
+    // Points (waiting and written at once), paint and stroke.
+    for change in
+        ["p.closed = false;", "p.pathPoints[0].anchor = [1, 2];", "p.setEntirePath([[0, 0], [10, 10]]);", "p.filled = false;", "p.strokeWidth = 7;"]
+    {
         let e = failure(&mut s, &format!("var p = app.activeDocument.pathItems[0]; {change}"));
         assert!(e.contains(&format!("Cannot edit PathItem {}: it is on a locked artboard", a.0)), "{change}: {e}");
     }
+    // A transform is PageItem's, which refuses any object on a locked artboard.
+    let e = failure(&mut s, "app.activeDocument.pathItems[0].translate(5, 5);");
+    assert!(e.contains(&format!("cannot transform objects on a locked artboard: {}", a.0)), "{e}");
     let e = failure(&mut s, "app.activeDocument.pathItems.removeAll();");
     assert!(e.contains("cannot delete objects on a locked artboard"), "{e}");
     assert_eq!((art(&s), undo_steps(&s)), (before.clone(), steps));
