@@ -915,6 +915,7 @@ mod tests {
             let (inks, alpha) = resampled_inks(inks, Some(alpha.clone()), &rule(&c, Kind::Color), (4, 1)).unwrap();
             let alpha = alpha.unwrap();
             let m = |c: u8, a: u8| (u16::from(c) * u16::from(a) / 255) as u8;
+            assert_eq!((inks.as_chunks::<4>().0.len(), alpha.len()), (4, 4), "{method}");
             for (p, &a) in inks.as_chunks::<4>().0.iter().zip(&alpha) {
                 assert!(a > 0 && p.iter().zip([40, 80, 120, 160]).all(|(&c, want)| m(c, a).abs_diff(m(want, a)) <= 1), "{method}: {p:?} at {a}");
             }

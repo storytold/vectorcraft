@@ -94,9 +94,11 @@ use vectorcraft_js::{
     ArgInfo, Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref, host_ref_parts,
 };
 
-use super::{HISTORY_LOST, Host, Link, Savepoint, command, command_value, current, data_size};
+use super::{HISTORY_LOST, Host, Link, Savepoint, command, command_kept, command_value, current, data_size};
 use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 
+mod print;
+mod save_open;
 mod tags;
 mod text;
 mod variables;
@@ -206,6 +208,10 @@ pub(super) struct State {
     editing: Cell<Option<Item>>,
     locked: RefCell<Vec<LockedList>>,
     saving: Cell<bool>,
+    /// `app.userInteractionLevel` ([`save_open`]).
+    save_options: save_open::State,
+    /// The print option objects ([`print`]).
+    printing: print::State,
     text: text::TextState,
     presets: RefCell<Vec<Vec<(String, Data)>>>,
     preset_bytes: Cell<u64>,
@@ -223,6 +229,17 @@ impl State {
     /// Whether a call's own savepoint is open: its commands take none of their own.
     pub(super) fn saving(&self) -> bool {
         self.saving.get()
+    }
+
+    /// Gives the run the printers the frontend listed (`None`: none can be printed to here), and
+    /// whether jobs an earlier run prepared still wait.
+    pub(super) fn start_printing(&self, printers: Option<super::printing::Printers>, waiting: bool) {
+        self.printing.start(printers, waiting);
+    }
+
+    /// The jobs the run prepared for a printer, which the run no longer holds.
+    pub(super) fn take_prints(&self) -> Vec<super::printing::PreparedPrint> {
+        self.printing.take_jobs()
     }
 
     /// The id of the tool `app.selectTool` chose last in the run, which becomes the current tool
@@ -617,10 +634,12 @@ fn item_ref(h: &Host, st: &DocState, id: NodeId) -> Data {
 }
 
 /// The ids of a document's page items, topmost first, each group or compound path before the
-/// objects in it ([`State`] keeps the lists of the last documents read).
-fn page_items(h: &Host, st: &DocState) -> Rc<Vec<NodeId>> {
+/// objects in it ([`State`] keeps the lists of the last documents read). Building the list again,
+/// after an edit or for another document, counts against the run's host-call allowance as a list
+/// of that many objects does ([`list_charge`]).
+fn page_items(h: &Host, st: &DocState) -> std::result::Result<Rc<Vec<NodeId>>, HostError> {
     if let Some(ids) = kept_items(&h.dom.items.borrow(), st.uid, &st.doc) {
-        return ids;
+        return Ok(ids);
     }
     fn walk(nodes: &[Arc<crate::doc::Node>], out: &mut Vec<NodeId>) {
         for n in nodes.iter().rev() {
@@ -638,9 +657,16 @@ fn page_items(h: &Host, st: &DocState) -> Rc<Vec<NodeId>> {
     }
     let mut ids = Vec::new();
     walk(&st.doc.layers, &mut ids);
+    h.charge_call(list_charge(ids.len()))?;
     let ids = Rc::new(ids);
     keep_items(&mut h.dom.items.borrow_mut(), (st.uid, st.doc.clone(), ids.clone()));
-    ids
+    Ok(ids)
+}
+
+/// The bytes a list of `n` objects that a collection builds again counts against the run's
+/// host-call allowance, as the selection's list counts them ([`selection_of`]).
+pub(super) fn list_charge(n: usize) -> u64 {
+    16u64.saturating_mul(n as u64)
 }
 
 /// The objects directly in the layers and sublayers of a document: what deleting every page item
@@ -898,8 +924,8 @@ fn on_doc_steps<T>(
             restored = restore_layer(h, uid, layer.0, &layer.1);
         }
     }
-    // The document that was active is active again before any error is given: `f`'s error first,
-    // then the selection's, then the switch back's.
+    // The document that was active is active again before any error is given: an error that ends
+    // the run first, then `f`'s error, then the selection's, then the switch back's.
     let back = match active {
         Some(a) if switch => command(h, "document.activate", &json!({"index": a})).map(drop),
         _ => Ok(()),
@@ -911,10 +937,33 @@ fn on_doc_steps<T>(
     {
         st.activated = activated;
     }
+    first_error(r, restored, back)
+}
+
+/// [`on_doc`]'s result from `f`'s result `r`, then putting back the selection and the layer
+/// (`restored`) and the active document (`back`): an error that ends the run first, since a
+/// script could catch `f`'s ordinary error, then the first error in that order.
+fn first_error<T>(
+    r: std::result::Result<T, HostError>,
+    restored: std::result::Result<(), HostError>,
+    back: std::result::Result<(), HostError>,
+) -> std::result::Result<T, HostError> {
+    if !r.as_ref().is_err_and(ends_run) {
+        restored.as_ref().err().into_iter().chain(back.as_ref().err()).find(|e| ends_run(e)).map_or(Ok(()), |e| Err(e.clone()))?;
+    }
     let v = r?;
     restored?;
     back?;
     Ok(v)
+}
+
+/// Whether `e` ends the run, so that a script cannot catch it.
+fn ends_run(e: &HostError) -> bool {
+    match e {
+        HostError::Abort(_) => true,
+        HostError::Marked { error, .. } => ends_run(error),
+        _ => false,
+    }
 }
 
 /// Marks stale the style objects whose styles a command the run ran removed or renamed.
@@ -926,9 +975,16 @@ pub(super) fn after_kept_command(h: &Host) {
 /// selection cannot be put back, the edit is undone too. The points the run read of the item's
 /// paths stay valid through the change ([`paths::see_all_points`]).
 fn edit_item(h: &Host, item: Item, id: &str, params: &Value) -> std::result::Result<Data, HostError> {
+    edit_item_with(h, item, |h| command(h, id, params))
+}
+
+/// Runs `f` on the item's document as [`edit_item`] runs its command. `f` runs after the document
+/// is made active, so bounds it reads take in type that the switch measured again (in the
+/// document's own composite fonts, [`Session::set_active`]).
+fn edit_item_with<T>(h: &Host, item: Item, f: impl FnOnce(&Host) -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
     paths::see_all_points(h);
     let kept = h.dom.editing.replace(Some(item));
-    let r = atomically(h, |h| on_doc(h, item.doc.uid, true, |h| command(h, id, params)));
+    let r = atomically(h, |h| on_doc(h, item.doc.uid, true, f));
     h.dom.editing.set(kept);
     r
 }
@@ -1010,13 +1066,13 @@ fn app_set_coords(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Undefined)
 }
 
-/// A path as `getIsFileOpen` compares it: `\` and `/` alike, and on Windows paths (a drive letter
-/// or a `\`) letters in one case.
+/// A path as `getIsFileOpen` compares it. A Windows path (any path on Windows, or one that starts
+/// with a drive letter) takes `\` and `/` alike and letters in one case. On other systems `\` is a
+/// character of a file name, so `/work/a\b.ai` and `/work/a/b.ai` are different files.
 fn path_key(p: &str) -> String {
-    let windows = p.contains('\\') || p.as_bytes().get(1) == Some(&b':');
-    let p = p.replace('\\', "/");
-    let p = p.trim_end_matches('/').to_string();
-    if windows { p.to_lowercase() } else { p }
+    let b = p.as_bytes();
+    let windows = cfg!(windows) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+    if windows { p.replace('\\', "/").trim_end_matches('/').to_lowercase() } else { p.trim_end_matches('/').to_string() }
 }
 
 /// `app.redraw()`: returns without changing anything. The app draws a frame between the run's
@@ -1500,6 +1556,13 @@ fn docs_add_document(h: &Host, a: &[Data]) -> Answer {
     })
 }
 
+/// `documents.addDocumentNoUI(startupPreset)`: a new document from the New Document profile
+/// `startupPreset` names, as `addDocument(startupPreset)` makes it, without the New Document
+/// dialog. Arguments after `startupPreset` are ignored.
+fn docs_add_document_no_ui(h: &Host, a: &[Data]) -> Answer {
+    docs_add_document(h, &a[..a.len().min(2)])
+}
+
 /// `new DocumentPreset()`: a record of new-document settings with the defaults the help page
 /// <https://ai-scripting.docsforadobe.dev/jsobjref/DocumentPreset/> gives; the other settings are
 /// left out. The settings stay with the run, which hands the script an object of the
@@ -1576,6 +1639,19 @@ fn preset_of(h: &Host, d: &Data) -> Option<usize> {
     }
     let i = usize::try_from(whole(*i)?).ok()?;
     (i < h.dom.presets.borrow().len()).then_some(i)
+}
+
+/// `DocumentPreset.typename`: a `TypeError` for a preset from an earlier run, as its settings give.
+fn preset_typename(h: &Host, a: &[Data]) -> Answer {
+    preset_of(h, arg(a, 0)).ok_or_else(|| HostError::Type("this is not a DocumentPreset".into()))?;
+    Ok(text("DocumentPreset"))
+}
+
+/// `DocumentPreset.toString()`: `[DocumentPreset]`, or a `TypeError` for a preset from an earlier
+/// run.
+fn preset_to_string(h: &Host, a: &[Data]) -> Answer {
+    preset_of(h, arg(a, 0)).ok_or_else(|| HostError::Type("this is not a DocumentPreset".into()))?;
+    Ok(text("[DocumentPreset]"))
 }
 
 /// The enumeration whose values the `DocumentPreset` setting `key` takes, when it takes one.
@@ -2058,7 +2134,7 @@ fn items_doc(h: &Host, a: &[Data]) -> std::result::Result<Doc, HostError> {
 
 fn items_length(h: &Host, a: &[Data]) -> Answer {
     let doc = items_doc(h, a)?;
-    let n = with_doc(h, doc, |_, st| page_items(h, st).len());
+    let n = with_doc(h, doc, |_, st| page_items(h, st).map(|ids| ids.len()))?;
     Ok(num(float(n as u64)))
 }
 
@@ -2099,7 +2175,7 @@ fn items_at(h: &Host, a: &[Data]) -> Answer {
             r => r,
         },
         Data::Number(n) => match position(*n) {
-            Some(i) => Ok(item_at(h, doc, i)),
+            Some(i) => item_at(h, doc, i),
             None => match items_named(h, doc, &vectorcraft_js::number_to_string(*n)) {
                 Err(HostError::Error(e)) if e == NOT_FOUND => Ok(Data::Undefined),
                 r => r,
@@ -2110,8 +2186,8 @@ fn items_at(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// The object at position `i` of `pageItems`, or `undefined` past the end.
-fn item_at(h: &Host, doc: Doc, i: usize) -> Data {
-    with_doc(h, doc, |_, st| page_items(h, st).get(i).map_or(Data::Undefined, |id| item_ref(h, st, *id)))
+fn item_at(h: &Host, doc: Doc, i: usize) -> Answer {
+    with_doc(h, doc, |_, st| Ok(page_items(h, st)?.get(i).map_or(Data::Undefined, |id| item_ref(h, st, *id))))
 }
 
 fn items_by_name(h: &Host, a: &[Data]) -> Answer {
@@ -2123,7 +2199,7 @@ fn items_by_name(h: &Host, a: &[Data]) -> Answer {
 /// The first object of `pageItems` named `name`, or `Not found`.
 fn items_named(h: &Host, doc: Doc, name: &str) -> Answer {
     with_doc(h, doc, |_, st| {
-        let ids = page_items(h, st);
+        let ids = page_items(h, st)?;
         h.charge_call(ids.len() as u64)?;
         let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name));
         id.map(|id| item_ref(h, st, *id)).ok_or_else(|| HostError::Error(NOT_FOUND.into()))
@@ -2135,7 +2211,7 @@ fn items_index(h: &Host, a: &[Data]) -> Answer {
         Data::String(_) => items_by_name(h, a),
         Data::Number(n) => {
             let doc = items_doc(h, a)?;
-            match position(*n).map(|i| item_at(h, doc, i)) {
+            match position(*n).map(|i| item_at(h, doc, i)).transpose()? {
                 None | Some(Data::Undefined) => Err(HostError::Error(NOT_FOUND.into())),
                 Some(d) => Ok(d),
             }
@@ -2480,14 +2556,18 @@ fn move_to(h: &Host, a: &[Data], x: Option<f64>, y: Option<f64>) -> Answer {
     let item = this_item(h, a)?;
     refuse_protected_edit(h, item)?;
     selection_ids(h, item.doc, arg(a, 0))?;
-    let (Some(r), f) = item_rect(h, item, false)? else { return Ok(Data::Undefined) };
-    let c = h.dom.coords.get();
-    let now = f.to_script(c, Point::new(r.x0, r.y0));
-    let to = f.to_document(c, [x.unwrap_or(now[0]), y.unwrap_or(now[1])]);
-    let (dx, dy) = (to.x - r.x0, to.y - r.y0);
-    if dx.abs() > 1e-9 || dy.abs() > 1e-9 {
-        edit_item(h, item, "object.move", &json!({"ids": [item.id.0], "dx": dx, "dy": dy}))?;
-    }
+    // Measured once the document is active.
+    edit_item_with(h, item, |h| {
+        let (Some(r), f) = item_rect(h, item, false)? else { return Ok(()) };
+        let c = h.dom.coords.get();
+        let now = f.to_script(c, Point::new(r.x0, r.y0));
+        let to = f.to_document(c, [x.unwrap_or(now[0]), y.unwrap_or(now[1])]);
+        let (dx, dy) = (to.x - r.x0, to.y - r.y0);
+        if dx.abs() > 1e-9 || dy.abs() > 1e-9 {
+            command(h, "object.move", &json!({"ids": [item.id.0], "dx": dx, "dy": dy}))?;
+        }
+        Ok(())
+    })?;
     Ok(Data::Undefined)
 }
 
@@ -2521,18 +2601,21 @@ fn resize(h: &Host, a: &[Data], width: bool) -> Answer {
     }
     refuse_protected_edit(h, item)?;
     selection_ids(h, item.doc, arg(a, 0))?;
-    let (Some(r), _) = item_rect(h, item, false)? else { return Ok(Data::Undefined) };
-    let now = if width { r.width() } else { r.height() };
-    if now <= 0.0 {
-        return Err(HostError::Error(format!("the object has no {what} to scale")));
-    }
-    if (now - size).abs() < 1e-9 {
-        return Ok(Data::Undefined);
-    }
-    let pct = size / now * 100.0;
-    let (sx, sy) = if width { (pct, 100.0) } else { (100.0, pct) };
-    let p = json!({"ids": [item.id.0], "sx": sx, "sy": sy, "origin": [r.x0, r.y0], "basis": "page"});
-    edit_item(h, item, "object.scale", &p)?;
+    // Measured once the document is active, so the ratio applies to the bounds the scale works on.
+    edit_item_with(h, item, |h| {
+        let (Some(r), _) = item_rect(h, item, false)? else { return Ok(()) };
+        let now = if width { r.width() } else { r.height() };
+        if now <= 0.0 {
+            return Err(HostError::Error(format!("the object has no {what} to scale")));
+        }
+        if (now - size).abs() < 1e-9 {
+            return Ok(());
+        }
+        let pct = size / now * 100.0;
+        let (sx, sy) = if width { (pct, 100.0) } else { (100.0, pct) };
+        command(h, "object.scale", &json!({"ids": [item.id.0], "sx": sx, "sy": sy, "origin": [r.x0, r.y0], "basis": "page"}))?;
+        Ok(())
+    })?;
     Ok(Data::Undefined)
 }
 
@@ -2620,8 +2703,9 @@ struct Destination {
 
 /// The object a relative object of `move` or `duplicate` names: a page item or a layer of the
 /// same document as `item`. An object may go directly above or below itself: a copy goes there, as
-/// `layer.move` puts copies, and a move there leaves the object where it is.
-fn destination(h: &Host, item: Item, target: &Data, how: &Data) -> std::result::Result<Destination, HostError> {
+/// `layer.move` puts copies, and a move there leaves the object where it is. A copy (`copy`) of a
+/// clipping path cannot go below it.
+fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> std::result::Result<Destination, HostError> {
     let how = placement_of(how)?;
     let beside = matches!(how, Placement::Above | Placement::Below);
     let handle = handle_of(target, "PageItem").or_else(|| handle_of(target, "Layer"));
@@ -2654,6 +2738,15 @@ fn destination(h: &Host, item: Item, target: &Data, how: &Data) -> std::result::
                 (parent, Some(target))
             }
         };
+        // The clipping path stays at the bottom of its clip group or clipping layer. Moving the
+        // clipping path below itself leaves it where it is.
+        if how == Placement::Below
+            && (target != item.id || copy)
+            && d.node(parent).is_some_and(crate::doc::Node::clips)
+            && d.position(target).is_some_and(|(_, i, _)| i == 0)
+        {
+            return Err(HostError::Error("an object cannot go below a clipping mask".into()));
+        }
         if !editable(d, parent) {
             return Err(HostError::Error("the layer or group is hidden or locked".into()));
         }
@@ -2708,7 +2801,7 @@ fn item_move(h: &Host, a: &[Data]) -> Answer {
     if matches!(arg(a, 1), Data::Undefined) {
         return Err(HostError::Type("move needs a relative object".into()));
     }
-    let to = destination(h, item, arg(a, 1), arg(a, 2))?;
+    let to = destination(h, item, arg(a, 1), arg(a, 2), false)?;
     if to.beside != Some(item.id) {
         place(h, item.doc, item.id, &to)?;
     }
@@ -2749,7 +2842,7 @@ fn item_duplicate(h: &Host, a: &[Data]) -> Answer {
             }
             None
         }
-        target => Some(destination(h, item, target, arg(a, 2))?),
+        target => Some(destination(h, item, target, arg(a, 2), true)?),
     };
     let id = atomically(h, |h| {
         let (_, made) = on_doc(h, item.doc.uid, true, |h| command_value(h, "edit.duplicate", &json!({"ids": [item.id.0]})))?;
@@ -2781,17 +2874,22 @@ fn item_z_order(h: &Host, a: &[Data]) -> Answer {
     }
     refuse_protected_edit(h, item)?;
     selection_ids(h, item.doc, arg(a, 0))?;
-    let (before, after) = with_doc(h, item.doc, |_, st| {
-        let at = st.doc.position(item.id);
-        let count = at.and_then(|(p, ..)| st.doc.children(p).map(Vec::len)).unwrap_or(0);
-        (at.map(|(_, i, _)| i), count)
+    // The Arrange commands keep a clipping path at the bottom of its parent and the art below the
+    // parent's ruler guides, so the item's place is counted among the art above the clipping path.
+    let (before, floor, art) = with_doc(h, item.doc, |_, st| {
+        let d = &st.doc;
+        let at = d.position(item.id);
+        let parent = at.and_then(|(p, ..)| p);
+        let floor = usize::from(parent.and_then(|p| d.node(p)).is_some_and(crate::doc::Node::clips));
+        let art = at.and_then(|(p, ..)| d.children(p)).map_or(0, |c| crate::doc::Node::guide_run_start(c));
+        (at.map(|(_, i, _)| i), floor, art)
     });
     let Some(i) = before else { return Err(HostError::Error(STALE_ITEM.into())) };
-    let top = i + 1 >= after;
-    let unchanged = match id {
-        "object.arrange.bringToFront" | "object.arrange.bringForward" => top,
-        _ => i == 0,
-    };
+    let unchanged = i < floor
+        || match id {
+            "object.arrange.bringToFront" | "object.arrange.bringForward" => i + 1 >= art,
+            _ => i <= floor,
+        };
     if !unchanged {
         edit_item(h, item, id, &json!({"ids": [item.id.0]}))?;
     }
@@ -2898,7 +2996,7 @@ const ENUMS: &[(&str, &[&str])] = &[
 /// holds.
 pub(super) fn install(realm: &mut Realm, link: &Link) -> std::result::Result<(), RunError> {
     text::install_enums(realm)?;
-    for (name, members) in ENUMS {
+    for (name, members) in ENUMS.iter().chain(save_open::ENUMS).chain(print::ENUMS) {
         let items = members.iter().map(|m| (m.to_string(), HostItem::Value(text(format!("{name}.{m}"))))).collect();
         realm.define_host_object(name, items)?;
     }
@@ -2936,6 +3034,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     application.push(("textFonts".into(), text::app_text_fonts(l), MemberInfo { collection: true, ..typed("TextFonts") }));
     application.push(later(l, "Application", "beep"));
+    application.extend(save_open::application_members(l));
+    application.extend(print::application_members(l));
     application.extend(super::actions::app_members(l));
     let preset = {
         let l = link.clone();
@@ -2945,8 +3045,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
             new_preset(&h)
         });
         let mut members = vec![
-            ("typename".to_string(), typename_of("DocumentPreset"), typed("string")),
-            ("toString".to_string(), class_text("DocumentPreset"), returns("string", &[])),
+            ("typename".to_string(), get(link, preset_typename), typed("string")),
+            ("toString".to_string(), method(link, preset_to_string), returns("string", &[])),
         ];
         members.extend(PRESET_FIELDS.iter().map(|k| (k.to_string(), preset_field(link, k), typed(preset_type(k)))));
         HostClass { construct: Some(f), ..class("DocumentPreset", None, members, None) }
@@ -2984,6 +3084,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
                     method(l, docs_add_document),
                     returns("Document", &[("startupPreset", "string"), ("presetSettings", "DocumentPreset"), ("showOptionsDialog", "boolean")]),
                 ),
+                ("addDocumentNoUI", method(l, docs_add_document_no_ui), returns("Document", &[("startupPreset", "string")])),
                 ("toString", class_text("Documents"), returns("string", &[])),
             ]),
             Some(function(l, docs_at)),
@@ -3013,10 +3114,10 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     document.extend(defaults::document_members(l));
     document.extend(text::styles::doc_members(l));
-    document.extend(
-        ["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer", "saveAs", "close"].into_iter().map(|m| later(l, "Document", m)),
-    );
+    document.extend(["layers", "artboards", "groupItems", "swatches", "symbols", "activeLayer"].into_iter().map(|m| later(l, "Document", m)));
     document.extend(variables::document_members(l));
+    document.extend(save_open::document_members(l));
+    document.extend(print::document_members(l));
     document.push(("tags".into(), get(l, tags::doc_tags), MemberInfo { collection: true, ..typed("Tags") }));
     classes.push(class("Document", None, document, None));
     classes.push(class(
@@ -3126,6 +3227,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
     classes.extend(colors::classes(l));
     classes.extend(text::classes(l));
     classes.extend(variables::classes(l));
+    classes.extend(save_open::classes(l));
+    classes.extend(print::classes(l));
     classes.push(class(
         "Layer",
         None,
@@ -3151,6 +3254,24 @@ mod tests {
         // An internal failure or a stop ends the run instead of being taken for a refusal.
         assert_eq!(done_unless_refused(Err(HostError::Abort("canceled".into()))), Err(HostError::Abort("canceled".into())));
         assert_eq!(done_unless_refused(Err(HostError::Range("too large".into()))), Err(HostError::Range("too large".into())));
+    }
+
+    /// A stop from putting back the selection or the active document is not hidden by the edit's
+    /// own error, which a script could catch; ordinary errors keep their order.
+    #[test]
+    fn an_edit_gives_a_stop_ahead_of_its_own_error() {
+        let error = |m: &str| HostError::Error(m.into());
+        let stop = || HostError::Abort("stop".into());
+        let marked = || HostError::Marked { error: Box::new(stop()), mark: 0 };
+        assert_eq!(first_error::<()>(Err(error("edit")), Err(stop()), Ok(())), Err(stop()));
+        assert_eq!(first_error::<()>(Err(error("edit")), Ok(()), Err(stop())), Err(stop()));
+        assert_eq!(first_error::<()>(Err(error("edit")), Err(error("selection")), Err(marked())), Err(marked()));
+        assert_eq!(first_error(Ok(1), Ok(()), Err(stop())), Err(stop()));
+        // The edit's own stop comes first, and with no stop the edit's error does.
+        assert_eq!(first_error::<()>(Err(HostError::Abort("edit".into())), Err(stop()), Ok(())), Err(HostError::Abort("edit".into())));
+        assert_eq!(first_error::<()>(Err(error("edit")), Err(error("selection")), Err(error("back"))), Err(error("edit")));
+        assert_eq!(first_error::<()>(Ok(()), Err(error("selection")), Err(error("back"))), Err(error("selection")));
+        assert_eq!(first_error(Ok(1), Ok(()), Ok(())), Ok(1));
     }
 
     #[test]
