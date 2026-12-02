@@ -42,9 +42,9 @@ use vectorcraft_geom::{Affine, Point};
 use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, file_ref, file_ref_path, host_ref, host_ref_parts};
 
 use super::{
-    Answer, Coords, Described, Doc, Host, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, all_editable, arg, class, command, doc_of, doc_ref,
-    edit_item, editable, find_doc, float, frame, get, item_of, item_ref, later, method, named, num, on_doc, page_items, property, returns, text,
-    typed, typename_of, whole, with_doc,
+    Answer, Coords, Described, Doc, Host, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, all_editable, arg, class, command, command_value,
+    doc_of, doc_ref, edit_item, editable, find_doc, float, frame, get, item_of, item_ref, later, method, named, num, on_doc, page_items, property,
+    returns, text, typed, typename_of, variables, whole, with_doc,
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
@@ -88,22 +88,29 @@ pub(super) struct State {
     lists: RefCell<Option<Lists>>,
 }
 
-/// A `PlacedItems.add()` result: its document, and its image once `file` placed one.
+/// A `PlacedItems.add()` result: its document, how many times that document had been reverted then,
+/// and its image once `file` placed one.
 struct Pending {
     uid: u64,
+    reverts: u64,
     bound: Option<NodeId>,
 }
 
-/// The slot of a `PlacedItems.add()` result in this run, from its handle.
+pub(super) fn bound_ref(h: &Host, st: &DocState, id: NodeId) -> Option<Data> {
+    let pending = h.dom.images.pending.borrow();
+    let slot = pending.iter().position(|p| p.uid == st.uid && p.reverts == st.reverts && p.bound == Some(id))?;
+    Some(host_ref("PlacedItem", &[float(h.run), float(st.uid), 0.0, 0.0, float(st.reverts), float(slot as u64)]))
+}
+
+/// The slot of a `PlacedItems.add()` result in this run, from its handle. A result whose document
+/// was closed or reverted since is stale.
 fn slot_of(h: &Host, run: f64, uid: f64, slot: f64) -> Result<usize, HostError> {
     let stale = || HostError::Error(STALE_ITEM.into());
-    if whole(run) != Some(h.run) {
-        return Err(stale());
-    }
+    let doc = find_doc(h, run, uid).ok_or_else(stale)?;
+    let reverts = h.session.borrow().documents().get(doc.index).map(|st| st.reverts);
     let k = whole(slot).and_then(|k| usize::try_from(k).ok()).ok_or_else(stale)?;
-    let uid = whole(uid).ok_or_else(stale)?;
     match h.dom.images.pending.borrow().get(k) {
-        Some(p) if p.uid == uid => Ok(k),
+        Some(p) if p.uid == doc.uid && Some(p.reverts) == reverts => Ok(k),
         _ => Err(stale()),
     }
 }
@@ -117,47 +124,20 @@ pub(super) fn pending_id(h: &Host, run: f64, uid: f64, slot: f64) -> Result<Node
     }
 }
 
-/// The handle's run, uid, the document's revert count and slot when `d` is a `PlacedItems.add()`
-/// result. Its handle has six numbers, where a page item's has five.
-fn pending_handle(d: &Data) -> Option<[f64; 4]> {
+/// The handle's run, uid and slot when `d` is a `PlacedItems.add()` result. Its handle has six
+/// numbers, where a page item's has five.
+fn pending_handle(d: &Data) -> Option<[f64; 3]> {
     match host_ref_parts(d) {
         Some(("PlacedItem", handle)) => match handle.as_slice() {
-            [run, uid, _, _, reverts, slot] => Some([*run, *uid, *reverts, *slot]),
+            [run, uid, _, _, _, slot] => Some([*run, *uid, *slot]),
             _ => None,
         },
         _ => None,
     }
 }
 
-/// The document and the id of the image a `PlacedItems.add()` result placed. The result is stale
-/// once its document is closed or reverted.
-pub(super) fn pending_item(h: &Host, run: f64, uid: f64, reverts: f64, slot: f64) -> Result<(Doc, NodeId), HostError> {
-    let doc = pending_doc(h, run, uid, reverts)?;
-    Ok((doc, pending_id(h, run, uid, slot)?))
-}
-
-/// The document of a `PlacedItems.add()` result, which is stale once the document is closed or
-/// reverted.
-fn pending_doc(h: &Host, run: f64, uid: f64, reverts: f64) -> Result<Doc, HostError> {
-    let stale = || HostError::Error(STALE_ITEM.into());
-    let doc = find_doc(h, run, uid).ok_or_else(stale)?;
-    if h.session.borrow().documents().get(doc.index).is_none_or(|st| whole(reverts) != Some(st.reverts)) {
-        return Err(stale());
-    }
-    Ok(doc)
-}
-
-/// The page item handle (run, uid, the two halves of the id and the document's revert count) of
-/// the image a `PlacedItems.add()` result `d` placed, or `None` when `d` is not such a result.
-pub(super) fn pending_as_item(h: &Host, d: &Data) -> Result<Option<[f64; 5]>, HostError> {
-    let Some([run, uid, reverts, slot]) = pending_handle(d) else { return Ok(None) };
-    let (_, id) = pending_item(h, run, uid, reverts, slot)?;
-    let [high, low] = super::id_parts(id);
-    Ok(Some([run, uid, high, low, reverts]))
-}
-
-/// The ids of a document's linked (`placed`) or embedded images, topmost first, in the order of
-/// `pageItems`.
+/// The ids of a document's linked (`placed`) or embedded images, topmost first as [`page_items`]
+/// lists them.
 fn images(h: &Host, st: &DocState, placed: bool) -> Result<Rc<Vec<NodeId>>, HostError> {
     let pick = |l: &Lists| if placed { l.2.clone() } else { l.3.clone() };
     if let Some(l) = &*h.dom.images.lists.borrow()
@@ -183,14 +163,6 @@ fn images(h: &Host, st: &DocState, placed: bool) -> Result<Rc<Vec<NodeId>>, Host
 fn field<'a>(d: &'a Data, k: &str) -> Option<&'a Data> {
     match d {
         Data::Object(o) => o.iter().find(|(n, _)| n == k).map(|(_, v)| v),
-        _ => None,
-    }
-}
-
-fn id_value(d: Option<&Data>) -> Option<NodeId> {
-    match d {
-        Some(Data::Number(n)) => whole(*n).map(NodeId),
-        Some(Data::Array(a)) => id_value(a.first()),
         _ => None,
     }
 }
@@ -270,12 +242,12 @@ fn list_remove_all(h: &Host, a: &[Data], placed: bool) -> Answer {
 /// `PlacedItems.add()`: a placed item with no file yet, which assigning `file` places.
 fn placed_add(h: &Host, a: &[Data]) -> Answer {
     let doc = list_doc(h, a, true)?;
+    let reverts = h.session.borrow().documents().get(doc.index).map_or(0, |st| st.reverts);
     let mut pending = h.dom.images.pending.borrow_mut();
     if pending.len() >= MAX_PENDING {
         return Err(HostError::Range(format!("a run makes at most {MAX_PENDING} placed items with PlacedItems.add")));
     }
-    let reverts = h.session.borrow().documents().get(doc.index).map_or(0, |st| st.reverts);
-    pending.push(Pending { uid: doc.uid, bound: None });
+    pending.push(Pending { uid: doc.uid, reverts, bound: None });
     Ok(host_ref("PlacedItem", &[float(h.run), float(doc.uid), 0.0, 0.0, float(reverts), float(pending.len() as u64 - 1)]))
 }
 
@@ -381,14 +353,22 @@ fn read_image(h: &Host, a: &[Data], cls: &str, f: impl FnOnce(&DocState, &crate:
 }
 
 fn placed_file(h: &Host, a: &[Data]) -> Answer {
-    if let Some([run, uid, reverts, slot]) = pending_handle(arg(a, 0)) {
-        pending_doc(h, run, uid, reverts)?;
+    if let Some([run, uid, slot]) = pending_handle(arg(a, 0)) {
         let k = slot_of(h, run, uid, slot)?;
         if h.dom.images.pending.borrow().get(k).is_some_and(|p| p.bound.is_none()) {
+            // Null while its document is open; stale once that document is closed.
+            find_doc(h, run, uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
             return Ok(Data::Null);
         }
     }
-    let path = read_image(h, a, "PlacedItem", |_, _, im| Ok(text(im.link.as_ref().map(|l| l.path.clone()).unwrap_or_default())))?;
+    let path = read_image(h, a, "PlacedItem", |st, _, im| {
+        let path = im.link.as_ref().and_then(|link| {
+            let base = crate::cmd::links::LinkBase::of(st);
+            crate::cmd::links::located_path(link, base).or_else(|| crate::cmd::fileio::document_path(&link.path, base.doc).ok())
+        });
+        let path = path.ok_or_else(|| HostError::Error(super::super::files::ACCESS_DENIED.into()))?;
+        Ok(text(path))
+    })?;
     let Data::String(path) = path else { return Ok(Data::Null) };
     if !may_read(h, &path) {
         return Err(HostError::Error(super::super::files::ACCESS_DENIED.into()));
@@ -398,7 +378,7 @@ fn placed_file(h: &Host, a: &[Data]) -> Answer {
 
 /// `file = File`: places the file, linked, for a `PlacedItems.add()` result that has none.
 fn placed_set_file(h: &Host, a: &[Data]) -> Answer {
-    let Some([run, uid, reverts, slot]) = pending_handle(arg(a, 0)) else {
+    let Some([run, uid, slot]) = pending_handle(arg(a, 0)) else {
         if host_ref_parts(arg(a, 0)).is_some_and(|(c, _)| c == "PlacedItem") {
             this_of(h, a, "PlacedItem")?;
             return Err(HostError::Error(FILE_READ_ONLY.into()));
@@ -410,29 +390,24 @@ fn placed_set_file(h: &Host, a: &[Data]) -> Answer {
         this_of(h, a, "PlacedItem")?;
         return Err(HostError::Error(FILE_READ_ONLY.into()));
     }
-    let doc = pending_doc(h, run, uid, reverts)?;
+    let doc = find_doc(h, run, uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
     let path = image_path(h, arg(a, 1), "PlacedItem.file")?;
-    let placed = on_doc(h, doc.uid, true, |h| command(h, "file.place", &json!({"path": path, "link": true})))?;
-    let ids: Vec<u64> = match field(&placed, "ids") {
-        Some(Data::Array(ids)) => ids.iter().filter_map(|d| id_value(Some(d))).map(|i| i.0).collect(),
-        _ => Vec::new(),
-    };
-    let id = id_value(field(&placed, "image")).or_else(|| id_value(field(&placed, "ids")));
-    let linked = |id: NodeId| with_doc(h, doc, |_, st| matches!(st.doc.node(id).map(|n| &n.kind), Some(NodeKind::Image(im)) if im.link.is_some()));
-    match id.filter(|id| linked(*id)) {
-        Some(id) => {
-            if let Some(p) = h.dom.images.pending.borrow_mut().get_mut(k) {
-                p.bound = Some(id);
-            }
-            Ok(Data::Undefined)
-        }
-        None => {
-            if !ids.is_empty() {
-                on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids})))?;
-            }
-            Err(HostError::Error(NOT_AN_IMAGE.into()))
-        }
+    // The ids are read from the command's own result, where every id is exact (a script number
+    // holds integers exactly only up to 2^53).
+    // The placement and its check run under one savepoint, so an error after the place leaves
+    // no linked image behind.
+    let id = super::atomically(h, |h| {
+        let (_, placed) = on_doc(h, doc.uid, true, |h| command_value(h, "file.place", &json!({"path": path, "link": true})))?;
+        let first = |v: &serde_json::Value| v.as_u64().or_else(|| v.as_array().and_then(|a| a.first()).and_then(serde_json::Value::as_u64));
+        let id = first(&placed["image"]).or_else(|| first(&placed["ids"])).map(NodeId);
+        let linked =
+            |id: NodeId| with_doc(h, doc, |_, st| matches!(st.doc.node(id).map(|n| &n.kind), Some(NodeKind::Image(im)) if im.link.is_some()));
+        id.filter(|id| linked(*id)).ok_or_else(|| HostError::Error(NOT_AN_IMAGE.into()))
+    })?;
+    if let Some(p) = h.dom.images.pending.borrow_mut().get_mut(k) {
+        p.bound = Some(id);
     }
+    Ok(Data::Undefined)
 }
 
 /// `relink(file)`: `links.relink` of the item to the image in `file`.
@@ -450,11 +425,8 @@ fn placed_embed(h: &Host, a: &[Data]) -> Answer {
     if matches!(field(&info, "status"), Some(Data::String(s)) if s == "missing") {
         return Err(HostError::Error(MISSING_LINK.into()));
     }
-    let r = edit_item(h, item, "links.embed", &json!({"ids": [item.id.0]}))?;
-    let embedded = match field(&r, "embedded") {
-        Some(Data::Array(ids)) => ids.iter().any(|d| id_value(Some(d)) == Some(item.id)),
-        _ => false,
-    };
+    edit_item(h, item, "links.embed", &json!({"ids": [item.id.0]}))?;
+    let embedded = with_doc(h, item.doc, |_, st| matches!(st.doc.node(item.id).map(|n| &n.kind), Some(NodeKind::Image(im)) if im.link.is_none()));
     if !embedded {
         return Err(HostError::Error(MISSING_LINK.into()));
     }
@@ -723,8 +695,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("matrix", property(l, placed_matrix, placed_set_matrix), typed("Matrix")),
         ("boundingBox", get(l, placed_box), typed("Array")),
     ]);
-    placed.extend(super::variables::item_members(l, "PlacedItem"));
-    placed.push(later(l, "PlacedItem", "trace"));
+    placed.extend(variables::item_members(l, "PlacedItem"));
     let mut raster = named(vec![
         ("bitsPerChannel", get(l, raster_bits), typed("number")),
         ("channels", get(l, raster_channels), typed("number")),
@@ -737,8 +708,8 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("transparent", get(l, raster_transparent), typed("boolean")),
         ("boundingBox", get(l, raster_box), typed("Array")),
     ]);
-    raster.extend(super::variables::item_members(l, "RasterItem"));
-    raster.extend(["colorants", "colorize", "overprint", "trace"].into_iter().map(|m| later(l, "RasterItem", m)));
+    raster.extend(variables::item_members(l, "RasterItem"));
+    raster.extend(["colorants", "colorize", "overprint"].into_iter().map(|m| later(l, "RasterItem", m)));
     vec![
         class("PlacedItems", None, placed_list, Some(super::function(l, placed_at))),
         class("RasterItems", None, raster_list, Some(super::function(l, raster_at))),

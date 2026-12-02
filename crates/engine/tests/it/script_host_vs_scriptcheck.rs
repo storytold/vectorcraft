@@ -91,8 +91,8 @@ const INSIDE: &[(&str, &str)] = &[
         "activeDocument activeDocument= app Application BlendModes CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace \
          DocumentPreset DocumentPresetType DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents \
          Documents ElementPlacement Layer PageItem PageItems PathItem PathItems PathPoint PathPointSelection PathPoints PlacedItem \
-         PlacedItems PointType PolarityValues RasterItem RasterItems RulerUnits ScreenMode selection selection= StrokeCap StrokeJoin \
-         Tag Tags Transformation View Views ZOrderMethod",
+         PlacedItems PluginItem PointType PolarityValues RasterItem RasterItems RulerUnits ScreenMode selection selection= \
+         StrokeCap StrokeJoin Tag Tags TracingObject TracingOptions Transformation View Views ZOrderMethod",
     ),
     ("Application.", "prototype"),
     (
@@ -121,9 +121,8 @@ const INSIDE: &[(&str, &str)] = &[
          defaultStrokeDashOffset= defaultStrokeDashes defaultStrokeDashes= defaultStrokeJoin defaultStrokeJoin= \
          defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
          defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace fullName groupItems \
-         groupItems= height layers layers= name pageItems paragraphStyles parent path pathItems placedItems \
-         rasterItems rulerOrigin rulerOrigin= rulerUnits saved saved= scaleFactor selection selection= stories \
-         swatches swatches= \
+         groupItems= height layers layers= name pageItems paragraphStyles parent path pathItems placedItems rasterItems \
+         rulerOrigin rulerOrigin= rulerUnits saved saved= scaleFactor selection selection= stories swatches swatches= \
          symbols symbols= tags textFrames toString typename views width",
     ),
     ("Views.", "prototype"),
@@ -147,7 +146,9 @@ const INSIDE: &[(&str, &str)] = &[
     ("PlacedItems.", "prototype"),
     ("PlacedItems.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("PlacedItem.", "prototype"),
-    ("PlacedItem.prototype.", "boundingBox constructor contentVariable contentVariable= embed file file= matrix matrix= relink trace trace="),
+    ("PlacedItem.prototype.", "boundingBox constructor contentVariable contentVariable= embed file file= matrix matrix= relink trace"),
+    ("PluginItem.", "prototype"),
+    ("PluginItem.prototype.", "constructor isTracing tracing"),
     ("RasterItems.", "prototype"),
     ("RasterItems.prototype.", "constructor getByName index length parent removeAll typename"),
     ("RasterItem.", "prototype"),
@@ -155,7 +156,23 @@ const INSIDE: &[(&str, &str)] = &[
         "RasterItem.prototype.",
         "bitsPerChannel boundingBox channels colorants colorants= colorize colorize= colorizedGrayscale constructor \
          contentVariable contentVariable= embedded embedded= file imageColorSpace matrix matrix= overprint overprint= status \
-         trace trace= transparent",
+         trace transparent",
+    ),
+    ("TracingObject.", "prototype"),
+    (
+        "TracingObject.prototype.",
+        "anchorCount areaCount areaCount= constructor expandTracing imageResolution parent pathCount releaseTracing sourceArt \
+         tracingOptions typename usedColorCount",
+    ),
+    ("TracingOptions.", "prototype"),
+    (
+        "TracingOptions.prototype.",
+        "constructor cornerAngle cornerAngle= fills fills= ignoreWhite ignoreWhite= livePaintOutput livePaintOutput= \
+         loadFromPreset maxColors maxColors= maxStrokeWeight maxStrokeWeight= minArea minArea= minStrokeLength \
+         minStrokeLength= outputToSwatches outputToSwatches= palette palette= parent pathFitting pathFitting= \
+         preprocessBlur preprocessBlur= preset resample resample= resampleResolution resampleResolution= storeToPreset \
+         strokes strokes= threshold threshold= tracingMode tracingMode= typename viewRaster viewRaster= viewVector \
+         viewVector=",
     ),
     ("PathItems.", "prototype"),
     ("PathItems.prototype.", "add constructor ellipse getByName index length parent polygon rectangle removeAll roundedRectangle star typename"),
@@ -262,6 +279,15 @@ const INSIDE: &[(&str, &str)] = &[
     ("", "ImageColorSpace RasterLinkState"),
     ("ImageColorSpace.", "CMYK DeviceN Grayscale Indexed LAB RGB Separation"),
     ("RasterLinkState.", "DATAFROMFILE DATAMODIFIED NODATA"),
+    // The enumerations of tracings.
+    ("", "TracingModeType ViewRasterType ViewVectorType"),
+    ("TracingModeType.", "TRACINGMODEBLACKANDWHITE TRACINGMODECOLOR TRACINGMODEGRAY"),
+    ("ViewRasterType.", "TRACINGVIEWRASTERADJUSTEDIMAGE TRACINGVIEWRASTERNOIMAGE TRACINGVIEWRASTERORIGINALIMAGE TRACINGVIEWRASTERTRANSPARENTIMAGE"),
+    (
+        "ViewVectorType.",
+        "TRACINGVIEWVECTORNOTRACINGRESULT TRACINGVIEWVECTOROUTLINES TRACINGVIEWVECTOROUTLINESWITHTRACING \
+         TRACINGVIEWVECTORTRACINGRESULT",
+    ),
     // The print option classes and the enumerations of printing.
     (
         "",
@@ -474,11 +500,11 @@ const INSIDE: &[(&str, &str)] = &[
 ];
 
 /// The classes the host adds with nothing but a prototype and its constructor: the page item types
-/// other than `PathItem`, `PlacedItem` and `RasterItem`, the color classes, and the save and export
+/// other than `PathItem`, `PlacedItem` and `RasterItem`, the color classes and the save and export
 /// option classes.
 const BARE_CLASSES: &str = "BlendItem CMYKColor CompoundPathItem EnvelopeItem GradientColor GraphItem GrayColor GroupItem \
-     IntertwineItem LabColor MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor SymbolItem cmykColor \
-     EPSSaveOptions ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions";
+     IntertwineItem LabColor MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor SymbolItem \
+     cmykColor EPSSaveOptions ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions";
 
 /// The name the checker does not read, which also stands for its members: `vc` is VectorCraft's
 /// own API, and what `vc.run` does depends on the command it runs.

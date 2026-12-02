@@ -524,7 +524,8 @@ impl Undo {
             }
         }
         for (made, id, class, proto) in self.objects {
-            if is_made(&i.heap, &i.host_classes, id, &made)
+            if i.host_objects.get(&made).is_some_and(|ids| ids.contains(&id))
+                && is_made(&i.heap, &i.host_classes, id, &made)
                 && let Ok(o) = i.object_mut(id)
                 && let Class::Host(h) = &mut o.class
             {

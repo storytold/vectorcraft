@@ -14,7 +14,7 @@ fn folder(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
-    std::fs::canonicalize(&base).unwrap()
+    PathBuf::from(plain_path(&std::fs::canonicalize(&base).unwrap().to_string_lossy()))
 }
 
 /// A `w`×`h` 8-bit gray PNG.
@@ -24,8 +24,26 @@ fn gray_png(w: u32, h: u32) -> Vec<u8> {
     craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
 }
 
+/// The path as the inside of a single-quoted script string: JSON escapes backslashes, quotes,
+/// line breaks and control characters, and the apostrophe is escaped as well.
 fn js_path(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "\\\\").replace('\'', "\\'")
+    let quoted = Value::String(plain_path(&p.to_string_lossy())).to_string();
+    quoted[1..quoted.len() - 1].replace('\'', "\\'")
+}
+
+fn plain_path(path: &str) -> String {
+    if let Some(tail) = path.strip_prefix(r"\\?\UNC\") { format!(r"\\{tail}") } else { path.strip_prefix(r"\\?\").unwrap_or(path).to_string() }
+}
+
+#[test]
+fn fixture_paths_strip_verbatim_prefixes_on_every_platform() {
+    let drive = format!("{}{}", r"\\?\", r"C:\x\a.png");
+    let unc = format!("{}{}", r"\\?\UNC\", r"server\share\a.png");
+    assert_eq!(plain_path(&drive), r"C:\x\a.png");
+    assert_eq!(plain_path(&unc), r"\\server\share\a.png");
+    assert_eq!(js_path(Path::new(&drive)), r"C:\\x\\a.png");
+    assert_eq!(js_path(Path::new("a\nb'c\"d")), r#"a\nb\'c\"d"#);
+    assert_eq!(plain_path("/tmp/a.png"), "/tmp/a.png");
 }
 
 /// A session with one 400 × 300 pt document.
@@ -73,6 +91,26 @@ fn place(s: &mut Session, path: &Path, link: bool) -> NodeId {
 }
 
 #[test]
+fn placed_add_file_keeps_wrapper_identity_in_collections() {
+    let base = folder("bound-identity");
+    let png = base.join("main/a.png");
+    std::fs::write(&png, gray_png(4, 4)).unwrap();
+    let mut s = session();
+    let out = log(
+        &mut s,
+        &base,
+        &format!(
+            "var d = app.activeDocument, p = d.placedItems.add(); p.file = new File('{}'); p.name = 'placed'; d.selection = [p];\
+             vc.log(p === d.placedItems[0]); vc.log(p === d.placedItems.getByName('placed'));\
+             vc.log(p === d.pageItems[0]); vc.log(p === d.selection[0]);",
+            js_path(&png)
+        ),
+    );
+    assert_eq!(out, vec![json!(true); 4]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn placed_add_file_links_one_image() {
     let base = folder("add");
     let png = base.join("main/a.png");
@@ -98,6 +136,28 @@ fn placed_add_file_links_one_image() {
     assert_eq!(imgs.len(), 1);
     assert_eq!(imgs[0].1.as_deref().map(Path::new), Some(png.as_path()));
     assert_eq!(undo_steps(&s), 1);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A `placedItems.add()` result made before File › Revert is stale, as the document's other objects
+/// are, and places nothing.
+#[test]
+fn a_placed_items_add_result_is_stale_after_a_revert() {
+    let base = folder("add-revert");
+    let png = base.join("main/a.png");
+    std::fs::write(&png, gray_png(4, 2)).unwrap();
+    let mut s = session();
+    s.execute("document.save", &json!({"path": base.join("main/saved.vectorcraft").to_string_lossy()})).unwrap();
+    let assign = format!("p.file = new File('{}')", js_path(&png));
+    for read in ["p.file", assign.as_str()] {
+        let e = failure(
+            &mut s,
+            &base,
+            &format!("var d = app.activeDocument; d.pathItems.rectangle(0, 0, 10, 10); var p = d.placedItems.add(); vc.run('file.revert'); {read};"),
+        );
+        assert!(e.contains("Stale page item"), "{read}: {e}");
+    }
+    assert!(images(&s).is_empty());
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -313,23 +373,40 @@ fn missing_link_embed_reports_error() {
 }
 
 #[test]
+fn embed_keeps_an_exact_image_id_above_javascript_integer_precision() {
+    let base = folder("embed-big-id");
+    let png = base.join("main/a.png");
+    std::fs::write(&png, gray_png(4, 4)).unwrap();
+    let mut s = session();
+    let big = (1u64 << 53) + 1;
+    s.active_mut().unwrap().change_unsaved(|d| std::sync::Arc::make_mut(d).raise_next_id(big));
+    let id = place(&mut s, &png, true);
+    assert_eq!(id, NodeId(big));
+    let out =
+        log(&mut s, &base, "var d = app.activeDocument; d.placedItems[0].embed(); vc.log(d.placedItems.length); vc.log(d.rasterItems[0].embedded);");
+    assert_eq!(out, [json!(0), json!(true)]);
+    assert_eq!(images(&s), vec![(id, None)]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn raster_metadata_uses_encoded_header_not_rgb_fallback() {
     let base = folder("meta");
     let (g, c) = (base.join("main/g.png"), base.join("main/c.png"));
     std::fs::write(&g, gray_png(6, 4)).unwrap();
     std::fs::write(&c, super::links::png(3, 2, [10, 20, 30])).unwrap();
     let mut s = session();
-    // `rasterItems` lists the topmost image first, so the gray image placed last is `r[0]`.
-    place(&mut s, &c, false);
     place(&mut s, &g, false);
+    place(&mut s, &c, false);
     let out = log(
         &mut s,
         &base,
         "var r = app.activeDocument.rasterItems, t = [];\
          for (var i = 0; i < r.length; i++) t.push([r[i].imageColorSpace, r[i].channels, r[i].bitsPerChannel, r[i].transparent, r[i].colorizedGrayscale]);\
-         vc.log(t); vc.log(r[0].boundingBox); vc.log(r[1].imageColorSpace === ImageColorSpace.RGB); var m = r[1].matrix; vc.log([m.typename, m.mValueA, m.mValueD]);",
+         vc.log(t); vc.log(r[1].boundingBox); vc.log(r[0].imageColorSpace === ImageColorSpace.RGB); var m = r[0].matrix; vc.log([m.typename, m.mValueA, m.mValueD]);",
     );
-    assert_eq!(out[0], json!([["ImageColorSpace.Grayscale", 1, 8, false, false], ["ImageColorSpace.RGB", 4, 8, true, false]]));
+    // The collection lists the images topmost first, as `pageItems` does: the color image placed last comes first.
+    assert_eq!(out[0], json!([["ImageColorSpace.RGB", 4, 8, true, false], ["ImageColorSpace.Grayscale", 1, 8, false, false]]));
     assert_eq!(out[1], json!([0, 4, 6, 0]));
     assert_eq!(out[2], json!(true));
     let m = out[3].as_array().unwrap();
@@ -365,6 +442,9 @@ fn image_matrix_assignment_transforms_the_image() {
     assert_eq!(undo_steps(&s), before + 1);
     log(&mut s, &base, "var r = app.activeDocument.rasterItems[0]; r.matrix = r.matrix;");
     assert_eq!(undo_steps(&s), before + 1);
+    // A change smaller than 1e-9 to the linear part still counts.
+    log(&mut s, &base, "var r = app.activeDocument.rasterItems[0], m = r.matrix; m.mValueB = m.mValueB * (1 + 1e-10); r.matrix = m;");
+    assert_eq!(undo_steps(&s), before + 2);
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -458,6 +538,36 @@ fn image_file_getter_hides_out_of_scope_link() {
     place(&mut s, &b, true);
     let e = failure(&mut s, &base, "vc.log(app.activeDocument.placedItems[0].file.fsName);");
     assert!(e.contains("Script file access denied") && !e.contains("secret"), "{e}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn image_file_getter_resolves_document_relative_and_fallback_paths() {
+    let base = folder("resolved-file");
+    let png = base.join("main/a.png");
+    std::fs::write(&png, gray_png(4, 4)).unwrap();
+    for (stored, relative) in [
+        ("a.png".to_string(), None),
+        (base.join("missing/a.png").to_string_lossy().into_owned(), None),
+        (base.join("missing/old.png").to_string_lossy().into_owned(), Some("a.png".to_string())),
+    ] {
+        let mut s = session();
+        let image = place(&mut s, &png, true);
+        s.doc_mut().unwrap().path = Some(base.join("main/page.vectorcraft").to_string_lossy().into_owned());
+        if relative.is_some() {
+            s.doc_mut().unwrap().path = Some(base.join("main/saved/page.vectorcraft").to_string_lossy().into_owned());
+            s.doc_mut().unwrap().links_from = Some(base.join("main/original.vectorcraft").to_string_lossy().into_owned());
+        }
+        s.edit("Set linked path", |d, _| {
+            let NodeKind::Image(im) = &mut d.node_mut(image).unwrap().kind else { panic!("not an image") };
+            im.link.as_mut().unwrap().path = stored.clone();
+            im.link.as_mut().unwrap().relative = relative.clone();
+            Ok(())
+        })
+        .unwrap();
+        let out = log(&mut s, &base, &format!("vc.log(app.activeDocument.placedItems[0].file.fsName === new File('{}').fsName);", js_path(&png)));
+        assert_eq!(out, [json!(true)], "{stored}");
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -566,12 +676,73 @@ fn members_not_available_yet_check_the_image_first() {
         &mut s,
         &base,
         "var d = app.activeDocument, p = d.placedItems[0], n = d.placedItems.add(), m = [];\
-         try { n.trace; } catch (e) { m.push(e.message); }\
-         p.embed(); try { p.trace; } catch (e) { m.push(e.message); }\
+         try { n.contentVariable; } catch (e) { m.push(e.message); }\
+         p.embed(); try { p.contentVariable; } catch (e) { m.push(e.message); }\
          var r = d.rasterItems[0]; try { r.colorize; } catch (e) { m.push(e.message); }\
          r.remove(); try { r.overprint; } catch (e) { m.push(e.message); }\
          vc.log(m);",
     );
     assert_eq!(out, vec![json!(["PlacedItem.file is required", "Stale page item", "RasterItem.colorize is not available yet", "Stale page item"])]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The `file` of a `PlacedItems.add()` result with no file is null while its document is open, and
+/// the item is stale once that document is closed.
+#[test]
+fn a_pending_placed_items_file_is_stale_once_its_document_closes() {
+    let base = folder("pending-closed");
+    let mut s = session();
+    let out = log(
+        &mut s,
+        &base,
+        "var p = app.activeDocument.placedItems.add(); vc.log(p.file); vc.run('file.close', {});\
+         var m = ''; try { vc.log(p.file); } catch (e) { m = e.message; } vc.log(m);",
+    );
+    assert_eq!(out, vec![json!(null), json!("Stale page item")]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Assigning `file` binds the placed item to the image `file.place` made, by its exact id, also
+/// for an id above 2^53, which a script number does not hold exactly.
+#[test]
+fn a_placed_items_file_binds_the_exact_id_of_the_image_placed() {
+    let base = folder("big-id");
+    let png = base.join("main/a.png");
+    std::fs::write(&png, gray_png(4, 4)).unwrap();
+    let mut s = session();
+    let big = (1u64 << 53) + 1;
+    s.active_mut().unwrap().change_unsaved(|d| std::sync::Arc::make_mut(d).raise_next_id(big));
+    let out = log(
+        &mut s,
+        &base,
+        &format!("var p = app.activeDocument.placedItems.add(); p.file = new File('{}'); vc.log(p.file.name); vc.log(p.width);", js_path(&png)),
+    );
+    assert_eq!(out, vec![json!("a.png"), json!(4)]);
+    let imgs = images(&s);
+    assert_eq!(imgs.len(), 1, "{imgs:?}");
+    assert_eq!(imgs[0].0, NodeId(big));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A `PlacedItem` that was embedded is stale as the relative object of `move`: the raster item
+/// it became is named by a fresh wrapper.
+#[test]
+fn a_stale_placed_item_is_refused_as_the_relative_object_of_move() {
+    let base = folder("stale-relative");
+    let a = base.join("main/a.png");
+    std::fs::write(&a, gray_png(4, 4)).unwrap();
+    let mut s = session();
+    place(&mut s, &a, true);
+    let rect = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    let out = log(
+        &mut s,
+        &base,
+        "var d = app.activeDocument, p = d.placedItems[0], x = null, m = '';\
+         for (var i = 0; i < d.pageItems.length; i++) { if (d.pageItems[i].typename == 'PathItem') x = d.pageItems[i]; }\
+         p.embed(); try { x.move(p, ElementPlacement.PLACEAFTER); } catch (e) { m = e.message; } vc.log(m);\
+         x.move(d.rasterItems[0], ElementPlacement.PLACEAFTER); vc.log([d.pageItems[0].typename, d.pageItems[1].typename]);",
+    );
+    assert_eq!(out, vec![json!("Stale page item"), json!(["RasterItem", "PathItem"])]);
+    assert!(s.active().unwrap().doc.node(NodeId(rect)).is_some());
     let _ = std::fs::remove_dir_all(base);
 }

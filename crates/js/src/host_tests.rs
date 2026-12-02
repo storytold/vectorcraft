@@ -962,7 +962,14 @@ fn the_path_of_a_file_a_host_class_gives_is_charged_to_the_heap() {
     let bytes_after = |len: usize| {
         let mut r = realm(1_000_000);
         let current: HostFunction = Rc::new(|_| Ok(Data::String("d".into())));
-        let parse: HostFunction = Rc::new(|a| Ok(Data::Object(vec![("fs".into(), a.first().cloned().unwrap_or(Data::Undefined))])));
+        // The host's `parse` gives the path it is handed as the platform path.
+        let parse: HostFunction = Rc::new(|a| {
+            let text = match a.first() {
+                Some(Data::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            Ok(Data::Object(vec![("fs".into(), Data::String(text))]))
+        });
         r.define_file_classes(vec![("current".into(), HostItem::Function(current)), ("parse".into(), HostItem::Function(parse))]).unwrap();
         let file: HostFunction = Rc::new(move |_| Ok(file_ref(&"p".repeat(len))));
         let members = vec![("file".to_string(), HostMember::Method(file))];
