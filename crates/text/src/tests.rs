@@ -1936,7 +1936,9 @@ fn all_supplied_craft_font_families_are_registered_without_system_fonts() {
         return;
     }
     let db = FontDb::with_font_dirs(vec![]);
-    for font in CRAFT_FONTS {
+    // The faces the document font database loads: the tab-title face draws document tab titles
+    // alone and is left out.
+    for font in crate::craft_fonts::document_fonts() {
         let face = db.face(font.family, font.style).unwrap();
         assert_eq!(face.family, font.family, "{} {}", font.family, font.style);
     }
