@@ -1855,6 +1855,131 @@ fn for_in_asks_only_the_proxies_that_listed_a_name() {
 }
 
 #[test]
+fn for_in_visits_a_name_from_a_prototype_trap_that_returns_a_new_proxy_each_time() {
+    // Each [[GetPrototypeOf]] gives a new proxy of `t`: the one asked before each name is not the
+    // one whose ownKeys listed it.
+    truth_collecting(
+        "var t = { a: 1, b: 2 };
+         var o = new Proxy({}, { ownKeys: function () { return []; }, getPrototypeOf: function () { return new Proxy(t, {}); } });
+         var seen = [];
+         for (var name in o) seen.push(name);
+         seen.join() === 'a,b'",
+    );
+    // A non-enumerable descriptor from such a proxy still does not hide a name further on.
+    truth(
+        "var c = { x: 1 };
+         var o = new Proxy({}, {
+             ownKeys: function () { return []; },
+             getPrototypeOf: function () {
+                 return new Proxy({}, {
+                     ownKeys: function () { return []; },
+                     getOwnPropertyDescriptor: function () { return { value: 0, enumerable: false, configurable: true }; },
+                     getPrototypeOf: function () { return c; }
+                 });
+             }
+         });
+         var seen = [];
+         for (var name in o) seen.push(name);
+         seen.join() === 'x'",
+    );
+    // Two proxies of one target on the chain: the one that listed nothing does not decide for the
+    // one that listed `x`.
+    truth(
+        "var t = {};
+         var b = new Proxy(t, {
+             ownKeys: function () { return ['x']; },
+             getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; }
+         });
+         var a = new Proxy(t, {
+             ownKeys: function () { return []; },
+             getOwnPropertyDescriptor: function () { return { value: 0, enumerable: false, configurable: true }; },
+             getPrototypeOf: function () { return b; }
+         });
+         var seen = [];
+         for (var name in a) seen.push(name);
+         seen.join() === 'x'",
+    );
+}
+
+#[test]
+fn for_in_keeps_the_names_a_proxy_listed_before_it_returns_itself_as_its_prototype() {
+    // The first visit lists `x`; the proxy is its own prototype once, and the second visit lists
+    // nothing. The name from the first visit is still visited.
+    truth(
+        "var keysCalls = 0, protoCalls = 0;
+         var p = new Proxy({}, {
+             ownKeys: function () { return keysCalls++ === 0 ? ['x'] : []; },
+             getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; },
+             getPrototypeOf: function () { return protoCalls++ === 0 ? p : null; }
+         });
+         var seen = [];
+         for (var name in p) seen.push(name);
+         seen.join() === 'x'",
+    );
+}
+
+#[test]
+fn for_in_matches_nested_fresh_wrappers_to_their_prototype_lookups() {
+    truth_collecting(
+        "var t = { a: 1, b: 2 }, middle = {};
+         var handler = {
+             ownKeys: function () { return []; },
+             getPrototypeOf: function () { return new Proxy(t, {}); }
+         };
+         var o = new Proxy({}, {
+             ownKeys: function () { return []; },
+             getPrototypeOf: function () { return new Proxy(middle, handler); }
+         });
+         var seen = [];
+         for (var name in o) seen.push(name);
+         seen.join() === 'a,b'",
+    );
+}
+
+#[test]
+fn for_in_does_not_ask_an_inserted_proxy_of_a_listing_proxys_target() {
+    truth_collecting(
+        "var t = { a: 1, b: 2 }, reads = 0;
+         var listed = new Proxy(t, {});
+         var o = Object.create(listed), seen = [];
+         for (var name in o) {
+             seen.push(name);
+             if (name === 'a') {
+                 Object.setPrototypeOf(o, new Proxy(t, {
+                     getOwnPropertyDescriptor: function () {
+                         reads++;
+                         return { value: 0, enumerable: false, configurable: true };
+                     },
+                     getPrototypeOf: function () { return listed; }
+                 }));
+             }
+         }
+         seen.join() === 'a,b' && reads === 0",
+    );
+}
+
+#[test]
+fn for_in_walks_many_empty_proxies_before_inherited_names() {
+    truth(
+        "var base = {}, depth = 256, count = 32, walks = 0, reads = 0;
+         for (var i = 0; i < count; i++) base['key' + i] = i;
+         function wrap(next) {
+             return new Proxy({}, {
+                 ownKeys: function () { return []; },
+                 getOwnPropertyDescriptor: function () { reads++; return undefined; },
+                 getPrototypeOf: function () { walks++; return next; }
+             });
+         }
+         var o = base;
+         for (var j = 0; j < depth; j++) o = wrap(o);
+         var seen = [];
+         for (var name in o) seen.push(name);
+         seen.length === count && seen.every(function (name, index) { return name === 'key' + index; }) &&
+             reads === 0 && walks === depth * (count + 1)",
+    );
+}
+
+#[test]
 fn for_in_reaches_a_name_past_a_typed_array_without_that_element() {
     truth(
         "var ta = new Uint8Array(1);

@@ -2924,8 +2924,8 @@ the same key twice (two Symbols are the same key only when they are the same Sym
 result is checked against the target's non-configurable keys of both kinds. A `for-in` prototype walk keeps the current proxy reachable
 through key collection and its `getPrototypeOf` call, even if `ownKeys` removes it from the receiver's prototype chain.
 A `for-in` loop checks each proxy candidate's descriptor
-when iteration reaches that name, and asks only the proxies whose `ownKeys` trap returned the name, wherever they sit
-on the chain then; a typed array without the element a name gives does not hide that name on its prototypes. An `ownKeys` result is read and its elements are validated before duplicate
+when iteration reaches that name, and asks only the proxies whose `ownKeys` trap returned the name, or a new proxy of
+the same target that the same `getPrototypeOf` trap returns in its place (such a trap may return a new proxy on each call), wherever they sit on the chain then; a typed array without the element a name gives does not hide that name on its prototypes. An `ownKeys` result is read and its elements are validated before duplicate
 names are rejected; a later getter's exception takes precedence over the duplicate-name error.
 Deleting a binding in a `with` scope calls the proxy's `deleteProperty`
 trap without first calling its `getOwnPropertyDescriptor` trap. Target descriptor values and accessors stay
