@@ -148,8 +148,9 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let postscript = s("format").as_deref() == Some("postscript") || s("path").is_some_and(|path| fileio::extension(&path) == "ps");
     let to_file = p.get("toFile").and_then(Value::as_bool).unwrap_or(false) || s("path").is_some() || postscript;
     let mut q = json!({});
-    for k in ["preset", "settings", "format", "level", "flattenerPreset"] {
-        if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
+    for k in ["preset", "settings", "format", "level", "flattenerPreset", "maxPages"] {
+        // An explicit null `maxPages` goes on, so the engine rejects it instead of printing every page.
+        if let Some(v) = p.get(k).filter(|v| !v.is_null() || k == "maxPages") {
             q[k] = v.clone();
         }
     }
@@ -175,6 +176,10 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         q["forPrinter"] = json!(true);
     }
     let mut v = app.session.execute("file.print", &q).map_err(|e| e.to_string())?;
+    // A job past `maxPages` is not composed: the reply is `{pages, format}` and nothing is sent.
+    if q.get("maxPages").is_some() && v.get("dataBase64").is_none() {
+        return Ok(v);
+    }
     let data = v.as_object_mut().and_then(|o| o.remove("dataBase64"));
     let pdf = data.as_ref().and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or("the print job has no data")?;
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
