@@ -5826,6 +5826,163 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 	Round Flow	ગોળ પ્રવાહ
 	Chisel Flow	ત્રાંસો પ્રવાહ
 
+# Menu items, interface labels and undo steps added 2026-12-02: machine-assisted draft from the English meaning; native review pending.
+	Automatic Plane Positioning	સ્વચાલિત પ્લેન પોઝિશનિંગ
+	Basic	મૂળભૂત
+	Bevels	બેવલ
+	Button Mode	બટન મોડ
+	Drop Script Engine	સ્ક્રિપ્ટ એન્જિન છોડો
+	Edit Bevels	બેવલ સંપાદિત કરો
+	Edit Paragraph Style	ફકરા સ્ટાઇલ સંપાદિત કરો
+	Edit Profile	પ્રોફાઇલ સંપાદિત કરો
+	Emboss	એમ્બોસ
+	Export Image Trace Presets	ઇમેજ ટ્રેસ પ્રીસેટ્સ નિકાસ કરો
+	Glow	ગ્લો
+	Glyph Categories	ગ્લિફ શ્રેણીઓ
+	HP-GL Options Dialog	HP-GL વિકલ્પો ડાયલૉગ
+	Heavy Blur	ભારે બ્લર
+	Import Image Trace Presets	ઇમેજ ટ્રેસ પ્રીસેટ્સ આયાત કરો
+	Import Metadata Template…	મેટાડેટા ટેમ્પલેટ આયાત કરો…
+	Kinsoku Set Base	Kinsoku સેટનો આધાર
+	Kinsoku Sets	Kinsoku સેટ્સ
+	Kinsoku Shori Settings…	Kinsoku Shori સેટિંગ્સ…
+	Konkani	કોંકણી
+	List Script Engines	સ્ક્રિપ્ટ એન્જિનની યાદી બતાવો
+	Map Graphic	ગ્રાફિક મેપ કરો
+	Mark Tutorial Step	ટ્યુટોરિયલ પગલું ચિહ્નિત કરો
+	Metadata Templates	મેટાડેટા ટેમ્પલેટ
+	Move Object on Path	પાથ પરનો ઑબ્જેક્ટ ખસેડો
+	Neon & Glow	નિયોન અને ગ્લો
+	Nepali	નેપાળી
+	Nest Shapes…	આકારો નેસ્ટ કરો…
+	New Document Profiles	નવા દસ્તાવેજની પ્રોફાઇલ્સ
+	PSD Info	PSD માહિતી
+	Reload Bevels	બેવલ ફરી લોડ કરો
+	Reset Learn Progress	શીખો પ્રગતિ રીસેટ કરો
+	Reset Profile	પ્રોફાઇલ રીસેટ કરો
+	Rough Edges	ખરબચડી કિનારીઓ
+	Select Last Selection Tool	છેલ્લું પસંદગી ટૂલ પસંદ કરો
+	Select Object on Path	પાથ પરનો ઑબ્જેક્ટ પસંદ કરો
+	Set Panel View	પેનલ વ્યૂ સેટ કરો
+	Show Hidden Panels at Edge	છુપાયેલી પેનલ્સ કિનારી પર બતાવો
+	Sindhi	સિંધી
+	Soft Blur	સૉફ્ટ બ્લર
+	Thicken	જાડું કરો
+	Thin	પાતળું કરો
+	Tracing Presets…	ટ્રેસિંગ પ્રીસેટ્સ…
+	Abutting	અડીને
+	All Instances	બધા ઇન્સ્ટન્સ
+	Allow Once	એક વાર મંજૂરી આપો
+	Always Allow This Script	આ સ્ક્રિપ્ટને હંમેશાં મંજૂરી આપો
+	Anchor Point of Perspective Artwork	પર્સ્પેક્ટિવ આર્ટવર્કનો એન્કર પોઇન્ટ
+	Auto Grouping	ઑટો ગ્રૂપિંગ
+	Bake	બેક કરો
+	Based on:	આના પર આધારિત:
+	Black and White	કાળું અને સફેદ
+	Cannot End Line	લાઇનના અંતે ન આવી શકે
+	Cannot Start Line	લાઇનની શરૂઆતમાં ન આવી શકે
+	Cap	કેપ
+	Categories	શ્રેણીઓ
+	Check Hidden Layers	છુપાયેલા લેયર્સ તપાસો
+	Check Locked Layers	લૉક કરેલા લેયર્સ તપાસો
+	Close Path:	પાથ બંધ કરો:
+	Color bars	રંગ બાર
+	Count	સંખ્યા
+	Create:	બનાવો:
+	Curve Tolerance:	વળાંક સહનશીલતા:
+	Delete Group	ગ્રૂપ કાઢી નાખો
+	Deny	નકારો
+	Dimension Lines	પરિમાણ રેખાઓ
+	Dimension Text	પરિમાણ ટેક્સ્ટ
+	Discord	Discord
+	Distance	અંતર
+	Distance:	અંતર:
+	Divider	ડિવાઇડર
+	Download	ડાઉનલોડ કરો
+	Draw (Pencil)	દોરો (પેન્સિલ)
+	Draw Inner Paths First	અંદરના પાથ પહેલાં દોરો
+	Draw the Nearest Path Next	પછી સૌથી નજીકનો પાથ દોરો
+	Each Link Separately	દરેક લિંક અલગથી
+	Edit Bevels…	બેવલ સંપાદિત કરો…
+	Edit Original with:	મૂળ આનાથી સંપાદિત કરો:
+	Enhanced	ઉન્નત
+	Export Asset	સંપત્તિ નિકાસ કરો
+	Extension Lines	એક્સ્ટેન્શન રેખાઓ
+	Fills	ફિલ
+	Graphic	ગ્રાફિક
+	HP-GL Options	HP-GL વિકલ્પો
+	Hanging Punctuation	હેંગિંગ વિરામચિહ્નો
+	Harmony Rules	હાર્મની નિયમો
+	High Color	ઉચ્ચ રંગ
+	Ignore Color	રંગ અવગણો
+	Inseparable Characters	અવિભાજ્ય અક્ષરો
+	Intersection of Gridlines	ગ્રિડલાઇનનું છેદન
+	Kinsoku Shori Settings	Kinsoku Shori સેટિંગ્સ
+	Lab	Lab
+	Low Color	નિમ્ન રંગ
+	Method	પદ્ધતિ
+	Missing Links from This Folder	આ ફોલ્ડરમાંથી ખૂટતી લિંક્સ
+	Mode	મોડ
+	Movie Clip	મૂવી ક્લિપ
+	New Group…	નવું ગ્રૂપ…
+	No Group	કોઈ ગ્રૂપ નહીં
+	No matches.	કોઈ મેળ મળ્યો નથી.
+	Noise	નોઇઝ
+	One Pen per Color	દરેક રંગ માટે એક પેન
+	Origin:	મૂળબિંદુ:
+	Out of Gamut Warning	ગેમટ બહાર ચેતવણી
+	Out of Web Color Warning	વેબ રંગ બહાર ચેતવણી
+	Outlines with Source Image	સ્રોત ઇમેજ સાથે આઉટલાઇન
+	Overlapping	ઓવરલેપિંગ
+	Palette:	પેલેટ:
+	Part of ArtCraft. MIT OR Apache-2.0. Fonts: Source Sans 3, Inter, JetBrains Mono (OFL). Icons: Lucide (ISC) + VectorCraft.	ArtCraftનો ભાગ. MIT OR Apache-2.0. ફોન્ટ્સ: Source Sans 3, Inter, JetBrains Mono (OFL). આઇકન: Lucide (ISC) + VectorCraft.
+	Paths: {paths}    Anchors: {anchors}    Colors: {colors}	પાથ: {paths}    એન્કર: {anchors}    રંગો: {colors}
+	Pen Table	પેન ટેબલ
+	Pens:	પેન:
+	Pixel	પિક્સેલ
+	Place Image	ઇમેજ મૂકો
+	Press and hold to view the source image	સ્રોત ઇમેજ જોવા દબાવી રાખો
+	Pressure	દબાણ
+	RGB	RGB
+	Radius	ત્રિજ્યા
+	Rename Group…	ગ્રૂપનું નામ બદલો…
+	Rename…	નામ બદલો…
+	Replace the saved presets that have these names?	આ નામવાળા સાચવેલા પ્રીસેટ બદલીએ?
+	Reset progress	પ્રગતિ રીસેટ કરો
+	Reset to Default	ડિફૉલ્ટ પર રીસેટ કરો
+	Scatter	સ્કેટર
+	Search Backwards	પાછળની તરફ શોધો
+	Search artboards	આર્ટબોર્ડ્સ શોધો
+	Select an image to trace	ટ્રેસ કરવા માટે ઇમેજ પસંદ કરો
+	Selected Instances	પસંદ કરેલા ઇન્સ્ટન્સ
+	Shared Edges	સહિયારી કિનારીઓ
+	Sharp	શાર્પ
+	Snap Curves To Lines	વળાંકોને રેખાઓ પર સ્નેપ કરો
+	Source Image	સ્રોત ઇમેજ
+	Spacing	અંતર
+	Split View	વિભાજિત વ્યૂ
+	Strokes	સ્ટ્રોક
+	Symbol	સિમ્બોલ
+	The script asks to read a file you choose.	સ્ક્રિપ્ટ તમે પસંદ કરો તે ફાઇલ વાંચવા માંગે છે.
+	The script asks to read and write a file you choose.	સ્ક્રિપ્ટ તમે પસંદ કરો તે ફાઇલ વાંચવા અને લખવા માંગે છે.
+	The script asks to read and write a folder you choose, with everything in it.	સ્ક્રિપ્ટ તમે પસંદ કરો તે ફોલ્ડર અને તેમાંની બધી વસ્તુઓ વાંચવા અને લખવા માંગે છે.
+	Threshold	થ્રેશોલ્ડ
+	Trace	ટ્રેસ કરો
+	Trace the image with the Default preset	ડિફૉલ્ટ પ્રીસેટથી ઇમેજ ટ્રેસ કરો
+	Tracing Presets	ટ્રેસિંગ પ્રીસેટ્સ
+	Tracing Result	ટ્રેસિંગ પરિણામ
+	Tracing Result with Outlines	આઉટલાઇન સાથે ટ્રેસિંગ પરિણામ
+	Tsume	ત્સુમે
+	Turn the Contour into plain paths	કન્ટૂરને સાદા પાથમાં ફેરવો
+	Unicode	Unicode
+	Units & Scale	એકમો અને સ્કેલ
+	Value Axis	મૂલ્ય અક્ષ
+	Variation	વેરિએશન
+	[Custom]	[કસ્ટમ]
+	x-height	x-ઊંચાઈ
+	{name} (document)	{name} (દસ્તાવેજ)
+	Nest Shapes	આકારો નેસ્ટ કરો
+
 # Status and error messages (@msg, @msgplural): machine-assisted draft from the English meaning, added 2026-12-02; native review pending.
 @msg	"{0}" is not a colour: write it as #rrggbb	"{0}" રંગ નથી: તેને #rrggbb તરીકે લખો
 @msg	$.appEncoding: give an encoding's name, as a string	$.appEncoding: એન્કોડિંગનું નામ સ્ટ્રિંગ તરીકે આપો
