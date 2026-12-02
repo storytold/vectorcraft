@@ -39,6 +39,7 @@ pub use cmd::pathops::{HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, auto_
 pub use cmd::rasterfx::{export_pdf, flatten_raster_effects};
 pub use cmd::select::{path_fingerprint, storable_selection, stored_path_params, stored_path_step};
 pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;
+pub use cmd::typecmd::can_create_outlines;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
 pub use journal::Journal;
@@ -389,6 +390,16 @@ pub struct Session {
     pub(crate) script_style_trail: script::StyleTrail,
     /// While a slice of a script runs in this session.
     pub(crate) script_in_run: bool,
+    /// The one command a member of the script object model runs past
+    /// [`script::refused_to_scripts`] while it is set: `file.print` for `Document.print`, after the
+    /// member checked its options and its file.
+    pub(crate) script_unfenced: Option<&'static str>,
+    /// The printers the frontend lists for the next run, which takes them: `app.printerList` and
+    /// `Document.print` to a printer read them. `None`: scripts cannot print to a printer here.
+    pub script_printers: Option<script::printing::Printers>,
+    /// The jobs the last run that printed to a printer prepared, until the frontend takes them
+    /// ([`Session::take_script_prints`]).
+    pub(crate) script_prints: Vec<script::printing::PreparedPrint>,
     /// The desktop app supplies each window by (document uid, runtime window identity) while a
     /// script runs. Scripts read them as `Document.views`, and the app applies their zoom, center,
     /// and screen mode. This list is empty without windows (headless).

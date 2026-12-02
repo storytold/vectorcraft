@@ -113,7 +113,7 @@ fn explicit_empty_and_named_rdf_subjects_cannot_be_merged() {
 fn packet_padding_requires_an_actual_wrapper_trailer() {
     let packet = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:a="urn:test"><a:value><![CDATA[   <?xpacket end=]]></a:value></rdf:Description></rdf:RDF>"#;
     assert_eq!(xmp::pad_size(packet), 0);
-    assert!(xmp::pad_size(PACKET) > 0);
+    assert_eq!(xmp::pad_size(PACKET), 1);
     let prefixed = format!("<?xml version=\"1.0\"?>\n<!-- prolog -->\n{PACKET}");
     assert_eq!(xmp::pad_size(&prefixed), xmp::pad_size(PACKET));
     assert_eq!(xmp::pad_size(&format!("<?xpacket-note example?>{PACKET}")), xmp::pad_size(PACKET));

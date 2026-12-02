@@ -352,11 +352,11 @@ impl DocumentSettings for VcNewDocument {
 
         Section::new(text(tl!("Advanced Options"))).initially_open(false).show(ui, |ui, _| advanced(ui, s));
 
-        // The two buttons across the column, one above the other.
+        // The two buttons side by side, each as wide as its words.
         let (mut more, mut manage) = (None, None);
-        Stack::new().fill_width().gap(Gap::Item).show(ui, |ui, _| {
-            more = Some(Button::new(text(tl!("More Settings"))).id_salt("more-settings").sizing(Sizing::FillWidth).show(ui));
-            manage = Some(Button::new(text(tl!("Manage Profiles"))).id_salt("manage-profiles").sizing(Sizing::FillWidth).show(ui));
+        Row::new().gap(Gap::Item).show(ui, |ui, _| {
+            more = Some(Button::new(text(tl!("More Settings"))).id_salt("more-settings").sizing(Sizing::Content).show(ui));
+            manage = Some(Button::new(text(tl!("Manage Profiles"))).id_salt("manage-profiles").sizing(Sizing::Content).show(ui));
         });
         if let Some(more) = &more {
             let mut more_open = memory.more_open != clicked(more);
@@ -1248,6 +1248,60 @@ mod tests {
         }
     }
 
+    /// The rows of Preset Details stand at least the framework's stack gap apart: the Height caption sits that far
+    /// below the Width field, and the Top bleed field that far below Height. Before, the rows were a tight gap apart
+    /// and each caption touched the field above it.
+    #[test]
+    fn preset_details_rows_stand_a_stack_gap_apart() {
+        use craft::ui::contract::Gap;
+        let mut stack = 0.0;
+        let mut theme = crate::testing::ui_context().run_ui(Default::default(), |ui| stack = Gap::Stack.points(ui));
+        theme.textures_delta.clear();
+        let mut app = app();
+        open(&mut app);
+        let out = laid_out(&mut app);
+        let captions: Vec<(String, egui::Rect)> = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
+            .collect();
+        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        let field = |label: &str| {
+            let (_, n) = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label) && n.role() == egui::accesskit::Role::SpinButton)
+                .unwrap_or_else(|| panic!("no field {label}"));
+            n.bounds().expect("bounds")
+        };
+        let (width, height, top) = (field("Width"), field("Height"), field("Top"));
+        let caption_below = |text: &str, y: f64| {
+            captions.iter().filter(|(t, r)| t == text && f64::from(r.top()) >= y - 1.0).map(|(_, r)| f64::from(r.top())).fold(f64::INFINITY, f64::min)
+        };
+        let height_caption = caption_below("Height", width.y1);
+        assert!(height_caption.is_finite(), "no Height caption stands below the Width field {width:?}");
+        let gap = height_caption - width.y1;
+        assert!(gap + 0.5 >= f64::from(stack), "the Height caption stands {gap} below Width, at least the stack gap {stack}");
+        let bleed_caption = caption_below("Bleed", height.y1);
+        assert!(bleed_caption < top.y0, "Bleed's caption {bleed_caption} stands above its Top field {top:?}");
+        let gap = bleed_caption - height.y1;
+        assert!(gap + 0.5 >= f64::from(stack), "the Bleed caption stands {gap} below Height, at least the stack gap {stack}");
+    }
+
+    /// More Settings and Manage Profiles stand side by side, each as wide as its words, not across the whole column.
+    #[test]
+    fn more_settings_and_manage_profiles_stand_in_a_row() {
+        let mut app = app();
+        open(&mut app);
+        let out = laid_out(&mut app);
+        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        let bounds = |label: &str, role: egui::accesskit::Role| {
+            let (_, n) = nodes.iter().find(|(_, n)| n.label() == Some(label) && n.role() == role).unwrap_or_else(|| panic!("no {role:?} {label}"));
+            n.bounds().expect("bounds")
+        };
+        let more = bounds("More Settings", egui::accesskit::Role::Button);
+        let manage = bounds("Manage Profiles", egui::accesskit::Role::Button);
+        assert!(more.x1 <= manage.x0 && (more.y0 - manage.y0).abs() < 1.0, "Manage Profiles {manage:?} follows More Settings {more:?} on its line");
+    }
+
     /// More Settings edits only the artboard layout, spacing and columns, and creates nothing.
     #[test]
     fn more_settings_is_a_popup_holding_only_the_artboard_layout() {
@@ -1317,7 +1371,8 @@ mod tests {
         let mut app = app();
         open(&mut app);
         set(&app, "artboards", json!(5)).unwrap();
-        set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 3.6, "spacing": 10})).unwrap();
+        assert!(set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 3.6, "spacing": 10})).is_err(), "a fraction is refused");
+        set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 4, "spacing": 10})).unwrap();
         assert_eq!(fields(&app)["artboardLayout"]["rows"], json!(4));
         create(&mut app);
         let st = app.session.active().unwrap();
@@ -1611,8 +1666,8 @@ mod tests {
         }
     }
 
-    /// In small windows Height and Artboards share a row, Orientation's two buttons stand side by side under them, and
-    /// the Bleed fields form two rows of two, Top and Bottom above Left and Right, with the link button after Right;
+    /// In small windows Height and Artboards share a row, Orientation's two buttons stand side by side, and the Bleed
+    /// fields stand in one row, or in two rows of two when the column is narrow, with the link button after Right;
     /// before, at 800 by 600 Orientation's buttons stood one above the other between Height and Artboards.
     #[test]
     fn new_document_details_stay_in_rows_in_small_windows() {
@@ -1627,11 +1682,11 @@ mod tests {
             assert!(h.y0 == a.y0 && h.x1 <= a.x0, "{at}: Height {h:?} and Artboards {a:?} share a row");
             assert!(a.y1 <= portrait.y0 || landscape.x1 <= a.x0, "{at}: Orientation {landscape:?} stays clear of Artboards {a:?}");
             let [top, bottom, left, right] = ["Top", "Bottom", "Left", "Right"].map(|side| node(&nodes, side, Role::SpinButton));
-            assert!(top.y0 == bottom.y0 && left.y0 == right.y0 && top.y1 <= left.y0, "{at}: two Bleed rows: {top:?} {bottom:?} {left:?} {right:?}");
-            assert!(
-                top.x0 == left.x0 && bottom.x0 == right.x0 && top.x1 <= bottom.x0,
-                "{at}: two Bleed columns: {top:?} {bottom:?} {left:?} {right:?}"
-            );
+            // A column wide enough holds the four fields in one row; a narrower one, in two rows of two.
+            let one_row = [bottom, left, right].iter().all(|f| f.y0 == top.y0) && top.x1 <= bottom.x0 && bottom.x1 <= left.x0 && left.x1 <= right.x0;
+            let two_rows = top.y0 == bottom.y0 && left.y0 == right.y0 && top.y1 <= left.y0 && top.x0 == left.x0 && bottom.x0 == right.x0;
+            let two_rows = two_rows && top.x1 <= bottom.x0 && left.x1 <= right.x0;
+            assert!(one_row || two_rows, "{at}: the Bleed fields stand in one row or two: {top:?} {bottom:?} {left:?} {right:?}");
             let link = node(&nodes, "Make all settings the same", Role::Button);
             assert!(right.x1 <= link.x0 && link.x1 <= dialog.x1, "{at}: the link button {link:?} follows Right {right:?} inside {dialog:?}");
         }

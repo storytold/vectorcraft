@@ -257,6 +257,7 @@ fn gaps_set_word_spacing_and_leading() {
     // The layout uses the gap as the Desired word spacing; the paragraph keeps its own.
     assert_eq!(t.para_at(0).justification.word_spacing, [80.0, 100.0, 133.0]);
     assert_eq!(t.layout_justification(t.para_at(0)).word_spacing, [80.0, 300.0, 300.0]);
+    assert_eq!(t.plain_text(), "two words\nthree more words", "the runs hold the text");
     assert!(t.runs.iter().all(|r| (r.style.leading.unwrap() - r.style.size - 6.0).abs() < 1e-9), "{:?}", t.runs);
     assert_block(&t);
     assert!(size_at(&t, 0) < size_at(&plain, 0), "wider word spaces leave the letters less room");
@@ -850,6 +851,7 @@ fn a_range_leading_change_with_block_on_moves_the_line_gap() {
     let t = text(&s, id);
     assert!((t.area.line_gap - 5.0).abs() < 1e-9, "line gap {}", t.area.line_gap);
     assert!(leading_at(&t, 4).is_some_and(|l| (l - second - 5.0).abs() < 1e-9), "{:?}", leading_at(&t, 4));
+    assert_eq!(t.plain_text(), "BIG\na much longer second line\nmid one", "the runs hold the text");
     assert!(t.runs.iter().all(|r| r.style.leading.is_some_and(|l| (l - r.style.size - 5.0).abs() < 1e-9)), "every line spreads");
     // Reset Panel's form: the leading is set and Block keeps the line gap.
     s.execute("text.setRangeStyle", &json!({"id": id, "start": 4, "end": 10, "leading": "auto", "keepLineGap": true})).unwrap();

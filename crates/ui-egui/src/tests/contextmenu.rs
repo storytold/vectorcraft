@@ -681,6 +681,72 @@ impl CanvasMenu {
     }
 }
 
+#[test]
+fn create_outlines_from_the_canvas_menu_converts_selected_text_in_one_undo_step() {
+    let mut app = app();
+    let path = rect(&mut app, 50.0, 50.0);
+    assert!(!has(&app, "Create Outlines"), "a path alone has no text to outline");
+    app.run("select.none", json!({})).unwrap();
+    assert!(!has(&app, "Create Outlines"), "an empty selection has no text to outline");
+
+    let point = app.run("text.create", json!({"x": 180, "y": 80, "text": "One"})).unwrap()["id"].as_u64().unwrap();
+    assert!(has(&app, "Create Outlines"), "point text offers the action");
+    let area =
+        app.run("text.create", json!({"x": 180, "y": 100, "text": "Two", "area": {"width": 120, "height": 80}})).unwrap()["id"].as_u64().unwrap();
+    assert!(has(&app, "Create Outlines"), "area text offers the action");
+    app.run("select.set", json!({"ids": [path.0, point, area]})).unwrap();
+
+    let mut canvas = CanvasMenu::new(app);
+    canvas.right_click(100.0, 100.0);
+    let tree = canvas.fixture.tree();
+    let item = canvas
+        .fixture
+        .by_role(craft::ui::contract::Role::MENU_ITEM)
+        .into_iter()
+        .find(|item| tree.name_of(item.node).is_some_and(|name| name.starts_with("Create Outlines")))
+        .expect("the rendered canvas menu offers Create Outlines");
+    canvas.fixture.click(&item);
+    crate::testing::fixture_input(&mut canvas.app.borrow_mut(), &mut canvas.fixture);
+    canvas.frame(vec![]);
+
+    let mut app = canvas.app.borrow_mut();
+    let st = app.session.active().unwrap();
+    assert!(st.doc.node(path).is_some());
+    for id in [point, area] {
+        assert!(st.doc.node(NodeId(id)).is_none(), "the original text was replaced");
+    }
+    assert_eq!(
+        st.selection.objects.iter().filter(|&&id| matches!(st.doc.node(id).map(|n| &n.kind), Some(NodeKind::Group { .. }))).count(),
+        2,
+        "both text objects became selected groups"
+    );
+    app.run("edit.undo", json!({})).unwrap();
+    let doc = &app.session.active().unwrap().doc;
+    for id in [point, area] {
+        assert!(matches!(doc.node(NodeId(id)).map(|n| &n.kind), Some(NodeKind::Text(_))), "one Undo restored both text objects");
+    }
+}
+
+#[test]
+fn create_outlines_is_offered_for_a_selected_group_with_nested_text() {
+    let mut app = app();
+    let a = rect(&mut app, 20.0, 20.0);
+    let b = rect(&mut app, 150.0, 20.0);
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    let paths = app.session.active().unwrap().selection.objects[0];
+    assert!(!has(&app, "Create Outlines"), "a group of paths has no text to outline");
+
+    let text = app.run("text.create", json!({"x": 180, "y": 175, "text": "Nested"})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [paths.0, text]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    let inner = app.session.active().unwrap().selection.objects[0];
+    let c = rect(&mut app, 280.0, 20.0);
+    app.run("select.set", json!({"ids": [inner.0, c.0]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    assert!(has(&app, "Create Outlines"), "the selected outer group contains text");
+}
+
 /// #5267: a right-click on a stroked object offers Outline Stroke, which runs
 /// `object.path.outlineStroke` (the Object › Path item) and leaves filled art; an object with no
 /// stroke to outline has no such item.

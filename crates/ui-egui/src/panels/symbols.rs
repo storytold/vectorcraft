@@ -535,7 +535,7 @@ const AT_START: usize = 4;
 /// A click makes a symbol current and a double click edits it; a symbol drags out to the canvas,
 /// onto New Symbol (duplicated) or onto Delete Symbol. Art dragged off the canvas and dropped on the
 /// list becomes a symbol (Shift at the release keeps the art as ordinary art); dropped on a symbol
-/// with Alt it redefines that symbol in one undo step.
+/// with Alt it redefines that symbol in one undo step, and Alt+Shift also keeps the art.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some((doc, revision, uid, reverts, has_sel)) =
         app.session.active().map(|st| (st.doc.clone(), st.revision, st.uid, st.reverts, !st.selection.is_empty()))
@@ -651,8 +651,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         && redefines(&doc, ids)
                     {
                         // Redefine Symbol with the dropped art, which becomes an instance of it, in one
-                        // undo step. Alt art that cannot redefine changes nothing.
-                        run_reported(app, "symbol.update", json!({ "name": target.name, "ids": node_ids(ids) }));
+                        // undo step; Shift keeps the art as ordinary art, as the menu's Redefine Symbol
+                        // does. Alt art that cannot redefine changes nothing.
+                        let mut params = json!({ "name": target.name, "ids": node_ids(ids) });
+                        if mods.shift {
+                            params["keepArt"] = json!(true);
+                        }
+                        run_reported(app, "symbol.update", params);
                     }
                 }
                 PresetEvent::Menu { target, command, .. } => item_command(app, &target.name, &command),
@@ -975,6 +980,10 @@ impl LibraryKind for SymbolLibraries {
     }
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.symbol_libraries.path(id).map(str::to_string)
+    }
+    /// [`get`](LibraryKind::get) wraps the library anew each time: by the library the symbols are in.
+    fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
+        a.len() == b.len() && a.first().zip(b.first()).is_none_or(|(a, b)| Arc::ptr_eq(&a.lib, &b.lib))
     }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibSymbol>> {
         lib.iter().map(|s| Row { name: s.name(), item: Some(s) }).collect()
