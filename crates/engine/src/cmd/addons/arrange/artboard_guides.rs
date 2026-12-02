@@ -5,6 +5,8 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_geom::{PathData, Point, Rect, shapes};
@@ -51,40 +53,64 @@ fn guide_layer(d: &Document) -> Option<NodeId> {
     d.layers.iter().rev().find(|l| matches!(l.kind, NodeKind::Layer { .. }) && l.name.as_deref() == Some(LAYER)).map(|l| l.id)
 }
 
-/// Does `layer` already hold a guide path with `rect`'s four corners, starting at any corner and
-/// running either way round?
-fn holds_guide(d: &Document, layer: Option<NodeId>, rect: Rect) -> bool {
-    let r = rect.abs();
-    let corners = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
-    layer.and_then(|id| d.node(id)).is_some_and(|n| {
-        n.try_walk(&mut |c| {
-            if matches!(&c.kind, NodeKind::Path { path: p, guide: true, .. } if traces(p, &corners)) {
-                std::ops::ControlFlow::Break(())
-            } else {
-                std::ops::ControlFlow::Continue(())
+/// `r`'s corners as an exact hash key, whichever way round `r` runs.
+fn rect_key(r: Rect) -> [u64; 4] {
+    let r = r.abs();
+    [r.x0, r.y0, r.x1, r.y1].map(|v| if v == 0.0 { 0 } else { v.to_bits() })
+}
+
+#[cfg(test)]
+thread_local! {
+    static GUIDE_NODES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn guide_rectangles(d: &Document, layer: Option<NodeId>) -> HashSet<[u64; 4]> {
+    let mut rects = HashSet::new();
+    if let Some(n) = layer.and_then(|id| d.node(id)) {
+        n.walk(&mut |c| {
+            #[cfg(test)]
+            GUIDE_NODES_VISITED.with(|count| count.set(count.get() + 1));
+            if let NodeKind::Path { path, guide: true, .. } = &c.kind
+                && let Some(r) = path.bounds()
+            {
+                let corners = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
+                if traces(path, &corners) {
+                    rects.insert(rect_key(r));
+                }
             }
-        })
-        .is_break()
-    })
+        });
+    }
+    rects
 }
 
 /// Is `path` one closed run of straight segments through `corners`, from any corner, either way round?
 fn traces(path: &PathData, corners: &[Point; 4]) -> bool {
     let [sp] = &path.subpaths[..] else { return false };
-    if !sp.closed || sp.anchors.len() != 4 {
+    if !sp.closed || sp.anchors.len() < 4 {
         return false;
     }
-    let mut anchors = sp.anchors.iter();
-    let (Some(first), Some(second)) = (anchors.next(), anchors.next()) else { return false };
     if sp.anchors.iter().any(|a| a.h_in != a.p || a.h_out != a.p) {
         return false;
     }
-    let (Some(start), Some(next)) = (corners.iter().position(|&c| c == first.p), corners.iter().position(|&c| c == second.p)) else {
+    let points: Vec<Point> = sp
+        .anchors
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let prev = sp.anchors[(i + sp.anchors.len() - 1) % sp.anchors.len()].p;
+            let next = sp.anchors[(i + 1) % sp.anchors.len()].p;
+            let interior = (prev.x == a.p.x && a.p.x == next.x && a.p.y > prev.y.min(next.y) && a.p.y < prev.y.max(next.y))
+                || (prev.y == a.p.y && a.p.y == next.y && a.p.x > prev.x.min(next.x) && a.p.x < prev.x.max(next.x));
+            (!interior).then_some(a.p)
+        })
+        .collect();
+    let [first, second, _, _] = &points[..] else { return false };
+    let (Some(start), Some(next)) = (corners.iter().position(|c| c == first), corners.iter().position(|c| c == second)) else {
         return false;
     };
     // 1 runs the way `corners` does, 3 the other way.
     let step = (next + 4 - start) % 4;
-    (step == 1 || step == 3) && sp.anchors.iter().enumerate().all(|(k, a)| a.p == corners[(start + k * step) % 4])
+    (step == 1 || step == 3) && points.iter().enumerate().all(|(k, p)| *p == corners[(start + k * step) % 4])
 }
 
 fn artboard_guides(s: &mut Session, p: &Value) -> Result<Value> {
@@ -113,6 +139,7 @@ fn artboard_guides(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let d = &st.doc;
     let layer = guide_layer(d);
+    let mut existing = guide_rectangles(d, layer);
     let (mut rects, mut skipped) = (Vec::with_capacity(indices.len()), 0);
     for i in indices {
         let Some(board) = d.artboards.get(i) else { continue };
@@ -123,7 +150,7 @@ fn artboard_guides(s: &mut Session, p: &Value) -> Result<Value> {
         if !rect_in_range(r) {
             return Err(bad(C, "the guide would reach past the edge of the canvas"));
         }
-        if holds_guide(d, layer, r) || rects.contains(&r) {
+        if !existing.insert(rect_key(r)) {
             skipped += 1;
         } else {
             rects.push(r);

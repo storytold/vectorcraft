@@ -167,6 +167,54 @@ fn a_guide_drawn_the_other_way_round_or_from_another_corner_is_not_added_again()
 }
 
 #[test]
+fn collinear_midpoints_do_not_add_another_guide_or_history_step() {
+    let mut s = session();
+    let r = s.execute(COMMAND, &json!({})).unwrap();
+    let [id] = ids(&r)[..] else { panic!("one guide: {r}") };
+    let b = board(&s, 0);
+    let points = [
+        Point::new(b.center().x, b.y0),
+        Point::new(b.x1, b.y0),
+        Point::new(b.x1, b.center().y),
+        Point::new(b.x1, b.y1),
+        Point::new(b.center().x, b.y1),
+        Point::new(b.x0, b.y1),
+        Point::new(b.x0, b.center().y),
+        Point::new(b.x0, b.y0),
+    ];
+    for reverse in [false, true] {
+        let mut points = points.to_vec();
+        if reverse {
+            points.reverse();
+        }
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("guide path") };
+        *path = PathData::single(SubPath::polyline(&points, true));
+        let (before, n) = (s.doc().unwrap().doc.clone(), steps(&s));
+        let again = s.execute(COMMAND, &json!({})).unwrap();
+        assert_eq!(again, json!({"ids": [], "layer": r["layer"], "skipped": 1}));
+        assert_eq!(steps(&s), n);
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn every_artboard_shares_one_walk_of_existing_guides() {
+    let mut s = session();
+    s.execute(COMMAND, &json!({"all": true})).unwrap();
+    super::GUIDE_NODES_VISITED.with(|count| count.set(0));
+    s.execute(COMMAND, &json!({})).unwrap();
+    let single = super::GUIDE_NODES_VISITED.with(|count| count.replace(0));
+    assert!(single > 0);
+    let n = steps(&s);
+    let r = s.execute(COMMAND, &json!({"all": true})).unwrap();
+    assert_eq!(super::GUIDE_NODES_VISITED.with(|count| count.get()), single);
+    assert!(ids(&r).is_empty());
+    assert_eq!(r["skipped"], json!(2));
+    assert_eq!(steps(&s), n);
+}
+
+#[test]
 fn release_guides_gives_back_a_rectangle_path() {
     let mut s = session();
     let r = s.execute(COMMAND, &json!({"offset": 3})).unwrap();

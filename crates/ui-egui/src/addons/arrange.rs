@@ -276,10 +276,24 @@ fn guides_params(fields: &DialogFields) -> Value {
     let all = fields.text("scope") == Some("all");
     params.remove("scope");
     if all {
-        params.remove("artboard");
+        params.remove("artboardId");
     }
     params.insert("all".into(), json!(all));
     Value::Object(params)
+}
+
+pub(super) fn resolve_guides_artboard(app: &VectorcraftApp, params: &mut Value) -> Result<(), String> {
+    if params["all"] == true {
+        return Ok(());
+    }
+    let id = params["artboardId"].as_u64();
+    let index = app.session.active().and_then(|st| st.doc.artboards.iter().position(|a| Some(u64::from(a.id)) == id));
+    let Some(index) = index else { return Err("The artboard no longer exists.".into()) };
+    if let Some(params) = params.as_object_mut() {
+        params.remove("artboardId");
+        params.insert("artboard".into(), json!(index));
+    }
+    Ok(())
 }
 
 /// Opens the dialog of command `id` on the active document; `None` for another command and without a document.
@@ -322,10 +336,12 @@ pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, S
                 "by": "area", "apply": "stacking", "order": "ascending", "distribute": false, "seed": st.revision % SEEDS, "scaleStrokes": strokes,
             }),
         ),
-        // The view's active artboard when the dialog opens (not shown), which Preview and OK pass as the command's `artboard`.
         GUIDES => (
             guides_rows(lengths),
-            json!({ "offset": 0, "scope": "active", "artboard": crate::panels::artboards::selected(app, st.doc.artboards.len()) }),
+            json!({
+                "offset": 0, "scope": "active",
+                "artboardId": st.doc.artboards.get(crate::panels::artboards::selected(app, st.doc.artboards.len())).map(|a| a.id),
+            }),
         ),
         MARKS => (marks_rows(lengths), json!({ "style": "corners", "bounds": "geometric", "length": 10, "weight": 1, "color": "#ff0000" })),
         // The first selected object's size, as the command measures it (a side it lacks: the least).

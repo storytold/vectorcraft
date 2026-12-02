@@ -242,6 +242,85 @@ fn add_artboard_guides_does_not_open_without_artboards() {
 }
 
 #[test]
+fn add_artboard_guides_keeps_the_opening_artboard_after_reordering() {
+    for preview in [false, true] {
+        let (mut app, _, _) = app();
+        app.run("artboard.new", json!({"x": 600, "y": 0, "width": 200, "height": 100})).unwrap();
+        app.view_mut().unwrap().artboard = 0;
+        let board = app.session.doc().unwrap().doc.artboards[0].rect;
+        click(&mut app, "Add Artboard Guides…");
+        let id = host::dialog_id(&app);
+        host::set(&app, id, "preview", json!(preview));
+        if preview {
+            host::frame(&mut app);
+            app.session.cancel_interaction().unwrap();
+        }
+        app.run("artboard.reorder", json!({"index": 0, "to": 1})).unwrap();
+        let n = steps(&app);
+        if preview {
+            host::frame(&mut app);
+            assert_eq!(artboard_guides(&app), vec![board]);
+            assert_eq!(steps(&app), n);
+        }
+        assert!(host::confirm(&app, id));
+        host::frame(&mut app);
+        assert_eq!(artboard_guides(&app), vec![board]);
+        assert_eq!(steps(&app), n + 1);
+    }
+}
+
+#[test]
+fn add_artboard_guides_does_not_replace_a_deleted_artboard_with_its_neighbor() {
+    for preview in [false, true] {
+        let (mut app, _, _) = app();
+        app.run("artboard.new", json!({"x": 600, "y": 0, "width": 200, "height": 100})).unwrap();
+        app.view_mut().unwrap().artboard = 0;
+        click(&mut app, "Add Artboard Guides…");
+        let id = host::dialog_id(&app);
+        host::set(&app, id, "preview", json!(preview));
+        if preview {
+            host::frame(&mut app);
+            app.session.cancel_interaction().unwrap();
+        }
+        app.run("artboard.delete", json!({"index": 0})).unwrap();
+        let (before, n) = (app.session.doc().unwrap().doc.clone(), steps(&app));
+        if preview {
+            host::frame(&mut app);
+            assert!(artboard_guides(&app).is_empty());
+            assert_eq!(steps(&app), n);
+        }
+        assert!(host::confirm(&app, id));
+        host::frame(&mut app);
+        assert!(artboard_guides(&app).is_empty());
+        assert_eq!(app.session.doc().unwrap().doc, before);
+        assert_eq!(steps(&app), n);
+        assert_eq!(app.ui.status, "The artboard no longer exists.");
+    }
+}
+
+#[test]
+fn artboard_guides_menu_dialog_is_available_without_a_selection() {
+    let (mut app, _, _) = app();
+    app.run("select.none", json!({})).unwrap();
+    assert!(menus::enabled(&app, "ui.menuDialog"));
+    let guides = json!({"command": "addon.arrange.artboardGuides"});
+    assert_eq!(menus::shown_state(&app, "ui.menuDialog", &guides).map(|s| s.0), Some(true));
+    let transform = json!({"command": "object.move"});
+    assert_eq!(menus::shown_state(&app, "ui.menuDialog", &transform).map(|s| s.0), Some(false));
+    let grid = json!({"command": "addon.arrange.grid"});
+    assert_eq!(menus::shown_state(&app, "ui.menuDialog", &grid).map(|s| s.0), Some(false));
+    app.run("select.all", json!({})).unwrap();
+    assert_eq!(menus::shown_state(&app, "ui.menuDialog", &transform).map(|s| s.0), Some(true));
+    assert_eq!(menus::shown_state(&app, "ui.menuDialog", &grid).map(|s| s.0), Some(true));
+    app.run("select.none", json!({})).unwrap();
+    app.run("ui.menuDialog", guides).unwrap();
+    let id = host::dialog_id(&app);
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    assert_eq!(artboard_guides(&app), vec![app.session.doc().unwrap().doc.artboards[0].rect]);
+}
+
+#[test]
 fn add_artboard_guides_uses_the_artboard_the_view_shows() {
     let (mut app, _, _) = app();
     app.run("artboard.new", json!({"x": 600, "y": 0, "width": 200, "height": 100})).unwrap();
