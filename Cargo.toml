@@ -205,6 +205,9 @@ opt-level = 1
 [profile.dev.package.vectorcraft-scriptcheck]
 opt-level = 1
 
+[profile.dev.package.vectorcraft-eps]
+opt-level = 1
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
