@@ -423,12 +423,12 @@ fn dxf_header(dxf: &str, name: &str) -> Option<String> {
 
 /// The largest x coordinate (group code 10) in the entities of a DXF.
 fn dxf_widest(dxf: &str) -> f64 {
-    dxf_xs(dxf).into_iter().fold(f64::MIN, f64::max)
+    dxf_xs(dxf).into_iter().reduce(f64::max).expect("DXF contains polyline vertices")
 }
 
 /// The smallest x coordinate (group code 10) in the entities of a DXF.
 fn dxf_leftmost(dxf: &str) -> f64 {
-    dxf_xs(dxf).into_iter().fold(f64::MAX, f64::min)
+    dxf_xs(dxf).into_iter().reduce(f64::min).expect("DXF contains polyline vertices")
 }
 
 /// The x coordinates (group code 10) of the polyline vertices in a DXF. A hatch's code 10 is its
