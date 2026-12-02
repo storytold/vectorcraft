@@ -681,11 +681,33 @@ pub(crate) fn mixed_paints(app: &VectorcraftApp, ctx: &egui::Context) -> (bool, 
     match pstate::<Option<(Key, (bool, bool))>>(ctx, "proxy-mixed") {
         Some((k, mixed)) if k == key => mixed,
         _ => {
-            let mixed = app.session.proxy_mixed();
+            let mixed = walk_mixed_paints(app);
             set_pstate(ctx, "proxy-mixed", Some((key, mixed)));
             mixed
         }
     }
+}
+
+/// [`mixed_paints`] for readers without a `Ui`, such as the panel menus' states: from the same cache while the app
+/// has its interface context, else from a walk of the selection.
+pub(crate) fn mixed_paints_now(app: &VectorcraftApp) -> (bool, bool) {
+    match &app.ui_ctx {
+        Some(ctx) => mixed_paints(app, ctx),
+        None => walk_mixed_paints(app),
+    }
+}
+
+/// [`vectorcraft_engine::Session::proxy_mixed`], which walks the selection.
+fn walk_mixed_paints(app: &VectorcraftApp) -> (bool, bool) {
+    #[cfg(test)]
+    MIXED_PAINT_WALKS.set(MIXED_PAINT_WALKS.get() + 1);
+    app.session.proxy_mixed()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`walk_mixed_paints`] walked the selection on this thread.
+    pub(crate) static MIXED_PAINT_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The stroke the Stroke panel, Control bar and Properties show: while the Type tool edits text,
@@ -1107,6 +1129,31 @@ pub(crate) fn popover_body<R>(ui: &mut Ui, mut body: impl FnMut(&mut Ui) -> R) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The panel menus' states (the Color and Color Wheel menus) read whether the fill and stroke differ from the
+    /// proxies' cache: one walk of the selection for each revision, which the proxies read too.
+    #[test]
+    fn panel_menu_states_walk_the_mixed_paints_once_per_revision() {
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        for x in [10, 60, 110] {
+            app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        let walks = || MIXED_PAINT_WALKS.get();
+        let start = walks();
+        let mut states = CommandStates::new();
+        panel_menu_states(&app, &mut states);
+        assert_eq!(walks(), start + 1, "the menus walk the selection once");
+        panel_menu_states(&app, &mut states);
+        assert_eq!(mixed_paints(&app, &ctx), (false, false));
+        assert_eq!(walks(), start + 1, "the same revision is not walked again, by the menus or the proxies");
+        app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+        panel_menu_states(&app, &mut states);
+        assert_eq!(walks(), start + 2, "an edit is walked again");
+    }
 
     #[test]
     fn proxy_events_run_their_commands() {

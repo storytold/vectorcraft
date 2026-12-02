@@ -181,7 +181,9 @@ fn plugins_are_listed_in_the_object_and_effect_menus() {
 
 #[test]
 fn filter_dialog_previews_and_commits_one_undo_step() {
-    let mut h = window(app());
+    let mut app = app();
+    app.canvas.worker_started = true; // Canvas uploads finish within the frame being asserted.
+    let mut h = window(app);
     h.state_mut().run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(DESATURATE)})).unwrap();
     let id = red_rect(h.state_mut());
     let undo = h.state().session.doc().unwrap().history.undo.len();
@@ -189,12 +191,38 @@ fn filter_dialog_previews_and_commits_one_undo_step() {
     step(&mut h);
     assert!(top(h.state()).is_some(), "dialog open");
     assert_eq!(fields(h.state())["amount"], json!(100.0));
+    // A click in the visible slider must reach the same values the live preview reads.
+    use egui_kittest::kittest::Queryable as _;
+    // Let the modal finish its opening placement before reading a widget's screen bounds.
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    let at = h.get_by_role(egui::accesskit::Role::Dialog).get_by_role(egui::accesskit::Role::Slider).rect().center();
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    step(&mut h);
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        });
+        step(&mut h);
+    }
+    let clicked = fields(h.state());
+    assert!(clicked["amount"].as_f64().is_some_and(|amount| amount > 0.0 && amount < 100.0), "slider at {at:?}: {clicked}");
     // Agents set fields like `ui.dialog.set` does; the frame previews them.
     set_field(&mut h, "amount", json!(50)).unwrap();
     step(&mut h);
     assert!(h.state().session.in_interaction(), "previewing");
-    let [r, g, _] = fill_rgb(h.state(), id);
-    assert!(r < 1.0 && g > 0.0, "half desaturated on the canvas: {r} {g}");
+    let [r, g, b] = fill_rgb(h.state(), id);
+    for (got, want) in [(r, 0.6063), (g, 0.1063), (b, 0.1063)] {
+        assert!((got - want).abs() < 1e-4, "half desaturated on the canvas: {r} {g} {b}");
+    }
+    step(&mut h);
+    let (shown, _) = h.state().canvas.shown.as_ref().expect("a rendered canvas frame");
+    let shown_fill = shown.node(id).unwrap().appearance.fill_paint().color().unwrap().to_rgb_uncalibrated();
+    assert_eq!(shown_fill, fill_rgb(h.state(), id), "the canvas showed the preview before OK");
     answer(&mut h, true);
     assert!(top(h.state()).is_none());
     let st = h.state().session.doc().unwrap();

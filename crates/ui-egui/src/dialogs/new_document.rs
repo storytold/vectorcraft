@@ -18,7 +18,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Background, ColorMode, Unit};
-use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, RASTER_PPI};
+use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, ProfileFile, RASTER_PPI};
 
 use craft::behavior::{ColumnWidth, IconId};
 use craft::ui::buttons::Button;
@@ -155,8 +155,8 @@ impl<'de> Deserialize<'de> for VcNewDocument {
 pub(crate) struct Setup {
     /// The name of the next untitled document.
     untitled: String,
-    /// The New Document profiles, each with whether it was edited.
-    profiles: Vec<(&'static str, bool)>,
+    /// The New Document profiles, each with what is at its file.
+    profiles: Vec<(&'static str, ProfileFile)>,
     /// Whether profiles can be edited (the web build and runs without preferences have no folder).
     has_profile_folder: bool,
     /// Numbers Without Units Are Points.
@@ -168,7 +168,7 @@ impl Setup {
     fn of(app: &VectorcraftApp) -> Self {
         Self {
             untitled: app.session.peek_untitled().to_string(),
-            profiles: newdoc::profile_names().map(|name| (name, app.session.new_doc_profile_customized(name))).collect(),
+            profiles: newdoc::profile_names().map(|name| (name, app.session.new_doc_profile_file(name))).collect(),
             has_profile_folder: app.session.new_doc_profile_dir().is_some(),
             bare_points: app.session.prefs.numbers_without_units_are_points,
         }
@@ -618,12 +618,22 @@ fn manage_profiles(ui: &mut egui::Ui, setup: &Setup, action: &mut Option<String>
         Text::new(text(tl!("NEW DOCUMENT PROFILES"))).role(TypeRole::SectionCaption).shade(Shade::Muted).show(ui);
         // The names in one column and the Edit and Reset buttons in columns of their own, so the buttons line up.
         Grid::new(&PROFILE_COLUMNS).gap(Gap::Item).show(ui, |ui, _| {
-            for (name, customized) in &setup.profiles {
-                Text::new(text(tl!(name))).id_salt(("profile", name)).show(ui);
-                if clicked(&Button::new(text(tl!("Edit"))).id_salt(("edit", name)).enabled(setup.has_profile_folder).show(ui)) {
+            for (name, file) in &setup.profiles {
+                // A link or a folder in the profile's place is not read: its name is dimmed and says why, Edit
+                // is off, and Reset removes a link but not a folder.
+                let unusable = matches!(file, ProfileFile::NotPlain | ProfileFile::Folder);
+                let mut shown = Text::new(text(tl!(name))).id_salt(("profile", name));
+                if unusable {
+                    let why = tl!("The profile's file is a link or a folder, so new documents get the default settings");
+                    shown = shown.shade(Shade::Muted).tooltip(text(why));
+                }
+                shown.show(ui);
+                let edit = Button::new(text(tl!("Edit"))).id_salt(("edit", name)).enabled(setup.has_profile_folder && !unusable);
+                if clicked(&edit.show(ui)) {
                     *action = Some(format!("{EDIT_PROFILE}:{name}"));
                 }
-                if clicked(&Button::new(text(tl!("Reset"))).id_salt(("reset", name)).enabled(*customized).show(ui)) {
+                let reset = Button::new(text(tl!("Reset"))).id_salt(("reset", name)).enabled(file.resettable());
+                if clicked(&reset.show(ui)) {
                     *action = Some(format!("{RESET_PROFILE}:{name}"));
                 }
             }
@@ -1127,21 +1137,35 @@ mod tests {
         open(&mut app);
         let out = laid_out(&mut app);
         let nodes = out.platform_output.accesskit_update.as_ref().map(|u| u.nodes.clone()).unwrap_or_default();
-        let card = nodes
+        // The Home screen's own document cards stand behind the dialog, and the update lists nodes in no fixed order:
+        // the card is looked for under the dialog only.
+        let by_id: std::collections::HashMap<_, _> = nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let mut in_dialog = Vec::new();
+        let mut stack: Vec<_> = nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Dialog).map(|(id, _)| *id).collect();
+        while let Some(id) = stack.pop() {
+            if let Some(node) = by_id.get(&id) {
+                in_dialog.push(*node);
+                stack.extend(node.children().iter().copied());
+            }
+        }
+        let cards: Vec<_> = in_dialog
             .iter()
-            .find(|(_, n)| n.role() == egui::accesskit::Role::ListItem && n.label().is_some_and(|l| !l.is_empty()) && n.is_selected() == Some(false))
-            .and_then(|(_, n)| n.bounds())
+            .filter(|n| n.role() == egui::accesskit::Role::ListItem && n.label().is_some_and(|l| !l.is_empty()) && n.is_selected() == Some(false))
+            .filter_map(|n| n.bounds())
             .map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
-            .expect("a preset card that is not selected");
+            .collect();
+        assert!(!cards.is_empty(), "a preset card that is not selected");
         let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
         let rects: Vec<_> = shapes.iter().filter_map(|shape| if let egui::Shape::Rect(rect) = shape { Some(rect) } else { None }).collect();
         let veil = |fill: egui::Color32| fill.a() > 0 && fill.a() < scrim.a() && fill.to_opaque() == scrim.to_opaque();
-        assert!(
-            rects.iter().any(|rect| veil(rect.fill) && rect.rect.contains_rect(card.shrink(1.0)) && card.expand(1.0).contains_rect(rect.rect)),
-            "a veil of the scrim {scrim:?} covers the resting card {card:?}: {:?}",
-            rects.iter().filter(|rect| card.expand(1.0).contains_rect(rect.rect)).map(|rect| (rect.rect, rect.fill)).collect::<Vec<_>>()
-        );
-        assert!(rects.iter().any(|rect| rect.fill == egui::Color32::WHITE && card.contains_rect(rect.rect)), "the card's paper is on the tile");
+        for card in cards {
+            assert!(
+                rects.iter().any(|rect| veil(rect.fill) && rect.rect.contains_rect(card.shrink(1.0)) && card.expand(1.0).contains_rect(rect.rect)),
+                "a veil of the scrim {scrim:?} covers the resting card {card:?}: {:?}",
+                rects.iter().filter(|rect| card.expand(1.0).contains_rect(rect.rect)).map(|rect| (rect.rect, rect.fill)).collect::<Vec<_>>()
+            );
+            assert!(rects.iter().any(|rect| rect.fill == egui::Color32::WHITE && card.contains_rect(rect.rect)), "the card's paper is on the tile");
+        }
     }
 
     /// Recent shows each entry as it was made: a portrait and a landscape A3 are two documents, and
@@ -1293,7 +1317,8 @@ mod tests {
         let mut app = app();
         open(&mut app);
         set(&app, "artboards", json!(5)).unwrap();
-        set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 3.6, "spacing": 10})).unwrap();
+        assert!(set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 3.6, "spacing": 10})).is_err(), "a fraction is refused");
+        set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 4, "spacing": 10})).unwrap();
         assert_eq!(fields(&app)["artboardLayout"]["rows"], json!(4));
         create(&mut app);
         let st = app.session.active().unwrap();
@@ -1413,11 +1438,11 @@ mod tests {
         let setup = Setup::of(&app);
         assert!(setup.has_profile_folder);
         assert_eq!(setup.profiles.len(), newdoc::profile_names().count());
-        assert!(setup.profiles.iter().all(|(_, customized)| !customized));
+        assert!(setup.profiles.iter().all(|(_, file)| *file == ProfileFile::None));
         assert!(profile_action(&mut app, "profile.edit:Print"), "Edit closes the dialog");
         assert_eq!(app.session.active().unwrap().doc.title, "Print");
         assert!(dir.join("Print.vectorcraft").is_file());
-        assert!(Setup::of(&app).profiles.iter().any(|(name, customized)| *name == "Print" && *customized));
+        assert!(Setup::of(&app).profiles.iter().any(|(name, file)| *name == "Print" && *file == ProfileFile::Plain));
         assert!(!profile_action(&mut app, "profile.reset:Print"), "Reset leaves the dialog open");
         assert!(!dir.join("Print.vectorcraft").exists());
         let _ = std::fs::remove_dir_all(&dir);

@@ -1545,10 +1545,10 @@ fn kept_art_follows_the_swatches_once_a_replaced_plugin_paints() {
     assert_eq!(draw(&s), (WHITE, RED), "without the swatch, the object as it is");
 }
 
-/// Whether `px` is within 40 levels of `want` on every channel. A blur leaves the middle of a
-/// shape close to its color.
+/// Whether `px` is within 2 levels of `want` on every channel. The samples sit well inside their
+/// shapes, so a blur changes them only by rounding.
 fn near(px: [u8; 4], want: [u8; 4]) -> bool {
-    px.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 40)
+    px.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2)
 }
 
 /// A kept raster of a blur over a painted effect is made again when a swatch its piece names
@@ -2256,6 +2256,7 @@ fn a_script_loads_no_plugin_from_outside_its_folder_through_a_name_that_is_not_t
         read: ScriptScope::of_folder(&inside),
         write: ScriptScope::default(),
         documents: vec![],
+        held: vec![],
         linked: Default::default(),
         also: None,
     };

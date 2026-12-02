@@ -463,7 +463,14 @@ impl CanvasTool for SessionTool<'_> {
         if claim(&mut app, EngineKey::Left) {
             claims = claims.nudges();
         }
-        if claim(&mut app, EngineKey::AltTap) {
+        // A lone Alt while the canvas has the keys is the tools' modifier let go without a click: the canvas takes it,
+        // so it does not give the menu bar the keys and the next tool letter still chooses its tool. F10 and Alt with
+        // a letter still reach the bar, and a lone Alt in a field or the bar keeps the framework's rule.
+        let canvas_has_keys = app
+            .ui_ctx
+            .as_ref()
+            .is_some_and(|ctx| !ctx.egui_wants_keyboard_input() && !craft::ui::menu::bar::is_focused(ctx) && !craft::ui::menu::bar::is_open(ctx));
+        if canvas_has_keys || claim(&mut app, EngineKey::AltTap) {
             claims = claims.alt_tap();
         }
         claims
@@ -590,7 +597,9 @@ impl CanvasTool for SessionTool<'_> {
     }
 
     fn autoscrolls(&self) -> bool {
-        !self.carrying.get() && !self.view_only()
+        // Sampled freehand tools trace the pointer on the artwork. Scrolling
+        // under a held pen would extend the stroke without another sample.
+        !self.carrying.get() && !self.view_only() && !self.app().session.tool_wants_samples()
     }
 
     fn view_only(&self) -> bool {
@@ -629,6 +638,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     // the release, and a pointer over another window for the pointer to come in.
     if ui.ctx().current_pass_index() == 0
         && app.canvas.grab.is_none()
+        && !ToolHost::in_gesture(ui.ctx(), pass.id)
         && ui.input(|i| i.pointer.has_pointer())
         && crate::stylus::sync_eraser_tool(app)
     {
@@ -650,7 +660,30 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     let mut picked = ToolHostResponse::default();
     let mut response = if crate::dialogs::recolor::edit_tab::with_theme_pick(app, |app, tool| picked = host_run(app, ui, pass, tool)) {
         picked
+    } else if matches!(app.session.tool_id(), "hand" | "zoom") && app.ui.screen_mode != 3 && app.ui.rearrange_placement.is_none() {
+        let options = crate::app::view::navigation(&app.session.prefs);
+        let response = if app.session.tool_id() == "zoom" {
+            app.canvas.hand = None;
+            let mut zoom = app.canvas.zoom_tool.take().unwrap_or_else(|| craft::ui::canvas::ZoomTool::new(options));
+            zoom.options = options;
+            let response = host_run(app, ui, pass, &mut zoom);
+            app.canvas.zoom_tool = Some(zoom);
+            response
+        } else {
+            app.canvas.zoom_tool = None;
+            let mut hand = app.canvas.hand.take().unwrap_or_else(|| craft::ui::canvas::HandTool::new(options));
+            hand.options = options;
+            let response = host_run(app, ui, pass, &mut hand);
+            app.canvas.hand = Some(hand);
+            response
+        };
+        if response.gesture.is_some() && !view_tool_held(app) && ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()) {
+            crate::shortcuts::note_tool_use(app);
+        }
+        response
     } else {
+        app.canvas.hand = None;
+        app.canvas.zoom_tool = None;
         let mut tool = SessionTool::new(app, view_info, ui);
         let response = host_run_session(&mut tool, ui, pass);
         drop(tool);
