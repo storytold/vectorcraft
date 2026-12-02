@@ -1284,6 +1284,29 @@ fn eps_unread_group_uses_printed_page_art() {
     assert!(result.warnings.iter().any(|n| n.contains("`ZZ` (1)")), "{:?}", result.warnings);
 }
 
+/// An unread object whose page art is an image mask in a spot ink takes that art colorized by the
+/// ink, and the ink's swatch comes with it: the layers have no swatch of it of their own.
+#[test]
+fn eps_unread_object_takes_a_page_image_mask_with_its_ink() {
+    let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &os1_group(&format!("{}\nZZ", square(50, 10))))));
+    let page = format!(
+        "{}\n[/Separation (Spot Red) /DeviceCMYK {{0 exch dup 0}}] setcolorspace 1 setcolor true setoverprint\n\
+         gsave 50 10 translate 4 4 scale 4 4 true [4 0 0 4 0 0] <f0f0f0f0> imagemask grestore",
+        page_square(10, 10)
+    );
+    let result = import(&eps(&page, &art)).unwrap();
+    assert_eq!(names(&result.document), ["Live", "Mixed"], "{:?}", result.warnings);
+    let mut found = vec![];
+    result.document.walk(|n| {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            found.push((n.extras().colorize.as_deref().cloned(), n.extras().colorize_overprint));
+        }
+    });
+    let ink = |p: &Option<vectorcraft_color::Paint>| matches!(p, Some(vectorcraft_color::Paint::Solid { swatch: Some(s), .. }) if s == "Spot Red");
+    assert!(matches!(found.as_slice(), [(p, true)] if ink(p)), "{found:?}");
+    assert!(result.document.swatch("Spot Red").is_some_and(|s| s.spot), "the ink's swatch comes with the page art");
+}
+
 /// The PDF part `d` as read in points from pages of `k` points a unit (their `UserUnit`): its
 /// pages and art `k` times as large.
 fn in_points(mut d: Document, k: f64) -> Document {
