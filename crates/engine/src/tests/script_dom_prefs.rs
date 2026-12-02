@@ -151,7 +151,7 @@ fn no_to_the_confirm_or_stop_leaves_the_warning_on() {
 #[test]
 fn the_confirm_cannot_be_skipped() {
     let mut s = Session::new();
-    framed(&mut s, &format!("try {{ app.userInteractionLevel = 'DONTDISPLAYALERTS'; }} catch (e) {{}} {ASK_OFF}"));
+    framed(&mut s, &format!("app.userInteractionLevel = UserInteractionLevel.DONTDISPLAYALERTS; {ASK_OFF}"));
     assert_eq!(s.script_dialog().map(|d| d.message), Some(WARNING_OFF_QUESTION.to_string()));
     assert!(s.script_answer(DialogAnswer::Confirm(false)));
     assert!(pump(&mut s).unwrap().is_ok());
@@ -305,7 +305,7 @@ fn a_run_merges_its_keys_with_keys_the_app_changed_meanwhile() {
     assert!(s.script_running());
     s.prefs.script_preferences.insert("theirs".into(), ScriptPreference::Boolean(true));
     s.prefs.script_preferences.insert("kept".into(), ScriptPreference::Integer(3));
-    while s.script_pump().is_none() {}
+    pump(&mut s).unwrap().unwrap();
     let keys: Vec<(&str, &ScriptPreference)> = s.prefs.script_preferences.iter().map(|(k, v)| (k.as_str(), v)).collect();
     assert_eq!(
         keys,
