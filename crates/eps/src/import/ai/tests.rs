@@ -291,6 +291,7 @@ fn object_tags_without_an_object_before_them_tag_nothing() {
         let doc = read7(&layer7("L", &body)).doc;
         let mut all = art(&doc);
         all.extend(all.iter().flat_map(|n| n.children().cloned().unwrap_or_default()).collect::<Vec<_>>());
+        assert!(!all.is_empty(), "{body}: no art");
         assert!(all.iter().all(|n| n.extras().attrs.is_none()), "{body}");
     }
     for bad in ["(x) (y) XT\n", "/id 3 XT\n", "XT\n"] {

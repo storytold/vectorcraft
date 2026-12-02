@@ -246,6 +246,66 @@ fn unlinked_corner_labels_start_in_one_column() {
     }
 }
 
+/// An app with a live rectangle selected whose Corner Radius is linked.
+fn linked_rectangle_app() -> VectorcraftApp {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 120, "height": 80, "radius": 10})).unwrap();
+    set_pref(&mut app, "singleCornerRadius", true);
+    app
+}
+
+/// An app with the Direct Selection tool chosen and corner 2 of a star selected.
+fn star_corner_app() -> VectorcraftApp {
+    let mut app = new_app();
+    let star = app.run("shape.star", json!({"cx": 200, "cy": 150, "radius1": 80, "radius2": 40})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": star, "anchors": [[0, 2]], "mode": "set"})).unwrap();
+    app
+}
+
+/// A Corner select in a column of number fields is one number cell wide, as the Corner Radius field of its column
+/// is: a live rectangle's linked Corner and a live polygon's Corner, in the Transform panel and the Properties panel's
+/// Transform section, and the Corner of a path's Direct-Selected corners in the Properties panel. Each still opens,
+/// and Enter sets the kind highlighted in its list on the corner it reads.
+#[test]
+fn corner_selects_are_as_wide_as_the_corner_radius_field() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    use vectorcraft_doc::LiveCorners;
+    use vectorcraft_geom::shapes::CornerKind;
+    type Draw = fn(&mut VectorcraftApp, &mut Ui);
+    /// A case's name, the app it starts from, the panel it draws and the corner whose kind it reads.
+    type Case = (&'static str, fn() -> VectorcraftApp, Draw, usize);
+    let transform = show as Draw;
+    let properties = crate::panels::properties::transform_section as Draw;
+    let cases: [Case; 5] = [
+        ("Transform panel, linked rectangle", linked_rectangle_app, transform, 0),
+        ("Properties panel, linked rectangle", linked_rectangle_app, properties, 0),
+        ("Transform panel, polygon", || polygon_app(6), transform, 0),
+        ("Properties panel, polygon", || polygon_app(6), properties, 0),
+        ("Properties panel, Direct-Selected corner", star_corner_app, crate::panels::properties::show, 2),
+    ];
+    for (case, app, draw, corner) in cases {
+        let mut p = Panel::new(app(), draw);
+        let select = p.rect_role("Corner", Role::COMBO_BOX);
+        let field = p.rect_role("Corner Radius", Role::SPIN_BUTTON);
+        assert!(
+            (select.width() - field.width()).abs() < 0.5,
+            "{case}: the Corner select is {} wide, the Corner Radius field {}",
+            select.width(),
+            field.width()
+        );
+        let kind = |p: &Panel| LiveCorners::of(&first_selected(&p.app()).unwrap()).unwrap().kind(corner);
+        assert_eq!(kind(&p), CornerKind::ALL[0], "{case}");
+        let undo = undo_depth(&p.app());
+        p.click_role("Corner", Role::COMBO_BOX);
+        p.key(Key::ArrowDown, Modifiers::NONE);
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(kind(&p), CornerKind::ALL[1], "{case}: Enter sets the highlighted kind");
+        assert_eq!(undo_depth(&p.app()), undo + 1, "{case}: the kind is one undo step");
+    }
+}
+
 /// A corner kind set with no live rectangle selected leaves the selected polygon, the document and
 /// its undo history as they are.
 #[test]
