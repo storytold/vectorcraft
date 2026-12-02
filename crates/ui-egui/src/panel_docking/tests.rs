@@ -1107,6 +1107,65 @@ fn a_docked_column_is_never_narrower_than_the_panel_minimum() {
     assert!(body_width(&h, "Properties") >= PANEL_MIN_WIDTH - 0.5, "saved 100 pt wide: {}", body_width(&h, "Properties"));
 }
 
+/// The opaque rects the last frame painted inside `cell`.
+fn opaque_rects_in(shapes: &[egui::epaint::ClippedShape], cell: Rect) -> Vec<egui::epaint::RectShape> {
+    crate::tests_labels::painted_shapes(shapes)
+        .into_iter()
+        .filter_map(|(shape, transform, _)| match shape {
+            egui::Shape::Rect(r) if r.fill.a() == 255 => {
+                let mut r = r.clone();
+                r.rect = transform * r.rect;
+                cell.expand(0.75).contains_rect(r.rect).then_some(r)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The docked Tools card, in each color scheme and at UI Scaling 100% and 200%: its bar and its body keep to the
+/// card's rounded top corners. Every opaque surface that reaches a top corner of the card is rounded there at least as
+/// much as the card's foot is, so no square corner shows past the bar's rounded one.
+#[test]
+fn the_docked_tools_card_keeps_its_rounded_top_corners() {
+    let near = |a: f32, b: f32| (a - b).abs() <= 0.75;
+    for scheme in ["classic", "modern"] {
+        for scaling in [1.0, 2.0] {
+            let case = format!("{scheme} at {scaling}");
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.session.prefs.ui_color_scheme = scheme.into();
+            app.session.prefs.ui_scaling = scaling;
+            Arc::make_mut(&mut app.ui.dock_workspace).replace(builtin_workspace(&[], 2));
+            let ctx = crate::testing::ui_context();
+            let mut shapes = Vec::new();
+            for frame in 0..4 {
+                let input = egui::RawInput { time: Some(f64::from(frame) * 0.05), screen_rect: Some(SCREEN), ..Default::default() };
+                shapes = crate::testing::app_frame(&mut app, &ctx, input).shapes;
+            }
+            let cell = app.dock_rt.columns.iter().find(|(panel, _)| panel == crate::toolbar::TOOLS).map(|(_, rect)| *rect);
+            let cell = cell.unwrap_or_else(|| panic!("{case}: the Tools column is docked"));
+            let rects = opaque_rects_in(&shapes, cell);
+            // The card's foot: the largest surface in the column with rounded lower corners.
+            let foot = rects
+                .iter()
+                .filter(|r| r.corner_radius.sw > 0 && r.corner_radius.se > 0)
+                .max_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+                .unwrap_or_else(|| panic!("{case}: the Tools card is painted: {rects:?}"));
+            let spans = |r: &&egui::epaint::RectShape| near(r.rect.left(), foot.rect.left()) && near(r.rect.right(), foot.rect.right());
+            let top = rects.iter().filter(spans).map(|r| r.rect.top()).fold(foot.rect.top(), f32::min);
+            let at_top: Vec<_> = rects.iter().filter(|r| near(r.rect.top(), top)).collect();
+            let left: Vec<_> = at_top.iter().filter(|r| near(r.rect.left(), foot.rect.left())).collect();
+            let right: Vec<_> = at_top.iter().filter(|r| near(r.rect.right(), foot.rect.right())).collect();
+            assert!(!left.is_empty() && !right.is_empty(), "{case}: the card's top is painted: {at_top:?}");
+            for r in left {
+                assert!(r.corner_radius.nw >= foot.corner_radius.sw, "{case}: a square corner shows at the card's top left: {r:?}");
+            }
+            for r in right {
+                assert!(r.corner_radius.ne >= foot.corner_radius.se, "{case}: a square corner shows at the card's top right: {r:?}");
+            }
+        }
+    }
+}
+
 /// A tab group dragged out of the icon column by its grip floats as an expanded panel: its tabs show
 /// in the window, and a click on each tab shows that panel.
 #[test]
