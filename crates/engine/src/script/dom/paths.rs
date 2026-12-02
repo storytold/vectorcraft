@@ -71,9 +71,9 @@ use vectorcraft_js::{Data, HostClass, HostError, HostItem, HostMember, MemberInf
 use vectorcraft_tools::params::gradient_params;
 
 use super::{
-    Answer, Coords, Described, Doc, Item, Link, NOT_FOUND, STALE_ITEM, arg, boolean, class, class_text, colors, command, command_value, coordinate,
-    edit_item, editable, find_doc, float, frame, get, given, handle_of, id_of, id_parts, item_of, item_rect, later, method, named, num, number,
-    on_doc, pair, point, point_get, point_method, point_property, property, returns, this_doc, typed, whole, with_doc,
+    Answer, Coords, Described, Doc, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, arg, boolean, class, class_text, colors, command,
+    command_value, coordinate, edit_item, editable, find_doc, float, frame, get, given, handle_of, id_of, id_parts, item_of, item_rect, later,
+    method, named, num, number, on_doc, pair, point, point_get, point_method, point_property, property, returns, this_doc, typed, whole, with_doc,
 };
 use crate::{DocState, NodeId, NodeKind};
 
@@ -266,8 +266,9 @@ fn read_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&[SubPath]) -> T) 
 /// Changes the subpaths of the path of `item` with `f`. The change waits in [`super::State`] with
 /// the path's other point changes until [`flush`] writes them. The first change of a path writes
 /// the waiting changes of another path first, and throws `Cannot edit` when the path is hidden or
-/// locked or is on a locked artboard ([`refuse_path_edit`]), unless it changes nothing. A path that is aligned to the pixel grid, or is in an object
-/// that is, is written at once, so that its points read as the grid snaps them.
+/// locked or is on a locked artboard ([`refuse_path_edit`]), unless it changes nothing. A path
+/// that is aligned to the pixel grid, or is in an object that is, is written at once, so that its
+/// points read as the grid snaps them.
 fn edit_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&mut Vec<SubPath>) -> T) -> std::result::Result<T, HostError> {
     edit_points_keeping(h, item, false, f)
 }
@@ -520,28 +521,44 @@ fn items_parent(h: &super::Host, a: &[Data]) -> Answer {
     })
 }
 
-/// `pathItems[i]`, and `pathItems["name"]` as `getByName` reads it. A number key that is not an
-/// array index, such as `-1`, is looked up as a name, as `pageItems` looks it up.
+/// `pathItems[i]`, and `pathItems["name"]` as `getByName` reads it. A key that is the text of a
+/// number but not an array index, such as `-1` or `1.5`, reaches the indexer as a number and is
+/// looked up as that name, giving `undefined` when no path has it.
 fn items_at(h: &super::Host, a: &[Data]) -> Answer {
     let (doc, c) = items_scope(h, a)?;
-    if let Data::String(_) = arg(a, 1) {
-        return super::by_name_or_probe(a, items_by_name(h, a));
+    match arg(a, 1) {
+        Data::String(_) => match items_by_name(h, a) {
+            Err(HostError::Error(e)) if e == NOT_FOUND && super::probing(a) => Ok(Data::Undefined),
+            r => r,
+        },
+        Data::Number(n) => match super::position(*n) {
+            Some(i) => item_at(h, doc, c, i),
+            None => match items_named(h, doc, c, &vectorcraft_js::number_to_string(*n)) {
+                Err(HostError::Error(e)) if e == NOT_FOUND => Ok(Data::Undefined),
+                r => r,
+            },
+        },
+        _ => Ok(Data::Undefined),
     }
-    if let Some(named) = super::number_named(a) {
-        return super::named_or_undefined(items_by_name(h, &named));
-    }
-    let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
-    let Some(i) = super::position(*n) else { return Ok(Data::Undefined) };
+}
+
+/// The path at position `i` of `pathItems`, or `undefined` past the end.
+fn item_at(h: &super::Host, doc: Doc, c: Option<NodeId>, i: usize) -> Answer {
     with_doc(h, doc, |_, st| Ok(path_items(h, st, c)?.get(i).map_or(Data::Undefined, |id| super::item_ref(h, st, *id))))
 }
 
 fn items_by_name(h: &super::Host, a: &[Data]) -> Answer {
     let (doc, c) = items_scope(h, a)?;
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
+    items_named(h, doc, c, name)
+}
+
+/// The first path of `pathItems` named `name`, or `Not found`.
+fn items_named(h: &super::Host, doc: Doc, c: Option<NodeId>, name: &str) -> Answer {
     with_doc(h, doc, |_, st| {
         let ids = path_items(h, st, c)?;
         h.charge_call(ids.len() as u64)?;
-        let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name.as_str()));
+        let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name));
         id.map(|id| super::item_ref(h, st, *id)).ok_or_else(|| HostError::Error(NOT_FOUND.into()))
     })
 }
@@ -549,12 +566,13 @@ fn items_by_name(h: &super::Host, a: &[Data]) -> Answer {
 fn items_index(h: &super::Host, a: &[Data]) -> Answer {
     match arg(a, 1) {
         Data::String(_) => items_by_name(h, a),
-        // A number is a position here, never a name ([`items_at`]).
-        Data::Number(n) if super::position(*n).is_none() => Err(HostError::Error(NOT_FOUND.into())),
-        Data::Number(_) => match items_at(h, a)? {
-            Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
-            d => Ok(d),
-        },
+        Data::Number(n) => {
+            let (doc, c) = items_scope(h, a)?;
+            match whole(*n).and_then(|i| usize::try_from(i).ok()).map(|i| item_at(h, doc, c, i)).transpose()? {
+                Some(Data::Undefined) | None => Err(HostError::Error(NOT_FOUND.into())),
+                Some(d) => Ok(d),
+            }
+        }
         _ => Err(HostError::Type("give a name or an index".into())),
     }
 }
@@ -578,7 +596,7 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     }
     if !on_locked.is_empty() {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
-        return Err(HostError::Error(format!("{}: {list}", super::ON_LOCKED_ARTBOARD)));
+        return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
     if !ids.is_empty() {
         let params = json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "keepEmpty": c.is_some()});

@@ -1722,7 +1722,7 @@ mod tests {
         let jags = polyline(&ring);
         let sp = SubPath::new(jags.clone(), true);
         assert!(subpath_len(&sp) < 24.0);
-        assert!(smooth_corners(&jags, true, 1e-6).iter().all(|c| *c), "each jag turns sharply at its anchor");
+        assert_eq!(smooth_corners(&jags, true, 1e-6), vec![true; 16], "each jag turns sharply at its anchor");
         assert_eq!(smooth_corners(&jags, true, 12.0), vec![false; 16]);
         assert_eq!(smooth_corners(&polyline(&[(0.0, 0.0), (6.0, 0.0), (3.0, 5.196)]), true, 12.0), vec![true; 3]);
     }
