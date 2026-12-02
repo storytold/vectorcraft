@@ -1254,9 +1254,11 @@ mod tests {
             let mut perms = std::fs::metadata(&file).unwrap().permissions();
             perms.set_readonly(true);
             std::fs::set_permissions(&file, perms).unwrap();
+            assert!(std::fs::metadata(&file).unwrap().permissions().readonly(), "the fixture is read-only");
             panic!("a failed assertion");
         });
-        assert!(failed.is_err());
+        let payload = failed.err().unwrap_or_else(|| panic!("the closure did not panic"));
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"a failed assertion"), "the test's own panic, not a setup failure");
         assert!(!base.exists(), "{} is left", base.display());
     }
 
