@@ -3205,8 +3205,10 @@ through `$`:
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
   when any object is, throw `cannot delete hidden or locked objects` and delete nothing. `remove()` on an object on
   a locked artboard, and `removeAll()` when any object is on one, throw `cannot delete objects on a locked artboard`
-  and delete nothing. Setting `width` or `height` scales the object along
-  the page's axes, so a rotated object then reads back the size that was set. `index` and `getByName` throw
+  and delete nothing. If these checks pass, `remove()` on a tracing's shown, unlocked source image that is not on a
+  locked artboard throws `a tracing's source image cannot leave its tracing` and deletes nothing. Setting `width` or
+  `height` scales the object along the page's axes, so a rotated object then reads back the size that was set.
+  `index` and `getByName` throw
   `Not found`; and
   `app.activeDocument` with no document open throws `No active document`. `Document.selection` takes one page item,
   a list of at most 10,000, `null` or `[]`. Any other value, `undefined` included (such as an index past the end
