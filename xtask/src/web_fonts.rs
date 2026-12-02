@@ -33,7 +33,7 @@ fn run_with(root: &Path, craft_fonts: Option<PathBuf>, staging: Option<PathBuf>)
         eprintln!("warning: web build won't fetch {} (not in CRAFT_FONTS_DIR={}; an older craft-fonts?)", skipped.join(", "), dir.display());
     }
     println!("web-fonts: copied {copied} font(s) into {}", staging.join("fonts").display());
-    let served = serve(&root.join("crates/text/web-fonts.txt"), &dir, &staging)?;
+    let served = serve(&root.join("crates/text/web-fonts.txt"), &dir, &staging, None)?;
     println!("web-fonts: published {served} interface font(s) into {}", staging.join(SERVED_URL).display());
     Ok(())
 }
@@ -45,16 +45,23 @@ const SERVED_URL: &str = "fonts/ui/";
 /// Publish the faces the web interface's font stack fetches (the list's `startup` and `demand`
 /// lines) into `site` at their `fonts/ui/…` URLs. `crates/text/build.rs` serves the same faces with
 /// the same craft-fonts-build `Embed::serve` into its `OUT_DIR`, for the URLs, sizes and integrity
-/// values of `SERVED_FONTS`; this puts the files where those URLs point. Returns how many faces.
-fn serve(list_path: &Path, dir: &Path, site: &Path) -> Result<usize, String> {
+/// values of `SERVED_FONTS`; this puts the files where those URLs point. `required` overrides
+/// `CRAFT_FONTS_REQUIRED`, which decides it otherwise, as in build.rs. Returns how many faces.
+fn serve(list_path: &Path, dir: &Path, site: &Path, required: Option<bool>) -> Result<usize, String> {
     let list = std::fs::read_to_string(list_path).map_err(|e| format!("{}: {e}", list_path.display()))?;
     let faces: Vec<(String, String)> =
         list::parse_list(&list)?.into_iter().filter(|e| e.startup || e.demand).map(|e| (e.family.to_owned(), e.style.to_owned())).collect();
     // build.rs's table is the one the app uses; this copy, and Embed's hash cache beside it, go.
-    let scratch = std::env::temp_dir().join(format!("vectorcraft-web-fonts-{}", std::process::id()));
+    static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let scratch = std::env::temp_dir().join(format!("vectorcraft-web-fonts-{}-{run}", std::process::id()));
     std::fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
-    let served = craft_fonts_build::Embed::new()
-        .dir(dir)
+    let embed = craft_fonts_build::Embed::new().dir(dir);
+    let embed = match required {
+        Some(required) => embed.required(required),
+        None => embed,
+    };
+    let served = embed
         .filter(move |f| faces.iter().any(|(family, style)| f.family == *family && f.style == *style))
         .serve(site.join(SERVED_URL), SERVED_URL)
         .write(scratch.join("served.rs"));
@@ -154,14 +161,14 @@ mod tests {
     #[test]
     fn publishes_the_interface_faces_at_their_served_urls() {
         let (list, dir, site, _) = fixture("serve", None);
-        assert_eq!(serve(&list, &dir, &site).unwrap(), 1);
+        assert_eq!(serve(&list, &dir, &site, Some(false)).unwrap(), 1);
         let at = site.join("fonts/ui/a");
         assert_eq!(std::fs::read(at.join("A-Regular.ttf")).unwrap(), b"font bytes");
         assert_eq!(std::fs::read(at.join("OFL.txt")).unwrap(), b"licence");
 
         let (list, dir, site, _) = fixture("serve-background", None);
         std::fs::write(&list, "background | A Sans | Regular\n").unwrap();
-        assert_eq!(serve(&list, &dir, &site).unwrap(), 0);
+        assert_eq!(serve(&list, &dir, &site, Some(false)).unwrap(), 0);
         assert!(!site.join("fonts/ui/a/A-Regular.ttf").exists(), "a background face is not an interface face");
     }
 
