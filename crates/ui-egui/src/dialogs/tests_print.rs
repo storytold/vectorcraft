@@ -1036,3 +1036,29 @@ fn every_number_and_length_field_is_named() {
         }
     }
 }
+
+#[test]
+fn print_past_max_pages_neither_prints_nor_saves() {
+    // Three artboards × 2 copies is 6 pages: a limit of 5 sends no job.
+    let (mut app, jobs) = app();
+    let r = app.run("file.print", json!({"settings": {"copies": 2}, "maxPages": 5})).unwrap();
+    assert_eq!(r, json!({"pages": 6, "format": "pdf"}));
+    assert!(jobs.borrow().is_empty(), "nothing is sent");
+    // Within the limit the job prints as before.
+    let r = app.run("file.print", json!({"settings": {"copies": 2}, "maxPages": 6})).unwrap();
+    assert_eq!((r["pages"].clone(), r["printed"].clone()), (json!(6), json!(true)));
+    assert_eq!(jobs.borrow().len(), 1);
+    // Saved to a path, a job past the limit writes nothing.
+    let written: Written = Rc::default();
+    let w = written.clone();
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        w.borrow_mut().push((p.to_string(), b.to_vec()));
+        Ok(())
+    }));
+    let r = app.run("file.print", json!({"path": "/tmp/job.pdf", "settings": {"copies": 2}, "maxPages": 5})).unwrap();
+    assert_eq!(r, json!({"pages": 6, "format": "pdf"}));
+    assert!(written.borrow().is_empty(), "nothing is written");
+    // A null limit is an error, not "no limit".
+    assert!(app.run("file.print", json!({"maxPages": null})).is_err());
+    assert_eq!(jobs.borrow().len(), 1, "nothing more is sent");
+}
