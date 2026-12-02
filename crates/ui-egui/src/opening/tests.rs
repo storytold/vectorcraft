@@ -439,7 +439,9 @@ fn a_file_opened_under_automation_roots_finishes_under_them() {
         start(&mut app, "/art/Scoped.vectorcraft", vectorcraft_format::save(&vectorcraft_doc::Document::new(10.0, 10.0), false))
     });
     let scope = app.opening.pending[0].scope.clone();
-    assert!(scope.run(file_access::current).is_some(), "the roots go with the open");
+    assert!(file_access::current().is_none(), "the desktop has no roots here");
+    let (given, kept) = (roots.expect("roots for the folder"), scope.run(file_access::current).expect("the roots go with the open"));
+    assert!(std::sync::Arc::ptr_eq(&given, &kept), "the open keeps the roots it started under");
 }
 
 /// A file asked for again while it is still being read is not read a second time (#3455).
@@ -600,10 +602,11 @@ fn cancelling_an_open_opens_nothing() {
     let before = app.session.documents().len();
     start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
     assert!(crate::menus::enabled(&app, "file.cancelOpen"));
+    // The file has been read and its result waits for the next frame when Cancel is pressed.
+    wait_read(&mut app);
     assert_eq!(app.run("file.cancelOpen", json!({})).unwrap()["cancelled"], 1);
     assert!(app.opening.pending.is_empty() && !long_operation_busy(&app));
     assert!(!app.ui.status.starts_with("Opening"), "{}", app.ui.status);
-    std::thread::sleep(std::time::Duration::from_millis(50));
     poll(&mut app);
     assert_eq!(app.session.documents().len(), before);
     assert_ne!(app.ui.recent_files.first().map(String::as_str), Some("/art/Big.vectorcraft"));

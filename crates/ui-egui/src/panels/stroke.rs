@@ -903,11 +903,15 @@ mod tests {
         let r = Rect::from_min_size(pos2(10.0, 10.0), egui::vec2(80.0, 16.0));
         let (top, bottom) = profile_outline(r, 1.0, Some(&[(0.0, 1.0, 1.0), (0.5, 10.0, 10.0), (1.0, 1.0, 1.0)]));
         let all: Vec<_> = top.iter().chain(&bottom).collect();
-        assert!(all.iter().all(|p| p.y >= r.top() && p.y <= r.bottom()), "{all:?}");
-        let middle = all.iter().map(|p| (p.y - r.center().y).abs()).fold(0.0, f32::max);
+        let (highest, lowest) = all.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
+        assert!(highest >= r.top() && lowest <= r.bottom(), "the outline stays in its box: {all:?}");
+        // How far the outline reaches from the box's middle line.
+        let reach = |top: &[egui::Pos2], bottom: &[egui::Pos2]| top.iter().chain(bottom).map(|p| (p.y - r.center().y).abs()).fold(0.0, f32::max);
+        let middle = reach(&top, &bottom);
         assert!((middle - (r.height() / 2.0 - 1.0)).abs() < 1e-3, "the widest point fills the box ({middle})");
         let (top, bottom) = profile_outline(r, 1.0, None);
-        assert!(top.iter().chain(&bottom).all(|p| (p.y - r.center().y).abs() <= 0.35 * (r.height() / 2.0 - 1.0) + 1e-3));
+        let plain = reach(&top, &bottom);
+        assert!(plain > 0.0 && plain <= 0.35 * (r.height() / 2.0 - 1.0) + 1e-3, "the plain bar keeps its look ({plain})");
     }
 
     #[test]

@@ -53,12 +53,24 @@ fn browser_picks_load_and_replace_action_sets_without_a_file_reader() {
     }
 }
 
+/// Each built-in action plays on a selection it applies to (text for Outline Text, two
+/// overlapping rectangles otherwise) and edits the drawing, so its commands and their
+/// parameters are ones the engine accepts.
 #[test]
-fn defaults_are_valid_commands() {
-    for a in default_sets().actions {
-        for step in a.steps {
-            assert!(vectorcraft_engine::find_command(&step.command).is_some(), "{}", step.command);
-        }
+fn built_in_actions_play_and_edit_the_drawing() {
+    for (idx, a) in default_sets().actions.iter().enumerate() {
+        let mut app = new_app();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let ids: Vec<Value> = if a.steps.iter().any(|s| s.command.starts_with("type.")) {
+            vec![app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab"})).unwrap()["id"].clone()]
+        } else {
+            [10, 30].iter().map(|x| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap()["id"].clone()).collect()
+        };
+        app.run("select.set", json!({ "ids": ids })).unwrap();
+        app.ui.actions = default_list();
+        let before = undo_steps(&app);
+        play(&mut app, 0, idx).unwrap_or_else(|e| panic!("{}: {e}", a.name));
+        assert!(undo_steps(&app) > before, "{} edits the drawing", a.name);
     }
 }
 

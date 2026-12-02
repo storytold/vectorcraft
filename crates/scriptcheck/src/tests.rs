@@ -2753,6 +2753,8 @@ fn a_file_two_branches_include_is_followed_from_the_shallower_one() {
     ]);
     let limits = Limits { include_depth: 3, ..Limits::default() };
     let r = check("main.jsx", b"#include 'a.jsxinc'\n#include 'b.jsxinc'\n", Some(&mut m), &limits);
+    // One row per #include line: main's two, a's, b's, c's and shared's.
+    assert_eq!(r.includes.len(), 6, "{:?}", includes(&r));
     assert!(r.includes.iter().all(|i| i.status == IncludeStatus::Checked), "{:?}", includes(&r));
     assert_eq!(r.outside.iter().map(|o| o.id).collect::<Vec<_>>(), ["network"]);
 }
