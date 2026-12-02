@@ -786,3 +786,27 @@ fn built_in_library_swatches_are_listed_in_the_ui_language() {
     assert!(app.session.doc().unwrap().doc.swatch("Clay 1").is_some(), "added under its own name");
     crate::i18n::set_current(crate::i18n::Lang::EN);
 }
+
+/// A library panel builds its browser rows once for the library it shows, not on every frame, and builds them again
+/// when the UI language changes the names it lists.
+#[test]
+fn library_panel_builds_its_rows_once_per_library_and_language() {
+    let mut app = app();
+    let ctx = context();
+    app.run("window.swatchLibrary", json!({"library": "earth-tones"})).unwrap();
+    let panel = shown(&app);
+    app.run("ui.libraryPanel", json!({"panel": panel, "view": "smallList"})).unwrap();
+    let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &panel);
+    let before = row_builds();
+    for _ in 0..4 {
+        draw_frame(&mut app, &ctx, &draw, vec![]);
+    }
+    assert_eq!(row_builds() - before, 1, "four frames of an unchanged library build its rows once");
+    crate::i18n::set_current(crate::i18n::Lang::from_code("fr").expect("fr registered"));
+    draw_frame(&mut app, &ctx, &draw, vec![]);
+    let out = draw_frame(&mut app, &ctx, &draw, vec![]);
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert_eq!(row_builds() - before, 2, "a new UI language builds the rows again, once");
+    let painted = crate::tests_labels::shapes_text(&out);
+    assert!(painted.lines().any(|l| l == "Argile 1"), "the rebuilt rows are in the new language: {painted}");
+}

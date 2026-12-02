@@ -1638,6 +1638,31 @@ fn alt_art_drop_on_a_symbol_redefines_that_symbol_in_one_step() {
     }
 }
 
+/// Art released with Alt and Shift held on a symbol's tile or row, in each view, redefines that
+/// symbol and stays ordinary art in its place, as Redefine Symbol with Shift leaves it, in one
+/// undo step.
+#[test]
+fn alt_shift_art_drop_on_a_symbol_redefines_it_and_keeps_the_art() {
+    for view in ["thumbnail", "smallList", "largeList"] {
+        let (app, shape, placed) = alt_drop_doc(view);
+        let leaf = symbol_art(&app, "Leaf");
+        let undo = undo_len(&app);
+        let mut p = harness(app, art_and_symbols);
+        p.drag("Art", "Leaf", Modifiers::ALT | Modifiers::SHIFT);
+        let mut app = p.app();
+        assert_eq!(symbols(&mut app), ["Leaf", "Dot"], "{view}: no symbol added");
+        assert_eq!(undo_len(&app), undo + 1, "{view}: one undo step");
+        let doc = app.session.active().unwrap().doc.clone();
+        let ratio = doc.node(placed).and_then(|n| n.geometric_bounds()).map(|b| b.width() / b.height());
+        assert!(ratio.is_some_and(|r| (r - 2.0).abs() < 1e-6), "{view}: Leaf is the dropped art: {ratio:?}");
+        assert!(doc.node(shape).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })), "{view}: the art keeps its id as a path");
+        assert_eq!(art(&app, "Leaf"), (1, 1), "{view}: the art stays ordinary art, not a Leaf instance");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(Arc::ptr_eq(&leaf, &symbol_art(&app, "Leaf")), "{view}: undo restores Leaf");
+        assert_eq!(art(&app, "Leaf"), (1, 1), "{view}: undo leaves the art");
+    }
+}
+
 /// An Alt drop that cannot redefine the symbol under the pointer changes nothing, makes no new
 /// symbol and adds no undo step: art holding an instance of the symbol, which the redefine
 /// refuses, a layer, and art released outside the list.

@@ -37,8 +37,27 @@
 //!   string literals, `echo` or `printf` output that is not written to `$GITHUB_ENV`, and variable
 //!   reads do not;
 //! * `sleep`: `thread::sleep` in test code, or a bare `sleep(…)` in a file that imports it;
-//! * `reads-source`: test code that reads Rust source (`include_str!` of a `.rs` file, or a walk
-//!   that keeps files ending in `.rs`), outside the source audits in [`SOURCE_AUDITS`].
+//! * `reads-source`: test code that reads Rust source (`include_str!` of a `.rs` file,
+//!   `read_to_string` of a path with a `.rs` literal, or a walk that keeps files ending in `.rs`),
+//!   outside the source audits in [`SOURCE_AUDITS`];
+//! * `census`: a test that loops over a whole table (a `SCREAMING_CASE` constant, `Type::ALL`,
+//!   `Type::iter()`, or a call named `all`, `catalog`, `registry`, `presets`, `swatches`,
+//!   `entries`, `variants`, `commands`, `builtins` or `palette`, or ending or starting with one of
+//!   those after `_`) where every assertion in the loop only checks presence (`is_some`, `is_ok`,
+//!   `is_empty`, `contains`, `starts_with`, `is_finite`, `len() > 0`) or compares with a lookup or
+//!   parse of the entry, or asserts `.all(…)` of such a predicate over a whole table;
+//! * `mirror`: `assert_eq!(f(a), f(b) <op> …)`, where the expected side derives its value from a
+//!   second call of the same function (same path) with arithmetic, so a fault in `f` moves both
+//!   sides; builders and conversions (`new`, `from`, `to_string` …) are left out;
+//! * `constant-echo`: every assertion of the test compares only constants, literals and enum
+//!   variants;
+//! * `fixture-only`: every assertion reads only constants, literals and immutable locals of the
+//!   test bound (in scope) to such values, so nothing the code under test returned is checked;
+//! * `never-run`: a test that the `cfg` attributes on it, on the items around it or on the `mod`
+//!   declarations above its file leave out of every target CI runs tests on (Linux and FreeBSD on
+//!   x86_64, and Windows for the app and the UI crate's print tests);
+//! * `exact-pixel`: in a file that uses egui, an assertion that a screen rect (an identifier `rect`,
+//!   `rect_…` or `…_rect`, whole or through a corner, edge or size) equals numbers written out.
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -52,8 +71,9 @@
 //! rules about a whole test it can be on any line from the line above the test attribute to the
 //! `fn` line. An allow without a reason exempts nothing.
 //!
-//! `cargo xtask test-lint` fails on hits of `self-compare`, `ignore-without-reason` and `sleep` in
-//! the lines and tests changed since a base, and lists the other rules' hits there without failing. The base is `--base <rev>` or `TEST_LINT_BASE`; in GitHub Actions the first parent of `HEAD` (a pull request's
+//! `cargo xtask test-lint` fails on hits of `self-compare`, `ignore-without-reason`, `sleep`,
+//! `reads-source` and `never-run` in the lines and tests changed since a base, and lists the other
+//! rules' hits there without failing. The base is `--base <rev>` or `TEST_LINT_BASE`; in GitHub Actions the first parent of `HEAD` (a pull request's
 //! merge commit is checked out, and a shallow checkout fetches that parent); elsewhere the merge
 //! base of `HEAD` and `upstream/main` or `origin/main`. Uncommitted and untracked files count as
 //! changed. Hits on unchanged lines are counted but do not fail it. `--all` lists every hit in the
@@ -120,10 +140,16 @@ pub enum Rule {
     EnvGateUnset,
     Sleep,
     ReadsSource,
+    Census,
+    Mirror,
+    ConstantEcho,
+    FixtureOnly,
+    NeverRun,
+    ExactPixel,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 10] = [
+    pub const ALL: [Rule; 16] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -134,6 +160,12 @@ impl Rule {
         Rule::EnvGateUnset,
         Rule::Sleep,
         Rule::ReadsSource,
+        Rule::Census,
+        Rule::Mirror,
+        Rule::ConstantEcho,
+        Rule::FixtureOnly,
+        Rule::NeverRun,
+        Rule::ExactPixel,
     ];
 
     pub fn id(self) -> &'static str {
@@ -148,6 +180,12 @@ impl Rule {
             Rule::EnvGateUnset => "env-gate-unset",
             Rule::Sleep => "sleep",
             Rule::ReadsSource => "reads-source",
+            Rule::Census => "census",
+            Rule::Mirror => "mirror",
+            Rule::ConstantEcho => "constant-echo",
+            Rule::FixtureOnly => "fixture-only",
+            Rule::NeverRun => "never-run",
+            Rule::ExactPixel => "exact-pixel",
         }
     }
 
@@ -163,12 +201,20 @@ impl Rule {
             Rule::EnvGateUnset => "set the variable in a CI leg, or make the test run without it",
             Rule::Sleep => "wait on a handshake (channel, barrier) or a controllable clock",
             Rule::ReadsSource => "test the behavior, or add the file to SOURCE_AUDITS in xtask/src/test_lint.rs if it audits the source tree",
+            Rule::Census => "test one or a few representative entries and the edge cases (or generate inputs), not every entry of the table",
+            Rule::Mirror => "compare with an expected value written out, not with a second call of the same function",
+            Rule::ConstantEcho => "assert what the code under test returns, not a constant or literal the test or crate states",
+            Rule::FixtureOnly => "assert on what the code under test returns or changes, not on the input the test built",
+            Rule::NeverRun => "make the test build on a target CI runs (Linux, FreeBSD), or run it in a CI leg for its target",
+            Rule::ExactPixel => {
+                "assert relationships (inside its container, not overlapping, order, gap at least a spacing token), not a rect equal to numbers"
+            }
         }
     }
 
     /// Whether a hit on a changed line fails the command. The other rules only report.
     pub fn fails(self) -> bool {
-        matches!(self, Rule::SelfCompare | Rule::IgnoreWithoutReason | Rule::Sleep)
+        matches!(self, Rule::SelfCompare | Rule::IgnoreWithoutReason | Rule::Sleep | Rule::ReadsSource | Rule::NeverRun)
     }
 
     fn from_id(id: &str) -> Option<Rule> {
@@ -189,11 +235,14 @@ pub struct Hit {
     /// The first and last line of what the hit covers: the test, from its attribute to its closing
     /// brace, for a rule about a whole test or `all-unguarded`, through the second operand for
     /// `self-compare`, through the variable's name for `env-gate-unset`, through the attribute's
-    /// `]` for `ignore-without-reason`, else `line`. This span
+    /// `]` for `ignore-without-reason`, through the call's `)` for `reads-source`, else `line`. This span
     /// controls changed-line detection; `all-unguarded` and `self-compare` exemptions still apply
     /// only near `line`.
     pub first: usize,
     pub last: usize,
+    /// Other lines whose change counts as a change to the hit, by file: the `cfg` attributes that
+    /// turn a `never-run` test off, on its module or on a `mod` declaration in another file.
+    pub also: Vec<(String, usize, usize)>,
 }
 
 impl Hit {
@@ -203,10 +252,31 @@ impl Hit {
     }
 }
 
-/// What the rules need beyond the file: asserting helper names by crate and the variables CI sets.
+/// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, and
+/// the `cfg` predicates each file's module inherits from the `mod` declarations above it.
+#[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
     pub ci_env: HashSet<String>,
+    pub module_cfgs: HashMap<String, Vec<String>>,
+    /// Where the attributes of [`Ctx::module_cfgs`] are.
+    pub module_sites: HashMap<String, Vec<CfgSite>>,
+}
+
+/// [`Ctx::module_cfgs`] and [`Ctx::module_sites`] for `paths`.
+fn module_ctx(paths: &[String], read: &dyn Fn(&str) -> Option<String>) -> (HashMap<String, Vec<String>>, HashMap<String, Vec<CfgSite>>) {
+    let (mut cfgs, mut sites) = (HashMap::new(), HashMap::new());
+    for (path, (preds, at)) in module_walk(paths, read) {
+        cfgs.insert(path.clone(), preds);
+        sites.insert(path, at);
+    }
+    (cfgs, sites)
+}
+
+/// A source file read from the work tree, or `None` when it is missing or larger than [`MAX_FILE`].
+fn read_small(root: &Path, path: &str) -> Option<String> {
+    let full = root.join(path);
+    (std::fs::metadata(&full).ok()?.len() <= MAX_FILE).then(|| std::fs::read_to_string(full).ok()).flatten()
 }
 
 pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
@@ -216,7 +286,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let files: Vec<String> = repo.into_iter().filter(|p| is_scanned(p)).collect();
     if opts.all {
         let sources = read_all(root, &files)?;
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env };
+        let (module_cfgs, module_sites) = module_ctx(&files, &|p| read_small(root, p));
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, module_sites };
         let hits: Vec<Hit> = sources.iter().flat_map(|(p, s)| lint_file(p, s, &ctx)).collect();
         print!("{}", report(&hits, sources.len()));
         return Ok(());
@@ -226,17 +297,30 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let changed: BTreeMap<String, Option<BTreeSet<usize>>> = changed.into_iter().filter(|(p, _)| is_scanned(p)).collect();
     let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain([TESTKIT.to_owned()]).collect();
     let helper_files: Vec<String> = files.iter().filter(|p| crates.contains(&crate_of(p))).cloned().collect();
-    let ctx = Ctx { helpers: asserting_helpers(&read_all(root, &helper_files)?), ci_env };
     let present: Vec<String> = changed.keys().filter(|p| root.join(p).is_file()).cloned().collect();
+    // Every file whose module a changed `mod` declaration governs is linted too, so a `cfg` added to
+    // `mod child;` counts against the tests in `child.rs`.
+    let cache: std::cell::RefCell<HashMap<String, Option<String>>> = Default::default();
+    let read = |p: &str| cache.borrow_mut().entry(p.to_owned()).or_insert_with(|| read_small(root, p)).clone();
+    let (module_cfgs, module_sites) = module_ctx(&files, &read);
+    let governed: Vec<String> = module_sites
+        .iter()
+        .filter(|(p, sites)| !changed.contains_key(*p) && sites.iter().any(|(decl, _, _, _)| changed.contains_key(decl)))
+        .map(|(p, _)| p.clone())
+        .collect();
+    let ctx = Ctx { helpers: asserting_helpers(&read_all(root, &helper_files)?), ci_env, module_cfgs, module_sites };
     let (mut counted, mut older) = (vec![], 0usize);
     for (path, src) in read_all(root, &present)? {
         for hit in lint_file(&path, &src, &ctx) {
-            if touches(&hit, changed.get(&path).and_then(Option::as_ref)) {
+            if touches_in(&hit, &changed) {
                 counted.push(hit);
             } else {
                 older += 1;
             }
         }
+    }
+    for (path, src) in read_all(root, &governed)? {
+        counted.extend(lint_file(&path, &src, &ctx).into_iter().filter(|h| h.rule == Rule::NeverRun && touches_in(h, &changed)));
     }
     finish(&counted, older, present.len(), &base)
 }
@@ -487,7 +571,14 @@ fn hunk_range(hunk: &str) -> Option<(usize, usize)> {
 
 /// Whether `hit` covers a changed line (`None`: the whole file is new).
 fn touches(hit: &Hit, changed: Option<&BTreeSet<usize>>) -> bool {
-    changed.is_none_or(|lines| lines.range(hit.first..=hit.last).next().is_some())
+    let within = |lines: &BTreeSet<usize>, a: usize, b: usize| lines.range(a..=b).next().is_some();
+    changed.is_none_or(|lines| within(lines, hit.first, hit.last) || hit.also.iter().any(|(p, a, b)| *p == hit.path && within(lines, *a, *b)))
+}
+
+/// [`touches`] across files: the hit's own lines, or its [`Hit::also`] lines in any changed file.
+fn touches_in(hit: &Hit, changed: &BTreeMap<String, Option<BTreeSet<usize>>>) -> bool {
+    let in_file = |p: &str, a: usize, b: usize| changed.get(p).is_some_and(|c| c.as_ref().is_none_or(|l| l.range(a..=b).next().is_some()));
+    changed.get(&hit.path).is_some_and(|c| touches(hit, c.as_ref())) || hit.also.iter().any(|(p, a, b)| in_file(p, *a, *b))
 }
 
 // ---- What CI sets ----
@@ -955,10 +1046,7 @@ fn is_helper_call(name: &str, method: bool, helpers: &HashSet<String>) -> bool {
 /// `expect_err`.
 fn checks_itself(m: &[u8], from: usize, to: usize) -> bool {
     let body = &m[from..to];
-    contains(body, b"panic!")
-        || contains(body, b".unwrap_err()")
-        || contains(body, b".expect_err(")
-        || macro_calls(m, from, to).iter().any(|c| is_assert_macro(&c.name))
+    contains(body, b"panic!") || rejects(body) || macro_calls(m, from, to).iter().any(|c| is_assert_macro(&c.name))
 }
 
 /// `tests.rs`, `tests_*.rs`, `*_tests.rs`, files in a `tests` or `benches` folder, and
@@ -1126,7 +1214,7 @@ struct File<'a> {
 impl File<'_> {
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
         let line = self.lines.of(at);
-        Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line }
+        Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line, also: vec![] }
     }
 
     fn test_at(&self, pos: usize) -> &str {
@@ -1230,7 +1318,10 @@ fn test_hits(file: &File, t: &TestFn, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(self_compare(&v));
     hits.extend(early_returns(&v));
     hits.extend(env_gates(&v, ctx));
-    hits.extend([only_weak(&v), exit_status_only(&v), no_assertion(&v)].into_iter().flatten());
+    hits.extend(census(&v, helpers));
+    hits.extend(mirrors(&v));
+    hits.extend(exact_pixels(&v));
+    hits.extend([only_weak(&v), exit_status_only(&v), no_assertion(&v), echoes(&v), never_run(&v, ctx)].into_iter().flatten());
     hits
 }
 
@@ -1318,6 +1409,333 @@ fn all_unguarded(v: &View) -> Vec<Hit> {
             h
         })
         .collect()
+}
+
+/// A loop over a whole table (`for x in TABLE`, `for c in Color::ALL`, `assert!(presets().iter().all(…))`)
+/// whose assertions only check presence, non-emptiness or a round trip.
+fn census(v: &View, helpers: &HashSet<String>) -> Vec<Hit> {
+    let m = &v.file.exec;
+    // Failure messages run only after an assertion has failed, so a check there does not count.
+    let unmessaged = v.body_without_messages();
+    let helpers_in = |from: usize, to: usize| -> Vec<String> {
+        calls(&unmessaged, from - v.t.open, to - v.t.open)
+            .into_iter()
+            .filter(|(n, method)| !(n.ends_with('!') && is_assert_macro(n)) && is_helper_call(n, *method, helpers))
+            .map(|(n, _)| n)
+            .collect()
+    };
+    let weak_in = |from: usize, to: usize, var: &str| {
+        let inside: Vec<&MacroCall> = v.asserts.iter().filter(|a| a.at > from && a.at < to).collect();
+        let body = &unmessaged[from - v.t.open..to - v.t.open];
+        helpers_in(from, to).is_empty()
+            && !rejects(body)
+            && !inside.is_empty()
+            && inside.iter().all(|a| weak_census_check(&a.name, &a.args.iter().map(|&(f, t)| norm(&m[f..t])).collect::<Vec<_>>(), var))
+    };
+    for at in words(m, b"for", v.t.open, v.t.close) {
+        let Some(&kw) = words(m, b"in", at, v.t.close).first() else { continue };
+        let Some(open) = loop_open(m, kw + 2, v.t.close) else { continue };
+        let Some(close) = matching(m, open) else { continue };
+        let pattern = String::from_utf8_lossy(&m[at + 3..kw]);
+        let var = pattern.split_whitespace().last().unwrap_or("").trim_start_matches('&');
+        // A `break` in the body can end the loop before it reaches every entry.
+        // An asserting helper in the loop source runs for every entry, like one in the body.
+        if whole_table(&norm(&m[kw + 2..open]))
+            && helpers_in(kw + 2, open).is_empty()
+            && words(m, b"break", open, close).is_empty()
+            && weak_in(open, close, var)
+        {
+            return vec![v.whole(Rule::Census, "loops over every entry of a table and checks only presence or a round trip".into())];
+        }
+    }
+    for a in v.asserts.iter().filter(|a| PLAIN_ASSERTS.contains(&a.name.as_str())) {
+        let called = a.args.first().map(|&(f, t)| helpers_in(f, t)).unwrap_or_default();
+        if census_condition(&v.first_arg(a), 0, &called) == (true, true) {
+            return vec![v.whole(Rule::Census, "checks .all(…) over every entry of a table for presence only".into())];
+        }
+    }
+    vec![]
+}
+
+/// For a (whitespace-free) assertion condition: whether it holds on presence checks alone, and
+/// whether one of those is a [`weak_table_all`]. Operands joined by `&&` all have to be weak, while
+/// one weak side of an `||` is enough, since the assertion passes on that side alone. Conditions
+/// nested deeper than 64 operators are not judged. An operand that calls one of `helpers` (asserting
+/// helpers called in the condition) is not a presence check, and a weak right side of an `||` does
+/// not count when the left side calls one, since the left side always runs.
+fn census_condition(cond: &str, depth: usize, helpers: &[String]) -> (bool, bool) {
+    let or = top_level_at(cond, "||").first().copied();
+    if depth > 64 || !cond.contains(".all(") {
+        (false, false)
+    } else if cond.starts_with('(') && matching(cond.as_bytes(), 0) == Some(cond.len() - 1) {
+        census_condition(&cond[1..cond.len() - 1], depth + 1, helpers)
+    } else if let Some(at) = or.or_else(|| top_level_at(cond, "&&").first().copied()) {
+        let side = |s: &str| {
+            if s.contains(".all(") {
+                census_condition(s, depth + 1, helpers)
+            } else {
+                (weak_predicate(s) && !calls_any(s, helpers) && !rejects(s.as_bytes()), false)
+            }
+        };
+        let (l, r) = (side(&cond[..at]), side(&cond[at + 2..]));
+        let r = if or.is_some() && (calls_any(&cond[..at], helpers) || rejects(&cond.as_bytes()[..at])) { (false, false) } else { r };
+        if or.is_none() {
+            (l.0 && r.0, l.1 || r.1)
+        } else if l == (true, true) || r == (true, true) {
+            (true, true)
+        } else {
+            (l.0 || r.0, false)
+        }
+    } else {
+        let table = weak_table_all(cond, helpers);
+        (table || weak_predicate(cond) && !calls_any(cond, helpers), table)
+    }
+}
+
+/// Whether `s` calls a function or method named in `names`, with or without a turbofish.
+fn calls_any(s: &str, names: &[String]) -> bool {
+    names.iter().any(|n| {
+        [format!("{n}("), format!("{n}::<")]
+            .iter()
+            .any(|call| s.match_indices(call.as_str()).any(|(at, _)| at == 0 || !is_ident(s.as_bytes()[at - 1])))
+    })
+}
+
+/// Whether a (whitespace-free) `.all(…)` predicate checks only presence. A predicate that calls one
+/// of `helpers` is weak only when a presence check can pass without the helper running: a weak left
+/// side of an `||`, a weak right side after a left side that calls no helper, or weak operands on
+/// both sides of an `&&`.
+fn presence_only(pred: &str, helpers: &[String], depth: usize) -> bool {
+    let body = pred.strip_prefix('|').and_then(|r| r.split_once('|')).map_or(pred, |(_, body)| body);
+    let (or, and) = (top_level_at(body, "||").first().copied(), top_level_at(body, "&&").first().copied());
+    if !calls_any(pred, helpers) {
+        weak_predicate(pred)
+    } else if depth > 64 {
+        false
+    } else if body.starts_with('(') && matching(body.as_bytes(), 0) == Some(body.len() - 1) {
+        presence_only(&body[1..body.len() - 1], helpers, depth + 1)
+    } else if let Some(at) = or {
+        let left = &body[..at];
+        presence_only(left, helpers, depth + 1) || !calls_any(left, helpers) && presence_only(&body[at + 2..], helpers, depth + 1)
+    } else if let Some(at) = and {
+        presence_only(&body[..at], helpers, depth + 1) && presence_only(&body[at + 2..], helpers, depth + 1)
+    } else {
+        false
+    }
+}
+
+/// Whether a (whitespace-free) operand is exactly `TABLE.iter().all(…)` with a presence-only predicate.
+fn weak_table_all(op: &str, helpers: &[String]) -> bool {
+    let Some(&i) = top_level_at(op, ".all(").last() else { return false };
+    let receiver = op[..i].trim_end_matches(".iter()").trim_end_matches(".into_iter()");
+    let rest = &op[i + ".all(".len()..];
+    let end = arg_end(rest);
+    // A rejection call checks something only on the branches that run it, like an asserting helper.
+    let checks: Vec<String> = helpers.iter().cloned().chain(["unwrap_err".into(), "expect_err".into()]).collect();
+    rest[end..] == *")" && whole_table(receiver) && !calls_any(&op[..i], helpers) && presence_only(&rest[..end], &checks, 0)
+}
+
+/// Whether `body` calls `.unwrap_err()` or `.expect_err(`, with any whitespace inside the call.
+fn rejects(body: &[u8]) -> bool {
+    let tight: Vec<u8> = body.iter().copied().filter(|c| !c.is_ascii_whitespace()).collect();
+    contains(&tight, b".unwrap_err()") || contains(&tight, b".expect_err(")
+}
+
+/// The `{` that opens a `for` loop's body: the first one outside brackets after `from`.
+fn loop_open(m: &[u8], from: usize, to: usize) -> Option<usize> {
+    let mut i = from;
+    while i < to {
+        match m[i] {
+            b'{' => return Some(i),
+            b'(' | b'[' => i = matching(m, i)? + 1,
+            b';' => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Calls whose name says they return a whole table.
+const TABLE_CALLS: &[&str] = &["all", "catalog", "registry", "presets", "swatches", "entries", "variants", "commands", "builtins", "palette"];
+
+/// Whether a (whitespace-free) loop source names a whole table: a `SCREAMING_CASE` constant, an
+/// `ALL`, `all()`, `iter()` or `variants()` on a type, or a call named like a catalog.
+fn whole_table(src: &str) -> bool {
+    let src = src.trim_start_matches('&');
+    let head: &str = src.split(['.', '(', '[']).next().unwrap_or("");
+    let restricted = [
+        ".take(",
+        ".skip(",
+        ".filter(",
+        ".filter_map(",
+        ".take_while(",
+        ".skip_while(",
+        ".map_while(",
+        ".step_by(",
+        ".nth(",
+        ".first(",
+        ".last(",
+        ".rev().take(",
+        "[",
+    ];
+    let chain = &src[head.len()..];
+    // A `zip` stops at its shorter side and a `flat_map` yields what its closure's iterator yields,
+    // so a restricted iterator inside either bounds the loop too, as does a range zipped in.
+    let bounded_inside = [".zip(", ".flat_map("].iter().any(|adapter| {
+        top_level_at(chain, adapter).into_iter().any(|at| {
+            let open = at + adapter.len() - 1;
+            matching(chain.as_bytes(), open).is_none_or(|close| {
+                let inner = &chain[open + 1..close];
+                let range = unparenthesized(inner.trim_end_matches(','));
+                restricted.iter().any(|r| inner.contains(r))
+                    || *adapter == ".zip(" && top_level_at(range, "..").first().is_some_and(|&at| !range[at + 2..].trim_start_matches('=').is_empty())
+            })
+        })
+    });
+    if bounded_inside || restricted.iter().any(|r| top_level_contains(chain, r)) {
+        return false;
+    }
+    let last = head.rsplit("::").next().unwrap_or("");
+    let screaming = last.len() > 1
+        && last.bytes().any(|c| c.is_ascii_uppercase())
+        && last.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_');
+    let segments: Vec<&str> = head.split("::").collect();
+    let on_type = segments.len() > 1 && segments[segments.len() - 2].starts_with(|c: char| c.is_ascii_uppercase());
+    let type_table = on_type && matches!(last, "ALL" | "all" | "iter" | "variants" | "VARIANTS" | "value_variants");
+    let named = src[head.len()..].starts_with("()")
+        && TABLE_CALLS.iter().any(|n| last == *n || last.ends_with(&format!("_{n}")) || last.starts_with(&format!("{n}_")));
+    screaming || type_table || named
+}
+
+/// Whether `pat` starts at a position of `s` outside every bracket, so an adapter inside a closure
+/// does not count as one on the outer iterator chain.
+fn top_level_contains(s: &str, pat: &str) -> bool {
+    !top_level_at(s, pat).is_empty()
+}
+
+/// The byte offsets where `pat` starts in `s` outside every bracket.
+fn top_level_at(s: &str, pat: &str) -> Vec<usize> {
+    let (s, pat) = (s.as_bytes(), pat.as_bytes());
+    let mut depth = 0i32;
+    let mut found = vec![];
+    for (i, c) in s.iter().enumerate() {
+        if depth == 0 && s[i..].starts_with(pat) {
+            found.push(i);
+        }
+        depth += match c {
+            b'(' | b'[' | b'{' => 1,
+            b')' | b']' | b'}' => -1,
+            _ => 0,
+        };
+    }
+    found
+}
+
+/// Predicates and comparisons that every entry passes by construction.
+const PRESENCE: &[&str] = &[".is_some()", ".is_ok()", ".is_empty()", ".contains(", ".contains_key(", ".len()>0", ".starts_with(", ".is_finite()"];
+
+/// Calls on one side of an equality that turn an entry back into itself.
+const ROUND_TRIP: &[&str] = &["parse", "from_str", "from_id", "from_name", "from_key", "by_id", "by_name", "lookup", "find"];
+
+/// Whether every operand of a (whitespace-free) condition or closure is a presence check alone.
+fn weak_predicate(pred: &str) -> bool {
+    weak_predicate_within(pred, 0)
+}
+
+/// [`weak_predicate`] for at most 64 levels of nesting; deeper conditions are not judged, as in
+/// [`census_condition`].
+fn weak_predicate_within(pred: &str, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let pred = pred.strip_prefix('|').and_then(|r| r.split_once('|')).map_or(pred, |(_, body)| body);
+    if pred.starts_with('(') && matching(pred.as_bytes(), 0) == Some(pred.len() - 1) {
+        return weak_predicate_within(&pred[1..pred.len() - 1], depth + 1);
+    }
+    if let Some(at) = boolean_split(pred) {
+        return weak_predicate_within(&pred[..at], depth + 1) && weak_predicate_within(&pred[at + 2..], depth + 1);
+    }
+    let negated = (pred.len() - pred.trim_start_matches('!').len()) % 2 == 1;
+    let pred = pred.trim_start_matches('!');
+    // A negated check is a presence check only for `!….is_empty()`; `!….is_ok()` checks a rejection.
+    if negated && !pred.ends_with(".is_empty()") {
+        return false;
+    }
+    if let Some(list) = pred.strip_suffix(".len()>0") {
+        return !list.contains(['=', '<', '>']);
+    }
+    let compares = pred.contains("==") || pred.contains("!=") || pred.contains(['<', '>']) && !pred.contains("::<");
+    !compares
+        && PRESENCE.iter().any(|p| match p.strip_suffix('(') {
+            Some(call) => pred.rfind(p).is_some_and(|at| matching(pred.as_bytes(), at + call.len()) == Some(pred.len() - 1)),
+            None => pred.ends_with(p),
+        })
+}
+
+/// Whether an assertion in a loop over entries bound to `var` checks only presence, or compares
+/// a lookup or parse with the entry itself.
+fn weak_census_check(name: &str, args: &[String], var: &str) -> bool {
+    match guard_arg_count(name) {
+        1 => args.first().is_some_and(|a| weak_predicate(a)),
+        2 if name.ends_with("_ne") => false,
+        2 => match args {
+            [a, b, ..] => (round_trip_call(a) && is_entry(b, var)) || (round_trip_call(b) && is_entry(a, var)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether a (whitespace-free) operand is the result of one of [`ROUND_TRIP`], called by its whole
+/// name and followed only by unwrapping (`.unwrap()`, `.ok()`, `.expect(…)`, `?` and the like), so
+/// the operand is the parsed or looked-up entry itself and not a value derived from it.
+fn round_trip_call(op: &str) -> bool {
+    let mut op = op.trim_start_matches(['&', '*']);
+    loop {
+        let wraps = |w: &&str| op.starts_with(*w) && matching(op.as_bytes(), w.len() - 1) == Some(op.len() - 1);
+        let inner = ["Some(", "Ok(", "("].iter().find(|w| wraps(w)).map(|w| &op[w.len()..op.len() - 1]);
+        match inner {
+            Some(inner) => op = inner.trim_start_matches(['&', '*']),
+            None => break,
+        }
+    }
+    ROUND_TRIP.iter().any(|r| {
+        op.match_indices(&format!("{r}(")).any(|(at, _)| {
+            let open = at + r.len();
+            !op.as_bytes()[..at].last().copied().is_some_and(is_ident)
+                // Only a path or receiver before the call: `offset + lookup(n)` is a derived value.
+                && !op[..at].contains(['+', '-', '*', '/', '%', '^', '|', '=', '!', ',', '&'])
+                && matching(op.as_bytes(), open).is_some_and(|close| only_unwraps(&op[close + 1..]))
+        })
+    })
+}
+
+/// Whether a (whitespace-free) call suffix only unwraps or copies the call's result.
+fn only_unwraps(mut rest: &str) -> bool {
+    const UNWRAPS: &[&str] = &[".unwrap()", ".ok()", ".copied()", ".cloned()", ".clone()", ".as_ref()", ".as_deref()", "?"];
+    loop {
+        let next = match UNWRAPS.iter().find_map(|s| rest.strip_prefix(s)) {
+            Some(r) => Some(r),
+            None if rest.starts_with(".expect(") => matching(rest.as_bytes(), ".expect".len()).map(|close| &rest[close + 1..]),
+            None => None,
+        };
+        match next {
+            _ if rest.is_empty() => break true,
+            Some(r) => rest = r,
+            None => break false,
+        }
+    }
+}
+
+/// Whether an operand is the loop entry itself: `x`, `*x`, `&x`, `Some(x)`, `Ok(x)` or `x.clone()`.
+fn is_entry(op: &str, var: &str) -> bool {
+    let mut op = op.trim_start_matches(['&', '*']);
+    for wrap in ["Some(", "Ok("] {
+        if let Some(inner) = op.strip_prefix(wrap).and_then(|r| r.strip_suffix(')')) {
+            op = inner.trim_start_matches(['&', '*']);
+        }
+    }
+    !var.is_empty() && op.trim_end_matches(".clone()") == var
 }
 
 /// The number of condition or compared operands in a standard assertion macro.
@@ -2220,7 +2638,7 @@ fn only_weak(v: &View) -> Option<Hit> {
     let all_weak = v.asserts.iter().all(|a| PLAIN_ASSERTS.contains(&a.name.as_str()) && is_weak(&v.first_arg(a)));
     // Failure messages run only after an assertion has failed, so a check there does not count.
     let body = v.body_without_messages();
-    let other = contains(&body, b"panic!") || contains(&body, b".unwrap_err()") || contains(&body, b".expect_err(");
+    let other = contains(&body, b"panic!") || rejects(&body);
     if v.asserts.is_empty() || !all_weak || other || v.delegates || v.should_panic {
         return None;
     }
@@ -2560,27 +2978,742 @@ fn sleep_hits(file: &File) -> Vec<Hit> {
         .collect()
 }
 
+/// The contents of the last string literal in `s`, without its quotes.
+fn last_literal(s: &str) -> Option<&str> {
+    let close = s.rfind('"')?;
+    let open = s[..close].rfind('"')?;
+    Some(&s[open + 1..close])
+}
+
+/// The literal that ends the path built by `arg`: the format string of a `format!(…)` call that ends the path, since
+/// its arguments fill placeholders inside it, otherwise the last string literal. A literal after the `format!(…)`
+/// call (`PathBuf::from(format!(…)).join("lib.rs")`) ends the path instead.
+fn path_literal(arg: &str) -> Option<&str> {
+    let Some(at) = arg.find("format!(") else { return last_literal(arg) };
+    let rest = &arg[at + "format!(".len()..];
+    let b = rest.as_bytes();
+    let (mut depth, mut i, mut end) = (0usize, 0, None);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'(' => depth += 1,
+            b')' if depth == 0 => {
+                end = Some(i);
+                break;
+            }
+            b')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    let call = &rest[..end.unwrap_or(rest.len())];
+    if let Some(tail) = end.map(|e| &rest[e + 1..]).filter(|t| t.contains('"')) {
+        return path_literal(tail);
+    }
+    let open = call.find('"')?;
+    let close = call[open + 1..].find('"')? + open + 1;
+    Some(&call[open + 1..close])
+}
+
 fn reads_source_hits(file: &File) -> Vec<Hit> {
     if SOURCE_AUDITS.contains(&file.path) {
         return vec![];
     }
     let m = &file.m;
     let mut out = vec![];
-    for (word, note) in [(&b"include_str"[..], "includes a .rs file as text"), (&b"ends_with"[..], "keeps files ending in .rs")] {
+    let words_and_notes = [
+        (&b"include_str"[..], "includes a .rs file as text"),
+        (&b"ends_with"[..], "keeps files ending in .rs"),
+        (&b"read_to_string"[..], "reads a .rs file as text"),
+    ];
+    for (word, note) in words_and_notes {
         for at in words(m, word, 0, m.len()).into_iter().filter(|&at| in_regions(&file.regions, at)) {
             let open = skip_ws(m, at + word.len() + usize::from(m.get(at + word.len()) == Some(&b'!')));
             let Some(close) = (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten() else { continue };
-            let arg = norm(&file.src[open + 1..close]);
+            // Comments dropped, so `/* "src/lib.rs" */` beside a JSON path is not a hit.
+            let arg = file.src_norm((open + 1, close));
             // An ordinary or raw string literal: `".rs"`, `r".rs"`, `r#"…/lib.rs"#`.
             let raw = arg.strip_prefix('r').map(|a| a.trim_matches('#')).filter(|a| a.starts_with('"'));
             let literal = raw.unwrap_or(&arg);
-            let rs = if word == b"ends_with" { literal == "\".rs\"" } else { arg.trim_end_matches('#').ends_with(".rs\"") };
+            let rs = match word {
+                b"ends_with" => literal == "\".rs\"",
+                // The last path literal in the argument: `root.join("src/lib.rs")`, `concat!(…, "/x.rs")`, but not
+                // `root.join("fixtures.rs").join("input.json")` or `format!("{}/input.json", "fixtures.rs")`.
+                b"read_to_string" => path_literal(&arg).is_some_and(|l| l.ends_with(".rs")),
+                _ => arg.trim_end_matches('#').ends_with(".rs\""),
+            };
             if rs {
-                out.push(file.hit(at, Rule::ReadsSource, file.test_at(at), note.into()));
+                // Through the call's `)`, so a change to a path on a later line is a change to the hit.
+                let mut hit = file.hit(at, Rule::ReadsSource, file.test_at(at), note.into());
+                hit.last = file.lines.of(close);
+                out.push(hit);
             }
         }
     }
     out
+}
+
+// ---- Mirrors, echoes, never-run tests and exact pixels ----
+
+/// Names a `mirror` comparison may call on both sides: builders, conversions and accessors.
+const MIRROR_NEUTRAL: &[&str] = &[
+    "new",
+    "from",
+    "into",
+    "default",
+    "clone",
+    "to_string",
+    "to_owned",
+    "to_vec",
+    "iter",
+    "into_iter",
+    "collect",
+    "unwrap",
+    "expect",
+    "len",
+    "get",
+    "as_str",
+    "as_ref",
+    "as_slice",
+    "format",
+    "vec",
+    "Some",
+    "Ok",
+    "Err",
+    "Box",
+    "String",
+    "Vec",
+    "map",
+    "cloned",
+    "copied",
+];
+
+/// The function a whitespace-free operand starts by calling, with its path: `f` in `f(x).g()`,
+/// `Kind::parse` in `Kind::parse(s)`. A method call on a value (`doc.node(id)`) is not one: two reads of the same
+/// accessor compare two different things.
+fn head_call(op: &str) -> Option<&str> {
+    let b = op.as_bytes();
+    let mut i = 0;
+    loop {
+        let end = i + b.get(i..)?.iter().take_while(|&&c| is_ident(c)).count();
+        if end == i || b[i].is_ascii_digit() {
+            return None;
+        }
+        match b.get(end) {
+            Some(b':') if b.get(end + 1) == Some(&b':') => i = end + 2,
+            Some(b'(') => return Some(&op[..end]),
+            _ => return None,
+        }
+    }
+}
+
+/// `assert_eq!(f(a), f(b))`: both sides start by calling the same function, so a fault in `f` can
+/// move both sides together. Identical sides are `self-compare`'s.
+fn mirrors(v: &View) -> Vec<Hit> {
+    v.asserts
+        .iter()
+        .filter(|a| a.name.ends_with("_eq"))
+        .filter_map(|a| {
+            let (l, r) = (norm(&v.file.m[a.args.first()?.0..a.args.first()?.1]), norm(&v.file.m[a.args.get(1)?.0..a.args.get(1)?.1]));
+            let (l, r) = (l.trim_start_matches('&'), r.trim_start_matches('&'));
+            let name = head_call(l)?;
+            // The expected side derives its value from a second call with arithmetic; two calls
+            // compared as they are check that two inputs agree, which is a real check.
+            let derived = ["+", "-", "*", "/"].iter().any(|op| !top_level_at(r, op).is_empty());
+            let last = name.rsplit("::").next().unwrap_or(name);
+            (l != r && derived && head_call(r) == Some(name) && !MIRROR_NEUTRAL.contains(&last))
+                .then(|| v.hit(a.at, Rule::Mirror, format!("{}! calls `{name}` on both sides", a.name)))
+        })
+        .collect()
+}
+
+/// Methods that only read a value the test built itself.
+const FIXTURE_READS: &[&str] = &["len", "is_empty", "clone", "to_string", "to_owned", "as_str", "as_ref", "as_slice", "to_vec", "into"];
+
+/// Lowercase names that are types or keywords, not locals.
+const PLAIN_NAMES: &[&str] = &[
+    "true", "false", "as", "f32", "f64", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize", "bool", "char",
+    "str",
+];
+
+fn screaming_or_camel(name: &str) -> bool {
+    name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+}
+
+/// Whether a (whitespace-free, masked) operand reads only literals, constants, enum variants and the
+/// test's own locals bound to such values: `Some(true)` when it reads such a local, `Some(false)`
+/// when it reads none, `None` when it calls or reads anything else.
+fn inert(op: &str, local: &dyn Fn(&str) -> Option<bool>) -> Option<bool> {
+    let b = op.as_bytes();
+    let mut reads_local = false;
+    let mut i = 0;
+    while i < b.len() {
+        if !is_ident(b[i]) || b[i].is_ascii_digit() || (i > 0 && is_ident(b[i - 1])) {
+            // Number suffixes (`1.0f32`, `2_u8`) are part of the literal.
+            if b[i].is_ascii_digit() {
+                i += b[i..].iter().take_while(|&&c| is_ident(c)).count();
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let end = i + b[i..].iter().take_while(|&&c| is_ident(c)).count();
+        let name = &op[i..end];
+        let after = &op[end..];
+        let method = op[..i].ends_with('.') && !op[..i].ends_with("..");
+        let path_tail = op[..i].ends_with("::");
+        if method {
+            if after.starts_with('(') && !FIXTURE_READS.contains(&name) {
+                return None;
+            }
+        } else if after.starts_with("::") || PLAIN_NAMES.contains(&name) {
+        } else if after.starts_with('!') && !after.starts_with("!=") {
+            // `format!` can read locals inside its string (`"{got:?}"`), which masking hides.
+            if name != "vec" {
+                return None;
+            }
+        } else if after.starts_with('(') {
+            let builder = ["Some", "Ok", "Err"].contains(&name)
+                || (path_tail && ["Box::new", "String::from", "Vec::new"].iter().any(|p| op[..end].ends_with(p)))
+                || (!path_tail && screaming_or_camel(name));
+            if !builder {
+                return None;
+            }
+        } else if after.starts_with(':') || screaming_or_camel(name) {
+            // A field name in a struct literal, a constant or a variant.
+        } else if path_tail {
+            return None;
+        } else {
+            match local(name) {
+                Some(true) => reads_local = true,
+                _ => return None,
+            }
+        }
+        i = end;
+    }
+    Some(reads_local)
+}
+
+/// The initializer of the last immutable `let <name> = …;` in `body[..before]`: `None` when there is
+/// none, `Some(None)` when the reaching binding is `mut`, a pattern or has no initializer. The
+/// initializer comes with the offset of its `let`, where the names it reads are resolved.
+fn reaching_init(body: &[u8], name: &str, before: usize) -> Option<Option<(String, usize)>> {
+    let mut found = None;
+    for at in words(body, b"let", 0, before) {
+        let start = skip_ws(body, at + 3);
+        let is_mut = body[start..].starts_with(b"mut") && body.get(start + 3).is_some_and(u8::is_ascii_whitespace);
+        let n0 = if is_mut { skip_ws(body, start + 3) } else { start };
+        let n1 = n0 + body[n0..].iter().take_while(|&&c| is_ident(c)).count();
+        let stop = statement_end(body, n1);
+        if stop > before || block_close(body, at) < before {
+            continue;
+        }
+        let rest = norm(&body[n1..stop]);
+        let plain = n1 > n0 && (rest.is_empty() || rest.starts_with(':') || rest.starts_with('='));
+        if plain && &body[n0..n1] == name.as_bytes() {
+            let init = rest.split_once('=').filter(|(ty, _)| ty.is_empty() || ty.starts_with(':')).map(|(_, init)| (init.to_owned(), at));
+            found = Some(if is_mut { None } else { init });
+        } else if !plain {
+            // A pattern that binds the name (`let (a, b) = …`, `let Foo { a, .. } = …`).
+            let pattern = norm(&body[n0..stop]);
+            let pattern = pattern.split_once('=').map_or(pattern.as_str(), |(p, _)| p);
+            if !words(pattern.as_bytes(), name.as_bytes(), 0, pattern.len()).is_empty() {
+                found = Some(None);
+            }
+        }
+    }
+    // A nearer `for <pattern> in` binding of the name, whose block holds `before`, shadows the
+    // `let`: its value is unknown.
+    let found_at = match &found {
+        Some(Some((_, at))) => Some(*at),
+        _ => None,
+    };
+    let shadows = |kw: &[u8], sep: &[u8]| {
+        words(body, kw, 0, before).into_iter().any(|at| {
+            let head = at + kw.len();
+            let Some(open) = body[head..before].iter().position(|&c| c == b'{').map(|p| p + head) else { return false };
+            let Some(split) = find(&body[..open], sep, head) else { return false };
+            let pattern = &body[head..split];
+            !words(pattern, name.as_bytes(), 0, pattern.len()).is_empty()
+                && matching(body, open).is_some_and(|close| open < before && before < close)
+                && found_at.is_none_or(|l| at > l)
+        })
+    };
+    if shadows(b"for", b" in ") {
+        return Some(None);
+    }
+    found
+}
+
+/// Where the innermost block holding `at` closes: its `}`, or the end of `body`.
+fn block_close(body: &[u8], at: usize) -> usize {
+    let mut depth = 0usize;
+    for i in (0..at).rev() {
+        match body[i] {
+            b'}' => depth += 1,
+            b'{' if depth == 0 => return matching(body, i).unwrap_or(body.len()),
+            b'{' => depth -= 1,
+            _ => {}
+        }
+    }
+    body.len()
+}
+
+/// `inert` for an operand of the test at `pos`, resolving locals through their initializers.
+fn inert_at(body: &[u8], op: &str, pos: usize, depth: usize) -> Option<bool> {
+    let local = |name: &str| -> Option<bool> {
+        if depth > 8 {
+            return None;
+        }
+        let (init, at) = reaching_init(body, name, pos)??;
+        inert_at(body, &init, at, depth + 1).map(|_| true)
+    };
+    inert(op, &local)
+}
+
+/// `constant-echo` and `fixture-only`: every assertion of the test reads only constants and
+/// literals, or the test's own locals bound to them, so no result of the code under test is checked.
+fn echoes(v: &View) -> Option<Hit> {
+    if v.asserts.is_empty() || v.delegates || v.should_panic {
+        return None;
+    }
+    let body = v.body_without_messages();
+    if contains(&body, b"panic!") || contains(&body, b".unwrap_err()") || contains(&body, b".expect_err(") {
+        return None;
+    }
+    let mut reads_local = false;
+    for a in &v.asserts {
+        let n = guard_arg_count(&a.name);
+        if n == 0 {
+            return None;
+        }
+        for &(from, to) in a.args.iter().take(n) {
+            let op = norm(&body[from - v.t.open..to - v.t.open]);
+            reads_local |= inert_at(&body, &op, from - v.t.open, 0)?;
+        }
+    }
+    Some(if reads_local {
+        v.whole(Rule::FixtureOnly, "every assertion reads only locals the test bound to literals or constants".into())
+    } else {
+        v.whole(Rule::ConstantEcho, "every assertion compares only constants and literals".into())
+    })
+}
+
+/// A target CI builds and runs the tests on.
+struct Target {
+    os: &'static str,
+    family: &'static str,
+    arch: &'static str,
+}
+
+/// The shared gate (Linux) and the FreeBSD workflow run every test.
+const CI_TARGETS: &[Target] = &[Target { os: "linux", family: "unix", arch: "x86_64" }, Target { os: "freebsd", family: "unix", arch: "x86_64" }];
+
+/// The printing workflow also runs the app's tests and the UI crate's print tests on Windows.
+const WINDOWS_TARGET: Target = Target { os: "windows", family: "windows", arch: "x86_64" };
+
+fn windows_runs(path: &str) -> bool {
+    path.starts_with("apps/vectorcraft/") || path == "crates/ui-egui/src/tests/printps.rs"
+}
+
+/// Whether a (whitespace-free) `cfg` predicate holds on `t`: `None` when it depends on something
+/// else (a feature, `debug_assertions`, an unknown key).
+fn cfg_value(p: &str, t: &Target) -> Option<bool> {
+    for (head, all) in [("all(", true), ("any(", false)] {
+        if let Some(args) = p.strip_prefix(head).and_then(|a| a.strip_suffix(')')) {
+            let mut parts = vec![];
+            let mut start = 0;
+            for at in top_level_at(args, ",").into_iter().chain([args.len()]) {
+                if at > start {
+                    parts.push(cfg_value(&args[start..at], t));
+                }
+                start = at + 1;
+            }
+            return if parts.contains(&Some(!all)) {
+                Some(!all)
+            } else if parts.iter().all(Option::is_some) {
+                Some(all)
+            } else {
+                None
+            };
+        }
+    }
+    if let Some(arg) = p.strip_prefix("not(").and_then(|a| a.strip_suffix(')')) {
+        return cfg_value(arg, t).map(|v| !v);
+    }
+    // An ordinary or raw string value: `"linux"`, `r"linux"`, `r#"linux"#`.
+    let (key, value) = p.split_once('=').map_or((p, ""), |(k, v)| (k, v.strip_prefix('r').unwrap_or(v).trim_matches('#').trim_matches('"')));
+    // An escape in an ordinary string (`"lin\x75x"`) is not decoded, so its value is unknown.
+    if p.split_once('=').is_some_and(|(_, v)| !v.starts_with('r') && v.contains('\\')) {
+        return None;
+    }
+    match key {
+        "test" => Some(true),
+        "unix" => Some(t.family == "unix"),
+        "windows" => Some(t.family == "windows"),
+        "target_os" => Some(t.os == value),
+        "target_family" => Some(t.family == value),
+        "target_arch" => Some(t.arch == value),
+        "target_pointer_width" => Some(value == "64"),
+        _ => None,
+    }
+}
+
+/// The text of a `cfg(…)` predicate without whitespace and comments; string literals keep their text.
+fn cfg_text(src: &[u8]) -> String {
+    norm(&mask_parts(&String::from_utf8_lossy(src), true, false))
+}
+
+/// The 1-based line of a byte offset.
+fn line_at(b: &[u8], at: usize) -> usize {
+    b[..at.min(b.len())].iter().filter(|&&c| c == b'\n').count() + 1
+}
+
+/// The predicates of the `#[cfg(…)]` and `#![cfg(…)]` attributes whose item holds `pos`, each with
+/// the offsets of its attribute's `cfg` and closing `]`. `m` is the masked text of `src`.
+fn cfgs_over(m: &[u8], src: &[u8], pos: usize) -> Vec<(String, usize, usize)> {
+    let mut out = vec![];
+    for at in words(m, b"cfg", 0, m.len()) {
+        let before = m[..at].trim_ascii_end();
+        let Some(hash) = before.strip_suffix(b"[").map(<[u8]>::trim_ascii_end) else { continue };
+        let inner = hash.ends_with(b"#!");
+        if !inner && !hash.ends_with(b"#") {
+            continue;
+        }
+        let open = skip_ws(m, at + "cfg".len());
+        let Some(close) = (m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten() else { continue };
+        let end = skip_ws(m, close + 1);
+        if m.get(end) != Some(&b']') {
+            continue;
+        }
+        let span = if inner {
+            // An inner attribute covers the file (or the module) it opens.
+            let enclosing = m[..at].iter().rposition(|&c| c == b'{');
+            enclosing.and_then(|o| matching(m, o).map(|c| (o, c))).unwrap_or((0, m.len()))
+        } else {
+            // Later attributes can hold `;` (`#[test_case(1; "one")]`); skip them whole, as `fn_after` does.
+            let mut after = end + 1;
+            while m[skip_ws(m, after)..].starts_with(b"#[") {
+                let Some(close) = matching(m, skip_ws(m, after) + 1) else { break };
+                after = close + 1;
+            }
+            let Some(open) = m[after..].iter().position(|&c| c == b'{' || c == b';').map(|p| p + after) else { continue };
+            match (m[open], matching(m, open)) {
+                (b'{', Some(close)) => (at, close),
+                _ => continue,
+            }
+        };
+        if span.0 <= pos && pos <= span.1 {
+            // The source text: masking blanks the string literals `target_os = "macos"` needs.
+            out.push((cfg_text(&src[open + 1..close]), at, end));
+        }
+    }
+    out
+}
+
+/// A file that may declare a module, and the inline module it must be declared in, if any.
+type Candidate = (String, Option<String>);
+/// The predicates on a `mod` declaration and the first and last line of each attribute, with the
+/// predicate that attribute contributes.
+type Declared = (Vec<String>, Vec<(usize, usize, String)>);
+/// A file that declares a module, whether it does so in an inline module, and what it declares.
+type Owner = (String, bool, Declared);
+
+/// The module name a file declares and the files that may declare it with `mod <name>;`, or `None`
+/// for a crate root (`lib.rs`, `main.rs`, `build.rs`, a file directly in `tests`, `benches` or
+/// `examples`). A candidate that comes with a module name declares it inside that inline module
+/// (`mod platform { mod child; }` in `src/lib.rs` for `src/platform/child.rs`); those come last.
+fn module_parent(path: &str) -> Option<(&str, Vec<Candidate>)> {
+    let (dir, file) = path.rsplit_once('/')?;
+    let root_dir = ["/tests", "/benches", "/examples"].iter().any(|d| dir.ends_with(d));
+    if ["lib.rs", "main.rs", "build.rs"].contains(&file) || (root_dir && file != "mod.rs") {
+        return None;
+    }
+    let (name, parent) = if file == "mod.rs" { dir.rsplit_once('/').map(|(p, n)| (n, p))? } else { (file.strip_suffix(".rs")?, dir) };
+    let files_of = |dir: &str| -> Vec<String> {
+        let mut c: Vec<String> = ["mod.rs", "lib.rs", "main.rs"].iter().map(|f| format!("{dir}/{f}")).collect();
+        c.push(format!("{dir}.rs"));
+        c
+    };
+    let mut candidates: Vec<Candidate> = files_of(parent).into_iter().map(|c| (c, None)).collect();
+    if let Some((grand, inline)) = parent.rsplit_once('/') {
+        candidates.extend(files_of(grand).into_iter().map(|c| (c, Some(inline.to_owned()))));
+    }
+    Some((name, candidates))
+}
+
+/// The predicates of the `#[cfg(…)]` attributes on a `mod <name>;` declaration in `src` and on the
+/// items and file around it, or `None` when `src` declares no such module.
+#[cfg(test)]
+fn declared_cfgs(src: &str, name: &str) -> Option<Vec<String>> {
+    declared_cfg_spans(src, name, None).map(|(preds, _)| preds)
+}
+
+/// [`declared_cfgs`] with the first and last line of each attribute. With `within`, only a
+/// declaration inside the inline module of that name counts.
+fn declared_cfg_spans(src: &str, name: &str, within: Option<&str>) -> Option<Declared> {
+    let m = mask(src);
+    let named = |at: usize, word: &str, next: u8| {
+        let start = skip_ws(&m, at + 3);
+        let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
+        (&m[start..end] == word.as_bytes() && m.get(skip_ws(&m, end)) == Some(&next)).then(|| skip_ws(&m, end))
+    };
+    let blocks: Option<Vec<(usize, usize)>> = within.map(|w| {
+        words(&m, b"mod", 0, m.len()).into_iter().filter_map(|at| named(at, w, b'{').and_then(|o| matching(&m, o).map(|c| (o, c)))).collect()
+    });
+    // Every inline `mod <any> { … }`: a declaration counts only when its innermost enclosing inline
+    // module is the one `within` names (or, without `within`, when it has none), since a declaration
+    // nested deeper loads a file under that other module's directory.
+    let inline: Vec<(usize, usize)> = words(&m, b"mod", 0, m.len())
+        .into_iter()
+        .filter_map(|at| {
+            let start = skip_ws(&m, at + 3);
+            let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
+            let o = skip_ws(&m, end);
+            (end > start && m.get(o) == Some(&b'{')).then(|| matching(&m, o).map(|c| (o, c))).flatten()
+        })
+        .collect();
+    let innermost = |at: usize| inline.iter().filter(|&&(o, c)| o < at && at < c).max_by_key(|&&(o, _)| o).copied();
+    let decls: Vec<usize> = words(&m, b"mod", 0, m.len())
+        .into_iter()
+        .filter(|&at| {
+            named(at, name, b';').is_some()
+                && match (&blocks, innermost(at)) {
+                    (None, inner) => inner.is_none(),
+                    (Some(bs), Some(inner)) => bs.contains(&inner),
+                    (Some(_), None) => false,
+                }
+        })
+        .collect();
+    let mut each = decls.iter().map(|&decl| decl_cfg_spans(&m, src, decl));
+    let first = each.next()?;
+    let rest: Vec<Declared> = each.collect();
+    if rest.iter().all(|(p, _)| *p == first.0) {
+        let mut lines = first.1;
+        lines.extend(rest.into_iter().flat_map(|(_, l)| l));
+        return Some((first.0, lines));
+    }
+    // Declarations under different `cfg`s (`#[cfg(windows)] mod child;` and `#[cfg(unix)] mod child;`):
+    // the module is compiled where any of them holds.
+    let (mut alts, mut spans) = (vec![], vec![]);
+    for (p, l) in std::iter::once(first).chain(rest) {
+        alts.push(format!("all({})", p.join(",")));
+        spans.extend(l.into_iter().map(|(a, b, _)| (a, b)));
+    }
+    let any = format!("any({})", alts.join(","));
+    let lines = spans.into_iter().map(|(a, b)| (a, b, any.clone())).collect();
+    Some((vec![any], lines))
+}
+
+/// The predicates of the `#[cfg(…)]` attributes on the `mod` declaration at `decl` of masked `m`
+/// and on the items and file around it, with the first and last line of each attribute.
+fn decl_cfg_spans(m: &[u8], src: &str, decl: usize) -> Declared {
+    let item = m[..decl].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+    let (mut preds, mut lines) = (vec![], vec![]);
+    for at in words(m, b"cfg", item, decl) {
+        let open = skip_ws(m, at + 3);
+        let attr = m[..at].trim_ascii_end().strip_suffix(b"[").is_some_and(|b| b.trim_ascii_end().ends_with(b"#"));
+        if let Some(close) = (attr && m.get(open) == Some(&b'(')).then(|| matching(m, open)).flatten() {
+            let p = cfg_text(&src.as_bytes()[open + 1..close]);
+            lines.push((line_at(m, at), line_at(m, close), p.clone()));
+            preds.push(p);
+        }
+    }
+    for (p, at, end) in cfgs_over(m, src.as_bytes(), decl) {
+        lines.push((line_at(m, at), line_at(m, end), p.clone()));
+        preds.push(p);
+    }
+    (preds, lines)
+}
+
+/// Where a module's `cfg` attributes are: the declaring file, the attribute's first and last line,
+/// and its predicate.
+pub type CfgSite = (String, usize, usize, String);
+
+/// For each of `paths`, the `cfg` predicates on the `mod` declarations of its module and the
+/// modules above it, read through `read`, with where those attributes are. When several files
+/// declare a module (`lib.rs` and `main.rs`) with different attributes, the walk stops there and
+/// the module's ownership is unknown.
+fn module_walk(paths: &[String], read: &dyn Fn(&str) -> Option<String>) -> HashMap<String, (Vec<String>, Vec<CfgSite>)> {
+    let mut out = HashMap::new();
+    for path in paths {
+        let (mut preds, mut sites, mut at) = (vec![], vec![], path.clone());
+        for _ in 0..16 {
+            let Some((name, candidates)) = module_parent(&at) else { break };
+            let found: Vec<Owner> = candidates
+                .into_iter()
+                .filter_map(|(c, within)| read(&c).and_then(|s| declared_cfg_spans(&s, name, within.as_deref())).map(|f| (c, within.is_some(), f)))
+                .collect();
+            let direct = found.iter().any(|(_, inline, _)| !inline);
+            let owners: Vec<&Owner> = found.iter().filter(|(_, inline, _)| !inline || !direct).collect();
+            let Some(first) = owners.first() else { break };
+            let sorted = |p: &[String]| {
+                let mut p = p.to_vec();
+                p.sort();
+                p
+            };
+            let base = sorted(&first.2.0);
+            if !owners.iter().all(|o| sorted(&o.2.0) == base) {
+                break;
+            }
+            preds.extend(first.2.0.iter().cloned());
+            for o in &owners {
+                sites.extend(o.2.1.iter().map(|(a, b, p)| (o.0.clone(), *a, *b, p.clone())));
+            }
+            at = first.0.clone();
+        }
+        if !preds.is_empty() {
+            out.insert(path.clone(), (preds, sites));
+        }
+    }
+    out
+}
+
+/// The predicates of [`module_walk`] alone.
+#[cfg(test)]
+fn module_cfgs(paths: &[String], read: &dyn Fn(&str) -> Option<String>) -> HashMap<String, Vec<String>> {
+    module_walk(paths, read).into_iter().map(|(p, (preds, _))| (p, preds)).collect()
+}
+
+/// A test that a `cfg` compiles out on every target CI runs tests on.
+fn never_run(v: &View, ctx: &Ctx) -> Option<Hit> {
+    let local = cfgs_over(&v.file.m, v.file.src, v.t.fn_at);
+    let mut preds: Vec<String> = local.iter().map(|(p, _, _)| p.clone()).collect();
+    preds.extend(ctx.module_cfgs.get(v.file.path).into_iter().flatten().cloned());
+    if preds.is_empty() {
+        return None;
+    }
+    let windows = windows_runs(v.file.path).then_some(&WINDOWS_TARGET);
+    let off = |t: &Target| preds.iter().any(|p| cfg_value(p, t) == Some(false));
+    if CI_TARGETS.iter().chain(windows).all(off) {
+        let shown: Vec<String> = preds.iter().filter(|p| p.as_str() != "test").map(|p| format!("cfg({p})")).collect();
+        let mut hit = v.whole(Rule::NeverRun, format!("{} leaves it out of every target CI tests on", shown.join(", ")));
+        // A change to an attribute that turns the test off counts as a change to the test; the
+        // lines between that attribute and the test do not.
+        let lines = &v.file.lines;
+        // An attribute whose predicate holds on every target CI tests on (`unix` without Windows)
+        // does not turn the test off.
+        let excludes = |p: &str| !CI_TARGETS.iter().chain(windows).all(|t| cfg_value(p, t) == Some(true));
+        hit.also.extend(local.iter().filter(|(p, _, _)| excludes(p)).map(|&(_, at, end)| (v.file.path.to_owned(), lines.of(at), lines.of(end))));
+        hit.also.extend(ctx.module_sites.get(v.file.path).into_iter().flatten().filter(|s| excludes(&s.3)).map(|(f, a, b, _)| (f.clone(), *a, *b)));
+        return Some(hit);
+    }
+    None
+}
+
+/// What may follow a screen rect in an exact-pixel comparison: a corner, an edge or a size.
+const RECT_PARTS: &[&str] = &[
+    ".min",
+    ".max",
+    ".left_top()",
+    ".right_bottom()",
+    ".center()",
+    ".size()",
+    ".width()",
+    ".height()",
+    ".left()",
+    ".right()",
+    ".top()",
+    ".bottom()",
+];
+
+/// Whether a whitespace-free operand reads a screen rect: an identifier `rect`, or one that starts
+/// with `rect_` or ends with `_rect` (a call to one included), taken whole or through
+/// [`RECT_PARTS`]. Document geometry (artboards, `x0`/`y0` corners, a document's nodes) and a rect
+/// passed on as an argument do not count.
+fn names_rect(op: &str) -> bool {
+    if ["artboard", "doc", ".x0", ".y0", ".x1", ".y1", "obox"].iter().any(|w| op.contains(w)) {
+        return false;
+    }
+    // A ratio or a scaled value (`a.width() / b.width()`) is not a pixel size.
+    if op.trim_start_matches(['&', '*']).contains(['/', '*']) {
+        return false;
+    }
+    let b = op.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !is_ident(b[i]) || (i > 0 && is_ident(b[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let end = i + b[i..].iter().take_while(|&&c| is_ident(c)).count();
+        let w = &op[i..end];
+        if w == "rect" || w.starts_with("rect_") || w.ends_with("_rect") {
+            let mut after = end;
+            if b.get(after) == Some(&b'(') {
+                after = matching(b, after).map_or(b.len(), |c| c + 1);
+            }
+            let rest = &op[after..];
+            // The access must end the operand or a tuple or array item: `rect.width() / panel.width()`
+            // is a ratio, not a pixel size.
+            // A `)` or `,` must belong to a tuple group: in `column_for_x(rect.min.x)` and
+            // `f(rect.min.x, 2)` it is part of a call's arguments.
+            let ends = |r: &str| {
+                let r = r.strip_prefix(".x").or_else(|| r.strip_prefix(".y")).unwrap_or(r);
+                r.is_empty() || r.starts_with(']') || (r.starts_with([')', ',']) && !closes_call(b, op.len() - r.len()))
+            };
+            if rest.is_empty() || RECT_PARTS.iter().any(|p| rest.strip_prefix(p).is_some_and(ends)) {
+                return true;
+            }
+        }
+        i = end;
+    }
+    false
+}
+
+/// Whether the `)` or `,` at `close` is in the argument list of a call (`f(…)`, `f!(…)`, `x.f(…)`)
+/// rather than in a tuple or a parenthesized group.
+fn closes_call(b: &[u8], close: usize) -> bool {
+    let mut depth = 0i32;
+    for i in (0..close).rev() {
+        match b[i] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' if depth > 0 => depth -= 1,
+            b'(' => return i > 0 && (is_ident(b[i - 1]) || b[i - 1] == b'!' || b[i - 1] == b'>'),
+            b'[' | b'{' => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a whitespace-free operand is only numbers, alone or in `pos2`, `vec2` or `Rect` builders.
+fn only_numbers(op: &str) -> bool {
+    let mut rest = op.trim_start_matches('&').replace("egui::", "").replace("emath::", "");
+    for builder in ["Rect::from_min_max", "Rect::from_min_size", "Rect::from_center_size", "Pos2::new", "Vec2::new", "pos2", "vec2", "Some"] {
+        rest = rest.replace(builder, "");
+    }
+    let rest = rest.replace("f32", "");
+    rest.bytes().any(|c| c.is_ascii_digit()) && rest.bytes().all(|c| c.is_ascii_digit() || b".,()-+_".contains(&c))
+}
+
+/// An assertion in a UI test that a rect, or a coordinate or size of one, equals numbers written out.
+fn exact_pixels(v: &View) -> Vec<Hit> {
+    if !contains(&v.file.m, b"egui") {
+        return vec![];
+    }
+    v.asserts
+        .iter()
+        .filter_map(|a| {
+            let arg = |i: usize| a.args.get(i).map(|&(f, t)| norm(&v.file.m[f..t]));
+            let (l, r) = if a.name.ends_with("_eq") {
+                (arg(0)?, arg(1)?)
+            } else if PLAIN_ASSERTS.contains(&a.name.as_str()) {
+                let cond = arg(0)?;
+                let at = *top_level_at(&cond, "==").first()?;
+                (cond[..at].to_owned(), cond[at + 2..].to_owned())
+            } else {
+                return None;
+            };
+            let pixel = (names_rect(&l) && only_numbers(&r)) || (names_rect(&r) && only_numbers(&l));
+            pixel.then(|| v.hit(a.at, Rule::ExactPixel, format!("{}! compares a rect with numbers written out", a.name)))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2588,7 +3721,7 @@ mod tests {
     use super::*;
 
     fn ctx() -> Ctx {
-        Ctx { helpers: HashMap::new(), ci_env: ["SET_IN_CI".to_owned()].into_iter().collect() }
+        Ctx { ci_env: ["SET_IN_CI".to_owned()].into_iter().collect(), ..Ctx::default() }
     }
 
     /// The rule ids of `src`'s hits, as `(line, rule)`.
@@ -2616,6 +3749,155 @@ mod tests {
         assert_eq!(hits(indexed), [(3, "all-unguarded")]);
         let mixed = "#[test]\nfn t() {\n    assert!(f().iter().all(|x| x.0 != 1 && x.1 > 2));\n}\n";
         assert_eq!(hits(mixed), [(3, "all-unguarded")]);
+    }
+
+    #[test]
+    fn census_loops_over_whole_tables_are_reported() {
+        let census = |src: &str| hits(src).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        let consts = "#[test]\nfn t() {\n    for c in COLORS.iter() {\n        assert!(!c.name.is_empty());\n    }\n}\n";
+        assert_eq!(census(consts), [(2, "census")]);
+        let round = "#[test]\nfn t() {\n    for k in Kind::ALL {\n        assert_eq!(Kind::from_id(k.id()), Some(k));\n    }\n}\n";
+        assert_eq!(census(round), [(2, "census")]);
+        let call = "#[test]\nfn t() {\n    for p in builtin_presets() {\n        assert!(lookup(&p.name).is_some());\n    }\n}\n";
+        assert_eq!(census(call), [(2, "census")]);
+        let all = "#[test]\nfn t() {\n    assert!(Swatch::iter().all(|s| s.rgb().is_some()));\n}\n";
+        assert_eq!(census(all), [(2, "census")]);
+        let behavior = "#[test]\nfn t() {\n    for k in Kind::ALL {\n        assert_eq!(apply(k, 2), 4);\n    }\n}\n";
+        assert_eq!(census(behavior), [], "a computed result for each entry is a real check");
+        let mixed = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(c.is_some());\n        assert_eq!(blend(c), WHITE);\n    }\n}\n";
+        assert_eq!(census(mixed), [], "one real assertion in the loop keeps it");
+        let joined = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(c.is_some() && blend(c) == WHITE);\n    }\n    assert!(Swatch::iter().all(|s| s.rgb().is_some() && s.rgb() != BLACK));\n}\n";
+        assert_eq!(census(joined), [], "a presence guard joined to a real check");
+        let both = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(c.is_some() && !c.name.is_empty());\n    }\n}\n";
+        assert_eq!(census(both), [(2, "census")]);
+        let few = "#[test]\nfn t() {\n    for c in COLORS.iter().take(2) {\n        assert!(c.is_some());\n    }\n    for c in &COLORS[..2] {\n        assert!(c.is_some());\n    }\n}\n";
+        assert_eq!(census(few), [], "a few representative entries");
+        let expected = "#[test]\nfn t() {\n    for case in CASES {\n        assert_eq!(parse(case.input), case.expected);\n        assert_eq!(sparse(case), case);\n    }\n}\n";
+        assert_eq!(census(expected), [], "an expected value written in the table, and a name that only ends in parse");
+        let helper = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(c.is_some());\n        check_render(c);\n    }\n}\n";
+        assert_eq!(census(helper), [], "an asserting helper in the loop");
+        let local = "#[test]\nfn t() {\n    for x in xs.iter() {\n        assert!(x.is_some());\n    }\n}\n";
+        assert_eq!(census(local), [], "a local collection is not a table");
+        let allowed = "// test-lint: allow census every command needs a menu path\n#[test]\nfn t() {\n    for c in COMMANDS {\n        assert!(menu(c).is_some());\n    }\n}\n";
+        assert_eq!(census(allowed), []);
+        for ne in ["assert_ne!(Kind::from_id(k.id()), Some(k))", "debug_assert_ne!(lookup(k), k)", "prop_assert_ne!(Kind::parse(k.name()), Ok(k))"] {
+            let rejects = format!("#[test]\nfn t() {{\n    for k in Kind::ALL {{\n        {ne};\n    }}\n}}\n");
+            assert_eq!(census(&rejects), [], "an inequality is not a round trip: {ne}");
+        }
+        let borrowed = "#[test]\nfn t() {\n    for k in &Kind::ALL {\n        assert_eq!(Kind::from_id(k.id()).as_ref(), Some(k));\n    }\n}\n";
+        assert_eq!(census(borrowed), [(2, "census")]);
+        let both_all = "#[test]\nfn t() {\n    assert!(COLORS.iter().all(|c| c.is_some()) && LABELS.iter().all(|s| !s.is_empty()));\n}\n";
+        assert_eq!(census(both_all), [(2, "census")]);
+        let either = "#[test]\nfn t() {\n    assert!(COLORS.iter().all(|c| c.is_some()) || actual == expected);\n}\n";
+        assert_eq!(census(either), [(2, "census")], "an || lets the presence branch pass alone");
+        let long = format!(
+            "#[test]\nfn t() {{\n    assert!(COLORS.iter().all(|c| c.is_some()){});\n}}\n",
+            "&&COLORS.iter().all(|c|c.is_some())".repeat(200)
+        );
+        assert_eq!(census(&long), [], "a chain deeper than the limit is not judged");
+        let inner = "#[test]\nfn t() {\n    for a in COLORS.iter().map(|c| c.aliases.iter().filter_map(|a| a.id()).next()) {\n        assert!(a.is_some());\n    }\n}\n";
+        assert_eq!(census(inner), [(2, "census")]);
+        let accented = "#[test]\nfn t() {\n    for c in COLORS.iter().clonés() {\n        assert!(c.is_some());\n    }\n}\n";
+        assert_eq!(census(accented), [(2, "census")], "a non-ASCII method name is read without panicking");
+        let nested = "#[test]\nfn t() {\n    assert!(COLORS.iter().map(|c| c.parts.iter().all(|p| p.ok)).all(|c| c.is_some()));\n}\n";
+        assert_eq!(census(nested), [(2, "census")]);
+        let wrapped = "#[test]\nfn t() {\n    for k in Kind::ALL {\n        assert_eq!(Some(Kind::parse(k.name()).unwrap()), Some(k));\n    }\n}\n";
+        assert_eq!(census(wrapped), [(2, "census")]);
+        let derived = "#[test]\nfn t() {\n    for n in COUNTS {\n        assert_eq!(parse(&src(n)).unwrap().children.len(), n);\n    }\n}\n";
+        assert_eq!(census(derived), [], "a value derived from the parsed entry is a real check");
+        let unwrapped = "#[test]\nfn t() {\n    for k in Kind::ALL {\n        assert_eq!(Kind::parse(k.name()).unwrap(), k);\n    }\n}\n";
+        assert_eq!(census(unwrapped), [(2, "census")]);
+        let all_joined = "#[test]\nfn t() {\n    assert!(COLORS.iter().all(|c| c.is_some()) && actual == expected);\n}\n";
+        assert_eq!(census(all_joined), [], "an .all(…) presence check joined to a real check");
+        let subsets = "#[test]\nfn t() {\n    for c in COLORS.iter().filter_map(|c| c.alt) {\n        assert!(c.is_some());\n    }\n    for c in COLORS.iter().take_while(|c| c.light) {\n        assert!(c.is_some());\n    }\n    for c in COLORS.iter().skip_while(|c| c.light) {\n        assert!(c.is_some());\n    }\n    for c in COLORS.iter().map_while(|c| c.alt) {\n        assert!(c.is_some());\n    }\n}\n";
+        assert_eq!(census(subsets), [], "subset adapters pick a few entries");
+    }
+
+    #[test]
+    fn census_skips_derived_lookups_and_deep_nesting() {
+        let census = |src: &str| hits(src).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        let offset = "#[test]\nfn t() {\n    for n in COUNTS {\n        assert_eq!(offset + lookup(n).unwrap(), n);\n    }\n}\n";
+        assert_eq!(census(offset), [], "an operator before the lookup derives a value");
+        let qualified = "#[test]\nfn t() {\n    for k in Kind::ALL {\n        assert_eq!(Kind::parse(k.name()).unwrap(), k);\n    }\n}\n";
+        assert_eq!(census(qualified), [(2, "census")]);
+        let deep =
+            format!("#[test]\nfn t() {{\n    for c in COLORS {{\n        assert!({}c.is_some(){});\n    }}\n}}\n", "(".repeat(66), ")".repeat(66));
+        assert_eq!(census(&deep), [], "nesting deeper than the limit is not judged");
+    }
+
+    #[test]
+    fn census_skips_loops_bounded_by_zip_or_flat_map() {
+        let census = |src: &str| hits(src).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        let zipped = "#[test]\nfn t() {\n    for (c, l) in COLORS.iter().zip(labels.iter().take(2)) {\n        assert!(c.is_some());\n    }\n}\n";
+        assert_eq!(census(zipped), [], "a bounded iterator zipped in bounds the loop");
+        let ranged = "#[test]\nfn t() {\n    for (c, i) in COLORS.iter().zip(0..2) {\n        assert!(c.is_some());\n    }\n}\n";
+        assert_eq!(census(ranged), [], "a range zipped in bounds the loop");
+        for range in ["0..", "0..,", "(0..)", "((0..)),", "std::iter::repeat(0..2)"] {
+            let open = format!("#[test]\nfn t() {{\n    for (c, i) in COLORS.iter().zip({range}) {{\n        assert!(c.is_some());\n    }}\n}}\n");
+            assert_eq!(census(&open), [(2, "census")], "an open-ended range zipped in visits every entry: {range}");
+        }
+        let flat = "#[test]\nfn t() {\n    for e in GROUPS.iter().flat_map(|g| g.es.iter().take(1)) {\n        assert!(e.is_some());\n    }\n}\n";
+        assert_eq!(census(flat), [], "a bounded iterator returned by flat_map bounds the loop");
+    }
+
+    #[test]
+    fn census_counts_rejections_and_helpers_as_checks() {
+        let census_in = |src: &str, ctx: &Ctx| hits_in("crates/x/src/tests.rs", src, ctx).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        let rejected = "#[test]\nfn t() {\n    for case in CASES {\n        assert!(parse(case.valid).is_ok());\n        parse(case.invalid).unwrap_err();\n    }\n    for case in CASES {\n        assert!(parse(case.valid).is_ok());\n        parse(case.invalid).expect_err(\"rejects\");\n    }\n}\n";
+        assert_eq!(census_in(rejected, &ctx()), [], "an unwrap_err or expect_err in the loop checks a rejection");
+        let spaced = "#[test]\nfn t() {\n    for case in CASES {\n        assert!(parse(case.valid).is_ok());\n        parse(case.invalid).unwrap_err ();\n    }\n    for case in CASES {\n        assert!(parse(case.valid).is_ok());\n        parse(case.invalid).expect_err (\"rejects\");\n    }\n}\n";
+        assert_eq!(census_in(spaced, &ctx()), [], "whitespace inside the rejection call");
+        let all_rejects = "#[test]\nfn t() {\n    assert!(CASES.iter().all(|c| parse(c.bad).unwrap_err().contains(\"bad\")));\n    assert!(CASES.iter().all(|c| parse(c.bad).expect_err(\"rejects\").contains(\"bad\")));\n}\n";
+        assert_eq!(census_in(all_rejects, &ctx()), [], "an unwrap_err or expect_err in the .all(…) predicate checks a rejection");
+        let skips = "#[test]\nfn t() {\n    assert!(CASES.iter().all(|c| c.is_some() || parse(c.bad).unwrap_err().contains(\"bad\")));\n}\n";
+        assert_eq!(census_in(skips, &ctx()), [(2, "census")], "a rejection after a presence check on an || can be skipped");
+        let first = "#[test]\nfn t() {\n    assert!(parse(invalid).unwrap_err().contains(\"bad\") || CASES.iter().all(|c| c.is_some()));\n}\n";
+        assert_eq!(census_in(first, &ctx()), [], "a rejection on the left of an || always runs");
+        let and_rejects = "#[test]\nfn t() {\n    assert!(CASES.iter().all(|c| c.is_some()) && parse(invalid).unwrap_err().is_empty());\n}\n";
+        assert_eq!(census_in(and_rejects, &ctx()), [], "a rejection on the other side of an && always runs");
+        let broken = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(c.is_some());\n        break;\n    }\n}\n";
+        assert_eq!(census_in(broken, &ctx()), [], "a break can end the loop before the last entry");
+        assert_eq!(census_in(&broken.replace("        break;\n", ""), &ctx()), [(2, "census")]);
+        let only_ok = "#[test]\nfn t() {\n    for case in CASES {\n        assert!(parse(case.valid).is_ok());\n    }\n}\n";
+        assert_eq!(census_in(only_ok, &ctx()), [(2, "census")]);
+        let all_helper = "#[test]\nfn t() {\n    assert!(COLORS.iter().all(|c| exercise(c).is_some()));\n}\nfn exercise(c: &Color) -> Option<()> {\n    assert_eq!(blend(c), WHITE);\n    Some(())\n}\n";
+        let files = [("crates/x/src/tests.rs".to_owned(), all_helper.to_owned())];
+        let with_helpers = Ctx { helpers: asserting_helpers(&files), ..ctx() };
+        assert_eq!(census_in(all_helper, &with_helpers), [], "an asserting helper in the .all(…) predicate");
+        assert_eq!(census_in(all_helper, &ctx()), [(2, "census")], "a predicate whose call does not assert");
+        let message =
+            "#[test]\nfn t() {\n    for case in CASES {\n        assert!(parse(case.valid).is_ok(),\"{:?}\", probe().unwrap_err());\n    }\n}\n";
+        assert_eq!(census_in(message, &ctx()), [(2, "census")], "an unwrap_err in a failure message runs only after a failure");
+        let skipped = "#[test]\nfn t() {\n    assert!(COLORS.iter().all(|c| c.is_some()) || verify_fallback());\n}\n";
+        assert_eq!(census_in(skipped, &ctx()), [(2, "census")], "a helper on the other side of an || can be skipped");
+        let inner = "#[test]\nfn t() {\n    assert!(COLORS.iter().all(|c| c.is_some() || verify_fallback(c).is_some()));\n}\n";
+        assert_eq!(census_in(inner, &ctx()), [(2, "census")], "a helper inside the predicate behind an || can be skipped");
+        let outer = "#[test]\nfn t() {\n    assert!(verify_entry() || COLORS.iter().all(|c| c.is_some()));\n}\n";
+        assert_eq!(census_in(outer, &ctx()), [], "a helper on the left of an outer || always runs");
+        let in_message = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(c.is_some(), \"{:?}\", verify_entry(c));\n    }\n}\n";
+        assert_eq!(census_in(in_message, &ctx()), [(2, "census")], "a helper in a failure message runs only after a failure");
+        let first = "#[test]\nfn t() {\n    assert!(COLORS.iter().all(|c| verify_entry(c) || c.is_some()));\n}\n";
+        assert_eq!(census_in(first, &ctx()), [], "a helper on the left of an || always runs");
+        let generic = all_helper.replace("exercise(c)", "exercise::<Color>(c)");
+        assert_eq!(census_in(&generic, &with_helpers), [], "a helper called with a turbofish");
+        let enforced = "#[test]\nfn t() {\n    for case in CASES {\n        assert!(!case.is_empty());\n        let Ok(_) = parse(case) else { panic!(\"parse failed\") };\n    }\n}\n";
+        assert_eq!(census_in(enforced, &ctx()), [(2, "census")], "a panic that only enforces success");
+        let mapped = "#[test]\nfn t() {\n    assert!(COLORS.iter().map(|c| { verify_entry(c); c }).all(|c| c.is_some()));\n}\n";
+        assert_eq!(census_in(mapped, &ctx()), [], "a helper in the .all(…) receiver runs for every entry");
+        assert_eq!(census_in(&mapped.replace("verify_entry(c); ", ""), &ctx()), [(2, "census")]);
+        let sourced = "#[test]\nfn t() {\n    for c in COLORS.iter().map(|c| { verify_entry(c); c }) {\n        assert!(c.is_some());\n    }\n}\n";
+        assert_eq!(census_in(sourced, &ctx()), [], "a helper in the loop source runs for every entry");
+        assert_eq!(census_in(&sourced.replace("verify_entry(c); ", ""), &ctx()), [(2, "census")]);
+        let refused = "#[test]\nfn t() {\n    for case in CASES {\n        assert!(!parse(case.invalid).is_ok());\n    }\n    for case in CASES {\n        assert!(!lookup(case.missing).is_some());\n    }\n}\n";
+        assert_eq!(census_in(refused, &ctx()), [], "a negated is_ok or is_some checks a rejection");
+        let filled = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(!c.name.is_empty());\n    }\n}\n";
+        assert_eq!(census_in(filled, &ctx()), [(2, "census")]);
+    }
+
+    #[test]
+    fn census_is_report_only() {
+        assert!(!Rule::Census.fails());
+        assert_eq!(Rule::from_id("census"), Some(Rule::Census));
     }
 
     #[test]
@@ -3485,12 +4767,12 @@ mod tests {
         let src = "fn same(a: u8, b: u8) {\n    assert_eq!(a, b);\n}\nfn twice(a: u8) {\n    same(a, a);\n}\n#[test]\nfn t() {\n    twice(f());\n}\n#[test]\n#[should_panic]\nfn p() {\n    f();\n}\n#[test]\nfn q() {\n    check_round_trip(f());\n}\n";
         let helpers = asserting_helpers(&[("crates/x/tests/it.rs".to_owned(), src.to_owned())]);
         assert!(helpers["crates/x"].contains("twice"), "{helpers:?}");
-        let ctx = Ctx { helpers, ci_env: HashSet::new() };
+        let ctx = Ctx { helpers, ..Ctx::default() };
         assert_eq!(hits_in("crates/x/tests/it.rs", src, &ctx), []);
         assert_eq!(hits_in("crates/y/tests/it.rs", src, &ctx), [(8, "no-assertion")], "another crate's helper does not count");
         let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), src.to_owned()), ("crates/y/src/lib.rs".to_owned(), String::new())]);
         assert!(kit["crates/y"].contains("twice"), "testkit helpers count in every crate: {kit:?}");
-        assert_eq!(hits_in("crates/x/tests/it.rs", src, &Ctx { helpers: HashMap::new(), ci_env: HashSet::new() }), [(8, "no-assertion")]);
+        assert_eq!(hits_in("crates/x/tests/it.rs", src, &Ctx::default()), [(8, "no-assertion")]);
     }
 
     #[test]
@@ -3512,7 +4794,7 @@ mod tests {
         assert!(helpers["crates/x"].contains("same"));
         assert!(helpers["crates/x"].contains("twice"));
         assert!(!helpers["crates/x"].contains("idle"));
-        let ctx = Ctx { helpers, ci_env: HashSet::new() };
+        let ctx = Ctx { helpers, ..Ctx::default() };
         for call in ["same::<u8>(a, b)", "twice::<Vec<Vec<u8>>>(x)"] {
             let src = format!("#[test]\nfn t() {{\n    {call};\n}}\n");
             assert_eq!(hits_in("crates/x/tests/it.rs", &src, &ctx), [], "{call}");
@@ -3740,7 +5022,9 @@ mod tests {
     #[test]
     fn only_failing_rules_fail_the_check() {
         let failing: Vec<&str> = Rule::ALL.into_iter().filter(|r| r.fails()).map(Rule::id).collect();
-        assert_eq!(failing, ["self-compare", "ignore-without-reason", "sleep"]);
+        assert_eq!(failing, ["self-compare", "ignore-without-reason", "sleep", "reads-source", "never-run"]);
+        let mac = "#[cfg(target_os = \"macos\")]\n#[test]\nfn mac() {\n    assert_eq!(f(), 1);\n}\n";
+        assert!(finish(&lint_file("crates/x/src/tests.rs", mac, &ctx()), 0, 1, "base").is_err(), "never-run fails the check");
         let weak = "#[test]\nfn weak() {\n    assert!(f().is_ok());\n}\n";
         let unguarded = "#[test]\nfn all() {\n    assert!(f().iter().all(|x| valid(x)));\n}\n";
         let skipped = "#[test]\n#[ignore]\nfn skipped() {\n    assert_eq!(f(), 1);\n}\n";
@@ -3806,11 +5090,11 @@ mod tests {
     fn workflow_mentions_do_not_suppress_unset_gates() {
         let src = "#[test]\nfn t() {\n    let dir = std::env::var(\"MY_SAMPLES\");\n    assert_eq!(f(dir), 3);\n}\n";
         for workflow in ["if: env.MY_SAMPLES != ''", "run: echo $MY_SAMPLES", "# MY_SAMPLES=value"] {
-            let ctx = Ctx { helpers: HashMap::new(), ci_env: upper_words(workflow).collect() };
+            let ctx = Ctx { ci_env: upper_words(workflow).collect(), ..Ctx::default() };
             assert_eq!(hits_in("crates/x/src/tests.rs", src, &ctx), [(3, "env-gate-unset")], "{workflow}");
         }
         for workflow in ["env:\n  MY_SAMPLES: fixtures", "run: |\n  export MY_SAMPLES=fixtures", "with:\n  env: |\n    MY_SAMPLES=fixtures"] {
-            let ctx = Ctx { helpers: HashMap::new(), ci_env: upper_words(workflow).collect() };
+            let ctx = Ctx { ci_env: upper_words(workflow).collect(), ..Ctx::default() };
             assert_eq!(hits_in("crates/x/src/tests.rs", src, &ctx), [], "{workflow}");
         }
     }
@@ -3852,10 +5136,10 @@ mod tests {
         let src = "mod a {\n    pub fn exercise() { assert_eq!(f(), 1); }\n}\nmod b {\n    pub fn exercise() { f(); }\n}\n#[test]\nfn t() {\n    b::exercise();\n}\n";
         let helpers = asserting_helpers(&[("crates/x/tests/it.rs".to_owned(), src.to_owned())]);
         assert!(!helpers["crates/x"].contains("exercise"), "{helpers:?}");
-        assert_eq!(hits_in("crates/x/tests/it.rs", src, &Ctx { helpers, ci_env: HashSet::new() }), [(8, "no-assertion")]);
+        assert_eq!(hits_in("crates/x/tests/it.rs", src, &Ctx { helpers, ..Ctx::default() }), [(8, "no-assertion")]);
         let both = src.replace("{ f(); }", "{ assert!(f()); }");
         let helpers = asserting_helpers(&[("crates/x/tests/it.rs".to_owned(), both.clone())]);
-        assert_eq!(hits_in("crates/x/tests/it.rs", &both, &Ctx { helpers, ci_env: HashSet::new() }), []);
+        assert_eq!(hits_in("crates/x/tests/it.rs", &both, &Ctx { helpers, ..Ctx::default() }), []);
     }
 
     #[test]
@@ -3924,7 +5208,7 @@ mod tests {
     fn single_letter_variables_set_in_ci_count() {
         let src = "#[test]\nfn t() {\n    let dir = std::env::var(\"X\");\n    assert_eq!(f(dir), 3);\n}\n";
         assert_eq!(hits(src), [(3, "env-gate-unset")]);
-        let ctx = Ctx { helpers: HashMap::new(), ci_env: upper_words("env:\n  X: 1\n").collect() };
+        let ctx = Ctx { ci_env: upper_words("env:\n  X: 1\n").collect(), ..Ctx::default() };
         assert_eq!(hits_in("crates/x/src/tests.rs", src, &ctx), []);
     }
 
@@ -3987,5 +5271,273 @@ mod tests {
         let found = lint_file("crates/x/src/tests.rs", src, &ctx());
         assert_eq!(found.iter().map(|h| (h.rule, h.line, h.first, h.last)).collect::<Vec<_>>(), [(Rule::IgnoreWithoutReason, 2, 2, 3)]);
         assert!(touches(&found[0], Some(&[3].into_iter().collect())), "a change to the reason alone");
+    }
+
+    fn only(rule: &'static str, src: &str) -> Vec<(usize, &'static str)> {
+        hits(src).into_iter().filter(|h| h.1 == rule).collect()
+    }
+
+    #[test]
+    fn mirrors_call_the_same_function_on_both_sides() {
+        let bad = "#[test]\nfn t() {\n    assert_eq!(scale(p, 2.0), scale(p, 1.0) * 2.0);\n}\n";
+        assert_eq!(only("mirror", bad), [(3, "mirror")]);
+        let written = "#[test]\nfn t() {\n    assert_eq!(scale(p, 2.0), Point::new(2.0, 4.0));\n}\n";
+        assert_eq!(only("mirror", written), []);
+        let builders = "#[test]\nfn t() {\n    assert_eq!(Some(area(a)), Some(4.0));\n    assert_eq!(a.to_string(), b.to_string());\n}\n";
+        assert_eq!(only("mirror", builders), [], "a builder or conversion on both sides");
+        let same = "#[test]\nfn t() {\n    assert_eq!(scale(p), scale(p));\n}\n";
+        assert_eq!(only("mirror", same), [], "identical sides are self-compare's");
+        let oracle = "#[test]\nfn t() {\n    assert_eq!(actual::area(s), reference::area(s) * 2.0);\n}\n";
+        assert_eq!(only("mirror", oracle), [], "two functions of the same name in different paths");
+        let ne = "#[test]\nfn t() {\n    assert_ne!(hash(a), hash(b));\n}\n";
+        assert_eq!(only("mirror", ne), [], "two inputs that must differ");
+        let allowed =
+            "#[test]\nfn t() {\n    // test-lint: allow mirror doubling is linear here\n    assert_eq!(scale(p, 2.0), scale(p, 1.0) * 2.0);\n}\n";
+        assert_eq!(only("mirror", allowed), []);
+    }
+
+    #[test]
+    fn echoes_check_only_constants_or_the_fixture() {
+        let constant = "#[test]\nfn t() {\n    assert_eq!(MAX_ZOOM, 64.0);\n    assert!(Kind::A != Kind::B);\n}\n";
+        assert_eq!(only("constant-echo", constant), [(2, "constant-echo")]);
+        let fixture =
+            "#[test]\nfn t() {\n    let input = vec![1, 2, 3];\n    let n = 3;\n    let _ = process(&input);\n    assert_eq!(input.len(), n);\n}\n";
+        assert_eq!(only("fixture-only", fixture), [(2, "fixture-only")]);
+        let result = "#[test]\nfn t() {\n    let input = vec![1, 2, 3];\n    let out = process(&input);\n    assert_eq!(out.len(), 3);\n}\n";
+        assert_eq!(only("fixture-only", result), [], "the result of the code under test");
+        let shadowed = "#[test]\nfn t() {\n    let n = 1;\n    for n in results() {\n        assert_eq!(n, 2);\n    }\n}\n";
+        assert_eq!(only("fixture-only", shadowed), [], "a loop binding that shadows the fixture");
+        let changed = "#[test]\nfn t() {\n    let mut input = vec![1, 2, 3];\n    process(&mut input);\n    assert_eq!(input.len(), 3);\n}\n";
+        assert_eq!(only("fixture-only", changed), [], "a mutable local the code changes");
+        let borrowed = "#[test]\nfn t() {\n    let input = &mut [3, 1];\n    sort(input);\n    assert_eq!(*input, [1, 3]);\n}\n";
+        assert_eq!(only("fixture-only", borrowed), [], "an immutable binding of a mutable reference");
+        let pattern = "#[test]\nfn t() {\n    let (a, b) = split(4);\n    assert_eq!(a, 2);\n    assert_eq!(b, 2);\n}\n";
+        assert_eq!(only("fixture-only", pattern), [], "a pattern binding of a result");
+        let mixed = "#[test]\nfn t() {\n    assert_eq!(MAX_ZOOM, 64.0);\n    assert_eq!(zoom_in(1.0), 2.0);\n}\n";
+        assert_eq!(only("constant-echo", mixed), [], "one real assertion keeps the test");
+        let shadowed = "#[test]\nfn t() {\n    let x = 1;\n    let x = double(x);\n    assert_eq!(x, 2);\n}\n";
+        assert_eq!(only("fixture-only", shadowed), [], "the reaching binding is a call");
+        let helper = "#[test]\nfn t() {\n    assert_eq!(MAX, 4);\n    check_all();\n}\n";
+        assert_eq!(only("constant-echo", helper), [], "an asserting helper");
+        let printed = "#[test]\nfn t() {\n    let got = sample(1.0);\n    assert_eq!(format!(\"{got:?}\"), \"1\");\n}\n";
+        assert_eq!(hits(printed), [], "format! reads a local inside its string");
+        let scoped = "#[test]\nfn t() {\n    let result = compute();\n    {\n        let result = 0;\n        consume(result);\n    }\n    assert_eq!(result, 1);\n}\n";
+        assert_eq!(hits(scoped), [], "a binding in a block that has ended");
+        let later = "#[test]\nfn t() {\n    let x = compute();\n    let y = x;\n    let x = 0;\n    assert_eq!(y, 2);\n    assert_eq!(x, 0);\n}\n";
+        assert_eq!(hits(later), [], "an initializer reads the binding that reaches it, not a later one");
+    }
+
+    #[test]
+    fn never_run_tests_are_compiled_out_on_every_ci_target() {
+        let mac = "#[cfg(target_os = \"macos\")]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", mac), [(3, "never-run")]);
+        let module = "#[cfg(all(test, windows))]\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\n";
+        assert_eq!(hits_in("crates/x/src/lib.rs", module, &ctx()).into_iter().filter(|h| h.1 == "never-run").count(), 1);
+        let file = "#![cfg(target_os = \"macos\")]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", file), [(3, "never-run")]);
+        let unix = "#[cfg(unix)]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", unix), [], "Linux runs it");
+        let not_mac = "#[cfg(not(target_os = \"macos\"))]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", not_mac), []);
+        let raw = "#[cfg(target_os = r\"linux\")]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", raw), [], "a raw string value");
+        let feature = "#[cfg(feature = \"gpu\")]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", feature), [], "a feature CI may enable");
+        let any = "#[cfg(any(target_os = \"macos\", target_os = \"linux\"))]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", any), []);
+        let win = "#[cfg(windows)]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits_in("apps/vectorcraft/src/printing/tests.rs", win, &ctx()), [], "the printing workflow runs it on Windows");
+        assert_eq!(hits_in("crates/x/src/tests.rs", win, &ctx()), [(3, "never-run")]);
+        let other = "#[cfg(target_os = \"macos\")]\nfn helper() {}\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", other), [], "a cfg on another item");
+        let case = "#[cfg(windows)]\n#[test_case(1; \"one\")]\nfn t(n: usize) {\n    assert_eq!(f(n), 2);\n}\n";
+        assert_eq!(only("never-run", case), [(3, "never-run")], "a `;` inside a later attribute");
+    }
+
+    #[test]
+    fn reads_source_spans_reach_a_path_on_a_later_line() {
+        let src = "#[test]\nfn t() {\n    let s = fs::read_to_string(\n        root.join(\"src/lib.rs\"),\n    )\n    .unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        let found: Vec<Hit> = lint_file("crates/x/src/tests.rs", src, &ctx()).into_iter().filter(|h| h.rule == Rule::ReadsSource).collect();
+        assert_eq!(found.iter().map(|h| (h.line, h.first, h.last)).collect::<Vec<_>>(), [(3, 3, 5)]);
+        assert!(touches(&found[0], Some(&[4].into_iter().collect())), "a change to the path alone");
+    }
+
+    #[test]
+    fn never_run_follows_the_cfg_of_the_mod_declaration() {
+        let files: HashMap<&str, &str> = [
+            ("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\nmod mac;\nmod plain;\n"),
+            ("crates/x/src/mac.rs", "mod inner;\n"),
+            ("crates/x/src/mac/inner.rs", ""),
+        ]
+        .into_iter()
+        .collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let paths: Vec<String> = ["crates/x/src/mac.rs", "crates/x/src/mac/inner.rs", "crates/x/src/plain.rs", "crates/x/tests/it.rs"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cfgs = module_cfgs(&paths, &read);
+        assert_eq!(cfgs.get("crates/x/src/mac.rs").map(Vec::as_slice), Some(&["target_os=\"macos\"".to_owned()][..]));
+        assert!(cfgs.contains_key("crates/x/src/mac/inner.rs"), "inherited through mac.rs");
+        assert!(!cfgs.contains_key("crates/x/src/plain.rs") && !cfgs.contains_key("crates/x/tests/it.rs"));
+        let ctx = Ctx { module_cfgs: cfgs, ..ctx() };
+        let test = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\n";
+        assert_eq!(hits_in("crates/x/src/mac/inner.rs", test, &ctx), [(4, "never-run")]);
+        assert_eq!(hits_in("crates/x/src/plain.rs", test, &ctx), []);
+    }
+
+    #[test]
+    fn never_run_follows_the_cfg_around_the_mod_declaration() {
+        let inner = "#![cfg(target_os = \"macos\")]\nmod child;\n";
+        assert_eq!(declared_cfgs(inner, "child"), Some(vec!["target_os=\"macos\"".to_owned()]));
+        let block = "#[cfg(windows)]\nmod platform {\n    mod child;\n}\n";
+        assert_eq!(declared_cfg_spans(block, "child", Some("platform")).map(|(p, _)| p), Some(vec!["windows".to_owned()]));
+        assert_eq!(declared_cfgs(block, "child"), None, "the nested declaration loads platform/child.rs");
+        let nested = "#[cfg(windows)]\nmod child;\nmod other {\n    mod child;\n}\n";
+        assert_eq!(declared_cfgs(nested, "child"), Some(vec!["windows".to_owned()]), "other/child.rs is another file");
+        assert_eq!(declared_cfg_spans(nested, "child", Some("other")).map(|(p, _)| p), Some(vec![]));
+        assert_eq!(declared_cfgs("mod child;\n", "child"), Some(vec![]));
+    }
+
+    #[test]
+    fn never_run_hits_cover_the_attribute_that_turns_the_test_off() {
+        let src = "#[cfg(target_os = \"macos\")]\nmod mac {\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\n";
+        let found = lint_file("crates/x/src/tests.rs", src, &ctx());
+        let hit = found.iter().find(|h| h.rule == Rule::NeverRun).map(|h| (h.first, h.line));
+        assert_eq!(hit, Some((3, 4)));
+        let hit = found.iter().find(|h| h.rule == Rule::NeverRun).unwrap();
+        assert!(touches(hit, Some(&[1].into_iter().collect())), "a change to the cfg alone");
+        let helper =
+            "#[cfg(target_os = \"macos\")]\nmod mac {\n    fn helper() {}\n\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\n";
+        let found = lint_file("crates/x/src/tests.rs", helper, &ctx());
+        let hit = found.iter().find(|h| h.rule == Rule::NeverRun).unwrap();
+        assert!(!touches(hit, Some(&[3].into_iter().collect())), "a helper between the cfg and the test");
+        let commented = "#[cfg(target_os = /* supported */ \"linux\")]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", commented), [], "a comment inside the predicate");
+    }
+
+    #[test]
+    fn never_run_counts_a_changed_mod_declaration_in_another_file() {
+        let files: HashMap<&str, &str> =
+            [("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\nmod child;\n"), ("crates/x/src/child.rs", "")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let (module_cfgs, module_sites) = module_ctx(&["crates/x/src/child.rs".to_owned()], &read);
+        let ctx = Ctx { module_cfgs, module_sites, ..ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        let found = lint_file("crates/x/src/child.rs", test, &ctx);
+        let hit = found.iter().find(|h| h.rule == Rule::NeverRun).unwrap();
+        let changed = |lines: &[usize]| BTreeMap::from([("crates/x/src/lib.rs".to_owned(), Some(lines.iter().copied().collect()))]);
+        assert!(touches_in(hit, &changed(&[1])), "the cfg on the declaration changed");
+        assert!(!touches_in(hit, &changed(&[2])), "only the declaration line changed");
+    }
+
+    #[test]
+    fn never_run_resolves_inline_parents_and_several_owners() {
+        let files: HashMap<&str, &str> = [
+            ("crates/x/src/lib.rs", "#[cfg(windows)]\nmod platform {\n    mod child;\n}\n#[cfg(target_os = \"macos\")]\nmod shared;\n"),
+            ("crates/x/src/main.rs", "mod shared;\n"),
+        ]
+        .into_iter()
+        .collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let paths: Vec<String> = ["crates/x/src/platform/child.rs", "crates/x/src/shared.rs"].into_iter().map(String::from).collect();
+        let cfgs = module_cfgs(&paths, &read);
+        assert_eq!(cfgs.get("crates/x/src/platform/child.rs").map(Vec::as_slice), Some(&["windows".to_owned()][..]));
+        assert!(!cfgs.contains_key("crates/x/src/shared.rs"), "main.rs compiles it on every target");
+    }
+
+    #[test]
+    fn exact_pixels_compare_a_rect_with_numbers() {
+        let ui = |body: &str| format!("use egui::Rect;\n#[test]\nfn t() {{\n    {body}\n}}\n");
+        let px = |body: &str| only("exact-pixel", &ui(body));
+        assert_eq!(px("assert_eq!(button_rect.min.x, 12.0);"), [(4, "exact-pixel")]);
+        assert_eq!(px("assert_eq!(resp.rect, Rect::from_min_size(pos2(0.0, 20.0), vec2(80.0, 24.0)));"), [(4, "exact-pixel")]);
+        assert_eq!(px("assert!(rect.width() == 120.0);"), [(4, "exact-pixel")]);
+        assert_eq!(px("assert!(panel_rect.contains_rect(button_rect));"), [], "a relationship");
+        assert_eq!(px("assert!(rect.width() >= SPACING);"), []);
+        assert_eq!(px("assert_eq!(button_rect.width() / panel_rect.width(), 0.5);"), [], "a ratio");
+        assert_eq!(px("assert_eq!(rects.len(), 3);"), [], "a count");
+        assert_eq!(px("assert_eq!(correct, 3);"), [], "a word that only contains rect");
+        assert_eq!(px("assert_eq!(tabs_rect(&app).min.y, 0.0);"), [(4, "exact-pixel")], "a call that returns a rect");
+        assert_eq!(px("assert_eq!(doc.artboards[1].rect.width(), 100.0);"), [], "document geometry in a UI test");
+        assert_eq!(px("assert_eq!((rect.x0, rect.y0), (200.0, 200.0));"), [], "document corners");
+        assert_eq!(px("assert_eq!(rgb8(&fill_color(&app, rect)), [255, 255, 255]);"), [], "a rect passed on");
+        assert_eq!(px("assert_eq!(column_for_x(button_rect.min.x), 2);"), [], "a coordinate passed on");
+        assert_eq!(px("assert_eq!(cell_at(button_rect.min.x, 3), 2);"), [], "a coordinate passed on before another argument");
+        assert_eq!(px("assert_eq!((button_rect.min.x, button_rect.min.y), (1.0, 2.0));"), [(4, "exact-pixel")], "a tuple of coordinates");
+        let engine = "#[test]\nfn t() {\n    assert_eq!(art_rect.width(), 10.0);\n}\n";
+        assert_eq!(only("exact-pixel", engine), [], "document geometry outside UI code");
+    }
+
+    #[test]
+    fn reads_source_covers_read_to_string_of_rust_files() {
+        let read = "#[test]\nfn t() {\n    let s = fs::read_to_string(root.join(\"src/lib.rs\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", read), [(3, "reads-source")]);
+        let data = "#[test]\nfn t() {\n    let s = fs::read_to_string(root.join(\"data.json\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", data), []);
+        let commented = "#[test]\nfn t() {\n    let s = fs::read_to_string(/* formerly \"src/lib.rs\" */ \"fixture.json\").unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", commented), [], "a path in a comment");
+        let dir = "#[test]\nfn t() {\n    let s = fs::read_to_string(root.join(\"fixtures.rs\").join(\"input.json\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", dir), [], "a directory whose name ends in .rs");
+        let formatted = "#[test]\nfn t() {\n    let s = fs::read_to_string(format!(\"{}/input.json\", \"fixtures.rs\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", formatted), [], "a format argument that ends in .rs");
+        let formatted_rs =
+            "#[test]\nfn t() {\n    let s = fs::read_to_string(format!(\"{}/lib.rs\", dir)).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", formatted_rs), [(3, "reads-source")]);
+        let joined_json = "#[test]\nfn t() {\n    let s = fs::read_to_string(PathBuf::from(format!(\"{}/fixtures.rs\", root)).join(\"input.json\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", joined_json), [], "a join after the format call ends the path");
+        let joined_rs = "#[test]\nfn t() {\n    let s = fs::read_to_string(PathBuf::from(format!(\"{}/fixtures\", root)).join(\"lib.rs\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", joined_rs), [(3, "reads-source")]);
+    }
+
+    #[test]
+    fn weak_predicates_keep_the_polarity_of_a_negation() {
+        assert!(weak_predicate("parse(input).is_ok()"));
+        assert!(weak_predicate("!xs.is_empty()"));
+        assert!(!weak_predicate("!parse(input).is_ok()"), "a rejection");
+        assert!(!weak_predicate("!x.is_some()"), "an absence");
+        assert!(weak_predicate("!!x.is_some()"));
+    }
+
+    #[test]
+    fn never_run_reads_escaped_values_as_unknown() {
+        let escaped = "#[cfg(target_os = \"lin\\x75x\")]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(only("never-run", escaped), []);
+    }
+
+    #[test]
+    fn never_run_takes_every_declaration_of_a_module() {
+        let files: HashMap<&str, &str> =
+            [("crates/x/src/lib.rs", "#[cfg(windows)]\nmod child;\n#[cfg(unix)]\nmod child;\n"), ("crates/x/src/child.rs", "")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let (module_cfgs, module_sites) = module_ctx(&["crates/x/src/child.rs".to_owned()], &read);
+        let both = Ctx { module_cfgs, module_sites, ..ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits_in("crates/x/src/child.rs", test, &both), [], "the unix declaration builds it on Linux");
+        let files: HashMap<&str, &str> = [("crates/x/src/lib.rs", "#[cfg(windows)]\nmod child;\n")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let (module_cfgs, module_sites) = module_ctx(&["crates/x/src/child.rs".to_owned()], &read);
+        let windows = Ctx { module_cfgs, module_sites, ..ctx() };
+        assert_eq!(hits_in("crates/x/src/child.rs", test, &windows), [(2, "never-run")]);
+    }
+
+    #[test]
+    fn never_run_does_not_count_a_cfg_true_on_every_target() {
+        let files: HashMap<&str, &str> = [("crates/x/src/lib.rs", "#[cfg(unix)]\nmod child;\n")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let (module_cfgs, module_sites) = module_ctx(&["crates/x/src/child.rs".to_owned()], &read);
+        let unix = Ctx { module_cfgs, module_sites, ..ctx() };
+        let test = "#[cfg(target_os = \"macos\")]\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        let found = lint_file("crates/x/src/child.rs", test, &unix);
+        let hit = found.iter().find(|h| h.rule == Rule::NeverRun).unwrap();
+        let changed = BTreeMap::from([("crates/x/src/lib.rs".to_owned(), Some([1].into_iter().collect()))]);
+        assert!(!touches_in(hit, &changed), "cfg(unix) holds on Linux and FreeBSD");
+        let files: HashMap<&str, &str> = [("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\nmod child;\n")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let (module_cfgs, module_sites) = module_ctx(&["crates/x/src/child.rs".to_owned()], &read);
+        let mac = Ctx { module_cfgs, module_sites, ..ctx() };
+        let found = lint_file("crates/x/src/child.rs", test, &mac);
+        let hit = found.iter().find(|h| h.rule == Rule::NeverRun).unwrap();
+        assert!(touches_in(hit, &changed), "a macOS-only module cfg");
     }
 }
