@@ -355,8 +355,8 @@ fn marks_on_a_blend_key_or_compound_shape_operand_go_above_the_live_object() {
             s.execute("object.blend.spine.reshapeSegment", &json!({"id": blend.0, "segment": 0, "t": 0.5, "dx": 0, "dy": 60})).unwrap();
         }
         let before = node(&s, blend);
-        let d = &s.doc().unwrap().doc;
-        let drawn = vectorcraft_render::drawn_bounds(d, d.node(blend).unwrap()).unwrap();
+        let vectorcraft_doc::NodeKind::Blend { children: keys, spec } = &before.kind else { panic!("a blend") };
+        let drawn = vectorcraft_doc::live::blend_expand(keys, spec).iter().filter_map(Node::visual_bounds).reduce(|a, b| a.union(b)).unwrap();
         select(&mut s, &[a, b]);
         let r = s.execute(COMMAND, &json!({"bounds": "visual"})).unwrap();
         let marks = ids_of(&r);
@@ -412,6 +412,53 @@ fn marks_on_an_outlined_glyph_stay_directly_above_it_inside_the_outlines_group()
         expected.insert(1, mark);
         assert_eq!(children(&s, outlines), expected);
         assert!(near(marks_bounds(&s, mark), (bounds.x0, bounds.y0, bounds.x1, bounds.y1)));
+    }
+}
+
+#[test]
+fn marks_measure_blend_keys_and_steps_placed_on_a_diagonal_spine() {
+    let mut s = session();
+    let a = rect(&mut s, 20.0, 30.0, 40.0, 10.0);
+    let b = rect(&mut s, 120.0, 130.0, 20.0, 40.0);
+    select(&mut s, &[a, b]);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 8})).unwrap();
+    s.execute("object.blend.make", &json!({"spacing": "steps", "steps": 3, "orientation": "path"})).unwrap();
+    let blend = s.doc().unwrap().selection.objects[0];
+    let before = node(&s, blend);
+    let vectorcraft_doc::NodeKind::Blend { children: keys, spec } = &before.kind else { panic!("a blend") };
+    let placed = vectorcraft_doc::live::blend_expand(keys, spec);
+    assert!(placed.len() > keys.len());
+    let geometry = placed.iter().map(|n| n.path_data().unwrap().bounds().unwrap()).reduce(|a, b| a.union(b)).unwrap();
+    let visual = placed.iter().map(|n| n.visual_bounds().unwrap()).reduce(|a, b| a.union(b)).unwrap();
+    let stored = before.geometric_bounds().unwrap();
+    assert!(geometry.y0 < stored.y0 || geometry.y1 > stored.y1);
+    assert!(visual.x0 < geometry.x0 && visual.y0 < geometry.y0 && visual.x1 > geometry.x1 && visual.y1 > geometry.y1);
+
+    for selected in [vec![a], vec![a, b], vec![blend]] {
+        for style in ["corners", "rectangle"] {
+            for (bounds, expected) in [("geometric", geometry), ("visual", visual)] {
+                select(&mut s, &selected);
+                let n = steps(&s);
+                let r = s.execute(COMMAND, &json!({"style": style, "bounds": bounds})).unwrap();
+                let marks = ids_of(&r);
+                assert_eq!(r["count"], 1);
+                assert_eq!(marks.len(), 1);
+                let actual = marks_bounds(&s, marks[0]);
+                assert!(
+                    near(actual, (expected.x0, expected.y0, expected.x1, expected.y1)),
+                    "{selected:?}, {style}, {bounds}: {actual:?}, {expected:?}"
+                );
+                for shape in &placed {
+                    let r = if bounds == "visual" { shape.visual_bounds().unwrap() } else { shape.path_data().unwrap().bounds().unwrap() };
+                    assert!(actual.x0 <= r.x0 + 1e-6 && actual.y0 <= r.y0 + 1e-6 && actual.x1 >= r.x1 - 1e-6 && actual.y1 >= r.y1 - 1e-6);
+                }
+                assert_eq!(node(&s, blend), before);
+                assert_eq!(steps(&s), n + 1);
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(node(&s, blend), before);
+            }
+        }
     }
 }
 

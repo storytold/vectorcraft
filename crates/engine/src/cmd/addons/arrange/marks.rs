@@ -144,7 +144,12 @@ fn measured_object(d: &Document, id: NodeId) -> NodeId {
                 NodeKind::Blend { spec, .. } => {
                     (spec.spine.is_some() && !spec.no_spine) || spec.orientation == vectorcraft_doc::BlendOrientation::AlignToPath
                 }
-                _ => n.extras().shaper.is_some() || (n.extras().trace.is_some() && !n.editing_children().iter().any(|c| c.id == at)),
+                _ => {
+                    n.extras().shaper.is_some()
+                        || (n.extras().trace.is_some()
+                            && n.children()
+                                .is_some_and(|children| children.first().is_some_and(|c| c.id == at) && n.editing_children().len() < children.len()))
+                }
             };
             if redraws {
                 measured = up;
@@ -182,6 +187,12 @@ fn mark_bounds(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         let Some(n) = d.node(id).filter(|n| !n.is_guide()) else { continue };
+        let placed = matches!(n.kind, NodeKind::Blend { .. }).then(|| {
+            let mut art = vectorcraft_render::effects::expand_live_deep(Some(d), n);
+            art.appearance = n.appearance.clone();
+            art
+        });
+        let n = placed.as_ref().unwrap_or(n);
         let bounds = if visual { drawn_bounds_with(&symbols, n) } else { n.geometric_bounds_with(&symbols) };
         let Some(r) = bounds.filter(|r| r.width() > FLAT || r.height() > FLAT) else { continue };
         // Corner legs are at most half a side, so an object too small for any leg gets no marks.
