@@ -817,7 +817,15 @@ fn staged_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenRepor
 /// type, images, symbol instances, live objects) and on single fills and strokes, in the layers,
 /// opacity masks, symbol definitions and pattern tiles.
 pub fn flatten_raster_effects(doc: &Document) -> Option<Document> {
+    #[cfg(test)]
+    FLATTENED.with(|n| n.set(n.get() + 1));
     flatten(doc, &mut FlattenReport::new(Which::All, doc))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread called [`flatten_raster_effects`].
+    pub(crate) static FLATTENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A copy of `doc` in which the objects with Photoshop-style raster effects (Radial Blur, Unsharp

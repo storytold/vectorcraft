@@ -90,5 +90,6 @@ fn line_and_head_share_one_opacity_group() {
         _ => {}
     });
     assert!(group_opacity.is_some_and(|o| (o - 0.5).abs() < 0.01), "{group_opacity:?}");
+    assert!(!leaf_opacities.is_empty(), "the line and its head come back as paths");
     assert!(leaf_opacities.iter().all(|o| (o - 1.0).abs() < 1e-3), "{leaf_opacities:?}");
 }

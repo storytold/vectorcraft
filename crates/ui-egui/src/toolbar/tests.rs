@@ -318,6 +318,9 @@ fn the_controls_under_the_tools_share_a_line_under_a_rule() {
     let chips = ["Color (, or Shift+,)", "Gradient (. or Shift+.)", "None (/)"].map(|label| named_rect(&nodes, label));
     assert!(chips.iter().all(|r| (r.top() - chips[0].top()).abs() < 0.5), "one line: {chips:?}");
     let last = cells(&app, &nodes).into_iter().max_by(|a, b| a.bottom().total_cmp(&b.bottom())).expect("the rail shows tools");
+    // The line fits the column of tools, and the chips do not cover each other.
+    assert!(chips.iter().all(|r| r.left() >= last.left() - 0.5 && r.right() <= last.right() + 0.5), "inside {last:?}: {chips:?}");
+    assert!(chips.windows(2).all(|w| w[0].right() <= w[1].left() + 0.01), "apart: {chips:?}");
     let proxy = named_rect(&nodes, "Fill and Stroke");
     let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 2000.0)));
     let out = crate::testing::app_frame(&mut app, &ctx, egui::RawInput { time: Some(1.0), screen_rect, ..Default::default() });
@@ -334,6 +337,22 @@ fn the_controls_under_the_tools_share_a_line_under_a_rule() {
         })
         .count();
     assert_eq!(rules, 1, "one rule lies between the last tool {last:?} and Fill and Stroke {proxy:?}");
+}
+
+/// At UI scale 2 the one-column rail's Color, Gradient and None chips still share one line inside the column of tools.
+#[test]
+fn the_color_chips_share_a_line_at_ui_scale_2() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    app.session.prefs.ui_scaling = 2.0;
+    app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
+    let nodes = settled(&mut app, &ctx, 0.0, 2000.0);
+    assert_eq!(ctx.zoom_factor(), 2.0, "the frames run at UI scale 2");
+    let chips = ["Color (, or Shift+,)", "Gradient (. or Shift+.)", "None (/)"].map(|label| named_rect(&nodes, label));
+    assert!(chips.iter().all(|r| (r.top() - chips[0].top()).abs() < 0.5), "one line: {chips:?}");
+    let last = cells(&app, &nodes).into_iter().max_by(|a, b| a.bottom().total_cmp(&b.bottom())).expect("the rail shows tools");
+    assert!(chips.iter().all(|r| r.left() >= last.left() - 0.5 && r.right() <= last.right() + 0.5), "inside {last:?}: {chips:?}");
+    assert!(chips.windows(2).all(|w| w[0].right() <= w[1].left() + 0.01), "apart: {chips:?}");
 }
 
 /// A screen reader reads the drawing-mode buttons' state as the rail shows it, in every mode: in two columns the

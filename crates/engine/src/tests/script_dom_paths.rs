@@ -239,6 +239,23 @@ fn path_items_read_non_index_numbers_as_names() {
     }
 }
 
+/// `pathItems` read with a name that is the text of a number but not an array index, such as `-1`
+/// or `1.5`, gives the path of that name, and `undefined` when no path has it; `index` still takes
+/// a number as a position, as in `pageItems`.
+#[test]
+fn path_items_read_with_a_number_name_that_is_not_an_index_give_the_named_path() {
+    let (mut s, a, _) = doc();
+    s.execute("object.setProps", &json!({"ids": [a.0], "name": "-1"})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems, m = [];\
+         vc.log([p['-1'] === p.getByName('-1'), '-1' in p, p[-1] === p.getByName('-1'), p['1.5'] === undefined, '1.5' in p]);\
+         try { p.index(-1); } catch (e) { m.push(e.message); }\
+         vc.log(m);",
+    );
+    assert_eq!(out, vec![json!([true, true, true, true, false]), json!(["Not found"])]);
+}
+
 /// Paths on a locked artboard stay, a path in a group included: `removeAll()` throws and deletes
 /// nothing, as `pageItems.removeAll()` and `remove()` do.
 #[test]
