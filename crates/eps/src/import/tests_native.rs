@@ -8238,6 +8238,7 @@ fn type_with_a_distort_effect_comes_in_as_type_with_it_live() {
     // An angle that isn't a number: the drawing as paths, and no effect on the type.
     let (texts, paths) = open("Adobe Twirl", "NaN /Real (angle) ,\n");
     assert_eq!(paths, 1, "{texts:?}");
+    assert_eq!(texts.len(), 1, "{texts:?}");
     assert!(texts.iter().all(|(_, effects)| effects.is_empty()), "{texts:?}");
 }
 
