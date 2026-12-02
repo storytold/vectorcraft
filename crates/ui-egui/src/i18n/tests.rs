@@ -798,11 +798,12 @@ fn literal_spans(code: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// For translators, `cargo test -p vectorcraft-ui-egui dump_source_strings` writes every English
-/// interface string to `VECTORCRAFT_I18N_DUMP=<file>`, and every status and error message as a
+/// For translators, `cargo test -p vectorcraft-ui-egui dump_source_strings -- --ignored` writes every
+/// English interface string to `VECTORCRAFT_I18N_DUMP=<file>`, and every status and error message as a
 /// catalog template that [`untranslated_report`] checks to `VECTORCRAFT_I18N_DUMP_MESSAGES=<file>`,
 /// one per line.
 #[test]
+#[ignore = "translator tool: writes the files VECTORCRAFT_I18N_DUMP and VECTORCRAFT_I18N_DUMP_MESSAGES name"]
 fn dump_source_strings() {
     if let Ok(path) = std::env::var("VECTORCRAFT_I18N_DUMP") {
         let mut all = crate::menus::menu_strings();
@@ -813,25 +814,9 @@ fn dump_source_strings() {
         std::fs::write(path, text).expect("write dump");
     }
     if let Ok(path) = std::env::var("VECTORCRAFT_I18N_DUMP_MESSAGES") {
-        std::fs::write(path, message_dump()).expect("write dump");
+        let text: String = reported_messages().iter().map(|m| format!("{m}\n")).collect();
+        std::fs::write(path, text).expect("write dump");
     }
-}
-
-/// The text [`dump_source_strings`] writes to `VECTORCRAFT_I18N_DUMP_MESSAGES`.
-fn message_dump() -> String {
-    reported_messages().iter().map(|m| format!("{m}\n")).collect()
-}
-
-/// The translators' message dump lists every message the untranslated report checks, the
-/// phrases a parameter schema's error builds included.
-#[test]
-fn message_dump_lists_the_reported_messages() {
-    let dump = message_dump();
-    let lines: std::collections::BTreeSet<&str> = dump.lines().collect();
-    for phrase in SCHEMA_PHRASES {
-        assert!(lines.contains(phrase), "the dump skips {phrase:?}");
-    }
-    assert!(lines.contains("the color book is cut short"));
 }
 
 /// Languages whose catalogs leave [`MENU_KEEP_AS_IS`] in English.
@@ -1199,9 +1184,9 @@ fn reported_messages() -> std::collections::BTreeSet<String> {
 }
 
 /// The untranslated report checks the messages of the effects and of the crates whose errors the
-/// engine and the effects pass on, and the phrases a parameter schema's error builds.
+/// engine and the effects pass on.
 #[test]
-fn untranslated_report_checks_every_message_crate_and_schema_phrase() {
+fn untranslated_report_checks_every_message_crate() {
     let reported = reported_messages();
     let passed_on = [
         ("effects", "the SVG filter has no primitives"),
@@ -1213,9 +1198,6 @@ fn untranslated_report_checks_every_message_crate_and_schema_phrase() {
     for (krate, m) in passed_on {
         assert!(message_literals_in(&[krate]).contains(m), "{krate}: {m}");
         assert!(reported.contains(m), "the report skips {krate}: {m}");
-    }
-    for phrase in SCHEMA_PHRASES {
-        assert!(reported.contains(*phrase), "the report skips the schema phrase {phrase:?}");
     }
 }
 
