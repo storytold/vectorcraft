@@ -452,12 +452,19 @@ fn difference_parts(a: f64, d: f64, b: f64, c: f64) -> [Wide; 4] {
 /// point between the largest number and 2^1024: at it or past it the result is infinite. Below it
 /// a finite rounded quotient is kept, and an infinite one is replaced by the number the exact
 /// quotient rounds to, found from the halfway points 2^1024 − j·2^970 (odd `j`) below, ties to the
-/// even one. The exact parts are worked out only then. Adding 0 turns -0 into 0.
+/// even one. When the rounded quotient is below 2^-1023, where every number is a multiple of the
+/// smallest number, the result is the multiple whose halfway points to its neighbors hold the exact
+/// quotient, ties to the even one, so a quotient just past half the smallest number is not rounded
+/// to 0. The exact parts are worked out only then. Adding 0 turns -0 into 0.
 fn quotient(num: Wide, exact_num: impl Fn() -> [Wide; 4], det: Wide, exact_det: impl Fn() -> [Wide; 4]) -> f64 {
+    if num.m == 0.0 {
+        return 0.0;
+    }
     let v = num.div(det).value() + 0.0;
     // 2^1024 − 9·2^971, eight steps below the largest number.
     let near_top = f64::MAX - 8.0 * pow2(971);
-    if v.is_finite() && v.abs() < near_top {
+    let tiny = f64::MIN_POSITIVE / 2.0;
+    if v.is_finite() && v.abs() < near_top && v.abs() >= tiny {
         return v;
     }
     let (exact_num, exact_det) = (exact_num(), exact_det());
@@ -466,6 +473,9 @@ fn quotient(num: Wide, exact_num: impl Fn() -> [Wide; 4], det: Wide, exact_det: 
         _ => 1.0,
     };
     let (sn, sd) = (sign(&exact_num), sign(&exact_det));
+    if v.abs() < tiny {
+        return small_quotient(v, &exact_num, &exact_det, sn, sd);
+    }
     // The sign of |num| − (2^1024 − j·2^970)·|det|. Scaling by a power of 2 is exact, and each
     // `j·m` is split into its rounded value and the part that rounding drops.
     let past = |j: f64| {
@@ -504,6 +514,54 @@ fn quotient(num: Wide, exact_num: impl Fn() -> [Wide; 4], det: Wide, exact_det: 
         }
     }
     top * sn * sd
+}
+
+/// The exact quotient of `exact_num` by `exact_det`, whose signs are `sn` and `sd`, rounded to a
+/// multiple of the smallest number, ties to the even multiple, starting from the rounded quotient
+/// `v`, which is below 2^-1023 and within a few steps of it.
+fn small_quotient(v: f64, exact_num: &[Wide; 4], exact_det: &[Wide; 4], sn: f64, sd: f64) -> f64 {
+    let step = f64::from_bits(1);
+    // The sign of |num| − j·2^-1075·|det|, with each `j·m` split into its rounded value and the
+    // part that rounding drops. `j` is odd and below 2^53, so it is exact.
+    let past = |j: f64| {
+        let times_j = |w: Wide| {
+            let hi = j * w.m * sd;
+            let lo = (j * sd).mul_add(w.m, 0.0 - hi);
+            [Wide::new(0.0 - hi, w.e.saturating_sub(1075)), Wide::new(0.0 - lo, w.e.saturating_sub(1075))]
+        };
+        let sum = exact_num.iter().map(|&w| Wide { m: w.m * sn, e: w.e }).chain(exact_det.iter().flat_map(|&w| times_j(w))).fold(Parts::EMPTY, grow);
+        match sum.as_slice().last() {
+            Some(w) if w.m > 0.0 => 1,
+            Some(w) if w.m < 0.0 => -1,
+            _ => 0,
+        }
+    };
+    // `k` steps; dividing by the smallest number is exact.
+    let mut k = v.abs() / step;
+    let even = |k: f64| k % 2.0 == 0.0;
+    for _ in 0..8 {
+        match past(2.0 * k + 1.0) {
+            1 => k += 1.0,
+            0 => {
+                k = if even(k) { k } else { k + 1.0 };
+                break;
+            }
+            _ => {
+                if k == 0.0 {
+                    break;
+                }
+                match past(2.0 * k - 1.0) {
+                    -1 => k -= 1.0,
+                    0 => {
+                        k = if even(k) { k } else { k - 1.0 };
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    k * step * sn * sd + 0.0
 }
 
 fn is_equal(_: &Host, a: &[Data]) -> Answer {

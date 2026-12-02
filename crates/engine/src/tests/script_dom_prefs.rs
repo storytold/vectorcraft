@@ -512,6 +512,28 @@ fn an_inverse_translation_next_to_the_overflow_midpoint_rounds_once() {
 }
 
 #[test]
+fn an_inverse_translation_next_to_half_the_smallest_number_rounds_once() {
+    let mut s = Session::new();
+    // The x-translation's numerator is 2^-1021 + 2^-1075 and the determinant 2^54, so the exact
+    // quotient is 2^-1075 + 2^-1129, just past half the smallest number, which rounds to it. The
+    // rounded numerator 2^-1021 gives 2^-1075, which rounds to 0. With c = 0 the quotient is 2^-1075
+    // itself, which rounds to 0. With both translations negated, the x-translation rounds to minus
+    // the smallest number.
+    let out = log(
+        &mut s,
+        "function mat(v) { return {mValueA: v[0], mValueB: v[1], mValueC: v[2], mValueD: v[3], mValueTX: v[4], mValueTY: v[5]}; }\
+         var t = Math.pow(2, -1021), big = Math.pow(2, 54), small = Math.pow(2, -54);\
+         var i = app.invertMatrix(mat([big, 0, small, 1, -t, t]));\
+         vc.log([i.mValueTX === Number.MIN_VALUE, i.mValueTY === -t]);\
+         var j = app.invertMatrix(mat([big, 0, 0, 1, -t, t]));\
+         vc.log([j.mValueTX, 1 / j.mValueTX > 0]);\
+         var k = app.invertMatrix(mat([big, 0, small, 1, t, -t]));\
+         vc.log([k.mValueTX === -Number.MIN_VALUE, k.mValueTY === t]);",
+    );
+    assert_eq!(out, vec![json!([true, true]), json!([0, true]), json!([true, true])]);
+}
+
+#[test]
 fn inverse_singular_and_equal_matrices() {
     let mut s = Session::new();
     let out = log(
