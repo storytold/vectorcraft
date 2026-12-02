@@ -293,6 +293,12 @@ fn read_small(root: &Path, path: &str) -> Option<String> {
     (std::fs::metadata(&full).ok()?.len() <= MAX_FILE).then(|| std::fs::read_to_string(full).ok()).flatten()
 }
 
+/// The scanned files of the tree at `base`, or `None` when Git cannot list it.
+fn base_files(root: &Path, base: &str) -> Option<Vec<String>> {
+    let list = git(root, &["ls-tree", "-r", "-z", "--name-only", base]).ok()?;
+    Some(list.split('\0').filter(|p| !p.is_empty() && is_scanned(p)).map(str::to_owned).collect())
+}
+
 /// Cache successful and missing reads for one source tree.
 fn cached_read(read: impl Fn(&str) -> Option<String>) -> impl Fn(&str) -> Option<String> {
     let cache = RefCell::new(HashMap::<String, Option<String>>::new());
@@ -324,7 +330,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     // instead of reading the tree, and the target roots beside a shared `tests/<dir>/mod.rs`.
     let overrides = with_root_routes(discover_path_overrides(root, None, &read_work), &files);
     let read_base = cached_read(|p| git(root, &["show", &format!("{base}:{p}")]).ok().filter(|s| s.len() as u64 <= MAX_FILE));
-    let base_overrides = with_root_routes(discover_path_overrides(root, Some(&base), &read_base), &files);
+    // The base's target roots come from the base tree: a root the change deleted still loaded the
+    // shared module beside it.
+    let base_overrides =
+        with_root_routes(discover_path_overrides(root, Some(&base), &read_base), &base_files(root, &base).unwrap_or_else(|| files.clone()));
     // Files a changed file loads, directly or through other modules: a `cfg` added to their `mod`
     // declaration can turn their tests off without a change to them.
     // Deleted files seed the walk too: a module they loaded at the base may have lost its only CI route.
@@ -373,20 +382,49 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
 }
 
 /// Whether `base`, the hits of `base_src` under the base's gates, has a `never-run` hit for the test
-/// of `hit` in `src`. A test is matched by its name and its place among the tests of that name, so
-/// lines that moved still match and tests of one name in different inline modules stay apart.
+/// of `hit` in `src`. A test is matched by its name, the inline modules around it and its place
+/// among the tests of that name in those modules, so lines that moved still match and tests of one
+/// name in different inline modules stay apart, even when a change removes one of the modules.
 fn already_off(base: &[Hit], base_src: &str, src: &str, hit: &Hit) -> bool {
     let place = test_place(src, &hit.test, hit.line);
-    base.iter().filter(|h| h.rule == Rule::NeverRun && h.test == hit.test).any(|h| match place {
-        Some(place) => test_place(base_src, &h.test, h.line) == Some(place),
+    base.iter().filter(|h| h.rule == Rule::NeverRun && h.test == hit.test).any(|h| match &place {
+        Some(place) => test_place(base_src, &h.test, h.line).as_ref() == Some(place),
         None => h.line == hit.line,
     })
 }
 
-/// The index of the test `name` whose `fn` is on `line` among the tests of that name in `src`.
-fn test_place(src: &str, name: &str, line: usize) -> Option<usize> {
+/// The inline modules around the test `name` whose `fn` is on `line` in `src` (outermost first),
+/// and its index among the tests of that name in the same modules.
+fn test_place(src: &str, name: &str, line: usize) -> Option<(Vec<String>, usize)> {
     let lines = Lines::new(src);
-    tests_in(&mask(src)).iter().filter(|t| t.name == name).position(|t| lines.of(t.fn_at) == line)
+    let m = mask(src);
+    let named: Vec<(Vec<String>, usize)> =
+        tests_in(&m).iter().filter(|t| t.name == name).map(|t| (inline_modules(&m, t.fn_at), lines.of(t.fn_at))).collect();
+    let (scope, _) = named.iter().find(|(_, l)| *l == line)?;
+    let index = named.iter().filter(|(s, _)| s == scope).position(|(_, l)| *l == line)?;
+    Some((scope.clone(), index))
+}
+
+/// The names of the inline `mod <name> { … }` blocks around `at` in the masked text `m`, outermost
+/// first.
+fn inline_modules(m: &[u8], at: usize) -> Vec<String> {
+    let mut open: Vec<Option<String>> = vec![];
+    for (i, &c) in m.iter().enumerate().take(at) {
+        match c {
+            b'{' => {
+                let head = m[..i].trim_ascii_end();
+                let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
+                let before = head[..head.len() - name].trim_ascii_end();
+                let keyword = name > 0 && before.ends_with(b"mod") && !before[..before.len() - 3].last().copied().is_some_and(is_ident);
+                open.push(keyword.then(|| String::from_utf8_lossy(&head[head.len() - name..]).into_owned()));
+            }
+            b'}' => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    open.into_iter().flatten().collect()
 }
 
 /// The directory holding the modules that the file `p` declares by name: its own directory for
@@ -3175,13 +3213,15 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
                 // literal (`.join(name)`, `.with_extension(ext)`) names an unknown file. Only steps on
                 // the outer path count: a `.join` inside another step's argument does not.
                 b"read_to_string" => {
+                    // Grouping around the whole argument hides no step: `(root.join(…))`.
+                    let arg = ungroup(arg.strip_suffix(',').unwrap_or(&arg));
                     let step = |s: &'static str| {
-                        rfind_outer(&arg, s).and_then(|at| matching(arg.as_bytes(), at + s.len() - 1).map(|close| (at, s, &arg[at + s.len()..close])))
+                        rfind_outer(arg, s).and_then(|at| matching(arg.as_bytes(), at + s.len() - 1).map(|close| (at, s, &arg[at + s.len()..close])))
                     };
                     match [".join(", ".with_file_name(", ".with_extension("].map(step).into_iter().flatten().max_by_key(|&(at, _, _)| at) {
-                        Some((_, ".with_extension(", ext)) => ext.trim_start_matches('r').trim_matches('#') == "\"rs\"",
-                        Some((_, _, last)) => last_literal(last).is_some_and(|l| l.ends_with(".rs\"")),
-                        None => last_literal(&arg).is_some_and(|l| l.ends_with(".rs\"")),
+                        Some((_, ".with_extension(", ext)) => file_literal(ext) == Some("\"rs\""),
+                        Some((_, _, last)) => file_literal(last).is_some_and(|l| l.ends_with(".rs\"")),
+                        None => file_literal(arg).is_some_and(|l| l.ends_with(".rs\"")),
                     }
                 }
                 _ => arg.trim_end_matches('#').ends_with(".rs\""),
@@ -3224,6 +3264,81 @@ fn rfind_outer(expr: &str, pat: &str) -> Option<usize> {
         i += 1;
     }
     found
+}
+
+/// The offset of the `)` that closes the `(` at `open` in `expr`, skipping string literals.
+fn outer_close(expr: &str, open: usize) -> Option<usize> {
+    let b = expr.as_bytes();
+    let (mut depth, mut in_str) = (0usize, false);
+    let mut i = open;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if c == b'\\' {
+                i += 1;
+            } else if c == b'"' {
+                in_str = false;
+            }
+        } else {
+            match c {
+                b'"' if !(i > 0 && b[i - 1] == b'\'' && b.get(i + 1) == Some(&b'\'')) => in_str = true,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A whitespace-free expression without the references and parentheses around all of it:
+/// `&(root.join("a"))` gives `root.join("a")`.
+fn ungroup(mut expr: &str) -> &str {
+    loop {
+        let inner = expr.trim_start_matches('&');
+        match inner.strip_prefix('(') {
+            Some(_) if outer_close(inner, 0) == Some(inner.len() - 1) => expr = &inner[1..inner.len() - 1],
+            _ => return inner,
+        }
+    }
+}
+
+/// `s` when it is one complete ordinary string literal (`"a.rs"`, not `"a"+"b"`), or the body of
+/// one complete raw string literal in quotes (`r#"a.rs"#` gives `"a.rs"`).
+fn whole_literal(s: &str) -> Option<&str> {
+    if s.starts_with('"') {
+        return (s.len() > 1 && string_end(s.as_bytes(), 1) == s.len() && s.ends_with('"')).then_some(s);
+    }
+    let rest = s.strip_prefix('r')?;
+    let hashes = rest.len() - rest.trim_start_matches('#').len();
+    raw_literal_body(rest).map(|_| &rest[hashes..rest.len() - hashes])
+}
+
+/// The literal that names the file of a whitespace-free path expression, quotes included: one
+/// complete string literal, the file literal of a `format!`-family or `concat!` call
+/// ([`last_literal`]), or the same inside `Path::new(…)` or `PathBuf::from(…)`. `None` for any
+/// other expression: `"data.json".trim_end_matches(".rs")` names `data.json`, not its last literal.
+fn file_literal(expr: &str) -> Option<&str> {
+    let e = ungroup(expr.strip_suffix(',').unwrap_or(expr));
+    if let Some(l) = whole_literal(e) {
+        return Some(l);
+    }
+    let open = e.find('(')?;
+    if outer_close(e, open) != Some(e.len() - 1) {
+        return None;
+    }
+    let head = e[..open].trim_start_matches("std::").trim_start_matches("path::");
+    match head {
+        "format!" | "format_args!" | "concat!" => last_literal(e),
+        "Path::new" | "PathBuf::from" => file_literal(&e[open + 1..e.len() - 1]),
+        _ => None,
+    }
 }
 
 /// The last string literal in a (whitespace-free) expression, quotes included. Inside a
@@ -3341,6 +3456,13 @@ fn norm_outside_literals(b: &[u8]) -> String {
         } else if c == b'"' && !(i > 0 && b[i - 1] == b'\'' && b.get(i + 1) == Some(&b'\'')) {
             in_str = true;
             out.push(c);
+        } else if c == b'r' && !(i > 0 && is_ident(b[i - 1])) && matches!(b[i + 1..].iter().find(|&&h| h != b'#'), Some(b'"')) {
+            // A raw literal runs to its own closing delimiter: the `"` in `r#"A" B"#` does not end it.
+            let mut sink = vec![];
+            let end = after_ident(b, &mut sink, i, false);
+            out.extend_from_slice(&b[i..end]);
+            i = end;
+            continue;
         } else if !c.is_ascii_whitespace() {
             out.push(c);
         }
@@ -3363,7 +3485,7 @@ fn raw_literal_body(s: &str) -> Option<&str> {
 fn key_like(arg: &str) -> bool {
     let arg = arg.trim_start_matches("&mut").trim_start_matches('&');
     match arg.as_bytes().first() {
-        Some(b'"') => arg.len() > 1 && arg.ends_with('"'),
+        Some(b'"') => whole_literal(arg).is_some(),
         Some(b'r') if arg[1..].starts_with(['"', '#']) => raw_literal_body(&arg[1..]).is_some(),
         Some(c) if c.is_ascii_digit() => arg.bytes().all(|c| c.is_ascii_digit() || c == b'_'),
         Some(_) => arg.bytes().all(|c| is_ident(c) || matches!(c, b'.' | b'[' | b']' | b':')),
@@ -3480,10 +3602,12 @@ fn reaching_init(body: &[u8], name: &str, before: usize) -> Option<Option<(Strin
     let found = let_init(body, name, before);
     // A `for` pattern binds its names inside the loop body only, to values the loop produces.
     let loop_at = words(body, b"for", 0, before).into_iter().rev().find(|&at| {
-        let Some((open, close)) = let_body(body, at + 3) else { return false };
-        // `in` is found as a word, so a line break around it still ends the pattern.
-        let Some(&kw) = words(body, b"in", at + 3, open).first() else { return false };
-        let pattern = norm(&body[at + 3..kw]);
+        // `in` is found as a word outside the pattern's brackets, so a line break around it still
+        // ends the pattern, and the braces of `for Row { n } in …` are not the loop body.
+        let Some(kw) = words(body, b"in", at + 3, before).into_iter().find(|&kw| bracket_depth(&body[at + 3..kw]) == 0) else { return false };
+        let Some((open, close)) = block_after(body, kw + 2) else { return false };
+        // Words stay apart, so `mut n` binds `n`.
+        let pattern = norm_words(&body[at + 3..kw]);
         open < before && before < close && !words(pattern.as_bytes(), name.as_bytes(), 0, pattern.len()).is_empty()
     });
     // A match arm's pattern binds its names inside that arm only, and a closure's parameters
@@ -3564,7 +3688,7 @@ fn arm_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
         }
         // A guard (`Some(x) if x == n`) reads names; it does not bind them.
         let guard = words(body, b"if", start, arrow).first().copied().unwrap_or(arrow);
-        let pattern = norm(&body[start..guard]);
+        let pattern = norm_words(&body[start..guard]);
         if words(pattern.as_bytes(), name.as_bytes(), 0, pattern.len()).is_empty() {
             continue;
         }
@@ -3609,9 +3733,8 @@ fn let_init(body: &[u8], name: &str, before: usize) -> Option<(Option<(String, u
             [&b"if"[..], b"while"].into_iter().find(|k| head.ends_with(k) && !head[..head.len() - k.len()].last().copied().is_some_and(is_ident));
         if keyword.is_some() {
             // `if let` and `while let` bind the pattern's names inside their body only.
-            if let Some((open, close)) = let_body(body, n0) {
-                let pattern = norm(&body[n0..open]);
-                let pattern = pattern.split_once('=').map_or(pattern.as_str(), |(p, _)| p);
+            if let Some((eq, open, close)) = let_body(body, n0) {
+                let pattern = norm_words(&body[n0..eq]);
                 if open < before && before < close && !words(pattern.as_bytes(), name.as_bytes(), 0, pattern.len()).is_empty() {
                     found = Some((None, at));
                 }
@@ -3629,7 +3752,7 @@ fn let_init(body: &[u8], name: &str, before: usize) -> Option<(Option<(String, u
             found = Some((if is_mut { None } else { init }, at));
         } else if !plain {
             // A pattern that binds the name (`let (a, b) = …`, `let Foo { a, .. } = …`).
-            let pattern = norm(&body[n0..stop]);
+            let pattern = norm_words(&body[n0..stop]);
             let pattern = pattern.split_once('=').map_or(pattern.as_str(), |(p, _)| p);
             if !words(pattern.as_bytes(), name.as_bytes(), 0, pattern.len()).is_empty() {
                 found = Some((None, at));
@@ -3639,9 +3762,44 @@ fn let_init(body: &[u8], name: &str, before: usize) -> Option<(Option<(String, u
     found
 }
 
-/// The braces of the body of an `if let` or `while let` whose pattern starts at `from`: the first
-/// `{` outside parentheses and brackets, and its match.
-fn let_body(body: &[u8], from: usize) -> Option<(usize, usize)> {
+/// The `=` that ends the pattern of an `if let` or `while let` starting at `from`, and the braces of
+/// its body after the scrutinee ([`block_after`]). The `=` sits outside every bracket, so the braces
+/// of a struct pattern (`if let Row { n } = …`) are part of the pattern, and it is not part of `==`,
+/// `=>`, `..=`, `<=`, `>=` or `!=`.
+fn let_body(body: &[u8], from: usize) -> Option<(usize, usize, usize)> {
+    let mut depth = 0usize;
+    for (i, &c) in body.iter().enumerate().skip(from) {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' if depth == 0 => return None,
+            b')' | b']' | b'}' => depth -= 1,
+            b';' if depth == 0 => return None,
+            b'=' if depth == 0
+                && !matches!(body.get(i + 1), Some(b'=' | b'>'))
+                && !matches!(i.checked_sub(1).map(|j| body[j]), Some(b'=' | b'.' | b'<' | b'>' | b'!')) =>
+            {
+                return block_after(body, i + 1).map(|(open, close)| (i, open, close));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The depth of the brackets left open at the end of `b`.
+fn bracket_depth(b: &[u8]) -> isize {
+    b.iter()
+        .map(|&c| match c {
+            b'(' | b'[' | b'{' => 1,
+            b')' | b']' | b'}' => -1,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The braces of the block that follows an expression starting at `from`: the first `{` outside
+/// parentheses and brackets, and its match.
+fn block_after(body: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut depth = 0usize;
     for (i, &c) in body.iter().enumerate().skip(from) {
         match c {
@@ -4202,18 +4360,35 @@ fn path_overrides<'a>(sources: impl IntoIterator<Item = (&'a str, &'a str)>) -> 
     out
 }
 
-/// The string value of a `#[path = "…"]` attribute in `m[from..to]`.
+/// The string value of a `#[path = "…"]` attribute in `m[from..to]`, written as an ordinary or a
+/// raw string literal (`#[path = r"shared.rs"]`, `#[path = r#"shared.rs"#]`).
 fn path_attr(m: &[u8], src: &[u8], from: usize, to: usize) -> Option<String> {
     words(m, b"path", from, to).into_iter().find_map(|at| {
         let attr = m[..at].trim_ascii_end().strip_suffix(b"[").is_some_and(|b| b.trim_ascii_end().ends_with(b"#"));
         let eq = skip_ws(m, at + 4);
-        let q = skip_ws(m, eq + 1);
-        if !attr || m.get(eq) != Some(&b'=') || m.get(q) != Some(&b'"') {
+        let mut q = skip_ws(m, eq + 1);
+        if !attr || m.get(eq) != Some(&b'=') {
             return None;
         }
-        let close = find(m, b"\"", q + 1)?;
-        Some(String::from_utf8_lossy(&src[q + 1..close]).into_owned())
+        let hashes = if m.get(q) == Some(&b'r') {
+            let h = m[q + 1..].iter().take_while(|&&c| c == b'#').count();
+            q += 1 + h;
+            h
+        } else {
+            0
+        };
+        if m.get(q) != Some(&b'"') {
+            return None;
+        }
+        let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
+        let end = find(m, &close, q + 1)?;
+        Some(String::from_utf8_lossy(&src[q + 1..end]).into_owned())
     })
+}
+
+/// The value of a whitespace-free `path=<literal>` argument, for an ordinary or a raw string literal.
+fn path_arg(arg: &str) -> Option<&str> {
+    whole_literal(arg.strip_prefix("path=")?).map(|l| &l[1..l.len() - 1])
 }
 
 /// The `#[cfg_attr(<condition>, path = "…")]` overrides in `m[from..to]`, each as its condition and
@@ -4232,7 +4407,7 @@ fn cfg_attr_paths(m: &[u8], src: &[u8], from: usize, to: usize) -> Vec<(String, 
         let mut start = first + 1;
         for cut in cuts[1..].iter().copied().chain([text.len()]) {
             let arg = text.get(start..cut).unwrap_or("");
-            if let Some(rel) = arg.strip_prefix("path=\"").and_then(|r| r.strip_suffix('"')) {
+            if let Some(rel) = path_arg(arg) {
                 out.push((text[..first].to_owned(), rel.to_owned()));
             }
             start = cut + 1;
@@ -6167,6 +6342,10 @@ mod tests {
         assert_eq!(only("mirror", raw), [], "raw string keys");
         let spaced = "#[test]\nfn t() {\n    assert_eq!(at(\"A B\"), at(\"AB\") + 1);\n}\n";
         assert_eq!(only("mirror", spaced), [], "a space inside a key makes a different entry");
+        let raw_quote = "#[test]\nfn t() {\n    assert_eq!(at(r#\"A\" B\"#), at(r#\"A\"B\"#) + 1);\n}\n";
+        assert_eq!(only("mirror", raw_quote), [], "a quote inside a raw key does not end it");
+        let computed = "#[test]\nfn t() {\n    assert_eq!(label(\"A\".to_owned() + \"B\"), label(\"C\") + 1);\n}\n";
+        assert_eq!(only("mirror", computed), [(3, "mirror")], "a computed string is not an entry key");
         let same_key = "#[test]\nfn t() {\n    assert_eq!(at(\"A B\"), at( \"A B\" ) + 1);\n}\n";
         assert_eq!(only("mirror", same_key), [(3, "mirror")], "spaces between tokens do not");
         let offset =
@@ -6211,6 +6390,13 @@ mod tests {
         assert_eq!(hits(later), [], "an initializer reads the binding that reaches it, not a later one");
         let if_let = "#[test]\nfn t() {\n    let x = 0;\n    if let Some(x) = compute() {\n        assert_eq!(x, 2);\n    }\n}\n";
         assert_eq!(only("fixture-only", if_let), [], "an `if let` binding shadows the outer one in its body");
+        let struct_pattern = "#[test]\nfn t() {\n    let n = 0;\n    if let Row { n } = compute() {\n        assert_eq!(n, 2);\n    }\n}\n";
+        assert_eq!(only("fixture-only", struct_pattern), [], "the braces of a struct pattern are not the body");
+        let else_branch = "#[test]\nfn t() {\n    let n = 0;\n    if let Row { n } = compute() {\n        consume(n);\n    } else {\n        assert_eq!(n, 0);\n    }\n}\n";
+        assert_eq!(only("fixture-only", else_branch), [(2, "fixture-only")], "the `else` branch sees the outer binding");
+        let mut_pattern =
+            "#[test]\nfn t() {\n    let n = 0;\n    if let Some(mut n) = compute() {\n        n += 1;\n        assert_eq!(n, 2);\n    }\n}\n";
+        assert_eq!(only("fixture-only", mut_pattern), [], "`mut n` in an `if let` binds `n`");
     }
 
     #[test]
@@ -6440,6 +6626,20 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_namesake_module_does_not_hide_a_newly_off_test() {
+        // `a::t` was off at the base and `b::t` ran; the change deletes `mod a` and gates the parent,
+        // so `b::t` is now the only `t` in the file.
+        let path = "crates/x/src/child.rs";
+        let before = "#[cfg(target_os = \"macos\")]\nmod a {\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\nmod b {\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\n";
+        let after = "mod b {\n    #[test]\n    fn t() {\n        assert_eq!(f(), 1);\n    }\n}\n";
+        let base = lint_file(path, before, &ctx());
+        let now =
+            lint_file(path, after, &Ctx { module_cfgs: [(path.to_owned(), vec!["target_os=\"macos\"".to_owned()])].into_iter().collect(), ..ctx() });
+        let off: Vec<usize> = now.iter().filter(|h| h.rule == Rule::NeverRun && !already_off(&base, before, after, h)).map(|h| h.line).collect();
+        assert_eq!(off, [3], "`b::t` is newly off");
+    }
+
+    #[test]
     fn never_run_follows_a_tests_module_directory_under_src() {
         let files: HashMap<&str, &str> =
             [("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\nmod tests;\n"), ("crates/x/src/tests.rs", "mod fonts;\n")].into_iter().collect();
@@ -6607,6 +6807,27 @@ mod tests {
             let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
             assert_eq!(hits_in(child, test, &ctx), [(2, "never-run")], "the discovered gates apply: {revision:?}");
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn base_root_routes_come_from_the_base_tree() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("test-lint-roots-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(root.join("crates/x/tests/common")).unwrap();
+        git(&root, &["init", "--quiet"]).unwrap();
+        std::fs::write(root.join("crates/x/tests/smoke.rs"), "mod common;\n").unwrap();
+        std::fs::write(root.join("crates/x/tests/common/mod.rs"), "").unwrap();
+        git(&root, &["add", "."]).unwrap();
+        let base = git(&root, &["write-tree"]).unwrap();
+        std::fs::remove_file(root.join("crates/x/tests/smoke.rs")).unwrap();
+        let shared = "crates/x/tests/common/mod.rs";
+        let now = vec![shared.to_owned()];
+        assert!(with_root_routes(Overrides::new(), &now).get(shared).is_none_or(|r| r.is_empty()), "no root loads it now");
+        let then = base_files(&root, &base).unwrap();
+        let routes = with_root_routes(Overrides::new(), &then);
+        let parents: Vec<&str> = routes.get(shared).into_iter().flatten().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(parents, ["crates/x/tests/smoke.rs"], "the deleted root loaded it at the base");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -6977,6 +7198,15 @@ mod tests {
         let format_rs =
             "#[test]\nfn t() {\n    let s = fs::read_to_string(format!(\"{}/lib.rs\", dir)).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
         assert_eq!(only("reads-source", format_rs), [(3, "reads-source")], "a format string that names a .rs file");
+        let grouped_ext = "#[test]\nfn t() {\n    let s = fs::read_to_string((root.join(\"sample.rs\").with_extension(ext))).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", grouped_ext), [], "grouping around the argument hides no step");
+        let grouped_rs =
+            "#[test]\nfn t() {\n    let s = fs::read_to_string(&(root.join(\"src/lib.rs\"))).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", grouped_rs), [(3, "reads-source")], "a grouped join that names a .rs file");
+        let computed = "#[test]\nfn t() {\n    let s = fs::read_to_string(root.join(\"data.json\".trim_end_matches(\".rs\"))).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", computed), [], "a computed file name is not its last literal");
+        let wrapped = "#[test]\nfn t() {\n    let s = fs::read_to_string(Path::new(\"src/lib.rs\")).unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", wrapped), [(3, "reads-source")], "a literal inside Path::new");
         let split = "#[test]\nfn t() {\n    let s = fs::read_to_string(\n        \"src/lib.rs\",\n    )\n    .unwrap();\n    assert!(s.contains(\"x\"));\n}\n";
         let found = lint_file("crates/x/src/tests.rs", split, &ctx());
         let hit = found.iter().find(|h| h.rule == Rule::ReadsSource).unwrap();
@@ -7009,6 +7239,12 @@ mod tests {
         assert_eq!(only("fixture-only", broken), [], "a line break after `in`");
         let after = "#[test]\nfn t() {\n    let n = 0;\n    for n in results() {\n        consume(n);\n    }\n    assert_eq!(n, 0);\n}\n";
         assert_eq!(only("fixture-only", after), [(2, "fixture-only")], "the outer binding after the loop");
+        let mutable = "#[test]\nfn t() {\n    let n = 0;\n    for mut n in results() {\n        n += 1;\n        assert_eq!(n, 2);\n    }\n}\n";
+        assert_eq!(only("fixture-only", mutable), [], "`mut n` binds `n`");
+        let destructured = "#[test]\nfn t() {\n    let n = 0;\n    for Row { n } in rows() {\n        assert_eq!(n, 2);\n    }\n}\n";
+        assert_eq!(only("fixture-only", destructured), [], "the braces of a struct pattern are not the loop body");
+        let mut_after = "#[test]\nfn t() {\n    let n = 0;\n    for mut n in results() {\n        consume(n);\n    }\n    assert_eq!(n, 0);\n}\n";
+        assert_eq!(only("fixture-only", mut_after), [(2, "fixture-only")], "the outer binding after a `mut` loop");
     }
 
     #[test]
@@ -7033,6 +7269,28 @@ mod tests {
         assert_eq!(only("never-run", comma), [], "a comma inside the condition's value");
         let src = "#[cfg_attr(unix, path = \"a,b.rs\")]\nmod x;\n";
         assert_eq!(cfg_attr_paths(&mask(src), src.as_bytes(), 0, src.len()), [("unix".to_owned(), "a,b.rs".to_owned())]);
+        let raw = "#[cfg_attr(unix, path = r#\"a.rs\"#)]\nmod x;\n";
+        assert_eq!(cfg_attr_paths(&mask(raw), raw.as_bytes(), 0, raw.len()), [("unix".to_owned(), "a.rs".to_owned())]);
+    }
+
+    #[test]
+    fn path_attributes_accept_raw_strings() {
+        for src in ["#[path = r\"shared.rs\"]\nmod s;\n", "#[path = r#\"shared.rs\"#]\nmod s;\n", "#[path = \"shared.rs\"]\nmod s;\n"] {
+            assert_eq!(path_attr(&mask(src), src.as_bytes(), 0, src.len()).as_deref(), Some("shared.rs"), "{src}");
+        }
+        let files: HashMap<&str, &str> = [
+            ("crates/x/src/lib.rs", "mod a;\nmod b;\n"),
+            ("crates/x/src/a.rs", "#[path = r\"shared.rs\"]\nmod s;\n"),
+            ("crates/x/src/b.rs", "#[cfg(target_os = \"macos\")]\n#[path = \"shared.rs\"]\nmod s;\n"),
+        ]
+        .into_iter()
+        .collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let overrides = path_overrides(files.iter().map(|(p, s)| (*p, *s)));
+        let shared = "crates/x/src/shared.rs".to_owned();
+        let ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&shared), &read, &overrides), ..ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits_in(&shared, test, &ctx), [], "the raw-string route runs it on Linux");
     }
 
     #[test]
