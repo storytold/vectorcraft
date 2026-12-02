@@ -1794,12 +1794,16 @@ fn commands_reject_bad_input() {
         ("object.path.offsetPath", json!({"offset": "abc"})),
         ("object.path.offsetPath", json!({"offset": 1e300})),
         ("object.path.simplify", json!({"tolerance": -5})),
+        ("object.path.simplify", json!({"level": 101})),
         ("object.path.splitIntoGrid", json!({"rows": 1e9, "columns": -1})),
         ("text.setStyle", json!({"size": -3})),
         ("type.createOutlines", json!({})),
         ("object.pathfinder.divide", json!({"junk": [1, 2]})),
     ] {
-        let _ = s.execute(c, &p);
+        let (before, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let r = s.execute(c, &p);
+        assert!(r.is_err(), "{c} {p}: {r:?}");
+        assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, undo), "{c} {p}: nothing changes");
     }
 }
 

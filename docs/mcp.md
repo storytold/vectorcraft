@@ -1355,7 +1355,7 @@ a script does the same with those commands.
 SVG Options: `export` to SVG takes them in `options`, flat or as `{"svg": {…}}`: `styling` (`presentation`,
 `style`, `entities`, `css`), `outlineText`, `images` (`embed`, or `link`: embedded images are written next to the
 SVG, or returned as `linked`), `objectIds` (`layerNames`, `minimal`, `unique`), `decimals` (1–7), `minify`,
-`responsive`, `useArtboards`, `range: "all"` (one SVG per artboard, listed in `files`, each holding only the art over its artboard), `preserveEditing` (the SVG
+`responsive`, `units` (`px`, `pt`, `mm`, `cm` or `in`: overrides the document unit for `width` and `height`; omit to retain the document unit, explicit null is rejected; `px` means bare numbers, the `viewBox` stays in points; ignored with `responsive`), `useArtboards`, `range: "all"` (one SVG per artboard, listed in `files`, each holding only the art over its artboard), `preserveEditing` (the SVG
 reopens as the full document), `metadata` and `fewerTspans` (one `<tspan>` per line of type). Unknown keys inside `svg` are rejected; `run_command document.formats`
 lists every option with its default. `encoding` is `utf8`, `utf16` (big-endian after a byte order mark) or `latin1`
 (ISO 8859-1, other characters as `&#x…;` references); `document.serialize` still answers `text`, plus `dataBase64`
@@ -2846,8 +2846,8 @@ VectorCraft's own. Spread,
 closed when its `next()` throws or gives a result that is not an object, when reading the result's `done` or `value`
 throws, or when the result says it is done. Destructuring `undefined` or `null` throws a `TypeError`. Object rest properties
 (`{ a, ...rest }`, ECMAScript 2018) are syntax errors. In an engine that `#targetengine` keeps and a `.jsx` script
-started, which has no `Symbol`, spread, `for`-`of` and array patterns read arrays, `arguments` objects and strings
-(by code point), by index, and throw a `TypeError` for any other value; that rule is VectorCraft's own. Object
+started, which has no `Symbol`, spread, `for`-`of` and array patterns read arrays, proxies of arrays (through their
+traps, reading the length again before each element), `arguments` objects and strings (by code point), by index, and throw a `TypeError` for any other value; that rule is VectorCraft's own. Object
 literals there also take methods (`{m() {}}`, `{[key]() {}}`), and `__proto__: value` sets the new object's
 prototype (https://262.ecma-international.org/6.0/, sections 14.3 and B.3.1). Functions get a `name` property
 (section 9.2.11): a declaration's or expression's own name, or else the name of the binding, parameter, default
@@ -2863,7 +2863,84 @@ generator object whose `next`, `return` and `throw` run its body to the next `yi
 `finally` blocks, and resuming a generator while its body runs throws a `TypeError`. Each resumption takes fuel and
 counts against the call depth. A generator function called in an engine that `#targetengine` kept from a `.jsx` run
 throws a `TypeError`, since that engine was made without the ECMAScript 2015 built-ins. `eval`, `Function`, `#include` files and `$.evalFile` read code the way the script does, and
-an engine that `#targetengine` keeps reads each run the way that run's script does. A
+an engine that `#targetengine` keeps reads each run the way that run's script does. A `.js` script, a `.mjs` file,
+and a run with `module: true` also have the
+globals `Proxy`, with `Proxy.revocable`, and `Reflect` (https://262.ecma-international.org/11.0/, sections 9.5, 26.1
+and 26.2), with string and Symbol property keys. A trap is a script call: it takes fuel and counts against the limit on nested calls.
+The copy of the property name it is given, key lists retained by enumeration callers, and the names retained during
+a `for-in` prototype walk count against the heap limit. Each name an `ownKeys` trap returns takes fuel for its
+UTF-16 code units. The `ownKeys` invariant check takes one unit of fuel for each of the target's own keys. When the
+target is non-extensible or has a non-configurable property, the check also looks names up in the trap's result, and
+each name it looks up takes fuel for its UTF-16 code units. A trap result that breaks one of the proxy invariants,
+or an operation that uses a revoked proxy's internal methods (reading, writing or deleting a property, `in`, `Object.keys`,
+a call or `new`), throws a `TypeError`. `typeof` on a revoked proxy does not throw: it gives `"function"` or
+`"object"` as it did before the proxy was revoked. A
+proxy in a command's params throws a `TypeError` without running its traps. An engine that `#targetengine` keeps gets
+`Proxy` and `Reflect` at its first ECMAScript 2015 run and keeps them for later `.jsx` runs.
+A `.jsx` script or a `source` string run as a script has neither global in a fresh engine.
+Existing globals with either name are preserved. If a missing global cannot be added because the global object
+is nonextensible, sealed or frozen, the run fails with an installation error before the script executes.
+An empty-handler proxy forwards construction of built-ins, including bound built-ins such as `Map.bind(null)`
+and bound typed-array constructors, and reads the proxy's `prototype` for the constructed object.
+`Reflect.construct` also accepts a distinct constructor
+as `newTarget` for `Map`, `Set`, `WeakMap`, `WeakSet` and typed arrays and uses its `prototype` for the new object.
+`Map`, `Set`, `WeakMap` and `WeakSet` initialize iterable arguments through the requested prototype's
+`set` or `add` method. A missing or noncallable adder throws `TypeError` before the iterable is read;
+an omitted or nullish iterable does not require an adder. An adder that throws closes the iterator.
+An empty-handler proxy also forwards construction of host classes. A distinct host subclass remains unsupported
+and throws `TypeError`. For a host constructor, an explicit distinct `newTarget`, including a proxy wrapping that constructor,
+throws `TypeError` before the host constructor runs. In a realm with `Symbol.toStringTag`, `Reflect` has the tag `Reflect`;
+its symbol property is nonwritable, nonenumerable and configurable.
+`ArrayBuffer` and typed arrays constructed from primitive lengths convert the length before reading
+`newTarget.prototype`. `DataView` validates its buffer, byte offset and byte length before reading that prototype.
+A failure during conversion or validation throws before the prototype getter runs. `Reflect.construct(Promise, args, newTarget)`
+rejects a missing or noncallable executor with `TypeError` before reading `newTarget.prototype`.
+For a callable executor, it reads that prototype before calling the executor; a throwing prototype getter prevents the call.
+`Function` and `GeneratorFunction` convert and parse their source arguments before reading `newTarget.prototype`.
+A conversion or syntax error throws before that prototype getter runs.
+`Reflect.has` and an empty-handler proxy's
+membership checks use host collection indexers, including numeric indices and named items.
+`JSON.stringify` uses `ToLength` for proxy array lengths and proxy replacer-array lengths, so negative lengths
+become zero and fractional lengths are truncated. It checks run limits before allocating array traversal keys
+or iterating either list. Array traversal keys count against the heap limit until their writing frame is dropped.
+Its `toJSON` lookup skips host collection indexers through empty-handler proxies
+and calls an explicit `get` trap when present.
+`concat` and `JSON.parse` reviver traversal also use `ToLength` for proxy arrays. They check lengths before
+walking indices or allocating traversal keys. `concat` throws `TypeError` if the combined length exceeds
+the maximum safe integer. Reviver traversal keys count against the heap limit until their traversal frame is dropped.
+In E4X mode, a bare call resolves each scope once. An object binding still checks property membership again
+when reading its value; a binding removed between those checks does not select an outer function.
+The legacy `Object.prototype.reflect` getter throws `TypeError` for a proxy receiver without enumerating
+its properties or calling descriptor traps. Symbol property reads, writes, deletion, descriptor operations
+and symbol enumeration on a revoked proxy also throw `TypeError`.
+A Symbol key on a proxy goes through the same traps as a string key (`get`, `set`, `has`, `deleteProperty`,
+`defineProperty` and `getOwnPropertyDescriptor`), which receive the Symbol itself; without a trap the operation
+reaches the target. `Reflect`'s functions take Symbol keys too.
+For an ordinary object, `Reflect.ownKeys` returns the string keys, then the Symbols in insertion order. Ordinary
+targets list array-index keys in ascending order, then other strings in insertion order; an array's `length` precedes
+its other non-index strings. A proxy's `ownKeys` trap determines its key order, with strings and Symbols mixed as the
+trap gives them. The trap may return strings and Symbols; any other value, or
+the same key twice (two Symbols are the same key only when they are the same Symbol), throws `TypeError`, and the
+result is checked against the target's non-configurable keys of both kinds. A `for-in` prototype walk keeps the current proxy reachable
+through key collection and its `getPrototypeOf` call, even if `ownKeys` removes it from the receiver's prototype chain.
+A `for-in` loop checks each proxy candidate's descriptor
+when iteration reaches that name, and asks only the proxies whose `ownKeys` trap returned the name, wherever they sit
+on the chain then; a typed array without the element a name gives does not hide that name on its prototypes. An `ownKeys` result is read and its elements are validated before duplicate
+names are rejected; a later getter's exception takes precedence over the duplicate-name error.
+Deleting a binding in a `with` scope calls the proxy's `deleteProperty`
+trap without first calling its `getOwnPropertyDescriptor` trap. Target descriptor values and accessors stay
+reachable during proxy callbacks, including callbacks that revoke a nested target proxy.
+`Reflect.set` and ordinary assignment ignore invalid numeric indices found on a typed-array prototype
+without creating a property on the receiver; when that typed array is the receiver, the value is converted to a
+number first. `Object.freeze`, `Object.seal`, `Object.isFrozen` and `Object.isSealed` include a proxy's Symbol
+keys. `new Proxy` and `Proxy.revocable` throw `TypeError` when the target or the handler is a revoked proxy.
+`Reflect.set` and a write a proxy forwards return false when the lookup reaches a module namespace
+object before it finds the property. `Reflect.getOwnPropertyDescriptor`
+and forwarded proxy descriptors throw `ReferenceError` for an uninitialized namespace export. Proxy invariant
+checks that read a target descriptor also throw `ReferenceError` for an uninitialized namespace export.
+The function returned as `Proxy.revocable(...).revoke` has an own empty-string `name` and a `length` of zero;
+both properties are nonwritable, nonenumerable and configurable. Its first call clears the revoker's reference
+to the proxy. Later calls return `undefined` without revoking another object. A
 `.jsx` file and a `source` string read ES5.1 only, and the ECMAScript 2015 forms are syntax errors there; there
 `yield` is a name like any other. A `.js` file
 `.jsx` file and a `source` string read ES5.1 when run as scripts. With `module: true`, they run as modules and
@@ -3564,7 +3641,9 @@ through `$`:
   `$.writeln(...values)` does the same and ends the line. Each call counts as a host call.
 - `$.evalFile(path, timeout?)` runs the file `path` names, relative to the file being run, in the same global
   environment, so its functions and variables stay defined, and returns its last value (`undefined` for an empty
-  file). Its preprocessor lines are read as the script's are. `timeout` is a number of milliseconds from 0; the file
+  file). Its preprocessor lines are read as the script's are. An absolute path in a `File`'s URI notation, as
+  `File.parent` gives it, is read too: when the path as written names no file it may read, `%20` and the other
+  escapes are decoded, and on Windows `/c/…` names the drive `C:`. `timeout` is a number of milliseconds from 0; the file
   is read at once and `timeout` is not waited on. The run's fuel and limits apply to the file. An empty path, a
   missing file and a refused path throw errors the script can catch.
 - `$.fileName` is the file of the code that reads it: the script, a file it included with `#include`, or a file
@@ -6185,7 +6264,9 @@ already walks Image Trace. Short agent entry points:
   When `livePaint.gapOptions` or `livePaint.merge` cuts an edge into pieces, each piece takes the edge's paint, with
   its rows fitted to its part of the edge in the same way. A face or edge given no such row has one unpainted row. Rows that do not draw stay with the stored sources, which
   `livePaint.release` returns unchanged. The source's object effects and the strokes' pen pressure are not carried.
-  Expand keeps those face fills.
+  Expand keeps those face fills. Make, Merge and Gap Options stop with an error and leave the art unchanged when the
+  paths are too many or too complex to map. This happens when the paths have more than 131,072 pieces once cut where
+  they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.  The paths include lines across the gaps when Gap Detection is on.
   `livePaint.expand` keeps each face and edge that draws, with all its fill and stroke rows: it is shown, its opacity
   is above 0, and a fill or stroke row is shown, has paint and an opacity above 0 (a stroke also a weight above 0),
   whichever row is on top. A painted lower row under an unpainted top row keeps the part; a part whose only painted
@@ -6209,7 +6290,9 @@ already walks Image Trace. Short agent entry points:
   when another merged group has it on. When Gap Detection is off in every merged group, it stays off.
   The Gap Options dialog (`ui.livePaintGapOptions`) takes `color` as `#rrggbb` or a layer color's name; its OK gives
   an error for a `color` with an alpha part (`#rrggbbaa` or `#rgba`) and changes nothing. With Preview on, a
-  `#rrggbbaa` color is not previewed: the groups keep their own color, and the previewed gaps draw in black.
+  `#rrggbbaa` color is not previewed: the groups keep their own color, and the previewed gaps draw in black. When a
+  preview fails, the status bar shows the error, the groups go back to how they were, and the dialog stops drawing its preview of the gaps. View › Show Live Paint Gaps still draws the restored
+  groups' own gaps.
   `view.livePaintGaps` (View › Show Live Paint Gaps, or Hide Live Paint Gaps while it is on) turns the drawing of
   those gaps on or off. While it is on and edges show, the canvas draws the gaps of each selected Live Paint group in
   that group's Gap Preview Color. The reply is the new state (`true` when on).
@@ -7786,8 +7869,10 @@ Pathfinder command (`object.pathfinder.unite` … `minusBack`) also takes `preci
 whatever the options are then. Unite, Minus Front, Intersect, Exclude and Minus Back close open paths, so a straight
 line encloses no area and does not change the result's shape. When a selected object is or holds such a path, the reply's
 `warning` says so and names Object › Path › Outline Stroke. When such a path leaves the result empty (Intersect, a line
-at the back in Minus Front, or a line in front in Minus Back), the error says so too.
-
+at the back in Minus Front, or a line in front in Minus Back), the error says so too. Divide with open paths among
+the objects stops with an error and leaves the art unchanged when the paths are too many or too complex to map.
+This happens when the paths Divide maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where
+they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
@@ -9061,16 +9146,28 @@ path's last point, drawn with the tool's `action` option:
 Alt (Option on macOS) pressed and let go with no other key, click or wheel turn in between switches to the next action:
 Line, Continuous Arc, Sharp Corner Arc, and back to Line. C flips the last piece, while it is a sharp-corner arc, to
 the other side of its chord. `[` and `]` make the arc size 15° smaller or larger, for the last sharp-corner arc and the
-arcs after it. During a drag, C and `[` `]` change the sharp-corner arc being dragged, and Alt switches its action. A
-dragged piece ends where the press is let go. A click on the first point closes the path, and a click on an end of an
-open path goes on drawing from that end. Escape or Enter ends the path, and so does an edit made to it by another
-command. An edit made by another command during a drag, to the path or to other art, also ends the path: the edit
+arcs after it, as `tool.quickPen.arcSmaller {}` and `tool.quickPen.arcLarger {}` do (each first finishes any pending
+tool edit, then returns false, changing nothing more, when the Quick Pen tool is not active or the step would leave 1° to
+359°). `tool.quickPen.arcSmaller` and `tool.quickPen.arcLarger` run in the desktop app (`--connect`). Ctrl with a
+scroll on a touchpad over the canvas (the Control key on macOS too) changes the arc size as well, as
+[Quick Pen tool keyboard shortcuts](https://helpx.adobe.com/illustrator/web/add-and-edit-artwork/draw-and-edit-paths/quick-pen-tool-keyboard-shortcuts.html)
+lists: the touchpad makes one step for each wheel line of its motion, and motion that goes on after the fingers lift
+makes none. A mouse wheel turned with Ctrl over the canvas does the same, one step for each net whole wheel line
+reported by the canvas framework, with at least one step for a nonzero share. The framework sums events within a
+frame, so opposite notches cancel and their order is unavailable. Up makes the arc size larger and down smaller.
+Sideways motion makes no step, except when Ctrl on Windows or Linux makes the framework report it as zoom motion.
+The view does not zoom or scroll for the rest of that wheel turn. During a drag,
+C, `[` `]` and the wheel change the sharp-corner arc being
+dragged, and Alt switches its action. A dragged piece ends where the press is let go. A click on the first point
+closes the path, and a click on an end of an open path goes on drawing from that end. Escape or Enter ends the path,
+and so does an edit made to it by another command. An edit made by another command during a drag, to the path or to other art, also ends the path: the edit
 stays, and the piece stays as last shown. With the `realTimeDrawing` preference off, a press during which another
 command edits the document adds no piece, and the edit stays. The path's points show as circles without handles, and a
 preview shows the piece the next click adds. Points snap to Smart Guides. Each piece is one undo step, together with the
 flips and size changes made during its drag, and each flip or size change made between presses is one undo step. The
-arc size of 180°, its 15° steps, the side an arc bulges to, what C and `[` `]` do during a drag and Enter ending the
-path are VectorCraft's own rules. The tool keeps `action` and `turn` with the preferences
+arc size of 180°, its 15° steps, the side an arc bulges to, what C, `[` `]` and the wheel do during a drag, Enter
+ending the path, the mouse wheel changing the arc size, and the wheel's step per net wheel line and its direction are
+VectorCraft's own rules. The tool keeps `action` and `turn` with the preferences
 (`tool.setOption {tool: "quickPen", key, value}`).
 
 While an arc is drawn, by a drag or as the piece the next click adds, the tool shows a protractor around the arc's
@@ -12091,7 +12188,8 @@ height (`"100h"`) or a resolution (`"72ppi"`); raster rows name their files `@2x
 otherwise. `fullDocument` writes one file per row instead (a PDF of every artboard, other formats the bounds of all
 art), `includeBleed` grows each artboard by the document's bleed (a PDF row's page keeps the artboard as its
 TrimBox and puts the row's `bleed` around it once: the row's own values, zero included, else the document's bleed
-when the row sets none and its PDF preset gives none or a bleed of 0), `includeArtboardFill: false` (Include Artboard
+when the row sets none and its PDF preset gives none or a bleed of 0; a native, `.ai` or EPS file of an artboard
+holds the grown artboard with a bleed of 0, so the bleed is not added again when the file is opened), `includeArtboardFill: false` (Include Artboard
 Fill unchecked) leaves the artboards' background colors out of the files, `pdfs: "single"` (Export PDFs As › Single file)
 writes the artboards a PDF row exports as the pages of one PDF named after the document (it is refused with
 `assets`, `layers` or `selection: "each"`, whose files each hold one item's art), `subfolders` puts each
@@ -13660,9 +13758,17 @@ glyphs may become separate objects that paint the overlap twice. When the split 
 shortest runs is checked, then the other complete splits in order, up to 32 splits per shape for exact matches and 32
 for near matches; when none passes, the shape stays an outline. Glyphs fused into one contour are not split, and a compound path of more than 256 groups, 512 contours
 or 65,536 path elements is matched whole only. One command groups at most 16,384 contours, in selection order; the shapes after them are
-matched whole only. Near matching compares a shape with at most the 256 glyphs closest to it in proportion, in at
+matched whole only. Near matching compares a shape with the glyphs of at most the 256 outlines closest to it in
+proportion; glyphs drawn alike (copies of one font under other names, or one outline under several characters) are one
+outline and are fitted once. It takes at
 most 50 million point comparisons per shape and 2 billion per command, ranking a glyph by proportion counting as one
-comparison per contour and one more; past them, the glyphs not yet ranked or compared are left out. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
+comparison per contour and one more, and comparing its outline with one of at most 4 others that hash alike counting
+as one per element of its outline; past them, the glyphs not yet ranked or compared are left out. Those 256 outlines
+can all be glyphs of other fonts drawn alike (a period or a dot): a shape matched whole, whose matches are all near
+matches in other fonts than that of the line before it, is also compared with the glyphs of the 256 outlines of that
+line's font closest to it in proportion when it does not join the line, and joins the line when one of them fits. A
+shape with an exact match, a shape split into several glyphs, a shape that matches no glyph at all and a shape after an
+unmatched shape are not compared again. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
 selection order, then the runs of groups of the compound paths. Glyphs close only to the shapes and runs past that
 limit are not looked up. At most 262,144 glyphs are drawn to check whether they could near match, and at most 32,768
 are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
@@ -17086,7 +17192,7 @@ Commands:
 - `addon.pathtools.bridge {radius?, gap?, reach?, keepOriginals?, ids?}` joins circles (`ids`, default: the selection,
   with a group other than a clipping group giving the objects inside it at any depth, which must all be circles; paths
   whose outline is a circle, not hidden or locked) into metaball (aka meatball) shapes, as one undo step (Object ›
-  Plug-ins › Path Precision Tools › Smooth Bridge…). Two circles become one closed outline that goes around each circle
+  Plug-ins › Path Precision Tools › Common Tangents… with External and Curved). Two circles become one closed outline that goes around each circle
   on its side away from the other and along two concave arcs, one on each side of the line through the centers, each
   touching both circles from outside, so every anchor is smooth. `radius` is the arcs' radius as a percentage of the
   smaller circle's radius (1 to 1,000, 100 by default): a larger radius makes a wider, gentler bridge. `gap` (0 to 1,000
@@ -17116,10 +17222,11 @@ Commands:
   other stays as it is. The shapes and the circles left as they are are selected. It is an error when any pair within
   reach has one circle inside the other, when no pair within reach can be bridged (suggesting a larger radius or gap
   only when the largest would bridge a pair of them under these rules), when no two circles are within reach, and above 2,000 circles or 8,000 bridges. → `{ids, alone}`:
-  the shapes and the circles left as they are, with `id` as well for two circles. Smooth Bridge… opens a dialog
-  (`ui.menuDialog {command}`, key `addon.pathtools.bridge`) with Constant Gap (a Gap field in place of the Radius field in
-  percent), Reach (unavailable when the selection, a selected group's objects counted, holds two objects), Keep Originals
-  and Preview.
+  the shapes and the circles left as they are, with `id` as well for two circles. Opening `addon.pathtools.bridge`
+  from the menu dialog (`ui.menuDialog {command}`) opens Common Tangents' dialog (key
+  `addon.pathtools.commonTangents`) with External and Curved on, described under
+  `addon.pathtools.commonTangents`. No menu item runs `addon.pathtools.bridge`, and the command palette and Keyboard
+  Shortcuts leave it out; scripts and actions still run it.
 - `addon.pathtools.tangentCircle {ids?, radius?, circle?}` draws the circles that touch two paths or compound paths
   and have `radius` (0.01 to 1,000,000 pt, needed with two), or that touch three (which set the radius themselves, so
   `radius` is then an error), as one undo step (Object › Plug-ins › Path Precision Tools › Tangent Circle…). `ids`
@@ -17220,7 +17327,7 @@ Commands:
 - `addon.pathtools.shape.convert {ids?}` makes the selected plain closed paths that are rectangles, ellipses or
   polygons with equal sides and corners (stretched along their own axes at most) parametric shapes with the same
   outline. → `{ids}` (those converted).
-- `addon.pathtools.commonTangents {tangents?, centerline?, ids?}` adds the common tangent lines of two convex closed
+- `addon.pathtools.commonTangents {tangents?, centerline?, connect?, curved?, radius?, gap?, reach?, keepOriginals?, ids?}` adds the common tangent lines of two convex closed
   paths (`ids`, or the two selected objects) as separate open paths: lines that touch both paths without crossing into
   either. `tangents`: `external` (both paths on the same side of the line), `internal` (lines that run between them)
   or `all` (default). With `centerline: true` it also adds the line joining the two centers: an ellipse's center, or
@@ -17245,9 +17352,19 @@ Commands:
   runs from the point to the path's center. Two points are refused with "select two closed paths". The lines are
   stroked with the current stroke color and weight (black when the stroke is None), have no fill, go directly above
   the upper of the two paths and are selected; one undo step. When there is no tangent of the kind asked for,
-  nothing changes, and the result's `warning` says why. Common Tangents… opens a dialog (Tangents, Centerline) with
-  Preview; with a point selected, every Tangents choice gives the same lines. → `{ids, external, internal,
-  centerline, warning?}` (`centerline`: the centerline's id, or null).
+  nothing changes, and the result's `warning` says why. → `{ids, external, internal, centerline, warning?}`
+  (`centerline`: the centerline's id, or null). With `connect: true` the two tangents of each kind become one closed
+  path instead of two lines, joined by the chords between where they touch each path (two internal tangents make a
+  crossed shape, and a point's two lines make a triangle); a kind with one tangent stays a line, and the centerline
+  stays a line. With `curved: true` it joins the selected circles into one outline along concave arcs instead, as
+  `addon.pathtools.bridge` does, taking that command's `radius` or `gap`, `reach`, `keepOriginals` and `ids`, and
+  the result is that command's. `tangents` other than `external`, `centerline` and `connect: false` with `curved` are
+  an error, and so are `radius`, `gap`, `reach` and `keepOriginals` without it. Common Tangents… opens a dialog with
+  Tangents, Centerline and Connect tangents; with External it also shows Straight and Curved (Straight by default) and
+  the bridge's options: Constant Gap (a Gap field in place of the Radius field in percent), Reach (unavailable when the
+  selection, a selected group's objects counted, holds two objects) and Keep Originals, which take input only with
+  Curved. With Curved, Centerline is unavailable and Connect tangents shows on. Choosing another kind of tangent goes
+  back to Straight. With a point selected, every Tangents choice gives the same lines.
 - `addon.pathtools.boundingRectangle {each?, offset?}` draws a live rectangle on the geometric bounding box of the
   selected objects, strokes and effects left out (Object › Plug-ins › Path Precision Tools › Add Bounding Rectangle…,
   #6966). `addon.pathtools.boundingCircle {each?, offset?}` draws the smallest live circle that holds the outlines of
@@ -17892,7 +18009,7 @@ with strokes and vector effects included and raster effects left out (see its ro
 | `addon.arrange.groupRows` | `direction`: `row` (vertical extents), `column` (horizontal extents) (`row` when omitted; `null` is invalid). Parameters must be an object. | Groups the selected objects (at most 20000) into one group for each row (column): an object joins a row when its visual bounds overlap the row's extent from top to bottom (left to right). Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is. Each new group goes where its frontmost member was in the stacking order, and the groups (top to bottom, or left to right) and the objects left alone stay selected; with no row of two objects or more it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
 | `addon.arrange.randomizeOpacity` | `min`, `max` % 0…100 (30, 100; `min` not more than `max`); `seed` whole number (0); `ids` (the selection) | Gives each selected object its own opacity (the object opacity the Transparency panel sets), picked at random and evenly from `min` to `max`; the same seed, objects and range give the same opacities. Groups take one opacity of their own; the objects inside keep theirs. A run that changes no opacity, such as `min` and `max` both at the opacity every object has, records no undo step. → `{count}` |
 | `addon.arrange.sort` | `by`, `apply`: `width`, `height`, `area` (width × height), `x` (left edge), `y` (top edge), `opacity` (%), `stacking` (stacking order from the back) (`area`, `stacking`); `order`: `ascending` (small to large), `descending` (large to small), `random` (`ascending`); `distribute` (false); `seed` whole number (0, for `random`); `scaleStrokes`; `ids` (the selection) | Sorts the selected objects (at most 20000) by `by` and gives them the values of `apply` in that order: the first gets the smallest value. Without `distribute` the objects trade the values they have; with it the values step evenly from the smallest to the largest. A width, height or area changes about each object's centre (an area in proportion), a place moves the top-left corner. Stacking order always trades places, and only among objects in the same layer or group. Needs two objects or more. → `{count}` |
-| `addon.arrange.markBounds` | `style`: `corners`, `rectangle` (`corners`); `bounds`: `geometric` (strokes not counted), `visual` (strokes, brush art and effects as drawn) (`geometric`); `length` pt 0.001…1000000 (10, for `corners`); `weight` pt 0.01…1000 (1); `color` (`#ff0000`; an RGB color takes the document's color mode) | Draws marks on the bounds of each selected object (at most 20000), not around the whole selection: a group named Corner Marks of four L-shaped marks, one on each corner with its two legs running inward along the edges (each leg at most half the side it runs along), or a rectangle named Bounds. The marks have no fill and the stroke given, and go directly above their object, or above the outermost clip group or clipping sublayer that holds it. A clip group is measured by its clipping path and other groups by their members together. Guides and objects without bounds, such as empty groups, get no marks, and a selection with nothing to mark is an error that makes no step. The marks are selected. → `{ids, count}` |
+| `addon.arrange.markBounds` | `style`: `corners`, `rectangle` (`corners`); `bounds`: `geometric` (strokes not counted), `visual` (strokes, brush art and effects as drawn) (`geometric`); `length` pt 0.001…1000000 (10, for `corners`); `weight` pt 0.01…1000 (1); `color` (`#ff0000`; an RGB color takes the document's color mode) | Draws marks on the bounds of each selected object (at most 20000), not around the whole selection: a group named Corner Marks of four L-shaped marks, one on each corner with its two legs running inward along the edges (each leg at most half the side it runs along), or a rectangle named Bounds. The marks have no fill and the stroke given, and go directly above their object, or above the outermost clip group or clipping sublayer that holds it. A clip group is measured by its clipping path and other groups by their members together. Guides and objects without bounds, such as empty groups, get no marks, and with `corners` neither does an object whose sides are too short for any leg; a selection with nothing to mark is an error that makes no step. The marks are selected. → `{ids, count}` |
 
 Zoom to Selection is the UI command `addon.arrange.zoomSelection {}` (remote mode only): it zooms and centres the
 active view so the selection's visual bounds fill the window with a margin, as `view.fitArtboard` fits the artboard,
@@ -18274,7 +18391,7 @@ enabled only when a selected image has a mask. → `{changed, ids}`
 
 ## Type Tools add-on
 
-Type Tools is a built-in add-on for type: its commands are `addon.type.textTweaker` and `addon.type.releasePath`, and
+Type Tools is a built-in add-on for type: its commands are `addon.type.textTweaker`, `addon.type.releasePath` and `addon.type.numbers`, and
 in the desktop app it lives in Object › Plug-ins › Type Tools (#4924, #5532). Text Tweaker gives one character attribute to the characters letter by letter,
 from a start value to an end value along a shape, as one undo step; the text stays live and editable. Each value is set
 as `text.setRangeStyle` sets it (the Character panel), in its units and ranges ([formatting type](https://helpx.adobe.com/illustrator/using/formatting-type.html)), so on scaled
@@ -18337,6 +18454,49 @@ Path Options' Preview does (#5360).
 ```json
 {"name":"run_command","arguments":{"command":"addon.type.releasePath","params":{}}}
 {"name":"run_command","arguments":{"command":"addon.type.releasePath","params":{"mode":"path","keepOriginal":true}}}
+```
+
+### Make Numbers Sequence
+
+`addon.type.numbers` numbers the type objects among `ids` (or `id`, else the selection), groups included, from `start`
+by `step`, as one undo step. Each number replaces the object's whole text, every number in it, or every `{%n}`
+placeholder in it. It is based on Sergey Osokin's MIT-licensed
+[MakeNumbersSequence](https://github.com/creold/illustrator-scripts/blob/master/md/Text.md#makenumberssequence)
+script.
+
+- With `end` omitted the numbers run to the last object. With `end`, they stop past it and the objects after the last
+  number keep their text, or are deleted with `removeUnused`. A type object that is the mask of a clipping group or layer
+  is not deleted. The sign of `step` is set to run toward `end`.
+- Locked or hidden type, also inside a selected group, is not numbered or deleted.
+- With `replace` `numbers` or `placeholder`, objects that hold no number or placeholder are skipped and get no number,
+  and `order` leaves them out. The remaining objects are ordered before `end` limits the sequence, so objects past
+  `end` still count for rows and columns. A number is a run of digits with any `.` or `,` between digits,
+  and a `-` before it that does not follow a letter or digit. Replaced text takes the style of the text it replaces;
+  a number or placeholder that already reads the new number keeps its text and style. With `numbers` or
+  `placeholder`, one run replaces at most 10,000 numbers or placeholders; more is an error, and nothing changes.
+- Values are rounded to the most decimal places among `start`, `step` and `end` (at most 6), so 0.1 by 0.1 gives
+  0.1, 0.2, 0.3.
+- Objects that already read so are left as they are; when nothing changes no undo step is made.
+- A frame of threaded type among the objects is an error, and nothing changes.
+
+| Parameter | Values (default) |
+|---|---|
+| `start`, `step` | numbers −1e12…1e12 (1, 1; `step` 0: every object gets `start`) |
+| `end` | number −1e12…1e12 (omitted: to the last object) |
+| `order` | `stacking` (from the back), `rows` (top to bottom, each row left to right), `columns` (left to right, each column top to bottom) (`stacking`). Objects whose centers are within half the median height (width for columns) of a row's first object share its row |
+| `replace` | `all`, `numbers`, `placeholder` (`all`) |
+| `shuffle`, `seed` | false; true: the numbers go to the objects in random order, the same `seed` (a whole number, 0) giving the same order, and `order` is not used. A `seed` that is not a whole number is an error even with `shuffle` off |
+| `leadingZeros` | true: non-negative numbers are padded with zeros to the whole digits of the wider of `start` and `end` (or the last number) |
+| `digits` | 1…30: with `leadingZeros`, at least this many whole digits |
+| `trailingZeros` | false; true: every number gets as many decimal places as the one with the most |
+| `removeUnused` | false; true needs `end` |
+
+→ `{count (objects changed), ids (numbered, in order), removed}`. Make Numbers Sequence… opens a dialog (`ui.menuDialog
+{command}`, dialog key `addon.type.numbers`) whose fields are the command's parameters, with Preview.
+
+```json
+{"name":"run_command","arguments":{"command":"addon.type.numbers","params":{"start":1,"order":"rows"}}}
+{"name":"run_command","arguments":{"command":"addon.type.numbers","params":{"start":5,"end":50,"step":5,"replace":"placeholder","digits":3}}}
 ```
 
 ## Unit Converter add-on

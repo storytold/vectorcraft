@@ -183,10 +183,10 @@ fn rows() -> Vec<Row> {
         },
         Row {
             group: "Path Precision Tools",
-            label: "Smooth Bridge…",
+            label: "Common Tangents…",
             setup: two_circles,
             refused: Vec::new,
-            values: || vec![("keepOriginals", json!(true))],
+            values: || vec![("tangents", json!("external")), ("sides", json!("curved")), ("keepOriginals", json!(true))],
             check: |app| assert_eq!(count(app), 3, "the circles and the outline above them"),
         },
         Row {
