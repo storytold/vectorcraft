@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: storytold/craft-libs
-          ref: de8ca590fbe33a0d845ac24203c4612f983ed0eb
+          ref: edfe64d3e52db4acceeac424fe0b421a72eecfd5
           path: shared-candidate
           persist-credentials: false
       - uses: storytold/craft-common-actions/actions/install-apt-packages@main
