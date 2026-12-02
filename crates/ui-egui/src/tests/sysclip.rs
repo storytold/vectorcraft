@@ -628,6 +628,33 @@ fn copy_notes_are_counted_and_kept_in_order() {
     assert_eq!((app.ui.status.as_str(), &app.ui.status_notes), ("Ready", &None));
 }
 
+/// A script whose Copy leaves a note and whose commands take a recording past its limit keeps the
+/// limit on the status bar once the Copy's formats are written.
+#[test]
+fn a_copy_note_does_not_replace_a_scripts_recording_limit() {
+    let (mut app, board) = app_with_worker();
+    vectorcraft_testkit::fixtures::place_cut_png(&mut app.session, &cut_short_png(), json!({}));
+    run(&mut app, crate::panels::actions::START_RECORDING, json!({}));
+    for _ in 0..vectorcraft_engine::script::actions::MAX_ACTION_STEPS - 1 {
+        app.session.journal.push(("object.group".to_string(), json!({})));
+    }
+    app.session.script_frames = true;
+    let source = "vc.run('edit.copy', {}); vc.run('object.move', {dx: 1, dy: 0}); vc.run('object.move', {dx: 1, dy: 0});";
+    run(&mut app, "script.run", json!({"source": source, "name": "t.js"}));
+    for _ in 0..10_000 {
+        if !app.session.script_running() {
+            break;
+        }
+        crate::script_runs::poll(&mut app);
+    }
+    assert!(!app.session.script_running(), "the script ends");
+    let limit = "the action already has 10,000 steps";
+    assert_eq!(app.ui.status, limit, "the status bar names the limit as the run ends");
+    background::wait_all(&mut app);
+    assert_eq!(written(&board), [TEXT, SVG, PNG]);
+    assert_eq!((app.ui.status.as_str(), &app.ui.status_notes), (limit, &None), "the Copy's note does not replace the limit");
+}
+
 /// A message shown while a Copy's formats are made on the worker stays: the formats are written
 /// once they are ready, and their note does not replace the newer message.
 #[test]
