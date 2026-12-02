@@ -73,11 +73,14 @@ fn a_cmyk_mesh_is_written_smooth_in_its_inks() {
     let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
     let (meshes, paths) = kinds(&back);
     assert!(meshes >= 1 && paths <= 4, "meshes {meshes}, paths {paths}");
+    let mut points = vec![];
     back.walk(|n| {
         if let NodeKind::Mesh(m) = &n.kind {
-            assert!(m.points.iter().all(|p| matches!(p.color, Color::Cmyk { .. })), "{:?}", m.points);
+            points.extend(m.points.iter().map(|p| p.color));
         }
     });
+    assert!(!points.is_empty(), "the meshes have points");
+    assert!(points.iter().all(|c| matches!(c, Color::Cmyk { .. })), "{points:?}");
     assert_similar(&render_artboard(&d), &render_artboard(&back), 6.0, 0.02);
 }
 

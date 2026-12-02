@@ -503,13 +503,13 @@ fn arabic_ligatures_keep_their_letters_in_order() {
         let t = TextObject::point(kurbo::Point::ORIGIN, "لا", style);
         vectorcraft_text::layout(db, &t).glyphs.len() == 1
     };
-    // An installed Arabic font with a lam-alef ligature whose glyphs come back as live type.
+    // An installed Arabic font with a lam-alef ligature. The test checks that its type comes
+    // back, so the choice of font does not depend on the import.
     let Some(face) = preferred
         .iter()
         .chain(&db.families())
         .filter_map(|f| db.face(f, "Regular"))
-        .filter(|f| f.covers('\u{0644}') && f.covers('\u{0627}') && ligates(f))
-        .find(|f| !imported_texts(f, "بب").is_empty())
+        .find(|f| f.covers('\u{0644}') && f.covers('\u{0627}') && ligates(f))
     else {
         return; // No such font on this host.
     };

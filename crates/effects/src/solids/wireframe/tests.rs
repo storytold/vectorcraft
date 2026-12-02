@@ -466,14 +466,16 @@ fn wireframe_mode_is_checked_against_the_edges_it_draws() {
     assert!(refused.contains("simplify the gradient"), "{refused}");
     assert_eq!(crate::validate_revolve(&n, &wire), Ok(()));
     n.appearance.effects.push(crate::new_effect(crate::REVOLVE, &wire).unwrap());
-    assert!(leaves(&drawn(&n)).iter().all(|(_, filled, stroke)| !filled && stroke.is_some()));
+    let edges = leaves(&drawn(&n));
+    assert!(!edges.is_empty() && edges.iter().all(|(_, filled, stroke)| !filled && stroke.is_some()), "{} pieces", edges.len());
     // On the fill.
     let fx = n.appearance.effects.remove(0);
     let at = n.appearance.items.iter().position(|i| matches!(i, AppearanceItem::Fill(_))).unwrap();
     assert!(crate::revolve::validate_item_revolve(&n, &shaded, at, 0).is_err());
     assert_eq!(crate::revolve::validate_item_revolve(&n, &wire, at, 0), Ok(()));
     n.appearance.items[at].effects_mut().push(fx);
-    assert!(leaves(&drawn(&n)).iter().all(|(_, filled, stroke)| !filled && stroke.is_some()));
+    let edges = leaves(&drawn(&n));
+    assert!(!edges.is_empty() && edges.iter().all(|(_, filled, stroke)| !filled && stroke.is_some()), "{} pieces", edges.len());
 }
 
 /// A 3D (Classic) effect ignores a `render` it does not take in a loaded file: it draws as before.
