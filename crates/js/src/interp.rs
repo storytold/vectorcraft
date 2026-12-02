@@ -1619,7 +1619,7 @@ impl Interp {
                     cur = *outer;
                 }
                 Some(&Env::Obj { object, with_this, outer }) => {
-                    if self.scope_has(object, name)? {
+                    if self.scope_binding(object, name, with_this)? {
                         return Ok(Resolved::Obj { object, with_this });
                     }
                     cur = outer;
@@ -1628,6 +1628,20 @@ impl Interp {
             }
         }
         Ok(Resolved::Unresolved)
+    }
+
+    fn scope_binding(&mut self, object: ObjId, name: &Key, with_this: bool) -> JsResult<bool> {
+        if !self.scope_has(object, name)? {
+            return Ok(false);
+        }
+        if with_this && let Some(sym) = self.well_known(|w| &w.unscopables) {
+            let blocked = self.get_value_sym(&Value::Object(object), &sym)?;
+            if let Value::Object(o) = blocked {
+                let value = self.rooted(&[Value::Object(o)], |i| i.get_from(o, name, &Value::Object(o)))?;
+                return Ok(!value.truthy());
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn binding_value(&self, env: EnvId, name: &[u16]) -> JsResult<Value> {
@@ -1673,7 +1687,7 @@ impl Interp {
                         cur = *outer;
                     }
                     Some(&Env::Obj { object, with_this, outer }) => {
-                        if self.scope_has(object, name)? {
+                        if self.scope_binding(object, name, with_this)? {
                             return self.get_resolved(Resolved::Obj { object, with_this }, name);
                         }
                         let this = Value::Object(object);
@@ -2389,7 +2403,7 @@ impl Interp {
     /// list is checked first. A proxy's names come from its `ownKeys` trap.
     pub(crate) fn own_keys(&mut self, id: ObjId) -> JsResult<HeldKeys> {
         if self.is_proxy(id) {
-            return self.proxy_own_keys(id);
+            return self.proxy_own_keys(id, false);
         }
         let o = self.object(id)?;
         // A typed array's indices come first, as a String object's do (section 9.4.5.6).
@@ -2422,14 +2436,15 @@ impl Interp {
     }
 
     pub(crate) fn ecma_own_keys(&mut self, id: ObjId) -> JsResult<HeldKeys> {
-        let mut keys = self.own_keys(id)?;
-        if !self.is_proxy(id) {
-            if matches!(self.object(id)?.class, Class::Array { .. }) {
-                let length = keys.pop().ok_or_else(|| Abrupt::Internal("array has no length key".into()))?;
-                keys.insert(0, length);
-            }
-            keys.sort_by_key(|k| array_index(k).map_or((1, 0), |n| (0, n)));
+        if self.is_proxy(id) {
+            return self.proxy_own_keys(id, true);
         }
+        let mut keys = self.own_keys(id)?;
+        if matches!(self.object(id)?.class, Class::Array { .. }) {
+            let length = keys.pop().ok_or_else(|| Abrupt::Internal("array has no length key".into()))?;
+            keys.insert(0, length);
+        }
+        keys.sort_by_key(|k| array_index(k).map_or((1, 0), |n| (0, n)));
         Ok(keys)
     }
 

@@ -745,6 +745,152 @@ fn a_descriptor_a_trap_makes_stays_reachable_while_it_is_read() {
 // ---- proxies elsewhere in the language ----
 
 #[test]
+fn proxy_with_bindings_honor_unscopables() {
+    truth_collecting(
+        "var x = 'outer', result, log = [], scope, blocked;
+         var p = new Proxy({ x: 'inner' }, {
+             has: function (t, k) { if (k === 'x') log.push('has'); return Reflect.has(t, k); },
+             get: function (t, k, r) {
+                 if (k === Symbol.unscopables) {
+                     scope = r;
+                     return new Proxy({ x: true }, { get: function (t, k, r) {
+                         log.push(k); blocked = r; return t[k];
+                     } });
+                 }
+                 throw 'unexpected binding read';
+             }
+         });
+         with (p) { result = x; }
+         result === 'outer' && scope === p && typeof blocked === 'object' && log.join() === 'has,x'",
+    );
+    for blocked in ["undefined", "null", "false", "1", "{}", "{ x: false }"] {
+        truth(&format!(
+            "var x = 'outer', result, t = {{ x: 'inner' }};
+             t[Symbol.unscopables] = {blocked};
+             with (new Proxy(t, {{}})) {{ result = x; }}
+             result === 'inner'"
+        ));
+    }
+    truth(
+        "var x = 'outer', kind, result, t = { x: 'inner' };
+         t[Symbol.unscopables] = { x: true };
+         with (new Proxy(t, {})) { x = 'changed'; kind = typeof x; result = delete x; }
+         x === 'changed' && t.x === 'inner' && kind === 'string' && result === false",
+    );
+    for trap in ["return new Proxy({}, { get: function () { throw marker; } });", "throw marker;"] {
+        truth(&format!(
+            "var marker = {{}}, caught = false;
+             var p = new Proxy({{ x: 1 }}, {{ get: function (t, k) {{
+                 if (k === Symbol.unscopables) {{ {trap} }} return t[k];
+             }} }});
+             try {{ with (p) {{ x; }} }} catch (e) {{ caught = e === marker; }}
+             caught"
+        ));
+    }
+    let mut realm = Realm::with_options(Options { e4x: true, ..es_options() }, Limits::default());
+    assert_eq!(
+        realm.run(
+            "function method() { return 'outer'; }
+             var t = { method: function () { return 'inner'; } }, result;
+             t[Symbol.unscopables] = { method: true };
+             with (new Proxy(t, {})) { result = method(); }
+             result === 'outer'"
+        ),
+        Ok(JsValue::Bool(true))
+    );
+}
+
+#[test]
+fn transparent_proxies_preserve_object_key_order() {
+    truth_collecting(
+        "var o = { z: 0, 10: 10, 2: 2, a: 1 }, a = [1, 2]; a.label = 'a';
+         [o, a].every(function (target) {
+             var p = new Proxy(new Proxy(target, {}), {});
+             return Object.keys(p).join() === Object.keys(target).join() &&
+                 Object.getOwnPropertyNames(p).join() === Object.getOwnPropertyNames(target).join() &&
+                 Reflect.ownKeys(p).join() === Reflect.ownKeys(target).join();
+         })",
+    );
+    truth(
+        "var calls = 0, p = new Proxy({ a: 1, b: 2 }, { ownKeys: function () { calls++; return ['b', 'a']; } });
+         var q = new Proxy(p, {});
+         Object.keys(q).join() === 'b,a' && Object.getOwnPropertyNames(q).join() === 'b,a' &&
+             Reflect.ownKeys(q).join() === 'b,a' && calls === 3",
+    );
+}
+
+#[test]
+fn concat_honors_proxy_spreadability_overrides() {
+    truth_collecting(
+        "var reads = 0, receiver, p = new Proxy([1, 2], { get: function (t, k, r) {
+             if (k === Symbol.isConcatSpreadable) { reads++; receiver = r; return false; }
+             return Reflect.get(t, k, r);
+         } });
+         var a = [].concat(p), b = p.concat(3);
+         a.length === 1 && a[0] === p && b.length === 2 && b[0] === p && b[1] === 3 && reads === 2 && receiver === p",
+    );
+    truth_collecting(
+        "var reads = [], receiver;
+         var p = new Proxy({ 0: 'a', 2: 'c', length: 3 }, { get: function (t, k, r) {
+             if (k === Symbol.isConcatSpreadable) { reads.push('spread'); receiver = r; return true; }
+             reads.push(k); return Reflect.get(t, k, r);
+         } });
+         var a = [].concat(p);
+         a.length === 3 && a[0] === 'a' && !(1 in a) && a[2] === 'c' && receiver === p && reads.join() === 'spread,length,0,2'",
+    );
+    truth(
+        "var p = new Proxy([1, 2], {}), t = [3, 4]; t[Symbol.isConcatSpreadable] = null;
+         var q = new Proxy(t, {}), a = [].concat(p, q);
+         a.length === 3 && a[0] === 1 && a[1] === 2 && a[2] === q",
+    );
+    truth(
+        "var marker = {}, caught = false;
+         var p = new Proxy([], { get: function (t, k) { if (k === Symbol.isConcatSpreadable) throw marker; return t[k]; } });
+         try { [].concat(p); } catch (e) { caught = e === marker; }
+         caught",
+    );
+    type_errors(&["var p = Proxy.revocable([], {}); p.revoke(); [].concat(p.proxy)"]);
+}
+
+#[test]
+fn typed_array_statics_construct_through_proxy_receivers() {
+    truth_collecting(
+        "var p = new Proxy(Uint8Array, {}), a = p.of(257, 2), b = p.from([3, 260]);
+         a instanceof Uint8Array && a.length === 2 && a[0] === 1 && a[1] === 2 &&
+             b instanceof Uint8Array && b.length === 2 && b[0] === 3 && b[1] === 4",
+    );
+    truth_collecting(
+        "var calls = [], receiver, context = { add: 1 };
+         var p = new Proxy(Uint8Array, { construct: function (t, args, nt) {
+             calls.push(t === Uint8Array, args.length, args[0], nt === p);
+             return new Uint16Array(args[0]);
+         } });
+         var a = p.of(257, 2), b = p.from({ 0: 300, length: 1 }, function (v, i) { receiver = this; return v + i + this.add; }, context);
+         a instanceof Uint16Array && a[0] === 257 && a[1] === 2 && b instanceof Uint16Array && b[0] === 301 &&
+             receiver === context && calls.join() === 'true,1,2,true,true,1,1,true'",
+    );
+    for method in ["of(1, 2)", "from([1, 2])"] {
+        for result in ["{}", "new Uint8Array(1)", "new Proxy(new Uint8Array(2), {})"] {
+            truth(&format!(
+                "var p = new Proxy(Uint8Array, {{ construct: function () {{ return {result}; }} }});
+                 type_error(function () {{ p.{method}; }})"
+            ));
+        }
+        truth(&format!(
+            "var marker = {{}}, caught = false;
+             var p = new Proxy(Uint8Array, {{ construct: function () {{ throw marker; }} }});
+             try {{ p.{method}; }} catch (e) {{ caught = e === marker; }}
+             caught"
+        ));
+    }
+    truth(
+        "var pair = Proxy.revocable(Uint8Array, {}), p = pair.proxy;
+         pair.revoke();
+         type_error(function () { Uint8Array.of.call(p, 1); }) && type_error(function () { Uint8Array.from.call(p, [1]); })",
+    );
+}
+
+#[test]
 fn a_proxy_works_as_a_prototype_and_a_with_scope() {
     truth(
         "var p = new Proxy({}, { get: function (t, k, r) { return k === 'hi' ? 'from proxy' : undefined; },
@@ -769,21 +915,27 @@ fn a_proxy_works_as_a_prototype_and_a_with_scope() {
 fn typeof_reads_the_binding_a_with_scope_reported_once() {
     // GetBindingValue asks `has` again, and a binding gone by then reads as undefined without `get`.
     truth(
-        "var asked = 0, got = 0;
+        "var asked = 0, got = 0, unscopables = 0;
          var p = new Proxy({}, { has: function (t, k) { return k === 'x' && asked++ === 0; },
-                                 get: function (t, k) { got++; return k === 'x' ? function () {} : undefined; } });
+                                 get: function (t, k) {
+                                     if (k === Symbol.unscopables) { unscopables++; return undefined; }
+                                     got++; return k === 'x' ? function () {} : undefined;
+                                 } });
          var r;
          with (p) { r = typeof x; }
-         r === 'undefined' && asked === 2 && got === 0",
+         r === 'undefined' && asked === 2 && got === 0 && unscopables === 1",
     );
     // A plain read of the same binding takes the same path.
     truth(
-        "var asked = 0, got = 0;
+        "var asked = 0, got = 0, unscopables = 0;
          var p = new Proxy({}, { has: function (t, k) { return k === 'x' && asked++ === 0; },
-                                 get: function (t, k) { got++; return 1; } });
+                                 get: function (t, k) {
+                                     if (k === Symbol.unscopables) { unscopables++; return undefined; }
+                                     got++; return 1;
+                                 } });
          var r;
          with (p) { r = x; }
-         r === undefined && asked === 2 && got === 0",
+         r === undefined && asked === 2 && got === 0 && unscopables === 1",
     );
 }
 
@@ -792,15 +944,19 @@ fn e4x_bare_calls_resolve_proxy_scopes_once() {
     for present in ["asked++ < 2", "asked++ === 0", "false"] {
         let mut realm = Realm::with_options(Options { e4x: true, ..es_options() }, Limits::default());
         let src = format!(
-            "var asked = 0, got = 0, outer = 0, receiver;
+            "var asked = 0, got = 0, outer = 0, unscopables = 0, receiver;
              function method() {{ outer++; return 'outer'; }}
              var p = new Proxy({{}}, {{
                  has: function (t, k) {{ return k === 'method' && ({present}); }},
-                 get: function () {{ got++; return function () {{ receiver = this; return 'proxy'; }}; }}
+                 get: function (t, k) {{
+                     if (k === Symbol.unscopables) {{ unscopables++; return undefined; }}
+                     got++; return function () {{ receiver = this; return 'proxy'; }};
+                 }}
              }});
              var result, caught = false;
              try {{ with (p) {{ result = method(); }} }} catch (e) {{ caught = e instanceof TypeError; }}
-             {expected}",
+             ({expected}) && unscopables === {unscopables}",
+            unscopables = usize::from(present != "false"),
             expected = match present {
                 "asked++ < 2" => "result === 'proxy' && receiver === p && asked === 2 && got === 1 && outer === 0 && !caught",
                 "asked++ === 0" => "caught && asked === 2 && got === 0 && outer === 0",
@@ -816,16 +972,21 @@ fn e4x_bare_calls_resolve_proxy_scopes_once() {
 #[test]
 fn concat_proxy_array_lengths_use_to_length() {
     truth(
-        "var lengths = [-1, -Infinity, NaN, -0, 0.9], reads = 0;
+        "var lengths = [-1, -Infinity, NaN, -0, 0.9], reads = 0, spreadReads = 0;
          var empty = lengths.every(function (length) {
              var p = new Proxy([7], {
-                 get: function (t, k) { if (k === 'length') return length; reads++; return t[k]; },
+                 get: function (t, k) {
+                     if (k === Symbol.isConcatSpreadable) { spreadReads++; return undefined; }
+                     if (k === 'length') return length;
+                     reads++; return t[k];
+                 },
                  has: function () { reads++; return true; }
              });
              return [3].concat(new Proxy(p, {}), 9).join() === '3,9';
          });
          var p = new Proxy([7, 8], { get: function (t, k) { return k === 'length' ? '1.9' : t[k]; } });
-         empty && reads === 0 && [].concat(p).join() === '7' && Array.prototype.concat.call(p, 9).join() === '7,9'",
+         empty && reads === 0 && spreadReads === lengths.length &&
+             [].concat(p).join() === '7' && Array.prototype.concat.call(p, 9).join() === '7,9'",
     );
 }
 
@@ -855,7 +1016,11 @@ fn concat_and_reviver_proxy_lengths_check_limits_before_reading_elements() {
     for length in ["4294967296", "Infinity"] {
         let setup = format!(
             "var p = new Proxy([], {{
-                 get: function (t, k) {{ if (k === 'length') return {length}; throw new Error('element read'); }},
+                 get: function (t, k) {{
+                     if (k === Symbol.isConcatSpreadable) return undefined;
+                     if (k === 'length') return {length};
+                     throw new Error('element read');
+                 }},
                  has: function () {{ throw new Error('element checked'); }}
              }});"
         );

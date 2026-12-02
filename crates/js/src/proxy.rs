@@ -421,11 +421,11 @@ impl Interp {
     /// non-configurable key of the target, and of a non-extensible target exactly its keys. Each
     /// key takes a unit of fuel and counts against the heap limit until the caller drops the list,
     /// which keeps the trap's order in [`HeldKeys::ordered`].
-    pub(crate) fn proxy_own_keys(&mut self, p: ObjId) -> JsResult<HeldKeys> {
+    pub(crate) fn proxy_own_keys(&mut self, p: ObjId, ecma_order: bool) -> JsResult<HeldKeys> {
         self.proxy_op(p, "list the properties of", &[], |i, target, handler| {
             let Some(trap) = i.proxy_trap(handler, "ownKeys")? else {
                 // A target that is a proxy gives its Symbols with its names.
-                let mut keys = i.ecma_own_keys(target)?;
+                let mut keys = if ecma_order { i.ecma_own_keys(target)? } else { i.own_keys(target)? };
                 if !i.is_proxy(target) {
                     keys.syms = i.own_symbols(target)?;
                     keys.held.add(i, keys.syms.len().saturating_mul(KEY_ENTRY_BYTES))?;
@@ -444,7 +444,7 @@ impl Interp {
     /// one `ownKeys` trap call for a proxy.
     pub(crate) fn own_keys_and_symbols(&mut self, id: ObjId) -> JsResult<HeldKeys> {
         if self.is_proxy(id) {
-            return self.proxy_own_keys(id);
+            return self.proxy_own_keys(id, false);
         }
         let mut keys = self.own_keys(id)?;
         keys.syms = self.own_symbols(id)?;
