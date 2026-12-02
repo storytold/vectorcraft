@@ -1902,6 +1902,23 @@ fn for_in_visits_a_name_from_a_prototype_trap_that_returns_a_new_proxy_each_time
 }
 
 #[test]
+fn for_in_keeps_the_names_a_proxy_listed_before_it_returns_itself_as_its_prototype() {
+    // The first visit lists `x`; the proxy is its own prototype once, and the second visit lists
+    // nothing. The name from the first visit is still visited.
+    truth(
+        "var keysCalls = 0, protoCalls = 0;
+         var p = new Proxy({}, {
+             ownKeys: function () { return keysCalls++ === 0 ? ['x'] : []; },
+             getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; },
+             getPrototypeOf: function () { return protoCalls++ === 0 ? p : null; }
+         });
+         var seen = [];
+         for (var name in p) seen.push(name);
+         seen.join() === 'x'",
+    );
+}
+
+#[test]
 fn for_in_matches_nested_fresh_wrappers_to_their_prototype_lookups() {
     truth_collecting(
         "var t = { a: 1, b: 2 }, middle = {};

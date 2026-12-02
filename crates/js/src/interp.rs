@@ -3354,6 +3354,7 @@ impl Interp {
         let mut held = HeldBytes::new(self);
         let mut out: Vec<Key> = Vec::new();
         let mut listed = HashMap::new();
+        let mut proxy_positions: std::collections::HashSet<(ObjId, u32)> = std::collections::HashSet::new();
         let next_pos = |out: &Vec<Key>| u32::try_from(out.len()).unwrap_or(u32::MAX);
         let mut cur = Some(id);
         while let Some(o) = cur {
@@ -3377,17 +3378,20 @@ impl Interp {
                         }
                     };
                     // A name an earlier object has but does not list is not listed again.
-                    if let Some(pos) = pos {
-                        held.add(self, SOURCE_ENTRY_BYTES)?;
+                    // A proxy met again on the chain records each position once.
+                    if let Some(pos) = pos.filter(|&pos| !proxy_positions.contains(&(o, pos))) {
+                        held.add(self, SOURCE_ENTRY_BYTES.saturating_add(KEY_ENTRY_BYTES))?;
+                        proxy_positions.insert((o, pos));
                         positions.push(pos);
                     }
                 }
                 held.add(self, LISTED_ENTRY_BYTES)?;
-                positions.sort_unstable();
-                positions.dedup();
                 cur = self.get_prototype_of(o)?;
                 let prototype = cur.filter(|&p| self.is_proxy(p));
-                listed.insert(o, Listed { prototype, positions });
+                // A proxy met again on the chain keeps the names its earlier visits listed.
+                let entry = listed.entry(o).or_insert_with(|| Listed { prototype, positions: Vec::new() });
+                entry.prototype = prototype;
+                entry.positions.append(&mut positions);
                 if let Some(root) = self.temp_roots.get_mut(slot) {
                     *root = cur.map_or(Value::Undefined, Value::Object);
                 }
@@ -3437,6 +3441,12 @@ impl Interp {
                 }
             }
             cur = obj.proto;
+        }
+        // Sorted once after the walk, for the iterator's binary search.
+        for entry in listed.values_mut() {
+            entry.positions.sort_unstable();
+            entry.positions.dedup();
+            entry.positions.shrink_to_fit();
         }
         Ok((out, listed))
     }
