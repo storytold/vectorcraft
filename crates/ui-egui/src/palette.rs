@@ -2786,4 +2786,17 @@ mod tests {
             }
         }
     }
+
+    /// Smooth Bridge is part of Common Tangents (#10465): the palette lists Common Tangents once, a search for
+    /// "metaball" or "smooth bridge" finds it, and Smooth Bridge's own command is no result.
+    #[test]
+    fn a_search_for_metaball_finds_common_tangents_and_not_smooth_bridge() {
+        let app = app_on(Session::new());
+        let built = built_for(&app);
+        assert!(built.entries.iter().all(|e| !e.ids().iter().any(|id| id == "addon.pathtools.bridge")), "Smooth Bridge is no result");
+        for query in ["metaball", "smooth bridge"] {
+            let found = ranked(&built, query);
+            assert_eq!(found.first().map(String::as_str), Some(crate::addons::pathtools::COMMON_TANGENTS), "{query}: {found:?}");
+        }
+    }
 }
