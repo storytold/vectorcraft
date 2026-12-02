@@ -60,6 +60,33 @@ fn readonly_sidecar_leaves_every_save_destination_unchanged() {
 }
 
 #[test]
+fn readonly_export_file_leaves_every_export_destination_unchanged() {
+    let dir = vectorcraft_testkit::TempDir::new("export-readonly-sidecar");
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 40, "height": 40, "artboards": 2})).unwrap();
+    let doc = session.doc().unwrap().doc.clone();
+    let enc = super::Encoded { files: vec![(None, b"new main".to_vec()), (Some(1), b"new board".to_vec())], ..Default::default() };
+    let path = dir.join("Poster.svg").to_string_lossy().into_owned();
+    let files: Vec<String> = enc.named(&doc, &path).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(files.len(), 2);
+    for file in &files {
+        std::fs::write(file, b"old").unwrap();
+    }
+    let sidecar = &files[1];
+    let original = std::fs::metadata(sidecar).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(sidecar, readonly).unwrap();
+    let result = super::write_encoded(Some(&path), "Poster.svg", &doc, &enc, json!({}));
+    std::fs::set_permissions(sidecar, original).unwrap();
+    let error = result.unwrap_err();
+    assert!(matches!(error, EngineError::ReadOnlyLocation(_)), "{error}");
+    for file in &files {
+        assert_eq!(std::fs::read(file).unwrap(), b"old", "{file}");
+    }
+}
+
+#[test]
 fn readonly_failed_save_keeps_document_and_options() {
     let mut session = Session::new();
     session.execute("file.new", &json!({"width": 40, "height": 40})).unwrap();

@@ -3273,7 +3273,8 @@ through `$`:
   format's extension unless the name already ends with it (`.jpg` or `.jpeg`, `.tif` or `.tiff`, `.svgz` with
   `compressed`), and writes one file: the active artboard with `artBoardClipping`, otherwise the bounds of the
   visible art. An SVG with `embedRasterImages` false also writes the document's embedded images beside it, and
-  when the script's folders refuse one of those files, none of them is written; a write that fails once the
+  when the script's folders refuse one of those files, or one is a folder or an existing read-only file, none of
+  them is written; a write that fails once the
   first file is in place leaves the files written before it. A listed option that is not mapped is accepted at its help page's default, and any other value throws
   an error that says it is not available yet, as do `ExportType.FLASH` and `ExportType.AutoCAD`. A property the help
   pages do not list throws an error that names it (`PDFFileOptions` also accepts its read-only `typename` and
@@ -3671,8 +3672,8 @@ through `$`:
   below the top one, throw an error. For bounds that miss all the art, `rasterize` throws an error and `imageCapture`
   writes a blank image of that area. `rasterize` takes one page item or a list of at most 10,000; an object of another
   document, one listed twice, one inside another listed one, a path of a compound path, and one that is locked or in
-  a locked layer or group or on a locked artboard throw an error, and nothing changes. An object containing
-  locked descendants also throws an error.
+  a locked layer or group or on a locked artboard, and one that is hidden or in a hidden layer or group throw an
+  error, and nothing changes. An object containing locked descendants also throws an error.
   Clip dimensions within floating-point error of a whole pixel use that whole pixel count; other fractional
   dimensions round up. `rasterize` and `imageCapture` send command warnings to the Script Console with the method name.
   `rasterize` keeps the selection, less the art it replaces. With
@@ -3684,8 +3685,9 @@ through `$`:
   opened for writing is checked, and a path that is an open document's file or a file one of them links throws an
   error, also when that file is missing. The linked files are every place opening the document looks for a link's
   file (its stored path, its relative path from the file the document was read from, and its name in those files' folders), with a DCS
-  image's plate files beside each. Paths rejected by the document's path restrictions or the automation read roots are excluded before filesystem
-  probes. The documents count whether they were open when the run started or were
+  image's plate files beside each. Paths rejected by the document's path restrictions, and paths outside both the
+  automation read and write roots, are left out of the comparison. Open documents and linked files that only
+  a write root covers are still compared, and the error names only the requested path. The documents count whether they were open when the run started or were
   opened while it was paused. A name that differs from it only in letter case throws the same error in a
   folder whose names ignore case, and in a folder where that cannot be told. An image of more than 64 megapixels or
   32,768 pixels a side throws an error before anything is drawn or written, and the resolution is never lowered to
@@ -11667,7 +11669,8 @@ With `ids`, `object.rasterize` rasterizes those objects instead of the selection
 without the objects it replaced. An object inside another listed one is left out, as it is from a selection. An id
 listed twice, a layer, a path of a compound path or a part of another object that is not a group, a clip group's
 clipping path (give the clip group's id instead), a clipped layer's clipping path, and an object that is locked or
-in a locked layer or group or on a locked artboard are refused, and nothing changes. `clipBounds: [x0, y0, x1, y1]` (points, y down)
+in a locked layer or group or on a locked artboard, and an object that is hidden or in a hidden layer or group, are
+refused, and nothing changes. `clipBounds: [x0, y0, x1, y1]` (points, y down)
 keeps only the part of the art's area inside that rectangle; a rectangle that misses the art is refused.
 Dimensions within floating-point error of a whole pixel use that whole pixel count; other fractional dimensions
 round up. The result's

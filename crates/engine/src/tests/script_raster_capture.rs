@@ -268,6 +268,25 @@ fn script_rasterize_rejects_groups_with_locked_descendants() {
 }
 
 #[test]
+fn rasterize_rejects_explicit_hidden_art() {
+    let (mut s, a, b) = doc();
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setProps", &json!({"id": a.0, "visible": false})).unwrap();
+    s.execute("object.setProps", &json!({"id": group, "visible": false})).unwrap();
+    for id in [a.0, b.0] {
+        let before = s.active().unwrap().doc.clone();
+        let undo = undo_steps(&s);
+        let e = s.execute("object.rasterize", &json!({"ids": [id]})).unwrap_err().to_string();
+        assert!(e.contains("hidden"), "{e}");
+        assert_eq!(*s.active().unwrap().doc, *before);
+        assert_eq!(undo_steps(&s), undo);
+    }
+    s.execute("object.setProps", &json!({"id": a.0, "visible": true})).unwrap();
+    s.execute("object.rasterize", &json!({"ids": [a.0], "ppi": 72})).unwrap();
+}
+
+#[test]
 fn rasterize_rejects_explicit_art_on_a_locked_artboard() {
     let (mut s, a, b) = doc();
     s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
@@ -527,6 +546,7 @@ fn image_capture_of_bounds_without_art_is_blank() {
     for (name, blank) in [("blank.png", [255, 255, 255, 255]), ("clear.png", [0, 0, 0, 0])] {
         let img = png(&dir.join(name));
         assert_eq!((img.width(), img.height()), (50, 50), "{name}");
+        assert_eq!(img.pixels().len(), 2500, "{name}");
         assert!(img.pixels().all(|p| p.0 == blank), "{name}: every pixel is {blank:?}");
     }
     assert_eq!(undo_steps(&s), undo, "a capture changes nothing in the document");
