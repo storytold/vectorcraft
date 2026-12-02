@@ -6,24 +6,18 @@ use std::rc::Rc;
 
 use super::object::{from_prop, to_desc};
 use super::{arg, create_at, method, native, new_array};
-use crate::heap::{CONFIGURABLE, Class, Func, HIDDEN, NativeKind, OBJECT_BYTES, OPEN, ObjId, Object, Prop, WRITABLE, key};
+use crate::heap::{CONFIGURABLE, Class, Func, HIDDEN, NativeKind, OBJECT_BYTES, OPEN, ObjId, Object, Prop, key};
 use crate::interp::{Desc, Interp, JsResult};
 use crate::proxy::desc_values;
-use crate::symbol::{PropKey, Sym};
+use crate::symbol::PropKey;
 use crate::value::{Str, Value};
 
 /// Defines `Proxy` and `Reflect` on the global object. With `keep`, for a realm that gets them
 /// after earlier runs, a global of the same name that a script defined stays as it is. Each
 /// global is defined after its functions, so an install that stops part way leaves no global
-/// that a later install would keep without them. A global object that an earlier run made
-/// non-extensible cannot become extensible again, so a name it lacks is left out and the realm's
-/// runs go on without it.
+/// that a later install would keep without them.
 pub(super) fn install(interp: &mut Interp, keep: bool) -> JsResult<()> {
     let global = interp.global;
-    if keep && interp.heap.object(global).is_some_and(|g| !g.extensible) {
-        interp.es2015_installed = true;
-        return Ok(());
-    }
     if !(keep && interp.get_own_property(global, &key("Proxy"))?.is_some()) {
         let proxy = native(interp, "Proxy", proxy_ctor, 2, NativeKind::Plain, true)?;
         // Naming a new method can collect, and the constructor is reachable from nowhere else
@@ -186,7 +180,7 @@ fn get(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value
     let o = target(interp, args, "get")?;
     let receiver = if args.len() > 2 { arg(args, 2) } else { Value::Object(o) };
     interp.with_prop_key(&arg(args, 1), |interp, k| match k {
-        PropKey::Str(k) => interp.get_from(o, &k, &receiver),
+        PropKey::Str(name) => interp.get_from(o, &name, &receiver),
         PropKey::Sym(s) => interp.get_sym_from(o, &s, &receiver),
     })
 }
@@ -194,15 +188,9 @@ fn get(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value
 /// `Reflect.getOwnPropertyDescriptor(target, propertyKey)` (section 26.1.6).
 fn get_own_property_descriptor(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let o = target(interp, args, "getOwnPropertyDescriptor")?;
-    interp.with_prop_key(&arg(args, 1), |interp, k| {
-        let prop = match k {
-            PropKey::Str(k) => interp.own_property(o, &k)?,
-            PropKey::Sym(s) => interp.get_own_sym(o, &s)?,
-        };
-        match prop {
-            Some(p) => from_prop(interp, &p),
-            None => Ok(Value::Undefined),
-        }
+    interp.with_prop_key(&arg(args, 1), |interp, k| match interp.own_pk(o, &k)? {
+        Some(p) => from_prop(interp, &p),
+        None => Ok(Value::Undefined),
     })
 }
 
@@ -215,12 +203,7 @@ fn get_prototype_of(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> J
 /// `Reflect.has(target, propertyKey)` (section 26.1.8).
 fn has(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let o = target(interp, args, "has")?;
-    interp
-        .with_prop_key(&arg(args, 1), |interp, k| match k {
-            PropKey::Str(k) => interp.has_property_indexed(o, &k),
-            PropKey::Sym(s) => Ok(interp.find_sym(o, &s)?.is_some()),
-        })
-        .map(Value::Bool)
+    interp.with_prop_key(&arg(args, 1), |interp, k| interp.has_pk_indexed(o, &k)).map(Value::Bool)
 }
 
 /// `Reflect.isExtensible(target)` (section 26.1.9).
@@ -229,26 +212,30 @@ fn is_extensible(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsRe
     interp.is_extensible(o).map(Value::Bool)
 }
 
-/// `Reflect.ownKeys(target)` (section 26.1.10): an ordinary object's own property names,
-/// enumerable or not, then its Symbol keys in insertion order. A proxy's keys come from one call of
-/// its `ownKeys` trap, in the order it gave them.
+/// `Reflect.ownKeys(target)` (section 26.1.10): every own property key, enumerable or not: the
+/// names, then the Symbols.
 fn own_keys(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let o = target(interp, args, "ownKeys")?;
-    let list = interp.own_keys_and_symbols(o)?;
-    let roots = list.sym_values();
+    // A proxy's list holds its Symbols already, in its trap's order, from the one `ownKeys` call.
+    let mut keys = interp.ecma_own_keys(o)?;
+    if !interp.is_proxy(o) {
+        keys.syms = interp.own_symbols(o)?;
+        keys.held.add(interp, keys.syms.len().saturating_mul(crate::interp::KEY_ENTRY_BYTES))?;
+    }
+    let roots: Vec<Value> = keys.syms.iter().cloned().map(Value::Symbol).collect();
+    let (keys, _held) = keys.into_prop_keys();
     interp.rooted(&roots, |interp| {
-        let (keys, _held) = list.into_prop_keys();
-        let id = new_array(interp, 0)?;
-        interp.rooted(&[Value::Object(id)], |interp| {
-            for (i, k) in keys.enumerate() {
+        let a = new_array(interp, 0)?;
+        interp.rooted(&[Value::Object(a)], |interp| {
+            for (i, k) in keys.into_iter().enumerate() {
                 interp.use_fuel()?;
                 let v = match k {
-                    PropKey::Str(k) => Value::String(Str::from_rc(k)),
+                    PropKey::Str(name) => Value::String(Str::from_rc(name)),
                     PropKey::Sym(s) => Value::Symbol(s),
                 };
-                create_at(interp, id, i as f64, v)?;
+                create_at(interp, a, i as f64, v)?;
             }
-            Ok(Value::Object(id))
+            Ok(Value::Object(a))
         })
     })
 }
@@ -266,30 +253,7 @@ fn set(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value
     let o = target(interp, args, "set")?;
     let receiver = if args.len() > 3 { arg(args, 3) } else { Value::Object(o) };
     let v = arg(args, 2);
-    interp
-        .with_prop_key(&arg(args, 1), |interp, k| match k {
-            PropKey::Str(k) => interp.set_with_receiver(o, k, v, &receiver),
-            PropKey::Sym(s) => set_sym(interp, o, s, v, &receiver),
-        })
-        .map(Value::Bool)
-}
-
-/// OrdinarySet (section 9.1.9.1) for a Symbol key: whether `receiver` took the value.
-fn set_sym(interp: &mut Interp, o: ObjId, s: Sym, v: Value, receiver: &Value) -> JsResult<bool> {
-    match interp.find_sym(o, &s)? {
-        Some(Prop::Accessor { set: Some(f), .. }) => return interp.call(&Value::Object(f), receiver, &[v]).map(|_| true),
-        Some(Prop::Accessor { set: None, .. }) => return Ok(false),
-        Some(Prop::Data { flags, .. }) if flags & WRITABLE == 0 => return Ok(false),
-        _ => {}
-    }
-    let Value::Object(r) = receiver else { return Ok(false) };
-    let desc = match interp.get_own_sym(*r, &s)? {
-        Some(Prop::Accessor { .. }) => return Ok(false),
-        Some(Prop::Data { flags, .. }) if flags & WRITABLE == 0 => return Ok(false),
-        Some(Prop::Data { .. }) => Desc { value: Some(v), ..Desc::default() },
-        None => Desc::data(v, OPEN),
-    };
-    interp.define_own_sym(*r, s, &desc, false)
+    interp.with_prop_key(&arg(args, 1), |interp, k| interp.set_pk_with_receiver(o, k, v, &receiver)).map(Value::Bool)
 }
 
 /// `Reflect.setPrototypeOf(target, proto)` (section 26.1.13): whether the prototype was set. A

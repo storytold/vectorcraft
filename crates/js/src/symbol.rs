@@ -143,38 +143,10 @@ impl SymProps {
 }
 
 /// A property key (section 6.1.7): a name or a Symbol.
+#[derive(Clone)]
 pub(crate) enum PropKey {
     Str(crate::heap::Key),
     Sym(Sym),
-}
-
-/// An object's own property keys from one [[OwnPropertyKeys]] call (section 9.1.11), its names
-/// and its Symbol keys apart. `slots[i]` is the place of `syms[i]` in the whole list, so a
-/// proxy's keys keep the order its `ownKeys` trap gave them in.
-pub(crate) struct OwnKeyList {
-    pub(crate) names: crate::interp::HeldKeys,
-    pub(crate) syms: Vec<Sym>,
-    pub(crate) slots: Vec<usize>,
-}
-
-impl OwnKeyList {
-    /// The Symbol keys as values, to keep them reachable while the caller allocates.
-    pub(crate) fn sym_values(&self) -> Vec<Value> {
-        self.syms.iter().cloned().map(Value::Symbol).collect()
-    }
-
-    /// Iterates over the whole list in order, with its heap charge held separately.
-    pub(crate) fn into_prop_keys(self) -> (impl Iterator<Item = PropKey>, crate::interp::HeldBytes) {
-        let crate::interp::HeldKeys { keys: names, held } = self.names;
-        let total = names.len() + self.syms.len();
-        let mut names = names.into_iter();
-        let mut syms = self.syms.into_iter().zip(self.slots).peekable();
-        let keys = (0..total).filter_map(move |at| match syms.next_if(|(_, slot)| *slot == at) {
-            Some((s, _)) => Some(PropKey::Sym(s)),
-            None => names.next().map(PropKey::Str),
-        });
-        (keys, held)
-    }
 }
 
 /// The well-known Symbols a realm has (section 6.1.5.1): `Symbol.iterator` and the others the
@@ -344,27 +316,27 @@ impl Interp {
         self.reject(true, &name, why)
     }
 
-    /// The object that holds `id`'s Symbol-keyed properties: for a proxy, its innermost target,
-    /// since Symbol keys pass through proxies without traps; otherwise `id` itself. A revoked
-    /// proxy on the way is a `TypeError`.
-    pub(crate) fn sym_home(&mut self, id: ObjId) -> JsResult<ObjId> {
-        self.unwrapped_proxy_target(id)
-    }
-
+    /// [[GetOwnProperty]] for a Symbol key, through a proxy's `getOwnPropertyDescriptor` trap
+    /// when `id` is a proxy.
     pub(crate) fn get_own_sym(&mut self, id: ObjId, k: &Sym) -> JsResult<Option<Prop>> {
-        let id = self.sym_home(id)?;
+        if self.is_proxy(id) {
+            return self.proxy_get_own_property(id, &PropKey::Sym(k.clone()));
+        }
         Ok(self.object(id)?.syms.as_ref().and_then(|m| m.get(k)).cloned())
     }
 
-    /// The property `k` found on the object or its prototype chain. Each step to a prototype takes
-    /// a unit of fuel. A proxy on the way is passed through to its target.
-    pub(crate) fn find_sym(&mut self, id: ObjId, k: &Sym) -> JsResult<Option<Prop>> {
+    /// The object on the chain from `id` that holds `k` with the property, or the first proxy on
+    /// the way, whose traps answer the rest; `None` when no object on the chain has `k`. Each step
+    /// to a prototype takes a unit of fuel.
+    pub(crate) fn sym_holder(&mut self, id: ObjId, k: &Sym) -> JsResult<Option<(ObjId, Option<Prop>)>> {
         let mut cur = Some(id);
         let mut steps = 0usize;
         while let Some(o) = cur {
-            let o = self.sym_home(o)?;
-            if let Some(p) = self.get_own_sym(o, k)? {
-                return Ok(Some(p));
+            if self.is_proxy(o) {
+                return Ok(Some((o, None)));
+            }
+            if let Some(p) = self.object(o)?.syms.as_ref().and_then(|m| m.get(k)).cloned() {
+                return Ok(Some((o, Some(p))));
             }
             cur = self.object(o)?.proto;
             if cur.is_some() {
@@ -378,32 +350,24 @@ impl Interp {
         Ok(None)
     }
 
-    /// [[Get]] of `k` starting at `start`, with `receiver` as `this` for a getter. A proxy on the
-    /// prototype chain handles the read with its `get` trap (section 9.5.8). Each step to a
-    /// prototype takes a unit of fuel.
-    pub(crate) fn get_sym_from(&mut self, start: ObjId, k: &Sym, receiver: &Value) -> JsResult<Value> {
-        let mut cur = Some(start);
-        let mut steps = 0usize;
-        while let Some(o) = cur {
-            if self.is_proxy(o) {
-                return self.proxy_get_sym(o, k, receiver);
-            }
-            match self.get_own_sym(o, k)? {
-                None => {}
-                Some(Prop::Accessor { get: None, .. }) => return Ok(Value::Undefined),
-                Some(Prop::Data { value, .. }) => return Ok(value),
-                Some(Prop::Accessor { get: Some(g), .. }) => return self.call(&Value::Object(g), receiver, &[]),
-            }
-            cur = self.object(o)?.proto;
-            if cur.is_some() {
-                self.use_fuel()?;
-            }
-            steps += 1;
-            if steps > 1_000_000 {
-                return Err(crate::interp::Abrupt::Internal("prototype chain too long".into()));
-            }
+    /// [[HasProperty]] of `k`, through the `has` trap of a proxy on the prototype chain.
+    pub(crate) fn has_sym(&mut self, id: ObjId, k: &Sym) -> JsResult<bool> {
+        match self.sym_holder(id, k)? {
+            None => Ok(false),
+            Some((_, Some(_))) => Ok(true),
+            Some((p, None)) => self.proxy_has(p, &PropKey::Sym(k.clone())),
         }
-        Ok(Value::Undefined)
+    }
+
+    /// [[Get]] of `k` starting at `start`, with `receiver` as `this` for a getter, through the
+    /// `get` trap of a proxy on the prototype chain.
+    pub(crate) fn get_sym_from(&mut self, start: ObjId, k: &Sym, receiver: &Value) -> JsResult<Value> {
+        match self.sym_holder(start, k)? {
+            None | Some((_, Some(Prop::Accessor { get: None, .. }))) => Ok(Value::Undefined),
+            Some((_, Some(Prop::Data { value, .. }))) => Ok(value),
+            Some((_, Some(Prop::Accessor { get: Some(g), .. }))) => self.call(&Value::Object(g), receiver, &[]),
+            Some((p, None)) => self.proxy_get(p, &PropKey::Sym(k.clone()), receiver, true),
+        }
     }
 
     /// `base[k]` for any value.
@@ -416,9 +380,9 @@ impl Interp {
         self.get_sym_from(start, k, base)
     }
 
-    /// Adds or replaces an own property directly, keeping the heap estimate.
+    /// Adds or replaces an own property directly, keeping the heap estimate. For objects the
+    /// engine made, which are never proxies.
     pub(crate) fn define_sym(&mut self, id: ObjId, k: Sym, prop: Prop) -> JsResult<()> {
-        let id = self.sym_home(id)?;
         let o = self.object_mut(id)?;
         if o.syms.get_or_insert_with(Box::default).insert(k, prop) {
             self.heap.bytes = self.heap.bytes.saturating_add(PROP_BYTES);
@@ -428,7 +392,12 @@ impl Interp {
 
     /// The default [[DefineOwnProperty]] (section 9.1.6) for a Symbol key.
     pub(crate) fn define_own_sym(&mut self, id: ObjId, k: Sym, desc: &Desc, throw: bool) -> JsResult<bool> {
-        let id = self.sym_home(id)?;
+        if self.is_proxy(id) {
+            if !self.proxy_define_own_property(id, &PropKey::Sym(k.clone()), desc)? {
+                return self.reject_sym_bool(throw, &k, "the proxy's defineProperty trap returned false");
+            }
+            return Ok(true);
+        }
         let Some(current) = self.get_own_sym(id, &k)? else {
             if !self.object(id)?.extensible {
                 return self.reject_sym_bool(throw, &k, "the object is not extensible");
@@ -453,9 +422,12 @@ impl Interp {
 
     /// [[Set]] (section 9.1.9) of an ordinary object for a Symbol key.
     pub(crate) fn put_sym(&mut self, id: ObjId, k: Sym, v: Value, throw: bool) -> JsResult<()> {
-        // A setter gets the object written to as `this`, a proxy included.
-        let receiver = Value::Object(id);
-        let id = self.sym_home(id)?;
+        if self.is_proxy(id) {
+            if !self.set_sym_with_receiver(id, k.clone(), v, &Value::Object(id))? {
+                return self.reject_sym(throw, &k, "the proxy did not set it");
+            }
+            return Ok(());
+        }
         match self.get_own_sym(id, &k)? {
             Some(Prop::Data { flags, .. }) => {
                 if flags & WRITABLE == 0 {
@@ -466,7 +438,7 @@ impl Interp {
                 }
                 return Ok(());
             }
-            Some(Prop::Accessor { set: Some(s), .. }) => return self.call(&Value::Object(s), &receiver, &[v]).map(drop),
+            Some(Prop::Accessor { set: Some(s), .. }) => return self.call(&Value::Object(s), &Value::Object(id), &[v]).map(drop),
             Some(Prop::Accessor { set: None, .. }) => return self.reject_sym(throw, &k, "it has only a getter"),
             None => {}
         }
@@ -474,9 +446,15 @@ impl Interp {
         let mut inherited = None;
         let mut steps = 0usize;
         while let Some(object) = cur {
-            let object = self.sym_home(object)?;
             if matches!(self.object(object)?.class, crate::heap::Class::ModuleNamespace(_)) {
                 return self.reject_sym(throw, &k, "a module namespace object is read-only");
+            }
+            // Past a proxy the rest is its [[Set]], with the object as the receiver.
+            if self.is_proxy(object) {
+                if !self.set_sym_with_receiver(object, k.clone(), v, &Value::Object(id))? {
+                    return self.reject_sym(throw, &k, "the proxy did not set it");
+                }
+                return Ok(());
             }
             if let Some(property) = self.get_own_sym(object, &k)? {
                 inherited = Some(property);
@@ -492,7 +470,7 @@ impl Interp {
             }
         }
         match inherited {
-            Some(Prop::Accessor { set: Some(s), .. }) => return self.call(&Value::Object(s), &receiver, &[v]).map(drop),
+            Some(Prop::Accessor { set: Some(s), .. }) => return self.call(&Value::Object(s), &Value::Object(id), &[v]).map(drop),
             Some(Prop::Accessor { set: None, .. }) => return self.reject_sym(throw, &k, "it has only a getter"),
             Some(Prop::Data { flags, .. }) if flags & WRITABLE == 0 => return self.reject_sym(throw, &k, "it is read-only"),
             _ => {}
@@ -518,10 +496,18 @@ impl Interp {
             }
             _ => {
                 let proto = self.primitive_proto(base, &[])?;
-                if let Some(Prop::Accessor { set: Some(s), .. }) = self.find_sym(proto, &k)? {
-                    return self.call(&Value::Object(s), base, &[v]).map(drop);
-                }
                 let strict = self.strict();
+                match self.sym_holder(proto, &k)? {
+                    Some((_, Some(Prop::Accessor { set: Some(s), .. }))) => return self.call(&Value::Object(s), base, &[v]).map(drop),
+                    // Past a proxy the rest is its [[Set]], with the primitive as the receiver.
+                    Some((p, None)) => {
+                        if !self.set_sym_with_receiver(p, k.clone(), v, base)? {
+                            return self.reject_sym(strict, &k, "the proxy did not set it");
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 self.reject_sym(strict, &k, "the value is a primitive")
             }
         }
@@ -529,7 +515,14 @@ impl Interp {
 
     /// [[Delete]] (section 9.1.10) for a Symbol key.
     pub(crate) fn delete_sym(&mut self, id: ObjId, k: &Sym, throw: bool) -> JsResult<bool> {
-        let id = self.sym_home(id)?;
+        if self.is_proxy(id) {
+            let deleted = self.proxy_delete(id, &PropKey::Sym(k.clone()))?;
+            if !deleted && throw {
+                let key = self.sym_name(k)?;
+                return Err(self.type_error(&format!("cannot delete property '{key}': the proxy's deleteProperty trap returned false")));
+            }
+            return Ok(deleted);
+        }
         match self.get_own_sym(id, k)? {
             None => Ok(true),
             Some(p) if p.configurable() => {
@@ -546,23 +539,11 @@ impl Interp {
         }
     }
 
-    /// An object's own property names in the order of section 9.1.11 and its own Symbol keys,
-    /// listed with one [[OwnPropertyKeys]] call; for a proxy, one call of its `ownKeys` trap.
-    pub(crate) fn own_keys_and_symbols(&mut self, id: ObjId) -> JsResult<OwnKeyList> {
-        if self.is_proxy(id) {
-            return self.proxy_own_keys_and_symbols(id);
-        }
-        let names = self.ecma_own_keys(id)?;
-        let syms = self.own_symbols(id)?;
-        let slots = (names.len()..names.len() + syms.len()).collect();
-        Ok(OwnKeyList { names, syms, slots })
-    }
-
-    /// An object's own Symbol keys in the order they were added; a proxy's come from its
-    /// `ownKeys` trap. Each takes a unit of fuel, and the heap for the list is checked first.
+    /// An object's own Symbol keys in the order they were added. Each takes a unit of fuel, and
+    /// the heap for the list is checked first. A proxy's Symbols come from its `ownKeys` trap.
     pub(crate) fn own_symbols(&mut self, id: ObjId) -> JsResult<Vec<Sym>> {
         if self.is_proxy(id) {
-            return self.proxy_own_keys_and_symbols(id).map(|list| list.syms);
+            return Ok(self.proxy_own_keys(id)?.syms);
         }
         let count = self.object(id)?.syms.as_ref().map_or(0, |m| m.len());
         self.reserve_heap(count.saturating_mul(16))?;
@@ -584,7 +565,7 @@ impl Interp {
     pub(crate) fn has_pk(&mut self, id: ObjId, k: &PropKey) -> JsResult<bool> {
         match k {
             PropKey::Str(name) => self.has_property(id, name),
-            PropKey::Sym(s) => Ok(self.find_sym(id, s)?.is_some()),
+            PropKey::Sym(s) => self.has_sym(id, s),
         }
     }
 

@@ -176,10 +176,32 @@ impl Interp {
     }
 
     /// `new.target`'s `prototype` when it is an object, otherwise `fallback` (section 9.1.14).
+    /// Before falling back it runs GetFunctionRealm (section 7.3.22) on `new.target`, which
+    /// throws a `TypeError` for a revoked proxy in its bound or proxy chain.
     pub(crate) fn prototype_from(&mut self, new_target: ObjId, fallback: ObjId) -> JsResult<ObjId> {
         match self.get_from(new_target, &key("prototype"), &Value::Object(new_target))? {
             Value::Object(p) => Ok(p),
-            _ => Ok(fallback),
+            _ => {
+                self.function_realm(new_target)?;
+                Ok(fallback)
+            }
+        }
+    }
+
+    /// GetFunctionRealm (section 7.3.22). There is one realm, so this only walks the bound
+    /// and proxy chain of `f` and throws a `TypeError` when it reaches a revoked proxy.
+    /// Each hop takes a unit of fuel.
+    fn function_realm(&mut self, mut f: ObjId) -> JsResult<()> {
+        loop {
+            let next = match self.symbol_lookup_target(f)? {
+                Some(t) => t,
+                None => match self.func_of(&Value::Object(f)) {
+                    Some(Func::Bound { target, .. }) => target,
+                    _ => return Ok(()),
+                },
+            };
+            self.use_fuel()?;
+            f = next;
         }
     }
 
@@ -313,8 +335,6 @@ impl Interp {
             Some(Func::Native { f: native, constructor: true, name, .. }) => {
                 // `Proxy` does not read `new.target` (section 26.2.1.1).
                 let subclass = nt != callee && name != "Proxy";
-                // A built-in that can be subclassed takes any `newTarget`, so its proxies are not
-                // unwrapped, and a revoked inner proxy does not stop the outer one's traps.
                 if !boundary && subclass && !forwarding && !self.subclassable(callee)? && self.unwrapped_proxy_target(nt)? != callee {
                     return Err(self.type_error("this built-in cannot be subclassed"));
                 }
@@ -579,7 +599,7 @@ impl Interp {
     }
 
     /// The key as text for a message.
-    fn pk_name(&mut self, k: &PropKey) -> JsResult<String> {
+    pub(crate) fn pk_name(&mut self, k: &PropKey) -> JsResult<String> {
         match k {
             PropKey::Str(name) => Ok(String::from_utf16_lossy(name)),
             PropKey::Sym(s) => self.sym_name(s),
@@ -637,7 +657,16 @@ impl Interp {
                 crate::interp::Lookup::Found(prop) => Some(prop),
                 crate::interp::Lookup::Missing => None,
             },
-            PropKey::Sym(s) => self.find_sym(proto, s)?,
+            PropKey::Sym(s) => match self.sym_holder(proto, s)? {
+                Some((p, None)) => {
+                    if !self.set_sym_with_receiver(p, s.clone(), v, receiver)? {
+                        return self.super_reject(throw, &k, "the proxy did not set it");
+                    }
+                    return Ok(());
+                }
+                Some((_, prop)) => prop,
+                None => None,
+            },
         };
         let why = match inherited {
             Some(Prop::Accessor { set: Some(s), .. }) => return self.call(&Value::Object(s), receiver, &[v]).map(drop),

@@ -211,14 +211,24 @@ pub(crate) struct ArgMap {
     pub(crate) names: Vec<Option<Key>>,
 }
 
-/// A `for-in` loop's state: the names listed when it started, the object on the prototype chain
-/// that listed each name, and the object they came from.
+/// A `for-in` loop's state: the names listed when it started, and the object they came from.
 #[derive(Clone, Debug)]
 pub(crate) struct ForIn {
     pub(crate) keys: Vec<Key>,
-    pub(crate) from: Vec<ObjId>,
+    /// The proxies whose `ownKeys` trap returned a listed name, each with the positions in `keys`
+    /// of the names it returned.
+    pub(crate) listed: Vec<Listed>,
     pub(crate) pos: usize,
     pub(crate) object: Option<ObjId>,
+}
+
+/// A proxy on a `for-in` loop's chain and the positions, in ascending order, of the listed names
+/// its `ownKeys` trap returned. The loop asks the proxy for a name's descriptor only when the
+/// name's position is here.
+#[derive(Clone, Debug)]
+pub(crate) struct Listed {
+    pub(crate) proxy: ObjId,
+    pub(crate) positions: Vec<u32>,
 }
 
 /// What kind of object it is, with the internal state that kind has.
@@ -1180,8 +1190,10 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
             }
         }
         Class::ForIn(state) => {
-            work.extend(state.object.iter().chain(state.from.iter()).map(|o| o.0));
+            work.extend(state.object.iter().map(|o| o.0));
+            work.extend(state.listed.iter().map(|l| l.proxy.0));
             strings.bytes += state.keys.iter().map(|k| string_bytes(k.len())).sum::<usize>();
+            strings.bytes += crate::interp::listed_bytes(&state.listed);
         }
         Class::Symbol(s) => strings.add_symbol(s),
         Class::IterRecord(r) => {

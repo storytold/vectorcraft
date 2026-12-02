@@ -24,7 +24,11 @@ pub(super) fn install(interp: &mut Interp, object: ObjId) -> JsResult<()> {
     method(interp, object, "isSealed", is_sealed, 1)?;
     method(interp, object, "isFrozen", is_frozen, 1)?;
     method(interp, object, "isExtensible", is_extensible, 1)?;
-    method(interp, object, "keys", keys, 1)
+    method(interp, object, "keys", keys, 1)?;
+    if interp.options.es2015 {
+        method(interp, object, "setPrototypeOf", set_prototype_of, 2)?;
+    }
+    Ok(())
 }
 
 fn require_object(interp: &mut Interp, v: &Value, function: &str) -> JsResult<ObjId> {
@@ -146,24 +150,20 @@ pub(crate) fn names_array(interp: &mut Interp, names: impl IntoIterator<Item = K
     })
 }
 
-/// An ordinary object's own names followed by its Symbols (ECMA-262 11th edition, section
-/// 9.1.11), or a proxy's own keys in trap order.
+/// The object's own property keys: its names, then its Symbols (ECMA-262 11th edition, section
+/// 9.1.11).
 fn own_prop_keys(interp: &mut Interp, o: ObjId) -> JsResult<(Vec<PropKey>, crate::interp::HeldBytes)> {
-    if interp.is_proxy(o) {
-        let list = interp.own_keys_and_symbols(o)?;
-        let count = list.names.len() + list.syms.len();
-        let roots = list.sym_values();
-        return interp.rooted(&roots, |interp| {
-            let (keys, mut held) = list.into_prop_keys();
-            held.add(interp, count.saturating_mul(std::mem::size_of::<PropKey>()))?;
-            Ok((keys.collect(), held))
-        });
-    }
-    let crate::interp::HeldKeys { keys: names, held } = interp.own_keys(o)?;
-    let syms = interp.own_symbols(o)?;
-    let mut keys: Vec<PropKey> = names.into_iter().map(PropKey::Str).collect();
-    keys.extend(syms.into_iter().map(PropKey::Sym));
-    Ok((keys, held))
+    Ok(interp.own_keys_and_symbols(o)?.into_prop_keys())
+}
+
+/// Returns the Symbol roots for a property-key list.
+fn prop_key_roots(keys: &[PropKey]) -> Vec<Value> {
+    keys.iter()
+        .filter_map(|k| match k {
+            PropKey::Sym(s) => Some(Value::Symbol(s.clone())),
+            PropKey::Str(_) => None,
+        })
+        .collect()
 }
 
 /// `Object.getPrototypeOf` (section 15.2.3.2).
@@ -208,6 +208,28 @@ fn create(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Va
     }
     interp.rooted(&[Value::Object(o)], |interp| define_all(interp, o, &props))?;
     Ok(Value::Object(o))
+}
+
+/// `Object.setPrototypeOf(o, proto)` (ECMA-262 2015 section 19.1.2.18): `o` with `proto` as its
+/// prototype. `undefined` or `null` for `o`, or a `proto` that is neither an object nor `null`,
+/// is a `TypeError`; any other primitive `o` is returned unchanged. An object whose
+/// [[SetPrototypeOf]] gives `false`, a proxy's `setPrototypeOf` trap included, is a `TypeError`
+/// too.
+fn set_prototype_of(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
+    let o = arg(args, 0);
+    if matches!(o, Value::Undefined | Value::Null) {
+        return Err(interp.type_error("Object.setPrototypeOf was given undefined or null"));
+    }
+    let proto = match arg(args, 1) {
+        Value::Object(p) => Some(p),
+        Value::Null => None,
+        _ => return Err(interp.type_error("Object.setPrototypeOf's prototype must be an object or null")),
+    };
+    let Value::Object(id) = o else { return Ok(o) };
+    if !interp.set_prototype_of(id, proto)? {
+        return Err(interp.type_error("Object.setPrototypeOf could not set the prototype"));
+    }
+    Ok(o)
 }
 
 /// `Object.defineProperty` (section 15.2.3.6).
@@ -275,20 +297,23 @@ fn lock(interp: &mut Interp, v: Value, freeze: bool) -> JsResult<Value> {
         return Err(interp.type_error(&format!("the object cannot be {what}: it did not stop being extensible")));
     }
     let (keys, _held) = own_prop_keys(interp, o)?;
-    for k in keys {
-        interp.use_fuel()?;
-        let desc = if freeze {
-            let Some(prop) = interp.get_own_pk(o, &k)? else { continue };
-            match prop {
-                Prop::Data { .. } => Desc { configurable: Some(false), writable: Some(false), ..Desc::default() },
-                Prop::Accessor { .. } => Desc { configurable: Some(false), ..Desc::default() },
-            }
-        } else {
-            Desc { configurable: Some(false), ..Desc::default() }
-        };
-        interp.define_own_pk(o, k, &desc, true)?;
-    }
-    Ok(Value::Object(o))
+    let roots = prop_key_roots(&keys);
+    interp.rooted(&roots, |interp| {
+        for k in keys {
+            interp.use_fuel()?;
+            let desc = if freeze {
+                let Some(prop) = interp.get_own_pk(o, &k)? else { continue };
+                match prop {
+                    Prop::Data { .. } => Desc { configurable: Some(false), writable: Some(false), ..Desc::default() },
+                    Prop::Accessor { .. } => Desc { configurable: Some(false), ..Desc::default() },
+                }
+            } else {
+                Desc { configurable: Some(false), ..Desc::default() }
+            };
+            interp.define_own_pk(o, k, &desc, true)?;
+        }
+        Ok(Value::Object(o))
+    })
 }
 
 fn seal(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
@@ -320,14 +345,17 @@ fn locked(interp: &mut Interp, v: &Value, frozen: bool) -> JsResult<Value> {
         return Ok(Value::Bool(false));
     }
     let (keys, _held) = own_prop_keys(interp, o)?;
-    for k in keys {
-        interp.use_fuel()?;
-        let Some(prop) = interp.own_pk(o, &k)? else { continue };
-        if prop.configurable() || (frozen && matches!(prop, Prop::Data { flags, .. } if flags & WRITABLE != 0)) {
-            return Ok(Value::Bool(false));
+    let roots = prop_key_roots(&keys);
+    interp.rooted(&roots, |interp| {
+        for k in keys {
+            interp.use_fuel()?;
+            let Some(prop) = interp.own_pk(o, &k)? else { continue };
+            if prop.configurable() || (frozen && matches!(prop, Prop::Data { flags, .. } if flags & WRITABLE != 0)) {
+                return Ok(Value::Bool(false));
+            }
         }
-    }
-    Ok(Value::Bool(true))
+        Ok(Value::Bool(true))
+    })
 }
 
 fn is_sealed(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
@@ -348,7 +376,7 @@ fn is_extensible(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsRe
 fn keys(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let o = interp.to_object(&arg(args, 0))?;
     interp.rooted(&[Value::Object(o)], |interp| {
-        let crate::interp::HeldKeys { keys, held } = interp.own_keys(o)?;
+        let crate::interp::HeldKeys { keys, held, .. } = interp.own_keys(o)?;
         let mut names = Vec::new();
         for k in keys {
             interp.use_fuel()?;
@@ -356,6 +384,6 @@ fn keys(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Valu
                 names.push(k);
             }
         }
-        names_array(interp, crate::interp::HeldKeys { keys: names, held })
+        names_array(interp, crate::interp::HeldKeys { keys: names, syms: Vec::new(), ordered: None, held })
     })
 }

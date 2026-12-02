@@ -20,22 +20,18 @@ use crate::heap::{
     CONFIGURABLE, Class, ENUMERABLE, Key, OBJECT_BYTES, OPEN, ObjId, Object, PROP_BYTES, PROXY_BYTES, Prop, ProxyData, WRITABLE, key, string_bytes,
 };
 use crate::interp::{Abrupt, Desc, ErrorType, HeldBytes, HeldKeys, Interp, JsResult, KEY_ENTRY_BYTES, ProxyCall, SetLookup, merge_desc, same_value};
-use crate::symbol::{OwnKeyList, PropKey, Sym};
+use crate::symbol::{PropKey, Sym};
 use crate::value::{Str, Value, index_key};
 
 /// The most names an `ownKeys` trap may give.
 const MAX_OWN_KEYS: f64 = (1u64 << 24) as f64;
-
-/// An `ownKeys` trap's names, its Symbol keys, and each Symbol's place in the whole list.
-type TrapKeys = (Vec<Key>, Vec<Sym>, Vec<usize>);
 
 impl Interp {
     pub(crate) fn is_proxy(&self, id: ObjId) -> bool {
         matches!(self.heap.object(id).map(|o| &o.class), Some(Class::Proxy(_)))
     }
 
-    /// The target that an operation on a Symbol key of the proxy `id` goes on to, since traps take
-    /// string property names only; `None` when `id` is not a proxy. A revoked proxy is a
+    /// The target of the proxy `id`, `None` when `id` is not a proxy. A revoked proxy is a
     /// `TypeError`.
     pub(crate) fn symbol_lookup_target(&mut self, id: ObjId) -> JsResult<Option<ObjId>> {
         let Some(ProxyData { target, handler, .. }) = self.proxy_data(id) else { return Ok(None) };
@@ -64,6 +60,12 @@ impl Interp {
     pub(crate) fn proxy_create(&mut self, target: &Value, handler: &Value) -> JsResult<ObjId> {
         let Value::Object(t) = target else { return Err(self.type_error("a proxy's target must be an object")) };
         let Value::Object(h) = handler else { return Err(self.type_error("a proxy's handler must be an object")) };
+        // A revoked proxy is neither a target nor a handler (section 9.5.14, steps 2 and 4).
+        for (o, what) in [(*t, "target"), (*h, "handler")] {
+            if matches!(self.proxy_data(o), Some(ProxyData { handler: None, .. })) {
+                return Err(self.type_error(&format!("a proxy's {what} cannot be a revoked proxy")));
+            }
+        }
         let data = ProxyData { target: Some(*t), handler: Some(*h), callable: self.is_callable(target), constructor: self.is_constructor(target) };
         self.rooted(&[target.clone(), handler.clone()], |i| i.reserve_heap(OBJECT_BYTES + PROXY_BYTES))?;
         self.heap.bytes = self.heap.bytes.saturating_add(PROXY_BYTES);
@@ -243,15 +245,15 @@ impl Interp {
     // ---- properties ----
 
     /// [[GetOwnProperty]] of a proxy (section 9.5.5).
-    pub(crate) fn proxy_get_own_property(&mut self, p: ObjId, k: &Key) -> JsResult<Option<Prop>> {
-        self.proxy_op(p, "read a property of", &[Value::String(Str::from_rc(k.clone()))], |i, target, handler| {
-            let Some(trap) = i.proxy_trap(handler, "getOwnPropertyDescriptor")? else { return i.own_property(target, k) };
-            let name = i.key_value(k)?;
+    pub(crate) fn proxy_get_own_property(&mut self, p: ObjId, k: &PropKey) -> JsResult<Option<Prop>> {
+        self.proxy_op(p, "read a property of", &[pk_root(k)], |i, target, handler| {
+            let Some(trap) = i.proxy_trap(handler, "getOwnPropertyDescriptor")? else { return i.own_pk(target, k) };
+            let name = i.pk_value(k)?;
             let result = i.call_trap(&trap, handler, &[Value::Object(target), name])?;
             if !matches!(result, Value::Object(_) | Value::Undefined) {
                 return Err(i.invariant("getOwnPropertyDescriptor", "returned a value that is neither an object nor undefined"));
             }
-            let target_prop = i.own_property(target, k)?;
+            let target_prop = i.own_pk(target, k)?;
             if let Some(prop) = &target_prop {
                 i.temp_roots.extend(desc_values(&prop_desc(prop)));
             }
@@ -293,18 +295,18 @@ impl Interp {
     }
 
     /// [[DefineOwnProperty]] of a proxy (section 9.5.6): whether the trap defined the property.
-    pub(crate) fn proxy_define_own_property(&mut self, p: ObjId, k: &Key, desc: &Desc) -> JsResult<bool> {
+    pub(crate) fn proxy_define_own_property(&mut self, p: ObjId, k: &PropKey, desc: &Desc) -> JsResult<bool> {
         let mut roots = desc_values(desc);
-        roots.push(Value::String(Str::from_rc(k.clone())));
+        roots.push(pk_root(k));
         self.proxy_op(p, "define a property of", &roots, |i, target, handler| {
-            let Some(trap) = i.proxy_trap(handler, "defineProperty")? else { return i.define_own_property(target, k.clone(), desc, false) };
+            let Some(trap) = i.proxy_trap(handler, "defineProperty")? else { return i.define_own_pk(target, k.clone(), desc, false) };
             let desc_obj = from_desc(i, desc)?;
             i.temp_roots.push(desc_obj.clone());
-            let name = i.rooted(std::slice::from_ref(&desc_obj), |i| i.key_value(k))?;
+            let name = i.rooted(std::slice::from_ref(&desc_obj), |i| i.pk_value(k))?;
             if !i.call_trap(&trap, handler, &[Value::Object(target), name, desc_obj])?.truthy() {
                 return Ok(false);
             }
-            let target_prop = i.own_property(target, k)?;
+            let target_prop = i.own_pk(target, k)?;
             let extensible = i.is_extensible(target)?;
             let setting_config_false = desc.configurable == Some(false);
             let Some(current) = target_prop else {
@@ -334,12 +336,12 @@ impl Interp {
     }
 
     /// [[HasProperty]] of a proxy (section 9.5.7).
-    pub(crate) fn proxy_has(&mut self, p: ObjId, k: &Key) -> JsResult<bool> {
-        self.proxy_op(p, "test a property of", &[Value::String(Str::from_rc(k.clone()))], |i, target, handler| {
-            let Some(trap) = i.proxy_trap(handler, "has")? else { return i.has_property_indexed(target, k) };
-            let name = i.key_value(k)?;
+    pub(crate) fn proxy_has(&mut self, p: ObjId, k: &PropKey) -> JsResult<bool> {
+        self.proxy_op(p, "test a property of", &[pk_root(k)], |i, target, handler| {
+            let Some(trap) = i.proxy_trap(handler, "has")? else { return i.has_pk_indexed(target, k) };
+            let name = i.pk_value(k)?;
             let found = i.call_trap(&trap, handler, &[Value::Object(target), name])?.truthy();
-            if !found && let Some(current) = i.own_property(target, k)? {
+            if !found && let Some(current) = i.own_pk(target, k)? {
                 if !current.configurable() {
                     return Err(i.invariant("has", "hid a non-configurable property of its target"));
                 }
@@ -352,14 +354,18 @@ impl Interp {
     }
 
     /// [[Get]] of a proxy (section 9.5.8).
-    pub(crate) fn proxy_get(&mut self, p: ObjId, k: &Key, receiver: &Value, indexed: bool) -> JsResult<Value> {
-        self.proxy_op(p, "read a property of", &[receiver.clone(), Value::String(Str::from_rc(k.clone()))], |i, target, handler| {
+    pub(crate) fn proxy_get(&mut self, p: ObjId, k: &PropKey, receiver: &Value, indexed: bool) -> JsResult<Value> {
+        self.proxy_op(p, "read a property of", &[receiver.clone(), pk_root(k)], |i, target, handler| {
             let Some(trap) = i.proxy_trap(handler, "get")? else {
-                return if indexed { i.get_from(target, k, receiver) } else { i.get_property_only(target, k, receiver) };
+                return match k {
+                    PropKey::Str(name) if indexed => i.get_from(target, name, receiver),
+                    PropKey::Str(name) => i.get_property_only(target, name, receiver),
+                    PropKey::Sym(s) => i.get_sym_from(target, s, receiver),
+                };
             };
-            let name = i.key_value(k)?;
+            let name = i.pk_value(k)?;
             let v = i.call_trap(&trap, handler, &[Value::Object(target), name, receiver.clone()])?;
-            match i.own_property(target, k)? {
+            match i.own_pk(target, k)? {
                 Some(Prop::Data { value, flags }) if flags & (CONFIGURABLE | WRITABLE) == 0 && !same_value(&v, &value) => {
                     Err(i.invariant("get", "gave a value other than its target's non-configurable, read-only property"))
                 }
@@ -372,14 +378,14 @@ impl Interp {
     }
 
     /// [[Set]] of a proxy (section 9.5.9): whether the trap set the property.
-    fn proxy_set(&mut self, p: ObjId, k: &Key, v: &Value, receiver: &Value) -> JsResult<bool> {
-        self.proxy_op(p, "set a property of", &[v.clone(), receiver.clone(), Value::String(Str::from_rc(k.clone()))], |i, target, handler| {
-            let Some(trap) = i.proxy_trap(handler, "set")? else { return i.set_with_receiver(target, k.clone(), v.clone(), receiver) };
-            let name = i.key_value(k)?;
+    pub(crate) fn proxy_set(&mut self, p: ObjId, k: &PropKey, v: &Value, receiver: &Value) -> JsResult<bool> {
+        self.proxy_op(p, "set a property of", &[v.clone(), receiver.clone(), pk_root(k)], |i, target, handler| {
+            let Some(trap) = i.proxy_trap(handler, "set")? else { return i.set_pk_with_receiver(target, k.clone(), v.clone(), receiver) };
+            let name = i.pk_value(k)?;
             if !i.call_trap(&trap, handler, &[Value::Object(target), name, v.clone(), receiver.clone()])?.truthy() {
                 return Ok(false);
             }
-            match i.own_property(target, k)? {
+            match i.own_pk(target, k)? {
                 Some(Prop::Data { value, flags }) if flags & (CONFIGURABLE | WRITABLE) == 0 && !same_value(v, &value) => {
                     Err(i.invariant("set", "set a value other than its target's non-configurable, read-only property"))
                 }
@@ -391,33 +397,15 @@ impl Interp {
         })
     }
 
-    /// [[Get]] of a proxy (section 9.5.8) for the Symbol key `k`: the `get` trap with the Symbol
-    /// and `receiver`, or a read from the target when the handler has no `get` trap.
-    pub(crate) fn proxy_get_sym(&mut self, p: ObjId, k: &Sym, receiver: &Value) -> JsResult<Value> {
-        self.proxy_op(p, "read a property of", &[receiver.clone(), Value::Symbol(k.clone())], |i, target, handler| {
-            let Some(trap) = i.proxy_trap(handler, "get")? else { return i.get_sym_from(target, k, receiver) };
-            let v = i.call_trap(&trap, handler, &[Value::Object(target), Value::Symbol(k.clone()), receiver.clone()])?;
-            match i.get_own_sym(target, k)? {
-                Some(Prop::Data { value, flags }) if flags & (CONFIGURABLE | WRITABLE) == 0 && !same_value(&v, &value) => {
-                    Err(i.invariant("get", "gave a value other than its target's non-configurable, read-only property"))
-                }
-                Some(Prop::Accessor { get: None, flags, .. }) if flags & CONFIGURABLE == 0 && !matches!(v, Value::Undefined) => {
-                    Err(i.invariant("get", "gave a value for a non-configurable property of its target that has no getter"))
-                }
-                _ => Ok(v),
-            }
-        })
-    }
-
     /// [[Delete]] of a proxy (section 9.5.10): whether the trap deleted the property.
-    pub(crate) fn proxy_delete(&mut self, p: ObjId, k: &Key) -> JsResult<bool> {
-        self.proxy_op(p, "delete a property of", &[Value::String(Str::from_rc(k.clone()))], |i, target, handler| {
-            let Some(trap) = i.proxy_trap(handler, "deleteProperty")? else { return i.delete(target, k, false) };
-            let name = i.key_value(k)?;
+    pub(crate) fn proxy_delete(&mut self, p: ObjId, k: &PropKey) -> JsResult<bool> {
+        self.proxy_op(p, "delete a property of", &[pk_root(k)], |i, target, handler| {
+            let Some(trap) = i.proxy_trap(handler, "deleteProperty")? else { return i.delete_pk(target, k, false) };
+            let name = i.pk_value(k)?;
             if !i.call_trap(&trap, handler, &[Value::Object(target), name])?.truthy() {
                 return Ok(false);
             }
-            let Some(current) = i.own_property(target, k)? else { return Ok(true) };
+            let Some(current) = i.own_pk(target, k)? else { return Ok(true) };
             if !current.configurable() {
                 return Err(i.invariant("deleteProperty", "deleted a non-configurable property of its target"));
             }
@@ -428,43 +416,45 @@ impl Interp {
         })
     }
 
-    /// The string names of a proxy's [[OwnPropertyKeys]] (section 9.5.11); see
-    /// [`Interp::proxy_own_keys_and_symbols`].
+    /// [[OwnPropertyKeys]] of a proxy (section 9.5.11). The trap must give an array-like object
+    /// of distinct strings and Symbols, at most [`MAX_OWN_KEYS`] of them, that holds every
+    /// non-configurable key of the target, and of a non-extensible target exactly its keys. Each
+    /// key takes a unit of fuel and counts against the heap limit until the caller drops the list,
+    /// which keeps the trap's order in [`HeldKeys::ordered`].
     pub(crate) fn proxy_own_keys(&mut self, p: ObjId) -> JsResult<HeldKeys> {
-        self.proxy_own_keys_and_symbols(p).map(|list| list.names)
-    }
-
-    /// [[OwnPropertyKeys]] of a proxy (section 9.5.11): its string names and its Symbol keys, each
-    /// in the order the trap gave them. The trap must give an array-like object of distinct
-    /// strings and Symbols, at most [`MAX_OWN_KEYS`] of them, that holds every non-configurable
-    /// key of the target, and of a non-extensible target exactly its keys. Each key takes a unit
-    /// of fuel and counts against the heap limit until the caller drops the list.
-    pub(crate) fn proxy_own_keys_and_symbols(&mut self, p: ObjId) -> JsResult<OwnKeyList> {
         self.proxy_op(p, "list the properties of", &[], |i, target, handler| {
-            let Some(trap) = i.proxy_trap(handler, "ownKeys")? else { return i.own_keys_and_symbols(target) };
+            let Some(trap) = i.proxy_trap(handler, "ownKeys")? else {
+                // A target that is a proxy gives its Symbols with its names.
+                let mut keys = i.ecma_own_keys(target)?;
+                if !i.is_proxy(target) {
+                    keys.syms = i.own_symbols(target)?;
+                    keys.held.add(i, keys.syms.len().saturating_mul(KEY_ENTRY_BYTES))?;
+                }
+                return Ok(keys);
+            };
             let result = i.call_trap(&trap, handler, &[Value::Object(target)])?;
-            let mark = i.temp_roots.len();
-            let r = i.checked_trap_keys(target, &result);
-            i.temp_roots.truncate(mark);
-            r
+            let mut held = HeldBytes::new(i);
+            let TrapKeys { keys, syms, ordered } = i.trap_key_list(&result, &mut held)?;
+            i.check_own_keys(target, &keys, &syms)?;
+            Ok(HeldKeys { keys, syms, ordered: Some(ordered), held })
         })
     }
 
-    /// Steps 7 to 23 of section 9.5.11 for the `ownKeys` trap's `result`. Each Symbol it gives is
-    /// kept in the temporary roots, which the caller truncates.
-    fn checked_trap_keys(&mut self, target: ObjId, result: &Value) -> JsResult<OwnKeyList> {
-        let mut held = HeldBytes::new(self);
-        let (keys, syms, slots) = self.trap_key_list(result, &mut held)?;
-        let extensible = self.is_extensible(target)?;
-        let target_list = self.own_keys_and_symbols(target)?;
-        self.temp_roots.extend(target_list.sym_values());
-        self.check_own_keys(target, extensible, target_list, &keys, &syms)?;
-        Ok(OwnKeyList { names: HeldKeys { keys, held }, syms, slots })
+    /// The object's own names and its own Symbols together, from a single [[OwnPropertyKeys]]:
+    /// one `ownKeys` trap call for a proxy.
+    pub(crate) fn own_keys_and_symbols(&mut self, id: ObjId) -> JsResult<HeldKeys> {
+        if self.is_proxy(id) {
+            return self.proxy_own_keys(id);
+        }
+        let mut keys = self.own_keys(id)?;
+        keys.syms = self.own_symbols(id)?;
+        keys.held.add(self, keys.syms.len().saturating_mul(KEY_ENTRY_BYTES))?;
+        Ok(keys)
     }
 
-    /// CreateListFromArrayLike (section 7.3.17) of an `ownKeys` trap's result, refusing a value
-    /// that is neither a string nor a Symbol and a key given twice. The string names and the
-    /// Symbol keys come back as separate lists, with each Symbol's place in the whole list.
+    /// CreateListFromArrayLike (section 7.3.17) of an `ownKeys` trap's result: its names and its
+    /// Symbols in the order given, refusing a value that is neither and a key given twice. Two
+    /// Symbols are the same key only when they are the same Symbol.
     fn trap_key_list(&mut self, result: &Value, held: &mut HeldBytes) -> JsResult<TrapKeys> {
         let Value::Object(list) = result else { return Err(self.invariant("ownKeys", "returned a value that is not an object")) };
         let length = self.get_from(*list, &key("length"), result)?;
@@ -475,95 +465,175 @@ impl Interp {
             return Err(self.throw(ErrorType::Range, "the proxy's ownKeys trap returned too many names"));
         }
         let mut keys = Vec::new();
-        let mut seen: HashSet<Key> = HashSet::new();
         let mut syms = Vec::new();
-        let mut slots = Vec::new();
+        let mut ordered = Vec::new();
+        let mut seen: HashSet<Key> = HashSet::new();
+        // Symbols by identity: their addresses.
         let mut seen_syms: HashSet<usize> = HashSet::new();
         let mut duplicate = None;
-        let mut duplicate_sym = false;
         for index in 0..n as u32 {
             self.use_fuel()?;
             let v = self.get_from(*list, &index_key(index), result)?;
-            let s = match v {
-                Value::String(s) => s,
-                Value::Symbol(sym) => {
-                    self.temp_roots.push(Value::Symbol(sym.clone()));
-                    held.add(self, 2 * KEY_ENTRY_BYTES)?;
-                    if !seen_syms.insert(sym.addr()) {
-                        duplicate_sym = true;
+            match v {
+                Value::String(s) => {
+                    held.add(self, string_bytes(s.len()).saturating_add(3 * KEY_ENTRY_BYTES))?;
+                    // Flattening and hashing the name read every code unit of it.
+                    crate::string_builtins::charge_units(self, s.len())?;
+                    let k = s.flat();
+                    if !seen.insert(k.clone()) && duplicate.is_none() {
+                        duplicate = Some(PropKey::Str(k.clone()));
                     }
-                    syms.push(sym);
-                    slots.push(index as usize);
-                    continue;
+                    ordered.push(PropKey::Str(k.clone()));
+                    keys.push(k);
                 }
-                _ => return Err(self.invariant("ownKeys", "returned a key that is not a string or a Symbol")),
-            };
-            held.add(self, string_bytes(s.len()).saturating_add(2 * KEY_ENTRY_BYTES))?;
-            let k = s.flat();
-            if !seen.insert(k.clone()) && duplicate.is_none() {
-                duplicate = Some(k.clone());
+                Value::Symbol(s) => {
+                    // A Symbol read from the list stays reachable while later entries are read.
+                    self.temp_roots.push(Value::Symbol(s.clone()));
+                    held.add(self, 3 * KEY_ENTRY_BYTES)?;
+                    if !seen_syms.insert(s.addr()) && duplicate.is_none() {
+                        duplicate = Some(PropKey::Sym(s.clone()));
+                    }
+                    ordered.push(PropKey::Sym(s.clone()));
+                    syms.push(s);
+                }
+                _ => return Err(self.invariant("ownKeys", "returned a key that is neither a string nor a Symbol")),
             }
-            keys.push(k);
         }
         if let Some(k) = duplicate {
-            let name = String::from_utf16_lossy(&k);
-            return Err(self.invariant("ownKeys", &format!("returned the name '{name}' twice")));
+            let name = self.pk_name(&k)?;
+            return Err(self.invariant("ownKeys", &format!("returned the key '{name}' twice")));
         }
-        if duplicate_sym {
-            return Err(self.invariant("ownKeys", "returned a Symbol key twice"));
-        }
-        Ok((keys, syms, slots))
+        Ok(TrapKeys { keys, syms, ordered })
     }
 
-    /// Steps 16 to 23 of section 9.5.11: reads target descriptors in key order, then checks
-    /// the trap's string and Symbol keys against the non-configurable and configurable keys.
-    fn check_own_keys(&mut self, target: ObjId, extensible: bool, target_keys: OwnKeyList, keys: &[Key], syms: &[Sym]) -> JsResult<()> {
-        let count = target_keys.names.len() + target_keys.syms.len();
-        let (target_keys, mut held) = target_keys.into_prop_keys();
-        held.add(self, count.saturating_mul(std::mem::size_of::<PropKey>()))?;
-        let mut fixed = Vec::new();
-        let mut configurable = Vec::new();
-        for k in target_keys {
-            self.use_fuel()?;
-            if self.own_pk(target, &k)?.is_some_and(|p| !p.configurable()) {
-                fixed.push(k);
-            } else {
-                configurable.push(k);
+    /// Steps 16 to 23 of section 9.5.11: the names `keys` and the Symbols `syms` the trap gave
+    /// against the target's own keys of both kinds.
+    fn check_own_keys(&mut self, target: ObjId, keys: &[Key], syms: &[Sym]) -> JsResult<()> {
+        let extensible = self.is_extensible(target)?;
+        // The target's keys in its own order (a proxy target's trap order), counted until the
+        // check ends.
+        let (target_keys, _held) = self.own_keys_and_symbols(target)?.into_prop_keys();
+        let mark = self.temp_roots.len();
+        self.temp_roots.extend(target_keys.iter().filter_map(|k| match k {
+            PropKey::Sym(s) => Some(Value::Symbol(s.clone())),
+            PropKey::Str(_) => None,
+        }));
+        let r = (|| {
+            let mut fixed = Vec::new();
+            let mut configurable = Vec::new();
+            for k in target_keys.iter().cloned() {
+                self.use_fuel()?;
+                if self.own_pk(target, &k)?.is_some_and(|p| !p.configurable()) {
+                    fixed.push(k);
+                } else {
+                    configurable.push(k);
+                }
             }
-        }
-        if extensible && fixed.is_empty() {
-            return Ok(());
-        }
-        let mut unchecked: HashSet<&[u16]> = keys.iter().map(|k| &**k).collect();
-        let mut unchecked_syms: HashSet<usize> = syms.iter().map(Sym::addr).collect();
-        for (list, non_configurable) in [(&fixed, true), (&configurable, false)] {
-            if !non_configurable && extensible {
+            if extensible && fixed.is_empty() {
                 return Ok(());
             }
-            for k in list {
-                match k {
-                    PropKey::Str(k) if !unchecked.remove(&**k) => {
-                        let name = String::from_utf16_lossy(k);
-                        let what = if non_configurable { "non-configurable property" } else { "property" };
-                        let target = if non_configurable { "target" } else { "non-extensible target" };
-                        return Err(self.invariant("ownKeys", &format!("left out the {what} '{name}' of its {target}")));
-                    }
-                    PropKey::Sym(k) if !unchecked_syms.remove(&k.addr()) => {
-                        let name = self.sym_name(k)?;
-                        let what = if non_configurable { "non-configurable property" } else { "property" };
-                        return Err(self.invariant("ownKeys", &format!("left out the {what} {name} of its target")));
-                    }
-                    _ => {}
+            // Building the set and each lookup in it hash every code unit of the name.
+            for k in keys {
+                crate::string_builtins::charge_units(self, k.len())?;
+            }
+            let mut unchecked: HashSet<&[u16]> = keys.iter().map(|k| &**k).collect();
+            let mut unchecked_syms: HashSet<usize> = syms.iter().map(Sym::addr).collect();
+            for k in &fixed {
+                charge_lookup(self, k)?;
+                if !take(&mut unchecked, &mut unchecked_syms, k) {
+                    let name = self.pk_name(k)?;
+                    return Err(self.invariant("ownKeys", &format!("left out the non-configurable property '{name}' of its target")));
+                }
+            }
+            if extensible {
+                return Ok(());
+            }
+            for k in &configurable {
+                charge_lookup(self, k)?;
+                if !take(&mut unchecked, &mut unchecked_syms, k) {
+                    let name = self.pk_name(k)?;
+                    return Err(self.invariant("ownKeys", &format!("left out the property '{name}' of its non-extensible target")));
+                }
+            }
+            if !unchecked.is_empty() || !unchecked_syms.is_empty() {
+                return Err(self.invariant("ownKeys", "gave a key its non-extensible target does not have"));
+            }
+            Ok(())
+        })();
+        self.temp_roots.truncate(mark);
+        r
+    }
+
+    /// The value a trap is given for the key `k`: a copy of a name, or the Symbol itself.
+    fn pk_value(&mut self, k: &PropKey) -> JsResult<Value> {
+        match k {
+            PropKey::Str(name) => self.key_value(name),
+            PropKey::Sym(s) => Ok(Value::Symbol(s.clone())),
+        }
+    }
+
+    /// [[Set]] of `k` on `o` with `receiver`, for a name or a Symbol: whether the value was set.
+    pub(crate) fn set_pk_with_receiver(&mut self, o: ObjId, k: PropKey, v: Value, receiver: &Value) -> JsResult<bool> {
+        match k {
+            PropKey::Str(name) => self.set_with_receiver(o, name, v, receiver),
+            PropKey::Sym(s) => self.set_sym_with_receiver(o, s, v, receiver),
+        }
+    }
+
+    /// [[Set]] (sections 9.1.9 and 9.5.9) of the Symbol `k` on `o` with `receiver`: a proxy's
+    /// `set` trap, a setter found on the chain, or a data property defined on the receiver
+    /// through its own [[DefineOwnProperty]]. Whether the value was set.
+    pub(crate) fn set_sym_with_receiver(&mut self, o: ObjId, k: Sym, v: Value, receiver: &Value) -> JsResult<bool> {
+        let mark = self.temp_roots.len();
+        self.temp_roots.extend([Value::Object(o), Value::Symbol(k.clone()), v.clone(), receiver.clone()]);
+        let r = self.ordinary_set_sym(o, k, v, receiver);
+        self.temp_roots.truncate(mark);
+        r
+    }
+
+    fn ordinary_set_sym(&mut self, o: ObjId, k: Sym, v: Value, receiver: &Value) -> JsResult<bool> {
+        let mut cur = o;
+        let mut steps = 0usize;
+        let own = loop {
+            if self.is_proxy(cur) {
+                return self.proxy_set(cur, &PropKey::Sym(k), &v, receiver);
+            }
+            if matches!(self.object(cur)?.class, Class::ModuleNamespace(_)) {
+                return Ok(false);
+            }
+            if let Some(p) = self.get_own_sym(cur, &k)? {
+                break p;
+            }
+            match self.object(cur)?.proto {
+                Some(next) => {
+                    self.use_fuel()?;
+                    cur = next;
+                }
+                None => break Prop::Data { value: Value::Undefined, flags: OPEN },
+            }
+            steps += 1;
+            if steps > 1_000_000 {
+                return Err(Abrupt::Internal("prototype chain too long".into()));
+            }
+        };
+        match own {
+            Prop::Accessor { set: Some(s), .. } => {
+                self.call(&Value::Object(s), receiver, &[v])?;
+                Ok(true)
+            }
+            Prop::Accessor { set: None, .. } => Ok(false),
+            Prop::Data { flags, .. } if flags & WRITABLE == 0 => Ok(false),
+            Prop::Data { .. } => {
+                let Value::Object(r) = receiver else { return Ok(false) };
+                let r = *r;
+                match self.get_own_sym(r, &k)? {
+                    Some(Prop::Accessor { .. }) => Ok(false),
+                    Some(Prop::Data { flags, .. }) if flags & WRITABLE == 0 => Ok(false),
+                    Some(Prop::Data { .. }) => self.define_own_sym(r, k, &Desc { value: Some(v), ..Desc::default() }, false),
+                    None => self.define_own_sym(r, k, &Desc::data(v, OPEN), false),
                 }
             }
         }
-        if !unchecked.is_empty() {
-            return Err(self.invariant("ownKeys", "gave a name its non-extensible target does not have"));
-        }
-        if !unchecked_syms.is_empty() {
-            return Err(self.invariant("ownKeys", "gave a Symbol key its non-extensible target does not have"));
-        }
-        Ok(())
     }
 
     /// [[Set]] (section 9.1.9) of `k` on `o` with `receiver`: a proxy's `set` trap, a setter found
@@ -593,8 +663,13 @@ impl Interp {
         let found = self.lookup_for_set(o, &k)?;
         let own = match found {
             SetLookup::ReadOnly => return Ok(false),
-            SetLookup::Ignored => return Ok(true),
-            SetLookup::Proxy(p) => return self.proxy_set(p, &k, &v, receiver),
+            SetLookup::TypedArray(t, n) => {
+                if receiver.as_object() == Some(t) {
+                    crate::builtins::binary::set_element(self, t, n, &v)?;
+                }
+                return Ok(true);
+            }
+            SetLookup::Proxy(p) => return self.proxy_set(p, &PropKey::Str(k), &v, receiver),
             SetLookup::Found(prop) => prop,
             SetLookup::Missing => Prop::Data { value: Value::Undefined, flags: OPEN },
         };
@@ -683,6 +758,37 @@ impl Interp {
             }
         }
         Ok(false)
+    }
+}
+
+/// The keys an `ownKeys` trap gave: the names, the Symbols, and both in the trap's order.
+struct TrapKeys {
+    keys: Vec<Key>,
+    syms: Vec<Sym>,
+    ordered: Vec<PropKey>,
+}
+
+/// The key `k` as a value, to keep it reachable while a trap runs.
+fn pk_root(k: &PropKey) -> Value {
+    match k {
+        PropKey::Str(name) => Value::String(Str::from_rc(name.clone())),
+        PropKey::Sym(s) => Value::Symbol(s.clone()),
+    }
+}
+
+/// Takes the fuel for hashing the name `k` to look it up; a Symbol is looked up by address.
+fn charge_lookup(interp: &mut Interp, k: &PropKey) -> JsResult<()> {
+    match k {
+        PropKey::Str(name) => crate::string_builtins::charge_units(interp, name.len()),
+        PropKey::Sym(_) => Ok(()),
+    }
+}
+
+/// Removes `k` from the keys a trap gave that are not yet matched: whether it was there.
+fn take(names: &mut HashSet<&[u16]>, syms: &mut HashSet<usize>, k: &PropKey) -> bool {
+    match k {
+        PropKey::Str(name) => names.remove(&**name),
+        PropKey::Sym(s) => syms.remove(&s.addr()),
     }
 }
 

@@ -355,7 +355,7 @@ fn enter(interp: &mut Interp, holder: ObjId, name: Key) -> JsResult<Walk> {
                 keys.push(key_of(i as f64));
             }
         } else {
-            let crate::interp::HeldKeys { keys: names, held } = interp.own_keys(o)?;
+            let crate::interp::HeldKeys { keys: names, held, .. } = interp.own_keys(o)?;
             held_keys = Some(held);
             for k in names {
                 if interp.get_own_property(o, &k)?.is_some_and(|p| p.enumerable()) {
@@ -414,7 +414,6 @@ fn revive(interp: &mut Interp, v: Value, reviver: &Value) -> JsResult<Value> {
 struct Settings {
     replacer: Option<Value>,
     properties: Option<Vec<Key>>,
-    _held_properties: Option<crate::interp::HeldBytes>,
     gap: Vec<u16>,
 }
 
@@ -475,14 +474,12 @@ fn stringify_rooted(interp: &mut Interp, args: &[Value]) -> JsResult<Value> {
 
 /// Reads the replacer and the space argument (section 15.12.3, steps 4 to 8).
 fn settings(interp: &mut Interp, replacer: &Value, space: &Value) -> JsResult<Settings> {
-    let mut s = Settings { replacer: None, properties: None, _held_properties: None, gap: Vec::new() };
+    let mut s = Settings { replacer: None, properties: None, gap: Vec::new() };
     if let Value::Object(r) = replacer {
         if interp.is_callable(replacer) {
             s.replacer = Some(replacer.clone());
         } else if interp.is_array(replacer)? {
-            let crate::interp::HeldKeys { keys, held } = property_list(interp, *r)?;
-            s.properties = Some(keys);
-            s._held_properties = Some(held);
+            s.properties = Some(property_list(interp, *r)?);
         }
     }
     let space = unwrap_primitive(interp, space, false)?.unwrap_or_else(|| space.clone());
@@ -498,13 +495,12 @@ fn settings(interp: &mut Interp, replacer: &Value, space: &Value) -> JsResult<Se
 }
 
 /// The property names a replacer array lists, without repeats (section 15.12.3, step 4.b).
-/// Each name kept is charged to the heap for as long as the returned holder lives.
-fn property_list(interp: &mut Interp, r: ObjId) -> JsResult<crate::interp::HeldKeys> {
+fn property_list(interp: &mut Interp, r: ObjId) -> JsResult<Vec<Key>> {
     let len = super::collections::length_of(interp, r)?;
     if len > interp.fuel {
         return Err(crate::interp::Abrupt::Limit(crate::LimitKind::Fuel));
     }
-    let mut held = crate::interp::HeldBytes::new(interp);
+    interp.reserve_heap(usize::try_from(len).unwrap_or(usize::MAX).saturating_mul(ELEMENT_BYTES))?;
     let mut list: Vec<Key> = Vec::new();
     let mut seen = HashSet::new();
     for i in 0..len {
@@ -533,11 +529,10 @@ fn property_list(interp: &mut Interp, r: ObjId) -> JsResult<crate::interp::HeldK
             }
             // The list lives until the call returns, so its names are rooted.
             interp.temp_roots.push(Value::String(s));
-            held.add(interp, ELEMENT_BYTES)?;
             list.push(k);
         }
     }
-    Ok(crate::interp::HeldKeys { keys: list, held })
+    Ok(list)
 }
 
 /// Steps 1 to 4 and 10 of Str (section 15.12.3): reads `holder[key]`, applies `toJSON` and the
@@ -676,7 +671,7 @@ fn open(interp: &mut Interp, settings: &Settings, w: &mut Writer, o: ObjId) -> J
     } else if let Some(list) = &settings.properties {
         list.clone()
     } else {
-        let crate::interp::HeldKeys { keys: names, held } = interp.own_keys(o)?;
+        let crate::interp::HeldKeys { keys: names, held, .. } = interp.own_keys(o)?;
         held_keys = Some(held);
         let mut keys = Vec::new();
         for k in names {

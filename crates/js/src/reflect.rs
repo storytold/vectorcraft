@@ -328,17 +328,15 @@ fn find(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<V
     };
     let not_reflection = "reflect.find must be called on a reflection object";
     let Value::Object(r) = this else { return Err(interp.type_error(not_reflection)) };
-    // Ordinary reads run no proxy traps, so the lists scanned are the ones the reflection object
-    // holds and stay reachable from it.
     for list in ["properties", "methods"] {
-        let Some(Prop::Data { value: Value::Object(a), .. }) = interp.ordinary_own_property(r, &key(list))? else {
+        let Some(Prop::Data { value: Value::Object(a), .. }) = interp.get_own_property(r, &key(list))? else {
             return Err(interp.type_error(not_reflection));
         };
         let Class::Array { length, .. } = interp.object(a)?.class else { return Err(interp.type_error(not_reflection)) };
         for i in 0..length {
             interp.use_fuel()?;
-            let Some(Prop::Data { value: Value::Object(e), .. }) = interp.ordinary_own_property(a, &index_key(i))? else { continue };
-            let name = match interp.ordinary_own_property(e, &key("name"))? {
+            let Some(Prop::Data { value: Value::Object(e), .. }) = interp.get_own_property(a, &index_key(i))? else { continue };
+            let name = match interp.get_own_property(e, &key("name"))? {
                 Some(Prop::Data { value: Value::String(s), .. }) => flat_charged(interp, &s)?,
                 Some(Prop::Data { value: Value::Number(n), .. }) => flat_charged(interp, &number_to_str(n))?,
                 _ => continue,
