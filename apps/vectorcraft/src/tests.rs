@@ -1,5 +1,18 @@
 use super::*;
 
+#[test]
+fn desktop_shell_reports_the_backend_selected_for_docking() {
+    let wayland = desktop_shell_info(Backend::Wayland, false);
+    assert_eq!(wayland.backend, Backend::Wayland);
+    assert!(!wayland.window_positions(), "native Wayland keeps palettes inside the window");
+
+    for (detected, force_x11) in [(Backend::Wayland, true), (Backend::X11, false)] {
+        let x11 = desktop_shell_info(detected, force_x11);
+        assert_eq!(x11.backend, Backend::X11);
+        assert!(x11.window_positions(), "X11 and XWayland can place native palettes");
+    }
+}
+
 /// The saved UI state of an old `ui.json`, as the legacy import reads it.
 fn legacy_ui(bytes: &[u8]) -> Option<vectorcraft_ui_egui::UiState> {
     vectorcraft_ui_egui::parse_legacy(bytes).ok().map(|(settings, _)| settings.ui)
