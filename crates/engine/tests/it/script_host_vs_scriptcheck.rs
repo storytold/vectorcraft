@@ -37,6 +37,11 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
     ("Folder.prototype.remove", "var d = new Folder(p); d.remove();", "filesWritten"),
     ("Folder.prototype.rename", "var d = new Folder(p); d.rename(q);", "filesWritten"),
     ("Folder.prototype.execute", "var d = new Folder(p); d.execute();", "filesOpened"),
+    ("Preferences.prototype.setBooleanPreference", "app.preferences.setBooleanPreference(k, true);", "preferences"),
+    ("Preferences.prototype.setIntegerPreference", "app.preferences.setIntegerPreference(k, 1);", "preferences"),
+    ("Preferences.prototype.setRealPreference", "app.preferences.setRealPreference(k, 0.5);", "preferences"),
+    ("Preferences.prototype.setStringPreference", "app.preferences.setStringPreference(k, s);", "preferences"),
+    ("Preferences.prototype.removePreference", "app.preferences.removePreference(k);", "preferences"),
     ("Document.prototype.print", "var o = new PrintOptions(); o.jobOptions.file = new File(p); app.activeDocument.print(o);", "filesWritten"),
     ("Document.prototype.exportVariables", "app.activeDocument.exportVariables(f);", "filesWritten"),
     ("ExternalObject", "var lib = new ExternalObject(n);", "nativeCode"),
@@ -51,7 +56,10 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
 /// the open documents; `Document.close` closes a document, and saves it to its own file only when it
 /// is given `SaveOptions.SAVECHANGES`, which has its row above. `Document.fullName` and
 /// `Document.path` only name its file and folder. `app.open` reads the file it is given, and
-/// `PlacedItem.file=` and `PlacedItem.relink` read the image file they are given.
+/// `PlacedItem.file=` and `PlacedItem.relink` read the image file they are given. Reading a
+/// preference changes nothing, and the matrix functions return new records. `app.copy` and `app.cut`
+/// fill VectorCraft's clipboard, which the desktop app offers to other apps after the run as Edit ›
+/// Copy does.
 const INSIDE: &[(&str, &str)] = &[
     ("", "$ File Folder UnitValue Window alert confirm localize prompt toSource"),
     ("Window.", "alert confirm length prompt prototype"),
@@ -92,17 +100,22 @@ const INSIDE: &[(&str, &str)] = &[
          CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace DocumentPreset DocumentPresetType \
          DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents Documents ElementPlacement \
          GroupItem GroupItems Layer Layers PageItem PageItems PathItem PathItems PathPoint PathPointSelection PathPoints \
-         PlacedItem PlacedItems PluginItem PointType PolarityValues RasterItem RasterItems RulerUnits ScreenMode selection \
+         PlacedItem PlacedItems PluginItem PointType PolarityValues Preferences RasterItem RasterItems RulerUnits ScreenMode selection \
          selection= StrokeCap StrokeJoin Tag Tags TracingObject TracingOptions Transformation View Views ZOrderMethod",
     ),
     ("Application.", "prototype"),
     (
         "Application.prototype.",
-        "activeDocument activeDocument= beep beep= constructor coordinateSystem coordinateSystem= documents doScript \
-         executeMenuCommand getIsFileOpen loadAction loadAction= open PPDFileList printPresetsList printerList redo redraw \
-         selection selection= selectTool textFonts toString typename undo unloadAction unloadAction= userInteractionLevel \
+        "activeDocument activeDocument= beep beep= concatenateMatrix concatenateRotationMatrix concatenateScaleMatrix \
+         concatenateTranslationMatrix constructor coordinateSystem coordinateSystem= copy cut documents doScript \
+         executeMenuCommand getIdentityMatrix getIsFileOpen getRotationMatrix getScaleMatrix getTranslationMatrix \
+         invertMatrix isEqualMatrix isSingularMatrix loadAction loadAction= open paste PPDFileList preferences printPresetsList \
+         printerList redo redraw selection selection= selectTool textFonts toString typename undo unloadAction unloadAction= \
+         userInteractionLevel \
          userInteractionLevel=",
     ),
+    ("Preferences.", "prototype"),
+    ("Preferences.prototype.", "constructor getBooleanPreference getIntegerPreference getRealPreference getStringPreference typename"),
     ("DocumentPreset.", "prototype"),
     (
         "DocumentPreset.prototype.",
@@ -173,8 +186,8 @@ const INSIDE: &[(&str, &str)] = &[
         "artworkKnockout artworkKnockout= blendingMode blendingMode= bringInPerspective bringInPerspective= constructor \
          controlBounds duplicate editable geometricBounds height height= hidden hidden= isIsolated isIsolated= layer left \
          left= locked locked= move name name= note note= opacity opacity= parent pixelAligned pixelAligned= position \
-         position= remove resize resize= rotate rotate= selected selected= sliced sliced= tags toString top top= transform \
-         transform= translate translate= typename uRL uRL= uuid uuid= visibilityVariable visibilityVariable= visibleBounds \
+         position= remove resize rotate selected selected= sliced sliced= tags toString top top= transform translate \
+         typename uRL uRL= uuid uuid= visibilityVariable visibilityVariable= visibleBounds \
          width width= wrapInside wrapInside= wrapOffset wrapOffset= wrapped wrapped= zOrder zOrderPosition",
     ),
     ("PlacedItems.", "prototype"),
@@ -217,10 +230,10 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "PathItem.prototype.",
         "area clipping closed closed= constructor evenodd evenodd= fillColor fillColor= fillOverprint fillOverprint= filled \
-         filled= guides guides= length pathPoints polarity polarity= resize resolution resolution= rotate selectedPathPoints \
+         filled= guides guides= length pathPoints polarity polarity= resolution resolution= selectedPathPoints \
          setEntirePath strokeCap strokeCap= strokeColor strokeColor= strokeDashOffset strokeDashOffset= \
          strokeDashes strokeDashes= strokeJoin strokeJoin= strokeMiterLimit strokeMiterLimit= strokeOverprint strokeOverprint= \
-         strokeWidth strokeWidth= stroked stroked= translate",
+         strokeWidth strokeWidth= stroked stroked=",
     ),
     ("PathPoints.", "prototype"),
     ("PathPoints.prototype.", "add constructor index length parent removeAll typename"),
