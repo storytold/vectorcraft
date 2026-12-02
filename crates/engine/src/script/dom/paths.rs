@@ -15,7 +15,9 @@
 //! - `Document.pathItems` lists the document's paths in the order of `pageItems`, paths inside
 //!   groups and compound paths included.
 //! - A change to the geometry or paint of a path that is hidden or locked, or that is in a hidden
-//!   or locked layer or group, throws `Cannot edit` with nothing changed.
+//!   or locked layer or group, or that is on a locked artboard, throws `Cannot edit` with nothing
+//!   changed, and `pathItems.removeAll()` deletes nothing when one of the paths is on a locked
+//!   artboard.
 //! - A path in a compound path or compound shape reads that owner's paint, which the paint
 //!   commands change in its place, and a gradient that `filled = true` gives it is placed on that
 //!   owner's bounds. A paint or stroke change leaves the paint for new art, the active proxy and
@@ -67,9 +69,9 @@ use vectorcraft_js::{Data, HostClass, HostError, HostItem, HostMember, MemberInf
 use vectorcraft_tools::params::gradient_params;
 
 use super::{
-    Answer, Coords, Described, Doc, Item, Link, NOT_FOUND, STALE_ITEM, arg, boolean, class, colors, command, command_value, coordinate, doc_of,
-    edit_item, editable, find_doc, float, frame, get, given, handle_of, id_of, id_parts, item_of, item_rect, later, method, named, num, number,
-    on_doc, pair, point, point_get, point_method, point_property, property, returns, this_doc, typed, whole, with_doc,
+    Answer, Coords, Described, Doc, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, arg, boolean, class, colors, command, command_value,
+    coordinate, doc_of, edit_item, editable, find_doc, float, frame, get, given, handle_of, id_of, id_parts, item_of, later, method, named, num,
+    number, on_doc, pair, point, point_get, point_method, point_property, property, returns, this_doc, typed, whole, with_doc,
 };
 use crate::{DocState, NodeId, NodeKind};
 
@@ -104,6 +106,18 @@ pub(super) fn install_enums(realm: &mut Realm) -> std::result::Result<(), RunErr
 
 fn cannot_edit(id: NodeId) -> HostError {
     HostError::Error(format!("Cannot edit PathItem {}: it, or a layer or group it is in, is hidden or locked", id.0))
+}
+
+/// Refuses a change to the path `id` that is hidden or locked, is in a hidden or locked layer or
+/// group ([`cannot_edit`]), or is on a locked artboard, as the PageItem setters refuse one.
+fn refuse_path_edit(h: &super::Host, st: &DocState, id: NodeId) -> std::result::Result<(), HostError> {
+    if !editable(&st.doc, id) {
+        return Err(cannot_edit(id));
+    }
+    if super::on_locked_artboard(h, st, id) {
+        return Err(HostError::Error(format!("Cannot edit PathItem {}: it is on a locked artboard", id.0)));
+    }
+    Ok(())
 }
 
 /// The path `d` names, which must still be in its document.
@@ -234,8 +248,9 @@ fn read_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&[SubPath]) -> T) 
 /// Changes the subpaths of the path of `item` with `f`. The change waits in [`super::State`] with
 /// the path's other point changes until [`flush`] writes them. The first change of a path writes
 /// the waiting changes of another path first, and throws `Cannot edit` when the path is hidden or
-/// locked, unless it changes nothing. A path that is aligned to the pixel grid, or is in an object
-/// that is, is written at once, so that its points read as the grid snaps them.
+/// locked or is on a locked artboard ([`refuse_path_edit`]), unless it changes nothing. A path
+/// that is aligned to the pixel grid, or is in an object that is, is written at once, so that its
+/// points read as the grid snaps them.
 fn edit_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&mut Vec<SubPath>) -> T) -> std::result::Result<T, HostError> {
     forget_waiting_starts(h);
     if let Some((waiting, subs)) = &mut *h.dom.pending.borrow_mut()
@@ -246,15 +261,13 @@ fn edit_points<T>(h: &super::Host, item: Item, f: impl FnOnce(&mut Vec<SubPath>)
     flush(h)?;
     let mut subs = read_path(h, item, |_, _, pd| pd.subpaths.clone())?;
     let r = f(&mut subs);
-    let (same, ok, aligned) = read_path(h, item, |st, _, pd| {
+    let (same, refused, aligned) = read_path(h, item, |st, _, pd| {
         let d = &st.doc;
         let aligned = d.ancestry(item.id).is_some_and(|a| a.iter().chain([&item.id]).any(|i| d.node(*i).is_some_and(|n| n.extras().pixel_aligned)));
-        (pd.subpaths == subs, editable(d, item.id), aligned)
+        (pd.subpaths == subs, refuse_path_edit(h, st, item.id), aligned)
     })?;
     if !same {
-        if !ok {
-            return Err(cannot_edit(item.id));
-        }
+        refused?;
         *h.dom.pending.borrow_mut() = Some((item, subs));
         if aligned {
             flush(h)?;
@@ -337,15 +350,12 @@ fn drawing_normally<T>(h: &super::Host, f: impl FnOnce() -> T) -> T {
 }
 
 /// Runs `id` with `params` and `ids: [item]` (unless `params` names its `ids`) on the item, which
-/// must be one the user could edit.
+/// must be one the user could edit ([`refuse_path_edit`]).
 /// The paint for new art, the active Fill or Stroke proxy, the last color and gradient and the
 /// recent colors, which `paint.setFill`, `paint.setStroke` and `stroke.set` also set, are put
 /// back afterwards, so the edit changes only the path.
 fn edit_path(h: &super::Host, item: Item, id: &str, mut params: Value) -> std::result::Result<Data, HostError> {
-    let ok = with_doc(h, item.doc, |_, st| editable(&st.doc, item.id));
-    if !ok {
-        return Err(cannot_edit(item.id));
-    }
+    with_doc(h, item.doc, |_, st| refuse_path_edit(h, st, item.id))?;
     if let Some(o) = params.as_object_mut() {
         o.entry("ids").or_insert_with(|| json!([item.id.0]));
     }
@@ -406,20 +416,44 @@ fn items_parent(h: &super::Host, a: &[Data]) -> Answer {
     Ok(host_ref("Document", &[float(h.run), float(doc.uid)]))
 }
 
+/// `pathItems[i]`, and `pathItems["name"]` as `getByName` reads it. A key that is the text of a
+/// number but not an array index, such as `-1` or `1.5`, reaches the indexer as a number and is
+/// looked up as that name, giving `undefined` when no path has it.
 fn items_at(h: &super::Host, a: &[Data]) -> Answer {
     let doc = items_doc(h, a)?;
-    let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
-    let Some(i) = whole(*n).and_then(|i| usize::try_from(i).ok()) else { return Ok(Data::Undefined) };
+    match arg(a, 1) {
+        Data::String(_) => match items_by_name(h, a) {
+            Err(HostError::Error(e)) if e == NOT_FOUND && super::probing(a) => Ok(Data::Undefined),
+            r => r,
+        },
+        Data::Number(n) => match super::position(*n) {
+            Some(i) => item_at(h, doc, i),
+            None => match items_named(h, doc, &vectorcraft_js::number_to_string(*n)) {
+                Err(HostError::Error(e)) if e == NOT_FOUND => Ok(Data::Undefined),
+                r => r,
+            },
+        },
+        _ => Ok(Data::Undefined),
+    }
+}
+
+/// The path at position `i` of `pathItems`, or `undefined` past the end.
+fn item_at(h: &super::Host, doc: Doc, i: usize) -> Answer {
     with_doc(h, doc, |_, st| Ok(path_items(h, st)?.get(i).map_or(Data::Undefined, |id| super::item_ref(h, st, *id))))
 }
 
 fn items_by_name(h: &super::Host, a: &[Data]) -> Answer {
     let doc = items_doc(h, a)?;
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
+    items_named(h, doc, name)
+}
+
+/// The first path of `pathItems` named `name`, or `Not found`.
+fn items_named(h: &super::Host, doc: Doc, name: &str) -> Answer {
     with_doc(h, doc, |_, st| {
         let ids = path_items(h, st)?;
         h.charge_call(ids.len() as u64)?;
-        let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name.as_str()));
+        let id = ids.iter().find(|i| st.doc.node(**i).and_then(|n| n.name.as_deref()) == Some(name));
         id.map(|id| super::item_ref(h, st, *id)).ok_or_else(|| HostError::Error(NOT_FOUND.into()))
     })
 }
@@ -427,26 +461,36 @@ fn items_by_name(h: &super::Host, a: &[Data]) -> Answer {
 fn items_index(h: &super::Host, a: &[Data]) -> Answer {
     match arg(a, 1) {
         Data::String(_) => items_by_name(h, a),
-        Data::Number(_) => match items_at(h, a)? {
-            Data::Undefined => Err(HostError::Error(NOT_FOUND.into())),
-            d => Ok(d),
-        },
+        Data::Number(n) => {
+            let doc = items_doc(h, a)?;
+            match whole(*n).and_then(|i| usize::try_from(i).ok()).map(|i| item_at(h, doc, i)).transpose()? {
+                Some(Data::Undefined) | None => Err(HostError::Error(NOT_FOUND.into())),
+                Some(d) => Ok(d),
+            }
+        }
         _ => Err(HostError::Type("give a name or an index".into())),
     }
 }
 
 /// `pathItems.removeAll()`: deletes every path of the document in one command. A hidden or locked
-/// path, or one in a hidden or locked layer or group, stops it before anything is deleted.
+/// path, one in a hidden or locked layer or group, or one on a locked artboard stops it before
+/// anything is deleted, as `PageItems.removeAll()` does.
 fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     let doc = items_doc(h, a)?;
-    let (ids, refused) = with_doc(h, doc, |_, st| {
+    let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
         let ids = path_items(h, st)?;
         let refused: Vec<u64> = ids.iter().filter(|i| !editable(&st.doc, **i)).map(|i| i.0).take(20).collect();
-        Ok::<_, HostError>((ids, refused))
+        let locks = st.doc.locked_artboards();
+        let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
+        Ok::<_, HostError>((ids, refused, on_locked))
     })?;
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("cannot delete hidden or locked paths: {list}")));
+    }
+    if !on_locked.is_empty() {
+        let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
     if !ids.is_empty() {
         on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
@@ -1095,131 +1139,37 @@ fn path_set_stroke_overprint(h: &super::Host, a: &[Data]) -> Answer {
     set_overprint(h, a, false)
 }
 
-// ---- PathItem transforms ----
+// ---- PathItem stroke weights for `resize` ----
 
-/// The member of `Transformation` that `d` names (left out: `CENTER`).
-fn about_name(d: &Data) -> std::result::Result<&'static str, HostError> {
-    let name = match d {
-        Data::Undefined => "Transformation.CENTER",
-        Data::String(s) => s.as_str(),
-        _ => return Err(HostError::Type("give a Transformation value".into())),
-    };
-    let members = ENUMS.iter().find(|(e, _)| *e == "Transformation").map_or(&[][..], |(_, m)| *m);
-    let member = name.strip_prefix("Transformation.").and_then(|m| members.iter().find(|x| **x == m));
-    member.copied().ok_or_else(|| HostError::Type("give a Transformation value".into()))
-}
-
-/// The point of the path's geometric bounds `r`, in document coordinates, that the `Transformation`
-/// member `name` ([`about_name`]) names.
-fn about(h: &super::Host, item: Item, name: &str, r: Rect) -> std::result::Result<Point, HostError> {
-    let (cx, cy) = ((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0);
-    Ok(match name {
-        "CENTER" => Point::new(cx, cy),
-        "TOP" => Point::new(cx, r.y0),
-        "BOTTOM" => Point::new(cx, r.y1),
-        "LEFT" => Point::new(r.x0, cy),
-        "RIGHT" => Point::new(r.x1, cy),
-        "TOPLEFT" => Point::new(r.x0, r.y0),
-        "TOPRIGHT" => Point::new(r.x1, r.y0),
-        "BOTTOMLEFT" => Point::new(r.x0, r.y1),
-        "BOTTOMRIGHT" => Point::new(r.x1, r.y1),
-        "DOCUMENTORIGIN" => with_doc(h, item.doc, |_, st| Ok::<_, HostError>(frame(st)?.to_document(Coords::Document, [0.0, 0.0])))?,
-        _ => return Err(HostError::Type("give a Transformation value".into())),
-    })
-}
-
-/// The `objects` and `patterns` options of a transform command from the four flags from `i`:
-/// objects, fill patterns, fill gradients and stroke patterns, each left out or true or false.
-fn transform_options(a: &[Data], i: usize, params: &mut Value) -> std::result::Result<(), HostError> {
-    let names = ["changePositions", "changeFillPatterns", "changeFillGradients", "changeStrokePattern"];
-    let mut flags = [None; 4];
-    for (k, name) in names.iter().enumerate() {
-        flags[k] = given(arg(a, i + k)).map(|d| boolean(d, name)).transpose()?;
-    }
-    if flags[2] == Some(false) {
-        return Err(HostError::Error(format!("{} false is not available yet: gradients move with the art", names[2])));
-    }
-    if let (Some(f), Some(s)) = (flags[1], flags[3])
-        && f != s
-    {
-        return Err(HostError::Error(format!("{} and {} must be the same here", names[1], names[3])));
-    }
-    if let Some(o) = params.as_object_mut() {
-        if let Some(b) = flags[0] {
-            o.insert("objects".into(), json!(b));
-        }
-        if let Some(b) = flags[1].or(flags[3]) {
-            o.insert("patterns".into(), json!(b));
-        }
-    }
-    Ok(())
-}
-
-/// `translate(deltaX = 0, deltaY = 0, transformObjects?, transformFillPatterns?, ...)`.
-fn path_translate(h: &super::Host, a: &[Data]) -> Answer {
-    let dx = given(arg(a, 1)).map_or(Ok(0.0), |d| coordinate(d, "deltaX"))?;
-    let dy = given(arg(a, 2)).map_or(Ok(0.0), |d| coordinate(d, "deltaY"))?;
-    let item = this_path(h, a)?;
-    let mut params = json!({"dx": dx, "dy": if h.dom.coords.get() == Coords::Document { -dy } else { dy }});
-    transform_options(a, 3, &mut params)?;
-    if dx != 0.0 || dy != 0.0 {
-        edit_path(h, item, "object.move", params)?;
-    }
-    Ok(Data::Undefined)
-}
-
-/// `rotate(angle, changePositions?, ..., rotateAbout?)`: counterclockwise on the page for a
-/// positive angle.
-fn path_rotate(h: &super::Host, a: &[Data]) -> Answer {
-    let angle = number(arg(a, 1), "angle")?;
-    let item = this_path(h, a)?;
-    let place = about_name(arg(a, 6))?;
-    let mut params = json!({"angle": angle});
-    transform_options(a, 2, &mut params)?;
-    if angle.rem_euclid(360.0) != 0.0
-        && let (Some(r), _) = item_rect(h, item, false)?
-    {
-        let origin = about(h, item, place, r)?;
-        params["origin"] = json!([origin.x, origin.y]);
-        edit_path(h, item, "object.rotate", params)?;
-    }
-    Ok(Data::Undefined)
-}
-
-/// `resize(scaleX, scaleY, changePositions?, ..., changeLineWidths?, scaleAbout?)`: 100 is 100%;
-/// `changeLineWidths` scales the stroke weight by that percent.
-fn path_resize(h: &super::Host, a: &[Data]) -> Answer {
-    let sx = number(arg(a, 1), "scaleX")?;
-    let sy = number(arg(a, 2), "scaleY")?;
-    if sx == 0.0 || sy == 0.0 || sx.abs() > 100_000.0 || sy.abs() > 100_000.0 {
-        return Err(HostError::Range("scaleX and scaleY must not be 0 and at most 100000 percent".into()));
-    }
-    let widths = given(arg(a, 7)).map(|d| number(d, "changeLineWidths")).transpose()?;
-    if widths.is_some_and(|w| !(0.0..=100_000.0).contains(&w)) {
+/// The stroke weight `resize`'s `changeLineWidths` of `percent` gives the path `item`, or `None`
+/// when the weight stays. A `custom` percent, one other than the resize's own scale, is at most
+/// 100000.
+pub(super) fn resized_stroke_weight(h: &super::Host, item: Item, percent: f64, custom: bool) -> std::result::Result<Option<f64>, HostError> {
+    if custom && !(0.0..=100_000.0).contains(&percent) {
         return Err(HostError::Range("changeLineWidths must be from 0 to 100000 percent".into()));
     }
-    let item = this_path(h, a)?;
-    let place = about_name(arg(a, 8))?;
-    let mut params = json!({"sx": sx, "sy": sy, "basis": "page", "strokes": false});
-    transform_options(a, 3, &mut params)?;
     let width = look(h, item)?.width;
-    let new_width = widths.map(|w| width * w / 100.0);
-    if new_width.is_some_and(|w| w > MAX_STROKE_WIDTH) {
+    let new_width = width * percent / 100.0;
+    if new_width > MAX_STROKE_WIDTH {
         return Err(HostError::Range("changeLineWidths would make the stroke weight more than 1000 points".into()));
     }
-    if (sx != 100.0 || sy != 100.0)
-        && let (Some(r), _) = item_rect(h, item, false)?
-    {
-        let origin = about(h, item, place, r)?;
-        params["origin"] = json!([origin.x, origin.y]);
-        edit_path(h, item, "object.scale", params)?;
-    }
-    if let Some(w) = new_width
-        && (w - width).abs() > 1e-9
-    {
-        edit_path(h, item, "stroke.set", json!({"weight": w}))?;
-    }
-    Ok(Data::Undefined)
+    Ok(((new_width - width).abs() > 1e-9).then_some(new_width))
+}
+
+/// Whether `item` is a path, so [`resized_stroke_weight`] applies to it.
+pub(super) fn is_path(h: &super::Host, item: Item) -> bool {
+    with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })))
+}
+
+/// Whether the path `item` is a member of a compound path or compound shape, whose stroke the
+/// compound holds.
+pub(super) fn paint_held_by_compound(h: &super::Host, item: Item) -> bool {
+    with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_some_and(|n| paint_owner(&st.doc, item.id, n).id != item.id))
+}
+
+/// Sets the stroke weight of the path `item` to `weight` points.
+pub(super) fn set_stroke_weight(h: &super::Host, item: Item, weight: f64) -> std::result::Result<(), HostError> {
+    edit_path(h, item, "stroke.set", json!({"weight": weight})).map(|_| ())
 }
 
 // ---- PathPoints ----
@@ -1818,28 +1768,7 @@ fn renumber_selected(sel: &mut crate::doc::Selection, id: NodeId, s: usize, j: u
 
 /// The members `PathItem` adds to `PageItem`'s.
 pub(super) fn path_item_members(l: &Link) -> Vec<Described> {
-    let transform = |first: &[(&'static str, &'static str)]| {
-        let mut args: Vec<(&str, &str)> = first.to_vec();
-        args.extend([
-            ("changePositions", "boolean"),
-            ("changeFillPatterns", "boolean"),
-            ("changeFillGradients", "boolean"),
-            ("changeStrokePattern", "boolean"),
-        ]);
-        args
-    };
-    let mut resize = transform(&[("scaleX", "number"), ("scaleY", "number")]);
-    resize.extend([("changeLineWidths", "number"), ("scaleAbout", "Transformation")]);
-    let mut rotate = transform(&[("angle", "number")]);
-    rotate.push(("rotateAbout", "Transformation"));
-    let translate = [
-        ("deltaX", "number"),
-        ("deltaY", "number"),
-        ("transformObjects", "boolean"),
-        ("transformFillPatterns", "boolean"),
-        ("transformFillGradients", "boolean"),
-        ("transformStrokePattern", "boolean"),
-    ];
+    // `translate`, `rotate` and `resize` are `PageItem`'s ([`super::transform`]).
     let mut m = named(vec![
         ("pathPoints", point_get(l, path_points), MemberInfo { collection: true, ..typed("PathPoints") }),
         ("closed", point_property(l, path_closed, path_set_closed), typed("boolean")),
@@ -1865,9 +1794,6 @@ pub(super) fn path_item_members(l: &Link) -> Vec<Described> {
         ("strokeMiterLimit", property(l, path_miter, path_set_miter), typed("number")),
         ("strokeDashes", property(l, path_dashes, path_set_dashes), typed("Array")),
         ("strokeDashOffset", property(l, path_dash_offset, path_set_dash_offset), typed("number")),
-        ("translate", method(l, path_translate), returns("undefined", &translate)),
-        ("rotate", method(l, path_rotate), returns("undefined", &rotate)),
-        ("resize", method(l, path_resize), returns("undefined", &resize)),
         ("selectedPathPoints", get(l, path_selected_points), typed("Array")),
     ]);
     m.extend(["polarity", "resolution"].into_iter().map(|n| later(l, "PathItem", n)));

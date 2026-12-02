@@ -194,13 +194,14 @@ fn curves_area(curves: &[CubicBez]) -> f64 {
     curves.iter().map(|c| c.signed_area()).sum()
 }
 
-/// Cubic curves along the ellipse with semi-axes `a`, `b` from angle `t0` to `t1`.
+/// Cubic curves along the ellipse with semi-axes `a`, `b` from angle `t0` to `t1`, one for each
+/// quarter turn or part of one.
 fn ellipse_arc(out: &mut Vec<CubicBez>, a: f64, b: f64, t0: f64, t1: f64) {
     if t1 <= t0 {
         return;
     }
     let at = |th: f64| Point::new(a * th.cos(), b * th.sin());
-    let n = ((t1 - t0) / std::f64::consts::FRAC_PI_4).ceil().max(1.0);
+    let n = ((t1 - t0) / std::f64::consts::FRAC_PI_2).ceil().max(1.0);
     let d = (t1 - t0) / n;
     let k = 4.0 / 3.0 * (d / 4.0).tan();
     for i in 0..n as usize {
@@ -781,6 +782,7 @@ mod tests {
     use super::*;
     use vectorcraft_doc::Effect;
     use vectorcraft_geom::Shape;
+    use vectorcraft_geom::kurbo::PathEl;
 
     /// A black square's samples: `side` points of black from (10, 10), white around it.
     fn black_square(side: f64, h: &Halftone) -> (Samples, Rect) {
@@ -965,6 +967,31 @@ mod tests {
             // Full tone is the whole cell, its corners included.
             assert!(covers(shape, 1.0, (0.49, 0.49)) && covers(shape, 1.0, (-0.49, 0.49)), "{shape:?}");
             assert!(!covers(shape, 0.9, (0.499, 0.499)), "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn a_dot_inside_its_cell_is_four_curves() {
+        for shape in [DotShape::Circle, DotShape::Ellipse] {
+            let bp = shape.path(0.2, 10.0).to_bezpath();
+            let curves = bp.elements().iter().filter(|el| matches!(el, PathEl::CurveTo(..))).count();
+            let lines = bp.elements().iter().filter(|el| matches!(el, PathEl::LineTo(..))).count();
+            assert_eq!((curves, lines), (4, 0), "{shape:?}: {:?}", bp.elements());
+        }
+    }
+
+    #[test]
+    fn dot_quadrants_join_without_a_repeated_anchor() {
+        for shape in [DotShape::Circle, DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical] {
+            for t in [0.2, 0.45, 0.55, 0.6, 0.85] {
+                for sp in &shape.path(t, 10.0).subpaths {
+                    let n = sp.anchors.len();
+                    for i in 0..n {
+                        let (a, b) = (sp.anchors[i].p, sp.anchors[(i + 1) % n].p);
+                        assert!(a.distance(b) > 1e-6, "{shape:?} at {t}: {:?}", sp.anchors);
+                    }
+                }
+            }
         }
     }
 

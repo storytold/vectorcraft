@@ -196,6 +196,8 @@ enum Default {
     Member(&'static str, &'static str),
     /// The help page gives no default: any value throws.
     Unset,
+    /// White as an `RGBColor`: red, green and blue each 255.
+    White,
 }
 
 impl Default {
@@ -205,6 +207,11 @@ impl Default {
             (Default::Num(a), Data::Number(b)) => (a - b).abs() < 1e-9,
             (Default::Text(a), Data::String(b)) => a == b,
             (Default::Member(e, m), Data::String(b)) => b.split_once('.').is_some_and(|(be, bm)| be == e && bm == m),
+            (Default::White, Data::Object(items)) => {
+                let get = |k: &str| items.iter().find(|(name, _)| name == k).map(|(_, v)| v);
+                matches!(get("typename"), Some(Data::String(t)) if t == "RGBColor")
+                    && ["red", "green", "blue"].iter().all(|k| matches!(get(k), Some(Data::Number(n)) if *n == 255.0))
+            }
             _ => false,
         }
     }
@@ -366,7 +373,12 @@ const AI_KEPT: &[(&str, Default)] = &[
 ];
 
 fn ai_starts() -> Vec<(&'static str, Data)> {
-    vec![("compressed", Data::Bool(true)), ("pdfCompatible", Data::Bool(true)), ("embedICCProfile", Data::Bool(false))]
+    vec![
+        ("compatibility", text("Compatibility.ILLUSTRATOR19")),
+        ("compressed", Data::Bool(true)),
+        ("pdfCompatible", Data::Bool(true)),
+        ("embedICCProfile", Data::Bool(false)),
+    ]
 }
 
 fn eps_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Result<bool, HostError> {
@@ -555,7 +567,7 @@ fn png24_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::R
     raster_map("ExportOptionsPNG24", name, d, p)
 }
 
-const PNG24_KEPT: &[(&str, Default)] = &[("matte", Default::Bool(true)), ("matteColor", Default::Unset), ("saveAsHTML", Default::Bool(false))];
+const PNG24_KEPT: &[(&str, Default)] = &[("matte", Default::Bool(true)), ("matteColor", Default::White), ("saveAsHTML", Default::Bool(false))];
 
 fn png24_starts() -> Vec<(&'static str, Data)> {
     vec![
@@ -583,7 +595,7 @@ fn jpeg_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Re
 }
 
 const JPEG_KEPT: &[(&str, Default)] =
-    &[("blurAmount", Default::Num(0.0)), ("matte", Default::Bool(true)), ("matteColor", Default::Unset), ("saveAsHTML", Default::Bool(false))];
+    &[("blurAmount", Default::Num(0.0)), ("matte", Default::Bool(true)), ("matteColor", Default::White), ("saveAsHTML", Default::Bool(false))];
 
 fn jpeg_starts() -> Vec<(&'static str, Data)> {
     vec![
@@ -717,18 +729,18 @@ fn typename(d: &Data) -> Option<&str> {
 // ---- Files ----
 
 /// The path of the `File` argument `d`, or a `TypeError` naming the method.
-fn file_path<'a>(d: &'a Data, method: &str) -> std::result::Result<&'a str, HostError> {
+pub(super) fn file_path<'a>(d: &'a Data, method: &str) -> std::result::Result<&'a str, HostError> {
     vectorcraft_js::file_ref_path(d).ok_or_else(|| HostError::Type(format!("{method} needs a File")))
 }
 
 /// The error a refused path throws: the `File` error and the path.
-fn refused(message: &str, path: &str) -> HostError {
+pub(super) fn refused(message: &str, path: &str) -> HostError {
     HostError::Error(format!("{message}: {path}"))
 }
 
 /// Runs `f` with the commands' reads and writes held to the script's own grants
 /// ([`super::super::files::Disk::exact`]).
-fn exactly(h: &Host, f: impl FnOnce() -> Answer) -> Answer {
+pub(super) fn exactly<T>(h: &Host, f: impl FnOnce() -> Result<T, HostError>) -> Result<T, HostError> {
     h.disk.borrow_mut().exact = true;
     let r = f();
     h.disk.borrow_mut().exact = false;
@@ -747,7 +759,7 @@ fn warned(h: &Host, method: &str, id: &str, p: &Value) -> Answer {
 }
 
 /// The path to give a command for the real path `real`, or an error when it is not valid UTF-8.
-fn plain(real: std::path::PathBuf) -> std::result::Result<String, HostError> {
+pub(super) fn plain(real: std::path::PathBuf) -> std::result::Result<String, HostError> {
     crate::cmd::findfiles::plain(real).into_os_string().into_string().map_err(|_| HostError::Error("Script file path is not valid UTF-8".into()))
 }
 
@@ -1010,12 +1022,13 @@ const SAVES_SOME_ARTBOARDS: &str =
     "the save would keep only some of its artboards: save it with saveAs first, or close with SaveOptions.DONOTSAVECHANGES";
 
 /// Whether the file that saving `st` with its remembered options writes would omit artboards. A
-/// PDF with `useArtboards: false` holds one page of the art's bounds. A native file, or a `.ai`
-/// file other than a legacy version 7 one, with `separateArtboards` holds every artboard, and its
-/// `range` names only the separate files. An EPS file embeds the whole document in its main file,
-/// so its `artboardRange` never omits an artboard from what reopens.
+/// PDF with `useArtboards: false` holds one page of the art's bounds. A native file holds every
+/// artboard, and its `range` names only the separate files of `separateArtboards`. A `.ai` file
+/// other than a legacy version 7 one with `separateArtboards` holds every artboard too. An EPS
+/// file embeds the whole document in its main file, so its `artboardRange` never omits an artboard
+/// from what reopens.
 fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
-    if st.format == "eps" {
+    if matches!(st.format, "eps" | "vectorcraft" | "template") {
         return false;
     }
     let options = Value::Object(crate::cmd::fileio::remembered_save_options(st));
@@ -1027,7 +1040,7 @@ fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
         return true;
     }
     let legacy = crate::cmd::fileio::saves_legacy_ai(st.format, &options);
-    if matches!(st.format, "vectorcraft" | "template" | "ai" | "ait") && options.get("separateArtboards") == Some(&Value::Bool(true)) && !legacy {
+    if matches!(st.format, "ai" | "ait") && options.get("separateArtboards") == Some(&Value::Bool(true)) && !legacy {
         return false;
     }
     let count = st.doc.artboards.len();

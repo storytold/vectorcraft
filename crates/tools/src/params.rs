@@ -79,7 +79,7 @@ pub fn gradient_params(g: &GradientPaint) -> Value {
         v["method"] = json!(g.gradient.method.id());
     }
     // A freeform gradient has no ends to spread past (`paint.setFill` refuses a spread for one).
-    if g.gradient.is_spread() {
+    if !g.gradient.spread.is_pad() && g.gradient.kind != vectorcraft_color::GradientKind::Freeform {
         v["spread"] = json!(g.gradient.spread.label().to_lowercase());
     }
     // A gradient that pads keeps its count for later.

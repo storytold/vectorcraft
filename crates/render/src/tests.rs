@@ -190,7 +190,8 @@ fn linear_gradient_goes_white_to_black() {
     assert!(r.pixel(2, 50)[0] > 240);
     assert!(r.pixel(97, 50)[0] < 15);
     let m = r.pixel(50, 50)[0] as i32;
-    assert!((m - 128).abs() < 12, "{m}");
+    // Pixel centre x = 50.5: 255 · (1 - 0.505) = 126.
+    assert!((m - 126).abs() <= 2, "{m}");
 }
 
 #[test]
