@@ -556,7 +556,9 @@ pub(super) fn plan(
     let mut spare: Vec<Vec<Arc<Node>>> = vec![];
     // The word searches below are held to their own budget: past it, type where made type that shows
     // draws is taken to be that type (made type is there either way), and type where only made type
-    // that doesn't show lies stays on the page (it would not show otherwise).
+    // that doesn't show lies is spare type, as any type no text object takes: it goes into a slot
+    // or with another text object's type, else it is left out with a note (taken as the hidden
+    // type, it would be dropped unnoted).
     let (mut checks, mut unchecked) = (WordChecks::new(), false);
     for (j, object) in shown.iter().enumerate() {
         match owner.get(j).copied().flatten() {
