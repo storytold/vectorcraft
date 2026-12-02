@@ -260,7 +260,10 @@ fn a_leading_equal_to_the_auto_leading_turns_auto_leading_off() {
     assert_eq!(out, vec![json!([false, 14.4])]);
     assert_eq!(undo_steps(&s), before + 1);
     match &s.active().unwrap().doc.node(id).unwrap().kind {
-        NodeKind::Text(t) => assert!(t.runs.iter().all(|r| r.style.leading.is_some_and(|l| (l - 14.4).abs() < 1e-9)), "{:?}", t.runs),
+        NodeKind::Text(t) => {
+            assert_eq!(t.plain_text(), "abc");
+            assert!(!t.runs.is_empty() && t.runs.iter().all(|r| r.style.leading.is_some_and(|l| (l - 14.4).abs() < 1e-9)), "{:?}", t.runs);
+        }
         _ => panic!("not text"),
     }
     // A fixed leading set to its own value is still no change.
@@ -371,7 +374,10 @@ fn turning_auto_leading_off_keeps_each_characters_leading() {
     assert!(e.contains("autoLeading cannot be turned off"), "{e}");
     assert_eq!(undo_steps(&s), before);
     match &s.active().unwrap().doc.node(id).unwrap().kind {
-        NodeKind::Text(t) => assert!(t.runs.iter().all(|r| r.style.leading.is_none())),
+        NodeKind::Text(t) => {
+            assert_eq!(t.plain_text(), "ab\ncd");
+            assert!(!t.runs.is_empty() && t.runs.iter().all(|r| r.style.leading.is_none()), "{:?}", t.runs);
+        }
         _ => panic!("not text"),
     }
 }
