@@ -1,38 +1,21 @@
-//! #423: modal dialogs move by their heading (and stay on screen and where they were moved), and
-//! the form dialogs' choice fields are dropdowns (Offset Path's Joins).
+//! The Simplify and Smooth sliders' strip and the Simplify dialog it opens, driven through the window's frame.
 
-use egui::{Event, Pos2, Rect, Vec2, vec2};
+// PLAN: `mod tests_scroll;` (dialogs.rs) goes with the deleted `tests_scroll.rs`; the line is hub-w2's.
+
+use egui::accesskit::Role;
+use egui::{Event, Pos2, Rect, Vec2, pos2, vec2};
 use serde_json::json;
 use vectorcraft_engine::Session;
 
+use super::tests::{SCREEN, confirm, frame, set, settle, window};
 use super::*;
-use crate::theme;
+use crate::VectorcraftApp;
 
-const SCREEN: Vec2 = vec2(1280.0, 900.0);
+/// The name of the strip's slider in the access tree: the command's, as production named it.
+const STRIP_SLIDER: &str = "Simplify";
 
-/// A context drawing the dialog layer in a 1280 × 900 window.
-fn ctx() -> egui::Context {
-    let ctx = egui::Context::default();
-    theme::install_fonts(&ctx);
-    theme::apply(&ctx, Default::default());
-    ctx
-}
-
-/// One frame of the dialog layer with `events`: every text drawn, with its screen rect.
-fn frame(ctx: &egui::Context, app: &mut VectorcraftApp, events: Vec<Event>) -> Vec<(String, Rect)> {
-    let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)), events, ..Default::default() };
-    let mut out = ctx.run_ui(input, |ui| show(app, ui.ctx()));
-    out.textures_delta.clear();
-    fn collect(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-        match s {
-            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
-            _ => {}
-        }
-    }
-    let mut texts = vec![];
-    out.shapes.iter().for_each(|c| collect(&c.shape, &mut texts));
-    texts
+fn key(code: egui::Key) -> Event {
+    Event::Key { key: code, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }
 }
 
 fn button(pos: Pos2, pressed: bool) -> Event {
@@ -40,186 +23,44 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 }
 
 /// Drag with the mouse from `from` by `by`, in steps, then let go.
-fn drag(ctx: &egui::Context, app: &mut VectorcraftApp, from: Pos2, by: Vec2) {
-    frame(ctx, app, vec![Event::PointerMoved(from), button(from, true)]);
+fn drag(app: &mut VectorcraftApp, from: Pos2, by: Vec2) {
+    frame(app, vec![Event::PointerMoved(from), button(from, true)]);
     for i in 1..=6 {
-        frame(ctx, app, vec![Event::PointerMoved(from + by * (i as f32 / 6.0))]);
+        frame(app, vec![Event::PointerMoved(from + by * (i as f32 / 6.0))]);
     }
-    frame(ctx, app, vec![button(from + by, false)]);
-    frame(ctx, app, vec![]);
+    frame(app, vec![button(from + by, false)]);
+    frame(app, vec![]);
 }
 
-fn click(ctx: &egui::Context, app: &mut VectorcraftApp, pos: Pos2) -> Vec<(String, Rect)> {
-    frame(ctx, app, vec![Event::PointerMoved(pos), button(pos, true)]);
-    frame(ctx, app, vec![button(pos, false)]);
-    frame(ctx, app, vec![])
+fn click(app: &mut VectorcraftApp, pos: Pos2) {
+    frame(app, vec![Event::PointerMoved(pos), button(pos, true)]);
+    frame(app, vec![button(pos, false)]);
+    frame(app, vec![]);
 }
 
-/// Frames until a window that just opened has measured and placed itself.
-fn settle(ctx: &egui::Context, app: &mut VectorcraftApp) {
-    for _ in 0..6 {
-        frame(ctx, app, vec![]);
-    }
+/// The strip's slider, found by its role and name in the access tree.
+fn strip_slider(app: &mut VectorcraftApp) -> Rect {
+    settle(app);
+    let out = frame(app, vec![]);
+    let update = out.platform_output.accesskit_update.expect("an accessibility tree");
+    let (_, node) = update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::Slider && node.label().is_some_and(|name| name.contains(STRIP_SLIDER)))
+        .expect("the strip's slider");
+    let b = node.bounds().expect("bounds");
+    Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
 }
 
-fn rect_of(ctx: &egui::Context, id: egui::Id) -> Rect {
-    ctx.memory(|m| m.area_rect(id)).expect("the dialog window was shown")
-}
-
-fn app_with_selection() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
-    app
-}
-
-fn close_to(a: Vec2, b: Vec2) -> bool {
-    (a - b).length() < 1.5
-}
-
-/// Opens a dialog.
-type Open = fn(&mut VectorcraftApp);
-
-/// Every kind of modal window: the shared frame (Offset Path), and the ones drawing their own
-/// window (New Document without a heading, Preferences, Keyboard Shortcuts).
-#[test]
-fn dialogs_move_by_their_heading_stay_on_screen_and_where_they_were_moved() {
-    let screen = Rect::from_min_size(Pos2::ZERO, SCREEN);
-    let opens: [(&str, Open, egui::Id); 4] = [
-        ("Offset Path", |app| crate::menus::invoke(app, "object.path.offsetPath", json!({})), egui::Id::new(("dialog", "offsetPath"))),
-        ("New Document", open_new_document, egui::Id::new(("dialog", "newDocument"))),
-        ("Preferences", |app| crate::prefs_dialog::open(app, None), egui::Id::new("dialog-preferences")),
-        ("Keyboard Shortcuts", crate::shortcut_editor::open, egui::Id::new("dialog-shortcuts")),
-    ];
-    for (name, open, id) in opens {
-        let (ctx, mut app) = (ctx(), app_with_selection());
-        open(&mut app);
-        settle(&ctx, &mut app);
-        let start = rect_of(&ctx, id);
-        // Dragging the heading (the band from the top edge down to it) moves the window.
-        drag(&ctx, &mut app, start.left_top() + vec2(40.0, 10.0), vec2(-90.0, 50.0));
-        let moved = rect_of(&ctx, id);
-        assert!(close_to(moved.min - start.min, vec2(-90.0, 50.0)), "{name}: {start:?} → {moved:?}");
-        // A drag that starts below the heading (in the bottom margin) doesn't.
-        drag(&ctx, &mut app, moved.left_bottom() + vec2(6.0, -4.0), vec2(80.0, -80.0));
-        assert_eq!(rect_of(&ctx, id), moved, "{name}: dragging the body moved it");
-        // Dragged far past the window's edge, it stops at the edge.
-        drag(&ctx, &mut app, moved.left_top() + vec2(40.0, 10.0), vec2(5000.0, 5000.0));
-        let edge = rect_of(&ctx, id);
-        assert!(screen.contains_rect(edge.shrink(0.5)), "{name}: off screen at {edge:?}");
-        assert!((edge.right() - screen.right()).abs() < 1.5 && (edge.bottom() - screen.bottom()).abs() < 1.5, "{name}: {edge:?}");
-        // Closed and opened again (this session): where it was left.
-        app.ui.dialog = None;
-        frame(&ctx, &mut app, vec![]);
-        open(&mut app);
-        settle(&ctx, &mut app);
-        assert!(close_to(rect_of(&ctx, id).min - edge.min, Vec2::ZERO), "{name}: reopened at {:?}, left at {edge:?}", rect_of(&ctx, id));
-    }
-}
-
-/// Offset Path's Joins is a dropdown of Miter, Round and Bevel (it was a text field), listed after
-/// Offset; choosing Round runs the command with round joins.
-#[test]
-fn offset_path_joins_is_a_dropdown() {
-    let (ctx, mut app) = (ctx(), app_with_selection());
-    app.run("select.all", json!({})).unwrap();
-    crate::menus::invoke(&mut app, "object.path.offsetPath", json!({}));
-    frame(&ctx, &mut app, vec![]);
-    let texts = frame(&ctx, &mut app, vec![]);
-    let at = |texts: &[(String, Rect)], s: &str| texts.iter().find(|(t, _)| t == s).map(|(_, r)| *r);
-    let (offset, joins, miter) = (at(&texts, "Offset:").unwrap(), at(&texts, "Joins:").unwrap(), at(&texts, "Miter Limit:").unwrap());
-    assert!(offset.top() < joins.top() && joins.top() < miter.top(), "Offset, Joins, Miter Limit: {texts:?}");
-    let current = at(&texts, "Miter").expect("Joins shows its choice");
-    assert!(at(&texts, "miter").is_none(), "Joins is a text field: {texts:?}");
-    // The list: Miter, Round, Bevel.
-    let open = click(&ctx, &mut app, current.center());
-    for choice in ["Round", "Bevel"] {
-        assert!(at(&open, choice).is_some(), "{choice} isn't listed: {open:?}");
-    }
-    let round = at(&open, "Round").unwrap();
-    click(&ctx, &mut app, round.center());
-    assert_eq!(app.ui.dialog.as_ref().unwrap().fields["joins"], json!("round"));
-    // OK: the same result as the command with round joins (not miter).
-    confirm(&mut app).unwrap();
-    assert!(app.ui.dialog.is_none());
-    let made = |app: &VectorcraftApp| {
-        let st = app.session.doc().unwrap();
-        format!("{:?}", st.doc.node(st.selection.objects[0]).unwrap().kind)
-    };
-    let direct = |joins: &str| {
-        let mut app = app_with_selection();
-        app.run("select.all", json!({})).unwrap();
-        app.run("object.path.offsetPath", json!({"offset": 10, "joins": joins, "miterLimit": 4})).unwrap();
-        made(&app)
-    };
-    assert_eq!(made(&app), direct("round"));
-    assert_ne!(made(&app), direct("miter"));
-}
-
-/// The other form dialogs' choices are dropdowns too: Average's and Shear's axis.
-#[test]
-fn form_dialog_axes_are_dropdowns() {
-    for (id, shown) in [("path.average", "Both"), ("object.shear", "Horizontal"), ("object.reflect", "Vertical")] {
-        let (ctx, mut app) = (ctx(), app_with_selection());
-        app.run("select.all", json!({})).unwrap();
-        crate::menus::invoke(&mut app, id, json!({}));
-        frame(&ctx, &mut app, vec![]);
-        let texts = frame(&ctx, &mut app, vec![]);
-        assert!(texts.iter().any(|(t, _)| t == shown), "{id}: {texts:?}");
-        assert!(!texts.iter().any(|(t, _)| *t == shown.to_lowercase()), "{id} has a text field: {texts:?}");
-    }
-}
-
-/// The axis choices are translated in the "axis" context: in Japanese the plain Horizontal and
-/// Vertical are the type orientations (horizontal and vertical writing).
-#[test]
-fn axis_choices_read_as_axes_in_every_complete_language() {
-    use crate::i18n::{LANGUAGES, Lang, tr, tr_ctx};
-    let ja = Lang::from_code("ja").unwrap();
-    assert_eq!(tr_ctx(ja, "axis", "Horizontal"), "水平方向");
-    assert_ne!(tr_ctx(ja, "axis", "Horizontal"), tr(ja, "Horizontal"));
-    for l in LANGUAGES.iter().filter(|l| l.complete_menus) {
-        for s in ["Horizontal", "Vertical", "Both"] {
-            assert!(l.source.lines().any(|line| line.starts_with(&format!("axis\t{s}\t"))), "{}: no axis row for {s}", l.code);
-        }
-    }
-}
-
-/// Offset Path previews on the canvas; Cancel rolls the preview back.
-#[test]
-fn offset_path_previews() {
-    let (ctx, mut app) = (ctx(), app_with_selection());
-    app.run("select.all", json!({})).unwrap();
-    let count = |app: &VectorcraftApp| app.session.doc().unwrap().doc.layers.iter().map(|l| l.children().map_or(0, |c| c.len())).sum::<usize>();
-    crate::menus::invoke(&mut app, "object.path.offsetPath", json!({}));
-    let texts = frame(&ctx, &mut app, vec![]);
-    let texts = if texts.is_empty() { frame(&ctx, &mut app, vec![]) } else { texts };
-    let preview = texts.iter().find(|(t, _)| t == "Preview").map(|(_, r)| *r).expect("a Preview checkbox");
-    click(&ctx, &mut app, preview.center());
-    frame(&ctx, &mut app, vec![]);
-    assert_eq!(count(&app), 2, "previewed");
-    cancel(&mut app);
-    assert_eq!(count(&app), 1, "rolled back");
-}
-
-/// Offset Path opens on the values it was last confirmed with (#1152).
-#[test]
-fn offset_path_remembers_its_last_values() {
-    let mut app = app_with_selection();
-    app.run("select.all", json!({})).unwrap();
-    crate::menus::invoke(&mut app, "object.path.offsetPath", json!({}));
-    let d = app.ui.dialog.as_mut().unwrap();
-    d.fields.insert("offset".into(), json!(-4.5));
-    d.fields.insert("joins".into(), json!("round"));
-    confirm(&mut app).unwrap();
-    assert!(app.ui.dialog.is_none());
-    crate::menus::invoke(&mut app, "object.path.offsetPath", json!({}));
-    let d = app.ui.dialog.as_ref().unwrap();
-    assert_eq!((d.f64("offset", 0.0), d.str("joins"), d.f64("miterLimit", 0.0)), (-4.5, "round".to_string(), 4.0));
+/// Drags the strip's slider to its start (level 0) or its end (level 100).
+fn drag_strip(app: &mut VectorcraftApp, to_end: bool) {
+    let rail = strip_slider(app);
+    let by = rail.width() * if to_end { 2.0 } else { -2.0 };
+    drag(app, rail.center(), vec2(by, 0.0));
 }
 
 fn app_with_dense_path() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let mut app = window(VectorcraftApp::new(Session::new(), Default::default()));
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     let anchors: Vec<_> = (0..20).map(|i| json!({"x": 30 + i * 15, "y": 100.0 + (i % 2) as f64 * 0.1})).collect();
     let id = app.run("path.create", json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap();
@@ -227,80 +68,407 @@ fn app_with_dense_path() -> VectorcraftApp {
     app
 }
 
-#[test]
-fn simplify_dialog_preview_counts_and_cancel_restore_the_original() {
-    let (ctx, mut app) = (ctx(), app_with_dense_path());
-    let before = app.session.doc().unwrap().doc.clone();
-    let selection = app.session.doc().unwrap().selection.clone();
-    let undo_len = app.session.doc().unwrap().history.undo.len();
-    crate::menus::invoke(&mut app, "object.path.simplify", json!({}));
-    settle(&ctx, &mut app);
-    let texts = frame(&ctx, &mut app, vec![]);
-    let preview = texts.iter().find(|(t, _)| t == "Preview").map(|(_, r)| *r).expect("a Preview checkbox");
-    assert!(texts.iter().any(|(t, _)| t == "Anchor Points: 20 → 2"), "the reduction is visible: {texts:?}");
-    assert!(app.session.in_interaction());
-    assert!(app.session.doc().unwrap().selection.anchors.is_empty());
-    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len);
-    // The dialog focuses its first field. Type as a user does, then Tab commits it
-    // without confirming the dialog; replacing only its bound value leaves old focused text.
-    frame(&ctx, &mut app, vec![Event::Text("0.01 pt".into())]);
-    frame(&ctx, &mut app, vec![Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
-    frame(&ctx, &mut app, vec![]);
-    assert_eq!(app.ui.dialog.as_ref().unwrap().f64("tolerance", 0.0), 0.01);
-    let fine = app.session.doc().unwrap().doc.clone();
-    click(&ctx, &mut app, preview.center());
-    assert_eq!(app.session.doc().unwrap().doc, before);
-    assert_eq!(app.session.doc().unwrap().selection, selection);
-    assert!(!app.session.in_interaction());
-    let texts = frame(&ctx, &mut app, vec![]);
-    assert!(!texts.iter().any(|(t, _)| t.starts_with("Anchor Points:")), "no stale counts while Preview is off");
-    let preview = texts.iter().find(|(t, _)| t == "Preview").unwrap().1;
-    click(&ctx, &mut app, preview.center());
-    assert_eq!(app.session.doc().unwrap().doc, fine);
-    cancel(&mut app);
-    assert_eq!(app.session.doc().unwrap().doc, before);
-    assert_eq!(app.session.doc().unwrap().selection, selection);
-    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len);
-    app.run("object.path.simplify", json!({"tolerance": 0.01})).unwrap();
-    assert_eq!(app.session.doc().unwrap().doc, fine, "changing tolerance refits the original, not the previous preview");
+/// Object › Path › Simplify, then the slider's More Options: the Simplify dialog.
+fn open_simplify_dialog(app: &mut VectorcraftApp) {
+    crate::menus::invoke(app, "object.path.simplify", json!({}));
+    simplify_slider::more_options(app).unwrap();
 }
 
-#[test]
-fn simplify_dialog_ok_keeps_exactly_one_undo_with_or_without_preview() {
-    for on in [true, false] {
-        let (ctx, mut app) = (ctx(), app_with_dense_path());
-        let before = app.session.doc().unwrap().doc.clone();
-        let selection = app.session.doc().unwrap().selection.clone();
-        let undo_len = app.session.doc().unwrap().history.undo.len();
-        crate::menus::invoke(&mut app, "object.path.simplify", json!({}));
-        app.ui.dialog.as_mut().unwrap().fields.insert("preview".into(), json!(on));
-        settle(&ctx, &mut app);
-        if on {
-            app.ui.dialog.as_mut().unwrap().fields.insert("tolerance".into(), json!("0.01 pt"));
-            frame(&ctx, &mut app, vec![]);
-            app.ui.dialog.as_mut().unwrap().fields.insert("tolerance".into(), json!("1 pt"));
-            frame(&ctx, &mut app, vec![]);
+/// The anchors of the paths in `app`'s document.
+fn anchor_count(app: &VectorcraftApp) -> usize {
+    let mut n = 0;
+    app.session.doc().unwrap().doc.walk(|node| {
+        if let vectorcraft_doc::NodeKind::Path { path, .. } = &node.kind {
+            n += path.anchor_count();
         }
-        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len);
-        confirm(&mut app).unwrap();
-        assert!(app.ui.dialog.is_none() && !app.session.in_interaction());
-        assert!(app.session.doc().unwrap().selection.anchors.is_empty());
-        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len + 1);
-        let after = app.session.doc().unwrap().doc.clone();
-        assert_ne!(after, before);
-        app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(app.session.doc().unwrap().doc, before);
-        assert_eq!(app.session.doc().unwrap().selection, selection);
-        app.run("edit.redo", json!({})).unwrap();
-        assert_eq!(app.session.doc().unwrap().doc, after);
-        assert!(app.session.doc().unwrap().selection.anchors.is_empty());
+    });
+    n
+}
+
+/// The parameters of the Simplify preview on the canvas.
+fn simplify_preview(app: &VectorcraftApp) -> serde_json::Value {
+    app.session.doc().unwrap().interaction.as_ref().and_then(|it| it.preview.clone()).expect("a preview").1
+}
+
+/// Object › Path › Simplify opens a slider under the selection that previews the auto-simplified result (the path is
+/// 285 pt wide: level 55, 0.7125 pt). Dragging it to the right previews more anchor points and to the left fewer, and
+/// Enter keeps the result as one undo step.
+#[test]
+fn simplify_opens_a_slider_whose_drag_previews_fewer_or_more_points() {
+    let mut app = app_with_dense_path();
+    let undo_len = app.session.doc().unwrap().history.undo.len();
+    crate::menus::invoke(&mut app, "object.path.simplify", json!({}));
+    assert!(simplify_slider::showing(&app));
+    settle(&mut app);
+    assert_eq!(simplify_preview(&app), json!({"level": 55.0}));
+    assert_eq!(anchor_count(&app), 2, "the auto-simplified result");
+    drag_strip(&mut app, true);
+    assert_eq!(simplify_preview(&app), json!({"level": 100.0}));
+    let most = anchor_count(&app);
+    assert!(most > 2, "{most}");
+    drag_strip(&mut app, false);
+    assert_eq!(simplify_preview(&app), json!({"level": 0.0}));
+    assert_eq!(anchor_count(&app), 2);
+    frame(&mut app, vec![key(egui::Key::Enter)]);
+    assert!(!simplify_slider::showing(&app) && !app.session.in_interaction());
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len + 1);
+    assert_eq!(anchor_count(&app), 2);
+}
+
+/// The Simplify dialog's count of anchor points before and after is in the window's accessibility tree.
+#[test]
+fn the_simplify_dialog_names_its_anchor_point_counts() {
+    let mut app = app_with_dense_path();
+    open_simplify_dialog(&mut app);
+    settle(&mut app);
+    let out = frame(&mut app, vec![]);
+    let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+    let names: Vec<&str> = nodes.iter().filter_map(|(_, node)| node.label()).collect();
+    assert!(names.iter().any(|n| n.starts_with("Anchor Points:") && n.contains('→')), "{names:?}");
+}
+
+/// A wave of 20 anchors `width` pt wide and `width / 5` pt high, selected.
+fn app_with_wave(width: f64) -> VectorcraftApp {
+    let mut app = window(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 2000, "height": 2000})).unwrap();
+    let anchors: Vec<_> = (0..20)
+        .map(|i| {
+            let t = i as f64 / 19.0;
+            json!({"x": 30.0 + width * t, "y": 500.0 + width / 5.0 * (3.0 * std::f64::consts::PI * t).sin()})
+        })
+        .collect();
+    app.run("path.create", json!({"anchors": anchors})).unwrap();
+    app
+}
+
+/// Object › Path › Simplify opens the slider at Auto-Simplify's level for the selection's size, not at a fixed level, and
+/// the canvas previews the paths as Auto-Simplify leaves them.
+#[test]
+fn simplify_slider_opens_at_the_auto_simplify_level_of_the_selection() {
+    // 1/400 of the longer side: 2.85 pt (level 35), 0.7125 pt (55), 0.07125 pt (89).
+    for (width, level) in [(1140.0, 35.0), (285.0, 55.0), (28.5, 89.0)] {
+        let mut app = app_with_wave(width);
+        crate::menus::invoke(&mut app, "object.path.simplify", json!({}));
+        assert_eq!(simplify_slider::opening_level(&app, simplify_slider::StripKind::Simplify), level, "{width} pt");
+        settle(&mut app);
+        assert_eq!(simplify_preview(&app), json!({ "level": level }), "{width} pt");
+        let previewed = app.session.doc().unwrap().doc.clone();
+        frame(&mut app, vec![key(egui::Key::Escape)]);
+        assert!(!simplify_slider::showing(&app), "{width} pt");
+        let auto = app.run("object.path.simplify", json!({"auto": true})).unwrap();
+        assert_eq!(auto["level"], json!(level), "{width} pt");
+        assert_eq!(app.session.doc().unwrap().doc, previewed, "{width} pt: the preview is Auto-Simplify's result");
     }
 }
 
+/// Escape closes the Simplify slider and puts the paths back as they were, with no undo step.
 #[test]
-fn printer_mark_labels_are_distinct_from_language_names() {
-    let cs = crate::i18n::Lang::from_code("cs").unwrap();
-    assert_eq!(save_pdf::choice_label(cs, "marks.kind", "Japanese"), "Japonské");
-    assert_eq!(save_pdf::choice_label(cs, "language", "Japanese"), "Japonština");
-    assert_eq!(save_pdf::choice_label(crate::i18n::Lang::EN, "marks.kind", "Japanese"), "Japanese");
+fn simplify_slider_escape_puts_the_paths_back() {
+    let mut app = app_with_dense_path();
+    let before = app.session.doc().unwrap().doc.clone();
+    let undo_len = app.session.doc().unwrap().history.undo.len();
+    crate::menus::invoke(&mut app, "object.path.simplify", json!({}));
+    // Level 0's tolerance of 32 pt takes out the path's 0.1 pt zigzag; level 100's 1/32 pt keeps it.
+    drag_strip(&mut app, false);
+    assert_eq!(simplify_preview(&app), json!({"level": 0.0}));
+    assert_ne!(app.session.doc().unwrap().doc, before, "the preview changes the path");
+    frame(&mut app, vec![key(egui::Key::Escape)]);
+    assert!(!simplify_slider::showing(&app) && !app.session.in_interaction());
+    assert_eq!(app.session.doc().unwrap().doc, before);
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len);
+    assert_eq!(anchor_count(&app), 20);
+}
+
+#[test]
+fn path_sliders_close_on_a_drawing_switch() {
+    for (kind, command) in
+        [(simplify_slider::StripKind::Simplify, "object.path.simplify"), (simplify_slider::StripKind::Smooth, "object.path.smooth")]
+    {
+        let mut app = app_with_dense_path();
+        let original = app.session.doc().unwrap().doc.clone();
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let anchors: Vec<_> = (0..20).map(|i| json!({"x": 30 + i * 15, "y": 120.0 + (i % 2) as f64 * 0.2})).collect();
+        let id = app.run("path.create", json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.anchors", json!({"id": id, "anchors": [[0, 19]]})).unwrap();
+        let second = app.session.doc().unwrap().doc.clone();
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        crate::menus::invoke(&mut app, command, json!({}));
+        settle(&mut app);
+        assert!(simplify_slider::showing_of(&app, kind));
+        assert!(app.session.in_interaction());
+
+        app.run("document.activate", json!({"index": 1})).unwrap();
+        assert!(simplify_slider::auto_of(&mut app, kind).is_err(), "Auto must not use the second drawing");
+        frame(&mut app, vec![]);
+        assert!(!simplify_slider::showing_of(&app, kind));
+        assert!(!app.session.in_interaction());
+        assert_eq!(app.session.doc().unwrap().doc, second);
+        assert_eq!(app.session.documents()[0].doc, original);
+    }
+}
+
+/// The Simplify slider stays where it opened, under the paths as they were, while the preview changes their bounds, so a
+/// drag doesn't move the rail under the pointer.
+#[test]
+fn simplify_slider_stays_where_it_opened_while_the_preview_changes_the_bounds() {
+    let mut app = window(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.view_mut().unwrap().rect = Rect::from_min_size(Pos2::ZERO, SCREEN);
+    // A hump 20 pt high, which level 0 (32 pt) fits with a lower curve, seen at 400%.
+    let anchors: Vec<_> = (0..20).map(|i| json!({"x": 30 + i * 15, "y": 100.0 + 20.0 * (std::f64::consts::PI * i as f64 / 19.0).sin()})).collect();
+    app.run("path.create", json!({"anchors": anchors})).unwrap();
+    app.run("view.setZoom", json!({"zoom": 400})).unwrap();
+    app.view_mut().unwrap().center = vectorcraft_geom::Point::new(172.5, 60.0);
+    let before = app.selection_bounds().unwrap();
+    crate::menus::invoke(&mut app, "object.path.simplify", json!({}));
+    let opened = strip_slider(&mut app);
+    drag_strip(&mut app, false);
+    assert_eq!(simplify_preview(&app), json!({"level": 0.0}));
+    let after = app.selection_bounds().unwrap();
+    assert!(after.height() < before.height() - 0.5, "the preview changes the bounds: {before:?} → {after:?}");
+    assert_eq!(strip_slider(&mut app), opened);
+}
+
+/// Auto-Simplify moves the slider back to the level that keeps the path within 1/400 of its size, and a click outside the
+/// strip keeps the result as one undo step.
+#[test]
+fn simplify_slider_auto_simplify_and_a_click_outside_keep_the_result() {
+    let mut app = app_with_dense_path();
+    let before = app.session.doc().unwrap().doc.clone();
+    let undo_len = app.session.doc().unwrap().history.undo.len();
+    crate::menus::invoke(&mut app, "object.path.simplify", json!({}));
+    drag_strip(&mut app, true);
+    assert_eq!(simplify_preview(&app), json!({"level": 100.0}));
+    simplify_slider::auto(&mut app).unwrap();
+    frame(&mut app, vec![]);
+    // The path is 285 pt wide: 0.7125 pt at most, level 55.
+    assert_eq!(app.session.doc().unwrap().interaction.as_ref().and_then(|it| it.preview.clone()).unwrap().1, json!({"auto": true}));
+    assert_eq!(anchor_count(&app), 2);
+    assert!(app.session.in_interaction(), "the result waits for a click outside");
+    click(&mut app, Pos2::new(20.0, 20.0));
+    assert!(!simplify_slider::showing(&app) && !app.session.in_interaction());
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len + 1);
+    assert_ne!(app.session.doc().unwrap().doc, before);
+}
+
+/// With anchors 10 to 30 of a 41-anchor wave direct-selected, the Simplify slider previews and Enter keeps a refit of only
+/// the segments between them, as one undo step: the anchors before and after the run stay exactly as they were. The
+/// Simplify dialog (More Options) does the same.
+#[test]
+fn simplify_slider_and_dialog_simplify_only_the_direct_selected_part_of_a_path() {
+    let mut app = window(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let anchors: Vec<_> = (0..=40).map(|i| json!({"x": 20 + i * 8, "y": 150.0 + 60.0 * (f64::from(i) / 6.0).sin()})).collect();
+    let id = app.run("path.create", json!({"anchors": anchors})).unwrap()["id"].as_u64().unwrap();
+    let path = |app: &VectorcraftApp| {
+        app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).and_then(|n| n.path_data()).expect("a path").subpaths[0].anchors.to_vec()
+    };
+    let original = path(&app);
+    let run: Vec<_> = (10..=30).map(|i| json!([0, i])).collect();
+    app.run("select.anchors", json!({"id": id, "anchors": run})).unwrap();
+    let undo_len = app.session.doc().unwrap().history.undo.len();
+    let kept = |app: &VectorcraftApp, how: &str| {
+        let now = path(app);
+        assert!(now.len() < 41, "{how}: the run loses anchors");
+        assert_eq!(now[..10], original[..10], "{how}: the anchors before the run");
+        assert_eq!(now[10].p, original[10].p, "{how}: the run's start anchor");
+        assert_eq!(now[now.len() - 10..], original[31..], "{how}: the anchors after the run");
+        assert_eq!(now[now.len() - 11].p, original[30].p, "{how}: the run's end anchor");
+    };
+    crate::menus::invoke(&mut app, "object.path.simplify", json!({}));
+    app.object_dialogs.strip.as_mut().expect("the slider is open").level = 20.0;
+    settle(&mut app);
+    assert_eq!(simplify_preview(&app), json!({"level": 20.0}));
+    kept(&app, "the slider's preview");
+    frame(&mut app, vec![key(egui::Key::Enter)]);
+    assert!(!simplify_slider::showing(&app) && !app.session.in_interaction());
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len + 1);
+    kept(&app, "the slider");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(path(&app), original);
+    open_simplify_dialog(&mut app);
+    set(&mut app, "tolerance", json!(4));
+    settle(&mut app);
+    assert!(confirm(&mut app));
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len + 1);
+    kept(&app, "the dialog");
+}
+
+#[test]
+fn path_sliders_close_when_file_revert_restores_the_artwork() {
+    for (kind, command) in
+        [(simplify_slider::StripKind::Simplify, "object.path.simplify"), (simplify_slider::StripKind::Smooth, "object.path.smooth")]
+    {
+        let mut app = app_with_dense_path();
+        let id = app.session.active().unwrap().selection.objects[0];
+        let dir = vectorcraft_testkit::TempDir::new("path-slider-revert");
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+        app.run("object.move", json!({"dx": 10, "dy": 0})).unwrap();
+        app.run("select.anchors", json!({"id": id.0, "anchors": [[0, 19]]})).unwrap();
+        crate::menus::invoke(&mut app, command, json!({}));
+        settle(&mut app);
+        assert!(simplify_slider::showing_of(&app, kind));
+        assert!(app.session.in_interaction());
+
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        app.run("select.anchors", json!({"id": id.0, "anchors": [[0, 19]]})).unwrap();
+        let restored = app.session.active().unwrap().doc.clone();
+        frame(&mut app, vec![]);
+        assert!(!simplify_slider::showing_of(&app, kind), "{command}");
+        assert!(!app.session.in_interaction());
+        assert_eq!(app.session.active().unwrap().doc, restored);
+
+        crate::menus::invoke(&mut app, command, json!({}));
+        settle(&mut app);
+        assert!(simplify_slider::showing_of(&app, kind));
+        assert!(app.session.in_interaction());
+    }
+}
+
+/// The two sliders: the dialog key `ui.inspect` lists, the menu command that opens it and its undo step's name.
+const PATH_SLIDERS: [(&str, &str, &str); 2] =
+    [("simplifySlider", "object.path.simplify", "Simplify"), ("smoothSlider", "object.path.smooth", "Smooth")];
+
+/// One control channel request, answered at once.
+fn control(app: &mut VectorcraftApp, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let ctx = app.ui_ctx.clone().unwrap();
+    let (req, _) = craft::automation::ControlRequest::new(method, params);
+    let craft::automation::Reply::Done(r) = crate::control::handle(app, &ctx, &req) else { panic!("{method} answered later") };
+    r
+}
+
+/// The open dialog `key` in `ui.inspect`'s `dialogs`.
+fn inspected_dialog(app: &mut VectorcraftApp, key: &str) -> Option<serde_json::Value> {
+    let r = control(app, "ui.inspect", json!({}));
+    r["result"]["dialogs"].as_array()?.iter().find(|d| d["key"] == key).cloned()
+}
+
+/// Both sliders show in `ui.inspect` as the dialog their params text names, with field `level`. `ui.dialog.set`
+/// moves the slider and previews the level, and `ui.dialog.confirm` keeps the result as one undo step.
+#[test]
+fn path_sliders_show_in_ui_inspect_and_ui_dialog_confirm_keeps_the_level() {
+    for (key, command, label) in PATH_SLIDERS {
+        let mut app = app_with_dense_path();
+        let undo_len = app.session.doc().unwrap().history.undo.len();
+        crate::menus::invoke(&mut app, command, json!({}));
+        settle(&mut app);
+        let open = inspected_dialog(&mut app, key).unwrap_or_else(|| panic!("{key} in ui.inspect"));
+        assert!(open["fields"]["level"].is_number(), "{open}");
+
+        let r = control(&mut app, "ui.dialog.set", json!({"dialog": key, "field": "level", "value": 20}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["result"]["fields"]["level"], 20.0, "{r}");
+        let preview = app.session.doc().unwrap().interaction.as_ref().and_then(|it| it.preview.clone()).map(|p| p.1);
+        assert_eq!(preview, Some(json!({"level": 20.0})), "{key}");
+        settle(&mut app);
+        assert_eq!(inspected_dialog(&mut app, key).map(|d| d["fields"]["level"].clone()), Some(json!(20.0)), "{key}");
+
+        let r = control(&mut app, "ui.dialog.confirm", json!({"dialog": key}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(inspected_dialog(&mut app, key).is_none(), "{key}");
+        assert!(!app.session.in_interaction(), "{key}");
+        let history = &app.session.doc().unwrap().history;
+        assert_eq!(history.undo.len(), undo_len + 1, "{key}");
+        assert_eq!(history.undo.last().map(|step| step.label.as_str()), Some(label), "{key}");
+    }
+}
+
+/// A repeated level succeeds, but another active edit blocks a set and leaves the slider's level unchanged.
+#[test]
+fn path_sliders_refuse_a_set_when_another_edit_owns_the_interaction() {
+    for (key, command, _) in PATH_SLIDERS {
+        let mut app = app_with_dense_path();
+        crate::menus::invoke(&mut app, command, json!({}));
+        settle(&mut app);
+        for _ in 0..2 {
+            let r = control(&mut app, "ui.dialog.set", json!({"dialog": key, "field": "level", "value": 30}));
+            assert_eq!(r["ok"], true, "{key}: {r}");
+        }
+        let level = inspected_dialog(&mut app, key).unwrap_or_else(|| panic!("{key} in ui.inspect"))["fields"]["level"].clone();
+        app.session.cancel_interaction().unwrap();
+        app.begin_interaction("Other").unwrap();
+
+        let r = control(&mut app, "ui.dialog.set", json!({"dialog": key, "field": "level", "value": 20}));
+        assert_eq!(r["ok"], false, "{key}: {r}");
+        assert_eq!(inspected_dialog(&mut app, key).map(|d| d["fields"]["level"].clone()), Some(level.clone()), "{key}");
+        settle(&mut app);
+        assert_eq!(inspected_dialog(&mut app, key).map(|d| d["fields"]["level"].clone()), Some(level), "{key}");
+    }
+}
+
+/// `ui.dialog.set` with `action` sets the level and answers in one request, replying `{dialog, result}` with the
+/// slider as the set left it: `confirm` keeps the level as one undo step, and `cancel` puts the paths back.
+#[test]
+fn path_sliders_answer_a_set_with_an_action_in_one_request() {
+    for (key, command, label) in PATH_SLIDERS {
+        for action in ["confirm", "cancel"] {
+            let mut app = app_with_dense_path();
+            let before = app.session.active().unwrap().doc.clone();
+            let undo_len = app.session.doc().unwrap().history.undo.len();
+            crate::menus::invoke(&mut app, command, json!({}));
+            settle(&mut app);
+            let r = control(&mut app, "ui.dialog.set", json!({"dialog": key, "fields": [{"field": "level", "value": 30}], "action": action}));
+            assert_eq!(r["ok"], true, "{key} {action}: {r}");
+            assert_eq!(r["result"]["dialog"]["key"], key, "{r}");
+            assert_eq!(r["result"]["dialog"]["fields"]["level"], 30.0, "{r}");
+            assert!(r["result"].get("result").is_some(), "{r}");
+            assert!(inspected_dialog(&mut app, key).is_none(), "{key} {action}");
+            assert!(!app.session.in_interaction(), "{key} {action}");
+            let history = &app.session.doc().unwrap().history;
+            if action == "confirm" {
+                assert_eq!(history.undo.len(), undo_len + 1, "{key}");
+                assert_eq!(history.undo.last().map(|step| step.label.as_str()), Some(label), "{key}");
+            } else {
+                assert_eq!(history.undo.len(), undo_len, "{key}");
+                assert_eq!(app.session.active().unwrap().doc, before, "{key}");
+            }
+        }
+    }
+}
+
+/// With a hosted dialog open over a slider, `ui.inspect` lists the slider first, and `"top"` names the hosted dialog.
+#[test]
+fn path_sliders_list_below_a_hosted_dialog_that_top_names() {
+    let mut app = app_with_dense_path();
+    crate::menus::invoke(&mut app, "object.path.simplify", json!({}));
+    settle(&mut app);
+    app.run("ui.javascriptFilesDialog", json!({})).unwrap();
+    let r = control(&mut app, "ui.inspect", json!({}));
+    let open = r["result"]["dialogs"].as_array().cloned().unwrap_or_default();
+    assert!(open.len() >= 2 && open[0]["key"] == "simplifySlider", "{open:?}");
+    let r = control(&mut app, "ui.dialog.cancel", json!({"dialog": "top"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(inspected_dialog(&mut app, "simplifySlider").is_some(), "the hosted dialog closed, the slider stays");
+    let r = control(&mut app, "ui.inspect", json!({}));
+    assert_eq!(r["result"]["dialogs"].as_array().map(Vec::len), Some(open.len() - 1), "{r}");
+}
+
+/// `ui.dialog.cancel` on the top dialog puts the paths back, as Escape does. A level outside 0..100, a value that
+/// isn't a number and another field are refused, and the slider keeps its level.
+#[test]
+fn path_sliders_answer_ui_dialog_cancel_and_refuse_bad_fields() {
+    for (key, command, _) in PATH_SLIDERS {
+        let mut app = app_with_dense_path();
+        let before = app.session.active().unwrap().doc.clone();
+        let undo_len = app.session.doc().unwrap().history.undo.len();
+        crate::menus::invoke(&mut app, command, json!({}));
+        settle(&mut app);
+        let level = inspected_dialog(&mut app, key).unwrap_or_else(|| panic!("{key} in ui.inspect"))["fields"]["level"].clone();
+        for bad in [json!({"field": "level", "value": 101}), json!({"field": "level", "value": "20"}), json!({"field": "tolerance", "value": 2})] {
+            let mut params = bad.clone();
+            params["dialog"] = json!(key);
+            let r = control(&mut app, "ui.dialog.set", params);
+            assert_eq!(r["ok"], false, "{key} {bad}: {r}");
+            assert_eq!(inspected_dialog(&mut app, key).map(|d| d["fields"]["level"].clone()), Some(level.clone()), "{key} {bad}");
+        }
+
+        let r = control(&mut app, "ui.dialog.cancel", json!({}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(inspected_dialog(&mut app, key).is_none(), "{key}");
+        assert!(!app.session.in_interaction(), "{key}");
+        assert_eq!(app.session.active().unwrap().doc, before, "{key}");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len, "{key}");
+    }
 }

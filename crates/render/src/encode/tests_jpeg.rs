@@ -48,6 +48,44 @@ fn noise(w: u32, h: u32, channels: usize) -> Vec<u8> {
         .collect()
 }
 
+/// JFIF describes one- and three-component images, so its APP0 segment must not head a CMYK
+/// frame: the file would say two different things about its colours and a strict reader rejects
+/// it. A CMYK JPEG carries the Adobe APP14 marker instead, as Adobe's own do (#3084).
+#[test]
+fn a_cmyk_jpeg_is_not_labelled_jfif() {
+    let px = noise(16, 16, 4);
+    let o = JpegOptions { color_model: ColorModel::Cmyk, ..Default::default() };
+    let file = jpeg::encode(&px, 16, 16, 90, Some(300.0), &o).unwrap();
+    let markers: Vec<u8> = segments(&file).into_iter().map(|(m, _)| m).collect();
+    assert_eq!(frame(&file).1, 4, "four components");
+    assert!(!markers.contains(&0xE0), "no APP0/JFIF: {markers:02x?}");
+    assert!(markers.contains(&0xEE), "the Adobe APP14 marker names the colours: {markers:02x?}");
+    assert!(icc(&file).is_some(), "the CMYK profile is still embedded");
+    assert_eq!(&file[..2], &[0xFF, 0xD8], "the file still starts at SOI");
+    // The resolution JFIF carried moves to EXIF, where a reader looks when there is no JFIF.
+    let exif = segments(&file).into_iter().find(|(m, _)| *m == 0xE1).expect("APP1/EXIF").1;
+    assert!(exif.starts_with(b"Exif\0\0"), "{:02x?}", &exif[..8.min(exif.len())]);
+    // Big-endian TIFF with XResolution (282), YResolution (283) and ResolutionUnit (296).
+    assert_eq!(&exif[6..10], b"MM\0*");
+    // "Exif\0\0" then the TIFF header (8 bytes) and the entry count (2), so entries start at 16.
+    let tags: Vec<u16> = (0..3).map(|i| u16::from_be_bytes([exif[16 + i * 12], exif[17 + i * 12]])).collect();
+    assert_eq!(tags, [282, 283, 296], "{tags:?}");
+    // No resolution asked for: nothing stands in for the dropped segment.
+    let plain = jpeg::encode(&px, 16, 16, 90, None, &o).unwrap();
+    let markers: Vec<u8> = segments(&plain).into_iter().map(|(m, _)| m).collect();
+    assert!(!markers.contains(&0xE0) && !markers.contains(&0xE1), "{markers:02x?}");
+
+    // Three- and one-component files keep JFIF, which is what it is for, and their resolution.
+    for (model, channels) in [(ColorModel::Rgb, 3), (ColorModel::Gray, 1)] {
+        let px = noise(16, 16, channels);
+        let o = JpegOptions { color_model: model, ..Default::default() };
+        let file = jpeg::encode(&px, 16, 16, 90, Some(300.0), &o).unwrap();
+        let markers: Vec<u8> = segments(&file).into_iter().map(|(m, _)| m).collect();
+        assert!(markers.contains(&0xE0), "{model:?} keeps JFIF: {markers:02x?}");
+        assert_eq!(frame(&file).1, channels as u8);
+    }
+}
+
 #[test]
 fn size_falls_with_quality() {
     let px = noise(64, 48, 3);
@@ -70,7 +108,23 @@ fn methods_write_baseline_or_progressive_frames() {
     assert_eq!(frame(&p3).0, 0xC2, "SOF2");
     assert!(sos(&p3) > 1 && sos(&p5) > sos(&p3), "more scans: {} {}", sos(&p3), sos(&p5));
     for f in [&base, &p3, &p5] {
-        let back = image::load_from_memory(f).unwrap();
+        let back = craft_image_codecs::decode(f)
+            .map(|__cimg| {
+                let (__w, __h) = __cimg.dimensions();
+                match (__cimg.layout(), __cimg.sample_type()) {
+                    (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+                }
+            })
+            .unwrap();
         assert_eq!((back.width(), back.height()), (40, 30));
     }
 }
@@ -85,9 +139,18 @@ fn colour_models_write_their_components_and_profiles() {
         assert_eq!(frame(&file).1, comps, "{model:?}");
         let p = IccProfile::from_bytes(None, &icc(&file).expect("APP2 ICC")).unwrap();
         assert_eq!(p.kind, kind, "{model:?}");
-        let app0 = segments(&file).into_iter().find(|(m, _)| *m == 0xE0).unwrap().1;
-        assert_eq!(&app0[..5], b"JFIF\0");
-        assert_eq!(app0[7..12], [1, 0, 150, 0, 150], "dots per inch");
+        // JFIF describes one- and three-component images, so a CMYK file says its resolution in
+        // EXIF instead (see `a_cmyk_jpeg_is_not_labelled_jfif`).
+        if model == ColorModel::Cmyk {
+            let exif = segments(&file).into_iter().find(|(m, _)| *m == 0xE1).expect("APP1/EXIF").1;
+            assert!(exif.starts_with(b"Exif\0\0"));
+            // "Exif\0\0" (6) + TIFF header (8) + count (2) + three entries (36) + next IFD (4).
+            assert_eq!(&exif[56..64], &[0, 0, 0, 150, 0, 0, 0, 1], "150 dots per inch, as a rational");
+        } else {
+            let app0 = segments(&file).into_iter().find(|(m, _)| *m == 0xE0).unwrap().1;
+            assert_eq!(&app0[..5], b"JFIF\0");
+            assert_eq!(app0[7..12], [1, 0, 150, 0, 150], "dots per inch");
+        }
         let none = jpeg::encode(&noise(16, 8, model.channels()), 16, 8, 90, None, &JpegOptions { embed_icc: false, ..o }).unwrap();
         assert!(icc(&none).is_none());
     }
@@ -101,15 +164,18 @@ fn colour_models_write_their_components_and_profiles() {
 
 #[test]
 fn model_and_method_ids_round_trip() {
-    for m in ColorModel::ALL {
-        assert_eq!(ColorModel::from_id(m.id()), Some(m));
-        assert_eq!(ColorModel::from_id(m.label()), Some(m));
-    }
+    // Saved options name a model or a method by id or label, in any case.
+    assert_eq!(ColorModel::from_id("cmyk"), Some(ColorModel::Cmyk));
+    assert_eq!(ColorModel::from_id("RGB"), Some(ColorModel::Rgb));
+    assert_eq!(ColorModel::from_id("gray"), Some(ColorModel::Gray));
+    assert_eq!(ColorModel::from_id("Grayscale"), Some(ColorModel::Gray));
     assert_eq!(ColorModel::from_id("grey"), Some(ColorModel::Gray));
-    for m in Method::ALL {
-        assert_eq!(Method::from_id(m.id()), Some(m));
-    }
+    assert_eq!(ColorModel::from_id("lab"), None);
+    assert_eq!(Method::from_id("optimized"), Some(Method::Optimized));
+    assert_eq!(Method::from_id("baseline optimized"), Some(Method::Optimized));
+    assert_eq!(Method::from_id("Progressive"), Some(Method::Progressive));
     assert_eq!(Method::from_id("bogus"), None);
+    assert_eq!(Method::from_id(""), None);
 }
 
 /// A 20×10 pt document: a black-ink rectangle on the left half, an RGB red one on the right.
@@ -137,7 +203,24 @@ fn cmyk_exports_keep_the_inks_of_cmyk_colours() {
     assert!(red[1] > 200 && red[2] > 200 && red[0] < 40, "RGB red separates to magenta and yellow: {red:?}");
     let file = Renderer::new().export_region(&d, d.artboards[0].rect, RasterFormat::Jpeg, &o).unwrap();
     assert_eq!(frame(&file).1, 4, "4 components");
-    let back = image::load_from_memory(&file).unwrap().to_rgb8();
+    let back = craft_image_codecs::decode(&file)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgb8();
     assert!(back.get_pixel(3, 5).0.iter().all(|v| *v < 60), "black reads back dark: {:?}", back.get_pixel(3, 5));
     let r = back.get_pixel(15, 5).0;
     assert!(r[0] > 180 && r[1] < 90, "red reads back red: {r:?}");
@@ -149,7 +232,24 @@ fn gray_exports_keep_the_lightness() {
     let o = RasterExportOptions { jpeg: JpegOptions { color_model: ColorModel::Gray, ..Default::default() }, ..Default::default() };
     let file = Renderer::new().export_region(&d, d.artboards[0].rect, RasterFormat::Jpeg, &o).unwrap();
     assert_eq!(frame(&file).1, 1);
-    let back = image::load_from_memory(&file).unwrap().to_luma8();
+    let back = craft_image_codecs::decode(&file)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_luma8();
     let red = back.get_pixel(15, 5)[0];
     // sRGB red's relative luminance 0.2126, encoded: about 127.
     assert!((115..=140).contains(&red), "{red}");

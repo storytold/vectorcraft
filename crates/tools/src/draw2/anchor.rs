@@ -2,19 +2,28 @@
 //!
 //! Add: click a segment to insert an anchor without changing the shape (Alt = delete).
 //! Delete: click an anchor to remove it, re-fitting the neighbouring curve (Alt = add).
-//! Anchor Point: click a smooth anchor → corner; drag an anchor → pull out smooth handles; drag a
-//! handle → move it independently (Shift: at 45° steps round its anchor); drag a segment → reshape
-//! the curve, a selected blend's spine's too, straight or curved (#1111).
-//! Scissors: click a path to split it there.
+//! Anchor Point: click a smooth anchor → corner; drag an anchor → pull out smooth handles (Shift
+//! pressed once the drag is under way: at 45° steps round the anchor); click a
+//! handle end → retract that handle only (#2267); drag a handle → move it independently (Shift: at
+//! 45° steps round its anchor; Alt: link it with the opposite handle, the anchor made smooth, except
+//! when the Pen lends the tool); drag a segment → reshape the curve, a selected blend's spine's too,
+//! straight or curved (#1111; Shift: its handles at right angles to the line between its anchors,
+//! at one length). Shift held at the press on an anchor moves it instead, handles and all (Shift
+//! still held: at 45° steps from where it was). Space held during a convert- or handle-drag moves
+//! the anchor, handles and all, as while drawing with the Pen. Blend spine points and handles
+//! follow the same conversions (#2544).
+//! Scissors: hover and click snap as the Pen does; click a path to split it there (Alt = add,
+//! as the Add Anchor Point tool does).
 
 use serde_json::json;
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::Point;
+use vectorcraft_geom::{ParamCurve, Point};
 
-use super::{hit_anchor, hit_segment, insert_anchor, remove_anchor};
+use super::{FEEDBACK, hit_anchor, hit_segment, insert_anchor, remove_anchor};
 use crate::direct::hit_handle;
-use crate::guides::HandleSnap;
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext};
+use crate::guides::{DrawSnap, HandleSnap};
+use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use vectorcraft_geom::constrain_angle_from;
 
 #[derive(Clone, Copy, Debug)]
 enum State {
@@ -31,6 +40,39 @@ enum State {
         si: usize,
         ai: usize,
         out: bool,
+        start: Point,
+        began: bool,
+    },
+    /// Shift-dragging an anchor (`from`, where it was): it moves, handles and all.
+    Move {
+        id: NodeId,
+        si: usize,
+        ai: usize,
+        from: Point,
+        start: Point,
+        began: bool,
+    },
+    /// Shift-dragging a selected blend's spine point: it moves, handles and all.
+    SpineMove {
+        id: NodeId,
+        ai: usize,
+        from: Point,
+        start: Point,
+        began: bool,
+    },
+    /// Dragging a selected blend's spine point into a symmetric smooth point.
+    SpineConvert {
+        id: NodeId,
+        ai: usize,
+        start: Point,
+        began: bool,
+    },
+    /// Dragging or retracting one of a selected blend's spine handles.
+    SpineHandle {
+        id: NodeId,
+        ai: usize,
+        out: bool,
+        start: Point,
         began: bool,
     },
     /// Bending a segment: a path's, or (`spine`) a selected blend's spine's.
@@ -45,12 +87,79 @@ enum State {
     },
 }
 
+/// Gesture to resume after Space is released mid-drag (#3694).
+#[derive(Clone, Copy, Debug)]
+enum SpaceResume {
+    Convert { id: NodeId, si: usize, ai: usize },
+    Handle { id: NodeId, si: usize, ai: usize, out: bool },
+    SpineConvert { id: NodeId, ai: usize },
+    SpineHandle { id: NodeId, ai: usize, out: bool },
+}
+
+/// A cut chosen with the same anchor/segment priority for preview and press.
+enum ScissorsCut {
+    Anchor { id: NodeId, si: usize, ai: usize },
+    Segment { id: NodeId, si: usize, seg: usize, t: f64 },
+}
+
+impl ScissorsCut {
+    fn point(&self, cx: &ToolContext) -> Option<Point> {
+        let (id, si) = match *self {
+            Self::Anchor { id, si, .. } | Self::Segment { id, si, .. } => (id, si),
+        };
+        let sp = cx.doc.node(id)?.path_data()?.subpaths.get(si)?;
+        if sp.anchors.len() < 2 {
+            return None;
+        }
+        let ai = match *self {
+            Self::Anchor { ai, .. } => ai,
+            Self::Segment { seg, t, .. } => {
+                if seg >= sp.segment_count() || !(0.0..=1.0).contains(&t) {
+                    return None;
+                }
+                // path.split canonicalizes cuts near segment ends to the existing anchor.
+                if t <= 1e-6 {
+                    seg
+                } else if t >= 1.0 - 1e-6 {
+                    (seg + 1) % sp.anchors.len()
+                } else {
+                    return Some(sp.segment(seg).eval(t));
+                }
+            }
+        };
+        let anchor = sp.anchors.get(ai)?;
+        // An open path cannot be split at either of its existing end points.
+        (sp.closed || (ai > 0 && ai + 1 < sp.anchors.len())).then_some(anchor.p)
+    }
+}
+
+/// The cursor reuses the last hover's point, with DrawSnap checking its target inputs. The
+/// Scissors-only inputs also bind the resolved point to the current cut eligibility.
+struct ScissorsHover {
+    raw: Point,
+    shared: Point,
+    snapped: Point,
+    zoom: f64,
+    isolation: Option<NodeId>,
+    selection_tolerance: f64,
+}
+
 pub struct AnchorTool {
     id: &'static str,
     state: State,
     /// Smart guides of the handle being dragged, and what it snaps to.
     guides: Vec<Overlay>,
     snap: HandleSnap,
+    /// Scissors uses the drawing tools' targets; Anchor Point keeps its own handle snap above.
+    scissors_snap: DrawSnap,
+    scissors_hover: Option<ScissorsHover>,
+    /// Move offset while Shift-dragging an anchor or spine point (pointer, delta).
+    measure: Option<(Point, f64, f64)>,
+    /// While Space is held during a convert/handle drag, the shape gesture to return to.
+    space_resume: Option<SpaceResume>,
+    /// Lent by the Pen for its Alt gestures: Alt-dragging a handle moves it independently, as
+    /// without Alt, instead of linking it with the opposite handle.
+    lent: bool,
 }
 
 impl AnchorTool {
@@ -61,7 +170,304 @@ impl AnchorTool {
             "scissors" => "scissors",
             _ => "addAnchor",
         };
-        Self { id, state: State::Idle, guides: vec![], snap: HandleSnap::default() }
+        Self {
+            id,
+            state: State::Idle,
+            guides: vec![],
+            snap: HandleSnap::default(),
+            scissors_snap: DrawSnap::default(),
+            scissors_hover: None,
+            measure: None,
+            space_resume: None,
+            lent: false,
+        }
+    }
+
+    fn clear_scissors_snap(&mut self) {
+        self.scissors_snap.clear();
+        self.scissors_hover = None;
+    }
+
+    fn current_scissors_hover(&self, cx: &ToolContext) -> Option<&ScissorsHover> {
+        self.scissors_hover.as_ref().filter(|h| {
+            h.zoom == cx.zoom
+                && h.isolation == cx.isolation
+                && h.selection_tolerance == cx.selection_tolerance
+                && self.scissors_snap.is_current(cx, &[])
+        })
+    }
+
+    /// Keep a shared art snap unless it prevents a cut the raw pointer could make. Outside art
+    /// still supplies alignment and intersection guides; pixel and grid snapping keep precedence.
+    fn scissors_point(cx: &ToolContext, raw: Point, snapped: Point) -> (Point, bool) {
+        let eligible = |p| hit_anchor(cx, p, 0.0).is_some() || hit_segment(cx, p, cx.pick_tol()).is_some();
+        let fallback = (cx.smart_guides || cx.snap_to_point)
+            && !cx.snaps_to_pixel(PixelOp::Drawing)
+            && !cx.snap_to_grid
+            && snapped != raw
+            && !eligible(snapped)
+            && eligible(raw);
+        (if fallback { raw } else { snapped }, fallback)
+    }
+
+    fn resolve_scissors_snap(&mut self, cx: &ToolContext, raw: Point, shared: Point) -> Point {
+        let (snapped, fallback) = Self::scissors_point(cx, raw, shared);
+        if fallback {
+            self.scissors_snap.clear();
+        }
+        self.scissors_hover =
+            Some(ScissorsHover { raw, shared, snapped, zoom: cx.zoom, isolation: cx.isolation, selection_tolerance: cx.selection_tolerance });
+        snapped
+    }
+
+    /// Prefer a path actually at the snapped point before a nearby selected path. The small
+    /// tolerance covers curve-meeting roundoff. Pixel, grid and alignment points can lie off all
+    /// paths; there the ordinary full pick radius keeps the existing selected-path priority.
+    fn scissors_segment(cx: &ToolContext, p: Point) -> Option<(NodeId, usize, usize, f64)> {
+        let tol = cx.pick_tol();
+        if cx.smart_guides || cx.snap_to_point || cx.snaps_to_pixel(PixelOp::Drawing) || cx.snap_to_grid {
+            super::segment_in(cx, super::candidate_paths(cx), p, tol.min(1e-6)).or_else(|| hit_segment(cx, p, tol))
+        } else {
+            hit_segment(cx, p, tol)
+        }
+    }
+
+    fn scissors_press(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        let p = ev.pos;
+        if ev.mods.alt {
+            return Self::add(cx, p);
+        }
+        let snapped = self.scissors_snap.press(cx, p, &[], None);
+        let p = self.resolve_scissors_snap(cx, p, snapped);
+        match Self::scissors_cut(cx, p) {
+            Some(ScissorsCut::Anchor { id, si, ai }) => {
+                vec![Action::Exec("path.split".into(), json!({"id": id.0, "subpath": si, "anchor": ai}))]
+            }
+            Some(ScissorsCut::Segment { id, si, seg, t }) => {
+                vec![Action::Exec("path.split".into(), json!({"id": id.0, "subpath": si, "segment": seg, "t": t}))]
+            }
+            None => vec![],
+        }
+    }
+
+    fn scissors_cut(cx: &ToolContext, p: Point) -> Option<ScissorsCut> {
+        let point = cx.point_tol();
+        // A path snap must not be pulled to a nearby anchor by the larger pick radius.
+        // Shared anchor targets and the path's anchors use the same stored coordinates.
+        let snapping = cx.smart_guides || cx.snap_to_point || cx.snaps_to_pixel(PixelOp::Drawing) || cx.snap_to_grid;
+        let anchor_tol = if snapping { 0.0 } else { point };
+        if let Some((id, si, ai)) = hit_anchor(cx, p, anchor_tol) {
+            return Some(ScissorsCut::Anchor { id, si, ai });
+        }
+        Self::scissors_segment(cx, p).map(|(id, si, seg, t)| ScissorsCut::Segment { id, si, seg, t })
+    }
+
+    /// The Anchor Point tool as the Pen lends it with Alt held: an Alt-drag on a handle moves only
+    /// that handle.
+    pub(crate) fn lent_by_pen() -> Self {
+        Self { lent: true, ..Self::new("anchorPoint") }
+    }
+
+    /// The handle-drag params: Alt held on the chosen Anchor Point tool links the handle with the
+    /// opposite one, making the anchor smooth; otherwise the handle moves independently.
+    fn handle_mode(&self, mut params: serde_json::Value, alt: bool) -> serde_json::Value {
+        params[if alt && !self.lent { "link" } else { "independent" }] = json!(true);
+        params
+    }
+
+    fn anchor_pos(cx: &ToolContext, id: NodeId, si: usize, ai: usize) -> Option<Point> {
+        cx.doc.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai).map(|a| a.p))
+    }
+
+    /// Where anchor `ai` is in the document a preview edits: the document as the interaction
+    /// began, since each preview runs on that, otherwise the document `cx` shows.
+    fn began_anchor_pos(cx: &ToolContext, id: NodeId, si: usize, ai: usize) -> Option<Point> {
+        let d = cx.interaction_doc.unwrap_or(cx.doc);
+        d.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai).map(|a| a.p))
+    }
+
+    /// Where a blend's spine point `ai` is in the spine a spine edit changes: the spine pinned
+    /// from the document as the interaction began (otherwise the document `cx` shows), as
+    /// `object.blend.spine.*` pins it.
+    fn spine_pos(cx: &ToolContext, id: NodeId, ai: usize) -> Option<Point> {
+        let d = cx.interaction_doc.unwrap_or(cx.doc);
+        match d.node(id).map(|n| &n.kind) {
+            Some(vectorcraft_doc::NodeKind::Blend { children, spec }) => {
+                let (path, _) = vectorcraft_doc::live::pin_spine(children, spec)?;
+                path.subpaths.first()?.anchors.get(ai).map(|a| a.p)
+            }
+            _ => None,
+        }
+    }
+
+    /// Where handles pulled out of an anchor to `p` go: with Shift held, at 45° steps round the
+    /// anchor (`anchor` finds it) from General › Constrain Angle, as the Pen pulls handles out;
+    /// otherwise, or when the anchor is gone, `p`.
+    fn pulled_out(cx: &ToolContext, p: Point, shift: bool, anchor: impl FnOnce() -> Option<Point>) -> Point {
+        if !shift {
+            return p;
+        }
+        anchor().map_or(p, |a| a + constrain_angle_from(p - a, 45.0, cx.constrain_angle))
+    }
+
+    /// Nearest point of this eligible spine, in document coordinates.
+    fn spine_point(path: &vectorcraft_geom::PathData, p: Point, tol: f64) -> Option<usize> {
+        path.anchors()
+            .filter(|(si, _, a)| *si == 0 && a.p.distance(p) <= tol)
+            .min_by(|a, b| a.2.p.distance(p).total_cmp(&b.2.p.distance(p)))
+            .map(|(_, ai, _)| ai)
+    }
+
+    /// Nearest shown handle, only when closer than its own anchor (short handles).
+    fn spine_handle(cx: &ToolContext, path: &vectorcraft_geom::PathData, p: Point, tol: f64) -> Option<(usize, bool)> {
+        let anchors: Vec<_> = path.anchors().filter(|(si, _, _)| *si == 0).collect();
+        if !cx.handles_multiple && anchors.len() > 1 {
+            return None;
+        }
+        let mut best: Option<((usize, bool), f64)> = None;
+        for (_, ai, a) in anchors {
+            for (out, has, h) in [(true, a.has_out(), a.h_out), (false, a.has_in(), a.h_in)] {
+                let d = h.distance(p);
+                if has && d <= tol && d < a.p.distance(p) && best.is_none_or(|b| d < b.1) {
+                    best = Some(((ai, out), d));
+                }
+            }
+        }
+        best.map(|b| b.0)
+    }
+
+    /// Preserve Path hit semantics; compare Path and Blend owners by selection and stacking.
+    /// Hover and pointer-down share the same decision.
+    fn press_target(cx: &ToolContext, p: Point) -> State {
+        let (point, tol) = (cx.point_tol(), cx.pick_tol());
+        let mut target = if let Some((id, si, ai, out)) = hit_handle(cx, p, point) {
+            State::Handle { id, si, ai, out, start: p, began: false }
+        } else if let Some((id, si, ai)) = hit_anchor(cx, p, point) {
+            State::Convert { id, si, ai, start: p, began: false }
+        } else if let Some((id, si, seg, t)) = hit_segment(cx, p, tol) {
+            State::Reshape { id, si, seg, t, start: p, began: false, spine: false }
+        } else {
+            State::Idle
+        };
+        let rank = |state| match state {
+            State::Idle => None,
+            State::Move { id, .. } | State::SpineMove { id, .. } => Some((cx.selection.contains(id), cx.doc.index_path(id))),
+            State::Convert { id, .. }
+            | State::Handle { id, .. }
+            | State::SpineConvert { id, .. }
+            | State::SpineHandle { id, .. }
+            | State::Reshape { id, .. } => Some((cx.selection.contains(id), cx.doc.index_path(id))),
+        };
+        for (id, path) in crate::direct::selected_spines(cx) {
+            let candidate = if let Some((ai, out)) = Self::spine_handle(cx, &path, p, point) {
+                State::SpineHandle { id, ai, out, start: p, began: false }
+            } else if let Some(ai) = Self::spine_point(&path, p, point) {
+                State::SpineConvert { id, ai, start: p, began: false }
+            } else if let Some((_, seg, t, _, dist)) = path.nearest(p) {
+                if dist > tol {
+                    continue;
+                }
+                State::Reshape { id, si: 0, seg, t, start: p, began: false, spine: true }
+            } else {
+                continue;
+            };
+            if rank(candidate) > rank(target) {
+                target = candidate;
+            }
+        }
+        target
+    }
+
+    /// Unlike Direct Selection, Anchor Point has no remembered focus after a
+    /// tool switch. Show the handles on selected blends so they stay editable.
+    fn spine_overlays(cx: &ToolContext) -> Vec<Overlay> {
+        let mut out = vec![];
+        for (id, path) in crate::direct::selected_spines(cx) {
+            let anchors: Vec<_> = path.anchors().filter(|(si, _, _)| *si == 0).collect();
+            if !cx.handles_multiple && anchors.len() > 1 {
+                continue;
+            }
+            let color = cx.doc.layer_color(id);
+            for (_, _, a) in anchors {
+                for h in [a.h_in, a.h_out].into_iter().filter(|h| h.distance(a.p) > 1e-6) {
+                    out.push(Overlay::Line { a: a.p, b: h, color, dashed: false });
+                    out.push(Overlay::Handle { p: h, color });
+                }
+            }
+        }
+        out
+    }
+
+    /// The press on an anchor (or a selected blend's spine point) with Shift held moves it
+    /// instead of converting it. Any other press is kept.
+    fn moving(cx: &ToolContext, st: State) -> State {
+        match st {
+            State::Convert { id, si, ai, start, .. } => {
+                match cx.doc.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai).map(|a| a.p)) {
+                    Some(from) => State::Move { id, si, ai, from, start, began: false },
+                    None => st,
+                }
+            }
+            State::SpineConvert { id, ai, start, .. } => {
+                match crate::direct::spines(cx)
+                    .into_iter()
+                    .find(|(blend, _)| *blend == id)
+                    .and_then(|(_, path)| path.subpaths.first()?.anchors.get(ai).map(|a| a.p))
+                {
+                    Some(from) => State::SpineMove { id, ai, from, start, began: false },
+                    None => st,
+                }
+            }
+            _ => st,
+        }
+    }
+
+    fn space_move_from(cx: &ToolContext, st: State, p: Point, began: bool) -> (State, Option<SpaceResume>) {
+        match st {
+            State::Convert { id, si, ai, .. } => match Self::anchor_pos(cx, id, si, ai) {
+                Some(from) => (State::Move { id, si, ai, from, start: p, began }, Some(SpaceResume::Convert { id, si, ai })),
+                None => (st, None),
+            },
+            State::Handle { id, si, ai, out, .. } => match Self::anchor_pos(cx, id, si, ai) {
+                Some(from) => (State::Move { id, si, ai, from, start: p, began }, Some(SpaceResume::Handle { id, si, ai, out })),
+                None => (st, None),
+            },
+            State::SpineConvert { id, ai, .. } => {
+                match crate::direct::spines(cx)
+                    .into_iter()
+                    .find(|(blend, _)| *blend == id)
+                    .and_then(|(_, path)| path.subpaths.first()?.anchors.get(ai).map(|a| a.p))
+                {
+                    Some(from) => (State::SpineMove { id, ai, from, start: p, began }, Some(SpaceResume::SpineConvert { id, ai })),
+                    None => (st, None),
+                }
+            }
+            State::SpineHandle { id, ai, out, .. } => {
+                match crate::direct::spines(cx)
+                    .into_iter()
+                    .find(|(blend, _)| *blend == id)
+                    .and_then(|(_, path)| path.subpaths.first()?.anchors.get(ai).map(|a| a.p))
+                {
+                    Some(from) => (State::SpineMove { id, ai, from, start: p, began }, Some(SpaceResume::SpineHandle { id, ai, out })),
+                    None => (st, None),
+                }
+            }
+            other => (other, None),
+        }
+    }
+
+    fn resume_shape(p: Point, resume: SpaceResume, began: bool) -> State {
+        match resume {
+            SpaceResume::Convert { id, si, ai } => State::Convert { id, si, ai, start: p, began },
+            SpaceResume::Handle { id, si, ai, out } => State::Handle { id, si, ai, out, start: p, began },
+            SpaceResume::SpineConvert { id, ai } => State::SpineConvert { id, ai, start: p, began },
+            SpaceResume::SpineHandle { id, ai, out } => State::SpineHandle { id, ai, out, start: p, began },
+        }
+    }
+
+    /// How far a Shift-dragged anchor has gone: Shift still held keeps it at 45° steps.
+    fn move_delta(cx: &ToolContext, start: Point, p: Point, shift: bool) -> vectorcraft_geom::Vec2 {
+        if shift { constrain_angle_from(p - start, 45.0, cx.constrain_angle) } else { p - start }
     }
 
     fn add(cx: &ToolContext, p: Point) -> Vec<Action> {
@@ -80,10 +486,38 @@ impl Tool for AnchorTool {
     fn busy(&self) -> bool {
         !matches!(self.state, State::Idle)
     }
+    /// Escape during an Anchor Point drag (an anchor pulled into a smooth point or moved, a
+    /// handle, a segment, a blend spine's point, handle or segment) cancels it: what it moved goes
+    /// back and the release does nothing. Escape after a press that has not moved yet drops the
+    /// press, so its release converts nothing.
+    fn key(&mut self, _cx: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {
+        if self.id == "scissors" && (key == ToolKey::Escape || mods.alt) {
+            self.clear_scissors_snap();
+        }
+        if key != ToolKey::Escape || matches!(self.state, State::Idle) {
+            return vec![];
+        }
+        let began = matches!(
+            self.state,
+            State::Convert { began: true, .. }
+                | State::Move { began: true, .. }
+                | State::SpineMove { began: true, .. }
+                | State::Handle { began: true, .. }
+                | State::SpineConvert { began: true, .. }
+                | State::SpineHandle { began: true, .. }
+                | State::Reshape { began: true, .. }
+        );
+        self.state = State::Idle;
+        self.guides.clear();
+        self.measure = None;
+        self.space_resume = None;
+        if began { vec![Action::Cancel] } else { vec![] }
+    }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
-        // Anchors and handle ends are picked from a little further than segments.
-        let (tol, point) = (cx.pick_tol(), cx.point_tol());
+        if self.id == "scissors" && ev.mods.alt {
+            self.clear_scissors_snap();
+        }
         match (self.id, ev.kind) {
             ("addAnchor", PointerKind::Down) => {
                 if ev.mods.alt {
@@ -99,25 +533,26 @@ impl Tool for AnchorTool {
                     Self::delete(cx, p)
                 }
             }
-            ("scissors", PointerKind::Down) => {
-                if let Some((id, si, ai)) = hit_anchor(cx, p, point) {
-                    return vec![Action::Exec("path.split".into(), json!({"id": id.0, "subpath": si, "anchor": ai}))];
+            ("scissors", PointerKind::Move) => {
+                if !ev.mods.alt {
+                    let snapped = self.scissors_snap.hover(cx, p, &[], None);
+                    self.resolve_scissors_snap(cx, p, snapped);
                 }
-                match hit_segment(cx, p, tol) {
-                    Some((id, si, seg, t)) => vec![Action::Exec("path.split".into(), json!({"id": id.0, "subpath": si, "segment": seg, "t": t}))],
-                    None => vec![],
-                }
+                vec![]
             }
+            ("scissors", PointerKind::Up) => {
+                self.clear_scissors_snap();
+                vec![]
+            }
+            ("scissors", PointerKind::Down) => self.scissors_press(cx, ev),
             ("anchorPoint", PointerKind::Down) => {
-                if let Some((id, si, ai, out)) = hit_handle(cx, p, point) {
-                    self.state = State::Handle { id, si, ai, out, began: false };
+                self.space_resume = None;
+                self.state = Self::press_target(cx, p);
+                if ev.mods.shift {
+                    self.state = Self::moving(cx, self.state);
+                }
+                if matches!(self.state, State::Handle { .. }) {
                     self.snap = HandleSnap::default();
-                } else if let Some((id, si, ai)) = hit_anchor(cx, p, point) {
-                    self.state = State::Convert { id, si, ai, start: p, began: false };
-                } else if let Some((id, si, seg, t)) = hit_segment(cx, p, tol) {
-                    self.state = State::Reshape { id, si, seg, t, start: p, began: false, spine: false };
-                } else if let Some((id, seg, t, _)) = crate::direct::hit_spine_segment(cx, p, tol) {
-                    self.state = State::Reshape { id, si: 0, seg, t, start: p, began: false, spine: true };
                 }
                 vec![]
             }
@@ -125,39 +560,130 @@ impl Tool for AnchorTool {
                 let mut out = vec![];
                 let (began, far) = match self.state {
                     State::Idle => return out,
-                    State::Convert { began, start, .. } | State::Reshape { began, start, .. } => (began, p.distance(start) >= cx.tol(2.0)),
-                    State::Handle { began, .. } => (began, true),
+                    State::Convert { began, start, .. }
+                    | State::Move { began, start, .. }
+                    | State::SpineMove { began, start, .. }
+                    | State::Handle { began, start, .. }
+                    | State::SpineConvert { began, start, .. }
+                    | State::SpineHandle { began, start, .. }
+                    | State::Reshape { began, start, .. } => (began, p.distance(start) >= cx.tol(2.0)),
                 };
                 if !began {
                     if !far {
                         return out;
                     }
-                    out.push(Action::Begin(if matches!(self.state, State::Convert { .. }) { "Convert Anchor Point" } else { "Reshape" }.into()));
-                    if let State::Convert { began, .. } | State::Handle { began, .. } | State::Reshape { began, .. } = &mut self.state {
+                    out.push(Action::Begin(
+                        match self.state {
+                            State::Convert { .. } | State::SpineConvert { .. } => "Convert Anchor Point",
+                            State::Move { .. } | State::SpineMove { .. } => "Move",
+                            _ => "Reshape",
+                        }
+                        .into(),
+                    ));
+                    if let State::Convert { began, .. }
+                    | State::Move { began, .. }
+                    | State::SpineMove { began, .. }
+                    | State::Handle { began, .. }
+                    | State::SpineConvert { began, .. }
+                    | State::SpineHandle { began, .. }
+                    | State::Reshape { began, .. } = &mut self.state
+                    {
                         *began = true;
                     }
                 }
+                if ev.mods.space {
+                    if self.space_resume.is_none()
+                        && matches!(self.state, State::Convert { .. } | State::Handle { .. } | State::SpineConvert { .. } | State::SpineHandle { .. })
+                    {
+                        let was_began = match self.state {
+                            State::Convert { began, .. }
+                            | State::Handle { began, .. }
+                            | State::SpineConvert { began, .. }
+                            | State::SpineHandle { began, .. } => began,
+                            _ => false,
+                        };
+                        let (st, resume) = Self::space_move_from(cx, self.state, p, was_began);
+                        if let Some(r) = resume {
+                            self.state = st;
+                            self.space_resume = Some(r);
+                        }
+                    }
+                } else if let Some(resume) = self.space_resume.take() {
+                    let was_began = matches!(self.state, State::Move { began: true, .. } | State::SpineMove { began: true, .. });
+                    self.state = Self::resume_shape(p, resume, was_began);
+                }
                 let preview = match self.state {
                     State::Idle => return out,
-                    State::Convert { id, si, ai, .. } => Action::Preview(
-                        "path.convertAnchor".into(),
-                        json!({"id": id.0, "subpath": si, "anchor": ai, "to": "smooth", "x": p.x, "y": p.y}),
-                    ),
+                    State::Convert { id, si, ai, .. } => {
+                        // Shift pressed once the drag is under way keeps the pulled-out handles at
+                        // 45° steps; Shift at the press moved the anchor instead (`moving`).
+                        let q = Self::pulled_out(cx, p, ev.mods.shift, || Self::began_anchor_pos(cx, id, si, ai));
+                        Action::Preview(
+                            "path.convertAnchor".into(),
+                            json!({"id": id.0, "subpath": si, "anchor": ai, "to": "smooth", "x": q.x, "y": q.y}),
+                        )
+                    }
+                    State::Move { id, si, ai, from, start, .. } => {
+                        let d = Self::move_delta(cx, start, p, ev.mods.shift);
+                        self.measure = Some((p, d.x, d.y));
+                        let q = from + d;
+                        Action::Preview("path.moveAnchor".into(), json!({"id": id.0, "subpath": si, "anchor": ai, "x": q.x, "y": q.y}))
+                    }
+                    State::SpineMove { id, ai, from, start, .. } => {
+                        let d = Self::move_delta(cx, start, p, ev.mods.shift);
+                        self.measure = Some((p, d.x, d.y));
+                        let q = from + d;
+                        Action::Preview("object.blend.spine.moveAnchor".into(), json!({"id": id.0, "anchor": ai, "x": q.x, "y": q.y}))
+                    }
+                    State::SpineConvert { id, ai, .. } => {
+                        let q = Self::pulled_out(cx, p, ev.mods.shift, || Self::spine_pos(cx, id, ai));
+                        Action::Preview(
+                            "object.blend.spine.convertAnchor".into(),
+                            json!({"id": id.0, "anchor": ai, "to": "smooth", "x": q.x, "y": q.y}),
+                        )
+                    }
+                    State::SpineHandle { id, ai, out, .. } => {
+                        // Shift keeps the handle at 45-degree steps round its anchor, as for
+                        // ordinary Anchor Point handles. The spine anchor is a blend point, not
+                        // a path node, so constrain it directly instead of HandleSnap::snap.
+                        let q = if ev.mods.shift {
+                            match crate::direct::spines(cx)
+                                .into_iter()
+                                .find(|(blend, _)| *blend == id)
+                                .and_then(|(_, path)| path.subpaths.first()?.anchors.get(ai).copied())
+                            {
+                                Some(a) => a.p + constrain_angle_from(p - a.p, 45.0, cx.constrain_angle),
+                                None => p,
+                            }
+                        } else {
+                            p
+                        };
+                        Action::Preview(
+                            "object.blend.spine.moveAnchor".into(),
+                            self.handle_mode(
+                                json!({"id": id.0, "anchor": ai, "handle": if out { "out" } else { "in" }, "x": q.x, "y": q.y}),
+                                ev.mods.alt,
+                            ),
+                        )
+                    }
                     State::Handle { id, si, ai, out, .. } => {
                         let (q, guides) = self.snap.snap(cx, (id, si, ai), p, ev.mods.shift);
                         self.guides = guides;
                         Action::Preview(
                             "path.setHandle".into(),
-                            json!({"id": id.0, "subpath": si, "anchor": ai, "which": if out { "out" } else { "in" }, "x": q.x, "y": q.y, "independent": true}),
+                            self.handle_mode(
+                                json!({"id": id.0, "subpath": si, "anchor": ai, "which": if out { "out" } else { "in" }, "x": q.x, "y": q.y}),
+                                ev.mods.alt,
+                            ),
                         )
                     }
                     State::Reshape { id, seg, t, start, spine: true, .. } => Action::Preview(
                         "object.blend.spine.reshapeSegment".into(),
-                        json!({"id": id.0, "segment": seg, "t": t, "dx": p.x - start.x, "dy": p.y - start.y}),
+                        json!({"id": id.0, "segment": seg, "t": t, "dx": p.x - start.x, "dy": p.y - start.y, "perpendicular": ev.mods.shift}),
                     ),
                     State::Reshape { id, si, seg, t, start, .. } => Action::Preview(
                         "path.reshapeSegment".into(),
-                        json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "dx": p.x - start.x, "dy": p.y - start.y}),
+                        json!({"id": id.0, "subpath": si, "segment": seg, "t": t, "dx": p.x - start.x, "dy": p.y - start.y, "perpendicular": ev.mods.shift}),
                     ),
                 };
                 out.push(preview);
@@ -165,9 +691,17 @@ impl Tool for AnchorTool {
             }
             ("anchorPoint", PointerKind::Up) => {
                 self.guides.clear();
+                self.measure = None;
+                self.space_resume = None;
                 let st = std::mem::replace(&mut self.state, State::Idle);
                 match st {
-                    State::Convert { began: true, .. } | State::Handle { began: true, .. } | State::Reshape { began: true, .. } => {
+                    State::Convert { began: true, .. }
+                    | State::Move { began: true, .. }
+                    | State::SpineMove { began: true, .. }
+                    | State::Handle { began: true, .. }
+                    | State::SpineConvert { began: true, .. }
+                    | State::SpineHandle { began: true, .. }
+                    | State::Reshape { began: true, .. } => {
                         vec![Action::Commit]
                     }
                     State::Convert { id, si, ai, began: false, .. } => {
@@ -183,21 +717,90 @@ impl Tool for AnchorTool {
                             vec![]
                         }
                     }
+                    State::SpineConvert { id, ai, began: false, .. } => {
+                        let has_handles = crate::direct::spines(cx)
+                            .into_iter()
+                            .find(|(blend, _)| *blend == id)
+                            .and_then(|(_, path)| path.subpaths.first()?.anchors.get(ai).copied())
+                            .is_some_and(|a| a.has_in() || a.has_out());
+                        if has_handles {
+                            vec![Action::Exec("object.blend.spine.convertAnchor".into(), json!({"id": id.0, "anchor": ai, "to": "corner"}))]
+                        } else {
+                            vec![]
+                        }
+                    }
+                    State::SpineHandle { id, ai, out, began: false, .. } => {
+                        let Some(a) = crate::direct::spines(cx)
+                            .into_iter()
+                            .find(|(blend, _)| *blend == id)
+                            .and_then(|(_, path)| path.subpaths.first()?.anchors.get(ai).copied())
+                        else {
+                            return vec![];
+                        };
+                        vec![Action::Exec(
+                            "object.blend.spine.moveAnchor".into(),
+                            json!({"id": id.0, "anchor": ai, "handle": if out { "out" } else { "in" }, "x": a.p.x, "y": a.p.y, "independent": true}),
+                        )]
+                    }
+                    State::Handle { id, si, ai, out, began: false, .. } => {
+                        let Some(a) = cx.doc.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(si)?.anchors.get(ai)) else {
+                            return vec![];
+                        };
+                        vec![Action::Exec(
+                            "path.setHandle".into(),
+                            json!({"id": id.0, "subpath": si, "anchor": ai, "which": if out { "out" } else { "in" }, "x": a.p.x, "y": a.p.y, "independent": true}),
+                        )]
+                    }
                     _ => vec![],
                 }
             }
             _ => vec![],
         }
     }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.clear_scissors_snap();
+    }
+    fn wants_rehover(&self) -> bool {
+        self.id == "scissors" && self.scissors_hover.is_some()
+    }
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
+        self.clear_scissors_snap();
+        self.measure = None;
         let st = std::mem::replace(&mut self.state, State::Idle);
         match st {
-            State::Convert { began: true, .. } | State::Handle { began: true, .. } | State::Reshape { began: true, .. } => vec![Action::Commit],
+            State::Convert { began: true, .. }
+            | State::Move { began: true, .. }
+            | State::SpineMove { began: true, .. }
+            | State::Handle { began: true, .. }
+            | State::SpineConvert { began: true, .. }
+            | State::SpineHandle { began: true, .. }
+            | State::Reshape { began: true, .. } => vec![Action::Commit],
             _ => vec![],
         }
     }
-    fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
-        if matches!(self.state, State::Handle { .. }) { self.guides.clone() } else { vec![] }
+    fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
+        let mut out = if self.id == "anchorPoint" { Self::spine_overlays(cx) } else { vec![] };
+        if matches!(self.state, State::Handle { .. }) {
+            out.extend(self.guides.iter().cloned());
+        }
+        if self.id == "scissors"
+            && let Some(h) = self.current_scissors_hover(cx)
+        {
+            // Selection priority can change without changing DrawSnap's geometry key.
+            let (p, _) = Self::scissors_point(cx, h.raw, h.shared);
+            if p == h.snapped {
+                out.extend_from_slice(self.scissors_snap.guides());
+            }
+            if let Some(p) = Self::scissors_cut(cx, p).and_then(|cut| cut.point(cx)) {
+                out.push(Overlay::Anchor { p, color: FEEDBACK, filled: false, size: 7.0 });
+            }
+        }
+        if cx.measurement_labels
+            && let Some((p, dx, dy)) = self.measure
+        {
+            out.push(Overlay::Measure { p, text: cx.offset_label(dx, dy) });
+        }
+        out
     }
     fn cursor(&self, cx: &ToolContext, p: Point, m: Mods) -> Cursor {
         match self.id {
@@ -205,104 +808,29 @@ impl Tool for AnchorTool {
             "addAnchor" => Cursor::PenDelete,
             "deleteAnchor" if !m.alt => Cursor::PenDelete,
             "deleteAnchor" => Cursor::PenAdd,
+            "scissors" if m.alt => Cursor::PenAdd,
             "scissors" => {
-                if hit_segment(cx, p, cx.pick_tol()).is_some() {
-                    Cursor::Crosshair
-                } else {
-                    Cursor::NotAllowed
-                }
+                let p = self.current_scissors_hover(cx).filter(|h| h.raw == p).map_or(p, |h| h.snapped);
+                if hit_segment(cx, p, cx.pick_tol()).is_some() { Cursor::Scissors } else { Cursor::ScissorsNotAllowed }
             }
-            _ => Cursor::Pen,
+            _ => match self.state {
+                State::Reshape { .. } => Cursor::ReshapeSegment,
+                // A Shift-drag moving an anchor shows the filled arrow, as Direct Selection's does.
+                State::Move { began: true, .. } | State::SpineMove { began: true, .. } => Cursor::Arrow,
+                State::Move { .. } | State::SpineMove { .. } => Cursor::AnchorPoint,
+                State::Idle => press_cursor(cx, p),
+                State::Convert { .. } | State::Handle { .. } | State::SpineConvert { .. } | State::SpineHandle { .. } => Cursor::AnchorPoint,
+            },
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::testutil::*;
-    use vectorcraft_doc::Selection;
-
-    #[test]
-    fn add_and_delete_anchor_clicks() {
-        let (d, id) = doc_with_rect();
-        let s = Selection::default();
-        let p = paint();
-        let cx = cx(&d, &s, &p);
-        let mut t = AnchorTool::new("addAnchor");
-        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 150.0, 101.0));
-        assert!(matches!(&a[0], Action::Exec(c, v) if c == "path.insertAnchor" && v["id"] == id.0 && v["segment"] == 0));
-        assert!((t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 20.0, 20.0))).is_empty());
-        let mut t = AnchorTool::new("deleteAnchor");
-        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 200.0, 101.0));
-        assert_eq!(a, vec![Action::Exec("path.removeAnchor".into(), json!({"id": id.0, "subpath": 0, "anchor": 1}))]);
-    }
-
-    #[test]
-    fn scissors_splits_at_segment() {
-        let (d, id) = doc_with_rect();
-        let s = Selection::default();
-        let p = paint();
-        let cx = cx(&d, &s, &p);
-        let mut t = AnchorTool::new("scissors");
-        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 200.0, 150.0));
-        assert!(
-            matches!(&a[0], Action::Exec(c, v) if c == "path.split" && v["id"] == id.0 && v["segment"] == 1 && (v["t"].as_f64().unwrap() - 0.5).abs() < 1e-6)
-        );
-    }
-
-    #[test]
-    fn anchor_point_drag_pulls_handles_click_converts() {
-        let (d, id) = doc_with_rect();
-        let s = Selection::default();
-        let p = paint();
-        let cx = cx(&d, &s, &p);
-        let mut t = AnchorTool::new("anchorPoint");
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
-        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 120.0, 90.0));
-        assert_eq!(a[0], Action::Begin("Convert Anchor Point".into()));
-        assert!(matches!(&a[1], Action::Preview(c, v) if c == "path.convertAnchor" && v["to"] == "smooth" && v["id"] == id.0));
-        assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 120.0, 90.0)), vec![Action::Commit]);
-        // Clicking a corner without handles does nothing.
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
-        assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 100.0, 100.0)).is_empty());
-        // Dragging a segment reshapes it.
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 150.0, 200.0));
-        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 150.0, 230.0));
-        assert!(matches!(&a[1], Action::Preview(c, v) if c == "path.reshapeSegment" && v["dy"] == 30.0));
-    }
-
-    /// #494: the Anchor Point tool picks within Selection & Anchor Display → Tolerance, and drags
-    /// only the handles shown.
-    #[test]
-    fn anchor_point_picks_within_the_tolerance_and_drags_shown_handles() {
-        let (mut d, _) = doc_with_rect();
-        let l = d.layers[0].id;
-        let id = d.alloc_id();
-        let mut sp = vectorcraft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), Point::new(200.0, 300.0), Point::new(300.0, 300.0)], false);
-        sp.anchors[1] = vectorcraft_geom::Anchor::smooth(Point::new(200.0, 300.0), Point::new(240.0, 300.0));
-        let path = vectorcraft_geom::PathData::single(sp);
-        d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
-        let mut s = Selection::default();
-        s.set([id]);
-        let p = paint();
-        let press = |c: &ToolContext, x: f64, y: f64| {
-            let mut t = AnchorTool::new("anchorPoint");
-            t.pointer(c, &PointerEvent::new(PointerKind::Down, x, y));
-            t.pointer(c, &PointerEvent::new(PointerKind::Drag, x + 10.0, y + 30.0))
-        };
-        let dragged = |a: Vec<Action>| match a.as_slice() {
-            [Action::Begin(_), Action::Preview(c, _)] => c.clone(),
-            _ => String::new(),
-        };
-        // The segment 6 px off: picked with an 8 px tolerance, not with the default 3 px.
-        assert_eq!(dragged(press(&cx(&d, &s, &p), 150.0, 306.0)), "");
-        let wide = ToolContext { selection_tolerance: 8.0, ..cx(&d, &s, &p) };
-        assert_eq!(dragged(press(&wide, 150.0, 306.0)), "path.reshapeSegment");
-        // The middle anchor's handle drags; with Show handles when multiple anchors are selected
-        // off it's hidden (three anchors selected) and the press finds the segment under it.
-        assert_eq!(dragged(press(&cx(&d, &s, &p), 240.0, 301.0)), "path.setHandle");
-        let single = ToolContext { handles_multiple: false, ..cx(&d, &s, &p) };
-        assert_eq!(dragged(press(&single, 240.0, 301.0)), "path.reshapeSegment");
-    }
+/// The Anchor Point tool's cursor for a press at `p`: the Reshape Segment cursor where it takes a
+/// segment (a path's or a selected blend's spine's), else its caret. Handles and anchors win
+/// over the segments through them, as the press has it.
+pub(crate) fn press_cursor(cx: &ToolContext, p: Point) -> Cursor {
+    if matches!(AnchorTool::press_target(cx, p), State::Reshape { .. }) { Cursor::ReshapeSegment } else { Cursor::AnchorPoint }
 }
+
+#[cfg(test)]
+mod tests;
