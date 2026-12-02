@@ -4498,11 +4498,14 @@ fn stale_current_layer_id_never_targets_a_reused_id() {
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     let c = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     assert_eq!(c, layer, "precondition: id reused");
+    // Undo gives back the layer that was current before New Layer; a remembered id left over
+    // from elsewhere still names the compound path now.
+    s.doc_mut().unwrap().active_layer = Some(c);
     let d = rect(&mut s, 50.0, 50.0, 10.0, 10.0);
     s.execute("select.set", &json!({"ids": [d.0]})).unwrap();
     s.execute("object.arrange.sendToCurrentLayer", &json!({})).unwrap();
     let doc = &s.doc().unwrap().doc;
-    assert!(doc.node(c).unwrap().children().unwrap().iter().all(|n| n.path_data().is_some()));
+    assert_eq!(doc.node(c).unwrap().children().unwrap().len(), 2, "the compound path holds only the two rectangles it was made from");
     assert!(doc.parent_of(d).is_some_and(|p| doc.node(p).unwrap().is_layer()));
     // layer.delete without an id must not delete the compound path.
     s.execute("layer.delete", &json!({})).ok();

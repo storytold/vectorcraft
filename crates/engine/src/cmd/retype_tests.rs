@@ -1099,7 +1099,9 @@ fn lines_that_do_not_stack_as_a_paragraph_stay_apart() {
     s.execute("select.set", &json!({"ids": [a]})).unwrap();
     let r = s.execute("type.retype", &json!({})).unwrap();
     assert_eq!(r["texts"], json!(["Top", "Far", "Askew"]), "{r}");
-    assert!(r["fonts"].as_array().unwrap().iter().all(|f| f["area"] == json!(false)), "{r}");
+    let fonts = r["fonts"].as_array().unwrap();
+    assert!(!fonts.is_empty(), "{r}");
+    assert!(fonts.iter().all(|f| f["area"] == json!(false)), "{r}");
 }
 
 #[test]

@@ -318,13 +318,24 @@ fn the_search_answers_at_its_deadline_while_a_walker_is_blocked() {
     let root = tree("blocked", &["f.ttf"]);
     let (tx, rx) = mpsc::channel();
     let started = Instant::now();
-    let s = begin(root.clone(), rules(&root), Limits { seconds: 0.2, ..Limits::default() }, 1, 1, Arc::new(Blocked(Mutex::new(rx))));
-    std::thread::sleep(Duration::from_millis(300));
+    let s = begin(root.clone(), rules(&root), Limits::default(), 1, 1, Arc::new(Blocked(Mutex::new(rx))));
+    // The walker is blocked reading the file.
+    let until = Instant::now() + WAIT;
+    while s.progress().read == 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!((s.progress().state(), s.progress().read), ("searching", 1));
+    s.expire();
     let p = s.progress();
     // The search ended when it answered, and it ran no longer than the test has waited.
     let waited = started.elapsed().as_secs_f64();
     assert_eq!((p.state(), p.stopped()), ("stopped", Some("time")), "{p:?}");
-    assert!(p.seconds >= 0.2 && p.seconds <= waited, "{p:?}, {waited} s");
+    assert!(p.seconds <= waited, "{p:?}, {waited} s");
+    assert_eq!(s.progress().seconds, p.seconds, "the time it ended at stays");
+    // A limit of no seconds has run out as the search starts; a long one hasn't.
+    let (_tx0, rx0) = mpsc::channel();
+    let none = begin(root.clone(), rules(&root), Limits { seconds: 0.0, ..Limits::default() }, 1, 1, Arc::new(Blocked(Mutex::new(rx0))));
+    assert_eq!(none.progress().stopped(), Some("time"));
     let (tx2, rx2) = mpsc::channel();
     let s2 = begin(root.clone(), rules(&root), Limits::default(), 1, 1, Arc::new(Blocked(Mutex::new(rx2))));
     let until = Instant::now() + WAIT;
