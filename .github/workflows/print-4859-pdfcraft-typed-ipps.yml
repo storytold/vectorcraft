@@ -1,0 +1,65 @@
+name: PdfCraft typed IPPS acceptance
+on:
+  push:
+    branches: [verify/vectorcraft-pdfcraft-typed-ipps]
+permissions:
+  contents: read
+concurrency:
+  group: verify-vectorcraft-pdfcraft-typed-ipps
+  cancel-in-progress: true
+jobs:
+  pdfcraft-dialog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: storytold/pdfcraft
+          ref: 186467f55ab5f070a86ac3fdaa51c3ec4ce4d560
+          path: pdf-app
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: storytold/craft-libs
+          ref: 551cbcbf7ae1270a451b3ccfbbee9de5ebe48a22
+          path: shared-candidate
+          persist-credentials: false
+      - uses: storytold/craft-common-actions/actions/install-apt-packages@main
+        with:
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev
+            libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers libgl1-mesa-dev libasound2-dev
+            libudev-dev openssl
+      - name: Build PdfCraft's print dialog with the exact contributor candidates
+        working-directory: pdf-app
+        run: |
+          set -euo pipefail
+          rustup default stable
+          sed -i 's|refs/pull/112/head|50f04190d35d69bbc7b7bbd5513a3baea0fae64a|g; s|refs/pull/116/head|71b0b7e8ceff061baf8d4b0764193d4c1b730721|g' Cargo.toml
+          cat ../.github/qa/pdfcraft-typed-ipps.rs >> crates/ui-egui/src/network_glue/tests.rs
+          build_log="$RUNNER_TEMP/pdf-app-build.json"
+          if ! cargo test -p pdfcraft-ui-egui --lib --no-run --message-format=json >"$build_log"; then
+            jq -r 'select(.reason == "compiler-message") | .message.rendered // empty' "$build_log"
+            exit 1
+          fi
+          jq -er 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "pdfcraft_ui_egui" and .executable != null) | .executable' "$build_log" >"$RUNNER_TEMP/pdf-app-test"
+          test "$(wc -l <"$RUNNER_TEMP/pdf-app-test")" -eq 1
+      - name: Verify the selected queue and capture the consented synthetic PDF
+        run: |
+          set -euo pipefail
+          python3 .github/qa/pdfcraft-typed-ipps.py shared-candidate/.github/qa/typed-ipps.py \
+            "$(cat "$RUNNER_TEMP/pdf-app-test")" "$RUNNER_TEMP/capture"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pdfcraft-typed-ipps-captured-print
+          path: ${{ runner.temp }}/capture/
+          if-no-files-found: error
+          retention-days: 5
