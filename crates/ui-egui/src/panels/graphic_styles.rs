@@ -1004,6 +1004,9 @@ impl LibraryKind for GraphicStyleLibraries {
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.style_libraries.path(id).map(str::to_string)
     }
+    fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
+        Arc::ptr_eq(a, b)
+    }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibStyle>> {
         lib.iter().map(|s| Row { name: &s.style().name, item: Some(s) }).collect()
     }
@@ -1753,7 +1756,8 @@ mod tests {
         let app = panel.app();
         let names: Vec<Vec<String>> =
             app.session.documents().iter().map(|st| st.doc.graphic_styles.iter().map(|g| g.name.clone()).collect()).collect();
-        assert!(names.iter().all(|n| n.iter().any(|g| g == "Mine")), "no style is renamed: {names:?}");
+        let kept = names.iter().filter(|n| n.iter().any(|g| g == "Mine")).count();
+        assert_eq!(kept, 2, "both documents keep their style named Mine: {names:?}");
     }
 
     /// The New and Delete buttons name what an Alt-click does, and an Alt-click does it: New asks for a name, Delete

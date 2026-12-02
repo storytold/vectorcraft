@@ -758,11 +758,12 @@ mod tests {
         };
         // One pin, held at 0.4 rad: the whole shape turns rigidly around it.
         let d = deform(&m, &[Pin { angle: Some(0.4), ..Pin::new(c, c) }]);
+        assert!(!m.verts.is_empty() && d.len() == m.verts.len(), "{} of {}", d.len(), m.verts.len());
         let err = m.verts.iter().zip(&d).map(|(a, b)| rot(*a).distance(*b)).fold(0.0, f64::max);
         assert!(err < 0.05, "{err}");
         // A free pin alone leaves the shape where it is.
         let d = deform(&m, &[Pin::new(c, c)]);
-        assert!(m.verts.iter().zip(&d).all(|(a, b)| a.distance(*b) < 1e-3));
+        assert!(d.len() == m.verts.len() && m.verts.iter().zip(&d).all(|(a, b)| a.distance(*b) < 1e-3));
         // Held ends: the turned end turns, the other end stays.
         let left = Point::new(10.0, 50.0);
         let pins = [Pin { angle: Some(0.5), ..Pin::new(left, left) }, Pin::new(Point::new(190.0, 50.0), Point::new(190.0, 50.0))];
