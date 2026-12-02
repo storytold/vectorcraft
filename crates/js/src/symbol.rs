@@ -148,6 +148,35 @@ pub(crate) enum PropKey {
     Sym(Sym),
 }
 
+/// An object's own property keys from one [[OwnPropertyKeys]] call (section 9.1.11), its names
+/// and its Symbol keys apart. `slots[i]` is the place of `syms[i]` in the whole list, so a
+/// proxy's keys keep the order its `ownKeys` trap gave them in.
+pub(crate) struct OwnKeyList {
+    pub(crate) names: crate::interp::HeldKeys,
+    pub(crate) syms: Vec<Sym>,
+    pub(crate) slots: Vec<usize>,
+}
+
+impl OwnKeyList {
+    /// The Symbol keys as values, to keep them reachable while the caller allocates.
+    pub(crate) fn sym_values(&self) -> Vec<Value> {
+        self.syms.iter().cloned().map(Value::Symbol).collect()
+    }
+
+    /// Iterates over the whole list in order, with its heap charge held separately.
+    pub(crate) fn into_prop_keys(self) -> (impl Iterator<Item = PropKey>, crate::interp::HeldBytes) {
+        let crate::interp::HeldKeys { keys: names, held } = self.names;
+        let total = names.len() + self.syms.len();
+        let mut names = names.into_iter();
+        let mut syms = self.syms.into_iter().zip(self.slots).peekable();
+        let keys = (0..total).filter_map(move |at| match syms.next_if(|(_, slot)| *slot == at) {
+            Some((s, _)) => Some(PropKey::Sym(s)),
+            None => names.next().map(PropKey::Str),
+        });
+        (keys, held)
+    }
+}
+
 /// The well-known Symbols a realm has (section 6.1.5.1): `Symbol.iterator` and the others the
 /// language reads, with `Symbol.asyncIterator`, which nothing reads yet.
 pub(crate) struct WellKnown {
@@ -349,13 +378,32 @@ impl Interp {
         Ok(None)
     }
 
-    /// [[Get]] of `k` starting at `start`, with `receiver` as `this` for a getter.
+    /// [[Get]] of `k` starting at `start`, with `receiver` as `this` for a getter. A proxy on the
+    /// prototype chain handles the read with its `get` trap (section 9.5.8). Each step to a
+    /// prototype takes a unit of fuel.
     pub(crate) fn get_sym_from(&mut self, start: ObjId, k: &Sym, receiver: &Value) -> JsResult<Value> {
-        match self.find_sym(start, k)? {
-            None | Some(Prop::Accessor { get: None, .. }) => Ok(Value::Undefined),
-            Some(Prop::Data { value, .. }) => Ok(value),
-            Some(Prop::Accessor { get: Some(g), .. }) => self.call(&Value::Object(g), receiver, &[]),
+        let mut cur = Some(start);
+        let mut steps = 0usize;
+        while let Some(o) = cur {
+            if self.is_proxy(o) {
+                return self.proxy_get_sym(o, k, receiver);
+            }
+            match self.get_own_sym(o, k)? {
+                None => {}
+                Some(Prop::Accessor { get: None, .. }) => return Ok(Value::Undefined),
+                Some(Prop::Data { value, .. }) => return Ok(value),
+                Some(Prop::Accessor { get: Some(g), .. }) => return self.call(&Value::Object(g), receiver, &[]),
+            }
+            cur = self.object(o)?.proto;
+            if cur.is_some() {
+                self.use_fuel()?;
+            }
+            steps += 1;
+            if steps > 1_000_000 {
+                return Err(crate::interp::Abrupt::Internal("prototype chain too long".into()));
+            }
         }
+        Ok(Value::Undefined)
     }
 
     /// `base[k]` for any value.
@@ -498,10 +546,24 @@ impl Interp {
         }
     }
 
-    /// An object's own Symbol keys in the order they were added. Each takes a unit of fuel, and
-    /// the heap for the list is checked first.
+    /// An object's own property names in the order of section 9.1.11 and its own Symbol keys,
+    /// listed with one [[OwnPropertyKeys]] call; for a proxy, one call of its `ownKeys` trap.
+    pub(crate) fn own_keys_and_symbols(&mut self, id: ObjId) -> JsResult<OwnKeyList> {
+        if self.is_proxy(id) {
+            return self.proxy_own_keys_and_symbols(id);
+        }
+        let names = self.ecma_own_keys(id)?;
+        let syms = self.own_symbols(id)?;
+        let slots = (names.len()..names.len() + syms.len()).collect();
+        Ok(OwnKeyList { names, syms, slots })
+    }
+
+    /// An object's own Symbol keys in the order they were added; a proxy's come from its
+    /// `ownKeys` trap. Each takes a unit of fuel, and the heap for the list is checked first.
     pub(crate) fn own_symbols(&mut self, id: ObjId) -> JsResult<Vec<Sym>> {
-        let id = self.sym_home(id)?;
+        if self.is_proxy(id) {
+            return self.proxy_own_keys_and_symbols(id).map(|list| list.syms);
+        }
         let count = self.object(id)?.syms.as_ref().map_or(0, |m| m.len());
         self.reserve_heap(count.saturating_mul(16))?;
         for _ in 0..count {

@@ -146,12 +146,23 @@ pub(crate) fn names_array(interp: &mut Interp, names: impl IntoIterator<Item = K
     })
 }
 
-/// The object's own property keys: its names, then its Symbols (ECMA-262 11th edition, section
-/// 9.1.11).
+/// An ordinary object's own names followed by its Symbols (ECMA-262 11th edition, section
+/// 9.1.11), or a proxy's own keys in trap order.
 fn own_prop_keys(interp: &mut Interp, o: ObjId) -> JsResult<(Vec<PropKey>, crate::interp::HeldBytes)> {
+    if interp.is_proxy(o) {
+        let list = interp.own_keys_and_symbols(o)?;
+        let count = list.names.len() + list.syms.len();
+        let roots = list.sym_values();
+        return interp.rooted(&roots, |interp| {
+            let (keys, mut held) = list.into_prop_keys();
+            held.add(interp, count.saturating_mul(std::mem::size_of::<PropKey>()))?;
+            Ok((keys.collect(), held))
+        });
+    }
     let crate::interp::HeldKeys { keys: names, held } = interp.own_keys(o)?;
+    let syms = interp.own_symbols(o)?;
     let mut keys: Vec<PropKey> = names.into_iter().map(PropKey::Str).collect();
-    keys.extend(interp.own_symbols(o)?.into_iter().map(PropKey::Sym));
+    keys.extend(syms.into_iter().map(PropKey::Sym));
     Ok((keys, held))
 }
 

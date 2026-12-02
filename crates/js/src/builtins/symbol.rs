@@ -169,9 +169,16 @@ fn date_to_primitive(interp: &mut Interp, this: Value, args: &[Value], _: bool) 
 fn get_own_property_symbols(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let o = interp.to_object(&arg(args, 0))?;
     interp.rooted(&[Value::Object(o)], |interp| {
-        let syms = interp.own_symbols(o)?;
-        let a = new_array(interp, 0)?;
-        interp.rooted(&[Value::Object(a)], |interp| {
+        let (syms, _held) = if interp.is_proxy(o) {
+            let list = interp.own_keys_and_symbols(o)?;
+            (list.syms, Some(list.names.held))
+        } else {
+            (interp.own_symbols(o)?, None)
+        };
+        let mut roots: Vec<Value> = syms.iter().cloned().map(Value::Symbol).collect();
+        let a = interp.rooted(&roots, |interp| new_array(interp, 0))?;
+        roots.push(Value::Object(a));
+        interp.rooted(&roots, |interp| {
             for (i, s) in syms.into_iter().enumerate() {
                 interp.use_fuel()?;
                 create_at(interp, a, i as f64, Value::Symbol(s))?;

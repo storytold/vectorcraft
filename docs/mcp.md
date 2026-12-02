@@ -2908,11 +2908,16 @@ In E4X mode, a bare call resolves each scope once. An object binding still check
 when reading its value; a binding removed between those checks does not select an outer function.
 The legacy `Object.prototype.reflect` getter throws `TypeError` for a proxy receiver without enumerating
 its properties or calling descriptor traps. Its `find` method reads a receiver's own properties without
-calling proxy traps, so a proxy receiver throws `TypeError`. A Symbol property key on a proxy goes to its innermost
-target without calling a trap: reads, writes, definitions, deletion and descriptor reads act on that target's
-Symbol properties. Symbol property operations and symbol enumeration on a revoked proxy throw `TypeError`.
-The `Reflect` functions take Symbol keys as well as strings. `Reflect.ownKeys` returns the string keys, then the
-Symbol keys in the order they were added; a proxy's Symbol keys are its innermost target's. Ordinary targets list
+calling proxy traps, so a proxy receiver throws `TypeError`. A read of a Symbol property key through a proxy, on
+the proxy itself or on an object that has it as a prototype, calls the proxy's `get` trap with the Symbol and the
+receiver, and reads from the target when the handler has no `get` trap. Other operations with a Symbol key on a proxy
+go to its innermost target without calling a trap: writes, definitions, deletion and descriptor reads act on that
+target's Symbol properties. An `ownKeys` trap may return Symbol keys as well as strings; a Symbol key given twice, a
+non-configurable Symbol key of the target left out, and for a non-extensible target any of its Symbol keys left out
+or one it lacks throw `TypeError`. Symbol property operations and symbol enumeration on a revoked proxy throw `TypeError`.
+The `Reflect` functions take Symbol keys as well as strings. For ordinary objects, `Reflect.ownKeys` returns the string keys,
+then the Symbol keys in the order they were added. A proxy's keys come from one call of its `ownKeys` trap and keep
+the trap's order, including Symbol keys. Ordinary targets list
 array-index keys in ascending order, then other strings in insertion order; an array's `length` precedes its other
 non-index strings. A proxy's `ownKeys` trap determines the order of its string keys. A `for-in` prototype walk keeps
 the current proxy reachable through key collection and its `getPrototypeOf` call, even if `ownKeys` removes it from

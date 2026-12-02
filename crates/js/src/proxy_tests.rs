@@ -999,8 +999,7 @@ fn proxy_integrity_operations_include_the_targets_symbol_properties() {
     truth(
         "var s = Symbol('x'), p = new Proxy({}, { ownKeys: function () { return []; } });
          p[s] = 1;
-         Object.freeze(p);
-         Object.isFrozen(p) && !Object.getOwnPropertyDescriptor(p, s).writable",
+         type_error(function () { Object.freeze(p); })",
     );
 }
 
@@ -1764,6 +1763,107 @@ fn transparent_proxies_construct_bound_builtins_without_allowing_subclasses() {
          a.get(1) === 7 && b.get(1) === 7 && c.get(1) === 7 && d.get(1) === 7 &&
              Object.getPrototypeOf(a) === Map.prototype && u.length === 2 && u[1] === 8 &&
              type_error(function () { class Child extends P {} new Child(); })",
+    );
+}
+
+#[test]
+fn own_keys_traps_may_give_symbols_and_keep_the_symbol_invariants() {
+    truth(
+        "var s = Symbol('s'), hidden = Symbol('h'), t = {}; t[hidden] = 1;
+         var calls = 0;
+         var open = new Proxy(t, { ownKeys: function () { calls++; return ['a', s]; } });
+         var listed = Reflect.ownKeys(open);
+         var syms = Object.getOwnPropertySymbols(open);
+         listed.length === 2 && listed[0] === 'a' && listed[1] === s && syms.length === 1 && syms[0] === s && calls === 2",
+    );
+    truth(
+        "var s = Symbol('s');
+         var mixed = Reflect.ownKeys(new Proxy({}, { ownKeys: function () { return [s, 'a', 'b']; } }));
+         mixed.length === 3 && mixed[0] === s && mixed[1] === 'a' && mixed[2] === 'b'",
+    );
+    type_errors(&[
+        "var s = Symbol('s'); var t = {}; Object.defineProperty(t, s, { value: 1 });
+         Reflect.ownKeys(new Proxy(t, { ownKeys: function () { return []; } }))",
+        "var s = Symbol('s'); Reflect.ownKeys(new Proxy({}, { ownKeys: function () { return [s, s]; } }))",
+        "var s = Symbol('s'); Reflect.ownKeys(new Proxy(Object.preventExtensions({}), { ownKeys: function () { return [s]; } }))",
+        "Reflect.ownKeys(new Proxy({}, { ownKeys: function () { return [1]; } }))",
+    ]);
+    truth(
+        "var s = Symbol('s'); var t = {}; Object.defineProperty(t, s, { value: 1 });
+         Reflect.ownKeys(new Proxy(t, { ownKeys: function () { return [s]; } })).length === 1",
+    );
+}
+
+#[test]
+fn own_keys_checks_target_descriptors_in_combined_key_order() {
+    truth(
+        "var s = Symbol('s'), u = Symbol('u'), t = { a: 1, b: 2 };
+         t[s] = 3; t[u] = 4;
+         var reads = '', extensible = 0;
+         var target = new Proxy(t, {
+             ownKeys: function () { return [s, 'a', u, 'b']; },
+             isExtensible: function () { extensible++; return true; },
+             getOwnPropertyDescriptor: function (t, k) {
+                 reads += k;
+                 Object.defineProperty(t, k === 'a' ? s : u, { configurable: false });
+                 return Object.getOwnPropertyDescriptor(t, k);
+             }
+         });
+         var keys = Reflect.ownKeys(new Proxy(target, { ownKeys: function () { return ['b', 'a']; } }));
+         keys.length === 2 && keys[0] === 'b' && keys[1] === 'a' && reads === 'ab' && extensible === 1",
+    );
+    truth(
+        "var s = Symbol('s'), t = { a: 1 }, marker = {};
+         Object.defineProperty(t, s, { value: 2 });
+         var target = new Proxy(t, {
+             ownKeys: function () { return [s, 'a']; },
+             getOwnPropertyDescriptor: function () { throw marker; }
+         });
+         var caught;
+         try { Reflect.ownKeys(new Proxy(target, { ownKeys: function () { return []; } })); }
+         catch (e) { caught = e; }
+         caught === marker",
+    );
+}
+
+#[test]
+fn own_keys_consumers_keep_interleaved_trap_keys() {
+    truth(
+        "var s = Symbol('s'), u = Symbol('u');
+         var p = new Proxy({}, { ownKeys: function () { return ['a', s, 'b', u, 'c']; } });
+         var keys = Reflect.ownKeys(p);
+         keys.length === 5 && keys[0] === 'a' && keys[1] === s && keys[2] === 'b' && keys[3] === u && keys[4] === 'c'",
+    );
+    truth(
+        "var s = Symbol('s'), t = { a: { value: 1 }, b: { value: 3 } };
+         t[s] = { value: 2 };
+         var order = [];
+         var props = new Proxy(t, {
+             ownKeys: function () { return ['a', s, 'b']; },
+             get: function (t, k) { order.push(k); return t[k]; }
+         });
+         var o = Object.defineProperties({}, props);
+         order.length === 3 && order[0] === 'a' && order[1] === s && order[2] === 'b' && o.a === 1 && o[s] === 2 && o.b === 3",
+    );
+}
+
+#[test]
+fn symbol_reads_through_a_proxy_call_its_get_trap() {
+    truth(
+        "var s = Symbol('s'); var seen;
+         var p = new Proxy({}, { get: function (t, k, r) { seen = [k, r]; return 5; } });
+         var child = Object.create(p);
+         p[s] === 5 && seen[0] === s && seen[1] === p && child[s] === 5 && seen[1] === child",
+    );
+    truth(
+        "var s = Symbol('s'); var t = {}; t[s] = 3;
+         new Proxy(t, {})[s] === 3 && Object.create(new Proxy(t, {}))[s] === 3",
+    );
+    type_errors(&["var s = Symbol('s'); var t = {}; Object.defineProperty(t, s, { value: 1 });
+         new Proxy(t, { get: function () { return 2; } })[s]"]);
+    truth(
+        "var p = new Proxy({}, { get: function (t, k) { if (k === Symbol.toPrimitive) return function () { return 9; }; } });
+         +p === 9",
     );
 }
 

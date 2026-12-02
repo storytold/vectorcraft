@@ -4,13 +4,13 @@
 
 use std::rc::Rc;
 
-use super::object::{from_prop, names_array, to_desc};
-use super::{arg, method, native};
+use super::object::{from_prop, to_desc};
+use super::{arg, create_at, method, native, new_array};
 use crate::heap::{CONFIGURABLE, Class, Func, HIDDEN, NativeKind, OBJECT_BYTES, OPEN, ObjId, Object, Prop, WRITABLE, key};
 use crate::interp::{Desc, Interp, JsResult};
 use crate::proxy::desc_values;
 use crate::symbol::{PropKey, Sym};
-use crate::value::Value;
+use crate::value::{Str, Value};
 
 /// Defines `Proxy` and `Reflect` on the global object. With `keep`, for a realm that gets them
 /// after earlier runs, a global of the same name that a script defined stays as it is. Each
@@ -229,22 +229,27 @@ fn is_extensible(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsRe
     interp.is_extensible(o).map(Value::Bool)
 }
 
-/// `Reflect.ownKeys(target)` (section 26.1.10): every own property name, enumerable or not,
-/// then the own Symbol keys in the order they were added. A proxy's Symbol keys are its
-/// target's.
+/// `Reflect.ownKeys(target)` (section 26.1.10): an ordinary object's own property names,
+/// enumerable or not, then its Symbol keys in insertion order. A proxy's keys come from one call of
+/// its `ownKeys` trap, in the order it gave them.
 fn own_keys(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let o = target(interp, args, "ownKeys")?;
-    let names = interp.ecma_own_keys(o)?;
-    let count = names.len();
-    let syms = interp.own_symbols(o)?;
-    let a = names_array(interp, names)?;
-    let Value::Object(id) = a else { return Ok(a) };
-    interp.rooted(&[Value::Object(id)], |interp| {
-        for (i, s) in syms.into_iter().enumerate() {
-            interp.use_fuel()?;
-            super::create_at(interp, id, (count + i) as f64, Value::Symbol(s))?;
-        }
-        Ok(Value::Object(id))
+    let list = interp.own_keys_and_symbols(o)?;
+    let roots = list.sym_values();
+    interp.rooted(&roots, |interp| {
+        let (keys, _held) = list.into_prop_keys();
+        let id = new_array(interp, 0)?;
+        interp.rooted(&[Value::Object(id)], |interp| {
+            for (i, k) in keys.enumerate() {
+                interp.use_fuel()?;
+                let v = match k {
+                    PropKey::Str(k) => Value::String(Str::from_rc(k)),
+                    PropKey::Sym(s) => Value::Symbol(s),
+                };
+                create_at(interp, id, i as f64, v)?;
+            }
+            Ok(Value::Object(id))
+        })
     })
 }
 
