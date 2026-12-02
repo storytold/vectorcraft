@@ -201,6 +201,8 @@ enum Default {
     Member(&'static str, &'static str),
     /// The help page gives no default: any value throws.
     Unset,
+    /// White as an `RGBColor`: red, green and blue each 255.
+    White,
 }
 
 impl Default {
@@ -210,6 +212,11 @@ impl Default {
             (Default::Num(a), Data::Number(b)) => (a - b).abs() < 1e-9,
             (Default::Text(a), Data::String(b)) => a == b,
             (Default::Member(e, m), Data::String(b)) => b.split_once('.').is_some_and(|(be, bm)| be == e && bm == m),
+            (Default::White, Data::Object(items)) => {
+                let get = |k: &str| items.iter().find(|(name, _)| name == k).map(|(_, v)| v);
+                matches!(get("typename"), Some(Data::String(t)) if t == "RGBColor")
+                    && ["red", "green", "blue"].iter().all(|k| matches!(get(k), Some(Data::Number(n)) if *n == 255.0))
+            }
             _ => false,
         }
     }
@@ -565,7 +572,7 @@ fn png24_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::R
     raster_map("ExportOptionsPNG24", name, d, p)
 }
 
-const PNG24_KEPT: &[(&str, Default)] = &[("matte", Default::Bool(true)), ("matteColor", Default::Unset), ("saveAsHTML", Default::Bool(false))];
+const PNG24_KEPT: &[(&str, Default)] = &[("matte", Default::Bool(true)), ("matteColor", Default::White), ("saveAsHTML", Default::Bool(false))];
 
 fn png24_starts() -> Vec<(&'static str, Data)> {
     vec![
@@ -593,7 +600,7 @@ fn jpeg_map(name: &str, d: &Data, p: &mut Map<String, Value>) -> std::result::Re
 }
 
 const JPEG_KEPT: &[(&str, Default)] =
-    &[("blurAmount", Default::Num(0.0)), ("matte", Default::Bool(true)), ("matteColor", Default::Unset), ("saveAsHTML", Default::Bool(false))];
+    &[("blurAmount", Default::Num(0.0)), ("matte", Default::Bool(true)), ("matteColor", Default::White), ("saveAsHTML", Default::Bool(false))];
 
 fn jpeg_starts() -> Vec<(&'static str, Data)> {
     vec![
@@ -748,7 +755,7 @@ pub(super) fn refused(message: &str, path: &str) -> HostError {
 
 /// Runs `f` with the commands' reads and writes held to the script's own grants
 /// ([`super::super::files::Disk::exact`]).
-pub(super) fn exactly(h: &Host, f: impl FnOnce() -> Answer) -> Answer {
+pub(super) fn exactly<T>(h: &Host, f: impl FnOnce() -> Result<T, HostError>) -> Result<T, HostError> {
     h.disk.borrow_mut().exact = true;
     let r = f();
     h.disk.borrow_mut().exact = false;
