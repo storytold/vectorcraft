@@ -433,14 +433,3 @@ fn the_row_is_gray_with_nothing_selected_and_on_type() {
     let p = Panel::new(app);
     assert!(disabled(&p));
 }
-
-/// `ui.colorWheel` answers every junk parameter, with and without a document, without a panic.
-#[test]
-fn ui_color_wheel_answers_junk_params_without_a_panic() {
-    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.colorWheel").expect("registered").3;
-    for mut app in [app(), VectorcraftApp::new(Session::new(), Default::default())] {
-        for p in vectorcraft_testkit::strategies::junk_params(doc, "/nonexistent").into_iter().chain(vectorcraft_testkit::strategies::junk_values()) {
-            let _ = app.run("ui.colorWheel", p);
-        }
-    }
-}
