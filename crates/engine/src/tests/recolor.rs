@@ -928,7 +928,9 @@ fn a_rows_swatch_links_its_art_without_limit_to_library() {
         assert_eq!(ink["swatch"], json!({"name": "Ink", "library": "document"}), "{r}");
         assert!(green.get("swatch").is_none(), "{r}");
         let r = run(&mut s, "recolor.randomize", json!({"map": two, "order": false, "saturationBrightness": true, "seed": 3}));
-        assert!(r["map"].as_array().unwrap().iter().all(|r| r.get("swatch").is_none()), "a changed color drops its swatch: {r}");
+        let rows = r["map"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{r}");
+        assert!(rows.iter().all(|r| r.get("swatch").is_none()), "a changed color drops its swatch: {r}");
     }
 }
 
