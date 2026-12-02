@@ -145,6 +145,25 @@ fn data_folder(s: &mut Session, base: &Path) -> PathBuf {
     PathBuf::from(logged(s, base, "vc.log(Folder.userData.fsName);")[0].as_str().unwrap())
 }
 
+#[cfg(unix)]
+#[test]
+fn save_as_uses_the_supplied_alias_extension() {
+    let base = folder("save-alias-format");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let target = dir.join("output.vectorcraft");
+    let alias = dir.join("output.svg");
+    std::fs::write(&target, "before").unwrap();
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.activeDocument.saveAs(new File({}));", quoted(&alias)));
+    let svg = std::fs::read_to_string(&target).unwrap();
+    assert!(svg.contains("<svg"), "{svg}");
+    assert!(std::fs::symlink_metadata(&alias).unwrap().file_type().is_symlink());
+    let _ = std::fs::remove_dir_all(base);
+}
+
 fn quoted(p: &Path) -> String {
     serde_json::to_string(&p.to_string_lossy()).unwrap()
 }
@@ -356,6 +375,66 @@ fn save_export_and_open_report_command_warnings_in_the_console() {
 }
 
 #[test]
+fn export_file_logs_encoder_warnings() {
+    let base = folder("export-warnings");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let text = format!(
+        "Folder.userData; var d = app.documents.add(DocumentColorSpace.RGB, 200, 100);\
+         vc.run('shape.rectangle', {{x: 10, y: 10, width: 50, height: 20}});\
+         d.pathItems[0].name = 'invalid\\u0001name';\
+         vc.log(String(d.exportFile(new File({}), ExportType.SVG)));",
+        quoted(&dir.join("warnings.svg"))
+    );
+    let r = run(&mut s, &base, &text).unwrap();
+    assert_eq!(r["log"], json!(["undefined"]));
+    assert!(dir.join("warnings.svg").is_file());
+    let lines = r["console"]["lines"].as_array().unwrap();
+    let warning = "Document.exportFile: Object names containing invalid XML characters were left out of SVG name attributes";
+    assert!(lines.iter().any(|line| line.as_str() == Some(warning)), "{lines:?}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The warnings of the save go to the console, and `saveAs` still returns nothing.
+#[test]
+fn save_as_logs_the_saves_warnings() {
+    let base = folder("warnings");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let d = quoted(&dir);
+    let text = format!(
+        "Folder.userData; var d = app.documents.add(DocumentColorSpace.RGB, 200, 100);\n\
+         vc.log(String(d.saveAs(new File({d} + '/a.svg'))));"
+    );
+    let r = run(&mut s, &base, &text).unwrap_or_else(|e| panic!("{text}: {e}"));
+    assert_eq!(r["log"], json!(["undefined"]));
+    let lines = r["console"]["lines"].as_array().cloned().unwrap_or_default();
+    let warned = lines.iter().filter_map(Value::as_str).any(|l| l.starts_with("Document.saveAs: ") && l.contains("keeps the artwork"));
+    assert!(warned, "{lines:?}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn open_logs_warnings_for_an_unreadable_linked_image() {
+    let base = folder("open-warnings");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let svg = dir.join("missing-image.svg");
+    std::fs::write(
+        &svg,
+        "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='50' height='50'>\
+         <image width='10' height='10' xlink:href='missing.png'/></svg>",
+    )
+    .unwrap();
+    let text = format!("Folder.userData; var d = app.open(new File({})); vc.log(d.typename);", quoted(&svg));
+    let r = run(&mut s, &base, &text).unwrap();
+    assert_eq!(r["log"], json!(["Document"]));
+    let lines = r["console"]["lines"].as_array().unwrap();
+    assert!(lines.iter().filter_map(Value::as_str).any(|l| l.starts_with("app.open: ") && l.contains("missing.png")), "{lines:?}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
 fn relative_saved_paths_use_the_process_working_directory() {
     let cwd = crate::cmd::findfiles::plain(std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap());
     let relative_base = PathBuf::from(format!("vc-script-relative-save-{}", std::process::id()));
@@ -491,6 +570,39 @@ fn omitted_options_are_a_new_options_objects_defaults() {
     for name in ["a1.pdf", "a2.pdf"] {
         let pdf = std::fs::read(dir.join(name)).unwrap();
         assert!(pdf.starts_with(b"%PDF-1.4"), "{name}: PDFCompatibility.ACROBAT5 is PDF 1.4, {:?}", String::from_utf8_lossy(&pdf[..8]));
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// White, the default `matteColor` of `ExportOptionsPNG24` and `ExportOptionsJPEG`, is accepted, and
+/// another color is refused.
+#[test]
+fn a_white_matte_color_is_the_default() {
+    let base = folder("matte");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let d = quoted(&dir);
+    logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var dir = {d}, d = app.documents.add(DocumentColorSpace.RGB, 200, 100), c = new RGBColor();\n\
+             vc.run('shape.rectangle', {{x: 10, y: 10, width: 50, height: 20}}); c.red = 255; c.green = 255; c.blue = 255;\n\
+             var p = new ExportOptionsPNG24(); p.matteColor = c; d.exportFile(new File(dir + '/p'), ExportType.PNG24, p);\n\
+             var j = new ExportOptionsJPEG(); j.matteColor = c; d.exportFile(new File(dir + '/j'), ExportType.JPEG, j);"
+        ),
+    );
+    assert!(dir.join("p.png").exists() && dir.join("j.jpg").exists());
+    for (class, kind) in [("ExportOptionsPNG24", "PNG24"), ("ExportOptionsJPEG", "JPEG")] {
+        let e = failure(
+            &mut s,
+            &base,
+            &format!(
+                "Folder.userData; var c = new RGBColor(); c.red = 255; c.green = 0; c.blue = 255; var o = new {class}(); o.matteColor = c;\
+                 app.activeDocument.exportFile(new File({d} + '/x'), ExportType.{kind}, o);"
+            ),
+        );
+        assert!(e.contains("matteColor"), "{class}: {e}");
     }
     let _ = std::fs::remove_dir_all(base);
 }
@@ -681,7 +793,35 @@ fn a_save_writes_nothing_when_one_of_its_files_is_refused() {
     #[allow(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
     std::fs::set_permissions(&board, perms).unwrap();
+    // A folder where an artboard's file goes writes none of them either.
+    std::fs::remove_file(&board).unwrap();
+    std::fs::create_dir(&board).unwrap();
+    let e = failure(&mut s, &base, &save);
+    assert!(e.contains("not a file"), "{e}");
+    assert!(!central.exists(), "the central file is not written when a folder is where an artboard's file goes");
     let _ = std::fs::remove_dir_all(base);
+}
+
+/// An export that writes several files writes none of them when a folder is where one of them goes.
+#[test]
+fn an_export_writes_nothing_when_a_folder_is_where_one_of_its_files_goes() {
+    let dir = vectorcraft_testkit::TempDir::new("export-folder-target");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let path = dir.join("a.eps").to_string_lossy().into_owned();
+    let export = json!({"path": path, "format": "eps", "useArtboards": true});
+    let r = s.execute("document.export", &export).unwrap();
+    let files: Vec<PathBuf> =
+        r["files"].as_array().unwrap_or_else(|| panic!("several files: {r}")).iter().map(|f| PathBuf::from(f.as_str().unwrap())).collect();
+    assert!(files.len() > 1, "{r}");
+    for f in &files {
+        std::fs::remove_file(f).unwrap();
+    }
+    std::fs::create_dir(files.last().unwrap()).unwrap();
+    let e = s.execute("document.export", &export).unwrap_err().to_string();
+    assert!(e.contains("not a file"), "{e}");
+    assert!(files[..files.len() - 1].iter().all(|f| !f.exists()), "no file is written when a folder is where one goes");
 }
 
 /// When the writer a save is given does not check the file access itself, a save of several files
@@ -860,6 +1000,34 @@ fn open_reads_linked_files_only_where_the_script_may() {
     std::fs::copy(dir.join("page.svg"), dir.join("copy.svg")).unwrap();
     s.execute("document.open", &json!({"path": dir.join("copy.svg").to_string_lossy()})).unwrap();
     assert!(ims(&s).is_empty() && kinds(&s).iter().any(|k| k.starts_with("Path")), "{:?}", kinds(&s));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A file an open document links to is read by `open` only where the script may read, too.
+#[test]
+fn open_reads_files_open_documents_link_to_only_where_the_script_may() {
+    let base = folder("linked-by-open");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    let pic = base.join("outside/linked.png");
+    std::fs::write(&pic, super::links::png(2, 2, [10, 200, 30])).unwrap();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("file.place", &json!({"path": pic.to_string_lossy(), "link": true})).unwrap();
+    let href = pic.to_string_lossy().replace('\\', "/").replace('&', "&amp;").replace('<', "&lt;").replace('\'', "&apos;");
+    std::fs::write(
+        dir.join("page.svg"),
+        format!("<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='50' height='50'><image x='0' y='0' width='10' height='10' xlink:href='{href}'/></svg>"),
+    )
+    .unwrap();
+    logged(&mut s, &base, &format!("Folder.userData; app.open(new File({}));", quoted(&dir.join("page.svg"))));
+    let mut sizes = vec![];
+    s.active().unwrap().doc.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            sizes.push((im.width, im.height));
+        }
+    });
+    assert_eq!(sizes.len(), 1, "{sizes:?}");
+    assert_ne!(sizes[0], (2, 2), "the linked file outside the script's folders is not read");
     let _ = std::fs::remove_dir_all(base);
 }
 
