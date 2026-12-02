@@ -1,11 +1,16 @@
 //! Desktop printer transport. VectorCraft composes every page and copy before submission;
 //! craft-print owns discovery and spooling.
 use std::process::Command;
-use vectorcraft_ui_egui::print::{PrintJob, PrintService, Printer};
+use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer};
 
 mod direct_pdf;
 
-pub struct SystemPrint;
+#[derive(Default)]
+pub struct SystemPrint {
+    /// Channels for pending paper-size lookups, removed when each worker answers or disconnects.
+    papers: std::collections::HashMap<String, std::sync::mpsc::Receiver<Vec<Paper>>>,
+}
+
 impl PrintService for SystemPrint {
     fn printers(&mut self) -> Vec<Printer> {
         system::printers()
@@ -15,7 +20,7 @@ impl PrintService for SystemPrint {
         Ok(sent(job.title, job.printer, &note))
     }
     fn shared_print(&self) -> Option<vectorcraft_ui_egui::print::SharedPrintFn> {
-        Some(std::sync::Arc::new(|job| SystemPrint.print(job)))
+        Some(std::sync::Arc::new(|job| system::print(job).map(|note| sent(job.title, job.printer, &note))))
     }
     fn turns_landscape(&self) -> bool {
         // macOS's `lp` doesn't turn a landscape page to the paper: it cuts it off on upright
@@ -28,6 +33,31 @@ impl PrintService for SystemPrint {
     fn setup(&mut self, printer: Option<&str>) -> Result<(), String> {
         system::setup(printer)
     }
+    fn papers(&mut self, printer: &str) -> Papers {
+        let receive = self.papers.entry(printer.to_string()).or_insert_with(|| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let printer = printer.to_string();
+            let _ = std::thread::Builder::new().name("printer-papers".into()).spawn(move || {
+                let _ = send.send(installed_papers(&printer));
+            });
+            receive
+        });
+        let result = match receive.try_recv() {
+            Ok(papers) => Papers::Ready(papers),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Papers::Ready(Vec::new()),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Papers::Pending,
+        };
+        self.papers.remove(printer);
+        result
+    }
+}
+
+/// Look up only an installed printer's own name.
+fn installed_papers(printer: &str) -> Vec<Paper> {
+    if printer.is_empty() || !system::printers().iter().any(|p| p.name == printer) {
+        return Vec::new();
+    }
+    system::papers(printer)
 }
 
 /// The status after the job `title` went to `printer` (the default one without a name), with the
@@ -40,9 +70,79 @@ fn sent(title: &str, printer: Option<&str>, note: &str) -> String {
 }
 
 mod system {
-    use super::{Command, PrintJob, Printer};
+    use super::{Command, Paper, PrintJob, Printer};
     pub fn printers() -> Vec<Printer> {
         craft::print::printers().into_iter().map(Printer::from).collect()
+    }
+    /// The paper sizes of an installed printer's driver: its CUPS PPD, or Windows' printer settings.
+    pub fn papers(printer: &str) -> Vec<Paper> {
+        #[cfg(windows)]
+        {
+            // The name goes in as an environment variable, never into the script's text.
+            const SCRIPT: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Drawing; $s = New-Object System.Drawing.Printing.PrinterSettings; \
+                $s.PrinterName = $env:VC_PRINTER; foreach ($p in $s.PaperSizes) { \"$($p.RawKind)`t$($p.PaperName)`t$($p.Width)`t$($p.Height)\" }";
+            use std::os::windows::process::CommandExt as _;
+            // CREATE_NO_WINDOW: no console window opens over the app.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut command = Command::new("powershell.exe");
+            command.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]).env("VC_PRINTER", printer).creation_flags(CREATE_NO_WINDOW);
+            paper_output(&mut command).map(|out| vectorcraft_ui_egui::print::windows_papers(&String::from_utf8_lossy(&out))).unwrap_or_default()
+        }
+        #[cfg(not(windows))]
+        {
+            use std::io::Read as _;
+            // CUPS queue names never hold `/`, so the name can't leave the PPD folder.
+            if printer.contains(['/', '\\']) || printer.starts_with('.') {
+                return Vec::new();
+            }
+            const PPD_CAP: u64 = 16 << 20;
+            let mut bytes = Vec::new();
+            let read = std::fs::File::open(format!("/etc/cups/ppd/{printer}.ppd")).and_then(|f| f.take(PPD_CAP).read_to_end(&mut bytes));
+            if read.is_err() {
+                return Vec::new();
+            }
+            vectorcraft_ui_egui::print::ppd_papers(&craft::print::ppd_text(&bytes))
+        }
+    }
+    /// Drain output while polling the child, and stop discovery after ten seconds.
+    #[cfg(windows)]
+    fn paper_output(command: &mut Command) -> Option<Vec<u8>> {
+        use std::io::Read as _;
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        const LIMIT: Duration = Duration::from_secs(10);
+        let started = Instant::now();
+        let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let (send, receive) = std::sync::mpsc::channel();
+        let stdout = child.stdout.take();
+        let reader = std::thread::Builder::new().name("printer-paper-output".into()).spawn(move || {
+            let mut bytes = Vec::new();
+            // Retain at most 16 MiB, but drain the rest so the child can finish.
+            let read = stdout.map(|mut out| {
+                out.by_ref().take(16 << 20).read_to_end(&mut bytes)?;
+                std::io::copy(&mut out, &mut std::io::sink())
+            });
+            let _ = send.send(read.and_then(Result::ok).map(|_| bytes));
+        });
+        if reader.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return if status.success() { receive.recv_timeout(LIMIT.saturating_sub(started.elapsed())).ok().flatten() } else { None };
+                }
+                Ok(None) if started.elapsed() < LIMIT => std::thread::sleep(Duration::from_millis(25)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
     }
     pub fn print(job: &PrintJob) -> Result<String, String> {
         if job.direct_pdf {

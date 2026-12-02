@@ -52,6 +52,95 @@ pub trait PrintService {
     fn setup(&mut self, _printer: Option<&str>) -> Result<(), String> {
         Err("there are no printer settings to open here".into())
     }
+    /// The driver's paper sizes, in its order, without waiting for a program. The dialog polls
+    /// pending lookups and offers its own sizes until the driver returns a nonempty list.
+    fn papers(&mut self, _printer: &str) -> Papers {
+        Papers::Ready(Vec::new())
+    }
+}
+
+/// A driver's paper sizes, or a lookup still running on a worker.
+pub enum Papers {
+    /// The lookup finished; an empty list uses the dialog's sizes.
+    Ready(Vec<Paper>),
+    /// Poll again on a later frame.
+    Pending,
+}
+
+/// A paper size a printer's driver offers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Paper {
+    /// The driver's keyword for it (`Letter`, `CR80`), or its form name on Windows (the number when unnamed).
+    pub key: String,
+    /// What the driver calls it (`US Letter`); the keyword when it gives no name.
+    pub label: String,
+    /// Width in points.
+    pub width: f64,
+    /// Height in points.
+    pub height: f64,
+}
+
+/// Most sizes kept from one driver; a PPD is a text file from the printer vendor.
+const MAX_PAPERS: usize = 400;
+/// Longest paper label kept, in characters.
+const MAX_PAPER_LABEL: usize = 128;
+/// The smallest and largest paper side the print settings take (`media: custom`), in points.
+const PAPER_SIDE: std::ops::RangeInclusive<f64> = 72.0..=14400.0;
+
+/// `paper`, unless the list is full, its key is taken or a side is outside 72–14400 pt.
+fn push_paper(papers: &mut Vec<Paper>, paper: Paper) {
+    let fits = PAPER_SIDE.contains(&paper.width) && PAPER_SIDE.contains(&paper.height);
+    if fits && papers.len() < MAX_PAPERS && papers.iter().all(|p| p.key != paper.key) {
+        papers.push(Paper { label: paper.label.chars().take(MAX_PAPER_LABEL).collect(), ..paper });
+    }
+}
+
+/// The paper sizes of a PPD: each `*PaperDimension` entry (`*PaperDimension CR80/CR80 Card: "153 243"`), named by
+/// its own label or else by the `*PageSize` entry with the same keyword. Sizes outside 72–14400 pt, repeated keywords
+/// and malformed lines are skipped.
+pub fn ppd_papers(ppd: &str) -> Vec<Paper> {
+    fn entry<'a>(line: &'a str, key: &str) -> Option<(&'a str, &'a str, &'a str)> {
+        let rest = line.strip_prefix('*')?.strip_prefix(key)?.strip_prefix(' ')?;
+        let (head, value) = rest.split_once(':')?;
+        let (name, label) = head.split_once('/').map_or((head.trim(), ""), |(n, l)| (n.trim(), l.trim()));
+        (!name.is_empty() && !name.contains(char::is_whitespace)).then_some((name, label, value.trim()))
+    }
+    let mut labels: Vec<(&str, &str)> = Vec::new();
+    let mut papers: Vec<Paper> = Vec::new();
+    for line in ppd.lines().map(|l| l.trim_end_matches('\r')) {
+        if let Some((name, label, _)) = entry(line, "PageSize") {
+            if !label.is_empty() && labels.len() < MAX_PAPERS {
+                labels.push((name, label));
+            }
+        } else if let Some((name, label, value)) = entry(line, "PaperDimension") {
+            let mut nums = value.trim_matches('"').split_whitespace().map(str::parse::<f64>);
+            let (Some(Ok(width)), Some(Ok(height)), None) = (nums.next(), nums.next(), nums.next()) else { continue };
+            push_paper(&mut papers, Paper { key: name.into(), label: label.into(), width, height });
+        }
+    }
+    for p in &mut papers {
+        if p.label.is_empty() {
+            let label = labels.iter().find(|(n, _)| *n == p.key).map_or(p.key.as_str(), |(_, l)| l);
+            p.label = label.chars().take(MAX_PAPER_LABEL).collect();
+        }
+    }
+    papers
+}
+
+/// The paper sizes in tab-separated lines of number, name, width and height (hundredths of an inch), as Windows'
+/// printer settings list them (`PrinterSettings.PaperSizes`). The same limits as [`ppd_papers`] apply.
+pub fn windows_papers(out: &str) -> Vec<Paper> {
+    let mut papers: Vec<Paper> = Vec::new();
+    for line in out.lines() {
+        let fields: Vec<&str> = line.trim_end_matches('\r').split('\t').map(str::trim).collect();
+        let [key, label, w, h] = fields[..] else { continue };
+        let (Ok(w), Ok(h)) = (w.parse::<f64>(), h.parse::<f64>()) else { continue };
+        if !key.is_empty() {
+            let label = if label.is_empty() { key } else { label };
+            push_paper(&mut papers, Paper { key: label.into(), label: label.into(), width: w * 0.72, height: h * 0.72 });
+        }
+    }
+    papers
 }
 
 /// `print.printers`: the system's printers, and what the print service offers.
