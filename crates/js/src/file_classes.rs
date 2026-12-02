@@ -133,7 +133,7 @@ fn message(i: &mut Interp, name: &str) -> JsResult<Value> {
 /// so that a property a script put on `Object.prototype` is not read as part of it.
 fn field(i: &mut Interp, v: &Value, name: &str) -> JsResult<Value> {
     match v.as_object() {
-        Some(o) => Ok(match i.get_own_property(o, &key(name))? {
+        Some(o) => Ok(match i.ordinary_own_property(o, &key(name))? {
             Some(Prop::Data { value, .. }) => value,
             _ => Value::Undefined,
         }),

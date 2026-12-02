@@ -420,14 +420,18 @@ impl Interp {
     /// [[HasProperty]] of `k` on `id`: for an object of a host class with an indexer, an array index,
     /// or a name that the object and its prototypes lack, is there when the indexer gives a value other
     /// than `undefined` for it.
-    pub(crate) fn has_property_indexed(&mut self, id: ObjId, k: &[u16]) -> JsResult<bool> {
-        let index = crate::value::array_index(k).is_some();
-        if (index || !self.has_property(id, k)?)
+    pub(crate) fn has_property_indexed(&mut self, id: ObjId, k: &Key) -> JsResult<bool> {
+        // The lookup runs once, so a proxy's `has` trap is asked once.
+        let found = if crate::value::array_index(k).is_some() { None } else { Some(self.has_property(id, k)?) };
+        if found != Some(true)
             && let Some(f) = self.host_indexer(id)?
         {
             return Ok(!matches!(self.host_index(&f, id, Self::indexer_key(k), true)?, Value::Undefined));
         }
-        self.has_property(id, k)
+        match found {
+            Some(found) => Ok(found),
+            None => self.has_property(id, k),
+        }
     }
 
     /// `d` as a JavaScript value, the objects of host classes in it made from their [`host_ref`].
