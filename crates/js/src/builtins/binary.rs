@@ -824,6 +824,23 @@ fn ctor_elem(interp: &mut Interp, this: &Value, name: &str) -> JsResult<Elem> {
     Err(interp.type_error(&format!("TypedArray.{name} must be called on a typed array constructor")))
 }
 
+fn typed_create(interp: &mut Interp, this: &Value, len: u64, name: &str) -> JsResult<ObjId> {
+    if !this.as_object().is_some_and(|o| interp.is_proxy(o)) {
+        let elem = ctor_elem(interp, this, name)?;
+        return new_typed(interp, elem, len);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let result = interp.construct_value(this, &[Value::Number(len as f64)], this)?;
+    interp.rooted(std::slice::from_ref(&result), |interp| {
+        let Some(o) = result.as_object() else { return Err(interp.type_error("the constructor did not return a typed array")) };
+        let Some(view) = view_of(interp, o) else { return Err(interp.type_error("the constructor did not return a typed array")) };
+        if (view.length as u64) < len {
+            return Err(interp.type_error(&format!("TypedArray.{name} constructor returned a typed array that is too short")));
+        }
+        Ok(o)
+    })
+}
+
 /// `%TypedArray%.from(source, mapFn, thisArg)` (section 22.2.2.1).
 fn typed_from(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     if !interp.is_constructor(&this) {
@@ -836,16 +853,15 @@ fn typed_from(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsRe
     }
     let this_arg = arg(args, 2);
     let map = mapping.then_some((&map_fn, &this_arg));
-    typed_array_from(interp, &arg(args, 0), map, |interp, len| {
-        let elem = ctor_elem(interp, &this, "from")?;
-        new_typed(interp, elem, len)
-    })
+    typed_array_from(interp, &arg(args, 0), map, |interp, len| typed_create(interp, &this, len, "from"))
 }
 
 /// `%TypedArray%.of(...items)` (section 22.2.2.2).
 fn typed_of(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
-    let elem = ctor_elem(interp, &this, "of")?;
-    let ta = new_typed(interp, elem, args.len() as u64)?;
+    if !interp.is_constructor(&this) {
+        return Err(interp.type_error("TypedArray.of must be called on a typed array constructor"));
+    }
+    let ta = typed_create(interp, &this, args.len() as u64, "of")?;
     let view = view_of(interp, ta).ok_or_else(|| Abrupt::Internal("not a typed array".into()))?;
     interp.rooted(&[Value::Object(ta)], |interp| {
         for (i, v) in args.iter().enumerate() {
