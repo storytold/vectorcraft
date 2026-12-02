@@ -1200,6 +1200,7 @@ mod tests {
     fn a_script_gate_does_not_write_over_a_read_only_file() {
         let (base, _) = folders("gate-read-only");
         let out = base.join("out/kept.svg");
+        let _cleanup = ReadOnlyFixture { file: out.clone(), folder: base.clone() };
         std::fs::write(&out, "<svg/>").unwrap();
         let gate = ScriptGate {
             read: ScriptScope::default(),
@@ -1218,14 +1219,47 @@ mod tests {
         assert!(document_write(), "an open document's file is written");
         let mut perms = std::fs::metadata(&out).unwrap().permissions();
         perms.set_readonly(true);
-        std::fs::set_permissions(&out, perms.clone()).unwrap();
+        std::fs::set_permissions(&out, perms).unwrap();
         assert_eq!(check(&kept), (false, true), "a read-only file is read but not written");
         assert!(check(&fresh).0, "a new file next to it is written");
         assert!(!document_write(), "also when it is an open document's file");
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        std::fs::set_permissions(&out, perms).unwrap();
-        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Makes `file` writable again and removes `folder` when the test ends, a failed assertion
+    /// included: Windows does not delete a read-only file.
+    struct ReadOnlyFixture {
+        file: PathBuf,
+        folder: PathBuf,
+    }
+
+    impl Drop for ReadOnlyFixture {
+        fn drop(&mut self) {
+            if let Ok(meta) = std::fs::metadata(&self.file) {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&self.file, perms);
+            }
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    #[test]
+    fn a_read_only_fixture_is_removed_when_its_test_fails() {
+        let (base, _) = folders("read-only-fixture");
+        let file = base.join("out/locked.svg");
+        std::fs::write(&file, "<svg/>").unwrap();
+        let failed = std::panic::catch_unwind(|| {
+            let _cleanup = ReadOnlyFixture { file: file.clone(), folder: base.clone() };
+            let mut perms = std::fs::metadata(&file).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&file, perms).unwrap();
+            assert!(std::fs::metadata(&file).unwrap().permissions().readonly(), "the fixture is read-only");
+            panic!("a failed assertion");
+        });
+        let payload = failed.err().unwrap_or_else(|| panic!("the closure did not panic"));
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"a failed assertion"), "the test's own panic, not a setup failure");
+        assert!(!base.exists(), "{} is left", base.display());
     }
 
     #[test]
