@@ -1692,11 +1692,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 // A pasted symbol set packs from the density recorded for it at Copy.
                 d.carry_set_densities(n, &c, &clip.set_densities);
                 imported.apply(&mut c, d);
-                for (from, to) in &board_ids {
-                    if super::addons::retag_screen_marks(&mut c, *from, *to) {
-                        break;
-                    }
-                }
+                let marks = board_ids.iter().any(|(from, to)| super::addons::retag_screen_marks(&mut c, *from, *to));
                 let sc = vectorcraft_doc::Scaling { patterns: mode == PasteMode::Drag, ..Default::default() };
                 if xf != Affine::IDENTITY {
                     // A cross-document drag carries the graphic's appearance with it,
@@ -1705,7 +1701,17 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 }
                 let layer = match remembered.get(k) {
                     Some(Some(Remembered::Layer(l))) => Some(*l),
-                    Some(Some(Remembered::Make { parent, names })) => make_layers(d, &mut made, *parent, names)?,
+                    Some(Some(Remembered::Make { parent, names })) => {
+                        let last = make_layers(d, &mut made, *parent, names)?;
+                        // The marks layer made again for a copy of an artboard's marks is the marks
+                        // layer, so Create Screen Print Marks finds the copy there.
+                        if let (true, None, [name], Some(l)) = (marks, parent, names.as_slice(), last)
+                            && name == super::addons::SCREEN_MARKS_LAYER
+                        {
+                            super::addons::adopt_screen_marks_layer(d, l);
+                        }
+                        last
+                    }
                     _ => None,
                 };
                 // In a clip group or a clipping layer the bottom child is the clipping path: art pasted

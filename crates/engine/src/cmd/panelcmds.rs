@@ -306,6 +306,42 @@ pub(crate) fn artboard_art(s: &Session, i: usize, art: bool, all: bool, moving: 
     })
 }
 
+/// `arts` (artboard indices with their art) with each artboard's screen print marks group in its
+/// own artboard's entry: another artboard's group lying on one of them goes with its own artboard
+/// when that one is among `arts`, and is left out when it is not. Only the groups on the marks
+/// layer count; a group whose artboard was deleted stays where it is. Copies and cuts of artboards.
+pub(crate) fn marks_with_owners(d: &vectorcraft_doc::Document, arts: Vec<(usize, Vec<NodeId>)>) -> Vec<(usize, Vec<NodeId>)> {
+    let owners = super::addons::screen_marks_owners(d);
+    if owners.is_empty() {
+        return arts;
+    }
+    let board = |i: usize| d.artboards.get(i).map(|a| a.id);
+    let owner = |id: NodeId| owners.get(&id).copied().filter(|o| d.artboards.iter().any(|a| a.id == *o));
+    let mut moved: Vec<(u32, NodeId)> = vec![];
+    let mut arts: Vec<(usize, Vec<NodeId>)> = arts
+        .into_iter()
+        .map(|(i, art)| {
+            let art = art
+                .into_iter()
+                .filter(|id| match owner(*id) {
+                    Some(o) if Some(o) != board(i) => {
+                        moved.push((o, *id));
+                        false
+                    }
+                    _ => true,
+                })
+                .collect();
+            (i, art)
+        })
+        .collect();
+    for (o, id) in moved {
+        if let Some((_, art)) = arts.iter_mut().find(|(i, _)| board(*i) == Some(o)) {
+            art.push(id);
+        }
+    }
+    arts
+}
+
 /// Each of `indices` with the art that goes with it when `art` ([`artboard_art`]), an object
 /// counted once, with the first of them it is on (artboards can overlap).
 pub(crate) fn artboards_art(s: &Session, indices: &[usize], art: bool, all: bool, moving: bool) -> Result<Vec<(usize, Vec<NodeId>)>> {
@@ -315,7 +351,7 @@ pub(crate) fn artboards_art(s: &Session, indices: &[usize], art: bool, all: bool
         let art = artboard_art(s, i, art, all, moving)?.into_iter().filter(|id| seen.insert(*id)).collect();
         arts.push((i, art));
     }
-    Ok(arts)
+    Ok(if moving { arts } else { marks_with_owners(&s.doc()?.doc, arts) })
 }
 
 /// How far a copy of `rect` moves to sit right of the last artboard (Duplicate Artboards, Paste).
@@ -368,6 +404,8 @@ pub(crate) fn artboard_copy(s: &mut Session, p: &Value, cut: bool) -> Result<Val
     if cut {
         refuse_locked(&st.doc, &indices)?;
     }
+    // A cut leaves the screen print marks of an artboard it does not take where they are.
+    let arts = if cut { marks_with_owners(&st.doc, arts) } else { arts };
     let art = st.doc.paint_order(arts.into_iter().flat_map(|(_, a)| a));
     let boards: Vec<_> = indices.iter().filter_map(|i| st.doc.artboards.get(*i).cloned()).collect();
     let clip = Clipboard { source_artboard: boards.first().map(|a| a.rect), artboards: boards, ..Clipboard::copy(st, &art, false) };

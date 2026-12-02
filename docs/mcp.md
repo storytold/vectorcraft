@@ -17797,7 +17797,11 @@ The marks of each artboard are one group, on the top-level layer "Screen Print M
 layer, the command makes it at the bottom of the stack, locked. A layer moved, unlocked or hidden stays as it is.
 `artboard` is an artboard's index (default: the active artboard) and `allArtboards: true` marks every artboard;
 giving both is an error. Running the command again replaces that artboard's group and leaves the other artboards'
-groups alone. A group copied with an artboard duplicated, Alt-dragged or pasted in the same document belongs to the copy. Marks
+groups alone. A group copied with an artboard duplicated, Alt-dragged or pasted in the same document belongs to the copy.
+Another artboard's group lying on an artboard that is duplicated, Alt-dragged, copied or cut goes with its own artboard:
+it is copied with that artboard when that one is copied too, and otherwise stays where it is. A group whose artboard was
+deleted is copied like other art. When the "Screen Print Marks" layer was
+deleted, pasting an artboard with its marks makes the layer again, and the command uses that layer. Marks
 outside the artboard (a negative `inset`) appear in an export or a print clipped to the artboard only as far as its
 bleed reaches. It is one undo step, and none when the marks come out the same (`changed: false`). The selection is
 kept. An unknown position or one named twice, a number out of range, an `ink` that is not [Registration] or a spot

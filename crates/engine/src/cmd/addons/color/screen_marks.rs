@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Create Screen Print Marks",
         ["Object", "Plug-ins", "Color Effects"],
         None,
-        "{positions?: [topLeft|top|topRight|left|right|bottomLeft|bottom|bottomRight…] (each at most once; default: [top, bottom, left, right]; [] draws no targets), size?: target width in pt 4..1000 (36), weight?: stroke weight in pt 0.1..20 (1), inset?: pt from the artboard's edge to the target's outer edge -1000..1000 (18; below 0 the targets sit outside the artboard), ink?: \"[Registration]\" (default) or a spot swatch's name (the targets and the file line), inks?: false (a line naming the document's spot inks, each name in its own ink; tints and [Registration] left out), info?: false (a line with the file name, or the title of a document never saved, and the date and time in UTC), time?: Unix seconds (default: now; null, or no clock as on the web: no date), textSize?: pt 4..72 (9), textPlace?: \"top\"|\"bottom\" (default), textAlign?: \"left\" (default)|\"right\" (the lines start past a target ticked in that corner, and move in past the top or bottom target they would cross; they stay where they are when moving would cross another target or leave the artboard), artboard?: index (default: the active artboard), allArtboards?: false; null is refused except for time} draw registration targets (a circle half the target's width with a cross through it, stroked) inside each artboard, and the lines asked for, as one group per artboard on the layer \"Screen Print Marks\", which is made locked at the bottom of the stack when there is none; running it again replaces that artboard's group. One undo step, none when the marks come out the same; the selection is kept → {changed, layer, ids: [group id…], inks: [spot ink name…]}",
+        "{positions?: [topLeft|top|topRight|left|right|bottomLeft|bottom|bottomRight…] (each at most once; default: [top, bottom, left, right]; [] draws no targets), size?: target width in pt 4..1000 (36), weight?: stroke weight in pt 0.1..20 (1), inset?: pt from the artboard's edge to the target's outer edge -1000..1000 (18; below 0 the targets sit outside the artboard), ink?: \"[Registration]\" (default) or a spot swatch's name (the targets and the file line), inks?: false (a line naming the document's spot inks, each name in its own ink; tints and [Registration] left out), info?: false (a line with the file name, or the title of a document never saved, and the date and time in UTC), time?: Unix seconds (default: now; null, or no clock as on the web: no date), textSize?: pt 4..72 (9), textPlace?: \"top\"|\"bottom\" (default), textAlign?: \"left\" (default)|\"right\" (the lines start past a target ticked in that corner, and move in past the top or bottom target they would cross; they stay where they are when moving would cross another target or leave the artboard), artboard?: index (default: the active artboard), allArtboards?: false; null is refused except for time} draw registration targets (a circle half the target's width with a cross through it, stroked) inside each artboard, and the lines asked for, as one group per artboard on the layer \"Screen Print Marks\", which is made locked at the bottom of the stack when there is none; running it again replaces that artboard's group. Another artboard's group lying on a copied artboard goes with its own artboard. One undo step, none when the marks come out the same; the selection is kept → {changed, layer, ids: [group id…], inks: [spot ink name…]}",
         has_doc,
         screen_marks
     )]
@@ -265,6 +265,11 @@ fn owner(n: &Node) -> Option<u32> {
     tag(n)?.parse().ok()
 }
 
+/// Each marks group on the marks layer of `d`, with the id of the artboard it belongs to.
+pub(crate) fn managed_owners(d: &Document) -> std::collections::HashMap<NodeId, u32> {
+    marks_layer(d).and_then(|l| l.children()).into_iter().flatten().filter_map(|k| Some((k.id, owner(k)?))).collect()
+}
+
 /// Make copy `n` of an artboard's marks group belong to the artboard copied with it: its data
 /// names artboard `from`, and from now on names `to`. Duplicate Artboards, Alt-drag and paste call
 /// it on each copy they make. → whether `n` was such a group.
@@ -281,6 +286,17 @@ pub(crate) fn retag(n: &mut Node, from: u32, to: u32) -> bool {
         }
     });
     true
+}
+
+/// Make top-level layer `layer`, which a paste made for a marks group it copied with an artboard,
+/// the marks layer, when the document has none.
+pub(crate) fn adopt_layer(d: &mut Document, layer: NodeId) {
+    if marks_layer(d).is_some() || !d.layers.iter().any(|l| l.id == layer) {
+        return;
+    }
+    if let Some(l) = d.node_mut(layer) {
+        l.edit_attrs(|a| a.data.push((KEY.into(), "layer".into())));
+    }
 }
 
 /// `n` with every object's id 0: marks drawn again compare equal to marks drawn the same way.

@@ -692,6 +692,9 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
         let art = art.into_iter().filter(|id| !arts.iter().any(|(_, a)| a.contains(id))).collect();
         arts.push((i, art));
     }
+    if copy {
+        arts = super::panelcmds::marks_with_owners(&s.doc()?.doc, arts);
+    }
     let ids: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
     let (index, moved) = s.edit(if copy { "Duplicate Artboard" } else { "Move Artboard" }, |d, _| {
