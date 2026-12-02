@@ -199,13 +199,22 @@ pub(super) fn remember_source(h: &Host, uid: u64, group: &Node) {
     }
     h.dom.tracing.descendants.borrow_mut().entry((uid, group.id.0)).or_insert_with(|| {
         let mut ids = HashSet::new();
-        group.walk(&mut |n| {
-            if n.id != group.id {
-                ids.insert(n.id);
+        // The source image is kept whole, so the art of its own opacity mask is not looked at.
+        let source = group.children().and_then(|c| c.first()).map(|n| n.id);
+        let mut todo: Vec<&Node> = members(group).collect();
+        while let Some(n) = todo.pop() {
+            ids.insert(n.id);
+            if Some(n.id) != source {
+                todo.extend(members(n));
             }
-        });
+        }
         ids
     });
+}
+
+/// The objects `n` holds: its children and the art of its opacity mask.
+fn members(n: &Node) -> impl Iterator<Item = &Node> {
+    n.children().into_iter().flatten().map(|c| &**c).chain(n.extras().mask.as_deref().map(|m| &*m.art))
 }
 
 pub(super) fn same_source(h: &Host, uid: u64, original: NodeId, group: &Node) -> bool {
@@ -321,7 +330,8 @@ fn replace(h: &Host, item: Item, id: &str, params: &Value, key: &str) -> Result<
     })
 }
 
-/// Throws `refusal` when the Image Trace object of `item` holds an object its trace did not make,
+/// Throws `refusal` when the Image Trace object of `item` holds an object its trace did not make
+/// (the art of an opacity mask on it or on one of its objects other than the source image included),
 /// and "Cannot edit page item" when it holds a locked object other than its source image, which
 /// the replacement would discard. The objects looked at are charged to the run either way.
 fn refuse_added(h: &Host, item: Item, refusal: &str) -> Result<(), HostError> {
@@ -338,7 +348,8 @@ fn refuse_added(h: &Host, item: Item, refusal: &str) -> Result<(), HostError> {
         let source = group.children().and_then(|c| c.first()).map(|n| n.id);
         let mut visited = 0u64;
         let mut locked = None;
-        let mut todo: Vec<&Arc<Node>> = group.children().map(|c| c.iter().collect()).unwrap_or_default();
+        // The tracing's own opacity mask goes with it too; the source image is kept whole.
+        let mut todo: Vec<&Node> = members(group).collect();
         while let Some(n) = todo.pop() {
             visited += 1;
             let added = match (&made, ids) {
@@ -353,7 +364,9 @@ fn refuse_added(h: &Host, item: Item, refusal: &str) -> Result<(), HostError> {
             if n.locked && Some(n.id) != source && locked.is_none() {
                 locked = Some(n.id);
             }
-            todo.extend(n.children().into_iter().flatten());
+            if Some(n.id) != source {
+                todo.extend(members(n));
+            }
         }
         Ok((visited, locked.map_or(Ok(()), |id| Err(HostError::Error(format!("Cannot edit page item {}", id.0))))))
     })?;

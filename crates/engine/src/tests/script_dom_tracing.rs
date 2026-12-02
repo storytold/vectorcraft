@@ -1253,6 +1253,69 @@ fn retrace_and_release_refuse_locked_traced_artwork() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// The art of an opacity mask given to the tracing or to an object the trace made is added artwork
+/// too: retracing and releasing discard it, so both refuse, before the document changes.
+#[test]
+fn retrace_and_release_refuse_added_opacity_mask_art() {
+    let base = folder("mask-art");
+    for on_group in [false, true] {
+        for (action, refusal) in [
+            ("p.tracing.tracingOptions.threshold = 90;", "Cannot retrace a tracing containing added artwork"),
+            ("p.tracing.releaseTracing();", "Cannot release a tracing containing added artwork"),
+        ] {
+            let (mut s, image) = session(&base, false);
+            let r = s.execute("imageTrace.make", &json!({"id": image.0})).unwrap();
+            let group = NodeId(r["id"].as_u64().unwrap());
+            let made = s.active().unwrap().doc.node(group).unwrap().children().unwrap()[1].id;
+            let masked = if on_group { group } else { made };
+            s.edit("Mask traced artwork", |d, _| {
+                let art = crate::doc::Node::group(d.alloc_id(), vec![]);
+                d.node_mut(masked).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                Ok(())
+            })
+            .unwrap();
+            let before = vectorcraft_format::save(&s.active().unwrap().doc, false);
+            let steps = undo_steps(&s);
+            let out = log(
+                &mut s,
+                &base,
+                &format!("var p = app.activeDocument.pageItems[0], m = ''; try {{ {action} }} catch (e) {{ m = e.message; }} vc.log(m);"),
+            );
+            assert_eq!(out, [json!(refusal)], "{on_group} {action}");
+            assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before, "{on_group} {action}");
+            assert_eq!(undo_steps(&s), steps, "{on_group} {action}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The source image keeps its opacity mask through retracing and releasing, so its mask art is
+/// not added artwork.
+#[test]
+fn retrace_and_release_take_a_source_image_with_an_opacity_mask() {
+    let base = folder("source-mask");
+    for action in ["p.tracing.tracingOptions.threshold = 90;", "p.tracing.releaseTracing();"] {
+        let (mut s, image) = session(&base, false);
+        s.edit("Mask the image", |d, _| {
+            let art = crate::doc::Node::group(d.alloc_id(), vec![]);
+            d.node_mut(image).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            Ok(())
+        })
+        .unwrap();
+        let mask = s.active().unwrap().doc.node(image).unwrap().extras().mask.clone();
+        s.execute("imageTrace.make", &json!({"id": image.0})).unwrap();
+        assert_eq!(s.active().unwrap().doc.node(image).unwrap().extras().mask, mask, "imageTrace.make: {action}");
+        let out = log(
+            &mut s,
+            &base,
+            &format!("var p = app.activeDocument.pageItems[0], m = ''; try {{ {action} }} catch (e) {{ m = e.message; }} vc.log(m);"),
+        );
+        assert_eq!(out, [json!("")], "{action}");
+        assert_eq!(s.active().unwrap().doc.node(image).unwrap().extras().mask, mask, "{action}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// The `TracingOptions` and `TracingObject` members that are not implemented are left out of
 /// `hasOwnProperty` and `reflect`, and still throw when read.
 #[test]
