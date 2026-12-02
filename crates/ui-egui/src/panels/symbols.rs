@@ -535,7 +535,7 @@ const AT_START: usize = 4;
 /// A click makes a symbol current and a double click edits it; a symbol drags out to the canvas,
 /// onto New Symbol (duplicated) or onto Delete Symbol. Art dragged off the canvas and dropped on the
 /// list becomes a symbol (Shift at the release keeps the art as ordinary art); dropped on a symbol
-/// with Alt it redefines that symbol in one undo step.
+/// with Alt it redefines that symbol in one undo step, and Alt+Shift also keeps the art.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some((doc, revision, uid, reverts, has_sel)) =
         app.session.active().map(|st| (st.doc.clone(), st.revision, st.uid, st.reverts, !st.selection.is_empty()))
@@ -651,8 +651,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         && redefines(&doc, ids)
                     {
                         // Redefine Symbol with the dropped art, which becomes an instance of it, in one
-                        // undo step. Alt art that cannot redefine changes nothing.
-                        run_reported(app, "symbol.update", json!({ "name": target.name, "ids": node_ids(ids) }));
+                        // undo step; Shift keeps the art as ordinary art, as the menu's Redefine Symbol
+                        // does. Alt art that cannot redefine changes nothing.
+                        let mut params = json!({ "name": target.name, "ids": node_ids(ids) });
+                        if mods.shift {
+                            params["keepArt"] = json!(true);
+                        }
+                        run_reported(app, "symbol.update", params);
                     }
                 }
                 PresetEvent::Menu { target, command, .. } => item_command(app, &target.name, &command),
@@ -774,39 +779,43 @@ fn menu_lines(app: &VectorcraftApp) -> Vec<MenuLine> {
     let picked = !marked(app).is_empty();
     let inst = instance_flags(app);
     let name = json!({ "name": sel });
-    let row = |id: &str, params: Value, enabled: bool| MenuLine::Command(CommandRef::with_params(id, params), CommandState::new().enabled(enabled));
+    // Each row is named here: several share a command (New Symbol… and Symbol Options…), and most take params that
+    // the catalog's rows do not list.
+    let row = |id: &str, params: Value, enabled: bool, label: &str| {
+        MenuLine::Command(CommandRef::with_params(id, params), CommandState::new().enabled(enabled).title(tl!(label)))
+    };
     let view = app.ui.symbols_view;
-    let views = View::ALL.iter().map(|&(v, _)| {
+    let views = View::ALL.iter().map(|&(v, label)| {
         let params = json!({ "panel": "symbols", "view": v });
-        MenuLine::Command(CommandRef::with_params("ui.panelView", params), CommandState::new().checked(view == v))
+        MenuLine::Command(CommandRef::with_params("ui.panelView", params), CommandState::new().checked(view == v).title(tl!(label)))
     });
     let mut lines = vec![
         // Shift on New Symbol… and Redefine Symbol keeps the selected art as ordinary art
         // ([`fired_params`]).
-        row("ui.symbolOptions", json!({}), has_sel),
-        row("symbol.update", name.clone(), has_sel && sel.is_some()),
-        row("symbol.duplicate", name.clone(), sel.is_some()),
+        row("ui.symbolOptions", json!({}), has_sel, "New Symbol…"),
+        row("symbol.update", name.clone(), has_sel && sel.is_some(), "Redefine Symbol"),
+        row("symbol.duplicate", name.clone(), sel.is_some(), "Duplicate Symbol"),
         // Asks first, as the panel's button does; the menu row has no Alt shortcut.
-        row(ROW_DELETE, Value::Null, sel.is_some() || picked),
-        row("ui.symbolOptions", json!({ "edit": true, "name": sel }), sel.is_some()),
+        row(ROW_DELETE, Value::Null, sel.is_some() || picked, "Delete Symbol"),
+        row("ui.symbolOptions", json!({ "edit": true, "name": sel }), sel.is_some(), "Symbol Options…"),
         // The selected instance's symbol, else the symbol selected in the panel.
-        row("symbol.edit", if inst.any { json!({}) } else { name.clone() }, inst.any || sel.is_some()),
-        row("symbol.place", name.clone(), sel.is_some()),
-        row("symbol.replace", name.clone(), inst.any && sel.is_some()),
-        row("symbol.breakLink", json!({}), inst.any),
-        row("symbol.instance.reset", json!({}), inst.changed),
-        row("symbol.instance.resetTransform", json!({}), inst.transformed),
-        row("symbol.selectInstances", name, sel.is_some()),
+        row("symbol.edit", if inst.any { json!({}) } else { name.clone() }, inst.any || sel.is_some(), "Edit Symbol"),
+        row("symbol.place", name.clone(), sel.is_some(), "Place Symbol Instance"),
+        row("symbol.replace", name.clone(), inst.any && sel.is_some(), "Replace Symbol"),
+        row("symbol.breakLink", json!({}), inst.any, "Break Link to Symbol"),
+        row("symbol.instance.reset", json!({}), inst.changed, "Reset Symbol Instance"),
+        row("symbol.instance.resetTransform", json!({}), inst.transformed, "Reset Transformation"),
+        row("symbol.selectInstances", name, sel.is_some(), "Select All Instances"),
         MenuLine::Separator,
         // Select All Unused (#4918): the symbols nothing places show selected, and Delete Symbol
         // deletes them all.
-        row(ROW_SELECT_UNUSED, Value::Null, symbols > 0),
+        row(ROW_SELECT_UNUSED, Value::Null, symbols > 0, "Select All Unused"),
         // The document's symbols in name order, as one undo step.
-        row("symbol.sortByName", json!({}), symbols > 1),
+        row("symbol.sortByName", json!({}), symbols > 1, "Sort by Name"),
         MenuLine::Separator,
     ];
     lines.extend(views);
-    lines.extend([MenuLine::Separator, MenuLine::Libraries, row(ROW_SAVE_LIBRARY, Value::Null, symbols > 0)]);
+    lines.extend([MenuLine::Separator, MenuLine::Libraries, row(ROW_SAVE_LIBRARY, Value::Null, symbols > 0, "Save Symbol Library…")]);
     lines
 }
 
@@ -971,6 +980,10 @@ impl LibraryKind for SymbolLibraries {
     }
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.symbol_libraries.path(id).map(str::to_string)
+    }
+    /// [`get`](LibraryKind::get) wraps the library anew each time: by the library the symbols are in.
+    fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
+        a.len() == b.len() && a.first().zip(b.first()).is_none_or(|(a, b)| Arc::ptr_eq(&a.lib, &b.lib))
     }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibSymbol>> {
         lib.iter().map(|s| Row { name: s.name(), item: Some(s) }).collect()

@@ -545,6 +545,8 @@ impl Session {
             effect: None,
             doc: st.doc.clone(),
             selection: Arc::new(st.selection.clone()),
+            active_appearance_item: None,
+            revision: st.revision,
             preview: None,
             tool: false,
             paint,
@@ -572,6 +574,8 @@ impl Session {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
+        self.restore_preview_appearance_item();
+        let before_item = self.active_appearance_item.clone();
         // While the active tool paints with the chosen fill or stroke (the Live Paint Bucket, the
         // Shape Builder), paint previews of that kind change only the colors it paints with, so each
         // preview starts from the colors the interaction began with; so does a preview with
@@ -638,8 +642,11 @@ impl Session {
         }
         let params = self.noted(params);
         let batch_paint = (r.is_ok() && cmd == "command.batch").then(|| self.paint.clone());
+        let after_item = self.active_appearance_item.clone();
         let st = self.doc_mut()?;
         if let Some(it) = &mut st.interaction {
+            it.active_appearance_item =
+                (before_item != after_item).then_some(crate::interaction::PreviewAppearanceItem { before: before_item, after: after_item });
             it.used_defaults_only |= ran_defaults_only;
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
@@ -658,9 +665,14 @@ impl Session {
         // The interaction is taken below, so its starting state is read first: the commit is what
         // the previews that came before it changed.
         let before = (self.depth == 0).then(|| self.active().and_then(|st| st.interaction.as_ref().map(|it| st.layers_view_before(it)))).flatten();
+        // Plug-in events wait for an open interaction only: a commit with none open ends nothing.
+        let open = self.in_interaction() || self.holds_interaction();
         let r = self.commit_interaction_unwatched();
         if let Some(before) = before {
             self.reveal_since(&before);
+        }
+        if r.is_ok() && open {
+            self.plugin_events_interaction_ended();
         }
         r
     }
@@ -757,8 +769,19 @@ impl Session {
         }
     }
 
+    fn restore_preview_appearance_item(&mut self) {
+        let changed = self.active_mut().and_then(|st| st.interaction.as_mut()).and_then(|it| it.active_appearance_item.take());
+        if let Some(changed) = changed
+            && self.active_appearance_item == changed.after
+        {
+            self.active_appearance_item = changed.before;
+        }
+    }
+
     pub fn cancel_interaction(&mut self) -> Result<()> {
+        let open = self.in_interaction() || self.holds_interaction();
         self.put_back_interaction();
+        self.restore_preview_appearance_item();
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
         self.pending_paint = None;
@@ -793,6 +816,9 @@ impl Session {
         // defaults (`defaultsOnly: true`) leaves the defaults it began with.
         if !used_defaults_only {
             self.inherit_new_art();
+        }
+        if open {
+            self.plugin_events_interaction_ended();
         }
         Ok(())
     }

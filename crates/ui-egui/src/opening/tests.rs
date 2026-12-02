@@ -439,7 +439,9 @@ fn a_file_opened_under_automation_roots_finishes_under_them() {
         start(&mut app, "/art/Scoped.vectorcraft", vectorcraft_format::save(&vectorcraft_doc::Document::new(10.0, 10.0), false))
     });
     let scope = app.opening.pending[0].scope.clone();
-    assert!(scope.run(file_access::current).is_some(), "the roots go with the open");
+    assert!(file_access::current().is_none(), "the desktop has no roots here");
+    let (given, kept) = (roots.expect("roots for the folder"), scope.run(file_access::current).expect("the roots go with the open"));
+    assert!(std::sync::Arc::ptr_eq(&given, &kept), "the open keeps the roots it started under");
 }
 
 /// A file asked for again while it is still being read is not read a second time (#3455).
@@ -522,11 +524,9 @@ fn progress(app: &mut VectorcraftApp, ctx: &egui::Context) -> String {
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::export_progress::show(app, ui));
     out.textures_delta.clear();
     let mut texts = String::new();
-    for shape in out.shapes {
-        if let egui::epaint::Shape::Text(t) = shape.shape {
-            texts.push_str(t.galley.text());
-            texts.push('\n');
-        }
+    for (t, _) in crate::tests_labels::text_shapes(&out) {
+        texts.push_str(t.galley.text());
+        texts.push('\n');
     }
     texts
 }
@@ -547,16 +547,20 @@ fn a_file_that_takes_a_while_to_open_shows_a_progress_window() {
     // The app's clock stands still: a read is only old enough for its window after `age`.
     app.now_override = Some(0.0);
     let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
     assert_eq!(progress(&mut app, &ctx), "", "nothing opening");
     start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
     assert_eq!(progress(&mut app, &ctx), "", "not at once");
     age(&mut app);
     progress(&mut app, &ctx); // a new window measures itself unseen first
-    let texts = progress(&mut app, &ctx);
-    for want in ["Opening Big.vectorcraft…", "Reading the file…", "Cancel", "Continue in Background"] {
-        assert!(texts.contains(want), "{want} in {texts}");
+    for _ in 0..6 {
+        let texts = progress(&mut app, &ctx);
+        for want in ["Opening Big.vectorcraft…", "Reading the file…", "Cancel", "Continue in Background"] {
+            assert!(texts.contains(want), "{want} in {texts}");
+        }
+        assert!(!texts.contains("waiting"), "{texts}");
+        assert!(app.any_dialog_open(), "progress remains modal for input");
     }
-    assert!(!texts.contains("waiting"), "{texts}");
     start(&mut app, "/art/Next.vectorcraft", bytes("Next"));
     let texts = progress(&mut app, &ctx);
     assert!(texts.contains("Opening Big.vectorcraft…") && texts.contains("waiting"), "{texts}");
@@ -571,6 +575,24 @@ fn a_file_that_takes_a_while_to_open_shows_a_progress_window() {
     assert_eq!(app.session.documents().len(), before + 2);
 }
 
+#[test]
+fn a_file_ready_while_progress_is_visible_opens_without_hiding_progress() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.now_override = Some(0.0);
+    let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
+    start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
+    age(&mut app);
+    progress(&mut app, &ctx);
+    assert!(progress(&mut app, &ctx).contains("Opening Big.vectorcraft"));
+    assert!(app.any_dialog_open());
+
+    open_ready(&mut app);
+    assert!(app.opening.pending.is_empty());
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some("/art/Big.vectorcraft"));
+    assert_eq!(progress(&mut app, &ctx), "", "completion closes progress");
+}
+
 /// #5930: the progress window's Cancel (`file.cancelOpen`): the file doesn't open, even once it
 /// has been read, and the status bar no longer says it is opening.
 #[test]
@@ -580,10 +602,11 @@ fn cancelling_an_open_opens_nothing() {
     let before = app.session.documents().len();
     start(&mut app, "/art/Big.vectorcraft", bytes("Big"));
     assert!(crate::menus::enabled(&app, "file.cancelOpen"));
+    // The file has been read and its result waits for the next frame when Cancel is pressed.
+    wait_read(&mut app);
     assert_eq!(app.run("file.cancelOpen", json!({})).unwrap()["cancelled"], 1);
     assert!(app.opening.pending.is_empty() && !long_operation_busy(&app));
     assert!(!app.ui.status.starts_with("Opening"), "{}", app.ui.status);
-    std::thread::sleep(std::time::Duration::from_millis(50));
     poll(&mut app);
     assert_eq!(app.session.documents().len(), before);
     assert_ne!(app.ui.recent_files.first().map(String::as_str), Some("/art/Big.vectorcraft"));

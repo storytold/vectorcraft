@@ -103,7 +103,8 @@ fn from_workspace(dir: PathBuf) -> PathBuf {
         return dir;
     }
     let crate_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    crate_dir.join("../..").join(dir)
+    // The workspace root is two levels above `crates/text`.
+    crate_dir.ancestors().nth(2).unwrap_or(&crate_dir).join(dir)
 }
 
 /// The one craft-fonts face web builds embed (family, style).

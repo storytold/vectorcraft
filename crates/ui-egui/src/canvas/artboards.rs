@@ -31,7 +31,7 @@ pub(super) fn checker_of(setup: &vectorcraft_doc::DocSetup) -> Checker {
 }
 
 /// The page frames of document `st` seen through `view`: one per artboard, named "01 - name" with the
-/// Artboard tool or several boards, filled with its paper or the transparency grid (nothing in Outline).
+/// Artboard tool or several boards, filled with its paper or the transparency grid (white in Outline).
 /// Empty while the artboards are hidden.
 pub(super) fn frames(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, view: &View, outline: bool) -> Vec<PageFrame> {
     if !shows_artboards(app) {
@@ -51,7 +51,7 @@ pub(super) fn frames(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, vi
                 frame = frame.name(format!("{:02} - {}", i + 1, ab.name));
             }
             if outline {
-                frame
+                frame.fill(DataColor::new(Color32::WHITE))
             } else if grid {
                 frame.checker(checker_of(setup))
             } else {

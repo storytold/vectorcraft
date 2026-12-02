@@ -12,6 +12,9 @@ pub mod guard;
 pub mod inspect;
 pub mod journal;
 pub mod link_watch;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod packs;
+pub mod plugin_events;
 pub mod schemas;
 pub mod steps;
 pub mod store;
@@ -37,6 +40,7 @@ pub use cmd::pathops::{HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, auto_
 pub use cmd::rasterfx::{export_pdf, flatten_raster_effects};
 pub use cmd::select::{path_fingerprint, storable_selection, stored_path_params, stored_path_step};
 pub use cmd::textwrap::TEXT_WRAP_OFFSET_RANGE;
+pub use cmd::typecmd::can_create_outlines;
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
 pub use journal::Journal;
@@ -220,6 +224,9 @@ pub struct Session {
     /// Whether the loads of the stored plug-ins and of the plug-ins folder go on after the call
     /// that starts them ([`Session::load_plugins_in_background`]).
     plugin_loads_in_background: bool,
+    /// The Language packs' generation the documents were last laid out for
+    /// ([`Session::poll_language_packs`]).
+    packs_seen: u64,
     /// The Scripts folder, whose scripts File › Scripts lists; `None`: no folder
     /// ([`Session::attach_scripts_dir`]).
     scripts_dir: Option<std::path::PathBuf>,
@@ -378,6 +385,19 @@ pub struct Session {
     pub(crate) script_style_trail: script::StyleTrail,
     /// While a slice of a script runs in this session.
     pub(crate) script_in_run: bool,
+    /// A script's `file.new` asked for Overprint Preview, which is turned on when the run ends and
+    /// is not turned on when the run fails.
+    pub(crate) overprint_after_run: bool,
+    /// The one command a member of the script object model runs past
+    /// [`script::refused_to_scripts`] while it is set: `file.print` for `Document.print`, after the
+    /// member checked its options and its file.
+    pub(crate) script_unfenced: Option<&'static str>,
+    /// The printers the frontend lists for the next run, which takes them: `app.printerList` and
+    /// `Document.print` to a printer read them. `None`: scripts cannot print to a printer here.
+    pub script_printers: Option<script::printing::Printers>,
+    /// The jobs the last run that printed to a printer prepared, until the frontend takes them
+    /// ([`Session::take_script_prints`]).
+    pub(crate) script_prints: Vec<script::printing::PreparedPrint>,
     /// The desktop app supplies each window by (document uid, runtime window identity) while a
     /// script runs. Scripts read them as `Document.views`, and the app applies their zoom, center,
     /// and screen mode. This list is empty without windows (headless).
@@ -388,6 +408,13 @@ pub struct Session {
     /// While the active tool's actions run: their commands aren't "a command from outside the
     /// tool" ([`Session::after_command`]).
     pub(crate) in_tool_actions: bool,
+    /// The events plug-ins react to that wait for delivery, and how the documents were at the last
+    /// check ([`plugin_events`]).
+    pub(crate) plugin_events: plugin_events::PluginEvents,
+    /// The frontend delivers plug-in events by the frame ([`Session::deliver_plugin_events`]). Off,
+    /// each top-level command delivers them when it ends. When on, the frontend calls
+    /// [`Session::begin_plugin_event_frame`] once before each frame's deliveries.
+    pub plugin_event_frames: bool,
     /// The warnings of the previews that settling an interaction applied, while a top-level command
     /// or the tool's actions collect them ([`Session::collect_settled_warnings`]).
     settled_warnings: Option<Vec<String>>,
@@ -507,7 +534,7 @@ pub(crate) use command_sets::SELECTS_GIVEN_IDS;
 #[cfg(test)]
 use command_sets::given_ids;
 pub use command_sets::{DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, waits_for_plugin_loads, waits_for_tool_edit};
-pub use doc_state::{DocState, LayersReveal, OpenRows, RecalledSelection, WindowView};
+pub use doc_state::{DocState, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]
 use history::history_budget_for;

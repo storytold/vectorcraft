@@ -47,7 +47,15 @@ pub(super) fn options<I: AsRef<str>>(list: &[(I, &str)]) -> Vec<(String, Label)>
 /// Vector Halftone adds Keep Original. The Color row depends on two values, so the rows are built
 /// from `fields`.
 pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
-    let shapes = [("circle", "Circle"), ("ellipse", "Ellipse"), ("square", "Square"), ("diamond", "Diamond"), ("line", "Line")];
+    let shapes = [
+        ("circle", "Circle"),
+        ("ellipse", "Ellipse"),
+        ("square", "Square"),
+        ("diamond", "Diamond"),
+        ("line", "Line"),
+        ("euclidean", "Euclidean"),
+        ("elliptical", "Elliptical"),
+    ];
     let mut rows = vec![
         Param::new("shape", tl!("Shape"), ParamKind::choice(options(&shapes), Some("circle".into()))),
         Param::new("frequency", tl!("Frequency"), ParamKind::range(1.0, 150.0, 20.0, SliderScale::Linear)).unit(UnitKind::LinesPerInch),

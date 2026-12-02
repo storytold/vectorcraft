@@ -253,6 +253,24 @@ fn transform_each_with_copy_of_50000_objects_takes_few_tree_walks() {
     undo_gives_back(&mut s, &before);
 }
 
+/// A move of 10,000 selected objects walks the tree once for the paint order and the top-level
+/// objects, once for Transform Patterns and the edit, and once for the selection's check after the
+/// edit. It reads each object's compound path at the object's place, so the only lookups by id are
+/// the range check's, one per object.
+#[test]
+fn moving_10000_selected_objects_walks_the_tree_three_times() {
+    let n = 10_000;
+    let mut s = session(n, square);
+    let ids = layer(&s, 0);
+    let (walks, lookups) = (vectorcraft_doc::tree_walks(), vectorcraft_doc::path_lookups());
+    s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+    let (walks, lookups) = (vectorcraft_doc::tree_walks() - walks, vectorcraft_doc::path_lookups() - lookups);
+    assert_eq!(walks, 3, "walked the tree {walks} times");
+    assert!(lookups <= n as u64, "{lookups} lookups by id for {n} objects");
+    assert_eq!(bounds(&s, ids[n - 1]), square_at(n - 1) + vectorcraft_geom::Vec2::new(3.0, 0.0));
+    assert!(selected(&s, &ids));
+}
+
 #[test]
 fn offset_path_of_50000_objects_takes_few_tree_walks() {
     let s = session(50_000, square);
@@ -417,7 +435,7 @@ fn alt_drag_of_30000_objects_takes_few_tree_walks() {
     assert_eq!(s.doc().unwrap().history.undo.last().map(|e| e.label.as_str()), Some("Copy"));
     // The squares stay; their copies move together.
     let moved = bounds(&s, copies[0]).origin() - square_at(0).origin();
-    assert!(moved.x > 0.0, "{moved:?}");
+    assert!((moved.x - 80.0).abs() < 1e-6 && moved.y.abs() < 1e-6, "the copies move by the drag: {moved:?}");
     for (k, (id, copy)) in ids.iter().zip(&copies).enumerate() {
         assert_eq!(bounds(&s, *id), square_at(k));
         assert_eq!(bounds(&s, *copy), square_at(k) + moved);

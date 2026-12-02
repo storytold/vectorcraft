@@ -767,6 +767,25 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(CommandRef::new(THUMBNAIL_VIEW), on(true).checked(!view.list));
     states.set(CommandRef::new(LIST_VIEW), on(true).checked(view.list));
     states.set(CommandRef::new(SAVE_LIBRARY), on(!list.is_empty()));
+    let names = [
+        (new_brush("calligraphic"), "New Calligraphic Brush"),
+        (new_brush("bristle"), "New Bristle Brush"),
+        (new_brush("art"), "New Art Brush from Selection"),
+        (new_brush("scatter"), "New Scatter Brush from Selection"),
+        (new_brush("pattern"), "New Pattern Brush from Selection"),
+        (CommandRef::new(DUPLICATE), "Duplicate Brush"),
+        (CommandRef::new(DELETE_BRUSH), "Delete Brush"),
+        (CommandRef::new(SELECT_UNUSED), "Select All Unused"),
+        (CommandRef::new(THUMBNAIL_VIEW), "Thumbnail View"),
+        (CommandRef::new(LIST_VIEW), "List View"),
+        (CommandRef::new(SAVE_LIBRARY), "Save Brush Library…"),
+    ];
+    super::name_rows(states, names);
+    for (ty, label) in KINDS {
+        let title = crate::i18n::fmt(tl!("Show {kind} Brushes"), &[("kind", tl!(label))]);
+        let state = states.get(&show_kind(ty)).cloned().unwrap_or_default();
+        states.set(show_kind(ty), state.title(title));
+    }
 }
 
 /// Runs the panel menu's own row `id`; `None` for an id that is not one of them.
@@ -864,6 +883,9 @@ impl LibraryKind for BrushLibraries {
     }
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.brush_libraries.path(id).map(str::to_string)
+    }
+    fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
+        Rc::ptr_eq(a, b)
     }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibBrush>> {
         lib.iter().map(|b| Row { name: b.name(), item: Some(b) }).collect()

@@ -30,16 +30,10 @@ fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>, draw
         ..Default::default()
     };
     let out = crate::testing::part_frame(app, ctx, raw, draw);
-    fn walk(s: &egui::Shape, v: &mut Vec<(String, Rect)>) {
-        match s {
-            egui::Shape::Text(t) => v.push((t.galley.text().to_string(), Rect::from_min_size(t.pos, t.galley.size()))),
-            egui::Shape::Vec(s) => s.iter().for_each(|s| walk(s, v)),
-            _ => {}
-        }
-    }
-    let mut texts = vec![];
-    out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
-    texts
+    crate::tests_labels::text_shapes(&out)
+        .into_iter()
+        .map(|(t, transform)| (t.galley.text().to_string(), transform * Rect::from_min_size(t.pos, t.galley.size())))
+        .collect()
 }
 
 /// How many fields show `v` points: painted as one run, or as its number with the unit as the next run on its row.

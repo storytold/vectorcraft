@@ -840,8 +840,8 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 
 /// Enable or disable the panel menu's commands as [`can`] says.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
-    for id in COMMANDS {
-        states.set(CommandRef::new(id), CommandState::new().enabled(can(app, id)));
+    for (id, label) in COMMANDS.into_iter().zip([tl!("Clear All Tabs"), tl!("Delete Tab"), tl!("Repeat Tab")]) {
+        states.set(CommandRef::new(id), CommandState::new().enabled(can(app, id)).title(label));
     }
 }
 

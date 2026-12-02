@@ -197,6 +197,10 @@ fn transparency_dither_keeps_a_share_of_partly_transparent_pixels() {
             let dithered = file(&mut s, p.clone());
             let [left, right] = opaque_halves(&pixels(&dithered));
             assert!((left - 0.25).abs() < 0.1 && (right - 0.75).abs() < 0.1, "{format} {method}: {left} {right}");
+            if method == "pattern" {
+                // The ordered pattern keeps exactly one pixel of each 2x2 cell at 25% and three at 75%.
+                assert_eq!([left, right], [0.25, 0.75], "{format}");
+            }
             if format == "gif" {
                 assert_eq!(gif_transparent_index(&dithered), Some(0), "{method}");
             }

@@ -23,6 +23,21 @@ fn picked(panel: &Panel) -> (Vec<RowKey>, Option<RowKey>, Option<RowKey>) {
     (s.items.clone(), s.lead, s.anchor)
 }
 
+/// Every footer action is announced as a button named by its label, and none announces a pressed state: they are
+/// plain actions. Add New Effect announces the menu it opens.
+#[test]
+fn the_footer_actions_are_buttons_without_a_pressed_state() {
+    use craft::ui::contract::{PopupKind, Role};
+
+    let panel = Panel::new(app_with_a_selected_rectangle(), show);
+    for name in ["Add New Stroke", "Add New Fill", "Add New Effect", "Delete Selected Item", "Duplicate Selected Item", "Clear Appearance"] {
+        assert!(panel.shows_role(name, Role::BUTTON), "{name} is a button");
+        assert_eq!(panel.toggled(name), None, "{name} announces no pressed state");
+    }
+    assert_eq!(panel.popup_kind("Add New Effect"), Some(PopupKind::Menu));
+    assert_eq!(panel.popup_kind("Clear Appearance"), None);
+}
+
 /// Duplicating rows picks the copies, each right above its original, as the Layers panel does:
 /// the active row's copy becomes active, the anchor's copy the anchor.
 #[test]
@@ -675,6 +690,34 @@ fn an_appearance_row_held_across_file_revert_is_not_dropped_on_the_footer() {
     hold(&mut panel);
     panel.release();
     assert_eq!(items(&panel), before + 1, "a drag started after the revert still duplicates the row");
+}
+
+/// A floating group at the narrowest panel width shows the "Stroke:" and "Fill:" links whole, as wide as a wide group
+/// shows them: the stroke weight beside them is a small field inside the panel, and the stroke and fill swatches still
+/// stand in one column.
+#[test]
+fn the_narrowest_group_shows_the_stroke_and_fill_labels_whole() {
+    use crate::panel_docking::PANEL_MIN_WIDTH;
+    use crate::tests::panel_harness::{Place, floated};
+    let one = |shown: &crate::tests::panel_harness::Shown, name: &str, width: f32| {
+        let rects = shown.rects(name);
+        assert_eq!(rects.len(), 1, "one {name:?} at {width} pt: {rects:?}");
+        rects[0]
+    };
+    let links = |width: f32| {
+        let shown = floated(app_with_a_selected_rectangle(), "appearance", "en", Place::Floating(width), &["Stroke:", "Fill:"]);
+        let [stroke, fill] = ["Stroke:", "Fill:"].map(|name| one(&shown, name, width).width());
+        let [stroke_well, fill_well] = ["Stroke swatch", "Fill swatch"].map(|name| one(&shown, name, width).left());
+        assert!((stroke_well - fill_well).abs() < 0.5, "the swatches stand at {stroke_well} and {fill_well} pt at {width} pt");
+        let weight = one(&shown, "Weight", width);
+        assert!(shown.body.contains_rect(weight), "the weight field {weight:?} stands inside the panel {:?} at {width} pt", shown.body);
+        ([stroke, fill], format!("stroke swatch at {stroke_well} pt, weight {weight:?}"))
+    };
+    let (wide, _) = links(400.0);
+    let (narrow, row) = links(PANEL_MIN_WIDTH);
+    for (at, name) in ["Stroke:", "Fill:"].iter().enumerate() {
+        assert!(narrow[at] >= wide[at] - 0.5, "{name:?} is {} pt wide at {PANEL_MIN_WIDTH} pt and {} pt at 400 pt ({row})", narrow[at], wide[at]);
+    }
 }
 
 /// The panel's subject is the `Arc` the document holds for the selected object, a targeted group
