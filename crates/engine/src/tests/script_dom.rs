@@ -160,6 +160,25 @@ fn control_bounds_leave_out_hidden_paths() {
     assert_eq!(out[1], out[0], "{out:?}");
 }
 
+/// Each anchor `controlBounds` visits counts toward the data a run passes, so reading the bounds of
+/// a large path again and again ends the run where reading its geometric bounds does not.
+#[test]
+fn control_bounds_count_the_anchors_they_visit() {
+    let (mut s, _, _) = doc();
+    let d: String = (0..2000u32).map(|i| format!(" L{} {}", i % 300, (i * 7) % 200)).collect();
+    let id = s.execute("path.create", &json!({"d": format!("M0 0{d}")})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    // 100 reads of 2001 anchors are about 200 KB of steps, over a 64 KiB limit.
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let read = |s: &mut Session, what: &str| run(s, &format!("var i = app.activeDocument.selection[0]; for (var n = 0; n < 100; n++) i.{what};"));
+    let geometric = read(&mut s, "geometricBounds");
+    let control = read(&mut s, "controlBounds");
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    geometric.unwrap();
+    let e = control.unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "{e}");
+}
+
 /// The `controlBounds` of a clip group leave out the handles of the clipped art past the clipping
 /// path.
 #[test]
@@ -446,6 +465,36 @@ fn app_undo_and_redo_step_through_the_runs_edits() {
     let mut s = Session::new();
     assert!(failure(&mut s, "app.undo();").contains("No active document"));
     assert!(failure(&mut s, "app.redo();").contains("No active document"));
+}
+
+/// A layer, page item or artboard read before `app.undo()` took it away is stale, even when an
+/// object added afterwards takes its id; one that `app.redo()` brings back, and one that was there
+/// before the undone step, still work.
+#[test]
+fn a_handle_from_before_an_undo_does_not_name_a_later_object() {
+    let (mut s, _, _) = doc();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, kept = d.layers[0], m;\
+         var a = d.layers.add(); app.undo(); var b = d.layers.add(); b.name = 'b';\
+         m = ''; try { a.name = 'x'; } catch (e) { m = e.message; } vc.log([m, b.name]);\
+         m = ''; try { a.groupItems.length; } catch (e) { m = e.message; } vc.log(m);\
+         var p = d.groupItems.add(); app.undo(); var q = d.groupItems.add(); q.name = 'q';\
+         m = ''; try { p.name = 'y'; } catch (e) { m = e.message; } vc.log([m, q.name]);\
+         var r = d.artboards.add([500, 300, 700, 100]); app.undo(); var t = d.artboards.add([800, 300, 1000, 100]); t.name = 't';\
+         m = ''; try { r.name = 'z'; } catch (e) { m = e.message; } vc.log([m, t.name]);\
+         var c = d.layers.add(); app.undo(); app.redo(); c.name = 'c'; kept.name = 'kept'; vc.log([c.name, kept.name]);",
+    );
+    assert_eq!(
+        out,
+        vec![
+            json!(["Stale layer", "b"]),
+            json!("Stale layer"),
+            json!(["Stale page item", "q"]),
+            json!(["Stale artboard", "t"]),
+            json!(["c", "kept"]),
+        ]
+    );
 }
 
 /// An opacity a graph mark already has still replaces the opacity another mark of its series left on
@@ -877,6 +926,19 @@ fn an_object_cannot_go_behind_a_clipping_path() {
     log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('mask').move(p.getByName('art'), ElementPlacement.PLACEAFTER);");
     assert_eq!(kids(&s), before);
     assert_eq!(undo_steps(&s), steps);
+    // The clipping path put at the end of its own clip group stays where it is; put on top of the
+    // group's contents, it is refused.
+    log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('mask').move(p.getByName('art').parent, ElementPlacement.PLACEATEND);");
+    assert_eq!(kids(&s), before);
+    assert_eq!(undo_steps(&s), steps);
+    for place in ["INSIDE", "PLACEATBEGINNING"] {
+        let e = failure(
+            &mut s,
+            &format!("var p = app.activeDocument.pageItems; p.getByName('mask').move(p.getByName('art').parent, ElementPlacement.{place});"),
+        );
+        assert!(e.contains("the clipping path stays at the bottom of its clip group"), "{place}: {e}");
+        assert_eq!(kids(&s), before, "{place}");
+    }
     let c = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
     s.execute("object.setProps", &json!({"id": c.0, "name": "c"})).unwrap();
     log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('c').move(p.getByName('art').parent, ElementPlacement.PLACEATEND);");
@@ -2236,7 +2298,8 @@ fn remove_and_remove_all_refuse_art_on_a_locked_artboard() {
 fn scoped_remove_all_refuses_art_on_a_locked_artboard() {
     let (mut s, a, b) = doc();
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
-    s.execute("object.group", &json!({})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setProps", &json!({"id": g, "name": "locked"})).unwrap();
     let c = rect(&mut s, 200.0, 100.0, 20.0, 20.0);
     let e = rect(&mut s, 250.0, 100.0, 20.0, 20.0);
     s.execute("select.set", &json!({"ids": [c.0, e.0]})).unwrap();
@@ -2249,20 +2312,32 @@ fn scoped_remove_all_refuses_art_on_a_locked_artboard() {
         .unwrap();
     };
     lock(&mut s, true);
+    // A path and a group on a second, unlocked artboard, made last so each lists first in its
+    // scope, are not deleted either.
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 400, "height": 300})).unwrap();
+    let u = rect(&mut s, 1300.0, 100.0, 20.0, 20.0);
+    let v = rect(&mut s, 1100.0, 100.0, 20.0, 20.0);
+    let w = rect(&mut s, 1150.0, 100.0, 20.0, 20.0);
+    s.execute("select.set", &json!({"ids": [v.0, w.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
     let before = format!("{:?}", s.active().unwrap().doc.layers);
     let steps = undo_steps(&s);
     for scope in [
         "app.activeDocument.layers[0].pageItems",
         "app.activeDocument.layers[0].groupItems",
         "app.activeDocument.groupItems",
-        "app.activeDocument.groupItems[0].pageItems",
+        "app.activeDocument.groupItems.getByName('locked').pageItems",
         "app.activeDocument.layers[0].compoundPathItems",
         "app.activeDocument.compoundPathItems",
     ] {
-        let err = failure(&mut s, &format!("{scope}.removeAll();"));
-        assert!(err.contains("cannot delete objects on a locked artboard"), "{scope}: {err}");
+        // The error is caught, so the run keeps whatever `removeAll()` did before it threw.
+        let out = log(&mut s, &format!("var m = ''; try {{ {scope}.removeAll(); }} catch (e) {{ m = e.message; }} vc.log(m);"));
+        assert!(out[0].as_str().is_some_and(|m| m.contains("cannot delete objects on a locked artboard")), "{scope}: {out:?}");
         assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before, "{scope}");
         assert_eq!(undo_steps(&s), steps, "{scope}");
+        let doc = &s.active().unwrap().doc;
+        assert!([u, v, w].iter().all(|i| doc.node(*i).is_some()), "{scope}");
     }
     lock(&mut s, false);
     let out = log(&mut s, "var d = app.activeDocument; d.layers[0].pageItems.removeAll(); vc.log(d.pageItems.length);");
@@ -3262,6 +3337,44 @@ fn remove_all_on_a_clip_group_releases_its_mask() {
         "var g = app.activeDocument.groupItems[0]; g.groupItems.add(); g.groupItems.removeAll(); vc.log(g.clipped); vc.log(g.pageItems.length);",
     );
     assert_eq!(out, [json!(true), json!(2)]);
+}
+
+/// Deleting a clip group's clipping path while other art stays in the group releases the mask, so
+/// the art above it is not made the clipping path. `remove()` on the clipping path does the same,
+/// and so does emptying a clipping layer with the document's `pageItems.removeAll()`.
+#[test]
+fn deleting_a_clipping_path_releases_its_mask() {
+    let (mut s, a, b) = doc();
+    let c = rect(&mut s, 200.0, 100.0, 20.0, 20.0);
+    let e = rect(&mut s, 250.0, 100.0, 20.0, 20.0);
+    s.execute("select.set", &json!({"ids": [c.0, e.0]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    s.execute("select.add", &json!({"ids": [a.0, b.0]})).unwrap();
+    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let kids = |s: &Session| s.active().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
+    let mask = kids(&s)[0];
+    assert!(matches!(s.active().unwrap().doc.node(mask).unwrap().kind, NodeKind::Compound { .. }));
+    s.execute("object.setProps", &json!({"id": mask.0, "name": "mask"})).unwrap();
+    let clips = |s: &Session| s.active().unwrap().doc.node(g).unwrap().clips();
+    let out = log(&mut s, "var g = app.activeDocument.groupItems[0]; g.compoundPathItems.removeAll(); vc.log([g.clipped, g.pageItems.length]);");
+    assert_eq!(out, [json!([false, 2])]);
+    assert!(!clips(&s));
+    assert_eq!(kids(&s), [a, b]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(clips(&s));
+    let out =
+        log(&mut s, "var g = app.activeDocument.groupItems[0]; g.pageItems.getByName('mask').remove(); vc.log([g.clipped, g.pageItems.length]);");
+    assert_eq!(out, [json!([false, 2])]);
+    assert!(!clips(&s));
+    assert_eq!(kids(&s), [a, b]);
+    // A clipping layer emptied by `pageItems.removeAll()` releases its mask too.
+    let (mut s, _, _) = doc();
+    let layer = s.active().unwrap().doc.layers[0].id;
+    s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
+    assert!(s.active().unwrap().doc.layers[0].clips());
+    log(&mut s, "app.activeDocument.pageItems.removeAll();");
+    assert!(!s.active().unwrap().doc.layers[0].clips());
 }
 
 #[test]

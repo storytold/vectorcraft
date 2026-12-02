@@ -783,27 +783,11 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
     if !ids.is_empty() {
         // The container stays, empty, as a compound path whose last path `remove()` takes out does.
         let params = json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "keepEmpty": c.is_some()});
-        // An emptied clipping group releases its mask, so an object added to it later is not
-        // made its clipping path.
-        // Only a deletion that takes every object of the group, its clipping path included, does.
-        let clipped = c.filter(|c| {
-            with_doc(h, doc, |_, st| {
-                st.doc.node(*c).is_some_and(|n| {
-                    matches!(n.kind, NodeKind::Group { .. })
-                        && n.clips()
-                        && n.children().is_some_and(|k| {
-                            let gone: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
-                            k.iter().all(|k| gone.contains(&k.id))
-                        })
-                })
-            })
-        });
-        on_doc(h, doc.uid, true, |h| {
-            if let Some(g) = clipped {
-                command(h, "layer.clippingMask.toggle", &json!({"id": g.0}))?;
-            }
-            command(h, "edit.clear", &params)
-        })?;
+        // A deletion that takes a clipping path releases its clip group's or clipping layer's mask,
+        // so neither the object above it nor one added later is made the clipping path. A deletion
+        // that leaves the clipping path keeps the mask.
+        let released = with_doc(h, doc, |_, st| super::masks_cleared_by(&st.doc, &ids));
+        on_doc(h, doc.uid, true, |h| super::clear_releasing(h, &released, &params))?;
     }
     Ok(Data::Undefined)
 }

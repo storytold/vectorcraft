@@ -2273,13 +2273,16 @@ fn items_remove_all(h: &Host, a: &[Data]) -> Answer {
         return layers::scoped_remove_all(h, a);
     }
     let doc = items_doc(h, a)?;
-    let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
+    let (ids, refused, on_locked, released) = with_doc(h, doc, |_, st| {
         let ids = top_items(&st.doc);
         let whole = |id: &NodeId| editable(&st.doc, *id) && st.doc.node(*id).is_some_and(all_editable);
         let refused: Vec<u64> = ids.iter().filter(|i| !whole(i)).map(|i| i.0).take(20).collect();
         let locks = st.doc.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        (ids, refused, on_locked)
+        // A clipping layer emptied of its art releases its mask, so art added later is not made its
+        // clipping path.
+        let released = masks_cleared_by(&st.doc, &ids);
+        (ids, refused, on_locked, released)
     });
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
@@ -2290,7 +2293,7 @@ fn items_remove_all(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
     if !ids.is_empty() {
-        on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+        on_doc(h, doc.uid, true, |h| clear_releasing(h, &released, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
     }
     Ok(Data::Undefined)
 }
@@ -2552,24 +2555,31 @@ fn item_control(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     // An object with nothing in it reads zeros, as its other bounds do.
     let (Some(r), f) = item_rect(h, item, true)? else { return Ok(Data::Array(vec![num(0.0), num(0.0), num(0.0), num(0.0)])) };
-    let r = with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or(r, |n| take_in_handles(n, r)));
+    // Each object and anchor the walk visits is charged, so reading a large group's bounds again
+    // and again counts against the run.
+    let mut steps = 0u64;
+    let r = with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or(r, |n| take_in_handles(n, r, &mut steps)));
+    h.charge_call(steps)?;
     Ok(f.bounds(h.dom.coords.get(), r))
 }
 
-/// `r` with the anchors and direction handles of the shown paths in `n`. Hidden objects, the
-/// objects in them and guides are left out, as the visible bounds leave them out, and a clip group
-/// or clipping layer gives only its clipping path's.
-fn take_in_handles(n: &crate::doc::Node, mut r: Rect) -> Rect {
+/// `r` with the anchors and direction handles of the shown paths in `n`, adding the objects and
+/// anchors it visits to `steps`. Hidden objects, the objects in them and guides are left out, as
+/// the visible bounds leave them out, and a clip group or clipping layer gives only its clipping
+/// path's.
+fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64) -> Rect {
+    *steps += 1;
     if !n.visible || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
         return r;
     }
     for a in n.path_data().iter().flat_map(|p| p.subpaths.iter()).flat_map(|s| s.anchors.iter()) {
+        *steps += 1;
         r = r.union_pt(a.p).union_pt(a.h_in).union_pt(a.h_out);
     }
     let children = n.children().map_or(&[][..], Vec::as_slice);
     let children = if n.clips() { &children[..children.len().min(1)] } else { children };
     for c in children {
-        r = take_in_handles(c, r);
+        r = take_in_handles(c, r, steps);
     }
     r
 }
@@ -2704,9 +2714,35 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
     if on_locked {
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {}", item.id.0)));
     }
+    let released = with_doc(h, item.doc, |_, st| masks_cleared_by(&st.doc, &[item.id]));
     // A compound path whose last path this is stays, empty, as it does after `move`.
-    edit_item(h, item, "edit.clear", &json!({"ids": [item.id.0], "keepEmpty": true}))?;
+    let params = json!({"ids": [item.id.0], "keepEmpty": true});
+    paths::see_all_points(h);
+    let kept = h.dom.editing.replace(Some(item));
+    let r = atomically(h, |h| on_doc(h, item.doc.uid, true, |h| clear_releasing(h, &released, &params)));
+    h.dom.editing.set(kept);
+    r?;
     Ok(Data::Undefined)
+}
+
+/// The clip groups and clipping layers whose clipping path is one of `ids`. Deleting a clipping
+/// path releases its mask, so the object above it does not become the clipping path.
+pub(super) fn masks_cleared_by(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    ids.iter()
+        .filter_map(|i| {
+            let p = d.parent_of(*i)?;
+            let n = d.node(p)?;
+            (n.clips() && n.children()?.first().is_some_and(|c| c.id == *i)).then_some(p)
+        })
+        .collect()
+}
+
+/// Releases the masks of `released` ([`masks_cleared_by`]), then runs `edit.clear` with `params`.
+pub(super) fn clear_releasing(h: &Host, released: &[NodeId], params: &Value) -> std::result::Result<Data, HostError> {
+    for g in released {
+        command(h, "layer.clippingMask.toggle", &json!({"id": g.0}))?;
+    }
+    command(h, "edit.clear", params)
 }
 
 /// The error of `remove()` and `removeAll()` for an object on a locked artboard.
@@ -2842,7 +2878,8 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
             }
             (_, None) => count,
         };
-        let stays = mask_stays && at == 0 && to.how != Placement::Bottom;
+        // Any other place for the clipping path is left to `node.move`, which refuses it.
+        let stays = mask_stays && at == 0;
         Ok::<_, HostError>(if clips && !stays { at.max(1) } else { at })
     })?;
     let now = with_doc(h, doc, |_, st| st.doc.position(id));

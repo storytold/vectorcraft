@@ -3042,9 +3042,11 @@ through `$`:
   directly above the relative object and `PLACEAFTER` directly below it. The clipping path of a clip group or clipping layer stays at its bottom: `PLACEATEND` puts the
   object directly above the clipping path, and `PLACEAFTER` with the clipping path as the relative object throws
   `an object cannot go below a clipping mask` and moves or copies nothing (VectorCraft's own rule). The exceptions
-  are `mask.move(mask, ElementPlacement.PLACEAFTER)` on the clipping path itself and `mask.move(art,
-  ElementPlacement.PLACEAFTER)` with the object directly above it, which succeed and leave the document unchanged;
-  `mask.duplicate(mask, ElementPlacement.PLACEAFTER)` still throws. An object of
+  are `mask.move(mask, ElementPlacement.PLACEAFTER)` on the clipping path itself, `mask.move(art,
+  ElementPlacement.PLACEAFTER)` with the object directly above it and `mask.move(group, ElementPlacement.PLACEATEND)`
+  with its own clip group, which succeed and leave the document unchanged;
+  `mask.duplicate(mask, ElementPlacement.PLACEAFTER)` still throws. Any other place for the clipping path, such as
+  `INSIDE` or `PLACEATBEGINNING` of its own clip group, throws the `node.move` error below and moves nothing. An object of
   another document throws `Cross-document placement is not available`, and when
   `node.move` refuses the place of a copy, `duplicate` throws that error and leaves the documents, the selection and
   the undo history as they were before the call. `move` on an object that is hidden or locked, inside a hidden or
@@ -3106,8 +3108,9 @@ through `$`:
   is hidden or locked, is inside a hidden or locked layer or group, or is a group that holds one, and `removeAll()`
   when any object is, throw `cannot delete hidden or locked objects` and delete nothing. `remove()` on an object on
   a locked artboard, and `removeAll()` when any object is on one, throw `cannot delete objects on a locked artboard`
-  and delete nothing. A clip group's `removeAll()` that deletes every object in it, the clipping path included,
-  also releases the group's clipping mask in the same undo step. Setting `width` or `height` scales the object along
+  and delete nothing. `remove()`, and any collection's `removeAll()`, that deletes the clipping path of a clip group
+  or clipping layer also releases that clipping mask in the same undo step, so the object above the clipping path
+  does not become the new clipping path; a deletion that leaves the clipping path keeps the mask. Setting `width` or `height` scales the object along
   the page's axes, so a rotated object then reads back the size that was set. `index` and `getByName` throw
   `Not found`; and
   `app.activeDocument` with no document open throws `No active document`. `Document.selection` takes one page item,
@@ -3153,7 +3156,8 @@ through `$`:
   `index(key)`, `getByName(name)`, `add()` and `removeAll()`. `groupItems.add()` runs `object.newGroup`.
   `clipped` runs `layer.clippingMask.toggle`. `artboards` (https://ai-scripting.docsforadobe.dev/jsobjref/Artboards/)
   has `length`, `[i]`, `index(key)`, `getByName(name)`, `add(artboardRect)` (runs `artboard.new`),
-  `insert(artboardRect, index)` (runs `artboard.new` and `artboard.reorder`, and returns `undefined`), `remove(index)` (runs
+  `insert(artboardRect, index)` (runs `artboard.new`, then `artboard.reorder` when `index` is not the index the new
+  artboard got, so an index that appends runs no `artboard.reorder`; returns `undefined`), `remove(index)` (runs
   `artboard.delete`), `getActiveArtboardIndex()` and `setActiveArtboardIndex(index)`. An `Artboard`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Artboard/) has `typename`, `parent`, `artboardRect`, `name`,
   `rulerOrigin`, `rulerPAR` (0.1 to 10), `showCenter`, `showCrossHairs`, `showSafeAreas` and `remove()`; its
