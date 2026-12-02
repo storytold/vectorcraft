@@ -165,6 +165,9 @@ pub struct VectorcraftApp {
     pub last_effect: Option<(String, serde_json::Value)>,
     /// Last successful destructive Pathfinder operation, repeated on the current selection.
     pub last_pathfinder: Option<String>,
+    /// The printers listed when `script.startup.run` queued its runs: each queued run lists them
+    /// as it starts, without asking the print service again.
+    pub(crate) queued_script_printers: Option<vectorcraft_engine::script::printing::Printers>,
     /// The parameters each object filter plug-in last ran with (Object › Plug-ins › Apply Last Filter).
     pub last_filters: dialogs::plugin::LastFilters,
     /// The Character panel field that takes the keyboard focus when the panel next draws it
