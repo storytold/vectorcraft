@@ -476,7 +476,12 @@ impl Document {
     pub fn transformed_guide(&self, g: &Guide, xf: Affine) -> Option<GuideTransform> {
         let (a, b) = self.guide_line(g)?;
         let (a, b) = (xf * a, xf * b);
-        let tol = 1e-9 * a.distance(b).max(1.0);
+        let len = a.distance(b);
+        if len == 0.0 {
+            let pos = if g.vertical { a.x } else { a.y };
+            return Some(GuideTransform::Ruler { vertical: g.vertical, pos, span: None });
+        }
+        let tol = 1e-9 * len;
         let finite = Guide::clean_span(g.span).is_some();
         Some(if (a.x - b.x).abs() <= tol {
             let span = finite.then(|| Guide::clean_span(Some((a.y, b.y)))).flatten();
@@ -1397,5 +1402,32 @@ mod tests {
         let kept = d.clone();
         d.tidy_guide_spans();
         assert!(Arc::ptr_eq(&d.layers[0], &kept.layers[0]));
+    }
+
+    #[test]
+    fn short_and_collapsed_finite_guides_keep_expected_axis() {
+        let d = Document::new(400.0, 300.0);
+        let short_h = Guide { span: Some((0.0, 5e-10)), ..Guide::new(false, 40.0) };
+
+        // Translating a very short (< 1e-9) horizontal finite guide keeps it horizontal with its finite span.
+        let moved = d.transformed_guide(&short_h, Affine::translate(Vec2::new(5.0, 10.0)));
+        assert_eq!(moved, Some(GuideTransform::Ruler { vertical: false, pos: 50.0, span: Some((5.0, 5.0 + 5e-10)) }));
+
+        // Quarter-turn rotation still switches a short horizontal guide to vertical with a finite span.
+        let rot90 = Affine::rotate(std::f64::consts::FRAC_PI_2);
+        match d.transformed_guide(&short_h, rot90) {
+            Some(GuideTransform::Ruler { vertical: true, pos, span: Some((s0, s1)) }) => {
+                assert!((pos - -40.0).abs() < 1e-9);
+                assert!((s1 - s0 - 5e-10).abs() < 1e-18);
+            }
+            other => panic!("expected vertical finite Ruler after 90° rotation, got {other:?}"),
+        }
+
+        // Collapsing a guide to zero length keeps its original orientation and clears its span.
+        let collapsed_h = d.transformed_guide(&short_h, Affine::scale(0.0));
+        assert_eq!(collapsed_h, Some(GuideTransform::Ruler { vertical: false, pos: 0.0, span: None }));
+        let short_v = Guide { span: Some((10.0, 20.0)), ..Guide::new(true, 15.0) };
+        let collapsed_v = d.transformed_guide(&short_v, Affine::scale_non_uniform(1.0, 0.0));
+        assert_eq!(collapsed_v, Some(GuideTransform::Ruler { vertical: true, pos: 15.0, span: None }));
     }
 }
