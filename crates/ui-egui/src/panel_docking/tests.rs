@@ -1139,3 +1139,45 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
         }
     }
 }
+
+/// A click on a tab of an icon column's open flyout (Appearance's Graphic Styles) shows that panel: the flyout draws
+/// the panel its open binding names, so the binding follows the pick.
+#[test]
+fn a_tab_picked_in_an_open_flyout_is_the_panel_it_draws() {
+    for auto_collapse in [false, true] {
+        let mut h = Harness::new();
+        h.app.session.prefs.auto_collapse_icon_panels = auto_collapse;
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let tab = h.tab("graphicStyles").expect("the Graphic Styles tab is drawn");
+        h.click(tab.center());
+        h.frames(2);
+        assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("graphicStyles"), "auto-collapse {auto_collapse}: in front");
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"), "auto-collapse {auto_collapse}: drawn");
+    }
+}
+
+/// "Opacity:" and "Characters" in the Appearance panel's flyout open their panel's popover and it stays open: the
+/// flyout also draws its body in a pass that shows no rows, which must not put the popover away.
+#[test]
+fn the_appearance_flyout_links_keep_their_popover_open() {
+    for (link, panel) in [("Opacity:", "transparency"), ("Characters", "character")] {
+        let mut h = Harness::new();
+        let text = h.app.run("text.create", json!({"x": 10, "y": 50, "text": "Hi"})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [text]})).unwrap();
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let at = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::Link && node.label() == Some(link))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .unwrap_or_else(|| panic!("{link} is drawn"));
+        h.click(at);
+        h.frames(5);
+        assert_eq!(h.app.ui.transient_panel.as_deref(), Some(panel), "{link}: the popover stays open");
+    }
+}
