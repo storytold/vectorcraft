@@ -186,21 +186,20 @@ mod tests {
 
     #[test]
     fn default_swatches_parse() {
-        // `solid`/`grad` fall back to black or white on a bad literal instead of panicking; make sure
-        // none falls back: only the swatches named for black or white carry those colors.
+        // `solid` and `grad` fall back to black or white on a bad hex literal. A fallback gives a
+        // solid the color of Black or White, and a gradient a stop that differs from the swatch
+        // its hex literal names.
         let (s, g) = default_swatches(Model::Rgb);
-        let all: Vec<&Swatch> = s.iter().chain(g.iter().flat_map(|g| &g.swatches)).collect();
-        assert!(all.len() > 30);
-        for w in all {
-            let colors: Vec<Color> = match &w.paint {
-                Paint::Solid { color, .. } => vec![*color],
-                Paint::Gradient(gp) => gp.gradient.stops.iter().map(|st| st.color).collect(),
-                _ => vec![],
-            };
-            for c in colors {
-                let fallback = c == Color::BLACK || c == Color::WHITE;
-                assert!(!fallback || w.name.contains("White") || w.name.contains("Black"), "{} fell back to {c:?}", w.name);
-            }
-        }
+        let solids: Vec<Color> = s.iter().chain(g.iter().flat_map(|g| &g.swatches)).filter_map(|w| w.paint.color()).collect();
+        assert!(solids.len() > 40, "{}", solids.len());
+        let repeated: Vec<&Color> = solids.iter().enumerate().filter(|(i, c)| solids[..*i].contains(c)).map(|(_, c)| c).collect();
+        assert_eq!(repeated, Vec::<&Color>::new(), "colors of more than one default swatch");
+        let color = |name: &str| s.iter().find(|w| w.name == name).and_then(|w| w.paint.color());
+        let stops = |name: &str| match s.iter().find(|w| w.name == name).map(|w| &w.paint) {
+            Some(Paint::Gradient(gp)) => gp.gradient.stops.iter().map(|st| Some(st.color)).collect::<Vec<_>>(),
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(stops("Sunset"), [color("Amber"), color("Rose")]);
+        assert_eq!(stops("Ocean"), [color("Cyan"), color("Blue")]);
     }
 }

@@ -79,6 +79,7 @@ fn file_names(dir: &std::path::Path) -> Vec<String> {
 
 /// Windows does not allow replacing a read-only file or writing into it, so the write fails.
 #[cfg(windows)]
+// test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
 #[test]
 fn a_rename_that_only_changes_case_and_cannot_be_written_keeps_the_old_file() {
     let root = fresh_dir("rename-case-fails");
