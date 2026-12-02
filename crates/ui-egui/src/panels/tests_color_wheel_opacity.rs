@@ -94,7 +94,7 @@ fn the_row_shows_under_the_box_view() {
     let at = along(&slider(&p), 0.5);
     p.fx.click_at(at).idle(2);
     let o = fill_opacity(&p.app());
-    assert!((o - 0.5).abs() < 0.05, "{o}");
+    assert!((o - 0.5).abs() < 0.005, "{o}");
 }
 
 /// A value this build does not read keeps the rest of the preferences and reads as the default.
@@ -122,7 +122,7 @@ fn the_slider_sets_the_fill_opacity_and_takes_the_arrow_keys() {
     let at = along(&slider(&p), 0.5);
     p.fx.click_at(at).idle(2);
     let o = fill_opacity(&p.app());
-    assert!((o - 0.5).abs() < 0.05, "{o}");
+    assert!((o - 0.5).abs() < 0.005, "{o}");
     let labels = undo_labels(&p.app());
     assert_eq!((labels.len(), labels.last().map(String::as_str)), (undo + 1, Some("Opacity")));
     assert_eq!(crate::panels::current_paints(&p.app()).0.color().unwrap().to_hex(), "#ff0000");
