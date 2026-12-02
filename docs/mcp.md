@@ -3106,7 +3106,10 @@ through `$`:
   100), `blendingMode` (the object's own blend mode as a `BlendModes` value such as `"BlendModes.MULTIPLY"`
   (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), set with `object.setProps`; `COLORBLEND` and `SATURATIONBLEND` are the Color and Saturation modes, and any other value
   throws `blendingMode needs a BlendModes value`), `position`, `left`, `top`, `width`, `height`, `geometricBounds`, `visibleBounds`, `controlBounds` (the
-  visible bounds, widened to take in the direction points of every path in the object), `editable` (false for an
+  visible bounds, widened to take in the direction points of every path in the object; in a document in the back, type
+  not measured yet is measured first, as the switch to that document would measure it; a valid
+  `position`, `left`, `top`, `width` or `height` equal to the value an object that holds no type, symbol instance
+  or placed document already has is not applied, and its document stays in the back), `editable` (false for an
   object that is hidden or locked, in a hidden or locked layer or group, or on a locked artboard), `zOrderPosition`,
   `duplicate(relativeObject?, insertionLocation?)`,
   `move(relativeObject, insertionLocation?)`, `remove()` and `zOrder(method)`

@@ -496,6 +496,28 @@ impl Session {
         true
     }
 
+    /// Measure the type not measured yet in the open document with [`DocState::uid`] `uid` when it is
+    /// in the back, as [`Session::measure_back_document`] does, so bounds read from it are the ones
+    /// it has once it comes to the front. A document in front, or one with all its type measured,
+    /// is left as it is. A document unchanged since it was last measured or checked here is not
+    /// walked again ([`DocState::measured_in_own`]; with no composite font names kept, its coming
+    /// to the front measures again what it would have measured without the check).
+    pub(crate) fn measure_back_type(&mut self, uid: u64) {
+        let Some(index) = self.docs.iter().position(|d| d.uid == uid) else { return };
+        if self.active == Some(index) {
+            return;
+        }
+        let st = &mut self.docs[index];
+        if st.measured_in_own.as_ref().is_some_and(|(doc, _)| std::ptr::eq(doc.as_ptr(), Arc::as_ptr(&st.doc))) {
+            return;
+        }
+        if text_trees(&st.doc).any(|n| has_text_where(n, &mut |t| t.cached_bounds.is_none())) {
+            self.measure_back_document(index);
+        } else {
+            st.measured_in_own = Some((Arc::downgrade(&st.doc), HashSet::new()));
+        }
+    }
+
     /// Measure the type not measured yet in open document `index`, which is in the back, in its own
     /// composite fonts, lent for the measuring, so its type has the bounds it will have when the
     /// document comes to the front: type naming a composite font the document does not define is
