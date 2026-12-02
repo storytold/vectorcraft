@@ -1224,6 +1224,35 @@ fn release_refuses_added_artwork_before_changing_the_document() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Retracing and releasing discard the objects the trace made, so both refuse a tracing that holds
+/// a locked one, before the document changes.
+#[test]
+fn retrace_and_release_refuse_locked_traced_artwork() {
+    let base = folder("locked-traced-artwork");
+    for action in ["p.tracing.tracingOptions.threshold = 90;", "p.tracing.releaseTracing();"] {
+        let (mut s, image) = session(&base, false);
+        let r = s.execute("imageTrace.make", &json!({"id": image.0})).unwrap();
+        let group = NodeId(r["id"].as_u64().unwrap());
+        let made = s.active().unwrap().doc.node(group).unwrap().children().unwrap()[1].id;
+        s.edit("Lock traced artwork", |d, _| {
+            d.node_mut(made).unwrap().locked = true;
+            Ok(())
+        })
+        .unwrap();
+        let before = vectorcraft_format::save(&s.active().unwrap().doc, false);
+        let steps = undo_steps(&s);
+        let out = log(
+            &mut s,
+            &base,
+            &format!("var p = app.activeDocument.pageItems[0], m = ''; try {{ {action} }} catch (e) {{ m = e.message; }} vc.log(m);"),
+        );
+        assert_eq!(out, [json!(format!("Cannot edit page item {}", made.0))], "{action}");
+        assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before, "{action}");
+        assert_eq!(undo_steps(&s), steps, "{action}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// The `TracingOptions` and `TracingObject` members that are not implemented are left out of
 /// `hasOwnProperty` and `reflect`, and still throw when read.
 #[test]

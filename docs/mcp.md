@@ -3270,7 +3270,8 @@ through `$`:
   and `TracingOptions` follow the new object, and a run traces again at most 10,000 times. Tracing again throws
   `Cannot retrace a tracing containing added artwork`, with nothing changed, when the tracing holds an object its trace
   did not make, whether this run, an earlier run or a command added it, and `releaseTracing()` throws
-  `Cannot release a tracing containing added artwork` in the same case. `imageTrace.make` records the objects it made in
+  `Cannot release a tracing containing added artwork` in the same case. When no object was added, both throw
+  `Cannot edit page item <id>`, with nothing changed, when an object the trace made is locked. `imageTrace.make` records the objects it made in
   the tracing's `trace` settings as `made`, ranges of ids `[[first, last], ...]`, and a copy of the tracing records
   their copies. A tracing saved without `made` is checked only for objects added in the same run. `threshold` takes a whole
   number from 0 to 255, `maxColors` from 2 to 256 and `minArea` (the Noise setting, in pixels) from 0 to the largest

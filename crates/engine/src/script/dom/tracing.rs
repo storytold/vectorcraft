@@ -321,9 +321,11 @@ fn replace(h: &Host, item: Item, id: &str, params: &Value, key: &str) -> Result<
     })
 }
 
-/// Throws `refusal` when the Image Trace object of `item` holds an object its trace did not make.
+/// Throws `refusal` when the Image Trace object of `item` holds an object its trace did not make,
+/// and "Cannot edit page item" when it holds a locked object other than its source image, which
+/// the replacement would discard. The objects looked at are charged to the run either way.
 fn refuse_added(h: &Host, item: Item, refusal: &str) -> Result<(), HostError> {
-    read_group(h, item, |_, group| {
+    let (visited, result) = read_group(h, item, |_, group| {
         remember_source(h, item.doc.uid, group);
         // The objects the trace made, as the tracing records them; a tracing saved without that
         // record is checked against the objects it held when this run first saw it.
@@ -333,20 +335,30 @@ fn refuse_added(h: &Host, item: Item, refusal: &str) -> Result<(), HostError> {
             Some(_) => None,
             None => Some(descendants.get(&(item.doc.uid, item.id.0)).ok_or_else(stale)?),
         };
-        let mut added = false;
-        group.walk(&mut |n| {
-            added |= n.id != group.id
-                && match (&made, ids) {
-                    (Some(m), _) => !m.contains(n.id),
-                    (None, Some(ids)) => !ids.contains(&n.id),
-                    (None, None) => false,
-                };
-        });
-        if added {
-            return Err(HostError::Error(refusal.into()));
+        let source = group.children().and_then(|c| c.first()).map(|n| n.id);
+        let mut visited = 0u64;
+        let mut locked = None;
+        let mut todo: Vec<&Arc<Node>> = group.children().map(|c| c.iter().collect()).unwrap_or_default();
+        while let Some(n) = todo.pop() {
+            visited += 1;
+            let added = match (&made, ids) {
+                (Some(m), _) => !m.contains(n.id),
+                (None, Some(ids)) => !ids.contains(&n.id),
+                (None, None) => false,
+            };
+            // Added artwork is reported before a locked object, whichever comes first.
+            if added {
+                return Ok((visited, Err(HostError::Error(refusal.into()))));
+            }
+            if n.locked && Some(n.id) != source && locked.is_none() {
+                locked = Some(n.id);
+            }
+            todo.extend(n.children().into_iter().flatten());
         }
-        Ok(())
-    })
+        Ok((visited, locked.map_or(Ok(()), |id| Err(HostError::Error(format!("Cannot edit page item {}", id.0))))))
+    })?;
+    h.charge_call(visited)?;
+    result
 }
 
 /// Traces the Image Trace object of `item` again with `params` (`id` is added) and makes its
