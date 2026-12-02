@@ -36,10 +36,15 @@
 //!   file's code sets `NAME`; workflow mapping keys and `NAME=` assignments count, but comments,
 //!   string literals, `echo` or `printf` output that is not written to `$GITHUB_ENV`, and variable
 //!   reads do not;
-//! * `sleep`: `thread::sleep` in test code, or a bare `sleep(…)` in a file that imports it;
+//! * `sleep`: `thread::sleep` in test code, or a bare `sleep(…)` in a file that imports it. Left
+//!   out: the pause of a `while` or `loop` that checks a condition (its condition or body calls a
+//!   function or method besides reading the clock), also under an `if` or `match` inside that
+//!   loop, and the delay inside a closure passed to `spawn` whose thread handle the test drops;
 //! * `reads-source`: test code that reads Rust source (`include_str!` of a `.rs` file,
-//!   `read_to_string` of a path with a `.rs` literal, or a walk that keeps files ending in `.rs`),
-//!   outside the source audits in [`SOURCE_AUDITS`];
+//!   `read_to_string` of a path with a `.rs` literal, or a `.ends_with(".rs")` check that selects
+//!   files from a listing, is in a function that reads a file or stream, or is in a function that
+//!   calls a function defined in the file whose body reads one, regardless of the receiver or
+//!   arguments), outside the source audits in [`SOURCE_AUDITS`];
 //! * `census`: a test that loops over a whole table (a `SCREAMING_CASE` constant, `Type::ALL`,
 //!   `Type::iter()`, or a call named `all`, `catalog`, `registry`, `presets`, `swatches`,
 //!   `entries`, `variants`, `commands`, `builtins` or `palette`, or ending or starting with one of
@@ -57,7 +62,9 @@
 //!   test bound (in scope) to such values, so nothing the code under test returned is checked;
 //! * `never-run`: a test that the `cfg` attributes on it, on the items around it or on the `mod`
 //!   declarations above its file leave out of every target CI runs tests on (Linux and FreeBSD on
-//!   x86_64, and Windows for the app and the UI crate's print tests);
+//!   x86_64, and Windows for the app and the UI crate's print tests). A test that still builds on
+//!   macOS or Windows is listed without failing the check: it tests code or behavior of that
+//!   platform and runs locally there;
 //! * `exact-pixel`: in a file that uses egui, an assertion that a screen rect (an identifier `rect`,
 //!   `rect_…` or `…_rect`, whole or through a corner, edge or size) equals numbers written out.
 //!
@@ -74,8 +81,8 @@
 //! `fn` line. An allow without a reason exempts nothing.
 //!
 //! `cargo xtask test-lint` fails on hits of `self-compare`, `ignore-without-reason`, `sleep`,
-//! `reads-source` and `never-run` in the lines and tests changed since a base, and lists the other
-//! rules' hits there without failing. The base is `--base <rev>` or `TEST_LINT_BASE`; in GitHub Actions the first parent of `HEAD` (a pull request's
+//! `reads-source` and `never-run` (except a test that builds on macOS or Windows) in the lines and
+//! tests changed since a base, and lists the other rules' hits there without failing. The base is `--base <rev>` or `TEST_LINT_BASE`; in GitHub Actions the first parent of `HEAD` (a pull request's
 //! merge commit is checked out, and a shallow checkout fetches that parent); elsewhere the merge
 //! base of `HEAD` and `upstream/main` or `origin/main`. Uncommitted and untracked files count as
 //! changed. Hits on unchanged lines are counted but do not fail it. `--all` lists every hit in the
@@ -243,11 +250,20 @@ pub struct Hit {
     pub first: usize,
     pub last: usize,
     /// Lines outside `first..=last` that also count as changes to the hit: the enclosing `cfg`
-    /// attributes of a `never-run` test. An allow comment there does not exempt it.
+    /// attributes of a `never-run` test, and the loop or spawn statement around a `sleep`. An
+    /// allow comment there does not exempt it.
     pub gates: Vec<usize>,
+    /// A `never-run` hit on a test that builds on macOS or Windows, which CI does not test on: it is
+    /// listed with the report-only rules.
+    pub report_only: bool,
 }
 
 impl Hit {
+    /// Whether the hit fails the check when it is on a changed line.
+    fn fails(&self) -> bool {
+        self.rule.fails() && !self.report_only
+    }
+
     fn show(&self) -> String {
         let test = if self.test.is_empty() { String::new() } else { format!(" `{}`", self.test) };
         format!("{}:{}: [{}]{test}: {}", self.path, self.line, self.rule.id(), self.note)
@@ -342,7 +358,13 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         descendants(&seeds, &files, &overrides, &base_overrides, &read_work, &read_base).into_iter().filter(|p| !changed.contains_key(p)).collect();
     let gated: Vec<String> = present.iter().chain(&below).cloned().collect();
     let gates = module_gates(&gated, &read_work, &overrides);
-    let module_cfgs = gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
+    let mut module_cfgs: HashMap<String, Vec<String>> = gates.iter().map(|(p, g)| (p.clone(), g.preds.clone())).collect();
+    // A file that a crate target loaded at the base and no longer loads is compiled out: `any()`
+    // holds on no target.
+    let lost = lost_routes(&gated, &read_work, &overrides, &read_base, &base_overrides);
+    for path in lost.keys() {
+        module_cfgs.insert(path.clone(), vec!["any()".to_owned()]);
+    }
     let ctx = Ctx { helpers: asserting_helpers(&read_all(root, &helper_files)?), ci_env, module_cfgs };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test only when the test ran in CI before it.
@@ -361,9 +383,13 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         });
         !already_off(off, base_src, src, hit)
     };
+    let route_changed = |path: &str| {
+        route_gate_changed(path, gates.get(path), base_gates.get(path), &base_overrides, &changed)
+            || lost.get(path).is_some_and(|parents| parents.iter().any(|p| changed.contains_key(p)))
+    };
     let (mut counted, mut older) = (vec![], 0usize);
     for (path, src) in read_all(root, &present)? {
-        let parent_changed = route_gate_changed(&path, gates.get(&path), base_gates.get(&path), &base_overrides, &changed);
+        let parent_changed = route_changed(&path);
         for hit in lint_file(&path, &src, &ctx) {
             if touches(&hit, changed.get(&path).and_then(Option::as_ref))
                 || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit))
@@ -374,7 +400,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             }
         }
     }
-    for path in below.iter().filter(|p| route_gate_changed(p, gates.get(*p), base_gates.get(*p), &base_overrides, &changed)) {
+    for path in below.iter().filter(|p| route_changed(p)) {
         let Some(src) = read_work(path) else { continue };
         counted.extend(lint_file(path, &src, &ctx).into_iter().filter(|h| h.rule == Rule::NeverRun && newly_off(path, &src, h)));
     }
@@ -524,7 +550,7 @@ impl Options {
 
 fn finish(counted: &[Hit], older: usize, files: usize, base: &str) -> Result<(), String> {
     let older = if older == 0 { String::new() } else { format!("; {older} hit(s) on unchanged lines of those files are not counted") };
-    let (failing, reported): (Vec<&Hit>, Vec<&Hit>) = counted.iter().partition(|h| h.rule.fails());
+    let (failing, reported): (Vec<&Hit>, Vec<&Hit>) = counted.iter().partition(|h| h.fails());
     if !reported.is_empty() {
         println!(
             "test-lint: {} hit(s) of report-only rules in the lines changed since {base} (they do not fail the check):\n  {}",
@@ -1173,6 +1199,11 @@ const COMMON: &[&str] = &[
 /// The names called in `m[from..to]`: functions (`name(`, also through a path), methods
 /// (`.name(`), including calls with turbofish arguments, and macros (`name!`).
 fn calls(m: &[u8], from: usize, to: usize) -> Vec<(String, bool)> {
+    calls_at(m, from, to).into_iter().map(|(_, name, method)| (name, method)).collect()
+}
+
+/// [`calls`] with the index where each name starts.
+fn calls_at(m: &[u8], from: usize, to: usize) -> Vec<(usize, String, bool)> {
     let m = &m[..to];
     let mut out = vec![];
     let mut i = from;
@@ -1189,7 +1220,7 @@ fn calls(m: &[u8], from: usize, to: usize) -> Vec<(String, bool)> {
             let name = String::from_utf8_lossy(&m[i..end]).into_owned();
             let method = i > 0 && m[i - 1] == b'.';
             if !KEYWORDS.contains(&name.as_str()) {
-                out.push((if bang { format!("{name}!") } else { name }, method));
+                out.push((i, if bang { format!("{name}!") } else { name }, method));
             }
         }
         i = end;
@@ -1405,7 +1436,7 @@ struct File<'a> {
 impl File<'_> {
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
         let line = self.lines.of(at);
-        Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line, gates: vec![] }
+        Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line, gates: vec![], report_only: false }
     }
 
     fn test_at(&self, pos: usize) -> &str {
@@ -1654,7 +1685,7 @@ fn census(v: &View, helpers: &HashSet<String>) -> Vec<Hit> {
 /// one weak side of an `||` is enough, since the assertion passes on that side alone. Conditions
 /// nested deeper than 64 operators are not judged. An operand that calls one of `helpers` (asserting
 /// helpers called in the condition) is not a presence check, and a weak right side of an `||` does
-/// not count when the left side calls one, since the left side always runs.
+/// not count when the left side always calls one ([`always_calls`]).
 fn census_condition(cond: &str, depth: usize, helpers: &[String]) -> (bool, bool) {
     let or = top_level_at(cond, "||").first().copied();
     if depth > 64 || !cond.contains(".all(") {
@@ -1670,7 +1701,7 @@ fn census_condition(cond: &str, depth: usize, helpers: &[String]) -> (bool, bool
             }
         };
         let (l, r) = (side(&cond[..at]), side(&cond[at + 2..]));
-        let r = if or.is_some() && (calls_any(&cond[..at], helpers) || rejects(&cond.as_bytes()[..at])) { (false, false) } else { r };
+        let r = if or.is_some() && (always_calls(&cond[..at], helpers, depth) || rejects(&cond.as_bytes()[..at])) { (false, false) } else { r };
         if or.is_none() {
             (l.0 && r.0, l.1 || r.1)
         } else if l == (true, true) || r == (true, true) {
@@ -1682,6 +1713,53 @@ fn census_condition(cond: &str, depth: usize, helpers: &[String]) -> (bool, bool
         let table = weak_table_all(cond, helpers);
         (table || weak_predicate(cond) && !calls_any(cond, helpers), table)
     }
+}
+
+/// Whether evaluating the (whitespace-free) condition `s` always calls one of `helpers`: a call
+/// behind a top-level `&&` or `||` runs only on one outcome of the operand before it, so only the
+/// first operand of either counts.
+fn always_calls(s: &str, helpers: &[String], depth: usize) -> bool {
+    if depth > 64 {
+        false
+    } else if s.starts_with('(') && matching(s.as_bytes(), 0) == Some(s.len() - 1) {
+        always_calls(&s[1..s.len() - 1], helpers, depth + 1)
+    } else if let Some(at) = top_level_at(s, "||").first().copied().or_else(|| top_level_at(s, "&&").first().copied()) {
+        always_calls(&s[..at], helpers, depth + 1)
+    } else if let Some(&at) = top_level_at(s, "{").first()
+        && let Some(cond) = s[..at].strip_prefix("if").or_else(|| s[..at].strip_prefix("match"))
+    {
+        // An `if` or `match` always runs only its condition or scrutinee, the text before its
+        // first block; a call inside one arm may be skipped. Without whitespace the keyword runs
+        // into the condition (`ifverify()`); the text before the block is also checked whole, for
+        // a name that only starts with the keyword.
+        always_calls(cond, helpers, depth + 1) || always_calls(&s[..at], helpers, depth + 1)
+    } else if s.starts_with('{') && matching(s.as_bytes(), 0) == Some(s.len() - 1) {
+        // A plain block runs each of its statements in order.
+        block_statements(&s[1..s.len() - 1]).into_iter().any(|st| always_calls(st, helpers, depth + 1))
+    } else {
+        calls_any(s, helpers)
+    }
+}
+
+/// The statements of a (whitespace-free) block body: split at each top-level `;` and after each
+/// top-level `}` that no `else` follows (`if a{x();}y();` is two statements).
+fn block_statements(body: &str) -> Vec<&str> {
+    let b = body.as_bytes();
+    let (mut out, mut depth, mut start) = (vec![], 0i32, 0);
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        let end = depth == 0 && (c == b';' || c == b'}' && !body[i + 1..].starts_with("else"));
+        if end {
+            out.push(&body[start..=i]);
+            start = i + 1;
+        }
+    }
+    out.push(&body[start..]);
+    out.into_iter().filter(|s| !s.is_empty()).collect()
 }
 
 /// Whether `s` calls a function or method named in `names`, with or without a turbofish.
@@ -3159,14 +3237,20 @@ fn ignore_reason(src: &[u8]) -> Option<&[u8]> {
     src.get(body..end)
 }
 
+/// What the file's `use` items bring in for a `thread::spawn` call.
+#[derive(Clone, Copy)]
+struct Imports {
+    /// `spawn` names `std::thread::spawn`.
+    spawn: bool,
+    /// `thread` names `std::thread`.
+    thread: bool,
+}
+
 fn sleep_hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
     // A bare `sleep(…)` counts only where a `use` brings in `thread::sleep`.
-    let imported = words(m, b"use", 0, m.len()).into_iter().any(|u| {
-        let item = norm(&m[u..statement_end(m, u)]);
-        item.contains("thread::sleep")
-            || item.split_once("thread::{").is_some_and(|(_, list)| !words(list.as_bytes(), b"sleep", 0, list.len()).is_empty())
-    });
+    let imported = thread_import(m, "sleep");
+    let imports = Imports { spawn: thread_import(m, "spawn"), thread: std_thread_import(m) };
     words(m, b"sleep", 0, m.len())
         .into_iter()
         .filter(|&at| {
@@ -3175,13 +3259,438 @@ fn sleep_hits(file: &File) -> Vec<Hit> {
             }
             let before = m[..at].trim_ascii_end();
             let path = before.strip_suffix(b"::").map(<[u8]>::trim_ascii_end);
-            match path {
+            let thread_sleep = match path {
                 Some(p) => p.ends_with(b"thread") && !p.ends_with(b"_thread"),
                 None => imported && !before.ends_with(b".") && !before.ends_with(b"fn"),
-            }
+            };
+            thread_sleep && !polls_or_releases(m, at, imports)
         })
-        .map(|at| file.hit(at, Rule::Sleep, file.test_at(at), "sleeps in test code".into()))
+        .map(|at| {
+            let mut hit = file.hit(at, Rule::Sleep, file.test_at(at), "sleeps in test code".into());
+            // An edit to the loop or spawn around the sleep can remove what exempted it.
+            if let Some((name, _)) = expression_closure_call(m, at).filter(|&(name, end)| &m[name..end] == b"spawn") {
+                let end = spawn_statement_end(m, name).unwrap_or(m.len().saturating_sub(1));
+                hit.gates.extend(file.lines.of(name)..=file.lines.of(end));
+            } else if let Some(WaitBlock { start, open, through_other }) = wait_block(m, at) {
+                let head_at = start + (m[start..open].len() - m[start..open].trim_ascii_start().len());
+                if !through_other || closure_head(m[start..open].trim_ascii()) {
+                    let close = matching(m, open).unwrap_or(m.len().saturating_sub(1));
+                    // A spawn's span runs through the statement, which holds the use of its handle.
+                    let close = closure_spawn(m, start, open).and_then(|s| spawn_statement_end(m, s)).map_or(close, |end| end.max(close));
+                    hit.gates.extend(file.lines.of(head_at)..=file.lines.of(close));
+                }
+            }
+            hit
+        })
         .collect()
+}
+
+/// Whether a `use` brings in `std::thread::<name>` under its own name, alone or in a `thread::{…}`
+/// list. An alias (`thread::spawn as spawn_thread`) brings in another name, and `crate::thread`
+/// is not the standard library's module.
+fn thread_import(m: &[u8], name: &str) -> bool {
+    let path = format!("thread::{name}");
+    let alias = format!("as{name}");
+    words(m, b"use", 0, m.len()).into_iter().any(|u| {
+        // `norm` drops spaces, so `spawn as s` reads `spawnass`.
+        let item = norm(&m[u..statement_end(m, u)]);
+        let named = |i: usize| {
+            let rest = &item[i + path.len()..];
+            let rest = rest.strip_prefix(alias.as_str()).unwrap_or(rest);
+            !item.as_bytes()[..i].last().copied().is_some_and(is_ident) && !rest.bytes().next().is_some_and(is_ident)
+        };
+        item.match_indices(&path).any(|(i, _)| named(i) && under_std(&item[..i]))
+            || item.match_indices("thread::{").any(|(i, _)| {
+                let list = &item[i + "thread::{".len()..];
+                let list = &list[..list.find('}').unwrap_or(list.len())];
+                under_std(&item[..i]) && !words(list.as_bytes(), name.as_bytes(), 0, list.len()).is_empty()
+            })
+    })
+}
+
+/// Whether a member of a `use` item whose normalized text before the member is `pre` sits directly
+/// under `std`: right after `use std::`, or a top-level member of a `use std::{…}` list.
+fn under_std(pre: &str) -> bool {
+    let pre = pre.strip_prefix("use").unwrap_or(pre);
+    let pre = pre.strip_prefix("::").unwrap_or(pre);
+    let Some(rest) = pre.strip_prefix("std::") else { return false };
+    rest.is_empty() || (rest.starts_with('{') && rest.ends_with(['{', ',']) && rest.matches('{').count() == 1 + rest.matches('}').count())
+}
+
+/// Whether a `use` binds the name `thread` to `std::thread`: `use std::thread;`,
+/// `use std::{thread, …};` or `use std::thread::{self, …};`.
+fn std_thread_import(m: &[u8]) -> bool {
+    words(m, b"use", 0, m.len()).into_iter().any(|u| {
+        let item = norm(&m[u..statement_end(m, u)]);
+        words(item.as_bytes(), b"thread", 0, item.len()).into_iter().any(|i| {
+            let after = &item[i + "thread".len()..];
+            // `{self as worker}` binds another name.
+            let self_member =
+                after.strip_prefix("::{").is_some_and(|list| list[..list.find('}').unwrap_or(list.len())].split(',').any(|x| x == "self"));
+            under_std(&item[..i]) && (after.is_empty() || after.starts_with([';', ',', '}']) || self_member)
+        })
+    })
+}
+
+/// Calls that pass a value through without reading any state, such as the `unwrap` of
+/// `elapsed().checked_sub(D).unwrap()`.
+const PASS_THROUGH_CALLS: &[&str] = &["unwrap", "expect", "unwrap_or", "unwrap_or_default", "unwrap_or_else"];
+
+/// Macros that print or log their arguments, such as the `println!("{}", t0.elapsed())` of a
+/// wait on the clock.
+const LOG_MACROS: &[&str] = &["print!", "println!", "eprint!", "eprintln!", "trace!", "debug!", "info!", "warn!", "error!", "log!"];
+
+/// Calls that only read or build a time, which a wait on the clock alone makes.
+const TIME_CALLS: &[&str] = &[
+    "sleep",
+    "now",
+    "elapsed",
+    "duration_since",
+    "saturating_duration_since",
+    "checked_sub",
+    "checked_add",
+    "from_millis",
+    "from_secs",
+    "from_micros",
+    "from_nanos",
+    "from_secs_f32",
+    "from_secs_f64",
+    "as_secs",
+    "as_millis",
+    "as_micros",
+    "as_nanos",
+    "as_secs_f32",
+    "as_secs_f64",
+    "subsec_millis",
+    "subsec_micros",
+    "subsec_nanos",
+    "mul_f32",
+    "mul_f64",
+];
+
+/// The enclosing block's opening brace and the start of the statement that opens it.
+fn enclosing_block(m: &[u8], at: usize) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    let open = (0..at).rev().find(|&j| match m[j] {
+        b'}' => {
+            depth += 1;
+            false
+        }
+        b'{' if depth == 0 => true,
+        b'{' => {
+            depth -= 1;
+            false
+        }
+        _ => false,
+    })?;
+    // The statement that opens the block starts after the last `;`, `{` or `}` outside brackets, so
+    // a condition such as `json!({}) != 1` stays whole. A block in the condition (`while { … } {`)
+    // belongs to the statement too.
+    let mut nest = 0usize;
+    let mut j = open;
+    let start = loop {
+        let Some(k) = j.checked_sub(1) else { break 0 };
+        j = k;
+        match m[j] {
+            b')' | b']' => nest += 1,
+            b'}' if nest > 0 => nest += 1,
+            b'(' | b'[' => nest = nest.saturating_sub(1),
+            b'{' if nest > 0 => nest -= 1,
+            b'}' => match opening_brace(m, j).filter(|&o| condition_block(&m[..o])) {
+                Some(o) => j = o,
+                None => break j + 1,
+            },
+            b';' if nest == 0 => break j + 1,
+            b'{' => break j + 1,
+            _ => {}
+        }
+    };
+    Some((open, start))
+}
+
+/// The `{` that the `}` at `close` closes.
+fn opening_brace(m: &[u8], close: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    (0..close).rev().find(|&j| match m[j] {
+        b'}' => {
+            depth += 1;
+            false
+        }
+        b'{' if depth == 0 => true,
+        b'{' => {
+            depth -= 1;
+            false
+        }
+        _ => false,
+    })
+}
+
+/// Whether a block whose `{` follows `before` is an operand in a condition: it follows `while`,
+/// `if`, `match`, `&&`, `||`, `!` or a comparison.
+fn condition_block(before: &[u8]) -> bool {
+    let before = before.trim_ascii_end();
+    let keyword = |w: &[u8]| before.ends_with(w) && !before.len().checked_sub(w.len() + 1).is_some_and(|j| is_ident(before[j]));
+    // A `!` after a name is a macro's (`m! { … }`), not a negation.
+    let not = before.strip_suffix(b"!").is_some_and(|b| !b.trim_ascii_end().last().copied().is_some_and(is_ident));
+    // `||` after an operand is an `or`; after `(`, `,`, `=`, `move` or `return` it starts a closure.
+    let or = before.strip_suffix(b"||").map(<[u8]>::trim_ascii_end).is_some_and(|b| {
+        let ends_word = |w: &[u8]| b.ends_with(w) && !b.len().checked_sub(w.len() + 1).is_some_and(|j| is_ident(b[j]));
+        b.last().copied().is_some_and(|c| is_ident(c) || matches!(c, b')' | b']' | b'}' | b'?')) && !ends_word(b"move") && !ends_word(b"return")
+    });
+    // A comparison or shift has a space before `<` or `>` (`0 < { … }`); a generic (`Option<u8> {`),
+    // `->` and `=>` do not.
+    let angles = before.iter().rev().take_while(|&&c| c == b'<' || c == b'>').count();
+    let compares = (1..=2).contains(&angles) && before.len().checked_sub(angles + 1).is_some_and(|j| before[j].is_ascii_whitespace());
+    keyword(b"while") || keyword(b"if") || keyword(b"match") || before.ends_with(b"&&") || or || not || compares || before.ends_with(b"=")
+}
+
+/// `head` without a leading loop label (`'outer:`).
+fn strip_label(head: &[u8]) -> &[u8] {
+    if head.first() == Some(&b'\'') {
+        let n = 1 + head[1..].iter().take_while(|&&c| is_ident(c)).count();
+        if let Some(rest) = head[n..].trim_ascii_start().strip_prefix(b":") {
+            return rest.trim_ascii_start();
+        }
+    }
+    head
+}
+
+/// Whether `head` opens the body of a closure without parameters: `|| {`, or `|| -> T {` with a return type.
+fn closure_head(head: &[u8]) -> bool {
+    head.ends_with(b"||") || head.windows(2).rposition(|w| w == b"||").is_some_and(|p| head[p + 2..].trim_ascii_start().starts_with(b"->"))
+}
+
+/// Keywords that cannot be a path segment before `spawn`, such as the `return` of `return ::std::thread::spawn(…);`.
+const NOT_PATH: &[&[u8]] = &[
+    b"return", b"break", b"yield", b"let", b"else", b"in", b"as", b"move", b"match", b"if", b"while", b"loop", b"for", b"box", b"unsafe", b"async",
+    b"await", b"const", b"static", b"mut", b"ref", b"dyn", b"impl",
+];
+
+/// The block that decides whether the sleep at `at` waits: the nearest `while` or `loop`, or the
+/// nearest closure without parameters, around it.
+struct WaitBlock {
+    open: usize,
+    start: usize,
+    /// The walk passed a block other than an `if`, `else`, `match` or match arm, such as a `let`
+    /// initializer. Only a closure exempts the sleep then.
+    through_other: bool,
+}
+
+/// The [`WaitBlock`] around `at`. The walk stops at a function.
+fn wait_block(m: &[u8], at: usize) -> Option<WaitBlock> {
+    let mut at = at;
+    let mut through_other = false;
+    loop {
+        let (open, start) = enclosing_block(m, at)?;
+        let head = m[start..open].trim_ascii();
+        let labeled = strip_label(head);
+        let keyword = |w: &[u8]| head.starts_with(w) && !head.get(w.len()).copied().is_some_and(is_ident);
+        let starts_while = labeled.starts_with(b"while") && !labeled.get(5).copied().is_some_and(is_ident);
+        // A `loop` can be the value of a `let` (`let p = loop { … };`), so it ends the head.
+        let ends_loop = labeled.ends_with(b"loop") && !labeled.len().checked_sub(5).is_some_and(|j| is_ident(labeled[j]));
+        if starts_while || ends_loop || closure_head(head) {
+            return Some(WaitBlock { open, start, through_other });
+        }
+        if !words(head, b"fn", 0, head.len()).is_empty() {
+            return None;
+        }
+        if !head.is_empty() && !keyword(b"if") && !keyword(b"else") && !keyword(b"match") && !head.ends_with(b"=>") {
+            through_other = true;
+        }
+        at = open;
+    }
+}
+
+/// Whether the `while` loop with head `head` counts its own passes: its condition compares a name
+/// with `<`, `<=`, `>`, `>=` or `!=` and nothing else, and its body adds to or subtracts from it.
+fn counted_while(m: &[u8], head: &[u8], open: usize, close: usize) -> bool {
+    let Some(cond) = head.strip_prefix(b"while") else { return false };
+    let cond = cond.trim_ascii_start();
+    let n = cond.iter().take_while(|&&c| is_ident(c)).count();
+    if n == 0 || cond[0].is_ascii_digit() || cond.windows(2).any(|w| w == b"&&" || w == b"||") {
+        return false;
+    }
+    let op = cond[n..].trim_ascii_start();
+    let compares = (op.starts_with(b"<") && !op.starts_with(b"<<")) || (op.starts_with(b">") && !op.starts_with(b">>")) || op.starts_with(b"!=");
+    let name = &cond[..n];
+    compares
+        && words(m, name, open, close).into_iter().any(|w| {
+            let after = skip_ws(m, w + n);
+            if matches!(m.get(after..after + 2), Some(b"+=" | b"-=")) {
+                return true;
+            }
+            // `n = n + 1` or `n = n - 1`.
+            if m.get(after) != Some(&b'=') || m.get(after + 1) == Some(&b'=') {
+                return false;
+            }
+            let value = skip_ws(m, after + 1);
+            m.get(value..value + n) == Some(name)
+                && !m.get(value + n).copied().is_some_and(is_ident)
+                && matches!(m.get(skip_ws(m, value + n)), Some(b'+' | b'-'))
+        })
+}
+
+/// Whether the sleep at `at` is the pause of a loop that checks a condition, or the delay of a
+/// spawned thread's fallback release. A `while` or `loop` around it polls when its condition or
+/// body calls a function or method other than [`TIME_CALLS`] and [`PASS_THROUGH_CALLS`] (a
+/// flag's `load`, a `poll`, a progress read). A macro such as `println!`, a call inside the
+/// arguments of `stringify!`, of a [`LOG_MACROS`] macro or of the sleep itself, a nested `fn` name
+/// and `Duration::new` do not count. A closure passed directly to a `thread::spawn` call whose
+/// handle is dropped runs beside the test, which does not wait for it. In `while n < bound` with
+/// `n += 1`, `n -= 1`, `n = n + 1` or `n = n - 1` in the body, the loop counts its own passes, so
+/// only calls in the body count.
+fn polls_or_releases(m: &[u8], at: usize, imports: Imports) -> bool {
+    if let Some((name, end)) = expression_closure_call(m, at) {
+        return &m[name..end] == b"spawn" && dropped_spawn(m, name, imports);
+    }
+    let Some(WaitBlock { open, start, through_other }) = wait_block(m, at) else { return false };
+    let head = m[start..open].trim_ascii();
+    if closure_head(head) {
+        return closure_spawn(m, start, open).is_some_and(|s| dropped_spawn(m, s, imports));
+    }
+    // A sleep inside another block, such as a `let` initializer, in the loop is reported.
+    if through_other {
+        return false;
+    }
+    let close = matching(m, open).unwrap_or(m.len());
+    let from = if counted_while(m, strip_label(head), open, close) { open } else { start };
+    let found = calls_at(m, from, close);
+    // The arguments of `stringify!`, of a logging macro and of a sleep are not polling work.
+    let skipped: Vec<(usize, usize)> = found
+        .iter()
+        .filter(|(_, name, _)| name == "stringify!" || name == "sleep" || LOG_MACROS.contains(&name.as_str()))
+        .filter_map(|(p, name, _)| {
+            let o = skip_ws(m, p + name.len());
+            matching(m, o).map(|c| (o, c))
+        })
+        .collect();
+    let before = |p: usize| m[..p].trim_ascii_end();
+    // `new` builds a time only as `Duration::new`, with `Duration` as a whole path segment.
+    let duration_new = |p: usize| {
+        before(p)
+            .strip_suffix(b"::")
+            .map(<[u8]>::trim_ascii_end)
+            .is_some_and(|q| q.ends_with(b"Duration") && !q.len().checked_sub(9).is_some_and(|j| is_ident(q[j])))
+    };
+    // A nested `fn` item's name is a declaration, not a call.
+    let declared = |p: usize| {
+        let b = before(p);
+        b.ends_with(b"fn") && !b.len().checked_sub(3).is_some_and(|j| is_ident(b[j]))
+    };
+    found.iter().any(|&(p, ref name, method)| {
+        !name.ends_with('!')
+            && !TIME_CALLS.contains(&name.as_str())
+            && !PASS_THROUGH_CALLS.contains(&name.as_str())
+            && !skipped.iter().any(|&(o, c)| o < p && p < c)
+            && !(name == "new" && !method && duration_new(p))
+            && !(!method && declared(p))
+    })
+}
+
+/// The start of the name of the `spawn(…)` call that takes the closure whose head is `m[start..open]`
+/// as its argument directly (`spawn(|| {`, `spawn(move || {`), not through another call such as
+/// `spawn(prepare(|| {`.
+fn closure_spawn(m: &[u8], start: usize, open: usize) -> Option<usize> {
+    let head = &m[start..open];
+    words(head, b"spawn", 0, head.len()).into_iter().rev().find_map(|s| {
+        let paren = skip_ws(head, s + "spawn".len());
+        if head.get(paren) != Some(&b'(') {
+            return None;
+        }
+        let arg = head[paren + 1..].trim_ascii_start();
+        let arg = match arg.strip_prefix(b"move") {
+            Some(rest) if !rest.first().copied().is_some_and(is_ident) => rest.trim_ascii_start(),
+            _ => arg,
+        };
+        arg.starts_with(b"||").then_some(start + s)
+    })
+}
+
+/// The offset of the `;` that ends the statement holding the `spawn(…)` call whose name starts at
+/// `at`, so an edit that keeps or joins the handle (`).join().unwrap();`) falls in the hit's span.
+fn spawn_statement_end(m: &[u8], at: usize) -> Option<usize> {
+    let close = matching(m, skip_ws(m, at + "spawn".len()))?;
+    Some(statement_end(m, close + 1).min(m.len().saturating_sub(1)))
+}
+
+/// For a sleep that is the whole body of a closure without braces (`spawn(|| thread::sleep(D))`),
+/// the start and end of the name of the call that takes the closure.
+fn expression_closure_call(m: &[u8], at: usize) -> Option<(usize, usize)> {
+    // The `(` of the call, or the `,` before the argument, that starts the argument holding `at`.
+    let argument_start = |from: usize, comma: bool| {
+        let mut depth = 0usize;
+        let mut j = from;
+        loop {
+            j = j.checked_sub(1)?;
+            match m[j] {
+                b')' | b']' | b'}' => depth += 1,
+                b'(' | b'[' | b'{' if depth > 0 => depth -= 1,
+                b'(' if depth == 0 => return Some(j),
+                b',' if depth == 0 && comma => return Some(j),
+                b'[' | b'{' | b';' if depth == 0 => return None,
+                _ => {}
+            }
+        }
+    };
+    let stop = argument_start(at, true)?;
+    let arg = m[stop + 1..at].trim_ascii();
+    let arg = match arg.strip_prefix(b"move") {
+        Some(rest) if !rest.first().copied().is_some_and(is_ident) => rest.trim_ascii_start(),
+        _ => arg,
+    };
+    let params = arg.strip_prefix(b"|")?;
+    let body = &params[params.iter().position(|&c| c == b'|')? + 1..];
+    if !body.iter().all(|&c| is_ident(c) || c == b':' || c.is_ascii_whitespace()) {
+        return None;
+    }
+    let paren = if m[stop] == b'(' { stop } else { argument_start(stop, false)? };
+    let end = m[..paren].trim_ascii_end().len();
+    let name = m[..end].iter().rposition(|&c| !is_ident(c)).map_or(0, |j| j + 1);
+    (name < end).then_some((name, end))
+}
+
+/// Whether the `spawn(…)` call whose name starts at `at` starts a thread and drops its handle.
+/// The call is the whole statement: `std::thread::` before it (or `thread::` where a `use` binds
+/// `thread` to `std::thread`, or no path where a `use` brings in `std::thread::spawn`) and a `;` after
+/// it. A `let`, an assignment, an argument or a chained `.join()` keeps the handle, and a test
+/// that joins it waits for the sleep.
+fn dropped_spawn(m: &[u8], at: usize, imports: Imports) -> bool {
+    let from = m[..at].iter().rposition(|&c| !(is_ident(c) || c == b':' || c.is_ascii_whitespace())).map_or(0, |j| j + 1);
+    if !matches!(m[..from].last().copied(), None | Some(b';' | b'{' | b'}')) {
+        return false;
+    }
+    let path = m[from..at].trim_ascii();
+    let path = path.strip_prefix(b"::").map_or(path, <[u8]>::trim_ascii_start);
+    let mut segments: Vec<&[u8]> = vec![];
+    let mut i = 0;
+    while i < path.len() {
+        if !is_ident(path[i]) || path[i].is_ascii_digit() {
+            return false;
+        }
+        let segment = i;
+        while i < path.len() && is_ident(path[i]) {
+            i += 1;
+        }
+        let last = &path[segment..i];
+        if NOT_PATH.contains(&last) {
+            return false;
+        }
+        segments.push(last);
+        i = skip_ws(path, i);
+        if path.get(i..i + 2) != Some(&b"::"[..]) {
+            return false;
+        }
+        i = skip_ws(path, i + 2);
+    }
+    // A `thread::` path names the standard library's module only where a `use` binds it.
+    let thread = match segments[..] {
+        [] => imports.spawn,
+        [b"thread"] => imports.thread,
+        [b"std", b"thread"] => true,
+        _ => false,
+    };
+    let paren = skip_ws(m, at + "spawn".len());
+    thread && matching(m, paren).is_some_and(|close| m.get(skip_ws(m, close + 1)) == Some(&b';'))
 }
 
 fn reads_source_hits(file: &File) -> Vec<Hit> {
@@ -3206,7 +3715,10 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
             let raw = arg.strip_prefix('r').map(|a| a.trim_matches('#')).filter(|a| a.starts_with('"'));
             let literal = raw.unwrap_or(&arg);
             let rs = match word {
-                b"ends_with" => literal == "\".rs\"",
+                // A suffix check alone may test a generated name; it counts when it selects files
+                // from a listing, its function reads a file or stream, or its function calls a
+                // function defined in this file whose body reads one, with any arguments.
+                b"ends_with" => literal == "\".rs\"" && (selects(m, at) || reads_checked(file, at)),
                 // The final path step names the file read: the last literal of `root.join("src/lib.rs")`
                 // or `concat!(…, "/x.rs")`, but not `root.join("fixtures.rs").join("data.json")`; the
                 // extension of a final `.with_extension("json")`. A final step whose argument is not a
@@ -3235,6 +3747,112 @@ fn reads_source_hits(file: &File) -> Vec<Hit> {
         }
     }
     out
+}
+
+/// Words that name a file listing in an iterator chain or a loop source.
+const LISTINGS: &[&str] = &["read_dir", "files", "listing", "walk", "walkdir", "glob", "entries", "paths", "sources"];
+
+/// Whether `text` names a listing ([`LISTINGS`]), as a whole word or as the end of one (`rust_files`).
+fn names_listing(text: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| LISTINGS.iter().any(|l| w == *l || w.ends_with(&format!("_{l}"))))
+}
+
+/// Whether the call at `at` picks entries out of a listing: it sits in the closure of a `filter`,
+/// `filter_map`, `find`, `any`, `all`, `position` or `retain` call on an iterator whose chain names
+/// a listing (`read_dir`, `files`, `listing`, `walk` and the like), or in the body of a `for` loop
+/// over one.
+fn selects(m: &[u8], at: usize) -> bool {
+    const PICKS: &[&[u8]] = &[b"filter", b"filter_map", b"find", b"find_map", b"any", b"all", b"position", b"retain"];
+    let in_loop = words(m, b"for", 0, at).into_iter().any(|f| {
+        let Some(&kw) = words(m, b"in", f, at).first() else { return false };
+        loop_open(m, kw + 2, at)
+            .is_some_and(|open| matching(m, open).is_none_or(|close| close > at) && names_listing(&String::from_utf8_lossy(&m[kw + 2..open])))
+    });
+    // The parentheses that enclose `at`, innermost first.
+    let mut depth = 0usize;
+    let mut enclosing = m[..at].iter().enumerate().rev().filter_map(move |(i, &c)| match c {
+        b')' => {
+            depth += 1;
+            None
+        }
+        b'(' if depth > 0 => {
+            depth -= 1;
+            None
+        }
+        b'(' => Some(i),
+        _ => None,
+    });
+    in_loop
+        || enclosing.any(|open| {
+            let head = m[..open].trim_ascii_end();
+            let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
+            if !PICKS.contains(&&head[head.len() - name..]) {
+                return false;
+            }
+            // The receiver chain: back from the pick to the start of its statement.
+            let start = head[..head.len() - name].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}' | b'=')).map_or(0, |p| p + 1);
+            names_listing(&String::from_utf8_lossy(&head[start..head.len() - name]))
+        })
+}
+
+/// File and stream reading calls, including directory listings and file opens.
+const READS: &[&[u8]] = &[b"read_to_string", b"read_to_end", b"read_dir", b"include_str", b"read", b"open"];
+
+/// The argument spans `(open, close)` of the reading calls anywhere in the file.
+fn read_calls(file: &File) -> Vec<(usize, usize)> {
+    let m = &file.m;
+    let mut out = vec![];
+    for w in READS {
+        for p in words(m, w, 0, m.len()) {
+            // `fn read(…)` declares a function; it does not read.
+            if (*w == b"open" && !norm(&m[..p]).ends_with("File::")) || m[..p].trim_ascii_end().ends_with(b"fn") {
+                continue;
+            }
+            let next = skip_ws(m, p + w.len());
+            let next = if m.get(next) == Some(&b'!') { skip_ws(m, next + 1) } else { skip_ws(m, skip_turbofish(m, next)) };
+            if m.get(next) == Some(&b'(')
+                && let Some(close) = matching(m, next)
+            {
+                out.push((next, close));
+            }
+        }
+    }
+    out
+}
+
+/// Whether the function containing the `.ends_with` check reads a file or stream, or calls a
+/// function defined in this file whose body reads one, regardless of the receiver or arguments.
+fn reads_checked(file: &File, at: usize) -> bool {
+    let m = &file.m;
+    let reads = read_calls(file);
+    // The function around the check (the test, or a helper).
+    let scope = words(m, b"fn", 0, at)
+        .into_iter()
+        .rev()
+        .find_map(|f| {
+            let body = f + m[f..at].iter().position(|&c| c == b'{')?;
+            matching(m, body).filter(|&end| end > at).map(|end| (body, end))
+        })
+        .or_else(|| file.regions.iter().copied().find(|&(from, to)| from <= at && at < to));
+    let Some((from, to)) = scope else { return false };
+    if reads.iter().any(|&(open, _)| from < open && open < to) {
+        return true;
+    }
+    // Functions whose body holds a reading call and whose name is called in this scope.
+    words(m, b"fn", 0, m.len()).into_iter().any(|f| {
+        let name_at = skip_ws(m, f + 2);
+        let name_len = m[name_at..].iter().take_while(|&&c| is_ident(c)).count();
+        let Some(body) = m[name_at..].iter().position(|&c| c == b'{' || c == b';').map(|p| name_at + p).filter(|&b| m[b] == b'{') else {
+            return false;
+        };
+        let Some(end) = matching(m, body) else { return false };
+        name_len > 0
+            && reads.iter().any(|&(open, _)| open > body && open < end)
+            && words(m, &m[name_at..name_at + name_len], from, to).into_iter().any(|c| {
+                let open = skip_turbofish(m, skip_ws(m, c + name_len));
+                c != name_at && m.get(open) == Some(&b'(')
+            })
+    })
 }
 
 /// The offset of the last `pat` in `expr` outside every bracket and string literal.
@@ -3880,6 +4498,15 @@ const CI_TARGETS: &[Target] = &[Target { os: "linux", family: "unix", arch: "x86
 /// The printing workflow also runs the app's tests and the UI crate's print tests on Windows.
 const WINDOWS_TARGET: Target = Target { os: "windows", family: "windows", arch: "x86_64" };
 
+/// Desktop targets that CI does not test on, by name. A test that builds on one of them tests code
+/// or behavior of that platform.
+const PLATFORM_TARGETS: &[(&str, Target)] = &[
+    ("macOS", Target { os: "macos", family: "unix", arch: "aarch64" }),
+    ("macOS", Target { os: "macos", family: "unix", arch: "x86_64" }),
+    ("Windows", Target { os: "windows", family: "windows", arch: "x86_64" }),
+    ("Windows", Target { os: "windows", family: "windows", arch: "aarch64" }),
+];
+
 fn windows_runs(path: &str) -> bool {
     path.starts_with("apps/vectorcraft/") || path == "crates/ui-egui/src/tests/printps.rs"
 }
@@ -4361,7 +4988,8 @@ fn path_overrides<'a>(sources: impl IntoIterator<Item = (&'a str, &'a str)>) -> 
 }
 
 /// The string value of a `#[path = "…"]` attribute in `m[from..to]`, written as an ordinary or a
-/// raw string literal (`#[path = r"shared.rs"]`, `#[path = r#"shared.rs"#]`).
+/// raw string literal (`#[path = r"shared.rs"]`, `#[path = r#"shared.rs"#]`). The escapes of an
+/// ordinary literal are decoded (`"\x63hild.rs"` names `child.rs`); a raw literal is read as written.
 fn path_attr(m: &[u8], src: &[u8], from: usize, to: usize) -> Option<String> {
     words(m, b"path", from, to).into_iter().find_map(|at| {
         let attr = m[..at].trim_ascii_end().strip_suffix(b"[").is_some_and(|b| b.trim_ascii_end().ends_with(b"#"));
@@ -4370,7 +4998,8 @@ fn path_attr(m: &[u8], src: &[u8], from: usize, to: usize) -> Option<String> {
         if !attr || m.get(eq) != Some(&b'=') {
             return None;
         }
-        let hashes = if m.get(q) == Some(&b'r') {
+        let raw = m.get(q) == Some(&b'r');
+        let hashes = if raw {
             let h = m[q + 1..].iter().take_while(|&&c| c == b'#').count();
             q += 1 + h;
             h
@@ -4382,13 +5011,17 @@ fn path_attr(m: &[u8], src: &[u8], from: usize, to: usize) -> Option<String> {
         }
         let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
         let end = find(m, &close, q + 1)?;
-        Some(String::from_utf8_lossy(&src[q + 1..end]).into_owned())
+        let body = String::from_utf8_lossy(&src[q + 1..end]);
+        Some(if raw { body.into_owned() } else { unescape(&body) })
     })
 }
 
 /// The value of a whitespace-free `path=<literal>` argument, for an ordinary or a raw string literal.
-fn path_arg(arg: &str) -> Option<&str> {
-    whole_literal(arg.strip_prefix("path=")?).map(|l| &l[1..l.len() - 1])
+/// The escapes of an ordinary literal are decoded, as in [`path_attr`].
+fn path_arg(arg: &str) -> Option<String> {
+    let lit = arg.strip_prefix("path=")?;
+    let body = whole_literal(lit).map(|l| &l[1..l.len() - 1])?;
+    Some(if lit.starts_with('"') { unescape(body) } else { body.to_owned() })
 }
 
 /// The `#[cfg_attr(<condition>, path = "…")]` overrides in `m[from..to]`, each as its condition and
@@ -4408,7 +5041,7 @@ fn cfg_attr_paths(m: &[u8], src: &[u8], from: usize, to: usize) -> Vec<(String, 
         for cut in cuts[1..].iter().copied().chain([text.len()]) {
             let arg = text.get(start..cut).unwrap_or("");
             if let Some(rel) = path_arg(arg) {
-                out.push((text[..first].to_owned(), rel.to_owned()));
+                out.push((text[..first].to_owned(), rel));
             }
             start = cut + 1;
         }
@@ -4494,6 +5127,30 @@ fn module_gates(paths: &[String], read: &dyn Fn(&str) -> Option<String>, overrid
         .filter_map(|path| {
             let gates = module_gate(path, &read, overrides, 0, Via::Any);
             (!gates.preds.is_empty()).then(|| (path.clone(), gates))
+        })
+        .collect()
+}
+
+/// The files of `paths` that a crate target loaded through a parent at the base (read through
+/// `read_base`) and that no crate target loads now, each with the base files of its routes: a change
+/// that removes the last `mod` or `#[path]` declaration on the way to a file compiles its tests out.
+fn lost_routes(
+    paths: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+    overrides: &Overrides,
+    read_base: &dyn Fn(&str) -> Option<String>,
+    base_overrides: &Overrides,
+) -> HashMap<String, Vec<String>> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            let base = module_gate(path, read_base, base_overrides, 0, Via::Any);
+            // A head with no route at all is lost too: when no file that could load it is left, the
+            // parent is unknown and [`module_gate`] counts it as reached, but the base had one.
+            if !base.reached || base.sources.is_empty() || !module_gate(path, read, overrides, 0, Via::Any).sources.is_empty() {
+                return None;
+            }
+            Some((path.clone(), base.sources.into_iter().map(|(p, _)| p).collect()))
         })
         .collect()
 }
@@ -4620,7 +5277,14 @@ fn never_run(v: &View, ctx: &Ctx) -> Option<Hit> {
     let off = |t: &Target| preds.iter().any(|p| cfg_value(p, t) == Some(false));
     if CI_TARGETS.iter().chain(windows).all(off) {
         let shown: Vec<String> = preds.iter().filter(|p| p.as_str() != "test").map(|p| format!("cfg({p})")).collect();
-        let mut hit = v.whole(Rule::NeverRun, format!("{} leaves it out of every target CI tests on", shown.join(", ")));
+        let mut note = format!("{} leaves it out of every target CI tests on", shown.join(", "));
+        let mut builds: Vec<&str> = PLATFORM_TARGETS.iter().filter(|(_, t)| !off(t)).map(|(name, _)| *name).collect();
+        builds.dedup();
+        if !builds.is_empty() {
+            note += &format!("; it builds on {}, so run it there", builds.join(" and "));
+        }
+        let mut hit = v.whole(Rule::NeverRun, note);
+        hit.report_only = !builds.is_empty();
         // Enclosing attributes count as separate lines, so an edit to code between them and the
         // test does not count.
         hit.gates = attr_lines.into_iter().filter(|&l| l < hit.first).collect();
@@ -4925,6 +5589,24 @@ mod tests {
         assert_eq!(census_in(refused, &ctx()), [], "a negated is_ok or is_some checks a rejection");
         let filled = "#[test]\nfn t() {\n    for c in COLORS {\n        assert!(!c.name.is_empty());\n    }\n}\n";
         assert_eq!(census_in(filled, &ctx()), [(2, "census")]);
+    }
+
+    #[test]
+    fn census_counts_a_helper_on_the_left_of_an_or_only_when_it_always_runs() {
+        let census_in = |src: &str| hits(src).into_iter().filter(|h| h.1 == "census").collect::<Vec<_>>();
+        let guarded = "#[test]\nfn t() {\n    assert!((ready && verify_entry()) || COLORS.iter().all(|c| c.is_some()));\n}\n";
+        assert_eq!(census_in(guarded), [(2, "census")], "a helper behind an && on the left is skipped when ready is false");
+        let arm = "#[test]\nfn t() {\n    assert!((if ready { verify_entry() } else { false }) || COLORS.iter().all(|c| c.is_some()));\n}\n";
+        assert_eq!(census_in(arm), [(2, "census")], "a helper in one arm of an if on the left is skipped when ready is false");
+        let scrutinee = "#[test]\nfn t() {\n    assert!((if verify_entry() { true } else { false }) || COLORS.iter().all(|c| c.is_some()));\n}\n";
+        assert_eq!(census_in(scrutinee), [], "the condition of an if on the left always runs");
+        let block = "#[test]\nfn t() {\n    assert!(({ verify_entry(); false }) || COLORS.iter().all(|c| c.is_some()));\n}\n";
+        assert_eq!(census_in(block), [], "a plain block on the left always runs its statements");
+        let block_if = "#[test]\nfn t() {\n    assert!(({ if ready { verify_entry(); } false }) || COLORS.iter().all(|c| c.is_some()));\n}\n";
+        assert_eq!(census_in(block_if), [(2, "census")], "a helper in an if inside a block on the left can be skipped");
+        let after_if =
+            "#[test]\nfn t() {\n    assert!(({ if ready { setup(); } verify_entry(); false }) || COLORS.iter().all(|c| c.is_some()));\n}\n";
+        assert_eq!(census_in(after_if), [], "a helper after an if statement in the block always runs");
     }
 
     #[test]
@@ -6056,8 +6738,8 @@ mod tests {
     fn only_failing_rules_fail_the_check() {
         let failing: Vec<&str> = Rule::ALL.into_iter().filter(|r| r.fails()).map(Rule::id).collect();
         assert_eq!(failing, ["self-compare", "ignore-without-reason", "sleep", "reads-source", "never-run"]);
-        let mac = "#[cfg(target_os = \"macos\")]\n#[test]\nfn mac() {\n    assert_eq!(f(), 1);\n}\n";
-        assert!(finish(&lint_file("crates/x/src/tests.rs", mac, &ctx()), 0, 1, "base").is_err(), "never-run fails the check");
+        let ios = "#[cfg(target_os = \"ios\")]\n#[test]\nfn ios() {\n    assert_eq!(f(), 1);\n}\n";
+        assert!(finish(&lint_file("crates/x/src/tests.rs", ios, &ctx()), 0, 1, "base").is_err(), "never-run fails the check");
         let weak = "#[test]\nfn weak() {\n    assert!(f().is_ok());\n}\n";
         let unguarded = "#[test]\nfn all() {\n    assert!(f().iter().all(|x| valid(x)));\n}\n";
         let skipped = "#[test]\n#[ignore]\nfn skipped() {\n    assert_eq!(f(), 1);\n}\n";
@@ -6215,12 +6897,107 @@ mod tests {
     }
 
     #[test]
+    fn sleep_in_a_condition_poll_or_a_spawned_release_is_not_reported() {
+        let polls = [
+            "fn wait(r: &R, back_off: bool) {\n    while !r.load(SeqCst) {\n        if back_off {\n            thread::sleep(D);\n        }\n    }\n}\n",
+            "fn wait(r: &R) {\n    loop {\n        match r.state() {\n            S::Done => break,\n            _ => {\n                thread::sleep(D);\n            }\n        }\n    }\n}\n",
+            "fn wait(s: &S) -> P {\n    loop {\n        let p = s.progress();\n        if p.done || Instant::now() > until {\n            return p;\n        }\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait(g: &G) {\n    while !g.0.load(SeqCst) {\n        std::thread::sleep(Duration::from_millis(1));\n    }\n}\n",
+            "fn wait(t: &mut T) {\n    while t.waiting() {\n        thread::sleep(D);\n        t.poll();\n    }\n}\n",
+            "fn wait(s: &S) {\n    while s.execute(\"a\", &json!({})).unwrap()[\"n\"] != 1 && Instant::now() < until {\n        thread::sleep(D);\n    }\n}\n",
+            "#[test]\nfn t() {\n    std::thread::spawn(move || {\n        std::thread::sleep(Duration::from_secs(10));\n        gate.open();\n    });\n    assert_eq!(f(), 1);\n}\n",
+            "fn wait(r: &R) {\n    while { r.load(SeqCst) } {\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait(r: &R) {\n    m! { r }\n    while !r.load(SeqCst) {\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait(r: &R) {\n    'outer: while !r.load(SeqCst) {\n        thread::sleep(D);\n    }\n}\n",
+            "#[test]\nfn t() {\n    std::thread::spawn(move || -> () {\n        std::thread::sleep(D);\n        gate.open();\n    });\n    assert_eq!(f(), 1);\n}\n",
+            "fn wait() -> P {\n    let p = loop {\n        let p = progress();\n        if p.done {\n            break p;\n        }\n        std::thread::sleep(D);\n    };\n    p\n}\n",
+            "#[test]\nfn t() {\n    ::std::thread::spawn(move || {\n        std::thread::sleep(D);\n        release();\n    });\n    assert_eq!(f(), 1);\n}\n",
+            "fn wait() {\n    while ScheduleDuration::new().pending {\n        thread::sleep(D);\n    }\n}\n",
+            "#[test]\nfn t() {\n    std::thread::spawn(|| std::thread::sleep(D));\n    assert_eq!(f(), 1);\n}\n",
+            "use std::thread::{self, spawn};\n#[test]\nfn t() {\n    spawn(|| {\n        thread::sleep(D);\n    });\n    assert_eq!(f(), 1);\n}\n",
+            "fn wait() {\n    while !ready({ let key = 1; key }) {\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait(pending: bool) {\n    while pending || { ready() } {\n        thread::sleep(D);\n    }\n}\n",
+            "#[test]\nfn t() {\n    std::thread::spawn(|| {\n        let () = {\n            std::thread::sleep(D);\n        };\n    });\n    assert_eq!(f(), 1);\n}\n",
+            "use std::thread;\n#[test]\nfn t() {\n    thread::spawn(|| {\n        thread::sleep(D);\n    });\n    assert_eq!(f(), 1);\n}\n",
+            "use std::{thread, time::Duration};\n#[test]\nfn t() {\n    thread::spawn(|| {\n        thread::sleep(Duration::ZERO);\n    });\n    assert_eq!(f(), 1);\n}\n",
+            "fn wait(q: &Q) {\n    while q.len() < 3 {\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait(q: &Q) {\n    while 0 < { q.len() } {\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait(q: &Q) {\n    while 3 > { q.len() } {\n        thread::sleep(D);\n    }\n}\n",
+        ];
+        for src in polls {
+            assert_eq!(hits(src), [], "{src}");
+        }
+        let timed = [
+            "fn wait() {\n    for _ in 0..3 {\n        if ready() {\n            thread::sleep(D);\n        }\n    }\n}\n",
+            "fn start() -> JoinHandle<()> {\n    return std::thread::spawn(move || {\n        std::thread::sleep(D);\n    });\n}\n",
+            "fn start() -> JoinHandle<()> {\n    return ::std::thread::spawn(move || {\n        std::thread::sleep(D);\n    });\n}\n",
+            "fn wait() {\n    let t0 = Instant::now();\n    while t0.elapsed() < D {\n        fn unused() {}\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait() {\n    let t0 = Instant::now();\n    while t0.elapsed() < Duration::from_millis(50) {\n        thread::sleep(Duration::from_millis(5));\n    }\n}\n",
+            "fn wait() {\n    let t0 = Instant::now();\n    while t0.elapsed().as_millis() < 50 {\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait() {\n    let t0 = Instant::now();\n    while t0.elapsed() < Duration::new(1, 0) {\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait() {\n    let mut n = 0;\n    loop {\n        thread::sleep(D);\n        n += 1;\n        if n == 3 {\n            break;\n        }\n    }\n}\n",
+            "fn wait(g: &G) {\n    if g.ready() {\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait() {\n    let t0 = Instant::now();\n    loop {\n        thread::sleep(D);\n        println!(\"{:?}\", t0.elapsed());\n        if t0.elapsed() > D {\n            break;\n        }\n    }\n}\n",
+            "#[test]\nfn t() {\n    let h = run(move || {\n        thread::sleep(D);\n    });\n    assert_eq!(h, 1);\n}\n",
+            "#[test]\nfn t() {\n    std::thread::spawn(move || {\n        std::thread::sleep(D);\n    })\n    .join()\n    .unwrap();\n    assert_eq!(f(), 1);\n}\n",
+            "#[test]\nfn t() {\n    handles.push(std::thread::spawn(move || {\n        std::thread::sleep(D);\n    }));\n    assert_eq!(f(), 1);\n}\n",
+            "#[test]\nfn t() {\n    let release = std::thread::spawn(move || {\n        std::thread::sleep(D);\n        gate.open();\n    });\n    assert_eq!(f(), 1);\n    release.join().unwrap();\n}\n",
+            "fn spawn(f: impl FnOnce()) {\n    f();\n}\n#[test]\nfn t() {\n    spawn(|| {\n        thread::sleep(D);\n    });\n    assert_eq!(f(), 1);\n}\n",
+            "fn wait(t0: Instant) {\n    while t0.elapsed() < Duration::new(1, 0) {\n        let new = t0.elapsed();\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait() {\n    let mut n = 0;\n    while n < 3 {\n        thread::sleep(delay());\n        n += 1;\n    }\n}\n",
+            "fn wait(t0: Instant) {\n    while t0.elapsed().checked_sub(Duration::ZERO).unwrap() < D {\n        thread::sleep(D);\n    }\n}\n",
+            "fn wait(t0: Instant) {\n    while t0.elapsed() < D {\n        let _ = stringify!(probe());\n        std::thread::sleep(D);\n    }\n}\n",
+            "#[test]\nfn t() {\n    while !ready() {\n        std::thread::spawn(|| std::thread::sleep(D)).join().unwrap();\n    }\n    assert_eq!(f(), 1);\n}\n",
+            "fn wait() -> u8 {\n    let mut n = 0;\n    let r = loop {\n        n += 1;\n        if n == 3 {\n            break n;\n        }\n        thread::sleep(D);\n    };\n    r\n}\n",
+            "fn wait() {\n    let attempts = [0, 1, 2];\n    let mut n = 0;\n    while n < attempts.len() {\n        thread::sleep(D);\n        n += 1;\n    }\n}\n",
+            "use std::thread::spawn as spawn_thread;\nfn spawn(f: impl FnOnce()) {\n    f();\n}\n#[test]\nfn t() {\n    spawn(|| {\n        std::thread::sleep(D);\n    });\n    assert_eq!(f(), 1);\n}\n",
+            "mod thread {\n    pub fn spawn(f: impl FnOnce()) {\n        f();\n    }\n}\n#[test]\nfn t() {\n    thread::spawn(|| {\n        std::thread::sleep(D);\n    });\n    assert_eq!(f(), 1);\n}\n",
+            "#[test]\nfn t() {\n    let h = std::thread::spawn(|| {\n        let () = {\n            std::thread::sleep(D);\n        };\n    });\n    h.join().unwrap();\n}\n",
+            "fn wait(r: &R) {\n    while !r.load(SeqCst) {\n        let x = {\n            thread::sleep(D);\n            1\n        };\n    }\n}\n",
+            "fn wait() {\n    let attempts = [0, 1, 2];\n    let mut n = 0;\n    while n < attempts.len() {\n        thread::sleep(D);\n        n = n + 1;\n    }\n}\n",
+            "#[test]\nfn t() {\n    std::thread::spawn(prepare(|| {\n        std::thread::sleep(D);\n    }));\n    assert_eq!(f(), 1);\n}\n",
+            "fn wait(t0: Instant) {\n    while t0.elapsed() < D {\n        println!(\"{}\", 1u8.to_string());\n        thread::sleep(D);\n    }\n}\n",
+            "use crate::thread::spawn;\n#[test]\nfn t() {\n    spawn(|| {\n        std::thread::sleep(D);\n    });\n    assert_eq!(f(), 1);\n}\n",
+            "use std::thread::{self as worker};\nmod thread {\n    pub fn spawn(f: impl FnOnce()) {\n        f();\n    }\n}\n#[test]\nfn t() {\n    thread::spawn(|| {\n        std::thread::sleep(D);\n    });\n    assert_eq!(f(), 1);\n}\n",
+        ];
+        for src in timed {
+            assert_eq!(hits(src).iter().filter(|h| h.1 == "sleep").count(), 1, "{src}");
+        }
+    }
+
+    #[test]
+    fn an_edit_to_the_loop_around_a_sleep_counts_as_a_change() {
+        let src = "fn wait() {\n    let mut n = 0;\n    while n < 3 {\n        thread::sleep(D);\n        n += 1;\n    }\n}\n";
+        let found = lint_file("crates/x/src/tests.rs", src, &ctx());
+        assert_eq!(found.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(Rule::Sleep, 4)]);
+        assert!(touches(&found[0], Some(&[3].into_iter().collect())), "a change to the loop's condition");
+        assert!(!touches(&found[0], Some(&[2].into_iter().collect())), "a change outside the loop");
+    }
+
+    #[test]
+    fn an_edit_that_joins_a_spawned_sleep_counts_as_a_change() {
+        let block = "#[test]\nfn t() {\n    std::thread::spawn(move || {\n        std::thread::sleep(D);\n    })\n    .join()\n    .unwrap();\n    assert_eq!(f(), 1);\n}\n";
+        let bare =
+            "#[test]\nfn t() {\n    std::thread::spawn(|| std::thread::sleep(D))\n        .join()\n        .unwrap();\n    assert_eq!(f(), 1);\n}\n";
+        for (src, line, join) in [(block, 4, 7), (bare, 3, 5)] {
+            let found = lint_file("crates/x/src/tests.rs", src, &ctx());
+            assert_eq!(found.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(Rule::Sleep, line)], "{src}");
+            assert!(touches(&found[0], Some(&[join].into_iter().collect())), "a change to the join: {src}");
+            assert!(!touches(&found[0], Some(&[join + 1].into_iter().collect())), "a change after the statement: {src}");
+        }
+    }
+
+    #[test]
     fn sleep_needs_the_thread_function() {
         let local = "fn sleep() -> u8 { 42 }\n#[test]\nfn t() {\n    assert_eq!(sleep(), 42);\n}\n";
         assert_eq!(hits(local), []);
         for import in ["use std::thread::sleep;", "use std::thread::{self, sleep};"] {
             let src = format!("{import}\n#[test]\nfn t() {{\n    sleep(D);\n    assert_eq!(f(), 42);\n}}\n");
             assert_eq!(hits(&src), [(4, "sleep")], "{import}");
+        }
+        for import in ["use std::thread::sleep as nap;", "use std::thread::sleep_ms;", "use std::thread::{sleep as nap};"] {
+            let src = format!("{import}\nfn sleep(_: u8) {{}}\n#[test]\nfn t() {{\n    sleep(1);\n    assert_eq!(f(), 42);\n}}\n");
+            assert_eq!(hits(&src), [], "{import}");
         }
         assert_eq!(hits("#[test]\nfn t() {\n    std :: thread :: sleep(D);\n    assert_eq!(f(), 1);\n}\n"), [(3, "sleep")]);
     }
@@ -6434,6 +7211,25 @@ mod tests {
         assert_eq!(hits_in("crates/x/src/tests.rs", win, &ctx()), [(3, "never-run")]);
         let other = "#[cfg(target_os = \"macos\")]\nfn helper() {}\n#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
         assert_eq!(only("never-run", other), [], "a cfg on another item");
+    }
+
+    #[test]
+    fn never_run_lists_tests_that_build_on_macos_or_windows_without_failing() {
+        let test = |gate: &str| format!("#[cfg({gate})]\n#[test]\nfn t() {{\n    assert_eq!(f(), 1);\n}}\n");
+        let check = |path: &str, gate: &str| {
+            let found = lint_file(path, &test(gate), &ctx());
+            assert_eq!(found.iter().filter(|h| h.rule == Rule::NeverRun).count(), 1, "{gate} is listed");
+            finish(&found, 0, 1, "base")
+        };
+        // A touchpad gesture test that egui can only drive on macOS.
+        assert!(check("crates/ui-egui/src/tests/quickpenwheel.rs", "target_os = \"macos\"").is_ok(), "macOS");
+        // A test of performance counters that only Windows has.
+        assert!(check("apps/vectorcraft-cli/src/perf.rs", "windows").is_ok(), "Windows");
+        assert!(check("crates/x/src/tests.rs", "all(target_os = \"macos\", target_arch = \"aarch64\")").is_ok(), "Apple silicon");
+        assert!(check("crates/x/src/tests.rs", "target_os = \"ios\"").is_err(), "no desktop target builds it");
+        assert!(check("crates/x/src/tests.rs", "all(windows, unix)").is_err(), "no target builds it");
+        let found = lint_file("apps/vectorcraft-cli/src/perf.rs", &test("windows"), &ctx());
+        assert!(found[0].note.ends_with("it builds on Windows, so run it there"), "{}", found[0].note);
     }
 
     #[test]
@@ -7271,6 +8067,10 @@ mod tests {
         assert_eq!(cfg_attr_paths(&mask(src), src.as_bytes(), 0, src.len()), [("unix".to_owned(), "a,b.rs".to_owned())]);
         let raw = "#[cfg_attr(unix, path = r#\"a.rs\"#)]\nmod x;\n";
         assert_eq!(cfg_attr_paths(&mask(raw), raw.as_bytes(), 0, raw.len()), [("unix".to_owned(), "a.rs".to_owned())]);
+        let escaped = "#[cfg_attr(unix, path = \"\\x61.rs\")]\nmod x;\n";
+        assert_eq!(cfg_attr_paths(&mask(escaped), escaped.as_bytes(), 0, escaped.len()), [("unix".to_owned(), "a.rs".to_owned())]);
+        let raw_escape = "#[cfg_attr(unix, path = r\"\\x61.rs\")]\nmod x;\n";
+        assert_eq!(cfg_attr_paths(&mask(raw_escape), raw_escape.as_bytes(), 0, raw_escape.len()), [("unix".to_owned(), "\\x61.rs".to_owned())]);
     }
 
     #[test]
@@ -7294,6 +8094,27 @@ mod tests {
     }
 
     #[test]
+    fn path_attributes_decode_escapes_in_ordinary_strings() {
+        let escaped = "#[path = \"\\x63hild.rs\"]\nmod c;\n";
+        assert_eq!(path_attr(&mask(escaped), escaped.as_bytes(), 0, escaped.len()).as_deref(), Some("child.rs"));
+        let raw = "#[path = r\"\\x63hild.rs\"]\nmod c;\n";
+        assert_eq!(path_attr(&mask(raw), raw.as_bytes(), 0, raw.len()).as_deref(), Some("\\x63hild.rs"), "a raw string keeps its backslash");
+    }
+
+    #[test]
+    fn an_escaped_plain_path_after_a_cfg_attr_path_is_the_fallback_route() {
+        // Linux loads `child.rs` through the plain attribute, the fallback of the `cfg_attr` override.
+        let files: HashMap<&str, &str> =
+            [("crates/x/src/lib.rs", "#[cfg_attr(windows, path = \"child.rs\")]\n#[path = \"\\x63hild.rs\"]\nmod c;\n")].into_iter().collect();
+        let read = |p: &str| files.get(p).map(|s| (*s).to_owned());
+        let overrides = path_overrides(files.iter().map(|(p, s)| (*p, *s)));
+        let child = "crates/x/src/child.rs".to_owned();
+        let ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&child), &read, &overrides), ..ctx() };
+        let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
+        assert_eq!(hits_in(&child, test, &ctx), [], "the plain attribute's route runs it on Linux");
+    }
+
+    #[test]
     fn a_module_loaded_by_two_roots_runs_if_either_runs_it() {
         let files: HashMap<&str, &str> = [
             ("crates/x/src/lib.rs", "#[cfg(target_os = \"macos\")]\nmod shared;\n"),
@@ -7306,5 +8127,109 @@ mod tests {
         let ctx = Ctx { module_cfgs: module_cfgs(&["crates/x/src/shared.rs".to_owned()], &read, &Overrides::new()), ..ctx() };
         let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
         assert_eq!(hits_in("crates/x/src/shared.rs", test, &ctx), []);
+    }
+
+    #[test]
+    fn a_suffix_check_reads_source_only_when_the_checked_file_is_read() {
+        let name = "#[test]\nfn t() {\n    assert!(generated_name().ends_with(\".rs\"));\n}\n";
+        assert_eq!(only("reads-source", name), [], "a suffix check on a generated name");
+        let names = "#[test]\nfn t() {\n    assert!(generated_names().iter().all(|name| name.ends_with(\".rs\")));\n}\n";
+        assert_eq!(only("reads-source", names), [], "a suffix predicate over generated names");
+        let other_read = "#[test]\nfn t() {\n    assert!(generated_name().ends_with(\".rs\"));\n}\n#[test]\nfn u() {\n    assert!(fs::read_to_string(\"data.json\").unwrap().contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", other_read), [], "another test reads a file the suffix check did not name");
+        let same_name = "#[test]\nfn t() {\n    let p = generated_name();\n    assert!(p.ends_with(\".rs\"));\n}\n#[test]\nfn u() {\n    let p = data_path();\n    assert!(fs::read_to_string(p).unwrap().contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", same_name), [], "another test reads its own local of the same name");
+        let read = "#[test]\nfn t() {\n    let p = newest();\n    assert!(p.ends_with(\".rs\"));\n    assert!(fs::read_to_string(p).unwrap().contains(\"x\"));\n}\n";
+        assert_eq!(only("reads-source", read), [(4, "reads-source")], "the test reads the file");
+        let src = "#[test]\nfn t() {\n    let path = newest();\n    if path.to_string_lossy().ends_with(\".rs\") {\n        assert!(fs::read_to_string(&path).unwrap().contains(\"x\"));\n    }\n}\n";
+        assert_eq!(only("reads-source", src), [(4, "reads-source")], "the converted path is read");
+        let src = "#[test]\nfn t() {\n    let path = newest();\n    assert!(path.to_string_lossy().ends_with(\".rs\"));\n}\n";
+        assert_eq!(only("reads-source", src), [], "the converted path is not read");
+        let src = "#[test]\nfn t() {\n    assert!(generated_name().to_string_lossy().ends_with(\".rs\"));\n}\n";
+        assert_eq!(only("reads-source", src), [], "a conversion of a generated name");
+        let src = "#[test]\nfn t() {\n    assert!(generated_name().to_string_lossy().ends_with(\".rs\"));\n    assert_eq!(fs::read_to_string(other_path()).unwrap(), \"x\");\n}\n";
+        assert_eq!(only("reads-source", src), [(3, "reads-source")], "the same function reads a file, regardless of the receiver");
+        let src = "#[test]\nfn t() {\n    let entry = newest();\n    if entry.path.to_string_lossy().ends_with(\".rs\") {\n        assert!(fs::read_to_string(&entry.path).unwrap().contains(\"x\"));\n    }\n}\n";
+        assert_eq!(only("reads-source", src), [(4, "reads-source")], "the test reads the checked field");
+        let src = "#[test]\nfn t() {\n    assert!(entry.path.to_string_lossy().ends_with(\".rs\"));\n    assert_eq!(load(&entry.path), \"x\");\n}\n#[cfg(test)]\nfn load(p: &Path) -> String {\n    fs::read_to_string(p).unwrap()\n}\n";
+        assert_eq!(only("reads-source", src), [(3, "reads-source")], "a separate helper reads the checked field");
+        let src = "fn load(p: &Path) -> String {\n    fs::read_to_string(p).unwrap()\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        let p = newest();\n        assert!(p.ends_with(\".rs\"));\n        assert_eq!(load(&p), \"x\");\n    }\n}\n";
+        assert_eq!(only("reads-source", src), [(9, "reads-source")], "a helper outside the test module reads the checked file");
+        let found: Vec<_> = hits_in("crates/x/src/lib.rs", src, &ctx()).into_iter().filter(|h| h.1 == "reads-source").collect();
+        assert_eq!(found, [(9, "reads-source")], "the reading helper is outside the test regions of a regular source file");
+        let src = "#[test]\nfn t() {\n    let p = newest();\n    assert!(p.ends_with(\".rs\"));\n    assert_eq!(load::<String>(&p), \"x\");\n}\n#[cfg(test)]\nfn load<T>(p: &Path) -> String {\n    fs::read_to_string(p).unwrap()\n}\n";
+        assert_eq!(only("reads-source", src), [(4, "reads-source")], "a generic helper reads the checked file");
+        let src = "#[test]\nfn t() {\n    let p = newest();\n    assert!(p.ends_with(\".rs\"));\n    assert_eq!(std::fs::read::<_>(&p).unwrap().len(), 1);\n}\n";
+        assert_eq!(only("reads-source", src), [(4, "reads-source")], "a read with a turbofish");
+        let src = "#[test]\nfn t() {\n    assert!(entry.path.to_string_lossy().ends_with(\".rs\"));\n    assert_eq!(load(&other.path), \"x\");\n}\n#[cfg(test)]\nfn load(p: &Path) -> String {\n    fs::read_to_string(p).unwrap()\n}\n";
+        assert_eq!(only("reads-source", src), [(3, "reads-source")], "the helper reads a file, regardless of its argument");
+        let derived_helper = "#[test]\nfn t() {\n    let path = newest();\n    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();\n    assert!(name.ends_with(\".rs\"));\n    assert_eq!(load(&path), \"x\");\n}\n#[cfg(test)]\nfn load(p: &Path) -> String {\n    fs::read_to_string(p).unwrap()\n}\n";
+        assert_eq!(only("reads-source", derived_helper), [(5, "reads-source")], "the test calls a reading helper after checking a derived name");
+        let other_call = "#[test]\nfn t() {\n    assert!(path.ends_with(\".rs\"));\n}\n#[test]\nfn u() {\n    assert_eq!(load(&path), \"x\");\n}\n#[cfg(test)]\nfn load(p: &Path) -> String {\n    fs::read_to_string(p).unwrap()\n}\n";
+        assert_eq!(only("reads-source", other_call), [], "only another test calls the reading helper");
+        let declared = "#[test]\nfn t() {\n    fn read() -> u8 {\n        1\n    }\n    assert!(generated_name().ends_with(\".rs\"));\n}\n";
+        assert_eq!(only("reads-source", declared), [], "a function named read is declared, not called");
+        let helper = "#[cfg(test)]\nmod tests {\n    fn load(p: &Path) -> String {\n        if p.ends_with(\".rs\") {\n            return fs::read_to_string(p).unwrap();\n        }\n        String::new()\n    }\n    #[test]\n    fn t() {\n        assert_eq!(load(newest()), \"x\");\n    }\n}\n";
+        assert_eq!(only("reads-source", helper), [(4, "reads-source")], "a helper in the test module reads the file");
+        let split = "#[test]\nfn t() {\n    for p in listing() {\n        if !p.ends_with(\".rs\") {\n            continue;\n        }\n        assert_eq!(load(&p), \"x\");\n    }\n}\n#[cfg(test)]\nfn load(p: &Path) -> String {\n    fs::read_to_string(p).unwrap()\n}\n";
+        assert_eq!(only("reads-source", split), [(4, "reads-source")], "a separate test helper reads the file");
+        let walk = "#[test]\nfn t() {\n    for entry in std::fs::read_dir(&d).unwrap() {\n        let path = entry.unwrap().path();\n        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();\n        if !name.ends_with(\".rs\") {\n            continue;\n        }\n        assert!(check(&path));\n    }\n}\n";
+        assert_eq!(only("reads-source", walk), [(6, "reads-source")], "a suffix check in a loop over a directory listing");
+        let derived = "#[test]\nfn t() {\n    let path = newest();\n    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();\n    if name.ends_with(\".rs\") {\n        assert!(std::fs::read_to_string(&path).unwrap().contains(\"x\"));\n    }\n}\n";
+        assert_eq!(only("reads-source", derived), [(5, "reads-source")], "the checked name comes from the path that is read");
+        let generated =
+            "#[test]\nfn t() {\n    for n in 0..3 {\n        let name = generated_name(n);\n        assert!(name.ends_with(\".rs\"));\n    }\n}\n";
+        assert_eq!(only("reads-source", generated), [], "a loop over generated names lists no files");
+        let nested = "#[test]\nfn t() {\n    let n = files.iter().filter(|p| p.to_str().is_some_and(|s| s.ends_with(\".rs\"))).count();\n    assert_eq!(n, 4);\n}\n";
+        assert_eq!(only("reads-source", nested), [(3, "reads-source")], "a suffix check nested inside the closure of a listing filter");
+    }
+
+    #[test]
+    fn suffix_selected_source_reads_include_streams() {
+        for read in ["File::open(p)", "File :: open(p)", "reader.read_to_end(&mut bytes)", "reader.read_to_string(&mut text)", "fs::read(p)"] {
+            let src = format!(
+                "#[test]\nfn t() {{\n    let p = newest();\n    if p.ends_with(\".rs\") {{\n        let got = {read};\n        assert_eq!(check(got), 1);\n    }}\n}}\n"
+            );
+            assert_eq!(only("reads-source", &src), [(4, "reads-source")], "{read}");
+            assert_eq!(only("reads-source", &src.replace(".rs", ".svg")), [], "{read}");
+        }
+        let name = "#[test]\nfn t() {\n    let p = newest();\n    assert_eq!(p.ends_with(\".rs\"), wanted());\n}\n";
+        assert_eq!(only("reads-source", name), [], "the suffix check's result is compared, and nothing is read");
+    }
+
+    #[test]
+    fn a_file_whose_last_route_was_removed_is_lost() {
+        let child = "crates/x/src/a/child.rs";
+        let paths = [child.to_owned()];
+        let base = [("crates/x/src/lib.rs", "mod a;\n"), ("crates/x/src/a.rs", "mod child;\n")];
+        let read_base = |p: &str| base.iter().find(|(f, _)| *f == p).map(|(_, s)| (*s).to_owned());
+        for (lib, lost) in [("", true), ("mod a;\n", false), ("#[path = \"a/child.rs\"]\nmod again;\n", false)] {
+            let head = [("crates/x/src/lib.rs", lib), ("crates/x/src/a.rs", "mod child;\n")];
+            let read = |p: &str| head.iter().find(|(f, _)| *f == p).map(|(_, s)| (*s).to_owned());
+            let found = lost_routes(&paths, &read, &path_overrides(head), &read_base, &Overrides::new());
+            assert_eq!(found.contains_key(child), lost, "{lib:?}");
+            if lost {
+                assert!(found[child].iter().any(|p| p == "crates/x/src/lib.rs"), "the removed declaration's file is a base route");
+            }
+        }
+        let common = "crates/x/tests/common/mod.rs".to_owned();
+        let smoke = [("crates/x/tests/smoke.rs", "mod common;\n")];
+        let read_smoke = |p: &str| smoke.iter().find(|(f, _)| *f == p).map(|(_, s)| (*s).to_owned());
+        let smoke_routes = with_root_routes(path_overrides(smoke), &[smoke[0].0.to_owned(), common.clone()]);
+        let deleted = lost_routes(
+            std::slice::from_ref(&common),
+            &|_| None,
+            &with_root_routes(Overrides::new(), std::slice::from_ref(&common)),
+            &read_smoke,
+            &smoke_routes,
+        );
+        assert_eq!(deleted.get(&common).map(Vec::as_slice), Some(&[smoke[0].0.to_owned()][..]), "the deleted target root was its only route");
+        let kept = lost_routes(std::slice::from_ref(&common), &read_smoke, &smoke_routes, &read_smoke, &smoke_routes);
+        assert!(kept.is_empty(), "the target root still loads it");
+        let never_loaded = [("crates/x/src/lib.rs", ""), ("crates/x/src/a.rs", "mod child;\n")];
+        let read = |p: &str| never_loaded.iter().find(|(f, _)| *f == p).map(|(_, s)| (*s).to_owned());
+        assert!(lost_routes(&paths, &read, &Overrides::new(), &read, &Overrides::new()).is_empty(), "a file no target loaded at the base either");
+        let ctx = Ctx { module_cfgs: [(child.to_owned(), vec!["any()".to_owned()])].into_iter().collect(), ..ctx() };
+        assert_eq!(hits_in(child, "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n", &ctx), [(2, "never-run")]);
     }
 }
