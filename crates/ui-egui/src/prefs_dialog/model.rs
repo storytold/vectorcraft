@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 use craft::host::{PickKind, PickRequest};
 use craft::theme::Rgba;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::form::{SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::patterns::preferences::{GroupSpec, PageSpec, PathSetting, PrefValue, PreferencesDraft, PreferencesModel, RowKind, RowSpec};
@@ -25,6 +25,21 @@ use craft::ui::dialog::{DialogResult, PromptChoice, StandardPrompt};
 
 /// The pixel size every point-stored length field of this port uses.
 const PIXELS_PER_INCH: f64 = 72.0;
+
+/// The preferences that a dialog's Don't Show Again box turns off, one per dialog; General › Reset All Warning
+/// Dialogs turns each of them back on. The button follows the last one's row.
+pub(super) const WARNING_DIALOGS: &[&str] = &["showExternalScriptWarning"];
+
+/// The row key of the Reset All Warning Dialogs button.
+const RESET_WARNINGS_KEY: &str = "resetWarningDialogs";
+
+/// Turns the warning preferences `keys` back on in the draft, as Reset All Warning Dialogs does; OK or Apply writes
+/// them.
+pub(super) fn reset_warning_dialogs(w: &mut PrefsWindow, keys: &[&str]) {
+    for key in keys {
+        w.set_row(key, &json!(true));
+    }
+}
 
 /// The model of the open window: the app, and the window taken out of it for the pass.
 pub(super) struct Live<'a> {
@@ -264,6 +279,10 @@ impl Live<'_> {
                 let english = "Script File Access revoke read write file folder";
                 groups.add(sp.section, self.row(script_access::KEY, tl!("Script File Access"), english, RowKind::CustomRows));
             }
+            if WARNING_DIALOGS.last() == Some(&sp.key) {
+                let english = "Reset All Warning Dialogs don't show again";
+                groups.add(sp.section, self.row(RESET_WARNINGS_KEY, "", english, RowKind::Custom));
+            }
         }
         if cat == PREF_CATEGORIES[0] {
             let tools = self.row("prefsFile", "", "export import reset preferences", RowKind::Custom);
@@ -368,6 +387,14 @@ impl PreferencesModel for Live<'_> {
             }
             script_access::KEY => {
                 script_access::show(self.app, &mut self.w.script_access, ui);
+                false
+            }
+            RESET_WARNINGS_KEY => {
+                let turned_off: Vec<&str> = WARNING_DIALOGS.iter().copied().filter(|k| !self.bool_of(k)).collect();
+                if Button::new(tl!("Reset All Warning Dialogs")).enabled(!turned_off.is_empty()).show(ui).clicked() {
+                    reset_warning_dialogs(self.w, &turned_off);
+                    return true;
+                }
                 false
             }
             "prefsFile" => {
