@@ -135,6 +135,12 @@ pub struct Imported {
     pub preview: bool,
 }
 
+/// `img` as a PNG with fast compression, which keeps opening a file with large images quick.
+pub(crate) fn png(img: &craft_image_codecs::Image) -> Option<Vec<u8>> {
+    let opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
+    craft_image_codecs::encode(img, craft_image_codecs::Format::Png, &opts).ok()
+}
+
 /// The DSC comments the reader uses.
 #[derive(Debug, Default, PartialEq)]
 struct Dsc {

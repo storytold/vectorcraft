@@ -97,12 +97,14 @@ use vectorcraft_js::{
 use super::{HISTORY_LOST, Host, Link, Savepoint, command, command_kept, command_value, current, data_size};
 use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 
+mod images;
 pub(super) mod layers;
 mod perspective;
 mod print;
 mod save_open;
 mod tags;
 mod text;
+mod tracing;
 mod variables;
 
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
@@ -129,6 +131,10 @@ pub(crate) use paths::POINT_LOOKS;
 pub const NO_ACTIVE_DOCUMENT: &str = "No active document";
 /// The error for an object that was deleted, or that came from an earlier run.
 pub const STALE_ITEM: &str = "Stale page item";
+/// The error for a new name given to a `PluginItem`.
+const TRACING_NAME: &str = "The name of a tracing cannot be changed";
+/// The error for the tracing's name given to a group that holds an image first.
+const NOT_A_TRACING: &str = "Only Image Trace can make a tracing";
 /// The error for a document that was closed, or that came from an earlier run.
 pub const STALE_DOCUMENT: &str = "Stale document";
 /// The error of `index` and `getByName` when nothing matches.
@@ -160,6 +166,7 @@ const ITEM_CLASSES: &[&str] = &[
     "RepeatItem",
     "PlacedDocumentItem",
     "IntertwineItem",
+    "PluginItem",
 ];
 
 /// `app.coordinateSystem`.
@@ -239,6 +246,10 @@ pub(super) struct State {
     preset_bytes: Cell<u64>,
     preset_limit: u64,
     vars: variables::Handles,
+    /// What the placed and raster items keep ([`images::State`]).
+    images: images::State,
+    /// What the tracings keep ([`tracing::State`]).
+    tracing: tracing::State,
     tool: Cell<Option<&'static str>>,
 }
 
@@ -612,16 +623,25 @@ fn node_of(h: &Host, handle: &[f64]) -> Option<(Doc, NodeId)> {
     Some((doc, id_of(high, low)?))
 }
 
-/// The page item `d` names, which must still be in its document.
+/// The page item `d` names, which must still be in its document and still be of its class (an
+/// embedded `PlacedItem` is a `RasterItem` after, and its old object is stale).
 fn item_of(h: &Host, d: &Data) -> std::result::Result<Item, HostError> {
-    let Some(handle) = handle_of(d, "PageItem") else { return Err(HostError::Type("this is not a page item".into())) };
-    if handle.len() != 5 {
+    let Some((class, handle)) = host_ref_parts(d).filter(|(c, _)| ITEM_CLASSES.contains(c)) else {
         return Err(HostError::Type("this is not a page item".into()));
-    }
-    let (doc, id) = node_of(h, &handle).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+    };
+    let (doc, id) = match handle.as_slice() {
+        [_, _, _, _, _] => node_of(h, &handle).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?,
+        &[run, uid, _, _, _, slot] => {
+            let id = images::pending_id(h, run, uid, slot)?;
+            (find_doc(h, run, uid).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?, id)
+        }
+        _ => return Err(HostError::Type("this is not a page item".into())),
+    };
+    let original = id;
+    let id = if class == "PluginItem" { tracing::follow(h, doc.uid, id) } else { id };
     let s = h.session.borrow();
     let st = &s.documents()[doc.index];
-    if st.doc.node(id).is_none_or(|n| typename(n).is_none()) {
+    if st.doc.node(id).is_none_or(|n| typename(n) != Some(class) || (class == "PluginItem" && !tracing::same_source(h, doc.uid, original, n))) {
         return Err(HostError::Error(STALE_ITEM.into()));
     }
     Ok(Item { doc, id })
@@ -632,6 +652,7 @@ fn typename(n: &crate::doc::Node) -> Option<&'static str> {
     Some(match &n.kind {
         NodeKind::Layer { .. } | NodeKind::RulerGuide { .. } => return None,
         NodeKind::Group { .. } if n.extras().graph.is_some() => "GraphItem",
+        NodeKind::Group { .. } if crate::cmd::is_trace_group(n) => "PluginItem",
         NodeKind::Group { .. } => "GroupItem",
         NodeKind::Path { .. } => "PathItem",
         NodeKind::Compound { .. } => "CompoundPathItem",
@@ -655,6 +676,11 @@ fn doc_ref(h: &Host, uid: u64) -> Data {
 fn item_ref(h: &Host, st: &DocState, id: NodeId) -> Data {
     match st.doc.node(id) {
         Some(n) => match typename(n) {
+            Some("PlacedItem") => images::bound_ref(h, st, id).unwrap_or_else(|| host_ref("PlacedItem", &node_handle(h, st, id))),
+            Some("PluginItem") => {
+                tracing::remember_source(h, st.uid, n);
+                host_ref("PluginItem", &node_handle(h, st, tracing::origin(h, st.uid, id)))
+            }
             Some(t) => host_ref(t, &node_handle(h, st, id)),
             None => host_ref("Layer", &node_handle(h, st, id)),
         },
@@ -678,7 +704,10 @@ fn page_items(h: &Host, st: &DocState) -> std::result::Result<Rc<Vec<NodeId>>, H
                 _ => {
                     out.push(n.id);
                     if let Some(children) = n.children() {
-                        walk(children, out);
+                        // The source image an Image Trace object keeps hidden as its first child is
+                        // reached through that object's `tracing`.
+                        let source = usize::from(crate::cmd::is_trace_group(n));
+                        walk(children.get(source..).unwrap_or_default(), out);
                     }
                 }
             }
@@ -715,9 +744,11 @@ fn top_items(d: &Document) -> Vec<NodeId> {
     out
 }
 
-/// Whether `n` and every object inside it are shown and unlocked.
+/// Whether `n` and every object inside it are shown and unlocked. The source image an Image Trace
+/// object keeps hidden as its first child is part of that object and is not counted.
 fn all_editable(n: &crate::doc::Node) -> bool {
-    n.visible && !n.locked && n.children().is_none_or(|c| c.iter().all(|c| all_editable(c)))
+    let source = usize::from(crate::cmd::is_trace_group(n));
+    n.visible && !n.locked && n.children().is_none_or(|c| c.iter().skip(source).all(|c| all_editable(c)))
 }
 
 /// Whether the object and every layer and group it is in are shown and unlocked.
@@ -2391,6 +2422,28 @@ fn item_set_name(h: &Host, a: &[Data]) -> Answer {
     if name.len() > MAX_TEXT_BYTES {
         return Err(HostError::Range("the name is too long".into()));
     }
+    // An Image Trace object is known by its name, so renaming one would end the tracing, and giving
+    // an ordinary group that holds an image first the tracing's name would make it one.
+    let item = this_item(h, a)?;
+    let refused = with_doc(h, item.doc, |_, st| {
+        st.doc.node(item.id).and_then(|n| {
+            let tracing = crate::cmd::is_trace_group(n);
+            let would_trace = !tracing
+                && name == crate::cmd::TRACE_NAME
+                && matches!(n.kind, crate::doc::NodeKind::Group { clip: false, .. })
+                && n.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, crate::doc::NodeKind::Image(_))));
+            if tracing && n.name.as_deref() != Some(&**name) {
+                Some(TRACING_NAME)
+            } else if would_trace {
+                Some(NOT_A_TRACING)
+            } else {
+                None
+            }
+        })
+    });
+    if let Some(msg) = refused {
+        return Err(HostError::Error(msg.into()));
+    }
     set_props(h, a, |n| n.name.as_deref().unwrap_or("") == name, json!({"name": name}))
 }
 
@@ -2586,24 +2639,26 @@ fn item_visible(h: &Host, a: &[Data]) -> Answer {
     bounds(h, a, true)
 }
 
-/// `controlBounds`: the visible bounds, widened to take in the direction points of every path in
-/// the object.
+/// `controlBounds`: the visible bounds and the Bézier handles of the item's paths, zeros for an
+/// object with nothing in it.
 fn item_control(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
-    // An object with nothing in it reads zeros, as its other bounds do.
-    let (Some(r), f) = item_rect(h, item, true)? else { return Ok(Data::Array(vec![num(0.0), num(0.0), num(0.0), num(0.0)])) };
-    let r = with_doc(h, item.doc, |_, st| {
-        let mut r = r;
-        if let Some(n) = st.doc.node(item.id) {
-            n.walk(&mut |c| {
-                if let Some(handles) = c.path_data().and_then(vectorcraft_geom::PathData::control_bounds) {
-                    r = r.union(handles);
-                }
-            });
-        }
-        r
-    });
-    Ok(f.bounds(h.dom.coords.get(), r))
+    let (r, f) = item_rect(h, item, true)?;
+    let handles = with_doc(h, item.doc, |_, st| st.doc.node(item.id).and_then(handle_bounds));
+    match r.into_iter().chain(handles).reduce(|a, b| a.union(b)) {
+        Some(r) => Ok(f.bounds(h.dom.coords.get(), r)),
+        None => Ok(Data::Array(vec![num(0.0), num(0.0), num(0.0), num(0.0)])),
+    }
+}
+
+/// The bounds of the anchors and handles of `n`'s paths: a path's own, and those of the shown
+/// paths in its children (a clip group's from its clipping path).
+fn handle_bounds(n: &crate::doc::Node) -> Option<Rect> {
+    match &n.kind {
+        NodeKind::Path { path, .. } => path.control_bounds(),
+        NodeKind::Group { children, clip: true } => children.first().and_then(|c| handle_bounds(c)),
+        _ => n.children().and_then(|children| children.iter().filter(|c| c.visible).filter_map(|c| handle_bounds(c)).reduce(|a, b| a.union(b))),
+    }
 }
 
 fn item_position(h: &Host, a: &[Data]) -> Answer {
@@ -2772,6 +2827,10 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
     if on_locked {
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {}", item.id.0)));
     }
+    // An image left first in an ordinary group named as a tracing would make that group one.
+    if with_doc(h, item.doc, |_, st| st.doc.parent_of(item.id).is_some_and(|p| makes_tracing(&st.doc, p, item.id, None))) {
+        return Err(HostError::Error(NOT_A_TRACING.into()));
+    }
     // A compound path whose last path this is stays, empty, as it does after `move`.
     edit_item(h, item, "edit.clear", &json!({"ids": [item.id.0], "keepEmpty": true}))?;
     Ok(Data::Undefined)
@@ -2825,14 +2884,20 @@ struct Destination {
 fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> std::result::Result<Destination, HostError> {
     let how = placement_of(how)?;
     let beside = matches!(how, Placement::Above | Placement::Below);
-    let handle = handle_of(target, "PageItem").or_else(|| handle_of(target, "Layer"));
-    let Some(handle) = handle.filter(|parts| parts.len() == 5) else {
-        if handle_of(target, "Document").is_some() {
-            return Err(HostError::Error("a document as the relative object is not available yet".into()));
-        }
-        return Err(HostError::Type("the relative object must be a page item or a layer".into()));
+    // A page item is looked up as its class names it (a wrapper whose object changed class is
+    // stale), a layer by its handle.
+    let (doc, target) = if handle_of(target, "PageItem").is_some() {
+        let t = item_of(h, target)?;
+        (t.doc, t.id)
+    } else {
+        let Some(handle) = handle_of(target, "Layer").filter(|parts| parts.len() == 5) else {
+            if handle_of(target, "Document").is_some() {
+                return Err(HostError::Error("a document as the relative object is not available yet".into()));
+            }
+            return Err(HostError::Type("the relative object must be a page item or a layer".into()));
+        };
+        node_of(h, &handle).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?
     };
-    let (doc, target) = node_of(h, &handle).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
     if doc.uid != item.doc.uid {
         return Err(HostError::Error(CROSS_DOCUMENT.into()));
     }
@@ -2872,8 +2937,47 @@ fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> s
             let name = d.node(item.id).and_then(typename).unwrap_or("page item");
             return Err(HostError::Error(format!("Cannot move {name} {}", item.id.0)));
         }
+        // Checked here as well as in `place`, so `duplicate` refuses before it makes the copy. A
+        // tracing's source image moved out keeps the error `place` gives it.
+        let image = d.node(item.id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_)));
+        if image && (copy || !crate::cmd::is_trace_source(d, item.id)) && named_as_tracing(d, parent) {
+            // Where the image comes from: its index in `parent` when it is already there.
+            let own = d.position(item.id).and_then(|(p, i, _)| (p == Some(parent)).then_some(i)).filter(|_| !copy);
+            let count = d.children(Some(parent)).map_or(0, Vec::len);
+            let first = match how {
+                Placement::Bottom => true,
+                Placement::Top => count == usize::from(own.is_some()),
+                Placement::Below => beside.and_then(|b| d.position(b)).is_some_and(|(_, i, _)| i == 0 || (i == 1 && own == Some(0))),
+                Placement::Above => false,
+            };
+            if first {
+                return Err(HostError::Error(NOT_A_TRACING.into()));
+            }
+        }
         Ok(Destination { parent, beside, how })
     })
+}
+
+/// Whether `id` is an ordinary group named as an Image Trace object that is not one: an image put
+/// first in it would make it a tracing.
+fn named_as_tracing(d: &Document, id: NodeId) -> bool {
+    d.node(id).is_some_and(|p| {
+        !crate::cmd::is_trace_group(p) && matches!(p.kind, NodeKind::Group { clip: false, .. }) && p.name.as_deref() == Some(crate::cmd::TRACE_NAME)
+    })
+}
+
+/// Whether taking the object `id` out of `parent` and, with `at`, putting it back at that index of
+/// what is left would make `parent`, an ordinary group named as a tracing, one: an image first in it.
+fn makes_tracing(d: &Document, parent: NodeId, id: NodeId, at: Option<usize>) -> bool {
+    if !named_as_tracing(d, parent) {
+        return false;
+    }
+    let image = |n: &crate::doc::Node| matches!(n.kind, NodeKind::Image(_));
+    let rest = d.children(Some(parent)).map(|c| c.iter().filter(|n| n.id != id).collect::<Vec<_>>()).unwrap_or_default();
+    match at {
+        Some(0) => d.node(id).is_some_and(image),
+        _ => rest.first().is_some_and(|n| image(n)),
+    }
 }
 
 /// Moves the object `id` to `to` with `node.move`, its index worked out once it has left its place.
@@ -2882,7 +2986,15 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
         let d = &st.doc;
         let from = d.position(id);
         let count = d.children(Some(to.parent)).map_or(0, Vec::len) - usize::from(from.is_some_and(|(p, ..)| p == Some(to.parent)));
-        let clips = d.node(to.parent).is_some_and(crate::doc::Node::clips) && count > 0;
+        // A clip group's first child is its clipping path, and an Image Trace object's its source
+        // image: both stay first, and the source image moved within its own tracing stays where it is.
+        if crate::cmd::is_trace_source(d, id) {
+            if d.parent_of(id) == Some(to.parent) {
+                return Ok(0);
+            }
+            return Err(HostError::Error("a tracing's source image cannot leave its tracing".into()));
+        }
+        let clips = d.node(to.parent).is_some_and(|n| n.clips() || crate::cmd::is_trace_group(n)) && count > 0;
         let at = match (to.how, to.beside) {
             (Placement::Top, _) => count,
             (Placement::Bottom, _) => 0,
@@ -2898,7 +3010,14 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
             }
             (_, None) => count,
         };
-        Ok::<_, HostError>(if clips { at.max(1) } else { at })
+        let at = if clips { at.max(1) } else { at };
+        // An image left or put first in an ordinary group named as a tracing would make that group
+        // one, in the group it leaves as in the group it goes into.
+        let left = from.and_then(|(p, ..)| p).filter(|p| *p != to.parent);
+        if makes_tracing(d, to.parent, id, Some(at)) || left.is_some_and(|p| makes_tracing(d, p, id, None)) {
+            return Err(HostError::Error(NOT_A_TRACING.into()));
+        }
+        Ok::<_, HostError>(at)
     })?;
     let now = with_doc(h, doc, |_, st| st.doc.position(id));
     if now.is_some_and(|(p, i, _)| p == Some(to.parent) && i == index) {
@@ -2993,22 +3112,50 @@ fn item_z_order(h: &Host, a: &[Data]) -> Answer {
     selection_ids(h, item.doc, arg(a, 0))?;
     // The Arrange commands keep a clipping path at the bottom of its parent and the art below the
     // parent's ruler guides, so the item's place is counted among the art above the clipping path.
-    let (before, floor, art) = with_doc(h, item.doc, |_, st| {
+    // The source image an Image Trace object keeps first stays first, and the other objects in it
+    // stay above it.
+    let (before, floor, art, parent, source, in_trace) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
         let at = d.position(item.id);
         let parent = at.and_then(|(p, ..)| p);
-        let floor = usize::from(parent.and_then(|p| d.node(p)).is_some_and(crate::doc::Node::clips));
+        let in_trace = parent.and_then(|p| d.node(p)).is_some_and(crate::cmd::is_trace_group);
+        let clips = parent.and_then(|p| d.node(p)).is_some_and(crate::doc::Node::clips);
+        let floor = usize::from(clips || in_trace);
         let art = at.and_then(|(p, ..)| d.children(p)).map_or(0, |c| crate::doc::Node::guide_run_start(c));
-        (at.map(|(_, i, _)| i), floor, art)
+        (at.map(|(_, i, _)| i), floor, art, parent, crate::cmd::is_trace_source(d, item.id), in_trace)
     });
     let Some(i) = before else { return Err(HostError::Error(STALE_ITEM.into())) };
+    if source {
+        return Ok(Data::Undefined);
+    }
     let unchanged = i < floor
         || match id {
             "object.arrange.bringToFront" | "object.arrange.bringForward" => i + 1 >= art,
             _ => i <= floor,
         };
-    if !unchanged {
-        edit_item(h, item, id, &json!({"ids": [item.id.0]}))?;
+    if unchanged {
+        return Ok(Data::Undefined);
+    }
+    // Where the Arrange command puts the item among its parent's art, worked out as
+    // `object.arrange` works it out for one object. An image put first, or another object moved
+    // from above an image that becomes first, in an ordinary group named as a tracing would make
+    // that group one.
+    let to = match id {
+        "object.arrange.bringToFront" => art - 1,
+        "object.arrange.bringForward" => i + 1,
+        "object.arrange.sendBackward" => i - 1,
+        _ => floor,
+    };
+    if parent.is_some_and(|p| with_doc(h, item.doc, |_, st| makes_tracing(&st.doc, p, item.id, Some(to)))) {
+        return Err(HostError::Error(NOT_A_TRACING.into()));
+    }
+    match parent {
+        Some(p) if in_trace && id == "object.arrange.sendToBack" => {
+            edit_item(h, item, "node.move", &json!({"id": item.id.0, "parent": p.0, "index": floor}))?;
+        }
+        _ => {
+            edit_item(h, item, id, &json!({"ids": [item.id.0]}))?;
+        }
     }
     Ok(Data::Undefined)
 }
@@ -3096,7 +3243,7 @@ const ENUMS: &[(&str, &[&str])] = &[
 /// holds.
 pub(super) fn install(realm: &mut Realm, link: &Link) -> std::result::Result<(), RunError> {
     text::install_enums(realm)?;
-    for (name, members) in ENUMS.iter().chain(save_open::ENUMS).chain(print::ENUMS) {
+    for (name, members) in ENUMS.iter().chain(save_open::ENUMS).chain(print::ENUMS).chain(images::ENUMS).chain(tracing::ENUMS) {
         let items = members.iter().map(|m| (m.to_string(), HostItem::Value(text(format!("{name}.{m}"))))).collect();
         realm.define_host_object(name, items)?;
     }
@@ -3225,6 +3372,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     document.extend(variables::document_members(l));
     document.extend(save_open::document_members(l));
     document.extend(print::document_members(l));
+    document.extend(images::document_members(l));
     document.push(("tags".into(), get(l, tags::doc_tags), MemberInfo { collection: true, ..typed("Tags") }));
     classes.push(class("Document", None, document, None));
     classes.push(class(
@@ -3323,7 +3471,8 @@ fn classes(link: &Link) -> Vec<HostClass> {
     );
     page_item.extend(variables::page_item_members(l));
     classes.push(class("PageItem", None, page_item, None));
-    classes.extend(ITEM_CLASSES.iter().filter(|c| **c != "TextFrame").map(|c| {
+    let own = |c: &&&str| **c == "TextFrame" || images::CLASSES.contains(c) || tracing::CLASSES.contains(c);
+    classes.extend(ITEM_CLASSES.iter().filter(|c| !own(c)).map(|c| {
         let mut members = layers::members(c, l);
         members.extend(variables::item_members(l, c));
         if *c == "PathItem" {
@@ -3336,6 +3485,9 @@ fn classes(link: &Link) -> Vec<HostClass> {
     classes.extend(text::classes(l));
     classes.extend(variables::classes(l));
     classes.extend(layers::classes(l));
+    classes.extend(images::classes(l));
+    tracing::add_trace(&mut classes, l);
+    classes.extend(tracing::classes(l));
     classes.extend(save_open::classes(l));
     classes.extend(print::classes(l));
     classes.extend(tags::classes(l));

@@ -50,8 +50,9 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
 /// change anything outside it. The document model (`app`, its classes and the enumerations) acts on
 /// the open documents; `Document.close` closes a document, and saves it to its own file only when it
 /// is given `SaveOptions.SAVECHANGES`, which has its row above. `Document.fullName` and
-/// `Document.path` only name its file and folder. `app.open` reads the file it is given. The
-/// perspective grid preset files of `Document`, and the workspace methods, `loadColorSettings` and
+/// `Document.path` only name its file and folder. `app.open` reads the file it is given, and
+/// `PlacedItem.file=` and `PlacedItem.relink` read the image file they are given. The perspective
+/// grid preset files of `Document`, and the workspace methods, `loadColorSettings` and
 /// `showPresets` of `Application`, throw "not available yet".
 const INSIDE: &[(&str, &str)] = &[
     ("", "$ File Folder UnitValue Window alert confirm localize prompt toSource"),
@@ -93,8 +94,9 @@ const INSIDE: &[(&str, &str)] = &[
          CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace DocumentPreset DocumentPresetType \
          DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents Documents ElementPlacement GroupItem \
          GroupItems Layer Layers PageItem PageItems PathItem PathItems PathPoint PathPointSelection PathPoints \
-         PerspectiveGridPlaneType PerspectiveGridType PointType PolarityValues RulerUnits ScreenMode selection selection= \
-         StrokeCap StrokeJoin Tag Tags Transformation View Views ZOrderMethod",
+         PerspectiveGridPlaneType PerspectiveGridType PlacedItem PlacedItems PluginItem PointType PolarityValues RasterItem \
+         RasterItems RulerUnits ScreenMode selection selection= StrokeCap StrokeJoin Tag Tags TracingObject TracingOptions \
+         Transformation View Views ZOrderMethod",
     ),
     ("Application.", "prototype"),
     (
@@ -127,9 +129,9 @@ const INSIDE: &[(&str, &str)] = &[
          defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace \
          exportPerspectiveGridPreset exportPerspectiveGridPreset= fullName getPerspectiveActivePlane groupItems height \
          hidePerspectiveGrid importPerspectiveGridPreset importPerspectiveGridPreset= layers name pageItems \
-         paragraphStyles parent path pathItems rulerOrigin rulerOrigin= rulerUnits saved saved= scaleFactor \
-         selectPerspectivePreset selection selection= setActivePlane showPerspectiveGrid stories swatches swatches= symbols \
-         symbols= tags textFrames toString typename views width",
+         paragraphStyles parent path pathItems placedItems rasterItems rulerOrigin rulerOrigin= rulerUnits saved saved= \
+         scaleFactor selectPerspectivePreset selection selection= setActivePlane showPerspectiveGrid stories swatches \
+         swatches= symbols symbols= tags textFrames toString typename views width",
     ),
     ("Views.", "prototype"),
     ("Views.prototype.", "constructor index length parent toString typename"),
@@ -181,6 +183,37 @@ const INSIDE: &[(&str, &str)] = &[
          position= remove resize resize= rotate rotate= selected selected= sliced sliced= tags toString top top= transform \
          transform= translate translate= typename uRL uRL= uuid uuid= visibilityVariable visibilityVariable= visibleBounds \
          width width= wrapInside wrapInside= wrapOffset wrapOffset= wrapped wrapped= zOrder zOrderPosition",
+    ),
+    ("PlacedItems.", "prototype"),
+    ("PlacedItems.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("PlacedItem.", "prototype"),
+    ("PlacedItem.prototype.", "boundingBox constructor contentVariable contentVariable= embed file file= matrix matrix= relink trace"),
+    ("PluginItem.", "prototype"),
+    ("PluginItem.prototype.", "constructor isTracing tracing"),
+    ("RasterItems.", "prototype"),
+    ("RasterItems.prototype.", "constructor getByName index length parent removeAll typename"),
+    ("RasterItem.", "prototype"),
+    (
+        "RasterItem.prototype.",
+        "bitsPerChannel boundingBox channels colorants colorants= colorize colorize= colorizedGrayscale constructor \
+         contentVariable contentVariable= embedded embedded= file imageColorSpace matrix matrix= overprint overprint= status \
+         trace transparent",
+    ),
+    ("TracingObject.", "prototype"),
+    (
+        "TracingObject.prototype.",
+        "anchorCount areaCount areaCount= constructor expandTracing imageResolution parent pathCount releaseTracing sourceArt \
+         tracingOptions typename usedColorCount",
+    ),
+    ("TracingOptions.", "prototype"),
+    (
+        "TracingOptions.prototype.",
+        "constructor cornerAngle cornerAngle= fills fills= ignoreWhite ignoreWhite= livePaintOutput livePaintOutput= \
+         loadFromPreset maxColors maxColors= maxStrokeWeight maxStrokeWeight= minArea minArea= minStrokeLength \
+         minStrokeLength= outputToSwatches outputToSwatches= palette palette= parent pathFitting pathFitting= \
+         preprocessBlur preprocessBlur= preset resample resample= resampleResolution resampleResolution= storeToPreset \
+         strokes strokes= threshold threshold= tracingMode tracingMode= typename viewRaster viewRaster= viewVector \
+         viewVector=",
     ),
     ("PathItems.", "prototype"),
     (
@@ -288,6 +321,19 @@ const INSIDE: &[(&str, &str)] = &[
     ("PDFOverprint.", "DISCARDPDFOVERPRINT PRESERVEPDFOVERPRINT"),
     ("SaveOptions.", "DONOTSAVECHANGES PROMPTTOSAVECHANGES"),
     ("UserInteractionLevel.", "DISPLAYALERTS DONTDISPLAYALERTS"),
+    // The enumerations of placed and raster items.
+    ("", "ImageColorSpace RasterLinkState"),
+    ("ImageColorSpace.", "CMYK DeviceN Grayscale Indexed LAB RGB Separation"),
+    ("RasterLinkState.", "DATAFROMFILE DATAMODIFIED NODATA"),
+    // The enumerations of tracings.
+    ("", "TracingModeType ViewRasterType ViewVectorType"),
+    ("TracingModeType.", "TRACINGMODEBLACKANDWHITE TRACINGMODECOLOR TRACINGMODEGRAY"),
+    ("ViewRasterType.", "TRACINGVIEWRASTERADJUSTEDIMAGE TRACINGVIEWRASTERNOIMAGE TRACINGVIEWRASTERORIGINALIMAGE TRACINGVIEWRASTERTRANSPARENTIMAGE"),
+    (
+        "ViewVectorType.",
+        "TRACINGVIEWVECTORNOTRACINGRESULT TRACINGVIEWVECTOROUTLINES TRACINGVIEWVECTOROUTLINESWITHTRACING \
+         TRACINGVIEWVECTORTRACINGRESULT",
+    ),
     // The print option classes and the enumerations of printing.
     (
         "",
@@ -500,11 +546,11 @@ const INSIDE: &[(&str, &str)] = &[
 ];
 
 /// The classes the host adds with nothing but a prototype and its constructor: the page item types
-/// other than `CompoundPathItem`, `GroupItem` and `PathItem`, the color classes, and the save and
-/// export option classes.
+/// other than `CompoundPathItem`, `GroupItem`, `PathItem`, `PlacedItem` and `RasterItem`, the color
+/// classes, and the save and export option classes.
 const BARE_CLASSES: &str = "BlendItem CMYKColor EnvelopeItem GradientColor GraphItem GrayColor IntertwineItem LabColor \
-     MeshItem NoColor PatternColor PlacedDocumentItem PlacedItem RGBColor RasterItem RepeatItem SpotColor SymbolItem cmykColor \
-     EPSSaveOptions ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions";
+     MeshItem NoColor PatternColor PlacedDocumentItem RGBColor RepeatItem SpotColor SymbolItem cmykColor EPSSaveOptions \
+     ExportOptionsJPEG ExportOptionsPNG24 ExportOptionsSVG IllustratorSaveOptions PDFSaveOptions";
 
 /// The name the checker does not read, which also stands for its members: `vc` is VectorCraft's
 /// own API, and what `vc.run` does depends on the command it runs.
