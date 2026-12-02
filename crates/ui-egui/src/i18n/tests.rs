@@ -1936,6 +1936,54 @@ fn f(p: &Value) -> Result<()> {
     assert_eq!(source_messages(code, &engine, &consts), ["the name is too long", "`path` is empty"]);
 }
 
+/// What the parameter schema's error says a value of `ty` must be, for `bad`, a value of another
+/// type.
+fn schema_expected(ty: vectorcraft_apischema::Type, bad: serde_json::Value) -> String {
+    use vectorcraft_apischema::{Param, ParamSchema, Problem};
+    let params: &'static [Param] = Box::leak(Box::new([Param::new("v", ty)]));
+    let refused = ParamSchema::new(params, "").validate(&serde_json::json!({ "v": bad }));
+    match refused {
+        Err(e) => match e.problem {
+            Problem::WrongType { expected, .. } => expected,
+            other => panic!("{ty:?} refused {other:?}, not a value of the wrong type"),
+        },
+        Ok(_) => panic!("{ty:?} took a value of another type"),
+    }
+}
+
+/// `text` with each of `values`, found in order, written as the next unnamed placeholder.
+fn with_placeholders(text: &str, values: &[&str]) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    for (n, value) in values.iter().enumerate() {
+        let at = rest.find(value).unwrap_or_else(|| panic!("{text:?} does not hold {value:?}"));
+        out.push_str(&rest[..at]);
+        out.push_str(&format!("{{_{}}}", n + 1));
+        rest = &rest[at + value.len()..];
+    }
+    out + rest
+}
+
+/// The phrase the parameter schema's error builds for a number's range and unit, an integer's
+/// range, a choice of names and a value with no range is one [`SCHEMA_PHRASES`] lists, with the
+/// schema's own values as placeholders.
+#[test]
+fn schema_phrases_hold_what_the_schema_error_says() {
+    use vectorcraft_apischema::{Bound, Type};
+    let cases: [(Type, serde_json::Value, &[&str]); 7] = [
+        (Type::NUMBER, "x".into(), &[]),
+        (Type::Number { min: Some(Bound::Inclusive(1.5)), max: Some(Bound::Inclusive(2.5)), unit: None }, "x".into(), &["1.5", "2.5"]),
+        (Type::Number { min: Some(Bound::Exclusive(1.5)), max: Some(Bound::Inclusive(2.5)), unit: Some("pt") }, "x".into(), &["1.5", "2.5", "pt"]),
+        (Type::Number { min: None, max: Some(Bound::Exclusive(2.5)), unit: Some("deg") }, "x".into(), &["2.5", "deg"]),
+        (Type::Integer { min: Some(3), max: None }, "x".into(), &["3"]),
+        (Type::Enum(&["left", "right"]), true.into(), &["\"left\", \"right\""]),
+        (Type::Array(&Type::String), "x".into(), &[]),
+    ];
+    for (ty, bad, values) in cases {
+        let phrase = with_placeholders(&schema_expected(ty, bad), values);
+        assert!(SCHEMA_PHRASES.contains(&phrase.as_str()), "{ty:?}: SCHEMA_PHRASES lacks {phrase:?}");
+    }
+}
+
 /// The phrases a parameter schema's error uses for what a value must be, as `@msg` sources: one
 /// for each type, and for a number each range and unit form.
 const SCHEMA_PHRASES: &[&str] = &[
