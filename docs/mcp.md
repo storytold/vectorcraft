@@ -16910,7 +16910,7 @@ locked group becomes locked. Locked and hidden objects stay locked or hidden and
 Release All Containers…) takes apart every container at every level of nesting as one undo step, so that only the
 objects they held are left. `scope` is `"selection"` or `"document"`; by default it is the selection, or the document
 while nothing is selected. `ids` names the objects, groups and layers to release in instead of `scope`; giving both is
-an error. Duplicate IDs are an error. A null `ids` takes the selection as an omitted one does; a null `scope`, `groups`, `clipGroups` or `compoundPaths` is an error.
+an error. Duplicate IDs are an error. A null `ids` counts as left out: `scope` applies, and without `scope` the command uses the selection, or the document while nothing is selected; a null `scope`, `groups`, `clipGroups` or `compoundPaths` is an error.
 `groups` ungroups groups, `clipGroups` ungroups clipping groups and makes layers stop clipping unless
 their clipping path or clipped artwork overlaps a locked artboard (released clipping paths stay as plain paths), and
 `compoundPaths` turns compound paths, and paths of several subpaths, into one path per subpath. Each is true by default,
