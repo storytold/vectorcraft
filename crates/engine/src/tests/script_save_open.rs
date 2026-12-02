@@ -10,13 +10,77 @@ use crate::*;
 
 const DENIED: &str = "Script file access denied";
 
+/// A test's folder, removed when the test ends, a failed assertion included. A read-only file in
+/// it, which Windows does not delete, is made writable first when the first removal fails.
+struct Workspace(PathBuf);
+
+impl std::ops::Deref for Workspace {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Workspace {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        if std::fs::remove_dir_all(&self.0).is_err() {
+            make_writable(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// Clears the read-only flag of every file and folder in `path`, `path` included. Links are not
+/// followed.
+fn make_writable(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(path, perms);
+    }
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            make_writable(&entry.path());
+        }
+    }
+}
+
 /// A fresh folder for test `name`, by its real path, with `main` for the script.
-fn folder(name: &str) -> PathBuf {
+fn folder(name: &str) -> Workspace {
     let base = std::env::temp_dir().join(format!("vc-script-save-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
-    std::fs::canonicalize(&base).unwrap()
+    Workspace(std::fs::canonicalize(&base).unwrap())
+}
+
+/// A test that fails leaves no folder behind, also when it made a file in it read-only.
+#[test]
+fn a_failed_test_leaves_no_folder() {
+    let base = folder("failed");
+    let path = base.to_path_buf();
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let locked = base.join("main/locked.txt");
+        std::fs::write(&locked, b"x").unwrap();
+        let mut perms = std::fs::metadata(&locked).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&locked, perms).unwrap();
+        panic!("a failed assertion");
+    }));
+    assert!(failed.is_err());
+    assert!(!path.exists(), "{} is left", path.display());
 }
 
 /// A session whose scripts keep their data folders in `base/settings/Script Data`.
@@ -209,6 +273,28 @@ fn omitted_options_are_a_new_options_objects_defaults() {
         let pdf = std::fs::read(dir.join(name)).unwrap();
         assert!(pdf.starts_with(b"%PDF-1.4"), "{name}: PDFCompatibility.ACROBAT5 is PDF 1.4, {:?}", String::from_utf8_lossy(&pdf[..8]));
     }
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A new `IllustratorSaveOptions` reads `compatibility` as its default, ILLUSTRATOR19, and saves
+/// with it untouched.
+#[test]
+fn illustrator_save_options_start_at_illustrator19_compatibility() {
+    let base = folder("aicompat");
+    let mut s = session(&base);
+    let dir = data_folder(&mut s, &base);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let out = logged(
+        &mut s,
+        &base,
+        &format!(
+            "Folder.userData; var o = new IllustratorSaveOptions(); vc.log(o.compatibility);\
+             app.activeDocument.saveAs(new File({}), o);",
+            quoted(&dir.join("a.ai"))
+        ),
+    );
+    assert_eq!(out[0], json!("Compatibility.ILLUSTRATOR19"));
+    assert!(dir.join("a.ai").is_file());
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -1185,9 +1271,9 @@ fn closing_with_save_changes_checks_the_artboards_the_file_keeps() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// A `.ai` file saved without separate artboard files, and an SVG file that carries the native
-/// document, keep every artboard whatever `range` names, so `close(SaveOptions.SAVECHANGES)` saves
-/// them; a `range` the save refuses still refuses.
+/// A native file and a `.ai` file saved without separate artboard files, and an SVG file that
+/// carries the native document, keep every artboard whatever `range` names, so
+/// `close(SaveOptions.SAVECHANGES)` saves them; a `range` the save refuses still refuses.
 #[test]
 fn closing_with_save_changes_saves_files_that_keep_every_artboard() {
     let base = folder("closekeepall");
@@ -1195,7 +1281,11 @@ fn closing_with_save_changes_saves_files_that_keep_every_artboard() {
         let mut s = session(&base);
         data_folder(&mut s, &base)
     };
-    for (name, options) in [("whole.ai", json!({"range": "2"})), ("native.svg", json!({"preserveEditing": true, "range": "1"}))] {
+    for (name, options) in [
+        ("whole.vectorcraft", json!({"range": "2"})),
+        ("whole.ai", json!({"range": "2"})),
+        ("native.svg", json!({"preserveEditing": true, "range": "1"})),
+    ] {
         let mut s = session(&base);
         data_folder(&mut s, &base);
         let file = dir.join(name);

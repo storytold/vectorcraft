@@ -9,24 +9,28 @@ on:
     branches: [main]
   schedule:
     - cron: "37 3 * * *"
+  # `labeled` so adding the `full-ci` label starts a run of all six shards.
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end.
+# A newer push to a PR branch cancels its older run; every push to main runs to the end. Adding
+# any label other than `full-ci` gets a group of its own, so it never cancels a real run.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   gate:
+    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       # Same craft-fonts commit as release.yml.
-      craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       # A cold `cache warm` leg (the nightly run, or any run after a toolchain or lockfile change)
       # took 90 minutes to reach its last three steps on 2026-11-27 and was canceled there; with
       # those steps and the save it needs about two hours.
@@ -47,6 +51,19 @@ jobs:
       test-shards: 6
       shard-command: cargo xtask ci shard
       warm-command: cargo xtask ci warm
+      # A pull request runs only the test shards whose crates its changes reach: the crates that
+      # own a changed file or declare a read of it (`[package.metadata.craft] reads`), and every
+      # crate that depends on them. Shard 6 runs on every event. The `select legs` log lists the
+      # shards left out and why; pushes to main, the nightly run and the `full-ci` label run all
+      # six. `shard-members` names each shard's crates, as xtask/src/shards.rs › GROUPS does.
+      select-tests: true
+      shard-members: |
+        vectorcraft-ui-egui
+        vectorcraft-ui-egui
+        vectorcraft-engine
+        vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask
+        (rest)
+        (always)
       # The warm build runs as one `cache warm <k>/6` leg per shard, in parallel (each builds what
       # its shard builds), and `cache warm` puts their files into the one entry it saves.
       warm-split: true
