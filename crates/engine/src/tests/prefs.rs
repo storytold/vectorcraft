@@ -1166,6 +1166,93 @@ fn snap_to_last_location_puts_a_dragged_square_back() {
     assert_eq!(s.execute("prefs.get", &json!({"key": "snapToLastLocation"})).unwrap(), json!(true), "unchanged");
 }
 
+/// Smart Guides › Snap Only to the Active Artboard (off by default): a square on the first
+/// artboard dragged with its edges 2 pt from those of a square on a second artboard lines up with
+/// it; with the option on it doesn't, unless the second artboard is the active one. A corner of a
+/// drawn rectangle is left out the same way. A value that is not a boolean is refused.
+#[test]
+fn snap_only_to_the_active_artboard_leaves_out_art_on_the_others() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+    let mut s = new_doc();
+    s.execute("artboard.new", &json!({"x": 500, "y": 0, "width": 400, "height": 400})).unwrap();
+    // Its edges run at y 110, 135 and 160, out of reach of both artboards' (0, 200 and 400).
+    square(&mut s, 600.0, 110.0);
+    let m = square(&mut s, 100.0, 250.0);
+    let first = ViewInfo::default();
+    let second = ViewInfo { artboard: 1, ..first };
+    set_pref(&mut s, "snappingTolerance", json!(10));
+    // The square's top edge dragged to y 112.
+    let drag = |s: &mut Session, v: ViewInfo| {
+        s.select_tool("selection", v).unwrap();
+        gesture(s, v, &[(Down, 125.0, 275.0), (Drag, 125.0, 200.0), (Drag, 125.0, 137.0), (Up, 125.0, 137.0)]);
+        let at = top_left(s, m);
+        s.execute("edit.undo", &json!({})).unwrap();
+        at.1
+    };
+    // A rectangle drawn from (300, 112) on the first artboard: where its top lands.
+    let draw = |s: &mut Session, v: ViewInfo| {
+        s.select_tool("rectangle", v).unwrap();
+        gesture(s, v, &[(Down, 300.0, 112.0), (Drag, 330.0, 150.0), (Drag, 350.0, 180.0), (Up, 350.0, 180.0)]);
+        let id = *s.doc().unwrap().selection.objects.first().unwrap();
+        let top = top_left(s, id).1;
+        s.execute("edit.undo", &json!({})).unwrap();
+        top
+    };
+    assert_eq!(drag(&mut s, first), 110.0, "off by default: lined up with the other artboard's square");
+    assert_eq!(draw(&mut s, first), 110.0, "off by default: drawn in line with it");
+    set_pref(&mut s, "snapActiveArtboardOnly", json!(true));
+    assert_eq!(drag(&mut s, first), 112.0, "on: the other artboard's square gives no guide");
+    assert_eq!(draw(&mut s, first), 112.0, "on: nor to a drawn point");
+    assert_eq!(drag(&mut s, second), 110.0, "on, with that artboard active");
+    let refused = s.execute("prefs.set", &json!({"key": "snapActiveArtboardOnly", "value": "yes"}));
+    assert!(refused.is_err(), "{refused:?}");
+}
+
+/// Smart Guides › Snap Only Inside the Isolated Group (off by default): in an isolated group, a
+/// square dragged with its edges 2 pt from those of a square outside the group lines up with it;
+/// with the option on it doesn't, and it still lines up with a square inside the group. A corner
+/// of a rectangle drawn in the group is left out the same way.
+#[test]
+fn snap_only_inside_the_isolated_group_leaves_out_the_art_outside() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+    let mut s = new_doc();
+    // Outside the group, edges at y 110, 135 and 160; inside it, at 320, 345 and 370.
+    square(&mut s, 300.0, 110.0);
+    let m = square(&mut s, 100.0, 220.0);
+    let inside = square(&mut s, 300.0, 320.0);
+    let g = NodeId(s.execute("object.group", &json!({"ids": [m.0, inside.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+    set_pref(&mut s, "snappingTolerance", json!(10));
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    // The square's top edge dragged to `top`.
+    let drag = |s: &mut Session, top: f64| {
+        let y = top + 25.0;
+        gesture(s, v, &[(Down, 125.0, 245.0), (Drag, 125.0, (245.0 + y) / 2.0), (Drag, 125.0, y), (Up, 125.0, y)]);
+        let at = top_left(s, m);
+        s.execute("edit.undo", &json!({})).unwrap();
+        at.1
+    };
+    // A rectangle drawn from (200, 112) in the group: where its top lands.
+    let draw = |s: &mut Session| {
+        s.select_tool("rectangle", v).unwrap();
+        gesture(s, v, &[(Down, 200.0, 112.0), (Drag, 220.0, 150.0), (Drag, 240.0, 180.0), (Up, 240.0, 180.0)]);
+        let id = *s.doc().unwrap().selection.objects.first().unwrap();
+        let top = top_left(s, id).1;
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+        s.select_tool("selection", v).unwrap();
+        top
+    };
+    assert_eq!(drag(&mut s, 112.0), 110.0, "off by default: lined up with the square outside");
+    assert_eq!(draw(&mut s), 110.0, "off by default: drawn in line with it");
+    set_pref(&mut s, "snapIsolatedGroupOnly", json!(true));
+    assert_eq!(drag(&mut s, 112.0), 112.0, "on: the square outside gives no guide");
+    assert_eq!(draw(&mut s), 112.0, "on: nor to a drawn point");
+    assert_eq!(drag(&mut s, 322.0), 320.0, "on: the square inside still does");
+}
+
 /// Preferences › Smart Guides (#394): Color, Alignment Guides, Anchor/Path Labels, Measurement
 /// Labels, Transform Tools and Snapping Tolerance change what the Selection tool shows while a
 /// square is dragged into line with another, and how far the pull reaches; a hidden guide still

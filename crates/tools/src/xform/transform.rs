@@ -427,7 +427,7 @@ impl Tool for TransformTool {
                     d.began = true;
                     // The selection moves, so only the other objects are targets. The Scale tool's
                     // drag scales; the others move the art about the reference point.
-                    let targets = || Targets::collect(cx.doc, &cx.selection.objects, None);
+                    let targets = || Targets::collect(cx.snap_art(), &cx.selection.objects, None);
                     self.snap =
                         Some(if self.kind == TransformKind::Scale { PointSnap::scaling(cx, targets) } else { PointSnap::moving(cx, targets) });
                     out.push(Action::Begin(self.kind.label().into()));

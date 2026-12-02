@@ -122,7 +122,7 @@ struct GuideSnap {
 
 impl GuideSnap {
     fn new(cx: &ToolContext) -> Self {
-        let targets = || Targets::collect(cx.doc, &[], None);
+        let targets = || Targets::collect(cx.snap_art(), &[], None);
         let targets = if cx.snaps_to_pixel(PixelOp::Moving) || cx.snap_to_grid {
             None
         } else if cx.smart_guides {
