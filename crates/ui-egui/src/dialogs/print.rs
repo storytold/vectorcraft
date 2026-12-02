@@ -112,7 +112,8 @@ struct Open {
     preview: Option<(Stamp, Arc<Result<Value, String>>)>,
     /// The printer row's driver controls, as the dialog was last given them.
     driver: DriverControls,
-    /// The printer the Media list was made for, and the paper sizes its driver offers.
+    /// The printer the Media list was made for, and the paper sizes its driver offers (while its lookup runs, the sizes
+    /// of the printer before it).
     papers: (String, Vec<Paper>),
     /// Whether the chosen printer still has a lookup running.
     papers_pending: bool,
@@ -498,8 +499,13 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             answer.fields.set("media", Media::Custom.id());
         }
         let (papers, pending) = papers_of(app, open.mode, &d.printer, printer_changed);
-        papers_changed = printer_changed || !pending;
-        open.papers = (d.printer.clone(), papers);
+        // While the new printer's lookup runs, the Size list keeps the sizes before it, so the paper chosen keeps its
+        // name and size until the driver answers.
+        papers_changed = !pending;
+        open.papers.0 = d.printer.clone();
+        if !pending {
+            open.papers.1 = papers;
+        }
         open.papers_pending = pending;
     }
     if open.papers_pending {
@@ -654,7 +660,9 @@ fn apply_preset_event(app: &mut VectorcraftApp, dialogs: &WindowDialogs, open: &
             }
         }
         NamedPresetEvent::Create { name, .. } => {
-            match app.run("print.presets.save", json!({ "name": name, "preset": DEFAULT_PRESET, "settings": settings })) {
+            // A printer's paper chosen this pass is saved at its size, which the dialog shows once the pump has run.
+            let saved = on(dialogs, |p| settings_with_paper(p.fields(), &open.papers.1)).unwrap_or_else(|| settings.clone());
+            match app.run("print.presets.save", json!({ "name": name, "preset": DEFAULT_PRESET, "settings": saved })) {
                 Ok(r) => open.preset = r["name"].as_str().unwrap_or(&name).to_string(),
                 Err(e) => app.status(e),
             }

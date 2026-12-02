@@ -444,6 +444,71 @@ fn a_paper_keyword_another_printer_lists_at_another_size_becomes_a_custom_size()
     assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(153.0), Some(243.0)), "{f}");
 }
 
+/// Card lists a CR80 card; Twin's driver answers with the same CR80 once `ready` is set.
+struct PendingTwin(Rc<Cell<bool>>);
+
+impl PrintService for PendingTwin {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Card").is_default(true), Printer::new("Twin")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        MockPrint(Jobs::default()).print(job)
+    }
+
+    fn papers(&mut self, printer: &str, fresh: bool) -> Papers {
+        if printer == "Twin" && !self.0.get() { Papers::Pending } else { CardPrinters.papers(printer, fresh) }
+    }
+}
+
+#[test]
+fn a_paper_stays_chosen_while_the_new_printer_looks_up_its_sizes() {
+    let ready = Rc::new(Cell::new(false));
+    let services = Services { print: Some(Box::new(PendingTwin(ready.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:CR80"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Twin"));
+    pump(&mut app);
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "printer:CR80", "Twin's driver has not answered yet: {f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(153.0), Some(243.0)), "{f}");
+    // Twin lists the same CR80, so it stays chosen.
+    ready.set(true);
+    pump(&mut app);
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "printer:CR80", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(153.0), Some(243.0)), "{f}");
+}
+
+#[test]
+fn a_preset_saved_as_a_printer_paper_is_chosen_keeps_its_size() {
+    let services = Services { print: Some(Box::new(PaperPrint(Jobs::default(), Asked::default()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("Card"));
+    pump(&mut app);
+    press(&mut app, "New…");
+    pump(&mut app);
+    call(&mut app, "ui.text", json!({"text": "Cards"}));
+    // The card is chosen in the frame the name is confirmed, before Width and Height take its size.
+    let ctx = ctx(&app);
+    let (enter, _reply) = craft::automation::ControlRequest::new("ui.key", json!({"key": "Enter"}));
+    let _ = crate::control::handle(&mut app, &ctx, &enter);
+    set(&mut app, "media", json!("printer:CR80"));
+    pump(&mut app);
+    pump(&mut app);
+    let saved = app.session.prefs.print_presets.iter().find(|p| p.name == "Cards").expect("the preset was saved").settings.clone();
+    assert_eq!((saved.media, saved.width, saved.height), (vectorcraft_pdf::Media::Custom, 153.0, 243.0));
+}
+
 #[test]
 fn confirming_after_switching_printers_keeps_the_selected_paper_size() {
     let jobs = Jobs::default();
