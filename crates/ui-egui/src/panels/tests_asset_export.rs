@@ -1016,6 +1016,42 @@ fn the_scale_row_fits_the_panel_width() {
     }
 }
 
+/// In a short panel with many format rows, the Export Settings heading and the first row stay inside the panel, and
+/// the settings scroll above Export and the footer bar.
+#[test]
+fn the_settings_scroll_inside_a_short_panel() {
+    use craft::ui::contract::Role;
+    let (mut app, _, [a, _]) = app(true);
+    app.run("assets.add", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    p.room(egui::vec2(300.0, 1600.0));
+    p.frame();
+    for _ in 0..7 {
+        p.click("+ Add Scale");
+    }
+    assert_eq!(settings(&p)["formats"].as_array().unwrap().len(), 8);
+    p.room(egui::vec2(300.0, 280.0));
+    p.frame();
+    p.frame();
+    let heading = p.painted("Export Settings");
+    assert!(!heading.is_empty(), "the Export Settings heading is painted");
+    for rect in heading {
+        assert!(rect.top() >= -0.5 && rect.bottom() <= 280.5, "the Export Settings heading at {rect:?} is outside a 280 pt panel");
+    }
+    let scale = p.rect_role("Scale", Role::COMBO_BOX);
+    assert!(p.in_view("Scale") && scale.top() >= -0.5, "the first format row at {scale:?} is outside the panel");
+    let export = p.rect("Export");
+    assert!(export.top() >= -0.5 && export.bottom() <= 280.5, "Export at {export:?} is outside a 280 pt panel");
+    // The wheel over the settings brings the last row's Add Scale into view, and Export stays where it was.
+    for _ in 0..20 {
+        p.scroll_at(scale.center(), -120.0);
+        p.frame();
+    }
+    let add = p.rect("+ Add Scale");
+    assert!(p.in_view("+ Add Scale") && add.bottom() <= 280.5, "Add Scale at {add:?} is not reachable");
+    assert_eq!(p.rect("Export"), export, "Export moved while the settings scrolled");
+}
+
 /// The menu adds the selected artwork as one asset or one per object (an object that is an asset already keeps its
 /// asset), and is off with no artwork selected.
 #[test]

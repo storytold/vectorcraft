@@ -61,7 +61,13 @@ pub(crate) fn effect_bounds_with(
 /// reach of its own and its members' raster effects, measured as [`Node::visual_bounds_with`]
 /// measures art without effects: what Object › Rasterize makes its image over.
 pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
-    fx::painted_reach(&doc.symbol_boxes(), n)
+    drawn_bounds_with(&doc.symbol_boxes(), n)
+}
+
+/// [`drawn_bounds`] with symbol instances measured by their art in `symbols` (made with
+/// [`Document::symbol_boxes`]).
+pub fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    fx::painted_reach(symbols, n)
 }
 
 /// For a path or compound path whose own Rasterize effect is followed by Transform effects that
