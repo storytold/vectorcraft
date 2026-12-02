@@ -231,6 +231,59 @@ fn set_size_of_each_sets_the_sides_ticked() {
     assert_eq!((bounds(&app, b).width(), bounds(&app, b).height()), (30.0, 40.0));
 }
 
+fn layer_order(app: &VectorcraftApp) -> Vec<NodeId> {
+    app.session.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect()
+}
+
+#[test]
+fn real_match_keyboard_edits_preview_confirm_and_cancel() {
+    let (app, a, b) = app();
+    let steps = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.len();
+    let before = steps(&app);
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Match Objects…");
+    panel.frame();
+    let id = host::dialog_id(&panel.app());
+    // No key object: it opens on the top object, b, and previews its size on a.
+    assert_eq!(
+        host::read(&panel.app(), id, |f| (f.text("source").map(str::to_owned), f.text("size").map(str::to_owned))),
+        (Some("top".into()), Some("both".into()))
+    );
+    assert_eq!(bounds(&panel.app(), a), vectorcraft_geom::Rect::new(-10.0, -15.0, 30.0, 25.0));
+    panel.focus("Stacking Order");
+    panel.key(egui::Key::Space, egui::Modifiers::NONE);
+    panel.frame();
+    assert_eq!(host::read(&panel.app(), id, |f| f.bool("stacking")), Some(true));
+    assert_eq!(layer_order(&panel.app()), [b, a], "the preview puts a above b");
+    panel.click("Cancel");
+    panel.frame();
+    {
+        let app = panel.app();
+        assert_eq!((bounds(&app, a), layer_order(&app), steps(&app)), (vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 10.0), vec![a, b], before));
+    }
+    click(&mut panel.app(), "Match Objects…");
+    panel.frame();
+    let id = host::dialog_id(&panel.app());
+    host::set(&panel.app(), id, "size", json!("none"));
+    panel.frame();
+    assert!(!panel.enabled("OK"), "nothing to match");
+    host::set(&panel.app(), id, "size", json!("width"));
+    host::set(&panel.app(), id, "source", json!("key"));
+    panel.frame();
+    assert!(!panel.enabled("OK"), "the selection has no key object");
+    host::set(&panel.app(), id, "source", json!("bottom"));
+    panel.frame();
+    assert!(panel.enabled("OK"));
+    panel.click("OK");
+    panel.frame();
+    let app = panel.app();
+    assert!(!app.any_dialog_open());
+    // b takes a's width, its height in proportion, as one undo step.
+    assert_eq!(bounds(&app, b), vectorcraft_geom::Rect::new(110.0, 110.0, 130.0, 130.0));
+    assert_eq!(bounds(&app, a), vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 10.0));
+    assert_eq!(steps(&app), before + 1);
+}
+
 #[test]
 fn replace_opens_with_the_scale_strokes_preference_and_swap_runs_directly() {
     let (mut app, a, b) = app();

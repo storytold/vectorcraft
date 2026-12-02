@@ -6,6 +6,7 @@
 pub(super) const ALLOWED: &[&str] = &[
     "addon.arrange.grid",
     "addon.arrange.groupOverlapping",
+    "addon.arrange.match",
     "addon.arrange.offset",
     "addon.arrange.randomizeOpacity",
     "addon.arrange.replace",
@@ -82,6 +83,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.pen.segment",
     "addon.pen.togglePoint",
     "addon.select.byArtboards",
+    "addon.select.editPointsOnly",
     "addon.shapes.box3d",
     "addon.shapes.configure",
     "addon.shapes.ellipse",
@@ -408,6 +410,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "object.slice.release",
     "object.slice.select",
     "object.slice.setRect",
+    "object.stepAndRepeat",
     "object.tag.add",
     "object.tag.remove",
     "object.tag.removeAll",
