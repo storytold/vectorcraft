@@ -37,6 +37,9 @@ pub struct PrintJob<'a> {
 /// Submission callable from the desktop background worker.
 pub type SharedPrintFn = std::sync::Arc<dyn Fn(&PrintJob<'_>) -> Result<String, String> + Send + Sync>;
 
+/// Printer discovery callable from a background job.
+pub type SharedPrintersFn = std::sync::Arc<dyn Fn() -> Vec<Printer> + Send + Sync>;
+
 /// The platform's printing ([`crate::Services::print`]).
 pub trait PrintService {
     /// The printers the system knows (none: only the default one, or the browser's dialog).
@@ -50,6 +53,11 @@ pub trait PrintService {
     /// Desktop services can submit on the existing background worker; browser services stay
     /// on the UI thread to invoke their print dialog.
     fn shared_print(&self) -> Option<SharedPrintFn> {
+        None
+    }
+    /// The printer discovery the Print dialog runs on a background job. Without one, the dialog lists
+    /// [`PrintService::printers`] on the UI thread.
+    fn shared_printers(&self) -> Option<SharedPrintersFn> {
         None
     }
     /// Whether the system turns a landscape page to fit the paper. macOS's print queues put

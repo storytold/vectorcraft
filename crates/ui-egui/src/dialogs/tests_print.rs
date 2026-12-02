@@ -1324,6 +1324,232 @@ pub(super) fn field_names(out: &egui::FullOutput) -> Vec<String> {
         .collect()
 }
 
+/// A print service with a background printer discovery, which counts the lists made on the UI thread.
+struct SlowDiscovery {
+    /// How many times the dialog listed the printers on the UI thread.
+    listed_here: Rc<Cell<usize>>,
+    jobs: Jobs,
+    printers: Vec<Printer>,
+}
+
+impl PrintService for SlowDiscovery {
+    fn printers(&mut self) -> Vec<Printer> {
+        self.listed_here.set(self.listed_here.get() + 1);
+        MockPrint(Jobs::default()).printers()
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        MockPrint(self.jobs.clone()).print(job)
+    }
+
+    fn shared_printers(&self) -> Option<crate::print::SharedPrintersFn> {
+        let printers = self.printers.clone();
+        Some(std::sync::Arc::new(move || printers.clone()))
+    }
+}
+
+/// The message the Print dialog shows while the printer discovery runs.
+const PENDING_MESSAGE: &str = "Finding printers. PDF File and Done are available.";
+
+/// Checks the dialog's next frame: whether it shows the discovery message, and whether Print is enabled. Done always
+/// is.
+fn discovery_controls(app: &mut VectorcraftApp, pending: bool, enabled: bool) {
+    use egui::accesskit::Role;
+    let ctx = ctx(app);
+    let out = crate::testing::app_frame(app, &ctx, Default::default());
+    let nodes = out.platform_output.accesskit_update.expect("an accessibility tree").nodes;
+    let button = |name| nodes.iter().map(|(_, node)| node).find(|node| node.role() == Role::Button && node.label() == Some(name)).unwrap();
+    assert_eq!(!button("Print").is_disabled(), enabled, "Print availability follows discovery and destination");
+    assert!(!button("Done").is_disabled(), "Done stays available");
+    assert_eq!(nodes.iter().any(|(_, node)| node.label() == Some(PENDING_MESSAGE) || node.value() == Some(PENDING_MESSAGE)), pending);
+}
+
+/// An app with a drawing whose print service finds `printers` on a background job that waits until the test runs it,
+/// as a slow print server would; with the count of lists made on the UI thread, the jobs printed, and the jobs.
+fn discovery_app(printers: Vec<Printer>) -> (VectorcraftApp, Rc<Cell<usize>>, Jobs, std::sync::Arc<craft::host::ManualJobs>) {
+    let listed_here = Rc::new(Cell::new(0));
+    let printed = Jobs::default();
+    let service = SlowDiscovery { listed_here: listed_here.clone(), jobs: printed.clone(), printers };
+    let services = Services { print: Some(Box::new(service)), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
+    app.host = std::sync::Arc::new(craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared()).jobs(jobs.clone()).build());
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    (app, listed_here, printed, jobs)
+}
+
+/// The dialog opens and works while the printer discovery waits on a background job, and shows the system's printers
+/// once the job has run.
+#[test]
+fn printer_discovery_runs_off_the_ui_thread() {
+    use egui::accesskit::Role;
+    let (mut app, listed_here, printed, jobs) = discovery_app(MockPrint(Jobs::default()).printers());
+    let pending_message = PENDING_MESSAGE;
+    let controls = discovery_controls;
+    app.run("file.print", json!({})).unwrap();
+    app.run("file.new", json!({"width": 180, "height": 100})).unwrap();
+    let ctx = ctx(&app);
+    let out = crate::testing::app_frame(&mut app, &ctx, Default::default());
+    let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+    assert!(
+        nodes.iter().any(|(_, node)| node.role() == Role::Button && node.label() == Some("Print") && node.is_disabled()),
+        "physical Print is disabled in the first frame"
+    );
+    assert!(
+        nodes.iter().any(|(_, node)| {
+            node.role() == Role::Status
+                && node.live() == Some(egui::accesskit::Live::Polite)
+                && node.label().is_some_and(|text| text.contains(pending_message))
+        }),
+        "printer discovery is announced before Print is pressed"
+    );
+    assert_eq!(listed_here.get(), 0, "the printers are not listed on the UI thread");
+    assert_eq!(jobs.waiting(), 1, "discovery starts even after switching drawings before the first pump");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    pump(&mut app);
+    controls(&mut app, true, false);
+    assert_eq!(jobs.waiting(), 1, "the discovery waits on a background job");
+    assert_ne!(fields(&app)["printer"], "Proofer", "the list has not arrived");
+    set(&mut app, "printer", json!("PDF File"));
+    pump(&mut app);
+    controls(&mut app, true, true);
+    let out = crate::testing::app_frame(&mut app, &ctx, Default::default());
+    let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+    assert!(nodes.iter().any(|(_, node)| node.label() == Some("Print preview image")), "PDF preview stays available during discovery");
+    set(&mut app, "sheet", json!(0));
+    pump(&mut app);
+    assert_eq!(fields(&app)["sheet"], 0, "PDF preview accepts page selection during discovery");
+    set(&mut app, "printer", json!(""));
+    pump(&mut app);
+    set(&mut app, "section", json!("Graphics"));
+    pump(&mut app);
+    assert_eq!(jobs.waiting(), 1, "one discovery at a time");
+    confirm(&mut app);
+    assert!(is_open(&app), "physical printing waits for discovery");
+    assert!(printed.borrow().is_empty());
+    let (id, _) = top(&app).unwrap();
+    app.dialogs().unwrap().with(|host| {
+        host.get_mut::<craft::print::ui::HostedPrint>().unwrap().set_settings_valid(true);
+        let _ = host.confirm_by_id(&ctx, id);
+        assert_eq!(host.held_state(id), Some(craft::ui::dialog::HeldOk::Waiting));
+    });
+    assert_eq!(jobs.run_all(), 1);
+    // The frame's pump takes the list and announces it.
+    let out = crate::testing::app_frame(&mut app, &ctx, Default::default());
+    assert_eq!(app.dialogs().unwrap().with(|host| host.held_state(id)), None, "the pump discards the held physical answer");
+    assert!(printed.borrow().is_empty(), "the captured placeholder must not submit to the default printer");
+    let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+    assert!(
+        nodes.iter().any(|(_, node)| {
+            node.role() == Role::Status
+                && node.live() == Some(egui::accesskit::Live::Polite)
+                && node.label().is_some_and(|text| text.contains("Printers are ready. Selected printer: Proofer."))
+        }),
+        "the applied printer list and selected queue are announced"
+    );
+    pump(&mut app);
+    assert!(is_open(&app), "the held Print answer waits for the dialog to apply the list");
+    assert!(printed.borrow().is_empty(), "the captured placeholder must not submit to the default printer");
+    assert_eq!(fields(&app)["printer"], "Proofer", "the system's default printer, once the list arrives");
+    assert_eq!(listed_here.get(), 0);
+    controls(&mut app, false, true);
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert_eq!(printed.borrow().len(), 1);
+    assert_eq!(printed.borrow()[0].0.as_deref(), Some("Proofer"));
+
+    let picker = crate::tests_picks::scripted(&mut app);
+    let written: Written = Rc::default();
+    let w = written.clone();
+    app.services.write = Some(Box::new(move |path: &str, bytes: &[u8]| {
+        w.borrow_mut().push((path.to_string(), bytes.to_vec()));
+        Ok(())
+    }));
+    app.run("file.print", json!({})).unwrap();
+    call(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "printer", "value": "PDF File", "action": "confirm"}));
+    picker.answer_saved("/tmp/discovery-combined.pdf", None);
+    crate::tests_picks::poll(&mut app, &ctx);
+    assert_eq!(written.borrow().len(), 1, "PDF selection and confirmation work in one call before a frame");
+    assert_eq!(printed.borrow().len(), 1, "PDF confirmation does not submit a physical job");
+    assert_eq!(jobs.waiting(), 1, "PDF confirmation does not wait for discovery");
+    assert_eq!(jobs.run_all(), 1);
+    assert_eq!(listed_here.get(), 0);
+}
+
+/// While the printer discovery runs, Done keeps the settings and PDF File saves, and a held Print to a printer waits.
+#[test]
+fn done_and_pdf_file_work_while_printers_are_found() {
+    let (mut app, listed_here, printed, jobs) = discovery_app(MockPrint(Jobs::default()).printers());
+    let controls = discovery_controls;
+    let ctx = ctx(&app);
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    assert_eq!(jobs.waiting(), 1);
+    let (id, _) = top(&app).unwrap();
+    let _ = app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+    set(&mut app, "printer", json!("PDF File"));
+    super::print::pump(&mut app, &ctx);
+    pump(&mut app);
+    controls(&mut app, true, true);
+    assert_eq!(printed.borrow().len(), 0, "the held physical destination is checked even after selecting PDF File");
+    set(&mut app, "printer", json!(""));
+    set(&mut app, "copies", json!(2));
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    assert!(!is_open(&app), "Done can save settings while discovery is pending");
+    assert_eq!(app.session.active().unwrap().doc.print_setup.as_ref().unwrap()["copies"], 2);
+    assert_eq!(printed.borrow().len(), 0, "Done does not submit a print job");
+    assert_eq!(jobs.waiting(), 1, "Done did not wait for discovery");
+    assert_eq!(jobs.run_all(), 1);
+
+    let picker = crate::tests_picks::scripted(&mut app);
+    let written: Written = Rc::default();
+    let w = written.clone();
+    app.services.write = Some(Box::new(move |path: &str, bytes: &[u8]| {
+        w.borrow_mut().push((path.to_string(), bytes.to_vec()));
+        Ok(())
+    }));
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("PDF File"));
+    pump(&mut app);
+    controls(&mut app, true, true);
+    confirm(&mut app);
+    picker.answer_saved("/tmp/discovery.pdf", None);
+    crate::tests_picks::poll(&mut app, &ctx);
+    assert_eq!(written.borrow().len(), 1, "PDF File saves while discovery is pending");
+    assert_eq!(pages(&written.borrow()[0].1), 2, "PDF File keeps the copies saved by Done");
+    assert_eq!(printed.borrow().len(), 0);
+    assert_eq!(jobs.waiting(), 1, "PDF File does not wait for discovery");
+    assert_eq!(jobs.run_all(), 1);
+    assert_eq!(listed_here.get(), 0);
+}
+
+/// A discovery that finds no printers leaves Default Printer chosen, and Print goes to it once the list is applied.
+#[test]
+fn an_empty_discovery_keeps_the_default_printer() {
+    let (mut app, listed_here, printed, jobs) = discovery_app(vec![]);
+    let controls = discovery_controls;
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    controls(&mut app, true, false);
+    confirm(&mut app);
+    assert!(is_open(&app));
+    assert_eq!(fields(&app)["printer"], "");
+    assert_eq!(jobs.run_all(), 1);
+    pump(&mut app);
+    pump(&mut app);
+    controls(&mut app, false, true);
+    assert_eq!(fields(&app)["printer"], "", "an empty result keeps Default Printer selected");
+    let (id, _) = top(&app).unwrap();
+    assert_eq!(app.dialogs().unwrap().with(|host| host.held_state(id)), None, "a blocked Print leaves no stale refusal");
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert_eq!(printed.borrow().len(), 1);
+    assert_eq!(printed.borrow()[0].0, None);
+    assert_eq!(listed_here.get(), 0);
+}
+
 /// Every number and length field of the dialog's sections has a name that tells it from the others in its row.
 #[test]
 fn every_number_and_length_field_is_named() {
