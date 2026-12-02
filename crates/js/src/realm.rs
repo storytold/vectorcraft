@@ -269,9 +269,31 @@ impl Realm {
     pub fn set_es2015(&mut self, es2015: bool) {
         if self.is_running() || self.interp.waiting {
             self.interp.next_es2015 = Some(es2015);
+            if !es2015 {
+                self.interp.next_es2017 = Some(false);
+            }
         } else {
             self.interp.next_es2015 = None;
+            self.interp.next_es2017 = None;
             self.interp.set_es2015(es2015);
+        }
+    }
+
+    /// Sets [`Options::es2017`] for the next runs, and for the code they evaluate; on, it also
+    /// sets [`Options::es2015`]. Async functions an earlier run made keep running when it is
+    /// turned off. Call [`Realm::add_es2015`] too in a realm made without either option, since
+    /// an async function needs `Promise`. Like [`Realm::set_es2015`], it applies once a run that
+    /// is still going ends.
+    pub fn set_es2017(&mut self, es2017: bool) {
+        if self.is_running() || self.interp.waiting {
+            self.interp.next_es2017 = Some(es2017);
+            if es2017 {
+                self.interp.next_es2015 = Some(true);
+            }
+        } else {
+            self.interp.next_es2015 = None;
+            self.interp.next_es2017 = None;
+            self.interp.set_es2017(es2017);
         }
     }
 
@@ -461,6 +483,9 @@ impl Realm {
         interp.end_jobs(result.is_ok());
         if let Some(es2015) = interp.next_es2015.take() {
             interp.set_es2015(es2015);
+        }
+        if let Some(es2017) = interp.next_es2017.take() {
+            interp.set_es2017(es2017);
         }
         match result {
             Ok(v) => {

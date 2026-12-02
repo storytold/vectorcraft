@@ -1077,17 +1077,15 @@ impl SaveJob {
             return Ok(stopped);
         }
         // Every path is checked against the file access in force, and as a write target, before
-        // the first file is written. A refused file is not handed to `write`, so a writer that does
-        // not check the file access writes none of the files; the error is the file access's own
-        // refusal, as the writers that check it give.
+        // the first file is written. A refused file, or a folder at a file's path, is not handed to
+        // `write`, so a writer that does not check the file access writes none of the files; the
+        // error is the file access's own refusal, as the writers that check it give.
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
-            let named = |e, p: &str| if self.redact_paths { super::access::naming_in_error(e, p) } else { e };
-            for (p, _) in &files {
-                super::may_write(p).map_err(|e| named(e, p))?;
-            }
-            for (p, _) in &files {
-                super::access::regular_write_target(p).map_err(|e| named(e, p))?;
+            if let Some(refused) = files.iter().find_map(|(p, _)| {
+                super::access::may_write_file(p).err().map(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })
+            }) {
+                return Err(refused);
             }
             super::export_names::distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
         }
