@@ -328,6 +328,29 @@ fn marks_on_a_blend_key_or_compound_shape_operand_go_above_the_live_object() {
 }
 
 #[test]
+fn marks_on_an_outlined_glyph_stay_directly_above_it_inside_the_outlines_group() {
+    for isolated in [false, true] {
+        let mut s = session();
+        let text =
+            s.execute("text.create", &json!({"x": 20, "y": 60, "text": "AB", "size": 24, "font": "Source Sans 3", "style": "Regular"})).unwrap();
+        select(&mut s, &[NodeId(text["id"].as_u64().unwrap())]);
+        let outlines = ids_of(&s.execute("type.createOutlines", &json!({})).unwrap())[0];
+        let glyphs = children(&s, outlines);
+        if isolated {
+            s.execute("object.isolate", &json!({"id": outlines.0})).unwrap();
+        }
+        select(&mut s, &[glyphs[0]]);
+        let bounds = marks_bounds(&s, glyphs[0]);
+        let mark = ids_of(&s.execute(COMMAND, &json!({})).unwrap())[0];
+        assert_eq!(parent(&s, mark), outlines);
+        let mut expected = glyphs;
+        expected.insert(1, mark);
+        assert_eq!(children(&s, outlines), expected);
+        assert!(near(marks_bounds(&s, mark), (bounds.x0, bounds.y0, bounds.x1, bounds.y1)));
+    }
+}
+
+#[test]
 fn marks_on_a_dimension_part_go_above_the_live_object() {
     let mut s = session();
     let r = s.execute("dimension.create", &json!({"a": [0, 0], "b": [100, 0]})).unwrap();
