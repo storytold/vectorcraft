@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      SHARED_REV: bab31a213719cff60dbfecc814e28a417b317db9
+      SHARED_REV: 5b25996132da449a9dc3b79f036ba72eb336926b
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
