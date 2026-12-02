@@ -508,9 +508,10 @@ fn words_drawn(o: &[Arc<Node>]) -> Vec<(String, Rect, f64)> {
 /// where the page draws each, [`words_drawn`]) has them following one another, none of them one
 /// another text object took there (`claimed`, by the index of the page's word), each still left,
 /// written the same (case and marks too), running the way the made type's lines run (`turned`,
-/// within about six degrees), and drawn in about the place `drawn` where the made type draws: it
-/// holds half of each word's box and the words half of it, or round them as far as strokes reach.
-/// Whether they were taken (and their places marked in `claimed`); nothing is otherwise.
+/// within about six degrees, level or upright), and drawn in about the place `drawn` where the made
+/// type draws: it holds half of each word's box and the words half of it, or round them as far as
+/// strokes reach. Whether they were taken (and their places marked in `claimed`); nothing is
+/// otherwise.
 fn take_words_drawn_at(
     page: &[(String, Rect, f64)],
     claimed: &mut [bool],
@@ -522,6 +523,18 @@ fn take_words_drawn_at(
     if written.is_empty() || written.len() > page.len() || claimed.len() != page.len() {
         return false;
     }
+    // A word's box, a line high, can reach past the type's ink across its line, so that way it is
+    // taken round as far as strokes reach; along the line it isn't, so the word just past the end of
+    // stacked type isn't one it draws. On a slanted line the boxes, square to the page, reach along
+    // it as well, so stacked type would seem to draw the words after it: such a line takes nothing.
+    let (sin, cos) = turned.sin_cos();
+    let across = if sin.abs() < 0.1 {
+        (0.0, OUTLINE_REACH)
+    } else if cos.abs() < 0.1 {
+        (OUTLINE_REACH, 0.0)
+    } else {
+        return false;
+    };
     let half = |a: Rect, b: Rect| a.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(b).area() >= 0.5 * b.area().max(1e-9);
     for (first, run) in page.windows(written.len()).enumerate() {
         let places = first..first + written.len();
@@ -534,18 +547,7 @@ fn take_words_drawn_at(
             continue;
         }
         // Where the made type draws holds half of each word (so type stacked where the page sets
-        // the words along a line doesn't take them), and the words half of where it draws. A word's
-        // box, a line high, can reach past the type's ink across its line, so that way it is taken
-        // round as far as strokes reach; along the line it isn't, so the word just past the end of
-        // stacked type isn't one it draws.
-        let (sin, cos) = turned.sin_cos();
-        let across = if sin.abs() < 0.1 {
-            (0.0, OUTLINE_REACH)
-        } else if cos.abs() < 0.1 {
-            (OUTLINE_REACH, 0.0)
-        } else {
-            (OUTLINE_REACH, OUTLINE_REACH)
-        };
+        // the words along a line doesn't take them), and the words half of where it draws.
         let holds = |r: Rect| drawn.inflate(across.0, across.1).intersect(r).area() >= 0.5 * r.area().max(1e-9);
         let Some(place) = run.iter().map(|(_, r, _)| *r).reduce(|a, b| a.union(b)) else { continue };
         if !run.iter().all(|(_, r, _)| holds(*r)) || !half(place, drawn) {
@@ -843,5 +845,19 @@ mod tests {
         let (mut left, mut claimed) = (vec!["20".to_string(), "24".to_string(), "28".to_string()], vec![false; 3]);
         assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, Rect::new(20.0, 0.0, 28.0, 20.0), 0.0));
         assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, Rect::new(20.0, 0.0, 37.0, 10.0), 0.0));
+        // The "20 24 28" line turned an eighth: the words' boxes square to the page overlap along
+        // it, so neither the stacked "20" over "24" nor the same type set along the line takes them.
+        let turned = std::f64::consts::FRAC_PI_4;
+        let eighth = super::Affine::rotate(turned);
+        let page: Vec<_> = [("20", 20.0), ("24", 42.0), ("28", 100.0)]
+            .iter()
+            .map(|(w, x)| (w.to_string(), eighth.transform_rect_bbox(Rect::new(*x, 0.0, x + 14.0, 17.5)), turned))
+            .collect();
+        for drawn in [Rect::new(20.0, 0.0, 34.0, 31.5), Rect::new(20.0, 0.0, 56.0, 17.5)] {
+            let (mut left, mut claimed) = (vec!["20".to_string(), "24".to_string(), "28".to_string()], vec![false; 3]);
+            let drawn = eighth.transform_rect_bbox(drawn);
+            assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, drawn, turned), "{drawn:?}");
+            assert_eq!(left.len(), 3);
+        }
     }
 }
