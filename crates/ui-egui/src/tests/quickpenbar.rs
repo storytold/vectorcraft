@@ -251,7 +251,7 @@ fn the_toolbar_goes_to_the_other_side_where_it_runs_off_the_canvas() {
 fn the_toolbar_stays_while_its_handle_drags_far() {
     let mut app = app();
     on_canvas(&mut app, |rig| {
-        assert!(bar(rig).is_some());
+        let before = bar(rig).expect("the toolbar is shown");
         let grip = rig.target("Move Toolbar").expect("the toolbar's handle");
         rig.fx.press(&grip);
         let from = grip.center();
@@ -260,7 +260,9 @@ fn the_toolbar_stays_while_its_handle_drags_far() {
             assert!(rig.fx.by_label(BAR).is_some(), "shown at step {k}");
         }
         rig.fx.release_at(from + vec2(-120.0, -180.0));
-        assert!(bar(rig).is_some());
+        let after = bar(rig).expect("the toolbar stays after the release");
+        assert_eq!(after.size(), before.size(), "the drag keeps the toolbar's size");
+        assert_ne!(after.min, before.min, "the drag moved the toolbar");
     });
 }
 
