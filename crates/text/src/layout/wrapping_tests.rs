@@ -228,11 +228,10 @@ fn narrow_arabic_area_wrap_keeps_base_and_mark_together_when_supported() {
     let levels = bidi.as_ref().map_or(&[][..], |info| &info.levels);
     let mut shaped = Vec::new();
     shape_range(db, text, 0..text.len(), &[(0..text.len(), &style)], &[], &OtFeatures::default(), levels, &mut shaped);
-    let Some(first) = shaped.first() else { return };
+    let first = shaped.first().expect("the text shapes to glyphs");
     let first_end = shaped.iter().take_while(|g| g.byte == first.byte).count();
-    if first.byte != 0 || first_end < 2 || first_end >= shaped.len() {
-        return;
-    }
+    assert_eq!(first.byte, 0, "{}: the first cluster starts the text: {shaped:?}", face.family);
+    assert!(first_end >= 2 && first_end < shaped.len(), "{}: the base and its mark are one cluster of two glyphs: {shaped:?}", face.family);
     // Pick a narrow width that fits glyphs before one positive-advance glyph but not that next
     // glyph. This ensures the old per-glyph loop would have returned inside the first cluster.
     let mut prefix = shaped.first().map_or(0.0, |g| g.adv);
@@ -245,6 +244,7 @@ fn narrow_arabic_area_wrap_keeps_base_and_mark_together_when_supported() {
             None
         }
     });
+    // A face whose mark has no advance gives no width that splits the cluster.
     let Some(width) = width else { return };
 
     let mut object = TextObject::point(Point::ZERO, text, style);

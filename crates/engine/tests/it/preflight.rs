@@ -209,7 +209,9 @@ fn preflight_resource_font_finding_locates_its_instance() {
     s.execute("symbol.new", &json!({ "name": "Label" })).unwrap();
     let r = check(&mut s);
     let f = r["findings"].as_array().unwrap().iter().find(|f| f["code"] == "missingFont").unwrap();
-    assert!(f["ids"].as_array().unwrap().iter().all(|id| s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).is_some()), "{r}");
+    let ids = f["ids"].as_array().unwrap();
+    assert!(!ids.is_empty(), "the finding names where the font is used: {r}");
+    assert!(ids.iter().all(|id| s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).is_some()), "{r}");
 }
 
 struct Folder(std::path::PathBuf);

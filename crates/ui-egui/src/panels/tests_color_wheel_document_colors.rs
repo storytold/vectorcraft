@@ -30,7 +30,7 @@ fn app() -> (VectorcraftApp, Vec<Value>, Value) {
     (app, reds, blue)
 }
 
-/// A chip's accessible name: its two tooltip lines read as one, joined by a space.
+/// The accessible name of a color's swatch: its tip, with the line break read as a space.
 fn label(hex: &str, n: u64) -> String {
     format!("{hex} {}", if n == 1 { "Used 1 time".to_string() } else { format!("Used {n} times") })
 }
