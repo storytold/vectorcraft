@@ -414,6 +414,7 @@ fn revive(interp: &mut Interp, v: Value, reviver: &Value) -> JsResult<Value> {
 struct Settings {
     replacer: Option<Value>,
     properties: Option<Vec<Key>>,
+    _held_properties: Option<crate::interp::HeldBytes>,
     gap: Vec<u16>,
 }
 
@@ -474,12 +475,14 @@ fn stringify_rooted(interp: &mut Interp, args: &[Value]) -> JsResult<Value> {
 
 /// Reads the replacer and the space argument (section 15.12.3, steps 4 to 8).
 fn settings(interp: &mut Interp, replacer: &Value, space: &Value) -> JsResult<Settings> {
-    let mut s = Settings { replacer: None, properties: None, gap: Vec::new() };
+    let mut s = Settings { replacer: None, properties: None, _held_properties: None, gap: Vec::new() };
     if let Value::Object(r) = replacer {
         if interp.is_callable(replacer) {
             s.replacer = Some(replacer.clone());
         } else if interp.is_array(replacer)? {
-            s.properties = Some(property_list(interp, *r)?);
+            let (keys, held) = property_list(interp, *r)?;
+            s.properties = Some(keys);
+            s._held_properties = Some(held);
         }
     }
     let space = unwrap_primitive(interp, space, false)?.unwrap_or_else(|| space.clone());
@@ -495,12 +498,13 @@ fn settings(interp: &mut Interp, replacer: &Value, space: &Value) -> JsResult<Se
 }
 
 /// The property names a replacer array lists, without repeats (section 15.12.3, step 4.b).
-fn property_list(interp: &mut Interp, r: ObjId) -> JsResult<Vec<Key>> {
+/// Each name kept is charged to the heap for as long as the returned holder lives.
+fn property_list(interp: &mut Interp, r: ObjId) -> JsResult<(Vec<Key>, crate::interp::HeldBytes)> {
     let len = super::collections::length_of(interp, r)?;
     if len > interp.fuel {
         return Err(crate::interp::Abrupt::Limit(crate::LimitKind::Fuel));
     }
-    interp.reserve_heap(usize::try_from(len).unwrap_or(usize::MAX).saturating_mul(ELEMENT_BYTES))?;
+    let mut held = crate::interp::HeldBytes::new(interp);
     let mut list: Vec<Key> = Vec::new();
     let mut seen = HashSet::new();
     for i in 0..len {
@@ -529,10 +533,11 @@ fn property_list(interp: &mut Interp, r: ObjId) -> JsResult<Vec<Key>> {
             }
             // The list lives until the call returns, so its names are rooted.
             interp.temp_roots.push(Value::String(s));
+            held.add(interp, ELEMENT_BYTES)?;
             list.push(k);
         }
     }
-    Ok(list)
+    Ok((list, held))
 }
 
 /// Steps 1 to 4 and 10 of Str (section 15.12.3): reads `holder[key]`, applies `toJSON` and the
