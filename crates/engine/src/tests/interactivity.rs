@@ -442,6 +442,8 @@ fn confined_output_without_the_document_or_with_scripts_the_caller_may_read_is_w
         json!({"format": "ai", "artboards": [1]}),
         json!({"format": "ai", "useArtboards": false}),
         json!({"format": "ai", "aiVersion": "7"}),
+        json!({"format": "ai", "nativeCopy": false}),
+        json!({"format": "ait", "nativeCopy": false}),
         json!({"format": "png"}),
     ] {
         written(&mut s, "document.serialize", p);
