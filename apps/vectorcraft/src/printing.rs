@@ -19,6 +19,9 @@ impl PrintService for SystemPrint {
         let note = system::print(job)?;
         Ok(sent(job.title, job.printer, &note))
     }
+    fn shared_printers(&self) -> Option<vectorcraft_ui_egui::print::SharedPrintersFn> {
+        Some(std::sync::Arc::new(system::queues))
+    }
     fn shared_print(&self) -> Option<vectorcraft_ui_egui::print::SharedPrintFn> {
         Some(std::sync::Arc::new(|job| system::print(job).map(|note| sent(job.title, job.printer, &note))))
     }
@@ -88,6 +91,10 @@ mod system {
     use super::{Command, Paper, PrintJob, Printer};
     pub fn printers() -> Vec<Printer> {
         craft::print::printers().into_iter().map(Printer::from).collect()
+    }
+    /// The installed queues and the default one, without asking each driver for its capabilities.
+    pub fn queues() -> Vec<Printer> {
+        craft::print::printer_queues().into_iter().map(Printer::from).collect()
     }
     /// The paper sizes of an installed printer's driver: its CUPS PPD, or Windows' printer settings.
     pub fn papers(printer: &str) -> Vec<Paper> {
