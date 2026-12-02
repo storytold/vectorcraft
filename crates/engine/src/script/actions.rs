@@ -27,6 +27,11 @@ use vectorcraft_js::{Data, HostError, HostMember};
 
 use super::{Host, Link, command, current, refused_to_scripts};
 
+/// Each open document's uid with the artboard index a run plays on.
+type ActiveBoards = Vec<(u64, usize)>;
+/// A document's uid with the indices of the artboards the Artboard tool holds.
+type BoardPicks = Option<(u64, Vec<usize>)>;
+
 /// The most actions a run's request may carry.
 pub const MAX_ACTIONS: usize = 4096;
 /// The most steps one action may have, after a `command.batch` step gives its own steps.
@@ -258,7 +263,7 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         // where `artboards.add` or `artboards.insert` moved the active artboard to another index plays
         // on that artboard at its new index. The Artboard tool's selection is the artboards it held,
         // at the indices they have now.
-        let (active, picks): (Vec<(u64, usize)>, Option<(u64, Vec<usize>)>) = {
+        let (active, picks): (ActiveBoards, BoardPicks) = {
             let moved = h.dom.active_artboards.borrow();
             let shifted = h.dom.boards_shifted.borrow();
             let session = h.session.borrow();

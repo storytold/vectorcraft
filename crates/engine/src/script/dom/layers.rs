@@ -494,7 +494,10 @@ fn layer_list(d: &Document, parent: Option<NodeId>) -> Vec<NodeId> {
 /// A document's uid, the document as it was, the parent a `Layers` object lists (`None`: the top
 /// level), the layers it listed then and, once a layer's place was asked for, each layer's index in
 /// that list.
-pub(super) type LayerList = (u64, Arc<Document>, Option<NodeId>, Rc<Vec<NodeId>>, Rc<OnceCell<HashMap<NodeId, usize>>>);
+pub(super) type LayerList = (u64, Arc<Document>, Option<NodeId>, Rc<Vec<NodeId>>, LayerPositions);
+
+/// Each layer's index in a kept list, built the first time it is asked for.
+pub(super) type LayerPositions = Rc<OnceCell<HashMap<NodeId, usize>>>;
 
 /// The layers of `parent` as [`layer_list`] gives them. The last [`ART_LISTS`] lists are kept while
 /// their documents are unchanged, so a loop over `layers[i]` lists the layers once. Each new list
@@ -505,7 +508,7 @@ fn layers_listed(h: &Host, st: &DocState, parent: Option<NodeId>) -> Result<Rc<V
 
 /// The list [`layers_listed`] gives, with the index of each layer in it, which is built the first
 /// time it is asked for.
-fn layers_kept(h: &Host, st: &DocState, parent: Option<NodeId>) -> Result<(Rc<Vec<NodeId>>, Rc<OnceCell<HashMap<NodeId, usize>>>)> {
+fn layers_kept(h: &Host, st: &DocState, parent: Option<NodeId>) -> Result<(Rc<Vec<NodeId>>, LayerPositions)> {
     {
         let mut lists = h.dom.layers.borrow_mut();
         let at = lists.iter().position(|(uid, doc, p, ..)| *uid == st.uid && Arc::ptr_eq(doc, &st.doc) && *p == parent);
