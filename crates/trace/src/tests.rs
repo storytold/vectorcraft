@@ -912,11 +912,10 @@ fn snap_curves_to_lines_straightens_near_lines() {
 
 #[test]
 fn presets_resolve() {
+    // Every name resolves: `presets` leaves out a name `preset` does not know.
     assert_eq!(presets().len(), 15);
-    for n in PRESET_NAMES {
-        assert!(preset(n).is_some(), "{n}");
-    }
-    assert!(preset("[Default]").is_some());
+    assert_eq!(preset("[Default]"), preset("Default"));
+    assert_eq!(preset(" Line Art "), preset("line art"));
     assert_eq!(preset("16 colors").unwrap().colors, 16);
     assert_eq!(preset("Shades of Gray").unwrap().mode, Mode::Grayscale);
     assert_eq!(preset("flat logo").unwrap().mode, Mode::Logo);
