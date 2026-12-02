@@ -294,11 +294,17 @@ pub(crate) fn is_floating(app: &VectorcraftApp, toolbar: Option<&str>, key: &str
     strips(app, toolbar).iter().any(|g| g.first() == Some(&key))
 }
 
-/// Float the group `first` of `owner` as a strip at `at` (none: the canvas's corner).
+/// Float the group `first` of `owner` as a strip at `at`. Without `at` the strip opens at the canvas's corner, or,
+/// before a view has been laid out, beside `owner`'s docked rail, else beside the Tools panel's.
 fn place_strip(app: &mut VectorcraftApp, owner: &Owner, first: &str, at: Option<Pos2>) -> Result<(), String> {
-    let at = at.unwrap_or_else(|| app.canvas_view().map_or(Pos2::ZERO, |v| v.rect.min));
+    let id = strip_id(owner, first);
+    let at = at
+        .or_else(|| app.canvas_view().map(|v| v.rect.min))
+        .or_else(|| crate::panel_docking::float_origin_beside(app, &id, &owner.panel()))
+        .or_else(|| crate::panel_docking::float_origin_beside(app, &id, TOOLS))
+        .unwrap_or(Pos2::ZERO);
     // A width of 0 leaves the window's width to the panel's grid.
-    crate::panel_docking::place_floating(app, &strip_id(owner, first), at, 0.0)
+    crate::panel_docking::place_floating(app, &id, at, 0.0)
 }
 
 /// Float the toolbar group (of the current layout) holding `tool` as a strip of tool buttons, put
