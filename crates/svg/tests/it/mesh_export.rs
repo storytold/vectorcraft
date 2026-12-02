@@ -84,6 +84,16 @@ fn a_patch_is_cut_no_finer_than_its_colour_changes() {
     let d = doc(2, 2, |_, c| Color::rgb8(100 + c as u8, 100 + c as u8, 100 + c as u8));
     let svg = export(&d, &ExportOptions::default());
     assert!(pieces(&svg) <= 4, "{} pieces", pieces(&svg));
+    // Each piece takes its patch's middle color: 100.5 and 101.5 round to 101 and 102.
+    let mut fills: Vec<&str> = svg.split("fill=\"").skip(1).filter_map(|s| s.split('"').next()).filter(|f| f.starts_with('#')).collect();
+    fills.sort_unstable();
+    fills.dedup();
+    assert_eq!(fills, ["#656565", "#666666"], "{svg}");
+    // The left column's pieces take 101 and the right column's 102, in both rows.
+    let img = resvg_render(&svg);
+    for (x, y, want) in [(60, 60, 101), (60, 140, 101), (140, 60, 102), (140, 140, 102)] {
+        assert_eq!(&img.pixel(x, y)[..3], &[want; 3], "({x}, {y}) {svg}");
+    }
     assert_looks_alike(&d, &svg, in_square, 2, 0.0);
 }
 

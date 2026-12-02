@@ -2588,6 +2588,7 @@ fn a_line_series_draws_its_kept_stroke_on_the_line_and_its_kept_fill_on_the_mark
     s.execute("graph.setData", &json!({"rows": [[1, 2], [3, 4]]})).unwrap();
     let (drawn, others) = line_parts(&s, id);
     assert_eq!((drawn.appearance.fill_paint(), drawn.appearance.stroke_paint()), (Paint::None, red));
+    assert!(!others.is_empty(), "the markers and the legend swatch are drawn");
     assert!(others.iter().all(|m| m.appearance.fill_paint() == blue), "{others:?}");
 }
 
@@ -4867,7 +4868,7 @@ fn blanks_read_back_as_null_and_year_header_rows_still_read_as_headers() {
 #[test]
 fn a_huge_ragged_grid_is_capped() {
     let g = GraphSpec { rows: vec![vec![0.0; vectorcraft_doc::MAX_GRAPH_SERIES + 10]; 3], ..GraphSpec::default() };
-    assert!(g.cells().iter().all(|r| r.len() == vectorcraft_doc::MAX_GRAPH_SERIES));
+    assert_eq!(g.cells().iter().map(Vec::len).collect::<Vec<_>>(), [vectorcraft_doc::MAX_GRAPH_SERIES; 3]);
 }
 
 #[test]
@@ -6720,7 +6721,17 @@ fn designs_and_markers_survive_save_and_open() {
     d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Dot".into(), art: std::sync::Arc::new(dot) });
     let art = super::generate(&mut d, &g);
     let s0 = art.iter().find(|n| n.extras().series_index == Some(0)).unwrap();
-    assert!(s0.children().unwrap().iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    let marks = s0.children().unwrap();
+    assert!(marks.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(marks.iter().filter(|n| sized(n, 5.0)).count(), 1, "a default square at the one data point");
+}
+
+/// Whether `n` is a square path `side` points across, drawn as the four corners of its bounds (a default point marker
+/// is 5, a default legend swatch 8).
+fn sized(n: &vectorcraft_doc::Node, side: f64) -> bool {
+    let Some(b) = n.geometric_bounds() else { return false };
+    let square = matches!(&n.kind, NodeKind::Path { path, .. } if *path == vectorcraft_geom::shapes::rectangle(b));
+    square && (b.width() - side).abs() < 1e-6 && (b.height() - side).abs() < 1e-6
 }
 
 #[test]
@@ -6773,7 +6784,11 @@ fn designs_too_big_for_a_graph_are_refused_and_drawn_as_squares() {
     let mut d = (*s.doc().unwrap().doc).clone();
     let art = super::generate(&mut d, &g);
     let s0 = art.iter().find(|n| n.extras().series_index == Some(0)).unwrap();
-    assert!(s0.children().unwrap().iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    let marks = s0.children().unwrap();
+    assert!(marks.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(marks.iter().filter(|n| sized(n, 5.0)).count(), 200, "a default square at each of the 200 points");
+    let line = marks.iter().filter(|n| n.geometric_bounds().is_some_and(|b| b.width() > 100.0)).count();
+    assert_eq!(line, 1, "the series line is drawn as well");
     // Too many objects for one design.
     let ids: Vec<u64> = (0..2001)
         .map(|i| s.execute("shape.rectangle", &json!({"x": i % 40, "y": i / 40, "width": 1, "height": 1})).unwrap()["id"].as_u64().unwrap())
@@ -7157,7 +7172,16 @@ fn graph_column_params_are_checked_and_designs_too_big_are_drawn_plain() {
     let mut d = (*s.doc().unwrap().doc).clone();
     let art = super::generate(&mut d, &g);
     let s0 = art.iter().find(|n| n.extras().series_index == Some(0)).unwrap();
-    assert!(s0.children().unwrap().iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    let marks = s0.children().unwrap();
+    assert!(marks.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(marks.iter().filter(|n| sized(n, 8.0)).count(), 1, "a default square as the legend swatch");
+    let columns: Vec<_> = marks.iter().filter(|n| !sized(n, 8.0)).collect();
+    assert_eq!(columns.len(), 1, "one plain column for the one value");
+    let bounds = columns[0].geometric_bounds();
+    let height = bounds.map(|b| b.height());
+    assert!(height.is_some_and(|h| (h - 140.0).abs() < 1e-6), "the column has the value's height: {height:?}");
+    let rectangle = bounds.map(vectorcraft_geom::shapes::rectangle);
+    assert!(matches!(&columns[0].kind, NodeKind::Path { path, .. } if Some(path) == rectangle.as_ref()), "the plain column is a rectangle");
     // Columns of 0 on a value axis from 10,000 to 10,001 run 2,000,000 points from the clamped zero line: a copy each
     // 0.1 is past the budget too.
     let far = one_series(&mut s, "column", &[0.0, 0.0]);
@@ -7840,7 +7864,9 @@ fn the_legend_across_top_keeps_above_labels_over_the_plot() {
     let n = s.doc().unwrap().doc.node(col).unwrap().clone();
     let texts: Vec<_> = group(&n, "Legend").children().unwrap().iter().filter_map(|c| c.geometric_bounds()).collect();
     let last_row = texts.iter().map(|b| b.y0).fold(f64::MIN, f64::max);
-    assert!(texts.iter().filter(|b| b.y0 < last_row - 1e-6).all(|b| b.x1 <= 400.0 + 1e-6), "{texts:?}");
+    let above: Vec<_> = texts.iter().filter(|b| b.y0 < last_row - 1e-6).collect();
+    assert!(!above.is_empty(), "the legend takes more than one row: {texts:?}");
+    assert!(above.iter().all(|b| b.x1 <= 400.0 + 1e-6), "{texts:?}");
 }
 
 #[test]
@@ -8024,6 +8050,7 @@ fn formatting_the_whole_graphs_text_survives_it_being_drawn_again() {
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.execute("text.setStyle", &json!({"size": 12})).unwrap();
     let looks = label_looks(&mut s, id);
+    assert!(!looks.is_empty());
     assert!(looks.iter().all(|(_, size, _)| (*size - 12.0).abs() < 1e-6), "{looks:?}");
     let g = spec(&s, id);
     assert!(g.label_styles.values.is_some() && g.label_styles.categories.is_some() && g.label_styles.legend.is_some());
@@ -9145,10 +9172,13 @@ fn line_look(n: &vectorcraft_doc::Node) -> (String, f64, f32) {
     (stroke, n.appearance.stroke_width(), n.opacity)
 }
 
-/// The looks of graph `id`'s lines after it is drawn again.
+/// The looks of graph `id`'s lines after it is drawn again: more than three (a radar graph's
+/// three spokes come first, then its rings).
 fn redrawn_line_looks(s: &mut Session, id: NodeId) -> Vec<(String, f64, f32)> {
     s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
-    line_nodes(s, id).iter().map(line_look).collect()
+    let looks: Vec<_> = line_nodes(s, id).iter().map(line_look).collect();
+    assert!(looks.len() > 3, "the graph is drawn with its lines: {looks:?}");
+    looks
 }
 
 /// A stroke, a weight, no stroke or an opacity given to one axis line is kept for every axis line and tick mark when the

@@ -6,6 +6,8 @@
 pub(super) const ALLOWED: &[&str] = &[
     "addon.arrange.grid",
     "addon.arrange.groupOverlapping",
+    "addon.arrange.groupRows",
+    "addon.arrange.markBounds",
     "addon.arrange.match",
     "addon.arrange.offset",
     "addon.arrange.randomizeOpacity",
@@ -30,6 +32,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.color.fillToStroke",
     "addon.color.filter",
     "addon.color.nearestSwatch",
+    "addon.color.randomFill",
     "addon.color.select",
     "addon.color.strokeToFill",
     "addon.color.swatchLegend",
@@ -755,12 +758,13 @@ pub(super) const ALLOWED: &[&str] = &[
 
 /// Commands a plug-in may not call although no rule refuses them, in order: they change the
 /// preferences, a tool's options, a drag's state or the font names the whole app knows, list the
-/// fonts installed on the system as `text.fontList` does, run plug-ins again, or read a file and
-/// report where it is on disk.
+/// fonts installed on the system as `text.fontList` does, run plug-ins again, read a file and
+/// report where it is on disk, or edit text once per match with no limit on the matches in one call.
 pub(super) const DENIED: &[&str] = &[
     "addon.cleanup.splitText",
     "addon.pathtools.movePointsTogether",
     "addon.pen.nextSegment",
+    "addon.type.numbers",
     "color.contrast",
     "effect.refreshDeferred",
     "graphicStyle.setOptions",

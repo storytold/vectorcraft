@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use craft::settings::{LegacyFile, LoadReport, Location, OpenOptions, SettingsStore, SharedSettings};
+use craft::settings::{LegacyFile, LoadReport, Location, OpenOptions, SectionError, SettingsStore, SharedSettings};
 use vectorcraft_ui_egui::{AppSettings, from_app, parse_legacy};
 
 use super::{VectorcraftApp, prefs_dir};
@@ -16,6 +16,15 @@ const LEGACY_FILE: &str = "ui.json";
 /// preferences yet, so settings survive the rename.
 fn legacy_dir() -> Option<PathBuf> {
     prefs_dir::profile::prefs_dir(true)
+}
+
+/// Parses the one `ui.json` slot of a legacy import: its bytes, or why it could not be read.
+fn parse_legacy_slot(slots: &[Result<Option<&[u8]>, &std::io::Error>]) -> Result<(AppSettings, Vec<SectionError>), String> {
+    match slots.first() {
+        Some(Ok(Some(bytes))) => parse_legacy(bytes),
+        Some(Err(e)) => Err(e.to_string()),
+        _ => Err("the preferences file is missing".to_string()),
+    }
 }
 
 /// Where the log files live: `logs` in the preferences folder (see `logging`).
@@ -34,7 +43,7 @@ pub(crate) fn prefs_enabled() -> bool {
 pub(crate) fn open_store() -> (SharedSettings<AppSettings>, LoadReport) {
     let (location, legacy) = match prefs_dir::prefs_dir().filter(|_| prefs_enabled()) {
         Some(dir) => {
-            let file = |dir: PathBuf| LegacyFile { path: dir.join(LEGACY_FILE), parse: parse_legacy };
+            let file = |dir: PathBuf| LegacyFile { paths: vec![dir.join(LEGACY_FILE)], parse: parse_legacy_slot };
             let legacy = std::iter::once(file(dir.clone())).chain(legacy_dir().map(file)).collect();
             (Location::Dir(dir), legacy)
         }
