@@ -1552,7 +1552,7 @@ impl Tool for SelectionTool {
         // take the pointer too (on a thin box the centre lies within a handle's reach), and with
         // Cmd/Ctrl held the press selects the object behind instead.
         if near_selected && !m.cmd && hit_center(cx, p, cx.point_tol()).is_some() {
-            return Cursor::Move;
+            return Cursor::SelectionMove;
         }
         // View → Snap to Point: over an anchor a press would grab the object by, the arrow turns
         // hollow.
@@ -1560,11 +1560,11 @@ impl Tool for SelectionTool {
             return Cursor::ArrowHollow;
         }
         if selected_source_hit(cx, p).is_some() {
-            return Cursor::Move;
+            return Cursor::SelectionMove;
         }
         if let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options()) {
             if selected_under(cx, &h, h.top_object(cx.isolation)).is_some() || m.alt {
-                return Cursor::Move;
+                return Cursor::SelectionMove;
             }
             return Cursor::Arrow;
         }
@@ -1985,7 +1985,7 @@ impl SelectionTool {
                     // What the handle moves snaps as a dragged point does: to pixels or the
                     // grid, else with Smart Guides to the other objects, else with Snap to
                     // Point to their anchors; the ruler guides with Snap to Point.
-                    self.targets = Some(PointSnap::scaling(cx, || Targets::for_scale(cx)));
+                    self.targets = Some(PointSnap::scaling_selection(cx));
                     self.last_backquote = false;
                     self.last_box_pos = None;
                     self.state = State::Scaling { handle, bx, areas };

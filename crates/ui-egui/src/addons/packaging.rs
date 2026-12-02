@@ -355,7 +355,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let kept = read_rows(app);
     let rows = &kept.rows;
     let source = Positional { rows, label: |row| role_label(&row.0) };
+    // The four roles: the list is as tall as its rows, so the Fold Angle row, Check and Fold Preview show under them.
     let out = List::<usize>::new(tl!("Fold line roles").to_string())
+        .natural_height(true)
         .select(SelectMode::None)
         .activate(ActivateOn::Click)
         .enabled(selected)

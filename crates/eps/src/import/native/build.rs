@@ -4,8 +4,8 @@ use super::compare::{
 };
 use super::plan::{made_only, make_slots, plan, readable_all};
 use super::slots::{
-    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT, TYPE_LEFT_OUT,
-    collect_slots, extent, few, fill_slots, letters, text_objects, words,
+    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
+    TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, text_objects, words,
 };
 use super::{
     Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
@@ -178,17 +178,25 @@ impl ReadText {
         self.frames.get_or_insert_with(|| ai::text_frames(data))
     }
 
-    /// The text document of `data` ([`Texts::read`]), if it has one that can be read.
-    fn texts(&mut self, data: &[u8]) -> Option<&Texts> {
+    /// The text document of `data` ([`Texts::read`]), if it has one that can be read, with the widths
+    /// `page_widths` the file's page gives its fonts ([`Texts::with_page_widths`]). They are given
+    /// when it is first read, before any of its fonts is found: each is found once, with the widths
+    /// it has then. Every check and build of one open passes the same widths.
+    fn texts(&mut self, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths) -> Option<&Texts> {
         self.forget_in_tests();
-        self.texts.get_or_insert_with(|| Texts::read(data)).as_ref()
+        self.texts.get_or_insert_with(|| Texts::read(data).map(|t| t.with_page_widths(page_widths))).as_ref()
     }
 
     /// [`Self::texts`] with its characters painted by `paints` ([`Texts::with_paints`]).
-    fn texts_with(&mut self, data: &[u8], paints: std::collections::HashMap<String, vectorcraft_color::Paint>) -> Option<&Texts> {
+    fn texts_with(
+        &mut self,
+        data: &[u8],
+        paints: std::collections::HashMap<String, vectorcraft_color::Paint>,
+        page_widths: &vectorcraft_pdf::PageWidths,
+    ) -> Option<&Texts> {
         self.forget_in_tests();
-        let texts = self.texts.take().unwrap_or_else(|| Texts::read(data)).map(|t| t.with_paints(paints));
-        self.texts.insert(texts).as_ref()
+        let read = self.texts.take().unwrap_or_else(|| Texts::read(data).map(|t| t.with_page_widths(page_widths)));
+        self.texts.insert(read.map(|t| t.with_paints(paints))).as_ref()
     }
 }
 
@@ -217,7 +225,7 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     for info in &mut infos {
         info.art_path = info.story.and_then(|s| frames.get(&(s, info.frame))).map(|p| PathData::from_bezpath(&(structure.to_doc * p.clone())));
     }
-    let Some(texts) = text.texts(data) else { return false };
+    let Some(texts) = text.texts(data, &structure.page_widths) else { return false };
     let mut read: std::collections::BTreeMap<u32, Option<Arc<Story>>> = Default::default();
     let stories: Vec<Option<Arc<Story>>> = infos
         .iter()
@@ -338,6 +346,7 @@ pub(super) fn build_weighing(
         envelopes_drawn,
         styles_read,
         text_paints,
+        page_widths,
         canvas_scale,
         symbols_own_size,
         xml_ids,
@@ -498,7 +507,7 @@ pub(super) fn build_weighing(
     // The page's type that needs no text object of the layers: the layers' own legacy text, or
     // placed files that show it.
     let as_outlines = page_type_elsewhere(infos.is_empty(), infos.iter().all(|i| !i.shown), &mut shown, &mut hidden, &doc, &placed_elsewhere)?;
-    let texts = text.texts_with(data, text_paints);
+    let texts = text.texts_with(data, text_paints, &page_widths);
     // Each story is read once, however many text objects name it.
     let mut read: std::collections::BTreeMap<u32, Option<Arc<Story>>> = Default::default();
     let stories: Vec<Option<Arc<Story>>> = infos
@@ -1505,9 +1514,11 @@ fn slot_content(
     }
     // The page's type is matched with every text object whose type isn't made, and weighed against
     // where every made one draws: that has its limits (the slots of type that looks draw are within
-    // them, see `build_from`).
+    // them, see `build_from`). A file whose text document makes all but a few text objects is
+    // matched only with those few (#9176).
     let open = infos.iter().zip(&made).filter(|(i, m)| i.look.is_none() && m.is_none()).count();
-    if open > MAX_SLOTS || infos.len().saturating_mul(pages[0].len()) > MAX_PAIRS {
+    let shown = pages[0].len();
+    if open > MAX_SLOTS || open.saturating_mul(shown) > MAX_PAIRS || infos.len().saturating_mul(shown) > MAX_PLACE_PAIRS {
         return Err("it has too many text objects".into());
     }
     let mut content = plan(infos, stories, made, template, to_doc, pages, notes);

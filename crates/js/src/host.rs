@@ -160,11 +160,14 @@ pub enum HostItem {
     /// that is not a string is the call's result. `end` is called when the source has run,
     /// normally or not. Each source given has the next tag of [`crate::Realm::error_source`],
     /// from 1. `strict_writes`, called after `source`, gives [`crate::Realm::set_strict_writes`]
-    /// for that source alone; with `None` it takes the calling code's.
+    /// for that source alone; with `None` it takes the calling code's. With `site`, `source` is
+    /// given the [`CallSite`] of the code that calls it first, as the three numbers its source
+    /// tag, line and column, and the arguments after them.
     Evaluator {
         source: HostFunction,
         end: Rc<dyn Fn()>,
         strict_writes: Rc<dyn Fn() -> Option<bool>>,
+        site: bool,
     },
     /// A read-only property that reads the interpreter's own state.
     Script(ScriptItem),
@@ -272,6 +275,7 @@ impl Interp {
         if r.ancestors.len() >= r.limits.depth {
             return Err(self.data_error(r, ErrorType::Range, "is nested too deep"));
         }
+        // A `File` reads as its path ([`crate::FILE_REF_KEY`]).
         if r.hosted
             && let Some(path) = crate::file_classes::file_path(self, id)?
         {
@@ -282,7 +286,7 @@ impl Interp {
             Class::Host(_) if r.hosted => return self.read_host_ref(id, r),
             Class::Host(_) => return Err(self.data_error(r, ErrorType::Type, "is an object of a host class, not plain data")),
             Class::Array { length, .. } => Shape::Array(*length),
-            Class::Ordinary => {
+            Class::Ordinary | Class::FsEntry(_) => {
                 let o = self.object(id)?;
                 if o.props.len() > r.limits.entries {
                     return Err(self.data_error(r, ErrorType::Range, "has too many entries"));
@@ -311,6 +315,8 @@ impl Interp {
         out
     }
 
+    /// The [`crate::host_ref`] of the object of a host class `id`, its key, class name and handle
+    /// charged to `r` as the plain data they are before they are copied.
     fn read_host_ref(&mut self, id: ObjId, r: &mut Reading) -> JsResult<Data> {
         let Some((name, len)) = self.host_ref_size(id)? else { return Err(Abrupt::Internal("host object without a class".into())) };
         self.charge_entries(r, len.saturating_add(2))?;
@@ -344,7 +350,7 @@ impl Interp {
             self.use_fuel()?;
             self.charge_reading(r, k.len().saturating_mul(3).saturating_add(8))?;
             let name = String::from_utf16_lossy(&k);
-            if r.hosted && (name == crate::HOST_REF_KEY || name == crate::FILE_REF_KEY) {
+            if r.hosted && (name == crate::HOST_REF_KEY || name == crate::FILE_REF_KEY || name == crate::FOLDER_REF_KEY) {
                 return Err(self.data_error(r, ErrorType::Type, "is not plain data"));
             }
             r.path.push(Step::Name(k));
@@ -367,6 +373,14 @@ impl Interp {
     pub(crate) fn write_data(&mut self, d: Data, depth: usize, frozen: bool) -> JsResult<Value> {
         if depth > self.data_limits.depth {
             return Err(self.throw(ErrorType::Range, "a host value is nested too deep"));
+        }
+        // A host member's `File` or `Folder` ([`crate::file_ref`], [`crate::folder_ref`]).
+        if self.write_hosted
+            && let Data::Object(items) = &d
+            && let [(k, Data::String(path))] = items.as_slice()
+            && (k == crate::FILE_REF_KEY || k == crate::FOLDER_REF_KEY)
+        {
+            return self.write_fs_ref(path, k == crate::FOLDER_REF_KEY);
         }
         Ok(match d {
             Data::Undefined => Value::Undefined,
@@ -466,7 +480,8 @@ impl Interp {
     /// source it gives as global code, as an indirect `eval` does, giving that code's completion
     /// value. A result that is not a string is given to the script as it is. `end` is called once
     /// the source has run, normally or not. `strict_writes` gives the source's
-    /// [`crate::bytecode::Source::strict_writes`], or `None` for the calling code's.
+    /// [`crate::bytecode::Source::strict_writes`], or `None` for the calling code's. With `site`,
+    /// `f` is given the calling code's [`CallSite`] before the arguments.
     pub(crate) fn call_evaluator(
         &mut self,
         f: &crate::heap::DataFn,
@@ -474,8 +489,13 @@ impl Interp {
         strict_writes: &Rc<dyn Fn() -> Option<bool>>,
         name: &Rc<str>,
         args: &[Value],
+        site: bool,
     ) -> JsResult<Value> {
-        let data = self.read_args(name, None, args, &ArgRead::Data)?;
+        let caller = site.then(|| self.call_site());
+        let mut data = self.read_args(name, None, args, &ArgRead::Data)?;
+        if let Some(caller) = caller {
+            data.splice(0..0, site_data(caller));
+        }
         let source = match f(data) {
             Ok(Data::String(source)) => source,
             Ok(d) => return self.write_data(d, 0, false),
@@ -517,7 +537,9 @@ impl Interp {
         r
     }
 
-    /// The arguments of host function `name` as [`Data`], read as `how` says, with an optional host receiver first.
+    /// The arguments of host function `name` as [`Data`], read as `how` says. With `this`, the
+    /// first is the object `this` stands for, or `undefined` when it is not an object of a host
+    /// class, charged to the same limits as the arguments.
     fn read_args(&mut self, name: &Rc<str>, this: Option<&Value>, args: &[Value], how: &ArgRead) -> JsResult<Vec<Data>> {
         let mut reading = Reading {
             limits: match how {
@@ -689,9 +711,9 @@ impl Interp {
             HostItem::Converted(list, f) => {
                 Prop::Data { value: Value::Object(self.host_function(f, &full, ArgRead::Each(list.into()))), flags: ENUMERABLE }
             }
-            HostItem::Evaluator { source, end, strict_writes } => {
+            HostItem::Evaluator { source, end, strict_writes, site } => {
                 let proto = self.intrinsics.function_proto;
-                let func = Func::Eval { f: source, end, strict_writes, name: full.into() };
+                let func = Func::Eval { f: source, end, strict_writes, name: full.into(), site };
                 let f = self.heap.alloc_object(Object::new(Class::Function(func), Some(proto)));
                 Prop::Data { value: Value::Object(f), flags: ENUMERABLE }
             }

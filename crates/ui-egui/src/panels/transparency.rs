@@ -7,13 +7,15 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use craft::behavior::EditPolicy;
 use craft::behavior::IconId;
 use craft::behavior::Mixed;
 use craft::behavior::item_source::keyed;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, FieldLayout, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
+use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, RowEvent, ThumbSize, ThumbTarget};
 use craft::ui::menu::PanelRow;
@@ -245,16 +247,20 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let entries = blend_entries();
     let mut opacity = None;
     Row::new().show(ui, |ui, _| {
-        Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend), &entries).enabled(has).show(ui);
-        opacity = Some(
-            NumberField::new(tl!("Opacity"), Bind::given(op.map(|o| f64::from(o) * 100.0)))
-                .unit_kind(UnitKind::Percent)
-                .range(0.0..=100.0)
-                .popup_slider(0.0..=100.0)
-                .enabled(has)
-                .show(ui)
-                .edit,
-        );
+        Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend).policy(EditPolicy::OnCommit), &entries).enabled(has).show(ui);
+        opacity = Field::new(tl!("Opacity"))
+            .layout(FieldLayout::Line)
+            .sizing(Sizing::Content)
+            .show(ui, |ui, _| {
+                NumberField::new(tl!("Opacity"), Bind::given(op.map(|o| f64::from(o) * 100.0)))
+                    .unit_kind(UnitKind::Percent)
+                    .range(0.0..=100.0)
+                    .popup_slider(0.0..=100.0)
+                    .enabled(has)
+                    .show(ui)
+                    .edit
+            })
+            .inner;
     });
     if let (Mixed::Same(b), true) = (&shown_blend, shown_blend != blend_before) {
         app.run("transparency.set", json!({"blend": b.label()})).ok();
@@ -374,11 +380,13 @@ fn mask_items(mask: Option<&OpacityMask>, can_make: bool) -> [(&'static str, &'s
 }
 
 /// The masked object's mask, also while editing it (the selection then is the mask art), whether the
-/// object controls apply, and whether Make is possible.
+/// object controls apply, and whether Make is possible. Make's check runs only for an object without a mask, the one
+/// case whose rows read it ([`mask_items`]).
 fn menu_context(app: &VectorcraftApp) -> (Option<Arc<Node>>, bool, bool) {
     let editing = app.session.active().is_some_and(|d| d.doc.mask_edit.is_some());
-    let n = first_node(app, &app.session.transparency_info());
-    let can_make = n.is_some() && !editing && crate::menus::enabled(app, "transparency.makeOpacityMask");
+    let n = app.session.transparency_target().and_then(|id| super::layers::node_arc(&app.session.active()?.doc, id));
+    let unmasked = n.as_ref().is_some_and(|n| n.extras().mask.is_none());
+    let can_make = unmasked && !editing && crate::menus::enabled(app, "transparency.makeOpacityMask");
     (n, object_controls(app, editing), can_make)
 }
 
@@ -446,6 +454,30 @@ mod tests {
         app
     }
 
+    /// The menu's states check Make Opacity Mask only for a first object without a mask: a masked one shows Release,
+    /// Disable and Unlink instead, and Make dimmed without its check.
+    #[test]
+    fn the_menu_checks_make_only_for_an_object_without_a_mask() {
+        let mut app = new_app();
+        let rectangle = |app: &mut VectorcraftApp, x| run_cmd(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}));
+        let masked = rectangle(&mut app, 10)["id"].clone();
+        let art = rectangle(&mut app, 12)["id"].clone();
+        let plain = rectangle(&mut app, 50)["id"].clone();
+        run_cmd(&mut app, "transparency.makeOpacityMask", json!({"ids": [masked, art]}));
+        // How many times the states asked for Make's check, and whether Make is enabled.
+        let asked = |app: &VectorcraftApp| {
+            let mut states = CommandStates::new();
+            crate::menus::WHY_OFF_ASKED.with_borrow_mut(Vec::clear);
+            menu_states(app, &mut states);
+            let make = crate::menus::WHY_OFF_ASKED.take().iter().filter(|a| *a == "transparency.makeOpacityMask").count();
+            (make, states.get(&CommandRef::new("transparency.makeOpacityMask")).is_some_and(CommandState::is_enabled))
+        };
+        run_cmd(&mut app, "select.set", json!({"ids": [masked]}));
+        assert_eq!(asked(&app), (0, false), "a masked object: Make is dimmed without its check");
+        run_cmd(&mut app, "select.set", json!({"ids": [plain]}));
+        assert_eq!(asked(&app), (1, true), "an object without a mask: Make's check runs once");
+    }
+
     #[test]
     fn transparency_shows_each_selected_symbol_parts_values() {
         let mut app = new_app();
@@ -490,6 +522,16 @@ mod tests {
         panel.app().run("select.set", json!({"ids": [instance]})).unwrap();
         panel.frame();
         assert_eq!(values(&panel), whole);
+    }
+
+    #[test]
+    fn opacity_field_has_a_visible_label_before_it() {
+        let mut app = new_app();
+        run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+        let panel = Panel::new(app, show);
+        let field = panel.rect_role("Opacity", Role::SPIN_BUTTON);
+        let labels: Vec<_> = panel.texts().into_iter().filter(|(t, r)| t.trim_end_matches(':') == "Opacity" && r.right() <= field.left()).collect();
+        assert_eq!(labels.len(), 1, "one Opacity label painted before the field at {field:?}: {:?}", panel.texts());
     }
 
     #[test]
@@ -691,5 +733,35 @@ mod tests {
         let undone = undone.expect("the object after Undo");
         assert_eq!((info.opacity, undone.opacity), (Some(100.0), 1.0));
         assert!(Arc::ptr_eq(&undone, &held(&app, n.id)), "the node Undo put back");
+    }
+
+    #[test]
+    fn a_highlighted_blend_mode_applies_only_once_it_is_chosen() {
+        use egui::{Key, Modifiers};
+
+        let mut app = new_app();
+        let id = run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [id]}));
+        let mut panel = Panel::new(app, show);
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            (app.session.transparency_info().blend, app.session.active().unwrap().history.undo.len())
+        };
+        let before = state(&panel);
+        assert_eq!(before.0, Some(vectorcraft_color::BlendMode::Normal));
+        panel.click_role("Blend Mode", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "a highlighted blend mode changes nothing");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(state(&panel), before, "Escape leaves the blend mode as it was");
+        panel.click_role("Blend Mode", Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        let (blend, undo) = state(&panel);
+        assert_ne!(blend, before.0, "Enter applies the blend mode");
+        assert_eq!(undo, before.1 + 1, "the choice is one undo step");
     }
 }

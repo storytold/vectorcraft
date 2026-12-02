@@ -118,6 +118,14 @@ fn the_appearance_swatches_and_labels_line_up() {
 }
 
 #[test]
+fn the_appearance_swatches_of_neighboring_rows_do_not_touch() {
+    let panel = Panel::new(app_with_rect(), appearance::show);
+    let (stroke, fill) = (panel.rect("Stroke swatch"), panel.rect("Fill swatch"));
+    let gap = (fill.top() - stroke.bottom()).max(stroke.top() - fill.bottom());
+    assert!(gap >= 1.0, "the stroke swatch at {stroke:?} and the fill swatch at {fill:?} touch or overlap (gap {gap})");
+}
+
+#[test]
 fn the_fill_swatch_lines_up_with_a_dashed_stroke_that_has_a_profile() {
     let mut panel = Panel::new(app_with_rect(), appearance::show);
     run(&mut panel.app(), "stroke.set", json!({"dash": [4, 2], "profile": "lens"}));

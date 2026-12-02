@@ -47,12 +47,18 @@
 //! run. An engine keeps no document and no run: its host functions reach the run through a link
 //! that holds the run's host only while the run goes on. An error, a limit or a stop puts the
 //! documents back and keeps the engine's globals; an internal error drops the engine.
+//!
+//! `Document.print` to a printer prepares its job in memory; the session holds the jobs of a run
+//! only after the run's changes are kept, for the frontend to send once the person approves them
+//! ([`printing`]).
 
+pub mod actions;
 pub mod console;
 pub mod dialogs;
 pub mod dollar;
 pub mod dom;
 pub mod include;
+pub mod printing;
 pub mod scriptui;
 
 pub use dialogs::{DialogAnswer, DialogKind, ScriptDialog};
@@ -65,7 +71,8 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_js::{
-    Data, DataLimits, HostError, HostFunction, HostItem, Interrupt, LimitKind, Limits, Options, Progress, Realm, RunError, RunErrorKind,
+    Data, DataLimits, HostError, HostFunction, HostItem, Interrupt, LimitKind, Limits, LoadError, LoadedModule, ModuleLimits, Options, Progress,
+    Realm, RunError, RunErrorKind,
 };
 
 use crate::{
@@ -161,6 +168,7 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "edit.undoGroup.",
         "file.recovery.",
         "stroke.widthProfile.",
+        "proof.",
     ];
     const IDS: &[&str] = &[
         "text.addFontFiles",
@@ -206,6 +214,10 @@ pub(crate) struct Request {
     pub locale: String,
     /// The answers to the dialogs of a run with nobody to ask, in order.
     pub answers: Vec<DialogAnswer>,
+    /// The script runs as an ECMAScript 2015 module, as a `.mjs` file does ([`include::module_script`]).
+    pub module: bool,
+    /// The actions `app.doScript` can play.
+    pub actions: Vec<actions::Playable>,
 }
 
 thread_local! {
@@ -781,6 +793,9 @@ struct Host {
     script_map: RefCell<include::SourceMap>,
     /// The same for each source `$.evalFile` gave, in order.
     eval_maps: RefCell<Vec<include::SourceMap>>,
+    /// The module key ([`include::Files::module`]) of each of [`Host::eval_maps`] that is a
+    /// module's, by its index there.
+    module_maps: RefCell<HashMap<usize, String>>,
     /// The file, line and column of each error `$.evalFile` raised for a file it could not run, in
     /// order: the error's mark ([`HostError::Marked`]) is its index.
     eval_failures: RefCell<Vec<(Arc<str>, u32, u32)>>,
@@ -806,6 +821,15 @@ struct Host {
     args: RefCell<(Data, u64)>,
     /// The run's state of the script object model (`app`).
     dom: dom::State,
+    /// The actions `app.doScript` can play.
+    actions: Vec<actions::Playable>,
+    /// The index of each open document's active artboard as the run starts, by document uid. The
+    /// view keeps that index while the run goes on, so the steps `app.doScript` plays act on it.
+    active_artboards: Vec<(u64, usize)>,
+    /// The artboards the Artboard tool had selected in the active document as the run starts (two or
+    /// more), with that document's uid. The run gives the tool fresh state, which drops them, so the
+    /// steps `app.doScript` plays read them here.
+    artboard_picks: Option<(u64, Vec<usize>)>,
     /// The documents open when the run began as the person last left them, each with its own file
     /// and the file it was read from ([`crate::DocState::as_person_left`],
     /// [`crate::cmd::links::LinkBase::of_files`]), until the run's first command takes the files
@@ -965,6 +989,22 @@ impl Host {
                 kept.as_ref().and_then(|k| k.get(tag)).map(|k| name(&k.map)).unwrap_or_default()
             }
         }
+    }
+
+    /// The folder of the module whose source has `tag`, when it is a module of a module run: the
+    /// script itself or a module it imported (not a file `$.evalFile` gave, or code from another
+    /// run).
+    fn module_dir_at(&self, tag: u32) -> Option<std::path::PathBuf> {
+        let script = self.script_tag.get();
+        if tag == vectorcraft_js::UNKNOWN_SOURCE || script == vectorcraft_js::UNKNOWN_SOURCE {
+            return None;
+        }
+        let n = tag.checked_sub(script)?;
+        if n == 0 {
+            return self.files.borrow().entry_module_dir();
+        }
+        let key = self.module_maps.borrow().get(&(n as usize - 1)).cloned()?;
+        self.files.borrow().module_dir(&key)
     }
 
     /// Adds a line to the run's console and, during a slice, to the session's.
@@ -1140,6 +1180,8 @@ struct Job {
     name: String,
     /// The file-access scope `script.run` came in, which every slice runs in.
     scope: crate::file_access::ScopeHandle,
+    /// The script has ended, and the run waits for the person's growth answer before it is kept.
+    finished: bool,
 }
 
 /// The `Data` for a JSON value, within `limits`. When it does not fit, the error is the place in
@@ -1283,6 +1325,7 @@ fn note_ids(s: &mut Session) {
 /// it, for a result that cannot cross to the script.
 fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value, u64, u64, Option<Savepoint>)> {
     raise_ids(s);
+    s.script_style_trail = StyleTrail::start(s);
     let mutating = waits_for_tool_edit(id);
     // Inside an object-model call's own savepoint ([`dom`]), that savepoint puts a failure back.
     let save = (mutating && !host.dom.saving()).then(|| Savepoint::take(s, id));
@@ -1330,6 +1373,7 @@ fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value
             Ok((v, objects, bytes, save))
         }
         Err(e) => {
+            s.script_style_trail = StyleTrail::default();
             if let Some(save) = save
                 && !save.restore(s)
             {
@@ -1366,6 +1410,19 @@ fn command(host: &Host, id: &str, params: &Value) -> std::result::Result<Data, H
 
 /// [`command`], with the command's result as it gave it as well as the script's copy of it.
 fn command_value(host: &Host, id: &str, params: &Value) -> std::result::Result<(Data, Value), HostError> {
+    command_crossing(host, id, params, true).map(|(data, value)| (data.unwrap_or(Data::Undefined), value))
+}
+
+/// [`command`] for a member that keeps the command's result itself: the result does not cross to
+/// the script, so it is not held to the limits of a crossing. → the result as the command gave it.
+fn command_kept(host: &Host, id: &str, params: &Value) -> std::result::Result<Value, HostError> {
+    command_crossing(host, id, params, false).map(|(_, value)| value)
+}
+
+/// [`command_value`], with the script's copy of the result made only when `cross` is true.
+fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::result::Result<(Option<Data>, Value), HostError> {
+    // Point changes that wait in the object model are written before any command runs.
+    dom::flush(host)?;
     let session = host.session.clone();
     let started = clock();
     let before = dom::before_command(host, id);
@@ -1389,10 +1446,13 @@ fn command_value(host: &Host, id: &str, params: &Value) -> std::result::Result<(
     };
     let mark = host.growth_mark();
     let crossed = host.charge_growth(objects, added).and_then(|()| {
+        if !cross {
+            return Ok(None);
+        }
         let data = to_data(&value, &result_limits(), 0, &mut (0, 0))
             .map_err(|place| HostError::Range(format!("vc.run: the result{place} is too large for a script")))?;
         host.charge_call(data_size(&data))?;
-        Ok(data)
+        Ok(Some(data))
     });
     // A command whose result does not reach the script is put back, like one that failed, and so is
     // the growth it was charged.
@@ -1408,12 +1468,81 @@ fn command_value(host: &Host, id: &str, params: &Value) -> std::result::Result<(
         }
     }
     dom::after_command(host, before);
+    // Style objects follow only a command that is kept.
+    if crossed.is_ok() {
+        dom::see_points(host);
+        dom::after_kept_command(host);
+    } else {
+        session.borrow_mut().script_style_trail = StyleTrail::default();
+    }
     crossed.map(|data| (data, value))
+}
+
+/// A document's uid, revert count, and character and paragraph style lists.
+pub(crate) type StyleLists =
+    (u64, u64, vectorcraft_doc::Shared<Vec<vectorcraft_doc::TextStyleDef>>, vectorcraft_doc::Shared<Vec<vectorcraft_doc::TextStyleDef>>);
+
+/// What the steps of a command a script runs did to the documents' style lists
+/// ([`note_style_lists`]): each open document's lists as the last step left them, the styles a step
+/// removed or renamed (a document's uid, whether it is a paragraph style, and the name), and the
+/// documents a step reverted.
+#[derive(Default)]
+pub(crate) struct StyleTrail {
+    lists: Vec<StyleLists>,
+    pub(crate) gone: std::collections::HashSet<(u64, bool, String)>,
+    pub(crate) reverted: Vec<u64>,
+}
+
+impl StyleTrail {
+    /// A trail that starts from the documents' style lists now.
+    fn start(s: &Session) -> Self {
+        let lists = s.docs.iter().map(|st| (st.uid, st.reverts, st.doc.char_styles.clone(), st.doc.para_styles.clone())).collect();
+        StyleTrail { lists, ..Default::default() }
+    }
+}
+
+/// After a step of a batch a script runs: notes the styles the step removed or renamed and the
+/// documents it reverted, so the style objects see a style the batch removed and made again under
+/// its name as another style ([`dom::after_kept_command`]). The trail keeps one copy of each open
+/// document's lists, however many steps change them.
+pub(crate) fn note_style_lists(s: &mut Session) {
+    let trail = &mut s.script_style_trail;
+    trail.lists.retain(|(uid, ..)| s.docs.iter().any(|d| d.uid == *uid));
+    for st in &s.docs {
+        let (c, p) = (&st.doc.char_styles, &st.doc.para_styles);
+        let Some(last) = trail.lists.iter_mut().find(|(uid, ..)| *uid == st.uid) else {
+            trail.lists.push((st.uid, st.reverts, c.clone(), p.clone()));
+            continue;
+        };
+        if last.1 != st.reverts {
+            if !trail.reverted.contains(&st.uid) {
+                trail.reverted.push(st.uid);
+            }
+        } else {
+            for (para, old, new) in [(false, &last.2, c), (true, &last.3, p)] {
+                if vectorcraft_doc::Shared::ptr_eq(old, new) {
+                    continue;
+                }
+                let names: std::collections::HashSet<&str> = new.iter().map(|d| d.name.as_str()).collect();
+                for d in old.iter().filter(|d| !names.contains(d.name.as_str())) {
+                    trail.gone.insert((st.uid, para, d.name.clone()));
+                }
+            }
+        }
+        *last = (st.uid, st.reverts, c.clone(), p.clone());
+    }
+}
+
+/// How many sets of style lists the steps of a batch keep ([`note_style_lists`]).
+#[cfg(test)]
+pub(crate) fn retained_style_lists(s: &Session) -> usize {
+    s.script_style_trail.lists.len()
 }
 
 /// A bounded snapshot of the active document, or `null` with none open. A snapshot past the limits
 /// of a crossing throws a `RangeError`.
 fn vc_document(host: &Host) -> std::result::Result<Data, HostError> {
+    dom::flush(host)?;
     let s = host.session.borrow();
     let Some(st) = s.active() else { return Ok(Data::Null) };
     let ids: Vec<u64> = st.selection.objects.iter().take(1_000).map(|i| i.0).collect();
@@ -1515,6 +1644,7 @@ fn dollar_object(link: &Link, info: dollar::RunInfo, localization: &Rc<vectorcra
                 }
             }),
             strict_writes: Rc::new(move || current(&strict).ok().and_then(|h| h.eval_strict.get())),
+            site: true,
         }
     };
     let mut items = vec![
@@ -1529,9 +1659,17 @@ fn dollar_object(link: &Link, info: dollar::RunInfo, localization: &Rc<vectorcra
 }
 
 /// `$.evalFile(path[, timeout])`: the source of the file `path` names, relative to the file being
-/// run, with its preprocessor lines read, which the interpreter then runs. `timeout`, in
-/// milliseconds, is taken and not waited on: the file is read at once.
-fn eval_file(host: &Host, args: Vec<Data>) -> std::result::Result<Data, HostError> {
+/// run (for a call in a module the script imported, that module's file), with its preprocessor
+/// lines read, which the interpreter then runs. `timeout`, in milliseconds, is taken and not
+/// waited on: the file is read at once. `args` starts with the call's place, as
+/// [`HostItem::Evaluator`] gives it with `site`.
+fn eval_file(host: &Host, mut args: Vec<Data>) -> std::result::Result<Data, HostError> {
+    let tag = match args.first() {
+        Some(Data::Number(n)) if args.len() >= 3 => *n as u32,
+        _ => vectorcraft_js::UNKNOWN_SOURCE,
+    };
+    args.drain(..3.min(args.len()));
+    let module_dir = host.module_dir_at(tag);
     let Some(Data::String(path)) = args.first().filter(|p| !matches!(p, Data::String(s) if s.is_empty())) else {
         return Err(HostError::Type(EVAL_NO_PATH.to_string()));
     };
@@ -1545,7 +1683,7 @@ fn eval_file(host: &Host, args: Vec<Data>) -> std::result::Result<Data, HostErro
         return Err(HostError::Type(EVAL_ARGUMENTS.to_string()));
     }
     host.charge_call(path.len() as u64 + 2)?;
-    let expanded = host.files.borrow_mut().eval_file(path).map_err(|f| {
+    let expanded = host.files.borrow_mut().eval_file(path, module_dir).map_err(|f| {
         let message = if f.line > 0 { format!("{}:{}:{}: {}", f.file, f.line, f.column, f.message) } else { f.message };
         let error = match f.kind {
             include::FailKind::Limit => HostError::Abort(message),
@@ -1653,6 +1791,22 @@ fn explained(e: &RunError) -> String {
     } else {
         message.to_string()
     }
+}
+
+/// The module `specifier` names for the module `referrer` of the run of `host`, read through the
+/// run's files. Its source map is kept with the maps of the sources the run evaluates, in the order
+/// the modules are read, which is the order of their sources' tags.
+fn load_module(host: &Host, referrer: &str, specifier: &str) -> std::result::Result<LoadedModule, LoadError> {
+    let (key, read) = host.files.borrow_mut().module(referrer, specifier)?;
+    let source = read.map(|(text, map)| {
+        let mut maps = host.eval_maps.borrow_mut();
+        host.module_maps.borrow_mut().insert(maps.len(), key.clone());
+        maps.push(map);
+        drop(maps);
+        host.disk.borrow_mut().saw_code(&text.encode_utf16().collect::<Vec<u16>>());
+        text
+    });
+    Ok(LoadedModule { key, source })
 }
 
 /// The error of a run that stopped in its preprocessor lines (`f`), as the realm gives its own.
@@ -1850,6 +2004,22 @@ impl Session {
         self.script_report.as_ref()
     }
 
+    /// Whether jobs a run prepared for a printer wait to be sent or dropped ([`printing`]).
+    pub fn script_prints_waiting(&self) -> bool {
+        !self.script_prints.is_empty()
+    }
+
+    /// The jobs that wait, as [`Self::take_script_prints`] would give them.
+    pub fn script_prints(&self) -> &[printing::PreparedPrint] {
+        &self.script_prints
+    }
+
+    /// The jobs the last run that printed to a printer prepared, which the session no longer holds:
+    /// the frontend sends them or drops them ([`printing`]).
+    pub fn take_script_prints(&mut self) -> Vec<printing::PreparedPrint> {
+        std::mem::take(&mut self.script_prints)
+    }
+
     /// The Script Console: the lines of this session's runs, oldest first.
     pub fn script_console(&self) -> &console::Console {
         &self.script_console
@@ -1975,7 +2145,7 @@ impl Session {
                 if h.waiting.replace(false) {
                     h.continues.set(h.continues.get() + 1);
                     h.allowance_objects.set(h.allowance_objects.get().saturating_add(growth_objects()));
-                    h.allowance_bytes.set(h.allowance_bytes.get().saturating_add(GROWTH_BYTES));
+                    h.allowance_bytes.set(h.allowance_bytes.get().saturating_add(growth_bytes()));
                 }
             });
         }
@@ -2063,13 +2233,28 @@ impl Session {
         if self.script_copy_first && self.docs.iter().any(DocState::is_dirty) && cmd::recovery::save_copies(self).is_err() {
             return Err(EngineError::Other(NO_RECOVERY_COPY.to_string()));
         }
+        // The Artboard tool's selection, which the fresh tool state below drops.
+        let picks = cmd::artboard_tool_picks(self);
+        let artboard_picks = self.active().filter(|_| !picks.is_empty()).map(|d| (d.uid, picks));
         self.reset_tool();
         let open: Vec<u64> = self.docs.iter().map(|d| d.uid).collect();
         self.script_high_water.retain(|uid, _| open.contains(uid));
         self.script_stop.clear();
         self.script_report = None;
         let mut files = include::Files::new(request.file.as_deref(), request.checked_real, include::Files::jsinclude_env());
-        let expanded = files.expand_script(&request.source);
+        if request.module {
+            files.read_es2015();
+        }
+        // A module (a `.mjs` file, or a script run with `module`) has no preprocessor lines;
+        // `module_key` names it among the modules it imports.
+        let (expanded, module_key) = if request.module {
+            match files.module_entry(&request.source) {
+                Ok((key, expanded)) => (Ok(expanded), Some(key)),
+                Err(f) => (Err(f), None),
+            }
+        } else {
+            (files.expand_script(&request.source), None)
+        };
         let name = match &expanded {
             Ok(include::Expanded { name: Some(name), .. }) if !request.name_given => name.clone(),
             _ => request.name,
@@ -2100,9 +2285,8 @@ impl Session {
         // from its first run, and they act for the run that calls them.
         let fresh = realm.is_none();
         // A `.js` script reads ECMAScript 2015; `eval`, `Function`, includes and `$.evalFile` read
-        // code the way the script does. Its realm has `Promise`: a kept realm gets it at the first
-        // `.js` run that names it, and keeps it as it keeps its globals.
-        let es2015 = include::es2015_script(request.file.as_deref());
+        // code the way the script does. Its realm has `Promise`; a kept realm retains it.
+        let es2015 = request.module || include::es2015_script(request.file.as_deref());
         let options = Options { max_source_units: include::MAX_TOTAL_BYTES.saturating_mul(2), es2015, e4x: true, ..Options::default() };
         let strict = options.strict;
         // A kept engine reads each run's code the way that run's script does.
@@ -2140,7 +2324,7 @@ impl Session {
             bytes_kept: Cell::new(0),
             bridge: Cell::new(0),
             allowance_objects: Cell::new(growth_objects()),
-            allowance_bytes: Cell::new(GROWTH_BYTES),
+            allowance_bytes: Cell::new(growth_bytes()),
             continues: Cell::new(0),
             waiting: Cell::new(false),
             log: RefCell::new(Vec::new()),
@@ -2171,6 +2355,7 @@ impl Session {
             files: RefCell::new(files),
             script_map: RefCell::default(),
             eval_maps: RefCell::default(),
+            module_maps: RefCell::default(),
             eval_failures: RefCell::default(),
             script_tag: Cell::new(vectorcraft_js::UNKNOWN_SOURCE),
             report_name: Arc::from(name.as_str()),
@@ -2182,6 +2367,9 @@ impl Session {
             dollar: dollar::RunState::new(&request.locale),
             args: RefCell::new((Data::Undefined, 0)),
             dom: dom::State::new(heap_bytes),
+            actions: request.actions,
+            active_artboards: self.docs.iter().map(|d| (d.uid, dom::active_artboard(d))).collect(),
+            artboard_picks,
             run_docs: RefCell::new(
                 self.docs
                     .iter()
@@ -2191,6 +2379,9 @@ impl Session {
             ),
             linked: std::cell::OnceCell::new(),
         });
+        // The printers the frontend listed are this run's alone, and a run may not print while
+        // jobs an earlier run prepared still wait for the person.
+        host.dom.start_printing(self.script_printers.take(), !self.script_prints.is_empty());
         *link.borrow_mut() = Some(host.clone());
         let args = match to_data(&Value::Object(request.args), &DataLimits::default(), 0, &mut (0, 0)) {
             Ok(args) => args,
@@ -2232,7 +2423,13 @@ impl Session {
                     .and_then(|()| if fresh { dom::install(&mut realm, &link) } else { Ok(()) })
                     .and_then(|()| if fresh { files::install(&mut realm, &link) } else { realm.reset_folder_current() })
                     .and_then(|()| {
-                        let r = realm.start(&expanded.source);
+                        let r = match &module_key {
+                            None => realm.start(&expanded.source),
+                            Some(key) => {
+                                let limits = ModuleLimits { modules: include::MAX_FILES + 1, depth: include::MAX_DEPTH };
+                                realm.start_module(key, &expanded.source, limits, &mut |referrer, specifier| load_module(&host, referrer, specifier))
+                            }
+                        };
                         // Source that does not compile defines no code, so its map is not kept.
                         if !matches!(&r, Err(e) if e.kind == RunErrorKind::Syntax) {
                             host.script_tag.set(realm.script_tag());
@@ -2255,7 +2452,7 @@ impl Session {
         }
         let scope = crate::file_access::ScopeHandle::capture();
         let (run, line_name) = (host.run, host.name.clone());
-        let job = Job { realm, host, link, engine, world: World::working(self), start_uids: open, name: name.clone(), scope };
+        let job = Job { realm, host, link, engine, world: World::working(self), start_uids: open, name: name.clone(), scope, finished: false };
         let id = NEXT_JOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         JOBS.with(|jobs| jobs.borrow_mut().insert(id, job));
         self.script_key = Some(JobKey { id, run, name: line_name });
@@ -2309,6 +2506,28 @@ impl Session {
             self.script_key = Some(key);
             return None;
         }
+        // A run whose script ended past its growth allowance is kept once the person lets it go on,
+        // and put back when they stop it.
+        if job.finished {
+            if self.script_stop.is_set() {
+                let kind = LimitKind::Interrupted;
+                let e =
+                    RunError { kind: RunErrorKind::Limit(kind), message: format!("limit reached: {kind:?}"), line: 0, column: 0, authored: false };
+                return Some(self.script_failed(job, &e));
+            }
+            // One more allowance may still leave the growth past it: the person is asked again
+            // while they may be, and past that the run ends unkept.
+            if let Err(HostError::Abort(message)) = job.host.charge_growth(0, 0) {
+                let e = RunError { kind: RunErrorKind::Limit(LimitKind::Host), message, line: 0, column: 0, authored: false };
+                return Some(self.script_failed(job, &e));
+            }
+            if job.host.waiting.get() {
+                JOBS.with(|jobs| jobs.borrow_mut().insert(key.id, job));
+                self.script_key = Some(key);
+                return None;
+            }
+            return Some(self.script_ended(job));
+        }
         // A stop while a dialog waits ends the run there; the interpreter cannot go on from the call.
         if job.realm.waits() {
             let kind = LimitKind::Interrupted;
@@ -2334,22 +2553,33 @@ impl Session {
                 self.script_key = Some(key);
                 None
             }
-            Ok(Ok(Progress::Done(_))) if job.host.dialogs.unused() > 0 => {
-                let n = job.host.dialogs.unused();
-                let kind = LimitKind::Host;
-                let message = if n == 1 {
-                    format!("`answers` has {n} answer the script did not use")
-                } else {
-                    format!("`answers` has {n} answers the script did not use")
-                };
-                Some(self.script_failed(job, &RunError { kind: RunErrorKind::Limit(kind), message, line: 0, column: 0, authored: false }))
+            // The point changes written as the script ended went past the growth allowance.
+            Ok(Ok(Progress::Done(_))) if job.host.waiting.get() => {
+                job.finished = true;
+                JOBS.with(|jobs| jobs.borrow_mut().insert(key.id, job));
+                self.script_key = Some(key);
+                None
             }
-            Ok(Ok(Progress::Done(_))) => {
-                let r = self.script_commit(job);
-                self.trim_histories();
-                Some(r)
-            }
+            Ok(Ok(Progress::Done(_))) => Some(self.script_ended(job)),
         }
+    }
+
+    /// Ends the run whose script has ended: it fails when answers it was given went unused, and is
+    /// kept otherwise.
+    fn script_ended(&mut self, job: Job) -> Result<Value> {
+        let n = job.host.dialogs.unused();
+        if n > 0 {
+            let kind = LimitKind::Host;
+            let message = if n == 1 {
+                format!("`answers` has {n} answer the script did not use")
+            } else {
+                format!("`answers` has {n} answers the script did not use")
+            };
+            return self.script_failed(job, &RunError { kind: RunErrorKind::Limit(kind), message, line: 0, column: 0, authored: false });
+        }
+        let r = self.script_commit(job);
+        self.trim_histories();
+        r
     }
 
     fn script_failed(&mut self, job: Job, e: &RunError) -> Result<Value> {
@@ -2449,13 +2679,27 @@ impl Session {
             "hostCalls": host.calls.get(),
         });
         host.more_written(&mut report);
+        // The jobs it prepared for a printer wait for the frontend now that its changes are kept.
+        let prints = host.dom.take_prints();
+        if !prints.is_empty() {
+            report["prints"] = json!(prints.len());
+            self.script_prints = prints;
+        }
         let rejections = rejections_report(host, &job.realm);
         if let (false, Some(o)) = (rejections.is_empty(), report.as_object_mut()) {
             o.insert("unhandledRejections".into(), Value::Array(rejections));
             o.insert("unhandledRejectionCount".into(), json!(job.realm.unhandled_rejection_count()));
         }
         close_run(self, host, &mut report, console::Ending::Finished);
+        let tool = host.dom.chosen_tool();
         self.end_job(job, false);
+        // The tool `app.selectTool` chose last becomes the current tool, as a choice on the
+        // toolbar makes it; the run's changes are kept when the tool cannot be chosen.
+        if let Some(id) = tool
+            && let Err(e) = self.select_tool(id, self.last_view)
+        {
+            report["toolError"] = json!(e.to_string());
+        }
         self.script_report = Some(report.clone());
         Ok(report)
     }
@@ -2671,6 +2915,7 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
     std::mem::swap(s, &mut *cell.borrow_mut());
     let scope = job.scope.clone();
     let realm = &mut job.realm;
+    let host = &job.host;
     let started = clock();
     let r = scope.run(|| {
         guard::catch_panic(|| {
@@ -2678,7 +2923,14 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
             if PANIC_IN_SLICE.with(Cell::get) {
                 panic!("a slice failed");
             }
-            realm.advance(SLICE_FUEL)
+            // Point changes that still wait in the object model are written when the script ends. Between
+            // slices the run's documents are put aside, so they can wait across slices.
+            realm.advance(SLICE_FUEL).and_then(|progress| {
+                if matches!(progress, Progress::Done(_)) {
+                    dom::flush(host).map_err(end_flush_error)?;
+                }
+                Ok(progress)
+            })
         })
     });
     if let Some(started) = started {
@@ -2686,10 +2938,23 @@ fn run_slice(s: &mut Session, job: &mut Job) -> std::result::Result<std::result:
     }
     std::mem::swap(s, &mut *cell.borrow_mut());
     s.script_in_run = false;
+    // A panic in a member that opened the fence for one command skips its own reset.
+    s.script_unfenced = None;
     job.world.swap(s);
     s.depth = depth;
     s.sync_front_profiles();
     r
+}
+
+/// The error that ends a run when the point changes waiting at the end of its script cannot be
+/// written.
+fn end_flush_error(e: HostError) -> RunError {
+    let message = match e {
+        HostError::Error(m) | HostError::Type(m) | HostError::Range(m) | HostError::Syntax(m) | HostError::Abort(m) => m,
+        HostError::Marked { error, .. } => return end_flush_error(*error),
+        HostError::Wait => "a host function waited for its result where the run cannot pause".into(),
+    };
+    RunError { kind: RunErrorKind::Limit(LimitKind::Host), message, line: 0, column: 0, authored: false }
 }
 
 /// Tests: removes the session's running job while the session keeps its hold on it. → whether a
@@ -2706,6 +2971,15 @@ fn growth_objects() -> u64 {
         return n;
     }
     GROWTH_OBJECTS
+}
+
+/// The bytes of new document data a run may keep before it is asked to continue or stop.
+fn growth_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(n) = TEST_GROWTH_BYTES.with(Cell::get) {
+        return n;
+    }
+    GROWTH_BYTES
 }
 
 /// The data a run may pass to and from commands.
@@ -2732,8 +3006,12 @@ thread_local! {
     pub(crate) static TEST_RESULT_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: makes the next slice panic.
     pub(crate) static PANIC_IN_SLICE: Cell<bool> = const { Cell::new(false) };
+    /// Tests: makes the next command a member runs past the script fence panic before it runs.
+    pub(crate) static PANIC_WHILE_UNFENCED: Cell<bool> = const { Cell::new(false) };
     /// Tests: the objects a run may add in place of [`GROWTH_OBJECTS`].
     pub(crate) static TEST_GROWTH: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tests: the bytes a run may keep in place of [`GROWTH_BYTES`].
+    pub(crate) static TEST_GROWTH_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: the data a run may pass to and from commands in place of [`MAX_BRIDGE_BYTES`].
     pub(crate) static TEST_BRIDGE_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: the heap of a named engine in place of [`ENGINE_HEAP_BYTES`].

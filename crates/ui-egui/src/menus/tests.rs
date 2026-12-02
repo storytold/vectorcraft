@@ -164,6 +164,65 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     assert_eq!(menu.toggled("Pixel Snapping Options…"), None);
 }
 
+/// An app with a new document whose installed fonts are cataloged, after the frames that build its first menus and the
+/// window's keymap. It runs in a process of its own ([`crate::testing::in_own_process`]): the menus' key holds the
+/// installed plug-ins' revision and the fonts' generation, which are the whole process's, so a plug-in that another test
+/// installs, or a font it adds, rebuilds this app's menus. `None` in the parent process.
+fn settled_app(test: &str) -> Option<(VectorcraftApp, egui::Context)> {
+    if !crate::testing::in_own_process(test) {
+        return None;
+    }
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends: wait for it.
+    vectorcraft_text::FontDb::global().family_list();
+    app.run("file.new", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    Some((app, ctx))
+}
+
+/// A key press builds the menus' states again once: the frames after it, with no press, keep them.
+#[test]
+fn a_key_press_rebuilds_the_menus_once() {
+    let Some((mut app, ctx)) = settled_app("menus::tests::a_key_press_rebuilds_the_menus_once") else { return };
+    let before = app.menus.rebuilds;
+    for _ in 0..3 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(app.menus.rebuilds, before, "idle frames keep the menus");
+    // F20 runs no command and changes nothing the menus show.
+    let press = |pressed| egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    app_frame(&mut app, &ctx, vec![press(true), press(false)]);
+    for _ in 0..4 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(app.menus.rebuilds, before + 1);
+}
+
+/// A font added to the fonts the whole process shares builds the menus again with no input, Type › Font then lists it,
+/// and the idle frames after that keep the menus.
+#[test]
+fn a_new_font_rebuilds_the_menus() {
+    const FAMILY: &str = "Menurebuild Sans";
+    let Some((mut app, ctx)) = settled_app("menus::tests::a_new_font_rebuilds_the_menus") else { return };
+    let lists =
+        |app: &VectorcraftApp| app.menus.bar.items().into_iter().any(|it| it.command.id == "text.setStyle" && it.command.params["font"] == FAMILY);
+    assert!(!lists(&app));
+    let font = vectorcraft_text::test_fonts::named_copy(false, (FAMILY, "Regular", "Version 1.000", "MenurebuildSans-Regular"));
+    let before = app.menus.rebuilds;
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font.expect("the test font builds")), 1);
+    app_frame(&mut app, &ctx, vec![]);
+    assert!(app.menus.rebuilds > before, "the new font rebuilds the menus");
+    assert!(lists(&app), "Type › Font lists {FAMILY}");
+    let after = app.menus.rebuilds;
+    for _ in 0..3 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(app.menus.rebuilds, after, "idle frames keep the menus");
+}
+
 #[test]
 fn help_f1_opens_discover_without_a_document() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
@@ -239,6 +298,21 @@ fn help_f1_opens_discover_without_a_document() {
     assert!(crate::panel_docking::showing(&app.ui, "discover"));
 }
 
+/// In Standard Screen Mode Tab hides the panels, the toolbars and the Control bar, and the next Tab
+/// shows them again.
+#[test]
+fn a_second_tab_shows_what_the_first_hid() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    assert_eq!(app.run("window.dock", json!({})).unwrap(), json!(false));
+    app_frame(&mut app, &ctx, vec![]);
+    assert!(crate::panel_docking::tab_hidden(&app));
+    assert_eq!(app.run("window.dock", json!({})).unwrap(), json!(true), "the second Tab shows what the first hid");
+    app_frame(&mut app, &ctx, vec![]);
+    assert!(!crate::panel_docking::tab_hidden(&app));
+}
+
 /// With the toolbars hidden by Tab, choosing a tool in Help, or a tool's link in a tutorial Help
 /// shows, marks nothing and the status bar says why.
 #[test]
@@ -250,18 +324,10 @@ fn discover_says_why_a_tool_cannot_be_marked() {
     }
     fn texts(ctx: &egui::Context, app: &mut VectorcraftApp, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
         let out = pass(ctx, app, events);
-        fn collect(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
-                _ => {}
-            }
-        }
-        let mut texts = vec![];
-        for c in &out.shapes {
-            collect(&c.shape, &mut texts);
-        }
-        texts
+        crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
+            .collect()
     }
     fn click(ctx: &egui::Context, app: &mut VectorcraftApp, label: &str) {
         texts(ctx, app, vec![]);
@@ -291,7 +357,7 @@ fn discover_says_why_a_tool_cannot_be_marked() {
     // Tab hides the toolbars in the shell's next pass.
     app.run("window.dock", json!({})).unwrap();
     app_frame(&mut app, &ctx, vec![]);
-    assert!(craft::ui::shell::chrome_state(&ctx, egui::ViewportId::ROOT).hidden);
+    assert!(crate::panel_docking::tab_hidden(&app));
     let reason = app.run("learn.locateTool", json!({"tool": "rectangle"})).unwrap()["reason"].as_str().unwrap().to_string();
 
     let found = app.run("help.discover.search", json!({"query": "rectangle"})).unwrap();
@@ -371,7 +437,7 @@ fn menu_entry_shown_paths_keep_script_folder_names() {
     let items = vec![sub("Scripts", vec![sub("File", folder), cp("Other Script…", "ui.runScript", Value::Null)])];
     let mut out = vec![];
     crate::i18n::set_current(de);
-    flatten(&app, vec!["File".into()], vec![crate::i18n::t("File").into()], &items, &mut out);
+    flatten(&app, &super::command_shortcuts(&app), vec!["File".into()], vec![crate::i18n::t("File").into()], &items, &mut out);
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let script = out.iter().find(|e| e.command.as_deref() == Some(crate::scripts_menu::COMMAND)).unwrap();
     assert_eq!(script.path, ["File", "Scripts", "File"]);
@@ -1015,6 +1081,42 @@ fn app_with_a_rectangle() -> VectorcraftApp {
     app.run("file.new", json!({})).unwrap();
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     app
+}
+
+/// The in-window Edit menu draws Undo and Redo with the step's name, as the History panel lists it.
+#[test]
+fn the_edit_menu_draws_undo_and_redo_with_the_step_name() {
+    use crate::tests::panel_harness::Panel;
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut menu = Panel::new(app_with_a_rectangle(), draw);
+    menu.click("Edit");
+    assert!(menu.shows("Undo Rectangle"), "the Undo row names the step");
+    assert!(!menu.shows("Undo"), "no bare Undo row");
+    menu.click("Edit");
+    menu.app().run("edit.undo", json!({})).unwrap();
+    menu.click("Edit");
+    assert!(menu.shows("Redo Rectangle"), "the Redo row names the step");
+}
+
+/// The canvas context menu's Undo and Redo rows name the step, as the Edit menu's do.
+#[test]
+fn the_context_menu_names_the_undo_and_redo_step() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app_with_a_rectangle();
+    let labels = |app: &VectorcraftApp| {
+        let mut nodes = context_items(app);
+        crate::menus::shown_labels(app, &mut nodes);
+        command_rows(&nodes).into_iter().map(|(label, id, _)| (id.to_string(), label.to_string())).collect::<Vec<_>>()
+    };
+    let shown = labels(&app);
+    assert!(shown.contains(&("edit.undo".to_string(), "Undo Rectangle".to_string())), "{shown:?}");
+    app.run("edit.undo", json!({})).unwrap();
+    let shown = labels(&app);
+    assert!(shown.contains(&("edit.redo".to_string(), "Redo Rectangle".to_string())), "{shown:?}");
 }
 
 /// Edit › Undo and Edit › Redo name a step named after a style as the History panel lists it:

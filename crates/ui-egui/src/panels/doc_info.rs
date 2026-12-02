@@ -35,18 +35,15 @@ pub struct DocInfoView {
 /// the second or third click of a double or triple click.
 pub(crate) fn row(ui: &mut Ui, label: &str, value: &str) -> bool {
     let mut clicked = false;
-    // A row whose label and value fit on one line keeps the value at its end. A wrapping row places its children as
-    // `Start` does, so the row wraps only when the two do not fit, as in a narrow panel or a longer translation.
-    let width = |text: &str| {
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        ui.painter().layout_no_wrap(text.to_string(), font, egui::Color32::WHITE).size().x
-    };
-    let fits = width(label) + width(value) + 2.0 * ui.spacing().item_spacing.x <= ui.available_width();
-    Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(!fits).show(ui, |ui, _| {
+    // A row whose label and value fit on one line keeps the value at its end; otherwise the value wraps under the
+    // label, as in a narrow panel or a longer translation.
+    Row::new().fill_width().align(RowAlign::SpaceBetween).wrap(true).show(ui, |ui, _| {
         Text::new(label.to_string()).shade(Shade::Muted).show(ui);
         // The value can be selected and copied, and a click copies all of it (#8432). A drag selects
-        // and a Shift-click extends the selection, so neither copies.
-        clicked = copy_value(ui, label, value, false);
+        // and a Shift-click extends the selection, so neither copies. A value wider than the panel
+        // wraps inside it.
+        let shown = SelectableText::new(label.to_string(), value).multiline().show(ui);
+        clicked = copy_shown(ui, &shown, value);
     });
     clicked
 }
@@ -62,6 +59,12 @@ pub(crate) fn copy_value(ui: &mut Ui, label: &str, value: &str, mono: bool) -> b
 /// The same guarded full-value copy for an already shown readout. An elided path remains
 /// static text: selection indices must describe the text actually shown by the framework.
 pub(crate) fn copy_shown(ui: &mut Ui, shown: &egui::Response, value: &str) -> bool {
+    // A container's measuring run shows the readout in an invisible sizing pass before the frame's real run, with the
+    // same id and the same input. It neither copies nor reads or clears the remembered press: clearing it there would
+    // leave the real run's release without its press.
+    if ui.is_sizing_pass() {
+        return false;
+    }
     // The click's own position and keys: a move or a key change after the release in the same
     // frame leaves the pointer and the held keys elsewhere. A frame with more than one release
     // copies nothing, since the click flags below do not say which release they describe.
@@ -947,7 +950,7 @@ mod tests {
             app.canvas.doc_info.clone().unwrap().1
         };
         let all = shown(&mut app, "");
-        assert!(all["pathArea"].as_f64().is_some_and(|a| a > 0.0), "{}", all["pathArea"]);
+        assert!(all["pathArea"].as_f64().is_some_and(|a| (a - 200.0).abs() < 1e-6), "{}", all["pathArea"]);
         assert!(Arc::ptr_eq(&all, &shown(&mut app, "objects")), "Objects reuses All Categories' result");
         for category in ["document", "fonts"] {
             let other = shown(&mut app, category);

@@ -305,6 +305,8 @@ impl Interp {
             completion,
             boundary,
             generator: Some(generator),
+            chained: false,
+            pending_module: false,
         });
         Ok(())
     }

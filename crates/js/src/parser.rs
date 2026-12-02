@@ -7,6 +7,7 @@
 //! stack, and prefix operators, assignment chains, `else if` chains and labels with loops, so long
 //! runs of them do not nest at all.
 
+mod module;
 mod pattern;
 mod xml;
 
@@ -68,14 +69,23 @@ struct Scope {
 
 /// What `super` and `new.target` may do where the parser is (ECMA-262 2015 sections 12.3.5.1,
 /// 12.3.8.1, 14.1.2, 14.5.1 and 15.1.1): set for each function body and kept by arrow functions.
-#[derive(Clone, Copy, Debug, Default)]
-struct SuperRules {
+/// Eval code run by a direct `eval` has the rules of the code that calls it (section 18.2.1.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SuperRules {
     /// `super.property` and `super[index]`: in a class's methods, accessors and constructor.
-    property: bool,
+    pub(crate) property: bool,
     /// `super(arguments)`: in a derived class's constructor.
-    call: bool,
+    pub(crate) call: bool,
     /// `new.target`: in any function other than an arrow function at the top of a script.
-    new_target: bool,
+    pub(crate) new_target: bool,
+}
+
+impl SuperRules {
+    /// The rules in the body of a function that is not an arrow function: `home` for one with a
+    /// home object, `derived` for a derived class's constructor.
+    pub(crate) fn function(home: bool, derived: bool) -> Self {
+        Self { property: home, call: derived, new_target: true }
+    }
 }
 
 /// The parameters of a function as they are read: names or patterns, each one's default value,
@@ -125,6 +135,9 @@ pub(crate) struct Parser<'s> {
     scopes: Vec<Scope>,
     /// What `super` and `new.target` may do in the function being read.
     supers: SuperRules,
+    /// Read a module ([`Parser::parse_module`]): its top-level function declarations are lexical
+    /// declarations (ECMA-262 2015 section 15.2.1.11).
+    module: bool,
     /// Where each shorthand property with an initializer (`{a = 1}`) not yet read as part of a
     /// destructuring pattern starts; one left when its expression ends is a `SyntaxError`.
     cover_inits: Vec<u32>,
@@ -166,6 +179,7 @@ impl<'s> Parser<'s> {
             es2015: options.es2015,
             scopes: if options.es2015 { vec![Scope { function: true, ..Scope::default() }] } else { Vec::new() },
             supers: SuperRules::default(),
+            module: false,
             cover_inits: Vec::new(),
             cover_ok: false,
             rest_commas: HashSet::new(),
@@ -176,6 +190,15 @@ impl<'s> Parser<'s> {
         Ok(parser)
     }
 
+    /// Reads the top of the source with `rules`: eval code run by a direct `eval` inside a
+    /// function. Without [`crate::Options::es2015`] the rules stay the default.
+    pub(crate) fn with_supers(mut self, rules: SuperRules) -> Self {
+        if self.es2015 {
+            self.supers = rules;
+        }
+        self
+    }
+
     pub(crate) fn parse_program(mut self) -> Result<(Program, Vec<Token>)> {
         let body = self.parse_body(false)?;
         if self.tok.kind != TokenKind::Eof {
@@ -184,7 +207,15 @@ impl<'s> Parser<'s> {
         if let Some(tokens) = &mut self.tokens {
             tokens.push(self.tok.clone());
         }
-        let program = Program { ast: self.ast, body, strict: self.ctx.strict, directives: self.directives, lines: self.lines, es2015: self.es2015 };
+        let program = Program {
+            ast: self.ast,
+            body,
+            strict: self.ctx.strict,
+            directives: self.directives,
+            lines: self.lines,
+            es2015: self.es2015,
+            supers: self.supers,
+        };
         Ok((program, self.tokens.unwrap_or_default()))
     }
 
@@ -306,6 +337,9 @@ impl<'s> Parser<'s> {
     /// Checks a name used as an identifier: not a reserved word written with escapes, and not a
     /// strict-mode reserved word in strict code.
     fn check_identifier(&self, token: &Token, name: &str) -> Result<()> {
+        if self.module && name == "await" {
+            return Err(self.error_at_token(token, "'await' is a reserved word in modules"));
+        }
         if token.escaped && Keyword::from_word(name).is_some() {
             return Err(self.error_at_token(token, format!("keyword '{name}' must not contain escaped characters")));
         }
@@ -405,6 +439,9 @@ impl<'s> Parser<'s> {
     /// body or the script, lexical in a block.
     fn declare_function(&mut self, id: crate::ast::FunctionId) -> Result<()> {
         let Some((name, generator)) = self.ast.function(id).and_then(|f| Some((f.name.clone()?, f.generator))) else { return Ok(()) };
+        if self.module && self.scopes.len() == 1 {
+            return self.declare_lexical(&name, true);
+        }
         match self.scopes.last_mut() {
             Some(scope) if scope.function => {
                 if scope.lexical.contains_key(&name.name) {
@@ -1143,7 +1180,7 @@ impl<'s> Parser<'s> {
         generator: bool,
     ) -> Result<crate::ast::FunctionId> {
         self.enter()?;
-        let rules = SuperRules { property: home, call: kind == FunctionKind::DerivedConstructor, new_target: true };
+        let rules = SuperRules::function(home, kind == FunctionKind::DerivedConstructor);
         let outer = std::mem::replace(&mut self.supers, rules);
         // The parameters are read with the function's own `yield` rule, not the enclosing code's.
         let outer_generator = std::mem::replace(&mut self.ctx.generator, generator);
