@@ -151,6 +151,8 @@ impl Session {
             screens_hand_off: None,
             recovery: Default::default(),
             in_tool_actions: false,
+            plugin_events: Default::default(),
+            plugin_event_frames: false,
             settled_warnings: None,
             held_interaction: None,
             previewing: false,
@@ -423,6 +425,7 @@ impl Session {
         {
             self.begin_named_undo_group(label);
         }
+        self.plugin_events_see_new_documents();
         i
     }
 
