@@ -14,6 +14,7 @@
 //! run past [`crate::Limits`].
 
 mod array;
+mod async_function;
 pub(crate) mod binary;
 pub(crate) mod collections;
 pub(crate) mod extensions;
@@ -250,6 +251,7 @@ fn try_install(interp: &mut Interp) -> JsResult<()> {
     method(interp, object_proto, "propertyIsEnumerable", property_is_enumerable, 1)?;
 
     let function = native(interp, "Function", function_ctor, 1, NativeKind::Plain, true)?;
+    interp.intrinsics.function_ctor = function;
     constructor(interp, "Function", function, function_proto)?;
     let call = native(interp, "call", unreachable_native, 1, NativeKind::Call, false)?;
     data(interp, function_proto, "call", Value::Object(call), HIDDEN)?;
@@ -670,13 +672,21 @@ fn property_is_enumerable(interp: &mut Interp, this: Value, args: &[Value], _: b
 /// `Function(p1, …, body)` and `new Function(…)` (section 15.3.2.1): the source is read as
 /// `(function anonymous(p1,…\n) {\nbody\n})` and must be exactly that one function.
 fn function_ctor(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
-    create_dynamic_function(interp, args, false)
+    create_dynamic_function(interp, args, false, false)
 }
 
-/// CreateDynamicFunction (ECMA-262 11th edition, section 19.2.1.1.1) for `Function` and, with
-/// `generator`, for `GeneratorFunction`, whose source is read as `(function* anonymous(…`.
-pub(crate) fn create_dynamic_function(interp: &mut Interp, args: &[Value], generator: bool) -> JsResult<Value> {
-    let head: &str = if generator { "(function* anonymous(" } else { "(function anonymous(" };
+/// CreateDynamicFunction (ECMA-262 11th edition, section 19.2.1.1.1) for `Function`, with
+/// `generator` for `GeneratorFunction`, whose source is read as `(function* anonymous(…`, and with
+/// `is_async` for `AsyncFunction` (ECMA-262 2017 section 25.5.1.1), whose source is read as
+/// `(async function anonymous(…`. An async function's source is read with
+/// [`crate::Options::es2017`] whatever the realm reads scripts with, since only an async function
+/// leads a script to `AsyncFunction`.
+pub(crate) fn create_dynamic_function(interp: &mut Interp, args: &[Value], generator: bool, is_async: bool) -> JsResult<Value> {
+    let head: &str = match (generator, is_async) {
+        (true, _) => "(function* anonymous(",
+        (false, true) => "(async function anonymous(",
+        (false, false) => "(function anonymous(",
+    };
     const MID: &str = "\n) {\n";
     const TAIL: &str = "\n})";
     let mut parts = Vec::with_capacity(args.len());
@@ -706,14 +716,15 @@ pub(crate) fn create_dynamic_function(interp: &mut Interp, args: &[Value], gener
     interp.observe_code(&units);
     interp.source_units = interp.source_units.saturating_add(units.len());
     let remaining = interp.options.max_source_units.saturating_sub(interp.source_units.saturating_sub(units.len()));
-    let options = crate::Options { strict: false, max_source_units: remaining, ..interp.options.clone() };
+    let es2017 = interp.options.es2017 || is_async;
+    let options = crate::Options { strict: false, max_source_units: remaining, es2017, ..interp.options.clone() };
     let program = match crate::parse_utf16(&units, &options) {
         Ok(p) => p,
         Err(e) => return Err(interp.throw(ErrorType::Syntax, &e.message)),
     };
     let source = Rc::new(Source { lines: program.lines.clone(), text: units.into(), tag: interp.source_tag, strict_writes: interp.writes_mode() });
     let code = match compile_constructed_function(&program, &source) {
-        Ok(Some(code)) if code.generator == generator => code,
+        Ok(Some(code)) if code.generator == generator && code.is_async == is_async => code,
         Ok(_) => return Err(interp.throw(ErrorType::Syntax, "the parameters or body do not form one function")),
         Err(CompileFail::Syntax(e)) => return Err(interp.throw(ErrorType::Syntax, &e.message)),
         Err(CompileFail::Internal(m)) => return Err(Abrupt::Internal(m)),

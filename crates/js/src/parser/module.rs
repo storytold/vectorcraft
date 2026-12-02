@@ -317,7 +317,7 @@ impl Parser<'_> {
             (Name { name: DEFAULT_BINDING.into(), span: start }, keyword)
         };
         let local = name.0.name.clone();
-        let fid = self.parse_function_rest(FunctionKind::Declaration, Some(name), start, generator)?;
+        let fid = self.parse_function_rest(FunctionKind::Declaration, Some(name), start, generator, false)?;
         let stmt = self.ast.push_stmt(Stmt::FunctionDecl(fid), self.span_from(start));
         Ok((stmt, fid, local))
     }

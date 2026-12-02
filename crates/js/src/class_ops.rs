@@ -155,7 +155,7 @@ impl Interp {
                 return p.constructor;
             }
             match self.func_of(&v) {
-                Some(Func::Closure { code, .. }) => return !(code.arrow || code.method || code.generator),
+                Some(Func::Closure { code, .. }) => return !(code.arrow || code.method || code.generator || code.is_async),
                 Some(Func::Native { constructor, .. }) => return constructor,
                 Some(Func::Data { read: crate::host::ArgRead::Hosted, .. }) => return v.as_object().is_some_and(|o| self.is_host_constructor(o)),
                 Some(Func::Bound { target, .. }) => v = Value::Object(target),
@@ -320,6 +320,7 @@ impl Interp {
         match self.func_of(&f) {
             Some(Func::Closure { code, .. }) if code.arrow => Err(self.type_error("an arrow function is not a constructor")),
             Some(Func::Closure { code, .. }) if code.generator => Err(self.type_error("a generator function is not a constructor")),
+            Some(Func::Closure { code, .. }) if code.is_async => Err(self.type_error("an async function is not a constructor")),
             Some(Func::Closure { code, .. }) if code.method => Err(self.type_error("a method is not a constructor")),
             Some(Func::Closure { code, env }) if code.derived => {
                 self.stack.truncate(start);
