@@ -2846,8 +2846,8 @@ VectorCraft's own. Spread,
 closed when its `next()` throws or gives a result that is not an object, when reading the result's `done` or `value`
 throws, or when the result says it is done. Destructuring `undefined` or `null` throws a `TypeError`. Object rest properties
 (`{ a, ...rest }`, ECMAScript 2018) are syntax errors. In an engine that `#targetengine` keeps and a `.jsx` script
-started, which has no `Symbol`, spread, `for`-`of` and array patterns read arrays, `arguments` objects and strings
-(by code point), by index, and throw a `TypeError` for any other value; that rule is VectorCraft's own. Object
+started, which has no `Symbol`, spread, `for`-`of` and array patterns read arrays, proxies of arrays (through their
+traps, reading the length again before each element), `arguments` objects and strings (by code point), by index, and throw a `TypeError` for any other value; that rule is VectorCraft's own. Object
 literals there also take methods (`{m() {}}`, `{[key]() {}}`), and `__proto__: value` sets the new object's
 prototype (https://262.ecma-international.org/6.0/, sections 14.3 and B.3.1). Functions get a `name` property
 (section 9.2.11): a declaration's or expression's own name, or else the name of the binding, parameter, default
@@ -2863,7 +2863,84 @@ generator object whose `next`, `return` and `throw` run its body to the next `yi
 `finally` blocks, and resuming a generator while its body runs throws a `TypeError`. Each resumption takes fuel and
 counts against the call depth. A generator function called in an engine that `#targetengine` kept from a `.jsx` run
 throws a `TypeError`, since that engine was made without the ECMAScript 2015 built-ins. `eval`, `Function`, `#include` files and `$.evalFile` read code the way the script does, and
-an engine that `#targetengine` keeps reads each run the way that run's script does. A
+an engine that `#targetengine` keeps reads each run the way that run's script does. A `.js` script, a `.mjs` file,
+and a run with `module: true` also have the
+globals `Proxy`, with `Proxy.revocable`, and `Reflect` (https://262.ecma-international.org/11.0/, sections 9.5, 26.1
+and 26.2), with string and Symbol property keys. A trap is a script call: it takes fuel and counts against the limit on nested calls.
+The copy of the property name it is given, key lists retained by enumeration callers, and the names retained during
+a `for-in` prototype walk count against the heap limit. Each name an `ownKeys` trap returns takes fuel for its
+UTF-16 code units. The `ownKeys` invariant check takes one unit of fuel for each of the target's own keys. When the
+target is non-extensible or has a non-configurable property, the check also looks names up in the trap's result, and
+each name it looks up takes fuel for its UTF-16 code units. A trap result that breaks one of the proxy invariants,
+or an operation that uses a revoked proxy's internal methods (reading, writing or deleting a property, `in`, `Object.keys`,
+a call or `new`), throws a `TypeError`. `typeof` on a revoked proxy does not throw: it gives `"function"` or
+`"object"` as it did before the proxy was revoked. A
+proxy in a command's params throws a `TypeError` without running its traps. An engine that `#targetengine` keeps gets
+`Proxy` and `Reflect` at its first ECMAScript 2015 run and keeps them for later `.jsx` runs.
+A `.jsx` script or a `source` string run as a script has neither global in a fresh engine.
+Existing globals with either name are preserved. If a missing global cannot be added because the global object
+is nonextensible, sealed or frozen, the run fails with an installation error before the script executes.
+An empty-handler proxy forwards construction of built-ins, including bound built-ins such as `Map.bind(null)`
+and bound typed-array constructors, and reads the proxy's `prototype` for the constructed object.
+`Reflect.construct` also accepts a distinct constructor
+as `newTarget` for `Map`, `Set`, `WeakMap`, `WeakSet` and typed arrays and uses its `prototype` for the new object.
+`Map`, `Set`, `WeakMap` and `WeakSet` initialize iterable arguments through the requested prototype's
+`set` or `add` method. A missing or noncallable adder throws `TypeError` before the iterable is read;
+an omitted or nullish iterable does not require an adder. An adder that throws closes the iterator.
+An empty-handler proxy also forwards construction of host classes. A distinct host subclass remains unsupported
+and throws `TypeError`. For a host constructor, an explicit distinct `newTarget`, including a proxy wrapping that constructor,
+throws `TypeError` before the host constructor runs. In a realm with `Symbol.toStringTag`, `Reflect` has the tag `Reflect`;
+its symbol property is nonwritable, nonenumerable and configurable.
+`ArrayBuffer` and typed arrays constructed from primitive lengths convert the length before reading
+`newTarget.prototype`. `DataView` validates its buffer, byte offset and byte length before reading that prototype.
+A failure during conversion or validation throws before the prototype getter runs. `Reflect.construct(Promise, args, newTarget)`
+rejects a missing or noncallable executor with `TypeError` before reading `newTarget.prototype`.
+For a callable executor, it reads that prototype before calling the executor; a throwing prototype getter prevents the call.
+`Function` and `GeneratorFunction` convert and parse their source arguments before reading `newTarget.prototype`.
+A conversion or syntax error throws before that prototype getter runs.
+`Reflect.has` and an empty-handler proxy's
+membership checks use host collection indexers, including numeric indices and named items.
+`JSON.stringify` uses `ToLength` for proxy array lengths and proxy replacer-array lengths, so negative lengths
+become zero and fractional lengths are truncated. It checks run limits before allocating array traversal keys
+or iterating either list. Array traversal keys count against the heap limit until their writing frame is dropped.
+Its `toJSON` lookup skips host collection indexers through empty-handler proxies
+and calls an explicit `get` trap when present.
+`concat` and `JSON.parse` reviver traversal also use `ToLength` for proxy arrays. They check lengths before
+walking indices or allocating traversal keys. `concat` throws `TypeError` if the combined length exceeds
+the maximum safe integer. Reviver traversal keys count against the heap limit until their traversal frame is dropped.
+In E4X mode, a bare call resolves each scope once. An object binding still checks property membership again
+when reading its value; a binding removed between those checks does not select an outer function.
+The legacy `Object.prototype.reflect` getter throws `TypeError` for a proxy receiver without enumerating
+its properties or calling descriptor traps. Symbol property reads, writes, deletion, descriptor operations
+and symbol enumeration on a revoked proxy also throw `TypeError`.
+A Symbol key on a proxy goes through the same traps as a string key (`get`, `set`, `has`, `deleteProperty`,
+`defineProperty` and `getOwnPropertyDescriptor`), which receive the Symbol itself; without a trap the operation
+reaches the target. `Reflect`'s functions take Symbol keys too.
+For an ordinary object, `Reflect.ownKeys` returns the string keys, then the Symbols in insertion order. Ordinary
+targets list array-index keys in ascending order, then other strings in insertion order; an array's `length` precedes
+its other non-index strings. A proxy's `ownKeys` trap determines its key order, with strings and Symbols mixed as the
+trap gives them. The trap may return strings and Symbols; any other value, or
+the same key twice (two Symbols are the same key only when they are the same Symbol), throws `TypeError`, and the
+result is checked against the target's non-configurable keys of both kinds. A `for-in` prototype walk keeps the current proxy reachable
+through key collection and its `getPrototypeOf` call, even if `ownKeys` removes it from the receiver's prototype chain.
+A `for-in` loop checks each proxy candidate's descriptor
+when iteration reaches that name, and asks only the proxies whose `ownKeys` trap returned the name, wherever they sit
+on the chain then; a typed array without the element a name gives does not hide that name on its prototypes. An `ownKeys` result is read and its elements are validated before duplicate
+names are rejected; a later getter's exception takes precedence over the duplicate-name error.
+Deleting a binding in a `with` scope calls the proxy's `deleteProperty`
+trap without first calling its `getOwnPropertyDescriptor` trap. Target descriptor values and accessors stay
+reachable during proxy callbacks, including callbacks that revoke a nested target proxy.
+`Reflect.set` and ordinary assignment ignore invalid numeric indices found on a typed-array prototype
+without creating a property on the receiver; when that typed array is the receiver, the value is converted to a
+number first. `Object.freeze`, `Object.seal`, `Object.isFrozen` and `Object.isSealed` include a proxy's Symbol
+keys. `new Proxy` and `Proxy.revocable` throw `TypeError` when the target or the handler is a revoked proxy.
+`Reflect.set` and a write a proxy forwards return false when the lookup reaches a module namespace
+object before it finds the property. `Reflect.getOwnPropertyDescriptor`
+and forwarded proxy descriptors throw `ReferenceError` for an uninitialized namespace export. Proxy invariant
+checks that read a target descriptor also throw `ReferenceError` for an uninitialized namespace export.
+The function returned as `Proxy.revocable(...).revoke` has an own empty-string `name` and a `length` of zero;
+both properties are nonwritable, nonenumerable and configurable. Its first call clears the revoker's reference
+to the proxy. Later calls return `undefined` without revoking another object. A
 `.jsx` file and a `source` string read ES5.1 only, and the ECMAScript 2015 forms are syntax errors there; there
 `yield` is a name like any other. A `.js` file
 `.jsx` file and a `source` string read ES5.1 when run as scripts. With `module: true`, they run as modules and
@@ -3558,7 +3635,9 @@ through `$`:
   `$.writeln(...values)` does the same and ends the line. Each call counts as a host call.
 - `$.evalFile(path, timeout?)` runs the file `path` names, relative to the file being run, in the same global
   environment, so its functions and variables stay defined, and returns its last value (`undefined` for an empty
-  file). Its preprocessor lines are read as the script's are. `timeout` is a number of milliseconds from 0; the file
+  file). Its preprocessor lines are read as the script's are. An absolute path in a `File`'s URI notation, as
+  `File.parent` gives it, is read too: when the path as written names no file it may read, `%20` and the other
+  escapes are decoded, and on Windows `/c/…` names the drive `C:`. `timeout` is a number of milliseconds from 0; the file
   is read at once and `timeout` is not waited on. The run's fuel and limits apply to the file. An empty path, a
   missing file and a refused path throw errors the script can catch.
 - `$.fileName` is the file of the code that reads it: the script, a file it included with `#include`, or a file
@@ -13656,14 +13735,17 @@ glyphs may become separate objects that paint the overlap twice. When the split 
 shortest runs is checked, then the other complete splits in order, up to 32 splits per shape for exact matches and 32
 for near matches; when none passes, the shape stays an outline. Glyphs fused into one contour are not split, and a compound path of more than 256 groups, 512 contours
 or 65,536 path elements is matched whole only. One command groups at most 16,384 contours, in selection order; the shapes after them are
-matched whole only. Near matching compares a shape with at most the 256 glyphs closest to it in proportion, in at
+matched whole only. Near matching compares a shape with the glyphs of at most the 256 outlines closest to it in
+proportion; glyphs drawn alike (copies of one font under other names, or one outline under several characters) are one
+outline and are fitted once. It takes at
 most 50 million point comparisons per shape and 2 billion per command, ranking a glyph by proportion counting as one
-comparison per contour and one more; past them, the glyphs not yet ranked or compared are left out. Those 256 can
-all be glyphs of other fonts drawn alike (a period or a dot): a shape matched whole, whose matches are all near
-matches in other fonts than that of the line before it, is also compared with the 256 glyphs of that line's font
-closest to it in proportion when it does not join the line, and joins the line when one of them fits. A shape with an
-exact match, a shape split into several glyphs, a shape that matches no glyph at all and a shape after an unmatched
-shape are not compared again. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
+comparison per contour and one more, and comparing its outline with one of at most 4 others that hash alike counting
+as one per element of its outline; past them, the glyphs not yet ranked or compared are left out. Those 256 outlines
+can all be glyphs of other fonts drawn alike (a period or a dot): a shape matched whole, whose matches are all near
+matches in other fonts than that of the line before it, is also compared with the glyphs of the 256 outlines of that
+line's font closest to it in proportion when it does not join the line, and joins the line when one of them fits. A
+shape with an exact match, a shape split into several glyphs, a shape that matches no glyph at all and a shape after an
+unmatched shape are not compared again. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
 selection order, then the runs of groups of the compound paths. Glyphs close only to the shapes and runs past that
 limit are not looked up. At most 262,144 glyphs are drawn to check whether they could near match, and at most 32,768
 are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
@@ -17904,7 +17986,7 @@ with strokes and vector effects included and raster effects left out (see its ro
 | `addon.arrange.groupRows` | `direction`: `row` (vertical extents), `column` (horizontal extents) (`row` when omitted; `null` is invalid). Parameters must be an object. | Groups the selected objects (at most 20000) into one group for each row (column): an object joins a row when its visual bounds overlap the row's extent from top to bottom (left to right). Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is. Each new group goes where its frontmost member was in the stacking order, and the groups (top to bottom, or left to right) and the objects left alone stay selected; with no row of two objects or more it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
 | `addon.arrange.randomizeOpacity` | `min`, `max` % 0…100 (30, 100; `min` not more than `max`); `seed` whole number (0); `ids` (the selection) | Gives each selected object its own opacity (the object opacity the Transparency panel sets), picked at random and evenly from `min` to `max`; the same seed, objects and range give the same opacities. Groups take one opacity of their own; the objects inside keep theirs. A run that changes no opacity, such as `min` and `max` both at the opacity every object has, records no undo step. → `{count}` |
 | `addon.arrange.sort` | `by`, `apply`: `width`, `height`, `area` (width × height), `x` (left edge), `y` (top edge), `opacity` (%), `stacking` (stacking order from the back) (`area`, `stacking`); `order`: `ascending` (small to large), `descending` (large to small), `random` (`ascending`); `distribute` (false); `seed` whole number (0, for `random`); `scaleStrokes`; `ids` (the selection) | Sorts the selected objects (at most 20000) by `by` and gives them the values of `apply` in that order: the first gets the smallest value. Without `distribute` the objects trade the values they have; with it the values step evenly from the smallest to the largest. A width, height or area changes about each object's centre (an area in proportion), a place moves the top-left corner. Stacking order always trades places, and only among objects in the same layer or group. Needs two objects or more. → `{count}` |
-| `addon.arrange.markBounds` | `style`: `corners`, `rectangle` (`corners`); `bounds`: `geometric` (strokes not counted), `visual` (strokes, brush art and effects as drawn) (`geometric`); `length` pt 0.001…1000000 (10, for `corners`); `weight` pt 0.01…1000 (1); `color` (`#ff0000`; an RGB color takes the document's color mode) | Draws marks on the bounds of each selected object (at most 20000), not around the whole selection: a group named Corner Marks of four L-shaped marks, one on each corner with its two legs running inward along the edges (each leg at most half the side it runs along), or a rectangle named Bounds. The marks have no fill and the stroke given, and go directly above their object, or above the outermost clip group, clipping sublayer or live object (a blend, compound path, compound shape, Shaper group, Objects on Path group, Live Paint group, dimension, graph, flare, envelope, mesh, repeat, intertwine, Image Trace group, generated art group, graph series, graph design copy or clipping pieces group) that holds it, so a blend key or compound shape operand gets its marks outside the live object. In isolation mode, an object whose marks would go outside the isolated art is an error that makes no step. A selected member of a compound path is marked as the whole compound path. A clip group is measured by its clipping path and other groups by their members together. Guides and objects without bounds, such as empty groups, get no marks, and a selection with nothing to mark is an error that makes no step. The marks are selected. → `{ids, count}` |
+| `addon.arrange.markBounds` | `style`: `corners`, `rectangle` (`corners`); `bounds`: `geometric` (strokes not counted), `visual` (strokes, brush art and effects as drawn) (`geometric`); `length` pt 0.001…1000000 (10, for `corners`); `weight` pt 0.01…1000 (1); `color` (`#ff0000`; an RGB color takes the document's color mode) | Draws marks on the bounds of each selected object (at most 20000), not around the whole selection: a group named Corner Marks of four L-shaped marks, one on each corner with its two legs running inward along the edges (each leg at most half the side it runs along), or a rectangle named Bounds. The marks have no fill and the stroke given, and go directly above their object, or above the outermost clip group, clipping sublayer or live object (a blend, compound path, compound shape, Shaper group, Objects on Path group, Live Paint group, dimension, graph, flare, envelope, mesh, repeat, intertwine, Image Trace group, generated art group, graph series, graph design copy or clipping pieces group) that holds it, so a blend key or compound shape operand gets its marks outside the live object. In isolation mode, an object whose marks would go outside the isolated art is an error that makes no step. A selected member of a compound path is marked as the whole compound path. A clip group is measured by its clipping path and other groups by their members together. Guides and objects without bounds, such as empty groups, get no marks, and with `corners` neither does an object whose sides are too short for any leg; a selection with nothing to mark is an error that makes no step. The marks are selected. → `{ids, count}` |
 
 Zoom to Selection is the UI command `addon.arrange.zoomSelection {}` (remote mode only): it zooms and centres the
 active view so the selection's visual bounds fill the window with a margin, as `view.fitArtboard` fits the artboard,
@@ -18286,7 +18368,7 @@ enabled only when a selected image has a mask. → `{changed, ids}`
 
 ## Type Tools add-on
 
-Type Tools is a built-in add-on for type: its commands are `addon.type.textTweaker` and `addon.type.releasePath`, and
+Type Tools is a built-in add-on for type: its commands are `addon.type.textTweaker`, `addon.type.releasePath` and `addon.type.numbers`, and
 in the desktop app it lives in Object › Plug-ins › Type Tools (#4924, #5532). Text Tweaker gives one character attribute to the characters letter by letter,
 from a start value to an end value along a shape, as one undo step; the text stays live and editable. Each value is set
 as `text.setRangeStyle` sets it (the Character panel), in its units and ranges ([formatting type](https://helpx.adobe.com/illustrator/using/formatting-type.html)), so on scaled
@@ -18349,6 +18431,49 @@ Path Options' Preview does (#5360).
 ```json
 {"name":"run_command","arguments":{"command":"addon.type.releasePath","params":{}}}
 {"name":"run_command","arguments":{"command":"addon.type.releasePath","params":{"mode":"path","keepOriginal":true}}}
+```
+
+### Make Numbers Sequence
+
+`addon.type.numbers` numbers the type objects among `ids` (or `id`, else the selection), groups included, from `start`
+by `step`, as one undo step. Each number replaces the object's whole text, every number in it, or every `{%n}`
+placeholder in it. It is based on Sergey Osokin's MIT-licensed
+[MakeNumbersSequence](https://github.com/creold/illustrator-scripts/blob/master/md/Text.md#makenumberssequence)
+script.
+
+- With `end` omitted the numbers run to the last object. With `end`, they stop past it and the objects after the last
+  number keep their text, or are deleted with `removeUnused`. A type object that is the mask of a clipping group or layer
+  is not deleted. The sign of `step` is set to run toward `end`.
+- Locked or hidden type, also inside a selected group, is not numbered or deleted.
+- With `replace` `numbers` or `placeholder`, objects that hold no number or placeholder are skipped and get no number,
+  and `order` leaves them out. The remaining objects are ordered before `end` limits the sequence, so objects past
+  `end` still count for rows and columns. A number is a run of digits with any `.` or `,` between digits,
+  and a `-` before it that does not follow a letter or digit. Replaced text takes the style of the text it replaces;
+  a number or placeholder that already reads the new number keeps its text and style. With `numbers` or
+  `placeholder`, one run replaces at most 10,000 numbers or placeholders; more is an error, and nothing changes.
+- Values are rounded to the most decimal places among `start`, `step` and `end` (at most 6), so 0.1 by 0.1 gives
+  0.1, 0.2, 0.3.
+- Objects that already read so are left as they are; when nothing changes no undo step is made.
+- A frame of threaded type among the objects is an error, and nothing changes.
+
+| Parameter | Values (default) |
+|---|---|
+| `start`, `step` | numbers −1e12…1e12 (1, 1; `step` 0: every object gets `start`) |
+| `end` | number −1e12…1e12 (omitted: to the last object) |
+| `order` | `stacking` (from the back), `rows` (top to bottom, each row left to right), `columns` (left to right, each column top to bottom) (`stacking`). Objects whose centers are within half the median height (width for columns) of a row's first object share its row |
+| `replace` | `all`, `numbers`, `placeholder` (`all`) |
+| `shuffle`, `seed` | false; true: the numbers go to the objects in random order, the same `seed` (a whole number, 0) giving the same order, and `order` is not used. A `seed` that is not a whole number is an error even with `shuffle` off |
+| `leadingZeros` | true: non-negative numbers are padded with zeros to the whole digits of the wider of `start` and `end` (or the last number) |
+| `digits` | 1…30: with `leadingZeros`, at least this many whole digits |
+| `trailingZeros` | false; true: every number gets as many decimal places as the one with the most |
+| `removeUnused` | false; true needs `end` |
+
+→ `{count (objects changed), ids (numbered, in order), removed}`. Make Numbers Sequence… opens a dialog (`ui.menuDialog
+{command}`, dialog key `addon.type.numbers`) whose fields are the command's parameters, with Preview.
+
+```json
+{"name":"run_command","arguments":{"command":"addon.type.numbers","params":{"start":1,"order":"rows"}}}
+{"name":"run_command","arguments":{"command":"addon.type.numbers","params":{"start":5,"end":50,"step":5,"replace":"placeholder","digits":3}}}
 ```
 
 ## Unit Converter add-on

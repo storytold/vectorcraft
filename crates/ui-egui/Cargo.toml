@@ -113,4 +113,9 @@ toml = "1"
 
 # The files of other crates that this crate's tests read, for CI's test selection.
 [package.metadata.craft]
-reads = ["crates/engine/src/cmd/addons/cutting/banner.rs", "crates/plugins/tests/fixtures/desaturate.wasm"]
+reads = [
+    "crates/engine/src/cmd/addons/cutting/banner.rs",
+    "crates/plugins/tests/fixtures/desaturate.wasm",
+    "packaging/macos/nightly-lib.sh",
+    "packaging/macos/nightly_plist.py",
+]

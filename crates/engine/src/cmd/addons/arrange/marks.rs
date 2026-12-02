@@ -47,9 +47,9 @@ pub fn specs() -> Vec<CommandSpec> {
         mesh, repeat, intertwine, Image Trace group, generated art group, graph series, graph design copy or \
         clipping pieces group, so the clip does not hide them and the live object does not take them in; in isolation mode, \
         marks that would go outside the isolated art are an error). A selected member of a compound path is marked as the whole compound path. \
-        A clip group is measured by its clipping path and other groups by their members together. Guides, and objects without bounds \
-        such as empty groups, get no marks. The marks are selected; one undo step, and none when nothing gets marks (an error) \
-        → {ids: [the new marks…], count}",
+        A clip group is measured by its clipping path and other groups by their members together. Guides, objects without bounds \
+        such as empty groups, and (for corners) objects whose sides are too short for any leg get no marks. The marks are selected; \
+        one undo step, and none when nothing gets marks (an error) → {ids: [the new marks…], count}",
         has_selection,
         mark_bounds
     )]
@@ -68,10 +68,16 @@ fn corners(r: Rect) -> Vec<(Point, f64, f64)> {
     out
 }
 
+/// The lengths of the across and down legs of the corner marks of `r`: `length`, at most half the
+/// side each runs along.
+fn legs(r: Rect, length: f64) -> (f64, f64) {
+    (length.min(r.width() / 2.0), length.min(r.height() / 2.0))
+}
+
 /// The corner marks of `r` with legs `length` long, each at most half its side: one open path per
 /// corner, a line where `r` has no width or no height.
 fn corner_paths(r: Rect, length: f64) -> Vec<PathData> {
-    let (lx, ly) = (length.min(r.width() / 2.0), length.min(r.height() / 2.0));
+    let (lx, ly) = legs(r, length);
     corners(r)
         .into_iter()
         .filter_map(|(p, sx, sy)| {
@@ -142,19 +148,28 @@ fn mark_bounds(s: &mut Session, p: &Value) -> Result<Value> {
     let symbols = d.symbol_boxes();
     let mut marked: Vec<(NodeId, Rect)> = Vec::with_capacity(roots.len());
     let mut held: HashMap<NodeId, bool> = HashMap::new();
+    let mut too_small = false;
     for id in roots {
         let Some(n) = d.node(id).filter(|n| !n.is_guide()) else { continue };
         let bounds = if visual { drawn_bounds_with(&symbols, n) } else { n.geometric_bounds_with(&symbols) };
-        if let Some(r) = bounds.filter(|r| r.width() > FLAT || r.height() > FLAT) {
+        let Some(r) = bounds.filter(|r| r.width() > FLAT || r.height() > FLAT) else { continue };
+        // Corner legs are at most half a side, so an object too small for any leg gets no marks.
+        let (lx, ly) = legs(r, length);
+        if rectangle || lx > FLAT || ly > FLAT {
             let at = anchor(d, id, &mut held);
             // Marks placed outside the isolated art could not be selected or edited there.
             if isolation.is_some_and(|iso| iso == at || !d.ancestry(at).is_some_and(|a| a.contains(&iso))) {
                 return Err(bad(C, "the marks would go outside the isolated art: exit isolation mode first"));
             }
             marked.push((at, r));
+        } else {
+            too_small = true;
         }
     }
     if marked.is_empty() {
+        if too_small {
+            return Err(bad(C, "nothing to mark: the selection is too small for corner marks"));
+        }
         return Err(bad(C, "nothing to mark: the selection has no bounds"));
     }
     let ap = Appearance::basic(Paint::None, Paint::solid(color), weight);
