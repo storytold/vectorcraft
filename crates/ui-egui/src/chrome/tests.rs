@@ -631,7 +631,7 @@ fn the_status_bar_stands_still_while_its_readouts_change() {
     ] {
         let (x_value, y_value) = {
             let mut app = bar.app();
-            app.perf = crate::Perf { render_ms: render, frame_ms: frame, fps };
+            app.perf = crate::Perf { render_ms: render, frame_ms: frame, fps, ..Default::default() };
             app.hover_doc = Some(vectorcraft_geom::Point::new(x, y));
             (app.session.general_unit().readout(x), app.session.general_unit().readout(y))
         };

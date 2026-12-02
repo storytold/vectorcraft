@@ -157,7 +157,9 @@ pub(crate) struct WellKnown {
     pub(crate) has_instance: Sym,
     pub(crate) to_primitive: Sym,
     pub(crate) to_string_tag: Sym,
-    /// The five as values, for the collector.
+    pub(crate) unscopables: Sym,
+    pub(crate) is_concat_spreadable: Sym,
+    /// The Symbols as values, for the collector.
     values: Vec<Value>,
 }
 
@@ -171,8 +173,14 @@ impl WellKnown {
             make("Symbol.toPrimitive"),
             make("Symbol.toStringTag"),
         );
-        let values = [&iterator, &async_iterator, &has_instance, &to_primitive, &to_string_tag].into_iter().cloned().map(Value::Symbol).collect();
-        WellKnown { iterator, async_iterator, has_instance, to_primitive, to_string_tag, values }
+        let unscopables = make("Symbol.unscopables");
+        let is_concat_spreadable = make("Symbol.isConcatSpreadable");
+        let values = [&iterator, &async_iterator, &has_instance, &to_primitive, &to_string_tag, &unscopables, &is_concat_spreadable]
+            .into_iter()
+            .cloned()
+            .map(Value::Symbol)
+            .collect();
+        WellKnown { iterator, async_iterator, has_instance, to_primitive, to_string_tag, unscopables, is_concat_spreadable, values }
     }
 }
 
@@ -543,7 +551,7 @@ impl Interp {
     /// the heap for the list is checked first. A proxy's Symbols come from its `ownKeys` trap.
     pub(crate) fn own_symbols(&mut self, id: ObjId) -> JsResult<Vec<Sym>> {
         if self.is_proxy(id) {
-            return Ok(self.proxy_own_keys(id)?.syms);
+            return Ok(self.proxy_own_keys(id, false)?.syms);
         }
         let count = self.object(id)?.syms.as_ref().map_or(0, |m| m.len());
         self.reserve_heap(count.saturating_mul(16))?;

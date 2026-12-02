@@ -240,15 +240,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     // The artboards' background colors print behind the art.
     let filled = super::fileio::with_artboard_fills(&full, p, 0..full.artboards.len()).map_err(|e| bad(PRINT, e))?;
     let doc = &*filled;
-    // Raster effects print as images at the document's raster effects resolution.
-    let flat = super::rasterfx::flatten_raster_effects(doc);
-    let doc = flat.as_ref().unwrap_or(doc);
     let bitmap = set.advanced.print_as_bitmap && set.output.mode == vectorcraft_pdf::OutputMode::Composite;
-    // The flattener expands pattern fills whose tile images need flattening, in the layers that print.
-    let tile_images = postscript
-        && !bitmap
-        && super::printadvanced::flattener(PRINT, &set, &s.prefs.flattener_presets)?
-            .is_some_and(|o| has_transparent_tile_images(&vectorcraft_pdf::printed_document(doc, &set), &o));
     let level = match p.get("level").filter(|v| postscript && !v.is_null()) {
         Some(v) => {
             let t = super::fileio::dxf::text(v);
@@ -256,20 +248,32 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => Level::default(),
     };
-    // A job past `maxPages` is turned away before Print as Bitmap or a flattener preset prepares it,
-    // once the options are checked, when its pages follow from the artboards alone (composite, no
-    // `skipBlank`, artboards not ignored); the pages are counted again on the prepared art.
-    super::printadvanced::flattener(PRINT, &set, &s.prefs.flattener_presets)?;
+    // A job past `maxPages` is turned away before its raster effects are flattened and before Print
+    // as Bitmap or a flattener preset prepares it, once the options are checked, when its pages
+    // follow from the artboards alone (composite, no `skipBlank`, artboards not ignored); the pages
+    // are counted again on the prepared art.
+    let flattener = super::printadvanced::flattener(PRINT, &set, &s.prefs.flattener_presets)?;
     let by_artboards = !set.skip_blank
         && !matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore)
         && set.output.mode == vectorcraft_pdf::OutputMode::Composite;
-    if max_pages.is_some()
-        && by_artboards
-        && let Ok(pv) = vectorcraft_pdf::preview(doc, &set)
-        && too_many(pv.pages)
-    {
-        return Ok(json!({ "pages": pv.pages, "format": if postscript { "postscript" } else { "pdf" } }));
+    // Those pages are counted on the artboards with no art, which is not prepared for the count.
+    if max_pages.is_some() && by_artboards {
+        let mut bare = Document::new(0.0, 0.0);
+        bare.artboards = doc.artboards.clone();
+        bare.setup.bleed = doc.setup.bleed;
+        bare.color_mode = doc.color_mode;
+        bare.layers.clear();
+        let pv = vectorcraft_pdf::preview(&bare, &set).map_err(|e| pdf_error(PRINT, e))?;
+        if too_many(pv.pages) {
+            return Ok(json!({ "pages": pv.pages, "format": if postscript { "postscript" } else { "pdf" } }));
+        }
     }
+    // Raster effects print as images at the document's raster effects resolution.
+    let flat = super::rasterfx::flatten_raster_effects(doc);
+    let doc = flat.as_ref().unwrap_or(doc);
+    // The flattener expands pattern fills whose tile images need flattening, in the layers that print.
+    let tile_images =
+        postscript && !bitmap && flattener.is_some_and(|o| has_transparent_tile_images(&vectorcraft_pdf::printed_document(doc, &set), &o));
     // Print as Bitmap and the flattener preset (Advanced) render and flatten it first.
     let prepared = super::printadvanced::prepare(PRINT, doc, &set, &s.prefs.flattener_presets, s.prefs.black_output == "rich")?;
     let path = str_param(p, "path");

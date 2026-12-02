@@ -98,6 +98,64 @@ fn path_items_remove_all_refuses_locked_paths_and_changes_nothing() {
     assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems.length);"), vec![json!(0)]);
 }
 
+/// `pathItems` read with a name gives what `getByName` gives, and throws as it does for no match,
+/// as `pageItems` does.
+#[test]
+fn path_items_read_with_a_name_give_the_named_path() {
+    let (mut s, a, _) = doc();
+    s.execute("object.setProps", &json!({"ids": [a.0], "name": "n"})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems, m = [];\
+         vc.log([p['n'] === p.getByName('n'), p['n'].name, 'n' in p, 'nosuch' in p, p['length'] === p.length]);\
+         try { p['nosuch']; } catch (e) { m.push(e.message); }\
+         vc.log(m);",
+    );
+    assert_eq!(out, vec![json!([true, "n", true, false, true]), json!(["Not found"])]);
+}
+
+/// `pathItems` read with a name that is the text of a number but not an array index, such as `-1`
+/// or `1.5`, gives the path of that name, and `undefined` when no path has it; `index` still takes
+/// a number as a position, as in `pageItems`.
+#[test]
+fn path_items_read_with_a_number_name_that_is_not_an_index_give_the_named_path() {
+    let (mut s, a, _) = doc();
+    s.execute("object.setProps", &json!({"ids": [a.0], "name": "-1"})).unwrap();
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems, m = [];\
+         vc.log([p['-1'] === p.getByName('-1'), '-1' in p, p[-1] === p.getByName('-1'), p['1.5'] === undefined, '1.5' in p]);\
+         try { p.index(-1); } catch (e) { m.push(e.message); }\
+         vc.log(m);",
+    );
+    assert_eq!(out, vec![json!([true, true, true, true, false]), json!(["Not found"])]);
+}
+
+/// Paths on a locked artboard stay, a path in a group included: `removeAll()` throws and deletes
+/// nothing, as `pageItems.removeAll()` and `remove()` do.
+#[test]
+fn path_items_remove_all_refuses_paths_on_a_locked_artboard() {
+    let (mut s, a, b) = doc();
+    s.execute("object.group", &json!({"ids": [b.0]})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let lock = |s: &mut Session, locked: bool| {
+        s.edit("Lock Artboard", |d, _| {
+            d.artboards[0].locked = locked;
+            Ok(())
+        })
+        .unwrap();
+    };
+    lock(&mut s, true);
+    let (before, steps) = (art(&s), undo_steps(&s));
+    let e = failure(&mut s, "app.activeDocument.pathItems.removeAll();");
+    assert!(e.contains("cannot delete objects on a locked artboard") && e.contains(&a.0.to_string()) && e.contains(&b.0.to_string()), "{e}");
+    assert_eq!(art(&s), before);
+    assert_eq!(undo_steps(&s), steps);
+    lock(&mut s, false);
+    log(&mut s, "app.activeDocument.pathItems.removeAll();");
+    assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems.length);"), vec![json!(0)]);
+}
+
 #[test]
 fn shape_creators_use_documented_defaults_and_y_up() {
     let mut s = Session::new();
