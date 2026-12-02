@@ -22,6 +22,9 @@ impl PrintService for SystemPrint {
     fn shared_print(&self) -> Option<vectorcraft_ui_egui::print::SharedPrintFn> {
         Some(std::sync::Arc::new(|job| system::print(job).map(|note| sent(job.title, job.printer, &note))))
     }
+    fn applies_paper(&self) -> bool {
+        !cfg!(windows)
+    }
     fn turns_landscape(&self) -> bool {
         // macOS's `lp` doesn't turn a landscape page to the paper: it cuts it off on upright
         // paper. craft-print turns each sheet to its own orientation on Windows.
@@ -113,14 +116,74 @@ mod system {
             const PPD_CAP: u64 = 16 << 20;
             let mut bytes = Vec::new();
             let read = std::fs::File::open(format!("/etc/cups/ppd/{printer}.ppd")).and_then(|f| f.take(PPD_CAP).read_to_end(&mut bytes));
-            if read.is_err() {
-                return Vec::new();
+            let papers = if read.is_ok() { vectorcraft_ui_egui::print::ppd_papers(&craft::print::ppd_text(&bytes)) } else { Vec::new() };
+            if !papers.is_empty() {
+                return papers;
             }
-            vectorcraft_ui_egui::print::ppd_papers(&craft::print::ppd_text(&bytes))
+            // A driverless or remote queue has no PPD here: `lpoptions` asks the queue's server for its sizes.
+            let mut command = Command::new("lpoptions");
+            command.args(["-p", printer, "-l"]);
+            let papers = paper_output(&mut command)
+                .map(|out| vectorcraft_ui_egui::print::lpoptions_papers(&String::from_utf8_lossy(&out)))
+                .unwrap_or_default();
+            if !papers.is_empty() {
+                return papers;
+            }
+            // A queue whose server has no PPD either: its IPP `media-supported` attribute, from the scheduler CUPS uses.
+            let Some(uri) = vectorcraft_ui_egui::print::ipp_queue_uri(cups_server().as_deref(), printer) else { return papers };
+            use std::io::Write as _;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let test_path =
+                std::env::temp_dir().join(format!("vectorcraft-printer-papers-{}-{}.test", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let Ok(mut test) = std::fs::File::options().write(true).create_new(true).open(&test_path) else { return papers };
+            let written = test.write_all(
+                b"{\n\
+                VERSION 1.1\n\
+                OPERATION Get-Printer-Attributes\n\
+                GROUP operation-attributes-tag\n\
+                ATTR charset attributes-charset utf-8\n\
+                ATTR language attributes-natural-language en\n\
+                ATTR uri printer-uri $uri\n\
+                ATTR keyword requested-attributes media-supported\n\
+                STATUS successful-ok\n\
+                }\n",
+            );
+            drop(test);
+            if written.is_err() {
+                let _ = std::fs::remove_file(&test_path);
+                return papers;
+            }
+            let mut command = Command::new("ipptool");
+            command.args(["-T", "10", "-tv", &uri]).arg(&test_path);
+            let output = paper_output(&mut command);
+            let _ = std::fs::remove_file(&test_path);
+            output.map(|out| vectorcraft_ui_egui::print::ipp_papers(&String::from_utf8_lossy(&out))).unwrap_or_default()
         }
     }
+    /// The scheduler CUPS clients use: `CUPS_SERVER`, else the `ServerName` of `~/.cups/client.conf` or
+    /// `/etc/cups/client.conf`; `None` for the local default.
+    #[cfg(not(windows))]
+    fn cups_server() -> Option<String> {
+        if let Some(server) = std::env::var("CUPS_SERVER").ok().filter(|s| !s.trim().is_empty()) {
+            return Some(server.trim().to_string());
+        }
+        let home = std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cups/client.conf"));
+        home.into_iter().chain([std::path::PathBuf::from("/etc/cups/client.conf")]).find_map(|path| {
+            use std::io::Read as _;
+            let mut text = String::new();
+            std::fs::File::open(path).and_then(|f| f.take(1 << 16).read_to_string(&mut text)).ok()?;
+            text.lines().rev().find_map(|line| {
+                let line = line.trim();
+                if line.starts_with('#') {
+                    return None;
+                }
+                let (key, value) = line.split_once(char::is_whitespace)?;
+                (key.eq_ignore_ascii_case("ServerName") && !value.trim().is_empty()).then(|| value.trim().to_string())
+            })
+        })
+    }
     /// Drain output while polling the child, and stop discovery after ten seconds.
-    #[cfg(windows)]
     fn paper_output(command: &mut Command) -> Option<Vec<u8>> {
         use std::io::Read as _;
         use std::process::Stdio;
@@ -163,10 +226,14 @@ mod system {
         if job.direct_pdf {
             return super::direct_pdf::print(job);
         }
-        // Copies, layout, marks and colour management are already in the PDF. Preserve its
-        // physical sheet size and the queue's duplex default without printing copies twice.
-        let settings = craft::print::Job { printer: job.printer.map(str::to_string), title: job.title.into(), ..Default::default() };
-        craft::print::submit(job.pdf, &settings).map_err(|e| e.to_string())
+        craft::print::submit(job.pdf, &settings(job)).map_err(|e| e.to_string())
+    }
+    /// The spooler's settings for `job`. Copies, layout, marks and colour management are already in the PDF. Preserve
+    /// its physical sheet size and the queue's duplex default without printing copies twice. The driver's paper
+    /// keyword goes to CUPS as `media`, so the queue feeds the paper the job was laid out for.
+    pub(crate) fn settings(job: &PrintJob) -> craft::print::Job {
+        let options = job.paper.map(|paper| ("media".to_string(), paper.to_string())).into_iter().collect();
+        craft::print::Job { printer: job.printer.map(str::to_string), title: job.title.into(), options, ..Default::default() }
     }
     #[cfg(windows)]
     pub(crate) fn setup_command(printer: Option<&str>, default_printer: Option<&str>) -> Command {
@@ -308,5 +375,28 @@ mod turn_tests {
             message(de, &sent("Poster", printer, "job 12")),
             "“Poster” an HP LaserJet (Copy 1) gesendet. Antwort der Druckwarteschlange: job 12"
         );
+    }
+}
+
+#[cfg(test)]
+mod job_settings_tests {
+    use super::system::settings;
+    use vectorcraft_ui_egui::print::PrintJob;
+
+    fn job(paper: Option<&str>) -> PrintJob<'_> {
+        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", paper, direct_pdf: false }
+    }
+
+    #[test]
+    fn the_chosen_paper_goes_to_cups_as_media() {
+        let args = craft::print::lp_args(&settings(&job(Some("CR80"))));
+        assert!(args.windows(2).any(|w| w == ["-o", "media=CR80"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["-d", "Card"]), "{args:?}");
+    }
+
+    #[test]
+    fn without_a_paper_the_queue_keeps_its_own() {
+        let args = craft::print::lp_args(&settings(&job(None)));
+        assert!(!args.iter().any(|a| a.starts_with("media=")), "{args:?}");
     }
 }

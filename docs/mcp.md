@@ -13223,7 +13223,12 @@ sheet, tile, ink and copy); headless it answers `dataBase64`. With `maxPages`, t
 prints at most that many pages, copies counted; with more, `file.print` composes and writes nothing and answers
 `{pages, format}`. In the app, `file.print` with no params opens the Print
 dialog, and with params it prints through the system (`printer`: a name from `print.printers`, default the system's
-default printer) or, with `toFile`, a `path` or no printing available, saves the PDF.
+default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
+driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its
+`media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is
+not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. A printer whose PPD is not on this machine (a driverless or
+remote queue) lists the paper sizes `lpoptions -l` reports for it, and when its server has no PPD either, the sizes
+of its IPP `media-supported` attribute.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}

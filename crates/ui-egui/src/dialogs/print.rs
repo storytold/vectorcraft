@@ -209,6 +209,17 @@ fn printer_paper<'a>(fields: &DialogFields, papers: &'a [Paper]) -> Option<&'a P
     papers.iter().find(|p| p.key == key)
 }
 
+/// The driver's keyword for the paper the Size row names, for the job to ask the queue for: the printer's own paper
+/// (`printer:CR80`), or the driver's paper of the size of one of the dialog's own papers (`letter` on a driver that lists
+/// `Letter`). `None` when the driver lists no such paper, or names it with characters a keyword can't hold.
+fn driver_paper_key<'a>(fields: &DialogFields, papers: &'a [Paper]) -> Option<&'a str> {
+    let paper = printer_paper(fields, papers).or_else(|| {
+        let own = Media::from_name(fields.text("media")?).filter(|m| *m != Media::Custom)?;
+        papers.iter().find(|p| own_media_of(p) == Some(own))
+    })?;
+    crate::print::is_paper_keyword(&paper.key).then_some(paper.key.as_str())
+}
+
 /// Whether two papers have the same Width and Height, to within half a point.
 fn same_size(a: &Paper, b: &Paper) -> bool {
     (a.width - b.width).abs() <= 0.5 && (a.height - b.height).abs() <= 0.5
@@ -490,15 +501,16 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     // The paper chosen from the previous list, read before the list is replaced.
     let chosen = on(dialogs, |p| printer_paper(p.fields(), &open.papers.1).cloned()).flatten();
     if printer_changed || open.papers_pending {
+        let (papers, pending) = papers_of(app, open.mode, &d.printer, printer_changed);
         // The held answer still names a paper from the previous list.
         if let Some(answer) = &mut d.ok
             && let Some(paper) = printer_paper(&answer.fields, &open.papers.1)
+            && (pending || !printer_paper(&answer.fields, &papers).is_some_and(|new| same_size(paper, new)))
         {
             answer.fields.set("width", paper.width);
             answer.fields.set("height", paper.height);
             answer.fields.set("media", Media::Custom.id());
         }
-        let (papers, pending) = papers_of(app, open.mode, &d.printer, printer_changed);
         // While the new printer's lookup runs, the Size list keeps the sizes before it, so the paper chosen keeps its
         // name and size until the driver answers.
         papers_changed = !pending;
@@ -638,7 +650,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     }
     if let Some(answer) = d.ok {
         let result = accept(app, open, &answer, &d.name);
-        on(dialogs, |p| p.answer_ok(result.map_err(Into::into)));
+        on(dialogs, |p| p.answer_ok(result.map_err(|e| crate::i18n::message(crate::i18n::current(), &e).into())));
     }
     true
 }
@@ -703,17 +715,23 @@ fn accept(app: &mut VectorcraftApp, open: &Open, answer: &PrintAnswer, name: &st
     if open.mode == PrintMode::PresetEditor {
         return save_preset(app, open, name, settings);
     }
+    let (printer, to_file) = match &answer.settings.destination {
+        Destination::Printer(name) if name != PDF_FILE => (name.as_str(), false),
+        _ => ("", true),
+    };
+    let direct_pdf = answer.fields.bool("directPdf").unwrap_or(false);
+    let applies_paper = !to_file && !direct_pdf && app.services.print.as_ref().is_some_and(|s| s.applies_paper());
+    if matches!(answer.finish, PrintFinish::Print) && applies_paper && (open.papers_pending || open.papers.0 != printer) {
+        return Err("The printer's paper sizes are still loading; try Print again in a moment.".into());
+    }
     // Laid out first, so a bad range or overlap is refused before anything is kept.
     app.session.execute("print.preview", &json!({ "settings": settings })).map_err(|e| e.to_string())?;
     app.run("print.setup", json!({ "settings": settings }))?;
     match answer.finish {
         PrintFinish::Print => {
-            let (printer, to_file) = match &answer.settings.destination {
-                Destination::Printer(name) if name != PDF_FILE => (name.as_str(), false),
-                _ => ("", true),
-            };
-            let direct_pdf = answer.fields.bool("directPdf").unwrap_or(false);
-            crate::print::run(app, &json!({ "settings": settings, "printer": printer, "toFile": to_file, "directPdf": direct_pdf })).map(|_| ())
+            let paper = if applies_paper { driver_paper_key(&answer.fields, &open.papers.1) } else { None };
+            let job = json!({ "settings": settings, "printer": printer, "toFile": to_file, "directPdf": direct_pdf, "paper": paper });
+            crate::print::run(app, &job).map(|_| ())
         }
         // Done only keeps the settings.
         _ => Ok(()),
