@@ -13719,7 +13719,12 @@ for near matches; when none passes, the shape stays an outline. Glyphs fused int
 or 65,536 path elements is matched whole only. One command groups at most 16,384 contours, in selection order; the shapes after them are
 matched whole only. Near matching compares a shape with at most the 256 glyphs closest to it in proportion, in at
 most 50 million point comparisons per shape and 2 billion per command, ranking a glyph by proportion counting as one
-comparison per contour and one more; past them, the glyphs not yet ranked or compared are left out. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
+comparison per contour and one more; past them, the glyphs not yet ranked or compared are left out. Those 256 can
+all be glyphs of other fonts drawn alike (a period or a dot): a shape matched whole, whose matches are all near
+matches in other fonts than that of the line before it, is also compared with the 256 glyphs of that line's font
+closest to it in proportion when it does not join the line, and joins the line when one of them fits. A shape with an
+exact match, a shape split into several glyphs, a shape that matches no glyph at all and a shape after an unmatched
+shape are not compared again. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
 selection order, then the runs of groups of the compound paths. Glyphs close only to the shapes and runs past that
 limit are not looked up. At most 262,144 glyphs are drawn to check whether they could near match, and at most 32,768
 are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
@@ -18342,7 +18347,7 @@ enabled only when a selected image has a mask. → `{changed, ids}`
 
 ## Type Tools add-on
 
-Type Tools is a built-in add-on for type: its commands are `addon.type.textTweaker` and `addon.type.releasePath`, and
+Type Tools is a built-in add-on for type: its commands are `addon.type.textTweaker`, `addon.type.releasePath` and `addon.type.numbers`, and
 in the desktop app it lives in Object › Plug-ins › Type Tools (#4924, #5532). Text Tweaker gives one character attribute to the characters letter by letter,
 from a start value to an end value along a shape, as one undo step; the text stays live and editable. Each value is set
 as `text.setRangeStyle` sets it (the Character panel), in its units and ranges ([formatting type](https://helpx.adobe.com/illustrator/using/formatting-type.html)), so on scaled
@@ -18405,6 +18410,49 @@ Path Options' Preview does (#5360).
 ```json
 {"name":"run_command","arguments":{"command":"addon.type.releasePath","params":{}}}
 {"name":"run_command","arguments":{"command":"addon.type.releasePath","params":{"mode":"path","keepOriginal":true}}}
+```
+
+### Make Numbers Sequence
+
+`addon.type.numbers` numbers the type objects among `ids` (or `id`, else the selection), groups included, from `start`
+by `step`, as one undo step. Each number replaces the object's whole text, every number in it, or every `{%n}`
+placeholder in it. It is based on Sergey Osokin's MIT-licensed
+[MakeNumbersSequence](https://github.com/creold/illustrator-scripts/blob/master/md/Text.md#makenumberssequence)
+script.
+
+- With `end` omitted the numbers run to the last object. With `end`, they stop past it and the objects after the last
+  number keep their text, or are deleted with `removeUnused`. A type object that is the mask of a clipping group or layer
+  is not deleted. The sign of `step` is set to run toward `end`.
+- Locked or hidden type, also inside a selected group, is not numbered or deleted.
+- With `replace` `numbers` or `placeholder`, objects that hold no number or placeholder are skipped and get no number,
+  and `order` leaves them out. The remaining objects are ordered before `end` limits the sequence, so objects past
+  `end` still count for rows and columns. A number is a run of digits with any `.` or `,` between digits,
+  and a `-` before it that does not follow a letter or digit. Replaced text takes the style of the text it replaces;
+  a number or placeholder that already reads the new number keeps its text and style. With `numbers` or
+  `placeholder`, one run replaces at most 10,000 numbers or placeholders; more is an error, and nothing changes.
+- Values are rounded to the most decimal places among `start`, `step` and `end` (at most 6), so 0.1 by 0.1 gives
+  0.1, 0.2, 0.3.
+- Objects that already read so are left as they are; when nothing changes no undo step is made.
+- A frame of threaded type among the objects is an error, and nothing changes.
+
+| Parameter | Values (default) |
+|---|---|
+| `start`, `step` | numbers −1e12…1e12 (1, 1; `step` 0: every object gets `start`) |
+| `end` | number −1e12…1e12 (omitted: to the last object) |
+| `order` | `stacking` (from the back), `rows` (top to bottom, each row left to right), `columns` (left to right, each column top to bottom) (`stacking`). Objects whose centers are within half the median height (width for columns) of a row's first object share its row |
+| `replace` | `all`, `numbers`, `placeholder` (`all`) |
+| `shuffle`, `seed` | false; true: the numbers go to the objects in random order, the same `seed` (a whole number, 0) giving the same order, and `order` is not used. A `seed` that is not a whole number is an error even with `shuffle` off |
+| `leadingZeros` | true: non-negative numbers are padded with zeros to the whole digits of the wider of `start` and `end` (or the last number) |
+| `digits` | 1…30: with `leadingZeros`, at least this many whole digits |
+| `trailingZeros` | false; true: every number gets as many decimal places as the one with the most |
+| `removeUnused` | false; true needs `end` |
+
+→ `{count (objects changed), ids (numbered, in order), removed}`. Make Numbers Sequence… opens a dialog (`ui.menuDialog
+{command}`, dialog key `addon.type.numbers`) whose fields are the command's parameters, with Preview.
+
+```json
+{"name":"run_command","arguments":{"command":"addon.type.numbers","params":{"start":1,"order":"rows"}}}
+{"name":"run_command","arguments":{"command":"addon.type.numbers","params":{"start":5,"end":50,"step":5,"replace":"placeholder","digits":3}}}
 ```
 
 ## Unit Converter add-on

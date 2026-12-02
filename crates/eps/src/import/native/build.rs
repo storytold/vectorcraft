@@ -350,6 +350,7 @@ pub(super) fn build_weighing(
         canvas_scale,
         symbols_own_size,
         xml_ids,
+        text_looks,
         bindings,
         bindings_skipped,
         warped_type,
@@ -653,7 +654,7 @@ pub(super) fn build_weighing(
         None => unmark(&mut doc.layers, true, true, &mut vec![]),
     }
     doc.limit_depth_noting(&mut notes);
-    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, &mut notes);
+    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, &text_looks, &mut notes);
     if placed_documents(&mut doc, &placed_pages, &placed_eps) && !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
         notes.push(ai::LINKED_PREVIEWS.to_string());
     }
@@ -731,7 +732,9 @@ fn to_placed_documents(
 /// Bind the objects of `doc` to the variables of its library that `bindings` binds them to, each
 /// object named by its XML id (`ids`: the object read with that id, or what `filled` made of a text
 /// object's slot: for a visibility variable every object that took the slot's place, for a text
-/// variable the one text object among them). An object is bound when it is of the variable's kind:
+/// variable the one text object among them). A visibility variable binds a styled text object's
+/// group with its look (`text_looks`, by slot) in place of the type: the group is what is hidden or
+/// shown. An object is bound when it is of the variable's kind:
 /// type for a text variable, a linked image for an image variable, any object for a visibility
 /// variable. Locked and hidden objects, objects in locked or hidden layers and groups, and objects
 /// on locked artboards keep their bindings. Graph variables and
@@ -743,6 +746,7 @@ fn bind_variables(
     skipped: usize,
     ids: &std::collections::HashMap<String, Option<NodeId>>,
     filled: &std::collections::HashMap<NodeId, Filled>,
+    text_looks: &std::collections::HashMap<NodeId, NodeId>,
     notes: &mut Vec<String>,
 ) {
     let mut skipped = skipped;
@@ -753,7 +757,12 @@ fn bind_variables(
     let mut bound = vec![];
     for b in bindings {
         let kind = doc.variables.variable(&b.variable).map(|v| v.kind);
-        let targets = match (b.target.as_ref().and_then(|t| ids.get(t).copied().flatten()), kind) {
+        let target = b.target.as_ref().and_then(|t| ids.get(t).copied().flatten());
+        let target = match kind {
+            Some(VariableKind::Visibility) => target.map(|id| text_looks.get(&id).copied().unwrap_or(id)),
+            _ => target,
+        };
+        let targets = match (target, kind) {
             (Some(id), Some(kind)) => match filled.get(&id) {
                 Some(f) if kind == VariableKind::Visibility => f.objects.clone(),
                 Some(f) => match f.text.as_slice() {
@@ -2819,7 +2828,7 @@ mod candidate_tests {
             bind("v_graph", "path"),
         ];
         let mut notes = vec![];
-        bind_variables(&mut doc, &refs, 3, &ids, &filled, &mut notes);
+        bind_variables(&mut doc, &refs, 3, &ids, &filled, &Default::default(), &mut notes);
         let sorted = |mut v: Vec<NodeId>| {
             v.sort();
             v
