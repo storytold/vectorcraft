@@ -814,6 +814,73 @@ fn a_palette_s_show_returns_at_once_and_its_events_run_its_handlers() {
 }
 
 #[test]
+fn a_palette_click_runs_no_handler_once_its_button_was_taken_out_of_the_palette() {
+    // The button's onClick getter takes it out of the palette and gives a function.
+    let (mut r, _) = palette_realm(vec![palette_event(1.0, click(1))]);
+    r.run(
+        "var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); var log = []; \
+         Object.defineProperty(b, 'onClick', {get: function () { p.remove(b); return function () { log.push('ran'); }; }}); p.show();",
+    )
+    .unwrap();
+    assert_eq!(r.run("Window.__vcPaletteEvent(); log.join()").unwrap(), JsValue::String("".into()), "the getter's function does not run");
+    // A capturing listener on the palette takes the button out before the button's own turn.
+    let (mut r, _) = palette_realm(vec![palette_event(1.0, click(1))]);
+    r.run(
+        "var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); var log = []; \
+         b.onClick = function () { log.push('click'); }; b.addEventListener('click', function () { log.push('listener'); }); \
+         p.addEventListener('click', function () { log.push('capture'); p.remove(b); }, true); p.show();",
+    )
+    .unwrap();
+    assert_eq!(r.run("Window.__vcPaletteEvent(); log.join()").unwrap(), JsValue::String("capture".into()));
+}
+
+#[test]
+fn a_palette_click_is_dropped_when_a_getter_read_for_it_disables_its_button_or_a_group_above() {
+    for disable in ["b.enabled = false;", "g.enabled = false;", "g.visible = false;"] {
+        let (mut r, _) = palette_realm(vec![palette_event(1.0, click(3))]);
+        r.run(&format!(
+            "var armed = false, log = []; var p = new Window('palette'); var label = p.add('statictext', undefined, 'L'); \
+             var g = p.add('group'); var b = g.add('button', undefined, 'Go'); b.onClick = function () {{ log.push('click'); }}; \
+             Object.defineProperty(label, 'text', {{get: function () {{ if (armed) {{ armed = false; {disable} }} return 'L'; }}}}); \
+             p.show(); armed = true;"
+        ))
+        .unwrap();
+        assert_eq!(r.run("Window.__vcPaletteEvent(); log.join()").unwrap(), JsValue::String("".into()), "{disable}");
+    }
+}
+
+#[test]
+fn a_palette_list_change_throws_when_an_item_s_text_comes_from_a_getter() {
+    let (mut r, _) = palette_realm(vec![seen_list_change(0.0), seen_list_change(0.0)]);
+    // The first item's getter gives `label`, which the second item's getter changes after the
+    // first was compared.
+    r.run(
+        "var p = new Window('palette'); var l = p.add('listbox', undefined, ['a', 'b']); var got = []; var label = 'a', armed = false; \
+         l.onChange = function () { got.push(String(l.selection)); }; \
+         Object.defineProperty(l.items[0], 'text', {get: function () { return label; }}); \
+         Object.defineProperty(l.items[1], 'text', {get: function () { if (armed) { label = 'z'; } return 'b'; }}); \
+         p.show();",
+    )
+    .unwrap();
+    for arm in ["false", "true"] {
+        let e = r.run(&format!("armed = {arm}; label = 'a'; try {{ Window.__vcPaletteEvent(); 'none'; }} catch (e) {{ e.message; }}")).unwrap();
+        assert_eq!(e, JsValue::String("a palette's list changed before the person's choice was taken".into()), "armed {arm}");
+    }
+    assert_eq!(r.run("got.join()").unwrap(), JsValue::String("".into()));
+}
+
+#[test]
+fn update_asks_the_host_once_more_after_a_handler_s_exception() {
+    let (mut r, calls) = palette_realm_with(Vec::new(), vec![palette_event(1.0, click(1))], Vec::new());
+    r.run("var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); b.onClick = function () { throw new Error('broken'); }; p.show();")
+        .unwrap();
+    let thrown = r.run("try { p.update(); 'none'; } catch (e) { e.message; }").unwrap();
+    assert_eq!(thrown, JsValue::String("broken".into()));
+    let asked: Vec<String> = names(&calls).into_iter().filter(|n| n == "palettePending" || n == "paletteTake").collect();
+    assert_eq!(asked, ["palettePending", "paletteTake", "palettePending"], "the host learns the event's handlers ended");
+}
+
+#[test]
 fn closing_a_palette_runs_on_close_which_can_keep_it_open() {
     let (mut r, calls) = palette_realm(vec![palette_event(1.0, close()), palette_event(1.0, close()), palette_event(1.0, click(1))]);
     r.run(
@@ -1195,6 +1262,37 @@ fn promise_jobs_a_palette_getter_queues_while_the_palette_is_refreshed_run() {
     assert_eq!(count(&calls, "paletteUpdate") - before, 2, "the host gets the controls again after the jobs ran");
     assert_eq!(r.unhandled_rejections().len(), 1, "the job's rejection is the run's");
     assert_eq!(r.run("[ran, b.text].join()").unwrap(), JsValue::String("1,Done".into()), "the job the getter queued ran with the refresh");
+}
+
+#[test]
+fn a_run_s_rejection_that_a_palette_getter_handles_during_the_refresh_is_not_reported() {
+    let (mut r, _) = palette_realm(Vec::new());
+    r.add_es2015();
+    r.run(
+        "var armed = false, caught = 0; var p = new Window('palette'); p.add('button', undefined, 'Go'); \
+         Object.defineProperty(p, 'text', {get: function () { if (armed) { armed = false; \
+         early.catch(function () { caught++; }); } return 'P'; }}); \
+         p.show(); var early = Promise.reject(new Error('early')); armed = true;",
+    )
+    .unwrap();
+    assert_eq!((r.unhandled_rejections().len(), r.unhandled_rejection_count()), (1, 1), "the run left the rejection unhandled");
+    r.refresh_script_ui().unwrap();
+    assert_eq!((r.unhandled_rejections().len(), r.unhandled_rejection_count()), (0, 0), "the getter gave it a handler");
+}
+
+#[test]
+fn a_rejection_a_palette_getter_makes_while_a_failed_run_is_refreshed_is_not_reported() {
+    let (mut r, _) = palette_realm(Vec::new());
+    r.add_es2015();
+    r.run(
+        "var armed = false; var p = new Window('palette'); p.add('button', undefined, 'Go'); \
+         Object.defineProperty(p, 'text', {get: function () { if (armed) { armed = false; \
+         Promise.reject('late'); } return 'P'; }}); p.show();",
+    )
+    .unwrap();
+    assert!(r.run("armed = true; throw new Error('failed');").is_err());
+    r.refresh_script_ui_after_error();
+    assert_eq!((r.unhandled_rejections().len(), r.unhandled_rejection_count()), (0, 0), "a failed run reports no rejection");
 }
 
 #[test]

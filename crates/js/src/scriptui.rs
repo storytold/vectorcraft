@@ -68,7 +68,8 @@
 //! `update()` on a shown palette, or on a `group` or a `panel` in one, takes each event that waits
 //! for a palette of the run's engine from the host's `paletteTake` (as `paletteEvent` gives it, or
 //! `null`) and gives it to its palette, while the host's `palettePending` says one waits, giving
-//! `paletteUpdate` each palette's description before each one. Then, called from the script's own code (not from a
+//! `paletteUpdate` each palette's description before each one. When a handler's exception ends
+//! this, `update()` calls `palettePending` once more before the exception leaves it. Then, called from the script's own code (not from a
 //! handler, a callback of a built-in function, a getter or a conversion), it asks the host's
 //! `paletteDraw` whether the palette is drawn now, and when it is, gives `paletteUpdate` the
 //! palette's description. On the showing dialog, or a group or panel in it, `update()` does
@@ -1257,20 +1258,23 @@ fn dispatch(i: &mut Interp, target: ObjId, ty: &str, callback: &str) -> JsResult
     Ok(dispatch_for(i, target, ty, callback, None)?.unwrap_or(false))
 }
 
-/// The palette and the event it takes, whose handlers run only while the palette takes the event
-/// ([`still_takes`]); `None` for a dialog, which always takes it.
-type Taker = Option<(ObjId, ObjId)>;
+/// The palette, the event it takes and the event's control, whose handlers run only while the
+/// palette takes the event ([`still_takes`]) and holds the control; `None` for a dialog, which
+/// always takes it.
+type Taker = Option<(ObjId, ObjId, ObjId)>;
 
-/// Does the palette of `taker` still take its event? Always true for a dialog.
+/// Does the palette of `taker` still take its event and hold its control? Always true for a
+/// dialog.
 fn takes(i: &mut Interp, taker: Taker) -> JsResult<bool> {
     match taker {
-        Some((win, ev)) => still_takes(i, win, ev, None),
+        Some((win, ev, c)) => Ok(still_takes(i, win, ev, None)? && holds(i, win, c)?),
         None => Ok(true),
     }
 }
 
 /// [`dispatch`] for the event a palette takes (`taker`): no handler or listener runs once a getter,
-/// a handler or a listener of the event closed the palette. → `None` when that happened.
+/// a handler or a listener of the event closed the palette or took the event's control out of it.
+/// → `None` when that happened.
 fn dispatch_for(i: &mut Interp, target: ObjId, ty: &str, callback: &str, taker: Taker) -> JsResult<Option<bool>> {
     let above = containers_above(i, target)?;
     let proto = classes(i)?.event_proto;
@@ -1723,7 +1727,15 @@ fn take_each(i: &mut Interp) -> JsResult<()> {
         if answer.as_object().is_none() {
             return Ok(());
         }
-        deliver(i, answer)?;
+        if let Err(e) = deliver(i, answer) {
+            // The host learns that the event's handlers have ended, as it does before the next
+            // event, when a handler's exception ends the loop.
+            if let Abrupt::Throw(v) = &e {
+                let v = v.clone();
+                let _ = i.rooted(std::slice::from_ref(&v), |i| i.call(&pending, &Value::Undefined, &[]));
+            }
+            return Err(e);
+        }
     }
 }
 
@@ -1887,11 +1899,12 @@ fn deliver(i: &mut Interp, answer: Value) -> JsResult<Value> {
         if event == "close" {
             close_palette(i, win)?;
         } else {
-            let (_, nodes, ..) = describe(i, win)?;
+            let (desc, nodes, ..) = describe(i, win)?;
             // A getter read in the description may have closed the palette.
             if !still_takes(i, win, ev, None)? {
                 return Ok(Value::Undefined);
             }
+            i.temp_roots.push(desc.clone());
             i.temp_roots.push(Value::Object(nodes));
             let held = list_values(i, nodes)?;
             // The host gives the control's id, which is found again in the palette as it is now: a
@@ -1926,6 +1939,11 @@ fn deliver(i: &mut Interp, answer: Value) -> JsResult<Value> {
             let Some(at) = at.filter(|_| !gone) else {
                 return Err(error(i, "a palette event names a control the palette no longer holds"));
             };
+            // A getter read in the description may have disabled or hidden the control, or a
+            // container above it: the event is dropped, as the host drops one for such a control.
+            if !live_in(i, &desc, at)? {
+                return Ok(Value::Undefined);
+            }
             set_slot(i, ev, "id", Value::Number(at as f64))?;
             take_event(i, win, nodes, ev, &event, None)?;
         }
@@ -1933,6 +1951,27 @@ fn deliver(i: &mut Interp, answer: Value) -> JsResult<Value> {
     })();
     i.temp_roots.truncate(mark);
     r
+}
+
+/// Whether the element at `at` in the description `desc` ([`describe`]) is enabled and visible, and
+/// every container above it too.
+fn live_in(i: &Interp, desc: &Value, at: usize) -> JsResult<bool> {
+    let Some(d) = desc.as_object() else { return Ok(false) };
+    let Some(nodes) = slot(i, d, "nodes")?.as_object() else { return Ok(false) };
+    let nodes = list_values(i, nodes)?;
+    let mut n = Some(at);
+    for _ in 0..=nodes.len() {
+        let Some(k) = n else { return Ok(true) };
+        let Some(node) = nodes.get(k).and_then(Value::as_object) else { return Ok(false) };
+        if !slot(i, node, "enabled")?.truthy() || !slot(i, node, "visible")?.truthy() {
+            return Ok(false);
+        }
+        n = match slot(i, node, "parent")? {
+            Value::Number(p) if p >= 0.0 && p < k as f64 => Some(p as usize),
+            _ => None,
+        };
+    }
+    Ok(false)
 }
 
 /// Whether the window `win` still takes the event `ev`: a dialog (`keep` is `Some`) always does,
@@ -2123,7 +2162,8 @@ fn answered(i: &mut Interp, keep: &[Value], answer: Value) -> JsResult<Value> {
 /// dialog's button without `onClick` and without a `click` listener of its own asks to close it
 /// with 1 when it is the default element and 2 when it is the cancel element, which `keep`
 /// (`show()`'s kept values) names; a palette has no `keep`. No handler or listener of a palette
-/// runs once a getter, a setter or an earlier handler of the event closed the palette.
+/// runs once a getter, a setter or an earlier handler of the event closed the palette or took the
+/// control out of it.
 fn take_event(i: &mut Interp, win: ObjId, nodes: ObjId, ev: ObjId, event: &str, keep: Option<&[Value]>) -> JsResult<()> {
     let id = match slot(i, ev, "id")? {
         Value::Number(n) if n >= 0.0 && n.fract() == 0.0 => n as usize,
@@ -2134,7 +2174,7 @@ fn take_event(i: &mut Interp, win: ObjId, nodes: ObjId, ev: ObjId, event: &str, 
         return Err(Abrupt::Internal("the host gave show an event for a control the dialog does not hold".into()));
     };
     let value = slot(i, ev, "value")?;
-    let taker = if keep.is_none() { Some((win, ev)) } else { None };
+    let taker = if keep.is_none() { Some((win, ev, c)) } else { None };
     match event {
         "click" => {
             let Some(handled) = click_control_for(i, c, &kind, taker)? else {
@@ -2221,7 +2261,7 @@ fn take_event(i: &mut Interp, win: ObjId, nodes: ObjId, ev: ObjId, event: &str, 
 
 /// Does the list `c` hold items with the texts in `seen` (an array of strings), in that order? True
 /// when `seen` is not an array. A text a later item's getter changes after it was compared counts
-/// as a change.
+/// as a change, and so does a text that is not a plain value of the item's own.
 fn same_items(i: &mut Interp, c: ObjId, seen: &Value) -> JsResult<bool> {
     let Some(seen) = seen.as_object() else { return Ok(true) };
     let seen = list_values(i, seen)?;
@@ -2240,11 +2280,12 @@ fn same_items(i: &mut Interp, c: ObjId, seen: &Value) -> JsResult<bool> {
             }
             texts.push((item, text));
         }
-        // Read again without running getters: only a text held as a plain value can be checked so.
+        // Read again without running getters. Only a text held as a plain value can be checked so:
+        // one a getter, an inherited property or an object gives cannot, and counts as a change.
         for (item, text) in texts {
             let now = match i.get_own_property(item, &key("text"))? {
                 Some(Prop::Data { value, .. }) if !matches!(value, Value::Object(_)) => value,
-                _ => continue,
+                _ => return Ok(false),
             };
             if i.to_str(&now)?.to_rust_string() != text {
                 return Ok(false);

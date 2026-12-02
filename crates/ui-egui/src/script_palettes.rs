@@ -47,7 +47,8 @@ pub(crate) struct PaletteWindow {
     /// the app takes them leaves each with its own control.
     given: Vec<(ScopeHandle, ScopeHandle, Vec<Queued>)>,
     /// The text each edit field gave the script, by the field's id, while its change waits: the
-    /// field shows it until the palette's field holds it or no event waits.
+    /// field shows it until no change of that field waits, even while the palette's field holds the
+    /// same text, since a run before the change may set the field to another one.
     pending: BTreeMap<u64, String>,
     open: bool,
 }
@@ -58,13 +59,13 @@ impl PaletteWindow {
     }
 
     /// The palette as the session has it now. A typed text whose field the palette no longer has is
-    /// dropped, and so is a given text once the field holds it, or once its change no longer waits
-    /// in the session (`waiting`: [`vectorcraft_engine::Session::script_palette_changes_waiting`]).
+    /// dropped, and so is a given text once its change no longer waits in the session (`waiting`:
+    /// [`vectorcraft_engine::Session::script_palette_changes_waiting`]).
     fn sync(&mut self, palette: ScriptPalette, waiting: &[(u64, u64)]) {
         self.palette = palette;
         script_window::keep_fields(&self.palette.dialog, &mut self.drafts);
         let (nodes, palette, given) = (&self.palette.dialog.nodes, self.palette.id, !self.given.is_empty());
-        self.pending.retain(|id, text| (given || waiting.contains(&(palette, *id))) && nodes.iter().any(|n| n.id == *id && n.text != *text));
+        self.pending.retain(|id, _| (given || waiting.contains(&(palette, *id))) && nodes.iter().any(|n| n.id == *id));
     }
 
     /// Draws the palette's controls in `ui` and takes what the person did, as its body does.

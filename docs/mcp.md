@@ -4090,11 +4090,14 @@ the same controls, handlers and limits:
   or close waits under what its scope and all the texts it commits allow. A text edited in several scopes
   goes under what all of them allow. A waiting click or change, and a text typed in a field, stay with their control when a
   run adds controls before it. A waiting event whose control is gone, or that its control can no longer take
-  because a handler disabled or hid it, is dropped. A list's change ends its run
-  with an error when a script added or removed the list's items after the person chose, even if the list again
-  holds the same texts. A text typed in a palette's field that is longer than 16 KiB stays in the field with the error in the status bar, and a click or close waits
-  until it is fixed. An error in a handler ends that run like any failed run, puts the documents back, and
-  leaves the palette open. In the app, `alert`, `confirm`, `prompt` and a dialog's `show()` throw inside a
+  because a handler disabled or hid it, is dropped. A list's change is dropped, with no error and no handler run,
+  when a script added or removed the list's items after the person chose and before the app put the change in
+  line. Once the change waits in line, it ends its run with an error when a script added or removed the list's
+  items, even if the list again holds the same texts, and when an item's text comes from a getter rather than a
+  plain value. A text typed in a palette's field that is longer than 16 KiB stays in the field with the error in the status bar, and a click or close waits
+  until it is fixed. An error in a handler that ends its run fails that run like any failed run, puts the
+  documents back, and leaves the palette open. A handler that a palette's `update()` runs throws its error from
+  that `update()` call: when the script catches it, the run goes on and keeps the handler's changes. In the app, `alert`, `confirm`, `prompt` and a dialog's `show()` throw inside a
   handler; with nobody to ask, a handler's run has no `answers` and ends at the first of them.
 - A session keeps at most 16 palettes, shown or hidden, past which `show()` throws a `RangeError`, and at most 64
   waiting events, past which an event is refused. Hiding or closing a palette drops its waiting events. These

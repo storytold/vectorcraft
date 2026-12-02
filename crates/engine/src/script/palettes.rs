@@ -275,13 +275,15 @@ impl Palettes {
     }
 
     /// The oldest waiting event for a palette of the engine `engine`, which a palette's `update()`
-    /// in a run of that engine takes and hands to the palette at once ([`Palettes::next_of`]).
-    pub(crate) fn take_for(&mut self, engine: &str) -> Option<Queued> {
+    /// in a run of that engine takes and hands to the palette at once ([`Palettes::next_of`]), with
+    /// the actions its handlers play: those of the run that first showed its palette.
+    pub(crate) fn take_for(&mut self, engine: &str) -> Option<(Queued, Vec<Playable>)> {
         let q = self.next_of(engine).map(|(_, q)| q)?;
         if let Some(taken) = self.taken_inline.as_mut() {
             taken.push(q.ticket);
         }
-        Some(q)
+        let actions = self.actions.iter().find(|(id, _)| *id == q.palette).map(|(_, a)| a.clone()).unwrap_or_default();
+        Some((q, actions))
     }
 
     /// Whether an event waits for a palette of the engine `engine`, which [`Palettes::take_for`]
@@ -450,11 +452,14 @@ impl Session {
 
     /// Starts the run of the oldest waiting palette event, when no run is going. → `None` when a
     /// run is going or no event waits; otherwise the run's name, or the error that ended it before
-    /// it began.
+    /// it began. An open edit that cannot be settled gives its error, and the events keep waiting.
     pub fn script_palette_start(&mut self) -> Option<Result<String>> {
-        // An event waits while a drag or an undo group is open, which a run cannot start in.
-        if self.script_running() || self.script_palettes.waiting.is_empty() || self.settle_for_script().is_err() {
+        if self.script_running() || self.script_palettes.waiting.is_empty() {
             return None;
+        }
+        // An event waits while a drag or an undo group is open, which a run cannot start in.
+        if let Err(e) = self.settle_for_script() {
+            return Some(Err(e));
         }
         let (palette, mut queued) = self.script_palettes.next()?;
         self.script_palettes.started_ticket = Some(queued.ticket);

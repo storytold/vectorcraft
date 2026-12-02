@@ -659,6 +659,66 @@ fn with_nobody_to_ask_an_event_whose_open_edit_cannot_be_settled_ends_with_that_
 }
 
 #[test]
+fn a_waiting_event_whose_open_edit_cannot_be_settled_gives_the_app_that_error_and_keeps_waiting() {
+    let mut s = one_doc();
+    run(&mut s, TOOLS).unwrap();
+    let id = only_palette(&s);
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
+    SETTLE_FAILS.with(|f| f.set(true));
+    let started = s.script_palette_start();
+    SETTLE_FAILS.with(|f| f.set(false));
+    let e = started.expect("the start gives the app its error").unwrap_err().to_string();
+    assert!(e.contains("could not be settled"), "{e}");
+    assert_eq!(s.script_palette_events_waiting(), 1, "the click waits for a later start");
+    assert!(s.script_palette_start().expect("the click starts its run").is_ok());
+}
+
+/// A palette in the engine `acts` whose button plays the action `Box` of the set `Set`, shown by
+/// a run given that action, which draws a rectangle; and how many objects the document holds.
+fn acts_palette(s: &mut Session, handler: &str) -> (u64, fn(&Session) -> usize) {
+    let actions =
+        json!([{"set": "Set", "name": "Box", "steps": [{"command": "shape.rectangle", "params": {"x": 40, "y": 0, "width": 5, "height": 5}}]}]);
+    let source = format!(
+        "#targetengine acts\nvar p = new Window('palette'); var b = p.add('button', undefined, 'Go'); b.onClick = function () {{ {handler} }}; p.show();"
+    );
+    s.execute("script.run", &json!({"source": source, "name": "p.js", "actions": actions})).unwrap();
+    fn objects(s: &Session) -> usize {
+        s.documents()[0].doc.layers.iter().map(|l| l.children().map_or(0, Vec::len)).sum()
+    }
+    (only_palette(s), objects)
+}
+
+#[test]
+fn a_handler_that_update_runs_plays_the_actions_of_the_run_that_showed_its_palette() {
+    let mut s = one_doc();
+    let (id, objects) = acts_palette(&mut s, "app.doScript('Box', 'Set'); vc.log('played');");
+    let before = objects(&s);
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
+    // A later run of the engine, given no actions, takes the click in its update().
+    let log = run(&mut s, "#targetengine acts\np.update(); try { app.doScript('Box', 'Set'); } catch (e) { vc.log(e.message); }").unwrap()["log"]
+        .clone();
+    assert_eq!(log, json!(["played", "there is no action set “Set”"]), "the run's own call plays the run's own actions");
+    assert_eq!(objects(&s), before + 1, "the handler's action drew its rectangle");
+}
+
+#[test]
+fn after_a_handler_that_update_runs_throws_the_run_plays_its_own_actions() {
+    let mut s = one_doc();
+    let (id, objects) = acts_palette(&mut s, "throw new Error('broken');");
+    let before = objects(&s);
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
+    let log = run(
+        &mut s,
+        "#targetengine acts\ntry { p.update(); } catch (e) { vc.log(e.message); } \
+         try { app.doScript('Box', 'Set'); } catch (e) { vc.log(e.message); }",
+    )
+    .unwrap()["log"]
+        .clone();
+    assert_eq!(log, json!(["broken", "there is no action set “Set”"]));
+    assert_eq!(objects(&s), before);
+}
+
+#[test]
 fn a_handler_plays_the_actions_of_the_run_that_showed_its_palette() {
     let mut s = one_doc();
     let actions =
@@ -709,14 +769,23 @@ fn a_point_change_a_palette_getter_makes_after_the_run_is_kept() {
 #[test]
 fn with_nobody_to_ask_an_event_that_replaces_a_waiting_one_answers_with_its_own_report() {
     let mut s = one_doc();
-    run(&mut s, TOOLS).unwrap();
+    run(
+        &mut s,
+        "#targetengine fields\nvar p = new Window('palette'); var one = p.add('edittext', undefined, ''); \
+         var two = p.add('edittext', undefined, ''); one.onChange = function () { vc.log('change ' + one.text); }; \
+         two.onChange = function () { vc.log('other ' + two.text); }; p.show();",
+    )
+    .unwrap();
     let id = only_palette(&s);
-    assert_eq!(s.script_palette_event(id, UiEvent::Change(2, crate::script::UiValue::Text("a".into()))), Ok(Waiting::Added));
-    assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
-    // The new change takes the waiting change's place, before the click.
-    let changed = s.execute("script.palette.event", &json!({"palette": id, "event": "change", "control": 2, "value": "z"})).unwrap();
-    assert_eq!(changed["log"], json!(["change z"]));
-    assert_eq!(s.script_palette_events_waiting(), 0, "the click after it ran too");
+    let text = |c: usize, t: &str| UiEvent::Change(c, crate::script::UiValue::Text(t.into()));
+    assert_eq!(s.script_palette_event(id, text(1, "a")), Ok(Waiting::Added));
+    assert_eq!(s.script_palette_event(id, text(2, "q")), Ok(Waiting::Added));
+    // The new change takes the place of the first field's change, ahead of the second field's.
+    let changed = s.execute("script.palette.event", &json!({"palette": id, "event": "change", "control": 1, "value": "z"})).unwrap();
+    assert_eq!(changed["log"], json!(["change z"]), "the report is the given change's, not the last run's");
+    assert_eq!(s.script_palette_events_waiting(), 0, "the second field's change ran too");
+    let texts = run(&mut s, "#targetengine fields\nvc.log(one.text + ' ' + two.text);").unwrap()["log"].clone();
+    assert_eq!(texts, json!(["z q"]));
 }
 
 #[test]

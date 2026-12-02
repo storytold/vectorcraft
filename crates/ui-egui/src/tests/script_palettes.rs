@@ -595,8 +595,21 @@ fn a_click_waiting_behind_a_run_at_its_dialog_asks_for_no_frames() {
     give(&app, id, UiEvent::Click(1));
     follow(&mut app);
     assert_eq!(app.session.script_palette_events_waiting(), 1);
-    assert!(settle(&mut app, |app, ctx| app.tick(ctx)), "the waiting click asks for no frames while the run waits for its answer");
+    let delay = settled_delay(&mut app);
+    assert_eq!(delay, std::time::Duration::MAX, "the waiting click asks for no frames, now or later, while the run waits for its answer");
     assert_eq!(app.session.script_palette_events_waiting(), 1, "the click still waits");
+}
+
+/// Runs the app's ticks until one asks for no later frame, at most five. → the last one's delay.
+fn settled_delay(app: &mut VectorcraftApp) -> std::time::Duration {
+    let mut delay = std::time::Duration::ZERO;
+    for _ in 0..5 {
+        delay = frame_delay(app, |app, ctx| app.tick(ctx));
+        if delay == std::time::Duration::MAX {
+            break;
+        }
+    }
+    delay
 }
 
 #[test]
@@ -607,13 +620,7 @@ fn a_click_waiting_for_an_open_undo_group_asks_for_no_frames_and_runs_after_it()
     give(&app, id, UiEvent::Click(1));
     follow(&mut app);
     assert_eq!(app.session.script_palette_events_waiting(), 1);
-    let mut delay = std::time::Duration::ZERO;
-    for _ in 0..5 {
-        delay = frame_delay(&mut app, |app, ctx| app.tick(ctx));
-        if delay == std::time::Duration::MAX {
-            break;
-        }
-    }
+    let delay = settled_delay(&mut app);
     assert_eq!(delay, std::time::Duration::MAX, "the waiting click asks for no frames, now or later, while the undo group is open");
     assert_eq!(app.session.script_palette_events_waiting(), 1, "the click still waits");
     app.run("edit.undoGroup.end", json!({})).unwrap();
@@ -645,6 +652,32 @@ fn a_given_text_stays_in_its_field_while_its_change_waits_for_a_run() {
     follow(&mut app);
     follow(&mut app);
     assert_eq!(shown(&app).as_deref(), Some("new"), "the field holds the text the script took");
+}
+
+#[test]
+fn a_given_text_stays_in_its_field_while_its_change_waits_after_a_run_set_the_field_to_it() {
+    let mut app = app();
+    let source = "#targetengine fields\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'old'); \
+                  t.onChange = function () { vc.log('change ' + t.text); }; p.show();";
+    let id = shown(&mut app, source);
+    start(&mut app, "while (true) {}");
+    script_runs::poll(&mut app);
+    with_palette(&app, id, |w| w.commit_text(1, "A")).unwrap();
+    follow(&mut app);
+    assert_eq!(app.session.script_palette_events_waiting(), 1, "the change waits for the run");
+    assert!(app.session.script_abandon());
+    let shown = |app: &VectorcraftApp| with_palette(app, id, |w| w.shown_text(1)).flatten();
+    // Runs before the change's set the field to the given text, then to another one.
+    for text in ["A", "B"] {
+        start(&mut app, &format!("#targetengine fields\nt.text = '{text}';"));
+        run_to_end(&mut app);
+        follow(&mut app);
+        assert_eq!(app.session.script_palette_events_waiting(), 1, "the change still waits after the run that set {text}");
+        assert_eq!(shown(&app).as_deref(), Some("A"), "the field keeps the given text after the run that set {text}");
+    }
+    assert!(script_palettes::start_next(&mut app));
+    run_to_end(&mut app);
+    assert_eq!(app.session.script_report().unwrap()["log"], json!(["change A"]));
 }
 
 #[test]

@@ -842,6 +842,10 @@ struct Host {
     dom: dom::State,
     /// The actions `app.doScript` can play.
     actions: Vec<actions::Playable>,
+    /// While a palette's `update()` gives a waiting event to its palette, the actions of the run
+    /// that showed that palette, which `app.doScript` plays in place of [`Host::actions`]. A
+    /// palette's `paletteTake` sets them and its `palettePending` clears them.
+    palette_actions: RefCell<Option<Vec<actions::Playable>>>,
     /// The index of each open document's active artboard as the run starts, by document uid. The
     /// view keeps that index while the run goes on, so the steps `app.doScript` plays act on it.
     active_artboards: Vec<(u64, usize)>,
@@ -2417,6 +2421,7 @@ impl Session {
             palette_event: RefCell::new(palette_event),
             dom: dom::State::new(heap_bytes),
             actions: request.actions,
+            palette_actions: RefCell::new(None),
             active_artboards: self.docs.iter().map(|d| (d.uid, dom::active_artboard(d))).collect(),
             artboard_picks,
             run_docs: RefCell::new(
