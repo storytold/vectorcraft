@@ -85,6 +85,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 }
             }
         }
+        self.writer_use(t);
         match t.kind {
             T::Ident => self.name(t, line),
             T::Punct => self.punct(t, line),
@@ -128,6 +129,13 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             Pending::Setter(l, true) => self.file_setter(l),
             Pending::Open(_) | Pending::Setter(_, false) | Pending::Name(..) | Pending::None => {}
         }
+    }
+
+    /// `SaveOptions.SAVECHANGES` read at `line`: a `Document.close` given it saves the document to
+    /// its own file, and the value may reach `close` through a variable or an argument.
+    fn save_changes(&mut self, line: Option<usize>) {
+        self.acc.feature(FeatureId::FileWrite, line);
+        self.acc.outside(OutsideId::FilesWritten, line, None);
     }
 
     /// A File object's `length`, `hidden` or `readonly` set at `line`: the file changes.
@@ -199,6 +207,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 self.acc.feature(FeatureId::FileDialog, line);
             } else if of(catalog::FOLDER) && catalog::FOLDER_PLACES.contains(&n) {
                 self.acc.feature(FeatureId::FilePlaces, line);
+            }
+            if n == catalog::SAVE_CHANGES && of(catalog::SAVE_OPTIONS) {
+                self.save_changes(line);
             }
             if n == catalog::ON_DRAW {
                 self.acc.feature(FeatureId::ScriptuiDrawing, line);
@@ -272,8 +283,17 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             "]" if is(h1, "[") && h0.is_some_and(|s| s.kind == T::Str) => {
                 let name = h0.map(|s| unquote(s.text, 16)).unwrap_or_default();
                 self.setter(&name, h2, h3, line);
+                if name == catalog::SAVE_CHANGES
+                    && word(h2, catalog::SAVE_OPTIONS)
+                    && !member_mark(h3)
+                    && !self.own_names.contains(catalog::SAVE_OPTIONS)
+                {
+                    self.save_changes(line);
+                }
             }
-            "(" => self.call(line),
+            // `local['saveAs']`: what the object before the bracket defines, for a call that may follow.
+            "[" => self.index_receiver = self.writer_bits(h0, h1, Some(t.start)),
+            "(" => self.call(t, line),
             // `Name.prototype["+"] = …` defines an operator.
             "=" => {
                 let operator = || h1.filter(|s| s.kind == T::Str).is_some_and(|s| catalog::OPERATORS.contains(&unquote(s.text, 4).as_str()));
@@ -287,17 +307,61 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         }
     }
 
+    /// Whether this `(` calls a document's `print`: the document-model member chain the `(` has just
+    /// set aside until its `)` is one of [`catalog::DOM_DOCUMENTS`] followed by `called`, the method
+    /// as the chain writes it (`.print()`, or `[]()` when brackets name it).
+    fn document_print(&self, called: &str) -> bool {
+        self.called_on(called).is_some_and(|receiver| catalog::DOM_DOCUMENTS.contains(&receiver))
+    }
+
+    /// Whether this `(` calls a method of the application object: `receiver`, which `before` comes
+    /// before, is the application object ([`Self::app_receiver`]), or the document-model member chain
+    /// the `(` has just set aside until its `)` is `app` followed by `called`. The chain starts at `app`
+    /// or at a variable that holds it, never at a property named `app` or at an `app` the script declared.
+    fn app_call(&self, called: &str, receiver: Option<Sig<'s>>, before: Option<Sig<'s>>) -> bool {
+        self.app_receiver(receiver, before) || self.called_on(called) == Some(catalog::DOM_ROOTS[0])
+    }
+
+    /// Whether the method `name`, which a string literal in brackets named, gives a document: the
+    /// member chain this `(` has just set aside, with `name` called on its receiver, is one of
+    /// [`catalog::DOM_DOCUMENTS`].
+    fn gives_document(&self, name: &str) -> bool {
+        let named =
+            |receiver: &str, d: &str| d.strip_prefix(receiver).and_then(|m| m.strip_prefix('.')).and_then(|m| m.strip_suffix("()")) == Some(name);
+        self.called_on("[]()").is_some_and(|receiver| catalog::DOM_DOCUMENTS.iter().any(|d| named(receiver, d)))
+    }
+
+    /// What the document-model member chain that this `(` has just set aside until its `)` holds before
+    /// `called`, when the chain ends with `called`.
+    fn called_on(&self, called: &str) -> Option<&str> {
+        let chain = self.suspended.last().filter(|c| c.wait.saturating_add(1) == self.depth());
+        chain.and_then(|c| c.path.strip_suffix(called))
+    }
+
     /// `(` after a name: a call.
-    fn call(&mut self, line: Option<usize>) {
+    fn call(&mut self, t: &Sig<'s>, line: Option<usize>) {
         let [h0, h1, h2, h3] = self.h;
-        // `doc['exportVariables'](f)`: a document method named by a string literal in brackets.
+        // `doc['saveAs'](f)`, `doc['exportVariables'](f)` and `app['open'](f)`: a method named by a string literal in brackets.
         if is(h0, "]")
             && is(h2, "[")
-            && let Some(name) = h1.filter(|s| s.kind == T::Str)
-            && catalog::DOM_FILE_WRITES.contains(&unquote(name.text, 32).as_str())
+            && let Some(name) = h1.filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 32))
         {
-            self.acc.feature(FeatureId::FileWrite, line);
-            self.acc.outside(OutsideId::FilesWritten, line, None);
+            if (catalog::DOM_FILE_WRITES.contains(&name.as_str()) && !Self::defines(self.index_receiver, &name))
+                || (name == catalog::DOM_PRINT && self.document_print("[]()"))
+            {
+                self.acc.feature(FeatureId::FileWrite, line);
+                self.acc.outside(OutsideId::FilesWritten, line, None);
+            } else if catalog::DOM_FILE_READS.contains(&name.as_str()) && self.app_call("[]()", h3, self.h4) {
+                self.acc.feature(FeatureId::FileRead, line);
+            }
+            // `app['open'](f)` and `app.documents['index'](0)` give a document, as `app.open(f)` and
+            // `app.documents.index(0)` do.
+            if self.gives_document(&name) {
+                let (depth, cap) = (self.depth(), self.chain_cap());
+                if let Some(c) = self.suspended.last_mut().filter(|c| c.wait.saturating_add(1) == depth) {
+                    c.name_call(&name, cap);
+                }
+            }
             return;
         }
         let Some(callee) = h0.filter(|s| s.kind == T::Ident) else { return };
@@ -318,9 +382,15 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 self.acc.feature(FeatureId::ScriptuiDrawing, line);
             } else if catalog::INSTANCE_DIALOGS.contains(&n) {
                 self.acc.feature(FeatureId::FileDialog, line);
-            } else if catalog::FOLDER_READS.contains(&n) || (file && catalog::FILE_READS.contains(&n)) {
+            } else if catalog::FOLDER_READS.contains(&n)
+                || (file && catalog::FILE_READS.contains(&n))
+                || (catalog::DOM_FILE_READS.contains(&n) && self.app_call(&format!(".{n}()"), h2, h3))
+            {
                 self.acc.feature(FeatureId::FileRead, line);
-            } else if (file && catalog::FILE_WRITES.contains(&n)) || catalog::DOM_FILE_WRITES.contains(&n) {
+            } else if (file && catalog::FILE_WRITES.contains(&n))
+                || (catalog::DOM_FILE_WRITES.contains(&n) && !Self::defines(self.writer_bits(h2, h3, Some(t.start)), n))
+                || (n == catalog::DOM_PRINT && self.document_print(".print()"))
+            {
                 self.acc.feature(FeatureId::FileWrite, line);
                 self.acc.outside(OutsideId::FilesWritten, line, None);
             } else if n == catalog::EXECUTE {
@@ -341,6 +411,93 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 self.acc.outside(OutsideId::UnseenCode, line, None);
             }
         }
+    }
+
+    /// Whether `receiver`, which `before` comes before, is the application object: the name `app`
+    /// that no `.` comes before and that the script has not declared as its own.
+    fn app_receiver(&self, receiver: Option<Sig<'s>>, before: Option<Sig<'s>>) -> bool {
+        word(receiver, catalog::DOM_ROOTS[0]) && !member_mark(before) && !self.shadowed.first().copied().unwrap_or(true)
+    }
+
+    /// The methods that `receiver`, which `before` comes before, defines when it is a variable holding
+    /// an object literal of the script's own ([`Analyzer::writers`]), not a property of the same name;
+    /// 0 for anything else. A receiver the check does not follow may be a document.
+    /// At call offset `at`, a variable assigned in a loop containing that offset may be a document.
+    fn writer_bits(&self, receiver: Option<Sig<'s>>, before: Option<Sig<'s>>, at: Option<usize>) -> u8 {
+        match receiver {
+            Some(r) if !self.unsure && r.kind == T::Ident && !member_mark(before) => {
+                let Some(bits) = self.writers.get(r.text).copied() else { return 0 };
+                if at.is_some() && !self.scopes.is_empty() && !self.declared_in_body(r.text) {
+                    return 0;
+                }
+                let looped = at.is_some_and(|at| {
+                    self.declared.looped_full
+                        || self.declared.looped.get(&(self.scopes.last().map(|s| s.start), r.text)).is_some_and(|ids| {
+                            let next = self.declared.loop_spans.partition_point(|(start, _)| *start <= at);
+                            next.checked_sub(1).is_some_and(|id| at < self.declared.loop_spans[id].1 && ids.binary_search(&id).is_ok())
+                        })
+                });
+                if looped { 0 } else { bits }
+            }
+            _ => 0,
+        }
+    }
+
+    /// A variable of [`Analyzer::writers`] used before `t` in any way but a member (`local.name`,
+    /// `local['name']`) or an assignment to it ([`Analyzer::assignment`]), or whose `saveAs` or
+    /// `exportFile` is assigned: another name may hold its object, or its methods may change, so its
+    /// own methods are no longer known (`var b = local`, `f(local)`, `local.saveAs = w`,
+    /// `local[k] = w`, `delete local.saveAs`).
+    fn writer_use(&mut self, t: &Sig<'s>) {
+        let [h0, h1, h2, h3] = self.h;
+        let changes = t.kind == T::Punct && (t.text == "=" || COMPOUND.contains(&t.text) || matches!(t.text, "++" | "--"));
+        let key = t.is(":") && (is(h1, "{") || is(h1, ","));
+        // `this.local = …` or `this['local'] = …`: `this` is the global object in the global code and in a
+        // function called without a receiver (ECMA-262 3rd edition, sections 10.2.1 and 10.2.3), so the
+        // global variable of that name may get another value.
+        if changes {
+            // `this`, not a property named `this` (`holder.this.d`).
+            let global = if is(h1, ".") && word(h2, "this") && !member_mark(h3) {
+                h0.filter(|s| s.kind == T::Ident).map(|s| s.text.to_string())
+            } else if is(h0, "]") && is(h2, "[") && word(h3, "this") && !member_mark(self.h4) {
+                h1.filter(|s| s.kind == T::Str).map(|s| unquote(s.text, 64))
+            } else {
+                None
+            };
+            if let Some(name) = global {
+                self.reassigned_global(&name);
+            }
+        }
+        let writer = |s: Option<Sig<'s>>, before: Option<Sig<'s>>| s.filter(|s| self.writer_bits(Some(*s), before, None) != 0).map(|s| s.text);
+        let escaped = if word(h0, "delete") {
+            // `delete local…`
+            writer(Some(*t), h0)
+        } else if let Some(name) = writer(h0, h1) {
+            // `local` followed by anything but a member, its own assignment or an object key's `:`.
+            (!t.is(".") && !t.is("[") && !t.is("=") && !key).then_some(name)
+        } else if is(h1, ".") && changes && h0.is_some_and(|m| catalog::DOM_FILE_WRITES.contains(&m.text)) {
+            // `local.saveAs = …`
+            writer(h2, h3)
+        } else if is(h0, "[") {
+            // `local[k]` with a key that is not a string literal.
+            writer(h1, h2).filter(|_| t.kind != T::Str)
+        } else if is(h1, "[") && h0.is_some_and(|s| s.kind == T::Str) {
+            // `local['name' + k]`.
+            writer(h2, h3).filter(|_| !t.is("]"))
+        } else if is(h0, "]") && is(h2, "[") && changes && h1.is_some_and(|m| catalog::DOM_FILE_WRITES.contains(&unquote(m.text, 32).as_str())) {
+            // `local['saveAs'] = …`, not `other.local['saveAs'] = …`.
+            writer(h3, self.h4)
+        } else {
+            None
+        };
+        if let Some(name) = escaped {
+            self.writers.remove(name);
+        }
+    }
+
+    /// Whether `bits` ([`Self::writer_bits`]) has `method`: the receiver's own `method` is called.
+    fn defines(bits: u8, method: &str) -> bool {
+        catalog::DOM_FILE_WRITES.iter().position(|m| *m == method).is_some_and(|i| bits & (1 << i) != 0)
     }
 
     /// Whether `receiver`, which `before` comes before, is a variable holding a File or Folder object
@@ -364,6 +521,11 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         let [h0, h1, h2, _] = self.h;
         if t.text.contains(catalog::ACTION_TEXT) {
             self.acc.feature(FeatureId::Actions, line);
+        }
+        // The value written as the string `"SaveOptions.SAVECHANGES"`.
+        let value = unquote(t.text, 32);
+        if value.strip_prefix(catalog::SAVE_OPTIONS).and_then(|r| r.strip_prefix('.')) == Some(catalog::SAVE_CHANGES) {
+            self.save_changes(line);
         }
         let compares = h0.is_some_and(|s| s.kind == T::Punct && matches!(s.text, "==" | "===" | "!=" | "!=="));
         if compares && word(h1, "typename") && is(h2, ".") {

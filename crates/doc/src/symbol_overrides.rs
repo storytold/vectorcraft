@@ -253,6 +253,7 @@ mod tests {
         let mut a = Node::group(NodeId(1), vec![Arc::new(text)]);
         apply(&mut a, &[SymbolOverride { path: vec![0], stroke: Some(red.clone()), ..Default::default() }]);
         let Some(NodeKind::Text(t)) = part(&a, &[0]).map(|n| &n.kind) else { panic!("type") };
+        assert_eq!(t.runs.len(), 1);
         assert!(t.runs.iter().all(|r| r.style.stroke == red && r.style.stroke_width == 1.0), "the stroke draws at 1 pt");
 
         // A path whose stroke has neither paint nor weight gets 1 pt too.

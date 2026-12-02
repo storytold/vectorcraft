@@ -208,15 +208,29 @@ fn window_menu_labels_start_in_one_column() {
     }
 }
 
-/// A key press builds the menus' states again once: the frames after it, with no press, keep them.
-#[test]
-fn a_key_press_rebuilds_the_menus_once() {
+/// An app with a new document whose installed fonts are cataloged, after the frames that build its first menus and the
+/// window's keymap. It runs in a process of its own ([`crate::testing::in_own_process`]): the menus' key holds the
+/// installed plug-ins' revision and the fonts' generation, which are the whole process's, so a plug-in that another test
+/// installs, or a font it adds, rebuilds this app's menus. `None` in the parent process.
+fn settled_app(test: &str) -> Option<(VectorcraftApp, egui::Context)> {
+    if !crate::testing::in_own_process(test) {
+        return None;
+    }
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends: wait for it.
+    vectorcraft_text::FontDb::global().family_list();
     app.run("file.new", json!({})).unwrap();
     let ctx = crate::testing::ui_context();
     for _ in 0..3 {
         app_frame(&mut app, &ctx, vec![]);
     }
+    Some((app, ctx))
+}
+
+/// A key press builds the menus' states again once: the frames after it, with no press, keep them.
+#[test]
+fn a_key_press_rebuilds_the_menus_once() {
+    let Some((mut app, ctx)) = settled_app("menus::tests::a_key_press_rebuilds_the_menus_once") else { return };
     let before = app.menus.rebuilds;
     for _ in 0..3 {
         app_frame(&mut app, &ctx, vec![]);
@@ -229,6 +243,28 @@ fn a_key_press_rebuilds_the_menus_once() {
         app_frame(&mut app, &ctx, vec![]);
     }
     assert_eq!(app.menus.rebuilds, before + 1);
+}
+
+/// A font added to the fonts the whole process shares builds the menus again with no input, Type › Font then lists it,
+/// and the idle frames after that keep the menus.
+#[test]
+fn a_new_font_rebuilds_the_menus() {
+    const FAMILY: &str = "Menurebuild Sans";
+    let Some((mut app, ctx)) = settled_app("menus::tests::a_new_font_rebuilds_the_menus") else { return };
+    let lists =
+        |app: &VectorcraftApp| app.menus.bar.items().into_iter().any(|it| it.command.id == "text.setStyle" && it.command.params["font"] == FAMILY);
+    assert!(!lists(&app));
+    let font = vectorcraft_text::test_fonts::named_copy(false, (FAMILY, "Regular", "Version 1.000", "MenurebuildSans-Regular"));
+    let before = app.menus.rebuilds;
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font.expect("the test font builds")), 1);
+    app_frame(&mut app, &ctx, vec![]);
+    assert!(app.menus.rebuilds > before, "the new font rebuilds the menus");
+    assert!(lists(&app), "Type › Font lists {FAMILY}");
+    let after = app.menus.rebuilds;
+    for _ in 0..3 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(app.menus.rebuilds, after, "idle frames keep the menus");
 }
 
 #[test]
@@ -445,7 +481,7 @@ fn menu_entry_shown_paths_keep_script_folder_names() {
     let items = vec![sub("Scripts", vec![sub("File", folder), cp("Other Script…", "ui.runScript", Value::Null)])];
     let mut out = vec![];
     crate::i18n::set_current(de);
-    flatten(&app, vec!["File".into()], vec![crate::i18n::t("File").into()], &items, &mut out);
+    flatten(&app, &super::command_shortcuts(&app), vec!["File".into()], vec![crate::i18n::t("File").into()], &items, &mut out);
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let script = out.iter().find(|e| e.command.as_deref() == Some(crate::scripts_menu::COMMAND)).unwrap();
     assert_eq!(script.path, ["File", "Scripts", "File"]);

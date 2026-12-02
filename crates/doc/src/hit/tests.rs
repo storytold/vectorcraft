@@ -3652,6 +3652,48 @@ fn a_shaper_groups_original_shapes_in_symbol_art_are_not_picked() {
     assert_eq!(symbol_part_at(&d, n, Point::new(50.0, 50.0), opt), Some(vec![0, 1]), "over the shown face");
 }
 
+/// A hover over empty canvas past many plain paths reads each path's effects once, and the layer's
+/// once.
+#[test]
+fn hovers_past_plain_paths_read_each_paths_effects_once() {
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(1000.0, 1000.0);
+    let l = d.layers[0].id;
+    let paths = 100;
+    for i in 0..paths {
+        let n = square(&mut d, (i % 10) as f64 * 60.0, (i / 10) as f64 * 60.0);
+        d.insert(Some(l), 0, n).unwrap();
+    }
+    let reads = || OWN_EFFECTS_READ.with(std::cell::Cell::get);
+    let before = reads();
+    assert!(hit_test(&d, Point::new(900.0, 900.0), HitOptions::default()).is_none());
+    let read = reads() - before;
+    assert_eq!(read, paths + 1, "each path's effects and the layer's are read once");
+    assert!(hit_at(&d, 25.0, 25.0, HitOptions::default()).is_some(), "a square is still hit");
+}
+
+/// Whether a compound clipping path, or a compound path, has a live effect is settled by the first
+/// object found with one: the members after it are not read.
+#[test]
+fn an_effect_on_a_compound_path_is_found_without_reading_its_members() {
+    set_clip_region(moved_clip_region);
+    set_drawn_art(shifted_art);
+    let mut d = Document::new(1000.0, 1000.0);
+    let members: Vec<_> = (0..100)
+        .map(|i| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(i as f64, 0.0, i as f64 + 5.0, 5.0)), Default::default())))
+        .collect();
+    let mut mask = Node::new(d.alloc_id(), NodeKind::Compound { children: members, rule: FillRule::NonZero });
+    mask.appearance.effects.push(test_move());
+    let reads = || OWN_EFFECTS_READ.with(std::cell::Cell::get);
+    let before = reads();
+    assert!(has_effects(&mask));
+    assert_eq!(reads() - before, 1, "the clipping path's own effect ends the search");
+    let symbols = d.symbol_boxes();
+    let before = reads();
+    assert!(draws_effects(&symbols, &mask));
+    assert_eq!(reads() - before, 1, "the compound path's own effect ends the search");
+}
+
 /// The pointer resting over empty canvas past many paths reads their anchors for their culling
 /// boxes on the first hover only: the next hovers use the boxes the paths keep.
 #[test]

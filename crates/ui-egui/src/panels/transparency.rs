@@ -380,11 +380,13 @@ fn mask_items(mask: Option<&OpacityMask>, can_make: bool) -> [(&'static str, &'s
 }
 
 /// The masked object's mask, also while editing it (the selection then is the mask art), whether the
-/// object controls apply, and whether Make is possible.
+/// object controls apply, and whether Make is possible. Make's check runs only for an object without a mask, the one
+/// case whose rows read it ([`mask_items`]).
 fn menu_context(app: &VectorcraftApp) -> (Option<Arc<Node>>, bool, bool) {
     let editing = app.session.active().is_some_and(|d| d.doc.mask_edit.is_some());
-    let n = first_node(app, &app.session.transparency_info());
-    let can_make = n.is_some() && !editing && crate::menus::enabled(app, "transparency.makeOpacityMask");
+    let n = app.session.transparency_target().and_then(|id| super::layers::node_arc(&app.session.active()?.doc, id));
+    let unmasked = n.as_ref().is_some_and(|n| n.extras().mask.is_none());
+    let can_make = unmasked && !editing && crate::menus::enabled(app, "transparency.makeOpacityMask");
     (n, object_controls(app, editing), can_make)
 }
 
@@ -450,6 +452,30 @@ mod tests {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         run_cmd(&mut app, "file.new", json!({"width": 100, "height": 100}));
         app
+    }
+
+    /// The menu's states check Make Opacity Mask only for a first object without a mask: a masked one shows Release,
+    /// Disable and Unlink instead, and Make dimmed without its check.
+    #[test]
+    fn the_menu_checks_make_only_for_an_object_without_a_mask() {
+        let mut app = new_app();
+        let rectangle = |app: &mut VectorcraftApp, x| run_cmd(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}));
+        let masked = rectangle(&mut app, 10)["id"].clone();
+        let art = rectangle(&mut app, 12)["id"].clone();
+        let plain = rectangle(&mut app, 50)["id"].clone();
+        run_cmd(&mut app, "transparency.makeOpacityMask", json!({"ids": [masked, art]}));
+        // How many times the states asked for Make's check, and whether Make is enabled.
+        let asked = |app: &VectorcraftApp| {
+            let mut states = CommandStates::new();
+            crate::menus::WHY_OFF_ASKED.with_borrow_mut(Vec::clear);
+            menu_states(app, &mut states);
+            let make = crate::menus::WHY_OFF_ASKED.take().iter().filter(|a| *a == "transparency.makeOpacityMask").count();
+            (make, states.get(&CommandRef::new("transparency.makeOpacityMask")).is_some_and(CommandState::is_enabled))
+        };
+        run_cmd(&mut app, "select.set", json!({"ids": [masked]}));
+        assert_eq!(asked(&app), (0, false), "a masked object: Make is dimmed without its check");
+        run_cmd(&mut app, "select.set", json!({"ids": [plain]}));
+        assert_eq!(asked(&app), (1, true), "an object without a mask: Make's check runs once");
     }
 
     #[test]
