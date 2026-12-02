@@ -241,6 +241,7 @@ fn cmyk_jpegs_keep_their_ink_amounts() {
              /ImageMatrix [2 0 0 -2 0 2] /DataSource currentfile /ASCIIHexDecode filter /DCTDecode filter >> image\n{data}>"
         ));
         let got = inks(&r).data;
+        assert_eq!(got.len(), want.len(), "{decode}: {got:?}");
         assert!(got.iter().zip(&want).all(|(a, b)| a.abs_diff(*b) <= 3), "{decode}: {got:?}");
     }
 }

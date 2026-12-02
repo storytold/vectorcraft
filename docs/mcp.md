@@ -13658,7 +13658,12 @@ for near matches; when none passes, the shape stays an outline. Glyphs fused int
 or 65,536 path elements is matched whole only. One command groups at most 16,384 contours, in selection order; the shapes after them are
 matched whole only. Near matching compares a shape with at most the 256 glyphs closest to it in proportion, in at
 most 50 million point comparisons per shape and 2 billion per command, ranking a glyph by proportion counting as one
-comparison per contour and one more; past them, the glyphs not yet ranked or compared are left out. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
+comparison per contour and one more; past them, the glyphs not yet ranked or compared are left out. Those 256 can
+all be glyphs of other fonts drawn alike (a period or a dot): a shape matched whole, whose matches are all near
+matches in other fonts than that of the line before it, is also compared with the 256 glyphs of that line's font
+closest to it in proportion when it does not join the line, and joins the line when one of them fits. A shape with an
+exact match, a shape split into several glyphs, a shape that matches no glyph at all and a shape after an unmatched
+shape are not compared again. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
 selection order, then the runs of groups of the compound paths. Glyphs close only to the shapes and runs past that
 limit are not looked up. At most 262,144 glyphs are drawn to check whether they could near match, and at most 32,768
 are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
@@ -17082,7 +17087,7 @@ Commands:
 - `addon.pathtools.bridge {radius?, gap?, reach?, keepOriginals?, ids?}` joins circles (`ids`, default: the selection,
   with a group other than a clipping group giving the objects inside it at any depth, which must all be circles; paths
   whose outline is a circle, not hidden or locked) into metaball (aka meatball) shapes, as one undo step (Object ›
-  Plug-ins › Path Precision Tools › Smooth Bridge…). Two circles become one closed outline that goes around each circle
+  Plug-ins › Path Precision Tools › Common Tangents… with External and Curved). Two circles become one closed outline that goes around each circle
   on its side away from the other and along two concave arcs, one on each side of the line through the centers, each
   touching both circles from outside, so every anchor is smooth. `radius` is the arcs' radius as a percentage of the
   smaller circle's radius (1 to 1,000, 100 by default): a larger radius makes a wider, gentler bridge. `gap` (0 to 1,000
@@ -17112,10 +17117,11 @@ Commands:
   other stays as it is. The shapes and the circles left as they are are selected. It is an error when any pair within
   reach has one circle inside the other, when no pair within reach can be bridged (suggesting a larger radius or gap
   only when the largest would bridge a pair of them under these rules), when no two circles are within reach, and above 2,000 circles or 8,000 bridges. → `{ids, alone}`:
-  the shapes and the circles left as they are, with `id` as well for two circles. Smooth Bridge… opens a dialog
-  (`ui.menuDialog {command}`, key `addon.pathtools.bridge`) with Constant Gap (a Gap field in place of the Radius field in
-  percent), Reach (unavailable when the selection, a selected group's objects counted, holds two objects), Keep Originals
-  and Preview.
+  the shapes and the circles left as they are, with `id` as well for two circles. Opening `addon.pathtools.bridge`
+  from the menu dialog (`ui.menuDialog {command}`) opens Common Tangents' dialog (key
+  `addon.pathtools.commonTangents`) with External and Curved on, described under
+  `addon.pathtools.commonTangents`. No menu item runs `addon.pathtools.bridge`, and the command palette and Keyboard
+  Shortcuts leave it out; scripts and actions still run it.
 - `addon.pathtools.tangentCircle {ids?, radius?, circle?}` draws the circles that touch two paths or compound paths
   and have `radius` (0.01 to 1,000,000 pt, needed with two), or that touch three (which set the radius themselves, so
   `radius` is then an error), as one undo step (Object › Plug-ins › Path Precision Tools › Tangent Circle…). `ids`
@@ -17216,7 +17222,7 @@ Commands:
 - `addon.pathtools.shape.convert {ids?}` makes the selected plain closed paths that are rectangles, ellipses or
   polygons with equal sides and corners (stretched along their own axes at most) parametric shapes with the same
   outline. → `{ids}` (those converted).
-- `addon.pathtools.commonTangents {tangents?, centerline?, ids?}` adds the common tangent lines of two convex closed
+- `addon.pathtools.commonTangents {tangents?, centerline?, connect?, curved?, radius?, gap?, reach?, keepOriginals?, ids?}` adds the common tangent lines of two convex closed
   paths (`ids`, or the two selected objects) as separate open paths: lines that touch both paths without crossing into
   either. `tangents`: `external` (both paths on the same side of the line), `internal` (lines that run between them)
   or `all` (default). With `centerline: true` it also adds the line joining the two centers: an ellipse's center, or
@@ -17241,9 +17247,19 @@ Commands:
   runs from the point to the path's center. Two points are refused with "select two closed paths". The lines are
   stroked with the current stroke color and weight (black when the stroke is None), have no fill, go directly above
   the upper of the two paths and are selected; one undo step. When there is no tangent of the kind asked for,
-  nothing changes, and the result's `warning` says why. Common Tangents… opens a dialog (Tangents, Centerline) with
-  Preview; with a point selected, every Tangents choice gives the same lines. → `{ids, external, internal,
-  centerline, warning?}` (`centerline`: the centerline's id, or null).
+  nothing changes, and the result's `warning` says why. → `{ids, external, internal, centerline, warning?}`
+  (`centerline`: the centerline's id, or null). With `connect: true` the two tangents of each kind become one closed
+  path instead of two lines, joined by the chords between where they touch each path (two internal tangents make a
+  crossed shape, and a point's two lines make a triangle); a kind with one tangent stays a line, and the centerline
+  stays a line. With `curved: true` it joins the selected circles into one outline along concave arcs instead, as
+  `addon.pathtools.bridge` does, taking that command's `radius` or `gap`, `reach`, `keepOriginals` and `ids`, and
+  the result is that command's. `tangents` other than `external`, `centerline` and `connect: false` with `curved` are
+  an error, and so are `radius`, `gap`, `reach` and `keepOriginals` without it. Common Tangents… opens a dialog with
+  Tangents, Centerline and Connect tangents; with External it also shows Straight and Curved (Straight by default) and
+  the bridge's options: Constant Gap (a Gap field in place of the Radius field in percent), Reach (unavailable when the
+  selection, a selected group's objects counted, holds two objects) and Keep Originals, which take input only with
+  Curved. With Curved, Centerline is unavailable and Connect tangents shows on. Choosing another kind of tangent goes
+  back to Straight. With a point selected, every Tangents choice gives the same lines.
 - `addon.pathtools.boundingRectangle {each?, offset?}` draws a live rectangle on the geometric bounding box of the
   selected objects, strokes and effects left out (Object › Plug-ins › Path Precision Tools › Add Bounding Rectangle…,
   #6966). `addon.pathtools.boundingCircle {each?, offset?}` draws the smallest live circle that holds the outlines of
