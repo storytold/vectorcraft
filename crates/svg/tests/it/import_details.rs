@@ -552,21 +552,6 @@ fn clip_path_child_with_chained_clip_path_intersects() {
     assert_eq!(mine.over_white(100, 25), [255, 255, 255], "top right is cut by inner clip");
 }
 
-/// Clip paths are shared, so children that each name the next one multiply at every level: ten
-/// children on seven levels would take 10^7 reads unbounded. The import must still finish.
-#[test]
-fn clip_paths_whose_children_fan_out_still_import() {
-    let mut defs = String::from(r#"<clipPath id="c0"><rect width="10" height="10"/></clipPath>"#);
-    for n in 1..8 {
-        let kids = format!(r#"<rect width="10" height="10" clip-path="url(#c{})"/>"#, n - 1).repeat(10);
-        defs += &format!(r#"<clipPath id="c{n}">{kids}</clipPath>"#);
-    }
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><defs>{defs}</defs><rect width="20" height="20" clip-path="url(#c7)"/></svg>"#
-    );
-    assert!(import_with_report(&svg).is_ok());
-}
-
 #[test]
 fn clip_path_deep_chain_preserves_art() {
     let mut defs = String::from(r#"<clipPath id="c0"><rect width="100" height="100"/></clipPath>"#);

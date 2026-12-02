@@ -1065,60 +1065,6 @@ fn linear_light_blur_mixes_light_not_values() {
     }
 }
 
-/// Timings on a 2000 × 2000 raster (`cargo test -p vectorcraft-effects --release -- --ignored
-/// --nocapture pixel_timings`).
-#[test]
-#[ignore]
-fn pixel_timings() {
-    let (w, h) = (2000, 2000);
-    let src = image(w, h, |x, y| [(x % 256) as u8, (y % 256) as u8, ((x ^ y) % 256) as u8, 255]);
-    let s = PixelSpace {
-        to_doc: Affine::IDENTITY,
-        px: 1.0,
-        center: Point::new(1000.0, 1000.0),
-        size: vectorcraft_geom::Vec2::new(2000.0, 2000.0),
-        channels: Channels::Rgb,
-        line: 1.0,
-        extent: 0.0,
-    };
-    let cases = [
-        ("blur.radial", json!({"quality": "draft"})),
-        ("blur.radial", json!({"quality": "good"})),
-        ("blur.radial", json!({"quality": "best", "method": "zoom"})),
-        ("blur.smart", json!({"quality": "low"})),
-        ("blur.smart", json!({"quality": "high", "radius": 30})),
-        ("sharpen.unsharpMask", json!({"radius": 20})),
-        ("brushStrokes.accentedEdges", json!({"edgeWidth": 14})),
-        ("brushStrokes.angledStrokes", json!({"strokeLength": 50})),
-        ("brushStrokes.crosshatch", json!({"strokeLength": 50, "strength": 3})),
-        ("brushStrokes.darkStrokes", json!({})),
-        ("brushStrokes.inkOutlines", json!({"strokeLength": 50})),
-        ("brushStrokes.spatter", json!({"sprayRadius": 25})),
-        ("brushStrokes.sprayedStrokes", json!({"strokeLength": 20, "sprayRadius": 25})),
-        ("brushStrokes.sumiE", json!({"strokeWidth": 15})),
-        ("pixelate.colorHalftone", json!({"maxRadius": 4})),
-        ("pixelate.crystallize", json!({"cellSize": 3})),
-        ("pixelate.crystallize", json!({"cellSize": 300})),
-        ("pixelate.mezzotint", json!({"type": "grainyDots"})),
-        ("pixelate.pointillize", json!({"cellSize": 3})),
-        ("pixelate.pointillize", json!({"cellSize": 300})),
-        ("texture.craquelure", json!({"crackSpacing": 2})),
-        ("texture.craquelure", json!({"crackSpacing": 100})),
-        ("texture.grain", json!({"grainType": "clumped"})),
-        ("texture.mosaicTiles", json!({"tileSize": 2})),
-        ("texture.patchwork", json!({"squareSize": 0})),
-        ("texture.stainedGlass", json!({"cellSize": 2})),
-        ("texture.texturizer", json!({"texture": "sandstone", "scaling": 50})),
-        ("texture.texturizer", json!({"texture": "burlap"})),
-    ];
-    for (id, p) in cases {
-        let mut d = src.clone();
-        let t = std::time::Instant::now();
-        fx(id, p.clone()).apply(&mut d, w, h, &s);
-        println!("{id} {p}: {:?}", t.elapsed());
-    }
-}
-
 #[test]
 fn pixelate_params_take_defaults_and_stay_in_range() {
     assert_eq!(fx("pixelate.colorHalftone", json!({})), PixelFx::ColorHalftone { max_radius: 8.0, angles: [108.0, 162.0, 90.0, 45.0] });

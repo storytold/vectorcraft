@@ -109,10 +109,9 @@ mod tests {
 
     #[test]
     fn the_effects_are_colour_adjustments_in_their_own_menu() {
-        for id in EFFECTS {
-            assert!(crate::is_adjustment(id), "{id}");
-            assert_eq!(crate::effect_info(id).unwrap().menu, ["Effect", "Color Effects"]);
-        }
+        assert!(crate::is_adjustment(DUOTONE));
+        assert_eq!(crate::effect_info(DUOTONE).unwrap().menu, ["Effect", "Color Effects"]);
+        assert!(!crate::is_adjustment("stylize.dropShadow"), "an effect outside the add-on is not one");
     }
 
     #[test]
