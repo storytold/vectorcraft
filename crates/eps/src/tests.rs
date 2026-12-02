@@ -301,12 +301,23 @@ fn spread_gradients_are_written_with_their_stops_repeated() {
 fn a_spread_gradient_without_stops_is_written() {
     use vectorcraft_color::GradientSpread;
     for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
-        let g = GradientPaint::new(Gradient { spread: GradientSpread::Repeat, repeats: 3, ..Gradient::new(kind, vec![]) });
-        let paint = Paint::Gradient(Box::new(g));
-        let d = doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), paint.clone(), paint, 4.0)]);
-        export(&d, &opts(&d), None, None).unwrap();
-        export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap();
-        crate::export_ai_editing(&d, &crate::AiEditingOptions::default()).unwrap();
+        let doc = |spread: GradientSpread| {
+            let g = GradientPaint::new(Gradient { spread, repeats: 3, ..Gradient::new(kind, vec![]) });
+            let paint = Paint::Gradient(Box::new(g));
+            doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), paint.clone(), paint, 4.0)])
+        };
+        let (d, pad) = (doc(GradientSpread::Repeat), doc(GradientSpread::Pad));
+        assert_eq!(page_of(&d, &opts(&d)), page_of(&pad, &opts(&pad)), "{kind:?}: EPS");
+        assert_eq!(
+            export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap().bytes,
+            export_legacy_ai(&pad, &LegacyAiOptions::default()).unwrap().bytes,
+            "{kind:?}: legacy .ai"
+        );
+        assert_eq!(
+            crate::export_ai_editing(&d, &crate::AiEditingOptions::default()).unwrap().program,
+            crate::export_ai_editing(&pad, &crate::AiEditingOptions::default()).unwrap().program,
+            "{kind:?}: .ai editing data"
+        );
     }
 }
 
@@ -2359,15 +2370,15 @@ fn symbol_art_effects_are_written_where_they_draw() {
 
 #[test]
 fn level_preview_and_overprint_ids_read_back() {
-    for l in Level::ALL {
-        assert_eq!(Level::from_id(l.id()), Some(l));
-    }
+    assert_eq!(Level::from_id("3"), Some(Level::Three));
     assert_eq!(Level::from_id("LanguageLevel 2"), Some(Level::Two));
     assert_eq!(Level::from_id("1"), None);
-    for p in Preview::ALL {
-        assert_eq!(Preview::from_id(p.id()), Some(p));
-    }
+    assert_eq!(Level::from_id("23"), None);
+    assert_eq!(Preview::from_id(" TIFFCOLOR "), Some(Preview::TiffColor));
+    assert_eq!(Preview::from_id("tiffBw"), Some(Preview::TiffBlackWhite));
+    assert_eq!(Preview::from_id("tiff"), None);
     assert_eq!(Overprint::from_id("DISCARD"), Some(Overprint::Discard));
+    assert_eq!(Overprint::from_id(""), None);
 }
 
 #[test]
