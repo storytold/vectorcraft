@@ -696,9 +696,13 @@ mod tests {
         let c = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
         assert_eq!(c, layer, "the scenario needs the id to be reused");
         s.execute("edit.paste", &json!({})).unwrap();
-        let d = &s.doc().unwrap().doc;
+        let st = s.doc().unwrap();
+        let d = &st.doc;
         let compound = d.node(NodeId(c)).unwrap();
-        assert!(compound.children().unwrap().iter().all(|ch| matches!(ch.kind, vectorcraft_doc::NodeKind::Path { .. })));
+        assert_eq!(compound.children().unwrap().len(), 1, "the compound path holds only the rectangle it was made from");
+        let pasted = st.selection.objects.clone();
+        assert_eq!(pasted.len(), 1);
+        assert!(d.parent_of(pasted[0]).is_some_and(|p| d.node(p).unwrap().is_layer()), "the copy lands on a layer");
     }
 
     #[test]

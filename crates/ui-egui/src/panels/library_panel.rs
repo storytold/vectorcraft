@@ -24,7 +24,7 @@ use std::rc::Rc;
 use craft::behavior::{IconId, Selection, SelectionModel};
 use craft::host::PickRequest;
 use craft::theme::variant::Tone;
-use craft::ui::contract::{Bind, MemoKey, MemoProps, SelectMode, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, Entry, MemoKey, MemoProps, SelectMode, Show as _, ShowContainer as _, Trigger};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::{Notice, NoticeAction, NoticeLayout};
 use craft::ui::patterns::presets::{PresetBrowser, PresetEvent, PresetFns, PresetRow, PresetRowMenu, PresetSource, PresetState, PresetView};
@@ -729,7 +729,8 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     let title = library_name(id, &name).to_string();
     // The footer stays under the browser, which scrolls in the room left above it.
     let footer_out = RefCell::new(None);
-    let any = !selection.items.is_empty() && can_add(app, K::KIND);
+    let can_add = can_add(app, K::KIND);
+    let any = !selection.items.is_empty() && can_add;
     let mut shown = Panel::new(title.clone())
         .collection_body()
         .footer(|ui, _| *footer_out.borrow_mut() = Some(footer_bar::<K>(any).show_footer(ui)))
@@ -740,7 +741,9 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
                 .select(SelectMode::Multi)
                 .selection(Bind::given(selection.clone()))
                 .empty(tl!("This library is empty."))
-                .row_menu(PresetRowMenu::Off)
+                .row_menu(PresetRowMenu::Host)
+                .row_items(move |_: &LibraryKey| vec![Entry::new("ui.libraryPanel.add".to_owned(), K::ADD).enabled(can_add)])
+                .host_version(u64::from(can_add))
                 .drags(K::drags())
                 .show(ui)
         });
@@ -750,6 +753,11 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     for event in events {
         match event {
             PresetEvent::Selection(change) => chosen.apply(change),
+            PresetEvent::Menu { target, command, .. } if command == "ui.libraryPanel.add" && can_add => {
+                let names =
+                    if chosen.items.contains(&target) { chosen.items.iter().map(|key| key.name.clone()).collect() } else { vec![target.name] };
+                K::add(app, id, names);
+            }
             // A plain click on an item also adds and applies it; folders and modifier clicks only select.
             PresetEvent::Select { key, mods, .. } if !key.folder && !mods.shift && !mods.cmd => clicked = Some(key.name),
             _ => {}
