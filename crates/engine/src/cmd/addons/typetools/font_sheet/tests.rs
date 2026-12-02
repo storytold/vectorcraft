@@ -312,7 +312,9 @@ fn bad_params_are_refused_without_a_change() {
         assert!(s.execute(COMMAND, &bad).is_err(), "{bad}");
     }
     assert_eq!(steps(&s), before);
-    assert!(s.doc().unwrap().doc.layers.iter().all(|l| l.children().is_none_or(|c| c.is_empty())), "nothing was drawn");
+    let layers = &s.doc().unwrap().doc.layers;
+    assert!(!layers.is_empty(), "the document keeps its layers");
+    assert!(layers.iter().all(|l| l.children().is_none_or(|c| c.is_empty())), "nothing was drawn");
 }
 
 /// Fonts left out are named in the warning, the first five of them, with a count of the rest.
