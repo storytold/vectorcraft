@@ -215,11 +215,20 @@ pub(crate) struct ArgMap {
 #[derive(Clone, Debug)]
 pub(crate) struct ForIn {
     pub(crate) keys: Vec<Key>,
-    /// For each name, how many proxies came before the object that first listed it on the
-    /// chain; empty when no name came after a proxy. A missing entry counts as 0.
-    pub(crate) starts: Vec<u32>,
+    /// The proxies whose `ownKeys` trap returned a listed name, each with the positions in `keys`
+    /// of the names it returned.
+    pub(crate) listed: Vec<Listed>,
     pub(crate) pos: usize,
     pub(crate) object: Option<ObjId>,
+}
+
+/// A proxy on a `for-in` loop's chain and the positions, in ascending order, of the listed names
+/// its `ownKeys` trap returned. The loop asks the proxy for a name's descriptor only when the
+/// name's position is here.
+#[derive(Clone, Debug)]
+pub(crate) struct Listed {
+    pub(crate) proxy: ObjId,
+    pub(crate) positions: Vec<u32>,
 }
 
 /// What kind of object it is, with the internal state that kind has.
@@ -1182,8 +1191,9 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
         }
         Class::ForIn(state) => {
             work.extend(state.object.iter().map(|o| o.0));
+            work.extend(state.listed.iter().map(|l| l.proxy.0));
             strings.bytes += state.keys.iter().map(|k| string_bytes(k.len())).sum::<usize>();
-            strings.bytes += state.starts.len() * crate::interp::SOURCE_ENTRY_BYTES;
+            strings.bytes += crate::interp::listed_bytes(&state.listed);
         }
         Class::Symbol(s) => strings.add_symbol(s),
         Class::IterRecord(r) => {

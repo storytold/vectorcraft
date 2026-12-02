@@ -1817,6 +1817,74 @@ fn for_in_over_a_proxy_visits_an_inherited_name_the_proxy_did_not_list() {
 }
 
 #[test]
+fn for_in_asks_only_the_proxies_that_listed_a_name() {
+    // `a` lists `x` and has no descriptor for it; `b` did not list `x`, so its descriptor does
+    // not hide `c`'s.
+    let chain = |a_desc: &str| {
+        format!(
+            "var c = {{ x: 1 }};
+             var b = new Proxy({{}}, {{
+                 ownKeys: function () {{ return []; }},
+                 getOwnPropertyDescriptor: function () {{ return {{ value: 0, enumerable: false, configurable: true }}; }},
+                 getPrototypeOf: function () {{ return c; }}
+             }});
+             var a = new Proxy({{}}, {{
+                 ownKeys: function () {{ return ['x']; }},
+                 getOwnPropertyDescriptor: function () {{ return {a_desc}; }},
+                 getPrototypeOf: function () {{ return b; }}
+             }});
+             var seen = [];
+             for (var name in a) seen.push(name);"
+        )
+    };
+    truth(&format!("{} seen.join() === 'x'", chain("undefined")));
+    // A non-enumerable descriptor from the proxy that listed `x` still hides `c`'s.
+    truth(&format!("{} seen.join() === ''", chain("{ value: 0, enumerable: false, configurable: true }")));
+    // The proxy that listed `y` is asked after a prototype change moves it nearer the start.
+    truth(
+        "var b = new Proxy({}, {
+             ownKeys: function () { return ['x', 'y']; },
+             getOwnPropertyDescriptor: function () { return { value: 1, enumerable: true, configurable: true }; }
+         });
+         var a = new Proxy({}, { ownKeys: function () { return []; }, getPrototypeOf: function () { return b; } });
+         var o = Object.create(a);
+         var seen = [];
+         for (var name in o) { seen.push(name); if (name === 'x') Object.setPrototypeOf(o, b); }
+         seen.join() === 'x,y'",
+    );
+}
+
+#[test]
+fn for_in_reaches_a_name_past_a_typed_array_without_that_element() {
+    truth(
+        "var ta = new Uint8Array(1);
+         Object.setPrototypeOf(ta, { 2: 'x' });
+         var seen = [];
+         for (var name in ta) seen.push(name);
+         var p = new Proxy({}, { ownKeys: function () { return []; }, getPrototypeOf: function () { return ta; } });
+         var viaProxy = [];
+         for (var name in p) viaProxy.push(name);
+         seen.join() === '0,2' && viaProxy.join() === '0,2'",
+    );
+}
+
+#[test]
+fn apply_reads_the_list_length_with_to_length_in_es2015() {
+    truth(
+        "function count() { return arguments.length; }
+         var p = new Proxy(count, {});
+         count.apply(null, { length: -1 }) === 0 && p.apply(null, { length: -1 }) === 0 && count.apply(null, null) === 0
+             && count.apply(null, { length: 2.5 }) === 2",
+    );
+    // Without the option the length is read with ToUint32, so -1 is too many arguments.
+    let legacy = Realm::with_options(Options::default(), Limits::default()).run(
+        "function count() { return arguments.length; }
+         (function () { try { count.apply(null, { length: -1 }); } catch (e) { return e instanceof RangeError; } return false; })()",
+    );
+    assert_eq!(legacy, Ok(JsValue::Bool(true)));
+}
+
+#[test]
 fn a_subclassable_built_in_does_not_unwrap_a_revoked_new_target() {
     truth(
         "class C extends Number { constructor(v) { r.revoke(); super(v); } }

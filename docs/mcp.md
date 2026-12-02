@@ -2872,7 +2872,9 @@ a `for-in` prototype walk count against the heap limit. Each name an `ownKeys` t
 UTF-16 code units. The `ownKeys` invariant check takes one unit of fuel for each of the target's own keys. When the
 target is non-extensible or has a non-configurable property, the check also looks names up in the trap's result, and
 each name it looks up takes fuel for its UTF-16 code units. A trap result that breaks one of the proxy invariants,
-or any operation on a revoked proxy, throws a `TypeError`. A
+or an operation that uses a revoked proxy's internal methods (reading, writing or deleting a property, `in`, `Object.keys`,
+a call or `new`), throws a `TypeError`. `typeof` on a revoked proxy does not throw: it gives `"function"` or
+`"object"` as it did before the proxy was revoked. A
 proxy in a command's params throws a `TypeError` without running its traps. An engine that `#targetengine` keeps gets
 `Proxy` and `Reflect` at its first ECMAScript 2015 run and keeps them for later `.jsx` runs.
 A `.jsx` script or a `source` string run as a script has neither global in a fresh engine.
@@ -2922,7 +2924,8 @@ the same key twice (two Symbols are the same key only when they are the same Sym
 result is checked against the target's non-configurable keys of both kinds. A `for-in` prototype walk keeps the current proxy reachable
 through key collection and its `getPrototypeOf` call, even if `ownKeys` removes it from the receiver's prototype chain.
 A `for-in` loop checks each proxy candidate's descriptor
-when iteration reaches that name. An `ownKeys` result is read and its elements are validated before duplicate
+when iteration reaches that name, and asks only the proxies whose `ownKeys` trap returned the name, wherever they sit
+on the chain then; a typed array without the element a name gives does not hide that name on its prototypes. An `ownKeys` result is read and its elements are validated before duplicate
 names are rejected; a later getter's exception takes precedence over the duplicate-name error.
 Deleting a binding in a `with` scope calls the proxy's `deleteProperty`
 trap without first calling its `getOwnPropertyDescriptor` trap. Target descriptor values and accessors stay
