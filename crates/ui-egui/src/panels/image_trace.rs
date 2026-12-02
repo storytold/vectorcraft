@@ -1086,6 +1086,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         let state = states.get(&command).cloned().unwrap_or_else(CommandState::new).enabled(enabled);
         states.set(command, state);
     }
+    states.set(CommandRef::new("ui.imageTrace.reset"), CommandState::new().title(tl!("Reset to Default")));
 }
 
 /// The panel's own menu commands.

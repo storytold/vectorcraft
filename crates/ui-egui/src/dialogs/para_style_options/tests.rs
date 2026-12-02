@@ -574,11 +574,17 @@ fn clear_all_tabs_can_be_clicked_in_a_narrow_viewport() {
         for _ in 0..5 {
             frame(&mut app, vec![]);
         }
+        // The dialog's first frames measure it before its body runs; the Tabs pane picked before them stays shown.
+        assert_eq!(fields(&app)["tab"], json!("tabs"), "the dialog left Tabs in its first frames at {width} points");
         let out = frame(&mut app, vec![]);
         let nodes = out.platform_output.accesskit_update.unwrap().nodes;
-        let clear = nodes.iter().find(|(_, node)| node.role() == Role::Button && node.label() == Some("Clear All Tabs")).unwrap();
+        let clear = nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some("Clear All Tabs"))
+            .unwrap_or_else(|| panic!("Clear All Tabs is missing at {width} points"));
         let bounds = clear.1.bounds().unwrap();
         let at = pos2(((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32);
+        assert!(screen.contains(at), "Clear All Tabs at {bounds:?} is outside the {width}-point viewport");
 
         assert_eq!(tab_rows(&app).len(), 2);
         frame(&mut app, vec![Event::PointerMoved(at)]);

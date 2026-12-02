@@ -69,7 +69,8 @@ fn a_straight_ramp_sizes_each_letter_and_skips_spaces() {
     assert_eq!(sizes, [('a', 10.0), ('b', 20.0), (' ', 20.0), ('c', 30.0), ('d', 40.0)], "the space keeps its size");
     assert_eq!(obj(&s, id).plain_text(), "ab cd", "the text stays live");
     s.execute("edit.undo", &json!({})).unwrap();
-    assert!(styles(&s, id).iter().all(|(_, st)| st.size == 20.0), "undone");
+    let undone: Vec<(char, f64)> = styles(&s, id).into_iter().map(|(c, st)| (c, st.size)).collect();
+    assert_eq!(undone, [('a', 20.0), ('b', 20.0), (' ', 20.0), ('c', 20.0), ('d', 20.0)], "undone");
 }
 
 #[test]

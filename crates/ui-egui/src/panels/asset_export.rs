@@ -34,8 +34,8 @@ use craft::theme::Variant;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
-    Bind, CollectionEvent, Entry, Props as _, RowAlign, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, TooltipSpec, clicked,
-    request_rename,
+    Bind, CollectionEvent, Entry, Props as _, RowAlign, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, TooltipSpec,
+    clicked, request_rename,
 };
 use craft::ui::dialog::StackDialog as _;
 use craft::ui::display::{Divider, Shade, Text};
@@ -524,13 +524,22 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (selection, saving) = (&mut model.selection, &mut model.saving);
     let (mut export_clicked, mut footer, mut screens) = (false, None, false);
     // The grid takes the room the settings, Export and the footer bar leave.
+    // The settings scroll in at most half the panel's height, so a long list of format rows stays reachable.
+    // The preset name row stays below them, in view when Save As Preset opens it.
+    let settings_room = ui.available_height() / 2.0;
+    let settings_id = ui.scope_id().with(("asset-export-settings", uid));
     let footed = Stack::new().fill().footer(|ui, _| {
-        crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
-            let (change, files_each) = settings(ui, st);
-            (seen.change, seen.files_each) = (change, files_each);
-            seen.format_3d = format_3d(ui, st, &sel_or_all(&shown_sel, &all));
-            seen.save = save_row(ui, saving);
-        });
+        Stack::new().id(settings_id).label(tl!("Export Settings")).fill_width().scroll(Scroll::vertical()).room_height(settings_room).show(
+            ui,
+            |ui, _| {
+                crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
+                    let (change, files_each) = settings(ui, st);
+                    (seen.change, seen.files_each) = (change, files_each);
+                    seen.format_3d = format_3d(ui, st, &sel_or_all(&shown_sel, &all));
+                });
+            },
+        );
+        seen.save = save_row(ui, saving);
         Row::new().fill_width().align(RowAlign::End).show(ui, |ui, _| {
             let label = if shown_sel.is_empty() || shown_sel.len() == all.len() {
                 tl!("Export").to_string()
@@ -824,25 +833,46 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let facts = Facts::of(app);
     for panel_row in menu_rows(app) {
         let PanelRow::Command(command) = panel_row else { continue };
-        let Some(f) = &facts else {
-            states.set(command, CommandState::new().enabled(false));
-            continue;
+        let row = command.id.strip_prefix(PREFIX).unwrap_or_default();
+        let state = match (&facts, row) {
+            (None, _) => CommandState::new().enabled(false),
+            (Some(f), "add" | "add3D") => CommandState::new().enabled(f.has_art),
+            (Some(f), "selectAll") => CommandState::new().enabled(!f.all.is_empty()),
+            (Some(f), "remove") => CommandState::new().enabled(!f.sel.is_empty()),
+            (Some(f), "subfolders") => CommandState::new().checked(f.subfolders),
+            (Some(f), "openLocation") => CommandState::new().checked(f.open_location),
+            (Some(f), "applyPreset") => CommandState::new().checked(f.applied == command.params["name"].as_str().unwrap_or_default()),
+            (Some(f), "saveChanges" | "deletePreset") => CommandState::new().enabled(f.saved),
+            (Some(f), "exportPreset") => CommandState::new().enabled(f.known),
+            _ => CommandState::new(),
         };
-        let state = match command.id.strip_prefix(PREFIX).unwrap_or_default() {
-            "add" | "add3D" => CommandState::new().enabled(f.has_art),
-            "selectAll" => CommandState::new().enabled(!f.all.is_empty()),
-            "remove" => CommandState::new().enabled(!f.sel.is_empty()),
-            "subfolders" => CommandState::new().checked(f.subfolders),
-            "openLocation" => CommandState::new().checked(f.open_location),
-            "applyPreset" => {
-                let name = command.params["name"].as_str().unwrap_or_default().to_string();
-                CommandState::new().checked(f.applied == name).title(name)
-            }
-            "saveChanges" | "deletePreset" => CommandState::new().enabled(f.saved),
-            "exportPreset" => CommandState::new().enabled(f.known),
-            _ => continue,
+        let title = match row {
+            "applyPreset" => command.params["name"].as_str().unwrap_or_default().to_string(),
+            "add" if command.params["multiple"] == true => tl!("Add Selected Artwork as Multiple Assets").to_string(),
+            row => tl!(menu_label(row)).to_string(),
         };
-        states.set(command, state);
+        states.set(command, state.title(title));
+    }
+}
+
+/// The English label of the panel menu's row `row` (`ui.assetExport.<row>`); Add Selected Artwork as Multiple Assets
+/// and the presets' rows are named by [`menu_states`].
+fn menu_label(row: &str) -> &'static str {
+    match row {
+        "add" => "Add Selected Artwork as One Asset",
+        "add3D" => "Export 3D Object",
+        "selectAll" => "Select All Assets",
+        "remove" => "Remove Selected Assets",
+        "exportForScreens" => "Export for Screens…",
+        "formatSettings" => "Format Settings…",
+        "subfolders" => "Create Sub-folders",
+        "openLocation" => "Open Location after Export",
+        "savePresetAs" => "Save As Preset…",
+        "saveChanges" => "Save Changes",
+        "deletePreset" => "Delete Preset",
+        "importPreset" => "Import Preset…",
+        "exportPreset" => "Export Preset…",
+        _ => "",
     }
 }
 

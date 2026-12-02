@@ -1,3 +1,4 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
 use super::{Document, Paint, PanelDrag, REGISTRATION, Swatch, Value, VectorcraftApp, json, name_of, swatch_params};
@@ -8,10 +9,10 @@ use craft::ui::contract::{DropAt, ReorderMove};
 use vectorcraft_color::SwatchGroup;
 use vectorcraft_engine::{DocState, History, HistoryEntry};
 
-/// Swatches take paints, and take swatch rows or canvas art from the current document.
+/// Swatches take paints, and take swatch rows or canvas art from the current document's current contents.
 pub(super) fn accepts(drag: &PanelDrag, document: u64, reverts: u64) -> bool {
     match drag {
-        PanelDrag::Paint { rows: Some(rows), .. } => rows.document == document,
+        PanelDrag::Paint { rows: Some(rows), .. } => (rows.document, rows.reverts) == (document, reverts),
         PanelDrag::Paint { .. } => true,
         _ => drag.artwork_for(document, reverts).is_some(),
     }
@@ -72,7 +73,7 @@ pub(super) fn drag_of(start: &DragStart, key: &SwatchKey, names: Vec<String>) ->
     };
     let held = Arc::new(start.rows(&names));
     let groups = matches!(key, SwatchKey::Group(_));
-    let rows = SwatchRows { document: start.uid, grabbed: name.to_string(), names, groups, unlinked_process_color, held };
+    let rows = SwatchRows { document: start.uid, reverts: start.reverts, grabbed: name.to_string(), names, groups, unlinked_process_color, held };
     PanelDrag::Paint { paint, params, rows: Some(rows), library: None }
 }
 
@@ -124,6 +125,15 @@ impl DragStart {
     pub(super) fn of(st: &DocState) -> Self {
         let back = st.history.undo.last().map(|e| Arc::clone(&e.doc));
         DragStart { uid: st.uid, reverts: st.reverts, doc: Arc::clone(&st.doc), steps: steps(st), back }
+    }
+
+    /// A version of this start in the document's `revision` ([`DocState::revision`]): it changes with
+    /// the document, its count of File › Revert and its newest undo and redo steps, which are what the
+    /// panel's row menu, drop rules and drag payload read.
+    pub(super) fn version(&self, revision: u64) -> u64 {
+        let mut h = DefaultHasher::new();
+        (self.uid, self.reverts, revision, self.steps).hash(&mut h);
+        h.finish()
     }
 
     /// Rows `names` as this document holds them.
@@ -320,7 +330,7 @@ pub(super) enum FooterTarget {
 /// started in another document, is left alone. Other drags are left to their own targets.
 pub(super) fn on_footer_drop(app: &mut VectorcraftApp, target: FooterTarget, drag: &PanelDrag) {
     let PanelDrag::Paint { rows: Some(r), .. } = drag else { return };
-    if !app.session.active().is_some_and(|state| state.uid == r.document) {
+    if !app.session.active().is_some_and(|state| (state.uid, state.reverts) == (r.document, r.reverts)) {
         return;
     }
     let held = follow(app, r);

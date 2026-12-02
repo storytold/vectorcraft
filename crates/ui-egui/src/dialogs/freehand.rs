@@ -19,6 +19,7 @@
 
 // PLAN: the imports below assume `craft_ui` paths as the framework's own code uses them; `ui::brush_settings`
 // of the draw crate is where `TipEllipse` and `TipAngle` live.
+use craft::behavior::EditEvents;
 use craft::draw::ui::brush_settings::{TipAngle, TipEllipse};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Picture, PictureSize};
@@ -116,9 +117,10 @@ fn fidelity_round(v: f64) -> f64 {
 }
 
 /// The Fidelity field of tool `tool`, showing `v` to two decimals from the tool's lowest Fidelity to
-/// 100 and stepping by [`fidelity_step`], named by the label drawn just before it. Returns the value
-/// typed or stepped to. The Contextual Task Bar shows the Smooth tool's.
-pub(crate) fn fidelity_field(ui: &mut Ui, id: &str, v: f64, tool: &str) -> Option<f64> {
+/// 100 and stepping by [`fidelity_step`], named by the label drawn just before it. Returns the field's
+/// edit events: the value typed or stepped to as a proposal, then its commit, or the cancel that
+/// restores `v`. The Contextual Task Bar shows the Smooth tool's.
+pub(crate) fn fidelity_field(ui: &mut Ui, id: &str, v: f64, tool: &str) -> EditEvents<Option<f64>> {
     let min = vectorcraft_tools::draw2::min_fidelity(tool);
     NumberField::new(tl!("Fidelity"), Bind::given(Some(v)))
         .id_salt(id.to_owned())
@@ -128,8 +130,7 @@ pub(crate) fn fidelity_field(ui: &mut Ui, id: &str, v: f64, tool: &str) -> Optio
         .stepper(|v, dir, scale| fidelity_step(v, f64::from(dir) * scale))
         .show(ui)
         .edit
-        .value()
-        .and_then(|typed| typed.to_owned())
+        .events
 }
 
 /// The Fidelity row: a logarithmic slider from the tool's lowest Fidelity to [`FIDELITY_MAX`] with the field at its
@@ -145,10 +146,17 @@ fn fidelity_row(ui: &mut Ui, fields: &mut DialogFields, tool: &str) -> Response 
             .label(tl!("Fidelity"))
             .id_salt("fidelity-slider")
             .show(ui);
-        if let Some(x) = slid.value() {
+        // The draft follows a drag unrounded, as a rounded value would end the slider's gesture, and takes the rounded
+        // value once the drag ends. Escape puts back the value from before the drag or the typing, which the field
+        // allows above the slider's end.
+        if let Some(x) = slid.events.committed() {
             set = Some(fidelity_round(*x).clamp(min, FIDELITY_MAX));
+        } else if let Some(x) = slid.events.value() {
+            set = Some(x.clamp(min, FIDELITY_MAX));
+        } else if let Some(x) = slid.events.landed() {
+            set = Some(*x);
         }
-        if let Some(x) = fidelity_field(ui, "fidelity-field", v, tool) {
+        if let Some(x) = fidelity_field(ui, "fidelity-field", v, tool).landed().and_then(|typed| typed.to_owned()) {
             set = Some(x);
         }
     });

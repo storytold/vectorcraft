@@ -44,7 +44,7 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Label;
 use craft::ui::sections::{FooterAction, FooterBar};
-use craft::ui::text::NumberOutput;
+use craft::ui::text::{NumberField, NumberOutput};
 use egui::{Rect, Ui, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
@@ -439,7 +439,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let order = rows.keys();
     let sel = current_sel(app, node.as_deref());
     let mut selection = node.as_deref().map_or_else(Selection::default, |n| list_selection(app, n, sel));
-    let document = app.session.active().map(|st| st.uid);
+    // The list is keyed by the document's contents: rows held across File › Revert name items of contents that are gone.
+    let document = app.session.active().map(|st| (st.uid, st.reverts));
     let list_id = ui.scope_id().with(("appearance-rows", document));
     let has = node.is_some();
     // A dragged fill/stroke or effect row lights Duplicate and Delete up, also with nothing picked.
@@ -859,11 +860,9 @@ fn item_row<'r>(cx: &'r RowCx<'_>, key: RowKey, i: usize) -> ListRow<'r> {
     if let Some(st) = stroke_layer {
         let target = if new_art { WeightTarget::Shown } else { WeightTarget::Item(i) };
         let pass = cx.pass;
-        row = row.trailing_field(stroke::weight_number(cx.app, Some(st.width)), move |out| {
-            pass.borrow_mut().acts.push(Act::Weight(target, Box::new(out)))
-        });
+        row = row.trailing_field(row_weight(cx.app, Some(st.width)), move |out| pass.borrow_mut().acts.push(Act::Weight(target, Box::new(out))));
     } else {
-        row = row.trailing_space(stroke::weight_number(cx.app, None));
+        row = row.trailing_space(row_weight(cx.app, None));
     }
     let painted = if new_art { Painted::NewArt { fill } } else { Painted::Item(i) };
     let pass = cx.pass;
@@ -889,6 +888,13 @@ fn paint_swatch(fill: bool, paint: &Paint) -> Swatch {
         .face(paint_preview::rect_face(paint))
         .size(ControlSize::Sm)
         .tooltip(tl!("Click to choose a swatch, Shift-click to mix a colour"))
+}
+
+/// The weight field of a stroke row, or the room it takes in a fill row: the Stroke panel's field as a small control,
+/// as the row's swatch is, without the presets list (a step still stops at each preset), so the row's label shows
+/// whole in the narrowest group.
+fn row_weight(app: &VectorcraftApp, weight: Option<f64>) -> NumberField<'static> {
+    stroke::steps_weight(app, weight).size(ControlSize::Sm)
 }
 
 /// A stroke row's notes after the weight: its brush and "Dashed".
@@ -1897,8 +1903,8 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let enabled = |on: bool| CommandState::new().enabled(on);
     states.set("appearance.addFill", enabled(has));
     states.set("appearance.addStroke", enabled(has));
-    states.set(DUPLICATE_ITEM, enabled(has && sel.editable()));
-    states.set(REMOVE_ITEM, enabled(has && sel.deletable()));
+    states.set(DUPLICATE_ITEM, enabled(has && sel.editable()).title(tl!("Duplicate Item")));
+    states.set(REMOVE_ITEM, enabled(has && sel.deletable()).title(tl!("Remove Item")));
     states.set("appearance.clear", enabled(has));
     states.set("appearance.reduceToBasic", enabled(any_subject_needs_reduction(app)));
     states.set(new_art_basic(app), enabled(true).checked(app.session.prefs.new_art_basic));

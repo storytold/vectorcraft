@@ -372,7 +372,7 @@ fn combinator_rejection_relays_keep_the_input_location() {
         let reported = r.unhandled_rejections();
         assert_eq!(reported.len(), 1, "{method}: {reported:?}");
         assert_eq!(reported[0].line, 2, "{method}: {:?}", reported[0]);
-        assert!(reported[0].column > 0);
+        assert_eq!(reported[0].column, 3, "{method}: {:?}", reported[0]);
         assert_eq!(reported[0].tag, r.script_tag());
     }
     let mut r = realm();
@@ -380,7 +380,7 @@ fn combinator_rejection_relays_keep_the_input_location() {
         .unwrap();
     assert_eq!(r.unhandled_rejections().len(), 1);
     assert_eq!(r.unhandled_rejections()[0].line, 3);
-    assert!(r.unhandled_rejections()[0].column > 0);
+    assert_eq!(r.unhandled_rejections()[0].column, 3);
     let mut r = realm();
     r.run("eval(\"Promise.reject('eval')\"); Function(\"Promise.reject('function')\")();").unwrap();
     let reported = r.unhandled_rejections();

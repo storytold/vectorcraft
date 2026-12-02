@@ -97,6 +97,17 @@ fn async_functions_are_not_constructors_and_have_no_prototype() {
 }
 
 #[test]
+fn reflect_construct_rejects_an_async_function_as_new_target() {
+    let src = "async function f() {}\n\
+               var ran = false;\n\
+               function C() { ran = true; }\n\
+               try { Reflect.construct(C, [], f); } catch (e) { log.push(e instanceof TypeError); }\n\
+               log.push(ran);\n\
+               try { Reflect.construct(C, [], new Proxy(f, {})); } catch (e) { log.push(e instanceof TypeError); }";
+    assert_eq!(log(src), "true false true");
+}
+
+#[test]
 fn async_function_inherits_from_the_built_in_function_after_a_script_replaced_its_constructor() {
     let mut r = Realm::new();
     assert_eq!(r.run("Function.prototype.constructor = {}; 0"), Ok(JsValue::Number(0.0)));

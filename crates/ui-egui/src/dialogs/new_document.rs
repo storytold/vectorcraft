@@ -18,7 +18,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Background, ColorMode, Unit};
-use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, RASTER_PPI};
+use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, ProfileFile, RASTER_PPI};
 
 use craft::behavior::{ColumnWidth, IconId};
 use craft::ui::buttons::Button;
@@ -155,8 +155,8 @@ impl<'de> Deserialize<'de> for VcNewDocument {
 pub(crate) struct Setup {
     /// The name of the next untitled document.
     untitled: String,
-    /// The New Document profiles, each with whether it was edited.
-    profiles: Vec<(&'static str, bool)>,
+    /// The New Document profiles, each with what is at its file.
+    profiles: Vec<(&'static str, ProfileFile)>,
     /// Whether profiles can be edited (the web build and runs without preferences have no folder).
     has_profile_folder: bool,
     /// Numbers Without Units Are Points.
@@ -168,7 +168,7 @@ impl Setup {
     fn of(app: &VectorcraftApp) -> Self {
         Self {
             untitled: app.session.peek_untitled().to_string(),
-            profiles: newdoc::profile_names().map(|name| (name, app.session.new_doc_profile_customized(name))).collect(),
+            profiles: newdoc::profile_names().map(|name| (name, app.session.new_doc_profile_file(name))).collect(),
             has_profile_folder: app.session.new_doc_profile_dir().is_some(),
             bare_points: app.session.prefs.numbers_without_units_are_points,
         }
@@ -352,11 +352,11 @@ impl DocumentSettings for VcNewDocument {
 
         Section::new(text(tl!("Advanced Options"))).initially_open(false).show(ui, |ui, _| advanced(ui, s));
 
-        // The two buttons across the column, one above the other.
+        // The two buttons side by side, each as wide as its words.
         let (mut more, mut manage) = (None, None);
-        Stack::new().fill_width().gap(Gap::Item).show(ui, |ui, _| {
-            more = Some(Button::new(text(tl!("More Settings"))).id_salt("more-settings").sizing(Sizing::FillWidth).show(ui));
-            manage = Some(Button::new(text(tl!("Manage Profiles"))).id_salt("manage-profiles").sizing(Sizing::FillWidth).show(ui));
+        Row::new().gap(Gap::Item).show(ui, |ui, _| {
+            more = Some(Button::new(text(tl!("More Settings"))).id_salt("more-settings").sizing(Sizing::Content).show(ui));
+            manage = Some(Button::new(text(tl!("Manage Profiles"))).id_salt("manage-profiles").sizing(Sizing::Content).show(ui));
         });
         if let Some(more) = &more {
             let mut more_open = memory.more_open != clicked(more);
@@ -618,12 +618,22 @@ fn manage_profiles(ui: &mut egui::Ui, setup: &Setup, action: &mut Option<String>
         Text::new(text(tl!("NEW DOCUMENT PROFILES"))).role(TypeRole::SectionCaption).shade(Shade::Muted).show(ui);
         // The names in one column and the Edit and Reset buttons in columns of their own, so the buttons line up.
         Grid::new(&PROFILE_COLUMNS).gap(Gap::Item).show(ui, |ui, _| {
-            for (name, customized) in &setup.profiles {
-                Text::new(text(tl!(name))).id_salt(("profile", name)).show(ui);
-                if clicked(&Button::new(text(tl!("Edit"))).id_salt(("edit", name)).enabled(setup.has_profile_folder).show(ui)) {
+            for (name, file) in &setup.profiles {
+                // A link or a folder in the profile's place is not read: its name is dimmed and says why, Edit
+                // is off, and Reset removes a link but not a folder.
+                let unusable = matches!(file, ProfileFile::NotPlain | ProfileFile::Folder);
+                let mut shown = Text::new(text(tl!(name))).id_salt(("profile", name));
+                if unusable {
+                    let why = tl!("The profile's file is a link or a folder, so new documents get the default settings");
+                    shown = shown.shade(Shade::Muted).tooltip(text(why));
+                }
+                shown.show(ui);
+                let edit = Button::new(text(tl!("Edit"))).id_salt(("edit", name)).enabled(setup.has_profile_folder && !unusable);
+                if clicked(&edit.show(ui)) {
                     *action = Some(format!("{EDIT_PROFILE}:{name}"));
                 }
-                if clicked(&Button::new(text(tl!("Reset"))).id_salt(("reset", name)).enabled(*customized).show(ui)) {
+                let reset = Button::new(text(tl!("Reset"))).id_salt(("reset", name)).enabled(file.resettable());
+                if clicked(&reset.show(ui)) {
                     *action = Some(format!("{RESET_PROFILE}:{name}"));
                 }
             }
@@ -980,6 +990,10 @@ mod tests {
         canceled_detail_number("Height", "150");
     }
     #[test]
+    fn canceled_new_document_artboards_preserve_preset() {
+        canceled_detail_number("Artboards", "3");
+    }
+    #[test]
     fn canceled_new_document_bleed_preserves_preset() {
         canceled_detail_number("Top", "3");
     }
@@ -1084,16 +1098,13 @@ mod tests {
     /// did; before, it showed the words, and Landscape, cut short, ran into Artboards.
     #[test]
     fn orientation_shows_two_page_icons_beside_artboards() {
-        fn texts(s: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect().center())),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-                _ => {}
-            }
-        }
         let mut app = app();
         open(&mut app);
         let out = laid_out(&mut app);
+        let drawn: Vec<(String, egui::Pos2)> = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), (transform * t.visual_bounding_rect()).center()))
+            .collect();
         let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
         let bounds = |label: &str, role: egui::accesskit::Role| {
             let (_, n) = nodes.iter().find(|(_, n)| n.label() == Some(label) && n.role() == role).unwrap_or_else(|| panic!("no {role:?} {label}"));
@@ -1104,13 +1115,57 @@ mod tests {
         // Artboards follows Landscape on its line, or wraps below it when the column has no room for it.
         assert!(landscape.x1 <= artboards.x0 || landscape.y1 <= artboards.y0, "Landscape {landscape:?} stays clear of Artboards {artboards:?}");
         let group = bounds("Orientation", egui::accesskit::Role::RadioGroup);
-        let mut drawn = Vec::new();
-        out.shapes.iter().for_each(|s| texts(&s.shape, &mut drawn));
         let inside: Vec<_> = drawn
             .iter()
             .filter(|(_, at)| (group.x0..=group.x1).contains(&f64::from(at.x)) && (group.y0..=group.y1).contains(&f64::from(at.y)))
             .collect();
         assert!(inside.is_empty(), "the segments draw icons, not words: {inside:?}");
+    }
+
+    /// Each preset card rests on a tile, a light veil of the scrim over the dialog's surface, with its paper on it, so a
+    /// card that is not selected still stands apart from the dialog.
+    #[test]
+    fn resting_preset_cards_stand_on_a_tile() {
+        use craft::ui::runtime::env::Env;
+        use craft::ui::style::rgba_color;
+        let mut scrim = egui::Color32::TRANSPARENT;
+        let mut theme =
+            crate::testing::ui_context().run_ui(Default::default(), |ui| scrim = rgba_color(Env::of(ui).tokens.tokens().color.surface.scrim));
+        // The test reads the theme; no renderer applies the frame's textures.
+        theme.textures_delta.clear();
+        let mut app = app();
+        open(&mut app);
+        let out = laid_out(&mut app);
+        let nodes = out.platform_output.accesskit_update.as_ref().map(|u| u.nodes.clone()).unwrap_or_default();
+        // The Home screen's own document cards stand behind the dialog, and the update lists nodes in no fixed order:
+        // the card is looked for under the dialog only.
+        let by_id: std::collections::HashMap<_, _> = nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let mut in_dialog = Vec::new();
+        let mut stack: Vec<_> = nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::Dialog).map(|(id, _)| *id).collect();
+        while let Some(id) = stack.pop() {
+            if let Some(node) = by_id.get(&id) {
+                in_dialog.push(*node);
+                stack.extend(node.children().iter().copied());
+            }
+        }
+        let cards: Vec<_> = in_dialog
+            .iter()
+            .filter(|n| n.role() == egui::accesskit::Role::ListItem && n.label().is_some_and(|l| !l.is_empty()) && n.is_selected() == Some(false))
+            .filter_map(|n| n.bounds())
+            .map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
+            .collect();
+        assert!(!cards.is_empty(), "a preset card that is not selected");
+        let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
+        let rects: Vec<_> = shapes.iter().filter_map(|shape| if let egui::Shape::Rect(rect) = shape { Some(rect) } else { None }).collect();
+        let veil = |fill: egui::Color32| fill.a() > 0 && fill.a() < scrim.a() && fill.to_opaque() == scrim.to_opaque();
+        for card in cards {
+            assert!(
+                rects.iter().any(|rect| veil(rect.fill) && rect.rect.contains_rect(card.shrink(1.0)) && card.expand(1.0).contains_rect(rect.rect)),
+                "a veil of the scrim {scrim:?} covers the resting card {card:?}: {:?}",
+                rects.iter().filter(|rect| card.expand(1.0).contains_rect(rect.rect)).map(|rect| (rect.rect, rect.fill)).collect::<Vec<_>>()
+            );
+            assert!(rects.iter().any(|rect| rect.fill == egui::Color32::WHITE && card.contains_rect(rect.rect)), "the card's paper is on the tile");
+        }
     }
 
     /// Recent shows each entry as it was made: a portrait and a landscape A3 are two documents, and
@@ -1193,6 +1248,60 @@ mod tests {
         }
     }
 
+    /// The rows of Preset Details stand at least the framework's stack gap apart: the Height caption sits that far
+    /// below the Width field, and the Top bleed field that far below Height. Before, the rows were a tight gap apart
+    /// and each caption touched the field above it.
+    #[test]
+    fn preset_details_rows_stand_a_stack_gap_apart() {
+        use craft::ui::contract::Gap;
+        let mut stack = 0.0;
+        let mut theme = crate::testing::ui_context().run_ui(Default::default(), |ui| stack = Gap::Stack.points(ui));
+        theme.textures_delta.clear();
+        let mut app = app();
+        open(&mut app);
+        let out = laid_out(&mut app);
+        let captions: Vec<(String, egui::Rect)> = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
+            .collect();
+        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        let field = |label: &str| {
+            let (_, n) = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label) && n.role() == egui::accesskit::Role::SpinButton)
+                .unwrap_or_else(|| panic!("no field {label}"));
+            n.bounds().expect("bounds")
+        };
+        let (width, height, top) = (field("Width"), field("Height"), field("Top"));
+        let caption_below = |text: &str, y: f64| {
+            captions.iter().filter(|(t, r)| t == text && f64::from(r.top()) >= y - 1.0).map(|(_, r)| f64::from(r.top())).fold(f64::INFINITY, f64::min)
+        };
+        let height_caption = caption_below("Height", width.y1);
+        assert!(height_caption.is_finite(), "no Height caption stands below the Width field {width:?}");
+        let gap = height_caption - width.y1;
+        assert!(gap + 0.5 >= f64::from(stack), "the Height caption stands {gap} below Width, at least the stack gap {stack}");
+        let bleed_caption = caption_below("Bleed", height.y1);
+        assert!(bleed_caption < top.y0, "Bleed's caption {bleed_caption} stands above its Top field {top:?}");
+        let gap = bleed_caption - height.y1;
+        assert!(gap + 0.5 >= f64::from(stack), "the Bleed caption stands {gap} below Height, at least the stack gap {stack}");
+    }
+
+    /// More Settings and Manage Profiles stand side by side, each as wide as its words, not across the whole column.
+    #[test]
+    fn more_settings_and_manage_profiles_stand_in_a_row() {
+        let mut app = app();
+        open(&mut app);
+        let out = laid_out(&mut app);
+        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        let bounds = |label: &str, role: egui::accesskit::Role| {
+            let (_, n) = nodes.iter().find(|(_, n)| n.label() == Some(label) && n.role() == role).unwrap_or_else(|| panic!("no {role:?} {label}"));
+            n.bounds().expect("bounds")
+        };
+        let more = bounds("More Settings", egui::accesskit::Role::Button);
+        let manage = bounds("Manage Profiles", egui::accesskit::Role::Button);
+        assert!(more.x1 <= manage.x0 && (more.y0 - manage.y0).abs() < 1.0, "Manage Profiles {manage:?} follows More Settings {more:?} on its line");
+    }
+
     /// More Settings edits only the artboard layout, spacing and columns, and creates nothing.
     #[test]
     fn more_settings_is_a_popup_holding_only_the_artboard_layout() {
@@ -1262,7 +1371,8 @@ mod tests {
         let mut app = app();
         open(&mut app);
         set(&app, "artboards", json!(5)).unwrap();
-        set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 3.6, "spacing": 10})).unwrap();
+        assert!(set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 3.6, "spacing": 10})).is_err(), "a fraction is refused");
+        set(&app, "artboardLayout", json!({"layout": "gridByColumn", "rows": 4, "spacing": 10})).unwrap();
         assert_eq!(fields(&app)["artboardLayout"]["rows"], json!(4));
         create(&mut app);
         let st = app.session.active().unwrap();
@@ -1382,11 +1492,11 @@ mod tests {
         let setup = Setup::of(&app);
         assert!(setup.has_profile_folder);
         assert_eq!(setup.profiles.len(), newdoc::profile_names().count());
-        assert!(setup.profiles.iter().all(|(_, customized)| !customized));
+        assert!(setup.profiles.iter().all(|(_, file)| *file == ProfileFile::None));
         assert!(profile_action(&mut app, "profile.edit:Print"), "Edit closes the dialog");
         assert_eq!(app.session.active().unwrap().doc.title, "Print");
         assert!(dir.join("Print.vectorcraft").is_file());
-        assert!(Setup::of(&app).profiles.iter().any(|(name, customized)| *name == "Print" && *customized));
+        assert!(Setup::of(&app).profiles.iter().any(|(name, file)| *name == "Print" && *file == ProfileFile::Plain));
         assert!(!profile_action(&mut app, "profile.reset:Print"), "Reset leaves the dialog open");
         assert!(!dir.join("Print.vectorcraft").exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1556,8 +1666,8 @@ mod tests {
         }
     }
 
-    /// In small windows Height and Artboards share a row, Orientation's two buttons stand side by side under them, and
-    /// the Bleed fields form two rows of two, Top and Bottom above Left and Right, with the link button after Right;
+    /// In small windows Height and Artboards share a row, Orientation's two buttons stand side by side, and the Bleed
+    /// fields stand in one row, or in two rows of two when the column is narrow, with the link button after Right;
     /// before, at 800 by 600 Orientation's buttons stood one above the other between Height and Artboards.
     #[test]
     fn new_document_details_stay_in_rows_in_small_windows() {
@@ -1572,11 +1682,11 @@ mod tests {
             assert!(h.y0 == a.y0 && h.x1 <= a.x0, "{at}: Height {h:?} and Artboards {a:?} share a row");
             assert!(a.y1 <= portrait.y0 || landscape.x1 <= a.x0, "{at}: Orientation {landscape:?} stays clear of Artboards {a:?}");
             let [top, bottom, left, right] = ["Top", "Bottom", "Left", "Right"].map(|side| node(&nodes, side, Role::SpinButton));
-            assert!(top.y0 == bottom.y0 && left.y0 == right.y0 && top.y1 <= left.y0, "{at}: two Bleed rows: {top:?} {bottom:?} {left:?} {right:?}");
-            assert!(
-                top.x0 == left.x0 && bottom.x0 == right.x0 && top.x1 <= bottom.x0,
-                "{at}: two Bleed columns: {top:?} {bottom:?} {left:?} {right:?}"
-            );
+            // A column wide enough holds the four fields in one row; a narrower one, in two rows of two.
+            let one_row = [bottom, left, right].iter().all(|f| f.y0 == top.y0) && top.x1 <= bottom.x0 && bottom.x1 <= left.x0 && left.x1 <= right.x0;
+            let two_rows = top.y0 == bottom.y0 && left.y0 == right.y0 && top.y1 <= left.y0 && top.x0 == left.x0 && bottom.x0 == right.x0;
+            let two_rows = two_rows && top.x1 <= bottom.x0 && left.x1 <= right.x0;
+            assert!(one_row || two_rows, "{at}: the Bleed fields stand in one row or two: {top:?} {bottom:?} {left:?} {right:?}");
             let link = node(&nodes, "Make all settings the same", Role::Button);
             assert!(right.x1 <= link.x0 && link.x1 <= dialog.x1, "{at}: the link button {link:?} follows Right {right:?} inside {dialog:?}");
         }
