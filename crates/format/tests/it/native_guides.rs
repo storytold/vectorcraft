@@ -144,3 +144,63 @@ fn an_older_guide_entry_reads_the_saved_guides() {
         assert_eq!(back.ruler_guides(), d.ruler_guides(), "version {version}");
     }
 }
+
+/// Finite guide spans serialize only when set (omitted for full guides), round-trip across every
+/// file version, stay readable by older guide entries, and invalid spans read from a file are
+/// validated (out-of-range dropped, reversed ordered, zero-length cleared to a full guide).
+#[test]
+fn finite_guide_spans_round_trip_and_invalid_file_spans_are_validated() {
+    let (mut d, bottom, sub, top, board) = doc();
+    let mut bounded = vectorcraft_doc::Guide::new(true, 15.0);
+    bounded.layer = Some(sub);
+    bounded.span = Some((25.0, 175.0));
+    d.add_ruler_guide(&bounded);
+    d.add_ruler_guide(&vectorcraft_doc::Guide { layer: Some(bottom), artboard: Some(board), ..vectorcraft_doc::Guide::new(false, 25.0) });
+
+    for version in MIN_VERSION..=VERSION {
+        let v = json_of(&save_v(&d, version));
+        let entries = v["document"]["guides"].as_array().unwrap();
+        assert_eq!(entries[0].get("span"), Some(&json!([25.0, 175.0])), "version {version}: finite span written");
+        assert_eq!(entries[1].get("span"), None, "version {version}: None span omitted for backwards compatibility");
+
+        let old: Vec<OldGuide> = serde_json::from_value(v["document"]["guides"].clone()).unwrap();
+        assert_eq!(
+            old,
+            [
+                OldGuide { vertical: true, pos: 15.0, artboard: None, layer: Some(sub) },
+                OldGuide { vertical: false, pos: 25.0, artboard: Some(board), layer: Some(bottom) },
+            ],
+            "version {version}: older builds ignore the optional span field"
+        );
+
+        let back = load(&serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(back.ruler_guides(), d.ruler_guides(), "version {version}");
+    }
+
+    // Corrupt / hand-crafted spans in both `saved_guides` and direct `RulerGuide` layer nodes.
+    let (base, _, _, _, _) = doc();
+    let mut v = json_of(&save_v(&base, VERSION));
+    let far = vectorcraft_doc::MAX_COORD + 1.0;
+    v["document"]["guides"] = json!([
+        {"vertical": true, "pos": 10.0, "layer": top, "span": [180.0, 20.0]},
+        {"vertical": false, "pos": 20.0, "layer": top, "span": [50.0, 50.0]},
+        {"vertical": true, "pos": 30.0, "layer": top, "span": [0.0, far]},
+        {"vertical": true, "pos": 40.0, "layer": top, "span": [far, far]},
+    ]);
+    // Also inject direct RulerGuide nodes into the top layer to test node-level validation.
+    let top_layer = v["document"]["layers"].as_array_mut().unwrap().iter_mut().find(|l| l["id"] == json!(top)).unwrap();
+    let children = top_layer["kind"]["children"].as_array_mut().unwrap();
+    children.push(json!({"id": 9001, "kind": {"type": "rulerguide", "vertical": true, "pos": 50.0, "span": [300.0, 100.0]}}));
+    children.push(json!({"id": 9002, "kind": {"type": "rulerguide", "vertical": false, "pos": 60.0, "span": [75.0, 75.0]}}));
+    children.push(json!({"id": 9003, "kind": {"type": "rulerguide", "vertical": true, "pos": 70.0, "span": [-far, 10.0]}}));
+
+    let opened = vectorcraft_format::load_file(&serde_json::to_vec(&v).unwrap()).unwrap();
+    assert!(
+        opened.depth_notes.iter().any(|n| n.contains("3 guides beyond the canvas")),
+        "expected 3 out-of-range-span guides dropped, got notes: {:?}",
+        opened.depth_notes
+    );
+    let mut got: Vec<(f64, Option<(f64, f64)>)> = opened.doc.ruler_guides().into_iter().map(|g| (g.pos, g.span)).collect();
+    got.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(got, [(10.0, Some((20.0, 180.0))), (20.0, None), (50.0, Some((100.0, 300.0))), (60.0, None),]);
+}

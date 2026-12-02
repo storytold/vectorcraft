@@ -171,7 +171,7 @@ fn apply_transform_moving_guides(
     let has_guides = with_guides && {
         let d = &s.doc()?.doc;
         let same = |g: &vectorcraft_doc::Guide| {
-            d.transformed_guide(g, xf) == Some(vectorcraft_doc::GuideTransform::Ruler { vertical: g.vertical, pos: g.pos })
+            d.transformed_guide(g, xf) == Some(vectorcraft_doc::GuideTransform::Ruler { vertical: g.vertical, pos: g.pos, span: g.span })
         };
         editable_guides(s)?.iter().any(|g| is_translation || copy || !same(g))
     };
