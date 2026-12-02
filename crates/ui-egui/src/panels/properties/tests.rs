@@ -241,6 +241,43 @@ fn a_drag_does_not_measure_the_sections_on_each_move() {
     assert_eq!(frame(&mut app, vec![]).1, 1, "an edit without a drag measures the sections");
 }
 
+/// An edit made while an undo group is open, as a scrubbed field's drag makes, is measured once the group ends, also
+/// when ending it does not move the document's revision.
+#[test]
+fn an_edit_during_a_drag_is_measured_when_the_drag_ends_without_a_new_revision() {
+    let measures = || SECTION_MEASURES.with(std::cell::Cell::get);
+    let mut app = new_app();
+    let a = rect(&mut app, 100.0, 100.0, 80.0, 80.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("window.panel", json!({"panel": "properties"})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let mut time = 0.0;
+    let mut frame = |app: &mut VectorcraftApp| {
+        time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
+            focused: true,
+            ..Default::default()
+        };
+        let measured = measures();
+        let _ = crate::testing::app_frame(app, &ctx, raw);
+        measures() - measured
+    };
+    for _ in 0..4 {
+        frame(&mut app);
+    }
+    app.run("edit.undoGroup.begin", json!({})).unwrap();
+    assert_eq!(frame(&mut app), 0, "opening the group");
+    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+    assert_eq!(frame(&mut app), 0, "an edit inside the group");
+    let revision = app.session.active().unwrap().revision;
+    app.run("edit.undoGroup.end", json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().revision, revision, "ending the group keeps the revision");
+    assert_eq!(frame(&mut app), 1, "the end of the group measures the edit");
+    assert_eq!(frame(&mut app), 0, "a settled frame");
+}
+
 /// Start Global Edit in Quick Actions starts it on the one selected path, the button then reads
 /// Stop Global Edit, and Escape stops it. Selected type has no Start Global Edit button.
 #[test]

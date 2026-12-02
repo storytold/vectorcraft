@@ -31,6 +31,8 @@ pub struct PropertiesUi {
     content: Option<u64>,
     /// The document (uid, revision) the sections were last shown for.
     revision: Option<(u64, u64)>,
+    /// An edit made during a drag whose sections are not measured yet.
+    measure_pending: bool,
 }
 
 /// The key of [`PropertiesUi::edited_profiled`]: (document uid, revision, active Appearance row).
@@ -72,9 +74,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let content_changed = app.ui.properties_panel.content.replace(content) != Some(content);
     let edited = std::mem::replace(&mut app.ui.properties_panel.revision, revision) != revision;
     // A drag on the canvas, or a scrubbed field, moves the revision on every pointer move without changing which
-    // sections show: the sections are measured again for an edit once the drag ends, not on each move.
+    // sections show: the sections are measured again for an edit once the drag ends, not on each move. The edit stays
+    // pending until then, also when the release itself does not move the revision.
     let dragging = app.session.active().is_some_and(|st| st.interaction.is_some() || st.undo_group.is_some());
-    let changed = content_changed || (edited && !dragging);
+    let pending = app.ui.properties_panel.measure_pending || edited;
+    let changed = content_changed || (pending && !dragging);
+    app.ui.properties_panel.measure_pending = pending && !changed;
     let mut sections = |ui: &mut Ui, _: &mut BodyCx<'_>| {
         // The reference panel's labels end in a colon beside fields that keep their own width.
         Stack::new().fill_width().labels(LabelScheme::Form).show(ui, |ui, _| {
