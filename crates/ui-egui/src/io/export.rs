@@ -351,6 +351,11 @@ fn write_output(
     then: impl FnOnce(&mut VectorcraftApp, String, Value) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     let mut v = app.session.execute(id, &params).map_err(|e| e.to_string())?;
+    // `file.print` past its `maxPages` composes nothing: its `{pages, format}` is the answer and no
+    // file is written.
+    if params.get("maxPages").is_some() && v.get("dataBase64").is_none() {
+        return Ok(v);
+    }
     let bytes = take_output(&mut v)?;
     let write = move |app: &mut VectorcraftApp, path: String| {
         write_reporting(app, &path, &bytes)?;

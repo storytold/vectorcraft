@@ -181,7 +181,7 @@ fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
     } else {
         let mut out: Vec<(String, String)> = Vec::new();
         for p in papers {
-            let id = own_media_of(p).map_or_else(|| format!("{PRINTER_PAPER}{}", p.key), |m| m.id().to_string());
+            let id = own_media_choice(p, papers).map_or_else(|| format!("{PRINTER_PAPER}{}", p.key), |m| m.id().to_string());
             if out.iter().all(|(i, _)| *i != id) {
                 out.push((id, p.label.clone()));
             }
@@ -201,6 +201,13 @@ fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
 fn own_media_of(p: &Paper) -> Option<Media> {
     let (w, h) = (p.width.min(p.height), p.width.max(p.height));
     Media::ALL.iter().copied().find(|m| m.size().is_some_and(|(mw, mh)| (mw.min(mh) - w).abs() <= 0.5 && (mw.max(mh) - h).abs() <= 0.5))
+}
+
+/// [`own_media_of`] `p`, unless another of `papers` with a different size matches the same size: both then stay
+/// the printer's own papers.
+fn own_media_choice(p: &Paper, papers: &[Paper]) -> Option<Media> {
+    let own = own_media_of(p)?;
+    (!papers.iter().any(|q| own_media_of(q) == Some(own) && (q.width, q.height) != (p.width, p.height))).then_some(own)
 }
 
 /// The printer's paper the Size row names (`printer:CR80`), when it is one of `papers`.
@@ -533,7 +540,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             if let Some(new) = printer_paper(fields, &open.papers.1)
                 && chosen.as_ref().is_none_or(|old| same_size(old, new))
             {
-                let own = own_media_of(new)?;
+                let own = own_media_choice(new, &open.papers.1)?;
                 fields.set("media", own.id());
                 return Some((own.id().to_string(), settings(fields)));
             }
