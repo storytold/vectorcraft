@@ -140,7 +140,7 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
 /// dialog is open (its OK acts on the active document, which a trace's result changes), nor while
 /// an interaction is open or a tool drags with the pointer button held, as [`crate::placing::poll`].
 pub fn poll(app: &mut VectorcraftApp) {
-    if app.any_dialog_open() || app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()) {
+    if app.asking_dialog_open() || app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()) {
         return;
     }
     let mut i = 0;
@@ -153,13 +153,28 @@ pub fn poll(app: &mut VectorcraftApp) {
             }
             Err(TryRecvError::Disconnected) => None,
         };
-        let r = app.trace_runs.running.remove(i);
-        // The status bar no longer says it is tracing.
-        if app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
-            app.ui.status.clear();
-        }
-        finish(app, r, done);
+        land(app, i, done);
     }
+}
+
+/// Waits for each trace running to end, in the order they were started, and applies it as
+/// [`poll`] does once it is done.
+#[cfg(test)]
+pub(crate) fn finish_all(app: &mut VectorcraftApp) {
+    while let Some(r) = app.trace_runs.running.first() {
+        let done = r.done.recv().ok();
+        land(app, 0, done);
+    }
+}
+
+/// Takes trace `i`, which has ended with `done`, off the list and applies it.
+fn land(app: &mut VectorcraftApp, i: usize, done: Option<Done>) {
+    let r = app.trace_runs.running.remove(i);
+    // The status bar no longer says it is tracing.
+    if app.ui.status == format!("{}…", crate::i18n::msg(LABEL)) {
+        app.ui.status.clear();
+    }
+    finish(app, r, done);
 }
 
 /// Applies trace `r`'s result in its document, which becomes the active one again, as its command
