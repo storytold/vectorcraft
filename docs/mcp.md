@@ -3286,7 +3286,7 @@ through `$`:
   and leaves the document open when the document has no file (a converted or recovered document included) or when
   the save would omit artboards. These refusals occur before writing any files. An SVG or SVGZ save of several
   artboards requires Preserve Editing Capabilities to close with `SaveOptions.SAVECHANGES`. A PDF last saved with
-  `useArtboards: false` omits artboards; a native file saved with `separateArtboards` and a `.ai` or `.ait` file other
+  `useArtboards: false` omits artboards; a native file (its `range` names only the separate files of `separateArtboards`) and a `.ai` or `.ait` file other
   than a version 7 `.ai` file keep every artboard whatever their range names. An SVG file saved with Preserve
   Editing Capabilities carries the native document with every artboard, so `close(SaveOptions.SAVECHANGES)` does not
   refuse it for omitted artboards. The SVG drawing still shows one artboard, or the art bounds with
