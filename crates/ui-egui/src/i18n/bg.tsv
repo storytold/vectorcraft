@@ -4057,6 +4057,7 @@ digits	Malayalam	Малаялам
 	Precise Cursors	Прецизни курсори
 	Image Trace Preview	Преглед на трасирането на изображение
 	Snap to Point	Прилепване към точка
+	Snap to Stroke Edges	Прилепване към ръбовете на щриха
 	Snap to Unit	Прилепване към мерна единица
 	Snapping Tolerance	Толеранс на прилепване
 	Social Square Post 1080×1080	Публикация за квадрат в социални мрежи 1080×1080
@@ -9116,3 +9117,4 @@ file-filter	Applications	Приложения
 @msg	turn on at least one side	включете поне една страна
 @msg	with no hem and no grommets there is nothing to mark	без подгъв и без капси няма нищо за маркиране
 @msg	{saving} failed: {e}	{saving} неуспешно: {e}
+	Include visible stroke edges when snapping with Smart Guides.	Включва видимите ръбове на щриха при прилепване с интелигентни водачи.

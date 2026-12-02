@@ -1,7 +1,7 @@
 use super::targets::{Targets, span};
 use super::{
-    Affine, GlyphSnap, GuideStyle, Handle, HitOptions, Line, NodeId, OrientedBox, Overlay, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathSeg,
-    Point, Rect, ScreenFrame, ToolContext, Vec2, constrain_angle_from, hit_test,
+    Affine, ContactDomain, GlyphSnap, GuideStyle, Handle, HitOptions, Line, NodeId, OrientedBox, Overlay, ParamCurve, ParamCurveDeriv,
+    ParamCurveNearest, PathSeg, Point, Rect, ScreenFrame, ToolContext, Vec2, constrain_angle_from, hit_test,
 };
 use crate::PixelOp;
 
@@ -98,7 +98,7 @@ pub(crate) fn hold_on_path(path: &vectorcraft_geom::PathData, p: Point, reach: f
 
 /// Snap `p` for a drawing tool when smart guides (or grid snapping) are on.
 pub fn snap_draw(cx: &ToolContext, p: Point, exclude: &[NodeId]) -> (Point, Vec<Overlay>) {
-    snap_with(cx, p, || Targets::collect(cx.doc, exclude, None))
+    snap_with(cx, p, || Targets::collect(cx.doc, exclude, None).with_stroke_edges(cx, exclude, None))
 }
 
 /// Snap `p` to pixels or the grid when they are on, else to the smart guide `targets`, else (Snap
@@ -169,7 +169,7 @@ impl PointSnap {
     /// window as targets ([`Targets::for_drawing`]), live text as Snap to Glyph asks.
     pub fn drawn(cx: &ToolContext) -> Self {
         let glyphs = (cx.snap_to_glyph && cx.smart_guides && cx.alignment_guides).then_some(cx.glyph_snap);
-        Self::new(cx, || Targets::for_drawing(cx.doc, &[], visible(cx), glyphs))
+        Self::new(cx, || Targets::for_drawing(cx.doc, &[], visible(cx), glyphs).with_stroke_edges(cx, &[], visible(cx)))
     }
 
     /// Where `p` goes, and the guides showing why.
@@ -180,6 +180,10 @@ impl PointSnap {
     /// Where a drawn point `p` leaving `from` goes ([`Targets::snap_from`]), and the guides
     /// showing why. Pixels and the grid round it before Shift turns it onto its angle.
     pub fn snap_from(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> (Point, Vec<Overlay>) {
+        self.snap_from_with_stroke_minimum(cx, p, from, None)
+    }
+
+    fn snap_from_with_stroke_minimum(&self, cx: &ToolContext, p: Point, from: Option<&Leave>, minimum: Option<f64>) -> (Point, Vec<Overlay>) {
         let keep = |q: Point| from.and_then(|f| f.constrained(q)).unwrap_or(q);
         if cx.snaps_to_pixel(self.op) {
             return (keep(Point::new(p.x.round(), p.y.round())), vec![]);
@@ -188,9 +192,34 @@ impl PointSnap {
             return (keep(vectorcraft_geom::snap::snap_point_to_grid(p, cx.grid_step())), vec![]);
         }
         match &self.targets {
-            Some((t, tol)) => t.snap_from(p, from, cx.tol(*tol)),
+            Some((t, tol)) => t.snap_from_with_stroke_minimum(p, from, cx.tol(*tol), minimum),
             None => (keep(p), vec![]),
         }
+    }
+
+    /// A Scale-tool pointer: evaluate continuous contacts at the actual solver-placed grab.
+    /// Geometry stays lazy so OFF, pixels, grid and absent targets keep their existing route.
+    pub(crate) fn snap_scale_pointer(
+        &self,
+        cx: &ToolContext,
+        p: Point,
+        along: impl FnOnce() -> Option<Vec2>,
+        domain: impl FnOnce() -> Option<ContactDomain>,
+        place: impl Fn(Point) -> Point,
+    ) -> (Point, Vec<Overlay>) {
+        if !cx.snap_to_stroke_edges || !cx.smart_guides || cx.snaps_to_pixel(PixelOp::Scaling) || cx.snap_to_grid {
+            return self.snap(cx, p);
+        }
+        let Some((targets, tol)) = &self.targets else { return self.snap(cx, p) };
+        let actual = place(p);
+        targets.snap_scaled_point(p, actual, along(), cx.tol(*tol), domain, |contact| {
+            let placed = place(contact);
+            contact.x.is_finite()
+                && contact.y.is_finite()
+                && placed.x.is_finite()
+                && placed.y.is_finite()
+                && placed.distance_squared(contact) <= 1e-14
+        })
     }
 
     /// Snap a bounding-box resize ([`Targets::snap_scale`]) as [`Self::snap`] snaps a point. With
@@ -368,7 +397,7 @@ struct SnapKey {
     revision: (u64, u64),
     exclude: Vec<NodeId>,
     screen: Option<ScreenFrame>,
-    view: [bool; 7],
+    view: [bool; 8],
     /// The Snap to Glyph options while it gives guides.
     snap_to_glyph: Option<GlyphSnap>,
     style: GuideStyle,
@@ -389,6 +418,7 @@ impl SnapKey {
                 cx.guides,
                 cx.snap_tangent,
                 cx.snap_perpendicular,
+                cx.snap_to_stroke_edges,
             ],
             snap_to_glyph: (cx.snap_to_glyph && cx.smart_guides && cx.alignment_guides).then_some(cx.glyph_snap),
             style: GuideStyle::of(cx),
@@ -405,7 +435,7 @@ impl SnapKey {
 pub(crate) struct SnapSettings {
     screen: Option<ScreenFrame>,
     zoom: f64,
-    view: [bool; 7],
+    view: [bool; 8],
     snap_to_glyph: Option<GlyphSnap>,
     alignment_lines: bool,
     tolerances: [f64; 2],
@@ -437,14 +467,14 @@ impl DrawSnap {
     /// `exclude` still pulling), reusing the targets while nothing they depend on changed.
     pub fn hover(&mut self, cx: &ToolContext, p: Point, exclude: &[NodeId], from: Option<&Leave>) -> Point {
         self.gather_unless_current(cx, exclude);
-        self.snap(cx, p, from)
+        self.snap(cx, p, from, None)
     }
 
     /// Snap the point pressed at `p`, reusing the targets the last hover or press gathered while
     /// nothing they depend on changed: the drag that follows keeps them ([`Self::drag`]).
     pub fn press(&mut self, cx: &ToolContext, p: Point, exclude: &[NodeId], from: Option<&Leave>) -> Point {
         self.gather_unless_current(cx, exclude);
-        self.snap(cx, p, from)
+        self.snap(cx, p, from, None)
     }
 
     /// Snap an end of a measurement at `p` ([`Targets::for_measure`]), reusing the targets while
@@ -454,10 +484,10 @@ impl DrawSnap {
         let key = SnapKey::of(cx, &[]);
         let glyphs = key.snap_to_glyph.is_some();
         if self.targets.as_ref().is_none_or(|(k, _)| k.as_ref() != Some(&key)) {
-            let snap = PointSnap::new(cx, || Targets::for_measure(cx.doc, visible(cx), key.snap_to_glyph));
+            let snap = PointSnap::new(cx, || Targets::for_measure(cx.doc, visible(cx), key.snap_to_glyph).with_stroke_edges(cx, &[], visible(cx)));
             self.targets = Some((Some(key), snap));
         }
-        let q = self.snap(cx, p, from);
+        let q = self.snap(cx, p, from, None);
         if !glyphs {
             self.guides.clear();
         }
@@ -467,9 +497,15 @@ impl DrawSnap {
     /// Snap the point pressed at `p` onto the art's anchors and paths alone, within the Smart
     /// Guides snapping tolerance (the Knife's straight cut). The targets serve this press only.
     pub fn press_on_paths(&mut self, cx: &ToolContext, p: Point) -> Point {
-        let targets = Targets::for_drawing(cx.doc, &[], visible(cx), None).styled(cx).anchors_and_paths();
+        let mut targets = Targets::for_drawing(cx.doc, &[], visible(cx), None);
+        // This direct press bypasses PointSnap::new: pixels already win, so
+        // avoid evaluating a stroke view that this drawing operation cannot use.
+        if !cx.snaps_to_pixel(PixelOp::Drawing) {
+            targets = targets.with_stroke_edges(cx, &[], visible(cx));
+        }
+        let targets = targets.styled(cx).anchors_and_paths();
         self.targets = Some((None, PointSnap { targets: Some((targets, cx.snapping_tolerance)), op: PixelOp::Drawing, edges: None }));
-        self.snap(cx, p, None)
+        self.snap(cx, p, None, None)
     }
 
     /// Gather `targets` other than the art for the drag a press starts (a point being dragged
@@ -498,10 +534,15 @@ impl DrawSnap {
 
     /// Snap `p`, dragged since the press, with the targets the press gathered.
     pub fn drag(&mut self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> Point {
+        self.drag_with_stroke_minimum(cx, p, from, None)
+    }
+
+    /// Keep an initial shape's constrained painted contact far enough from its start to begin.
+    pub(crate) fn drag_with_stroke_minimum(&mut self, cx: &ToolContext, p: Point, from: Option<&Leave>, minimum: Option<f64>) -> Point {
         if self.targets.is_none() {
             self.gather(cx, SnapKey::of(cx, &[]));
         }
-        self.snap(cx, p, from)
+        self.snap(cx, p, from, minimum)
     }
 
     /// How far from `p` the nearest Smart Guides point (an anchor or a center) or crossing of the
@@ -572,13 +613,15 @@ impl DrawSnap {
     }
 
     fn gather(&mut self, cx: &ToolContext, key: SnapKey) {
-        let snap = PointSnap::new(cx, || Targets::for_drawing(cx.doc, &key.exclude, visible(cx), key.snap_to_glyph));
+        let snap = PointSnap::new(cx, || {
+            Targets::for_drawing(cx.doc, &key.exclude, visible(cx), key.snap_to_glyph).with_stroke_edges(cx, &key.exclude, visible(cx))
+        });
         self.targets = Some((Some(key), snap));
     }
 
-    fn snap(&mut self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> Point {
+    fn snap(&mut self, cx: &ToolContext, p: Point, from: Option<&Leave>, minimum: Option<f64>) -> Point {
         let (q, guides) = match &self.targets {
-            Some((_, t)) => t.snap_from(cx, p, from),
+            Some((_, t)) => t.snap_from_with_stroke_minimum(cx, p, from, minimum),
             None => (p, vec![]),
         };
         self.guides = guides;
@@ -595,7 +638,20 @@ pub struct HandleSnap(pub(crate) DrawSnap);
 impl HandleSnap {
     /// Where the handle of anchor `ai` of subpath `si` of path `id` goes with the pointer at `p`,
     /// and the guides showing why.
-    pub fn snap(&mut self, cx: &ToolContext, (id, si, ai): (NodeId, usize, usize), p: Point, shift: bool) -> (Point, Vec<Overlay>) {
+    pub fn snap(&mut self, cx: &ToolContext, handle: (NodeId, usize, usize), p: Point, shift: bool) -> (Point, Vec<Overlay>) {
+        self.snap_excluding(cx, handle, p, shift, &[handle.0])
+    }
+
+    /// The same handle snap, leaving out the paint of every path the gesture reshapes.
+    /// Their fixed anchors remain ordinary targets; only the optical channel excludes them.
+    pub(crate) fn snap_excluding(
+        &mut self,
+        cx: &ToolContext,
+        (id, si, ai): (NodeId, usize, usize),
+        p: Point,
+        shift: bool,
+        moving: &[NodeId],
+    ) -> (Point, Vec<Overlay>) {
         // A path's anchor, or one of type on a path's path (#3565), in document space.
         let anchor = cx.doc.node(id).and_then(|n| match &n.kind {
             vectorcraft_doc::NodeKind::Text(t) => t.type_path()?.subpaths.get(si)?.anchors.get(ai).copied(),
@@ -605,7 +661,7 @@ impl HandleSnap {
             return (a.p + constrain_angle_from(p - a.p, 45.0, cx.constrain_angle), vec![]);
         }
         if self.0.targets.is_none() {
-            self.0.hold(cx, || Targets::for_handle(cx.doc, id));
+            self.0.hold(cx, || Targets::for_handle(cx.doc, id).with_stroke_edges(cx, moving, None));
         }
         let q = self.0.drag(cx, p, None);
         (q, self.0.guides().to_vec())
@@ -615,14 +671,73 @@ impl HandleSnap {
 /// Snap a picked point (a transform tool's reference point) to the nearest anchor or centre of the
 /// selection or of the object under the pointer, when Snap to Point or Smart Guides is on.
 pub fn snap_pick(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
-    if !(cx.snap_to_point || cx.smart_guides) {
-        return (p, vec![]);
+    PickSnap::default().snap(cx, p)
+}
+
+/// Transform reference-point hover keeps the expensive contour channel while
+/// its actual roots/document/live inputs/view/options stay unchanged. Hit tests and legacy
+/// nearby points remain cheap per pointer, and the pointer is NOT a cache key.
+#[derive(Default)]
+pub(crate) struct PickSnap {
+    /// Layout and plug-in inputs shared by both slots. A change discards the view as well as its contours.
+    live: Option<u64>,
+    /// One detached paint view per authoritative document identity/revision, independent of hits.
+    view: Option<((u64, u64), std::sync::Arc<vectorcraft_doc::Document>)>,
+    contours: Option<(SnapKey, Vec<NodeId>, std::sync::Arc<super::stroke::Contours>)>,
+}
+
+impl PickSnap {
+    pub(crate) fn snap(&mut self, cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
+        if !(cx.snap_to_point || cx.smart_guides) {
+            self.live = None;
+            self.view = None;
+            self.contours = None;
+            return (p, vec![]);
+        }
+        let tol = if cx.smart_guides { cx.snap_tol() } else { cx.tol(cx.snap_tolerance) };
+        let mut roots = cx.selection.objects.clone();
+        roots.extend(hit_test(cx.doc, p, HitOptions { tol, skip_guides: false, ..cx.hit_options() }).map(|h| h.leaf));
+        let near = Rect::new(p.x - tol, p.y - tol, p.x + tol, p.y + tol);
+        let mut targets = Targets::points_near(cx.doc, &roots, near).styled(cx);
+        if cx.smart_guides && cx.snap_to_stroke_edges && !cx.snap_to_grid && !cx.snaps_to_pixel(PixelOp::Drawing) {
+            // Legacy points preserve selection + hit order, including tie
+            // priority. Only this new channel's cache uses a normalized set.
+            let mut contour_roots = roots.clone();
+            contour_roots.sort_unstable();
+            contour_roots.dedup();
+            let key = SnapKey::of(cx, &[]);
+            let live = vectorcraft_doc::hit::live_inputs();
+            if self.live != Some(live) {
+                self.view = None;
+                self.contours = None;
+                // Keep the inputs from before evaluation. If they change while it runs, the
+                // next hover invalidates both slots instead of blessing them with a new stamp.
+                self.live = Some(live);
+            }
+            if self.view.as_ref().is_some_and(|(revision, _)| *revision != cx.revision) {
+                self.view = None;
+            }
+            if self.contours.as_ref().is_none_or(|(old, old_roots, _)| *old != key || *old_roots != contour_roots) {
+                let contours = if contour_roots.is_empty() {
+                    super::stroke::Contours::default()
+                } else {
+                    let (_, view) =
+                        self.view.get_or_insert_with(|| (cx.revision, std::sync::Arc::new(vectorcraft_effects::stroke_paint_view(cx.doc))));
+                    super::stroke::gather_from_view(cx, view, &[], visible(cx), Some(&contour_roots))
+                };
+                self.contours = Some((key, contour_roots, std::sync::Arc::new(contours)));
+            }
+            if let Some((_, _, contours)) = &self.contours {
+                targets.stroke_contours = std::sync::Arc::clone(contours);
+                targets.stroke_points = true;
+            }
+        } else {
+            self.live = None;
+            self.view = None;
+            self.contours = None;
+        }
+        targets.snap_point(p, tol)
     }
-    let tol = if cx.smart_guides { cx.snap_tol() } else { cx.tol(cx.snap_tolerance) };
-    let mut roots = cx.selection.objects.clone();
-    roots.extend(hit_test(cx.doc, p, HitOptions { tol, skip_guides: false, ..cx.hit_options() }).map(|h| h.leaf));
-    let near = Rect::new(p.x - tol, p.y - tol, p.x + tol, p.y + tol);
-    Targets::points_near(cx.doc, &roots, near).styled(cx).snap_point(p, tol)
 }
 
 /// Distance Guides (Smart Guides → Invoke Distance Guides): how far the selection's bounds `from`
@@ -666,4 +781,230 @@ pub fn distance_guides(cx: &ToolContext, from: Rect, to: Rect, artboard: bool) -
         }
     }
     out
+}
+
+#[cfg(test)]
+mod pick_cache_tests {
+    use super::*;
+    use crate::testutil::{cx, paint};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Node, Selection};
+
+    fn scene() -> (Document, Selection, NodeId) {
+        let mut doc = Document::new(500.0, 500.0);
+        let layer = doc.layers[0].id;
+        let selected = doc.alloc_id();
+        let other = doc.alloc_id();
+        for (id, x) in [(selected, 100.0), (other, 300.0)] {
+            let path = vectorcraft_geom::shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0));
+            let appearance = Appearance::basic(
+                vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::WHITE),
+                vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK),
+                10.0,
+            );
+            doc.insert(Some(layer), 0, Node::path(id, path, appearance)).unwrap();
+        }
+        (doc, Selection { objects: vec![selected], ..Default::default() }, other)
+    }
+
+    fn view(snap: &PickSnap) -> Arc<Document> {
+        Arc::clone(&snap.view.as_ref().unwrap().1)
+    }
+
+    fn contours(snap: &PickSnap) -> Arc<super::super::stroke::Contours> {
+        Arc::clone(&snap.contours.as_ref().unwrap().2)
+    }
+
+    fn check_roots(snap: &mut PickSnap, cx: &ToolContext, other: NodeId) -> Arc<Document> {
+        let mut first_view = None;
+        let mut previous_contours = None;
+        for hit_other in [false, false, true, true, false] {
+            let at = if hit_other { Point::new(407.0, 150.0) } else { Point::new(250.0, 260.0) };
+            let hit = hit_test(cx.doc, at, HitOptions { tol: cx.snap_tol(), skip_guides: false, ..cx.hit_options() }).map(|h| h.leaf);
+            assert_eq!(hit, hit_other.then_some(other), "the real hit, not selection mutation, must change the roots");
+            let actual = snap.snap(cx, at);
+            assert_eq!(actual.0, if hit_other { Point::new(405.0, 150.0) } else { at });
+            assert_eq!(actual, PickSnap::default().snap(cx, at), "reuse must preserve contacts and guides");
+            let mut expected = cx.selection.objects.clone();
+            expected.extend(hit);
+            expected.sort_unstable();
+            expected.dedup();
+            assert_eq!(snap.contours.as_ref().unwrap().1, expected);
+            if let Some((roots, old)) = &previous_contours {
+                assert_eq!(Arc::ptr_eq(old, &contours(snap)), *roots == expected, "only root transitions rebuild contours");
+            }
+            previous_contours = Some((expected, contours(snap)));
+            let initial = first_view.get_or_insert_with(|| view(snap));
+            assert!(Arc::ptr_eq(initial, &view(snap)), "hit-root transitions must reuse the evaluated view");
+        }
+        first_view.unwrap()
+    }
+
+    fn check_options(snap: &mut PickSnap, cx: &ToolContext, initial: &Arc<Document>) {
+        let at = Point::new(407.0, 150.0);
+        let previous = contours(snap);
+        let screen = ScreenFrame { origin: Point::new(1000.0, 1000.0), right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (100.0, 100.0) };
+        let outside = ToolContext { screen: Some(screen), ..*cx };
+        assert_eq!(snap.snap(&outside, at).0, at, "the new viewport excludes the contour");
+        assert!(!Arc::ptr_eq(&previous, &contours(snap)), "viewport changes rebuild filtered contours");
+        assert!(Arc::ptr_eq(initial, &view(snap)), "viewport must not rebuild the evaluated view");
+        assert_eq!(snap.snap(cx, at).0, Point::new(405.0, 150.0));
+        let previous = contours(snap);
+        let options = ToolContext { snap_tangent: !cx.snap_tangent, ..*cx };
+        assert_eq!(snap.snap(&options, at), PickSnap::default().snap(&options, at));
+        assert!(!Arc::ptr_eq(&previous, &contours(snap)), "option changes retain the full contour key");
+        assert!(Arc::ptr_eq(initial, &view(snap)));
+    }
+
+    fn check_inactive(snap: &mut PickSnap, cx: &ToolContext) {
+        let at = Point::new(407.0, 150.0);
+        for inactive in [
+            ToolContext { smart_guides: false, snap_to_point: false, ..*cx },
+            ToolContext { snap_to_stroke_edges: false, ..*cx },
+            ToolContext { snap_to_grid: true, ..*cx },
+            ToolContext { snap_to_pixel: true, pixel_snap: crate::PixelSnap { drawing: true, ..cx.pixel_snap }, ..*cx },
+        ] {
+            let previous = view(snap);
+            snap.snap(&inactive, at);
+            assert!(snap.view.is_none() && snap.contours.is_none(), "inactive channels release both cache slots");
+            assert_eq!(snap.snap(cx, at).0, Point::new(405.0, 150.0));
+            assert!(!Arc::ptr_eq(&previous, &view(snap)), "reactivation builds a new view");
+        }
+    }
+
+    #[test]
+    fn review_4625303961_pick_roots_reuse_one_revision_view() {
+        let _inputs = crate::testutil::steady_layout_inputs();
+        let (doc, selection, other) = scene();
+        let original = doc.clone();
+        let paint = paint();
+        let cx = ToolContext { revision: (900, 1), snap_to_stroke_edges: true, snapping_tolerance: 4.0, ..cx(&doc, &selection, &paint) };
+        let mut snap = PickSnap::default();
+        let empty_selection = Selection::default();
+        let blank = ToolContext { revision: (900, 0), selection: &empty_selection, ..cx };
+        let at = Point::new(250.0, 260.0);
+        assert!(hit_test(blank.doc, at, HitOptions { tol: blank.snap_tol(), skip_guides: false, ..blank.hit_options() }).is_none());
+        assert_eq!(snap.snap(&blank, at).0, at);
+        assert!(snap.view.is_none(), "blank hover with no roots must not allocate an evaluated view");
+        let initial = check_roots(&mut snap, &cx, other);
+        check_options(&mut snap, &cx, &initial);
+        let revised = ToolContext { revision: (900, 2), ..cx };
+        assert_eq!(snap.snap(&revised, Point::new(407.0, 150.0)).0, Point::new(405.0, 150.0));
+        assert!(!Arc::ptr_eq(&initial, &view(&snap)), "a new revision replaces the evaluated view");
+        check_inactive(&mut snap, &revised);
+        assert_eq!(doc, original, "query evaluation must leave the source document intact");
+        for layer in &doc.layers {
+            layer.walk(&mut |node| assert!(node.extras().query_origin.0.is_none()));
+        }
+    }
+    /// A kept reference-point hover follows real font-layout changes without changing the document.
+    #[test]
+    fn review_7909_pick_rebuilds_from_actual_layout_inputs() {
+        use vectorcraft_doc::{CharStyle, CompositeFont, NodeKind, TextObject};
+        use vectorcraft_geom::{PathSeg, Shape};
+        use vectorcraft_text::FontDb;
+
+        let _inputs = crate::testutil::changing_layout_inputs();
+        // This is the exact production Session::new registration, using the real evaluator and its
+        // real input generations. The first registration wins; no test counter or callback override.
+        vectorcraft_doc::hit::set_live_art(vectorcraft_effects::expand_live, || {
+            let mut h = std::hash::DefaultHasher::new();
+            std::hash::Hash::hash(&(vectorcraft_text::layout_inputs(), vectorcraft_effects::plugin_revision()), &mut h);
+            std::hash::Hasher::finish(&h)
+        });
+        const FAMILY: &str = "Review4730228970 layout font";
+        let db = FontDb::global();
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(db);
+        struct Restore(Option<CompositeFont>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let db = FontDb::global();
+                if let Some(font) = &self.0 {
+                    db.set_composite_font(font);
+                } else {
+                    db.remove_composite_font(FAMILY);
+                }
+            }
+        }
+        let _restore = Restore(db.composite_font(FAMILY).map(|font| (*font).clone()));
+        let mut font = CompositeFont::new(FAMILY, "Source Sans 3", "Regular");
+        db.set_composite_font(&font);
+        let mut doc = Document::new(1000.0, 800.0);
+        let id = doc.alloc_id();
+        let stroke_paint = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::rgb(1.0, 0.0, 0.0));
+        let style = CharStyle {
+            font_family: FAMILY.into(),
+            size: 160.0,
+            fill: vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK),
+            stroke: stroke_paint.clone(),
+            stroke_width: 8.0,
+            ..CharStyle::default()
+        };
+        let mut text = TextObject::point(Point::ZERO, "H", style);
+        // A non-similarity actually materializes the glyph and its stroke in the retained view.
+        text.xf = Affine::new([2.0, 0.0, 0.35, 1.0, 150.0, 300.0]);
+        doc.insert(Some(doc.layers[0].id), 0, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let original = doc.clone();
+        let old_art = vectorcraft_effects::outline_text(doc.node(id).unwrap()).unwrap();
+        let mut probes = vec![];
+        old_art.walk(&mut |node| {
+            // Non-similarity outline_text materializes the red run stroke as its own filled band.
+            // Sample that actual painted boundary, never the black glyph fill's centreline.
+            if node.appearance.stroke().is_none()
+                && node.appearance.fill_paint() == stroke_paint
+                && let Some(path) = node.path_data()
+            {
+                let band = path.to_bezpath();
+                for segment in band.segments() {
+                    if let PathSeg::Line(line) = segment {
+                        let tangent = line.p1 - line.p0;
+                        let len = tangent.hypot();
+                        if len > 12.0 {
+                            let middle = line.p0.midpoint(line.p1);
+                            let normal = Vec2::new(-tangent.y, tangent.x) * (0.75 / len);
+                            let probe = if band.winding(middle + normal) == 0 { middle + normal } else { middle - normal };
+                            if band.winding(probe) == 0 {
+                                probes.push(probe);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(!probes.is_empty(), "CONTROL: the first-party H has an actual filled stroke band with outward probes");
+        let selection = Selection { objects: vec![id], ..Default::default() };
+        let paint = paint();
+        let c = ToolContext { revision: (4730228970, 1), snap_to_stroke_edges: true, snapping_tolerance: 1.5, ..cx(&doc, &selection, &paint) };
+        let off = ToolContext { snap_to_stroke_edges: false, ..c };
+        let mut kept = PickSnap::default();
+        let old: Vec<_> = probes.iter().map(|&at| (at, kept.snap(&c, at), PickSnap::default().snap(&off, at).0)).collect();
+        assert!(
+            old.iter().any(|(at, hit, legacy)| *legacy == *at
+                && hit.0.distance(*at) > 0.25
+                && hit.1.iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "stroke edge"))),
+            "CONTROL: an outward probe actually snaps to the original painted boundary, independently of legacy points"
+        );
+        let initial_view = view(&kept);
+        let initial_contours = contours(&kept);
+        let inputs = vectorcraft_doc::hit::live_inputs();
+        assert_ne!(inputs, 0, "CONTROL: actual live-input callback is registered");
+        font.parts.roman.size = 125.0;
+        assert!(db.set_composite_font(&font));
+        assert_ne!(vectorcraft_doc::hit::live_inputs(), inputs, "CONTROL: a real font-layout mutation, not a fake cache stamp");
+        let mut fresh = PickSnap::default();
+        let (at, expected) = old
+            .into_iter()
+            .find_map(|(at, old, legacy)| {
+                let now = fresh.snap(&c, at);
+                (legacy == at && old.0.distance(at) > 0.25 && now.0 == at).then_some((at, now))
+            })
+            .expect("CONTROL: changing the real H's size moves an old stroke contour away from a probe");
+        assert_eq!(kept.snap(&c, at), expected, "a cached hover must agree with a fresh actual evaluation after layout changes");
+        assert!(!Arc::ptr_eq(&initial_view, &view(&kept)) && !Arc::ptr_eq(&initial_contours, &contours(&kept)));
+        let next_view = view(&kept);
+        let next_contours = contours(&kept);
+        assert_eq!(kept.snap(&c, at), expected);
+        assert!(Arc::ptr_eq(&next_view, &view(&kept)) && Arc::ptr_eq(&next_contours, &contours(&kept)), "unchanged real inputs retain both slots");
+        assert_eq!(doc, original, "the source Document and its revision never changed");
+    }
 }

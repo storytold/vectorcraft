@@ -357,6 +357,7 @@ impl MoveSnap {
         // The grabbed anchor landed on a path or a crossing, which a ruler guide does not pull
         // it off.
         let mut on_path = false;
+        let mut bounds_contour = None;
         if let (Some(t), Some(b)) = (targets, self.edges) {
             // The point the selection was grabbed by, near another object's anchor or centre,
             // lands on it, rather than the bounds lining up a little beside it (#955).
@@ -378,7 +379,13 @@ impl MoveSnap {
                 taken = [true; 2];
                 on_path = true;
             } else {
-                let (adj, ov, axes) = t.snap_rects_axes(&[b + d], cx.snap_tol());
+                let (adj, ov, axes, contact) = t.snap_rects_axes_contact(&[b + d], cx.snap_tol());
+                let (adj, ov, axes) = if contact {
+                    bounds_contour = Some((d + adj, ov, d));
+                    t.snap_rects_axes_legacy(&[b + d], cx.snap_tol())
+                } else {
+                    (adj, ov, axes)
+                };
                 d += adj;
                 guides = ov;
                 taken = axes;
@@ -387,13 +394,50 @@ impl MoveSnap {
         // A ruler guide within reach of the grabbed point wins over lining the bounds up; on an
         // axis without one that Smart Guides left free, the bounds line up with the ruler guides
         // (#5746), alongside the Smart Guides.
+        let mut held_by_ruler = false;
+        let mut ruler_axes = [false; 2];
         if let Some(t) = self.rulers.as_ref().filter(|_| !on_path) {
-            let (adj, ov, held) = t.snap_moved_to_rulers(start + d, self.bounds.map(|b| b + d), cx.snap_tol(), taken);
-            if adj != Vec2::ZERO {
+            let (adj, ov, held, axes) = t.snap_moved_to_rulers(start + d, self.bounds.map(|b| b + d), cx.snap_tol(), taken);
+            held_by_ruler = held;
+            ruler_axes = axes;
+            if adj != Vec2::ZERO || (bounds_contour.is_some() && axes.contains(&true)) {
                 d += adj;
                 if held {
                     guides = ov;
                 } else {
+                    guides.extend(ov);
+                }
+            }
+        }
+        if !held_by_ruler && let Some((painted, overlays, raw)) = bounds_contour {
+            let paint_pull = painted - raw;
+            let ordinary_pull = d - raw;
+            // Compare actual ruler contacts, not the legacy box alignment that paint replaces.
+            // A zero component of a nonzero paint pull leaves that axis free for a ruler.
+            let keep = [
+                ruler_axes[0] && ((paint_pull.x == 0.0 && paint_pull != Vec2::ZERO) || ordinary_pull.x.abs() < paint_pull.x.abs()),
+                ruler_axes[1] && ((paint_pull.y == 0.0 && paint_pull != Vec2::ZERO) || ordinary_pull.y.abs() < paint_pull.y.abs()),
+            ];
+            if !keep.contains(&true) {
+                d = painted;
+                guides = overlays;
+            } else if keep[0] != keep[1]
+                && let (Some(t), Some(b)) = (targets, self.edges)
+            {
+                // Keep the winning ruler axis, then find a real paint contact along the other.
+                // Splicing components of the original diagonal contact could invent a contact.
+                let (pinned, axis) =
+                    if keep[0] { (Vec2::new(d.x, raw.y), Vec2::new(0.0, 1.0)) } else { (Vec2::new(raw.x, d.y), Vec2::new(1.0, 0.0)) };
+                let (adj, ov, paint_hit) = t.snap_rects_along_contact(&[b + pinned], axis, cx.snap_tol());
+                let candidate = pinned + adj;
+                let free = if keep[0] { 1 } else { 0 };
+                let (paint_travel, ruler_travel) =
+                    if keep[0] { (candidate.y - raw.y, ordinary_pull.y) } else { (candidate.x - raw.x, ordinary_pull.x) };
+                if paint_hit && (!ruler_axes[free] || paint_travel.abs() <= ruler_travel.abs()) {
+                    d = candidate;
+                    // The other axis no longer has its old alignment; keep only the retained
+                    // axis's lines and the actual new painted contact's label.
+                    guides.retain(|g| matches!(g, Overlay::Line { a, b, .. } if if keep[0] { a.x == b.x } else { a.y == b.y }));
                     guides.extend(ov);
                 }
             }
@@ -411,8 +455,8 @@ impl MoveSnap {
     /// every snap slides the move along that line. With Snap to Grid or Snap to Pixel, the move
     /// slides along the line by the shorter of the two distances that put it on a gridline or a
     /// whole pixel on either axis (the one axis of a level or upright line). The bounds line up
-    /// with the other art ([`Targets::snap_rects_along`]) and the grabbed point lands where the line
-    /// passes an anchor or crosses a ruler guide ([`Targets::snap_point_along`]). A move of zero
+    /// with the other art ([`Targets::snap_rects_along_contact`]) and the grabbed point lands where the line
+    /// passes an anchor or crosses a ruler guide ([`Targets::snap_point_along_contact`]). A move of zero
     /// length does not snap, and Snap to Last Location goes back to where the move began first, as
     /// in [`Self::snap`].
     pub(crate) fn snap_along(&mut self, cx: &ToolContext, start: Point, mut d: Vec2, copy: bool) -> (Vec2, Vec<Overlay>) {
@@ -428,40 +472,71 @@ impl MoveSnap {
             return (Vec2::ZERO, ov);
         }
         let mut guides = vec![];
+        let mut legacy_geometry_hit = false;
+        let mut painted_contact = None;
         if cx.snap_to_grid
             && let Some(b) = self.bounds
         {
             d += u * along(grid_pull(b + d, cx.grid_step()));
         }
         if let Some(t) = points {
-            let (q, ov) = t.snap_point_along(start + d, u, cx.tol(cx.snap_tolerance));
+            let (q, ov, contact) = t.snap_point_along_contact(start + d, u, cx.tol(cx.snap_tolerance));
             d = q - start;
             guides = ov;
+            legacy_geometry_hit |= contact;
         }
         if let (Some(t), Some(b)) = (targets, self.edges) {
             if t.has_point_near(start + d, cx.snap_tol()) {
-                let (q, ov) = t.snap_point_along(start + d, u, cx.snap_tol());
+                let (q, ov, contact) = t.snap_point_along_contact(start + d, u, cx.snap_tol());
                 d = q - start;
                 guides = ov;
+                legacy_geometry_hit |= contact;
+            } else if let Some((q, ov)) = t.snap_stroke_along(start + d, u, cx.snap_tol()) {
+                // Compare with the ruler result the ordinary OFF route would choose,
+                // not with a new ruler query after paint has already moved the point.
+                painted_contact = Some((q - start, ov, d));
+                let (adj, ov, contact) = t.snap_rects_along_legacy_contact(&[b + d], u, cx.snap_tol());
+                d += adj;
+                guides = ov;
+                legacy_geometry_hit |= contact;
             } else {
-                let (adj, ov) = t.snap_rects_along(&[b + d], u, cx.snap_tol());
+                let (adj, ov, paint_hit, legacy_hit) = t.snap_rects_along_contacts(&[b + d], u, cx.snap_tol());
+                let (adj, ov, legacy_hit) = if paint_hit {
+                    painted_contact = Some((d + adj, ov, d));
+                    t.snap_rects_along_legacy_contact(&[b + d], u, cx.snap_tol())
+                } else {
+                    (adj, ov, legacy_hit)
+                };
+                d += adj;
+                guides = ov;
+                legacy_geometry_hit |= legacy_hit;
+            }
+        }
+        let mut on_ruler = false;
+        if let Some(t) = self.rulers.as_ref() {
+            let (q, ov, contact) = t.snap_point_along_contact(start + d, u, cx.snap_tol());
+            on_ruler = contact;
+            // The opt-in paint route keeps geometric contact even at zero travel. OFF retains
+            // the pre-feature displacement/display-based fallback exactly (#6595).
+            let grabbed = if cx.snap_to_stroke_edges { contact } else { q != start + d };
+            let bounds_free = if cx.snap_to_stroke_edges { !legacy_geometry_hit } else { guides.is_empty() };
+            if grabbed {
+                d = q - start;
+                guides = ov;
+            } else if bounds_free && let Some(b) = self.bounds {
+                // Nothing else lined up: the bounds slide along the line onto a ruler guide, as
+                // they do without Shift (#4312).
+                let (adj, ov, contact) = t.snap_moved_along_to_rulers_contact(start + d, b + d, u, cx.snap_tol());
+                on_ruler |= contact;
                 d += adj;
                 guides = ov;
             }
         }
-        if let Some(t) = &self.rulers {
-            let (q, ov) = t.snap_point_along(start + d, u, cx.snap_tol());
-            if q != start + d {
-                d = q - start;
-                guides = ov;
-            } else if guides.is_empty()
-                && let Some(b) = self.bounds
-            {
-                // Nothing else lined up: the bounds slide along the line onto a ruler guide, as
-                // they do without Shift (#4312).
-                let (adj, ov) = t.snap_moved_along_to_rulers(start + d, b + d, u, cx.snap_tol());
-                d += adj;
-                guides = ov;
+        if let Some((painted, overlays, raw)) = painted_contact {
+            let closer_ruler = on_ruler && (d - raw).hypot2() < (painted - raw).hypot2();
+            if !closer_ruler {
+                d = painted;
+                guides = overlays;
             }
         }
         if cx.snaps_to_pixel(PixelOp::Moving)

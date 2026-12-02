@@ -286,3 +286,5 @@ DEALINGS IN THE SOFTWARE.
  * Based on the x86 SIMD extension for IJG JPEG library
  * Copyright (C) 1999-2006, MIYASAKA Masaru.
  */
+
+polycool 0.4.0, Copyright 2025 the Kurbo Authors, is used unmodified under Apache-2.0 OR MIT. The crate ships its LICENSE-APACHE and LICENSE-MIT notices.
