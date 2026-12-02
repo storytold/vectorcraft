@@ -211,10 +211,12 @@ pub(crate) struct ArgMap {
     pub(crate) names: Vec<Option<Key>>,
 }
 
-/// A `for-in` loop's state: the names listed when it started, and the object they came from.
+/// A `for-in` loop's state: the names listed when it started, the object on the prototype chain
+/// that listed each name, and the object they came from.
 #[derive(Clone, Debug)]
 pub(crate) struct ForIn {
     pub(crate) keys: Vec<Key>,
+    pub(crate) from: Vec<ObjId>,
     pub(crate) pos: usize,
     pub(crate) object: Option<ObjId>,
 }
@@ -1178,7 +1180,7 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
             }
         }
         Class::ForIn(state) => {
-            work.extend(state.object.iter().map(|o| o.0));
+            work.extend(state.object.iter().chain(state.from.iter()).map(|o| o.0));
             strings.bytes += state.keys.iter().map(|k| string_bytes(k.len())).sum::<usize>();
         }
         Class::Symbol(s) => strings.add_symbol(s),

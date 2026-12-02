@@ -3283,27 +3283,37 @@ impl Interp {
     ///
     /// For a String object, the heap budget for all its index names is checked before any is
     /// built. Each index name and each property visited takes a unit of fuel.
-    fn enumerable_keys(&mut self, id: ObjId) -> JsResult<Vec<Key>> {
+    ///
+    /// With each name comes the object on the chain that listed it. Those objects stay in
+    /// `temp_roots` after a successful return, for the caller to keep or drop.
+    fn enumerable_keys(&mut self, id: ObjId) -> JsResult<(Vec<Key>, Vec<ObjId>)> {
         if self.options.e4x && self.is_xml(&Value::Object(id)) {
-            return self.xml_enumerate(id);
+            let keys = self.xml_enumerate(id)?;
+            let from = vec![id; keys.len()];
+            return Ok((keys, from));
         }
         let slot = self.temp_roots.len();
         self.temp_roots.push(Value::Undefined);
         let r = self.enumerable_keys_from(id, slot);
-        self.temp_roots.truncate(slot);
+        if r.is_err() {
+            self.temp_roots.truncate(slot);
+        }
         r
     }
 
     /// [`Self::enumerable_keys`] after the XML case. A proxy on the chain gives its names with its
     /// `ownKeys` trap and the next object with its `getPrototypeOf` trap.
     /// `temp_roots[slot]` roots the current proxy through that lookup, then the returned prototype.
-    /// Descriptors are checked when iteration reaches each name.
-    fn enumerable_keys_from(&mut self, id: ObjId, slot: usize) -> JsResult<Vec<Key>> {
+    /// Descriptors are checked when iteration reaches each name, starting at the object that
+    /// listed it. Each object on the chain is pushed to `temp_roots` after `slot`.
+    fn enumerable_keys_from(&mut self, id: ObjId, slot: usize) -> JsResult<(Vec<Key>, Vec<ObjId>)> {
         let mut seen = std::collections::HashSet::new();
         let mut held = HeldBytes::new(self);
         let mut out = Vec::new();
+        let mut from = Vec::new();
         let mut cur = Some(id);
         while let Some(o) = cur {
+            self.temp_roots.push(Value::Object(o));
             if self.is_proxy(o) {
                 if let Some(root) = self.temp_roots.get_mut(slot) {
                     *root = Value::Object(o);
@@ -3317,6 +3327,7 @@ impl Interp {
                     held.add(self, string_bytes(k.len()).saturating_add(2 * KEY_ENTRY_BYTES))?;
                     seen.insert(k.clone());
                     out.push(k);
+                    from.push(o);
                 }
                 cur = self.get_prototype_of(o)?;
                 if let Some(root) = self.temp_roots.get_mut(slot) {
@@ -3340,6 +3351,7 @@ impl Interp {
                         held.add(self, string_bytes(k.len()).saturating_add(2 * KEY_ENTRY_BYTES))?;
                         seen.insert(k.clone());
                         out.push(k);
+                        from.push(o);
                     }
                 }
             }
@@ -3361,17 +3373,18 @@ impl Interp {
             for (k, p) in obj.props.iter() {
                 if seen.insert(k.clone()) && p.enumerable() {
                     out.push(k.clone());
+                    from.push(o);
                 }
             }
             cur = obj.proto;
         }
-        Ok(out)
+        Ok((out, from))
     }
 
     fn op_for_in_start(&mut self) -> JsResult<()> {
         let v = self.peek(0)?;
-        let (keys, object) = if v.is_nullish() {
-            (Vec::new(), None)
+        let ((keys, from), object) = if v.is_nullish() {
+            ((Vec::new(), Vec::new()), None)
         } else {
             let o = self.to_object(&v)?;
             // A wrapper made by ToObject is not on the stack; a collection while the names are
@@ -3380,16 +3393,18 @@ impl Interp {
             self.temp_roots.push(Value::Object(o));
             // Listing a namespace object's exports does not read them (ECMA-262 2015 section
             // 9.4.6.11, [[Enumerate]]), so an export still in its temporal dead zone is listed.
-            let keys = self.enumerable_keys(o).and_then(|keys| {
+            let keys = self.enumerable_keys(o).and_then(|(keys, from)| {
                 let bytes = keys.iter().map(|k| string_bytes(k.len())).sum::<usize>();
                 self.reserve_heap(bytes)?;
                 self.heap.bytes = self.heap.bytes.saturating_add(bytes);
-                Ok(keys)
+                Ok((keys, from))
             });
+            // Allocating the iterator does not collect, so the objects that listed the names stay
+            // alive until it holds them.
             self.temp_roots.truncate(saved);
             (keys?, Some(o))
         };
-        let iter = self.heap.alloc_object(Object::new(Class::ForIn(Box::new(ForIn { keys, pos: 0, object })), None));
+        let iter = self.heap.alloc_object(Object::new(Class::ForIn(Box::new(ForIn { keys, from, pos: 0, object })), None));
         self.replace(1, Value::Object(iter))
     }
 
@@ -3398,10 +3413,17 @@ impl Interp {
         loop {
             let Class::ForIn(state) = &mut self.object_mut(iter)?.class else { return internal("not a for-in iterator") };
             let Some(k) = state.keys.get(state.pos).cloned() else { return self.jump_to(target) };
+            let lister = state.from.get(state.pos).copied();
             state.pos += 1;
             let object = state.object;
             let Some(o) = object else { continue };
-            let visit = if self.options.e4x && self.is_xml(&Value::Object(o)) { self.scope_has(o, &k)? } else { self.for_in_still_has(o, &k)? };
+            // The check starts at the object that listed the name, so a proxy that did not list
+            // it does not hide it.
+            let visit = if self.options.e4x && self.is_xml(&Value::Object(o)) {
+                self.scope_has(o, &k)?
+            } else {
+                self.for_in_still_has(lister.unwrap_or(o), &k)?
+            };
             if visit {
                 return self.push(Value::String(Str::from_rc(k)));
             }

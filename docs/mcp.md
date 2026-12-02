@@ -2867,8 +2867,8 @@ or any operation on a revoked proxy, throws a `TypeError`. A
 proxy in a command's params throws a `TypeError` without running its traps. An engine that `#targetengine` keeps gets
 `Proxy` and `Reflect` at its first ECMAScript 2015 run and keeps them for later `.jsx` runs.
 A `.jsx` script or a `source` string run as a script has neither global in a fresh engine.
-Existing globals with either name are preserved. If a missing global cannot be added because the global object
-is nonextensible, sealed or frozen, the run fails with an installation error before the script executes.
+Existing globals with either name are preserved. When an earlier run made the global object nonextensible, sealed
+or frozen, the engine does not add either global, and its ECMAScript 2015 runs go on without them.
 An empty-handler proxy forwards construction of built-ins, including bound built-ins such as `Map.bind(null)`
 and bound typed-array constructors, and reads the proxy's `prototype` for the constructed object.
 `Reflect.construct` also accepts a distinct constructor
@@ -2891,7 +2891,8 @@ A conversion or syntax error throws before that prototype getter runs.
 membership checks use host collection indexers, including numeric indices and named items.
 `JSON.stringify` uses `ToLength` for proxy array lengths and proxy replacer-array lengths, so negative lengths
 become zero and fractional lengths are truncated. It checks run limits before allocating array traversal keys
-or iterating either list. Array traversal keys count against the heap limit until their writing frame is dropped.
+or iterating either list. Array traversal keys count against the heap limit until their writing frame is dropped,
+and each distinct name a replacer array keeps counts against it until the call returns.
 Its `toJSON` lookup skips host collection indexers through empty-handler proxies
 and calls an explicit `get` trap when present.
 `concat` and `JSON.parse` reviver traversal also use `ToLength` for proxy arrays. They check lengths before
@@ -2900,21 +2901,25 @@ the maximum safe integer. Reviver traversal keys count against the heap limit un
 In E4X mode, a bare call resolves each scope once. An object binding still checks property membership again
 when reading its value; a binding removed between those checks does not select an outer function.
 The legacy `Object.prototype.reflect` getter throws `TypeError` for a proxy receiver without enumerating
-its properties or calling descriptor traps. Symbol property reads, writes, deletion, descriptor operations
-and symbol enumeration on a revoked proxy also throw `TypeError`.
-`Reflect.ownKeys` returns string keys only. Ordinary targets list array-index keys in ascending order,
-then other strings in insertion order; an array's `length` precedes its other non-index strings.
-A proxy's `ownKeys` trap determines its key order. A `for-in` prototype walk keeps the current proxy reachable
-through key collection and its `getPrototypeOf` call, even if `ownKeys` removes it from the receiver's prototype chain.
-A `for-in` loop checks each proxy candidate's descriptor
-when iteration reaches that name. An `ownKeys` result is read and its elements are validated before duplicate
+its properties or calling descriptor traps. Its `find` method reads a receiver's own properties without
+calling proxy traps, so a proxy receiver throws `TypeError`. A Symbol property key on a proxy goes to its innermost
+target without calling a trap: reads, writes, definitions, deletion and descriptor reads act on that target's
+Symbol properties. Symbol property operations and symbol enumeration on a revoked proxy throw `TypeError`.
+The `Reflect` functions take Symbol keys as well as strings. `Reflect.ownKeys` returns the string keys, then the
+Symbol keys in the order they were added; a proxy's Symbol keys are its innermost target's. Ordinary targets list
+array-index keys in ascending order, then other strings in insertion order; an array's `length` precedes its other
+non-index strings. A proxy's `ownKeys` trap determines the order of its string keys. A `for-in` prototype walk keeps
+the current proxy reachable through key collection and its `getPrototypeOf` call, even if `ownKeys` removes it from
+the receiver's prototype chain. A `for-in` loop checks each name's descriptor when iteration reaches that name,
+starting at the object on the prototype chain that listed it, so a proxy that did not list a name does not hide an
+inherited one. An `ownKeys` result is read and its elements are validated before duplicate
 names are rejected; a later getter's exception takes precedence over the duplicate-name error.
 Deleting a binding in a `with` scope calls the proxy's `deleteProperty`
 trap without first calling its `getOwnPropertyDescriptor` trap. Target descriptor values and accessors stay
 reachable during proxy callbacks, including callbacks that revoke a nested target proxy.
 `Reflect.set` and ordinary assignment ignore invalid numeric indices found on a typed-array prototype
 without creating a property on the receiver. `Object.freeze`, `Object.seal`, `Object.isFrozen`
-and `Object.isSealed` throw `TypeError` for a proxy when it or any of its proxy targets has symbol properties.
+and `Object.isSealed` on a proxy include its innermost target's Symbol properties.
 `Reflect.set` and a write a proxy forwards return false when the lookup reaches a module namespace
 object before it finds the property. `Reflect.getOwnPropertyDescriptor`
 and forwarded proxy descriptors throw `ReferenceError` for an uninitialized namespace export. Proxy invariant

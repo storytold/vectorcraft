@@ -254,7 +254,9 @@ impl Realm {
     /// `const` names earlier runs declared stay visible when it is turned off. A run begun with
     /// [`Realm::start`] that is still going keeps the language it started with for the code it
     /// evaluates; the new one applies once it ends. A realm made without the option gets `Proxy`
-    /// and `Reflect` at its first run with it, and keeps them when it is turned off.
+    /// and `Reflect` at its first run with it, and keeps them when it is turned off. A global of
+    /// either name that an earlier run defined keeps its value, and a global object that an
+    /// earlier run made non-extensible gets neither name.
     pub fn set_es2015(&mut self, es2015: bool) {
         if self.is_running() || self.interp.waiting {
             self.interp.next_es2015 = Some(es2015);

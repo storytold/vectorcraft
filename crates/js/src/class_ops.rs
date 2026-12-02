@@ -313,7 +313,9 @@ impl Interp {
             Some(Func::Native { f: native, constructor: true, name, .. }) => {
                 // `Proxy` does not read `new.target` (section 26.2.1.1).
                 let subclass = nt != callee && name != "Proxy";
-                if !boundary && subclass && !forwarding && self.unwrapped_proxy_target(nt)? != callee && !self.subclassable(callee)? {
+                // A built-in that can be subclassed takes any `newTarget`, so its proxies are not
+                // unwrapped, and a revoked inner proxy does not stop the outer one's traps.
+                if !boundary && subclass && !forwarding && !self.subclassable(callee)? && self.unwrapped_proxy_target(nt)? != callee {
                     return Err(self.type_error("this built-in cannot be subclassed"));
                 }
                 let intrinsic = match self.get_own_property(callee, &key("prototype"))? {

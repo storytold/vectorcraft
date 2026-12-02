@@ -259,13 +259,11 @@ fn define_all(interp: &mut Interp, o: ObjId, props: &Value) -> JsResult<()> {
 /// 15.2.3.8 and 15.2.3.9). A proxy that does not become non-extensible is a `TypeError`.
 fn lock(interp: &mut Interp, v: Value, freeze: bool) -> JsResult<Value> {
     let Value::Object(o) = v else { return Ok(v) };
-    check_integrity_symbols(interp, o)?;
     if !interp.prevent_extensions(o)? {
         let what = if freeze { "frozen" } else { "sealed" };
         return Err(interp.type_error(&format!("the object cannot be {what}: it did not stop being extensible")));
     }
     let (keys, _held) = own_prop_keys(interp, o)?;
-    check_integrity_symbols(interp, o)?;
     for k in keys {
         interp.use_fuel()?;
         let desc = if freeze {
@@ -279,7 +277,6 @@ fn lock(interp: &mut Interp, v: Value, freeze: bool) -> JsResult<Value> {
         };
         interp.define_own_pk(o, k, &desc, true)?;
     }
-    check_integrity_symbols(interp, o)?;
     Ok(Value::Object(o))
 }
 
@@ -308,12 +305,10 @@ fn prevent_extensions(interp: &mut Interp, _: Value, args: &[Value], _: bool) ->
 fn locked(interp: &mut Interp, v: &Value, frozen: bool) -> JsResult<Value> {
     let Value::Object(o) = v else { return Ok(Value::Bool(true)) };
     let o = *o;
-    check_integrity_symbols(interp, o)?;
     if interp.is_extensible(o)? {
         return Ok(Value::Bool(false));
     }
     let (keys, _held) = own_prop_keys(interp, o)?;
-    check_integrity_symbols(interp, o)?;
     for k in keys {
         interp.use_fuel()?;
         let Some(prop) = interp.own_pk(o, &k)? else { continue };
@@ -321,27 +316,11 @@ fn locked(interp: &mut Interp, v: &Value, frozen: bool) -> JsResult<Value> {
             return Ok(Value::Bool(false));
         }
     }
-    check_integrity_symbols(interp, o)?;
     Ok(Value::Bool(true))
 }
 
 fn is_sealed(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     locked(interp, &arg(args, 0), false)
-}
-
-fn check_integrity_symbols(interp: &mut Interp, o: ObjId) -> JsResult<()> {
-    if !interp.is_proxy(o) {
-        return Ok(());
-    }
-    let mut current = o;
-    loop {
-        if interp.object(current)?.syms.as_ref().is_some_and(|m| m.len() != 0) {
-            return Err(interp.type_error("proxy integrity operations with symbol properties are not supported"));
-        }
-        let Some(target) = interp.symbol_lookup_target(current)? else { return Ok(()) };
-        interp.use_fuel()?;
-        current = target;
-    }
 }
 
 fn is_frozen(interp: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {

@@ -30,7 +30,7 @@ impl Interp {
         matches!(self.heap.object(id).map(|o| &o.class), Some(Class::Proxy(_)))
     }
 
-    /// The target that a lookup of a Symbol key on the proxy `id` goes on to, since traps take
+    /// The target that an operation on a Symbol key of the proxy `id` goes on to, since traps take
     /// string property names only; `None` when `id` is not a proxy. A revoked proxy is a
     /// `TypeError`.
     pub(crate) fn symbol_lookup_target(&mut self, id: ObjId) -> JsResult<Option<ObjId>> {
