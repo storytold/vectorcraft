@@ -98,6 +98,12 @@ pub fn write_atomic_checked(
     allowed: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     use rustix::fs::{AtFlags, Mode, OFlags};
+    // A path written as a folder (`draft.svg/`, `draft.svg/.`) is not a file path: `file_name`
+    // would drop the slash and save `draft.svg`.
+    let spelled = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+    if spelled.ends_with(b"/") || spelled.ends_with(b"/.") || spelled == b"." {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: not a file path", path.display())));
+    }
     let resolved = resolve_link(path)?;
     let name = resolved
         .file_name()
@@ -106,7 +112,7 @@ pub fn write_atomic_checked(
     let parent = resolved.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let dir = open_folder(parent)?;
     let real = opened_folder_path(&dir, parent)?;
-    let target = real.join(&name);
+    let target = real.join(stored_name(&dir, &real, &name));
     allowed(&target)?;
     // Only whether a file is there: its permissions are read again once it is about to be replaced.
     let replacing = rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW).is_ok();
@@ -151,9 +157,33 @@ pub fn write_atomic_checked(
             let refuse = false;
             let renamed = if refuse { Err(rustix::io::Errno::ACCESS) } else { rustix::fs::renameat(&dir, &tmp_name, &dir, &name) };
             let Err(refused) = renamed else { return synced() };
+            // The file as it was is copied beside the temporary file, through the open folder, or
+            // to the system's folder where the open folder takes no new file.
+            let old_name = Path::new(&tmp_name).with_extension("old").into_os_string();
+            let old_elsewhere = std::env::temp_dir().join(&old_name);
+            let old_in_folder = std::cell::Cell::new(true);
             let over = Over {
                 tmp: &|| now(&tmp_name),
-                old: std::env::temp_dir().join(&tmp_name).with_extension("old"),
+                create_old: &|| match rustix::fs::openat(&dir, &old_name, new_file, Mode::RUSR | Mode::WUSR) {
+                    Ok(f) => {
+                        old_in_folder.set(true);
+                        Ok(File::from(f))
+                    }
+                    Err(e) if e == rustix::io::Errno::EXIST => Err(e.into()),
+                    Err(_) => {
+                        old_in_folder.set(false);
+                        create_private(&old_elsewhere)
+                    }
+                },
+                old: &|| if old_in_folder.get() { now(&old_name) } else { old_elsewhere.clone() },
+                remove_old: &|| {
+                    // Best effort: an unfinished copy is of no use.
+                    if old_in_folder.get() {
+                        let _ = rustix::fs::unlinkat(&dir, &old_name, AtFlags::empty());
+                    } else {
+                        let _ = std::fs::remove_file(&old_elsewhere);
+                    }
+                },
                 open_tmp: &|| {
                     Ok(File::from(rustix::fs::openat(&dir, &tmp_name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?))
                 },
@@ -181,9 +211,14 @@ pub fn write_atomic_checked(
                 remove();
                 return Err(e);
             }
+            let old = elsewhere.with_extension("old");
             let over = Over {
                 tmp: &|| elsewhere.clone(),
-                old: elsewhere.with_extension("old"),
+                create_old: &|| create_private(&old),
+                old: &|| old.clone(),
+                remove_old: &|| {
+                    let _ = std::fs::remove_file(&old);
+                },
                 open_tmp: &|| File::open(&elsewhere),
                 remove_tmp: &remove,
                 open_target: &open_target,
@@ -219,14 +254,40 @@ fn opened_folder_path(dir: &std::os::fd::OwnedFd, parent: &Path) -> io::Result<P
     Ok(real)
 }
 
+/// The name the entry `name` in the open folder `dir`, whose real path is `real`, is stored under.
+/// On a volume that ignores letter case, `report.svg` can be stored as `Report.svg`, the name a
+/// grant for that file was given. `name` itself when nothing is there, or when the entry the path
+/// leads to is not the one in `dir` (the same device and inode, links not followed).
+#[cfg(unix)]
+fn stored_name(dir: &std::os::fd::OwnedFd, real: &Path, name: &std::ffi::OsStr) -> std::ffi::OsString {
+    use rustix::fs::AtFlags;
+    let Ok(here) = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) else { return name.to_os_string() };
+    let Ok(stored) = std::fs::canonicalize(real.join(name)) else { return name.to_os_string() };
+    let same = stored.parent() == Some(real) && rustix::fs::lstat(&stored).is_ok_and(|s| (s.st_dev, s.st_ino) == (here.st_dev, here.st_ino));
+    match stored.file_name() {
+        Some(stored) if same => stored.to_os_string(),
+        _ => name.to_os_string(),
+    }
+}
+
 /// The folder at `parent`, opened for looking names up in it. On Linux, Android and FreeBSD that
-/// is `O_PATH`, which needs no permission to list the folder, so a folder that can be written and
-/// searched but not listed still takes the file.
+/// is `O_PATH`, and on Apple platforms `O_SEARCH`: neither needs permission to list the folder, so
+/// a folder that can be written and searched but not listed still takes the file. Where the system
+/// refuses `O_SEARCH`, the folder is opened for reading.
 #[cfg(unix)]
 fn open_folder(parent: &Path) -> io::Result<std::os::fd::OwnedFd> {
     use rustix::fs::{Mode, OFlags};
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     let access = OFlags::PATH;
+    #[cfg(target_vendor = "apple")]
+    {
+        // `O_EXEC`, which with `O_DIRECTORY` is `O_SEARCH` (<sys/fcntl.h>).
+        let search = OFlags::from_bits_retain(0x4000_0000);
+        match rustix::fs::open(parent, search | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()) {
+            Err(e) if e == rustix::io::Errno::INVAL => {}
+            opened => return Ok(opened?),
+        }
+    }
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
     let access = OFlags::RDONLY;
     Ok(rustix::fs::open(parent, access | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?)
@@ -269,21 +330,23 @@ fn keep_permissions_at(dir: &std::os::fd::OwnedFd, name: &std::ffi::OsStr, old: 
     rustix::fs::fchmod(tmp, mode).map_err(io::Error::from)
 }
 
-/// [`keep_acl`] for `name` in folder `dir`, opened without following a link and without waiting on
-/// a pipe put in its place, when it is still the file with the status `old`.
+/// [`keep_acl`] for `name` in folder `dir`, when it is still the file with the status `old`. The
+/// file is opened with `O_PATH` without following a link, which needs no permission to read it, and
+/// its ACL is read through `/proc/self/fd`, which names that open file.
 #[cfg(target_os = "linux")]
 fn keep_acl_at(dir: &std::os::fd::OwnedFd, name: &std::ffi::OsStr, old: &rustix::fs::Stat, tmp: &File) -> bool {
     use rustix::fs::{Mode, OFlags};
     use rustix::io::Errno;
     const ACL: &str = "system.posix_acl_access";
-    let Ok(target) = rustix::fs::openat(dir, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) else {
+    let Ok(target) = rustix::fs::openat(dir, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) else {
         return false;
     };
     if !rustix::fs::fstat(&target).is_ok_and(|t| (t.st_dev, t.st_ino) == (old.st_dev, old.st_ino)) {
         return false;
     }
+    let opened = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&target));
     let mut buf = vec![0u8; 64 << 10];
-    match rustix::fs::fgetxattr(&target, ACL, &mut buf[..]) {
+    match rustix::fs::getxattr(opened.as_str(), ACL, &mut buf[..]) {
         Ok(n) => buf.get(..n).is_some_and(|acl| rustix::fs::fsetxattr(tmp, ACL, acl, rustix::fs::XattrFlags::empty()).is_ok()),
         Err(e) if e == Errno::NODATA => match rustix::fs::fremovexattr(tmp, ACL) {
             Ok(()) => true,
@@ -346,9 +409,14 @@ fn write_atomic_stepping(
 /// the copy into `target` fails it is damaged: `tmp` and the copy of the old content stay and the
 /// error says where they are.
 fn write_over(tmp: &Path, target: &Path, refused: io::Error) -> io::Result<()> {
+    let old = tmp.with_extension("old");
     let over = Over {
         tmp: &|| tmp.to_path_buf(),
-        old: tmp.with_extension("old"),
+        create_old: &|| create_private(&old),
+        old: &|| old.clone(),
+        remove_old: &|| {
+            let _ = std::fs::remove_file(&old);
+        },
         open_tmp: &|| File::open(tmp),
         remove_tmp: &|| {
             let _ = std::fs::remove_file(tmp);
@@ -364,8 +432,12 @@ fn write_over(tmp: &Path, target: &Path, refused: io::Error) -> io::Result<()> {
 struct Over<'a> {
     /// Where the temporary file is when an error message names it (its folder may have moved).
     tmp: &'a dyn Fn() -> PathBuf,
-    /// Where the file as it was is copied aside.
-    old: PathBuf,
+    /// A new file, for its owner only and never replacing one, that the file as it was is copied to.
+    create_old: &'a dyn Fn() -> io::Result<File>,
+    /// Where the file `create_old` made is when an error message names it.
+    old: &'a dyn Fn() -> PathBuf,
+    /// Best effort: removes the file `create_old` made.
+    remove_old: &'a dyn Fn(),
     open_tmp: &'a dyn Fn() -> io::Result<File>,
     /// Best effort.
     remove_tmp: &'a dyn Fn(),
@@ -384,10 +456,16 @@ fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
         (over.remove_tmp)();
         return Err(refused);
     };
-    // Nothing to keep of a file that is new or empty.
-    let old = to.metadata().map_or(true, |m| m.len() > 0).then(|| over.old.clone());
-    if let Some(old) = &old
-        && let Err(e) = (over.open_target)(false).and_then(|mut target| keep_old(&mut target, old))
+    // Nothing to keep of a file that is new or empty. The copy is read from the file `to` writes
+    // into: one put at its name meanwhile is not copied in its place.
+    let kept = to.metadata().map_or(true, |m| m.len() > 0);
+    if kept
+        && let Err(e) = (over.open_target)(false).and_then(|mut target| {
+            if !same_file(&target, &to) {
+                return Err(io::Error::other("the file was replaced while it was opened"));
+            }
+            keep_old(&mut target, over)
+        })
     {
         let why = format!(
             "{refused}, and the file can't be copied aside before it is overwritten ({e}); the new content is kept in {}",
@@ -397,34 +475,48 @@ fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
     }
     let copied = to.set_len(0).and_then(|()| io::copy(&mut from, &mut to)).and_then(|_| sync_file(&to));
     drop((from, to));
-    match (copied, old) {
-        (Ok(()), old) => {
+    match (copied, kept) {
+        (Ok(()), kept) => {
             // Best effort: the file is saved, so the copies are no longer needed.
             (over.remove_tmp)();
-            if let Some(old) = old {
-                let _ = std::fs::remove_file(old);
+            if kept {
+                (over.remove_old)();
             }
             (over.synced)()
         }
-        (Err(e), Some(old)) => Err(io::Error::new(
+        (Err(e), true) => Err(io::Error::new(
             e.kind(),
-            RecoveryError(format!("{e} (the new content is kept in {}, the file as it was in {})", (over.tmp)().display(), old.display())),
+            RecoveryError(format!("{e} (the new content is kept in {}, the file as it was in {})", (over.tmp)().display(), (over.old)().display())),
         )),
-        (Err(e), None) => Err(io::Error::new(e.kind(), RecoveryError(format!("{e} (the new content is kept in {})", (over.tmp)().display())))),
+        (Err(e), false) => Err(io::Error::new(e.kind(), RecoveryError(format!("{e} (the new content is kept in {})", (over.tmp)().display())))),
     }
 }
 
-/// A flushed copy of what `target` holds, at `old` (for its owner only). A copy this call made and
-/// could not finish is removed; a file already at `old` is left as it is.
-fn keep_old(target: &mut File, old: &Path) -> io::Result<()> {
-    let mut to = create_private(old)?;
+/// A flushed copy of what `target` holds, in the file `over.create_old` makes. A copy this call made
+/// and could not finish is removed; a file already at that name is left as it is.
+fn keep_old(target: &mut File, over: &Over<'_>) -> io::Result<()> {
+    let mut to = (over.create_old)()?;
     let copied = io::copy(target, &mut to).and_then(|_| sync_file(&to));
     if copied.is_err() {
         drop(to);
-        // Best effort: a partial copy is of no use.
-        let _ = std::fs::remove_file(old);
+        (over.remove_old)();
     }
     copied
+}
+
+/// Whether `a` and `b` are open on the same file (the same device and inode). Always `true` off
+/// Unix.
+fn same_file(a: &File, b: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
 }
 
 /// A new file for its owner only (Unix): the system's temporary folder is shared.
@@ -831,7 +923,9 @@ mod tests {
     }
 
     /// A checked write whose folder moved after it was opened, refused the rename, and failed to
-    /// copy into the file: the error names the temporary file where it is now.
+    /// copy into the file: the temporary file and the copy of the old content stay in that folder,
+    /// and the error names them where they are now. (FreeBSD does not say where an open folder is
+    /// now: there the error names them where the folder was opened.)
     #[cfg(unix)]
     #[test]
     fn a_checked_write_names_the_kept_file_where_its_folder_moved() {
@@ -853,18 +947,136 @@ mod tests {
         RENAME_REFUSED.with(|c| c.set(false));
         FLUSHES_LEFT.with(|c| c.set(None));
         let message = r.unwrap_err().to_string();
-        let kept: Vec<_> =
-            std::fs::read_dir(root.join("moved")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "tmp")).collect();
-        let [kept] = kept.as_slice() else { panic!("one temporary file: {kept:?}") };
-        let kept = std::fs::canonicalize(kept).unwrap();
-        assert!(message.contains(&kept.display().to_string()), "{message}");
-        assert_eq!(std::fs::read(&kept).unwrap(), b"new");
+        let kept = |ext: &str| -> PathBuf {
+            let found: Vec<_> = std::fs::read_dir(root.join("moved"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|x| x == ext))
+                .collect();
+            let [kept] = found.as_slice() else { panic!("one .{ext} file: {found:?}") };
+            std::fs::canonicalize(kept).unwrap()
+        };
+        let (tmp, old) = (kept("tmp"), kept("old"));
+        assert_eq!((std::fs::read(&tmp).unwrap(), std::fs::read(&old).unwrap()), (b"new".to_vec(), b"original".to_vec()));
+        let named_in =
+            if cfg!(any(target_os = "linux", target_os = "android", target_vendor = "apple")) { root.join("moved") } else { root.join("inside") };
+        for file in [&tmp, &old] {
+            let named = named_in.join(file.file_name().unwrap());
+            assert!(message.contains(&named.display().to_string()), "{} in {message}", named.display());
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A refused rename copies the old content through the file handle it then overwrites: when a
+    /// different file is at the name by the time it is opened for reading, nothing is overwritten and
+    /// the new content stays in the temporary file.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_rename_copies_aside_the_file_it_overwrites() {
+        let d = dir("no-rename-swapped");
+        let (path, other, tmp) = (d.join("doc.txt"), d.join("other.txt"), d.join("doc.tmp"));
+        std::fs::write(&path, b"original").unwrap();
+        std::fs::write(&other, b"someone else's").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        let old = d.join("doc.old");
+        let over = Over {
+            tmp: &|| tmp.clone(),
+            create_old: &|| create_private(&old),
+            old: &|| old.clone(),
+            remove_old: &|| {
+                let _ = std::fs::remove_file(&old);
+            },
+            open_tmp: &|| File::open(&tmp),
+            remove_tmp: &|| {
+                let _ = std::fs::remove_file(&tmp);
+            },
+            open_target: &|write| if write { OpenOptions::new().write(true).open(&path) } else { File::open(&other) },
+            synced: &|| Ok(()),
+        };
+        let e = write_over_in(&over, denied::<()>().unwrap_err()).unwrap_err();
+        assert!(e.to_string().contains("the file was replaced while it was opened"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"new");
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A path written as a folder is refused, and no file is made under the name before the slash.
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_write_refuses_a_path_written_as_a_folder() {
+        let (d, root, _) = checked_folders("checked-slash");
+        for spelled in ["inside/draft.svg/", "inside/draft.svg/."] {
+            let r = write_atomic_checked(&root.join(spelled), |f| f.write_all(b"new"), under(&root));
+            assert_eq!(r.map_err(|e| e.kind()), Err(io::ErrorKind::InvalidInput), "{spelled}");
+        }
+        assert!(!root.join("inside/draft.svg").exists());
+        write_atomic_checked(&root.join("inside/draft.svg"), |f| f.write_all(b"new"), under(&root)).unwrap();
+        assert_eq!(std::fs::read(root.join("inside/draft.svg")).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// On a volume that ignores letter case, a write to `report.txt` where `Report.txt` is stored
+    /// is checked as `Report.txt`, the name a grant for the file has. (Skipped where the volume keeps
+    /// letter case apart.)
+    #[cfg(unix)]
+    #[test]
+    fn a_checked_write_checks_the_stored_name_of_the_file() {
+        let (d, root, _) = checked_folders("checked-case");
+        let stored = root.join("inside/Report.txt");
+        std::fs::write(&stored, b"old").unwrap();
+        if !root.join("inside/report.txt").exists() {
+            let _ = std::fs::remove_dir_all(d);
+            return;
+        }
+        let exact = |p: &Path| if p == stored { Ok(()) } else { Err(io::Error::other(format!("{} is not granted", p.display()))) };
+        write_atomic_checked(&root.join("inside/report.txt"), |f| f.write_all(b"new"), exact).unwrap();
+        assert_eq!(std::fs::read(&stored).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A replaced file that its owner may write but not read keeps the ACL that lets someone else
+    /// read it. (Skipped on a file system without ACLs, and for root, which can read any file.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_checked_write_keeps_the_acl_of_a_file_its_owner_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        const ACL: &str = "system.posix_acl_access";
+        let (d, root, _) = checked_folders("checked-acl-write-only");
+        let path = root.join("inside/doc.txt");
+        std::fs::write(&path, b"old").unwrap();
+        // u::-w-, u:nobody:r--, g::---, m::r--, o::---
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [(0x01u16, 2u16, u32::MAX), (0x02, 4, 65534), (0x04, 0, u32::MAX), (0x10, 4, u32::MAX), (0x20, 0, u32::MAX)] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perm.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        match rustix::fs::setxattr(&path, ACL, &acl, rustix::fs::XattrFlags::empty()) {
+            Ok(()) => {}
+            Err(e) if e == rustix::io::Errno::NOTSUP => {
+                let _ = std::fs::remove_dir_all(d);
+                return;
+            }
+            Err(e) => panic!("setting the ACL: {e}"),
+        }
+        if File::open(&path).is_ok() {
+            // Root reads any file.
+            let _ = std::fs::remove_dir_all(d);
+            return;
+        }
+        write_atomic_checked(&path, |f| f.write_all(b"new"), under(&root)).unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = rustix::fs::getxattr(&path, ACL, &mut buf[..]).unwrap();
+        assert_eq!(buf.get(..n).unwrap(), acl.as_slice(), "the ACL is kept");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(d);
     }
 
     /// A folder that can be written and searched but not listed takes the file. (The permission
     /// does not hold for root, which can list any folder.)
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     #[test]
     fn a_checked_write_saves_into_a_folder_that_cannot_be_listed() {
         use std::os::unix::fs::PermissionsExt;
