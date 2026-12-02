@@ -1710,6 +1710,7 @@ file-filter	Templates	Шаблони
 	Fail	Не відповідає
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	Мінімальний контраст за WCAG 2.2: звичайний текст AA 4.5:1 (1.4.3) і AAA 7:1 (1.4.6), великий текст AA 3:1 і AAA 4.5:1, графіка й елементи керування AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	Фон визначається в центрі виділення.
+	The closest color that passes {level}: click to apply it.	Найближчий колір, що відповідає {level}: клацніть, щоб застосувати його.
 	Graphics Processor	Графічний процесор
 	Graphics: {adapter}	Графіка: {adapter}
 	Gravity	Гравітація
@@ -4980,7 +4981,7 @@ axis	Both	Обидві
 	Do not show this warning again	Більше не показувати це попередження
 	Stop the script and undo what it did? Then quit again.	Зупинити скрипт і скасувати його зміни? Потім вийдіть ще раз.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Цей скрипт додав дуже багато об’єктів. Продовжити чи зупинити його та скасувати його зміни?
-@msg	Choose a .js or .jsx script	Виберіть скрипт .js або .jsx
+@msg	Choose a .js, .mjs or .jsx script	Виберіть скрипт .js, .mjs або .jsx
 @msg	Ran {name}	Виконано: {name}
 @msg	The script was stopped and its changes were undone	Скрипт зупинено, його зміни скасовано
 @msg	a script is running: stop it or wait for it to finish	виконується скрипт: зупиніть його або дочекайтеся завершення
@@ -7118,6 +7119,7 @@ axis	Y Axis	Вісь Y
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Встановити «{name}», якому потрібні ці дозволи?
 	ID: {id}	ID: {id}
+	Manifest name: {name}	Назва в маніфесті: {name}
 	Version: {version}	Версія: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Встановити «{name}» замість модуля з тим самим ID?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Цей файл не є модулем, установленим раніше з цим ID. Він отримає налаштування й кеш, збережені для цього ID.
@@ -7231,6 +7233,11 @@ axis	Y Axis	Вісь Y
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	«{name}» не отримав дозволу `{p}`, потрібного для його результату: нічого не змінено
 @msg	a heavy filter runs in the background, so it can't declare `commands`	важкий фільтр виконується у фоні, тому не може оголошувати `commands`
 @msg	at most {MAX_COMMANDS} `commands`	щонайбільше {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	`translations` задає щонайбільше {MAX_LANGUAGES} мов
+@msg	{at} gives two options the same label	{at} дає двом варіантам однаковий підпис
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} не є кодом мови на кшталт `de` чи `pt-BR` або повторює код, заданий раніше
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} має містити 1-{max} друкованих символів без символів напрямку тексту й розділювачів рядків
+@msg	{at} names or translates something the manifest doesn't declare	{at} називає або перекладає те, чого маніфест не оголошує
 @msg	command {name} is declared twice	команду {name} оголошено двічі
 @msg	command {name}: `label` must be 1-64 printable characters	команда {name}: `label` має містити 1-64 друковані символи
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	команда {name}: використайте id з 1-{MAX_COMMAND_ID} символів a-z 0-9 _, що починається з літери
@@ -8785,7 +8792,7 @@ breakText	Glyphs	Гліфи
 @msg	`args` is larger than 1 MiB	`args` більший за 1 МіБ
 @msg	`path` is empty	параметр `path` порожній
 @msg	`installed` takes a `path`, not a `source`	`installed` приймає `path`, а не `source`
-@msg	`path` must name a .js or .jsx file	`path` має вказувати на файл .js або .jsx
+@msg	`path` must name a .js, .mjs or .jsx file	`path` має вказувати на файл .js, .mjs або .jsx
 @msg	give exactly one of `path` and `source`	укажіть рівно одне з: `path`, `source`
 @msg	`answers` must be a list of answers	`answers` має бути списком відповідей
 @msg	`artboard` must be the index of an artboard of the document	`artboard` має бути індексом монтажної області документа

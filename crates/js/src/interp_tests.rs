@@ -1048,6 +1048,7 @@ fn code(ops: Vec<Op>) -> Code {
         own_name: None,
         method: false,
         generator: false,
+        supers: crate::parser::SuperRules::default(),
     }
 }
 

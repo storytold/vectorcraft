@@ -119,8 +119,16 @@ fn redeclarations_and_bad_declarations_are_syntax_errors() {
     syntax("'use strict'; { function f() {} function f() {} }");
     syntax("for (let x = 1 in {}) {}");
     syntax("if (1) let x = 1;");
+    // No statement starts with `let [`, in a statement list or in the body of an `if` or a loop.
+    for body in ["if (true) let[0];", "if (false) ; else let[0];", "while (false) let[0];", "for (;false;) let[0];", "lbl: let[0];"] {
+        syntax(&format!("var let = [1]; {body}"));
+    }
     // Outside strict mode code `let` is still a name where no declaration can start.
     truth("var let = 3; let === 3");
+    truth("var let = [1]; var r; if (true) (let[0]); if (true) r = let[0]; r === 1");
+    truth("var let = [2]; if (true) let\n; let.length === 1");
+    // ECMAScript 5.1 reads it as a property read.
+    assert_eq!(Realm::new().run("var let = [1]; if (true) let[0];"), Ok(JsValue::Number(1.0)));
     truth("{ function f() { return 1; } function f() { return 2; } } f() === 2");
     // A labeled function in a block declares its name in the block.
     syntax("{ let f; label: function f() {} }");
@@ -202,7 +210,7 @@ fn global_lexical_bindings_stay_across_runs_and_cannot_be_redeclared() {
     assert!(matches!(&var, Err(RunError { kind: RunErrorKind::Thrown, message, .. }) if message.starts_with("SyntaxError")), "{var:?}");
     assert_eq!(realm.run("kept"), Ok(JsValue::Number(5.0)));
     let restricted = realm.run("let undefined = 1;");
-    assert!(restricted.is_err(), "{restricted:?}");
+    assert!(is_thrown(&restricted, "SyntaxError"), "{restricted:?}");
 }
 
 #[test]
@@ -388,8 +396,14 @@ fn a_global_var_stops_a_later_let_even_on_a_configurable_property() {
     assert_eq!(realm.run("let z = 3; z"), Ok(JsValue::Number(3.0)));
     // Deleting the property itself, not through the global environment, keeps the record
     // (ECMA-262 2015 sections 12.5.3.2 and 8.1.1.4.7).
+    // Deleting the global object's property, not the variable, leaves the name declared
+    // (ECMA-262 2015 section 8.1.1.4.7 runs only for `delete w`).
     assert_eq!(realm.run("(0, eval)('var w = 1'); delete this.w"), Ok(JsValue::Bool(true)));
-    assert!(is_thrown(&realm.run("let w = 4;"), "SyntaxError"));
+    let after_property = realm.run("let w = 4; w");
+    assert!(is_thrown(&after_property, "SyntaxError"), "{after_property:?}");
+    assert_eq!(realm.run("(0, eval)('var v = 1'); with (this) delete v"), Ok(JsValue::Bool(true)));
+    let after_with = realm.run("let v = 4; v");
+    assert!(is_thrown(&after_with, "SyntaxError"), "{after_with:?}");
     assert_eq!(realm.run("(0, eval)('var u = 1'); with (this) { delete u; }"), Ok(JsValue::Bool(true)));
     assert!(is_thrown(&realm.run("let u = 5;"), "SyntaxError"));
     // Deleting a name the global object only inherits deletes no variable.
@@ -523,6 +537,17 @@ fn arrow_functions_cannot_be_constructed() {
     throws("var f = () => 1; new f();", "TypeError");
     throws("var f = () => 1; var b = f.bind(null); new b();", "TypeError");
     truth("((a, b) => 0).length === 2");
+}
+
+#[test]
+fn an_arrow_functions_length_is_configurable_and_read_only() {
+    truth(
+        "var d = Object.getOwnPropertyDescriptor((a) => a, 'length'); \
+         d.configurable && !d.writable && !d.enumerable && d.value === 1",
+    );
+    truth("var f = (a, b) => 0; delete f.length && !f.hasOwnProperty('length')");
+    // In ECMAScript 2015 code the other functions' `length` is configurable too (section 19.2.4.1).
+    truth("var d = Object.getOwnPropertyDescriptor(function (a) {}, 'length'); d.configurable && !d.writable && !d.enumerable");
 }
 
 #[test]
@@ -1637,6 +1662,111 @@ fn eval_inside_a_function_reads_its_new_target() {
     throws("eval('new.target')", "SyntaxError");
     throws("(() => eval('new.target'))()", "SyntaxError");
     throws("function F() { return (0, eval)('new.target'); } new F()", "SyntaxError");
+}
+
+/// A direct `eval` inside a method reads `super` properties of the method's home object, from an
+/// arrow function and a nested `eval` too; in a function that is not a method, at the top of a
+/// script, through an indirect `eval` and in a `Function` body it is a `SyntaxError`.
+#[test]
+fn eval_inside_a_method_reads_super_properties() {
+    truth("class A { get x() { return 'a' + this.n; } } class B extends A { m() { this.n = 1; return eval('super.x'); } } new B().m() === 'a1'");
+    truth("class A { f() { return 3; } } class B extends A { m() { return (() => eval('super.f()'))(); } } new B().m() === 3");
+    truth("class A { f() { return 3; } } class B extends A { m() { return eval('eval(\"super[\\'f\\']()\")'); } } new B().m() === 3");
+    truth("class A { f() { return 3; } } class B extends A { m() { return eval('() => super.f()')(); } } new B().m() === 3");
+    truth("class A {} class B extends A { m() { eval('super.y = 5'); return this.y; } } new B().m() === 5");
+    truth("class A { static s() { return 4; } } class B extends A { static s() { return eval('super.s()'); } } B.s() === 4");
+    truth("class A { constructor() { this.t = eval('super.constructor'); } } new A().t === Object");
+    truth("var o = { __proto__: { x: 2 }, m() { 'use strict'; return eval('super.x'); } }; o.m() === 2");
+    throws("function F() { return eval('super.x'); } F()", "SyntaxError");
+    throws("eval('super.x')", "SyntaxError");
+    throws("class A { m() { return (function () { return eval('super.x'); })(); } } new A().m()", "SyntaxError");
+    throws("class A { m() { return (0, eval)('super.x'); } } new A().m()", "SyntaxError");
+    throws("class A { m() { return Function('return super.x'); } } new A().m()", "SyntaxError");
+}
+
+/// A direct `eval` inside a derived class's constructor calls the superclass's constructor with
+/// `super(…)` and binds `this` once; elsewhere `super(…)` in eval code is a `SyntaxError`.
+#[test]
+fn eval_inside_a_derived_constructor_calls_super() {
+    let a = "class A { constructor(v) { this.a = v; this.t = new.target; } } ";
+    truth(&format!(
+        "{a}class B extends A {{ constructor() {{ eval('super(1)'); this.b = 2; }} }} var b = new B(); b.a === 1 && b.b === 2 && b.t === B && b instanceof B"
+    ));
+    truth(&format!("{a}class B extends A {{ constructor() {{ var r = eval('super(1)'); this.r = r === this; }} }} new B().r"));
+    truth(&format!("{a}class B extends A {{ constructor() {{ (() => eval('super(1)'))(); }} }} new B().a === 1"));
+    truth(&format!("{a}class B extends A {{ constructor() {{ 'use strict'; eval('super(1)'); }} }} new B().a === 1"));
+    throws(&format!("{a}class B extends A {{ constructor() {{ super(1); eval('super(2)'); }} }} new B()"), "ReferenceError");
+    throws(&format!("{a}class B extends A {{ constructor() {{ eval('super(1); super(2)'); }} }} new B()"), "ReferenceError");
+    throws(&format!("{a}class B extends A {{ constructor() {{ eval('this'); super(1); }} }} new B()"), "ReferenceError");
+    throws("class A { constructor() { eval('super()'); } } new A()", "SyntaxError");
+    throws(&format!("{a}class B extends A {{ m() {{ eval('super()'); }} }} new B(1).m()"), "SyntaxError");
+    throws(&format!("{a}class B extends A {{ constructor() {{ (function () {{ eval('super(1)'); }})(); }} }} new B()"), "SyntaxError");
+    throws(&format!("{a}class B extends A {{ constructor() {{ (0, eval)('super(1)'); }} }} new B()"), "SyntaxError");
+    throws(&format!("{a}class B extends A {{ constructor() {{ Function('super(1)'); }} }} new B()"), "SyntaxError");
+    throws("function F() { eval('super()'); } F()", "SyntaxError");
+    throws("eval('super()')", "SyntaxError");
+}
+
+/// A `Function` body reads its own `new.target`, wherever the `Function` constructor is called.
+#[test]
+fn a_function_body_reads_its_own_new_target() {
+    truth("var G = Function('return new.target'); new G() === G && G() === undefined");
+    truth("class A { m() { return Function('return new.target')(); } } new A().m() === undefined");
+}
+
+/// Eval code that uses `super` or `new.target` where it may not is a `SyntaxError` before any of
+/// it runs, so `x = 1` ahead of the forbidden form leaves `x` at 0 (ECMA-262 2015 sections
+/// 18.2.1.1 and 15.1.1).
+#[test]
+fn eval_code_with_a_forbidden_super_or_new_target_runs_none_of_it() {
+    let a = "class A { constructor(v) { this.a = v; } } ";
+    let calls = [
+        "eval('x = 1; super.y');".to_string(),
+        "class C { m() { (0, eval)('x = 1; super.y'); } } new C().m();".to_string(),
+        "function F() { eval('x = 1; super.y'); } F();".to_string(),
+        "class C { m() { (function () { eval('x = 1; super.y'); })(); } } new C().m();".to_string(),
+        "eval('x = 1; super()');".to_string(),
+        "class C { constructor() { eval('x = 1; super()'); } } new C();".to_string(),
+        format!("{a}class B extends A {{ m() {{ eval('x = 1; super(1)'); }} }} new B(1).m();"),
+        format!("{a}class B extends A {{ constructor() {{ (0, eval)('x = 1; super(1)'); }} }} new B();"),
+        format!("{a}class B extends A {{ constructor() {{ (function () {{ eval('x = 1; super(1)'); }})(); }} }} new B();"),
+        "function F() { eval('x = 1; super()'); } F();".to_string(),
+        "eval('x = 1; new.target');".to_string(),
+        "(() => eval('x = 1; new.target'))();".to_string(),
+        "function F() { (0, eval)('x = 1; new.target'); } new F();".to_string(),
+    ];
+    let ran: Vec<&String> = calls
+        .iter()
+        .filter(|call| {
+            let src = format!("var x = 0, e; try {{ {call} }} catch (err) {{ e = err; }} x === 0 && e instanceof SyntaxError");
+            run(&src) != JsValue::Bool(true)
+        })
+        .collect();
+    assert!(ran.is_empty(), "eval code ran or did not throw a SyntaxError: {ran:#?}");
+}
+
+/// The `Function` constructor throws the `SyntaxError` for `super` in the body or a parameter
+/// itself, so it returns no function to call and `x = 1` in the body never runs (ECMA-262 2015
+/// section 19.2.1.1.1).
+#[test]
+fn a_function_body_with_super_is_not_made() {
+    let a = "class A { constructor(v) { this.a = v; } } ";
+    let calls = [
+        "class C { m() { f = Function('x = 1; super.y'); } } new C().m();".to_string(),
+        "class C { m() { f = Function('a = super.y', 'x = 1'); } } new C().m();".to_string(),
+        "f = Function('x = 1; super.y');".to_string(),
+        format!("{a}class B extends A {{ constructor() {{ super(1); f = Function('x = 1; super(1)'); }} }} new B();"),
+        "f = Function('x = 1; super()');".to_string(),
+    ];
+    let made: Vec<&String> = calls
+        .iter()
+        .filter(|call| {
+            let src =
+                format!("var x = 0, f, e; try {{ {call} f(); }} catch (err) {{ e = err; }} f === undefined && x === 0 && e instanceof SyntaxError");
+            run(&src) != JsValue::Bool(true)
+        })
+        .collect();
+    assert!(made.is_empty(), "Function made a function or did not throw a SyntaxError: {made:#?}");
 }
 
 #[test]

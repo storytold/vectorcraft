@@ -2082,6 +2082,7 @@ file-filter	Templates	Sablonok
 	Fail	Nem felel meg
 	WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11).	WCAG 2.2 szerinti minimális kontraszt: normál szöveg AA 4.5:1 (1.4.3) és AAA 7:1 (1.4.6), nagy szöveg AA 3:1 és AAA 4.5:1, grafikák és vezérlők AA 3:1 (1.4.11).
 	The background is read at the center of the selection.	A háttér színét a kijelölés közepén olvassa le a program.
+	The closest color that passes {level}: click to apply it.	A legközelebbi szín, amely megfelel a(z) {level} szintnek: kattintson az alkalmazásához.
 	Graphics Processor	Grafikus processzor
 	Graphics: {adapter}	Grafika: {adapter}
 	Gravity	Gravitáció
@@ -5793,7 +5794,7 @@ imageTrace	Outline	Körvonal
 	Do not show this warning again	Ne jelenjen meg többé ez a figyelmeztetés
 	Stop the script and undo what it did? Then quit again.	Leállítja a parancsfájlt, és visszavonja a módosításait? Ezután lépjen ki újra.
 	This script has added a great many objects. Continue, or stop it and undo what it did?	Ez a parancsfájl nagyon sok objektumot adott hozzá. Folytatja, vagy leállítja és visszavonja a módosításait?
-@msg	Choose a .js or .jsx script	Válasszon .js vagy .jsx parancsfájlt
+@msg	Choose a .js, .mjs or .jsx script	Válasszon .js, .mjs vagy .jsx parancsfájlt
 @msg	Ran {name}	Lefutott: {name}
 @msg	The script was stopped and its changes were undone	A parancsfájl leállt, a módosításai visszavonva
 @msg	a script is running: stop it or wait for it to finish	egy parancsfájl fut: állítsa le, vagy várja meg, hogy befejeződjön
@@ -5941,7 +5942,7 @@ liquify-list-end	{0}, {1}	{0} és {1}
 @msg	`args` is larger than 1 MiB	`args`: nagyobb 1 MiB-nál
 @msg	`path` is empty	a `path` üres
 @msg	`installed` takes a `path`, not a `source`	az `installed` `path` értéket vár, nem `source` értéket
-@msg	`path` must name a .js or .jsx file	a `path` értékének .js vagy .jsx fájlt kell megadnia
+@msg	`path` must name a .js, .mjs or .jsx file	a `path` értékének .js, .mjs vagy .jsx fájlt kell megadnia
 @msg	give exactly one of `path` and `source`	pontosan egyet adj meg ezek közül: `path`, `source`
 @msg	Running a script	Parancsfájl futtatása
 @msg	Copied the script report	Szkriptjelentés másolva
@@ -7501,6 +7502,7 @@ axis	Y Axis	Y tengely
 # Plug-in permissions (Install Plug-in…, plugin.install grant)
 	Install “{name}”, which asks for these permissions?	Telepíted a(z) „{name}” bővítményt, amely ezeket az engedélyeket kéri?
 	ID: {id}	Azonosító: {id}
+	Manifest name: {name}	Név a manifestben: {name}
 	Version: {version}	Verzió: {version}
 	Install “{name}” in place of the plug-in with the same ID?	Telepíted a(z) „{name}” bővítményt az azonos azonosítójú bővítmény helyére?
 	This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.	Ez a fájl nem az a bővítmény, amely korábban ezzel az azonosítóval volt telepítve. Megkapja az ehhez az azonosítóhoz tárolt beállításokat és gyorsítótárat.
@@ -7614,6 +7616,11 @@ axis	Y Axis	Y tengely
 @msg	“{name}” wasn't granted `{p}`, which its output needs: nothing was changed	a(z) „{name}” nem kapta meg a(z) `{p}` engedélyt, amelyre a kimenetének szüksége van: semmi sem változott
 @msg	a heavy filter runs in the background, so it can't declare `commands`	a nehéz szűrő a háttérben fut, ezért nem deklarálhat `commands` értéket
 @msg	at most {MAX_COMMANDS} `commands`	legfeljebb {MAX_COMMANDS} `commands`
+@msg	`translations` gives at most {MAX_LANGUAGES} languages	a `translations` legfeljebb {MAX_LANGUAGES} nyelvet adhat meg
+@msg	{at} gives two options the same label	{at} két lehetőségnek ugyanazt a címkét adja
+@msg	{at} is not a language code such as `de` or `pt-BR`, or repeats one given before it	{at} nem olyan nyelvkód, mint a `de` vagy a `pt-BR`, vagy egy korábban megadottat ismétel
+@msg	{at} must be 1-{max} printable characters, without direction or line-separator characters	{at} 1-{max} nyomtatható karakter lehet, irány- és sorelválasztó karakterek nélkül
+@msg	{at} names or translates something the manifest doesn't declare	{at} olyasmit nevez meg vagy fordít, amit a manifest nem deklarál
 @msg	command {name} is declared twice	a(z) {name} parancs kétszer van deklarálva
 @msg	command {name}: `label` must be 1-64 printable characters	{name} parancs: a `label` 1-64 nyomtatható karakter legyen
 @msg	command {name}: use an id of 1-{MAX_COMMAND_ID} characters from a-z 0-9 _ that starts with a letter	{name} parancs: használj 1-{MAX_COMMAND_ID} karakteres, a-z 0-9 _ karakterekből álló, betűvel kezdődő azonosítót

@@ -33,7 +33,8 @@
 //! them well: labels, units, groups, help and conditions ([`dialog`]). What a plug-in may do is
 //! the set of [`permissions`] its manifest lists, which the user approves when it is installed. A
 //! filter or a live effect may also add menu commands of its own ([`Command`]), which the host
-//! runs through `vc_run` with the command's id in `_context`. The web build checks modules and
+//! runs through `vc_run` with the command's id in `_context`. Its name, command labels and
+//! parameter text may come in other languages too ([`translations`]). The web build checks modules and
 //! runs filters in a worker of its own ([`worker`]).
 //!
 //! An object filter may also be written in JavaScript ([`js`]): its manifest gives
@@ -60,6 +61,7 @@ pub mod safe_mode;
 #[cfg(any(test, feature = "test-steady"))]
 pub mod steady;
 pub mod storage;
+pub mod translations;
 pub mod wat;
 pub mod worker;
 

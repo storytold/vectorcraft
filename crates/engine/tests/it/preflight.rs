@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 //! Production preflight must find actual delivery problems and clear them after repairs.
 
 use serde_json::{Value, json};

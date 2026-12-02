@@ -226,20 +226,23 @@ fn settle(app: &mut VectorcraftApp) {
 /// last pass left it, and Presentation Mode is off? With no window yet nothing hides them.
 pub(crate) fn panels_shown(app: &VectorcraftApp) -> bool {
     let chrome = app.ui_ctx.as_ref().map(|ctx| chrome_state(ctx, egui::ViewportId::ROOT)).unwrap_or_default();
-    !chrome.hidden && !chrome.panels_hidden && app.ui.screen_mode < 3
+    !chrome.hidden && !chrome.chrome_hidden && !chrome.panels_hidden && app.ui.screen_mode < 3
 }
 
 /// Whether Tab hides the main window's panels, toolbars and Control bar (Shift+Tab leaves the
 /// toolbars).
 pub(crate) fn tab_hidden(app: &VectorcraftApp) -> bool {
-    app.ui_ctx.as_ref().is_some_and(|ctx| chrome_state(ctx, egui::ViewportId::ROOT).hidden)
+    app.ui_ctx.as_ref().is_some_and(|ctx| {
+        let chrome = chrome_state(ctx, egui::ViewportId::ROOT);
+        chrome.hidden || chrome.chrome_hidden
+    })
 }
 
 /// Ends Tab and Shift+Tab hiding the panels in the main window; nothing while they show.
 pub(crate) fn show_panels(app: &VectorcraftApp) {
     let Some(ctx) = &app.ui_ctx else { return };
     let chrome = chrome_state(ctx, egui::ViewportId::ROOT);
-    if chrome.hidden || chrome.panels_hidden {
+    if chrome.hidden || chrome.chrome_hidden || chrome.panels_hidden {
         request_chrome_toggle(ctx, egui::ViewportId::ROOT, ChromeToggle::ShowPanels);
     }
 }
@@ -516,22 +519,6 @@ fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String> {
         .find(|group| group.panels.iter().any(|p| p == panel))
         .and_then(|group| group.active_panel())
         .map(|front| front.to_string())
-}
-
-/// The actions that expand each floating window the pass made from part of a column collapsed to
-/// icons, so a group or tab dragged out of an icon column floats as an expanded panel with its tabs
-/// in the window. A whole icon column floated stays collapsed.
-fn floated_from_icons(before: &Layout<String>, after: &Layout<String>) -> Vec<Action<String>> {
-    after
-        .floating
-        .iter()
-        .filter(|window| window.column.iconic && !before.floating.iter().any(|old| old.id == window.id))
-        .filter_map(|window| {
-            let first = window.panels().next()?;
-            let (_, column) = column_of(before, first)?;
-            (column.iconic && column.panels().count() > window.panels().count()).then(|| Action::set_iconic(first.clone(), false))
-        })
-        .collect()
 }
 
 /// Show `panel` as `window.panel` does, but leave it be when it can be seen already ([`visible`]):
@@ -1390,19 +1377,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, keeps_tools: boo
     app.dock_rt.rails = rails;
     // A workspace a command switched to or changed in this pass (`Workspace::replace`) stays; the
     // pass's edits were to the one it replaced.
-    let mut expand = Vec::new();
     if app.ui.dock_workspace.revision() == revision {
-        let before = std::mem::replace(&mut app.ui.dock_workspace, workspace);
-        expand = floated_from_icons(before.layout(), layout_of(&app.ui));
+        app.ui.dock_workspace = workspace;
     }
     // A command of this pass that opened or closed a flyout wins over the area's own change.
     if app.ui.open_panel == flyout_before {
         app.ui.open_panel = flyout;
-    }
-    if !expand.is_empty()
-        && let Err(error) = apply(app, None, expand)
-    {
-        app.status(error);
     }
     if output.error.is_some() {
         Arc::make_mut(&mut app.ui.dock_workspace).replace(default_workspace(&[]));

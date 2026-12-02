@@ -1,13 +1,13 @@
 //! The Properties panel: sections that change with the selection.
 
-use craft::behavior::{ColumnWidth, IconId};
+use craft::behavior::{ColumnWidth, IconId, Proposal};
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{LabelScheme, Props as _, Show as _, ShowContainer as _};
+use craft::ui::contract::{BodyCx, LabelScheme, Pad, Props as _, Show as _, ShowContainer as _};
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::patterns::panels::Inspector;
 
 use craft::ui::runtime::commands::CommandRef;
-use craft::ui::sections::HeaderStrength;
+use craft::ui::sections::{HeaderStrength, Panel};
 use egui::Ui;
 use serde_json::json;
 use vectorcraft_doc::{LiveShape, Node, NodeKind};
@@ -27,6 +27,8 @@ pub struct PropertiesUi {
     pub edited_profiled: Option<(ProfiledKey, bool)>,
     /// The Quick Actions last listed, with the [`quick_actions_key`] they were listed at.
     quick_actions: Option<(u64, Vec<QuickAction>)>,
+    /// The [`content_key`] the sections were last shown for.
+    content: Option<u64>,
 }
 
 /// The key of [`PropertiesUi::edited_profiled`]: (document uid, revision, active Appearance row).
@@ -63,7 +65,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Ruler guides selected on their own (a click on one): their position.
     let guides = super::transform::selected_guides(app);
     let header = heading(first.as_deref(), n_sel, editing_artboards, guides.is_some());
-    inspector.target(key).header(header).show(ui, |ui, _| {
+    let content = content_key(app);
+    let changed = app.ui.properties_panel.content.replace(content) != Some(content);
+    let mut sections = |ui: &mut Ui, _: &mut BodyCx<'_>| {
         // The reference panel's labels end in a colon beside fields that keep their own width.
         Stack::new().fill_width().labels(LabelScheme::Form).show(ui, |ui, _| {
             if editing_artboards {
@@ -77,7 +81,33 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 body(app, ui, first.as_deref(), n_sel, anchors);
             }
         });
-    });
+    };
+    // The panel `Inspector::show` makes, shown here so that new sections are measured before they are placed and the
+    // frame is not discarded and drawn again.
+    let mut panel = Panel::new(header).titled().strength(HeaderStrength::Quiet).labels(LabelScheme::Inspector).pad(Pad::None);
+    panel = panel.id_salt(egui::IdSalt::new(key));
+    if changed {
+        let _ = panel.measure_in(ui, Proposal::Size(ui.available_size()), &mut sections);
+    }
+    panel.show(ui, sections);
+}
+
+/// What the sections show: the document and its revision, the selection, the tool and isolation mode.
+fn content_key(app: &VectorcraftApp) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    app.session.tool_id().hash(&mut h);
+    if let Some(st) = app.session.active() {
+        let selection = &st.selection;
+        (st.uid, st.revision, st.isolation, &selection.objects, selection.key, selection.target, &selection.slices).hash(&mut h);
+        for (id, anchors) in &selection.anchors {
+            (id, anchors.len()).hash(&mut h);
+        }
+        for (id, segments) in &selection.segments {
+            (id, segments.len()).hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 /// The document's uid: production's field ids do not change with the selection, so neither does the key and the
@@ -291,8 +321,9 @@ fn can_merge_live_paint(app: &VectorcraftApp) -> bool {
     })
 }
 
-/// Whether the selection uses more than one colour (`recolor.colors`), which offers the Recolor
-/// quick action; memoised per document revision.
+/// Whether the selection uses more than one colour (`recolor.colors` lists more than one,
+/// [`vectorcraft_engine::Session::several_colors_used`]), which offers the Recolor quick action;
+/// memoised per document revision.
 pub(crate) fn multi_color(app: &mut VectorcraftApp) -> bool {
     let Some(st) = app.session.active() else { return false };
     let key = (st.uid, st.revision);
@@ -301,19 +332,19 @@ pub(crate) fn multi_color(app: &mut VectorcraftApp) -> bool {
     {
         return multi;
     }
-    let r = app.session.execute("recolor.colors", &json!({})).unwrap_or_default();
-    let multi = r["colors"].as_array().is_some_and(|c| c.len() > 1);
+    let multi = app.session.several_colors_used();
     app.canvas.multi_color = Some((key, multi));
     multi
 }
 
 /// The panel's heading: what the sections are for (the artboards with the Artboard tool, the
-/// selected ruler guides, the document with nothing selected), else the selection's kind.
+/// selected ruler guides), No Selection with nothing selected (the Document section follows it), else the
+/// selection's kind.
 fn heading(first: Option<&vectorcraft_doc::Node>, n_sel: usize, editing_artboards: bool, guides: bool) -> String {
     match (first, n_sel) {
         _ if editing_artboards => tl!("Artboard").to_string(),
         (None, _) if guides => tl!("Guides").to_string(),
-        (None, _) => tl!("Document").to_string(),
+        (None, _) => tl!("No Selection").to_string(),
         (_, n) if n > 1 => crate::i18n::tn(n as u64, "{n} Object", "{n} Objects"),
         (Some(n), _) if crate::panels::image_trace::is_trace(n) => tl!("Image Tracing").to_string(),
         (Some(n), _) => tl!(n.kind_label()).to_string(),
