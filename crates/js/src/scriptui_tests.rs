@@ -872,8 +872,10 @@ fn a_palette_list_change_throws_when_an_item_s_text_comes_from_a_getter() {
 #[test]
 fn update_asks_the_host_once_more_after_a_handler_s_exception() {
     let (mut r, calls) = palette_realm_with(Vec::new(), vec![palette_event(1.0, click(1))], Vec::new());
-    r.run("var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); b.onClick = function () { throw new Error('broken'); }; p.show();")
-        .unwrap();
+    r.run(
+        "var p = new Window('palette'); var b = p.add('button', undefined, 'Go'); b.onClick = function () { throw new Error('broken'); }; p.show();",
+    )
+    .unwrap();
     let thrown = r.run("try { p.update(); 'none'; } catch (e) { e.message; }").unwrap();
     assert_eq!(thrown, JsValue::String("broken".into()));
     let asked: Vec<String> = names(&calls).into_iter().filter(|n| n == "palettePending" || n == "paletteTake").collect();

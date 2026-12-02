@@ -695,8 +695,8 @@ fn a_handler_that_update_runs_plays_the_actions_of_the_run_that_showed_its_palet
     let before = objects(&s);
     assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
     // A later run of the engine, given no actions, takes the click in its update().
-    let log = run(&mut s, "#targetengine acts\np.update(); try { app.doScript('Box', 'Set'); } catch (e) { vc.log(e.message); }").unwrap()["log"]
-        .clone();
+    let log =
+        run(&mut s, "#targetengine acts\np.update(); try { app.doScript('Box', 'Set'); } catch (e) { vc.log(e.message); }").unwrap()["log"].clone();
     assert_eq!(log, json!(["played", "there is no action set “Set”"]), "the run's own call plays the run's own actions");
     assert_eq!(objects(&s), before + 1, "the handler's action drew its rectangle");
 }
