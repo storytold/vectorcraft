@@ -13,6 +13,7 @@ fn extras_are_written_flat_in_order() {
         e.mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(8), vec![]), true)));
         e.trace = Some(Box::new(serde_json::json!({"preset": "p"})));
         e.series_index = Some(2);
+        e.graph_design_art = true;
         e.type_outlines = true;
         e.graphic_style = Some(3);
         e.attrs = Some(Box::default());
@@ -59,6 +60,7 @@ fn extras_are_written_flat_in_order() {
         "mask",
         "trace",
         "series_index",
+        "graph_design_art",
         "type_outlines",
         "kind",
         "graphic_style",

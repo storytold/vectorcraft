@@ -2455,8 +2455,8 @@ fn proof_previews_draw_changes_as_a_new_renderer_does() {
 }
 
 /// A thumbnail of an object under a filter that treats color channels apart (Color Halftone) is
-/// made again when the document's color mode changes: CMYK documents screen ink channels, RGB
-/// documents light ones.
+/// made again when the document's color mode changes. RGB documents screen three ink planes.
+/// CMYK documents screen four ink planes.
 #[test]
 fn filtered_thumbnails_follow_the_color_mode() {
     let _fonts = fonts_steady();
@@ -2464,9 +2464,9 @@ fn filtered_thumbnails_follow_the_color_mode() {
     let mut d = Document::new(200.0, 100.0);
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     let halftone = effect("pixelate.colorHalftone", serde_json::json!({"maxRadius": 4}));
-    let orange = filled(&mut d, rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), Paint::solid(Color::rgb(1.0, 0.5, 0.0)), vec![halftone]);
-    let id = orange.id;
-    let mut d = with_art(d, vec![orange]);
+    let gray = filled(&mut d, rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), Paint::solid(Color::rgb(0.5, 0.5, 0.5)), vec![halftone]);
+    let id = gray.id;
+    let mut d = with_art(d, vec![gray]);
     let mut r = Renderer::new();
     let before = r.render_thumbnail(&d, id, 128).unwrap().pixels;
     d.color_mode = vectorcraft_doc::ColorMode::Rgb;
@@ -2662,6 +2662,7 @@ fn a_reduced_cmyk_image_paints_its_own_inks() {
     let d = cmyk_doc_with("inks", blob, 8, 8);
     let on = RenderOptions { image_mips: true, ..Default::default() };
     let inks = Renderer::new().render_region_inks(&d, Rect::new(0.0, 0.0, 8.0, 8.0), 0.25, &on);
+    assert_eq!(inks.len(), 2 * 2 * 4, "2 × 2 pixels of four inks");
     for px in inks.as_chunks::<4>().0 {
         assert!(px.iter().zip(ink).all(|(a, b)| a.abs_diff(b) <= 1), "{px:?} vs {ink:?}");
     }
@@ -2805,6 +2806,7 @@ fn a_tiled_image_draws_what_the_whole_image_draws() {
     let plane = |ink| ink::ink_image(&key, &full, ink, d.images.get("seams"), false).1;
     let bytes = |pm: &Pixmap| pm.data().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect::<Vec<u8>>();
     let whole = ink::amounts(&bytes(&plane(Ink::Cmy)), &bytes(&plane(Ink::K)));
+    assert_eq!(drawn.len(), 300 * 40 * 4, "300 × 40 pixels of four inks");
     for (i, got) in drawn.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = (x0 as usize + i % 300, i / 300);
         let want = &whole[(y * w as usize + x) * 4..][..4];

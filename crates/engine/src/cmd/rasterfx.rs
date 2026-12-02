@@ -149,17 +149,30 @@ pub(crate) fn clip_group(d: &mut Document, path: PathData, rule: FillRule, art: 
 }
 
 /// Render `nodes` alone over transparency: (premultiplied pixels, width, height).
-fn render(doc: &Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_alias: AntiAlias) -> vectorcraft_render::Rendered {
-    let mut tmp = doc.clone();
+fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_alias: AntiAlias) -> vectorcraft_render::Rendered {
+    struct RestoreLayers<'a> {
+        doc: &'a mut Document,
+        original: Vec<Arc<Node>>,
+    }
+
+    impl Drop for RestoreLayers<'_> {
+        fn drop(&mut self) {
+            std::mem::swap(&mut self.doc.layers, &mut self.original);
+        }
+    }
+
     let mut layer = Node::layer(NodeId(u64::MAX), "raster", vectorcraft_doc::LayerColor::Preset(0));
     if let Some(ch) = layer.children_mut() {
         *ch = nodes.into_iter().map(Arc::new).collect();
     }
-    tmp.layers = vec![Arc::new(layer)];
+    // Keep the same resource tables, including images made by earlier effects, without
+    // copying them for each render. Restore the original layers even if rendering unwinds.
+    let original = std::mem::replace(&mut doc.layers, vec![Arc::new(layer)]);
+    let scoped = RestoreLayers { doc, original };
     let mut r = vectorcraft_render::Renderer::new();
     r.threads = 0;
     // Art Optimized is supersampled, as in exports: shapes meeting edge to edge leave no seam.
-    r.render_region_with(&tmp, region, scale, &RenderOptions { skip_templates: true, anti_alias, supersample: true, ..Default::default() })
+    r.render_region_with(scoped.doc, region, scale, &RenderOptions { skip_templates: true, anti_alias, supersample: true, ..Default::default() })
 }
 
 /// The note for pixels drawn since [`vectorcraft_render::decode_failures`] stood at `failed`, when

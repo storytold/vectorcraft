@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 use vectorcraft_geom::hit::fill_contains;
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
+use vectorcraft_geom::{Affine, BezPath, CubicBez, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_pathops::{self as po, BoolOp};
 
 use crate::catalog::{EffectInfo, Lengths};
@@ -43,7 +43,7 @@ pub(crate) fn catalog() -> Vec<EffectInfo> {
         id: HALFTONE,
         label: "Vector Halftone…",
         menu: &["Effect", "Color Effects"],
-        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\" (circle), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
+        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\" (circle; euclidean: round dots that meet corner to corner at 50%, then round holes; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
         defaults: json!({"shape": "circle", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true}),
         raster: false,
         lengths: Lengths::default(),
@@ -63,6 +63,12 @@ pub enum DotShape {
     Square,
     Diamond,
     Line,
+    /// Round dots that grow into squares meeting corner to corner at 50% (a checkerboard), then
+    /// round holes, as the Euclidean spot function draws them.
+    Euclidean,
+    /// Elongated dots that join along their long side at 40% into chains, along their short side
+    /// at 60%, then elongated holes.
+    Elliptical,
 }
 
 impl DotShape {
@@ -73,6 +79,8 @@ impl DotShape {
             "square" => DotShape::Square,
             "diamond" => DotShape::Diamond,
             "line" | "lines" => DotShape::Line,
+            "euclidean" => DotShape::Euclidean,
+            "elliptical" => DotShape::Elliptical,
             _ => return None,
         })
     }
@@ -82,20 +90,343 @@ impl DotShape {
     fn path(self, t: f64, s: f64) -> PathData {
         let square = |side: f64| shapes::rectangle(Rect::from_center_size(Point::ZERO, (side, side)));
         match self {
-            DotShape::Circle => {
-                let r = s * (t / std::f64::consts::PI).sqrt();
-                shapes::ellipse(Rect::from_center_size(Point::ZERO, (2.0 * r, 2.0 * r)))
-            }
-            DotShape::Ellipse => {
-                let r = s * (t / std::f64::consts::PI).sqrt();
-                shapes::ellipse(Rect::from_center_size(Point::ZERO, (2.6 * r, 2.0 * r / 1.3)))
-            }
+            DotShape::Circle => cell_dot(t, s / 2.0, CellKind::Circle),
+            DotShape::Ellipse => cell_dot(t, s / 2.0, CellKind::Ellipse),
             DotShape::Square => square(s * t.sqrt()),
-            DotShape::Diamond => square(s * t.sqrt()).transformed(Affine::rotate(std::f64::consts::FRAC_PI_4)),
+            DotShape::Diamond => cell_dot(t, s / 2.0, CellKind::Diamond),
             // Cells along a row join into a line as thick as the tone.
             DotShape::Line => shapes::rectangle(Rect::from_center_size(Point::ZERO, (s * 1.001, s * t))),
+            DotShape::Euclidean => PathData::from_bezpath(&spot(t, s / 2.0, SpotKind::Euclidean)),
+            DotShape::Elliptical => PathData::from_bezpath(&spot(t, s / 2.0, SpotKind::Elliptical)),
         }
     }
+}
+
+/// The Elliptical dot's height over its width: a dot as wide as its cell covers 40% of it
+/// (π × ratio / 4 = 0.4 of a quadrant).
+const ELLIPTICAL_RATIO: f64 = 1.6 / std::f64::consts::PI;
+
+/// The Elliptical dot's middle-tone cut in a quadrant of half side 1, the line
+/// `ELLIPTICAL_CUT.0 × x + y = ELLIPTICAL_CUT.1`. It meets the side x = 1 at y = 0.25 and the y
+/// axis at 0.75 and runs through the quadrant's center, so the dot it cuts at 50% is its own
+/// complement: the dark bridges across the x side from 40%, and the y side stays light until 60%.
+const ELLIPTICAL_CUT: (f64, f64) = (0.5, 0.75);
+
+/// Steps of the table of dot sizes per tone ([`dot_sizes`]) over tones 0..0.5.
+const SIZE_STEPS: usize = 512;
+
+static EUCLIDEAN: OnceLock<Vec<f64>> = OnceLock::new();
+static ELLIPTICAL: OnceLock<Vec<f64>> = OnceLock::new();
+
+/// The two spot-function dots.
+#[derive(Clone, Copy)]
+enum SpotKind {
+    Euclidean,
+    Elliptical,
+}
+
+impl SpotKind {
+    /// The first quadrant of the dot of width `a` in a quadrant of half side 1.
+    fn quadrant(self, a: f64) -> Vec<CubicBez> {
+        match self {
+            SpotKind::Euclidean => quadrant(a, a, 1.0),
+            SpotKind::Elliptical => elliptical_quadrant(a),
+        }
+    }
+
+    /// The width at which the dot covers half the cell.
+    fn max_size(self) -> f64 {
+        match self {
+            SpotKind::Euclidean => 1.0,
+            SpotKind::Elliptical => ELLIPTICAL_CUT.1 / ELLIPTICAL_RATIO,
+        }
+    }
+
+    fn table(self) -> &'static OnceLock<Vec<f64>> {
+        match self {
+            SpotKind::Euclidean => &EUCLIDEAN,
+            SpotKind::Elliptical => &ELLIPTICAL,
+        }
+    }
+}
+
+/// For tones `k / SIZE_STEPS × 0.5`, the width `a` of the dot of `kind` that covers that tone of the
+/// cell [-1, 1]².
+fn dot_sizes(kind: SpotKind) -> Vec<f64> {
+    (0..=SIZE_STEPS)
+        .map(|k| {
+            // A quadrant of the cell has area 1.
+            let target = k as f64 / SIZE_STEPS as f64 * 0.5;
+            let (mut lo, mut hi) = (0.0, kind.max_size());
+            for _ in 0..50 {
+                let mid = (lo + hi) / 2.0;
+                if curves_area(&kind.quadrant(mid)) < target { lo = mid } else { hi = mid }
+            }
+            (lo + hi) / 2.0
+        })
+        .collect()
+}
+
+/// The area between the origin and `curves`, which run from the x axis to the y axis.
+fn curves_area(curves: &[CubicBez]) -> f64 {
+    use vectorcraft_geom::kurbo::ParamCurveArea;
+    curves.iter().map(|c| c.signed_area()).sum()
+}
+
+/// Cubic curves along the ellipse with semi-axes `a`, `b` from angle `t0` to `t1`.
+fn ellipse_arc(out: &mut Vec<CubicBez>, a: f64, b: f64, t0: f64, t1: f64) {
+    if t1 <= t0 {
+        return;
+    }
+    let at = |th: f64| Point::new(a * th.cos(), b * th.sin());
+    let n = ((t1 - t0) / std::f64::consts::FRAC_PI_4).ceil().max(1.0);
+    let d = (t1 - t0) / n;
+    let k = 4.0 / 3.0 * (d / 4.0).tan();
+    for i in 0..n as usize {
+        let (u0, u1) = (t0 + d * i as f64, t0 + d * (i as f64 + 1.0));
+        let (p0, p3) = (at(u0), at(u1));
+        let c1 = p0 + k * vectorcraft_geom::Vec2::new(-a * u0.sin(), b * u0.cos());
+        let c2 = p3 - k * vectorcraft_geom::Vec2::new(-a * u1.sin(), b * u1.cos());
+        out.push(CubicBez::new(p0, c1, c2, p3));
+    }
+}
+
+/// The straight segment from `p` to `q` as a cubic curve.
+fn segment(p: Point, q: Point) -> CubicBez {
+    CubicBez::new(p, p.lerp(q, 1.0 / 3.0), p.lerp(q, 2.0 / 3.0), q)
+}
+
+/// The first quadrant of the Elliptical dot of width `a` (height `ELLIPTICAL_RATIO × a`) in a
+/// quadrant of half side 1, from the x axis to the y axis. Up to width 1 (40%) it is the whole
+/// ellipse. Wider, the ellipse is clipped to the side x = 1, which makes a bridge to the next dot
+/// along x, and to the cut line [`ELLIPTICAL_CUT`], which keeps it off the y side.
+fn elliptical_quadrant(a: f64) -> Vec<CubicBez> {
+    use std::f64::consts::FRAC_PI_2;
+    let b = a * ELLIPTICAL_RATIO;
+    let mut out = vec![];
+    if a <= 1.0 {
+        ellipse_arc(&mut out, a, b, 0.0, FRAC_PI_2);
+        return out;
+    }
+    let at = |th: f64| Point::new(a * th.cos(), b * th.sin());
+    let (m, c) = ELLIPTICAL_CUT;
+    // The ellipse crosses the side x = 1 at angle t0.
+    let t0 = (1.0 / a).acos();
+    // Between angles ts and te the ellipse lies beyond the cut line.
+    let r = (m * a).hypot(b);
+    let (ts, te) = if r > c {
+        let (phi, alpha) = (b.atan2(m * a), (c / r).acos());
+        (phi - alpha, phi + alpha)
+    } else {
+        (FRAC_PI_2, FRAC_PI_2)
+    };
+    let end = if te < FRAC_PI_2 { at(te) } else { Point::new(0.0, c) };
+    out.push(segment(Point::new(1.0, 0.0), if t0 < ts || t0 >= te { at(t0) } else { Point::new(1.0, c - m) }));
+    if t0 >= te {
+        ellipse_arc(&mut out, a, b, t0, FRAC_PI_2);
+        return out;
+    }
+    if t0 < ts {
+        ellipse_arc(&mut out, a, b, t0, ts.min(FRAC_PI_2));
+        if ts >= FRAC_PI_2 {
+            return out;
+        }
+    }
+    let from = out.last().map_or(Point::new(1.0, 0.0), |q| q.p3);
+    out.push(segment(from, end));
+    ellipse_arc(&mut out, a, b, te, FRAC_PI_2);
+    out
+}
+
+/// The first quadrant of the ellipse with semi-axes `a`, `b` clipped to the diamond side x + y ≤
+/// `h`, from its point on the x axis to its point on the y axis, as cubic curves.
+fn quadrant(a: f64, b: f64, h: f64) -> Vec<CubicBez> {
+    use std::f64::consts::FRAC_PI_2;
+    let at = |th: f64| Point::new(a * th.cos(), b * th.sin());
+    let mut out = vec![];
+    let r = a.hypot(b);
+    if r <= h {
+        ellipse_arc(&mut out, a, b, 0.0, FRAC_PI_2);
+        return out;
+    }
+    let (phi, alpha) = (b.atan2(a), (h / r).acos());
+    let (ts, te) = (phi - alpha, phi + alpha);
+    let start = if ts > 0.0 {
+        ellipse_arc(&mut out, a, b, 0.0, ts);
+        at(ts)
+    } else {
+        Point::new(h, 0.0)
+    };
+    let end = if te < FRAC_PI_2 { at(te) } else { Point::new(0.0, h) };
+    out.push(segment(start, end));
+    ellipse_arc(&mut out, a, b, te, FRAC_PI_2);
+    out
+}
+
+/// `curves` reversed, each curve run backwards.
+fn reversed(curves: &[CubicBez]) -> Vec<CubicBez> {
+    curves.iter().rev().map(|c| CubicBez::new(c.p3, c.p2, c.p1, c.p0)).collect()
+}
+
+/// `curves` with each point mapped by `f`.
+fn mapped(curves: &[CubicBez], f: impl Fn(Point) -> Point) -> Vec<CubicBez> {
+    curves.iter().map(|c| CubicBez::new(f(c.p0), f(c.p1), f(c.p2), f(c.p3))).collect()
+}
+
+/// The quadrant of the `kind` spot for tone `u` (0..0.5) in a cell of half side `h`, its size from
+/// the kind's table ([`dot_sizes`]).
+fn spot_quadrant(u: f64, h: f64, kind: SpotKind) -> Vec<CubicBez> {
+    let sizes = kind.table().get_or_init(|| dot_sizes(kind));
+    let x = (u / 0.5).clamp(0.0, 1.0) * SIZE_STEPS as f64;
+    let i = (x.floor() as usize).min(SIZE_STEPS - 1);
+    let (lo, hi) = (sizes.get(i).copied().unwrap_or(0.0), sizes.get(i + 1).copied().unwrap_or(0.0));
+    let a = lo + (hi - lo) * (x - i as f64);
+    mapped(&kind.quadrant(a), |p| Point::new(p.x * h, p.y * h))
+}
+
+/// A spot-function dot for tone `t` (0..1) in a cell of half side `h` centered on the origin: up to
+/// half tone, the `kind` dot with the tone's area (Euclidean: a circle clipped to the cell's
+/// diamond; Elliptical: an ellipse clipped to the cell's sides and its middle-tone cut); past half,
+/// the cell with the dot of the opposite tone cut out at each corner, so the dark joins up and the
+/// light becomes holes.
+fn spot(t: f64, h: f64, kind: SpotKind) -> BezPath {
+    if t <= 0.5 {
+        return four_quadrants(&spot_quadrant(t, h, kind));
+    }
+    let mut bp = BezPath::new();
+    let mut add = |curves: Vec<CubicBez>, first: bool| {
+        for (k, c) in curves.iter().enumerate() {
+            if k == 0 {
+                if first { bp.move_to(c.p0) } else { bp.line_to(c.p0) }
+            }
+            bp.curve_to(c.p1, c.p2, c.p3);
+        }
+    };
+    // Round the corners counterclockwise, each one's hole the dot of the opposite tone.
+    let q1 = spot_quadrant(1.0 - t.min(1.0), h, kind);
+    add(reversed(&mapped(&q1, |p| Point::new(h - p.x, h - p.y))), true);
+    add(mapped(&q1, |p| Point::new(p.x - h, h - p.y)), false);
+    add(reversed(&mapped(&q1, |p| Point::new(p.x - h, p.y - h))), false);
+    add(mapped(&q1, |p| Point::new(h - p.x, p.y - h)), false);
+    bp.close_path();
+    bp
+}
+
+/// The dots that grow past their cell's sides: drawn clipped to the cell, so neighbors meet along
+/// the shared side instead of overlapping, sized so the clipped dot covers the tone, and the whole
+/// cell at full tone.
+#[derive(Clone, Copy)]
+enum CellKind {
+    Circle,
+    /// 1.69 times as wide as tall.
+    Ellipse,
+    Diamond,
+}
+
+static CELL_CIRCLE: OnceLock<Vec<f64>> = OnceLock::new();
+static CELL_ELLIPSE: OnceLock<Vec<f64>> = OnceLock::new();
+static CELL_DIAMOND: OnceLock<Vec<f64>> = OnceLock::new();
+
+impl CellKind {
+    /// The first quadrant of the dot of size `r` clipped to the quadrant [0, 1]², from the x axis to
+    /// the y axis. Circle: radius `r`; Ellipse: semi-axes 1.3 `r` and `r` / 1.3; Diamond: half
+    /// diagonal `r`.
+    fn quadrant(self, r: f64) -> Vec<CubicBez> {
+        let corner = Point::new(1.0, 1.0);
+        match self {
+            CellKind::Diamond if r <= 1.0 => vec![segment(Point::new(r, 0.0), Point::new(0.0, r))],
+            CellKind::Diamond if r < 2.0 => vec![
+                segment(Point::new(1.0, 0.0), Point::new(1.0, r - 1.0)),
+                segment(Point::new(1.0, r - 1.0), Point::new(r - 1.0, 1.0)),
+                segment(Point::new(r - 1.0, 1.0), Point::new(0.0, 1.0)),
+            ],
+            CellKind::Diamond => vec![segment(Point::new(1.0, 0.0), corner), segment(corner, Point::new(0.0, 1.0))],
+            CellKind::Circle | CellKind::Ellipse => {
+                let (a, b) = if matches!(self, CellKind::Circle) { (r, r) } else { (1.3 * r, r / 1.3) };
+                // The ellipse stays inside x ≤ 1 from angle tx and inside y ≤ 1 up to angle ty.
+                let tx = (1.0 / a).min(1.0).acos();
+                let ty = (1.0 / b).min(1.0).asin();
+                if tx >= ty {
+                    return vec![segment(Point::new(1.0, 0.0), corner), segment(corner, Point::new(0.0, 1.0))];
+                }
+                let at = |th: f64| Point::new(a * th.cos(), b * th.sin());
+                let mut out = vec![];
+                if a > 1.0 {
+                    out.push(segment(Point::new(1.0, 0.0), at(tx)));
+                }
+                ellipse_arc(&mut out, a, b, tx, ty);
+                if b > 1.0 {
+                    out.push(segment(at(ty), Point::new(0.0, 1.0)));
+                }
+                out
+            }
+        }
+    }
+
+    /// The size at which the dot covers the whole quadrant.
+    fn max_size(self) -> f64 {
+        match self {
+            CellKind::Circle => std::f64::consts::SQRT_2,
+            // 1 / (1.3 r)² + (1.3 / r)² = 1 at the corner.
+            CellKind::Ellipse => (1.0 / 1.69 + 1.69_f64).sqrt(),
+            CellKind::Diamond => 2.0,
+        }
+    }
+
+    fn table(self) -> &'static OnceLock<Vec<f64>> {
+        match self {
+            CellKind::Circle => &CELL_CIRCLE,
+            CellKind::Ellipse => &CELL_ELLIPSE,
+            CellKind::Diamond => &CELL_DIAMOND,
+        }
+    }
+
+    /// For tones `k / SIZE_STEPS`, the size of the dot whose clipped quadrant covers that tone.
+    fn sizes(self) -> Vec<f64> {
+        (0..=SIZE_STEPS)
+            .map(|k| {
+                let target = k as f64 / SIZE_STEPS as f64;
+                let (mut lo, mut hi) = (0.0, self.max_size());
+                for _ in 0..50 {
+                    let mid = (lo + hi) / 2.0;
+                    if curves_area(&self.quadrant(mid)) < target { lo = mid } else { hi = mid }
+                }
+                (lo + hi) / 2.0
+            })
+            .collect()
+    }
+}
+
+/// The `kind` dot for tone `t` (0..1) in a cell of half side `h` centered on the origin, clipped to
+/// the cell ([`CellKind`]).
+fn cell_dot(t: f64, h: f64, kind: CellKind) -> PathData {
+    let sizes = kind.table().get_or_init(|| kind.sizes());
+    let x = t.clamp(0.0, 1.0) * SIZE_STEPS as f64;
+    let i = (x.floor() as usize).min(SIZE_STEPS - 1);
+    let (lo, hi) = (sizes.get(i).copied().unwrap_or(0.0), sizes.get(i + 1).copied().unwrap_or(0.0));
+    let r = lo + (hi - lo) * (x - i as f64);
+    let q1 = mapped(&kind.quadrant(r), |p| Point::new(p.x * h, p.y * h));
+    PathData::from_bezpath(&four_quadrants(&q1))
+}
+
+/// The closed path through `q1` (from the x axis to the y axis) and its mirror images in the other
+/// three quadrants, counterclockwise.
+fn four_quadrants(q1: &[CubicBez]) -> BezPath {
+    let mut bp = BezPath::new();
+    let mut add = |curves: Vec<CubicBez>, first: bool| {
+        for (k, c) in curves.iter().enumerate() {
+            if k == 0 {
+                if first { bp.move_to(c.p0) } else { bp.line_to(c.p0) }
+            }
+            bp.curve_to(c.p1, c.p2, c.p3);
+        }
+    };
+    add(q1.to_vec(), true);
+    add(reversed(&mapped(q1, |p| Point::new(-p.x, p.y))), false);
+    add(mapped(q1, |p| Point::new(-p.x, -p.y)), false);
+    add(reversed(&mapped(q1, |p| Point::new(p.x, -p.y))), false);
+    bp.close_path();
+    bp
 }
 
 /// One screen: its ink and angle, and how to read its tone from a sampled pixel.
@@ -399,6 +730,7 @@ pub fn halftone_art(d: &Document, n: &Node) -> Option<Node> {
 mod tests {
     use super::*;
     use vectorcraft_doc::Effect;
+    use vectorcraft_geom::Shape;
 
     /// A black square's samples: `side` points of black from (10, 10), white around it.
     fn black_square(side: f64, h: &Halftone) -> (Samples, Rect) {
@@ -462,6 +794,91 @@ mod tests {
         let cmyk = Halftone { mono: false, ..h };
         let one = Samples::new([0u8, 255, 255, 0].repeat(400), (20, 20), Rect::new(0.0, 0.0, 20.0, 20.0), 1.0, false, false).unwrap();
         assert_eq!(cmyk.layers(&one, Rect::new(2.0, 2.0, 18.0, 18.0), None).0.len(), 2);
+    }
+
+    /// Is `p` (in cells of side 1) inside the dot `shape` draws for tone `t`?
+    fn covers(shape: DotShape, t: f64, p: (f64, f64)) -> bool {
+        fill_contains(&shape.path(t, 1.0).to_bezpath(), FillRule::NonZero, Point::new(p.0, p.1))
+    }
+
+    #[test]
+    fn spot_dots_cover_the_tone() {
+        for shape in [DotShape::Euclidean, DotShape::Elliptical] {
+            for k in 1..100 {
+                let t = f64::from(k) / 100.0;
+                let area = shape.path(t, 2.0).to_bezpath().area().abs() / 4.0;
+                assert!((area - t).abs() < 2e-3, "{shape:?} at {t}: {area}");
+                let b = shape.path(t, 2.0).control_bounds().unwrap();
+                assert!(b.x0 >= -1.0 - 1e-9 && b.x1 <= 1.0 + 1e-9 && b.y0 >= -1.0 - 1e-9 && b.y1 <= 1.0 + 1e-9, "{shape:?} at {t}: {b:?}");
+            }
+        }
+        assert_eq!((DotShape::parse("Euclidean"), DotShape::parse("elliptical")), (Some(DotShape::Euclidean), Some(DotShape::Elliptical)));
+    }
+
+    #[test]
+    fn round_and_diamond_dots_stay_in_their_cell_and_fill_it_at_full_tone() {
+        for shape in [DotShape::Circle, DotShape::Ellipse, DotShape::Diamond] {
+            for t in [0.2, 0.6, 0.85, 0.97] {
+                // The dot never reaches into a neighbor's cell, so dots of different tones meet
+                // along the shared side instead of overlapping into notches.
+                let b = shape.path(t, 2.0).control_bounds().unwrap();
+                assert!(b.x0 >= -1.0 - 1e-9 && b.x1 <= 1.0 + 1e-9 && b.y0 >= -1.0 - 1e-9 && b.y1 <= 1.0 + 1e-9, "{shape:?} at {t}: {b:?}");
+                // What it covers of the cell is the tone.
+                let area = shape.path(t, 2.0).to_bezpath().area().abs() / 4.0;
+                assert!((area - t).abs() < 2e-3, "{shape:?} at {t}: {area}");
+            }
+            // Full tone is the whole cell, its corners included.
+            assert!(covers(shape, 1.0, (0.49, 0.49)) && covers(shape, 1.0, (-0.49, 0.49)), "{shape:?}");
+            assert!(!covers(shape, 0.9, (0.499, 0.499)), "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn euclidean_dots_meet_corner_to_corner_at_half() {
+        let s = DotShape::Euclidean;
+        // Round dots apart from their neighbors below half.
+        assert!(!covers(s, 0.45, (0.49, 0.0)) && !covers(s, 0.45, (0.0, 0.49)) && covers(s, 0.45, (0.3, 0.0)));
+        // At half the dot is the diamond reaching the middle of each side: a checkerboard.
+        for p in [(0.49, 0.0), (-0.49, 0.0), (0.0, 0.49), (0.0, -0.49)] {
+            assert!(covers(s, 0.5, p), "{p:?}");
+        }
+        assert!(!covers(s, 0.5, (0.26, 0.26)) && covers(s, 0.5, (0.24, 0.24)));
+        // Past half the light becomes round holes at the corners.
+        assert!(covers(s, 0.55, (0.0, 0.499)) && covers(s, 0.55, (0.499, 0.0)) && !covers(s, 0.55, (0.49, 0.49)));
+        assert!(covers(s, 0.99, (0.3, 0.3)));
+    }
+
+    #[test]
+    fn elliptical_dots_join_along_their_length_then_their_width() {
+        let s = DotShape::Elliptical;
+        // Below 40% the dots stand apart.
+        assert!(!covers(s, 0.38, (0.495, 0.0)) && !covers(s, 0.38, (0.0, 0.45)));
+        // From 40% they reach their neighbors along x, making chains, but not along y.
+        assert!(covers(s, 0.42, (0.495, 0.0)) && !covers(s, 0.42, (0.0, 0.45)));
+        // The chains are bridges as tall as the tone allows across the shared side, not single
+        // points: off the axis on the side x = 0.5, and on the cell's other side by symmetry.
+        assert!(covers(s, 0.46, (0.499, 0.03)) && covers(s, 0.46, (-0.499, -0.03)) && !covers(s, 0.46, (0.499, 0.2)));
+        assert!(covers(s, 0.5, (0.499, 0.12)) && !covers(s, 0.5, (0.499, 0.13)) && !covers(s, 0.5, (0.0, 0.49)));
+        // Up to 60% the light still runs along the top edge between the corner holes.
+        assert!(!covers(s, 0.55, (0.02, 0.499)) && covers(s, 0.55, (0.0, 0.3)));
+        // Past 60% the dark joins across the top edge too, leaving elongated holes.
+        assert!(covers(s, 0.65, (0.02, 0.499)) && covers(s, 0.65, (0.495, 0.0)) && !covers(s, 0.65, (0.49, 0.49)));
+        // The holes are longer along x than along y.
+        assert!(!covers(s, 0.8, (0.3, 0.49)) && covers(s, 0.8, (0.49, 0.3)), "ratio {ELLIPTICAL_RATIO}");
+        // Today's Ellipse stays as it was: an ellipse 1.69 times as wide as tall.
+        let b = DotShape::Ellipse.path(0.3, 1.0).control_bounds().unwrap();
+        assert!((b.width() / b.height() - 1.69).abs() < 1e-6, "{b:?}");
+    }
+
+    #[test]
+    fn spot_shapes_make_dots_through_the_screen() {
+        for shape in [DotShape::Euclidean, DotShape::Elliptical] {
+            let h = Halftone::of(&effect(json!({"frequency": 18, "shape": format!("{shape:?}")}))).unwrap();
+            assert_eq!(h.shape, shape);
+            let (s, b) = black_square(60.0, &h);
+            let (layers, dots) = h.layers(&s, b, None);
+            assert!(layers.len() == 1 && (150..=320).contains(&dots), "{shape:?}: {dots}");
+        }
     }
 
     #[test]

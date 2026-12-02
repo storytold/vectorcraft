@@ -1854,9 +1854,12 @@ fn kana_style_and_roman_italics_are_character_features() {
     }
     assert_eq!(runs(&s), before);
     s.execute("text.setRangeStyle", &json!({"id": id, "featureChanges": ["-hkna", "-ital"]})).unwrap();
+    let text = |s: &Session| runs(s).into_iter().map(|(t, _)| t).collect::<String>();
+    assert_eq!(text(&s), "かなAB");
     assert!(runs(&s).iter().all(|(_, f)| f.is_empty()), "{:?}", runs(&s));
     s.execute("charStyle.new", &json!({"name": "Kana", "attrs": {"features": ["hkna", "ital"]}})).unwrap();
     s.execute("charStyle.apply", &json!({"name": "Kana", "id": id})).unwrap();
+    assert_eq!(text(&s), "かなAB");
     assert!(runs(&s).iter().all(|(_, f)| *f == ["hkna", "ital"]), "{:?}", runs(&s));
     let e = s.execute("charStyle.new", &json!({"name": "Bad", "attrs": {"features": ["ital=2"]}})).unwrap_err().to_string();
     assert!(e.contains("unknown OpenType feature `ital=2`"), "{e}");

@@ -331,10 +331,21 @@ pub fn wait_all(app: &mut VectorcraftApp) {
     wait_until(app, |_| false);
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once on this thread when [`wait_until`] next starts to wait for a job's result, so a test
+    /// lets a held job finish only once the wait has started.
+    pub(crate) static ON_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Apply the jobs' results as they arrive (in the order the jobs were started) until `ready` holds
 /// or no job is left.
 pub fn wait_until(app: &mut VectorcraftApp, ready: impl Fn(&VectorcraftApp) -> bool) {
     while !ready(app) && !app.background.jobs.is_empty() {
+        #[cfg(test)]
+        if let Some(waiting) = ON_WAIT.with_borrow_mut(Option::take) {
+            waiting();
+        }
         let Some(done) = app.background.results.as_ref().and_then(|(_, rx)| rx.recv().ok()) else {
             // No result can arrive: the jobs can't finish.
             for job in std::mem::take(&mut app.background.jobs) {
