@@ -456,6 +456,36 @@ fn buffered_passes_keep_a_click_or_close_before_a_later_text_commit() {
 }
 
 #[test]
+fn a_buffered_click_or_close_does_not_give_a_text_typed_after_it() {
+    for closing in [UiEvent::Click(2), UiEvent::Close] {
+        let mut app = app();
+        let id = shown(
+            &mut app,
+            "#targetengine later\nvar p = new Window('palette'); var t = p.add('edittext', undefined, 'a'); \
+             var go = p.add('button', undefined, 'Go'); t.onChange = function () { vc.log('changed ' + t.text); }; \
+             go.onClick = function () { vc.log('clicked ' + t.text); }; \
+             p.onClose = function () { vc.log('closed ' + t.text); return false; }; p.show();",
+        );
+        let first = if matches!(closing, UiEvent::Close) { "closed" } else { "clicked" };
+        with_palette(&app, id, |w| {
+            w.type_text(1, "early");
+            w.pass(&[], vec![closing]);
+            w.type_text(1, "later");
+        })
+        .unwrap();
+        follow(&mut app);
+        assert_eq!(app.session.script_palette_events_waiting(), 2);
+        for expected in ["changed early".to_string(), format!("{first} early")] {
+            script_runs::poll(&mut app);
+            run_to_end(&mut app);
+            assert_eq!(app.session.script_report().unwrap()["log"], json!([expected]));
+        }
+        assert_eq!(app.session.script_palette_events_waiting(), 0);
+        assert_eq!(with_palette(&app, id, |w| w.typed(1).map(str::to_string)).unwrap().as_deref(), Some("later"));
+    }
+}
+
+#[test]
 fn a_click_or_close_commits_drafts_in_dialog_order_across_scopes() {
     use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
 
