@@ -1670,6 +1670,40 @@ fn live_rendered_edits_report_fallback_for_single_and_batched_targets() {
     }
 }
 
+/// A live edit whose preview has no warning clears the warning an earlier preview showed, and
+/// leaves a status line that something else set in between.
+#[test]
+fn a_live_edit_without_a_warning_clears_the_earlier_one() {
+    let gradient = json!({"gradient": {"kind": "linear", "stops": [
+        {"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}
+    ]}});
+    let mut app = app();
+    app.run("paint.setFill", gradient.clone()).unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    super::set_render(&mut app, "rendered", Some("low"));
+    send(&mut app, Map::from_iter([("depth".into(), json!(40))]), Live::Released);
+    assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    send(&mut app, Map::from_iter([("depth".into(), json!(50))]), Live::Released);
+    assert_eq!(app.ui.status, "");
+
+    app.run("paint.setFill", gradient.clone()).unwrap();
+    send(&mut app, Map::from_iter([("depth".into(), json!(60))]), Live::Released);
+    assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
+    app.status("Something else");
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    send(&mut app, Map::from_iter([("depth".into(), json!(70))]), Live::Released);
+    assert_eq!(app.ui.status, "Something else");
+
+    // A newer status line with the same text is kept too.
+    app.run("paint.setFill", gradient.clone()).unwrap();
+    send(&mut app, Map::from_iter([("depth".into(), json!(80))]), Live::Released);
+    app.status(vectorcraft_effects::rendered::OPAQUE_ONLY);
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    send(&mut app, Map::from_iter([("depth".into(), json!(90))]), Live::Released);
+    assert_eq!(app.ui.status, vectorcraft_effects::rendered::OPAQUE_ONLY);
+}
+
 /// Raster Settings OK shows why a rendered image falls back to shaded faces at a higher resolution.
 #[test]
 fn raster_settings_rendered_warning_reaches_the_status_bar() {

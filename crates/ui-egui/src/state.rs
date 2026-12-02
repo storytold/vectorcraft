@@ -727,6 +727,12 @@ pub struct UiState {
     /// The Replace Font request behind the status bar's warning ([`ReplaceFontWarning`]). Not saved.
     #[serde(skip)]
     pub replace_font_warning: Option<ReplaceFontWarning>,
+    /// The warning a live control's last preview put in the status bar ([`crate::panels::live_run`]):
+    /// the command previewed, [`Self::status_sets`] after the warning was shown, and its text. A later
+    /// preview of the same command without a warning clears it while the status line still holds it.
+    /// Not saved.
+    #[serde(skip)]
+    pub live_warning: Option<(String, u64, String)>,
     /// The last Find and Replace search ([`crate::dialogs::find_replace`]): the dialog's Find and
     /// Replace With text, its options and the place the search reached (the walk, `found`), which
     /// Edit › Find Next goes on from while the dialog is closed. Not saved.
@@ -1526,6 +1532,7 @@ impl Default for UiState {
             status: String::new(),
             status_sets: 0,
             replace_font_warning: None,
+            live_warning: None,
             last_find: None,
             status_notes: None,
             startup_notes: Vec::new(),

@@ -964,8 +964,18 @@ pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params:
                     .get("warning")
                     .and_then(Value::as_str)
                     .or_else(|| answer.get("results")?.as_array()?.iter().find_map(|step| step.get("warning").and_then(Value::as_str)));
+                let shown = app.ui.live_warning.take();
                 if let Some(warning) = warning {
                     app.status(warning.to_string());
+                    app.ui.live_warning = Some((cmd.to_string(), app.ui.status_sets, warning.to_string()));
+                } else if let Some((shown_cmd, sets, text)) = shown {
+                    // Only a preview of the same command rechecks what warned, and only while
+                    // nothing else has written the status line since.
+                    if shown_cmd != cmd {
+                        app.ui.live_warning = Some((shown_cmd, sets, text));
+                    } else if app.ui.status_sets == sets &&app.ui.status == text {
+                        app.ui.status.clear();
+                    }
                 }
             }
             Err(e) => app.ui.status = e.to_string(),
