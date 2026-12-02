@@ -1425,6 +1425,7 @@ mod tests {
     }
 
     #[cfg(windows)]
+    // test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
     #[test]
     fn windows_ignores_case_and_refuses_devices() {
         let (base, roots) = folders("case");
@@ -1506,6 +1507,7 @@ mod tests {
     }
 
     #[cfg(windows)]
+    // test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
     #[test]
     fn windows_refuses_a_stream_inside_a_write_root() {
         let (base, roots) = folders("streams");

@@ -738,6 +738,8 @@ fn simplify_levels_and_auto_simplify() {
 #[test]
 fn smooth_rounds_corners() {
     let s = smooth(&rect(0.0, 0.0, 10.0, 10.0), 1.0);
+    // The four corners stay, each made smooth.
+    assert_eq!(s.anchor_count(), 4, "{s:?}");
     assert!(s.anchors().all(|(_, _, a)| a.has_in() && a.has_out()));
     let same = smooth(&rect(0.0, 0.0, 10.0, 10.0), 0.0);
     assert_eq!(same, rect(0.0, 0.0, 10.0, 10.0));
@@ -959,7 +961,7 @@ fn grid_split() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "benchmark: prints how long Unite takes on 1000 circles; run by hand with --ignored"]
 fn timing_unite_1000_circles() {
     let mut seed = 0x1234_5678_u64;
     let mut rnd = || {
@@ -971,8 +973,8 @@ fn timing_unite_1000_circles() {
     let circles: Vec<Shape> = (0..1000).map(|i| shape(circle(rnd() * 1000.0, rnd() * 1000.0, 5.0 + rnd() * 30.0), i)).collect();
     let t = std::time::Instant::now();
     let r = pathfinder(PathfinderOp::Unite, &circles);
+    assert_eq!(r.len(), 1, "Unite gives one compound shape");
     println!("unite 1000 circles: {} ms, {} anchors", t.elapsed().as_millis(), r[0].path.anchor_count());
-    assert!(!r.is_empty());
 }
 
 #[test]

@@ -950,7 +950,7 @@ mod tests {
             app.canvas.doc_info.clone().unwrap().1
         };
         let all = shown(&mut app, "");
-        assert!(all["pathArea"].as_f64().is_some_and(|a| a > 0.0), "{}", all["pathArea"]);
+        assert!(all["pathArea"].as_f64().is_some_and(|a| (a - 200.0).abs() < 1e-6), "{}", all["pathArea"]);
         assert!(Arc::ptr_eq(&all, &shown(&mut app, "objects")), "Objects reuses All Categories' result");
         for category in ["document", "fonts"] {
             let other = shown(&mut app, category);
