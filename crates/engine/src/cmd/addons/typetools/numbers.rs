@@ -309,10 +309,10 @@ pub(crate) fn replaced(text: &str, changes: &[Edit]) -> String {
 /// paragraphs, style runs and ruby that replacing each range by itself with
 /// [`edit::replace_range`] would give, in one pass over each.
 pub(crate) fn apply(t: &mut TextObject, changes: &[Edit]) {
-    let text = t.plain_text();
-    let newline = |(a, b, n): &Edit| n.contains('\n') || text.get(*a..*b).is_none_or(|s| s.contains('\n'));
-    let annotated = !t.ruby.is_empty() || t.runs.iter().any(|r| r.inline.is_some());
-    if changes.len() < 2 || annotated || changes.iter().any(newline) {
+    if changes.len() < 2 || !t.ruby.is_empty() || t.runs.iter().any(|r| r.inline.is_some()) || {
+        let text = t.plain_text();
+        changes.iter().any(|(a, b, n)| n.contains('\n') || text.get(*a..*b).is_none_or(|s| s.contains('\n')))
+    } {
         // One change (a whole text), one that adds or removes paragraphs, or text with ruby or
         // inline art, whose spans each replacement moves or drops in turn.
         for (a, b, n) in changes {
@@ -371,7 +371,7 @@ fn replace_runs(runs: &mut Vec<TextRun>, changes: &[Edit]) {
 /// style is copied once for each change of style rather than once for each number.
 fn push(out: &mut Vec<TextRun>, text: &str, style: &CharStyle) {
     match out.last_mut() {
-        Some(last) if last.inline.is_none() && last.style == *style => last.text.push_str(text),
+        Some(last) if last.style == *style && last.inline.is_none() && style.glyph_alternate.is_none() => last.text.push_str(text),
         _ => out.push(TextRun { text: text.to_string(), style: style.clone(), inline: None }),
     }
 }
