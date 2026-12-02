@@ -435,7 +435,7 @@ fn alt_drag_of_30000_objects_takes_few_tree_walks() {
     assert_eq!(s.doc().unwrap().history.undo.last().map(|e| e.label.as_str()), Some("Copy"));
     // The squares stay; their copies move together.
     let moved = bounds(&s, copies[0]).origin() - square_at(0).origin();
-    assert!(moved.x > 0.0, "{moved:?}");
+    assert!((moved.x - 80.0).abs() < 1e-6 && moved.y.abs() < 1e-6, "the copies move by the drag: {moved:?}");
     for (k, (id, copy)) in ids.iter().zip(&copies).enumerate() {
         assert_eq!(bounds(&s, *id), square_at(k));
         assert_eq!(bounds(&s, *copy), square_at(k) + moved);
