@@ -4706,6 +4706,23 @@ mod tests {
         assert_eq!(row_shown(&rc.app(), &adjusted, 0).0, None, "no Tint under a Global Adjust");
     }
 
+    /// A swatch picked for a row under Limit to Library, whose color the library snaps to another
+    /// one, is not kept: the row's new color is no longer the swatch's color.
+    #[test]
+    fn a_picked_swatch_that_limit_to_library_snaps_away_is_not_kept() {
+        let mut rc = gray_with_ink(json!([{"from": ["rgb 128 128 128"], "to": "rgb 128 128 128"}]));
+        rc.set("limitTo", json!("document")).unwrap();
+        rc.settled();
+        let before = rc.rows()[0]["to"].clone();
+        let odd = Color::rgb(0.13, 0.57, 0.31);
+        rc.with_dialog(|app, d| with_new_swatch(app, d, 0, odd, Some(json!({"name": "Ink", "library": "document"})))).unwrap();
+        let r = &rc.rows()[0];
+        assert_ne!(r["to"], before, "the pick gives the row a new color: {r}");
+        let to = to_color(r).unwrap_or_else(|| panic!("the row has a new color: {r}"));
+        assert!(ColorKey::of(&to) != ColorKey::of(&odd), "Limit to Library snaps the color: {r}");
+        assert!(r.get(SWATCH).is_none(), "{r}");
+    }
+
     /// A row's chip shows its tint while its picked swatch links the art, also while a preview
     /// changes that swatch; once the swatch is deleted the chip shows the full color the art takes
     /// and OK recolors with it. A process swatch picked in its place takes the row's swatch and tint
