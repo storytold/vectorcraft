@@ -162,25 +162,37 @@ mod system {
         }
     }
     /// The scheduler CUPS clients use: `CUPS_SERVER`, else the `ServerName` of `~/.cups/client.conf` or
-    /// `/etc/cups/client.conf`; `None` for the local default.
+    /// `/etc/cups/client.conf`; `None` for the local default. macOS does not read `ServerName`
+    /// (https://openprinting.github.io/cups/doc/man-client.conf.html), so there only `CUPS_SERVER` counts.
     #[cfg(not(windows))]
     fn cups_server() -> Option<String> {
         if let Some(server) = std::env::var("CUPS_SERVER").ok().filter(|s| !s.trim().is_empty()) {
             return Some(server.trim().to_string());
+        }
+        if cfg!(target_os = "macos") {
+            return None;
         }
         let home = std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cups/client.conf"));
         home.into_iter().chain([std::path::PathBuf::from("/etc/cups/client.conf")]).find_map(|path| {
             use std::io::Read as _;
             let mut text = String::new();
             std::fs::File::open(path).and_then(|f| f.take(1 << 16).read_to_string(&mut text)).ok()?;
-            text.lines().rev().find_map(|line| {
-                let line = line.trim();
-                if line.starts_with('#') {
-                    return None;
-                }
-                let (key, value) = line.split_once(char::is_whitespace)?;
-                (key.eq_ignore_ascii_case("ServerName") && !value.trim().is_empty()).then(|| value.trim().to_string())
-            })
+            client_conf_server_name(&text)
+        })
+    }
+    /// The last `ServerName` in a `client.conf`. CUPS (`cupsFileGetConf`) looks only at the first `#` on a
+    /// line: unescaped, it starts a comment that runs to the end of the line; as `\#`, the backslash is
+    /// dropped and the rest of the line is kept as written.
+    #[cfg(not(windows))]
+    pub(super) fn client_conf_server_name(text: &str) -> Option<String> {
+        text.lines().rev().find_map(|line| {
+            let kept = match line.find('#') {
+                Some(at) if line[..at].ends_with('\\') => format!("{}{}", &line[..at - 1], &line[at..]),
+                Some(at) => line[..at].to_string(),
+                None => line.to_string(),
+            };
+            let (key, value) = kept.trim().split_once(char::is_whitespace)?;
+            (key.eq_ignore_ascii_case("ServerName") && !value.trim().is_empty()).then(|| value.trim().to_string())
         })
     }
     /// Drain output while polling the child, and stop discovery after ten seconds.
@@ -375,6 +387,24 @@ mod turn_tests {
             message(de, &sent("Poster", printer, "job 12")),
             "“Poster” an HP LaserJet (Copy 1) gesendet. Antwort der Druckwarteschlange: job 12"
         );
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod client_conf_tests {
+    use super::system::client_conf_server_name;
+
+    #[test]
+    fn server_name_drops_a_trailing_comment_and_keeps_an_escaped_hash() {
+        assert_eq!(client_conf_server_name("ServerName print.example.com\n").as_deref(), Some("print.example.com"));
+        assert_eq!(client_conf_server_name("ServerName print.example.com # office\n").as_deref(), Some("print.example.com"));
+        assert_eq!(client_conf_server_name("ServerName print.example.com#office\n").as_deref(), Some("print.example.com"));
+        assert_eq!(client_conf_server_name("ServerName /run/cups\\#1.sock\n").as_deref(), Some("/run/cups#1.sock"));
+        // After an escaped first `#`, a later `#` stays as written.
+        assert_eq!(client_conf_server_name("ServerName a\\#b#c\n").as_deref(), Some("a#b#c"));
+        // A later line that is only a comment, or a directive whose value is all comment, leaves the earlier one.
+        assert_eq!(client_conf_server_name("ServerName a.example\n# ServerName b.example\nServerName # none\n").as_deref(), Some("a.example"));
+        assert_eq!(client_conf_server_name("ServerName a.example\nServerName b.example\n").as_deref(), Some("b.example"));
     }
 }
 
