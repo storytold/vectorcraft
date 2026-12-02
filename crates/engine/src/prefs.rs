@@ -470,14 +470,27 @@ pub struct Prefs {
     pub script_preferences: std::collections::BTreeMap<String, ScriptPreference>,
 }
 
-/// A value a script stored with `app.preferences`, with the type it was stored as.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+/// A value a script stored with `app.preferences`, with the type it was stored as. Two real
+/// values are equal when their bits are, so 0 and -0 differ.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ScriptPreference {
     Boolean(bool),
     Integer(i64),
     Real(f64),
     String(String),
+}
+
+impl PartialEq for ScriptPreference {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Boolean(a), Self::Boolean(b)) => a == b,
+            (Self::Integer(a), Self::Integer(b)) => a == b,
+            (Self::Real(a), Self::Real(b)) => a.to_bits() == b.to_bits(),
+            (Self::String(a), Self::String(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// The default Hold Shortcut Delay, in seconds (VectorCraft's own value).

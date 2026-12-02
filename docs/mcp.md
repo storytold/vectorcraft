@@ -3072,7 +3072,7 @@ through `$`:
   `add` throws a `RangeError`), and `addDocument(startupPreset, presetSettings?, showOptionsDialog?)`, which runs `file.new`
   with the New Document profile `startupPreset` names (`Print`, `Web`, `Mobile`, `Video`, another profile of
   `file.newPresets`, or `Basic CMYK` and `Basic RGB` for no profile), starting from the first preset
-  `file.newPresets` lists for that profile, and the settings of a `new DocumentPreset()`
+  `file.newPresets` lists for that profile (a saved preset of the same name is not used), and the settings of a `new DocumentPreset()`
   (https://ai-scripting.docsforadobe.dev/jsobjref/DocumentPreset/) in place of the preset's. A `DocumentPreset`
   starts with the defaults that page gives. Assigning one of its settings checks the value's kind: a value of the
   setting's enumeration, a finite number, a `title` string, `true` or `false` for `documentBleedLink`, or an array
@@ -3129,10 +3129,10 @@ through `$`:
   or placed document already has is not applied, and its document stays in the back), `editable` (false for an
   object that is hidden or locked, in a hidden or locked layer or group, or on a locked artboard), `zOrderPosition`,
   `duplicate(relativeObject?, insertionLocation?)`,
-  `move(relativeObject, insertionLocation?)`, `remove()` and `zOrder(method)`
-  (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItem/). `move` runs `node.move` unless the object is already in
-  the place it names. `duplicate` runs `edit.duplicate`, and with a relative object it then runs `node.move` on the
-  copy the same way; without one, the copy stays where `edit.duplicate` puts it. The relative object is a page item or a layer of the same
+  `move(relativeObject, insertionLocation?)`, `remove()`, `zOrder(method)`, `translate`, `rotate`, `resize` and
+  `transform` (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItem/). `move` runs `node.move` unless the object is
+  already in the place it names. `duplicate` runs `edit.duplicate`, and with a relative object it then runs `node.move`
+  on the copy the same way; without one, the copy stays where `edit.duplicate` puts it. The relative object is a page item or a layer of the same
   document; `ElementPlacement.INSIDE` and `PLACEATBEGINNING` (the default) put the object on top of a layer's or a
   group's contents, `PLACEATEND` under them, `PLACEBEFORE` directly above the relative object and `PLACEAFTER`
   directly below it. A move that leaves the object where it is runs no command. The clipping path of a clip group or clipping layer stays at its bottom: `PLACEATEND` puts the
@@ -3169,8 +3169,35 @@ through `$`:
   `Reordering a path inside a compound path is not available yet` and leaves the document unchanged. When a placed image is embedded, an
   object a script holds for it is stale, and the next read gives a new `RasterItem` object. The
   enumerations `ElementPlacement`, `ZOrderMethod`, `BlendModes`, `RulerUnits`, `DocumentColorSpace`, `CoordinateSystem`,
-  `DocumentArtboardLayout`, `DocumentPresetType`, `DocumentPreviewMode`, `DocumentRasterResolution` and
+  `Transformation`, `DocumentArtboardLayout`, `DocumentPresetType`, `DocumentPreviewMode`, `DocumentRasterResolution` and
   `DocumentTransparencyGrid` hold strings such as `"ZOrderMethod.BRINGTOFRONT"`.
+  `translate(deltaX?, deltaY?, transformObjects?, transformFillPatterns?, transformFillGradients?,
+  transformStrokePatterns?)` moves the object by the offsets in points, `rotate(angle, changePositions?,
+  changeFillPatterns?, changeFillGradients?, changeStrokePattern?, rotateAbout?)` turns it by `angle` degrees,
+  `resize(scaleX, scaleY, changePositions?, changeFillPatterns?, changeFillGradients?, changeStrokePattern?,
+  changeLineWidths?, scaleAbout?)` scales it by the percentages, and `transform(transformationMatrix, changePositions?,
+  changeFillPatterns?, changeFillGradients?, changeStrokePattern?, changeLineWidths?, transformAbout?)` applies a
+  `Matrix` record (https://ai-scripting.docsforadobe.dev/jsobjref/PageItem/). Each one runs `object.transform` on the
+  object. VectorCraft's own rules for them: offsets, angles and matrices have Y up whatever `app.coordinateSystem` is,
+  so `translate(0, 10)` moves the object up and a positive angle turns it counterclockwise. `rotate`, `resize` and
+  `transform` act about the center of the geometric bounds unless a `Transformation` value names another point of
+  them; `Transformation.DOCUMENTORIGIN` is the bottom-left corner of the first artboard. Positions and gradients
+  default to `true` and patterns to the Transform Pattern Tiles preference. Fill and stroke patterns with different
+  values, and gradients different from positions, counting the defaults of arguments left out, throw an error that
+  says they are not available yet.
+  `changeLineWidths` is 100 (the default; stroke weights stay) or the transformation's own scale in percent, the
+  square root of the area it scales by (stroke weights and effects scale with it). `resize` on a path also takes any
+  other percent from 0 to 100000, which sets the stroke weight to that percent of what it was (through `stroke.set`,
+  at most 1000 points). On a member of a compound path or compound shape, the compound's stroke weight follows the
+  percent through `stroke.set`; when the percent is the resize's own scale, the member's own strokes and effects also
+  scale with it. `transform` with `changeLineWidths` at the matrix's own scale sets the compound's stroke weight the
+  same way, which changes the stroke every member of the compound shows. Another value throws the same
+  error. A locked object, one inside a locked layer or group, a
+  group that holds one, a hidden object or one inside a hidden layer or group, and an object on a locked artboard
+  throw `cannot transform locked objects`, `cannot transform hidden objects` or
+  `cannot transform objects on a locked artboard`. A scale of 0, a
+  matrix whose determinant is 0 and a transformation that would take the object past the canvas also throw an error.
+  In each of these cases the document does not change. A call that changes nothing runs no command.
   `pageItems` lists the art topmost first, as the example on
   [CMYKColor](https://ai-scripting.docsforadobe.dev/jsobjref/CMYKColor/) reads the frontmost path as `pathItems[0]`,
   and a document's `selection` lists the selected objects in the same order, whatever order they were selected or
@@ -3221,7 +3248,7 @@ through `$`:
   `..`, a network path, a NUL character or more than 4,096 bytes throws an error. `app.redraw()` returns `undefined`
   and does not change the documents or add an undo step. In the app, the documents are drawn as they were before the
   run until the run ends, with or without the call. Some members the Application,
-  Document and PageItem pages list, such as `Document.layers`, `PageItem.isIsolated`, `PageItem.rotate` and
+  Document and PageItem pages list, such as `Document.layers`, `PageItem.isIsolated`, `PageItem.bringInPerspective` and
   `app.beep`, throw an error that says they are not available yet when they are read or assigned.
   `hasOwnProperty` and `propertyIsEnumerable` are false for those members and true for every other member of an
   object's class, so `item.hasOwnProperty("opacity")` is true on a page item, and `for (k in item)` lists the
@@ -3515,11 +3542,10 @@ through `$`:
   members `pathPoints`, `closed`, `evenodd`, `area` (negative for a path that runs counterclockwise), `length`,
   `guides`, `clipping`, `selectedPathPoints`, `setEntirePath(points)`, `filled`, `fillColor`, `fillOverprint`,
   `stroked`, `strokeColor`, `strokeOverprint`, `strokeWidth`, `strokeCap`, `strokeJoin`, `strokeMiterLimit` (1 to
-  500), `strokeDashes`, `strokeDashOffset`, `translate(deltaX?, deltaY?, ...)`, `rotate(angle, ..., rotateAbout?)`
-  (counterclockwise for a positive angle) and `resize(scaleX, scaleY, ..., changeLineWidths?, scaleAbout?)`. The
+  500), `strokeDashes` and `strokeDashOffset`, and takes the page item transforms above. The
   geometry changes through `path.setAnchors`, the fill and stroke through `paint.setFill` and `paint.setStroke`, the
   stroke options through `stroke.set`, the fill rule through `path.setFillRule`, overprint through
-  `object.setOverprint` and the transforms through `object.move`, `object.rotate` and `object.scale`. Changes to the
+  `object.setOverprint`. Changes to the
   points of a path (`closed`, `setEntirePath`, `pathPoints` and each `PathPoint`) are written together with one
   `path.setAnchors` before the script uses any other member or command, edits the points of another path, or reads
   the points of another path in the same Objects on Path group, and when the script ends;
@@ -10961,7 +10987,9 @@ and goes back to Document Setup, whose OK runs `document.setup`; its Cancel goes
 
 ## New Document
 
-`file.new` takes everything New Document sets: `preset` (a name from `file.newPresets`), `name`, `width`/`height`
+`file.new` takes everything New Document sets: `preset` (a name from `file.newPresets`, a saved preset before a
+built-in one of the same name; with `presetCategory`, a category of `file.newPresets`, the preset of that name in
+that category), `name`, `width`/`height`
 (points, or lengths such as `"210 mm"`), `units`, `orientation`, `artboards` with `artboardLayout {layout, columns,
 rows, spacing, rightToLeft}` (`artboards`, `columns` and `rows` are whole numbers from 1 to 1000, and any other number is an error; `rows` gives a `gridByColumn` layout that many rows, at most one for each artboard, in place of `columns`, and is
 an error with another layout; a preset keeps the rows, and `file.newPresets` lists them as set even when there are
@@ -13384,6 +13412,9 @@ prints at most that many pages, copies counted; with more, `file.print` composes
 its raster effects are rendered. In the app, `file.print` with no params opens the Print
 dialog, and with params it prints through the system (`printer`: a name from `print.printers`, default the system's
 default printer) or, with `toFile`, a `path` or no printing available, saves the PDF.
+In the desktop Print dialog, installed printers appear once the background lookup has returned and the dialog has
+applied the list. `ui.dialog.set` accepts a named `printer` once it appears in that list. PDF File is available at once.
+The dialog shows and announces printer discovery. Physical Print is disabled until the list is applied; PDF File and Done remain available.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}

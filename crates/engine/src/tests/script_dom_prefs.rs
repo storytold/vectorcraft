@@ -106,12 +106,24 @@ fn yes_to_the_confirm_turns_the_warning_off() {
         preset: String::new(),
     };
     assert_eq!(s.script_dialog(), Some(want));
+    assert!(s.script_dialog_turns_warning_off());
     assert!(s.prefs.show_external_script_warning, "nothing changes while the confirm waits");
     assert!(s.script_answer(DialogAnswer::Confirm(true)));
     let r = pump(&mut s).unwrap().unwrap();
     assert_eq!(r["log"], json!([[true, false]]));
     assert_eq!(r["dialogs"][0]["answer"], true);
     assert!(!s.prefs.show_external_script_warning);
+}
+
+#[test]
+fn a_script_confirm_with_the_same_text_is_not_the_warning_question() {
+    let mut s = Session::new();
+    framed(&mut s, &format!("vc.log(confirm({}));", json!(WARNING_OFF_QUESTION)));
+    assert_eq!(s.script_dialog().map(|d| d.message), Some(WARNING_OFF_QUESTION.to_string()));
+    assert!(!s.script_dialog_turns_warning_off());
+    assert!(s.script_answer(DialogAnswer::Confirm(true)));
+    let r = pump(&mut s).unwrap().unwrap();
+    assert_eq!(r["log"], json!([true]));
 }
 
 #[test]
@@ -201,13 +213,45 @@ fn missing_keys_read_as_empty_values_and_getters_convert() {
          vc.log([isNaN(p.getRealPreference('x')), p.getIntegerPreference('x')]);\
          vc.log([p.getStringPreference('b'), p.getRealPreference('b'), p.getBooleanPreference('i'), p.getStringPreference('i')]);\
          var n = []; ['0x10', '0B101', '0o17', '-0x10', '0x', ' -Infinity ', '1e3', '.5', 'inf', '1_0'].forEach(function (t) {\
-         p.setStringPreference('n', t); n.push(String(p.getRealPreference('n'))); }); vc.log(n.join(' '));",
+         p.setStringPreference('n', t); n.push(String(p.getRealPreference('n'))); }); vc.log(n.join(' '));\
+         p.setStringPreference('n', '0x200000000000018'); var r = [p.getRealPreference('n') === Math.pow(2, 57) + 32];\
+         p.setStringPreference('n', '0x' + new Array(301).join('f')); r.push(String(p.getRealPreference('n')));\
+         p.setStringPreference('n', '0b' + new Array(60).join('0') + '1' + new Array(53).join('0') + '1'); r.push(p.getRealPreference('n') === Math.pow(2, 53));\
+         vc.log(r);",
     );
+    // Each whole number in base 16, 8 or 2 is rounded once: 2^57 + 24 to 2^57 + 32, 1,200 bits to
+    // Infinity, and 2^53 + 1 after leading zeros to 2^53 (ties to even).
+    assert_eq!(out.pop(), Some(json!([true, "Infinity", true])));
     assert_eq!(out.pop(), Some(json!("16 5 15 NaN NaN -Infinity 1000 0.5 NaN NaN")));
     assert_eq!(
         out,
         vec![json!([false, 0, 0, ""]), json!([-2, "-2.75", true]), json!([12.5, 12, true]), json!([true, 0]), json!(["true", 1, false, "0"])]
     );
+}
+
+#[test]
+fn text_reads_trim_javascript_whitespace_only() {
+    let mut s = Session::new();
+    let out = log(
+        &mut s,
+        "var p = app.preferences; var r = [];\
+         ['\\u0085' + '42', '\\ufeff 42\\u00a0', '\\u2028' + '42\\u3000'].forEach(function (t) {\
+         p.setStringPreference('n', t); r.push(String(p.getRealPreference('n'))); }); vc.log(r.join(' '));",
+    );
+    assert_eq!(out, vec![json!("NaN 42 42")]);
+}
+
+#[test]
+fn a_real_preference_changes_between_zero_and_negative_zero() {
+    let mut s = Session::new();
+    log(&mut s, "app.preferences.setRealPreference('z', -0);");
+    let out = log(
+        &mut s,
+        "var p = app.preferences; vc.log(String(1 / p.getRealPreference('z'))); p.setRealPreference('z', 0); vc.log(String(1 / p.getRealPreference('z')));",
+    );
+    assert_eq!(out, vec![json!("-Infinity"), json!("Infinity")]);
+    // The change is kept when the run's keys are merged with the app's.
+    assert_eq!(stored(&s, "z").map(|v| matches!(v, ScriptPreference::Real(r) if r.to_bits() == 0)), Some(true));
 }
 
 #[test]
@@ -475,6 +519,22 @@ fn concatenation_keeps_a_finite_result_whose_products_leave_the_range_of_a_numbe
 }
 
 #[test]
+fn a_concatenated_translation_next_to_the_largest_number_is_rounded_once() {
+    let mut s = Session::new();
+    let out = log(
+        &mut s,
+        "function mat(v) { return {mValueA: v[0], mValueB: v[1], mValueC: v[2], mValueD: v[3], mValueTX: v[4], mValueTY: v[5]}; }\
+         var a = Math.pow(2, 969), b = Math.pow(2, 970);\
+         function tx(f, t) { try { return app.concatenateMatrix(mat([1, 0, 0, 1, Number.MAX_VALUE, f]), mat([1, 0, 1, 1, t, 0])).mValueTX === Number.MAX_VALUE; }\
+         catch (e) { return e.name; } }\
+         vc.log(tx(-a, b)); vc.log(tx(a, a));",
+    );
+    // MAX + 2^969 is below the halfway point to 2^1024, and MAX + 2^970 is that point, which rounds
+    // to 2^1024.
+    assert_eq!(out, vec![json!(true), json!("RangeError")]);
+}
+
+#[test]
 fn a_turn_just_short_of_a_negative_quarter_turn_is_not_rounded_to_it() {
     let mut s = Session::new();
     let out = log(
@@ -655,11 +715,13 @@ fn a_copy_or_cut_the_run_puts_back_is_not_reported() {
         "try { vc.run('command.batch', {commands: [{command: 'edit.copy', params: {}}]}); } catch (e) { vc.log(e.name); }\
          try { vc.run('edit.cut'); } catch (e) { vc.log(e.name); }\
          try { vc.run('edit.copy'); } catch (e) { vc.log(e.name); }\
-         try { vc.run('artboard.copy', {indices: [0]}); } catch (e) { vc.log(e.name); }",
+         try { vc.run('artboard.copy', {indices: [0]}); } catch (e) { vc.log(e.name); }\
+         try { vc.run('clipboard.importSvg', {svg: '<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"5\" height=\"5\"/></svg>'}); }\
+         catch (e) { vc.log(e.name); }",
     );
     crate::script::TEST_RESULT_BYTES.with(|b| b.set(None));
     let r = r.unwrap();
-    assert_eq!(r["log"], json!(["RangeError", "RangeError", "RangeError", "RangeError"]), "{r}");
+    assert_eq!(r["log"], json!(["RangeError", "RangeError", "RangeError", "RangeError", "RangeError"]), "{r}");
     assert_eq!(r.get("copied"), None, "{r}");
     assert_eq!(s.copies, copies);
     assert!(s.clipboard_copied);

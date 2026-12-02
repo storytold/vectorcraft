@@ -339,12 +339,22 @@ fn only_the_person_turns_off_the_external_script_warning() {
 
     script_run::forget::<ScriptNotice>(&app);
     app.ui.answering_control = true;
-    let yes = script_run::ScriptAnswer { kind: "confirm".into(), answer: "yes", value: String::new() };
+    let yes = script_run::ScriptAnswer { kind: "confirm".into(), answer: "yes", value: String::new(), automated: false };
     script_run::settle_notice(&mut app, craft::ui::dialog::DialogResult::Ok(yes));
     app.ui.answering_control = false;
     assert_eq!(app.ui.status, script_run::WARNING_BY_PERSON);
     assert!(is_open::<ScriptNotice>(&app), "the question opens again");
     assert!(app.session.script_dialog().is_some(), "the run still waits");
+
+    // Yes that automation gave is refused in a later frame that automation does not drive.
+    script_run::forget::<ScriptNotice>(&app);
+    app.ui.status = String::new();
+    let yes = script_run::ScriptAnswer { kind: "confirm".into(), answer: "yes", value: String::new(), automated: true };
+    script_run::settle_notice(&mut app, craft::ui::dialog::DialogResult::Ok(yes));
+    assert_eq!(app.ui.status, script_run::WARNING_BY_PERSON);
+    assert!(is_open::<ScriptNotice>(&app), "the question opens again");
+    assert!(app.session.script_dialog().is_some(), "the run still waits");
+    assert!(app.session.prefs.show_external_script_warning, "the warning stays on");
 
     set(&app, NOTICE_KIND, "answer", json!("no")).unwrap();
     assert!(confirm(&mut app, NOTICE_KIND), "No is taken from automation");

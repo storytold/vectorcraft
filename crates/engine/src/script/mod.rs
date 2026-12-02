@@ -651,7 +651,8 @@ impl World {
 /// The commands that can change the clipboard and still fail, or still be put back because their
 /// result cannot reach the script, and that do not put it back themselves. The clipboard can hold
 /// a great deal, so a savepoint copies it only for these.
-const CAN_FAIL_AFTER_COPYING: &[&str] = &["action.batch", "artboard.copy", "artboard.cut", "command.batch", "edit.copy", "edit.cut"];
+const CAN_FAIL_AFTER_COPYING: &[&str] =
+    &["action.batch", "artboard.copy", "artboard.cut", "clipboard.importSvg", "command.batch", "edit.copy", "edit.cut"];
 
 /// The commands that remove a document's undo history, or the document: a savepoint keeps a whole
 /// copy of the histories for these. Any other command that removes or changes a step under the
@@ -1363,8 +1364,9 @@ fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value
     raise_ids(s);
     s.script_style_trail = StyleTrail::start(s);
     let mutating = waits_for_tool_edit(id);
-    // Inside an object-model call's own savepoint ([`dom`]), that savepoint puts a failure back.
-    let save = (mutating && !host.dom.saving()).then(|| Savepoint::take(s, id));
+    // Inside an object-model call's own savepoint ([`dom`]), that savepoint puts a failure back. A
+    // query that fills the clipboard (`clipboard.importSvg`) takes one too, for the clipboard.
+    let save = ((mutating || CAN_FAIL_AFTER_COPYING.contains(&id)) && !host.dom.saving()).then(|| Savepoint::take(s, id));
     let before: Vec<(u64, Arc<crate::Document>, u64)> =
         if mutating { s.docs.iter().map(|d| (d.uid, d.doc.clone(), d.doc.peek_next_id())).collect() } else { Vec::new() };
     crate::file_access::start_recording_writes();
@@ -2111,6 +2113,13 @@ impl Session {
             return None;
         }
         self.script_key.as_ref().and_then(|k| with_job(k, |j| j.host.dialogs.waiting())).flatten()
+    }
+
+    /// Whether [`Session::script_dialog`] is the confirm the app opened to turn off the external
+    /// script warning, which only a person answers Yes to. A script's own confirm with the same
+    /// text is not.
+    pub fn script_dialog_turns_warning_off(&self) -> bool {
+        self.script_dialog().is_some() && self.script_key.as_ref().and_then(|k| with_job(k, |j| j.host.dialogs.asks_warning_off())).unwrap_or(false)
     }
 
     /// Gives the dialog the running script waits at its answer; the next [`Session::script_pump`]

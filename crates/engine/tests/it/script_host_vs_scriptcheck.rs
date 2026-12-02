@@ -58,8 +58,8 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
 /// `Document.path` only name its file and folder. `app.open` reads the file it is given, and
 /// `PlacedItem.file=` and `PlacedItem.relink` read the image file they are given. Reading a
 /// preference changes nothing, and the matrix functions return new records. `app.copy` and `app.cut`
-/// fill VectorCraft's clipboard, which the desktop app offers to other apps after the run as
-/// Edit › Copy does.
+/// fill VectorCraft's clipboard, which the desktop app offers to other apps after the run as Edit ›
+/// Copy does.
 const INSIDE: &[(&str, &str)] = &[
     ("", "$ File Folder UnitValue Window alert confirm localize prompt toSource"),
     ("Window.", "alert confirm length prompt prototype"),
@@ -106,10 +106,11 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "Application.prototype.",
         "activeDocument activeDocument= beep beep= concatenateMatrix concatenateRotationMatrix concatenateScaleMatrix \
-         concatenateTranslationMatrix constructor coordinateSystem coordinateSystem= copy cut documents doScript executeMenuCommand \
-         getIdentityMatrix getIsFileOpen getRotationMatrix getScaleMatrix getTranslationMatrix invertMatrix isEqualMatrix \
-         isSingularMatrix loadAction loadAction= open paste PPDFileList preferences printPresetsList printerList redo redraw \
-         selection selection= selectTool textFonts toString typename undo unloadAction unloadAction= userInteractionLevel \
+         concatenateTranslationMatrix constructor coordinateSystem coordinateSystem= copy cut documents doScript \
+         executeMenuCommand getIdentityMatrix getIsFileOpen getRotationMatrix getScaleMatrix getTranslationMatrix \
+         invertMatrix isEqualMatrix isSingularMatrix loadAction loadAction= open paste PPDFileList preferences printPresetsList \
+         printerList redo redraw selection selection= selectTool textFonts toString typename undo unloadAction unloadAction= \
+         userInteractionLevel \
          userInteractionLevel=",
     ),
     ("Preferences.", "prototype"),
@@ -151,8 +152,8 @@ const INSIDE: &[(&str, &str)] = &[
         "artworkKnockout artworkKnockout= blendingMode blendingMode= bringInPerspective bringInPerspective= constructor \
          controlBounds duplicate editable geometricBounds height height= hidden hidden= isIsolated isIsolated= layer layer= \
          left left= locked locked= move name name= note note= opacity opacity= parent pixelAligned pixelAligned= position \
-         position= remove resize resize= rotate rotate= selected selected= sliced sliced= tags toString top top= transform \
-         transform= translate translate= typename uRL uRL= uuid uuid= visibilityVariable visibilityVariable= visibleBounds \
+         position= remove resize rotate selected selected= sliced sliced= tags toString top top= transform translate \
+         typename uRL uRL= uuid uuid= visibilityVariable visibilityVariable= visibleBounds \
          width width= wrapInside wrapInside= wrapOffset wrapOffset= wrapped wrapped= zOrder zOrderPosition",
     ),
     ("PlacedItems.", "prototype"),
@@ -192,10 +193,10 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "PathItem.prototype.",
         "area clipping closed closed= constructor evenodd evenodd= fillColor fillColor= fillOverprint fillOverprint= filled \
-         filled= guides guides= length pathPoints polarity polarity= resize resolution resolution= rotate selectedPathPoints \
+         filled= guides guides= length pathPoints polarity polarity= resolution resolution= selectedPathPoints \
          setEntirePath strokeCap strokeCap= strokeColor strokeColor= strokeDashOffset strokeDashOffset= \
          strokeDashes strokeDashes= strokeJoin strokeJoin= strokeMiterLimit strokeMiterLimit= strokeOverprint strokeOverprint= \
-         strokeWidth strokeWidth= stroked stroked= translate",
+         strokeWidth strokeWidth= stroked stroked=",
     ),
     ("PathPoints.", "prototype"),
     ("PathPoints.prototype.", "add constructor index length parent removeAll typename"),

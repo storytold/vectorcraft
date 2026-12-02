@@ -1559,7 +1559,7 @@ fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     for source in [
         "app.activeDocument.pageItems[0].isIsolated;",
         "app.activeDocument.pageItems[0].uuid = 'x';",
-        "app.activeDocument.pageItems[0].transform(5);",
+        "app.activeDocument.pageItems[0].bringInPerspective(0, 0);",
     ] {
         assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
     }
@@ -1813,6 +1813,46 @@ fn document_preset_applies_only_its_given_fields() {
     );
     assert!(e.contains("don't fit"), "{e}");
     assert_eq!(s.documents().len(), 2, "settings the built-in preset refuses make no document");
+}
+
+#[test]
+fn a_startup_preset_uses_its_own_size_beside_a_saved_preset_of_the_same_name() {
+    let mut s = Session::new();
+    s.execute("file.newPresets.save", &json!({"name": "Letter", "width": 300, "height": 200})).unwrap();
+    let first = crate::cmd::newdoc::category(&s, "Print").unwrap().remove(0);
+    assert_eq!(first.name, "Letter");
+    let out = log(&mut s, "var d = app.documents.addDocument('Print'); vc.log([d.width, d.height]);");
+    assert_eq!((out[0][0].as_f64(), out[0][1].as_f64()), (Some(first.width), Some(first.height)), "{out:?}");
+}
+
+#[test]
+fn document_presets_hold_a_limited_amount_of_data() {
+    let mut s = Session::new();
+    // A 4,096-byte title fits and replacing it does not add up; one byte more is refused.
+    let out = log(
+        &mut s,
+        "var t = 'x'; for (var k = 0; k < 12; k++) t += t; var p = new DocumentPreset();\
+         for (var k = 0; k < 20; k++) p.title = t; vc.log(p.title.length);",
+    );
+    assert_eq!(out, vec![json!(4096)]);
+    let e = failure(&mut s, "var t = 'x'; for (var k = 0; k < 12; k++) t += t; var p = new DocumentPreset(); p.title = t + 'x';");
+    assert!(e.contains("the title is too long"), "{e}");
+}
+
+#[test]
+fn moving_art_on_another_layer_keeps_the_current_layer() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let a = s.active().unwrap().current_layer().unwrap();
+    s.execute("layer.new", &json!({})).unwrap();
+    let b = s.active().unwrap().current_layer().unwrap();
+    assert_ne!(a, b);
+    rect(&mut s, 10.0, 20.0, 30.0, 40.0);
+    s.execute("select.none", &json!({})).unwrap();
+    s.active_mut().unwrap().active_layer = Some(a);
+    log(&mut s, "var i = app.activeDocument.pageItems[0]; i.left = i.left + 5; i.translate(5, 0);");
+    assert_eq!(s.active().unwrap().current_layer(), Some(a));
+    assert!(s.active().unwrap().selection.objects.is_empty());
 }
 
 #[test]
@@ -2662,7 +2702,7 @@ fn page_items_report_their_available_members_as_their_own() {
          vc.log([p.hasOwnProperty('opacity'), p.hasOwnProperty('typename'), p.hasOwnProperty('duplicate'),\
            Object.prototype.hasOwnProperty.call(p, 'name'), p.propertyIsEnumerable('opacity'), d.hasOwnProperty('selection'),\
            app.hasOwnProperty('activeDocument')]);\
-         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('transform'), d.hasOwnProperty('layers'),\
+         vc.log([p.hasOwnProperty('isIsolated'), p.hasOwnProperty('bringInPerspective'), d.hasOwnProperty('layers'),\
            p.hasOwnProperty('nosuch'), p.hasOwnProperty('hasOwnProperty'), p.hasOwnProperty('constructor')]);\
          vc.log([keys.indexOf('opacity') >= 0, keys.indexOf('typename') >= 0, keys.indexOf('duplicate'), keys.indexOf('isIsolated')]);",
     );
