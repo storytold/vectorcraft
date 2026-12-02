@@ -61,8 +61,8 @@ pub(crate) struct Info {
     script_target: Option<egui::IdSalt>,
 }
 
-/// What [`info`] was read for: drawing (uid and File Revert count), revision, and selection size and ends.
-pub(crate) type SelKey = ((u64, u64), u64, usize, Option<NodeId>, Option<NodeId>);
+/// What [`info`] was read for: drawing (uid and File Revert count), revision, and selected objects.
+pub(crate) type SelKey = ((u64, u64), u64, Vec<NodeId>);
 
 /// A side label's text without its colon: the label draws the colon itself
 /// (`CommonWords::caption`), so the catalog's "Event:" keeps its translation here.
@@ -71,16 +71,11 @@ pub(crate) fn caption(label: &'static str) -> &'static str {
     crate::i18n::t(label).trim_end_matches(':')
 }
 
-fn sel_key(app: &VectorcraftApp) -> Option<SelKey> {
-    let st = app.session.active()?;
-    let sel = &st.selection.objects;
-    Some(((st.uid, st.reverts), st.revision, sel.len(), sel.first().copied(), sel.last().copied()))
-}
-
 /// The memoized [`Info`] when it was read for the current document and selection.
 fn cached(app: &VectorcraftApp) -> Option<&Info> {
-    let key = sel_key(app)?;
-    app.canvas.svg_info.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v)
+    let st = app.session.active()?;
+    let (((uid, reverts), revision, selection), info) = app.canvas.svg_info.as_ref()?;
+    (*uid == st.uid && *reverts == st.reverts && *revision == st.revision && selection == &st.selection.objects).then_some(info)
 }
 
 /// `svgInteractivity.info`, read again only when the document or the selection changes.
@@ -88,7 +83,8 @@ pub(crate) fn info(app: &mut VectorcraftApp) -> Info {
     if let Some(v) = cached(app) {
         return v.clone();
     }
-    let Some(key) = sel_key(app) else { return Info::default() };
+    let Some(st) = app.session.active() else { return Info::default() };
+    let key = ((st.uid, st.reverts), st.revision, st.selection.objects.clone());
     let r = app.session.execute("svgInteractivity.info", &json!({})).unwrap_or_default();
     let events = r["events"]
         .as_array()
@@ -168,8 +164,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
             let selection = if listed { Selection::single(event.to_string()) } else { Default::default() };
             let mut list = List::<String>::new(tl!("Events"))
-                // Each document gets its own list, so a row menu left open closes with the old one.
-                .id(ui.scope_id().with(("svg-events", document)))
+                // Keep each row menu with the drawing and artwork it was opened for.
+                .id(ui.scope_id().with(("svg-events", document, info.script_target)))
                 .select(SelectMode::Single)
                 .arrows_select(true)
                 .deletable(true)
@@ -604,6 +600,34 @@ mod tests {
         assert!(announced, "the removal is announced like the footer's");
         assert!(!panel.shows("onmouseover: 2;"));
         assert!(panel.shows("onclick: 1;"));
+    }
+
+    #[test]
+    fn row_menu_closes_when_artwork_selection_changes_in_the_same_document() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+        let ids = [0, 20, 40, 60].map(|x| run(&mut app, "shape.rectangle", json!({"x": x, "y": 0, "width": 10, "height": 10}))["id"].clone());
+        run(&mut app, "svgInteractivity.setEvent", json!({"ids": ids, "event": "onclick", "script": "1;"}));
+        let first = json!({"ids": [ids[0], ids[1], ids[3]]});
+        let second = json!({"ids": [ids[0], ids[2], ids[3]]});
+        run(&mut app, "select.set", first.clone());
+        let mut panel = Panel::new(app, show);
+        let item = tl!("Remove Event");
+        let role = craft::ui::contract::Role::MENU_ITEM;
+        panel.secondary_click("onclick: 1;");
+        assert!(panel.menu_item_enabled(item));
+
+        // Only the middle object changes, and both selections display the exact same row.
+        run(&mut panel.app(), "select.set", second);
+        panel.frame();
+        assert!(panel.shows("onclick: 1;"));
+        assert!(!panel.shows_role(item, role));
+
+        run(&mut panel.app(), "select.set", first);
+        panel.frame();
+        assert!(!panel.shows_role(item, role), "the old menu stays closed on return");
+        panel.secondary_click("onclick: 1;");
+        assert!(panel.menu_item_enabled(item), "the row can open a fresh menu");
     }
 
     #[test]
