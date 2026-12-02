@@ -536,21 +536,28 @@ fn the_menu_family_list_now_does_not_wait_for_the_scan() {
     db.scan_in_background();
     // The scan can't end until the pipe is opened for writing, so a list that waited for it would
     // hold the installed fonts. This thread lets the scan go on once the calls return, or after 10 s
-    // if they are still waiting, so that such a test fails instead of hanging.
+    // if they are still waiting, so that such a test fails instead of hanging. It opens the pipe
+    // for reading and writing, which doesn't wait for a reader, and repeats that until the scan has
+    // ended: a single open for writing waits for any reader and lets only the readers already
+    // waiting go, so the test hung when the scan reached the pipe later, or ran on this thread
+    // because its own thread didn't start.
     let (returned, waiting) = std::sync::mpsc::channel::<()>();
     let release = pipe.clone();
     let guard = std::thread::spawn(move || {
         let _ = waiting.recv_timeout(std::time::Duration::from_secs(10));
-        // The pipe is opened and closed with nothing written.
-        drop(std::fs::OpenOptions::new().write(true).open(&release).unwrap());
+        while !db.installed_fonts_ready() {
+            // The pipe is opened and closed with nothing written.
+            drop(std::fs::OpenOptions::new().read(true).write(true).open(&release).unwrap());
+            std::thread::yield_now();
+        }
     });
     let ready = db.installed_fonts_ready();
     let listed = db.menu_family_list_now();
     drop(returned);
-    guard.join().unwrap();
     assert!(!ready && !has(&listed, FAMILY), "before the scan ends, only the fonts already loaded");
     // Waits for the scan.
     assert!(has(&db.menu_family_list(), FAMILY));
+    guard.join().unwrap();
     assert!(db.installed_fonts_ready());
     assert_ne!(db.generation(), generation, "a menu built from the short list is built again");
     assert!(has(&db.menu_family_list_now(), FAMILY));
@@ -1144,6 +1151,7 @@ fn thai_falls_back_to_a_font_made_for_thai() {
     let l = layout(db, &TextObject::point(kurbo::Point::ZERO, "Thai ภาษาไทย", st));
     let family = |g: &PositionedGlyph| db.face_by_id(g.font_id).map(|f| f.family.clone()).unwrap_or_default();
     let (latin, thai_glyphs) = l.glyphs.split_at(5);
+    assert_eq!(thai_glyphs.len(), "ภาษาไทย".chars().count(), "a glyph for each Thai letter");
     assert!(latin.iter().all(|g| family(g) == FALLBACK_FAMILY), "{:?}", latin.iter().map(family).collect::<Vec<_>>());
     let first = crate::fontdb::THAI_FAMILIES.iter().find(|f| thai_glyphs.iter().all(|g| family(g).eq_ignore_ascii_case(f)));
     assert!(first.is_some(), "Thai drawn in {:?}; {thai} is installed", thai_glyphs.iter().map(family).collect::<Vec<_>>());
