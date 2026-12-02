@@ -18454,7 +18454,8 @@ script.
 - Values are rounded to the most decimal places among `start`, `step` and `end` (at most 6), so 0.1 by 0.1 gives
   0.1, 0.2, 0.3.
 - Objects that already read so are left as they are; when nothing changes no undo step is made.
-- A frame of threaded type among the objects is an error, and nothing changes.
+- A frame of threaded type among the objects is an error, and nothing changes. With `replace` set to numbers or
+  placeholder, a frame whose story holds none is skipped instead.
 
 | Parameter | Values (default) |
 |---|---|

@@ -93,6 +93,51 @@ fn threaded_type_is_refused() {
     assert_eq!((plain(&s, NodeId(a)), steps(&s)), ("1 2 3".to_string(), n));
 }
 
+/// Replacing numbers or placeholders skips threaded type that holds none, as it skips other type.
+#[test]
+fn threaded_type_with_nothing_to_replace_is_skipped() {
+    let mut s = session();
+    let a =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "a b c", "area": {"width": 150, "height": 60}})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let seat = text_at(&mut s, 40.0, 300.0, "Seat 0");
+    let scans = super::threads::thread_scans();
+    let builds = super::threads::story_builds();
+    let out = s.execute(C, &json!({"ids": [a, b, seat.0], "replace": "numbers", "start": 4})).unwrap();
+    assert_eq!(super::threads::thread_scans() - scans, 1, "one thread index");
+    assert_eq!(super::threads::story_builds() - builds, 1, "selected frames of one story share its match check");
+    assert_eq!(out["count"], json!(1));
+    assert_eq!((plain(&s, NodeId(a)), plain(&s, seat)), ("a b c".to_string(), "Seat 4".to_string()));
+    let n = steps(&s);
+    let scans = super::threads::thread_scans();
+    let builds = super::threads::story_builds();
+    assert!(s.execute(C, &json!({"ids": [a, b], "replace": "placeholder"})).is_ok(), "no placeholder in the story");
+    assert_eq!(super::threads::thread_scans() - scans, 1, "one thread index");
+    assert_eq!(super::threads::story_builds() - builds, 1, "selected frames of one story share its match check");
+    assert!(s.execute(C, &json!({"ids": [a, b]})).is_err(), "the whole text of threaded type is still refused");
+    assert_eq!(steps(&s), n);
+}
+
+/// A placeholder in a threaded story is refused even when no one frame holds all of it.
+#[test]
+fn threaded_type_whose_story_holds_a_placeholder_is_refused() {
+    let mut s = session();
+    let words = format!("{} {{%n}}", "word ".repeat(40));
+    let a = s.execute("text.create", &json!({"x": 10, "y": 10, "text": words, "area": {"width": 60, "height": 30}})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 300, "height": 300})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let first = plain(&s, NodeId(a));
+    let second = plain(&s, NodeId(b));
+    assert!(!first.contains("{%n}"), "the selected frame alone has no placeholder");
+    assert!((first + &second).contains("{%n}"), "the story contains the placeholder in thread order");
+    let n = steps(&s);
+    assert!(s.execute(C, &json!({"ids": [a], "replace": "placeholder"})).is_err());
+    assert_eq!(steps(&s), n);
+}
+
 #[test]
 fn the_spans_find_numbers_and_placeholders() {
     assert_eq!(number_spans("No. 12, page 3.5 of 1,000."), [(4, 6), (13, 16), (20, 25)]);

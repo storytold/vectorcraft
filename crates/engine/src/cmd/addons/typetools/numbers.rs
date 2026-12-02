@@ -292,24 +292,43 @@ pub(crate) fn make_numbers(s: &mut Session, p: &Value) -> Result<Value> {
     if texts.len() > MAX_TEXTS {
         return Err(bad(C, format!("too many type objects: at most {MAX_TEXTS}")));
     }
-    let threads = threads::ThreadIndex::of(d);
-    if texts.iter().any(|id| threads.threaded(*id)) {
-        return Err(bad(C, "threaded type can't be numbered: its frames share one story"));
-    }
     let plain = |id: NodeId| match d.node(id).map(|n| &n.kind) {
         Some(NodeKind::Text(t)) => t.plain_text(),
         _ => String::new(),
     };
-    // Only objects that hold a number or the placeholder count, for the order too.
-    let mut texts: Vec<(NodeId, String)> = texts
-        .into_iter()
-        .map(|id| (id, plain(id)))
-        .filter(|(_, t)| match o.replace {
-            "numbers" => t.bytes().any(|b| b.is_ascii_digit()),
-            "placeholder" => !placeholder_spans(t).is_empty(),
-            _ => true,
-        })
-        .collect();
+    let threads = threads::ThreadIndex::of(d);
+    let threaded = || bad(C, "threaded type can't be numbered: its frames share one story");
+    if o.replace == "all" && texts.iter().any(|id| threads.threaded(*id)) {
+        return Err(threaded());
+    }
+    let holds = |t: &str| match o.replace {
+        "numbers" => t.bytes().any(|b| b.is_ascii_digit()),
+        "placeholder" => !placeholder_spans(t).is_empty(),
+        _ => true,
+    };
+    // Only objects that hold a number or the placeholder count, for the order too. Threaded type
+    // is skipped like other type when its whole story holds none, so a placeholder split across
+    // two frames is still refused.
+    let mut kept: Vec<(NodeId, String)> = Vec::with_capacity(texts.len());
+    let mut checked_threads = std::collections::HashSet::<usize>::new();
+    for id in texts {
+        if threads.threaded(id) {
+            if threads.first_thread_index(id).is_some_and(|index| !checked_threads.insert(index)) {
+                continue;
+            }
+            let frames = threads.story(id);
+            let story: String = frames.iter().copied().map(plain).collect();
+            if holds(&story) {
+                return Err(threaded());
+            }
+            continue;
+        }
+        let t = plain(id);
+        if holds(&t) {
+            kept.push((id, t));
+        }
+    }
+    let mut texts = kept;
     if o.order != "stacking" && o.shuffle.is_none() {
         let placed: Vec<(NodeId, Rect)> = texts
             .iter()
