@@ -215,11 +215,11 @@ enum Default {
     /// An enumerated value, by its enumeration and member (`("DownsampleMethod", "NODOWNSAMPLE")` for
     /// `DownsampleMethod.NODOWNSAMPLE`).
     Member(&'static str, &'static str),
-    /// White as an RGB color: an object whose `red`, `green` and `blue` are 255 (its `typename`, when
-    /// it has one, `RGBColor`).
-    White,
     /// The help page gives no default: any value throws.
     Unset,
+    /// White as an `RGBColor`: red, green and blue each 255 (its `typename`, when it has one,
+    /// `RGBColor`).
+    White,
 }
 
 impl Default {
@@ -230,13 +230,9 @@ impl Default {
             (Default::Text(a), Data::String(b)) => a == b,
             (Default::Member(e, m), Data::String(b)) => b.split_once('.').is_some_and(|(be, bm)| be == e && bm == m),
             (Default::White, Data::Object(items)) => {
-                let full = |c: &str| items.iter().any(|(k, v)| k == c && matches!(v, Data::Number(n) if (n - 255.0).abs() < 1e-9));
-                let rgb = items.iter().all(|(k, v)| match k.as_str() {
-                    "typename" => matches!(v, Data::String(s) if s == "RGBColor"),
-                    "red" | "green" | "blue" => true,
-                    _ => false,
-                });
-                rgb && ["red", "green", "blue"].into_iter().all(full)
+                let get = |k: &str| items.iter().find(|(name, _)| name == k).map(|(_, v)| v);
+                get("typename").is_none_or(|t| matches!(t, Data::String(t) if t == "RGBColor"))
+                    && ["red", "green", "blue"].iter().all(|k| matches!(get(k), Some(Data::Number(n)) if *n == 255.0))
             }
             _ => false,
         }
@@ -875,7 +871,7 @@ pub(super) fn refused(message: &str, path: &str) -> HostError {
 
 /// Runs `f` with the commands' reads and writes held to the script's own grants
 /// ([`super::super::files::Disk::exact`]).
-pub(super) fn exactly(h: &Host, f: impl FnOnce() -> Answer) -> Answer {
+pub(super) fn exactly<T>(h: &Host, f: impl FnOnce() -> Result<T, HostError>) -> Result<T, HostError> {
     h.disk.borrow_mut().exact = true;
     let r = f();
     h.disk.borrow_mut().exact = false;
