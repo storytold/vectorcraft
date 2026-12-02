@@ -692,11 +692,34 @@ fn a_queue_without_any_ppd_lists_the_media_its_ipp_attributes_report() {
 #[test]
 fn the_ipp_lookup_asks_the_scheduler_cups_uses_for_the_queue() {
     use crate::print::ipp_queue_uri;
-    assert_eq!(ipp_queue_uri(None, "Office+Color").as_deref(), Some("ipp://localhost/printers/Office%2BColor"));
-    assert_eq!(ipp_queue_uri(Some(" "), "Lab").as_deref(), Some("ipp://localhost/printers/Lab"));
-    assert_eq!(ipp_queue_uri(Some("print.example.com:631/version=1.1"), "Lab").as_deref(), Some("ipp://print.example.com:631/printers/Lab"));
-    assert_eq!(ipp_queue_uri(Some("/run/cups/cups.sock"), "Lab"), None, "a domain socket has no URI");
-    assert_eq!(ipp_queue_uri(None, ""), None);
+    assert_eq!(ipp_queue_uri(None, None, "Office+Color").as_deref(), Some("ipp://localhost/printers/Office%2BColor"));
+    assert_eq!(ipp_queue_uri(Some(" "), None, "Lab").as_deref(), Some("ipp://localhost/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("print.example.com:631/version=1.1"), None, "Lab").as_deref(), Some("ipp://print.example.com:631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("/run/cups/cups.sock"), None, "Lab"), None, "a domain socket has no URI");
+    assert_eq!(ipp_queue_uri(None, None, ""), None);
+}
+
+#[test]
+fn the_ipp_lookup_uses_ipp_port_for_a_server_without_a_port() {
+    use crate::print::{ipp_port, ipp_queue_uri};
+    assert_eq!(ipp_queue_uri(Some("print.example.com"), Some(8631), "Lab").as_deref(), Some("ipp://print.example.com:8631/printers/Lab"));
+    assert_eq!(
+        ipp_queue_uri(None, Some(8631), "Lab").as_deref(),
+        Some("ipp://localhost/printers/Lab"),
+        "with no server named, CUPS uses its domain socket, not IPP_PORT"
+    );
+    assert_eq!(
+        ipp_queue_uri(Some("print.example.com:631"), Some(8631), "Lab").as_deref(),
+        Some("ipp://print.example.com:631/printers/Lab"),
+        "a port in the server name wins"
+    );
+    assert_eq!(ipp_queue_uri(Some("[::1]"), Some(8631), "Lab").as_deref(), Some("ipp://[::1]:8631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("[::1]:632"), Some(8631), "Lab").as_deref(), Some("ipp://[::1]:632/printers/Lab"));
+    assert_eq!(ipp_port(Some("8631")), Some(8631));
+    for invalid in [None, Some(""), Some("0"), Some("70000"), Some("ipp")] {
+        assert_eq!(ipp_port(invalid), None, "{invalid:?}");
+    }
+    assert_eq!(ipp_queue_uri(Some("print.example.com"), ipp_port(Some("x")), "Lab").as_deref(), Some("ipp://print.example.com/printers/Lab"));
 }
 
 /// What the paper-keyword service was asked to print on: each job's paper.

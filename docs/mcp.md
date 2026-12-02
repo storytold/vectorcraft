@@ -13228,7 +13228,9 @@ driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the
 `media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is
 not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. A printer whose PPD is not on this machine (a driverless or
 remote queue) lists the paper sizes `lpoptions -l` reports for it, and when its server has no PPD either, the sizes
-of its IPP `media-supported` attribute.
+of its IPP `media-supported` attribute. That lookup asks the server named by `CUPS_SERVER` or, on Linux,
+`client.conf`'s `ServerName`; a server named without a port, or `localhost` when no server is named and CUPS has no domain socket, is
+asked on the port in `IPP_PORT` when it is set, and a port in the server name takes precedence.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}

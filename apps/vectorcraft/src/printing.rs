@@ -130,7 +130,13 @@ mod system {
                 return papers;
             }
             // A queue whose server has no PPD either: its IPP `media-supported` attribute, from the scheduler CUPS uses.
-            let Some(uri) = vectorcraft_ui_egui::print::ipp_queue_uri(cups_server().as_deref(), printer) else { return papers };
+            let port = vectorcraft_ui_egui::print::ipp_port(std::env::var("IPP_PORT").ok().as_deref());
+            // With no server named, CUPS uses its domain socket when it exists, and `localhost` on `IPP_PORT` otherwise.
+            let server = cups_server().or_else(|| {
+                let sockets = ["/private/var/run/cupsd", "/run/cups/cups.sock", "/var/run/cups/cups.sock"];
+                (!sockets.iter().any(|s| std::path::Path::new(s).exists())).then(|| "localhost".to_string())
+            });
+            let Some(uri) = vectorcraft_ui_egui::print::ipp_queue_uri(server.as_deref(), port, printer) else { return papers };
             use std::io::Write as _;
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(0);

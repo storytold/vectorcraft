@@ -191,9 +191,14 @@ pub fn lpoptions_papers(out: &str) -> Vec<Paper> {
 
 /// The IPP URI of the queue `printer` on the CUPS scheduler `server` (`CUPS_SERVER` or a `ServerName`: `host`,
 /// `host:port`, `host:port/version=1.1`; `None` or empty for this machine's). `None` for a domain-socket server (a path),
-/// which `ipptool` can't reach by URI. The queue name is percent-encoded.
-pub fn ipp_queue_uri(server: Option<&str>, printer: &str) -> Option<String> {
-    let server = server.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("localhost");
+/// which `ipptool` can't reach by URI. A server named without a port of its own gets `port` (from [`ipp_port`]) when
+/// there is one; a bracketed IPv6 host (`[::1]`) has a port only after its `]`. With no server named, the URI is
+/// `localhost` on the IPP default port, for a CUPS that reaches its own scheduler through its domain socket; a caller
+/// whose CUPS has no socket names `localhost` to get `port`. The queue name is percent-encoded.
+pub fn ipp_queue_uri(server: Option<&str>, port: Option<u16>, printer: &str) -> Option<String> {
+    let named = server.map(str::trim).filter(|s| !s.is_empty());
+    let port = if named.is_some() { port } else { None };
+    let server = named.unwrap_or("localhost");
     if server.starts_with('/') || printer.is_empty() {
         return None;
     }
@@ -209,7 +214,21 @@ pub fn ipp_queue_uri(server: Option<&str>, printer: &str) -> Option<String> {
             name.push_str(&format!("%{b:02X}"));
         }
     }
-    Some(format!("ipp://{host}/printers/{name}"))
+    let has_port = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').is_some_and(|(_, after)| after.starts_with(':')),
+        None => host.contains(':'),
+    };
+    let port = match port {
+        Some(port) if !has_port => format!(":{port}"),
+        _ => String::new(),
+    };
+    Some(format!("ipp://{host}{port}/printers/{name}"))
+}
+
+/// The port CUPS clients use for a server named without one, from the value of `IPP_PORT`: `None` when it is unset,
+/// empty or not a port number from 1 to 65535.
+pub fn ipp_port(value: Option<&str>) -> Option<u16> {
+    value.and_then(|v| v.trim().parse::<u16>().ok()).filter(|p| *p != 0)
 }
 
 /// The size in points of a CUPS PPD keyword for a B size: `B4` and `B5` are the JIS sizes, `ISOB4` and `ISOB5` the ISO
